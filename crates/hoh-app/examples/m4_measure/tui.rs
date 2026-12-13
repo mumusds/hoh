@@ -20,22 +20,26 @@
 //!    show the previous input's expected post-state (the chain precondition), else that sample is retracted and the
 //!    size's run is OBSERVATION_INVALID. `start_mono_ns` is taken just before the `write()` (or the TIOCSWINSZ) and
 //!    the input is `sent` as soon as the write succeeded. `visible_mono_ns` is a CLOCK_MONOTONIC read taken after the
-//!    parser consumed the chunk after which the screen satisfies the input's predicate ([`crate::screen::Predicate`]:
-//!    the expected editor row with the cursor where the TUI leaves it after a frame, the transcript's expected top
-//!    row, or the whole frame of the new size), by the code that ran that parse; the chunk must have been read at or
-//!    after the start (`read_mono_ns`, kept as a diagnostic) and the stamp must be within the per-input bound. An
-//!    input not seen within its bound is `sent`, not `seen`, never resent: the driver waits for a quiet screen and
-//!    checks the chain there. A seen sample is written to its file once a later check confirms the whole draft (a
-//!    single-line draft on screen); a chain break retracts every sample not yet confirmed.
+//!    parser consumed the chunk holding the first frame end ([`crate::screen::Frame`], r2 F1: ratatui's `CSI ?25h`
+//!    and the CUP after it, or `CSI ?25l`) at which the screen satisfies the input's predicate
+//!    ([`crate::screen::Predicate`]: the expected editor row with the cursor where the TUI leaves it, the
+//!    transcript's expected top row, or the whole frame of the new size after a clear that followed the TIOCSWINSZ,
+//!    r2 F2), by the code that ran that parse; the chunk must have been read at or after the start (`read_mono_ns`,
+//!    kept as a diagnostic) and the stamp must be within the per-input bound. An input not seen within its bound is
+//!    `sent`, not `seen`, never resent: the driver waits for a quiet screen and checks the chain there. A seen sample
+//!    is written to its file once a later check confirms the whole draft (a single-line draft on screen); a chain
+//!    break retracts every sample not yet confirmed, each with its expected line and cursor, the frame it was first
+//!    seen in and the frame that retracted it. Every settle's outcome (quiet, cap, eof) is in the result's log; a cap
+//!    or the TUI's end at an input's or a size's end is OBSERVATION_INVALID.
 //! 5. Ends by hanging up (the master closed: the TUI's terminal is gone), waits for its child, stops the proxy (SIGTERM,
 //!    its starter's child), writes `D/result.json`. On SIGTERM, SIGINT or SIGHUP, on a failed required predicate, on
 //!    an OBSERVATION_INVALID chain and on any error the same teardown runs before the exit (143 on a signal, 1 on a
 //!    failure).
 //!
 //! Records: `D/samples/tui_input-<size>.jsonl` (judge.terminal_p95's sample: kind `input`, size, id `<size>/<k>`,
-//! start/visible/latency, read_mono_ns, clock `outer_pty`, timer, start_reader (the timer: tui_judge.start_identity)),
-//! `D/samples/tui_screen-<size>.jsonl` (each state the screen model changed to: read and parse times, sha256 of the
-//! rows, cursor) and `D/result.json` (sent, seen, unseen, retracted, interrupted and unconfirmed ids per size, the
+//! start/visible/latency, read_mono_ns, frame_index, clock `outer_pty`, timer, start_reader (the timer:
+//! tui_judge.start_identity)), `D/samples/tui_screen-<size>.jsonl` (each state the screen model changed to: `mono_ns`
+//! the read time as in round 1, read and parse times, sha256 of the rows, cursor, the frame ends the chunk held) and `D/result.json` (sent, seen, unseen, retracted, interrupted and unconfirmed ids per size, the
 //! observation's validity, the clocks `{boot_id, time_ns}` of the driver and the proxy, DC-T10S2A-CLOCKS, the attach
 //! instants, the TUI's and the proxy's exits).
 //!
@@ -45,7 +49,7 @@
 //! unique `m4in:<u>`); every size starts with an empty draft. A `--plan` file (component tests) names the steps:
 //! `[{"size": "80x24", "resize_hold_ms": null, "steps": [{"key": "char", "text": "a", "hold_ms": 800, "double": false,
 //! "require": false}, ...]}, ...]`. Every plan is checked when it is built ([`validate_plan`]): printable ASCII, every
-//! input changes what the screen shows, a Ctrl+J is followed by the Backspace that rejoins its line, a size other than
+//! input changes what the screen shows, no resize to the size the terminal has (r2 F2), a Ctrl+J is followed by the Backspace that rejoins its line, a size other than
 //! the last ends with an empty draft. `hold_ms` makes the driver ask the test, before the input, to suspend the
 //! slave's output (D/hold-<k>.json, then D/hold-<k>.on) and wait after the outcome for its resumption
 //! (D/hold-<k>.off); `double` sends the key's bytes twice in one write while the model takes it once; `require` fails
@@ -62,7 +66,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
-use crate::screen::{PROMPT, Predicate, Screen, Size};
+use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -334,6 +338,11 @@ pub fn validate_plan(phases: &[Phase]) -> R {
     let mut draft = Draft::default();
     for (n, phase) in phases.iter().enumerate() {
         let size = phase.size.name();
+        // r2 F2: ratatui redraws nothing for a resize to the size it has (ratatui-core 0.1.2
+        // src/terminal/resize.rs:64-73): such a resize could never be seen.
+        if n > 0 && phases[n - 1].size == phase.size {
+            return Err(format!("plan {size}: a resize to the current size").into());
+        }
         let room = usize::from(phase.size.cols) - PROMPT.len() - 1;
         let mut page: Option<(usize, String)> = None;
         for (i, step) in phase.steps.iter().enumerate() {
@@ -566,23 +575,26 @@ fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) 
     let _ = tx.send(Chunk::End(parts::mono_ns()));
 }
 
-/// One input's outcome (O1): `read` the read time of the chunk after whose parse the predicate first held, `visible`
-/// the stamp taken after that parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One input's outcome (O1, r2 F1): `read` the read time of the chunk holding the first frame end at which the
+/// predicate held, `visible` the stamp taken after that chunk's parse, `frame` the screen at that frame end.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Seen {
         read: i64,
         visible: i64,
+        frame: Frame,
     },
     /// It held only after the per-input deadline (the stamp is checked, not the read time).
     Late {
         read: i64,
         visible: i64,
+        frame: Frame,
     },
     /// It first held on a chunk read before the input's start: no effect of this input (O2).
     Premature {
         read: i64,
         visible: i64,
+        frame: Frame,
     },
     Unseen,
 }
@@ -607,12 +619,15 @@ struct Expect {
     single_line: bool,
 }
 
-/// A seen sample not yet confirmed by a check of the whole draft.
+/// A seen sample not yet confirmed by a check of the whole draft; a retraction records its expected state and the
+/// frame it was first seen in (R-306).
 #[derive(Debug, Clone)]
 struct Pending {
     size: String,
     id: String,
     line: Value,
+    expected: Value,
+    first_seen: Value,
 }
 
 struct Driver {
@@ -809,12 +824,14 @@ impl Driver {
     /// quiet window gives `stable_mono_ns`; a cap or the TUI's end fails the attach).
     fn first_screen(&mut self, first: Size, seconds: i64) -> R {
         let start = self.attach_i64("start_mono_ns")?;
+        // The TUI's first draw resizes nothing: no clear to wait for (r2 F2).
         let frame = Predicate::Frame {
             size: first,
             line: String::new(),
+            after_clear: None,
         };
         match self.wait(&frame, start, start + seconds * SECOND)? {
-            Outcome::Seen { read, visible } => {
+            Outcome::Seen { read, visible, .. } => {
                 self.attach
                     .insert("first_screen_mono_ns".into(), json!(visible));
                 self.attach
@@ -825,7 +842,9 @@ impl Driver {
             }
             _ => return Err("the TUI drew no first screen".into()),
         }
-        match self.settle(5 * SECOND)? {
+        let settled = self.settle(5 * SECOND)?;
+        self.log_settle("first-screen", settled);
+        match settled {
             Settled::Quiet { stable_mono_ns } => {
                 self.attach.insert("settled".into(), json!("quiet"));
                 self.attach
@@ -1000,13 +1019,14 @@ impl Driver {
     }
 
     /// Apply one chunk to the screen and stamp the parse (O1: the CLOCK_MONOTONIC read after the parser consumed the
-    /// chunk, by the code that ran the parse); record the state when the screen or the cursor changed. The stamp.
-    fn feed(&mut self, read: i64, bytes: &[u8]) -> R<i64> {
+    /// chunk, by the code that ran the parse); record the state when the screen or the cursor changed (`mono_ns` the
+    /// read time as in round 1, R-310). The stamp and the frame ends the chunk held, in order (r2 F1).
+    fn feed(&mut self, read: i64, bytes: &[u8]) -> R<(i64, Vec<Frame>)> {
         #[cfg(test)]
         if !self.parse_delay.is_zero() {
             std::thread::sleep(self.parse_delay);
         }
-        self.screen.feed(bytes);
+        let frames = self.screen.feed(bytes);
         let parsed = parts::mono_ns();
         self.last_parsed = parsed;
         let hash = self.screen.hash();
@@ -1020,13 +1040,14 @@ impl Driver {
             writeln!(
                 file,
                 "{}",
-                json!({"size": size, "read_mono_ns": read, "parsed_mono_ns": parsed, "hash": hash,
-                       "cursor": [cursor.0, cursor.1], "input": self.current})
+                json!({"size": size, "mono_ns": read, "read_mono_ns": read, "parsed_mono_ns": parsed,
+                       "hash": hash, "cursor": [cursor.0, cursor.1], "input": self.current,
+                       "frame_ends": frames.iter().map(|f| f.index).collect::<Vec<_>>()})
             )?;
             self.last_hash = hash;
             self.last_cursor = cursor;
         }
-        Ok(parsed)
+        Ok((parsed, frames))
     }
 
     /// Receive one chunk until `deadline`; None on the deadline or the reader's end; a raised term flag (checked every
@@ -1071,19 +1092,32 @@ impl Driver {
         }
     }
 
-    /// The first parsed state after which `predicate` holds, until `deadline` (O1, O2): seen when the chunk that made
-    /// it hold was read at or after `start` and its parse stamp is within the deadline.
+    /// The first frame end at which `predicate` holds, until `deadline` (O1, O2, r2 F1: a predicate is evaluated at
+    /// frame ends only, each frame end of a chunk in order): seen when the chunk holding that frame end was read at
+    /// or after `start` and its parse stamp is within the deadline.
     fn wait(&mut self, predicate: &Predicate, start: i64, deadline: i64) -> R<Outcome> {
         while let Some((read, bytes)) = self.next(deadline)? {
-            let visible = self.feed(read, &bytes)?;
-            if predicate.holds(&self.screen) {
+            let (visible, frames) = self.feed(read, &bytes)?;
+            if let Some(frame) = frames.into_iter().find(|f| predicate.holds_at(f)) {
                 if read < start {
-                    return Ok(Outcome::Premature { read, visible });
+                    return Ok(Outcome::Premature {
+                        read,
+                        visible,
+                        frame,
+                    });
                 }
                 if visible > deadline {
-                    return Ok(Outcome::Late { read, visible });
+                    return Ok(Outcome::Late {
+                        read,
+                        visible,
+                        frame,
+                    });
                 }
-                return Ok(Outcome::Seen { read, visible });
+                return Ok(Outcome::Seen {
+                    read,
+                    visible,
+                    frame,
+                });
             }
         }
         Ok(Outcome::Unseen)
@@ -1099,7 +1133,7 @@ impl Driver {
                 return Ok(Settled::Cap);
             }
             match self.next(quiet_until)? {
-                Some((read, bytes)) => stable = self.feed(read, &bytes)?,
+                Some((read, bytes)) => stable = self.feed(read, &bytes)?.0,
                 None if self.ended_at.is_some() => return Ok(Settled::Eof),
                 None => {
                     return Ok(Settled::Quiet {
@@ -1110,13 +1144,25 @@ impl Driver {
         }
     }
 
-    /// A quiet screen where the chain is checked; a cap is OBSERVATION_INVALID, the TUI's end an error.
+    /// A quiet screen where the chain is checked; its outcome is logged (R-311); a cap, or the TUI's end, is
+    /// OBSERVATION_INVALID: no quiet screen, no check.
     fn settled(&mut self, at: &str) -> R {
-        match self.settle(5 * SECOND)? {
+        let settled = self.settle(5 * SECOND)?;
+        self.log_settle(at, settled);
+        match settled {
             Settled::Quiet { .. } => Ok(()),
             Settled::Cap => self.invalidate(at, "the screen did not settle within 5 s"),
-            Settled::Eof => Err(format!("the TUI ended ({at})").into()),
+            Settled::Eof => self.invalidate(at, "the TUI ended before the screen settled"),
         }
+    }
+
+    fn log_settle(&mut self, at: &str, settled: Settled) {
+        let outcome = match settled {
+            Settled::Quiet { .. } => "quiet",
+            Settled::Cap => "cap",
+            Settled::Eof => "eof",
+        };
+        self.log.push(json!({"settle": at, "outcome": outcome}));
     }
 
     /// O2: the screen shows the previous input's expected post-state. A check of a single-line draft confirms every
@@ -1142,14 +1188,22 @@ impl Driver {
         )
     }
 
+    /// The size's run is OBSERVATION_INVALID: the pending samples are retracted, each with its own expected line
+    /// (untrimmed) and cursor, the frame it was first seen in and the frame that retracted it (R-306).
     fn invalidate(&mut self, at: &str, why: &str) -> R {
         let expect = self.expect.as_ref();
+        let size = self.screen.size();
         let failed = json!({"status": "OBSERVATION_INVALID", "size": expect.map(|e| e.size.clone()),
                             "after": expect.map(|e| e.id.clone()), "checked_at": at, "why": why,
-                            "expected": expect.map(|e| e.predicate.text()), "shown": self.screen.state()});
+                            "expected": expect.map(|e| e.predicate.text()),
+                            "expected_state": expect.map(|e| e.predicate.expected(size)),
+                            "shown": self.screen.state()});
+        let retracted_state = self.screen.frame().map(Frame::state);
         for p in std::mem::take(&mut self.pending) {
-            self.retracted
-                .push(json!({"size": p.size, "id": p.id, "sample": p.line, "failed": failed}));
+            self.retracted.push(json!({"size": p.size, "id": p.id, "sample": p.line,
+                                       "expected_line": p.expected["line"], "expected_cursor": p.expected["cursor"],
+                                       "first_seen": p.first_seen, "retracted_state": retracted_state,
+                                       "failed": failed}));
         }
         self.invalid = Some(failed);
         Err(Stop::Invalid(format!("{why} ({at})")).into())
@@ -1237,15 +1291,21 @@ impl Driver {
     ) {
         let expected = predicate.text();
         match outcome {
-            Outcome::Seen { read, visible } => self.pending.push(Pending {
+            Outcome::Seen {
+                read,
+                visible,
+                frame,
+            } => self.pending.push(Pending {
                 size: size.to_owned(),
                 id: id.to_owned(),
                 line: json!({"kind": "input", "size": size, "id": id, "start_mono_ns": start,
                              "visible_mono_ns": visible, "latency_ns": visible - start, "read_mono_ns": read,
-                             "clock": OUTER_CLOCK, "timer": self.timer, "start_reader": self.timer,
-                             "input": what, "expected": expected}),
+                             "frame_index": frame.index, "clock": OUTER_CLOCK, "timer": self.timer,
+                             "start_reader": self.timer, "input": what, "expected": expected}),
+                expected: predicate.expected(frame.size),
+                first_seen: frame.state(),
             }),
-            Outcome::Late { read, visible } | Outcome::Premature { read, visible } => {
+            Outcome::Late { read, visible, .. } | Outcome::Premature { read, visible, .. } => {
                 let status = if matches!(outcome, Outcome::Late { .. }) {
                     "late"
                 } else {
@@ -1306,6 +1366,7 @@ impl Driver {
         self.write_input(&master, &bytes)?;
         self.mark_sent(size, id);
         let outcome = self.outcome(size, id, step.key.name(), start, &predicate)?;
+        let seen = outcome.clone();
         self.draft = expected;
         self.expect = Some(Expect {
             size: size.to_owned(),
@@ -1313,7 +1374,7 @@ impl Driver {
             predicate: predicate.clone(),
             single_line: self.draft.single_line(),
         });
-        self.record(size, id, start, outcome, step.key.name(), &predicate);
+        self.record(size, id, start, seen, step.key.name(), &predicate);
         if let Some(ms) = step.hold_ms {
             self.unhold(&k, ms)?;
         }
@@ -1328,9 +1389,12 @@ impl Driver {
         self.drain()?;
         self.check_chain(id)?;
         self.current = Some(id.to_owned());
+        // r2 F2: the new size's frame is seen only after a clear parsed after the TIOCSWINSZ (ratatui's
+        // clear_viewport); every clear parsed so far is before it.
         let predicate = Predicate::Frame {
             size: phase.size,
             line: self.draft.line().to_owned(),
+            after_clear: Some(self.screen.clears()),
         };
         if let Some(ms) = phase.resize_hold_ms {
             self.hold(id, &k, ms)?;
@@ -1347,7 +1411,7 @@ impl Driver {
             predicate: predicate.clone(),
             single_line: self.draft.single_line(),
         });
-        self.record(&size, id, start, outcome, "resize", &predicate);
+        self.record(&size, id, start, outcome.clone(), "resize", &predicate);
         if let Some(ms) = phase.resize_hold_ms {
             self.unhold(&k, ms)?;
         }
@@ -1496,6 +1560,7 @@ mod tests {
                 predicate: Predicate::Frame {
                     size: first,
                     line: String::new(),
+                    after_clear: None,
                 },
                 single_line: true,
             });
@@ -1686,7 +1751,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let first = parts::mono_ns();
-            tx.send(Chunk::Bytes(first, frame[..cut].to_vec())).unwrap();
+            // r2 F2: ratatui clears the viewport (`CSI 2J`) before the new size's frame.
+            tx.send(Chunk::Bytes(
+                first,
+                [&b"\x1b[2J"[..], &frame[..cut]].concat(),
+            ))
+            .unwrap();
             std::thread::sleep(Duration::from_millis(100));
             let second = parts::mono_ns();
             tx.send(Chunk::Bytes(second, frame[cut..].to_vec()))
@@ -1765,7 +1835,8 @@ mod tests {
     fn t10s2b_a_stale_top_row_and_an_incomplete_csi_are_not_an_effect() {
         let small = size("80x24");
         let mut h = H::new("80x24", 1000, false);
-        h.d.screen.feed(b"\x1b[2;1Hold\x1b[23;3H");
+        // r2 F1: the frame ends at `CSI ?25h` and the CUP.
+        h.d.screen.feed(b"\x1b[2;1Hold\x1b[?25h\x1b[23;3H");
         let stale = Step::of(Key::PageUp {
             row: 1,
             top: "old".into(),
@@ -1778,11 +1849,11 @@ mod tests {
         assert!(!h.d.sent.contains_key("80x24"), "{:?}", h.d.sent);
 
         let mut h = H::new("80x24", 1000, false);
-        h.d.screen.feed(b"\x1b[2;1Hold\x1b[23;3H");
+        h.d.screen.feed(b"\x1b[2;1Hold\x1b[?25h\x1b[23;3H");
         let (done_tx, done_rx) = mpsc::channel();
         let fake = h.on_keys(move |key, tx| {
             if key == b'~' {
-                for part in [&b"\x1b[2"[..], b";1Hnew", b"\x1b[23;3H"] {
+                for part in [&b"\x1b[2"[..], b";1Hnew", b"\x1b[?25h\x1b[23;3H"] {
                     std::thread::sleep(Duration::from_millis(30));
                     let at = parts::mono_ns();
                     tx.send(Chunk::Bytes(at, part.to_vec())).unwrap();
@@ -2181,7 +2252,8 @@ mod tests {
 
     /// F2 (R-305): a resize to the current size is rejected when the plan is built (ratatui redraws nothing for it);
     /// a width-only resize is seen only at the first frame end after the clear that follows the TIOCSWINSZ
-    /// (clear_viewport's `CSI 2J`), never on the old layout plus an SGR (the reviewer's case).
+    /// (clear_viewport's `CSI 2J`), never on the old layout plus an SGR (the reviewer's case) or plus a cursor placement
+    /// (a frame end before the clear).
     #[test]
     fn t10s2b_fix2_a_resize_is_seen_only_at_a_frame_after_its_clear() {
         for sizes in [
@@ -2200,11 +2272,17 @@ mod tests {
             resize_hold_ms: None,
             steps: Vec::new(),
         };
-        for (why, redraw, seen_at) in [
-            ("the old layout plus an SGR", false, None),
+        // (why, chunks after the resize, the chunk it is seen at)
+        let sgr = b"\x1b[0m".to_vec();
+        let cursor = b"\x1b[?25h\x1b[23;3H".to_vec();
+        let cleared = [&b"\x1b[2J"[..], &ratatui_frame(wide, "")].concat();
+        for (why, chunks, seen_at) in [
+            ("the old layout plus an SGR", vec![sgr.clone()], None),
+            // A frame end of the new size without the clear: the old layout still on screen.
+            ("the old layout and a cursor placement", vec![cursor], None),
             (
                 "an SGR, then the clear and the new size's frame",
-                true,
+                vec![sgr, cleared],
                 Some(2),
             ),
         ] {
@@ -2215,10 +2293,6 @@ mod tests {
             let fake = std::thread::spawn(move || {
                 while rustix::termios::tcgetwinsize(&*master).unwrap().ws_col != wide.cols {
                     std::thread::sleep(Duration::from_millis(1));
-                }
-                let mut chunks = vec![b"\x1b[0m".to_vec()];
-                if redraw {
-                    chunks.push([&b"\x1b[2J"[..], &ratatui_frame(wide, "")].concat());
                 }
                 for c in chunks {
                     let at = parts::mono_ns();

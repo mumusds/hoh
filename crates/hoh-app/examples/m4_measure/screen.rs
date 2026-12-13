@@ -1,15 +1,35 @@
-//! The outer terminal as the release TUI driver sees it (M4-T10 S2-B; plan §4 P1; DC-T10S2B-OBS O2, O3): a vt100 0.18.1
-//! screen fed with the PTY master's bytes in the order they were read, and the predicates an input sample waits for. A
-//! predicate reads only what the screen shows, by the TUI's standard layout (crates/hoh-client/src/tui/app.rs
-//! plan_frame:6458-6466: the top bar on the first row, the editor `> <line>` on the row above the bottom row, the status
-//! line on the bottom row; paint_standard:6596-6759), never the TUI's internal state.
+//! The outer terminal as the release TUI driver sees it (M4-T10 S2-B; plan §4 P1; DC-T10S2B-OBS O2, O3 and r2 F1, F2):
+//! a vt100 0.18.1 screen fed with the PTY master's bytes in the order they were read, the frame ends it parsed, and the
+//! predicates an input sample waits for. A predicate reads only what the screen shows, by the TUI's standard layout
+//! (crates/hoh-client/src/tui/app.rs plan_frame:6458-6466: the top bar on the first row, the editor `> <line>` on the
+//! row above the bottom row, the status line on the bottom row; paint_standard:6596-6759), never the TUI's internal
+//! state.
 //!
-//! Completed frame (O2): every predicate also requires the cursor where the TUI leaves it after a frame: on the editor
-//! row at column = prompt width + display width of the draft's visible line (paint_standard:6751-6758, the column from
-//! tui/editor.rs view:123-142). Ratatui moves the cursor there last, after every cell of the frame, so a frame cut in
-//! the middle (the cursor still on a cell it drew, or a CSI not yet complete) does not satisfy it, and `ab` and `ab `
-//! (one row text, trailing blanks trimmed) are told apart by the column. The typed text is printable ASCII (O5), one
+//! Frame end (r2 F1): the TUI draws only through ratatui's `Terminal::draw` (crates/hoh-client/src/tui.rs:1774 the
+//! fullscreen terminal, :2454 its one draw site; the other `draw` calls, :2546, :2950, :2988, are on test backends;
+//! terminal setup and teardown, crates/hoh-client/src/tui/terminal.rs:192-247, write no frame). `draw` ends in
+//! `apply_buffer_with_cursor` (ratatui-core 0.1.2 src/terminal/render.rs:288-308): the buffer diff first (the crossterm
+//! backend's `draw`, ratatui-crossterm 0.1.2 src/lib.rs:232-292, emits only MoveTo, colours, attributes and Print, never
+//! a cursor-visibility sequence), then `show_cursor` and `set_cursor_position`, or `hide_cursor` when the frame sets no
+//! cursor (src/lib.rs:294-311: `execute!` of crossterm 0.29.0 `Show` `CSI ?25h`, `Hide` `CSI ?25l`, `MoveTo`
+//! `CSI <row>;<col>H`). So a frame ends when the parser has consumed `CSI ?25h` and the next CUP, or `CSI ?25l`. The
+//! screen counts frame ends and keeps the state at the last one ([`Frame`]); every predicate is evaluated on a frame end
+//! only, never on a parser state inside a diff, where the cursor can reach the target before the frame is drawn (the
+//! reviewer's `ab` delta: byte 8 of 56, the status bar still the previous frame's). Bytes before the first frame end
+//! (terminal setup) are never a frame.
+//!
+//! The editor predicate keeps O2's cursor rule, read at the frame end's CUP: on the editor row at column = prompt width +
+//! display width of the draft's visible line (paint_standard:6751-6758, the column from tui/editor.rs view:123-142), so
+//! `ab` and `ab ` (one row text, trailing blanks trimmed) are told apart. The typed text is printable ASCII (O5), one
 //! cell per character.
+//!
+//! A frame of the new size (r2 F2): ratatui's `autoresize` (called first in every `draw`, render.rs:189-204) calls
+//! `resize` when the backend's size differs from the last one (src/terminal/resize.rs:64-73), and `resize` calls
+//! `clear_viewport` (resize.rs:23-55), which for the TUI's fullscreen viewport is `clear_region(ClearType::All)`
+//! (src/terminal/buffers.rs:158-174), crossterm 0.29.0 `Clear(All)`: `CSI 2J` (src/terminal.rs:346); a horizontal
+//! shrink sends one more `CSI 2J` before it (resize.rs:41-45). A resize to the size the terminal already has redraws
+//! nothing. The screen counts the `CSI 2J` it parsed; a resize is seen only at a frame end after a clear parsed after
+//! the TIOCSWINSZ.
 
 use sha2::{Digest as _, Sha256};
 use std::num::NonZeroU16;
@@ -73,10 +93,76 @@ fn nonzero(n: u16) -> Result<NonZeroU16, String> {
     NonZeroU16::new(n).ok_or_else(|| "a terminal has at least one row and column".to_owned())
 }
 
+/// The screen at one frame end (F1): what every predicate reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// The frame end's number (1 = the first frame end the screen parsed).
+    pub index: u64,
+    pub size: Size,
+    /// Each row's text without its trailing blanks.
+    pub rows: Vec<String>,
+    /// (row, column) of the cursor: the frame end's CUP.
+    pub cursor: (u16, u16),
+    /// The `CSI 2J` the screen had parsed before this frame end (F2).
+    pub clears: u64,
+}
+
+impl Frame {
+    /// The editor row (the row above the bottom row) exactly as shown.
+    pub fn editor_row(&self) -> String {
+        self.rows
+            .get(self.rows.len().saturating_sub(2))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The frame as a record keeps it: its index, size, every row, the cursor, and the rows a check compares.
+    pub fn state(&self) -> serde_json::Value {
+        serde_json::json!({"frame_index": self.index, "size": self.size.name(), "rows": self.rows,
+                           "cursor": [self.cursor.0, self.cursor.1], "editor": self.editor_row(),
+                           "top": self.rows.first(), "status": self.rows.last(), "clears": self.clears})
+    }
+}
+
+/// Where the byte scanner is in an escape sequence (F1, F2: only the CSI sequences that end a frame or clear it count;
+/// everything else goes to vt100 unchanged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scan {
+    Ground,
+    Escape,
+    Csi(Vec<u8>),
+}
+
 /// The driver's model of the outer screen.
 pub struct Screen {
     parser: vt100::Parser,
     size: Size,
+    scan: Scan,
+    /// `CSI ?25h` parsed, its CUP not yet.
+    shown: bool,
+    frames: u64,
+    clears: u64,
+    last: Option<Frame>,
+}
+
+/// What a CSI sequence is to the frame model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Csi {
+    Show,
+    Hide,
+    Cup,
+    ClearAll,
+    Other,
+}
+
+fn csi(params: &[u8], last: u8) -> Csi {
+    match (params, last) {
+        (b"?25", b'h') => Csi::Show,
+        (b"?25", b'l') => Csi::Hide,
+        (b"2", b'J') => Csi::ClearAll,
+        (p, b'H') if p.iter().all(|b| b.is_ascii_digit() || *b == b';') => Csi::Cup,
+        _ => Csi::Other,
+    }
 }
 
 impl Screen {
@@ -84,15 +170,92 @@ impl Screen {
         Ok(Screen {
             parser: vt100::Parser::new(nonzero(size.rows)?, nonzero(size.cols)?, 0),
             size,
+            scan: Scan::Ground,
+            shown: false,
+            frames: 0,
+            clears: 0,
+            last: None,
         })
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+    /// Feed bytes as read: every frame end inside them is parsed up to its last byte, then the screen at that frame
+    /// end is kept ([`Screen::frame`]) and returned, in order; the bytes after the last frame end are parsed too (a
+    /// frame not yet ended, never evaluated).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Frame> {
+        let mut ended = Vec::new();
+        let mut from = 0;
+        for (at, &b) in bytes.iter().enumerate() {
+            if self.scan_byte(b) {
+                self.parser.process(&bytes[from..=at]);
+                from = at + 1;
+                self.frames += 1;
+                let frame = self.snapshot();
+                self.last = Some(frame.clone());
+                ended.push(frame);
+            }
+        }
+        self.parser.process(&bytes[from..]);
+        ended
+    }
+
+    /// One byte through the scanner: true when it ends a frame.
+    fn scan_byte(&mut self, b: u8) -> bool {
+        match (&mut self.scan, b) {
+            // CAN and SUB abort a sequence; ESC starts another.
+            (_, 0x18 | 0x1a) => self.scan = Scan::Ground,
+            (_, 0x1b) => self.scan = Scan::Escape,
+            (Scan::Escape, b'[') => self.scan = Scan::Csi(Vec::new()),
+            (Scan::Escape, _) => self.scan = Scan::Ground,
+            (Scan::Csi(params), 0x20..=0x3f) => {
+                if params.len() < 32 {
+                    params.push(b);
+                }
+            }
+            (Scan::Csi(params), 0x40..=0x7e) => {
+                let kind = csi(params, b);
+                self.scan = Scan::Ground;
+                match kind {
+                    Csi::Show => self.shown = true,
+                    Csi::Hide => {
+                        self.shown = false;
+                        return true;
+                    }
+                    Csi::Cup if self.shown => {
+                        self.shown = false;
+                        return true;
+                    }
+                    Csi::ClearAll => self.clears += 1,
+                    Csi::Cup | Csi::Other => {}
+                }
+            }
+            // C0 controls inside a CSI are executed, the sequence goes on; the ground state holds text.
+            (Scan::Csi(_) | Scan::Ground, _) => {}
+        }
+        false
+    }
+
+    fn snapshot(&self) -> Frame {
+        Frame {
+            index: self.frames,
+            size: self.size,
+            rows: self.rows(),
+            cursor: self.cursor(),
+            clears: self.clears,
+        }
+    }
+
+    /// The screen at the last frame end; None before the first.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.last.as_ref()
+    }
+
+    /// The `CSI 2J` parsed so far (F2).
+    pub fn clears(&self) -> u64 {
+        self.clears
     }
 
     /// The terminal was resized (TIOCSWINSZ): the parser takes the new size and keeps what it shows (O3: the driver
-    /// never clears its model; the frame of the new size is recognised by its own content, not by a blank screen).
+    /// never clears its model; the frame of the new size is recognised by its clear and its own content).
     pub fn resize(&mut self, size: Size) -> Result<(), String> {
         self.parser
             .set_size(nonzero(size.rows)?, nonzero(size.cols)?);
@@ -104,7 +267,7 @@ impl Screen {
         self.size
     }
 
-    /// Each row's text without its trailing blanks.
+    /// Each row's text as the parser holds it now (inside a frame too), without its trailing blanks.
     pub fn rows(&self) -> Vec<String> {
         self.parser
             .screen()
@@ -113,12 +276,12 @@ impl Screen {
             .collect()
     }
 
-    /// (row, column) of the cursor.
+    /// (row, column) of the cursor as the parser holds it now.
     pub fn cursor(&self) -> (u16, u16) {
         self.parser.screen().cursor_position()
     }
 
-    /// sha256 of the size and the rows' text, for the screen record (an audit of what each frame showed).
+    /// sha256 of the size and the rows' text as parsed now, for the screen record (an audit of every chunk).
     pub fn hash(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(self.size.name().as_bytes());
@@ -133,7 +296,7 @@ impl Screen {
             .collect()
     }
 
-    /// The editor row (the row above the bottom row) exactly as shown.
+    /// The editor row (the row above the bottom row) as parsed now.
     pub fn editor_row(&self) -> String {
         let rows = self.rows();
         rows.get(rows.len().saturating_sub(2))
@@ -141,12 +304,12 @@ impl Screen {
             .unwrap_or_default()
     }
 
-    /// What a check compares: the editor row, the cursor, the top and bottom rows.
+    /// What a check compares (F1): the screen at the last frame end; before the first, no frame.
     pub fn state(&self) -> serde_json::Value {
-        let rows = self.rows();
-        let (row, col) = self.cursor();
-        serde_json::json!({"editor": self.editor_row(), "cursor": [row, col],
-                           "top": rows.first(), "status": rows.last(), "size": self.size.name()})
+        self.last.as_ref().map_or_else(
+            || serde_json::json!({"frame_index": null, "size": self.size.name(), "editor": null}),
+            Frame::state,
+        )
     }
 }
 
@@ -156,47 +319,66 @@ pub fn editor_text(line: &str) -> String {
     format!("{PROMPT}{line}").trim_end().to_owned()
 }
 
-/// The editor row shows `line` and the cursor is where the TUI leaves it after a frame (O2's completed frame).
-fn editor_done(screen: &Screen, line: &str) -> bool {
-    screen.editor_row() == editor_text(line) && screen.cursor() == screen.size().cursor_after(line)
+/// At this frame end the editor row shows `line` and the cursor is where the TUI leaves it (O2, read at F1's CUP).
+fn editor_done(frame: &Frame, line: &str) -> bool {
+    frame.editor_row() == editor_text(line) && frame.cursor == frame.size.cursor_after(line)
 }
 
-/// What makes an input visible on the outer screen (plan §4 P1's table; DC-T10S2B-OBS O2, O3).
+/// What makes an input visible on the outer screen (plan §4 P1's table; DC-T10S2B-OBS O2, O3; r2 F1, F2), always at a
+/// frame end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Predicate {
     /// Character, Ctrl+J, Backspace, Enter: the editor row EQUALS the prompt and the expected line, the cursor after
     /// it. A key the TUI took twice, or not at all, shows another text or column and never satisfies it.
     Editor(String),
     /// PageUp, PageDown: the transcript's top row (screen row `row`, which the plan knows for its size and layout)
-    /// EQUALS the expected row, in a completed frame (the editor row with the draft's line and the cursor after it).
+    /// EQUALS the expected row, the editor row with the draft's line and the cursor after it.
     TopRow {
         row: usize,
         text: String,
         line: String,
     },
-    /// Resize (O3): in one parsed state of the new size, the top bar's fixed text on the first row, the status line's
-    /// fixed text on the new bottom row, the editor row with the expected line and the cursor after it.
-    Frame { size: Size, line: String },
+    /// A frame of `size` (O3, F2): the top bar's fixed text on the first row, the status line's fixed text on the new
+    /// bottom row, the editor row with the expected line and the cursor after it; for a resize (`after_clear`: the
+    /// `CSI 2J` count at the TIOCSWINSZ) only at a frame end after a later clear. The first screen has no clear (the
+    /// TUI's first draw resizes nothing).
+    Frame {
+        size: Size,
+        line: String,
+        after_clear: Option<u64>,
+    },
 }
 
 impl Predicate {
+    /// Holds at the screen's last frame end (F1).
     pub fn holds(&self, screen: &Screen) -> bool {
+        screen.frame().is_some_and(|frame| self.holds_at(frame))
+    }
+
+    /// Holds at this frame end.
+    pub fn holds_at(&self, frame: &Frame) -> bool {
         match self {
-            Predicate::Editor(line) => editor_done(screen, line),
+            Predicate::Editor(line) => editor_done(frame, line),
             Predicate::TopRow { row, text, line } => {
-                screen.rows().get(*row) == Some(text) && editor_done(screen, line)
+                frame.rows.get(*row) == Some(text) && editor_done(frame, line)
             }
-            Predicate::Frame { size, line } => {
-                let rows = screen.rows();
-                screen.size() == *size
-                    && rows.len() == usize::from(size.rows)
-                    && rows
+            Predicate::Frame {
+                size,
+                line,
+                after_clear,
+            } => {
+                after_clear.is_none_or(|n| frame.clears > n)
+                    && frame.size == *size
+                    && frame.rows.len() == usize::from(size.rows)
+                    && frame
+                        .rows
                         .first()
                         .is_some_and(|top| TOP_TOKENS.iter().all(|t| top.contains(t)))
-                    && rows
+                    && frame
+                        .rows
                         .last()
                         .is_some_and(|status| STATUS_TOKENS.iter().all(|t| status.contains(t)))
-                    && editor_done(screen, line)
+                    && editor_done(frame, line)
             }
         }
     }
@@ -208,6 +390,22 @@ impl Predicate {
             Predicate::TopRow { row, text, .. } => format!("row {row}: {text}"),
             Predicate::Frame { size, .. } => format!("frame {}", size.name()),
         }
+    }
+
+    /// The expected state in full (R-306): the draft's line untrimmed, the cursor after it, the transcript row a page
+    /// expects, the size a frame expects.
+    pub fn expected(&self, size: Size) -> serde_json::Value {
+        let (line, row, size) = match self {
+            Predicate::Editor(line) => (line, None, size),
+            Predicate::TopRow { row, text, line } => (
+                line,
+                Some(serde_json::json!({"row": row, "text": text})),
+                size,
+            ),
+            Predicate::Frame { size, line, .. } => (line, None, *size),
+        };
+        let (r, c) = size.cursor_after(line);
+        serde_json::json!({"line": line, "cursor": [r, c], "row": row, "size": size.name()})
     }
 }
 
@@ -346,11 +544,12 @@ pub(crate) mod testing {
         }
     }
 
-    /// A redraw of the editor row with `line` and the cursor after it (the cells of one key's frame).
+    /// A redraw of the editor row with `line` and the cursor after it (the cells of one key's frame), ending as
+    /// ratatui ends a frame: `CSI ?25h` and the CUP (r2 F1).
     pub(crate) fn editor(size: Size, line: &str) -> Vec<u8> {
         let (row, col) = size.cursor_after(line);
         format!(
-            "\x1b[{};1H\x1b[2K{PROMPT}{line}\x1b[{};{}H",
+            "\x1b[{};1H\x1b[2K{PROMPT}{line}\x1b[?25h\x1b[{};{}H",
             row + 1,
             row + 1,
             col + 1
@@ -397,7 +596,8 @@ mod tests {
         s.feed(b"\x1b[23;4Hb\x1b[24;1H build");
         assert_eq!(s.editor_row(), "> ab");
         assert!(!Predicate::Editor("ab".into()).holds(&s));
-        s.feed(b"\x1b[23;5H");
+        // r2 F1: the frame ends at ratatui's `CSI ?25h` and the CUP after it.
+        s.feed(b"\x1b[?25h\x1b[23;5H");
         assert!(Predicate::Editor("ab".into()).holds(&s));
     }
 
@@ -408,9 +608,11 @@ mod tests {
     fn t10s2b_frame_predicate_needs_the_whole_frame_of_the_new_size() {
         let (small, large) = sizes();
         let frame = ratatui_frame(large, "");
+        // r2 F2: this frame is drawn by a fresh terminal (no clear): the predicate without a clear to wait for.
         let predicate = Predicate::Frame {
             size: large,
             line: String::new(),
+            after_clear: None,
         };
         let mut first_pass = None;
         let mut weak_pass = None;
@@ -446,12 +648,13 @@ mod tests {
         // The new size's frame with another bottom row: not the TUI's status line.
         let mut s = Screen::new(large).unwrap();
         s.feed(&frame);
-        s.feed(b"\x1b[40;1H\x1b[2K B\x1b[39;3H");
+        // r2 F1: each changed frame ends at `CSI ?25h` and the CUP.
+        s.feed(b"\x1b[40;1H\x1b[2K B\x1b[?25h\x1b[39;3H");
         assert!(!predicate.holds(&s), "{:?}", s.rows().last());
         // The new size's frame with another top row: not the top bar's fixed text (a non-empty row is not enough).
         let mut s = Screen::new(large).unwrap();
         s.feed(&frame);
-        s.feed(b"\x1b[1;1H\x1b[2K m4in:1\x1b[39;3H");
+        s.feed(b"\x1b[1;1H\x1b[2K m4in:1\x1b[?25h\x1b[39;3H");
         assert!(!predicate.holds(&s), "{:?}", s.rows().first());
         // And the old size's frame, resized without a redraw: the bottom row of the new size is blank.
         let mut s = Screen::new(small).unwrap();

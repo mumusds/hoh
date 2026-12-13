@@ -1613,8 +1613,8 @@ class T10S2BTuiPathFacts(unittest.TestCase):
                  # DC-T10S2B-OBS r2 E1: an event belongs to its event-stream request (its connection's frames).
                  EVENTS(conn=2),
                  ]
-        facts = tui_path.cache_facts(proxy_log(lines), {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40},
-                                     0)
+        facts = tui_path.cache_facts(ev_of(proxy_log(lines), {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS,
+                                                              'head_seq': 40}))
         self.assertEqual([r['kind'] for r in facts['requests']], ['body', 'descriptors', 'run', 'events'])
         self.assertEqual(facts['requests'][1]['limit'], 200)
         self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
@@ -1627,18 +1627,18 @@ class T10S2BTuiPathFacts(unittest.TestCase):
                                ended_by='client_close', bytes=100) for n in (1, 2)]
         pages.append(proxy_request(seq=3, start_mono_ns=20 * MS, headers_mono_ns=21 * MS, end_mono_ns=22 * MS))
         attach = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
-        verdict = tui_judge.cache_clause(tui_path.cache_facts(proxy_log(pages), attach, 0))
+        verdict = tui_judge.cache_clause(tui_path.cache_facts(ev_of(proxy_log(pages), attach)))
         self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'CACHE_IN_FLIGHT'), verdict)
         at_head = [dict(p, end_mono_ns=p['headers_mono_ns']) for p in pages]
-        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(proxy_log(at_head), attach, 0))['status'], 'PASS')
+        self.assertEqual(tui_judge.cache_clause(tui_path.cache_facts(ev_of(proxy_log(at_head), attach)))['status'], 'PASS')
 
     def test_s2b_command_attempts_are_grouped_by_their_id(self):
         def post(seq, cid, start):
             return proxy_request(seq=seq, method='POST', path='/v1/commands', range=None, status=200,
                                  command={'name': 'SendInput', 'command_id': cid}, start_mono_ns=start,
                                  headers_mono_ns=start + MS, end_mono_ns=start + 2 * MS)
-        facts = tui_path.command_facts([post(1, 'c1', 10 * MS), post(2, 'c1', 20 * MS), post(3, 'c2', 30 * MS),
-                                        proxy_request(seq=4)])
+        facts = tui_path.command_facts(ev_of(proxy_log([post(1, 'c1', 10 * MS), post(2, 'c1', 20 * MS),
+                                                         post(3, 'c2', 30 * MS), proxy_request(seq=4)])))
         self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': 'c1'},
                                              {'name': 'SendInput', 'command_id': 'c2'}])
         self.assertEqual([a['start_mono_ns'] for a in facts['by_id']['c1']['attempts']], [10 * MS, 20 * MS])
@@ -1651,11 +1651,15 @@ class T10S2BTuiPathFacts(unittest.TestCase):
             (d / 'samples').mkdir()
             sent = {}
             for size in judge.TERMINAL_SIZES:
-                rows = [driver_sample(size, k, k * S, 20 * MS, timer) for k in range(1, 1001)]
+                # DC-T10S2B-OBS r2 F1: each sample records its frame index.
+                rows = [dict(driver_sample(size, k, k * S, 20 * MS, timer), frame_index=k) for k in range(1, 1001)]
                 (d / 'samples' / f'tui_input-{size}.jsonl').write_text(
                     ''.join(json.dumps(r) + '\n' for r in rows))
                 sent[size] = [r['id'] for r in rows]
-            samples = [s for size in judge.TERMINAL_SIZES for s in tui_path.input_samples(d, size)]
+            # r2 E1: the samples pass the boundary with the driver's result.
+            ev = ev_of(proxy_log([]), sent=sent, samples={
+                size: tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl') for size in judge.TERMINAL_SIZES})
+            samples = [s for size in judge.TERMINAL_SIZES for s in tui_path.input_samples(ev, size)['samples']]
             verdict = judge.terminal_p95('input', samples, renderer, sent, timer)
             self.assertEqual(verdict['status'], 'PASS', verdict)
             sent['80x24'].append('80x24/1001')
@@ -1693,6 +1697,25 @@ def proxy_log(records, **final):
 ATTACH = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
 
 
+def driver_result(attach=ATTACH, proxy_exit=0, sent=None, seen=None):
+    """The driver's result.json of a run (tui.rs `run`): done, valid, the proxy's exit, one boot, the attach settled quiet,
+    every settle quiet (the first screen's and each size's end)."""
+    sent = {} if sent is None else sent
+    seen = dict(sent) if seen is None else seen
+    return {'ended_by': 'done', 'driver': TIMER, 'tui': TUI, 'clocks': {'driver': CLOCK, 'proxy': dict(CLOCK)},
+            'attach': {'start_mono_ns': attach['start_mono_ns'], 'first_screen_mono_ns': attach['stable_mono_ns'],
+                       'stable_mono_ns': attach['stable_mono_ns'], 'settled': 'quiet'},
+            'sent': sent, 'seen': seen, 'unseen': [], 'retracted': [], 'interrupted': [], 'unconfirmed': [],
+            'observation': {'status': 'valid'}, 'teardown': {'proxy': {'exit': proxy_exit}},
+            'log': [{'settle': at, 'outcome': 'quiet'} for at in ['first-screen'] + [f'{size}/end' for size in sent]]}
+
+
+def ev_of(log, attach=ATTACH, proxy_exit=0, samples=None, sent=None):
+    """DC-T10S2B-OBS r2 E1: the boundary's value for a proxy log, the driver's result around it and its samples (every
+    converter takes only this value)."""
+    return tui_path.evidence(log, driver_result(attach, proxy_exit, sent), samples or {}, attach['head_seq'])
+
+
 def post(seq, name, cid, start, head=None, end=None, **kw):
     """A `POST /v1/commands` record (its response head at `head`, null when none came)."""
     return proxy_request(seq=seq, conn=seq, method='POST', path='/v1/commands', range=None, status=None if head is None else 200,
@@ -1700,17 +1723,15 @@ def post(seq, name, cid, start, head=None, end=None, **kw):
                          headers_mono_ns=head, end_mono_ns=start + 2 * MS if end is None else end, **kw)
 
 
-def samples_from(facts, enters):
-    """Detach samples as the round builds them from the proxy's command facts: per Enter, its SendInput (the attempts of
-    one id: the first's start, the first response any attempt got) and every command sent within 1 s before it."""
+def samples_from(ev, enters):
+    """Detach samples as the round builds them from the evidence (DC-T10S2B-OBS r2 E1, R-312: tui_path.detach_sample, its
+    commands by time window and ownership, never by the SendInput's id); the TUI's end, restore and the lock as
+    detach_sample (this file) makes them."""
     out = []
-    for enter, cid in enters:
-        attempts = facts['by_id'][cid]['attempts']
-        responses = [a['response_mono_ns'] for a in attempts if a['response_mono_ns'] is not None]
-        sample = detach_sample(enter=enter, send={'command_id': cid, 'start_mono_ns': attempts[0]['start_mono_ns'],
-                                                  'response_mono_ns': min(responses) if responses else None})
-        sample['commands'] = [c for c in facts['commands'] if c['command_id'] == cid]
-        out.append(sample)
+    for enter, _ in enters:
+        shape = detach_sample(enter=enter)
+        out.append(tui_path.detach_sample(ev, id=shape['id'], tui=shape['tui'], enter=enter, exit=shape['exit_mono_ns'],
+                                          restore=shape['restore_mono_ns'], lock=shape['lock']))
     return out
 
 
@@ -1719,7 +1740,7 @@ class T10S2BFix1Facts(unittest.TestCase):
     converted facts bound (round-1 mutants Y1-Y6, Y8), commands per attempt, the route default limit."""
 
     def verdict(self, records, proxy_exit=0, attach=ATTACH, log=None):
-        facts = tui_path.cache_facts(proxy_log(records) if log is None else log, attach, proxy_exit)
+        facts = tui_path.cache_facts(ev_of(proxy_log(records) if log is None else log, attach, proxy_exit))
         got = tui_judge.cache_clause(facts)
         return got['status'], got.get('reason'), got
 
@@ -1754,8 +1775,8 @@ class T10S2BFix1Facts(unittest.TestCase):
             with self.subTest(name):
                 status, reason, got = self.verdict(good, **kw)
                 self.assertEqual((status, reason), ('FAIL', 'OBSERVATION_INVALID'), got)
-                facts = tui_path.cache_facts(kw.get('log', proxy_log(good)), ATTACH, kw.get('proxy_exit', 0))
-                self.assertEqual(tui_path.cache_verdict(facts)['reason'], 'OBSERVATION_INVALID')
+                ev = ev_of(kw.get('log', proxy_log(good)), ATTACH, kw.get('proxy_exit', 0))
+                self.assertEqual(tui_path.cache_verdict(ev)['reason'], 'OBSERVATION_INVALID')
 
     def test_s2b_fix1_converted_facts_keep_every_value_the_judge_reads(self):
         # Round-1 mutants Y1-Y3, Y5, Y6, Y8: each converted value decides the verdict.
@@ -1791,22 +1812,32 @@ class T10S2BFix1Facts(unittest.TestCase):
     def test_s2b_fix1_retries_merge_only_when_their_names_agree(self):
         # R-105: five detach samples from raw records; the third's id carries a SendInput and then a CancelRun.
         enters = [((10 + 5 * k) * S, f'c{k}') for k in range(5)]
-        good = [post(k + 1, 'SendInput', cid, enter - 50 * MS) for k, (enter, cid) in enumerate(enters)]
+        # DC-T10S2B-OBS r2 E1 (R-312, D8): a SendInput is outstanding at its Enter when an attempt spans the Enter.
+        good = [post(k + 1, 'SendInput', cid, enter - 50 * MS, end=enter + 500 * MS) for k, (enter, cid) in enumerate(enters)]
         clash = good + [post(6, 'CancelRun', 'c2', enters[2][0] - 10 * MS)]
-        facts = tui_path.command_facts(clash)
-        naive = tui_judge.detach_clause(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT)
+        # DC-T10S2B-OBS r2 E1: invalid evidence gives no converted fact; the samples a merge by id would give, by hand.
+        merged = [detach_sample(enter=enter, send={'command_id': cid, 'start_mono_ns': enter - 50 * MS,
+                                                   'response_mono_ns': None},
+                                commands=[command('SendInput', cid)] + ([command('CancelRun', cid)] if k == 2 else []))
+                  for k, (enter, cid) in enumerate(enters)]
+        naive = tui_judge.detach_clause(merged, DETACH_CLOCKS, NO_AGENT)
         self.assertNotEqual(naive['status'], 'PASS', f'a CancelRun merged into the SendInput of its id: {naive}')
         self.assertEqual(naive['reason'], 'DETACH_COMMAND', naive)
-        got = tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)
+        ev = ev_of(proxy_log(clash))
+        got = tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
-        facts = tui_path.command_facts(good)
+        ev = ev_of(proxy_log(good))
+        facts = tui_path.command_facts(ev)
         self.assertEqual(facts.get('invalid'), [])
-        self.assertEqual(tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)['status'],
+        self.assertEqual(tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)['status'],
                          'PASS')
         unparsed = good + [post(6, None, None, enters[2][0] - 10 * MS)]
-        facts = tui_path.command_facts(unparsed)
+        ev = ev_of(proxy_log(unparsed))
+        facts = tui_path.command_facts(ev)
         self.assertTrue(facts.get('invalid'), facts)
-        self.assertIn({'name': None, 'command_id': None}, facts['commands'])
+        # r2 E1: a command that does not parse makes the evidence invalid at the boundary: no command is converted.
+        self.assertEqual(tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)['reason'],
+                         'OBSERVATION_INVALID')
 
     def test_s2b_fix1_an_attempt_without_a_response_has_no_response_time(self):
         # Y4: the first attempt was cut (its end before the Enter, no response head) and the retry is outstanding:
@@ -1814,12 +1845,13 @@ class T10S2BFix1Facts(unittest.TestCase):
         enter = 10 * S
         records = [post(1, 'SendInput', 'c0', enter - 300 * MS, end=enter - 200 * MS),
                    post(2, 'SendInput', 'c0', enter - 100 * MS, end=enter + 3 * S)]
-        facts = tui_path.command_facts(records)
+        facts = tui_path.command_facts(ev_of(proxy_log(records)))
         self.assertEqual([a['response_mono_ns'] for a in facts['by_id']['c0']['attempts']], [None, None])
         enters = [(enter, 'c0')] + [((15 + 5 * k) * S, f'c{k + 1}') for k in range(4)]
-        records += [post(3 + k, 'SendInput', cid, at - 50 * MS) for k, (at, cid) in enumerate(enters[1:])]
-        facts = tui_path.command_facts(records)
-        got = tui_path.detach_verdict(samples_from(facts, enters), DETACH_CLOCKS, NO_AGENT, facts)
+        # r2 E1 (R-312, D8): each outstanding SendInput's attempt spans its Enter.
+        records += [post(3 + k, 'SendInput', cid, at - 50 * MS, end=at + 500 * MS) for k, (at, cid) in enumerate(enters[1:])]
+        ev = ev_of(proxy_log(records))
+        got = tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)
         self.assertEqual(got['status'], 'PASS', got)
 
     def test_s2b_fix1_a_descriptor_page_without_limit_reads_the_route_default(self):
@@ -1895,13 +1927,14 @@ def fix2_consumers(es):
         (d / 'samples').mkdir(parents=True)
         for size, rows in es['samples'].items():
             (d / 'samples' / f'tui_input-{size}.jsonl').write_text(fix2_text(rows))
-        attach = {'start_mono_ns': es['driver']['attach'].get('start_mono_ns'),
-                  'stable_mono_ns': es['driver']['attach'].get('stable_mono_ns'), 'head_seq': es['head_seq']}
-        exit_ = es['driver']['teardown']['proxy'].get('exit')
+        # The boundary's API (r2 E1; the red commit's adapter called the round-2 converters on raw records).
+        ev = tui_path.evidence(tui_path.read_jsonl(log), es['driver'], {
+            size: tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl') for size in es['samples']},
+            es['head_seq'])
         for name, run in (
-                ('cache', lambda: tui_path.cache_verdict(tui_path.cache_facts(tui_path.read_jsonl(log), attach, exit_))),
-                ('detach', lambda: fix2_detach(tui_path.command_facts(tui_path.read_jsonl(log)))),
-                ('samples', lambda: fix2_samples([tui_path.input_samples(d, size) for size in FIX2_SIZES]))):
+                ('cache', lambda: tui_path.cache_verdict(ev)),
+                ('detach', lambda: fix2_detach(ev)),
+                ('samples', lambda: fix2_samples([tui_path.input_samples(ev, size) for size in FIX2_SIZES]))):
             try:
                 got = run()
                 out[name] = got.get('reason') or got['status']
@@ -1910,12 +1943,14 @@ def fix2_consumers(es):
     return out
 
 
-def fix2_detach(facts):
-    return tui_path.detach_verdict(samples_from(facts, FIX2_ENTERS), DETACH_CLOCKS, NO_AGENT, facts)
+def fix2_detach(ev):
+    return tui_path.detach_verdict(ev, samples_from(ev, FIX2_ENTERS), DETACH_CLOCKS, NO_AGENT)
 
 
 def fix2_samples(got):
-    return {'status': 'PASS'} if all(isinstance(x, list) for x in got) else {'status': 'FAIL'}
+    if any(x['invalid'] for x in got):
+        return {'status': 'FAIL', 'reason': 'OBSERVATION_INVALID'}
+    return {'status': 'PASS'} if all(x['samples'] for x in got) else {'status': 'FAIL'}
 
 
 def fix2_lines(es, kind):
@@ -1963,7 +1998,7 @@ def fix2_rows():
         ('C1 relays_joined', setf(relays_joined=0)),
         ('C1 relays_started', setf(relays_started=3)),
         ('C1 connections', setf(connections=12)),
-        ('C1 requests', setf(requests=9)),
+        ('C1 requests', setf(requests=8)),
         ('requests_started', setf(requests_started=10)),
         ('requests_ended', setf(requests_ended=8)),
         ('log errors', setf(log_errors=1)),
@@ -1998,6 +2033,7 @@ def fix2_rows():
         ('C5 an event-stream request without its event line', lambda es: fix2_drop(es, fix2_lines(es, 'sse')[0])),
         ('raw: a connection line omitted', lambda es: fix2_drop(es, fix2_lines(es, 'connection')[1])),
         ('an event line twice', lambda es: es['proxy'].insert(-1, dict(fix2_lines(es, 'sse')[0]))),
+        ('an event on a connection without its event stream', lambda es: fix2_lines(es, 'sse')[0].update(conn=3)),
         ('R-313 an event that is not JSON', lambda es: fix2_lines(es, 'sse')[0].update(json=False)),
         ('an event without its JSON fact', lambda es: fix2_lines(es, 'sse')[0].pop('json')),
         # E2: an upload not delivered; a connect that failed.
