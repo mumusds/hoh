@@ -101,3 +101,24 @@ nor the reviews ran that hoh-client target (the same gap as slice C1's). The lea
 `static` instead of a `const` (the inventory's own advice; `ProducedEventKind` is `Copy`): the text the source guard
 counts is the reviewed one, the uses are unchanged, behaviour unchanged. Checks: fmt, clippy and the guard test
 (`.hoh-dev/m4t05/tsa-leadfix2/`); the inventory and the whole suite run in pre-pr on that commit.
+
+## CI flake FLAKE-59 and lead fix
+
+PR #266's push-event CI run failed `product-core-agents` twice on the same head (first run and the failed-job re-run;
+the pull_request run of that head passed), each time on the pre-existing
+`test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_backpressure` (`delay.0 >= 20ms`), the test round
+3 had already logged as FLAKE-59. Three occurrences, all on this branch: its added tests load the same test binary,
+which widens the race. Chain: the test created its 30 ms sleep before the spawned send was first polled; on a
+current-thread runtime, a stall of the thread between the sleep's creation and that poll moves
+`Backpressure::blocked()`'s start later while the sleep's deadline stays, so the accounted blocked interval shrinks
+below 20 ms. The product's accounting is unchanged and correct.
+
+The lead's test-only fix (this branch, `crates/hoh-agents/src/public_stream/tests.rs`): the test waits (yielding,
+bounded at 10 s) until the block is registered, times its 30 ms hold from that instant, and keeps every assertion
+(not finished while held, backpressure flagged, cleared after the release, at least 20 ms), adding that the
+accounted delay covers the whole hold. A second named test,
+`test_011_05_flake59_a_stall_before_the_block_registers_does_not_shorten_the_interval`, runs the same protocol with a
+25 ms blocking stall at the racy point. The old ordering restored under that stall fails exactly as CI did
+(`delay.0 >= 20ms`, rc 101); both tests pass on the fix, 50 of 50 runs each. Checks: fmt, clippy (hoh-agents, all
+targets) and the runs in `.hoh-dev/m4t05/flake59/`; bundle and pre-pr on the commit. Review of the fix commit:
+a non-Claude reviewer (the fix is lead-written).
