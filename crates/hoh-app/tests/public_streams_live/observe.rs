@@ -3061,4 +3061,328 @@ pub(super) mod tests {
             "child {cpid} was still present (live or zombie) after unwind: {child_stat:?}"
         );
     }
+
+    /// S2D1-R-603 (DC-LOW21-OWN-FRAME O1): `Observation::proof` builds and compares `argv[1]` on raw OS bytes
+    /// (`OsStr::from_bytes`, then `canonicalize`), never through `String::from_utf8_lossy`: a raw `0xFF` byte and
+    /// `U+FFFD` in its place are distinct sibling files and must never alias each other for `Proof::E2Kernel`.
+    #[test]
+    fn s2d1_low22_r603_proof_compares_argv1_on_raw_bytes_without_lossy_aliasing() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let node = root.join("node");
+        let raw_impl = root.join(OsStr::from_bytes(b"cli-\xff.js"));
+        let fffd_impl = root.join("cli-\u{FFFD}.js");
+        for file in [&node, &raw_impl, &fffd_impl] {
+            std::fs::write(file, b"#").unwrap();
+        }
+        let node = std::fs::canonicalize(&node).unwrap();
+        let raw_impl = std::fs::canonicalize(&raw_impl).unwrap();
+        let fffd_impl = std::fs::canonicalize(&fffd_impl).unwrap();
+        assert_ne!(raw_impl, fffd_impl, "premise: distinct canonical paths");
+        assert_ne!(
+            std::fs::metadata(&raw_impl).unwrap().ino(),
+            std::fs::metadata(&fffd_impl).unwrap().ino(),
+            "premise: distinct files on disk"
+        );
+        let observed = |argv1: &Path| {
+            let mut cmdline = node.as_os_str().as_bytes().to_vec();
+            cmdline.push(0);
+            cmdline.extend_from_slice(argv1.as_os_str().as_bytes());
+            cmdline.push(0);
+            Observation {
+                samples: 1,
+                k1_seen: true,
+                identity: Some(Identity {
+                    by: "watcher",
+                    pid: 41,
+                    start: Some(7),
+                    exe: node.clone(),
+                    cmdline,
+                }),
+                expected: Some((41, 7)),
+                node_env: Some(false),
+                ..Observation::default()
+            }
+        };
+        let none = GateFacts::default();
+        let with_fffd_argv1 = observed(&fffd_impl);
+        let with_raw_argv1 = observed(&raw_impl);
+        // Cross cases: U+FFFD argv[1] does NOT prove E2-kernel against the 0xFF implementation, and vice versa.
+        assert!(
+            with_fffd_argv1
+                .proof("pi", &raw_impl, &node, &none)
+                .is_err(),
+            "U+FFFD argv[1] must not prove E2-kernel against raw-0xFF implementation"
+        );
+        assert!(
+            with_raw_argv1
+                .proof("pi", &fffd_impl, &node, &none)
+                .is_err(),
+            "raw-0xFF argv[1] must not prove E2-kernel against U+FFFD implementation"
+        );
+        let cross_problems = with_raw_argv1.problems("pi", &root, &fffd_impl, &node, &none);
+        assert!(
+            cross_problems
+                .iter()
+                .any(|p| p.starts_with("implementation_outside_snapshot")),
+            "{cross_problems:?}"
+        );
+        // Exact byte matches prove E2-kernel.
+        assert_eq!(
+            with_raw_argv1.proof("pi", &raw_impl, &node, &none),
+            Ok(Proof::E2Kernel)
+        );
+        assert_eq!(
+            with_fffd_argv1.proof("pi", &fffd_impl, &node, &none),
+            Ok(Proof::E2Kernel)
+        );
+    }
+
+    /// Audit (2) / DC-LOW21-OWN-FRAME O1 (observe.rs:418): `environ_by` enters neutralisation and E2' clause ④ proof
+    /// decisions (`switches`, `managed_root_seen`, `node_env`); it keeps raw OS bytes and never folds a raw `0xFF`
+    /// variable name onto `U+FFFD` through `String::from_utf8_lossy`.
+    #[test]
+    fn s2d1_low22_environ_by_keeps_raw_os_bytes_without_lossy_aliasing() {
+        let (mut child, pid, start, classes) = s2d1_fix2_k1_root();
+        let raw = b"X\xff=1\0X\xef\xbf\xbd=1\0DISABLE_AUTOUPDATER=1\0DISABLE_UPDATES=1\0\
+                    NODE_OPTIONS=--inspect\0PI_MANAGED_INSTALL_ROOT=/x\0";
+        let reads = Faulty::bytes(pid, "environ", raw);
+        let (names, switches) = environ_by(&reads, pid, start).unwrap().unwrap();
+        let mut claude = Observation::default();
+        claude.sample_by(
+            &reads,
+            pid,
+            "claude",
+            &classes,
+            Path::new("/nonexistent-gate"),
+        );
+        let mut pi = Observation::default();
+        pi.sample_by(&reads, pid, "pi", &classes, Path::new("/nonexistent-gate"));
+        let mut non_matching = Observation::default();
+        non_matching.sample_by(
+            &Faulty::bytes(
+                pid,
+                "environ",
+                b"NODE_OPTIONS\xff=1\0PI_MANAGED_INSTALL_ROOT\xff=1\0",
+            ),
+            pid,
+            "pi",
+            &classes,
+            Path::new("/nonexistent-gate"),
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(names.len(), 6, "{names:?}");
+        assert_ne!(
+            names[0], names[1],
+            "raw 0xFF and U+FFFD environment variable names must not alias"
+        );
+        assert_eq!(switches.get("DISABLE_AUTOUPDATER"), Some(&true));
+        assert_eq!(switches.get("DISABLE_UPDATES"), Some(&true));
+        assert_eq!(claude.switches, Some(true));
+        assert_eq!(claude.node_env, Some(true));
+        assert!(pi.managed_root_seen);
+        assert_eq!(pi.node_env, Some(true));
+        assert!(!non_matching.managed_root_seen);
+        assert_eq!(non_matching.node_env, Some(false));
+    }
+
+    /// S2D1-R-600 (kills RB1): `sample_by`'s diagnostic `argv0` read records a `cmdline` read error as a problem even
+    /// when `Identity::read_by` does not run (a non-K1 process, or a watcher's `exec_time = true` closure sample).
+    #[test]
+    fn s2d1_low22_r600_sample_argv0_records_cmdline_read_error_without_identity_read() {
+        let (mut child, pid, _start, k1_classes) = s2d1_fix2_k1_root();
+        let non_k1_classes = s2d1_fix2_classes("/nonexistent-snapshot");
+        let gate = Path::new("/nonexistent-gate");
+        let faulty = Faulty::error(pid, "cmdline", EIO);
+
+        let mut non_k1 = Observation::default();
+        non_k1.sample_by(&faulty, pid, "claude", &non_k1_classes, gate);
+
+        let mut watcher_sample = Observation {
+            exec_time: true,
+            ..Observation::default()
+        };
+        watcher_sample.sample_by(&faulty, pid, "claude", &k1_classes, gate);
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        let needle = format!("/proc/{pid}/cmdline");
+        for (label, o) in [("non-K1", &non_k1), ("exec_time", &watcher_sample)] {
+            assert!(
+                o.problems.iter().any(|p| p.contains(&needle)),
+                "{label}: expected {needle} problem, got {:?}",
+                o.problems
+            );
+            let verdict = s2d1_fix2_verdict_problems(o);
+            assert!(
+                verdict.iter().any(|p| p.contains(&needle)),
+                "{label}: expected {needle} in verdict problems, got {verdict:?}"
+            );
+            let argv0 = o.procs.get(&pid).map(|p| p.argv0.clone());
+            assert!(
+                argv0
+                    .as_ref()
+                    .is_some_and(|a| a.len() == 1 && a[0].starts_with("unreadable: ")),
+                "{label}: {argv0:?}"
+            );
+            assert!(o.identity.is_none() && !o.k1_seen, "{label}");
+        }
+    }
+
+    /// S2D1-R-601 (kills RB8): on the non-watcher `sample_by` path (`!exec_time`), `k1_seen` is set only when
+    /// `Identity::read_by` yields `Ok(Some(identity))`; both a `cmdline` read error (`Err`) and a vanished root
+    /// (`Ok(None)` via ENOENT) keep `!k1_seen && identity.is_none()` and report `implementation_not_observed`.
+    #[test]
+    fn s2d1_low22_r601_sample_by_does_not_mark_k1_seen_without_identity() {
+        let (mut child, pid, _start, classes) = s2d1_fix2_k1_root();
+        let gate = Path::new("/nonexistent-gate");
+
+        let mut on_err = Observation::default();
+        on_err.sample_by(
+            &Faulty::error(pid, "cmdline", EIO),
+            pid,
+            "claude",
+            &classes,
+            gate,
+        );
+
+        let mut on_gone = Observation::default();
+        on_gone.sample_by(
+            &Faulty::error(pid, "cmdline", ENOENT),
+            pid,
+            "claude",
+            &classes,
+            gate,
+        );
+
+        let mut on_ok = Observation::default();
+        on_ok.sample_by(&Faulty::default(), pid, "claude", &classes, gate);
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        for (label, o) in [("cmdline EIO", &on_err), ("cmdline ENOENT", &on_gone)] {
+            assert!(
+                o.identity.is_none() && !o.k1_seen,
+                "{label}: k1_seen={} identity={:?}",
+                o.k1_seen,
+                o.identity
+            );
+            let problems = o.problems(
+                "claude",
+                &classes.snapshot,
+                Path::new("/usr/bin/perl"),
+                Path::new("/y"),
+                &GateFacts::default(),
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.starts_with("implementation_not_observed")),
+                "{label}: {problems:?}"
+            );
+        }
+        assert!(
+            on_err
+                .problems
+                .iter()
+                .any(|p| p.contains(&format!("/proc/{pid}/cmdline"))),
+            "{:?}",
+            on_err.problems
+        );
+        assert!(on_ok.k1_seen && on_ok.identity.as_ref().is_some_and(|i| i.by == "sample"));
+    }
+
+    /// S2D1-R-604 (kills RB4; DC-LOW21-OWN-FRAME O1): `Classes::of` compares paths on raw OS bytes, so a raw `0xFF`
+    /// byte in any configured root (`snapshot`, `owned`, `home`, `xdg_config`, `xdg_cache`, `extensions`) never aliases
+    /// a sibling path holding `U+FFFD` in its place, and vice versa.
+    #[test]
+    fn s2d1_low22_r604_classes_of_compares_paths_on_raw_bytes_without_lossy_aliasing() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let p = |b: &[u8]| PathBuf::from(OsStr::from_bytes(b));
+        let raw_classes = Classes {
+            snapshot: p(b"/s/snap-\xff"),
+            owned: vec![p(b"/o/own-\xff")],
+            home: p(b"/h/user-\xff"),
+            xdg_config: p(b"/c/cfg-\xff"),
+            xdg_cache: p(b"/k/cache-\xff"),
+            extensions: vec![("pi".to_owned(), p(b"/e/ext-\xff"))],
+        };
+        let fffd_classes = Classes {
+            snapshot: PathBuf::from("/s/snap-\u{FFFD}"),
+            owned: vec![PathBuf::from("/o/own-\u{FFFD}")],
+            home: PathBuf::from("/h/user-\u{FFFD}"),
+            xdg_config: PathBuf::from("/c/cfg-\u{FFFD}"),
+            xdg_cache: PathBuf::from("/k/cache-\u{FFFD}"),
+            extensions: vec![("pi".to_owned(), PathBuf::from("/e/ext-\u{FFFD}"))],
+        };
+        let cases: [(&str, PathBuf, PathBuf, ExeClass); 6] = [
+            (
+                "K1 snapshot",
+                p(b"/s/snap-\xff/bin/claude"),
+                PathBuf::from("/s/snap-\u{FFFD}/bin/claude"),
+                ExeClass::K1,
+            ),
+            (
+                "K0 owned",
+                p(b"/o/own-\xff/tmp/tool"),
+                PathBuf::from("/o/own-\u{FFFD}/tmp/tool"),
+                ExeClass::K0,
+            ),
+            (
+                "K3 user install",
+                p(b"/h/user-\xff/.local/bin/claude"),
+                PathBuf::from("/h/user-\u{FFFD}/.local/bin/claude"),
+                ExeClass::K3,
+            ),
+            (
+                "K4a xdg_config",
+                p(b"/c/cfg-\xff/tool"),
+                PathBuf::from("/c/cfg-\u{FFFD}/tool"),
+                ExeClass::K4a,
+            ),
+            (
+                "K4a xdg_cache",
+                p(b"/k/cache-\xff/tool"),
+                PathBuf::from("/k/cache-\u{FFFD}/tool"),
+                ExeClass::K4a,
+            ),
+            (
+                "K4a extension",
+                p(b"/e/ext-\xff/helper"),
+                PathBuf::from("/e/ext-\u{FFFD}/helper"),
+                ExeClass::K4a,
+            ),
+        ];
+        for (label, raw_path, fffd_path, expected) in cases {
+            assert_eq!(
+                raw_classes.of("pi", &raw_path),
+                expected,
+                "{label}: exact raw 0xFF match"
+            );
+            assert_eq!(
+                fffd_classes.of("pi", &fffd_path),
+                expected,
+                "{label}: exact U+FFFD match"
+            );
+            assert_eq!(
+                raw_classes.of("pi", &fffd_path),
+                ExeClass::K4b,
+                "{label}: U+FFFD path must not alias raw-0xFF root"
+            );
+            assert_eq!(
+                fffd_classes.of("pi", &raw_path),
+                ExeClass::K4b,
+                "{label}: raw-0xFF path must not alias U+FFFD root"
+            );
+        }
+    }
 }
