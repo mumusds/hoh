@@ -608,14 +608,40 @@ fn low20_r103_cfg_test_erasure_handles_array_semicolon_and_nested_block_comments
 
 fn has_holes_outside_backfill(ui_source: &str) -> bool {
     let code = call_chain::without_test_items(&call_chain::code_only(ui_source));
-    let call_re = regex::Regex::new(r"\bhas_holes\s*\(").unwrap();
+    let mention_re = regex::Regex::new(
+        r"\b(has_holes|missing_boundary|has_authoritative_close|complete_boundaries)\b",
+    )
+    .unwrap();
     let backfill_start = code
         .find("pub(super) fn backfill(")
         .expect("backfill definition in ui.rs");
     let backfill_end = code
         .find("fn begin_new_generation(")
         .expect("begin_new_generation in ui.rs");
-    for m in call_re.find_iter(&code) {
+    let cb_start = code
+        .find("fn complete_boundaries(")
+        .expect("complete_boundaries definition in ui.rs");
+    let cb_open = code[cb_start..]
+        .find('{')
+        .map(|n| cb_start + n)
+        .expect("complete_boundaries body");
+    let mut depth = 0usize;
+    let mut cb_end = code.len();
+    for (offset, byte) in code.as_bytes()[cb_open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    cb_end = cb_open + offset + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    for m in mention_re.find_iter(&code) {
+        let name = m.as_str();
         let before = code[..m.start()].trim_end();
         if before.ends_with("fn")
             && !before[..before.len() - 2]
@@ -623,7 +649,10 @@ fn has_holes_outside_backfill(ui_source: &str) -> bool {
         {
             continue;
         }
-        if !(backfill_start..backfill_end).contains(&m.start()) {
+        let in_backfill = (backfill_start..backfill_end).contains(&m.start());
+        let in_complete_boundaries =
+            name == "missing_boundary" && (cb_start..cb_end).contains(&m.start());
+        if !(in_backfill || in_complete_boundaries) {
             return true;
         }
     }
@@ -666,114 +695,149 @@ fn inject_in_insert_live(ui_src: &str, injection: &str) -> String {
 #[test]
 fn low20_r200_r201_guard_probe_table_and_canaries() {
     // DC-LOW20-GUARD G1 + G2: every round-1 escape sample (21), every round-2 sample (n1..n14),
-    // the 5 clean samples, and an unknown literal prefix sample (fail closed).
-    // (name, source, expected_caught)
-    let table: &[(&str, &str, bool)] = &[
+    // the 5 clean samples, and an unknown literal prefix sample (fail closed), with expected
+    // verdict and catching part ("baseline", "branch", "both", "prefix", "none").
+    let catch_part = |src: &str| -> &'static str {
+        if call_chain::unrecognised_literal_prefix(src).is_some() {
+            return "prefix";
+        }
+        let base = main_baseline::forbidden_connection_method(src)
+            || main_baseline::connection_escapes(src);
+        let branch = forbidden_connection_method(src) || connection_escapes(src);
+        match (base, branch) {
+            (true, true) => "both",
+            (true, false) => "baseline",
+            (false, true) => "branch",
+            (false, false) => "none",
+        }
+    };
+    let table: &[(&str, &str, bool, &str)] = &[
         // Round-1 (21 escape samples)
         (
             "r1_tuple_nested",
             "fn tuple_nested(conn: &Connection, ok: bool) { let ((a,b),_) = ((0,conn),1); external::scan(b); }",
             true,
+            "branch",
         ),
         (
             "r1_tuple_projection",
             "fn tuple_projection(conn: &Connection, ok: bool) { let p = (conn, 0); let c = p.0; external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "r1_captured_closure",
             "fn captured_closure(conn: &Connection, ok: bool) { let scan = || external::scan(conn); scan(); }",
             true,
+            "both",
         ),
         (
             "r1_closure_return",
             "fn closure_return(conn: &Connection, ok: bool) { let pick = || conn; let c = pick(); external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "r1_field_projection",
             "fn field_projection(conn: &Connection, ok: bool) { let w = Holder { db: conn }; external::scan(w.db); }",
             true,
+            "branch",
         ),
         (
             "r1_field_rename",
             "fn field_rename(conn: &Connection, ok: bool) { let w = Holder { db: conn }; let Holder { db: c } = w; external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "r1_method_chain",
             "fn method_chain(conn: &Connection, ok: bool) { let c = [conn].first().copied().unwrap(); external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "r1_method_tx",
             "fn method_tx(conn: &Connection, ok: bool) { let tx = conn.unchecked_transaction().unwrap(); external::scan(&tx); }",
             true,
+            "both",
         ),
         (
             "r1_shadow_alias",
             "fn shadow_alias(conn: &Connection, ok: bool) { let c = 1; let c = &*conn; external::scan(c); }",
             true,
+            "both",
         ),
         (
             "r1_if_let_ctor",
             "fn if_let_ctor(conn: &Connection, ok: bool) { if let Some(c) = Some(conn) { external::scan(c); } }",
             true,
+            "both",
         ),
         (
             "r1_if_let_slice",
             "fn if_let_slice(conn: &Connection, ok: bool) { if let Some(c) = [conn].first().copied() { external::scan(c); } }",
             true,
+            "branch",
         ),
         (
             "r1_if_let_pair",
             "fn if_let_pair(conn: &Connection, ok: bool) { if let (true,c) = (ok,conn) { external::scan(c); } }",
             true,
+            "branch",
         ),
         (
             "r1_match_bare",
             "fn match_bare(conn: &Connection, ok: bool) { match conn { c => external::scan(c) } }",
             true,
+            "branch",
         ),
         (
             "r1_match_pair",
             "fn match_pair(conn: &Connection, ok: bool) { match (conn, ok) { (c,true) => external::scan(c), _=>{} } }",
             true,
+            "both",
         ),
         (
             "r1_match_parentheses",
             "fn match_parentheses(conn: &Connection, ok: bool) { match (conn) { c => external::scan(c) } }",
             true,
+            "both",
         ),
         (
             "r1_reborrow",
             "fn reborrow(conn: &Connection, ok: bool) { let c = &&(&*conn); external::scan(&**c); }",
             true,
+            "both",
         ),
         (
             "r1_macro_nested",
             "fn macro_nested(conn: &Connection, ok: bool) { let alias = conn; escaped!{pass(&*alias)}; }",
             true,
+            "both",
         ),
         (
             "r1_keyword_return",
             "fn keyword_return(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { return (db); } external::scan(pick(conn)); }",
             true,
+            "both",
         ),
         (
             "r1_uppercase_let",
             "fn uppercase_let(conn: &Connection, ok: bool) { let Alias = conn; external::scan(Alias); }",
             true,
+            "both",
         ),
         (
             "r1_local_alias",
             "fn local_alias(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { db } let c = pick(conn); external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "r1_nested_block",
             "fn nested_block(conn: &Connection, ok: bool) { let outer = {let inner = &*conn; inner}; external::scan(outer); }",
             true,
+            "branch",
         ),
         // Round-2 (n1..n14): n1..n5, n14 are G1/G2 regressions vs main (must be CAUGHT);
         // n13 is caught by branch; n6..n12 are R-202 backlog (both main and branch miss).
@@ -781,110 +845,133 @@ fn low20_r200_r201_guard_probe_table_and_canaries() {
             "n1_closure_paren_return",
             "fn n1(conn: &Connection, ok: bool) { let pick = || { return (conn, 0).0; }; let c = pick(); external::scan(c); }",
             true,
+            "baseline",
         ),
         (
             "n2_alias_return_type",
             "fn n2(conn: &Connection, ok: bool) { type Db<'a> = &'a Connection; fn pick(db: &Connection) -> Db<'_> { return (db, 0).0; } external::scan(pick(conn)); }",
             true,
+            "baseline",
         ),
         (
             "n3_nested_generic_return",
             "fn n3(conn: &Connection, ok: bool) { fn pick<T: Into<u8>>(db: &Connection, t: T) -> &Connection { return (db, t.into()).0; } external::scan(pick(conn, 0u8)); }",
             true,
+            "baseline",
         ),
         (
             "n4_raw_c_string_hides_call",
             r##"fn n4(conn: &Connection, ok: bool) { let _x = cr"\"; external::scan(conn); let _q = '"'; }"##,
             true,
+            "both",
         ),
         (
             "n5_raw_c_string_hides_alias",
             r##"fn n5(conn: &Connection, ok: bool) { let _x = cr"\"; let c = conn; let _q = '"'; external::scan(c); }"##,
             true,
+            "both",
         ),
         (
             "n6_if_let_block_rhs",
             "fn n6(conn: &Connection, ok: bool) { if let (c, true) = { (conn, ok) } { external::scan(c); } }",
             false,
+            "none",
         ),
         (
             "n7_match_block_scrutinee",
             "fn n7(conn: &Connection, ok: bool) { match { conn } { c => external::scan(c) } }",
             false,
+            "none",
         ),
         (
             "n8_for_loop_binding",
             "fn n8(conn: &Connection, ok: bool) { for c in [conn, conn] { external::scan(c); } }",
             false,
+            "none",
         ),
         (
             "n9_late_init",
             "fn n9(conn: &Connection, ok: bool) { let c; c = conn; external::scan(c); }",
             false,
+            "none",
         ),
         (
             "n10_closure_param_iter",
             "fn n10(conn: &Connection, ok: bool) { [conn].iter().for_each(|c| external::scan(c)); }",
             false,
+            "none",
         ),
         (
             "n11_raw_ident_alias",
             "fn n11(conn: &Connection, ok: bool) { let r#match = conn; external::scan(r#match); }",
             false,
+            "none",
         ),
         (
             "n12_while_let_block_rhs",
             "fn n12(conn: &Connection, ok: bool) { while let (c, true) = { (conn, ok) } { external::scan(c); break; } }",
             false,
+            "none",
         ),
         (
             "n13_let_else_alias",
             "fn n13(conn: &Connection, ok: bool) { let [c] = [conn] else { return; }; external::scan(c); }",
             true,
+            "branch",
         ),
         (
             "n14_closure_paren_return_mid",
             "fn n14(conn: &Connection, ok: bool) { let pick = |k: bool| { if k { return (conn, 0).0; } unreachable!() }; let c = pick(ok); external::scan(c); }",
             true,
+            "baseline",
         ),
         // G2 unknown literal prefix (fail closed)
         (
             "u1_unknown_literal_prefix",
             r#"fn u1(conn: &Connection) { let _x = foo"bar"; }"#,
             true,
+            "prefix",
         ),
         // 5 clean samples (must not be flagged)
         (
             "c1_route_reads_typed",
             "fn c1(conn: &Connection) { let r: &dyn RouteReads = conn; let _ = r.registered(RouteSql::ServingGeneration); }",
             false,
+            "none",
         ),
         (
             "c2_unrelated_result",
             "fn c2(conn: &Connection, ok: bool) { let ok = conn.is_autocommit(); external::record(ok); }",
             false,
+            "none",
         ),
         (
             "c3_local_bool_fn",
             "fn c3(conn: &Connection, ok: bool) { fn inspect(c:&Connection)->bool { c.is_autocommit() } let n = inspect(conn); external::record(n); }",
             false,
+            "none",
         ),
         (
             "c4_match_registered_row",
             "fn c4(conn: &Connection, run_id: &str) { let mut stats = QueryStats::default(); match stats.registered_row(conn, StmtId::RunExists, params![run_id], |r| r.get(0)) { Ok(true) => external::record(1), _ => {} } }",
             false,
+            "none",
         ),
         (
             "c5_if_let_registered_row",
             "fn c5(conn: &Connection, run_id: &str) { let mut stats = QueryStats::default(); if let Ok(n) = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get::<_, i64>(0)) { external::record(n); } }",
             false,
+            "none",
         ),
     ];
     let mut mismatches = Vec::new();
-    for (name, src, expected) in table {
+    for (name, src, expected, expected_part) in table {
         let got = unregistered(src);
-        if got != *expected {
-            mismatches.push(format!("{name}: expected={expected}, got={got}"));
+        let part = catch_part(src);
+        if got != *expected || part != *expected_part {
+            mismatches.push(format!(
+                "{name}: expected=({expected},{expected_part}), got=({got},{part})"
+            ));
         }
     }
     assert!(
