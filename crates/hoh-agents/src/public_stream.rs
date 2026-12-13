@@ -7,7 +7,8 @@
 use crate::compat::Transport;
 use crate::compat::admission::{Admission, Authorization};
 use crate::compat::public::keys;
-use hoh_core::public_output::{PublicKind, PublicPart, PublicUsage};
+use hoh_core::kinds::ProducedEventKind;
+use hoh_core::public_output::{NativeHit, PublicKind, PublicPart, PublicUsage, Row};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -699,6 +700,7 @@ impl Normalizer {
                 frame_kind: None,
                 count: None,
                 withheld_bytes: None,
+                write_receipt: None,
                 input_id: None,
             },
             markers,
@@ -1972,6 +1974,121 @@ impl Drop for Blocked {
         }
     }
 }
+/// One attempt's bounded proof of contiguous, committed public bytes. Least recently used first.
+#[derive(Debug, Default)]
+struct Coverage(std::collections::VecDeque<Prefix>);
+
+#[derive(Debug)]
+struct Prefix {
+    native_stream: String,
+    block_key: String,
+    stream: String,
+    next: u64,
+    broken: bool,
+}
+
+impl Coverage {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_KEY: usize = 512;
+
+    fn entry(
+        &mut self,
+        native: &str,
+        block: &str,
+        stream: &str,
+        create: bool,
+    ) -> Option<&mut Prefix> {
+        if native.len() + block.len() + stream.len() > Self::MAX_KEY {
+            return None;
+        }
+        if let Some(at) = self
+            .0
+            .iter()
+            .position(|e| e.native_stream == native && e.block_key == block && e.stream == stream)
+        {
+            let entry = self.0.remove(at)?;
+            self.0.push_back(entry);
+        } else if create {
+            if self.0.len() == Self::MAX_ENTRIES {
+                self.0.pop_front();
+            }
+            self.0.push_back(Prefix {
+                native_stream: native.into(),
+                block_key: block.into(),
+                stream: stream.into(),
+                next: 0,
+                broken: false,
+            });
+        } else {
+            return None;
+        }
+        self.0.back_mut()
+    }
+
+    fn covers(&mut self, part: &PublicPart) -> bool {
+        self.entry(&part.native_stream, &part.block_key, &part.stream, false)
+            .is_some_and(|e| !e.broken && e.next == part.first_offset)
+    }
+
+    fn break_key(&mut self, native: &str, block: &str, stream: &str) {
+        if let Some(entry) = self.entry(native, block, stream, true) {
+            entry.broken = true;
+        }
+    }
+
+    fn lost(&mut self, part: &PublicPart) {
+        if part.is_body() {
+            self.break_key(&part.native_stream, &part.block_key, &part.stream);
+        }
+    }
+
+    fn committed(&mut self, attempt: &str, item: &Queued, row: &Row, prior: bool) {
+        // A prior gap can be in a different block from the part submitted now.
+        if ProducedEventKind::is_public_gap(&row.kind) {
+            for entry in &mut self.0 {
+                if PublicPart::block_id(attempt, &entry.native_stream, &entry.block_key)
+                    == row.block_id
+                {
+                    entry.broken = true;
+                }
+            }
+        }
+        let Some(sha256) = &item.sha256 else { return };
+        let Some(entry) = self.entry(&item.native_stream, &item.block_key, &item.stream, true)
+        else {
+            return;
+        };
+        if entry.broken {
+            return;
+        }
+        let matches = matches!(
+            (item.kind, ProducedEventKind::parse(&row.kind)),
+            (PublicKind::Message, Some(ProducedEventKind::PublicMessage))
+                | (
+                    PublicKind::ToolEnd,
+                    Some(ProducedEventKind::PublicToolCompleted)
+                )
+        ) && row.block_id
+            == PublicPart::block_id(attempt, &item.native_stream, &item.block_key)
+            && row.stream.as_deref() == Some(&item.stream)
+            && row.first_offset == Some(item.first_offset)
+            && row.bytes == Some(item.bytes)
+            && row.sha256.as_ref() == Some(sha256);
+        let Some(end) = item.first_offset.checked_add(item.bytes) else {
+            entry.broken = true;
+            return;
+        };
+        if !matches {
+            entry.broken = true;
+        } else if entry.next == item.first_offset {
+            entry.next = end;
+        } else if !(prior && end <= entry.next) {
+            // R-400: only an identical prior occurrence wholly inside the prefix is a no-op.
+            entry.broken = true;
+        }
+    }
+}
+
 /// Public output that was not persisted, shared by the reader's publisher and the host's drain and read at process end
 /// even if the drain was aborted (M4T09R-300, M4T09R-301).
 #[derive(Debug, Clone, Default)]
@@ -1982,7 +2099,9 @@ struct LossState {
     /// Parts handed to the queue and not yet settled by the drain, in queue order.
     queued: std::collections::VecDeque<Queued>,
     /// End facts lost before the drain could store them (FLAKE-25).
-    lost_facts: Vec<(u64, PublicPart)>,
+    lost_facts: std::collections::VecDeque<(u64, PublicPart)>,
+    coverage: Coverage,
+    interrupted: bool,
     next: u64,
 }
 #[derive(Debug)]
@@ -1995,15 +2114,22 @@ struct Queued {
     part: u64,
     /// The persisted block within this attempt and native stream; delta and completion occurrence IDs may differ.
     block_key: String,
-    /// The part is itself a native gap (a stream the agent left unfinished), not a body.
-    gap: bool,
+    // Reconciliation must be able to match a committed event after the channel released the body.
+    kind: PublicKind,
+    stream: String,
+    first_offset: u64,
+    sha256: Option<String>,
     /// The part, when its fact must survive an interrupted drain (FLAKE-25).
     fact: Option<PublicPart>,
+    /// Keep the original completion bit for FLAKE-25 even after preparing a downgraded write.
+    downgraded: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LossSummary {
+    /// Lost end facts that no longer fit in the attempt's bounded handover.
     pub facts_evicted: u64,
+    /// Completions downgraded for lack of proven coverage. This is not byte loss.
     pub downgraded: u64,
     /// First receive offset of any public output that was dropped or lost.
     pub first_offset: Option<u64>,
@@ -2028,11 +2154,23 @@ impl LossSummary {
         self.bytes += bytes;
     }
 }
+impl LossState {
+    fn keep(&mut self, id: u64, part: PublicPart) {
+        if self.lost_facts.len() == 4096 {
+            self.lost_facts.pop_front();
+            self.summary.facts_evicted += 1;
+        }
+        self.lost_facts.push_back((id, part));
+    }
+}
+
 impl Loss {
     fn state(&self) -> std::sync::MutexGuard<'_, LossState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn enqueue(&self, part: &PublicPart) -> Ticket<'_> {
+        // Hash outside the mutex, once, while the publisher still owns the bytes.
+        let sha256 = part.is_body().then(|| part.digest());
         let mut s = self.state();
         let id = s.next;
         s.next += 1;
@@ -2044,8 +2182,12 @@ impl Loss {
             native_item_id: part.native_item_id.clone(),
             part: part.part,
             block_key: part.block_key.clone(),
-            gap: part.kind == PublicKind::Gap,
+            kind: part.kind,
+            stream: part.stream.clone(),
+            first_offset: part.first_offset,
+            sha256,
             fact: part.is_end_fact().then(|| part.clone()),
+            downgraded: false,
         });
         Ticket {
             loss: self,
@@ -2061,6 +2203,37 @@ impl Loss {
     /// by ticket id.
     pub fn settled(&self) {
         self.state().queued.pop_front();
+    }
+
+    /// Each earlier body can displace at most one LRU entry. A completion cannot use a
+    /// prefix at risk of eviction before those bodies settle, even across different blocks.
+    pub fn prefix_at_risk(&self, part: &PublicPart, earlier_bodies: usize) -> bool {
+        let state = self.state();
+        let entries = &state.coverage.0;
+        let at_risk = (entries.len() + earlier_bodies).saturating_sub(Coverage::MAX_ENTRIES);
+        entries.iter().take(at_risk).any(|e| {
+            e.native_stream == part.native_stream
+                && e.block_key == part.block_key
+                && e.stream == part.stream
+        })
+    }
+
+    /// A missing or timed-out answer proves nothing about the interrupted writer.
+    pub fn interrupted(&self) {
+        self.state().interrupted = true;
+    }
+
+    /// Consume exactly one matching reply in channel order, together with its queue reservation.
+    pub fn committed(&self, attempt: &str, hit: &NativeHit) {
+        let mut state = self.state();
+        if let Some(item) = state.queued.pop_front() {
+            state.coverage.committed(
+                attempt,
+                &item,
+                hit.row(),
+                matches!(hit, NativeHit::Prior(_)),
+            );
+        }
     }
 
     /// Native keys still queued. The process-end gap asks the writer which of these committed.
@@ -2080,31 +2253,48 @@ impl Loss {
 
     /// Drop every queued entry whose native key committed. Those parts are not lost; a body part whose committed row
     /// is a gap was dropped with its own gap recorded, and counts as dropped (C5SSE-R-353).
-    pub fn settle_native(&self, committed: &[hoh_core::public_output::CommittedPart]) {
+    pub fn settle_native(
+        &self,
+        attempt: &str,
+        committed: &[hoh_core::public_output::CommittedPart],
+    ) {
         let mut state = self.state();
-        let mut dropped = Vec::new();
-        state.queued.retain(|item| {
+        let LossState {
+            queued,
+            coverage,
+            summary,
+            ..
+        } = &mut *state;
+        queued.retain(|item| {
             let Some(row) = committed.iter().find(|row| {
                 item.native_stream == row.native_stream
                     && item.native_item_id == row.native_item_id
                     && item.part == row.part
             }) else {
+                // The end fact itself still awaits the handover decision.
+                if item.fact.is_none() && item.sha256.is_some() {
+                    coverage.break_key(&item.native_stream, &item.block_key, &item.stream);
+                }
                 return true;
             };
-            if row.gap && !item.gap {
-                dropped.push((item.offset, item.bytes));
+            coverage.committed(attempt, item, &row.row, true);
+            if row.gap && item.kind != PublicKind::Gap {
+                summary.dropped += 1;
+                summary.note(item.offset, item.bytes);
             }
             false
         });
-        for (offset, bytes) in dropped {
-            state.summary.dropped += 1;
-            state.summary.note(offset, bytes);
-        }
     }
     /// The drain dropped a part's body; `gap_recorded` says whether its own gap was written.
     pub fn dropped(&self, part: &PublicPart, gap_recorded: bool) {
         let mut s = self.state();
+        s.coverage.lost(part);
         if gap_recorded {
+            for entry in &mut s.coverage.0 {
+                if entry.native_stream == part.native_stream && entry.block_key == part.block_key {
+                    entry.broken = true;
+                }
+            }
             s.summary.dropped += 1;
         } else {
             s.summary.unrecorded += 1;
@@ -2123,17 +2313,18 @@ impl Loss {
                     s.next += 1;
                     id
                 });
-                s.lost_facts.push((id, part.clone()));
+                s.keep(id, part.clone());
             }
         }
         s.summary.note(part.received_offset, part.text.len() as u64);
     }
     fn lost(&self, part: &PublicPart) {
         let mut s = self.state();
+        s.coverage.lost(part);
         let id = s.next;
         s.next += 1;
         if part.is_end_fact() {
-            s.lost_facts.push((id, part.clone()));
+            s.keep(id, part.clone());
         }
         s.summary.unrecorded += 1;
         s.summary.note(part.received_offset, part.text.len() as u64);
@@ -2160,26 +2351,46 @@ impl Loss {
     /// too: a cancelled send may have removed the completion from `queued`. Exclusion never settles either part;
     /// both remain in the end gap's count, and no body text is retained here.
     pub fn unsettled_facts(&self) -> Vec<PublicPart> {
-        let s = self.state();
-        s.lost_facts
-            .iter()
-            .map(|(id, part)| (*id, part))
-            .chain(
-                s.queued
-                    .iter()
-                    .filter_map(|item| item.fact.as_ref().map(|part| (item.id, part))),
-            )
-            .filter(|(id, part)| {
-                !part.complete
-                    || !s.queued.iter().any(|body| {
-                        body.id < *id
-                            && body.fact.is_none()
-                            && body.native_stream == part.native_stream
-                            && body.block_key == part.block_key
-                    })
-            })
-            .map(|(_, part)| part.clone())
-            .collect()
+        let mut state = self.state();
+        let LossState {
+            queued,
+            lost_facts,
+            coverage,
+            interrupted,
+            summary,
+            ..
+        } = &mut *state;
+        // Use only the identities of still-queued native bodies for FLAKE-25. A later
+        // handover must not treat an already-downgraded, eligible fact as a new loss.
+        let mut bodies = Vec::new();
+        for item in queued.iter().filter(|item| item.fact.is_none()) {
+            if item.sha256.is_some() {
+                coverage.break_key(&item.native_stream, &item.block_key, &item.stream);
+            }
+            bodies.push((item.id, item.native_stream.clone(), item.block_key.clone()));
+        }
+        let mut facts = Vec::new();
+        for (id, part, downgraded) in lost_facts.iter_mut().map(|(id, p)| (*id, p, false)).chain(
+            queued
+                .iter_mut()
+                .filter_map(|item| Some((item.id, item.fact.as_mut()?, item.downgraded))),
+        ) {
+            if part.complete
+                && bodies.iter().any(|(n, native, block)| {
+                    *n < id && *native == part.native_stream && *block == part.block_key
+                })
+            {
+                continue;
+            }
+            if downgraded {
+                part.complete = false;
+            } else if part.needs_coverage() && (*interrupted || !coverage.covers(part)) {
+                part.complete = false;
+                summary.downgraded += 1;
+            }
+            facts.push(part.clone());
+        }
+        facts
     }
 }
 /// A part entering the queue: dropped before it is in the channel, it is counted lost.
@@ -2197,15 +2408,34 @@ impl Drop for Ticket<'_> {
             {
                 s.summary.unrecorded += 1;
                 s.summary.note(item.offset, item.bytes);
-                s.lost_facts.extend(item.fact.map(|part| (item.id, part)));
+                if let Some(fact) = item.fact {
+                    s.keep(item.id, fact);
+                }
             }
         }
     }
 }
 #[derive(Debug)]
 pub struct Pending {
+    id: u64,
     pub part: PublicPart,
     _bytes: OwnedSemaphorePermit,
+}
+impl Pending {
+    /// Decide once before submitting, including across Busy retries and a group's single-part fallback.
+    pub fn prepare(&mut self, loss: &Loss) {
+        if !self.part.needs_coverage() {
+            return;
+        }
+        let mut state = loss.state();
+        if !state.coverage.covers(&self.part) {
+            self.part.complete = false;
+            state.summary.downgraded += 1;
+            if let Some(item) = state.queued.iter_mut().find(|q| q.id == self.id) {
+                item.downgraded = true;
+            }
+        }
+    }
 }
 #[derive(Debug)]
 pub struct Receiver {
@@ -2301,6 +2531,7 @@ impl Publisher {
             }
         };
         let pending = Pending {
+            id: ticket.id,
             part,
             _bytes: bytes,
         };
@@ -2329,6 +2560,7 @@ impl Publisher {
         let sent = self
             .sender
             .try_send(Pending {
+                id: ticket.id,
                 part,
                 _bytes: bytes,
             })

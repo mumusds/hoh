@@ -74,6 +74,14 @@ W 字节的部分可能已经原样发布，无法收回，该行其余部分（
 时间线次序（M4T09R-505，留给 T05/T06 渲染）：没有换行的增量之后紧跟工具边界时，被保留的文本在工具事件之后才发布；
 块正文与偏移正确，但文本与工具在事件序列中的先后可能与原生顺序、批量模式不同。渲染时同一块的文本按
 `block_id`/`first_offset` 归并，不按事件 seq 推断文本与工具的相对位置。
+对于标为完成且 `first_offset > 0` 的消息和工具结束部件，排水在写入前核对本 Attempt 的已提交前缀。
+按 `(native_stream, block_key, stream)` 记下从零起连续覆盖的字节数；实际事件的种类、块、流、偏移、长度和
+SHA-256 均须匹配。重放完全落在前缀内的相同部件不重复推进。部分重叠、缺段、丢弃或匹配失败会中断该前缀，
+已提交的 gap 会中断本块各流的前缀。同一批里若已有该键的正文，先结算该批，再处理依赖它的完成部件。
+账本按最近使用顺序保留至多 256 项，三个键字段合计超过 512 字节时不记入。若前缀缺失、已中断或长度不等于
+完成部件的起点，则改存 `complete=false`，只增加 `downgraded` 诊断计数，不增加丢失字节数。首段、控制事实和
+`final_answer_replaced` / `final_answer_blocked` 通知不受此检查影响。
+
 段的出现身份是 `(block_id, stream, first_offset)`，相同内容可复用一个 artifact。接收队列为 64 项，
 包括持久化中的正文总配额为 1 MiB；仅 `DB_BUSY` 触发背压重试与本地阻塞计时，
 `StorageLowSpace`、`DB_FULL`（状态库已满）及其它写入错误都丢弃该正文并继续运行，不让存储拖住 agent。
@@ -86,6 +94,9 @@ attempt、run、task、role、role_epoch、session、config_revision、spec 与 
 所以 gap 可能比后续正文晚一些出现；仍写不进时，这次丢失被计数，并写进进程结束时的 `public.gap`
 （`reason=public_output_lost`，带 `first_dropped_offset`、`unrecorded_parts`、`dropped_bytes`；`unrecorded_parts`
 只是上界时另带 `unrecorded_upper_bound`，见下）。
+原生 `public.gap` 可带 `withheld_bytes`，记录未公开的字节数。`native_tool_output_line_withheld`、
+`native_tool_output_mismatch`、`native_tool_output_unfinished` 均为 gap 的原因值。若这条 gap 也丢失，
+只计一条未记录部件、零字节；扣留数量不进入 `dropped_bytes`。
 诊断失败不终止排水，排水消失时原生 stdout 读取与取消继续可达，此后未发布的帧数同样计入结束 gap。
 只有 inactivity 暂停 `DB_BUSY` 本地阻塞时间，已累计的 quiet 时间保留；进程结束、取消、期限和预算继续推进。
 进程结束后最多等待公开队列一秒，未完成则在原结束事务中写 gap，并附上排队未写的部分；恢复也保留已提交正文并写 gap。
@@ -95,6 +106,9 @@ FLAKE-25：排队未写的 gap 是无正文事实，结束事务以排水原本�
 FLAKE25-R-100：若同一 Attempt、原生流、块（`block_key`，增量与完成帧的 `native_item_id` 可以不同）前面仍有
 排队未写的正文，则该块的 `complete=true` 部件无论是否为空都不移交结束事务补写；正文和完成部件都继续计入
 `unrecorded_parts`，完成部件也不进入 F3-05 的已写扣减快照。其它无正文事实照常接管。
+排除这些部件之后，可移交的完成标记仍须通过同一前缀检查。核对时只按写者返回的已提交事件更新前缀，
+核对中断时移交的此类标记一律降级，结束事务不会恢复其完成标志。已丢失的结束事实最多保留 4,096 条，
+溢出时淘汰最早的一条，结束 gap 在有淘汰时附 `facts_evicted`。这些部件在丢失时已计入，淘汰不重复累计。
 普通正文（包括原生错误文本）仍不在结束事务补写，继续计入结束 gap。结束 gap 的 `unrecorded_parts` 和 `dropped_bytes` 扣除该事务实际
 确认已写的保留部件（F3-05），错误 epoch 或未写部件不扣除。使用本事务读取的保留快照，后续保留或淘汰不会改变该计数。
 取消不走这一秒：宿主中止该 attempt 的 runner（`crates/hoh-app/src/host/control.rs` 的 `cancel` 对在途任务 `task.abort()`），公开写入的 drain 随之被丢弃（`crates/hoh-app/src/host/public_stream.rs` 的 `Drain` 的 `drop`），所以中止之后智能体的帧既不落库也不计数；该 attempt 的 `interrupted` 缺口（`reason` 为结束状态 `CANCELLED`，hoh-core `persistence/public.rs` 的 `interrupted`）不带 `unrecorded_parts` 等任何未记录计数。

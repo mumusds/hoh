@@ -1,5 +1,14 @@
 //! Whitelisted public output carried from a native transport to the single persistence writer.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub(crate) fn digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicKind {
@@ -58,8 +67,35 @@ pub struct PublicPart {
     pub input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_bytes: Option<u64>,
+    /// In-process return slot on the copy submitted to the writer. Never part of a native or wire fact.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub write_receipt: Option<std::sync::Arc<std::sync::OnceLock<NativeHit>>>,
 }
 impl PublicPart {
+    pub fn is_body(&self) -> bool {
+        matches!(self.kind, PublicKind::Message | PublicKind::ToolEnd)
+    }
+
+    /// BR-9.1: whole first parts and the two generated display notices need no preceding body.
+    pub fn needs_coverage(&self) -> bool {
+        self.is_body()
+            && self.complete
+            && self.first_offset > 0
+            && !matches!(
+                self.activity.as_deref(),
+                Some("final_answer_replaced" | "final_answer_blocked")
+            )
+    }
+
+    pub fn block_id(attempt: &str, native_stream: &str, block_key: &str) -> String {
+        crate::ids::child_id(attempt, &format!("public/{native_stream}/{block_key}"))
+    }
+
+    pub fn digest(&self) -> String {
+        digest(&self.text)
+    }
+
     /// Parts eligible for an interrupted drain's end handover (FLAKE-25). Every empty part is a fact, regardless of
     /// kind/activity: messages (including completion markers), tool boundaries, activities, gaps and diagnostics
     /// carry metadata or boundaries without native body text. Generated diagnostics include held registrations,
@@ -97,6 +133,33 @@ pub struct PublicDrop {
     pub reason: String,
     pub details: serde_json::Map<String, serde_json::Value>,
 }
+/// Facts from the actual event, including on replay. Non-body events may lack text coordinates or a digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub seq: i64,
+    pub kind: String,
+    pub block_id: String,
+    pub stream: Option<String>,
+    pub first_offset: Option<u64>,
+    /// Length of inline UTF-8 text or the sum of segment lengths (R-400).
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeHit {
+    Fresh(Row),
+    Prior(Row),
+}
+
+impl NativeHit {
+    pub fn row(&self) -> &Row {
+        match self {
+            Self::Fresh(row) | Self::Prior(row) => row,
+        }
+    }
+}
+
 /// A native part the store already committed (end-of-stream reconciliation, DC-C5SSE): its key, and whether what
 /// it committed is a gap event, i.e. its body was dropped with its own gap recorded (C5SSE-R-353).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +168,7 @@ pub struct CommittedPart {
     pub native_item_id: String,
     pub part: u64,
     pub gap: bool,
+    pub row: Row,
 }
 
 /// The process-end gap of an attempt's public stream: why it ended early and what of it no gap of its own records
@@ -118,6 +182,9 @@ pub struct PublicEndGap {
     pub unrecorded_parts: u64,
     pub dropped_bytes: u64,
     pub frames_after_close: u64,
+    /// Lost end facts evicted before handover, already included in the unrecorded count.
+    #[serde(default)]
+    pub facts_evicted: u64,
     /// Why `unrecorded_parts` is only an upper bound: the end-of-stream reconciliation of committed parts failed,
     /// passed its deadline or had no store to ask. The committed gap event carries it as `unrecorded_upper_bound`
     /// (C5SSE-R-450). `None`: the count is exact, and the event has no such field.
