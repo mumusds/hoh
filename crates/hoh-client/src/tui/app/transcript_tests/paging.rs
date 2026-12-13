@@ -292,6 +292,15 @@ impl Model {
                         "window {moved:?} request {q:?}"
                     );
                     let window = paint(a, self.height);
+                    if moved.len() < self.cap {
+                        assert_eq!(moved, window, "the request displaced a non-full window");
+                    } else {
+                        assert_eq!(
+                            old.len() - resident(a).len(),
+                            1,
+                            "a full-screen gesture advances one row"
+                        );
+                    }
                     let incoming = reply_e(a, &q, self.n);
                     let after = resident(a);
                     assert!(
@@ -316,7 +325,10 @@ impl Model {
     fn walk(mut self, older: bool, steps: usize) {
         let visible = paint(&self.a, self.height);
         let mut missing = BTreeSet::new();
+        let initial = resident(&self.a);
         let start = visible.first().copied().unwrap_or_else(|| {
+            // A notice after the final resident row is still before any
+            // unloaded newer seqs. Assign those to the PageDown walk.
             let pane = self.a.pane_lines(true, 100, self.height);
             let end = pane.doc_len - pane.reveal.from_end;
             pane.reveal
@@ -324,7 +336,7 @@ impl Model {
                 .events()
                 .filter(|(_, r)| r.start >= end)
                 .find_map(|(i, _)| self.a.messages[i].text.split_once("item-")?.1.parse().ok())
-                .unwrap_or(self.n + 1)
+                .unwrap_or_else(|| initial.last().expect("resident tail") + 1)
         });
         let end = visible.last().copied().unwrap_or(start - 1);
         if older {
@@ -332,7 +344,6 @@ impl Model {
         } else {
             missing.extend(start..=self.n);
         }
-        let initial = resident(&self.a);
         for _ in 0..=2 * (self.n as usize + steps + 1) {
             for s in paint(&self.a, self.height) {
                 missing.remove(&s);
@@ -371,7 +382,7 @@ fn t10tx_history_model_preserves_window_budget_and_reachability() -> R {
         ],
     );
     let config = Config {
-        cases: 96,
+        cases: 256,
         failure_persistence: None,
         ..Config::default()
     };

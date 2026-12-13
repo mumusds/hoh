@@ -339,26 +339,30 @@ impl Edges {
             seq: request.and_then(|s| s.seq),
             cursor: Some(cursor.clone()),
         });
-        let return_to = request.map(|s| {
-            // For an empty continuation, include the last visible row in the reverse seek.
-            let seq = page.items.first().map(|b| b.seq).or_else(|| {
-                s.seq.map(|n| {
-                    if older {
-                        n.saturating_sub(1)
-                    } else {
-                        n.saturating_add(1)
-                    }
-                })
+        // A reverse seek from a sparse first continuation reopens page one.
+        // Its only edge is the same forward cursor as on initial open.
+        let return_to = request
+            .filter(|s| !s.older || s.seq.is_some() || s.cursor.is_some())
+            .map(|s| {
+                // For an empty continuation, include the last visible row in the reverse seek.
+                let seq = page.items.first().map(|b| b.seq).or_else(|| {
+                    s.seq.map(|n| {
+                        if older {
+                            n.saturating_sub(1)
+                        } else {
+                            n.saturating_add(1)
+                        }
+                    })
+                });
+                Seek {
+                    h,
+                    // No exclusive boundary on the initial cursor chain. A
+                    // reverse gesture reopens the newest page at the same H.
+                    older: seq.is_none() || !older,
+                    seq,
+                    cursor: None,
+                }
             });
-            Seek {
-                h,
-                // No exclusive boundary on the initial cursor chain. A
-                // reverse gesture reopens the newest page at the same H.
-                older: seq.is_none() || !older,
-                seq,
-                cursor: None,
-            }
-        });
         if older {
             Self {
                 older: forward,

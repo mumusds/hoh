@@ -34,6 +34,7 @@ pub(in crate::tui) struct HistoryRead {
     pub(in crate::tui) limit: usize,
     ordinal: i64,
     gap: bool,
+    window: Option<(i64, i64)>,
 }
 
 /// The first visible event row and its distance to the document tail.
@@ -50,8 +51,15 @@ pub(super) struct Reading {
 #[derive(Clone, Copy)]
 enum Admission {
     Live(Option<Reading>),
-    Older { through: i64 },
-    Newer { from: i64 },
+    Advance {
+        older: bool,
+    },
+    Page {
+        window: Option<Reading>,
+        incoming: (i64, i64),
+        older: bool,
+        late: bool,
+    },
     Unordered,
 }
 
@@ -118,22 +126,81 @@ impl Transcript {
             .is_some_and(|((_, a), (_, b))| b.ordinal - a.ordinal + 1 > self.entries.len() as i64)
     }
 
+    /// I1: keep every pre-install window entry and every admitted page
+    /// entry. I2: evict before reserving, until count <= cap and total body
+    /// bytes <= 4 MiB. I3: PageUp and PageDown must still reach every
+    /// committed event on their side in bounded steps. Evict the farther
+    /// end by resident row count, crossing gaps and ignoring project seq
+    /// distance. A tie favours eviction opposite the requested direction.
     fn victim(&self, admission: Admission) -> Option<i64> {
-        let first = *self.entries.first_key_value()?.0;
-        let last = *self.entries.last_key_value()?.0;
-        match admission {
-            // The page grows outwards from its boundary. Only the far
-            // side of the current viewport can pay for the next row.
-            Admission::Older { through } => (last > through).then_some(last),
-            Admission::Newer { from } => (first < from).then_some(first),
-            Admission::Live(Some(view)) if first == view.first && last > view.last => Some(last),
-            Admission::Live(_) => Some(first),
-            Admission::Unordered => self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.touched)
-                .map(|(s, _)| *s),
+        let (&first, _) = self.entries.first_key_value()?;
+        let (&last, _) = self.entries.last_key_value()?;
+        let (window, incoming, older) = match admission {
+            Admission::Unordered => {
+                return self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.touched)
+                    .map(|(s, _)| *s);
+            }
+            Admission::Advance { older } => return Some(if older { last } else { first }),
+            Admission::Live(None) => return Some(first),
+            Admission::Live(Some(v)) => (v, None, false),
+            Admission::Page {
+                window,
+                incoming,
+                older,
+                late,
+            } => {
+                // A moved reader invalidates an outstanding edge prefetch.
+                // Retain the existing late-reply contract: take its near
+                // prefix only while the opposite end can pay for it.
+                if late {
+                    return if older {
+                        (last > incoming.1.max(window.map_or(i64::MIN, |v| v.last))).then_some(last)
+                    } else {
+                        (first < incoming.0.min(window.map_or(i64::MAX, |v| v.first)))
+                            .then_some(first)
+                    };
+                }
+                let Some(v) = window else {
+                    return if older {
+                        (last > incoming.1).then_some(last)
+                    } else {
+                        (first < incoming.0).then_some(first)
+                    };
+                };
+                (v, Some(incoming), older)
+            }
+        };
+        let eligible = |s: &i64| {
+            !(window.first..=window.last).contains(s)
+                && !incoming.is_some_and(|(lo, hi)| (lo..=hi).contains(s))
+        };
+        let mut ends = self.entries.keys().copied().filter(eligible);
+        let left = ends.next()?;
+        let Some(right) = ends.next_back() else {
+            return Some(left);
+        };
+        let l = self.entries.range(..window.first).count();
+        let r = self
+            .entries
+            .range((
+                std::ops::Bound::Excluded(window.last),
+                std::ops::Bound::Unbounded,
+            ))
+            .count();
+        if right < window.first {
+            return Some(left);
         }
+        if left > window.last {
+            return Some(right);
+        }
+        Some(if r > l || (l == r && older) {
+            right
+        } else {
+            left
+        })
     }
 }
 
@@ -286,13 +353,8 @@ impl App {
             let p = &event["payload"];
             let project = event["project_id"].as_str().unwrap_or_default();
             if kind == "plan.imported" {
-                self.blocks.observe_plan(
-                    project,
-                    Some(&bookmark.run),
-                    bookmark.version as i64,
-                    p,
-                    self.look.icons,
-                );
+                self.blocks
+                    .observe_plan(project, Some(&bookmark.run), bookmark.version as i64, p);
             } else {
                 self.blocks.observe_event(
                     project,
@@ -420,32 +482,121 @@ impl App {
             .then(|| self.pane_lines(single, width, height))
     }
 
+    /// Choose first, last and anchor only from transcript rows. In a
+    /// notices-only viewport take the nearest resident transcript row on
+    /// each side in document order (the sole neighbour at either end).
+    /// With no laid-out row yet use the resident tail. Only an empty
+    /// transcript has no reading window.
     fn reading(&self) -> Option<Reading> {
-        let pane = self.history_layout()?;
+        let (&tail, entry) = self.transcript.entries.last_key_value()?;
+        let fallback = Reading {
+            first: tail,
+            last: tail,
+            row: entry.rows.start,
+            distance: 0,
+            scroll: 0,
+        };
+        let Some(pane) = self.history_layout() else {
+            return Some(fallback);
+        };
         let view = &pane.reveal;
         let end = pane.doc_len.saturating_sub(view.from_end);
         let start = end.saturating_sub(view.room);
-        let mut visible = view
-            .owners
-            .events()
-            .filter(|(_, rows)| rows.start < end && rows.end > start);
-        let (i, _) = visible.next()?;
-        let j = visible.last().map_or(i, |(j, _)| j);
-        let seq = |row| {
-            self.transcript
-                .entries
-                .iter()
-                .find_map(|(&s, e)| e.rows.contains(&row).then_some(s))
+        // Row ids follow insertion, not seq. Look up every task row of a
+        // plan, and keep expansions associated with their owning event.
+        let by_row: BTreeMap<_, _> = self
+            .transcript
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.rows.is_empty())
+            .map(|(&seq, e)| (e.rows.start, (seq, e.rows.end)))
+            .collect();
+        let mut before = None;
+        let mut after = None;
+        let mut first = None;
+        let mut last = None;
+        let mut previous = None;
+        let mut top = 0;
+        for (i, rows) in view.owners.events() {
+            let row = self.messages[i].id;
+            let Some((_, &(seq, until))) = by_row.range(..=row).next_back() else {
+                continue;
+            };
+            if row >= until {
+                continue;
+            }
+            if previous != Some(row) {
+                previous = Some(row);
+                top = rows.start;
+            }
+            let at = (seq, row, top);
+            if rows.end <= start {
+                before = Some(at);
+            } else if rows.start >= end {
+                after = Some(at);
+                break;
+            } else {
+                first.get_or_insert(at);
+                last = Some(at);
+            }
+        }
+        let Some((seq, row, top)) = first.or(before).or(after) else {
+            return Some(fallback);
         };
-        let row = self.messages[i].id;
-        let top = view.owners.events().find(|(at, _)| *at == i)?.1.start;
         Some(Reading {
-            first: seq(row)?,
-            last: seq(self.messages[j].id)?,
+            first: seq,
+            last: last.or(after).map_or(seq, |v| v.0),
             row,
             distance: pane.doc_len - top,
             scroll: view.from_end + view.question_overflow.min(self.body_scroll),
         })
+    }
+
+    /// A key can scroll across an entire missing interval in one frame.
+    /// Stop at its near edge until E supplies the next rows.
+    pub(super) fn history_scroll(&self, older: bool, current: usize, next: usize) -> (usize, bool) {
+        if !self.transcript.has_gap() {
+            return (next, false);
+        }
+        let frame = self.frame_body.borrow();
+        let end = frame.doc_len.saturating_sub(frame.reveal.from_end);
+        let start = end.saturating_sub(frame.reveal.room);
+        let gaps = self.transcript.gaps();
+        let mut previous = 0;
+        let mut movement = current.abs_diff(next);
+        let mut stop = false;
+        for (i, rows) in frame.reveal.owners.events() {
+            // A live event may have changed the list since the last draw.
+            if self
+                .messages
+                .get(i)
+                .is_some_and(|r| gaps.contains_key(&r.id))
+                && rows.start >= previous
+            {
+                let distance = if older && rows.start < end {
+                    Some(start.saturating_sub(rows.start))
+                } else if !older && previous > start {
+                    Some(previous.saturating_sub(end))
+                } else {
+                    None
+                };
+                if let Some(d) = distance
+                    && d <= movement
+                {
+                    movement = d;
+                    stop = true;
+                }
+            }
+            previous = rows.end;
+        }
+        (
+            if older {
+                current + movement
+            } else {
+                current - movement
+            },
+            stop,
+        )
     }
 
     pub(super) fn reanchor(&mut self, reading: Option<Reading>) {
@@ -470,27 +621,28 @@ impl App {
 
     // Evict before the row, block and normalized view become resident. The
     // worker's decoded page is never retained as a second transcript.
-    fn reserve_event(&mut self, event: &Value, view: &SeqView, admission: Admission) -> bool {
-        let text = view.text.capacity();
+    fn reserve_event(
+        &mut self,
+        event: &Value,
+        view: &SeqView,
+        prepared: &mut EventRows,
+        admission: Admission,
+    ) -> Option<usize> {
+        let rows = prepared.charge(view);
+        if rows > MAX_CACHED_BODY_BYTES {
+            return None;
+        }
         let preview = if view.code.is_some() {
             0
         } else {
             event["payload"]["text"].as_str().map_or(0, str::len)
         };
-        // Only message rows duplicate the normalized text. Summaries
-        // displayed through summary_seq borrow the single stored copy.
-        let row_text = if view.kind == "public.message" {
-            text
-        } else {
-            0
-        };
-        let rows = text + (row_text + view.kind.len() + 256).next_power_of_two();
-        #[cfg(test)]
-        {
-            self.transcript.reserved_text = rows;
-        }
         // An oversize inline body has only a locator in Blocks.
-        let total = rows + preview.min(MAX_CACHED_BODY_BYTES.saturating_sub(rows));
+        let total = if preview <= MAX_CACHED_BODY_BYTES.saturating_sub(rows) {
+            rows + preview
+        } else {
+            rows
+        };
         let meta = metadata(view)
             + self.auxiliary_metadata()
             + if view.input_id.is_some() {
@@ -516,9 +668,12 @@ impl App {
                 break;
             }
             let Some(seq) = tx.victim(admission) else {
-                if matches!(admission, Admission::Older { .. } | Admission::Newer { .. }) {
+                if matches!(admission, Admission::Page { .. } | Admission::Live(Some(_)))
+                    || need > MAX_CACHED_BODY_BYTES
+                    || cap == 0
+                {
                     self.blocks.set_external(tx.bodies);
-                    return false;
+                    return None;
                 }
                 break;
             };
@@ -530,10 +685,14 @@ impl App {
         // the smaller size left after formatting and cache trimming.
         tx.high[1] = tx.high[1].max(tx.bodies + total + self.blocks.resident_bytes());
         tx.high[2] = tx.high[2].max(tx.metadata + meta);
-        true
+        #[cfg(test)]
+        {
+            tx.reserved_text = rows;
+        }
+        Some(rows)
     }
 
-    pub(super) fn finish_event(&mut self, seq: i64, ordinal: i64, start: u64) {
+    fn finish_event(&mut self, seq: i64, ordinal: i64, start: u64, reserved: usize) {
         let extra = self.other_descriptors();
         let auxiliary = self.auxiliary_metadata();
         let Some(run) = self.run.as_ref() else {
@@ -551,6 +710,10 @@ impl App {
                 .take_while(|row| rows.contains(&row.id))
                 .map(|r| r.text.capacity())
                 .sum::<usize>();
+        debug_assert_eq!(
+            bodies, reserved,
+            "stored transcript text differs from reservation"
+        );
         let metadata = metadata(view);
         let tx = &mut self.transcript;
         tx.clock += 1;
@@ -578,10 +741,7 @@ impl App {
         }
     }
 
-    pub(super) fn begin_event(
-        &mut self,
-        event: &Value,
-    ) -> Option<(i64, i64, u64, Option<Reading>)> {
+    pub(super) fn begin_event(&mut self, event: &Value) -> Option<(i64, i64, Option<Reading>)> {
         let seq = event["seq"].as_i64()?;
         let run = self.run.as_ref()?;
         if seq <= run.last {
@@ -594,18 +754,99 @@ impl App {
                 return None;
             }
             // The duplicate path in App::event can re-bind a reset block.
-            return Some((seq, self.transcript.tail, self.next_row, None));
+            return Some((seq, self.transcript.tail, None));
         }
-        let view = fold::view_of(event);
-        let start = self.next_row;
         self.transcript.tail += 1;
         let ordinal = self.transcript.tail;
         let reading = (self.body_scroll > 0 && self.transcript.h > 0)
             .then(|| self.reading())
             .flatten();
-        self.reserve_event(event, &view, Admission::Live(reading));
-        self.run.as_mut()?.folded.insert_view(seq, view, true);
-        Some((seq, ordinal, start, reading))
+        Some((seq, ordinal, reading))
+    }
+
+    pub(super) fn store_live(
+        &mut self,
+        event: &Value,
+        view: SeqView,
+        rows: EventRows,
+        ordinal: i64,
+        reading: Option<Reading>,
+    ) {
+        self.store_event(event, view, rows, ordinal, Admission::Live(reading));
+    }
+
+    /// The only event-row insertion path. No formatting after reservation.
+    fn store_event(
+        &mut self,
+        event: &Value,
+        view: SeqView,
+        mut rows: EventRows,
+        ordinal: i64,
+        admission: Admission,
+    ) -> bool {
+        let Some(seq) = event["seq"].as_i64() else {
+            return false;
+        };
+        let live = matches!(admission, Admission::Live(_));
+        let Some(reserved) = self.reserve_event(event, &view, &mut rows, admission) else {
+            // A live event cannot take the last protected slot while the
+            // user browses. Apply current facts and leave it seekable via E.
+            if live && let Some(run) = self.run.as_mut() {
+                run.folded.advance(seq, &view);
+            }
+            return false;
+        };
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
+        let project = event["project_id"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .or(run.project_id.as_deref())
+            .unwrap_or_default();
+        let own_run = event["run_id"].as_str().filter(|id| !id.is_empty());
+        let route = own_run.or(Some(&run.run_id));
+        let payload = &event["payload"];
+        let block = if view.kind == "plan.imported" {
+            self.blocks.observe_plan(project, route, seq, payload);
+            None
+        } else if rows.echo {
+            None
+        } else {
+            self.blocks
+                .observe_event(project, route, own_run, seq, &view.kind, payload)
+        };
+        run.folded.insert_view(seq, view, live);
+        let start = self.next_row;
+        if let Some(line) = rows.pending {
+            self.note_row(line);
+        }
+        if let Some(line) = rows.line {
+            let id = self.note_row(line);
+            if let Some(row) = self.messages.last_mut() {
+                row.block = block;
+                row.summary_seq = rows.summary_seq;
+            }
+            if rows.echo
+                && let Some(input_id) = payload["input_id"].as_str().filter(|s| !s.is_empty())
+            {
+                self.unlinked.push(Unlinked {
+                    input_id: input_id.into(),
+                    row: id,
+                });
+            }
+        }
+        for (block, text) in rows.tasks {
+            self.note_row(text);
+            if let Some(row) = self.messages.last_mut() {
+                row.block = Some(block);
+            }
+        }
+        if let Some(text) = rows.outcome {
+            self.note_row(text);
+        }
+        self.finish_event(seq, ordinal, start, reserved);
+        true
     }
 
     #[cfg(test)]
@@ -617,7 +858,7 @@ impl App {
         // Consume the nearest rows first. A resize or scroll during the
         // read can leave less room than the advertised limit.
         for step in 0..events.len() {
-            let i = if matches!(admission, Admission::Older { .. }) {
+            let i = if matches!(admission, Admission::Page { older: true, .. }) {
                 events.len() - 1 - step
             } else {
                 step
@@ -650,85 +891,35 @@ impl App {
                     )
             };
             let view = fold::view_of(event);
-            if !self.reserve_event(event, &view, admission) {
+            let rows = event_rows(seq, &view, &event["payload"], self.look.icons, false);
+            let start = self.next_row;
+            if !self.store_event(event, view, rows, ordinal, admission) {
                 return false;
             }
-            let Some(run) = self.run.as_mut() else {
-                return false;
-            };
-            let payload = &event["payload"];
-            let kind = &view.kind;
-            let summary = &view.text;
-            let summary_seq = (view.code.is_some() || view.summary_truncated).then_some(seq);
-            let line = if view.code.is_some() {
-                format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
-            } else if view.summary_truncated {
-                format!("#{seq} {kind} ")
-            } else if kind == "public.message" && payload["speaker"] == "assistant" {
-                let role = fold::visible(payload["role"].as_str().unwrap_or("无"));
-                format!(
-                    "助手 {role} {} #{seq} {kind} {summary}",
-                    self.look.icon(Icon::Dot)
-                )
-            } else if kind == "public.message" {
-                format!("#{seq} {kind} {summary}")
-            } else if let Some(detail) = activity_detail(kind, payload, self.look.icons) {
-                format!("#{seq} {kind} {detail}")
-            } else {
-                format!("#{seq} {kind}")
-            };
-            let project = event["project_id"]
-                .as_str()
-                .or(run.project_id.as_deref())
-                .unwrap_or_default();
-            let id = self.next_row;
-            let tasks = if kind == "plan.imported" {
-                self.blocks
-                    .observe_plan(project, Some(&run.run_id), seq, payload, self.look.icons)
-            } else {
-                Vec::new()
-            };
-            let block = if kind == "plan.imported" {
-                None
-            } else {
-                self.blocks.observe_event(
-                    project,
-                    Some(&run.run_id),
-                    event["run_id"].as_str(),
-                    seq,
-                    kind,
-                    payload,
-                )
-            };
-            run.folded.insert_view(seq, view, false);
-            let before = self
-                .transcript
-                .entries
-                .range(seq..)
-                .next()
-                .map(|(_, e)| e.rows.start);
-            let pos = before
-                .and_then(|id| self.messages.iter().position(|r| r.id == id))
-                .unwrap_or(self.messages.len());
-            let old = self.messages.len();
-            self.note_row(line);
-            if let Some(row) = self.messages.last_mut() {
-                row.block = block;
-                row.summary_seq = summary_seq;
+            if self.transcript.entries.keys().next_back() != Some(&seq) {
+                // Insert before any notices attached to the following island.
+                let pos = self
+                    .transcript
+                    .entries
+                    .range(..seq)
+                    .rev()
+                    .find_map(|(_, e)| self.messages.iter().rposition(|r| e.rows.contains(&r.id)))
+                    .map_or(0, |i| i + 1);
+                self.messages[pos..].rotate_right((self.next_row - start) as usize);
             }
-            for (block, text) in tasks {
-                self.note_row(text);
-                if let Some(row) = self.messages.last_mut() {
-                    row.block = Some(block);
-                }
-            }
-            self.finish_event(seq, ordinal, id);
-            let count = self.messages.len() - old;
-            self.messages[pos..].rotate_right(count);
         }
         true
     }
 
+    /// I1: only window rows and the arriving page need protection. I2:
+    /// request at most cap - |window|, bounded by E, then check the 4 MiB
+    /// ledger at admission. When all cap entries fit on screen, an explicit
+    /// page gesture advances by one row at the trailing edge before the
+    /// install, making room for one. I3: in either direction take a visible
+    /// gap first, then the nearest gap ahead, then the outer Run boundary.
+    /// Repeated PageUp (PageDown) must visit all earlier (later) committed
+    /// events in bounded steps. A gesture traverses resident rows or
+    /// advances the seek by at least one Run event until reaching the end.
     pub(in crate::tui) fn history_query(&mut self) -> Option<HistoryRead> {
         let older = self.transcript.demand.take()?;
         let run = self.run.as_ref()?;
@@ -742,9 +933,9 @@ impl App {
             let missing = right.1.ordinal - left.1.ordinal - 1;
             let ahead = reading.is_some_and(|v| {
                 if older {
-                    *right.0 <= v.first
+                    *right.0 <= v.last
                 } else {
-                    *left.0 >= v.last
+                    *left.0 >= v.first
                 }
             });
             if missing > 0 && ahead {
@@ -768,20 +959,12 @@ impl App {
             }
             (last, 100)
         };
-        let protected = reading.map_or(0, |v| {
-            if older {
-                tx.entries.range(..=v.last).count()
-            } else {
-                tx.entries.range(v.first..).count()
-            }
-        });
-        let limit = limit
-            .min(100)
-            .min(self.capacity().saturating_sub(protected));
-        if limit == 0 {
+        let protected = reading.map_or(0, |v| tx.entries.range(v.first..=v.last).count());
+        let cap = self.capacity();
+        if cap == 0 {
             return None;
         }
-        Some(HistoryRead {
+        let mut request = HistoryRead {
             run: run.run_id.clone(),
             h: if older && boundary <= tx.h {
                 tx.h
@@ -789,11 +972,19 @@ impl App {
                 tx.h.max(run.last)
             },
             boundary,
-            limit,
+            limit: limit.min(100).min(cap.saturating_sub(protected).max(1)),
             ordinal: e.ordinal,
             older,
             gap: gap.is_some(),
-        })
+            window: reading.map(|v| (v.first, v.last)),
+        };
+        if protected >= cap
+            && let Some(seq) = tx.victim(Admission::Advance { older })
+        {
+            self.evict_transcript_seq(seq);
+            request.window = self.reading().map(|v| (v.first, v.last));
+        }
+        Some(request)
     }
 
     pub(in crate::tui) fn install_history(&mut self, mut doc: Value, query: &HistoryRead) {
@@ -801,8 +992,27 @@ impl App {
         let Some(events) = doc["items"].as_array_mut() else {
             return;
         };
-        let reading = self.reading();
+        let mut reading = self.reading();
         let older = query.older;
+        // PageUp into a visible gap reveals its newest missing rows
+        // first. Keep the row below the gap in place so the following PageUp
+        // cannot jump over the rest of a multi-screen reply.
+        if older
+            && query.gap
+            && let Some(view) = &mut reading
+            && view.first < query.boundary
+            && query.boundary <= view.last
+            && let Some(edge) = self.transcript.entries.get(&query.boundary)
+            && let Some(pane) = self.history_layout()
+            && let Some((i, rows)) = pane
+                .reveal
+                .owners
+                .events()
+                .find(|(i, _)| edge.rows.contains(&self.messages[*i].id))
+        {
+            view.row = self.messages[i].id;
+            view.distance = pane.doc_len - rows.start;
+        }
         if older {
             events.reverse();
         }
@@ -814,22 +1024,22 @@ impl App {
         for e in events.iter() {
             crate::client::transport(&format!("paged {}", e["seq"]));
         }
-        // The response is strictly on one side of the boundary. Protect
-        // that entire side as well as the current (possibly moved) viewport.
-        let admission = if older {
-            Admission::Older {
-                through: query
-                    .boundary
-                    .saturating_sub(1)
-                    .max(reading.map_or(i64::MIN, |v| v.last)),
+        let Some(lo) = events.first().and_then(|e| e["seq"].as_i64()) else {
+            if older
+                && !query.gap
+                && !more
+                && self.transcript.entries.keys().next() == Some(&query.boundary)
+            {
+                self.transcript.older = false;
             }
-        } else {
-            Admission::Newer {
-                from: query
-                    .boundary
-                    .saturating_add(1)
-                    .min(reading.map_or(i64::MAX, |v| v.first)),
-            }
+            return;
+        };
+        let hi = events.last().and_then(|e| e["seq"].as_i64()).unwrap_or(lo);
+        let admission = Admission::Page {
+            window: reading,
+            incoming: (lo, hi),
+            older,
+            late: !query.gap && query.window != reading.map(|v| (v.first, v.last)),
         };
         let complete = self.merge_history(events, admission, first);
         if older && !query.gap {
