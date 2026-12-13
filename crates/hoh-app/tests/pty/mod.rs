@@ -276,7 +276,8 @@ impl Pty {
     /// unread (two TUI tests failed so under load: "the alternate screen was not left"; ADR-022 decision 10, v2). Once
     /// nothing more is written (its writer gone), a poll that starts after this call and finds nothing to read shows
     /// that all of it was read and appended (the reader appends each read before it polls again); the second quiet
-    /// poll counted from here is one that started after this call. A reader that has ended has read all it will.
+    /// poll counted from here is one that started after this call. A reader that has ended has read all it will. Its one
+    /// error is a [`NotDrained`] carrying `timeout` (LOW21-R-401).
     pub fn drained(&self, timeout: Duration) -> R {
         let from = self.quiet.load(Ordering::SeqCst);
         let end = Instant::now() + timeout;
@@ -287,9 +288,7 @@ impl Pty {
                 .is_none_or(std::thread::JoinHandle::is_finished)
         {
             if Instant::now() >= end {
-                return Err(
-                    format!("the terminal's output was not read within {timeout:?}").into(),
-                );
+                return Err(Box::new(NotDrained { timeout }));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1198,19 +1197,40 @@ impl std::error::Error for ScrollStepError {}
 /// (DC-LOW21-OWN-FRAME F1): `(screen, screen != prev)`. The answer is the program's state after its synchronous handling
 /// of the key; an effect the key starts that lands later (an asynchronous load) is not waited for. The program must
 /// read its input and wait for it in `poll`/`ppoll` on its main thread, and redraw on SIGWINCH (hoh does: its event
-/// loop's `paint_then_wait`, and signal-hook's SIGWINCH flag marks the frame dirty). In order:
-/// 1. the key is proven read: the program ([`foreground_child`]) is stopped while it is typed, the key is seen queued,
-///    the program resumed, the key seen gone; else [`ScrollStepError::NotRead`];
-/// 2. the program, the same pid and start time, is seen back in its wait for input ([`in_input_wait`]) after step 1 saw
-///    the queue empty; else [`ScrollStepError::NotWaiting`]. A wait begun after the read means that all it did for the
-///    key on its main thread, its paint included, is done;
-/// 3. its output is drained ([`Pty::drained`]); `from` is the output's length then;
-/// 4. SIGWINCH goes to it by pid and start time (the fence, [`send_fence`]); not delivered, or a call that fails, is an
-///    error naming SIGWINCH and the pid;
-/// 5. the answer is the FIRST complete frame (ending in `SHOW_CURSOR`) that ends after `from`, the screen judged up to
-///    that end, never with a byte after it; none within `timeout` is [`ScrollStepError::NoFrame`], never "unchanged".
+/// loop's `paint_then_wait`, and signal-hook's SIGWINCH flag marks the frame dirty). No timed settle: each wait ends on
+/// what it waits for, or at its `timeout`.
 ///
-/// No timed settle: each wait ends on what it waits for, or at its `timeout`.
+/// Its outcomes, closed (DC-LOW21-OUTCOMES C1), step by step in this order; an error ends the step where it arises and
+/// no later step runs:
+/// - `check`'s error, unchanged: `check` runs before step 1, before every look for a frame in step 5 (looks at least
+///   20 ms apart), and once more on the frame found before it is the answer.
+/// 1. The key is proven read: the program ([`foreground_child`]) is stopped while it is typed, the key is seen queued,
+///    the program resumed, the key seen gone. Errors: [`foreground_child`]'s (the foreground program not a session
+///    leader this test started, named with its pid, ppid and session; its stat unreadable); "the terminal's foreground
+///    program {pid} is gone" (SIGSTOP not delivered); the stop not seen within `timeout`, or `/proc/<pid>/stat` not
+///    readable as text (that read's `io::Error`: `InvalidData` for a command name that is not UTF-8), the key never
+///    typed; the key not seen queued ("{n} bytes queued, not {len}, after {timeout}"); "the terminal's foreground
+///    program {pid} ended while stopped" (SIGCONT not delivered); a SIGSTOP or SIGCONT call that fails (its
+///    `io::Error`); [`ScrollStepError::NotRead`] `{ key, queued, timeout }`, the key still queued `timeout` after the
+///    resume.
+/// 2. The same program (pid and start time) is seen back in its wait for input ([`in_input_wait`]) after step 1 saw the
+///    queue empty: a wait begun after the read means all it did for the key on its main thread, its paint included, is
+///    done. Errors, when it is not seen waiting within `timeout` (or a read of in_input_wait's `/proc` files fails): "the
+///    terminal's foreground program {pid} ended after it read the key: {why}" when its start time is gone or another,
+///    [`ScrollStepError::NotWaiting`] `{ key, timeout }` when it is the same; once it is seen waiting, "the terminal's
+///    foreground program {pid} changed after it read the key" when the foreground program (pid or start time) is
+///    another.
+/// 3. Its output is drained ([`Pty::drained`]); `from` is the output's length then. Error: its [`NotDrained`]
+///    `{ timeout }`, returned unchanged (LOW21-R-401).
+/// 4. The fence: SIGWINCH to it by pid and start time ([`send_fence`], its call [`hoh_agents::identity::signal_if_same`],
+///    or the answer of a [`FenceFault`] a test armed with [`fail_fences`]). Errors: "SIGWINCH was not delivered: the
+///    terminal's foreground program {pid} is gone"; [`SignalFailed`] `{ signal: "SIGWINCH", pid, cause }` when the call
+///    fails, its `io::Error` kept as `cause` and [`std::error::Error::source`], the errno unchanged (LOW21-R-402).
+/// 5. The answer: the FIRST complete frame that ends after `from`, its end the last byte of an exact `SHOW_CURSOR`
+///    (`ESC [ ? 2 5 h`; a sequence that differs from it in any byte ends no frame, LOW21-R-400), the screen judged up to
+///    that end, never with a byte after it: `Ok((screen, screen != prev))`. None within `timeout`:
+///    [`ScrollStepError::NoFrame`] `{ key, timeout, screen }` (the screen of all output so far), never "unchanged". A
+///    snapshot that fails is its error (only a screen helper refused by its erase check: unreachable with [`screen`]).
 pub fn scroll_step_checked(
     pty: &mut Pty,
     rows: u16,
@@ -1243,7 +1263,7 @@ pub fn scroll_step_checked(
     }
     pty.drained(timeout)?;
     let from = pty.output().len();
-    send_fence(pid, &start, hoh_agents::identity::signal_if_same)?;
+    send_fence(pid, &start, fence_call)?;
     let end = Instant::now() + timeout;
     loop {
         check()?;
