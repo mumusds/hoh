@@ -1463,12 +1463,65 @@ fn m4t03s5_952_shared_h13_extractor_keeps_write_seek_columns_superset_of_read_re
             json!({"role":"qa","role_epoch":6,"session_id":"s-start"}),
         ),
     ];
+    let mut inserted = Vec::new();
     for (id, kind, payload) in &shapes {
-        insert_indexed(&conn, id, Some("r1"), kind, payload)?;
+        let seq = insert_indexed(&conn, id, Some("r1"), kind, payload)?;
+        inserted.push((seq, *id, *kind, payload));
     }
-    // Every (session_id, role_epoch) tuple returned by h13_membership must be found by the timeline route.
-    for (id, kind, payload) in &shapes {
+    #[derive(Debug, PartialEq, Eq)]
+    struct H13Row {
+        session: Option<String>,
+        from_session: Option<String>,
+        to_session: Option<String>,
+        from_epoch: Option<i64>,
+        to_epoch: Option<i64>,
+    }
+    // Verify the exact H13 seek columns written into `ui_event_index` by `ui::index_event`, AND
+    // verify both run-scoped (`run_timeline`) and session/epoch-index-driven (`project_timeline`,
+    // `run_id: None`) queries find every `(session_id, role_epoch)` tuple returned by `h13_membership`.
+    for (seq, id, kind, payload) in &inserted {
         let membership = super::super::ui::h13_membership(kind, payload);
+        let written = conn.query_row(
+            "SELECT h13_session_id, h13_from_session_id, h13_to_session_id, h13_from_role_epoch, h13_to_role_epoch \
+             FROM ui_event_index WHERE generation = 1 AND seq = ?1",
+            [seq],
+            |r| {
+                Ok(H13Row {
+                    session: r.get(0)?,
+                    from_session: r.get(1)?,
+                    to_session: r.get(2)?,
+                    from_epoch: r.get(3)?,
+                    to_epoch: r.get(4)?,
+                })
+            },
+        )?;
+        let expected_written = match membership {
+            super::super::ui::H13Membership::Prepared { from, to } => H13Row {
+                session: None,
+                from_session: from.and_then(|t| t.session.map(str::to_owned)),
+                to_session: to.and_then(|t| t.session.map(str::to_owned)),
+                from_epoch: from.and_then(|t| t.epoch),
+                to_epoch: to.and_then(|t| t.epoch),
+            },
+            super::super::ui::H13Membership::Single(t) => H13Row {
+                session: t.session.map(str::to_owned),
+                from_session: None,
+                to_session: None,
+                from_epoch: None,
+                to_epoch: None,
+            },
+            super::super::ui::H13Membership::None => H13Row {
+                session: None,
+                from_session: None,
+                to_session: None,
+                from_epoch: None,
+                to_epoch: None,
+            },
+        };
+        assert_eq!(
+            written, expected_written,
+            "M4T03S5-952: ui_event_index H13 seek columns written via ui::index_event drifted for {id} ({kind})"
+        );
         let tuples: Vec<_> = match membership {
             super::super::ui::H13Membership::Prepared { from, to } => {
                 [from, to].into_iter().flatten().collect()
@@ -1478,38 +1531,48 @@ fn m4t03s5_952_shared_h13_extractor_keeps_write_seek_columns_superset_of_read_re
         };
         for t in tuples {
             if let Some(sess) = t.session {
-                let page = query(
-                    &conn,
-                    "run_timeline",
-                    &TimelineFilter {
-                        run_id: Some("r1".into()),
-                        session_id: Some(sess.into()),
-                        limit: 50,
-                        ..TimelineFilter::default()
-                    },
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                assert!(
-                    page.items.iter().any(|b| b.kind == *kind),
-                    "M4T03S5-952: {id} session={sess} missing from timeline"
-                );
+                for (route, run_id) in [
+                    ("run_timeline", Some("r1".into())),
+                    ("project_timeline", None),
+                ] {
+                    let page = query(
+                        &conn,
+                        route,
+                        &TimelineFilter {
+                            run_id,
+                            session_id: Some(sess.into()),
+                            limit: 50,
+                            ..TimelineFilter::default()
+                        },
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    assert!(
+                        page.items.iter().any(|b| b.kind == *kind && b.seq == *seq),
+                        "M4T03S5-952: {id} session={sess} missing from {route}"
+                    );
+                }
             }
             if let Some(ep) = t.epoch {
-                let page = query(
-                    &conn,
-                    "run_timeline",
-                    &TimelineFilter {
-                        run_id: Some("r1".into()),
-                        role_epoch: Some(ep),
-                        limit: 50,
-                        ..TimelineFilter::default()
-                    },
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                assert!(
-                    page.items.iter().any(|b| b.kind == *kind),
-                    "M4T03S5-952: {id} epoch={ep} missing from timeline"
-                );
+                for (route, run_id) in [
+                    ("run_timeline", Some("r1".into())),
+                    ("project_timeline", None),
+                ] {
+                    let page = query(
+                        &conn,
+                        route,
+                        &TimelineFilter {
+                            run_id,
+                            role_epoch: Some(ep),
+                            limit: 50,
+                            ..TimelineFilter::default()
+                        },
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    assert!(
+                        page.items.iter().any(|b| b.kind == *kind && b.seq == *seq),
+                        "M4T03S5-952: {id} epoch={ep} missing from {route}"
+                    );
+                }
             }
         }
     }

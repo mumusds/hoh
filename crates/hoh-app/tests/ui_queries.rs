@@ -2119,22 +2119,90 @@ fn m4low4_104_fifo_tests_shut_down_host_through_an_owner_guard() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn m4low4_104_with_fifo_host_shuts_down_host_before_returning_error() -> R {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let dir = tempfile::tempdir()?;
     let host = start_host(dir.path()).await?;
+    let port = host.port;
+    let token = host.token.clone();
     let sock = dir.path().join(".hoh/host.sock");
     assert!(sock.exists(), "host socket exists while running");
-    let err = with_fifo_host(host, async |_host, _unblock| {
+
+    // Register a regular artifact and a real FIFO; arm a debug hook inside the Host's
+    // `begun`-counted search thread that blocks opening the FIFO and then sleeps 150 ms
+    // after unblocking before setting `search_finished = true`.
+    // Only `with_fifo_host` running BOTH `unblock.unblock()` AND `host.shutdown().await`
+    // (not merely `Drop`, which removes `host.sock` without waiting for `begun`) guarantees
+    // `search_finished` is true when `with_fifo_host` returns `Err`.
+    register_raw_artifact(
+        dir.path(),
+        "art-hung-fifo",
+        b"needle in hung fifo search",
+        "text/plain",
+    )?;
+    let fifo_dir = dir.path().join(".hoh/attempts/m4low4-104");
+    std::fs::create_dir_all(&fifo_dir)?;
+    let fifo = fifo_dir.join("hung.fifo");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo.success(), "mkfifo");
+
+    let search_entered = Arc::new(AtomicBool::new(false));
+    let search_finished = Arc::new(AtomicBool::new(false));
+    let entered_hook = search_entered.clone();
+    let finished_hook = search_finished.clone();
+    let fifo_for_hook = fifo.clone();
+
+    let mut client_task: Option<tokio::task::JoinHandle<()>> = None;
+    let err = with_fifo_host(host, async |host, unblock| {
+        unblock.arm(fifo);
+        host.debug_before_artifact_search_file_open(move |_| {
+            entered_hook.store(true, Ordering::SeqCst);
+            let _ = std::fs::File::open(&fifo_for_hook);
+            std::thread::sleep(Duration::from_millis(150));
+            finished_hook.store(true, Ordering::SeqCst);
+        });
+        client_task = Some(tokio::spawn(async move {
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                let req = format!(
+                    "GET /v1/artifacts/art-hung-fifo/search?query=needle HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(req.as_bytes()).await;
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf).await;
+            }
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !search_entered.load(Ordering::SeqCst) {
+            if std::time::Instant::now() >= deadline {
+                return Err("hung search hook never entered within 2 s".into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !search_finished.load(Ordering::SeqCst),
+            "search thread must stay blocked on the FIFO until with_fifo_host unblocks and shuts down"
+        );
         Err("simulated FIFO timeout".into())
     })
     .await
     .expect_err("simulated error must propagate");
+
     assert!(err.to_string().contains("simulated FIFO timeout"));
+    assert!(
+        search_finished.load(Ordering::SeqCst),
+        "M4LOW4-104: with_fifo_host must unblock the hung FIFO search and await host.shutdown() (draining begun search threads) before returning Err"
+    );
     assert!(
         !sock.exists(),
         "M4LOW4-104: with_fifo_host must shut down Host (removing host.sock) before returning Err"
     );
+    if let Some(task) = client_task {
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
     Ok(())
 }
 
