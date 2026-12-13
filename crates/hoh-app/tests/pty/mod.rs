@@ -1099,6 +1099,49 @@ pub fn focus_role_checked(
     })
 }
 
+/// Why [`scroll_step_checked`] gave no answer (LOW21-R-105): a caller and its tests tell a key never read from a
+/// key read with no frame drawn after it.
+#[derive(Debug)]
+pub enum ScrollStepError {
+    /// The foreground program did not read the key within the timeout: `queued` bytes are still in the input queue.
+    NotRead {
+        key: Vec<u8>,
+        queued: u64,
+        timeout: Duration,
+    },
+    /// The key was read, and no complete frame (one ending in `SHOW_CURSOR`) followed within the timeout.
+    NoFrame {
+        key: Vec<u8>,
+        timeout: Duration,
+        screen: String,
+    },
+}
+
+impl std::fmt::Display for ScrollStepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRead {
+                key,
+                queued,
+                timeout,
+            } => write!(
+                f,
+                "scroll key {key:?} not read within {timeout:?}: {queued} bytes still queued"
+            ),
+            Self::NoFrame {
+                key,
+                timeout,
+                screen,
+            } => write!(
+                f,
+                "scroll key {key:?}: no complete frame after it was read within {timeout:?}; screen:\n{screen}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScrollStepError {}
+
 /// Send one scroll key (`key`) and wait for the rendered screen to change from `prev`, or—when
 /// clamped at the boundary—for a complete frame (`SHOW_CURSOR`) after the key was read to settle
 /// unchanged for 150 ms. Returns `(screen, changed)`. The key is proven read by the foreground

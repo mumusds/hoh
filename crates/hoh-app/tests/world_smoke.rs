@@ -109,50 +109,160 @@ fn the_screen_snapshot_shows_only_what_erases_and_overwrites_left() -> R {
     Ok(())
 }
 
-/// T06S4-F8-L1. `pty::scroll_step_checked` says "unchanged" only after a complete frame that follows the key's read
-/// by the foreground program. A program that never reads the key, or reads it and draws no frame, ends the step with
-/// an error within its timeout, never with "unchanged".
+/// A raw-mode Python program in the terminal's foreground for the scroll-step tests: it prints `ready`, then runs
+/// `then`, where `read_key()` reads the down key and fails on anything else.
+fn scroll_program(then: &str) -> String {
+    format!(
+        "import os, select, time, tty\n\
+tty.setraw(0)\n\
+os.write(1, b'ready')\n\
+def read_key():\n    assert select.select([0], [], [], 30)[0]\n    assert os.read(0, 3) == b'\\x1b[B'\n\
+{then}\n"
+    )
+}
+
+/// What one [`scroll_case`] saw.
+struct ScrollCase {
+    /// The step's answer.
+    step: R<(String, bool)>,
+    /// The screen before the step.
+    prev: String,
+    /// How long the step took.
+    took: Duration,
+    /// Whether the key was still in the terminal's input queue after it.
+    queued: bool,
+}
+
+/// One `pty::scroll_step_checked` (key Down, `timeout`) against [`scroll_program`]`(then)` in a 10x60 terminal.
+fn scroll_case(world: &World, then: &str, timeout: Duration) -> R<ScrollCase> {
+    let mut pty = pty::Pty::new(10, 60)?;
+    let script = scroll_program(then);
+    let mut child =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+        s.contains("ready")
+    });
+    let step = prev.as_ref().map_err(|_| ()).map(|prev| {
+        let started = Instant::now();
+        let step = pty::scroll_step_checked(&mut pty, 10, 60, b"\x1b[B", prev, timeout, &|| Ok(()));
+        (step, started.elapsed())
+    });
+    let queued = pty.wait_for_queued(3, Duration::from_millis(200)).is_ok();
+    child.0.kill()?;
+    child.0.wait()?;
+    let prev = prev?;
+    let (step, took) = step.map_err(|()| "no step")?;
+    Ok(ScrollCase {
+        step,
+        prev,
+        took,
+        queued,
+    })
+}
+
+/// The [`pty::ScrollStepError`] an answer of [`scroll_case`] is, else what it is instead.
+fn scroll_error(case: &str, step: R<(String, bool)>) -> R<pty::ScrollStepError> {
+    match step {
+        Ok((screen, changed)) => Err(format!("{case}: Ok(changed={changed}):\n{screen}").into()),
+        Err(e) => match e.downcast::<pty::ScrollStepError>() {
+            Ok(kind) => Ok(*kind),
+            Err(other) => Err(format!("{case}: no ScrollStepError: {other}").into()),
+        },
+    }
+}
+
+/// T06S4-F8-L1, LOW21-R-105. `pty::scroll_step_checked` says "unchanged" only after a complete frame that follows the
+/// key's read by the foreground program, and each way it gives no answer is told apart: a program that never reads
+/// the key ends the step with `NotRead` (the key still queued), one that reads it and draws nothing with `NoFrame`;
+/// both within the timeout, never "unchanged".
 #[test]
 fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
     let world = World::new()?;
-    for (case, script) in [
-        ("never reads", "stty raw -echo; printf ready; exec sleep 30"),
-        (
-            "reads, never draws",
-            "stty raw -echo; printf ready; exec cat >/dev/null",
-        ),
-    ] {
-        let mut pty = pty::Pty::new(10, 60)?;
-        let mut child = world.spawn_pty(&pty, OsStr::new("sh"), &["-c", script], true)?;
-        let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
-            s.contains("ready")
-        })?;
-        let started = Instant::now();
-        let step = pty::scroll_step_checked(
-            &mut pty,
-            10,
-            60,
-            b"\x1b[B",
-            &prev,
-            Duration::from_secs(1),
-            &|| Ok(()),
-        );
-        let took = started.elapsed();
-        child.0.kill()?;
-        child.0.wait()?;
-        match step {
-            Ok((screen, changed)) => {
-                return Err(format!(
-                    "{case}: Ok(changed={changed}) after {took:?} with no frame after the read:\n{screen}"
-                )
-                .into());
-            }
-            Err(e) => {
-                assert!(took < Duration::from_secs(5), "{case}: {took:?}");
-                eprintln!("{case}: {e}");
-            }
-        }
+    let timeout = Duration::from_secs(1);
+    let ScrollCase {
+        step, took, queued, ..
+    } = scroll_case(&world, "time.sleep(30)", timeout)?;
+    match scroll_error("never reads", step)? {
+        pty::ScrollStepError::NotRead { queued: 3, .. } => {}
+        other => return Err(format!("never reads: {other:?}").into()),
     }
+    assert!(queued, "never reads: the key is still queued");
+    assert!(took < timeout * 5, "never reads: {took:?}");
+    let ScrollCase {
+        step, took, queued, ..
+    } = scroll_case(&world, "read_key()\ntime.sleep(30)", timeout)?;
+    match scroll_error("reads, never draws", step)? {
+        pty::ScrollStepError::NoFrame { .. } => {}
+        other => return Err(format!("reads, never draws: {other:?}").into()),
+    }
+    assert!(!queued, "reads, never draws: the key was read");
+    assert!(took < timeout * 5, "reads, never draws: {took:?}");
+    Ok(())
+}
+
+/// LOW21-R-104. A program that reads the key and then writes part of a frame (visible text, no `SHOW_CURSOR`) has drawn
+/// no complete frame: the step ends with `NoFrame` when its timeout is out, never "changed" on that half frame.
+#[test]
+fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_millis(550);
+    let ScrollCase {
+        step, took, queued, ..
+    } = scroll_case(
+        &world,
+        "read_key()\ntime.sleep(0.1)\nos.write(1, b'partial')\ntime.sleep(30)",
+        timeout,
+    )?;
+    match scroll_error("half frame", step)? {
+        pty::ScrollStepError::NoFrame { screen, .. } => {
+            assert!(
+                screen.contains("partial"),
+                "the half frame was written: {screen}"
+            );
+        }
+        other => return Err(format!("half frame: {other:?}").into()),
+    }
+    assert!(!queued, "half frame: the key was read");
+    assert!(
+        took >= timeout && took < timeout * 5,
+        "half frame: {took:?}"
+    );
+    Ok(())
+}
+
+/// LOW21-R-105. With a complete frame drawn right after the key is read, the step answers from that frame: "changed"
+/// with the new text when it differs from the screen before, "unchanged" (that same screen) when it does not.
+#[test]
+fn low21_r_105_a_scroll_step_with_a_complete_frame_after_the_read_tells_changed_and_unchanged() -> R
+{
+    let world = World::new()?;
+    let timeout = Duration::from_secs(5);
+    let ScrollCase {
+        step, prev, queued, ..
+    } = scroll_case(
+        &world,
+        "read_key()\nos.write(1, b'\\r\\nnext\\x1b[?25h')\ntime.sleep(30)",
+        timeout,
+    )?;
+    let (screen, changed) = step.map_err(|e| format!("changed: {e}"))?;
+    assert!(
+        changed && screen.contains("next") && screen != prev,
+        "changed: {changed}:\n{screen}"
+    );
+    assert!(!queued, "changed: the key was read");
+    let ScrollCase {
+        step, prev, queued, ..
+    } = scroll_case(
+        &world,
+        "read_key()\nos.write(1, b'\\x1b[?25h')\ntime.sleep(30)",
+        timeout,
+    )?;
+    let (screen, changed) = step.map_err(|e| format!("unchanged: {e}"))?;
+    assert!(
+        !changed && screen == prev,
+        "unchanged: {changed}:\n{screen}"
+    );
+    assert!(!queued, "unchanged: the key was read");
     Ok(())
 }
 
@@ -966,7 +1076,213 @@ async fn a_host_the_worlds_hoh_starts_has_the_worlds_environment_and_runs_its_fa
     eprintln!("detached run RUNNING after {:?}", started.elapsed());
     world.stop();
     assert!(world.hosts()?.is_empty());
-    assert!(world.processes().is_empty(), "{:?}", world.processes());
+    let left = world.processes()?;
+    assert!(left.is_empty(), "{left:?}");
+    Ok(())
+}
+
+/// LOW21-R-100. `World::processes` takes a process for the world's only by a path component: one of its argv elements
+/// is the world's root (as given or canonical) or starts with it and a '/', or its cwd is in the root; never by a
+/// substring. A sibling directory `<root>-other` named in a process's argv, or its cwd, is not the world's; a process
+/// working in a world directory removed since (its cwd reads `<dir> (deleted)`) still is. A root that cannot be
+/// resolved (a symlink loop on its path) is an error for `hosts` and `processes`, never an empty answer.
+#[test]
+fn low21_r_100_world_processes_match_the_root_by_path_component_and_an_unresolvable_root_is_an_error()
+-> R {
+    use std::os::unix::process::CommandExt as _;
+    use std::path::PathBuf;
+    let base = tempfile::Builder::new().prefix("low21-r100-").tempdir()?;
+    let real = base.path().join("physical");
+    let alias = base.path().join("alias");
+    std::fs::create_dir(&real)?;
+    std::os::unix::fs::symlink(&real, &alias)?;
+    let world = World::in_directory(
+        tempfile::Builder::new().prefix("hohw").tempdir_in(&alias)?,
+        "p",
+    )?;
+    let root = world.root().to_path_buf();
+    let canon = std::fs::canonicalize(&root)?;
+    assert_ne!(canon, root, "the world is reached through the symlink");
+    let peer = PathBuf::from(format!("{}-other", canon.display()));
+    std::fs::create_dir(&peer)?;
+    let removed = canon.join("old");
+    std::fs::create_dir(&removed)?;
+    // This test's own children, killed and reaped by it whatever the assertions find.
+    struct Children(Vec<(&'static str, bool, std::process::Child)>);
+    impl Drop for Children {
+        fn drop(&mut self) {
+            for (_, _, child) in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let outside = base.path().to_path_buf();
+    let cases: [(&str, String, PathBuf, bool); 8] = [
+        (
+            "a sibling <root>-other in argv",
+            peer.join("other-app").display().to_string(),
+            peer.clone(),
+            false,
+        ),
+        ("a sibling as cwd", "sleep".into(), peer.clone(), false),
+        (
+            "the root as given in argv",
+            root.join("bin/x").display().to_string(),
+            outside.clone(),
+            true,
+        ),
+        (
+            "the canonical root in argv",
+            canon.join("bin/x").display().to_string(),
+            outside.clone(),
+            true,
+        ),
+        (
+            "the root itself in argv",
+            canon.display().to_string(),
+            outside.clone(),
+            true,
+        ),
+        (
+            "the root inside an argv element",
+            format!("--dir={}/x", canon.display()),
+            outside.clone(),
+            false,
+        ),
+        ("cwd in the root", "sleep".into(), world.project(), true),
+        (
+            "cwd in a world directory removed since",
+            "sleep".into(),
+            removed.clone(),
+            true,
+        ),
+    ];
+    let mut children = Children(Vec::new());
+    for (name, arg0, cwd, theirs) in cases {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg0(arg0)
+            .arg("30")
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .spawn()?;
+        children.0.push((name, theirs, child));
+    }
+    std::fs::remove_dir(&removed)?;
+    let mut wrong = Vec::new();
+    let removed_cwd = children.0.iter().find(|(_, _, c)| {
+        std::fs::read_link(format!("/proc/{}/cwd", c.id()))
+            .is_ok_and(|cwd| cwd.ends_with("old (deleted)"))
+    });
+    if removed_cwd.is_none() {
+        wrong.push("no child's cwd reads <root>/old (deleted)".to_owned());
+    }
+    let listed = world.processes()?;
+    for (name, theirs, child) in &children.0 {
+        if listed.contains(&child.id()) != *theirs {
+            wrong.push(format!(
+                "{name}: selected {}, the world's {theirs}",
+                !*theirs
+            ));
+        }
+    }
+    std::fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink(&alias, &alias)?;
+    let hosts_on_loop = world.hosts().map(|h| h.len());
+    let processes_on_loop = world.processes().map(|p| p.len());
+    std::fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink(&real, &alias)?;
+    if hosts_on_loop.is_ok() {
+        wrong.push(format!("hosts() on a symlink loop: {hosts_on_loop:?}"));
+    }
+    if processes_on_loop.is_ok() {
+        wrong.push(format!(
+            "processes() on a symlink loop: {processes_on_loop:?}"
+        ));
+    }
+    drop(children);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// LOW21-R-101. A claim about a process (its argv or cwd names the world) counts only for the process it was made of:
+/// `world::bound_claim` reads the start time, then looks, then reads the start time again, and drops the entry when
+/// the two differ (the pid ended and was taken by another meanwhile) or the second finds none. The start times are
+/// injected here; `World::stop` and this file's stop guard use the same function with the kernel's.
+#[test]
+fn low21_r_101_a_claim_counts_only_for_the_start_time_read_before_and_after_it() -> R {
+    use std::cell::RefCell;
+    struct Case {
+        name: &'static str,
+        starts: Vec<Option<&'static str>>,
+        claim: bool,
+        order: Vec<&'static str>,
+        want: Option<&'static str>,
+    }
+    let three = vec!["start", "claim", "start"];
+    let cases = [
+        Case {
+            name: "the pid taken by another between the reads",
+            starts: vec![Some("100"), Some("200")],
+            claim: true,
+            order: three.clone(),
+            want: None,
+        },
+        Case {
+            name: "gone at the second read",
+            starts: vec![Some("100"), None],
+            claim: true,
+            order: three.clone(),
+            want: None,
+        },
+        Case {
+            name: "the same process throughout",
+            starts: vec![Some("100"), Some("100")],
+            claim: true,
+            order: three.clone(),
+            want: Some("100"),
+        },
+        Case {
+            name: "not claimed",
+            starts: vec![Some("100")],
+            claim: false,
+            order: vec!["start", "claim"],
+            want: None,
+        },
+        Case {
+            name: "gone at the first read",
+            starts: vec![None],
+            claim: true,
+            order: vec!["start"],
+            want: None,
+        },
+    ];
+    for Case {
+        name: case,
+        starts,
+        claim,
+        order,
+        want,
+    } in cases
+    {
+        let calls = RefCell::new(Vec::new());
+        let mut starts = starts.into_iter();
+        let got = world::bound_claim(
+            4242,
+            &mut |pid| {
+                assert_eq!(pid, 4242);
+                calls.borrow_mut().push("start");
+                Ok(starts.next().flatten().map(str::to_owned))
+            },
+            &mut |pid| {
+                assert_eq!(pid, 4242);
+                calls.borrow_mut().push("claim");
+                claim
+            },
+        )?;
+        assert_eq!(*calls.borrow(), order, "{case}: the read order");
+        assert_eq!(got.as_deref(), want, "{case}");
+    }
     Ok(())
 }
 
