@@ -173,13 +173,13 @@ pub(super) fn native(
     epoch: i64,
     part: &PublicPart,
     ctx: &writer::Ctx<'_>,
-) -> Result<Option<i64>, PersistError> {
+) -> Result<NativeHit, PersistError> {
     let tx = writer::begin(conn, ctx)?;
     let hit = native_in(&tx, attempt, epoch, part, ctx)?;
     if matches!(hit, NativeHit::Fresh(_)) {
         writer::commit(tx, ctx)?;
     }
-    receipt(part, hit)
+    Ok(hit)
 }
 
 /// What one public group may write: CR-028 §5.1 (l.135, l.304) "单 writer 分批（每批≤500 行/1 MiB）", counted by
@@ -198,14 +198,29 @@ pub(super) fn native_group(
     epoch: i64,
     parts: &[PublicPart],
     ctx: &writer::Ctx<'_>,
-) -> Result<Vec<Option<i64>>, PersistError> {
+) -> Result<Vec<NativeHit>, PersistError> {
     let tx = writer::begin(conn, ctx)?;
     let before = tx.total_changes();
     let meter = writer::Meter::start();
     let mut stored_now = false;
-    let mut hits = Vec::with_capacity(parts.len());
+    let mut hits: Vec<NativeHit> = Vec::with_capacity(parts.len());
     for part in parts {
         let hit = native_in(&tx, attempt, epoch, part, ctx)?;
+        // A replay may name a different block from its stored gap. The drain
+        // could not see that dependency when grouping. Roll back so it can
+        // settle the prior hit before preparing the completion again.
+        if let NativeHit::Fresh(row) = &hit
+            && part.needs_coverage()
+            && hits.iter().any(|earlier| {
+                matches!(earlier, NativeHit::Prior(prior)
+                    if prior.block_id == row.block_id
+                        && crate::kinds::ProducedEventKind::is_public_gap(&prior.kind))
+            })
+        {
+            return Err(PersistError::IntegrityViolation(
+                "public completion grouped behind a prior gap of its block".into(),
+            ));
+        }
         stored_now |= matches!(hit, NativeHit::Fresh(_));
         hits.push(hit);
         let written = meter.written();
@@ -227,22 +242,7 @@ pub(super) fn native_group(
     if stored_now {
         writer::commit(tx, ctx)?;
     }
-    parts
-        .iter()
-        .zip(hits)
-        .map(|(part, hit)| receipt(part, hit))
-        .collect()
-}
-
-// The writer's existing acknowledgement carries the seq. Publish the row only once the entire
-// transaction succeeded, before that acknowledgement, and only to this request's return slot.
-fn receipt(part: &PublicPart, hit: NativeHit) -> Result<Option<i64>, PersistError> {
-    let seq = hit.row().seq;
-    if let Some(slot) = &part.write_receipt {
-        slot.set(hit)
-            .map_err(|_| PersistError::IntegrityViolation("duplicate public receipt".into()))?;
-    }
-    Ok(Some(seq))
+    Ok(hits)
 }
 
 impl Row {

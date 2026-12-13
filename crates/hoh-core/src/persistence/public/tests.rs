@@ -23,7 +23,6 @@ fn part(id: &str, offset: u64, part: u64) -> PublicPart {
         frame_kind: None,
         count: None,
         withheld_bytes: None,
-        write_receipt: None,
         input_id: None,
     }
 }
@@ -904,7 +903,6 @@ fn message_part(id: &str, text: String) -> PublicPart {
         frame_kind: None,
         count: None,
         withheld_bytes: None,
-        write_receipt: None,
         input_id: None,
     }
 }
@@ -2881,7 +2879,6 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
 }
 
 /// REQ-011 TSA-R-101: the writer reply itself must identify the actual row.
-/// The red revision checks the reply dynamically so the seq-only writer also builds.
 #[tokio::test]
 async fn test_011_05_writer_returns_the_fresh_row_in_the_reply() -> R {
     use crate::public_output::NativeHit;
@@ -2895,10 +2892,7 @@ async fn test_011_05_writer_returns_the_fresh_row_in_the_reply() -> R {
         .committed_public_parts("a", vec![(first.native_stream, first.native_item_id, 0)])
         .await?;
     assert_eq!(rows.len(), 1);
-    let hit = (&reply as &dyn std::any::Any)
-        .downcast_ref::<NativeHit>()
-        .expect("writer returned only a sequence, not the fresh row");
-    assert_eq!(hit, &NativeHit::Fresh(rows[0].row.clone()));
+    assert_eq!(reply, NativeHit::Fresh(rows[0].row.clone()));
     Ok(())
 }
 
@@ -2916,12 +2910,9 @@ async fn test_011_05_writer_returns_prior_rows_when_the_group_stores_nothing() -
         .record_public_group("a".into(), 1, vec![b, a])
         .await?;
     assert_eq!(table_count(&path, "public_native_parts")?, 2);
-    let hits = (&reply as &dyn std::any::Any)
-        .downcast_ref::<Vec<NativeHit>>()
-        .expect("writer returned only sequences, not the prior rows");
     assert_eq!(
-        hits,
-        &[
+        reply,
+        [
             NativeHit::Prior(second.row().clone()),
             NativeHit::Prior(first.row().clone()),
         ]

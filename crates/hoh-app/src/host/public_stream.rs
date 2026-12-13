@@ -237,7 +237,8 @@ async fn drain_limited(
     max_bytes: usize,
 ) -> Result<(), &'static str> {
     // try_recv cannot put a part back. Wait here for the next group if the byte cap would
-    // be exceeded, or an earlier body or block gap must settle before deciding completion.
+    // be exceeded. Any earlier part of the same block can hit a prior gap on
+    // another stream and must settle before we decide completion.
     let mut stashed: Option<hoh_agents::public_stream::Pending> = None;
     loop {
         let first = if let Some(pending) = stashed.take() {
@@ -260,8 +261,6 @@ async fn drain_limited(
                     let before = &item.part;
                     before.native_stream == next.part.native_stream
                         && before.block_key == next.part.block_key
-                        && (before.kind == hoh_core::public_output::PublicKind::Gap
-                            || (before.is_body() && before.stream == next.part.stream))
                 }) || receiver.loss.prefix_at_risk(
                     &next.part,
                     batch.iter().filter(|p| p.part.is_body()).count(),
@@ -774,7 +773,6 @@ mod tests {
                 frame_kind: None,
                 count: None,
                 withheld_bytes: None,
-                write_receipt: None,
                 input_id: None,
             }
         }

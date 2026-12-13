@@ -700,7 +700,6 @@ impl Normalizer {
                 frame_kind: None,
                 count: None,
                 withheld_bytes: None,
-                write_receipt: None,
                 input_id: None,
             },
             markers,
@@ -1976,7 +1975,21 @@ impl Drop for Blocked {
 }
 /// One attempt's bounded proof of contiguous, committed public bytes. Least recently used first.
 #[derive(Debug, Default)]
-struct Coverage(std::collections::VecDeque<Prefix>);
+struct Coverage {
+    prefixes: std::collections::VecDeque<Prefix>,
+    // A gap can precede the first prefix and outlive any LRU entry. Never evict
+    // a gap to make room for another one: that could certify a broken block.
+    gaps: BTreeSet<BrokenBlock>,
+    gaps_overflowed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BrokenBlock {
+    // Loss and cancellation can occur before the drain knows the attempt.
+    Native(String, String),
+    // A prior hit may belong to a different block than the submitted part.
+    Stored(String),
+}
 
 #[derive(Debug)]
 struct Prefix {
@@ -2002,17 +2015,17 @@ impl Coverage {
             return None;
         }
         if let Some(at) = self
-            .0
+            .prefixes
             .iter()
             .position(|e| e.native_stream == native && e.block_key == block && e.stream == stream)
         {
-            let entry = self.0.remove(at)?;
-            self.0.push_back(entry);
+            let entry = self.prefixes.remove(at)?;
+            self.prefixes.push_back(entry);
         } else if create {
-            if self.0.len() == Self::MAX_ENTRIES {
-                self.0.pop_front();
+            if self.prefixes.len() == Self::MAX_ENTRIES {
+                self.prefixes.pop_front();
             }
-            self.0.push_back(Prefix {
+            self.prefixes.push_back(Prefix {
                 native_stream: native.into(),
                 block_key: block.into(),
                 stream: stream.into(),
@@ -2022,10 +2035,38 @@ impl Coverage {
         } else {
             return None;
         }
-        self.0.back_mut()
+        self.prefixes.back_mut()
+    }
+
+    fn remember_gap(&mut self, block: BrokenBlock) {
+        if self.gaps_overflowed {
+            return;
+        }
+        if self.gaps.len() == Self::MAX_ENTRIES {
+            self.gaps_overflowed = !self.gaps.contains(&block);
+        } else {
+            self.gaps.insert(block);
+        }
+    }
+
+    fn break_block(&mut self, native: &str, block: &str) {
+        // A longer block is already ineligible for every prefix.
+        if native.len() + block.len() <= Self::MAX_KEY {
+            self.remember_gap(BrokenBlock::Native(native.into(), block.into()));
+        }
     }
 
     fn covers(&mut self, part: &PublicPart) -> bool {
+        if self.gaps_overflowed
+            || part.native_stream.len() + part.block_key.len() + part.stream.len() > Self::MAX_KEY
+            || (!self.gaps.is_empty()
+                && self.gaps.contains(&BrokenBlock::Native(
+                    part.native_stream.clone(),
+                    part.block_key.clone(),
+                )))
+        {
+            return false;
+        }
         self.entry(&part.native_stream, &part.block_key, &part.stream, false)
             .is_some_and(|e| !e.broken && e.next == part.first_offset)
     }
@@ -2036,16 +2077,39 @@ impl Coverage {
         }
     }
 
+    fn unsettled(&mut self, item: &Queued) {
+        if item.kind == PublicKind::Gap {
+            self.break_block(&item.native_stream, &item.block_key);
+        } else if item.fact.is_none() && item.sha256.is_some() {
+            self.break_key(&item.native_stream, &item.block_key, &item.stream);
+        }
+    }
+
     fn lost(&mut self, part: &PublicPart) {
-        if part.is_body() {
+        if part.kind == PublicKind::Gap {
+            self.break_block(&part.native_stream, &part.block_key);
+        } else if part.is_body() {
             self.break_key(&part.native_stream, &part.block_key, &part.stream);
         }
     }
 
     fn committed(&mut self, attempt: &str, item: &Queued, row: &Row, prior: bool) {
-        // A prior gap can be in a different block from the part submitted now.
-        if ProducedEventKind::is_public_gap(&row.kind) {
-            for entry in &mut self.0 {
+        let gap = ProducedEventKind::is_public_gap(&row.kind);
+        if item.kind == PublicKind::Gap
+            && (!gap
+                || row.block_id
+                    != PublicPart::block_id(attempt, &item.native_stream, &item.block_key))
+        {
+            // Even if a prior row took its place, the requested gap was lost.
+            self.break_block(&item.native_stream, &item.block_key);
+        }
+        if gap {
+            if row.block_id.len() > Self::MAX_KEY {
+                self.gaps_overflowed = true;
+            } else {
+                self.remember_gap(BrokenBlock::Stored(row.block_id.clone()));
+            }
+            for entry in &mut self.prefixes {
                 if PublicPart::block_id(attempt, &entry.native_stream, &entry.block_key)
                     == row.block_id
                 {
@@ -2054,10 +2118,16 @@ impl Coverage {
             }
         }
         let Some(sha256) = &item.sha256 else { return };
+        let after_gap = !self.gaps.is_empty()
+            && row.block_id.len() <= Self::MAX_KEY
+            && self
+                .gaps
+                .contains(&BrokenBlock::Stored(row.block_id.clone()));
         let Some(entry) = self.entry(&item.native_stream, &item.block_key, &item.stream, true)
         else {
             return;
         };
+        entry.broken |= after_gap;
         if entry.broken {
             return;
         }
@@ -2209,7 +2279,7 @@ impl Loss {
     /// prefix at risk of eviction before those bodies settle, even across different blocks.
     pub fn prefix_at_risk(&self, part: &PublicPart, earlier_bodies: usize) -> bool {
         let state = self.state();
-        let entries = &state.coverage.0;
+        let entries = &state.coverage.prefixes;
         let at_risk = (entries.len() + earlier_bodies).saturating_sub(Coverage::MAX_ENTRIES);
         entries.iter().take(at_risk).any(|e| {
             e.native_stream == part.native_stream
@@ -2271,10 +2341,7 @@ impl Loss {
                     && item.native_item_id == row.native_item_id
                     && item.part == row.part
             }) else {
-                // The end fact itself still awaits the handover decision.
-                if item.fact.is_none() && item.sha256.is_some() {
-                    coverage.break_key(&item.native_stream, &item.block_key, &item.stream);
-                }
+                coverage.unsettled(item);
                 return true;
             };
             coverage.committed(attempt, item, &row.row, true);
@@ -2290,11 +2357,7 @@ impl Loss {
         let mut s = self.state();
         s.coverage.lost(part);
         if gap_recorded {
-            for entry in &mut s.coverage.0 {
-                if entry.native_stream == part.native_stream && entry.block_key == part.block_key {
-                    entry.broken = true;
-                }
-            }
+            s.coverage.break_block(&part.native_stream, &part.block_key);
             s.summary.dropped += 1;
         } else {
             s.summary.unrecorded += 1;
@@ -2363,11 +2426,11 @@ impl Loss {
         // Use only the identities of still-queued native bodies for FLAKE-25. A later
         // handover must not treat an already-downgraded, eligible fact as a new loss.
         let mut bodies = Vec::new();
-        for item in queued.iter().filter(|item| item.fact.is_none()) {
-            if item.sha256.is_some() {
-                coverage.break_key(&item.native_stream, &item.block_key, &item.stream);
+        for item in queued.iter() {
+            coverage.unsettled(item);
+            if item.fact.is_none() {
+                bodies.push((item.id, item.native_stream.clone(), item.block_key.clone()));
             }
-            bodies.push((item.id, item.native_stream.clone(), item.block_key.clone()));
         }
         let mut facts = Vec::new();
         for (id, part, downgraded) in lost_facts.iter_mut().map(|(id, p)| (*id, p, false)).chain(
@@ -2406,6 +2469,9 @@ impl Drop for Ticket<'_> {
             if let Some(at) = s.queued.iter().position(|item| item.id == self.id)
                 && let Some(item) = s.queued.remove(at)
             {
+                if item.kind == PublicKind::Gap {
+                    s.coverage.break_block(&item.native_stream, &item.block_key);
+                }
                 s.summary.unrecorded += 1;
                 s.summary.note(item.offset, item.bytes);
                 if let Some(fact) = item.fact {
