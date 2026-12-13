@@ -2356,6 +2356,221 @@ class T10S2BFix4Converters(unittest.TestCase):
             self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'), verdict)
 
 
+def fix1_logs(build, head=5):
+    """A run's two logs whose proxy log holds the attach's getRun (watermark `head`), then what `build(p)` adds (it
+    returns the connections still open at the stop)."""
+    p, d = ProxyLog(), DriverLog()
+    d.attach()
+    a = p.conn(1250 * MS)
+    r = p.request(a, '/v1/runs/r1')
+    p.response(r, 1260 * MS, body=40, watermark=head)
+    p.close(a, 1270 * MS)
+    open_conns = build(p) or ()
+    d.end_phase(max(2 * S, p.t))
+    p.end(max(p.t, d.t) + 10 * MS, open_conns=open_conns)
+    d.finish(p.t)
+    return p.lines, d.lines
+
+
+def fix1_run(build, head=5):
+    return model(*fix1_logs(build, head))
+
+
+def fix1_full_close(p, c, at):
+    """The client's full close without a half close first, as proxy.rs logs it: its end of file and its close, the
+    end of file passed on to the host, the relay's end."""
+    p.add('client_eof', at, of=c)
+    p.add('client_close', of=c)
+    p.add('host_shut', of=c)
+    p.add('relay_end', of=c)
+
+
+def fix1_page(p, at, name):
+    c = p.conn(at)
+    return c, p.request(c, f'/v1/artifacts/{name}', rng=[0, 1023])
+
+
+class T10S2BFix4Fix1Properties(unittest.TestCase):
+    """The fix-1 properties that still apply, on the derived model of P1 logs (their summary-record tests went with
+    the summary): a page in flight until its P4 end, each derived value deciding the cache verdict, the route's
+    default limit, incomplete evidence, command attempts grouped by id with names that agree, an attempt without a
+    response (R-104, R-105, R-112, R-304, R-308, Y1-Y8)."""
+
+    def test_s2b_fix4_an_abandoned_page_is_in_flight_until_its_close(self):
+        # Was test_s2b_an_abandoned_page_is_in_flight_until_its_close: two pages whose client closed at 1.5 s after
+        # their heads (no body end) and a third from 1.4 s: three in flight. Ended at their heads they would not be.
+        def abandoned(ended_at_head):
+            def build(p):
+                a, ra = fix1_page(p, 1300 * MS, 'a1')
+                b, rb = fix1_page(p, 1310 * MS, 'a2')
+                p.response(ra, 1320 * MS, status=206, media='other', body=100, end=ended_at_head)
+                p.response(rb, 1321 * MS, status=206, media='other', body=100, end=ended_at_head)
+                c, rc = fix1_page(p, 1400 * MS, 'a3')
+                p.response(rc, 1405 * MS, status=206, media='other', body=100)
+                p.close(c, 1410 * MS)
+                fix1_full_close(p, a, 1500 * MS)
+                fix1_full_close(p, b, 1500 * MS)
+            return fix1_run(build)
+        m = abandoned(False)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual([(r.ended_by, r.end) for r in m.requests if r.path in ('/v1/artifacts/a1', '/v1/artifacts/a2')],
+                         [('client_close', 1500 * MS)] * 2)
+        got = tui_path.cache_verdict(m)
+        self.assertEqual((got['status'], got['reason'], got['in_flight']), ('FAIL', 'CACHE_IN_FLIGHT', 3), got)
+        m = abandoned(True)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual(tui_path.cache_verdict(m)['status'], 'PASS', tui_path.cache_verdict(m))
+
+        # Y8: a page is in flight from its request line, not its response head: C's head (1.65 s) comes after A's end
+        # (1.6 s), its request (1.4 s) does not.
+        def build(p):
+            a, ra = fix1_page(p, 1300 * MS, 'a1')
+            pa = p.response(ra, 1301 * MS, status=206, media='other', body=100, end=False)
+            b, rb = fix1_page(p, 1310 * MS, 'a2')
+            pb = p.response(rb, 1311 * MS, status=206, media='other', body=100, end=False)
+            c, rc = fix1_page(p, 1400 * MS, 'a3')
+            p.add('body_end', 1600 * MS, of=pa, items=None, watermark=None)
+            pc = p.response(rc, 1650 * MS, status=206, media='other', body=100, end=False)
+            p.add('body_end', 1700 * MS, of=pb, items=None, watermark=None)
+            p.add('body_end', 1750 * MS, of=pc, items=None, watermark=None)
+            for x in (a, b, c):
+                p.close(x, 1760 * MS)
+        m = fix1_run(build)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual([r.start for r in m.requests if r.kind == 'body'], [1300 * MS, 1310 * MS, 1400 * MS])
+        got = tui_path.cache_verdict(m)
+        self.assertEqual((got['reason'], got['in_flight'], got['at_mono_ns']), ('CACHE_IN_FLIGHT', 3, 1400 * MS), got)
+
+    def test_s2b_fix4_each_derived_value_decides_the_cache_verdict(self):
+        # Was test_s2b_fix1_converted_facts_keep_every_value_the_judge_reads (Y1, Y2, Y5, Y6) and
+        # test_s2b_proxy_facts_feed_the_cache_clause: one changed line of the valid run, the verdict it decides.
+        proxy, driver = valid_run()
+        self.assertEqual(tui_path.cache_verdict(model(proxy, driver))['status'], 'PASS')
+        replayed = edit(edit(edit(proxy, 'request', 3, query={'after': '0'}), 'event', 0, id='2'), 'event', 1, id='3')
+        cases = {
+            'Y1 an event at or below the watermark with text': (replayed, 'INITIAL_REPLAY'),
+            'Y2 a range over 256 KiB': (edit(proxy, 'request_head', 1, range=[0, 262144]), 'CACHE_PAGE_BYTES'),
+            'Y5 items over the limit': (edit(proxy, 'body_end', 2, items=201), 'CACHE_PAGE_LIMIT'),
+            'Y6 body bytes over 256 KiB': (edit(proxy, 'body', 1, offset=300_000), 'CACHE_PAGE_BYTES'),
+        }
+        for name, (bad, reason) in cases.items():
+            with self.subTest(case=name):
+                m = model(bad, driver)
+                self.assertEqual(m.invalid, ())
+                got = tui_path.cache_verdict(m)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', reason), got)
+
+    def test_s2b_fix4_a_descriptor_page_without_limit_reads_the_route_default(self):
+        # Was test_s2b_fix1_a_descriptor_page_without_limit_reads_the_route_default (R-112: query.rs parse_limit(params,
+        # 100, 500)); a limit the host refuses (not its integer, outside 1..=500) is no page it served (R-308, R-408).
+        proxy, driver = valid_run()
+        for path in ('/v1/runs/r1/timeline', '/v1/runs/r1/events', '/v1/timeline', '/v1/project/events'):
+            for items, reason in ((100, None), (101, 'CACHE_PAGE_LIMIT')):
+                with self.subTest(path=path, items=items):
+                    bad = edit(edit(proxy, 'request', 2, path=path, query={}), 'body_end', 2, items=items)
+                    m = model(bad, driver)
+                    self.assertEqual(m.invalid, ())
+                    self.assertEqual(m.requests[2].limit, 100)
+                    got = tui_path.cache_verdict(m)
+                    self.assertEqual(got.get('reason'), reason, got)
+        for limit, word in (('abc', "host's integer"), ('0', 'outside')):
+            with self.subTest(limit=limit):
+                m = model(edit(proxy, 'request', 2, query={'limit': limit}), driver)
+                is_invalid(self, m, word)
+                self.assertEqual(tui_path.cache_verdict(m)['reason'], 'OBSERVATION_INVALID')
+
+    def test_s2b_fix4_incomplete_proxy_evidence_is_observation_invalid(self):
+        # Was test_s2b_fix1_incomplete_proxy_evidence_is_observation_invalid (R-104): three pages in flight; with the
+        # third's request line lost (and what hangs on it) its accepted bytes are claimed by no request; a failed
+        # connect is no relay observed. Either way OBSERVATION_INVALID, never a verdict on two pages.
+        def build(p):
+            conns = [fix1_page(p, (1300 + 10 * k) * MS, f'a{k}') for k in range(3)]
+            for _, r in conns:
+                p.response(r, 1400 * MS, status=206, media='other', body=100)
+            for c, _ in conns:
+                p.close(c, 1500 * MS)
+        proxy, driver = fix1_logs(build)
+        self.assertEqual(tui_path.cache_verdict(model(proxy, driver))['reason'], 'CACHE_IN_FLIGHT')
+        lost = {nth(proxy, 'request', 3)['seq']}
+        for x in proxy:
+            if x.get('of') in lost:
+                lost.add(x['seq'])
+        accept = nth(proxy, 'accept', 1)['seq']
+        cases = {
+            'the third request line lost': (drop(proxy, lambda x: x['seq'] in lost), 'R-406'),
+            'a failed connect': (insert(proxy, accept, {'kind': 'connect_failed', 'of': accept, 'why': 'refused'}),
+                                 'connect to the host failed'),
+        }
+        for name, (bad, word) in cases.items():
+            with self.subTest(case=name):
+                m = model(bad, driver)
+                is_invalid(self, m, word)
+                got = tui_path.cache_verdict(m)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+    def test_s2b_fix4_command_attempts_are_grouped_by_id_and_their_names_agree(self):
+        # Was test_s2b_command_attempts_are_grouped_by_their_id, test_s2b_fix1_retries_merge_only_when_their_names_agree
+        # (R-105, R-304) and test_s2b_fix1_an_attempt_without_a_response_has_no_response_time (Y4).
+        def post(p, at, cid, name='SendInput', answer=MS, close=2 * MS):
+            s = p.conn(at)
+            r = p.request(s, '/v1/commands', method='POST', length=180, command=(name, cid))
+            if answer is not None:
+                p.response(r, at + answer, body=2)
+                p.close(s, at + close)
+            else:
+                fix1_full_close(p, s, at + close)
+            return r
+
+        def run(extra=()):
+            p, d = ProxyLog(), DriverLog()
+            d.attach()
+            d.end_phase(2 * S)
+            post(p, 3 * S, 'c1')
+            post(p, 4 * S, 'c1')
+            post(p, 5 * S, 'c2')
+            for at, cid, name in extra:
+                post(p, at, cid, name)
+            p.end(p.t + 10 * MS)
+            d.finish(p.t)
+            return model(p.lines, d.lines)
+        facts = tui_path.command_facts(run())
+        self.assertEqual(facts['invalid'], [])
+        self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': 'c1'},
+                                             {'name': 'SendInput', 'command_id': 'c2'}])
+        self.assertEqual([a['start_mono_ns'] for a in facts['by_id']['c1']['attempts']], [3 * S, 4 * S])
+        self.assertEqual(facts['by_id']['c1']['attempts'][0]['response_mono_ns'], 3 * S + MS)
+        # R-304: a retry merges only when its name agrees: a CancelRun under c1 makes the log invalid.
+        m = run([(6 * S, 'c1', 'CancelRun')])
+        is_invalid(self, m, 'two names', 'R-304')
+        self.assertEqual(tui_path.command_facts(m)['attempts'], [])
+        self.assertEqual(tui_path.detach_verdict((m,) * 5)['reason'], 'OBSERVATION_INVALID')
+
+        # Y4: the first attempt cut (the client's full close, no response head), the retry spanning the Enter: the
+        # attempt has no response time; the sample's SendInput starts at the first attempt and is answered after the
+        # Enter; five such runs pass the detach clause.
+        def y4(k):
+            p, d = ProxyLog(), DriverLog(k=k)
+            d.attach()
+            d.end_phase(2 * S)
+            enter = ENTER
+            post(p, enter - 300 * MS, f'c{k}', answer=None, close=100 * MS)
+            post(p, enter - 100 * MS, f'c{k}', answer=300 * MS, close=350 * MS)
+            d.detach(enter)
+            p.end(enter + 600 * MS)
+            d.finish(p.t)
+            return model(p.lines, d.lines)
+        m = y4(0)
+        self.assertEqual(m.invalid, ())
+        attempts = tui_path.command_facts(m)['by_id']['c0']['attempts']
+        self.assertEqual([(a['response_mono_ns'], a['ended_by']) for a in attempts],
+                         [(None, 'client_close'), (ENTER + 200 * MS, 'body')])
+        self.assertEqual(attempts[0]['end_mono_ns'], ENTER - 200 * MS)
+        self.assertEqual(tui_path.detach_sample(m)['send_input'],
+                         {'command_id': 'c0', 'start_mono_ns': ENTER - 300 * MS, 'response_mono_ns': ENTER + 200 * MS})
+        got = tui_path.detach_verdict(tuple(y4(k) for k in range(5)))
+        self.assertEqual(got['status'], 'PASS', got)
+
+
 class FakePrivate:
     """What tui_path reads of a Private: show(), the slice's record, the runtime dir, the guardian registrations."""
 
