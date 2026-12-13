@@ -872,15 +872,34 @@ fn call_arguments(text: &str, open: usize) -> Vec<String> {
 /// in the code (whole identifiers, so `RouteReads` is not `Reads`: CR053-R-103). By name: a renamed `Reads` is not in
 /// its claim, the handle's type keeps that property (ADR-044 §13 item 6).
 fn route_problems(file: &str, source: &str) -> Vec<String> {
-    let code = call_chain::code_only(source);
+    let mut out = Vec::new();
+    for pipeline in call_chain::Pipeline::BOTH {
+        for problem in route_problems_for(file, source, pipeline) {
+            if !out.contains(&problem) {
+                out.push(problem);
+            }
+        }
+    }
+    out
+}
+
+fn route_problems_for(file: &str, source: &str, pipeline: call_chain::Pipeline) -> Vec<String> {
+    let code = pipeline.code_only(source);
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let forwarders = route_forwarders(file, &compact);
     let forwarded = |at: usize| forwarders.iter().any(|r| r.contains(&at));
-    let route_bindings: Vec<String> = bindings(&code)
-        .into_iter()
-        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
-        .map(|(name, _)| name)
-        .collect();
+    let route_bindings: Vec<String> = match pipeline {
+        call_chain::Pipeline::Main => main_baseline::bindings(&code)
+            .into_iter()
+            .filter(|(_, kinds)| kinds.contains(&main_baseline::Binding::RouteReads))
+            .map(|(name, _)| name)
+            .collect(),
+        call_chain::Pipeline::Branch => bindings(&code)
+            .into_iter()
+            .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
+            .map(|(name, _)| name)
+            .collect(),
+    };
     let mut out = Vec::new();
     let tokens = regex::Regex::new(r"\b(ReadSql|Reads|GetRunTx)\b").unwrap();
     for found in tokens.find_iter(&code) {
@@ -979,14 +998,14 @@ mod main_baseline {
     /// What a binding of a CR-044 route's source holds: a `&Connection`, or (ADR-044 D7 item 3, CR-053 §3.3) the route
     /// handle `&dyn RouteReads`, recognised by that type name as `&Connection` is by its own.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    enum Binding {
+    pub(super) enum Binding {
         Connection,
         RouteReads,
     }
 
     /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
     /// alias of a binding (the same kinds). A name bound as both kinds keeps both, and is held to what both allow.
-    fn bindings(
+    pub(super) fn bindings(
         source: &str,
     ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
         let parameters =
@@ -1194,9 +1213,16 @@ fn unregistered_in(file: &str, source: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
+    let main_route_bindings: std::collections::BTreeSet<String> = main_baseline::bindings(source)
+        .into_iter()
+        .filter(|(_, kinds)| kinds.contains(&main_baseline::Binding::RouteReads))
+        .map(|(name, _)| name)
+        .collect();
     let route_bindings: Vec<String> = bindings(source)
         .into_iter()
-        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
+        .filter(|(name, kinds)| {
+            kinds.contains(&Binding::RouteReads) && main_route_bindings.contains(name)
+        })
         .map(|(name, _)| name)
         .collect();
     let forwarders = route_forwarders(file, &compact);
@@ -2056,33 +2082,41 @@ fn cr046_501_live_path_raw_sql(source: &str) -> Vec<String> {
     )
     .unwrap();
     let direct = regex::Regex::new(r"\b(conn|tx|c)\s*\.\s*(prepare|prepare_cached|execute|execute_batch|query_row|query_map|query)\s*\(").unwrap();
-    let code = call_chain::code_only(source);
-    // Comments blanked, literal contents kept: code_only fills a comment with spaces and a
-    // literal with letters, and leaves every other byte as it is.
-    let text = String::from_utf8(
-        source
-            .bytes()
-            .zip(code.bytes())
-            .map(|(raw, blank)| if blank == b' ' { b' ' } else { raw })
-            .collect(),
-    )
-    .unwrap();
     let mut found = Vec::new();
     if let Some(prefix) = call_chain::unrecognised_literal_prefix(source) {
         found.push(format!("unrecognised literal prefix: {prefix}"));
     }
-    for name in CR046_501_LIVE_PATH {
-        let span = cr046_501_fn_span(&code, name);
-        for m in literal
-            .find_iter(&text[span.clone()])
-            .chain(direct.find_iter(&code[span.clone()]))
-        {
-            found.push(format!("{name}: {}", m.as_str()));
-        }
-        if main_baseline::forbidden_connection_method(&code[span.clone()])
-            || forbidden_connection_method(&code[span])
-        {
-            found.push(format!("{name}: a Connection method outside the allowlist"));
+    for pipeline in call_chain::Pipeline::BOTH {
+        let code = pipeline.code_only(source);
+        // Comments blanked, literal contents kept: code_only fills a comment with spaces and a
+        // literal with letters, and leaves every other byte as it is.
+        let text = String::from_utf8(
+            source
+                .bytes()
+                .zip(code.bytes())
+                .map(|(raw, blank)| if blank == b' ' { b' ' } else { raw })
+                .collect(),
+        )
+        .unwrap();
+        for name in CR046_501_LIVE_PATH {
+            let span = cr046_501_fn_span(&code, name);
+            for m in literal
+                .find_iter(&text[span.clone()])
+                .chain(direct.find_iter(&code[span.clone()]))
+            {
+                let msg = format!("{name}: {}", m.as_str());
+                if !found.contains(&msg) {
+                    found.push(msg);
+                }
+            }
+            if main_baseline::forbidden_connection_method(&code[span.clone()])
+                || forbidden_connection_method(&code[span])
+            {
+                let msg = format!("{name}: a Connection method outside the allowlist");
+                if !found.contains(&msg) {
+                    found.push(msg);
+                }
+            }
         }
     }
     found

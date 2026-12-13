@@ -179,7 +179,160 @@ fn block_end(code: &str, open: usize) -> usize {
     code.len()
 }
 
+/// DC-LOW20-GUARD r2 H1: main b0041606's text pipeline (`code_only`, `block_end`,
+/// `without_test_items`) restored byte-identical apart from `pub(super)` visibility on
+/// `without_test_items`. Every guard runs on both this baseline pipeline and the branch pipeline.
+pub(super) mod main_baseline {
+    /// Replace comment bytes and string/char literal contents with ASCII filler, keeping offsets,
+    /// so braces, calls and keywords are searched in code only. Comments become spaces, literal
+    /// contents `s` (strings) or `c` (chars); newlines stay.
+    pub(super) fn code_only(src: &str) -> String {
+        let b = src.as_bytes();
+        let mut out = b.to_vec();
+        let mut i = 0;
+        let blank = |out: &mut Vec<u8>, from: usize, to: usize, fill: u8| {
+            for byte in &mut out[from..to] {
+                if *byte != b'\n' {
+                    *byte = fill;
+                }
+            }
+        };
+        while i < b.len() {
+            let ident_before = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if b[i..].starts_with(b"//") {
+                let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
+                blank(&mut out, i, end, b' ');
+                i = end;
+            } else if b[i..].starts_with(b"/*") {
+                let end = src[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
+                blank(&mut out, i, end, b' ');
+                i = end;
+            } else if !ident_before
+                && (b[i] == b'r' || (b[i] == b'b' && b.get(i + 1) == Some(&b'r')))
+            {
+                let start = if b[i] == b'b' { i + 2 } else { i + 1 };
+                let hashes = b[start..].iter().take_while(|c| **c == b'#').count();
+                if b.get(start + hashes) == Some(&b'"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    let body = start + hashes + 1;
+                    let end = src[body..].find(&close).map_or(b.len(), |n| body + n);
+                    blank(&mut out, body, end, b's');
+                    i = end + close.len();
+                } else {
+                    i += 1;
+                }
+            } else if b[i] == b'"' {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                blank(&mut out, i + 1, j.min(b.len()), b's');
+                i = j + 1;
+            } else if b[i] == b'\'' {
+                // A char literal ('x', '\n', '\u{..}'); a lifetime has no closing quote nearby.
+                let end = if b.get(i + 1) == Some(&b'\\') {
+                    src.get(i + 3..)
+                        .and_then(|rest| rest.find('\''))
+                        .map(|n| i + 3 + n)
+                } else {
+                    src[i + 1..]
+                        .char_indices()
+                        .nth(1)
+                        .filter(|(_, c)| *c == '\'')
+                        .map(|(n, _)| i + 1 + n)
+                };
+                match end {
+                    Some(end) => {
+                        blank(&mut out, i + 1, end, b'c');
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        String::from_utf8(out).expect("ASCII filler keeps UTF-8")
+    }
+
+    fn block_end(code: &str, open: usize) -> usize {
+        let mut depth = 0usize;
+        for (at, byte) in code.as_bytes().iter().enumerate().skip(open) {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain.
+    pub(super) fn without_test_items(code: &str) -> String {
+        let mut code = code.to_owned();
+        while let Some(at) = code.find("#[cfg(test)]") {
+            let after = at + "#[cfg(test)]".len();
+            let semi = code[after..].find(';').map(|n| after + n);
+            let brace = code[after..].find('{').map(|n| after + n);
+            let end = match (semi, brace) {
+                (Some(s), Some(b)) if s < b => s + 1,
+                (_, Some(b)) => block_end(&code, b),
+                (Some(s), None) => s + 1,
+                (None, None) => code.len(),
+            };
+            // Keep byte offsets: every byte of the item becomes a space, newlines stay.
+            let filler: String = code[at..end]
+                .chars()
+                .map(|c| {
+                    if c == '\n' {
+                        "\n".to_owned()
+                    } else {
+                        " ".repeat(c.len_utf8())
+                    }
+                })
+                .collect();
+            code.replace_range(at..end, &filler);
+        }
+        code
+    }
+}
+
+/// DC-LOW20-GUARD r2 H1: the two text pipelines every guard runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pipeline {
+    Main,
+    Branch,
+}
+
+impl Pipeline {
+    pub(super) const BOTH: [Self; 2] = [Self::Main, Self::Branch];
+
+    pub(super) fn code_only(self, src: &str) -> String {
+        match self {
+            Self::Main => main_baseline::code_only(src),
+            Self::Branch => code_only(src),
+        }
+    }
+
+    pub(super) fn without_test_items(self, code: &str) -> String {
+        match self {
+            Self::Main => main_baseline::without_test_items(code),
+            Self::Branch => without_test_items(code),
+        }
+    }
+
+    pub(super) fn prod_code(self, src: &str) -> String {
+        self.without_test_items(&self.code_only(src))
+    }
+}
+
 /// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain or reference scan.
+/// DC-LOW20-GUARD r2 H2: fix-1 terminators (balanced `()` and `[]`, no angle tracking).
 pub(super) fn without_test_items(code: &str) -> String {
     let attr = regex::Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap();
     let mut code = code.to_owned();
@@ -188,45 +341,23 @@ pub(super) fn without_test_items(code: &str) -> String {
         let after = found.end();
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
-        let mut angle_depth = 0usize;
-        let mut inner_brace_depth = 0usize;
         let mut end = code.len();
-        let bytes = &code.as_bytes()[after..];
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let byte = bytes[offset];
-            if byte == b'-' && bytes.get(offset + 1) == Some(&b'>') {
-                offset += 2;
-                continue;
-            }
+        for (offset, byte) in code.as_bytes()[after..].iter().enumerate() {
             match byte {
                 b'(' => paren_depth += 1,
                 b')' => paren_depth = paren_depth.saturating_sub(1),
                 b'[' => bracket_depth += 1,
                 b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                b'<' if inner_brace_depth == 0 => angle_depth += 1,
-                b'>' if inner_brace_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
-                b';' if paren_depth == 0
-                    && bracket_depth == 0
-                    && angle_depth == 0
-                    && inner_brace_depth == 0 =>
-                {
+                b';' if paren_depth == 0 && bracket_depth == 0 => {
                     end = after + offset + 1;
                     break;
                 }
-                b'{' if paren_depth == 0
-                    && bracket_depth == 0
-                    && angle_depth == 0
-                    && inner_brace_depth == 0 =>
-                {
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
                     end = block_end(&code, after + offset);
                     break;
                 }
-                b'{' => inner_brace_depth += 1,
-                b'}' => inner_brace_depth = inner_brace_depth.saturating_sub(1),
                 _ => {}
             }
-            offset += 1;
         }
         // Keep byte offsets: every byte of the item becomes a space, newlines stay.
         let filler: String = code[at..end]
@@ -470,6 +601,10 @@ const PRELUDE: &[&str] = &[
 ];
 
 pub(super) fn tree(src: &Sources) -> R<Tree> {
+    tree_for(src, Pipeline::Branch)
+}
+
+fn tree_for(src: &Sources, pipeline: Pipeline) -> R<Tree> {
     let impl_re = regex::Regex::new(
         r"\bimpl\b(?:<[^{;]*?>)?\s+(?:[\w:<>, ']+?\s+for\s+)?([A-Z]\w*)[^{;]*\{|\btrait\s+([A-Z]\w*)[^{;]*\{",
     )?;
@@ -491,7 +626,7 @@ pub(super) fn tree(src: &Sources) -> R<Tree> {
         }
         let base = module.join("/");
         let file = path.to_string_lossy().into_owned();
-        let code = without_test_items(&code_only(raw));
+        let code = pipeline.prod_code(raw);
         let mut inline: Vec<(usize, usize, String)> = Vec::new();
         for found in mod_re.captures_iter(&code) {
             let whole = found.get(0).expect("match");
@@ -615,7 +750,7 @@ pub(super) fn tree(src: &Sources) -> R<Tree> {
         .values()
         .flat_map(|raw| {
             alias_re
-                .captures_iter(&without_test_items(&code_only(raw)))
+                .captures_iter(&pipeline.prod_code(raw))
                 .map(|c| c[1].to_owned())
                 .collect::<Vec<_>>()
         })
@@ -625,7 +760,7 @@ pub(super) fn tree(src: &Sources) -> R<Tree> {
         .values()
         .flat_map(|raw| {
             concrete_re
-                .captures_iter(&without_test_items(&code_only(raw)))
+                .captures_iter(&pipeline.prod_code(raw))
                 .map(|c| c[1].to_owned())
                 .collect::<Vec<_>>()
         })
@@ -2166,10 +2301,22 @@ fn cr046e_get_run_statement_texts_are_listed() -> R {
 /// method by path and a text-less read fail; the functions with texts are
 /// [`GET_RUN_READ_FUNCTIONS`]; and every listed text is a text of the chain.
 fn text_guard(src: &Sources, listed: &BTreeSet<String>) -> R<Vec<String>> {
-    let tree = tree(src)?;
+    let mut wrong = Vec::new();
+    for pipeline in Pipeline::BOTH {
+        for problem in text_guard_for(src, listed, pipeline)? {
+            if !wrong.contains(&problem) {
+                wrong.push(problem);
+            }
+        }
+    }
+    Ok(wrong)
+}
+
+fn text_guard_for(src: &Sources, listed: &BTreeSet<String>, pipeline: Pipeline) -> R<Vec<String>> {
+    let tree = tree_for(src, pipeline)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
     let chain = tree.chain(&start);
-    let mut wrong = global_problems(&tree, src);
+    let mut wrong = global_problems_for(&tree, src, pipeline);
     wrong.extend(tree.unresolved_uses(&chain.keys().collect()));
     let mut holders = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -2249,6 +2396,25 @@ const IMPLICIT: &[&str] = &[
 /// What no persistence source may hold, whatever the chain: a `macro_rules!` (a macro's calls are
 /// not in its caller's text), or an SQL-executing call in a trait method Rust calls implicitly.
 pub(super) fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
+    let mut out = Vec::new();
+    for pipeline in Pipeline::BOTH {
+        let items = match pipeline {
+            Pipeline::Branch => global_problems_for(tree, src, pipeline),
+            Pipeline::Main => match tree_for(src, Pipeline::Main) {
+                Ok(main_tree) => global_problems_for(&main_tree, src, Pipeline::Main),
+                Err(err) => vec![format!("main_baseline tree error: {err}")],
+            },
+        };
+        for problem in items {
+            if !out.contains(&problem) {
+                out.push(problem);
+            }
+        }
+    }
+    out
+}
+
+fn global_problems_for(tree: &Tree, src: &Sources, pipeline: Pipeline) -> Vec<String> {
     let executes = regex::Regex::new(
         r"\.\s*(?:prepare|prepare_cached|prepare_with_flags|query_row|query_one|query_row_and_then|execute|execute_batch|query_map|query_and_then)\s*\(|\bstmt\s*\(",
     )
@@ -2256,7 +2422,7 @@ pub(super) fn global_problems(tree: &Tree, src: &Sources) -> Vec<String> {
     let include = regex::Regex::new(r"\binclude\s*!").expect("include regex");
     let mut out = Vec::new();
     for (path, raw) in src {
-        let code = without_test_items(&code_only(raw));
+        let code = pipeline.prod_code(raw);
         if code.contains("macro_rules!") {
             out.push(format!("{}: a macro_rules! in persistence", path.display()));
         }
@@ -2305,7 +2471,11 @@ pub(super) fn sql_outside_persistence_in(root: &Path) -> R<Vec<String>> {
         if path.starts_with(root.join("persistence")) || path == root.join("clippy_canary.rs") {
             continue;
         }
-        if without_test_items(&code_only(&std::fs::read_to_string(&path)?)).contains("rusqlite") {
+        let raw = std::fs::read_to_string(&path)?;
+        if Pipeline::BOTH
+            .iter()
+            .any(|pipeline| pipeline.prod_code(&raw).contains("rusqlite"))
+        {
             out.push(format!("{}: rusqlite outside persistence", path.display()));
         }
     }
@@ -3141,18 +3311,25 @@ fn g6_debug_only(code: &str, at: usize) -> R<bool> {
 /// DC-TS3-G6DEBUG: the listed debug observers are allowed beside the four production sites, each
 /// only under its own `#[cfg(debug_assertions)]`, so release builds keep the four.
 fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
+    let mut problems = Vec::new();
+    for pipeline in Pipeline::BOTH {
+        for problem in connection_open_problems_for(src, pipeline)? {
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+    }
+    Ok(problems)
+}
+
+fn connection_open_problems_for(src: &Sources, pipeline: Pipeline) -> R<Vec<String>> {
     let src = g6_production_sources(src)?;
-    let parsed = tree(&src)?;
+    let parsed = tree_for(&src, pipeline)?;
     let open = regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?;
     // Each file's code as tree() read it: an item's `at` is an offset in it.
     let codes: BTreeMap<String, String> = src
         .iter()
-        .map(|(path, raw)| {
-            (
-                path.to_string_lossy().into_owned(),
-                without_test_items(&code_only(raw)),
-            )
-        })
+        .map(|(path, raw)| (path.to_string_lossy().into_owned(), pipeline.prod_code(raw)))
         .collect();
     let mut problems = Vec::new();
     let mut found = BTreeMap::new();
@@ -3188,10 +3365,7 @@ fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
     // An opening outside a function cannot hide from the all-source count.
     let total: usize = src
         .values()
-        .map(|source| {
-            open.find_iter(&without_test_items(&code_only(source)))
-                .count()
-        })
+        .map(|source| open.find_iter(&pipeline.prod_code(source)).count())
         .sum();
     if total != counted {
         problems.push("G6: Connection::open* outside a recognised function".into());
