@@ -17,54 +17,48 @@
 //! drain ends at the stop; the host's bytes meanwhile are read and dropped); the host's half close never cuts the rest
 //! of the client's upload (R-109).
 //!
-//! On SIGTERM, SIGINT, SIGHUP or its starter's end (PR_SET_PDEATHSIG, the starter checked after it is set) it stops
-//! accepting, ends its relays (each logs what was in flight), exchanges the names back when both still hold the inodes
-//! it recorded, removes its own socket, writes its final line and exits: 0 when the evidence is complete, 1 when a
-//! started request has no end record, a relay did not end within the stop bound, a connect to the host failed, an
-//! upload was not delivered, or a log line failed to be written or flushed (the final line also goes to stderr then). It never records a header's value (the token stays unread).
+//! On SIGTERM, SIGINT, SIGHUP or its starter's end (PR_SET_PDEATHSIG, the starter checked after it is set) it logs
+//! `stop`, stops accepting, ends its relays (each logs its `relay_end`), exchanges the names back when both still hold
+//! the inodes it recorded (`swap_back`), removes its own socket and exits after its `exit` line: 0 when the evidence
+//! is complete, 1 when a relay did not end within the stop bound, a connect to the host failed, an upload was not
+//! delivered (accepted bytes not all written to the host, or not all in complete requests: a request line the client
+//! cut before its CRLF, r3 E3, R-406), or a log line failed to be written or flushed (stderr names the counts then).
+//! It never records a header's value (the token stays unread).
 //!
-//! The log (`--log`, one JSON object per line, written whole) on the starter's CLOCK_MONOTONIC; `--ready` reports the
-//! clock as {boot_id, time_ns} (DC-T10S2A-CLOCKS):
-//! - `start`, when a request's line was parsed, before the bytes of that read are forwarded: conn, seq, method, path,
-//!   start_mono_ns (the read that held the request's first byte);
-//! - `request`, when its response ended or its connection closed and its upload was written to the host (a response
-//!   that ends before its upload, R-109, waits for it; the relay's end records what is left): method, path, query
-//!   (decoded, one value per key), query_repeated (each decoded key the query repeated, once, in the order it repeated:
-//!   the host refuses a repeated key, fix 2b Q5), range (`Range:
-//!   bytes=a-b` as [a, b]), command (`kind` and `command_id` of a `POST /v1/commands` body: a transport retry of one
-//!   id is recorded with that id; null values when the body does not parse), start_mono_ns, status, headers_mono_ns
-//!   (the response head forwarded whole), end_mono_ns (the body's last byte forwarded to the client, a trailer
-//!   section's end included; for a response cut short, the close; on the client's full close, the moment the proxy
-//!   saw it, r3 E3: when the client stopped, never the upload's drain after it) with ended_by (`body`, `client_close`,
-//!   `host_close`, `proxy_stop`) and body_state (`complete`; `cancelled` when the client closed first; `truncated`
-//!   when the host closed or the proxy stopped first), bytes (the body bytes written to the client so far, dechunked,
-//!   trailers not body), upload_bytes (the request's bytes the proxy accepted from the client), wire_in (those of them
-//!   written to the host, r2 E2) and upload_state (`delivered` when the whole request, head and declared body, was
-//!   written to the host; else `truncated`: the client closed before it sent it all, or the stop came first),
-//!   upload_done_mono_ns (when its last byte was written to the host, r3 E3: on a full close the drain's completion,
-//!   after the request's end; null when not delivered),
-//!   wire_out (this exchange's bytes written to the client), content_type, items (a JSON page's top-level `items` count), frames, and `invalid` (why its facts cannot
-//!   be read: an unparsed head, chunk framing (with round 1's `framing_error: true`), an SSE stream that does not
-//!   decode, an event whose data is not JSON) when any;
-//! - `sse`, per server-sent event of a text/event-stream response when the bytes that completed it were forwarded
-//!   (inside an unfinished chunk too): seq (its `id:`), data_bytes, json (its data parses as JSON: the host's events
-//!   always do, crates/hoh-app/src/host/http.rs:1912-1922), text_bytes (the string values named `text` under its
-//!   `payload`);
-//! - `stray`, host bytes forwarded with no request waiting for them (a connection whose records cannot be read);
-//! - `unattributed`, at a relay's end the client's bytes the proxy accepted that no recorded request accounts for (a
-//!   request line the client cut before its CRLF, r3 E3, R-406): their count, never the bytes; they count as an upload
-//!   not delivered;
-//! - `connection`, when a relay ended: how, when each side's end of file was read, its `sse` lines (sse_frames);
-//! - `connect_failed`, a relay whose connect to the host failed: why (`proxy_stop` or the error);
-//! - `final`: connections, relays started/joined/unjoined, requests started/ended, failed connects, uploads not
-//!   delivered, `sse` lines, log errors, the names exchanged back, `ok`.
+//! The log (`--log`; DC-T10S2B-OBS r4 P1): one JSON object per line, written whole and append-only under one lock that
+//! also stamps it, so `seq` is contiguous from 0 and `mono_ns` (the starter's CLOCK_MONOTONIC) non-decreasing; `kind`
+//! and that kind's own fields, `of` the earlier line it belongs to (a connection's `accept`, a request's `request`, a
+//! response's `response`). Byte progress is a cumulative offset; no line stores a duration, an end, a total, a count
+//! or a summary (a request's end, its upload's completion, a response's body size are derived by
+//! `tui_path.derive`). `--ready` reports the clock as {boot_id, time_ns} (DC-T10S2A-CLOCKS). The kinds:
+//! - `begin` (pid, start_time, boot_id, time_ns), first; `exit` (status), last; `stop`, `swap_back` (restored);
+//! - per connection: `accept`; `connect` or `connect_failed` (why: `proxy_stop` or the error); `client_read` (offset:
+//!   the client's bytes accepted so far) and `host_write` (offset: those written to the host so far, r2 E2);
+//!   `client_eof` (the client's half close read), `client_close` (its full close, logged when the proxy sees the
+//!   hang-up, r3 E3: when the client stopped, also while its accepted bytes still wait for room), `host_shut` (the
+//!   client's end of file passed on), `host_eof` (the host's end of file read), `client_shut` (that end passed on),
+//!   `relay_end`; `stray` (side, bytes: host bytes forwarded with no request waiting for them);
+//! - per request, when its line was parsed, before the bytes of that read are forwarded: `request` (method, path,
+//!   query decoded with one value per key, query_repeated: each decoded key the query repeated, once, in the order it
+//!   repeated: the host refuses a repeated key, fix 2b Q5); `request_head` (length: the request's bytes, head and
+//!   declared body; range: `Range: bytes=a-b` as [a, b]); `command` (name and command_id of a `POST /v1/commands`
+//!   body: a transport retry of one id is recorded with that id; an `invalid` line instead when the body has no
+//!   kind and command_id), written once the body was read to its end, whatever the response (R-410);
+//! - per response: `response` (status, media: json, sse or other) when its head was forwarded whole; `body` (offset:
+//!   the body bytes written to the client so far, dechunked, trailers not body); `event` (id, data_bytes, json: its
+//!   data parses as JSON, the host's events always do, crates/hoh-app/src/host/http.rs:1912-1922; text_bytes: the
+//!   string values named `text` under its `payload`) per server-sent event when the bytes that completed it were
+//!   forwarded, inside an unfinished chunk too; `body_end` (items: a JSON page's top-level `items` count; watermark:
+//!   a getRun's) when the body's last byte, a trailer section's end included, was forwarded;
+//! - `invalid` (why) of the connection, request or response whose facts cannot be read: an unparsed head, chunk
+//!   framing, an SSE stream that does not decode, an event whose data is not JSON.
 //!
 //! Pipelined responses (R-110): each response consumes exactly its framed bytes and the rest of a read starts the next
 //! one; the TUI itself sends `Connection: close` on every request (crates/hoh-client/src/client.rs:101-111).
 
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io::{BufWriter, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -187,22 +181,44 @@ impl Drop for Swap {
     }
 }
 
-/// The log: one JSON object per line, each line written whole and flushed; a failed write or flush is counted.
+/// The log (DC-T10S2B-OBS r4 P1): one JSON object per line, each written whole and flushed under one lock, which also
+/// numbers it (`seq`, from 0 without a gap) and stamps it (`mono_ns`, CLOCK_MONOTONIC read under the lock, so the
+/// stamps never decrease along the log); a failed write or flush is counted.
 #[derive(Debug, Clone)]
 struct Log {
-    out: Arc<Mutex<BufWriter<std::fs::File>>>,
+    out: Arc<Mutex<Writer>>,
     errors: Arc<AtomicU64>,
 }
 
+#[derive(Debug)]
+struct Writer {
+    file: BufWriter<std::fs::File>,
+    seq: u64,
+}
+
 impl Log {
-    fn line(&self, value: &Value) {
-        let mut out = self
+    /// Append one observation of `kind` (its own `fields`, an object) that belongs to line `of`; its seq.
+    fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> u64 {
+        let mut w = self
             .out
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if writeln!(out, "{value}").is_err() || out.flush().is_err() {
+        let seq = w.seq;
+        w.seq += 1;
+        let mut line = serde_json::Map::new();
+        line.insert("seq".into(), json!(seq));
+        line.insert("mono_ns".into(), json!(parts::mono_ns()));
+        line.insert("kind".into(), json!(kind));
+        if let Some(of) = of {
+            line.insert("of".into(), json!(of));
+        }
+        if let Value::Object(fields) = fields {
+            line.extend(fields);
+        }
+        if writeln!(w.file, "{}", Value::Object(line)).is_err() || w.file.flush().is_err() {
             self.errors.fetch_add(1, Ordering::SeqCst);
         }
+        seq
     }
 
     fn errors(&self) -> u64 {
@@ -210,14 +226,11 @@ impl Log {
     }
 }
 
-/// What every relay adds to: the requests started and ended, failed connects, uploads not delivered, `sse` lines.
+/// What the exit status is decided from (never logged: the log holds observations only).
 #[derive(Debug, Default)]
 struct Counts {
-    started: AtomicU64,
-    ended: AtomicU64,
     connect_failed: AtomicU64,
     uploads_truncated: AtomicU64,
-    sse_frames: AtomicU64,
 }
 
 /// `proxy --project P --log L --ready F --parent PID`.
@@ -239,26 +252,36 @@ pub fn run(argv: &[String]) -> R<i32> {
     }
     let project = PathBuf::from(opts.get("project")?);
     let log = Log {
-        out: Arc::new(Mutex::new(BufWriter::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(opts.get("log")?)?,
-        ))),
+        out: Arc::new(Mutex::new(Writer {
+            file: BufWriter::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(opts.get("log")?)?,
+            ),
+            seq: 0,
+        })),
         errors: Arc::new(AtomicU64::new(0)),
     };
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
+    let me = identity(std::process::id())?;
+    let clock = clock()?;
+    log.line(
+        "begin",
+        None,
+        json!({"pid": me["pid"], "start_time": me["start_time"], "boot_id": clock["boot_id"],
+               "time_ns": clock["time_ns"]}),
+    );
     write_json(
         Path::new(opts.get("ready")?),
-        &json!({"process": identity(std::process::id())?, "clock": clock()?, "started_mono_ns": parts::mono_ns(),
+        &json!({"process": me, "clock": clock, "started_mono_ns": parts::mono_ns(),
                 "socket": swap.host, "upstream": swap.side, "ours": [swap.ours.0, swap.ours.1],
                 "theirs": [swap.theirs.0, swap.theirs.1]}),
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(Counts::default());
     let mut relays = Vec::new();
-    let mut conn = 0u64;
     while !term.load(Ordering::SeqCst) {
         let mut fds = [rustix::event::PollFd::new(
             &listener,
@@ -271,7 +294,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
         match listener.accept() {
             Ok((client, _)) => {
-                conn += 1;
+                let conn = log.line("accept", None, json!({}));
                 let relay = Relay {
                     conn,
                     log: log.clone(),
@@ -279,9 +302,6 @@ pub fn run(argv: &[String]) -> R<i32> {
                     counts: Arc::clone(&counts),
                     read: Cell::new(0),
                     written: Cell::new(0),
-                    late: RefCell::new(Vec::new()),
-                    commands: RefCell::new(BTreeMap::new()),
-                    sse: Cell::new(0),
                 };
                 let upstream = swap.side.clone();
                 relays.push(std::thread::spawn(move || relay.run(client, &upstream)));
@@ -290,61 +310,53 @@ pub fn run(argv: &[String]) -> R<i32> {
             Err(e) => return Err(e.into()),
         }
     }
+    // The stop is logged before the relays can see it: a relay's end after this line ended by the stop.
+    log.line("stop", None, json!({}));
     stop.store(true, Ordering::SeqCst);
     drop(listener);
     let end = parts::mono_ns() + STOP_BOUND_NS;
-    let (mut joined, mut unjoined) = (0u64, 0u64);
+    let mut unjoined = 0u64;
     for relay in relays {
         while !relay.is_finished() && parts::mono_ns() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        if relay.is_finished() && relay.join().is_ok() {
-            joined += 1;
-        } else {
+        if !(relay.is_finished() && relay.join().is_ok()) {
             unjoined += 1;
         }
     }
     let restored = swap.restore();
-    let started = counts.started.load(Ordering::SeqCst);
-    let ended = counts.ended.load(Ordering::SeqCst);
+    log.line(
+        "swap_back",
+        None,
+        json!({"restored": restored["restored"] == true}),
+    );
     let connect_failed = counts.connect_failed.load(Ordering::SeqCst);
     let truncated = counts.uploads_truncated.load(Ordering::SeqCst);
-    let errors_before = log.errors();
-    let ok = unjoined == 0
-        && started == ended
-        && connect_failed == 0
-        && truncated == 0
-        && errors_before == 0;
-    let summary = json!({"type": "final", "connections": conn, "relays_started": conn, "relays_joined": joined,
-                         "unjoined_relays": unjoined, "requests_started": started, "requests_ended": ended,
-                         "requests": ended, "connect_failed": connect_failed, "uploads_truncated": truncated,
-                         "sse_frames": counts.sse_frames.load(Ordering::SeqCst), "log_errors": errors_before,
-                         "swap": restored, "ok": ok, "mono_ns": parts::mono_ns()});
-    log.line(&summary);
+    let ok = unjoined == 0 && connect_failed == 0 && truncated == 0 && log.errors() == 0;
+    let status = i32::from(!ok);
+    log.line("exit", None, json!({"status": status}));
     if ok && log.errors() == 0 {
         return Ok(0);
     }
-    eprintln!("m4_measure proxy: incomplete evidence: {summary}");
+    eprintln!(
+        "m4_measure proxy: incomplete evidence: unjoined relays {unjoined}, failed connects {connect_failed}, \
+         uploads not delivered {truncated}, log errors {}, names {restored}",
+        log.errors()
+    );
     Ok(1)
 }
 
 // ---- one connection ------------------------------------------------------------------------------------------------
 
 struct Relay {
+    /// The seq of its `accept` line: the connection's name in the log.
     conn: u64,
     log: Log,
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
-    /// The client's bytes read (accepted) and written to the host so far (r2 E2).
+    /// The client's bytes read (accepted) and written to the host so far (r2 E2): the offsets of the progress lines.
     read: Cell<u64>,
     written: Cell<u64>,
-    /// Ended exchanges whose upload is not written yet (the host may answer before it read the whole upload, R-109).
-    late: RefCell<Vec<Exchange>>,
-    /// Each command's (name, id) by its request's seq, once its body was read to its end (r3 E3, R-410: whenever the
-    /// response ended).
-    commands: RefCell<BTreeMap<u64, Value>>,
-    /// The `sse` lines this connection logged.
-    sse: Cell<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,34 +367,27 @@ enum Framing {
     Chunked,
 }
 
-/// One request and its response as they pass; the request is `up_start..declared_end` of the client's stream (its head
-/// and its declared body; u64::MAX for a head never completed).
+/// One request and its response as they pass: its `request` line's seq, its `response` line's once the head was
+/// forwarded, whether it is a HEAD request.
 #[derive(Debug, Default)]
 struct Exchange {
-    record: serde_json::Map<String, Value>,
-    up_start: u64,
-    declared_end: u64,
-    /// When the proxy wrote the request's last byte to the host (r3 E3).
-    upload_done: Option<i64>,
+    request: u64,
+    response: Option<u64>,
+    head_only: bool,
 }
 
 /// The client's bytes cut into requests (Content-Length bodies).
 #[derive(Debug, Default)]
 struct Requests {
     head: Vec<u8>,
-    start: i64,
-    /// The client's bytes fed so far, and the offset of the current head's first byte.
-    fed: u64,
-    head_start: u64,
-    /// The current request's line was parsed (its `start` line written).
-    line: Option<serde_json::Map<String, Value>>,
+    /// The current request's line was parsed: its `request` line's seq and method.
+    line: Option<(u64, String, bool)>,
     body_left: usize,
-    seq: u64,
     /// The command body being read and its request's seq (r3 E3, R-410: read to its end whatever the response did).
     body: Vec<u8>,
     body_of: Option<u64>,
-    /// Bytes no longer parsed (an unparsed head): why.
-    invalid: Option<String>,
+    /// Bytes no longer parsed (an unparsed head).
+    invalid: bool,
 }
 
 /// HTTP/1.1 chunked transfer decoding, incremental: every data byte is delivered as it is fed, a trailer section is
@@ -486,9 +491,8 @@ struct Response {
     sse: Option<SseParser>,
     keep: bool,
     kept: Vec<u8>,
+    /// The body bytes forwarded so far (dechunked): the `body` lines' offset.
     bytes: usize,
-    frames: u64,
-    wire: usize,
     /// The framing could not be read: the rest of the connection's bytes are not parsed.
     broken: bool,
 }
@@ -572,152 +576,148 @@ fn target(target: &str) -> (String, serde_json::Map<String, Value>, Vec<String>)
 }
 
 impl Requests {
-    /// Client bytes read at `at`, before they are forwarded: a request's line writes its `start` line; a complete head
-    /// opens its exchange in `pending`; a command's body is read here to its end, whenever its response ended (r3 E3,
-    /// R-410), and its (name, id) kept for its record.
-    fn feed(&mut self, relay: &Relay, mut input: &[u8], at: i64, pending: &mut VecDeque<Exchange>) {
-        while !input.is_empty() && self.invalid.is_none() {
+    /// Client bytes read, before they are forwarded: a request's line writes its `request` line (its start); a
+    /// complete head its `request_head` (the request's length: head and declared body) and opens its exchange in
+    /// `pending`; a command's body is read here to its end, whenever its response ended (r3 E3, R-410), and its
+    /// `command` line written.
+    fn feed(&mut self, relay: &Relay, mut input: &[u8], pending: &mut VecDeque<Exchange>) {
+        while !input.is_empty() && !self.invalid {
             if self.body_left > 0 {
                 let take = self.body_left.min(input.len());
                 if self.body_of.is_some() {
                     let room = KEEP_BODY.saturating_sub(self.body.len());
                     self.body.extend_from_slice(&input[..take.min(room)]);
-                    if take == self.body_left {
-                        self.command(relay);
-                    }
                 }
                 self.body_left -= take;
-                self.fed += take as u64;
                 input = &input[take..];
+                if self.body_left == 0 {
+                    self.command(relay);
+                }
                 continue;
-            }
-            if self.head.is_empty() {
-                // The read that holds a request's first byte: its start.
-                self.start = at;
-                self.head_start = self.fed;
             }
             let before = self.head.len();
             self.head.extend_from_slice(input);
             if self.line.is_none()
                 && let Some(end) = self.head.windows(2).position(|w| w == b"\r\n")
             {
-                self.seq += 1;
                 let line = String::from_utf8_lossy(&self.head[..end]).into_owned();
                 let mut words = line.split(' ');
                 let method = words.next().unwrap_or("").to_owned();
                 let (path, query, repeated) = target(words.next().unwrap_or(""));
-                let mut record = serde_json::Map::new();
-                record.insert("type".into(), json!("request"));
-                record.insert("conn".into(), json!(relay.conn));
-                record.insert("seq".into(), json!(self.seq));
-                record.insert("method".into(), json!(method));
-                record.insert("path".into(), json!(path));
-                record.insert("query".into(), Value::Object(query));
-                record.insert("query_repeated".into(), json!(repeated));
-                record.insert("start_mono_ns".into(), json!(self.start));
-                relay.counts.started.fetch_add(1, Ordering::SeqCst);
-                relay.log.line(
-                    &json!({"type": "start", "conn": relay.conn, "seq": self.seq,
-                                       "method": method, "path": path, "start_mono_ns": self.start,
-                                       "mono_ns": parts::mono_ns()}),
+                let seq = relay.log.line(
+                    "request",
+                    Some(relay.conn),
+                    json!({"method": method, "path": path, "query": query, "query_repeated": repeated}),
                 );
-                self.line = Some(record);
+                let command = method == "POST" && path == "/v1/commands";
+                self.line = Some((seq, method, command));
             }
             let mut headers = [httparse::EMPTY_HEADER; 64];
             let mut request = httparse::Request::new(&mut headers);
             let len = match request.parse(&self.head) {
                 Ok(httparse::Status::Complete(len)) => len,
-                Ok(httparse::Status::Partial) => {
-                    self.fed += input.len() as u64;
-                    return;
-                }
+                Ok(httparse::Status::Partial) => return,
                 Err(e) => {
-                    self.invalid = Some(format!("request head: {e}"));
+                    let of = self.line.as_ref().map_or(relay.conn, |l| l.0);
+                    relay.log.line(
+                        "invalid",
+                        Some(of),
+                        json!({"why": format!("request head: {e}")}),
+                    );
+                    self.invalid = true;
                     return;
                 }
             };
             let length: usize = header(request.headers, "content-length")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0);
-            let mut exchange = Exchange::default();
-            let mut record = self.line.take().unwrap_or_default();
-            record.insert(
-                "range".into(),
-                header(request.headers, "range").map_or(Value::Null, range),
+            let range = header(request.headers, "range").map(range);
+            let Some((seq, method, command)) = self.line.take() else {
+                // A head whose line has no CRLF cannot parse complete.
+                self.invalid = true;
+                return;
+            };
+            let (range, bad_range) = match range {
+                Some(r) if r.is_array() => (r, false),
+                Some(_) => (Value::Null, true),
+                None => (Value::Null, false),
+            };
+            relay.log.line(
+                "request_head",
+                Some(seq),
+                json!({"length": len + length, "range": range}),
             );
-            record.insert("command".into(), Value::Null);
-            let is_command = record.get("method").and_then(Value::as_str) == Some("POST")
-                && record.get("path").and_then(Value::as_str) == Some("/v1/commands");
-            exchange.record = record;
+            if bad_range {
+                relay.log.line(
+                    "invalid",
+                    Some(seq),
+                    json!({"why": "a Range that is not bytes=first-last"}),
+                );
+            }
             let used = (len - before).min(input.len());
             input = &input[used..];
-            self.fed += used as u64;
-            exchange.up_start = self.head_start;
-            exchange.declared_end = self.head_start + (len + length) as u64;
             self.head.clear();
             self.body_left = length;
             self.body.clear();
-            self.body_of = is_command.then_some(self.seq);
-            if is_command && length == 0 {
+            self.body_of = command.then_some(seq);
+            if command && length == 0 {
                 self.command(relay);
             }
-            pending.push_back(exchange);
+            pending.push_back(Exchange {
+                request: seq,
+                response: None,
+                head_only: method == "HEAD",
+            });
         }
     }
 
-    /// The command body read to its end: its kind and id, as the request carried them (null values when it does not
-    /// parse: tui_path makes such an attempt OBSERVATION_INVALID), kept for its request's record.
+    /// The command body read to its end: its `command` line (kind and id as the request carried them), or `invalid`
+    /// when it does not parse.
     fn command(&mut self, relay: &Relay) {
         let Some(seq) = self.body_of.take() else {
             return;
         };
         let body: Value = serde_json::from_slice(&self.body).unwrap_or(Value::Null);
-        relay.commands.borrow_mut().insert(
-            seq,
-            json!({"name": body.get("kind").cloned().unwrap_or(Value::Null),
-                   "command_id": body.get("command_id").cloned().unwrap_or(Value::Null)}),
-        );
+        match (
+            body.get("kind").and_then(Value::as_str),
+            body.get("command_id").and_then(Value::as_str),
+        ) {
+            (Some(name), Some(id)) if !name.is_empty() && !id.is_empty() => {
+                relay.log.line(
+                    "command",
+                    Some(seq),
+                    json!({"name": name, "command_id": id}),
+                );
+            }
+            _ => {
+                relay.log.line(
+                    "invalid",
+                    Some(seq),
+                    json!({"why": "a command body without its kind and command_id"}),
+                );
+            }
+        }
         self.body.clear();
     }
 
-    /// A request whose line was parsed but whose head never completed: its exchange, to be ended with the connection.
-    fn unfinished(&mut self) -> Option<Exchange> {
-        let mut record = self.line.take()?;
-        record.insert("range".into(), Value::Null);
-        record.insert("command".into(), Value::Null);
-        record.insert("head_incomplete".into(), json!(true));
-        Some(Exchange {
-            record,
-            up_start: self.head_start,
-            declared_end: u64::MAX,
-            upload_done: None,
-        })
-    }
-
-    /// The client's bytes accepted after the last request this relay can record and before any request line (r3 E3,
-    /// R-406: a line cut before its CRLF): no record accounts for them.
-    fn unattributed(&self) -> usize {
-        if self.line.is_none() && self.invalid.is_none() {
-            self.head.len()
-        } else {
-            0
-        }
+    /// Every accepted byte belongs to a complete request (no partial line or head, no body still due, nothing
+    /// unparsed): else an upload not delivered (r3 E3, R-406).
+    fn complete(&self) -> bool {
+        self.head.is_empty() && self.line.is_none() && self.body_left == 0 && !self.invalid
     }
 }
 
 impl Response {
-    /// Host bytes forwarded to the client at `at`: Ok((consumed, ended)); bytes after the response's end are left for
-    /// the next one (pipelining). An interim 1xx head (101 aside) is skipped.
-    fn feed(&mut self, ex: &mut Exchange, relay: &Relay, input: &[u8], at: i64) -> (usize, bool) {
+    /// Host bytes forwarded to the client: (consumed, ended); bytes after the response's end are left for the next
+    /// one (pipelining). An interim 1xx head (101 aside) is skipped.
+    fn feed(&mut self, ex: &mut Exchange, relay: &Relay, input: &[u8]) -> (usize, bool) {
         let mut used = 0;
         loop {
             if self.broken {
-                self.wire += input.len() - used;
                 return (input.len(), false);
             }
-            if self.framing.is_some() {
-                let (n, ended) = self.body(ex, relay, &input[used..], at);
-                self.wire += n;
+            if let Some(resp) = ex.response {
+                let (n, ended) = self.body(resp, relay, &input[used..]);
                 return (used + n, ended);
             }
             let before = self.head.len();
@@ -726,30 +726,26 @@ impl Response {
             let mut response = httparse::Response::new(&mut headers);
             let len = match response.parse(&self.head) {
                 Ok(httparse::Status::Complete(len)) => len,
-                Ok(httparse::Status::Partial) => {
-                    self.wire += input.len() - used;
-                    return (input.len(), false);
-                }
+                Ok(httparse::Status::Partial) => return (input.len(), false),
                 Err(e) => {
-                    invalid(ex, format!("response head: {e}"));
+                    relay.log.line(
+                        "invalid",
+                        Some(ex.request),
+                        json!({"why": format!("response head: {e}")}),
+                    );
                     self.broken = true;
                     continue;
                 }
             };
-            let head_bytes = len - before;
-            used += head_bytes;
-            self.wire += head_bytes;
+            used += len - before;
             let status = response.code.unwrap_or(0);
             if (100..200).contains(&status) && status != 101 {
                 // An interim response: the final head follows.
                 self.head.clear();
                 continue;
             }
-            let content_type = header(response.headers, "content-type")
-                .unwrap_or("")
-                .to_owned();
-            let head_only = ex.record.get("method").and_then(Value::as_str) == Some("HEAD");
-            let framing = if head_only || status == 204 || status == 304 {
+            let content_type = header(response.headers, "content-type").unwrap_or("");
+            let framing = if ex.head_only || status == 204 || status == 304 {
                 Framing::Empty
             } else if header(response.headers, "transfer-encoding")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -762,13 +758,20 @@ impl Response {
             } else {
                 Framing::Close
             };
-            ex.record.insert("status".into(), json!(status));
-            ex.record.insert("headers_mono_ns".into(), json!(at));
-            ex.record.insert("content_type".into(), json!(content_type));
-            if content_type.starts_with("text/event-stream") {
+            let media = if content_type.starts_with("text/event-stream") {
                 self.sse = Some(SseParser::default());
-            }
-            self.keep = content_type.starts_with("application/json");
+                "sse"
+            } else if content_type.starts_with("application/json") {
+                self.keep = true;
+                "json"
+            } else {
+                "other"
+            };
+            ex.response = Some(relay.log.line(
+                "response",
+                Some(ex.request),
+                json!({"status": status, "media": media}),
+            ));
             self.framing = Some(framing);
             self.head.clear();
             if let Framing::Length(n) = framing {
@@ -780,8 +783,9 @@ impl Response {
         }
     }
 
-    /// Body bytes: Ok((consumed, ended)); the decoded bytes are counted as forwarded.
-    fn body(&mut self, ex: &mut Exchange, relay: &Relay, input: &[u8], at: i64) -> (usize, bool) {
+    /// Body bytes forwarded: (consumed, ended). The decoded bytes advance the `body` line's offset; each SSE event
+    /// they complete is an `event` line after it.
+    fn body(&mut self, resp: u64, relay: &Relay, input: &[u8]) -> (usize, bool) {
         let mut decoded = Vec::new();
         let (used, ended) = match self.framing {
             Some(Framing::Length(_)) => {
@@ -793,9 +797,11 @@ impl Response {
             Some(Framing::Chunked) => match self.chunked.feed(input, &mut decoded) {
                 Ok(n) => (n, self.chunked.done()),
                 Err(e) => {
-                    invalid(ex, format!("chunk framing: {e}"));
-                    // R-310: round 1's flag, beside `invalid`.
-                    ex.record.insert("framing_error".into(), json!(true));
+                    relay.log.line(
+                        "invalid",
+                        Some(resp),
+                        json!({"why": format!("chunk framing: {e}")}),
+                    );
                     self.broken = true;
                     (input.len(), false)
                 }
@@ -806,7 +812,12 @@ impl Response {
             }
             Some(Framing::Empty) | None => (0, true),
         };
-        self.bytes += decoded.len();
+        if !decoded.is_empty() {
+            self.bytes += decoded.len();
+            relay
+                .log
+                .line("body", Some(resp), json!({"offset": self.bytes}));
+        }
         if self.keep && self.kept.len() < KEEP_BODY {
             let room = KEEP_BODY - self.kept.len();
             self.kept
@@ -816,24 +827,21 @@ impl Response {
             match sse.feed(&decoded) {
                 Ok(frames) => {
                     for frame in frames {
-                        self.frames += 1;
-                        // R-313: an event whose data is not JSON makes its request's facts unreadable (never zero
-                        // text).
                         let event = serde_json::from_str::<Value>(&frame.data);
-                        if event.is_err() {
-                            invalid(ex, "event stream: an event's data is not JSON".to_owned());
-                        }
-                        relay.sse.set(relay.sse.get() + 1);
-                        relay.counts.sse_frames.fetch_add(1, Ordering::SeqCst);
-                        relay.log.line(&json!({"type": "sse", "conn": relay.conn,
-                                         "seq": frame.id.as_deref().and_then(|i| i.parse::<u64>().ok()),
-                                         "id": frame.id, "mono_ns": at, "data_bytes": frame.data.len(),
-                                         "json": event.is_ok(),
-                                         "text_bytes": event.as_ref().map_or(0, text_bytes)}));
+                        relay.log.line(
+                            "event",
+                            Some(resp),
+                            json!({"id": frame.id, "data_bytes": frame.data.len(), "json": event.is_ok(),
+                                   "text_bytes": event.as_ref().map_or(0, text_bytes)}),
+                        );
                     }
                 }
                 Err(e) => {
-                    invalid(ex, format!("event stream: {e}"));
+                    relay.log.line(
+                        "invalid",
+                        Some(resp),
+                        json!({"why": format!("event stream: {e}")}),
+                    );
                     self.sse = None;
                 }
             }
@@ -841,55 +849,33 @@ impl Response {
         (used, ended)
     }
 
-    /// Complete the record: the end, how it ended, the body's state, the counts.
-    fn close(&self, ex: &mut Exchange, end: i64, ended_by: &str) {
-        let items = if self.keep {
-            serde_json::from_slice::<Value>(&self.kept)
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).map(Vec::len))
-        } else {
-            None
-        };
-        let state = match ended_by {
-            "body" => "complete",
-            "client_close" => "cancelled",
-            _ => "truncated",
-        };
-        let r = &mut ex.record;
-        r.insert("end_mono_ns".into(), json!(end));
-        r.insert("ended_by".into(), json!(ended_by));
-        r.insert("body_state".into(), json!(state));
-        r.insert("bytes".into(), json!(self.bytes));
-        r.insert("wire_out".into(), json!(self.wire));
-        r.insert("frames".into(), json!(self.frames));
-        r.insert("items".into(), json!(items));
-        r.insert("trailers".into(), json!(self.chunked.trailers));
-        r.entry("status").or_insert(Value::Null);
-        r.entry("headers_mono_ns").or_insert(Value::Null);
-        r.entry("content_type").or_insert(Value::Null);
+    /// The body's end: its `body_end` line, with a JSON page's top-level `items` count and `watermark` (getRun's).
+    fn end(&self, resp: u64, relay: &Relay) {
+        let page = self
+            .keep
+            .then(|| serde_json::from_slice::<Value>(&self.kept).ok())
+            .flatten();
+        let items = page
+            .as_ref()
+            .and_then(|v| v.get("items").and_then(Value::as_array).map(Vec::len));
+        let watermark = page
+            .as_ref()
+            .and_then(|v| v.get("watermark").and_then(Value::as_i64))
+            .filter(|w| *w >= 0);
+        relay.log.line(
+            "body_end",
+            Some(resp),
+            json!({"items": items, "watermark": watermark}),
+        );
     }
-}
-
-/// An in-flight exchange's end at the connection's end: never before its own start or response head (a request read
-/// after the client's close was seen starts after it).
-fn not_before(ex: &Exchange, end: i64) -> i64 {
-    ["start_mono_ns", "headers_mono_ns"]
-        .iter()
-        .filter_map(|k| ex.record.get(*k).and_then(Value::as_i64))
-        .fold(end, i64::max)
-}
-
-/// An exchange whose facts cannot be read, and why (the first reason kept).
-fn invalid(ex: &mut Exchange, why: String) {
-    ex.record.entry("invalid").or_insert(json!(why));
 }
 
 /// One direction's bytes read and not yet written.
 #[derive(Debug, Default)]
 struct Pipe {
     pending: Vec<u8>,
-    /// End of file read from the source (its half close or full close), when.
-    eof: Option<i64>,
+    /// End of file read from the source (its half close or full close).
+    eof: bool,
     /// The destination's write side was shut after the source's end of file was passed on.
     shut: bool,
 }
@@ -954,64 +940,36 @@ impl Relay {
             Ok(host) => host,
             Err(why) => {
                 self.counts.connect_failed.fetch_add(1, Ordering::SeqCst);
-                self.log.line(
-                    &json!({"type": "connect_failed", "conn": self.conn, "why": why,
-                                      "mono_ns": parts::mono_ns()}),
-                );
+                self.log
+                    .line("connect_failed", Some(self.conn), json!({"why": why}));
+                self.log.line("relay_end", Some(self.conn), json!({}));
                 return;
             }
         };
+        self.log.line("connect", Some(self.conn), json!({}));
         let mut requests = Requests::default();
         let mut pending: VecDeque<Exchange> = VecDeque::new();
         let mut response = Response::default();
-        let (ended_by, closed) = match (client.set_nonblocking(true), host.set_nonblocking(true)) {
-            (Ok(()), Ok(())) => {
-                self.relay(&client, &host, &mut requests, &mut pending, &mut response)
-            }
-            _ => ("proxy_stop", None),
-        };
-        // Both sides ended without completing a response: the host closed first.
-        let ended_by = if ended_by == "ended" {
-            "host_close"
-        } else {
-            ended_by
-        };
-        // What is still in flight ends at the close: on the client's full close when the proxy saw it (r3 E3, R-403:
-        // when the client stopped, not when the upload it handed over was drained to the host).
-        let now = parts::mono_ns();
-        let end = match (ended_by, closed) {
-            ("client_close", Some(at)) => at,
-            _ => now,
-        };
-        // Accepted bytes no record accounts for (r3 E3, R-406): counted, the upload not delivered.
-        let lost = requests.unattributed();
-        if lost > 0 {
+        if let (Ok(()), Ok(())) = (client.set_nonblocking(true), host.set_nonblocking(true)) {
+            self.relay(&client, &host, &mut requests, &mut pending, &mut response);
+        }
+        // Accepted bytes not all written to the host, or not all in complete requests (r3 E3, R-406): an upload not
+        // delivered.
+        if self.written.get() != self.read.get() || !requests.complete() {
             self.counts.uploads_truncated.fetch_add(1, Ordering::SeqCst);
-            self.log.line(
-                &json!({"type": "unattributed", "conn": self.conn, "bytes": lost, "mono_ns": now}),
-            );
         }
-        if let Some(mut ex) = pending.pop_front() {
-            let end = not_before(&ex, end);
-            response.close(&mut ex, end, ended_by);
-            self.done(ex);
-        }
-        for mut ex in pending.into_iter().chain(requests.unfinished()) {
-            let end = not_before(&ex, end);
-            Response::default().close(&mut ex, end, ended_by);
-            self.done(ex);
-        }
-        self.flush_late(true);
-        if let Some(why) = requests.invalid {
-            self.log.line(
-                &json!({"type": "stray", "conn": self.conn, "side": "client", "why": why,
-                                  "mono_ns": now}),
-            );
+        self.log.line("relay_end", Some(self.conn), json!({}));
+    }
+
+    /// The client's full close (r3 E3), logged once when the proxy sees it.
+    fn closed(&self, closed: &mut bool) {
+        if !*closed {
+            *closed = true;
+            self.log.line("client_close", Some(self.conn), json!({}));
         }
     }
 
-    /// Relay until both sides ended, the client closed, the host closed under an upload, or the stop; how it ended and
-    /// when the proxy saw the client's full close (r3 E3), if it did.
+    /// Relay until both sides ended, the client closed and its upload was written, the host failed, or the stop.
     fn relay(
         &self,
         client: &UnixStream,
@@ -1019,36 +977,33 @@ impl Relay {
         requests: &mut Requests,
         pending: &mut VecDeque<Exchange>,
         response: &mut Response,
-    ) -> (&'static str, Option<i64>) {
+    ) {
         use rustix::event::PollFlags as P;
         let mut up = Pipe::default();
         let mut down = Pipe::default();
         let mut buf = vec![0u8; 1 << 16];
         // The client's full close (r2 E2): from then on the upload it handed over is drained to the host, the host's
-        // bytes read and dropped; the relay ends once the upload is written (or at the stop). `closed`: when the proxy
-        // saw the close (r3 E3), also while the upload it handed over still waits in the socket.
+        // bytes read and dropped; the relay ends once the upload is written (or at the stop). `closed`: the proxy saw
+        // the close (its `client_close` line, r3 E3), also while the upload it handed over still waits in the socket.
         let mut client_gone = false;
-        let mut closed: Option<i64> = None;
-        let ended_by = loop {
-            if self.stop.load(Ordering::SeqCst) {
-                break "proxy_stop";
-            }
-            if up.shut && down.shut {
-                break "ended";
+        let mut closed = false;
+        loop {
+            if self.stop.load(Ordering::SeqCst) || (up.shut && down.shut) {
+                break;
             }
             if client_gone && up.pending.is_empty() {
-                break "client_close";
+                break;
             }
             let mut client_events = P::empty();
             let room = up.pending.len() < PENDING_MAX;
-            if !client_gone && up.eof.is_none() && room {
+            if !client_gone && !up.eof && room {
                 client_events |= P::IN;
             }
             if !client_gone && !down.pending.is_empty() {
                 client_events |= P::OUT;
             }
             let mut host_events = P::empty();
-            if down.eof.is_none() && down.pending.len() < PENDING_MAX {
+            if !down.eof && down.pending.len() < PENDING_MAX {
                 host_events |= P::IN;
             }
             if !up.pending.is_empty() {
@@ -1058,7 +1013,7 @@ impl Relay {
             // side with nothing to wait for would wake the poll at once. The client's full close (a hang-up) is waited
             // for until it is seen or the proxy shut the client's write side, also while its bytes wait for room
             // (r3 E3: the close is stamped when the client stopped, not after the drain).
-            let want_client = !client_events.is_empty() || (closed.is_none() && !down.shut);
+            let want_client = !client_events.is_empty() || (!closed && !down.shut);
             let want_host = !host_events.is_empty();
             let (client_rev, host_rev) = {
                 let mut fds = Vec::with_capacity(2);
@@ -1071,7 +1026,7 @@ impl Relay {
                 match rustix::event::poll(&mut fds, Some(&TICK)) {
                     Ok(0) | Err(rustix::io::Errno::INTR) => continue,
                     Ok(_) => {}
-                    Err(_) => break "proxy_stop",
+                    Err(_) => break,
                 }
                 let mut revents = fds.iter().map(rustix::event::PollFd::revents);
                 let client_rev = if want_client {
@@ -1082,54 +1037,60 @@ impl Relay {
                 (client_rev, revents.next().unwrap_or(P::empty()))
             };
             // The client: its bytes, its end of file.
-            if !client_gone
-                && up.eof.is_none()
-                && room
-                && client_rev.intersects(P::IN | P::HUP | P::ERR)
-            {
+            if !client_gone && !up.eof && room && client_rev.intersects(P::IN | P::HUP | P::ERR) {
                 match readable(client, &mut buf) {
-                    Ok(Some(0)) => up.eof = Some(parts::mono_ns()),
+                    Ok(Some(0)) => {
+                        up.eof = true;
+                        self.log.line("client_eof", Some(self.conn), json!({}));
+                    }
                     Ok(Some(n)) => {
                         self.read.set(self.read.get() + n as u64);
-                        requests.feed(self, &buf[..n], parts::mono_ns(), pending);
+                        self.log.line(
+                            "client_read",
+                            Some(self.conn),
+                            json!({"offset": self.read.get()}),
+                        );
+                        requests.feed(self, &buf[..n], pending);
                         up.pending.extend_from_slice(&buf[..n]);
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        closed = closed.or_else(|| Some(parts::mono_ns()));
+                        self.closed(&mut closed);
                         client_gone = true;
                     }
                 }
             }
             // HUP before the proxy shut the client's write side: the client closed both directions (a half close
-            // alone is an end of file), stamped when seen; once its accepted bytes are read the response in flight
+            // alone is an end of file), logged when seen; once its accepted bytes are read the response in flight
             // is abandoned, the accepted upload still drained.
-            if closed.is_none() && client_rev.intersects(P::HUP | P::ERR) && !down.shut {
-                closed = Some(parts::mono_ns());
+            if !closed && client_rev.intersects(P::HUP | P::ERR) && !down.shut {
+                self.closed(&mut closed);
             }
-            if closed.is_some() && up.eof.is_some() {
+            if closed && up.eof {
                 client_gone = true;
             }
             if !client_gone && !down.pending.is_empty() && client_rev.contains(P::OUT) {
                 match writable(client, &down.pending) {
                     Ok(n) => {
-                        let at = parts::mono_ns();
                         let sent: Vec<u8> = down.pending.drain(..n).collect();
-                        self.forwarded(pending, response, &sent, at);
+                        self.forwarded(pending, response, &sent);
                     }
                     Err(_) => {
-                        closed = closed.or_else(|| Some(parts::mono_ns()));
+                        self.closed(&mut closed);
                         client_gone = true;
                     }
                 }
             }
             // The host: its bytes (dropped once the client is gone), its end of file.
-            if down.eof.is_none() && host_rev.intersects(P::IN | P::HUP | P::ERR) {
+            if !down.eof && host_rev.intersects(P::IN | P::HUP | P::ERR) {
                 match readable(host, &mut buf) {
-                    Ok(Some(0)) => down.eof = Some(parts::mono_ns()),
+                    Ok(Some(0)) => {
+                        down.eof = true;
+                        self.log.line("host_eof", Some(self.conn), json!({}));
+                    }
                     Ok(Some(n)) if !client_gone => down.pending.extend_from_slice(&buf[..n]),
                     Ok(Some(_) | None) => {}
-                    Err(_) => break "host_close",
+                    Err(_) => break,
                 }
             }
             if client_gone {
@@ -1139,129 +1100,72 @@ impl Relay {
                 match writable(host, &up.pending) {
                     Ok(n) => {
                         up.pending.drain(..n);
-                        self.written.set(self.written.get() + n as u64);
-                        self.uploaded(pending, parts::mono_ns());
-                        self.flush_late(false);
+                        if n > 0 {
+                            self.written.set(self.written.get() + n as u64);
+                            self.log.line(
+                                "host_write",
+                                Some(self.conn),
+                                json!({"offset": self.written.get()}),
+                            );
+                        }
                     }
-                    Err(_) => break "host_close",
+                    Err(_) => break,
                 }
             }
             if !up.pending.is_empty() && host_rev.intersects(P::ERR) {
-                break "host_close";
+                break;
             }
             // An end of file is passed on once its direction's bytes are written.
-            if up.eof.is_some() && up.pending.is_empty() && !up.shut {
+            if up.eof && up.pending.is_empty() && !up.shut {
                 let _ = host.shutdown(std::net::Shutdown::Write);
                 up.shut = true;
+                self.log.line("host_shut", Some(self.conn), json!({}));
             }
-            if !client_gone && down.eof.is_some() && down.pending.is_empty() && !down.shut {
+            if !client_gone && down.eof && down.pending.is_empty() && !down.shut {
                 // A response framed by the close ends here.
                 if response.framing == Some(Framing::Close)
-                    && let Some(mut ex) = pending.pop_front()
+                    && let Some(ex) = pending.pop_front()
+                    && let Some(resp) = ex.response
                 {
-                    response.close(&mut ex, parts::mono_ns(), "body");
-                    self.done(ex);
+                    response.end(resp, self);
                     *response = Response::default();
                 }
                 let _ = client.shutdown(std::net::Shutdown::Write);
                 down.shut = true;
-            }
-        };
-        self.log.line(
-            &json!({"type": "connection", "conn": self.conn, "ended_by": ended_by,
-                              "client_eof_mono_ns": up.eof, "host_eof_mono_ns": down.eof,
-                              "sse_frames": self.sse.get(), "mono_ns": parts::mono_ns()}),
-        );
-        (ended_by, closed)
-    }
-
-    /// The exchanges (in flight or waiting) whose last byte the host now has: their upload done at `at` (r3 E3).
-    fn uploaded(&self, pending: &mut VecDeque<Exchange>, at: i64) {
-        let written = self.written.get();
-        for ex in pending.iter_mut().chain(self.late.borrow_mut().iter_mut()) {
-            if ex.upload_done.is_none() && written >= ex.declared_end {
-                ex.upload_done = Some(at);
+                self.log.line("client_shut", Some(self.conn), json!({}));
             }
         }
     }
 
-    /// Host bytes forwarded at `at` feed the responses of the pending requests in order: each consumes its framed
-    /// bytes, the rest starts the next (R-110); bytes with no request waiting are logged as stray.
+    /// Host bytes forwarded feed the responses of the pending requests in order: each consumes its framed bytes, the
+    /// rest starts the next (R-110); bytes with no request waiting are stray.
     fn forwarded(
         &self,
         pending: &mut VecDeque<Exchange>,
         response: &mut Response,
         mut bytes: &[u8],
-        at: i64,
     ) {
         while !bytes.is_empty() {
             let Some(ex) = pending.front_mut() else {
-                self.log
-                    .line(&json!({"type": "stray", "conn": self.conn, "side": "host",
-                                      "bytes": bytes.len(), "mono_ns": at}));
+                self.log.line(
+                    "stray",
+                    Some(self.conn),
+                    json!({"side": "host", "bytes": bytes.len()}),
+                );
                 return;
             };
-            let (used, ended) = response.feed(ex, self, bytes, at);
+            let (used, ended) = response.feed(ex, self, bytes);
             bytes = &bytes[used..];
-            if ended && let Some(mut ex) = pending.pop_front() {
-                response.close(&mut ex, at, "body");
-                self.done(ex);
-                *response = Response::default();
-            } else if !ended {
+            if !ended {
                 return;
             }
-        }
-    }
-
-    /// An ended exchange is recorded once its whole upload is written to the host; until then it waits (the host may
-    /// answer before it read the whole upload, R-109), at the relay's end it is recorded as it stands (r2 E2).
-    fn done(&self, ex: Exchange) {
-        if self.written.get() >= ex.declared_end {
-            self.record(ex);
-        } else {
-            self.late.borrow_mut().push(ex);
-        }
-    }
-
-    /// Record the waiting exchanges whose upload is written now (`all`: every one, the relay ended).
-    fn flush_late(&self, all: bool) {
-        let late = std::mem::take(&mut *self.late.borrow_mut());
-        for ex in late {
-            if all || self.written.get() >= ex.declared_end {
-                self.record(ex);
-            } else {
-                self.late.borrow_mut().push(ex);
+            if let Some(ex) = pending.pop_front()
+                && let Some(resp) = ex.response
+            {
+                response.end(resp, self);
             }
+            *response = Response::default();
         }
-    }
-
-    /// The record with its upload (r2 E2): the bytes of the request the proxy accepted from the client, those of them
-    /// written to the host, delivered when the whole request (head and declared body) was written.
-    fn record(&self, mut ex: Exchange) {
-        let accepted = self.read.get().clamp(ex.up_start, ex.declared_end) - ex.up_start;
-        let delivered = self.written.get().clamp(ex.up_start, ex.declared_end) - ex.up_start;
-        let (state, done) = if self.written.get() >= ex.declared_end {
-            (
-                "delivered",
-                ex.upload_done.or_else(|| Some(parts::mono_ns())),
-            )
-        } else {
-            self.counts.uploads_truncated.fetch_add(1, Ordering::SeqCst);
-            ("truncated", None)
-        };
-        let r = &mut ex.record;
-        // The command its body named, read to the body's end (r3 E3, R-410).
-        if let Some(seq) = r.get("seq").and_then(Value::as_u64)
-            && let Some(command) = self.commands.borrow_mut().remove(&seq)
-        {
-            r.insert("command".into(), command);
-        }
-        r.insert("upload_bytes".into(), json!(accepted));
-        r.insert("wire_in".into(), json!(delivered));
-        r.insert("upload_state".into(), json!(state));
-        r.insert("upload_done_mono_ns".into(), json!(done));
-        self.counts.ended.fetch_add(1, Ordering::SeqCst);
-        self.log.line(&Value::Object(ex.record));
     }
 }
 

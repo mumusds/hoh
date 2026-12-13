@@ -31,7 +31,6 @@
 //! nothing. The screen counts the `CSI 2J` it parsed; a resize is seen only at a frame end after a clear parsed after
 //! the TIOCSWINSZ.
 
-use sha2::{Digest as _, Sha256};
 use std::num::NonZeroU16;
 
 /// The editor row's prompt (crates/hoh-client/src/tui/app.rs paint_standard:6654: `> ` then the draft's visible line).
@@ -135,7 +134,8 @@ impl Frame {
             .unwrap_or_default()
     }
 
-    /// The frame as a record keeps it: its index, size, every row, the cursor, and the rows a check compares.
+    /// The frame as the tests read it: its index, size, every row, the cursor, the rows a check compares.
+    #[cfg(test)]
     pub fn state(&self) -> serde_json::Value {
         serde_json::json!({"frame_index": self.index, "size": self.size.name(), "rows": self.rows,
                            "cursor": [self.cursor.0, self.cursor.1], "editor": self.editor_row(),
@@ -284,10 +284,6 @@ impl Screen {
         Ok(())
     }
 
-    pub fn size(&self) -> Size {
-        self.size
-    }
-
     /// Each row's text as the parser holds it now (inside a frame too), without its trailing blanks.
     pub fn rows(&self) -> Vec<String> {
         self.parser
@@ -302,35 +298,13 @@ impl Screen {
         self.parser.screen().cursor_position()
     }
 
-    /// sha256 of the size and the rows' text as parsed now, for the screen record (an audit of every chunk).
-    pub fn hash(&self) -> String {
-        let mut digest = Sha256::new();
-        digest.update(self.size.name().as_bytes());
-        for row in self.rows() {
-            digest.update(b"\n");
-            digest.update(row.as_bytes());
-        }
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-
     /// The editor row (the row above the bottom row) as parsed now.
+    #[cfg(test)]
     pub fn editor_row(&self) -> String {
         let rows = self.rows();
         rows.get(rows.len().saturating_sub(2))
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// What a check compares (F1): the screen at the last frame end; before the first, no frame.
-    pub fn state(&self) -> serde_json::Value {
-        self.last.as_ref().map_or_else(
-            || serde_json::json!({"frame_index": null, "size": self.size.name(), "editor": null}),
-            Frame::state,
-        )
     }
 }
 
@@ -408,29 +382,14 @@ impl Predicate {
         }
     }
 
-    /// The expected state as a sample records it.
+    /// The expected state as the input's line records it: the editor row with the draft's line untrimmed (R-306: the
+    /// cursor after it follows from the size and the line), the transcript row, or the size of the frame.
     pub fn text(&self) -> String {
         match self {
-            Predicate::Editor(line) => editor_text(line),
+            Predicate::Editor(line) => format!("{PROMPT}{line}"),
             Predicate::TopRow { row, text, .. } => format!("row {row}: {text}"),
             Predicate::Frame { size, .. } => format!("frame {}", size.name()),
         }
-    }
-
-    /// The expected state in full (R-306): the draft's line untrimmed, the cursor after it, the transcript row a page
-    /// expects, the size a frame expects.
-    pub fn expected(&self, size: Size) -> serde_json::Value {
-        let (line, row, size) = match self {
-            Predicate::Editor(line) => (line, None, size),
-            Predicate::TopRow { row, text, line } => (
-                line,
-                Some(serde_json::json!({"row": row, "text": text})),
-                size,
-            ),
-            Predicate::Frame { size, line, .. } => (line, None, *size),
-        };
-        let (r, c) = size.cursor_after(line);
-        serde_json::json!({"line": line, "cursor": [r, c], "row": row, "size": size.name()})
     }
 }
 

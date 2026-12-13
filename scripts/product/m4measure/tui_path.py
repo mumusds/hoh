@@ -23,16 +23,16 @@ Here:
   tty_nr is the slave's device, tpgid its process group, fds 0-2 the slave, the master's foreground group), its
   Cpus_allowed_list is within 0-3, its exe the measured hoh. Then the scope (unit) and the process are registered
   with the guardian and D/tui-registered.json lets the driver send its first input.
-- The facts the judges read pass ONE validation boundary (DC-T10S2B-OBS r2 E1, r3 V1): `evidence` checks the raw
-  records (the proxy's log as `read_jsonl` reads it, the driver's result.json, its input samples per size, the getRun
-  watermark) against a declared schema, SCHEMA (every consumed record type, field by field: kind, range or grammar,
-  required, nullable) and RELATIONS (the facts between records the verdicts depend on), and gives an `Evidence`, valid
-  or OBSERVATION_INVALID with its reasons, each naming its record and field or its relation. The validated value
-  exposes only declared fields (DERIVED). Every converter takes only that value: `cache_facts` and `cache_verdict`
-  (tui_judge.cache_clause), `command_facts` (per attempt, O7), `detach_sample` and `detach_verdict`
-  (tui_judge.detach_clause, one run per sample, R-402), `input_samples` (judge.terminal_p95), `attach_window` (the Q6
-  attach window); none reads a raw record, and on an invalid value each gives OBSERVATION_INVALID, never a normal
-  verdict.
+- The evidence is two append-only logs of primitive observations (DC-T10S2B-OBS r4 P1): the proxy's D/proxy.jsonl
+  and the driver's D/driver.jsonl, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
+  kind's fields, `of` to the earlier line it belongs to), no stored duration, end, total, count or summary. GRAMMAR
+  declares every kind; `load` checks only the generic invariants; `derive` places every line in ONE pass per log and
+  compares the two logs on the shared clock and boot (P2), giving an immutable `Model` (P3) or OBSERVATION_INVALID
+  naming the line's seq. Every converter takes only the model: `attach_window` (the Q6 attach window), `cache_facts`
+  and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7), `detach_sample` and `detach_verdict`
+  (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
+  (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
+  the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import judge
 import private
 import tui_judge
 from deadline import Deadline
@@ -164,7 +165,7 @@ def tui_readback(p, d: Path, hoh, until=None) -> dict:
         raise SetupError('TUI_IDENTITY_UNREAD', read)
     p.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(p.runtime), 'role': 'tui', 'group': 'release'})
     p.register({'kind': 'process', 'pid': pid, 'start': start, 'role': 'tui', 'group': 'release'})
-    write_json(d / 'tui-registered.json', {'unit': unit, 'pid': pid, 'start_time': start})
+    write_json(d / 'tui-registered.json', registration(unit, pid, start))
     return read
 
 
@@ -212,217 +213,6 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-# -- the declared schema (DC-T10S2B-OBS r3 V1) ----------------------------------------------------------------------
-# Every record the converters consume, field by field: its kind (type and grammar), its range, whether it is required
-# and whether null is one of its values. The record types: the proxy's log lines (proxy.rs: `start`, `request`, `sse`,
-# `connection`, `final`; `stray`, `connect_failed` and `unattributed` are known and always refused), the driver's
-# result.json (tui.rs `run`) with its attach window, its two clocks, its settle and hold log entries and its input
-# states, the driver's input samples (tui.rs `record`) and the getRun watermark. A field not declared is never read; a
-# value outside its declaration is OBSERVATION_INVALID with the record and field named, never an exception.
-U64 = 2 ** 64 - 1
-TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")      # an HTTP method: RFC 9110's token
-SIZE = re.compile(r'[1-9][0-9]{1,3}x[1-9][0-9]{1,3}')   # `<cols>x<rows>` (screen.rs Size::name)
-INPUT_ID = re.compile(r'([1-9][0-9]{1,3}x[1-9][0-9]{1,3})/[1-9][0-9]{0,6}')   # `<size>/<k>` (tui.rs plan)
-TEXT_MAX = 8192
-
-
-@dataclass(frozen=True)
-class Field:
-    """One declared field: `kind` int, str, bool, enum, flag (optional, true), object, list, query (str -> str),
-    names (a list of str), range ([first, last or null]), command ({name, command_id}), identity ({pid, start_time}),
-    clock ({boot_id, time_ns}), ids ({size: [id, ...]}), entries (a list of objects)."""
-    name: str
-    kind: str
-    required: bool = True
-    nullable: bool = False
-    lo: int = 0
-    hi: int = U64
-    values: tuple = ()
-    grammar: object = None
-
-
-def F(name, kind, **kw) -> Field:
-    return Field(name, kind, **kw)
-
-
-MONO = dict(lo=0, hi=2 ** 63 - 1)   # a CLOCK_MONOTONIC stamp in ns (i64, >= 0)
-SCHEMA = {
-    'start': (F('type', 'enum', values=('start',)), F('conn', 'int', lo=1), F('seq', 'int', lo=1),
-              F('method', 'str', grammar=TOKEN), F('path', 'str'), F('start_mono_ns', 'int', **MONO),
-              F('mono_ns', 'int', **MONO)),
-    'request': (F('type', 'enum', values=('request',)), F('conn', 'int', lo=1), F('seq', 'int', lo=1),
-                F('method', 'str', grammar=TOKEN), F('path', 'str'), F('query', 'query'), F('query_repeated', 'names'),
-                F('range', 'range', nullable=True), F('command', 'command', nullable=True),
-                F('start_mono_ns', 'int', **MONO), F('status', 'int', nullable=True, lo=100, hi=599),
-                F('headers_mono_ns', 'int', nullable=True, **MONO), F('content_type', 'str', nullable=True),
-                F('end_mono_ns', 'int', **MONO),
-                F('ended_by', 'enum', values=('body', 'client_close', 'host_close', 'proxy_stop')),
-                F('body_state', 'enum', values=('complete', 'cancelled', 'truncated')), F('bytes', 'int'),
-                F('wire_out', 'int'), F('frames', 'int'), F('items', 'int', nullable=True), F('trailers', 'bool'),
-                F('upload_bytes', 'int'), F('wire_in', 'int'), F('upload_state', 'enum', values=('delivered', 'truncated')),
-                F('upload_done_mono_ns', 'int', nullable=True, **MONO),
-                F('invalid', 'str', required=False), F('framing_error', 'flag', required=False),
-                F('head_incomplete', 'flag', required=False)),
-    'sse': (F('type', 'enum', values=('sse',)), F('conn', 'int', lo=1), F('seq', 'int', lo=1),
-            F('id', 'str', grammar=re.compile(r'[0-9]{1,20}')), F('mono_ns', 'int', **MONO), F('data_bytes', 'int'),
-            F('json', 'bool'), F('text_bytes', 'int')),
-    'connection': (F('type', 'enum', values=('connection',)), F('conn', 'int', lo=1),
-                   F('ended_by', 'enum', values=('ended', 'client_close', 'host_close', 'proxy_stop')),
-                   F('client_eof_mono_ns', 'int', nullable=True, **MONO),
-                   F('host_eof_mono_ns', 'int', nullable=True, **MONO), F('sse_frames', 'int'),
-                   F('mono_ns', 'int', **MONO)),
-    'final': (F('type', 'enum', values=('final',)), F('connections', 'int'), F('relays_started', 'int'),
-              F('relays_joined', 'int'), F('unjoined_relays', 'int'), F('requests_started', 'int'),
-              F('requests_ended', 'int'), F('requests', 'int'), F('connect_failed', 'int'),
-              F('uploads_truncated', 'int'), F('sse_frames', 'int'), F('log_errors', 'int'), F('ok', 'bool'),
-              F('swap', 'object', required=False), F('mono_ns', 'int', **MONO)),
-    'driver': (F('ended_by', 'enum', values=('done',)), F('driver', 'identity'), F('tui', 'identity'),
-               F('clocks', 'object'), F('attach', 'object'), F('sent', 'ids'), F('seen', 'ids'),
-               F('unseen', 'entries'), F('retracted', 'entries'), F('interrupted', 'entries'),
-               F('unconfirmed', 'entries'), F('observation', 'object'), F('teardown', 'object'), F('log', 'entries')),
-    'clock': (F('boot_id', 'str'), F('time_ns', 'str')),
-    'attach': (F('start_mono_ns', 'int', **MONO), F('first_screen_mono_ns', 'int', **MONO),
-               F('first_screen_read_mono_ns', 'int', required=False, **MONO), F('stable_mono_ns', 'int', **MONO),
-               F('settled', 'enum', values=('quiet',)), F('child_pid', 'int', required=False, lo=1)),
-    'observation': (F('status', 'enum', values=('valid',)),),
-    'teardown': (F('proxy', 'object'),),
-    'proxy_exit': (F('exit', 'int', lo=0, hi=0),),
-    'settle': (F('settle', 'str'), F('outcome', 'enum', values=('quiet',))),
-    'hold': (F('hold', 'str'), F('off', 'object', nullable=True)),
-    'state': (F('size', 'str', grammar=SIZE), F('id', 'str', grammar=INPUT_ID)),
-    'unseen': (F('size', 'str', grammar=SIZE), F('id', 'str', grammar=INPUT_ID),
-               F('status', 'enum', values=('late', 'timeout', 'premature'))),
-    'sample': (F('kind', 'enum', values=('input',)), F('size', 'str', grammar=SIZE), F('id', 'str', grammar=INPUT_ID),
-               F('start_mono_ns', 'int', **MONO), F('visible_mono_ns', 'int', **MONO), F('latency_ns', 'int', **MONO),
-               F('read_mono_ns', 'int', **MONO), F('frame_index', 'int', lo=1), F('clock', 'enum', values=('outer_pty',)),
-               F('timer', 'identity'), F('start_reader', 'identity'), F('input', 'str'), F('expected', 'str')),
-    'watermark': (F('head_seq', 'int', hi=2 ** 63 - 1),),
-}
-# The relations between records the verdicts depend on (DC-T10S2B-OBS r3 V1); a problem names its relation.
-RELATIONS = {
-    'log.objects': 'every line of the proxy log decodes to an object',
-    'log.types': "every line's type is one the proxy writes",
-    'log.refused': 'no stray bytes, failed connect or unattributed upload (E2, E3)',
-    'final.last': 'one final summary, the last line',
-    'final.ok': 'the summary ok: no unjoined relay, failed connect, truncated upload or log error',
-    'final.relays': 'connections == relays started == relays joined',
-    'final.requests': 'requests started == ended == records',
-    'final.counts': "the summary's counts are the log's: start lines, records, connection lines, sse lines",
-    'start.time': "a start line's own stamp is at or after its request's start",
-    'start.unique': 'a (conn, seq) has one start line',
-    'request.start': 'every record has one start line before it, the same (conn, seq), method, path and start, and '
-                     'every start line its record',
-    'request.unique': 'a (conn, seq) has one record',
-    'request.connection': "a request's connection is one the summary counts, with its connection line",
-    'request.span': 'start <= end; the response head within [start, end]; the upload done at or after the start',
-    'request.head': 'a status exactly when a response head time; a body end or body bytes only after a response head',
-    'request.upload': 'every upload delivered: every accepted byte written to the host, its upload done timed (E2, '
-                      'E3)',
-    'request.readable': 'no record the proxy could not read (its `invalid`, R-313)',
-    'request.query': "no repeated key (Q5); limit and after by the host's integer grammar (R-308); a descriptor "
-                     "page's limit within the route's 1..=500 (host/query.rs parse_limit, R-408)",
-    'request.command': 'a POST /v1/commands names its kind and id, no other request carries a command, one id never '
-                       'has two names (R-304)',
-    'request.range': 'a body page has its Range [first, last]',
-    'request.frames': 'events counted only on an event stream',
-    'connection.unique': 'one connection line per connection, the connections 1..=summary',
-    'connection.events': "per connection: its sse lines == its line's count == its requests' frames",
-    'sse.stream': "an event lies in its connection's event-stream response: [head, end]",
-    'sse.id': "an event's id is its seq",
-    'sse.order': "seq strictly increasing per connection and above its stream's `after` (the watermark it claims)",
-    'sse.bytes': "an event's public text within its data",
-    'run.identity': 'the run identified: the driver (timer) and its TUI, two processes',
-    'run.boot': "the proxy's clock is the driver's (one boot, one time namespace)",
-    'attach.window': 'the attach settled quiet: start <= first screen <= stable, its read before its first screen',
-    'inputs.terminal': 'every input sent once, with exactly one terminal state (seen, unseen, retracted, unconfirmed, '
-                       'interrupted), each state of a sent input',
-    'settle.points': 'one settle per point: the first screen first, each late or timed-out input, each size end after '
-                     'its inputs, nothing else',
-    'samples.seen': "per size one sample per seen input, in the seen order, in its size's file",
-    'samples.time': 'latency == visible - start; start <= read <= visible; each input after the attach and after the '
-                    "previous one's visible time",
-    'samples.frame': 'frame indexes strictly increasing within a size (one frame end per input)',
-    'samples.owner': "every sample timed by the run's driver: timer == start_reader == the driver",
-    'detach.runs': "one valid run per sample, the runs pairwise distinct (driver and TUI) and on the round's boot",
-    'detach.bound': 'each sample the one detach_sample builds from its own run, its TUI the registered one',
-}
-# The validated values' fields and the declared fields they come from (the completeness test reads it): a converter
-# reads only these.
-DERIVED = {
-    'Run': {'driver': ('driver.driver',), 'tui': ('driver.tui',), 'boot': ('clock.boot_id', 'clock.time_ns')},
-    'Request': {'conn': ('request.conn',), 'seq': ('request.seq',), 'kind': ('request.method', 'request.path'),
-                'method': ('request.method',), 'path': ('request.path',), 'start': ('request.start_mono_ns',),
-                'headers': ('request.headers_mono_ns',), 'end': ('request.end_mono_ns',),
-                'ended_by': ('request.ended_by',), 'bytes': ('request.bytes',), 'limit': ('request.query',),
-                'items': ('request.items',), 'range': ('request.range',), 'status': ('request.status',),
-                'command': ('request.command',)},
-    'Event': {'conn': ('sse.conn',), 'seq': ('sse.seq',), 'text_bytes': ('sse.text_bytes',)},
-    'Attach': {'start': ('attach.start_mono_ns',), 'first_screen': ('attach.first_screen_mono_ns',),
-               'stable': ('attach.stable_mono_ns',), 'head_seq': ('watermark.head_seq',)},
-    'Sample': {name: (f'sample.{name}',) for name in ('kind', 'size', 'id', 'start_mono_ns', 'visible_mono_ns',
-                                                      'latency_ns', 'read_mono_ns', 'frame_index', 'clock', 'timer',
-                                                      'start_reader', 'input', 'expected')},
-}
-
-
-def _raw_ok(f: Field, value) -> bool:
-    """`value` within its declaration (null handled by the caller)."""
-    kind = f.kind
-    if kind == 'int':
-        return _is_int(value) and f.lo <= value <= f.hi
-    if kind == 'str':
-        return isinstance(value, str) and len(value) <= TEXT_MAX and (f.grammar is None or bool(f.grammar.fullmatch(value)))
-    if kind == 'bool':
-        return value is True or value is False
-    if kind == 'flag':
-        return value is True
-    if kind == 'enum':
-        return isinstance(value, str) and value in f.values
-    if kind == 'object':
-        return isinstance(value, dict)
-    if kind in ('list', 'entries'):
-        return isinstance(value, list) and (kind == 'list' or all(isinstance(x, dict) for x in value))
-    if kind == 'query':
-        return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) and len(k) <= TEXT_MAX
-                                               and len(v) <= TEXT_MAX for k, v in value.items())
-    if kind == 'names':
-        return isinstance(value, list) and all(isinstance(k, str) and len(k) <= TEXT_MAX for k in value)
-    if kind == 'range':
-        return isinstance(value, list) and len(value) == 2 and _is_int(value[0]) and 0 <= value[0] <= U64 \
-            and (value[1] is None or (_is_int(value[1]) and value[0] <= value[1] <= U64))
-    if kind == 'command':
-        return isinstance(value, dict) and set(value) == {'name', 'command_id'}
-    if kind == 'identity':
-        return isinstance(value, dict) and _is_int(value.get('pid')) and 1 <= value['pid'] <= 2 ** 31 - 1 \
-            and _is_int(value.get('start_time')) and 0 <= value['start_time'] <= U64
-    if kind == 'ids':
-        return isinstance(value, dict) and all(isinstance(k, str) and SIZE.fullmatch(k) and isinstance(v, list)
-                                               and all(isinstance(i, str) and INPUT_ID.fullmatch(i) for i in v)
-                                               for k, v in value.items())
-    raise ValueError(f'undeclared kind {kind}')
-
-
-def _raw_valid(kind: str, record, problems: list, where: str) -> bool:
-    """`record` an object whose every declared field of `kind` is within its declaration."""
-    if not isinstance(record, dict):
-        problems.append(f'{kind}: {where} is not an object')
-        return False
-    good = True
-    for f in SCHEMA[kind]:
-        if f.name not in record:
-            if f.required:
-                problems.append(f'{kind}.{f.name}: {where} lacks it')
-                good = False
-            continue
-        value = record[f.name]
-        if value is None and f.nullable:
-            continue
-        if value is None or not _raw_ok(f, value):
-            problems.append(f'{kind}.{f.name}: {where} has {type(value).__name__} {str(value)[:20]!r}')
-            good = False
-    return good
-
-
 def _raw_host_int(raw: str):
     """An explicit query integer as the host parses it (R-308; the lead's Q1 ruling: query.rs:76-100 percent_decode,
     the proxy's `decode` doing the same, then parse_limit :179-197, `raw.parse::<usize>()`: Rust's integer grammar, a
@@ -434,678 +224,1084 @@ def _raw_host_int(raw: str):
     return int(digits) if len(digits) <= 20 and int(digits) <= USIZE_MAX else None
 
 
+# -- the logs: one ordered log of primitive observations per producer (DC-T10S2B-OBS r4 P1) --------------------------
+# The proxy (`m4_measure proxy`, D/proxy.jsonl) and the driver (`m4_measure tui`, D/driver.jsonl) each append ONE log.
+# Every line is one observation at one instant: `seq` (0, 1, 2, ... without a gap), `mono_ns` (CLOCK_MONOTONIC, taken
+# inside the writer's lock when the line is written, so non-decreasing along the log), `kind`, the kind's own fields
+# and, where the line belongs to an earlier one, `of` (that line's seq). No line carries a value another line carries
+# or one computable from other lines: no stored duration, end, total, count or summary; byte progress is a cumulative
+# offset on progress lines. The first line is `begin` (the producer's identity and clock), the last `exit` (its exit
+# status only). GRAMMAR declares every kind: its fields (type, range or grammar, nullable) and the kinds its `of` may
+# name. The loader checks only these generic invariants; `derive` places every line in ONE pass (P2).
+U64 = 2 ** 64 - 1
+I63 = 2 ** 63 - 1
+TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")      # an HTTP method: RFC 9110's token
+SIZE = re.compile(r'[1-9][0-9]{1,3}x[1-9][0-9]{1,3}')   # `<cols>x<rows>` (screen.rs Size::name)
+BOOT_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+TIME_NS = re.compile(r'time:\[[0-9]{1,20}\]')            # readlink /proc/self/ns/time
+TEXT_MAX = 8192
+
+
 @dataclass(frozen=True)
-class Run:
-    """The run's verified identity (R-402): the driver (the outer timer) and its TUI, (pid, start_time) each, and the
-    boot and time namespace of its clock."""
-    driver: tuple
-    tui: tuple
-    boot: tuple
+class Field:
+    """One declared field: `kind` int (lo..hi), str (at most TEXT_MAX, its grammar), bool, enum (values), query
+    (str -> str), names (a list of str), range ([first, last or null]), cell ([row, column]); nullable: null is one of
+    its values. Every declared field is required."""
+    name: str
+    kind: str
+    nullable: bool = False
+    lo: int = 0
+    hi: int = U64
+    values: tuple = ()
+    grammar: object = None
 
 
+@dataclass(frozen=True)
+class Kind:
+    """A line kind: its fields, and the kinds its `of` may name (empty: the line has no `of`)."""
+    fields: tuple
+    of: tuple = ()
+
+
+def F(name, kind, **kw) -> Field:
+    return Field(name, kind, **kw)
+
+
+IDENTITY = (F('pid', 'int', lo=1, hi=2 ** 31 - 1), F('start_time', 'int'))
+CLOCK = (F('boot_id', 'str', grammar=BOOT_ID), F('time_ns', 'str', grammar=TIME_NS))
+# The TUI's registration (R-509): tui_readback writes D/tui-registered.json through `registration`, the driver logs
+# the file's object as its `registered` line, and the derivation reads that line by this one declaration.
+REGISTRATION = (F('unit', 'str'), *IDENTITY)
+CONN = ('accept',)
+REQUEST = ('request',)
+RESPONSE = ('response',)
+GRAMMAR = {
+    'proxy': {
+        'begin': Kind(IDENTITY + CLOCK),                     # the proxy (its pid, start time) and its clock
+        'accept': Kind(()),                                  # a client connection accepted: its seq names it
+        'connect': Kind((), CONN),                           # its relay connected to the host
+        'connect_failed': Kind((F('why', 'str'),), CONN),
+        'client_read': Kind((F('offset', 'int', lo=1),), CONN),     # the client's bytes accepted so far
+        'host_write': Kind((F('offset', 'int', lo=1),), CONN),      # of them, written to the host so far
+        'request': Kind((F('method', 'str', grammar=TOKEN), F('path', 'str'), F('query', 'query'),
+                         F('query_repeated', 'names')), CONN),     # a request line parsed: its start
+        'request_head': Kind((F('length', 'int', lo=1), F('range', 'range', nullable=True)), REQUEST),
+        'command': Kind((F('name', 'str', grammar=re.compile(r'.+', re.S)),
+                         F('command_id', 'str', grammar=re.compile(r'.+', re.S))), REQUEST),
+        'response': Kind((F('status', 'int', lo=100, hi=599), F('media', 'enum', values=('sse', 'json', 'other'))),
+                         REQUEST),                           # a response head forwarded whole
+        'body': Kind((F('offset', 'int', lo=1),), RESPONSE),         # its body bytes forwarded so far (dechunked)
+        'event': Kind((F('id', 'str', nullable=True), F('data_bytes', 'int'), F('json', 'bool'),
+                       F('text_bytes', 'int')), RESPONSE),  # an SSE event completed by the last forwarded bytes
+        'body_end': Kind((F('items', 'int', nullable=True), F('watermark', 'int', nullable=True, hi=I63)),
+                         RESPONSE),                          # the body's last byte (and trailers) forwarded
+        'invalid': Kind((F('why', 'str'),), ('accept', 'request', 'response')),   # a fact the proxy could not read
+        'stray': Kind((F('side', 'enum', values=('client', 'host')), F('bytes', 'int', lo=1)), CONN),
+        'client_eof': Kind((), CONN),                        # end of file read from the client
+        'client_close': Kind((), CONN),                      # the client's full close (r3 E3)
+        'host_shut': Kind((), CONN),                         # the client's end of file passed on to the host
+        'host_eof': Kind((), CONN),                          # end of file read from the host
+        'client_shut': Kind((), CONN),                       # the host's end of file passed on to the client
+        'relay_end': Kind((), CONN),                         # the relay ended
+        'stop': Kind(()),                                    # the stop (signal or the starter's end) seen
+        'swap_back': Kind((F('restored', 'bool'),)),         # the socket names exchanged back
+        'exit': Kind((F('status', 'int', hi=255),)),
+    },
+    'driver': {
+        'begin': Kind(IDENTITY + CLOCK),                     # the driver: the outer timer, and its clock
+        'plan': Kind((F('bound_ns', 'int', lo=1, hi=I63), F('settle_ns', 'int', lo=1, hi=I63)), ('begin',)),
+        'proxy': Kind(IDENTITY, ('begin',)),                 # the proxy the driver started, ready
+        'release': Kind((), ('begin',)),                     # the orchestrator's release seen
+        'phase': Kind((F('size', 'str', grammar=SIZE),), ('begin',)),  # a size's phase begins
+        'attach': Kind((), ('release',)),                    # just before the TUI's spawn: the attach start
+        'child': Kind((F('pid', 'int', lo=1, hi=2 ** 31 - 1),), ('attach',)),   # the spawned child
+        'tui': Kind((F('unit', 'str'), *IDENTITY), ('child',)),                # the identity published in D/tui.json
+        'registered': Kind(REGISTRATION, ('tui',)),          # D/tui-registered.json, the orchestrator's registration
+        'input': Kind((F('key', 'str'), F('expected', 'str'), F('single_line', 'bool')), ('phase',)),  # before write
+        'out': Kind((F('read_ns', 'int', hi=I63), F('offset', 'int', lo=1)),),  # a chunk parsed (offset: bytes)
+        'frame': Kind((F('end', 'enum', values=('show_cup', 'hide')), F('size', 'str', grammar=SIZE),
+                       F('cursor', 'cell'), F('editor', 'str')), ('input', 'phase')),  # a frame end of the last chunk
+        'outcome': Kind((F('status', 'enum', values=('seen', 'late', 'premature')),), ('frame',)),
+        'timeout': Kind((), ('input',)),
+        'settle': Kind((F('outcome', 'enum', values=('quiet', 'cap', 'eof')),), ('attach', 'input', 'phase')),
+        'check': Kind((F('ok', 'bool'),), ('attach', 'input')),   # the screen against that expectation
+        'enter': Kind((), ('phase',)),                       # the detach's Enter (S3-A)
+        'restore': Kind((), ('child',)),                     # the TUI's leave of the alternate screen parsed (S3-A)
+        'lock_held': Kind((), ('begin',)),                   # the host's write lock seen held (S3-A's poller)
+        'lock_free': Kind((), ('lock_held',)),               # then seen free
+        'hangup': Kind((F('master_closed', 'bool'),), ('begin',)),
+        'tui_exit': Kind((F('exit', 'int', nullable=True, hi=255), F('signal', 'int', nullable=True, hi=64),
+                          F('killed', 'bool')), ('child',)),
+        'proxy_exit': Kind((F('exit', 'int', nullable=True, hi=255), F('signal', 'int', nullable=True, hi=64),
+                            F('killed', 'bool')), ('proxy',)),
+        'stop': Kind((F('why', 'str'),)),                    # the driver stops before its plan's end
+        'exit': Kind((F('status', 'int', hi=255),)),
+    },
+}
+BASE = ('seq', 'mono_ns', 'kind', 'of')
+
+
+def registration(unit: str, pid: int, start_time) -> dict:
+    """The registration tui_readback writes (R-509): exactly REGISTRATION's fields, typed by it."""
+    value = {'unit': unit, 'pid': int(pid), 'start_time': int(start_time)}
+    assert [f.name for f in REGISTRATION] == list(value), REGISTRATION
+    return value
+
+
+def _ok(f: Field, value) -> bool:
+    """`value` within its declaration."""
+    if value is None:
+        return f.nullable
+    kind = f.kind
+    if kind == 'int':
+        return _is_int(value) and f.lo <= value <= f.hi
+    if kind == 'str':
+        return isinstance(value, str) and len(value) <= TEXT_MAX and (f.grammar is None or bool(f.grammar.fullmatch(value)))
+    if kind == 'bool':
+        return value is True or value is False
+    if kind == 'enum':
+        return isinstance(value, str) and value in f.values
+    if kind == 'query':
+        return isinstance(value, dict) and len(value) <= 64 and all(
+            isinstance(v, str) and len(k) <= TEXT_MAX and len(v) <= TEXT_MAX for k, v in value.items())
+    if kind == 'names':
+        return isinstance(value, list) and len(value) <= 64 and all(isinstance(k, str) and len(k) <= TEXT_MAX for k in value)
+    if kind == 'range':
+        return isinstance(value, list) and len(value) == 2 and _is_int(value[0]) and 0 <= value[0] <= U64 \
+            and (value[1] is None or (_is_int(value[1]) and value[0] <= value[1] <= U64))
+    if kind == 'cell':
+        return isinstance(value, list) and len(value) == 2 and all(_is_int(v) and 0 <= v <= 65535 for v in value)
+    raise ValueError(f'undeclared field kind {kind}')
+
+
+def _frozen(value):
+    if isinstance(value, dict):
+        return tuple(sorted(value.items()))
+    if isinstance(value, list):
+        return tuple(value)
+    return value
+
+
+@dataclass(frozen=True)
+class Line:
+    """One log line that passed the generic invariants: its declared fields only."""
+    seq: int
+    mono_ns: int
+    kind: str
+    of: int | None
+    fields: tuple      # ((name, value), ...) in the declaration's order, lists and objects as tuples
+
+    def __getitem__(self, name):
+        for key, value in self.fields:
+            if key == name:
+                return value
+        raise KeyError(name)
+
+
+def load(raw: list, producer: str) -> tuple[tuple, tuple]:
+    """The generic log invariants (P2) and nothing else: every line an object with exactly the base keys and its
+    kind's declared fields, each within its declaration; `seq` contiguous from 0; `mono_ns` non-decreasing; `of`
+    (present exactly when the kind has one) an EARLIER line of a kind it may name; `begin` first, `exit` last and only
+    there. (lines, problems): any problem names the seq or the line index; lines then is empty."""
+    grammar = GRAMMAR[producer]
+    problems, lines = [], []
+    if not isinstance(raw, list) or not raw:
+        return (), (f'{producer}: no log',)
+    kinds = {}
+    previous = None
+    for index, r in enumerate(raw):
+        where = f'{producer} line {index}'
+        if not isinstance(r, dict):
+            problems.append(f'{where}: not an object')
+            break
+        kind = r.get('kind')
+        if not isinstance(kind, str) or kind not in grammar:
+            problems.append(f'{where}: kind {str(kind)[:20]!r} undeclared')
+            break
+        k = grammar[kind]
+        names = [f.name for f in k.fields]
+        allowed = set(BASE[:3]) | set(names) | ({'of'} if k.of else set())
+        if set(r) != allowed:
+            problems.append(f'{where} ({kind}): keys {sorted(set(r) ^ allowed)[:5]} differ from its declaration')
+            break
+        if r['seq'] != index or not _is_int(r['seq']):
+            problems.append(f'{where} ({kind}): seq {str(r["seq"])[:20]} is not {index}')
+            break
+        if not _is_int(r['mono_ns']) or not 0 <= r['mono_ns'] <= I63 or (previous is not None and r['mono_ns'] < previous):
+            problems.append(f'{where} ({kind}): mono_ns {str(r["mono_ns"])[:20]} not a stamp at or after the previous')
+            break
+        previous = r['mono_ns']
+        if k.of and (not _is_int(r['of']) or not 0 <= r['of'] < index or kinds[r['of']] not in k.of):
+            problems.append(f'{where} ({kind}): of {str(r.get("of"))[:20]} is no earlier {"/".join(k.of)} line')
+            break
+        bad = [f.name for f in k.fields if not _ok(f, r[f.name])]
+        if bad:
+            problems.append(f'{where} ({kind}): {", ".join(bad[:5])} outside the declaration')
+            break
+        if (kind == 'begin') != (index == 0) or (kind == 'exit') != (index == len(raw) - 1):
+            problems.append(f'{where} ({kind}): begin first and exit last, each once')
+            break
+        kinds[index] = kind
+        lines.append(Line(seq=index, mono_ns=r['mono_ns'], kind=kind, of=r.get('of'),
+                          fields=tuple((f.name, _frozen(r[f.name])) for f in k.fields)))
+    if problems:
+        return (), tuple(problems)
+    return tuple(lines), ()
+
+
+# -- P5: the corruptions the grammar generates (a test instrument: it reads only BASE and GRAMMAR) ----------------------
+def _wrong_type(f: Field):
+    """A value of another JSON type than the field's declared kind."""
+    return {'int': 'x', 'str': 1, 'bool': 1, 'enum': 1, 'query': [], 'names': {}, 'range': 'x', 'cell': 'x'}[f.kind]
+
+
+def _out_of_range(f: Field) -> tuple:
+    """Values of the field's own JSON type outside its declaration (none for a nullable bool)."""
+    kind = f.kind
+    if kind == 'int':
+        return (f.lo - 1, f.hi + 1)
+    if kind == 'str':
+        return ('x' * (TEXT_MAX + 1),)
+    if kind == 'bool':
+        return () if f.nullable else (None,)
+    if kind == 'enum':
+        return ('\x00' + '|'.join(f.values),)
+    if kind == 'query':
+        return ({str(k): '' for k in range(65)},)
+    if kind == 'names':
+        return (['k'] * 65,)
+    if kind == 'range':
+        return ([1, 0],)
+    if kind == 'cell':
+        return ([0, 65536],)
+    raise ValueError(f'undeclared field kind {kind}')
+
+
+def corruptions(raw: list, producer: str):
+    """Every single corruption of a log the grammar defines (DC-T10S2B-OBS r4 P5), as (label, kind, corrupted log):
+    for each line: deleted, duplicated, swapped with the next, its mono_ns moved past the next line's, its `of` (when
+    its kind has one) pointed at the first earlier line of a kind it may not name and at a later line, and each
+    declared field given a wrong type and each out-of-range value. Reads only BASE and GRAMMAR, never a hand table."""
+    grammar = GRAMMAR[producer]
+    n = len(raw)
+    for i, line in enumerate(raw):
+        kind = line['kind']
+        k = grammar[kind]
+
+        def label(op):
+            return f'{producer} line {i} ({kind}): {op}'
+        yield label('delete'), kind, raw[:i] + raw[i + 1:]
+        yield label('duplicate'), kind, raw[:i + 1] + [dict(line)] + raw[i + 1:]
+        if i + 1 < n:
+            yield label('swap with next'), kind, raw[:i] + [raw[i + 1], line] + raw[i + 2:]
+            moved = dict(line, mono_ns=raw[i + 1][BASE[1]] + 1)
+            yield label('mono_ns past the next'), kind, raw[:i] + [moved] + raw[i + 1:]
+        if k.of:
+            other = next((j for j in range(i) if raw[j]['kind'] not in k.of), None)
+            if other is not None:
+                yield label('of at another kind'), kind, raw[:i] + [dict(line, of=other)] + raw[i + 1:]
+            if i + 1 < n:
+                yield label('of at a later line'), kind, raw[:i] + [dict(line, of=i + 1)] + raw[i + 1:]
+        for f in k.fields:
+            yield label(f'{f.name} wrong type'), kind, raw[:i] + [dict(line, **{f.name: _wrong_type(f)})] + raw[i + 1:]
+            for v, value in enumerate(_out_of_range(f)):
+                yield (label(f'{f.name} out of range {v}'), kind,
+                       raw[:i] + [dict(line, **{f.name: value})] + raw[i + 1:])
+
+
+class Unplaced(Exception):
+    """A line the derivation cannot place, or a fact that makes the observation invalid: OBSERVATION_INVALID naming
+    the line's seq."""
+
+
+# -- the derived model (P3: immutable; the only converter input) ------------------------------------------------------
 @dataclass(frozen=True)
 class Request:
-    """One request record that passed the boundary."""
+    """One request as the derivation placed it: its connection (the accept line's seq), its own line's seq, kind,
+    method, path, start (its line), response head (status, its instant) or none, end (P4), body bytes, a page's
+    limit and items, the getRun watermark, its Range, its command (name, id), its upload's completion."""
     conn: int
     seq: int
     kind: str
     method: str
     path: str
     start: int
-    headers: int | None
+    head: int | None
+    status: int | None
     end: int
     ended_by: str
     bytes: int
     limit: int | None
     items: int | None
+    watermark: int | None
     range: tuple | None
-    status: int | None
-    command: tuple | None      # (name, command_id) of a POST /v1/commands
+    command: tuple | None
+    upload_done: int
 
 
 @dataclass(frozen=True)
 class Event:
-    """One `sse` line that passed the boundary: its event stream's connection, its seq, the public text it carried."""
-    conn: int
+    """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried."""
+    request: int
     seq: int
     text_bytes: int
 
 
 @dataclass(frozen=True)
-class Attach:
-    """The Q6 attach window: the attach start, the first screen, the stable time (a quiet settle), the getRun
-    watermark."""
-    start: int
-    first_screen: int
-    stable: int
-    head_seq: int
-
-
-@dataclass(frozen=True)
 class Sample:
-    """One input sample that passed the boundary (tui.rs `record`), its declared fields only."""
-    kind: str
+    """One confirmed input sample: its id `<size>/<k>`, start (its input line), visible (the frame at which its
+    predicate first held), that frame's chunk read time and its index over the whole round."""
     size: str
     id: str
-    start_mono_ns: int
-    visible_mono_ns: int
-    latency_ns: int
-    read_mono_ns: int
+    start: int
+    visible: int
+    read: int
     frame_index: int
-    clock: str
-    timer: tuple
-    start_reader: tuple
     input: str
     expected: str
 
 
 @dataclass(frozen=True)
-class Evidence:
-    """The validated evidence of one TUI run (DC-T10S2B-OBS r2 E1, r3 V1), built only by `evidence`: `invalid` lists
-    why it is OBSERVATION_INVALID (then it holds no fact), else every declared field and relation held."""
+class Attach:
+    """The Q6 attach window: the attach start, the first screen, its chunk's read, the stable time (the last out or
+    frame line before the attach's quiet settle), the spawned child's pid and the getRun watermark read in the window."""
+    start: int
+    first_screen: int
+    first_screen_read: int
+    stable: int
+    child_pid: int
+    head_seq: int | None
+
+
+@dataclass(frozen=True)
+class Detach:
+    """The detach's instants from the driver's log (S3-A writes them): the Enter, the TUI's exit, the restore, the
+    lock window; None where the log has none."""
+    enter: int | None
+    exit: int | None
+    restore: int | None
+    lock_from: int | None
+    lock_until: int | None
+
+
+@dataclass(frozen=True)
+class Model:
+    """One TUI run derived from its two logs (P2, P3), built only by `derive`: `invalid` says why it is
+    OBSERVATION_INVALID (then it holds no fact), else every value the converters use."""
     invalid: tuple = ()
-    run: Run | None = None
+    driver: tuple | None = None        # (pid, start_time): the outer timer
+    tui: tuple | None = None           # the registered TUI, the one the driver published and spawned (R-503, R-509)
+    proxy: tuple | None = None         # the proxy, as both logs name it
+    boot: tuple | None = None          # (boot_id, time_ns) both logs carry
+    attach: Attach | None = None
     requests: tuple = ()
     events: tuple = ()
-    attach: Attach | None = None
-    samples: tuple = ()        # ((size, (Sample, ...)), ...) as the driver wrote them
-    sent: tuple = ()           # ((size, (id, ...)), ...)
+    sent: tuple = ()                   # ((size, (id, ...)), ...) in phase order
+    samples: tuple = ()                # ((size, (Sample, ...)), ...)
+    detach: Detach | None = None
 
 
-class _Checks:
-    """The problems found, each named by its record and field or by its relation."""
-
-    def __init__(self):
-        self.problems = []
-
-    def rel(self, name: str, why: str):
-        assert name in RELATIONS, name
-        self.problems.append(f'{name}: {why}')
+def _fields(line: Line) -> dict:
+    return dict(line.fields)
 
 
-def _raw_identity(value) -> tuple:
-    return value['pid'], value['start_time']
+class _Proxy:
+    """The proxy log's one pass: connections, requests (start, head, P4 end, upload done), responses (head, body
+    bytes, end), SSE events inside their response's body bytes."""
 
+    def __init__(self, lines: tuple):
+        self.lines = lines
+        self.conns, self.requests, self.responses = {}, {}, {}
+        self.events = []
+        self.stopped = None
+        self.restored = None
 
-def _raw_proxy(lines, c: _Checks):
-    """The proxy's log: its lines by type, each line valid by its declaration, then the relations between them."""
-    if not isinstance(lines, list):
-        c.rel('log.objects', 'no proxy log')
-        return [], [], []
-    if any(not isinstance(line, dict) for line in lines):
-        c.rel('log.objects', 'a log line is not an object')
-    rows = [line for line in lines if isinstance(line, dict)]
-    known = {'start', 'request', 'sse', 'connection', 'final', 'stray', 'connect_failed', 'unattributed'}
-    for r in rows:
-        kind = r.get('type')
-        if not isinstance(kind, str) or kind not in known:
-            c.rel('log.types', f'a line of an unknown type {str(kind)[:20]}')
-        elif kind in ('stray', 'connect_failed', 'unattributed'):
-            c.rel('log.refused', f'{kind} on connection {str(r.get("conn"))[:20]}')
-    valid = {kind: [] for kind in ('start', 'request', 'sse', 'connection', 'final')}
-    valid['ok'] = set()     # id() of every line valid by its declaration
-    for index, r in enumerate(rows):
-        kind = r.get('type')
-        if kind in ('start', 'request', 'sse', 'connection', 'final') \
-                and _raw_valid(kind, r, c.problems, f'line {index + 1}'):
-            valid[kind].append(r)
-            valid['ok'].add(id(r))
-    finals = [r for r in rows if r.get('type') == 'final']
-    final = None
-    if not rows or rows[-1].get('type') != 'final' or len(finals) != 1:
-        c.rel('final.last', 'no final summary as the only last line')
-    elif valid['final']:
-        final = valid['final'][0]
-        if final['ok'] is not True or any(final[k] != 0 for k in ('unjoined_relays', 'connect_failed',
-                                                                  'uploads_truncated', 'log_errors')):
-            c.rel('final.ok', 'the final summary is not ok')
-        if not final['connections'] == final['relays_started'] == final['relays_joined']:
-            c.rel('final.relays', 'relays joined, relays started and connections differ')
-        if not final['requests_started'] == final['requests_ended'] == final['requests']:
-            c.rel('final.requests', 'requests started and ended differ')
-        counted = {'requests_started': 'start', 'requests_ended': 'request', 'connections': 'connection',
-                   'sse_frames': 'sse'}
-        for key, kind in counted.items():
-            if sum(r.get('type') == kind for r in rows) != final[key]:
-                c.rel('final.counts', f'the summary counts other {kind} lines than the log ({key})')
-    return rows, valid, final
+    def bad(self, line: Line, why: str):
+        raise Unplaced(f'proxy line {line.seq} ({line.kind}): {why}')
 
+    def open_conn(self, line: Line) -> dict:
+        c = self.conns[line.of]
+        if c['end'] is not None:
+            self.bad(line, 'after its relay ended')
+        if c['connect'] is None and line.kind not in ('connect', 'connect_failed'):
+            self.bad(line, 'on a connection not connected')
+        return c
 
-def _raw_requests(rows, valid, final, c: _Checks) -> list:
-    """The requests: start lines and records paired in log order, each record's facts and relations."""
-    conns = {r['conn'] for r in valid['connection']}
-    starts, seen_starts, seen_records, out = {}, set(), set(), []
-    for r in rows:
-        kind = r.get('type')
-        if kind == 'start' and id(r) in valid['ok']:
-            key = (r['conn'], r['seq'])
-            if key in seen_starts:
-                c.rel('start.unique', f'start line {key} twice')
-                continue
-            seen_starts.add(key)
-            starts[key] = r
-            if r['mono_ns'] < r['start_mono_ns']:
-                c.rel('start.time', f'start line {key}: stamped before its start')
-        elif kind == 'request' and id(r) in valid['ok']:
-            key = (r['conn'], r['seq'])
-            if key in seen_records:
-                c.rel('request.unique', f'record {key} twice')
-                continue
-            seen_records.add(key)
-            line = starts.pop(key, None)
-            if line is None:
-                c.rel('request.start', f'record {key}: no start line before it')
-                continue
-            if (r['method'], r['path'], r['start_mono_ns']) != (line['method'], line['path'], line['start_mono_ns']):
-                c.rel('request.start', f'record {key}: its start line differs')
-                continue
-            out.append(_raw_request(r, key, c))
-    if starts:
-        c.rel('request.start', f'{len(starts)} start line(s) without a record')
-    for key in sorted(seen_starts | seen_records):
-        if key[0] not in conns or (final is not None and not 1 <= key[0] <= final['connections']):
-            c.rel('request.connection', f'request {key}: on no connection the log has')
-    return out
+    def run(self):
+        for line in self.lines:
+            getattr(self, 'on_' + line.kind)(line)
+        for seq, c in self.conns.items():
+            if c['connect'] is None or c['end'] is None:
+                raise Unplaced(f'proxy line {seq} (accept): its relay never connected or never ended')
+            claimed = sum(self.requests[r]['length'] or 0 for r in c['requests'])
+            if any(self.requests[r]['length'] is None for r in c['requests']) or claimed != c['read']:
+                raise Unplaced(f'proxy line {seq} (accept): {c["read"]} accepted byte(s), {claimed} in complete '
+                               'requests (an upload not delivered, R-406)')
+            if c['written'] != c['read']:
+                raise Unplaced(f'proxy line {seq} (accept): {c["read"] - c["written"]} accepted byte(s) never '
+                               'written to the host (E2)')
+        if self.restored is not True:
+            raise Unplaced('proxy: the socket names were not exchanged back')
 
+    def on_begin(self, line):
+        self.identity = (line['pid'], line['start_time'])
+        self.boot = (line['boot_id'], line['time_ns'])
 
-def _raw_request(r: dict, key, c: _Checks):
-    before = len(c.problems)
-    start, end, head, status, upload_done = (r['start_mono_ns'], r['end_mono_ns'], r['headers_mono_ns'], r['status'],
-                                             r['upload_done_mono_ns'])
-    if not start <= end or not (head is None or start <= head <= end) or not (upload_done is None or upload_done >= start):
-        c.rel('request.span', f'request {key}: its times are out of order')
-    if (status is None) != (head is None) or (status is None and (r['ended_by'] == 'body' or r['bytes'] > 0)):
-        c.rel('request.head', f'request {key}: status {status}, head {head}, ended by {r["ended_by"]}, '
-                              f'{r["bytes"]} body byte(s)')
-    if r['upload_state'] != 'delivered' or r['wire_in'] != r['upload_bytes'] or upload_done is None:
-        c.rel('request.upload', f'request {key}: its upload was not delivered')
-    if 'invalid' in r or 'framing_error' in r or 'head_incomplete' in r:
-        c.rel('request.readable', f"request {key}: {str(r.get('invalid'))[:80]}")
-    kind = classify(r['method'], r['path'])
-    query = r['query']
-    limit = None
-    if r['query_repeated']:
-        c.rel('request.query', f"request {key}: query key(s) repeated: {', '.join(k[:20] for k in r['query_repeated'][:5])}")
-    for name in ('limit', 'after'):
-        if name in query and _raw_host_int(query[name]) is None:
-            c.rel('request.query', f"request {key}: {name} {query[name][:20]!r} is not the host's integer")
-    if kind == 'descriptors':
-        limit = _raw_host_int(query['limit']) if 'limit' in query else LIMIT_DEFAULT
-        if limit is not None and not 1 <= limit <= LIMIT_MAX:
-            c.rel('request.query', f"request {key}: limit {limit} outside the route's 1..={LIMIT_MAX}")
-    command = r['command']
-    if kind == 'command' or command is not None:
-        name, cid = (command.get('name'), command.get('command_id')) if isinstance(command, dict) else (None, None)
-        if kind != 'command' or not isinstance(name, str) or not name or len(name) > TEXT_MAX \
-                or not isinstance(cid, str) or not cid or len(cid) > TEXT_MAX:
-            c.rel('request.command', f'request {key}: a command that does not parse')
-        command = (name, cid)
-    if kind == 'body' and r['range'] is None:
-        c.rel('request.range', f'request {key}: a body page without its range')
-    if r['frames'] and kind != 'events':
-        c.rel('request.frames', f'request {key}: events counted on a {kind} request')
-    if len(c.problems) > before:
-        return None
-    return Request(conn=r['conn'], seq=r['seq'], kind=kind, method=r['method'], path=r['path'], start=start,
-                   headers=head, end=end, ended_by=r['ended_by'], bytes=r['bytes'], limit=limit, items=r['items'],
-                   range=None if r['range'] is None else tuple(r['range']), status=status, command=command)
+    def on_accept(self, line):
+        if self.stopped is not None:
+            self.bad(line, 'after the stop')
+        self.conns[line.seq] = {'connect': None, 'end': None, 'read': 0, 'written': 0, 'writes': [], 'requests': [],
+                                'client_eof': None, 'client_close': None, 'host_shut': None, 'host_eof': None,
+                                'client_shut': None}
 
+    def on_connect(self, line):
+        c = self.open_conn(line)
+        if c['connect'] is not None:
+            self.bad(line, 'a second connect')
+        c['connect'] = line.seq
 
-def _raw_events(rows, valid, final, requests, c: _Checks) -> list:
-    """Per connection its line, its events in order, each in its event stream's response, the counts agreeing."""
-    lines = {}
-    for r in valid['connection']:
-        if r['conn'] in lines:
-            c.rel('connection.unique', f"connection {r['conn']}: two lines")
-        lines[r['conn']] = r
-    if final is not None and sorted(lines) != list(range(1, final['connections'] + 1)):
-        c.rel('connection.unique', "the connection lines are not the summary's connections")
-    streams = {}
-    for r in requests:
-        if r is not None and r.kind == 'events' and r.status is not None:
-            streams.setdefault(r.conn, []).append(r)
-    afters = {}
-    for r in valid['request']:
-        if classify(r['method'], r['path']) == 'events' and 'after' in r['query']:
-            afters[(r['conn'], r['seq'])] = _raw_host_int(r['query']['after'])
-    events, counts, last = [], {}, {}
-    for r in valid['sse']:
-        conn, seq = r['conn'], r['seq']
-        counts[conn] = counts.get(conn, 0) + 1
-        if r['id'] != str(seq):
-            c.rel('sse.id', f'event on connection {conn}: id {r["id"][:20]} is not its seq {seq}')
-        if r['json'] is not True:
-            c.rel('request.readable', f'event on connection {conn}: not JSON')
-        if r['text_bytes'] > r['data_bytes']:
-            c.rel('sse.bytes', f'event {seq} on connection {conn}: more text than data')
-        stream = [s for s in streams.get(conn, []) if s.headers <= r['mono_ns'] <= s.end]
-        if not stream:
-            c.rel('sse.stream', f'event {seq} on connection {conn}: in no event-stream response')
-        else:
-            after = afters.get((conn, stream[0].seq))
-            if after is not None and seq <= after:
-                c.rel('sse.order', f'event {seq} on connection {conn}: not above its stream\'s after {after}')
-        if seq <= last.get(conn, 0):
-            c.rel('sse.order', f'event {seq} on connection {conn}: not after event {last[conn]}')
-        last[conn] = seq
-        events.append(Event(conn=conn, seq=seq, text_bytes=r['text_bytes']))
-    frames = {}
-    for r in valid['request']:
-        frames[r['conn']] = frames.get(r['conn'], 0) + r['frames']
-    for conn in sorted(set(lines) | set(counts) | {k for k, n in frames.items() if n}):
-        n = lines[conn]['sse_frames'] if conn in lines else None
-        if n is None or counts.get(conn, 0) != n or frames.get(conn, 0) != n:
-            c.rel('connection.events', f'connection {conn}: {counts.get(conn, 0)} event line(s), {n} counted, '
-                                       f'{frames.get(conn, 0)} in its event streams')
-    return events
+    def on_connect_failed(self, line):
+        self.bad(line, f'the connect to the host failed: {line["why"][:80]}')
 
+    def on_client_read(self, line):
+        c = self.open_conn(line)
+        # Bytes the client wrote before its full close are still read after it (its `client_close` is the hang-up
+        # seen, r3 E3); none after its end of file.
+        if line['offset'] <= c['read'] or c['client_eof'] is not None:
+            self.bad(line, 'not after the bytes accepted before, or after the client\'s end of file')
+        c['read'] = line['offset']
 
-def _raw_driver(driver, head_seq, c: _Checks):
-    """The driver's result: done and valid, its run's identity and clock, the attach window, every input's one
-    terminal state, every settle."""
-    if not _raw_valid('driver', driver, c.problems, 'the driver result'):
-        return None, None
-    good = True
-    for kind, where, value in (('observation', 'the observation', driver['observation']),
-                               ('teardown', 'the teardown', driver['teardown'])):
-        good &= _raw_valid(kind, value, c.problems, where)
-    if good:
-        good &= _raw_valid('proxy_exit', driver['teardown']['proxy'], c.problems, 'the proxy teardown')
-    clocks = driver['clocks']
-    for name in ('driver', 'proxy'):
-        good &= _raw_valid('clock', clocks.get(name), c.problems, f'the {name} clock')
-    good &= _raw_valid('attach', driver['attach'], c.problems, 'the attach')
-    good &= _raw_valid('watermark', {'head_seq': head_seq}, c.problems, 'the watermark')
-    if not good:
-        return None, None
-    run = Run(driver=_raw_identity(driver['driver']), tui=_raw_identity(driver['tui']),
-              boot=(clocks['driver']['boot_id'], clocks['driver']['time_ns']))
-    if run.driver == run.tui:
-        c.rel('run.identity', 'the driver and its TUI are one process')
-    if (clocks['proxy']['boot_id'], clocks['proxy']['time_ns']) != run.boot:
-        c.rel('run.boot', 'the proxy and the driver are not on one clock')
-    a = driver['attach']
-    read = a.get('first_screen_read_mono_ns', a['start_mono_ns'])
-    if not a['start_mono_ns'] <= read <= a['first_screen_mono_ns'] <= a['stable_mono_ns']:
-        c.rel('attach.window', 'the attach window is out of order')
-    attach = Attach(start=a['start_mono_ns'], first_screen=a['first_screen_mono_ns'], stable=a['stable_mono_ns'],
-                    head_seq=head_seq)
-    return run, attach
+    def on_host_write(self, line):
+        c = self.open_conn(line)
+        if not c['written'] < line['offset'] <= c['read'] or c['host_shut'] is not None:
+            self.bad(line, 'more than accepted, not after the bytes written before, or after the shut')
+        c['written'] = line['offset']
+        c['writes'].append((line['offset'], line.mono_ns))
 
+    def on_request(self, line):
+        c = self.open_conn(line)
+        if any(c[k] is not None for k in ('client_eof', 'client_close', 'client_shut')):
+            self.bad(line, 'a request on a closed connection')
+        if c['requests'] and self.requests[c['requests'][-1]]['length'] is None:
+            self.bad(line, 'a request before the previous one\'s head')
+        if c['read'] == 0:
+            self.bad(line, 'a request before any byte was accepted')
+        c['requests'].append(line.seq)
+        f = _fields(line)
+        self.requests[line.seq] = dict(f, conn=line.of, start=line.mono_ns, length=None, at=None, range=None,
+                                       command=None, response=None, after=line.seq)
 
-def _raw_inputs(driver, c: _Checks):
-    """Every input sent once and in exactly one terminal state; the settles one per point, in order."""
-    sent, seen = driver['sent'], driver['seen']
-    states = {'seen': [(size, i) for size, ids in seen.items() for i in ids]}
-    late = []
-    for name in ('unseen', 'retracted', 'interrupted', 'unconfirmed'):
-        kind = 'unseen' if name == 'unseen' else 'state'
-        states[name] = []
-        for entry in driver[name]:
-            if _raw_valid(kind, entry, c.problems, f'an entry of {name}'):
-                states[name].append((entry['size'], entry['id']))
-                if name == 'unseen' and entry['status'] in ('late', 'timeout'):
-                    late.append((entry['size'], entry['id']))
-    all_sent = [(size, i) for size, ids in sent.items() for i in ids]
-    for size, i in all_sent:
-        if not i.startswith(size + '/'):
-            c.rel('inputs.terminal', f'input {i[:40]}: sent under {size}')
-    if len(set(all_sent)) != len(all_sent):
-        c.rel('inputs.terminal', 'an input sent twice')
-    terminal = [x for name in states for x in states[name]]
-    if sorted(terminal) != sorted(set(all_sent)):
-        c.rel('inputs.terminal', 'the sent inputs and their terminal states differ (one state each)')
-    points = []
-    for entry in driver['log']:
-        if 'settle' in entry:
-            if _raw_valid('settle', entry, c.problems, 'a settle'):
-                points.append(entry['settle'])
-        elif 'hold' in entry:
-            _raw_valid('hold', entry, c.problems, 'a hold')
-        else:
-            c.rel('settle.points', 'a log entry neither a settle nor a hold')
-    # A phase without an input (a size the plan only resizes to and leaves) still settles at its end: an extra
-    # `<size>/end` is a point, anything else is not.
-    expected = ['first-screen'] + [f'{size}/end' for size in sent] + [i for _, i in late]
-    extra = set(points) - set(expected)
-    if not points or points[0] != 'first-screen' or len(set(points)) != len(points) or not set(expected) <= set(points) \
-            or any(not (p.endswith('/end') and SIZE.fullmatch(p[:-4])) for p in extra):
-        c.rel('settle.points', f'settles {[p[:40] for p in points[:6]]} for {[p[:40] for p in expected[:6]]}')
-    else:
-        for size, i in late:
-            if points.index(i) > points.index(f'{size}/end'):
-                c.rel('settle.points', f'{i[:40]} settled after its size\'s end')
+    def on_request_head(self, line):
+        r = self.requests[line.of]
+        self.open_conn_of(line, r)
+        if r['length'] is not None:
+            self.bad(line, 'a second head')
+        c = self.conns[r['conn']]
+        r['at'] = sum(self.requests[x]['length'] for x in c['requests'] if x != line.of)
+        r['length'], r['range'] = line['length'], line['range']
 
+    def open_conn_of(self, line, r):
+        c = self.conns[r['conn']]
+        if c['end'] is not None:
+            self.bad(line, 'after its relay ended')
+        return c
 
-def _raw_samples(driver, samples, run: Run, attach: Attach, c: _Checks):
-    """Per size the driver's samples: one per seen input in the seen order, each in its size's file, timed by the
-    run's driver, its times and frame index in order."""
-    if not isinstance(samples, dict) or any(not isinstance(k, str) or not isinstance(v, list) for k, v in samples.items()):
-        c.rel('samples.seen', 'the samples are not lines per size')
-        return ()
-    seen, out = driver['seen'], []
-    for size in sorted(set(seen) | set(samples)):
-        rows, kept = samples.get(size, []), []
-        for index, s in enumerate(rows):
-            if _raw_valid('sample', s, c.problems, f'sample {index + 1} of {size[:20]}'):
-                kept.append(s)
-        if len(kept) != len(rows):
-            continue
-        if [s['id'] for s in kept] != seen.get(size, []):
-            c.rel('samples.seen', f'the samples of {size[:20]} are not its seen inputs in order')
-        previous = None
-        for s in kept:
-            if s['size'] != size:
-                c.rel('samples.owner', f'sample {s["id"][:40]} in the file of {size[:20]}')
-            if run is not None and (_raw_identity(s['timer']) != run.driver or _raw_identity(s['start_reader']) != run.driver):
-                c.rel('samples.owner', f'sample {s["id"][:40]}: not timed by the run\'s driver')
-            if s['latency_ns'] != s['visible_mono_ns'] - s['start_mono_ns'] \
-                    or not s['start_mono_ns'] <= s['read_mono_ns'] <= s['visible_mono_ns'] \
-                    or (attach is not None and s['start_mono_ns'] < attach.stable) \
-                    or (previous is not None and s['start_mono_ns'] <= previous['visible_mono_ns']):
-                c.rel('samples.time', f'sample {s["id"][:40]}: its times are out of order')
-            if previous is not None and s['frame_index'] <= previous['frame_index']:
-                c.rel('samples.frame', f'sample {s["id"][:40]}: frame {s["frame_index"]} not after '
-                                       f'{previous["frame_index"]}')
-            previous = s
-        out.append((size, tuple(Sample(kind=s['kind'], size=s['size'], id=s['id'], start_mono_ns=s['start_mono_ns'],
-                                       visible_mono_ns=s['visible_mono_ns'], latency_ns=s['latency_ns'],
-                                       read_mono_ns=s['read_mono_ns'], frame_index=s['frame_index'], clock=s['clock'],
-                                       timer=_raw_identity(s['timer']), start_reader=_raw_identity(s['start_reader']),
-                                       input=s['input'], expected=s['expected']) for s in kept)))
-    return tuple(out)
+    def on_command(self, line):
+        r = self.requests[line.of]
+        self.open_conn_of(line, r)
+        if r['length'] is None or r['command'] is not None or classify(r['method'], r['path']) != 'command':
+            self.bad(line, 'a command of no command request, before its head, or twice')
+        r['command'] = (line['name'], line['command_id'])
 
+    def on_response(self, line):
+        r = self.requests[line.of]
+        c = self.open_conn_of(line, r)
+        if r['response'] is not None:
+            self.bad(line, 'a second response head on one request')
+        waiting = [x for x in c['requests'] if self.requests[x]['response'] is None]
+        if waiting[:1] != [line.of]:
+            self.bad(line, 'a response not for the oldest request waiting (R-110)')
+        if c['client_close'] is not None or c['client_shut'] is not None:
+            self.bad(line, 'a response forwarded after the client side closed')
+        r['response'] = line.seq
+        self.responses[line.seq] = {'request': line.of, 'head': line.mono_ns, 'status': line['status'],
+                                    'media': line['media'], 'bytes': 0, 'end': None, 'items': None,
+                                    'watermark': None, 'data': 0, 'last_event': 0}
 
-def evidence(proxy_lines: list, driver: dict, samples: dict | None = None, head_seq=None) -> Evidence:
-    """THE validation boundary (DC-T10S2B-OBS r2 E1, r3 V1): the proxy's log (`read_jsonl`), the driver's result.json,
-    its input samples per size ({size: lines of tui_input-<size>.jsonl}) and the getRun watermark into an Evidence.
-    Every record is checked against its declaration in SCHEMA and every relation in RELATIONS; any problem makes it
-    OBSERVATION_INVALID with the reasons (each names its record and field or its relation), and it then holds no
-    fact. A value of any type, encoding or size gives a verdict, never an exception (R-407)."""
-    c = _Checks()
-    run, requests = None, []
-    try:
-        rows, valid, final = _raw_proxy(proxy_lines, c)
-        requests = _raw_requests(rows, valid, final, c)
-        events = _raw_events(rows, valid, final, requests, c)
+    def response_of(self, line) -> dict:
+        p = self.responses[line.of]
+        self.open_conn_of(line, self.requests[p['request']])
+        if p['end'] is not None:
+            self.bad(line, 'after its body ended')
+        return p
+
+    def on_body(self, line):
+        p = self.response_of(line)
+        if line['offset'] <= p['bytes']:
+            self.bad(line, 'not after the body bytes before')
+        p['bytes'] = line['offset']
+
+    def on_event(self, line):
+        p = self.response_of(line)
+        r = self.requests[p['request']]
+        if p['media'] != 'sse' or p['status'] != 200 or classify(r['method'], r['path']) != 'events':
+            self.bad(line, 'an event on no event-stream response')
+        p['data'] += line['data_bytes']
+        if p['data'] > p['bytes']:
+            self.bad(line, 'event data beyond the body bytes forwarded')
+        if line['id'] is None or not re.fullmatch(r'[1-9][0-9]{0,18}', line['id']):
+            self.bad(line, 'an event without its seq as id')
+        seq = int(line['id'])
+        after = dict(r['query']).get('after')
+        floor = _raw_host_int(after) if after is not None else 0
+        if seq > I63 or seq <= p['last_event'] or (floor is not None and seq <= floor):
+            self.bad(line, f'event {seq}: not after its stream\'s previous event and its `after`')
+        if line['json'] is not True or line['text_bytes'] > line['data_bytes']:
+            self.bad(line, 'an event whose data is not JSON or holds more text than data')
+        p['last_event'] = seq
+        self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes']))
+
+    def on_body_end(self, line):
+        p = self.response_of(line)
+        if (line['items'] is not None or line['watermark'] is not None) and p['media'] != 'json':
+            self.bad(line, 'items or a watermark of a body that is not JSON')
+        p['end'], p['items'], p['watermark'] = line.mono_ns, line['items'], line['watermark']
+
+    def on_invalid(self, line):
+        self.bad(line, line['why'][:120])
+
+    def on_stray(self, line):
+        self.bad(line, f'{line["bytes"]} stray {line["side"]} byte(s)')
+
+    def once(self, line, key, needs=None):
+        c = self.open_conn(line)
+        if c[key] is not None or (needs is not None and c[needs] is None):
+            self.bad(line, f'{key} twice' + (f' or before {needs}' if needs else ''))
+        c[key] = line.seq
+        return c
+
+    def on_client_eof(self, line):
+        self.once(line, 'client_eof')
+
+    def on_client_close(self, line):
+        self.once(line, 'client_close')
+
+    def on_host_shut(self, line):
+        c = self.once(line, 'host_shut', 'client_eof')
+        if c['written'] != c['read']:
+            self.bad(line, 'the end of file passed on before the bytes accepted were written')
+
+    def on_host_eof(self, line):
+        self.once(line, 'host_eof')
+
+    def on_client_shut(self, line):
+        self.once(line, 'client_shut', 'host_eof')
+
+    def on_relay_end(self, line):
+        c = self.open_conn(line)
+        c['end'] = line.seq
+
+    def on_stop(self, line):
+        if self.stopped is not None:
+            self.bad(line, 'a second stop')
+        self.stopped = line.seq
+
+    def on_swap_back(self, line):
+        if self.restored is not None or self.stopped is None:
+            self.bad(line, 'the names exchanged back twice or before the stop')
+        self.restored = line['restored']
+
+    def on_exit(self, line):
+        if line['status'] != 0:
+            self.bad(line, f'the proxy exited {line["status"]}')
+
+    def request_end(self, seq: int) -> tuple[int, str]:
+        """P4: the body's end; else the earliest instant at which no response can still be awaited, after the
+        request's line: the client's full close, the host's end passed on to the client (nothing more can come), or
+        the relay's end."""
+        r = self.requests[seq]
+        p = self.responses.get(r['response'])
+        if p is not None and p['end'] is not None:
+            return p['end'], 'body'
+        c = self.conns[r['conn']]
+        ends = [(c[k], name) for k, name in (('client_close', 'client_close'), ('client_shut', 'host_close'),
+                                             ('end', 'proxy_stop' if self.stopped is not None and
+                                              c['end'] > self.stopped else 'relay_end'))
+                if c[k] is not None and c[k] > seq]
+        at, name = min(ends)
+        return self.lines[at].mono_ns, name
+
+    def model(self) -> tuple[tuple, tuple]:
+        out = []
+        for seq, r in self.requests.items():
+            kind = classify(r['method'], r['path'])
+            query = dict(r['query'])
+            if r['query_repeated']:
+                raise Unplaced(f'proxy line {seq} (request): query key(s) repeated (Q5)')
+            for name in ('limit', 'after'):
+                if name in query and _raw_host_int(query[name]) is None:
+                    raise Unplaced(f"proxy line {seq} (request): {name} is not the host's integer (R-308)")
+            limit = None
+            if kind == 'descriptors':
+                limit = _raw_host_int(query['limit']) if 'limit' in query else LIMIT_DEFAULT
+                if not 1 <= limit <= LIMIT_MAX:
+                    raise Unplaced(f"proxy line {seq} (request): limit {limit} outside the route's 1..={LIMIT_MAX}")
+            if kind == 'command' and r['command'] is None:
+                raise Unplaced(f'proxy line {seq} (request): a command whose body was never read')
+            if kind == 'body' and r['range'] is None:
+                raise Unplaced(f'proxy line {seq} (request): a body page without its Range')
+            c = self.conns[r['conn']]
+            done = next((at for offset, at in c['writes'] if offset >= r['at'] + r['length']), None)
+            if done is None:
+                raise Unplaced(f'proxy line {seq} (request): its upload never reached the host')
+            end, ended_by = self.request_end(seq)
+            p = self.responses.get(r['response'])
+            out.append(Request(conn=r['conn'], seq=seq, kind=kind, method=r['method'], path=r['path'],
+                               start=r['start'], head=None if p is None else p['head'],
+                               status=None if p is None else p['status'], end=end, ended_by=ended_by,
+                               bytes=0 if p is None else p['bytes'], limit=limit,
+                               items=None if p is None else p['items'],
+                               watermark=None if p is None else p['watermark'], range=r['range'],
+                               command=r['command'], upload_done=done))
         names = {}
-        for r in requests:
-            if r is not None and r.command is not None:
-                name, cid = r.command
-                if names.setdefault(cid, name) != name:
-                    c.rel('request.command', f'command {cid[:80]}: two names, {names[cid][:40]} and {name[:40]}')
-        run, attach = _raw_driver(driver, head_seq, c)
-        by_size, sent = (), ()
-        if run is not None:
-            _raw_inputs(driver, c)
-            by_size = _raw_samples(driver, {} if samples is None else samples, run, attach, c)
-            sent = tuple((size, tuple(ids)) for size, ids in driver['sent'].items())
+        for r in out:
+            if r.command is not None and names.setdefault(r.command[1], r.command[0]) != r.command[0]:
+                raise Unplaced(f'proxy line {r.seq} (request): command {r.command[1][:40]} has two names (R-304)')
+        return tuple(out), tuple(self.events)
+
+
+class _Driver:
+    """The driver log's one pass: the run's identities, the attach, phases in log order with their inputs, frames
+    (indexed over the whole round, R-504), outcomes, settles and checks, the detach's instants."""
+
+    def __init__(self, lines: tuple):
+        self.lines = lines
+        self.one = {}                # kind -> its line, for the kinds a run has once
+        self.phases = []             # [(phase line, [input lines])]
+        self.frames = {}             # frame seq -> (index over the round, its chunk's out line)
+        self.last_out = None
+        self.last_stamp = None       # the last out or frame line: the screen's last parsed change
+        self.awaiting = None         # the input line whose outcome is pending
+        self.expect = None           # the expectation checked next: the attach or the last input with an outcome
+        self.outcomes = {}           # input seq -> (status, frame line)
+        self.pending = []            # seen, not yet confirmed
+        self.confirmed = []
+        self.settles = {}            # settled line seq -> settle line
+        self.lock = []
+
+    def bad(self, line: Line, why: str):
+        raise Unplaced(f'driver line {line.seq} ({line.kind}): {why}')
+
+    def once(self, line):
+        if line.kind in self.one:
+            self.bad(line, 'twice')
+        self.one[line.kind] = line
+
+    def need(self, line, *kinds):
+        missing = [k for k in kinds if k not in self.one]
+        if missing:
+            self.bad(line, f'before {", ".join(missing)}')
+
+    def run(self):
+        for line in self.lines:
+            getattr(self, 'on_' + line.kind)(line)
+
+    def on_begin(self, line):
+        self.once(line)
+
+    def on_plan(self, line):
+        self.once(line)
+
+    def on_proxy(self, line):
+        self.once(line)
+
+    def on_release(self, line):
+        self.need(line, 'plan', 'proxy')
+        self.once(line)
+
+    def on_phase(self, line):
+        self.need(line, 'release')
+        if self.awaiting is not None:
+            self.bad(line, 'a phase while an input waits for its outcome')
+        if self.phases and self.phases[-1][0].seq not in self.settles:
+            self.bad(line, 'a phase before the previous one settled at its end')
+        if self.phases and 'registered' not in self.one:
+            self.bad(line, 'a second phase before the registration')
+        self.phases.append((line, []))
+
+    def on_attach(self, line):
+        if len(self.phases) != 1 or self.phases[0][1]:
+            self.bad(line, 'the attach not in the first phase before its inputs')
+        self.once(line)
+
+    def on_child(self, line):
+        self.once(line)
+
+    def on_tui(self, line):
+        self.need(line, 'attach')
+        if self.one['child']['pid'] != line['pid']:
+            self.bad(line, 'the TUI published is not the child spawned (R-503)')
+        if self.settles.get(self.one['attach'].seq) is None:
+            self.bad(line, 'published before the first screen settled')
+        self.once(line)
+
+    def on_registered(self, line):
+        tui = self.one['tui']
+        if (line['unit'], line['pid'], line['start_time']) != (tui['unit'], tui['pid'], tui['start_time']):
+            self.bad(line, 'the registered TUI is not the one published (R-509)')
+        self.once(line)
+
+    def on_input(self, line):
+        self.need(line, 'registered')
+        phase, inputs = self.phases[-1]
+        if phase.seq != line.of:
+            self.bad(line, 'an input of a phase that is not the current one')
+        if self.awaiting is not None:
+            self.bad(line, 'an input before the previous one\'s outcome')
+        if (line['key'] == 'resize') != (len(self.phases) > 1 and not inputs):
+            self.bad(line, 'a resize that is not the first input of a later phase, or a later phase without it')
+        if phase.seq in self.settles:
+            self.bad(line, 'an input after its phase settled')
+        inputs.append(line)
+        self.awaiting = line
+
+    def on_out(self, line):
+        if line['read_ns'] > line.mono_ns or (self.last_out is not None and line['offset'] <= self.last_out['offset']):
+            self.bad(line, 'read after its parse, or no bytes after the previous chunk')
+        self.last_out = self.last_stamp = line
+
+    def on_frame(self, line):
+        previous = self.lines[line.seq - 1]
+        if previous.kind not in ('out', 'frame'):
+            self.bad(line, 'a frame end not of a chunk just parsed')
+        owner = self.awaiting.seq if self.awaiting is not None else (self.phases[-1][0].seq if self.phases else None)
+        if line.of != owner:
+            self.bad(line, 'a frame for no input or of another input or phase (R-504)')
+        if line['size'] != self.phases[-1][0]['size'] and (self.awaiting is None or self.awaiting['key'] != 'resize'):
+            self.bad(line, 'a frame of another size')
+        self.frames[line.seq] = (len(self.frames) + 1, self.last_out)
+        self.last_stamp = line
+
+    def on_outcome(self, line):
+        frame = self.lines[line.of]
+        out = self.frames[line.of][1]
+        if self.awaiting is None:
+            if 'attach' not in self.one or 'first_screen' in self.one or frame.of != self.phases[0][0].seq \
+                    or line['status'] != 'seen' or frame['size'] != self.phases[0][0]['size']:
+                self.bad(line, 'an outcome of no input')
+            if out['read_ns'] < self.one['attach'].mono_ns:
+                self.bad(line, 'a first screen read before the attach started')
+            self.one['first_screen'] = line
+            self.expect = self.one['attach']
+            return
+        if frame.of != self.awaiting.seq:
+            self.bad(line, 'an outcome at a frame of another input')
+        start, bound = self.awaiting.mono_ns, self.one['plan']['bound_ns']
+        status = line['status']
+        if (status == 'premature') != (out['read_ns'] < start):
+            self.bad(line, 'its chunk\'s read time contradicts its status')
+        if status != 'premature' and (frame.mono_ns > start + bound) != (status == 'late'):
+            self.bad(line, 'its visible time contradicts its status and the bound')
+        self.settle_outcome(line, status, frame)
+
+    def on_timeout(self, line):
+        if self.awaiting is None or line.of != self.awaiting.seq:
+            self.bad(line, 'a timeout of no input waiting')
+        self.settle_outcome(line, 'timeout', None)
+
+    def settle_outcome(self, line, status, frame):
+        self.outcomes[self.awaiting.seq] = (status, frame)
+        if status == 'seen':
+            self.pending.append(self.awaiting)
+        self.expect = self.awaiting
+        self.awaiting = None
+
+    def on_settle(self, line):
+        target = self.lines[line.of]
+        if line.of in self.settles or self.awaiting is not None:
+            self.bad(line, 'a second settle of one point, or while an input waits')
+        if target.kind == 'attach' and 'first_screen' not in self.one:
+            self.bad(line, 'the attach settled before its first screen')
+        if target.kind == 'input' and self.outcomes.get(target.seq, ('',))[0] not in ('late', 'timeout'):
+            self.bad(line, 'a settle of an input that was not late or timed out')
+        if target.kind == 'phase' and target.seq != self.phases[-1][0].seq:
+            self.bad(line, 'a settle of a phase that is not the current one')
+        if line['outcome'] != 'quiet':
+            self.bad(line, f'the screen did not settle ({line["outcome"]})')
+        if self.last_out is None:
+            self.bad(line, 'a quiet screen before any chunk')
+        self.settles[line.of] = (line, self.last_stamp)
+
+    def on_check(self, line):
+        if self.expect is None or line.of != self.expect.seq:
+            self.bad(line, 'a check of an expectation that is not the current one')
+        if not line['ok']:
+            self.bad(line, 'the screen left the expected state: the samples since the last confirmation are '
+                           'retracted (O2)')
+        target = self.lines[line.of]
+        if target.kind == 'attach' or target['single_line']:
+            self.confirmed.extend(self.pending)
+            self.pending = []
+
+    def on_enter(self, line):
+        self.need(line, 'registered')
+        self.once(line)
+
+    def on_restore(self, line):
+        self.once(line)
+
+    def on_lock_held(self, line):
+        self.once(line)
+
+    def on_lock_free(self, line):
+        self.once(line)
+
+    def on_hangup(self, line):
+        self.once(line)
+
+    def on_tui_exit(self, line):
+        self.once(line)
+
+    def on_proxy_exit(self, line):
+        self.once(line)
+        if (line['exit'], line['killed']) != (0, False):
+            self.bad(line, 'the proxy did not exit 0 on its stop')
+
+    def on_stop(self, line):
+        self.bad(line, f'the driver stopped: {line["why"][:120]}')
+
+    def on_exit(self, line):
+        if line['status'] != 0:
+            self.bad(line, f'the driver exited {line["status"]}')
+        self.need(line, 'registered', 'hangup', 'tui_exit', 'proxy_exit')
+        if self.awaiting is not None or self.phases[-1][0].seq not in self.settles:
+            self.bad(line, 'an input or a phase still open at the exit')
+        last = self.lines[line.seq - 1]
+        if last.kind != 'proxy_exit':
+            self.bad(line, 'the exit not right after the proxy\'s')
+
+    def model(self):
+        attach = self.one['attach']
+        first = self.one['first_screen']
+        frame = self.lines[first.of]
+        settle, stable = self.settles[attach.seq]
+        sent, samples = [], []
+        confirmed = {i.seq for i in self.confirmed}
+        for phase, inputs in self.phases:
+            size = phase['size']
+            ids, mine = [], []
+            for k, i in enumerate(inputs, 1):
+                ids.append(f'{size}/{k}')
+                if i.seq in confirmed:
+                    seen = self.outcomes[i.seq][1]
+                    mine.append(Sample(size=size, id=f'{size}/{k}', start=i.mono_ns, visible=seen.mono_ns,
+                                       read=self.frames[seen.seq][1]['read_ns'], frame_index=self.frames[seen.seq][0],
+                                       input=i['key'], expected=i['expected']))
+            sent.append((size, tuple(ids)))
+            samples.append((size, tuple(mine)))
+        sizes = [size for size, _ in sent]
+        if len(set(sizes)) != len(sizes):
+            raise Unplaced('driver: a size measured in two phases')
+        o = self.one
+        lock = (o['lock_held'].mono_ns, o['lock_free'].mono_ns) if 'lock_held' in o and 'lock_free' in o else (None, None)
+        detach = Detach(enter=o['enter'].mono_ns if 'enter' in o else None, exit=o['tui_exit'].mono_ns,
+                        restore=o['restore'].mono_ns if 'restore' in o else None, lock_from=lock[0],
+                        lock_until=lock[1])
+        tui = o['registered']
+        return dict(driver=(o['begin']['pid'], o['begin']['start_time']),
+                    boot=(o['begin']['boot_id'], o['begin']['time_ns']), tui=(tui['pid'], tui['start_time']),
+                    proxy=(o['proxy']['pid'], o['proxy']['start_time']),
+                    attach=(attach.mono_ns, frame.mono_ns, self.frames[frame.seq][1]['read_ns'], stable.mono_ns,
+                            o['child']['pid']),
+                    sent=tuple(sent), samples=tuple(samples), detach=detach)
+
+
+def derive(proxy_raw: list, driver_raw: list) -> Model:
+    """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (as `read_jsonl` reads them) through
+    `load`'s generic invariants, then ONE pass each that places every line, then the cross-log comparisons on the
+    shared CLOCK_MONOTONIC and boot: both logs on one boot and time namespace (run.boot: every verdict); the proxy
+    the driver started is the one that wrote the proxy log (run.proxy: every verdict); the proxy's lines within the
+    driver's proxy-start and proxy-exit lines (run.window: every verdict); the getRun watermark read by a getRun
+    request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID naming
+    the seq, and the model holds no fact. Never an exception."""
+    try:
+        plines, problems = load(proxy_raw, 'proxy')
+        dlines, more = load(driver_raw, 'driver')
+        if problems or more:
+            return Model(invalid=(problems + more)[:10])
+        p = _Proxy(plines)
+        p.run()
+        requests, events = p.model()
+        d = _Driver(dlines)
+        d.run()
+        run = d.model()
+        if run['boot'] != p.boot:
+            raise Unplaced('run.boot: the proxy and the driver are not on one boot and time namespace')
+        if run['proxy'] != p.identity:
+            raise Unplaced("run.proxy: the proxy log is not the driver's proxy's")
+        if not (d.one['begin'].mono_ns <= plines[0].mono_ns and plines[-1].mono_ns <= d.one['proxy_exit'].mono_ns):
+            raise Unplaced("run.window: the proxy log lies outside the driver's start and its proxy's exit")
+        early = [line.seq for line in plines if line.kind == 'accept' and line.mono_ns < d.one['attach'].mono_ns]
+        if early:
+            raise Unplaced(f'run.window: proxy line {early[0]} (accept): a connection before the TUI was spawned')
+        if run['driver'] in (run['tui'], run['proxy']) or run['tui'] == run['proxy']:
+            raise Unplaced('run.identity: the driver, its TUI and its proxy are not three processes')
+        start, first, read, stable, child = run['attach']
+        runs = [r for r in requests if r.kind == 'run' and start <= r.start <= stable and r.status == 200]
+        head_seq = runs[0].watermark if runs else None
+        attach = Attach(start=start, first_screen=first, first_screen_read=read, stable=stable, child_pid=child,
+                        head_seq=head_seq)
+        return Model(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
+                     requests=requests, events=events, sent=run['sent'], samples=run['samples'],
+                     detach=run['detach'])
+    except Unplaced as exc:
+        return Model(invalid=(str(exc)[:300],))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
-        c.problems.append(f'the evidence did not validate: {type(exc).__name__}')
-    if c.problems or run is None or None in requests:
-        return Evidence(invalid=tuple(c.problems[:20]) or ('the evidence is incomplete',))
-    return Evidence(run=run, requests=tuple(requests), events=tuple(events), attach=attach, samples=by_size, sent=sent)
+        return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
 
 
-# -- the converters: each takes only the validated Evidence ----------------------------------------------------------
-def attach_window(ev: Evidence) -> dict:
+def read_run(d: Path) -> Model:
+    """A run's model from its directory: D/proxy.jsonl and D/driver.jsonl."""
+    return derive(read_jsonl(d / 'proxy.jsonl'), read_jsonl(d / 'driver.jsonl'))
+
+
+# -- the converters: each takes only the derived Model (P3) -----------------------------------------------------------
+def _why(m: Model, what: str) -> list:
+    return list(m.invalid) or [what]
+
+
+def attach_window(m: Model) -> dict:
     """The Q6 attach window, {start_mono_ns, first_screen_mono_ns, stable_mono_ns, head_seq}, or {invalid}."""
-    if ev.invalid or ev.attach is None:
-        return {'invalid': list(ev.invalid) or ['no attach window']}
-    a = ev.attach
+    if m.invalid or m.attach is None:
+        return {'invalid': _why(m, 'no attach window')}
+    a = m.attach
     return {'start_mono_ns': a.start, 'first_screen_mono_ns': a.first_screen, 'stable_mono_ns': a.stable,
             'head_seq': a.head_seq}
 
 
-def cache_facts(ev: Evidence) -> dict:
-    """tui_judge.cache_clause's facts: each request from its start to its body end (the close of an abandoned page), its
-    kind, limit, items, range and body bytes; each event's seq and the public text it carried; the attach window. On
-    invalid evidence `requests` starts with a malformed entry (cache_clause returns OBSERVATION_INVALID) and `invalid`
-    says why."""
-    if ev.invalid or ev.attach is None:
-        why = list(ev.invalid) or ['no attach window']
-        return {'requests': [{'kind': None, 'invalid': why}], 'attach': attach_window(ev), 'sse_frames': [],
-                'invalid': why}
-    requests = [{'kind': r.kind, 'start_mono_ns': r.start, 'headers_mono_ns': r.headers, 'end_mono_ns': r.end,
+def cache_facts(m: Model) -> dict:
+    """tui_judge.cache_clause's facts: each request from its start to its end (P4), its kind, limit, items, range and
+    body bytes; each event's seq and the public text it carried; the attach window with the getRun watermark. Invalid:
+    `requests` starts with a malformed entry (cache_clause returns OBSERVATION_INVALID) and `invalid` says why."""
+    if m.invalid or m.attach is None or m.attach.head_seq is None:
+        why = _why(m, 'no getRun watermark in the attach window')
+        return {'requests': [{'kind': None, 'invalid': why}], 'attach': {}, 'sse_frames': [], 'invalid': why}
+    requests = [{'kind': r.kind, 'start_mono_ns': r.start, 'headers_mono_ns': r.head, 'end_mono_ns': r.end,
                  'ended_by': r.ended_by, 'bytes': r.bytes, 'limit': r.limit, 'items': r.items,
                  'range': None if r.range is None else list(r.range), 'path': r.path, 'status': r.status}
-                for r in ev.requests]
-    attach = {'start_mono_ns': ev.attach.start, 'stable_mono_ns': ev.attach.stable, 'head_seq': ev.attach.head_seq}
+                for r in m.requests]
+    attach = {'start_mono_ns': m.attach.start, 'stable_mono_ns': m.attach.stable, 'head_seq': m.attach.head_seq}
     return {'requests': requests, 'attach': attach,
-            'sse_frames': [{'seq': e.seq, 'body_bytes': e.text_bytes} for e in ev.events], 'invalid': []}
+            'sse_frames': [{'seq': e.seq, 'body_bytes': e.text_bytes} for e in m.events], 'invalid': []}
 
 
-def cache_verdict(ev: Evidence) -> dict:
-    """cache_clause on the evidence, or OBSERVATION_INVALID with the reasons."""
-    if ev.invalid or ev.attach is None:
-        return result('FAIL', 'OBSERVATION_INVALID', error=list(ev.invalid) or ['no attach window'])
-    return tui_judge.cache_clause(cache_facts(ev))
+def cache_verdict(m: Model) -> dict:
+    """cache_clause on the model, or OBSERVATION_INVALID with the reasons."""
+    facts = cache_facts(m)
+    if facts['invalid']:
+        return result('FAIL', 'OBSERVATION_INVALID', error=facts['invalid'])
+    return tui_judge.cache_clause(facts)
 
 
-def _command_requests(ev: Evidence) -> list:
-    return sorted((r for r in ev.requests if r.command is not None), key=lambda r: r.start)
+def _commands(m: Model) -> list:
+    return sorted((r for r in m.requests if r.command is not None), key=lambda r: (r.start, r.seq))
 
 
 def _attempt(r: Request) -> dict:
-    return {'name': r.command[0], 'command_id': r.command[1], 'start_mono_ns': r.start, 'response_mono_ns': r.headers,
-            'end_mono_ns': r.end, 'status': r.status, 'ended_by': r.ended_by}
+    return {'name': r.command[0], 'command_id': r.command[1], 'start_mono_ns': r.start, 'response_mono_ns': r.head,
+            'end_mono_ns': r.end, 'status': r.status, 'ended_by': r.ended_by, 'upload_done_mono_ns': r.upload_done}
 
 
-def command_facts(ev: Evidence) -> dict:
-    """The commands the TUI sent through the proxy, per attempt (O7, R-304): each attempt's name, id, start, end and
-    response head (null: none came), sorted by start; `by_id` groups the attempts of one id (the boundary refused two
-    names for one id); `commands` lists each distinct (name, command_id) in start order. Invalid evidence: no command,
-    `invalid` says why."""
-    if ev.invalid or ev.run is None:
-        return {'commands': [], 'attempts': [], 'by_id': {}, 'invalid': list(ev.invalid) or ['no run']}
-    requests = _command_requests(ev)
-    names, groups = {}, {}
+def command_facts(m: Model) -> dict:
+    """The commands the TUI sent through the proxy, per attempt (O7, R-304): name, id, start, response head (null:
+    none came), end (P4), status, how it ended, the upload's completion; `by_id` groups the attempts of one id;
+    `commands` each distinct (name, command_id) in start order. Invalid: no command, `invalid` says why."""
+    if m.invalid:
+        return {'commands': [], 'attempts': [], 'by_id': {}, 'invalid': _why(m, 'no run')}
+    requests = _commands(m)
+    groups = {}
     for r in requests:
-        name, cid = r.command
-        names.setdefault(cid, name)
-        groups.setdefault(cid, []).append(_attempt(r))
-    return {'commands': [{'name': names[cid], 'command_id': cid} for cid in groups],
+        groups.setdefault(r.command[1], []).append(r)
+    return {'commands': [{'name': rs[0].command[0], 'command_id': cid} for cid, rs in groups.items()],
             'attempts': [_attempt(r) for r in requests],
-            'by_id': {cid: {'name': names[cid], 'command_id': cid, 'attempts': attempts}
-                      for cid, attempts in groups.items()},
+            'by_id': {cid: {'name': rs[0].command[0], 'command_id': cid, 'attempts': [_attempt(r) for r in rs]}
+                      for cid, rs in groups.items()},
             'invalid': []}
 
 
-def _tui(run: Run) -> dict:
-    return {'pid': run.tui[0], 'start_time': run.tui[1]}
-
-
-class DetachSample(dict):
-    """A detach sample as detach_sample built it (R-402): the judge's dict, bound to the run it was built from (`run`),
-    with what it held when built (`built`, its JSON) and why it carries no command when it does not (`why`)."""
-    run: Evidence
-    built: str
-    why: tuple
-
-
-def _frozen(sample) -> str | None:
-    """A sample's content as JSON (None when it is not JSON: no sample was built from it)."""
-    try:
-        return json.dumps(sample, sort_keys=True)
-    except (TypeError, ValueError, RecursionError):
-        return None
-
-
-def _detach(ev: Evidence, sample: dict, why: tuple) -> DetachSample:
-    out = DetachSample(sample)
-    out.run, out.why = ev, why
-    if why:
-        out.update(invalid=list(why))
-    out.built = _frozen(out)
-    return out
-
-
-def detach_sample(ev: Evidence, *, id: str, tui: dict, enter: int, exit: int, restore: int, lock: dict) -> dict:
-    """One tui_judge.detach_clause sample from the evidence of its own TUI's run (R-312, R-402): `tui` the TUI the
-    readback registered for this run (tui_readback's tui-registered.json), bound to the run's recorded TUI: another
-    identity, or invalid evidence, gives a sample without a command or a SendInput (`invalid` says why; the judge's
-    busy proof fails, detach_verdict refuses it). `commands` every command whose attempt overlaps [Enter - 1 s, the
-    sample's end] (the commands this TUI's proxy forwarded, by time, whatever their id); `send_input` the SendInput in
-    flight at the Enter (an attempt spanning it, no response by then: its first attempt's start, its first response),
-    None when none was."""
-    sample = {'id': id, 'tui': tui, 'enter_mono_ns': enter, 'exit_mono_ns': exit, 'restore_mono_ns': restore,
-              'lock': lock, 'send_input': None, 'commands': []}
-    if ev.invalid or ev.run is None:
-        return _detach(ev, sample, tuple(ev.invalid) or ('no run',))
-    if tui != _tui(ev.run):
-        return _detach(ev, sample, ("detach.bound: the registered TUI is not the run's",))
-    if any(not _is_int(t) for t in (enter, exit, restore)):
-        return _detach(ev, sample, ("detach.bound: the sample's times are not integers",))
-    end = max(exit, restore)
-    requests = _command_requests(ev)
+def detach_sample(m: Model) -> dict:
+    """One tui_judge.detach_clause sample from its run's model alone (R-312, R-402, R-503): its id (the run's driver),
+    its TUI (the registered one, which the derivation bound to the child spawned and the identity published), the
+    Enter, the TUI's exit, the restore and the lock window from the driver's log, `commands` every command whose
+    attempt overlaps [Enter - 1 s, the sample's end] and `send_input` the SendInput in flight at the Enter (an attempt
+    spanning it, no response by then). A run without these, or an invalid one, gives a sample without its times
+    (`invalid` says why): the judge refuses it."""
+    if m.invalid or m.detach is None:
+        return {'id': None, 'invalid': _why(m, 'no run')}
+    dt = m.detach
+    if None in (dt.enter, dt.exit, dt.restore, dt.lock_from, dt.lock_until):
+        return {'id': None, 'invalid': ["detach: the driver's log has no Enter, restore or lock window (S3-A)"]}
+    end = max(dt.exit, dt.restore)
     commands, send = [], None
+    requests = _commands(m)
     for r in requests:
         c = {'name': r.command[0], 'command_id': r.command[1]}
-        if r.end >= enter - DETACH_LOOKBACK_NS and r.start <= end and c not in commands:
+        if r.end >= dt.enter - DETACH_LOOKBACK_NS and r.start <= end and c not in commands:
             commands.append(c)
     for cid in dict.fromkeys(r.command[1] for r in requests if r.command[0] == 'SendInput'):
         mine = [r for r in requests if r.command[1] == cid]
-        responses = [r.headers for r in mine if r.headers is not None]
+        responses = [r.head for r in mine if r.head is not None]
         first = min(responses) if responses else None
-        if any(r.start <= enter <= r.end for r in mine) and (first is None or first > enter):
+        if any(r.start <= dt.enter <= r.end for r in mine) and (first is None or first > dt.enter):
             send = {'command_id': cid, 'start_mono_ns': mine[0].start, 'response_mono_ns': first}
-    return _detach(ev, dict(sample, send_input=send, commands=commands), ())
+    return {'id': f'{m.boot[0]}/{m.driver[0]}/{m.driver[1]}', 'tui': {'pid': m.tui[0], 'start_time': m.tui[1]},
+            'enter_mono_ns': dt.enter, 'exit_mono_ns': dt.exit, 'restore_mono_ns': dt.restore,
+            'lock': {'held_from_mono_ns': dt.lock_from, 'held_until_mono_ns': dt.lock_until},
+            'send_input': send, 'commands': commands}
 
 
-def detach_verdict(runs: tuple[Evidence, ...], samples: list, clocks: dict, readers: dict) -> dict:
-    """tui_judge.detach_clause on the round's samples, each built from its own run (R-402): `runs[k]` the evidence of
-    sample k's run. OBSERVATION_INVALID with the reasons when the runs and samples differ in number, a run is invalid,
-    two runs share a driver or a TUI (or are one), or a sample is not the one detach_sample built from its own run
-    (another run's, a changed one, one whose registered TUI is not its run's). Each run's clock joins the round's
-    clocks as `run-<k>`: the clause's clock check (tui_judge.clock_check: every clock carried must be the driver's)
-    fails a run on another boot or time namespace (CLOCK_IDENTITY)."""
-    if not isinstance(runs, tuple) or not isinstance(samples, list) or len(runs) != len(samples) or not runs \
-            or any(not isinstance(ev, Evidence) for ev in runs) or not isinstance(clocks, dict):
-        return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: one run per sample, the clocks a dict'])
-    problems = [f'detach.runs: run {k}: ' + '; '.join(ev.invalid)[:200] for k, ev in enumerate(runs)
-                if ev.invalid or ev.run is None]
-    if problems:
-        return result('FAIL', 'OBSERVATION_INVALID', error=problems[:10])
-    for k, ev in enumerate(runs):
+def detach_verdict(runs: tuple) -> dict:
+    """tui_judge.detach_clause on the round: `runs` the five runs' models; each sample built here from its own model
+    (no sample travels apart from its run, R-402, R-503). OBSERVATION_INVALID when `runs` is not a tuple of models,
+    a run is invalid or two runs share a driver or a TUI. The round's clocks are each run's (driver, proxy and lock
+    poller: the lock window is in the driver's log), so a run on another boot fails CLOCK_IDENTITY; the readers are
+    the first run's timer and renderer, no load agent."""
+    if not isinstance(runs, tuple) or not runs or any(not isinstance(m, Model) for m in runs):
+        return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: a tuple of the runs\' models'])
+    problems = [f'detach.runs: run {k}: ' + '; '.join(m.invalid)[:200] for k, m in enumerate(runs) if m.invalid]
+    for k, m in enumerate(runs):
         for j in range(k):
-            if runs[j] is ev or runs[j].run.driver == ev.run.driver or runs[j].run.tui == ev.run.tui:
+            if runs[j].driver == m.driver or runs[j].tui == m.tui:
                 problems.append(f'detach.runs: runs {j} and {k} are not two runs')
-    for k, (ev, s) in enumerate(zip(runs, samples)):
-        if not isinstance(s, DetachSample) or s.run is not ev or s.why or s.built is None or _frozen(s) != s.built:
-            problems.append(f'detach.bound: sample {k} is not the one built from its own run')
     if problems:
         return result('FAIL', 'OBSERVATION_INVALID', error=problems[:10])
-    round_clocks = dict(clocks, **{f'run-{k}': {'boot_id': ev.run.boot[0], 'time_ns': ev.run.boot[1]}
-                                   for k, ev in enumerate(runs)})
-    return tui_judge.detach_clause([dict(s) for s in samples], round_clocks, readers)
+    clock = {'boot_id': runs[0].boot[0], 'time_ns': runs[0].boot[1]}
+    clocks = {'driver': clock, 'proxy': clock, 'lock_poller': clock}
+    for k, m in enumerate(runs):
+        clocks[f'run-{k}'] = {'boot_id': m.boot[0], 'time_ns': m.boot[1]}
+    readers = {'timer': {'pid': runs[0].driver[0], 'start_time': runs[0].driver[1]},
+               'renderer': {'pid': runs[0].tui[0], 'start_time': runs[0].tui[1]}, 'agent': None}
+    return tui_judge.detach_clause([detach_sample(m) for m in runs], clocks, readers)
 
 
-def input_samples(ev: Evidence, size: str) -> dict:
-    """The driver's input samples of one size (judge.terminal_p95's samples, their declared fields only) and its sent
-    ids, or {invalid}."""
-    if ev.invalid or ev.run is None:
-        return {'samples': [], 'sent': [], 'invalid': list(ev.invalid) or ['no run']}
-    rows, sent = dict(ev.samples), dict(ev.sent)
-    mine = rows[size] if isinstance(size, str) and size in rows else ()
-    return {'samples': [{'kind': s.kind, 'size': s.size, 'id': s.id, 'start_mono_ns': s.start_mono_ns,
-                         'visible_mono_ns': s.visible_mono_ns, 'latency_ns': s.latency_ns,
-                         'read_mono_ns': s.read_mono_ns, 'frame_index': s.frame_index, 'clock': s.clock,
-                         'timer': {'pid': s.timer[0], 'start_time': s.timer[1]},
-                         'start_reader': {'pid': s.start_reader[0], 'start_time': s.start_reader[1]},
-                         'input': s.input, 'expected': s.expected} for s in mine],
-            'sent': list(sent[size]) if isinstance(size, str) and size in sent else [], 'invalid': []}
+def input_samples(m: Model) -> dict:
+    """judge.terminal_p95's inputs from the model: every size's confirmed samples (their fields as the judge and
+    tui_judge.start_identity read them, the timer and start reader the driver), its sent ids, the timer and the
+    renderer; or {invalid}."""
+    if m.invalid:
+        return {'samples': [], 'sent': {}, 'timer': None, 'renderer': None, 'invalid': _why(m, 'no run')}
+    timer = {'pid': m.driver[0], 'start_time': m.driver[1]}
+    samples = [{'kind': 'input', 'size': s.size, 'id': s.id, 'start_mono_ns': s.start, 'visible_mono_ns': s.visible,
+                'latency_ns': s.visible - s.start, 'read_mono_ns': s.read, 'frame_index': s.frame_index,
+                'clock': 'outer_pty', 'timer': timer, 'start_reader': timer, 'input': s.input,
+                'expected': s.expected} for _, mine in m.samples for s in mine]
+    return {'samples': samples, 'sent': {size: list(ids) for size, ids in m.sent}, 'timer': timer,
+            'renderer': {'pid': m.tui[0], 'start_time': m.tui[1]}, 'invalid': []}
 
 
-# -- M4-T10 S2-B fix 4 red (T10S2B-R-500..509): DC-T10S2B-OBS r4's interface with e53ac111's behaviour -------------
-# e53ac111 keeps summary records (above): no observation log grammar, no loader, no one-pass derivation, no model and
-# no generated corruptions. These stubs only let the fix-4 tests run, and fail, against it; the fix replaces them.
-BASE = ()
-GRAMMAR = {'proxy': {}, 'driver': {}}
-REGISTRATION = ()
-
-
-@dataclass(frozen=True)
-class Kind:
-    fields: tuple
-    of: tuple = ()
-
-
-@dataclass(frozen=True)
-class Line:
-    seq: int
-    mono_ns: int
-    kind: str
-    of: int | None
-    fields: tuple
-
-
-class Unplaced(Exception):
-    pass
-
-
-@dataclass
-class Detach:
-    enter: int | None = None
-    exit: int | None = None
-    restore: int | None = None
-    lock_from: int | None = None
-    lock_until: int | None = None
-
-
-@dataclass
-class Model:
-    invalid: tuple = ('fix4 red: e53ac111 derives no model from observation logs',)
-    driver: tuple | None = None
-    tui: tuple | None = None
-    proxy: tuple | None = None
-    boot: tuple | None = None
-    attach: object = None
-    requests: tuple = ()
-    events: tuple = ()
-    sent: tuple = ()
-    samples: tuple = ()
-    detach: Detach | None = None
-
-
-def registration(unit, pid, start_time) -> dict:
-    """e53ac111's D/tui-registered.json: the pid as an int, the start time as the string /proc gave."""
-    return {'unit': unit, 'pid': int(pid), 'start_time': str(start_time)}
-
-
-def _ok(f, value) -> bool:
-    return _raw_ok(f, value)
-
-
-def _out_of_range(f) -> tuple:
-    return ()
-
-
-def load(raw, producer):
-    return (), ('fix4 red: e53ac111 has no observation log grammar',)
-
-
-def derive(proxy_raw, driver_raw):
-    return Model()
-
-
-def read_run(d: Path):
-    return derive(read_jsonl(d / 'proxy.jsonl'), read_jsonl(d / 'driver.jsonl'))
-
-
-def corruptions(raw, producer):
-    return iter(())
-
-
-class _Proxy:
-    def __init__(self, lines):
-        self.lines = lines
-
-    def run(self):
-        raise Unplaced('fix4 red: e53ac111 has no proxy log pass')
-
-    def model(self):
-        return (), ()
-
-
-def input_verdict(m) -> dict:
-    return result('FAIL', 'OBSERVATION_INVALID', error=['fix4 red: e53ac111 has no input verdict on a model'])
+def input_verdict(m: Model) -> dict:
+    """judge.terminal_p95('input', ...) on the model's samples, sent ids, timer and renderer."""
+    facts = input_samples(m)
+    if facts['invalid']:
+        return result('FAIL', 'OBSERVATION_INVALID', error=facts['invalid'])
+    return judge.terminal_p95('input', facts['samples'], facts['renderer'], facts['sent'], facts['timer'])
