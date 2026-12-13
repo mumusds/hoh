@@ -1,5 +1,6 @@
 //! M4-T05 S5b-P component tests (REQ-012, REQ-064):
-//! Runs `m4_measure agent --mode block --kind message` as the scripted `pi` agent of a debug host Run
+//! Uses a self-contained in-test Pi RPC frame generator (mirrored byte-for-byte with
+//! `examples/m4_measure/block.rs`, verified by pinned frame digests) as the scripted `pi` agent of a debug host Run
 //! for ~5 MiB message blocks (above the 4 MiB body bound) with small deltas (<= 16 KiB, inline parts)
 //! and large deltas (> 16 KiB, public_segments), proving from PUBLIC HTTP reads only
 //! (`GET /v1/runs/{run}`, `GET /v1/runs/{run}/events`, `GET /v1/artifacts/{id}` with `Range`)
@@ -20,8 +21,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use world::{R, World};
 
 const FIVE_MIB: usize = 5 * 1024 * 1024;
-// 16-byte ASCII filler so 4 KiB chunks stay exact 4,096 B and coalesce into exact 16,384 B inline parts.
-const FILLER: &str = "m4 block filler ";
+// 20-byte multi-byte UTF-8 filler mirrored verbatim from `crates/hoh-app/examples/m4_measure/block.rs`
+// so multi-byte UTF-8 (\u{2014}) traverses the product path and frames match `block.rs` byte-for-byte.
+const FILLER: &str = "m4 block filler \u{2014} ";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -30,8 +32,96 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Self-contained Pi RPC message block frame generator for the component test so `cargo test -p hoh-app --locked --test m4t05_s5b`
-/// passes from a fresh `CARGO_TARGET_DIR` without a pre-built `examples/m4_measure` binary, `#[path]`, `include!`, or nested cargo (R-101).
+fn push_filler(buf: &mut String, mut len: usize) {
+    while len >= FILLER.len() {
+        buf.push_str(FILLER);
+        len -= FILLER.len();
+    }
+    if len > 0 {
+        let mut cut = len;
+        while cut > 0 && !FILLER.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        buf.push_str(&FILLER[..cut]);
+        for _ in 0..(len - cut) {
+            buf.push(' ');
+        }
+    }
+}
+
+/// Streaming body source mirrored verbatim from `crates/hoh-app/examples/m4_measure/block.rs`.
+struct BodyStream {
+    segments: Vec<(usize, String)>,
+    pos: usize,
+    total: usize,
+    pending: String,
+    pending_off: usize,
+}
+
+impl BodyStream {
+    fn new(
+        total: usize,
+        first: String,
+        middle_offset: usize,
+        middle: String,
+        last_offset: usize,
+        last: String,
+    ) -> Self {
+        Self {
+            segments: vec![(0, first), (middle_offset, middle), (last_offset, last)],
+            pos: 0,
+            total,
+            pending: String::new(),
+            pending_off: 0,
+        }
+    }
+
+    fn next_chunk(&mut self, max_bytes: usize) -> Option<String> {
+        if self.pos >= self.total {
+            return None;
+        }
+        let target = max_bytes.min(self.total - self.pos);
+        let mut out = String::with_capacity(target);
+        while out.len() < target && self.pos < self.total {
+            if self.pending_off < self.pending.len() {
+                let avail = &self.pending[self.pending_off..];
+                let need = target - out.len();
+                let mut take = avail.len().min(need);
+                while take > 0 && !avail.is_char_boundary(take) {
+                    take -= 1;
+                }
+                if take == 0 {
+                    break;
+                }
+                out.push_str(&avail[..take]);
+                self.pending_off += take;
+                self.pos += take;
+                continue;
+            }
+            self.pending.clear();
+            self.pending_off = 0;
+
+            if let Some((_, marker)) = self.segments.iter().find(|(off, _)| *off == self.pos) {
+                self.pending.push_str(marker);
+            } else {
+                let next_boundary = self
+                    .segments
+                    .iter()
+                    .map(|(off, _)| *off)
+                    .find(|off| *off > self.pos)
+                    .unwrap_or(self.total);
+                let fill_len = (next_boundary - self.pos).min(target - out.len() + FILLER.len());
+                let fill_len = fill_len.min(next_boundary - self.pos);
+                push_filler(&mut self.pending, fill_len);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Self-contained Pi RPC message block frame generator mirrored verbatim from `examples/m4_measure/block.rs`
+/// so `cargo test -p hoh-app --locked --test m4t05_s5b` passes from a fresh `CARGO_TARGET_DIR` without a
+/// pre-built `examples/m4_measure` binary, `#[path]`, `include!`, or nested cargo (R-101, R-201).
 fn write_pi_rpc_block_frames(
     out: &mut impl std::io::Write,
     total_bytes: usize,
@@ -45,33 +135,6 @@ fn write_pi_rpc_block_frames(
     let mid_off = total_bytes / 2;
     let last_off = total_bytes - last.len();
 
-    let mut body = String::with_capacity(total_bytes);
-    let push_fill = |buf: &mut String, mut len: usize| {
-        while len >= FILLER.len() {
-            buf.push_str(FILLER);
-            len -= FILLER.len();
-        }
-        if len > 0 {
-            let mut cut = len;
-            while cut > 0 && !FILLER.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            buf.push_str(&FILLER[..cut]);
-            for _ in 0..(len - cut) {
-                buf.push(' ');
-            }
-        }
-    };
-    body.push_str(&first);
-    push_fill(&mut body, mid_off - first.len());
-    body.push_str(&middle);
-    push_fill(&mut body, last_off - (mid_off + middle.len()));
-    body.push_str(&last);
-    if body.len() != total_bytes {
-        return Err(format!("generated body len {} != {total_bytes}", body.len()).into());
-    }
-    let digest = sha256_hex(body.as_bytes());
-
     let start = json!({
         "type": "message_start",
         "message": { "role": "assistant", "responseId": response_id, "content": [] }
@@ -79,13 +142,12 @@ fn write_pi_rpc_block_frames(
     .to_string();
     writeln!(out, "{start}")?;
 
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let mut end = (pos + delta_bytes).min(body.len());
-        while end > pos && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        let chunk = &body[pos..end];
+    let mut hasher = Sha256::new();
+    let mut emitted = 0usize;
+    let mut stream = BodyStream::new(total_bytes, first, mid_off, middle, last_off, last);
+    while let Some(chunk) = stream.next_chunk(delta_bytes) {
+        hasher.update(chunk.as_bytes());
+        emitted += chunk.len();
         let upd = json!({
             "type": "message_update",
             "message": { "role": "assistant", "responseId": response_id },
@@ -97,7 +159,9 @@ fn write_pi_rpc_block_frames(
         })
         .to_string();
         writeln!(out, "{upd}")?;
-        pos = end;
+    }
+    if emitted != total_bytes {
+        return Err(format!("generated body len {emitted} != {total_bytes}").into());
     }
 
     let end_frame = json!({
@@ -110,6 +174,12 @@ fn write_pi_rpc_block_frames(
     })
     .to_string();
     writeln!(out, "{end_frame}")?;
+
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     Ok(digest)
 }
 
