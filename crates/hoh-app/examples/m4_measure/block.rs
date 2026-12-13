@@ -4,11 +4,13 @@
 //! whose message text the product streams via `push_delta` without any hold workaround (`crates/hoh-agents/src/public_stream.rs:1586-1635`)
 //! and is already launched through the product in `crates/hoh-app/tests/world/mod.rs:971-1048`.
 
+use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Product adapter frame limit (`crates/hoh-agents/src/frame.rs:26`). Every emitted JSONL line (including `\n`)
@@ -17,6 +19,68 @@ pub const FRAME_LIMIT: usize = 1 << 20;
 
 /// Multi-byte UTF-8 filler so delta splitting genuinely exercises UTF-8 char boundaries and never triggers redaction.
 const FILLER: &str = "m4 block filler \u{2014} ";
+
+/// Product redaction keywords (`crates/hoh-agents/src/public_stream.rs:1886-1900`, private to `hoh-agents`).
+/// Any line containing one of these (ASCII case-insensitive) is redacted whole by the product.
+const SECRET_KEYWORDS: [&str; 10] = [
+    "authorization:",
+    "bearer ",
+    "api_key",
+    "api-key",
+    "apikey",
+    "password",
+    "access_token",
+    "secret",
+    "private_key",
+    "token=",
+];
+
+fn line_contains_secret(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    SECRET_KEYWORDS.iter().any(|needle| low.contains(needle))
+}
+
+fn clock_seconds(id: ClockId) -> f64 {
+    let ts = clock_gettime(id);
+    ts.tv_sec as f64 + (ts.tv_nsec as f64) / 1_000_000_000.0
+}
+
+fn count_overlapping(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .filter(|w| *w == needle.as_bytes())
+        .count()
+}
+
+/// Build a compact representative body with the exact same marker-boundary and interior filler
+/// substrings as the full `total`-byte body, so overlapping marker uniqueness and redaction checks
+/// run in O(marker_len) time and memory even for 100 MiB blocks.
+fn representative_body(first: &str, gap1: usize, middle: &str, gap2: usize, last: &str) -> String {
+    let max_m = first.len().max(middle.len()).max(last.len());
+    let cap = 2 * (max_m + FILLER.len());
+    let shrink = |gap: usize| -> usize {
+        if gap <= cap {
+            gap
+        } else {
+            let excess = gap - cap;
+            let drop_full = (excess / FILLER.len()) * FILLER.len();
+            gap - drop_full
+        }
+    };
+    let g1 = shrink(gap1);
+    let g2 = shrink(gap2);
+    let mut out = String::with_capacity(first.len() + g1 + middle.len() + g2 + last.len());
+    out.push_str(first);
+    push_filler(&mut out, g1);
+    out.push_str(middle);
+    push_filler(&mut out, g2);
+    out.push_str(last);
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
@@ -45,6 +109,8 @@ pub struct BlockRecord {
     pub lines: u64,
     pub max_line_bytes: usize,
     pub elapsed_s: f64,
+    pub first_line_monotonic_s: f64,
+    pub first_line_realtime_s: f64,
 }
 
 /// Append `len` bytes of valid UTF-8 filler (`FILLER` repeated, padded with ASCII spaces at the tail) to `buf`.
@@ -183,24 +249,72 @@ pub fn emit_message_block(
         .into());
     }
 
-    let first_text = format!("{}-FIRST", spec.marker_prefix);
-    let middle_text = format!("{}-MIDDLE", spec.marker_prefix);
-    let last_text = format!("{}-LAST", spec.marker_prefix);
-    let min_bytes = first_text.len() + middle_text.len() + last_text.len() + 2;
-    if spec.bytes < min_bytes {
+    if spec.marker_prefix.contains('\n') || spec.marker_prefix.contains('\r') {
+        return Err("--marker-prefix must not contain CR or LF".into());
+    }
+    if line_contains_secret(&spec.marker_prefix) {
         return Err(format!(
-            "--bytes {} is too small for markers (need at least {min_bytes})",
-            spec.bytes
+            "--marker-prefix {:?} triggers product redaction (crates/hoh-agents/src/public_stream.rs:1886-1900)",
+            spec.marker_prefix
         )
         .into());
     }
 
+    let first_text = format!("{}-FIRST", spec.marker_prefix);
+    let middle_text = format!("{}-MIDDLE", spec.marker_prefix);
+    let last_text = format!("{}-LAST", spec.marker_prefix);
     let first_offset = 0usize;
-    let last_offset = spec.bytes - last_text.len();
     let mid_target = spec.bytes / 2;
-    let middle_offset = mid_target
-        .max(first_text.len())
-        .min(last_offset - middle_text.len());
+    if spec.bytes < last_text.len() {
+        return Err(format!(
+            "--bytes {} is too small for LAST marker ({} bytes)",
+            spec.bytes,
+            last_text.len()
+        )
+        .into());
+    }
+    let last_offset = spec.bytes - last_text.len();
+    if mid_target < first_text.len() || mid_target + middle_text.len() > last_offset {
+        return Err(format!(
+            "--bytes {} cannot place MIDDLE ({} B) at floor(N/2)={} without colliding with FIRST (0..{}) or LAST ({}..{})",
+            spec.bytes,
+            middle_text.len(),
+            mid_target,
+            first_text.len(),
+            last_offset,
+            spec.bytes
+        )
+        .into());
+    }
+    let middle_offset = mid_target;
+
+    let sample = representative_body(
+        &first_text,
+        middle_offset - first_text.len(),
+        &middle_text,
+        last_offset - (middle_offset + middle_text.len()),
+        &last_text,
+    );
+    if line_contains_secret(&sample) {
+        return Err(format!(
+            "--marker-prefix {:?} produces body text that triggers product redaction",
+            spec.marker_prefix
+        )
+        .into());
+    }
+    for (name, text) in [
+        ("first", &first_text),
+        ("middle", &middle_text),
+        ("last", &last_text),
+    ] {
+        let count = count_overlapping(&sample, text);
+        if count != 1 {
+            return Err(format!(
+                "marker {name} ({text:?}) occurs {count} times in the body (including overlapping); choose another prefix or size"
+            )
+            .into());
+        }
+    }
 
     let started = Instant::now();
     let mut hasher = Sha256::new();
@@ -217,6 +331,8 @@ pub fn emit_message_block(
     })
     .to_string();
     write_checked_line(out, &start_frame, &mut lines, &mut max_line_bytes)?;
+    let first_line_monotonic_s = clock_seconds(ClockId::Monotonic);
+    let first_line_realtime_s = clock_seconds(ClockId::Realtime);
 
     let mut stream = BodyStream::new(
         spec.bytes,
@@ -287,18 +403,60 @@ pub fn emit_message_block(
         lines,
         max_line_bytes,
         elapsed_s: started.elapsed().as_secs_f64(),
+        first_line_monotonic_s,
+        first_line_realtime_s,
     })
 }
 
-/// Write `record` to `path`.
+/// Write `record` to `path` via a unique exclusively-created (`O_EXCL`) temp file in the target
+/// directory, removing the temp file on failure (R-112).
 pub fn write_record_atomic(
     path: &Path,
     record: &BlockRecord,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("record.json");
+    let pid = std::process::id();
+    let payload = serde_json::to_vec_pretty(record)?;
+
+    let mut tmp_path: Option<PathBuf> = None;
+    let mut file = None;
+    for attempt in 0u32..64 {
+        let ts = clock_gettime(ClockId::Monotonic);
+        let candidate = dir.join(format!(".{base}.tmp.{pid}.{}.{attempt}", ts.tv_nsec));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let tmp = tmp_path.ok_or("failed to allocate unique temporary record file")?;
+    let mut f = file.ok_or("missing temporary record file handle")?;
+    let write_res = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 /// Entry point for `m4_measure agent --mode block ...`.
@@ -363,6 +521,11 @@ mod tests {
                 }
                 "message_end" => {
                     assert_eq!(v["message"]["role"], "assistant");
+                    assert_eq!(
+                        v["message"]["content"],
+                        json!([{"type": "text", "text": ""}]),
+                        "message_end must include text content element so product marks complete=true (R-103/M8)"
+                    );
                     saw_end = true;
                 }
                 other => panic!("unexpected Pi RPC frame type: {other}"),

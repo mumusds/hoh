@@ -11,14 +11,17 @@
 mod pty;
 mod world;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::path::{Path, PathBuf};
+use std::io::{BufWriter, Write as _};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use world::{R, World};
 
 const FIVE_MIB: usize = 5 * 1024 * 1024;
+// 16-byte ASCII filler so 4 KiB chunks stay exact 4,096 B and coalesce into exact 16,384 B inline parts.
+const FILLER: &str = "m4 block filler ";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -27,22 +30,87 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn m4_measure_bin() -> R<PathBuf> {
-    let exe = std::env::current_exe()?;
-    // target/<profile>/deps/<test-bin> -> target/<profile>/examples/m4_measure
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("cannot resolve target profile dir")?;
-    let bin = profile_dir.join("examples").join("m4_measure");
-    if !bin.is_file() {
-        return Err(format!(
-            "m4_measure example binary not found at {}; build with `--example m4_measure`",
-            bin.display()
-        )
-        .into());
+/// Self-contained Pi RPC message block frame generator for the component test so `cargo test -p hoh-app --locked --test m4t05_s5b`
+/// passes from a fresh `CARGO_TARGET_DIR` without a pre-built `examples/m4_measure` binary, `#[path]`, `include!`, or nested cargo (R-101).
+fn write_pi_rpc_block_frames(
+    out: &mut impl std::io::Write,
+    total_bytes: usize,
+    delta_bytes: usize,
+    prefix: &str,
+    response_id: &str,
+) -> R<String> {
+    let first = format!("{prefix}-FIRST");
+    let middle = format!("{prefix}-MIDDLE");
+    let last = format!("{prefix}-LAST");
+    let mid_off = total_bytes / 2;
+    let last_off = total_bytes - last.len();
+
+    let mut body = String::with_capacity(total_bytes);
+    let push_fill = |buf: &mut String, mut len: usize| {
+        while len >= FILLER.len() {
+            buf.push_str(FILLER);
+            len -= FILLER.len();
+        }
+        if len > 0 {
+            let mut cut = len;
+            while cut > 0 && !FILLER.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            buf.push_str(&FILLER[..cut]);
+            for _ in 0..(len - cut) {
+                buf.push(' ');
+            }
+        }
+    };
+    body.push_str(&first);
+    push_fill(&mut body, mid_off - first.len());
+    body.push_str(&middle);
+    push_fill(&mut body, last_off - (mid_off + middle.len()));
+    body.push_str(&last);
+    if body.len() != total_bytes {
+        return Err(format!("generated body len {} != {total_bytes}", body.len()).into());
     }
-    Ok(bin)
+    let digest = sha256_hex(body.as_bytes());
+
+    let start = json!({
+        "type": "message_start",
+        "message": { "role": "assistant", "responseId": response_id, "content": [] }
+    })
+    .to_string();
+    writeln!(out, "{start}")?;
+
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let mut end = (pos + delta_bytes).min(body.len());
+        while end > pos && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let chunk = &body[pos..end];
+        let upd = json!({
+            "type": "message_update",
+            "message": { "role": "assistant", "responseId": response_id },
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": chunk
+            }
+        })
+        .to_string();
+        writeln!(out, "{upd}")?;
+        pos = end;
+    }
+
+    let end_frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "responseId": response_id,
+            "content": [{"type": "text", "text": ""}]
+        }
+    })
+    .to_string();
+    writeln!(out, "{end_frame}")?;
+    Ok(digest)
 }
 
 struct HttpResponse {
@@ -113,28 +181,18 @@ fn decode_chunked(mut input: &[u8]) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn install_pi_block_launcher(
-    world: &World,
-    m4_measure: &Path,
-    bytes: usize,
-    delta_bytes: usize,
-    marker_prefix: &str,
-    record_path: &Path,
-) -> R {
+fn install_pi_block_launcher(world: &World, frames_path: &Path, done_flag: &Path) -> R {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/protocol/pi/1.5.0")
         .canonicalize()?;
     let script = format!(
         r#####"#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, sys
 from pathlib import Path
 
 FIXTURES = Path({fixtures:?})
-M4_MEASURE = Path({m4_measure:?})
-RECORD = Path({record_path:?})
-BYTES = {bytes}
-DELTA_BYTES = {delta_bytes}
-PREFIX = {marker_prefix:?}
+FRAMES = Path({frames_path:?})
+DONE_FLAG = Path({done_flag:?})
 
 args = sys.argv[1:]
 if args and args[0] == "--version":
@@ -185,18 +243,11 @@ for line in sys.stdin:
         emit(dict(recorded[1], id=m.get("id")))
         emit({{"type": "agent_start"}})
         emit({{"type": "turn_start"}})
-        done = subprocess.run([
-            str(M4_MEASURE), "agent",
-            "--mode", "block",
-            "--kind", "message",
-            "--bytes", str(BYTES),
-            "--delta-bytes", str(DELTA_BYTES),
-            "--marker-prefix", PREFIX,
-            "--response-id", "s5bp-msg",
-            "--record", str(RECORD),
-        ], check=False)
-        if done.returncode != 0:
-            sys.exit(done.returncode)
+        with open(FRAMES, "r", encoding="utf-8") as f:
+            for fline in f:
+                sys.stdout.write(fline)
+                sys.stdout.flush()
+        DONE_FLAG.write_text("1\n", encoding="utf-8")
         ident = parse_ident(m.get("message", ""))
         if "输出文件" in ident:
             tr = {{
@@ -234,15 +285,20 @@ for line in sys.stdin:
 }
 
 struct Reassembled {
+    watermark: i64,
     body: Vec<u8>,
     inline_parts: usize,
     segment_parts: usize,
     event_count: usize,
+    complete_count: usize,
+    end_is_last: bool,
 }
 
 async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Reassembled> {
     let run_resp = http_get(port, token, &format!("/v1/runs/{run_id}"), &[]).await?;
-    assert_eq!(run_resp.status, 200, "GET /v1/runs/{run_id} failed");
+    if run_resp.status != 200 {
+        return Err(format!("GET /v1/runs/{run_id} failed: {}", run_resp.status).into());
+    }
     let run_json: Value = serde_json::from_slice(&run_resp.body)?;
     let watermark = run_json["watermark"]
         .as_i64()
@@ -259,7 +315,9 @@ async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Re
             ),
         };
         let resp = http_get(port, token, &path, &[]).await?;
-        assert_eq!(resp.status, 200, "GET {path} failed");
+        if resp.status != 200 {
+            return Err(format!("GET {path} failed: {}", resp.status).into());
+        }
         let page: Value = serde_json::from_slice(&resp.body)?;
         let items = page["items"]
             .as_array()
@@ -296,31 +354,49 @@ async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Re
     let mut body = Vec::new();
     let mut inline_parts = 0usize;
     let mut segment_parts = 0usize;
+    let mut complete_count = 0usize;
     let event_count = block_events.len();
+    let mut end_is_last = false;
 
-    for ev in &block_events {
+    for (idx, ev) in block_events.iter().enumerate() {
         let p = &ev["payload"];
         let first_offset = p["first_offset"].as_u64().unwrap_or(0) as usize;
+        let is_complete = p["complete"].as_bool() == Some(true);
+        if is_complete {
+            complete_count += 1;
+            if idx + 1 == event_count {
+                end_is_last = true;
+            }
+        }
         if let Some(text) = p["text"].as_str() {
             if !text.is_empty() {
-                assert_eq!(
-                    body.len(),
-                    first_offset,
-                    "inline part offset mismatch: body.len()={} != first_offset={}",
-                    body.len(),
-                    first_offset
-                );
+                if body.len() != first_offset {
+                    return Err(format!(
+                        "inline part offset mismatch: body.len()={} != first_offset={}",
+                        body.len(),
+                        first_offset
+                    )
+                    .into());
+                }
                 body.extend_from_slice(text.as_bytes());
                 inline_parts += 1;
+            } else if is_complete && body.len() != first_offset {
+                return Err(format!(
+                    "complete end event offset mismatch: body.len()={} != first_offset={}",
+                    body.len(),
+                    first_offset
+                )
+                .into());
             }
         } else if let Some(refs) = p["refs"].as_array() {
-            assert_eq!(
-                body.len(),
-                first_offset,
-                "segment part offset mismatch: body.len()={} != first_offset={}",
-                body.len(),
-                first_offset
-            );
+            if body.len() != first_offset {
+                return Err(format!(
+                    "segment part offset mismatch: body.len()={} != first_offset={}",
+                    body.len(),
+                    first_offset
+                )
+                .into());
+            }
             for r in refs {
                 let art_id = r["artifact_id"]
                     .as_str()
@@ -341,16 +417,20 @@ async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Re
                     &[("Range", &range)],
                 )
                 .await?;
-                assert!(
-                    resp.status == 206 || resp.status == 200,
-                    "GET /v1/artifacts/{art_id} Range {range} returned {}",
-                    resp.status
-                );
-                assert_eq!(
-                    resp.body.len() as u64,
-                    seg_bytes,
-                    "segment {art_id} length mismatch"
-                );
+                if resp.status != 206 && resp.status != 200 {
+                    return Err(format!(
+                        "GET /v1/artifacts/{art_id} Range {range} returned {}",
+                        resp.status
+                    )
+                    .into());
+                }
+                if resp.body.len() as u64 != seg_bytes {
+                    return Err(format!(
+                        "segment {art_id} length mismatch: got {} != {seg_bytes}",
+                        resp.body.len()
+                    )
+                    .into());
+                }
                 body.extend_from_slice(&resp.body);
                 segment_parts += 1;
             }
@@ -358,19 +438,36 @@ async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Re
     }
 
     Ok(Reassembled {
+        watermark,
         body,
         inline_parts,
         segment_parts,
         event_count,
+        complete_count,
+        end_is_last,
     })
 }
 
 async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
-    let m4_measure = m4_measure_bin()?;
     let world = World::new()?;
-    let record_path = world
+    let frames_path = world
         .project()
-        .join(format!(".hoh-s5bp-record-{delta_bytes}.json"));
+        .join(format!(".hoh-s5bp-frames-{delta_bytes}.jsonl"));
+    let done_flag = world
+        .project()
+        .join(format!(".hoh-s5bp-done-{delta_bytes}.flag"));
+
+    // R-101: produce the Pi RPC JSONL frames directly in-process (no pre-built example binary, no #[path], no nested cargo).
+    let prefix = "S5BP";
+    let expected_sha = {
+        let file = std::fs::File::create(&frames_path)?;
+        let mut writer = BufWriter::new(file);
+        let sha =
+            write_pi_rpc_block_frames(&mut writer, FIVE_MIB, delta_bytes, prefix, "s5bp-msg")?;
+        writer.flush()?;
+        sha
+    };
+
     // Configure developer role to use pi so the first task of a started Run invokes our scripted pi binary.
     world.commit_project(&world::fixture_spec())?;
     world.init_store().await?;
@@ -386,14 +483,7 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
         ],
         "",
     )?;
-    install_pi_block_launcher(
-        &world,
-        &m4_measure,
-        FIVE_MIB,
-        delta_bytes,
-        "S5BP",
-        &record_path,
-    )?;
+    install_pi_block_launcher(&world, &frames_path, &done_flag)?;
     world.register()?;
 
     let host = world.start_host().await?;
@@ -401,20 +491,22 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
     let token = host.token.clone();
 
     let result: R = async {
-        let run = world::start_run(&host, &format!("s5bp-{delta_bytes}"), "s5bp message block").await?;
+        let run =
+            world::start_run(&host, &format!("s5bp-{delta_bytes}"), "s5bp message block").await?;
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let resp = http_get(port, &token, &format!("/v1/runs/{run}"), &[]).await?;
             if resp.status == 200 {
                 let v: Value = serde_json::from_slice(&resp.body)?;
                 let state = v["state"].as_str().unwrap_or("");
-                if matches!(state, "COMPLETED" | "FAILED" | "CANCELLED") || record_path.is_file() {
-                    if record_path.is_file() {
-                        // Wait briefly for the host to commit message_end.
+                if matches!(state, "COMPLETED" | "FAILED" | "CANCELLED") || done_flag.is_file() {
+                    if done_flag.is_file() {
+                        // R-103: wait for the host to commit the block's complete=true end event at body end N.
                         let ev_deadline = Instant::now() + Duration::from_secs(15);
                         while Instant::now() < ev_deadline {
                             if let Ok(re) = reassemble_public_message(port, &token, &run).await
                                 && re.body.len() == FIVE_MIB
+                                && re.complete_count == 1
                             {
                                 break;
                             }
@@ -434,64 +526,98 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        let record_text = std::fs::read_to_string(&record_path)?;
-        let record: Value = serde_json::from_str(&record_text)?;
-        assert_eq!(record["bytes"].as_u64(), Some(FIVE_MIB as u64));
-        assert_eq!(record["delta_bytes"].as_u64(), Some(delta_bytes as u64));
-        let expected_sha = record["sha256"].as_str().ok_or("missing sha256")?;
-
         let reassembled = reassemble_public_message(port, &token, &run).await?;
-        assert_eq!(
-            reassembled.body.len(),
-            FIVE_MIB,
-            "reassembled length mismatch (events={}, inline={}, segments={})",
-            reassembled.event_count,
-            reassembled.inline_parts,
-            reassembled.segment_parts
-        );
-        assert_eq!(
-            sha256_hex(&reassembled.body),
-            expected_sha,
-            "reassembled sha256 mismatch"
-        );
+        // R-103: bind the block's end (exactly one complete=true end event of that block, at body end N, under one watermark).
+        if reassembled.complete_count != 1 || !reassembled.end_is_last {
+            return Err(format!(
+                "block end not bound: complete_count={} end_is_last={} events={} inline={} segments={} body_len={}",
+                reassembled.complete_count,
+                reassembled.end_is_last,
+                reassembled.event_count,
+                reassembled.inline_parts,
+                reassembled.segment_parts,
+                reassembled.body.len()
+            )
+            .into());
+        }
+        if reassembled.body.len() != FIVE_MIB {
+            return Err(format!(
+                "reassembled length mismatch: got {} != {FIVE_MIB} (events={}, inline={}, segments={})",
+                reassembled.body.len(),
+                reassembled.event_count,
+                reassembled.inline_parts,
+                reassembled.segment_parts
+            )
+            .into());
+        }
+        let actual_sha = sha256_hex(&reassembled.body);
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "reassembled sha256 mismatch: got {actual_sha} != {expected_sha}"
+            )
+            .into());
+        }
 
         let body_str = std::str::from_utf8(&reassembled.body)?;
-        let markers = record["markers"].as_array().ok_or("missing markers")?;
-        assert_eq!(markers.len(), 3);
-        for m in markers {
-            let text = m["text"].as_str().ok_or("missing marker text")?;
-            let offset = m["byte_offset"].as_u64().ok_or("missing byte_offset")? as usize;
-            assert_eq!(
-                &body_str[offset..offset + text.len()],
-                text,
-                "marker {} not at offset {}",
-                m["name"],
-                offset
-            );
-            assert_eq!(body_str.matches(text).count(), 1, "marker {} not unique", m["name"]);
+        // Independently derive expected marker texts and exact offsets from (FIVE_MIB, prefix).
+        let exp_first = format!("{prefix}-FIRST");
+        let exp_middle = format!("{prefix}-MIDDLE");
+        let exp_last = format!("{prefix}-LAST");
+        let expected_markers = [
+            ("first", exp_first.as_str(), 0usize),
+            ("middle", exp_middle.as_str(), FIVE_MIB / 2),
+            ("last", exp_last.as_str(), FIVE_MIB - exp_last.len()),
+        ];
+        for (name, text, offset) in expected_markers {
+            if &body_str[offset..offset + text.len()] != text {
+                return Err(format!("marker {name} ({text}) not at offset {offset}").into());
+            }
+            let count = body_str
+                .as_bytes()
+                .windows(text.len())
+                .filter(|w| *w == text.as_bytes())
+                .count();
+            if count != 1 {
+                return Err(format!("marker {name} ({text}) occurred {count} times").into());
+            }
         }
 
         if expect_segments {
-            assert!(
-                reassembled.segment_parts > 0,
-                "expected >16 KiB deltas to be stored as public_segments, got inline={} segments={}",
-                reassembled.inline_parts,
-                reassembled.segment_parts
-            );
-        } else {
-            assert!(
-                reassembled.inline_parts > 0 && reassembled.segment_parts == 0,
-                "expected <=16 KiB deltas to be stored as inline parts, got inline={} segments={}",
-                reassembled.inline_parts,
-                reassembled.segment_parts
-            );
+            if reassembled.segment_parts == 0 {
+                return Err(format!(
+                    "expected >16 KiB deltas to be stored as public_segments, got inline={} segments={}",
+                    reassembled.inline_parts, reassembled.segment_parts
+                )
+                .into());
+            }
+        } else if reassembled.inline_parts == 0 || reassembled.segment_parts != 0 {
+            return Err(format!(
+                "expected 4 KiB deltas to be stored as inline parts, got inline={} segments={}",
+                reassembled.inline_parts, reassembled.segment_parts
+            )
+            .into());
         }
+
+        // R-114: record both shape counts on success.
+        eprintln!(
+            "s5bp shape delta={delta_bytes} watermark={} events={} inline_parts={} segment_parts={} complete_count={}",
+            reassembled.watermark,
+            reassembled.event_count,
+            reassembled.inline_parts,
+            reassembled.segment_parts,
+            reassembled.complete_count
+        );
         Ok(())
     }
     .await;
 
-    host.shutdown().await;
-    result
+    // R-114: always wait for host reaping and verify shutdown succeeded.
+    let shutdown_ok = host.shutdown().await;
+    result?;
+    if !shutdown_ok {
+        return Err("host.shutdown() returned false".into());
+    }
+    Ok(())
 }
 
 #[tokio::test]
