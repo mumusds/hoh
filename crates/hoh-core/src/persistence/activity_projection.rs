@@ -32,8 +32,9 @@ use crate::verification::activity_view::{
 use rusqlite::params;
 
 /// How many of a binding's latest indexed rows its window reads (the LIMIT of [`ReadSql::ActivityBindingWindow`]).
-/// The same value as [`crate::verification::activity_view::WINDOW`]: a binding with this many facts
-/// is the `covered` flag that classification reads.
+/// The same value as [`crate::verification::activity_view::WINDOW`]. Classification treats a binding
+/// with at least this many of its own facts as covered. This read never returns more, so
+/// `window.len() == WINDOW` below is that flag.
 const WINDOW: usize = crate::verification::activity_view::WINDOW;
 
 /// Activity projection of `run_id` at `watermark`. `index` is the status `projection.ui` just read.
@@ -93,8 +94,9 @@ pub(super) fn load(
     )?);
     // M4T06S3-200: a wait older than a full window's oldest row may have been ended by a fact the
     // window no longer holds; it is never applied to that binding.
-    // BR-11: `project_with` reads this same `covered` flag from a binding's fact count. `facts`
-    // holds exactly each binding's window, so `WINDOW` rows means the window is full.
+    // BR-11: `project_with` treats at least `WINDOW` of a binding's own facts as covered.
+    // `facts` holds exactly each binding's window (this LIMIT), so `WINDOW` rows is full here
+    // and the loader cannot pass more.
     marks.retain(|mark| {
         covered
             .iter()

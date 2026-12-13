@@ -22,9 +22,10 @@
 //!   `compaction_end`) is `compacting`;
 //! - a tool end, a compaction end or a terminal attempt (SETTLED, FAILED, CANCELLED) with nothing
 //!   left open is `idle` only when the binding's window is not full, or an attempt boundary was
-//!   applied inside it. A full window ([`WINDOW`] rows, the projection's `covered` flag) with no
-//!   boundary does not report `idle`: an older tool start may lie outside the window, so
-//!   classification falls through (BR-11, REQ-014);
+//!   applied inside it. A full window (at least [`WINDOW`] of the binding's own rows; the
+//!   projection's `covered` flag, and that read's LIMIT is [`WINDOW`]) with no boundary does
+//!   not report `idle`: an older tool start may lie outside the window, so classification
+//!   falls through (BR-11, REQ-014);
 //! - an attempt boundary (`attempt.moved` to STARTING, RUNNING, SETTLED, FAILED or CANCELLED)
 //!   closes what the attempt left open;
 //! - the next attempt's start (`attempt.moved` to STARTING or RUNNING) also ends that `idle`: the
@@ -65,8 +66,10 @@ pub const UNKNOWN: &str = "unknown";
 pub const PROCESS_ALIVE: &str = "process_alive";
 
 /// Rows of one binding the activity window reads. `activity_projection`'s `BINDING_WINDOW` LIMIT
-/// is this value. That loader passes exactly those rows, so a binding with this many facts is its
-/// `covered` flag: the window is full and may have dropped an older tool start.
+/// is this value, so the loader passes at most this many rows of one binding. A binding with at
+/// least this many of its own facts is its `covered` flag: the window is full and may have
+/// dropped an older tool start. `>=` is that flag on every list the loader can pass
+/// (`len() == WINDOW` there) and stays full when a direct caller passes more.
 pub(crate) const WINDOW: usize = 256;
 /// No committed fact determined the time. The string is the value, not JSON null.
 pub const UNKNOWN_TIME: &str = "unknown";
@@ -223,9 +226,10 @@ pub fn project(
 }
 
 /// Classify every binding from its `facts` (any order), the Run's in-flight `attempts` and the
-/// Run-level wait `marks` of its role. A binding with [`WINDOW`] of its own facts is a full
-/// window, the `covered` flag `activity_projection` computes when the binding window read returns
-/// that many rows.
+/// Run-level wait `marks` of its role. A binding with at least [`WINDOW`] of its own facts is a
+/// full window. `activity_projection` passes at most that many (the window read's LIMIT) and
+/// records `covered` when the read returned that many; this count is that flag, and it stays
+/// set when a direct caller passes more, so 256 and 257 do not fall back to idle.
 pub fn project_with(
     bindings: &[BindingInput],
     attempts: &[AttemptInput],
@@ -240,13 +244,14 @@ pub fn project_with(
     for binding in bindings {
         let own: Vec<&RoleMark> = marks.iter().filter(|m| m.role == binding.role).collect();
         let scan = scan_binding(binding, &ordered, &own);
-        // Each binding's own rows are the window the projection passed. `WINDOW` of them is
-        // its `covered` flag.
+        // This binding's own rows. At least `WINDOW` of them is a full window: the projection's
+        // `covered` flag when its LIMIT read returns `WINDOW` rows. `>=` matches that flag on
+        // every list the loader can pass, and a direct caller with more rows stays full.
         let window_full = ordered
             .iter()
             .filter(|fact| fact.role == binding.role && fact.role_epoch == binding.role_epoch)
             .count()
-            == WINDOW;
+            >= WINDOW;
         let (state, reason, analysis) = state_of(binding, attempts, &scan, window_full);
         let last_activity_at = scan
             .last_activity
