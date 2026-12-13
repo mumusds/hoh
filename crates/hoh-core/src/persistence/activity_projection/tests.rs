@@ -895,6 +895,7 @@ fn tool_part(kind: PublicKind, part: u64) -> PublicPart {
         complete: kind == PublicKind::ToolEnd,
         frame_kind: None,
         count: None,
+        withheld_bytes: None,
         input_id: None,
     }
 }

@@ -698,6 +698,7 @@ impl Normalizer {
                 complete: false,
                 frame_kind: None,
                 count: None,
+                withheld_bytes: None,
                 input_id: None,
             },
             markers,
@@ -2002,6 +2003,8 @@ struct Queued {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LossSummary {
+    pub facts_evicted: u64,
+    pub downgraded: u64,
     /// First receive offset of any public output that was dropped or lost.
     pub first_offset: Option<u64>,
     /// Parts the drain dropped with their own gap recorded.

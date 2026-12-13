@@ -652,6 +652,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     mod group_commit {
+        mod toolstream_a;
         use super::super::super::runner::Executor;
         use super::super::{drain_limited, drain_received};
         use std::path::PathBuf;
@@ -751,6 +752,7 @@ mod tests {
                 complete: false,
                 frame_kind: None,
                 count: None,
+                withheld_bytes: None,
                 input_id: None,
             }
         }
