@@ -316,11 +316,6 @@ pub fn emit_message_block(
         }
     }
 
-    let started = Instant::now();
-    let mut hasher = Sha256::new();
-    let mut lines = 0u64;
-    let mut max_line_bytes = 0usize;
-
     let start_frame = json!({
         "type": "message_start",
         "message": {
@@ -330,6 +325,40 @@ pub fn emit_message_block(
         }
     })
     .to_string();
+    if start_frame.len() + 1 > FRAME_LIMIT {
+        return Err(format!(
+            "message_start frame {} bytes exceeds FRAME_LIMIT ({FRAME_LIMIT} / 1 MiB)",
+            start_frame.len() + 1
+        )
+        .into());
+    }
+    let empty_update_frame = json!({
+        "type": "message_update",
+        "message": {
+            "role": "assistant",
+            "responseId": spec.response_id
+        },
+        "assistantMessageEvent": {
+            "type": "text_delta",
+            "contentIndex": 0,
+            "delta": ""
+        }
+    })
+    .to_string();
+    if empty_update_frame.len() + 1 + spec.delta_bytes > FRAME_LIMIT {
+        return Err(format!(
+            "--delta-bytes {} plus message_update envelope ({} B with LF) exceeds FRAME_LIMIT ({FRAME_LIMIT} / 1 MiB)",
+            spec.delta_bytes,
+            empty_update_frame.len() + 1
+        )
+        .into());
+    }
+
+    let started = Instant::now();
+    let mut hasher = Sha256::new();
+    let mut lines = 0u64;
+    let mut max_line_bytes = 0usize;
+
     write_checked_line(out, &start_frame, &mut lines, &mut max_line_bytes)?;
     let first_line_monotonic_s = clock_seconds(ClockId::Monotonic);
     let first_line_realtime_s = clock_seconds(ClockId::Realtime);
