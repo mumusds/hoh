@@ -39,6 +39,7 @@ the first body read; the product's host writes its headers whole). A probe failu
 never raised into the clone: T03's clone record stays T03's.
 """
 from __future__ import annotations
+import hashlib
 import http.client
 import json
 import os
@@ -657,7 +658,7 @@ def release_clauses(evidence, probe):
     """Clauses (1) and (2) from the phase, fixture and clone records already in the evidence directory (R-108):
     ({'fixture': result, 'backfill': result}, {relative path: sha256 of every source read}). A missing source makes its
     clause NOT_RUN naming the path, never PASS; m4/phases/backfill.json is the phase runner's record, written after
-    this phase returns, so clause (2) is NOT_RUN here until S4 judges it after the phase."""
+    this phase returns. Preserve that NOT_RUN observation here. finish_backfill records the later judgement separately."""
     import collect
     evidence = Path(evidence)
     sources = {}
@@ -742,8 +743,50 @@ def finish(evidence, probe):
 
 
 def finish_backfill(evidence):
-    """S4-E2 red: as in S1, leave only the in-phase observation."""
-    return None
+    """Record clause (2) once the runner has published the elapsed time. Never patch the in-phase scale record."""
+    import collect
+    evidence = Path(evidence)
+    target = evidence / 'm4/scale/backfill-clause.json'
+    if target.exists() or target.is_symlink():
+        raise collect.CollectError('backfill clause already recorded')
+    run = collect.begin(evidence)
+    sources = {'.m4-run.json': collect.sha256_file(evidence / '.m4-run.json')}
+
+    def read(rel, *, bound=True):
+        # As in collect.read_bound, require a local file and this execution. Hash exactly the bytes we parse.
+        path = evidence / rel
+        if not path.is_file():
+            raise SourceMissing(rel)
+        collect.relative(evidence, path)
+        data = path.read_bytes()
+        sources[rel] = hashlib.sha256(data).hexdigest()
+        value = json.loads(data)
+        if bound and value['run'] != run:
+            raise collect.CollectError(f'{rel}: old run identity')
+        return value
+
+    try:
+        phase = read(BACKFILL_PHASE)
+        if phase['phase'] != 'backfill':
+            raise ValueError('wrong phase')
+        scale = read('m4/scale/record.json')['record']
+        fixture = read('m4/fixture.json')['fixture']
+        manifest = 'm4/fixture/manifest.json'
+        readback = read(manifest, bound=False)['readback']
+        paths = {c: f'm4/backfill/{c}.json' for c in scale_judge.CLONES}
+        clones = {c: read(path)['backfill'] for c, path in paths.items()}
+        if fixture['manifest']['path'] != manifest or fixture['manifest']['sha256'] != sources[manifest]:
+            raise collect.CollectError('fixture manifest reference differs')
+        # These inputs were already bound at finish. Do not mix the probe's control Runs with changed facts.
+        for rel in ('m4/fixture.json', manifest, *paths.values()):
+            if scale['sources'][rel] != sources[rel]:
+                raise collect.CollectError(f'{rel}: digest changed since scale probe')
+        clause = scale_judge.backfill_clause(phase, clones, readback, scale['control_runs'])
+    except SourceMissing as exc:
+        clause = scale_judge.result('NOT_RUN', 'SOURCE_MISSING', path=str(exc))
+    except (OSError, ValueError, KeyError, TypeError, collect.CollectError) as exc:
+        clause = scale_judge.result('FAIL', 'OBSERVATION_INVALID', error=f'{type(exc).__name__}: {exc}'[:500])
+    collect.bound_json(evidence, target, {'clause': clause, 'sources': sources})
 
 
 def failed(evidence, exc):

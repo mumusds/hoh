@@ -14,7 +14,7 @@
     is one of those gits (lead rulings G1, G2; DC-T10S1-CHILDREN).
 (4) paging_clause and explain_clause: pages <= limit, <= 256 KiB, seq complete against the authoritative events at
     the chain's H, H fixed per chain, the error codes of both routes, one empty input page per fixture Run; the plans
-    of every registered statement a timeline request runs use their named indexes, with no SCAN and no temporary
+    of every registered statement a timeline request runs use their named indexes, with no table scan and no temporary
     B-tree.
 (5) query_p95_clause: per filter and limit >= 100 samples after the index is ready, p95 <= 500 ms on the outer HTTP
     clock of a timer that is not the host.
@@ -674,9 +674,8 @@ def explain_clause(plans, register):
     """Clause (4), EXPLAIN. `plans`: {statement id: [detail lines]} of EXPLAIN QUERY PLAN on the stopped normal clone;
     `register`: the golden {statement id: {sql, indexes, searches}} (scripts/product/m4measure/timeline-register.json,
     proven equal to hoh-core's REGISTER by its unit test). The register holds every statement of EXPLAIN_REQUIRED (what
-    one timeline request runs); every registered SEARCH line in the plan, every named index in one of them, no SCAN
-    line and no temporary B-tree at all (AC-064-01 "EXPLAIN用指定索引，无全库加载": a registered timeline statement
-    only searches; a SCAN, even through an index, reads a whole table; a TEMP B-TREE sorts what it read)."""
+    one timeline request runs); every registered SEARCH line in the plan, every named index in one of them, no table
+    scan (even through an index) and no temporary B-tree (AC-064-01 "EXPLAIN用指定索引，无全库加载")."""
     if not isinstance(register, dict) or not register or not isinstance(plans, dict):
         return result('FAIL', 'OBSERVATION_INVALID', error='plans/register')
     absent = sorted(set(EXPLAIN_REQUIRED) - set(register))
@@ -697,7 +696,8 @@ def explain_clause(plans, register):
         unnamed = [i for i in entry['indexes'] if not any(i in s for s in entry['searches'])]
         if unnamed:
             return result('FAIL', 'EXPLAIN_INDEX', statement=stmt, unnamed=unnamed)
-        scans = [line for line in lines if line.startswith('SCAN ')]
+        # Only the SELECT without FROM is exempt (S4-E1, docs/m4-fixture-verification.md). Check its subquery as usual.
+        scans = [line for line in lines if line.startswith('SCAN ') and line != 'SCAN CONSTANT ROW']
         if scans:
             return result('FAIL', 'EXPLAIN_SCAN', statement=stmt, scans=sorted(set(scans))[:5])
         sorts = [line for line in lines if 'TEMP B-TREE' in line]

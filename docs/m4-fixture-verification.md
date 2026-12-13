@@ -109,12 +109,20 @@ FAIL）。`descriptors` 返回样本描述列表。缺失、格式不符或样�
 TEST-064-01 AC-064-01 的 release 规模子句 (1)–(5) 各有一个纯判定函数（`scripts/product/m4measure/scale_judge.py`）与它要的事实。
 判定函数只收调用方从保留的原始文件与记录读出的事实，不读被判记录的 `status`，不访问文件、进程或时钟；缺失或格式不符一律 FAIL
 （`OBSERVATION_INVALID` 或该子句自己的原因），不会以更少的事实 PASS。AC 的数字是模块常量，不是参数。S1 不登记义务：
-`derive.REQUIRED['TEST-064-01']['release']` 仍为 `None`，各子句结果只列在子例记录 `m4/scale/record.json` 的 `clauses` 中，
-经 `collect.read_subcases` 并入 m4-measurements.json 的 `subcases.scale`，不进入 `derive`，不改变任何阶段的状态（lead 裁定
-Q7、Q11）；S4 再把它们接成 release 行。子句 (1)(2) 由 `scale_probe.release_clauses` 从证据目录里已有的阶段、fixture 与克隆
-记录读出事实后判定，读过的每个源文件以 sha256 列在记录的 `sources` 中；源文件缺失时该子句为 `NOT_RUN`
-（`SOURCE_MISSING`，列出路径），不会 PASS。`m4/phases/backfill.json` 是阶段运行器在本阶段返回之后才写的记录，所以子句 (2)
-在 backfill 阶段内写出的子例记录里是 `NOT_RUN`，由 S4 在阶段之后判定（R-108）。
+`derive.REQUIRED['TEST-064-01']['release']` 仍为 `None`。阶段内的子例记录 `m4/scale/record.json` 经 `collect.read_subcases`
+并入 m4-measurements.json 的 `subcases.scale`。阶段内和阶段后的判定都只作记录，不进入 `derive`，不改变阶段状态和退出码
+（lead 裁定 Q7、Q11）。S4 再把它们接成 release 行。
+
+**回填的两个观察时点（S4-E2）。** `backfill.release_phase` 返回前，`scale_probe.finish` 调用 `release_clauses`，
+从已有的阶段、fixture 与克隆记录判定子句 (1)(2)，把源文件摘要列入 `sources`。此时阶段总耗时尚未写出，
+所以保留 `clauses.backfill` 当时的 `NOT_RUN / SOURCE_MISSING`，不回写这份记录。
+
+回填命令结束后，`phases.run_phase` 写完 `m4/phases/backfill.json` 立即调用 `scale_probe.finish_backfill`。
+此时首次能读到阶段总耗时和上限，也无需等下一阶段启动。它用原判定函数重新判定子句 (2)，单独写一次
+`m4/scale/backfill-clause.json`。其中 `run` 绑定本次执行，`clause` 是判定结果，`sources` 按相对路径列出所读文件的
+SHA-256，包含 `.m4-run.json`、阶段记录、阶段内的 scale 记录（控制 Run）、`m4/fixture.json`、其指向的
+`m4/fixture/manifest.json`（readback）和两份克隆记录。判定来源缺失仍为 `NOT_RUN / SOURCE_MISSING` 并列出路径，
+运行身份或已有摘要不符为 `FAIL / OBSERVATION_INVALID`。写入失败或目标已存在时报告警告，保留先前记录。
 
 | 子句 | 判定函数 | 判定 | 规格来源 |
 | --- | --- | --- | --- |
@@ -122,8 +130,14 @@ Q7、Q11）；S4 再把它们接成 release 行。子句 (1)(2) 由 `scale_probe
 | (2) backfill | `backfill_clause(phase, clones, fixture_readback, control)` | 阶段耗时 ≤ min(600, 上限)，两个克隆的 span 与各自 integrity_s 之和不超过阶段耗时（Q12：integrity_s 计入阶段总数并逐克隆列出）；两个克隆首次 ready ≤30 s 并各自列出；kill 点 0 < indexed_through < H 且 indexed_through < target、target ≥ H（在 H 处或 0 处杀都不算）；kill→reconcile 与 kill→ready 各 ≤30 s；续建不重置（g_r = g_kill、T_r ≥ P_last、ready_r 为 false、P_seen 等于触发点），并且读到 index_ready=true 的时刻 `index_ready_mono` 等于 t0_mono + index_ready_s（容差 1e-6 s）且晚于 kill 后的 ready（否则 `BACKFILL_CLOCK_RESET`）；H 之后新增事件中控制 Run 的事件单列，其余只能是 reconcile 与 runner.diagnostic，且 diagnostic 数等于 readback 的 attempt.tracking 数（Q10，不用字面数）；控制 Run 只在 normal 克隆、且与探针记录的 id 完全相同；两个克隆在同一 H 的索引完整、摘要相等；ui_task_heads 行数等于 tasks_by_role_state 之和、两克隆 heads 摘要相等，状态直方图只列出不比较（Q10） | AC-064-01 Then；CR-028 l.317；ADR-042 §9；lead 裁定 D-R23-2、D-R23-6 |
 | (3) 重建期间的控制 | `rebuild_control_clause(sequence, persisted, children)` | 以应答顺序判定（不用时钟）：任何一次应答在该部分上限之后才完成（`late`）为 `PROBE_TRUNCATED`；StartRun 之前与 CancelRun 之后各有一次 getRun 200 且 `index_status` 为 rebuilding（否则 `REBUILD_WINDOW_MISSED`，FAIL，不重试，Q14）；StartRun 恰好一次 202；StartRun、Pause、Cancel 依次发出（第一次 Pause 在 StartRun 之后，第一次 Cancel 在被接受的 Pause 之后），最后一次尝试 202，之前至多一次 409 STALE_REVISION，重试的 revision 必须是其后 getRun 读到的（G2）；Cancel 只在暂停落定之后发出：被接受的 Pause 与第一次 Cancel 之间有 getRun，最后一次读到 PAUSED 或 revision 超过第一次读，且 Cancel 的 expected_revision 等于最后一次读到的（否则 `CONTROL_CANCEL_UNSETTLED`）；窗口内三条分页路由（run timeline、project timeline、inputs）都是 503 DB_BUSY `index_rebuilding`；停机后读回控制 Run 的状态为 CANCELLED，且至少有一条 cancel 工作区记录（否则 `CONTROL_NOT_CANCELLED`，与 debug 门禁的 `cancelled` 同一要求，T10S1-R-302：REQ-043 只在 Run 的进程组仍有存活进程时保持 CANCEL_REQUESTED，而控制 Run 没有 Attempt，CANCEL_REQUESTED 说明取消没有跑到结尾；没有记录时子进程那一半无从判定），Pause 与 Cancel 的 command_id 已持久化；控制 Run 是新建的（停机后 runs 行数等于 manifest 的 Run 数加 1，fixture Run 的 id 与 manifest 的 Run 数一样多，且它的 id 不是 fixture Run 的，否则 `CONTROL_RUN_NOT_NEW`）；控制 Run 的 tasks、attempts、sessions、leases 行数都是整数 0（否则 `CONTROL_DISPATCHED`）；窗口内 host 的进程按下文「子进程（裁定 G1）」判定（`children_clause`：`OBSERVATION_INVALID` 或 `CONTROL_CHILD`），PASS 列出窗口内的 git（pid、argv、退出码）、窗口之前启动而只列不判的 git、轮询看到的进程、轮询次数与最大间隔、pid_max，以及规则 6 的限度原文 | AC-064-01 Then；CR-044 CR044-104；CR-028 l.317「控制ACK持久」；lead 裁定 Q1 A、G1、G2；DC-T10S1-CHILDREN |
 | (4) 分页 | `paging_clause(chains, reference, errors, inputs, truncated, runs)` | 每条链从第一页走到 next_cursor 为 null，链内 H 不变；每页 ≤ limit 项、正文 ≤256 KiB；seq 严格递增，且整条链等于停机后 events 表在该链 H 下的权威 seq 列表（Q9）；末页重放结果相同；Run/iteration/attempt × limit 100/500 六种组合都出现；两条路由的错误码（project limit 0/501 → 400 QUERY_INVALID，run limit 0/501 → 404 BAD_REQUEST，未知 Run 的 timeline 与 inputs → 404 RUN_NOT_FOUND）；`runs`（manifest readback 的 fixture Run）中每个 Run 恰好一页 inputs，第一页为空、无 cursor、watermark 等于所请求的 H | AC-064-01 When/Then；contracts/openapi.json TimelinePage、InputStatePageRef；lead 裁定 Q4、Q5、Q6、Q9 |
-| (4) EXPLAIN | `explain_clause(plans, register)` | 黄金登记文件 `timeline-register.json` 恰好登记一次 timeline 请求会执行的全部 13 条语句（`EXPLAIN_REQUIRED`：timeline.rs 的 TimelineRun、TimelineIteration、TimelineAttempt、Watermark、RunExists、ServingGeneration、IterationRun、LegacyIterationRun、AttemptRun、IterationRange，ui.rs 的 TailKind、TailResumed、TailReconcile；黄金文件少一条即 `EXPLAIN_MISSING`）；每条的计划包含它登记的全部 SEARCH 行，登记的索引都出现在其中，没有任何 SCAN 行（`EXPLAIN_SCAN`），也没有 TEMP B-TREE（`EXPLAIN_TEMP_BTREE`） | AC-064-01「EXPLAIN用指定索引，无全库加载」；lead 裁定 Q8 |
+| (4) EXPLAIN | `explain_clause(plans, register)` | 黄金登记文件 `timeline-register.json` 恰好登记一次 timeline 请求会执行的全部 13 条语句（`EXPLAIN_REQUIRED`：timeline.rs 的 TimelineRun、TimelineIteration、TimelineAttempt、Watermark、RunExists、ServingGeneration、IterationRun、LegacyIterationRun、AttemptRun、IterationRange，ui.rs 的 TailKind、TailResumed、TailReconcile；黄金文件少一条即 `EXPLAIN_MISSING`）；每条的计划包含它登记的全部 SEARCH 行，登记的索引都出现在其中（`EXPLAIN_INDEX`），除整行恰为 `SCAN CONSTANT ROW` 外禁止任何以 `SCAN ` 开头的行（`EXPLAIN_SCAN`），也没有 TEMP B-TREE（`EXPLAIN_TEMP_BTREE`） | AC-064-01「EXPLAIN用指定索引，无全库加载」；lead 裁定 Q8 |
 | (5) 查询 p95 | `query_p95_clause(samples, ready, timer, host, truncated)` | 每个 (filter, limit) ≥100 个样本（Q3），全部 200，全部在显示索引 ready 的 getRun 结束之后开始；时钟为 `outer_http`（Q13：编排进程在请求写出前与正文读完后各读一次 CLOCK_MONOTONIC），计时进程不是 host；p95（`judge.p95`，最近秩）≤500 ms | AC-064-01 When/Then「查询p95≤500ms」；CR-028 l.300；lead 裁定 Q3、Q13 |
+
+**无 FROM 的外层查询（S4-E1）。** 本仓库的 rusqlite 0.41.0 使用 bundled SQLite 3.54.1。
+`libsqlite3-sys-0.39.1/sqlite3/sqlite3.c` 的 `sqlite3WhereBegin` 在 `nTabList == 0` 且非多值的 SELECT 分支
+输出 `SCAN CONSTANT ROW`（176544、176604、176658–176670 行）。S1 的 RunExists 和 Watermark 都有这条明细。
+例如 RunExists 的外层 `SELECT EXISTS(...)` 没有要扫描的表，内层仍须逐行检查，包括对 runs 的登记索引搜索。
+例外只适用于这条完整明细，多一个字符也不豁免。
 
 三个读法（lead 裁定）：Q4，过滤器取 AC 原文列举的 Run、iteration、attempt（不加 project 与 openapi 的其他参数）；Q5，410
 CURSOR_EXPIRED 只在 debug 覆盖（`test_064_01_inputs_generation_410` 等），release 没有不改索引版本就能触发它的路径；Q6，多页

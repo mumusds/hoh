@@ -309,6 +309,13 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     except client.GuardianError as exc:
         say(f'warning: {exc}')
     collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+    if name == 'backfill':
+        # The phase duration is first available here, even if the command failed and measure will never start.
+        try:
+            import scale_probe
+            scale_probe.finish_backfill(out.parent.parent)
+        except Exception as exc:  # Q11: a diagnostic write failure must not change the phase outcome.
+            say(f'warning: m4/scale/backfill-clause.json: {type(exc).__name__}: {exc}')
     return rc if rc >= 0 else 128 - rc
 
 
