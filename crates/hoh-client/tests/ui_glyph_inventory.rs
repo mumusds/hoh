@@ -545,6 +545,10 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
         "primitive integer MIN/MAX boundaries; numeric, no text",
     ),
     (
+        &["u8"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
         &["u16"],
         "primitive integer MIN/MAX boundaries; numeric, no text",
     ),
