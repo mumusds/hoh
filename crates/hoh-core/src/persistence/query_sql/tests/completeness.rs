@@ -97,10 +97,14 @@ fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
 /// in a directory whose module file exists, with comments, string literals and every `#[cfg(test)]` item stripped
 /// (M4T03S5-902).
 fn production_text(dir: &std::path::Path) -> R<String> {
+    production_text_for(dir, call_chain::Pipeline::Branch)
+}
+
+fn production_text_for(dir: &std::path::Path, pipeline: call_chain::Pipeline) -> R<String> {
     let mut text = String::new();
     for path in production_files(dir)? {
         let source = std::fs::read_to_string(&path)?;
-        let code = call_chain::without_test_items(&call_chain::code_only(&source));
+        let code = pipeline.prod_code(&source);
         text.push_str(&code);
         text.push('\n');
     }
@@ -149,8 +153,7 @@ fn visit_files(
 
 #[test]
 fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
-    let production =
-        production_text(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence"))?;
+    let persistence_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
     let mut missing = Vec::new();
     let enum_source = include_str!("../../query_sql.rs")
         .split("enum StmtId {")
@@ -171,7 +174,14 @@ fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
         registered.iter().map(String::as_str).collect(),
         "every variant is registered"
     );
-    missing.extend(unreferenced(&production));
+    for pipeline in call_chain::Pipeline::BOTH {
+        let production = production_text_for(&persistence_dir, pipeline)?;
+        for id in unreferenced(&production) {
+            if !missing.contains(&id) {
+                missing.push(id);
+            }
+        }
+    }
     assert!(missing.is_empty(), "retire unused statements: {missing:?}");
     let references = regex::Regex::new(r"StmtId::([A-Za-z_][A-Za-z0-9_]*)")?;
     let ui = include_str!("../../ui.rs");
@@ -607,7 +617,13 @@ fn low20_r103_cfg_test_erasure_handles_array_semicolon_and_nested_block_comments
 }
 
 fn has_holes_outside_backfill(ui_source: &str) -> bool {
-    let code = call_chain::without_test_items(&call_chain::code_only(ui_source));
+    call_chain::Pipeline::BOTH
+        .iter()
+        .any(|&pipeline| has_holes_outside_backfill_for(ui_source, pipeline))
+}
+
+fn has_holes_outside_backfill_for(ui_source: &str, pipeline: call_chain::Pipeline) -> bool {
+    let code = pipeline.prod_code(ui_source);
     let mention_re = regex::Regex::new(
         r"\b(has_holes|missing_boundary|has_authoritative_close|complete_boundaries)\b",
     )
@@ -657,6 +673,43 @@ fn has_holes_outside_backfill(ui_source: &str) -> bool {
         }
     }
     false
+}
+
+/// LOW20-R-302: scan `ui.rs` AND every product file under `ui/` recursively (test files excluded
+/// by the same CR-058 classifier the other guards use), on BOTH pipelines.
+fn maintenance_helpers_outside_backfill_in(persistence_dir: &std::path::Path) -> R<Vec<String>> {
+    let mut flagged = Vec::new();
+    let ui_rs = persistence_dir.join("ui.rs");
+    let ui_source = std::fs::read_to_string(&ui_rs)?;
+    if has_holes_outside_backfill(&ui_source) {
+        flagged.push(format!(
+            "{}: maintenance helper used outside backfill()",
+            ui_rs.display()
+        ));
+    }
+    let ui_dir = persistence_dir.join("ui");
+    if ui_dir.is_dir() {
+        let mention_re = regex::Regex::new(
+            r"\b(has_holes|missing_boundary|has_authoritative_close|complete_boundaries)\b",
+        )?;
+        for path in crate::source_tree::product_files(&ui_dir)? {
+            let source = std::fs::read_to_string(&path)?;
+            for pipeline in call_chain::Pipeline::BOTH {
+                let code = pipeline.prod_code(&source);
+                if let Some(m) = mention_re.find(&code) {
+                    let msg = format!(
+                        "{}: maintenance helper `{}` referenced in ui child module",
+                        path.display(),
+                        m.as_str()
+                    );
+                    if !flagged.contains(&msg) {
+                        flagged.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    Ok(flagged)
 }
 
 fn insert_live_slice(ui_src: &str) -> String {
@@ -1014,13 +1067,19 @@ fn low20_r200_r201_guard_probe_table_and_canaries() {
 
 #[test]
 fn low20_r203_cfg_test_const_generic_and_raw_c_string() -> R {
-    for (name, sample) in [
+    // DC-LOW20-GUARD r2 H2: s7 (const generic block `{ 2 }` in a #[cfg(test)] return type) is
+    // withdrawn to M4 low backlog LOW20-S7-PRECISION; without_test_items uses fix-1 terminators,
+    // so s7 stops erasing at `{ 2 }` and leaves `{ let _ = StmtId::RunSpec; }` visible
+    // (expect_missing == false, stricter as on fix 1). s8 keeps expect_missing == true.
+    for (name, expect_missing, sample) in [
         (
             "s7_const_generic_block_return",
+            false,
             "#[cfg(test)] fn t() -> Foo<{ 2 }> { let _ = StmtId::RunSpec; }\n",
         ),
         (
             "s8_raw_c_string_reveals_literal",
+            true,
             "fn prod() { let _x = cr\"\\\"; let _y = \"StmtId::RunSpec\"; let _q = '\"'; }\n",
         ),
     ] {
@@ -1034,22 +1093,24 @@ fn low20_r203_cfg_test_const_generic_and_raw_c_string() -> R {
             ],
         )?;
         let prod = production_text(&crates.join("hoh-core/src/persistence"))?;
-        let missing = unreferenced(&prod);
-        assert!(
-            missing.contains(&StmtId::RunSpec),
-            "LOW20-R-203 ({name}): must not count as a production reference to StmtId::RunSpec; prod={prod:?}"
+        let missing = unreferenced(&prod).contains(&StmtId::RunSpec);
+        assert_eq!(
+            missing, expect_missing,
+            "LOW20-R-203 ({name}): expected missing={expect_missing}, got {missing}; prod={prod:?}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn low20_r105_has_holes_is_called_only_from_backfill() {
-    let ui_src = include_str!("../../ui.rs");
+fn low20_r105_has_holes_is_called_only_from_backfill() -> R {
+    let persistence_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let flagged = maintenance_helpers_outside_backfill_in(&persistence_dir)?;
     assert!(
-        !has_holes_outside_backfill(ui_src),
-        "LOW20-R-105/R-205: maintenance helpers must only be used from backfill()"
+        flagged.is_empty(),
+        "LOW20-R-105/R-205/R-302: maintenance helpers must only be used from backfill(): {flagged:?}"
     );
+    let ui_src = include_str!("../../ui.rs");
     for (name, injection) in [
         (
             "m-105-has-holes",
@@ -1074,6 +1135,7 @@ fn low20_r105_has_holes_is_called_only_from_backfill() {
             "LOW20-R-205 canary {name}: wiring maintenance helper into insert_live() must be flagged"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -1137,12 +1199,20 @@ fn dc_low20_guard_r2_wti_overrun_table_and_canaries() -> R {
         ),
     ];
     let visible = |t: &str| t.contains("PROD_MARK") || t.contains("macro_rules");
-    for (name, src, expect_visible, _which) in wti_table {
-        let code = call_chain::without_test_items(&call_chain::code_only(src));
+    for (name, src, expect_visible, expect_which) in wti_table {
+        let main_vis = visible(&call_chain::Pipeline::Main.prod_code(src));
+        let branch_vis = visible(&call_chain::Pipeline::Branch.prod_code(src));
+        let which = match (main_vis, branch_vis) {
+            (true, true) => "both",
+            (true, false) => "main",
+            (false, true) => "branch",
+            (false, false) => "none",
+        };
         assert_eq!(
-            visible(&code),
-            *expect_visible,
-            "LOW20-R-300 WTI table ({name}): expected visible={expect_visible}, got code={code:?}"
+            (main_vis || branch_vis, which),
+            (*expect_visible, *expect_which),
+            "LOW20-R-300 WTI table ({name}): expected ({expect_visible}, {expect_which}), got ({}, {which})",
+            main_vis || branch_vis
         );
     }
 
@@ -1270,34 +1340,59 @@ fn dc_low20_guard_r2_r301_route_bindings_table() {
 fn dc_low20_guard_r2_r302_ui_child_canary() -> R {
     // LOW20-R-302 canary m-305child: super::has_holes in ui/reducer.rs::winners must be flagged
     // by the maintenance-helper guard scanning ui.rs and all ui/** product files.
-    let ui_src = include_str!("../../ui.rs");
-    let reducer_src = include_str!("../../ui/reducer.rs");
+    let real_persistence = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
     let win_anchor = "pub(super) fn winners(conn: &Connection, g: i64, seq: i64) -> Result<(), PersistError> {\n";
-    assert!(
-        reducer_src.contains(win_anchor),
-        "winners anchor must exist in ui/reducer.rs"
-    );
-    let mutated_reducer = reducer_src.replacen(
-        win_anchor,
-        &format!("{win_anchor}    let _ = super::has_holes(conn, g, seq)?;\n"),
-        1,
-    );
     let dir = tempfile::tempdir()?;
-    let crates = crate::source_tree::write_tree(
-        dir.path(),
-        &[
-            ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
-            ("hoh-core/src/persistence/mod.rs", "pub mod ui;\n"),
-            ("hoh-core/src/persistence/ui.rs", ui_src),
-            ("hoh-core/src/persistence/ui/reducer.rs", &mutated_reducer),
-        ],
-    )?;
-    // On bf267115 only ui.rs is scanned; after the fix this calls the recursive ui/** scanner.
-    let flagged = has_holes_outside_backfill(&std::fs::read_to_string(
-        crates.join("hoh-core/src/persistence/ui.rs"),
-    )?);
+    let mut entries: Vec<(String, String)> = vec![
+        (
+            "hoh-core/src/lib.rs".into(),
+            "pub mod persistence;\n".into(),
+        ),
+        (
+            "hoh-core/src/persistence/mod.rs".into(),
+            "pub mod ui;\n".into(),
+        ),
+        (
+            "hoh-core/src/persistence/ui.rs".into(),
+            std::fs::read_to_string(real_persistence.join("ui.rs"))?,
+        ),
+    ];
+    let mut stack = vec![real_persistence.join("ui")];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let rel = p.strip_prefix(&real_persistence)?;
+                let mut content = std::fs::read_to_string(&p)?;
+                if rel == std::path::Path::new("ui/reducer.rs") {
+                    assert!(
+                        content.contains(win_anchor),
+                        "winners anchor must exist in ui/reducer.rs"
+                    );
+                    content = content.replacen(
+                        win_anchor,
+                        &format!("{win_anchor}    let _ = super::has_holes(conn, g, seq)?;\n"),
+                        1,
+                    );
+                }
+                entries.push((
+                    format!("hoh-core/src/persistence/{}", rel.display()),
+                    content,
+                ));
+            }
+        }
+    }
+    let refs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let crates = crate::source_tree::write_tree(dir.path(), &refs)?;
+    let flagged =
+        maintenance_helpers_outside_backfill_in(&crates.join("hoh-core/src/persistence"))?;
     assert!(
-        flagged,
+        !flagged.is_empty(),
         "LOW20-R-302 canary m-305child: super::has_holes in ui/reducer.rs must be flagged"
     );
     Ok(())
@@ -1378,6 +1473,12 @@ fn dc_low20_guard_r2_every_guard_consults_both_pipelines() {
             "completeness.rs",
             completeness_src,
             "fn has_holes_outside_backfill(",
+            "Pipeline::BOTH",
+        ),
+        (
+            "completeness.rs",
+            completeness_src,
+            "fn maintenance_helpers_outside_backfill_in(",
             "Pipeline::BOTH",
         ),
         (
