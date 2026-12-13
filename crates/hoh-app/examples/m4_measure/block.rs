@@ -387,29 +387,32 @@ mod tests {
 
     #[test]
     fn s5bp_block_valid_utf8_at_every_delta_boundary() {
-        // Choose a small odd delta size (17 bytes) that lands inside 3-byte UTF-8 filler characters.
-        let mut buf = Vec::new();
-        let spec = BlockSpec {
-            kind: "message".into(),
-            bytes: 4096,
-            delta_bytes: 17,
-            marker_prefix: "UTF8".into(),
-            response_id: "resp-utf8".into(),
-        };
-        let rec = emit_message_block(&mut buf, &spec).expect("emit_message_block");
-        let (body, deltas, _) = parse_pi_rpc_body(&buf);
-        assert_eq!(body.len(), spec.bytes);
-        assert!(!deltas.is_empty());
-        for d in &deltas {
-            assert!(
-                d.len() <= spec.delta_bytes,
-                "delta {} exceeded {}",
-                d.len(),
-                spec.delta_bytes
-            );
-            assert!(std::str::from_utf8(d.as_bytes()).is_ok());
+        // Test consecutive delta sizes (17, 18, 19, 21) so every residue against the 3-byte UTF-8
+        // em-dash in FILLER is exercised and any cut inside a multi-byte character panics or fails.
+        for delta_bytes in [17usize, 18, 19, 21] {
+            let mut buf = Vec::new();
+            let spec = BlockSpec {
+                kind: "message".into(),
+                bytes: 4096,
+                delta_bytes,
+                marker_prefix: "UTF8".into(),
+                response_id: format!("resp-utf8-{delta_bytes}"),
+            };
+            let rec = emit_message_block(&mut buf, &spec).expect("emit_message_block");
+            let (body, deltas, _) = parse_pi_rpc_body(&buf);
+            assert_eq!(body.len(), spec.bytes);
+            assert!(!deltas.is_empty());
+            for d in &deltas {
+                assert!(
+                    d.len() <= spec.delta_bytes,
+                    "delta {} exceeded {}",
+                    d.len(),
+                    spec.delta_bytes
+                );
+                assert!(std::str::from_utf8(d.as_bytes()).is_ok());
+            }
+            assert_eq!(rec.sha256, sha256_hex(body.as_bytes()));
         }
-        assert_eq!(rec.sha256, sha256_hex(body.as_bytes()));
     }
 
     #[test]
