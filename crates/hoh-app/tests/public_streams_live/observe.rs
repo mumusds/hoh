@@ -183,34 +183,80 @@ pub fn proc_read<T>(
     read.map(Some).map_err(|e| unreadable(pid, what, &e))
 }
 
+/// Parse a strict ASCII decimal `u32` field from raw `/proc` bytes (no sign, no non-digits, no overflow).
+fn parse_ascii_u32(field: &[u8]) -> Option<u32> {
+    if field.is_empty() {
+        return None;
+    }
+    field.iter().try_fold(0u32, |acc, &b| {
+        b.is_ascii_digit()
+            .then(|| acc.checked_mul(10)?.checked_add(u32::from(b - b'0')))
+            .flatten()
+    })
+}
+
 /// The real uid of `pid` (started at `start`) from `/proc/<pid>/status` (readable for any process), through
-/// [`proc_read`], parsed strictly from raw OS bytes as an ASCII decimal `u32` (no lossy UTF-8 conversion on the
-/// ownership decision path); `None` when it has gone.
+/// [`proc_read`], validating the whole `Uid:` line strictly from raw OS bytes: exactly four fields (real, effective,
+/// saved set, filesystem), each a strict ASCII decimal `u32` (no lossy UTF-8 conversion on the ownership decision
+/// path); `None` when it has gone. Any missing, duplicate, truncated, extra-field, non-numeric or overflowing `Uid:`
+/// line fails closed with an `Err` naming `/proc/<pid>/status` and the line.
 fn real_uid_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<u32>, String> {
     let Some(status) = proc_read(reads, pid, start, "status", reads.read(pid, "status"))? else {
         return Ok(None);
     };
-    status
+    let mut uid_lines = status
         .split(|b| *b == b'\n')
-        .find_map(|line| line.strip_prefix(b"Uid:"))
-        .and_then(|ids| {
-            ids.split(u8::is_ascii_whitespace)
-                .find(|tok| !tok.is_empty())
+        .filter(|line| line.starts_with(b"Uid:"));
+    let Some(line) = uid_lines.next() else {
+        return Err(format!(
+            "process_observation: /proc/{pid}/status has no Uid line"
+        ));
+    };
+    if let Some(extra) = uid_lines.next() {
+        return Err(format!(
+            "process_observation: /proc/{pid}/status has duplicate Uid line: {:?}",
+            String::from_utf8_lossy(extra)
+        ));
+    }
+    let ids = line.strip_prefix(b"Uid:").unwrap_or_default();
+    let fields: Vec<&[u8]> = ids
+        .split(u8::is_ascii_whitespace)
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let parsed: Option<[u32; 4]> = (fields.len() == 4)
+        .then(|| {
+            Some([
+                parse_ascii_u32(fields[0])?,
+                parse_ascii_u32(fields[1])?,
+                parse_ascii_u32(fields[2])?,
+                parse_ascii_u32(fields[3])?,
+            ])
         })
-        .and_then(|uid| {
-            uid.iter().try_fold(0u32, |acc, &b| {
-                b.is_ascii_digit()
-                    .then(|| acc.checked_mul(10)?.checked_add(u32::from(b - b'0')))
-                    .flatten()
-            })
-        })
-        .map(Some)
-        .ok_or_else(|| format!("process_observation: /proc/{pid}/status has no valid Uid line"))
+        .flatten();
+    parsed.map(|[real, _, _, _]| Some(real)).ok_or_else(|| {
+        format!(
+            "process_observation: /proc/{pid}/status has invalid Uid line: {:?}",
+            String::from_utf8_lossy(line)
+        )
+    })
 }
 
 /// [`real_uid_by`] of the kernel's `/proc`.
 fn real_uid(pid: u32, start: u64) -> Result<Option<u32>, String> {
     real_uid_by(&Procfs, pid, start)
+}
+
+/// [`may_be_ours`] by `reads`, with `me` as this test process's pid. Any [`real_uid_by`] error propagates as `Err`
+/// rather than silently excluding the process as `Ok(false)`.
+fn may_be_ours_by(reads: &impl Reads, me: u32, pid: u32, start: u64) -> Result<bool, String> {
+    let mine = stat_by(reads, me)?
+        .ok_or_else(|| format!("process_observation: /proc/{me}/stat (this test) has gone"))?;
+    if start < mine.start {
+        return Ok(false);
+    }
+    let ours = real_uid_by(reads, me, mine.start)?
+        .ok_or_else(|| format!("process_observation: /proc/{me}/status (this test) has gone"))?;
+    Ok(real_uid_by(reads, pid, start)?.is_none_or(|uid| uid == ours))
 }
 
 /// Whether `pid` (started at `start`), one of whose `/proc` reads was refused, may be one of this test's turns'
@@ -219,15 +265,7 @@ fn real_uid(pid: u32, start: u64) -> Result<Option<u32>, String> {
 /// uid; a setuid program keeps the real uid, so it stays a candidate). Its own reads go through [`proc_read`]: one that
 /// fails is the problem; gone is "may be" (the refused read hit a live process).
 pub fn may_be_ours(pid: u32, start: u64) -> Result<bool, String> {
-    let me = std::process::id();
-    let mine = stat_read(me)?
-        .ok_or_else(|| format!("process_observation: /proc/{me}/stat (this test) has gone"))?;
-    if start < mine.start {
-        return Ok(false);
-    }
-    let ours = real_uid(me, mine.start)?
-        .ok_or_else(|| format!("process_observation: /proc/{me}/status (this test) has gone"))?;
-    Ok(real_uid(pid, start)?.is_none_or(|uid| uid == ours))
+    may_be_ours_by(&Procfs, std::process::id(), pid, start)
 }
 
 /// `root` and every process descending from it, from one scan of /proc.
@@ -3785,5 +3823,103 @@ pub(super) mod tests {
                 "overflow Uid must be Err naming {proc_path}: {got:?}"
             );
         }
+    }
+
+    /// LOW22-R-101: `may_be_ours_by` surfaces any `real_uid_by` error (malformed `Uid:` line on the target or on `me`)
+    /// as `Err` naming the offending line, never silently excluding the process as `Ok(false)`.
+    #[test]
+    fn s2d1_low22_fix1_r101_may_be_ours_surfaces_real_uid_err() {
+        struct PairReads<'a> {
+            me_status: &'a [u8],
+            target_status: Option<&'a [u8]>,
+        }
+        impl Reads for PairReads<'_> {
+            fn pids(&self) -> Result<Vec<u32>, String> {
+                Ok(vec![10, 41])
+            }
+            fn read(&self, pid: u32, file: &str) -> io::Result<Vec<u8>> {
+                match (pid, file) {
+                    (10, "stat") => {
+                        Ok(b"10 (test) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 5\n".to_vec())
+                    }
+                    (41, "stat") => {
+                        Ok(b"41 (proc) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7\n".to_vec())
+                    }
+                    (10, "status") => Ok(self.me_status.to_vec()),
+                    (41, "status") => match self.target_status {
+                        Some(s) => Ok(s.to_vec()),
+                        None => Err(io::Error::from_raw_os_error(ENOENT)),
+                    },
+                    other => panic!("unexpected proc read: {other:?}"),
+                }
+            }
+            fn link(&self, _pid: u32, _link: &str) -> io::Result<PathBuf> {
+                panic!("unexpected proc link")
+            }
+        }
+
+        let valid_me = b"Name:\ttest\nUid:\t1000\t1000\t1000\t1000\n";
+        for (label, bad_status, expected_line) in [
+            ("truncated one-field line", &b"Uid:\t11\n"[..], "Uid:\t11"),
+            (
+                "non-numeric second field",
+                &b"Uid:\t12\tX\t3\t4\n"[..],
+                "Uid:\t12\tX\t3\t4",
+            ),
+            (
+                "five fields",
+                &b"Uid:\t1\t2\t3\t4\t5\n"[..],
+                "Uid:\t1\t2\t3\t4\t5",
+            ),
+            (
+                "overflow 4294967296",
+                &b"Uid:\t4294967296\t0\t0\t0\n"[..],
+                "Uid:\t4294967296\t0\t0\t0",
+            ),
+        ] {
+            let reads = PairReads {
+                me_status: valid_me,
+                target_status: Some(bad_status),
+            };
+            let err = may_be_ours_by(&reads, 10, 41, 7).expect_err(&format!(
+                "{label}: must surface Err, never silently exclude"
+            ));
+            let quoted = format!("{expected_line:?}");
+            assert!(
+                err.contains("/proc/41/status") && err.contains(&quoted),
+                "{label}: {err}"
+            );
+        }
+
+        let bad_me = PairReads {
+            me_status: b"Uid:\t1000\n",
+            target_status: Some(b"Uid:\t1000\t1000\t1000\t1000\n"),
+        };
+        let me_err = may_be_ours_by(&bad_me, 10, 41, 7).expect_err("bad me status must err");
+        assert!(
+            me_err.contains("/proc/10/status") && me_err.contains("\"Uid:\\t1000\""),
+            "{me_err}"
+        );
+
+        // Setuid target (real == ours, effective == 0) stays ours.
+        let setuid = PairReads {
+            me_status: valid_me,
+            target_status: Some(b"Uid:\t1000\t0\t0\t0\n"),
+        };
+        assert_eq!(may_be_ours_by(&setuid, 10, 41, 7), Ok(true));
+
+        // Different real UID (even if effective == ours) is provably not ours.
+        let other_real = PairReads {
+            me_status: valid_me,
+            target_status: Some(b"Uid:\t2000\t1000\t1000\t1000\n"),
+        };
+        assert_eq!(may_be_ours_by(&other_real, 10, 41, 7), Ok(false));
+
+        // Gone target status (ENOENT) stays "may be ours".
+        let gone_target = PairReads {
+            me_status: valid_me,
+            target_status: None,
+        };
+        assert_eq!(may_be_ours_by(&gone_target, 10, 41, 7), Ok(true));
     }
 }
