@@ -124,6 +124,13 @@ def alive(pid: int) -> bool:
     try:return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0]!='Z'
     except (OSError,IndexError):return False
 
+def sigkill_gone_ok(pid: int) -> None:
+    """SIGKILL a process the caller has just found alive (test cleanup, FLAKE-51). It can exit between the check and
+    the signal; then it is already gone, which is what the caller wants, so ESRCH is not an error. Every other error
+    still raises."""
+    try:os.kill(pid,signal.SIGKILL)
+    except ProcessLookupError:pass
+
 def outside_mode(path: Path) -> tuple[int,int]:
     st=path.stat();return stat.S_IMODE(st.st_mode),st.st_nlink
 
@@ -566,7 +573,7 @@ class Make(Base):
         except (OSError,ValueError):return
         try:mine=b't11s2b-fix1-grandchild' in Path(f'/proc/{pid}/cmdline').read_bytes()
         except OSError:return
-        if mine and alive(pid):os.kill(pid,signal.SIGKILL)
+        if mine and alive(pid):sigkill_gone_ok(pid)
     def test_t11s2b_fix1_a_second_signal_while_a_probe_group_is_terminated_still_kills_it(self):
         # S2B-R-103 (CASE-15): the probe ignores SIGTERM and has a child; make gets SIGTERM twice.
         live_thread(self)
@@ -1736,7 +1743,7 @@ class ObserveFix1(Base):
         def cleanup():
             for pid in pids:
                 if alive(pid):
-                    os.kill(pid,signal.SIGKILL)
+                    sigkill_gone_ok(pid)
                     try:os.waitpid(pid,0)
                     except ChildProcessError:pass
         self.addCleanup(cleanup)
@@ -1745,7 +1752,7 @@ class ObserveFix1(Base):
     def outlived(self, s, pidfile: Path):
         s.mode.write_text(f'outlive:{pidfile}')
         def cleanup():
-            if pidfile.exists() and alive(int(pidfile.read_text())):os.kill(int(pidfile.read_text()),signal.SIGKILL)
+            if pidfile.exists() and alive(int(pidfile.read_text())):sigkill_gone_ok(int(pidfile.read_text()))
         self.addCleanup(cleanup)
 
     # S2B2-R-100: a Codex probe that executed an ELF outside the closure FAILs on its first try; BLOCKED is only for
@@ -1799,7 +1806,7 @@ class ObserveFix1(Base):
         def cleanup():
             for pid in roots:
                 if alive(pid):
-                    os.kill(pid,signal.SIGKILL)
+                    sigkill_gone_ok(pid)
                     try:os.waitpid(pid,0)
                     except ChildProcessError:pass
         self.addCleanup(cleanup)
@@ -2055,5 +2062,30 @@ class ObserveFix3(Base):
         took=time.monotonic()-t
         self.assertIn('held outside the trace',str(cm.exception));self.assertEqual(len(held),1)
         self.assertLess(took,4,'one grace period for both readers together');self.assertEqual(self.staging_children(),[])
+
+class Flake51CleanupKill(unittest.TestCase):
+    """FLAKE-51: a cleanup checks alive() and then sends SIGKILL; the process can exit in between (T10 client run 2's
+    bundle: ProcessLookupError from test_record.BoundedStop's cleanup). A process already gone is what the cleanup
+    wants; every other error of the signal still raises."""
+    def test_flake51_a_process_gone_before_the_cleanup_signal_is_not_an_error(self):
+        with patch.object(os,'kill',side_effect=ProcessLookupError(errno.ESRCH,'No such process')) as kill:
+            sigkill_gone_ok(4242)
+        kill.assert_called_once_with(4242,signal.SIGKILL)
+    def test_flake51_any_other_signal_error_still_raises(self):
+        with patch.object(os,'kill',side_effect=PermissionError(errno.EPERM,'Operation not permitted')):
+            with self.assertRaises(PermissionError):sigkill_gone_ok(4242)
+    def test_flake51_no_bundle_test_checks_alive_then_sends_sigkill_itself(self):
+        # A SIGKILL sent because alive() said so: on the check's line, or right after an `if` on it. A kill that is the
+        # test's own step after an assertion that the process is alive (an ESRCH there is a real finding) is not one.
+        kill,sig,check='os.'+'kill(','SIG'+'KILL','alive'+'('
+        hits=[]
+        for path in sorted((ROOT/'tests/bundle').glob('*.py')):
+            lines=[x.strip() for x in path.read_text().splitlines()]
+            for n,line in enumerate(lines):
+                if kill not in line or sig not in line:continue
+                before=lines[n-1] if n else ''
+                if check in line or check in before and (before.startswith('if ') or line.startswith('if ')):
+                    hits.append(f'{path.name}:{n+1}')
+        self.assertEqual(hits,[],'use sigkill_gone_ok after an alive() check')
 
 if __name__=='__main__':unittest.main()
