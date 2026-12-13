@@ -715,15 +715,12 @@ mod tests {
             err.to_string().contains("FRAME_LIMIT") || err.to_string().contains("1 MiB"),
             "unexpected error: {err}"
         );
-        // Verify no over-limit line was written to err_buf.
-        let written = std::str::from_utf8(&err_buf).expect("written bytes must be UTF-8");
-        for line in written.split_inclusive('\n') {
-            assert!(
-                line.len() <= FRAME_LIMIT,
-                "over-limit line ({} B) must never be written",
-                line.len()
-            );
-        }
+        // R-202: frame-limit refusal must happen before writing message_start (0 bytes written).
+        assert!(
+            err_buf.is_empty(),
+            "frame-limit refusal must write 0 bytes before message_start, got {} bytes",
+            err_buf.len()
+        );
     }
 
     #[test]
@@ -854,5 +851,44 @@ mod tests {
             err.to_string().contains("1 MiB") || err.to_string().contains("FRAME_LIMIT"),
             "error should mention frame limit, got: {err}"
         );
+    }
+
+    #[test]
+    fn s5bp_block_pinned_frame_digests_match_component_test() {
+        // R-201: pinned (byte_len, sha256) of emitted Pi RPC frames for (N=5 MiB, D, P="S5BP-PIN", response_id="resp-pin").
+        // Mirrored verbatim in crates/hoh-app/tests/m4t05_s5b.rs so any drift on either side fails.
+        const PINNED: [(usize, usize, &str); 2] = [
+            (
+                4096,
+                5_441_489,
+                "6918e4ea42fd6e35da6958b6ad35d85c20a079201f4a2f159cddf8f37aaa42e5",
+            ),
+            (
+                65536,
+                5_255_489,
+                "9b949429fa1e163061d5367a31d5bc4635b32c5b7614bc6cfe593dc195b9147e",
+            ),
+        ];
+        for (delta_bytes, expected_len, expected_sha) in PINNED {
+            let mut buf = Vec::new();
+            let spec = BlockSpec {
+                kind: "message".into(),
+                bytes: 5 * 1024 * 1024,
+                delta_bytes,
+                marker_prefix: "S5BP-PIN".into(),
+                response_id: "resp-pin".into(),
+            };
+            emit_message_block(&mut buf, &spec).expect("pinned frame generation must succeed");
+            assert_eq!(
+                buf.len(),
+                expected_len,
+                "frame byte length mismatch for delta_bytes={delta_bytes}"
+            );
+            assert_eq!(
+                sha256_hex(&buf),
+                expected_sha,
+                "frame sha256 mismatch for delta_bytes={delta_bytes}"
+            );
+        }
     }
 }

@@ -629,3 +629,36 @@ async fn s5bp_five_mib_message_small_deltas_reassembles_byte_identically() -> R 
 async fn s5bp_five_mib_message_large_deltas_reassembles_byte_identically() -> R {
     run_five_mib_case(65536, true).await
 }
+
+#[test]
+fn s5bp_component_generator_matches_pinned_block_rs_digests() -> R {
+    // R-201: pinned (byte_len, sha256) of emitted Pi RPC frames for (N=5 MiB, D, P="S5BP-PIN", response_id="resp-pin").
+    // Mirrored verbatim in crates/hoh-app/examples/m4_measure/block.rs so any drift on either side fails.
+    const PINNED: [(usize, usize, &str); 2] = [
+        (
+            4096,
+            5_441_489,
+            "6918e4ea42fd6e35da6958b6ad35d85c20a079201f4a2f159cddf8f37aaa42e5",
+        ),
+        (
+            65536,
+            5_255_489,
+            "9b949429fa1e163061d5367a31d5bc4635b32c5b7614bc6cfe593dc195b9147e",
+        ),
+    ];
+    for (delta_bytes, expected_len, expected_sha) in PINNED {
+        let mut buf = Vec::new();
+        write_pi_rpc_block_frames(&mut buf, FIVE_MIB, delta_bytes, "S5BP-PIN", "resp-pin")?;
+        assert_eq!(
+            buf.len(),
+            expected_len,
+            "frame byte length mismatch for delta_bytes={delta_bytes}"
+        );
+        assert_eq!(
+            sha256_hex(&buf),
+            expected_sha,
+            "frame sha256 mismatch for delta_bytes={delta_bytes}"
+        );
+    }
+    Ok(())
+}
