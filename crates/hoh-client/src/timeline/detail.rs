@@ -390,3 +390,10 @@ pub fn lines(entries: &[DetailEntry]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Facts {
+    pub(crate) fn count(&self) -> usize {
+        self.issues.len() + self.decisions.len() + self.frozen.len()
+    }
+}

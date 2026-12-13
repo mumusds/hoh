@@ -336,3 +336,97 @@ fn t10tx_first_reconnect_resumes_after_the_snapshot_pty() -> R {
         Ok(())
     })
 }
+/// Page using only production keys. A slow page can finish between two successive paints.
+fn seek(s: &mut Session, needle: &str, key: &[u8]) -> R<String> {
+    let start = Instant::now();
+    let mut last = String::new();
+    while start.elapsed() < Duration::from_secs(65) {
+        let screen = pty::screen(&s.pty.output(), 30, 100)?;
+        if screen.contains(needle) {
+            return Ok(screen);
+        }
+        last = screen;
+        s.pty.send(key)?;
+        std::thread::sleep(Duration::from_millis(105));
+    }
+    Err(format!("unreachable marker {needle}: {last}").into())
+}
+
+#[test]
+fn t10tx_hup_history_is_visible_after_eviction() -> R {
+    fixture(|case| {
+        let first = case.append("R", "before", 1, ProducedEventKind::PublicMessage)?;
+        let initial = case.open()?;
+        pty::screen_until(&initial.pty, 30, 100, WAIT, |s| s.contains("tx-before-0"))?;
+        assert_eq!(initial.detach()?, Some(0));
+        let start = case.trace()?.len();
+        case.append("R", "first", 1050, ProducedEventKind::PublicMessage)?;
+        let middle = case.append("R", "detached", 1, ProducedEventKind::PublicMessage)?;
+        case.append("R", "last", 1050, ProducedEventKind::PublicMessage)?;
+        let h = case.append("R", "after", 1, ProducedEventKind::PublicMessage)?;
+        let mut s = case.open()?;
+        pty::screen_until(&s.pty, 30, 100, WAIT, |s| s.contains("tx-after-0"))?;
+        let trace = case.trace()?;
+        stream(&trace[start..], h);
+        assert!(
+            !trace[start..]
+                .iter()
+                .any(|s| s == &format!("paged {middle}"))
+        );
+        for (seq, needle) in [(middle, "tx-detached-0"), (first, "tx-before-0")] {
+            let text = seek(&mut s, needle, b"\x1b[5~")?;
+            assert!(
+                text.contains(&format!("#{seq} public.message {needle}")),
+                "{text}"
+            );
+            assert_eq!(text.matches(needle).count(), 1);
+        }
+        let trace = case.trace()?;
+        let mut history = trace[start..]
+            .iter()
+            .filter_map(|s| s.strip_prefix("paged "))
+            .map(str::parse::<i64>)
+            .collect::<Result<Vec<_>, _>>()?;
+        history.sort_unstable();
+        assert_eq!(history, (first..=h).collect::<Vec<_>>());
+        seek(&mut s, "tx-after-0", b"\x1b[6~")?;
+        assert_eq!(s.detach()?, Some(0));
+        Ok(())
+    })
+}
+
+#[test]
+fn t10tx_key_ownership_survives_page_load_and_eviction() -> R {
+    fixture(|case| {
+        case.append("R", "keys", 1200, ProducedEventKind::PublicMessage)?;
+        let mut s = case.open()?;
+        pty::screen_until(&s.pty, 30, 100, WAIT, |s| s.contains("tx-keys-1199"))?;
+        let hold = case.root.join("tx-older");
+        std::fs::write(&hold, b"wait")?;
+        s.pty.send("草稿".as_bytes())?;
+        s.pty.send(&b"\x1b[5~".repeat(8))?;
+        case.held("tx-older")?;
+        s.pty.send(b"\x10")?;
+        pty::screen_until(&s.pty, 30, 100, WAIT, |s| s.contains("命令面板"))?;
+        case.append("R", "during", 1030, ProducedEventKind::PublicMessage)?;
+        std::fs::remove_file(&hold)?;
+        case.wait(|trace| {
+            trace.iter().any(|l| {
+                l.starts_with("paged ")
+                    && l.split_once(' ')
+                        .is_some_and(|(_, s)| s.parse::<i64>().is_ok_and(|i| i < 1100))
+            })
+        })?;
+        let text = pty::screen_until(&s.pty, 30, 100, WAIT, |s| {
+            s.contains("命令面板") && s.contains("草稿")
+        })?;
+        assert!(text.contains("run R"), "{text}");
+        s.pty.send(b"\x1b")?;
+        let text = pty::screen_until(&s.pty, 30, 100, WAIT, |s| {
+            !s.contains("命令面板") && s.contains("草稿")
+        })?;
+        assert!(text.contains("run R"), "{text}");
+        assert_eq!(s.detach()?, Some(0));
+        Ok(())
+    })
+}

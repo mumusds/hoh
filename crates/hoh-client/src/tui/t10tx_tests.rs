@@ -5,17 +5,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Instant;
 
-type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = Duration::from_secs(6);
 
-struct Peer {
+pub(super) struct Peer {
     root: tempfile::TempDir,
-    listener: UnixListener,
-    conn: Conn,
+    pub(super) listener: UnixListener,
+    pub(super) conn: Conn,
 }
 
 impl Peer {
-    fn new() -> R<Self> {
+    pub(super) fn new() -> R<Self> {
         let root = tempfile::Builder::new().prefix("t10c-feed-").tempdir()?;
         let socket = root.path().join("stub");
         let listener = UnixListener::bind(&socket)?;
@@ -35,7 +35,7 @@ impl Peer {
         })
     }
 
-    fn accept(&self) -> R<(UnixStream, String)> {
+    pub(super) fn accept(&self) -> R<(UnixStream, String)> {
         let begin = Instant::now();
         let mut socket = loop {
             match self.listener.accept() {
@@ -216,7 +216,7 @@ fn t10tx_oversized_event_keeps_following_and_stays_bounded() -> R {
     Ok(())
 }
 
-fn reply(s: &mut UnixStream, status: u16, v: Value) -> R {
+pub(super) fn reply(s: &mut UnixStream, status: u16, v: Value) -> R {
     let data = v.to_string();
     write!(
         s,
