@@ -1903,6 +1903,9 @@ fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
     for target in [
         "/v1/timeline?limit=5&after=0",
         "/v1/runs/r1/events?limit=5&after=0&%6Cimit=200&limit=7",
+        // R-412: keys repeated only after percent-decoding (`%6C` is `l`, `%61` is `a`).
+        "/v1/project/events?limit=5&%6Cimit=200",
+        "/v1/runs/r2/timeline?after=0&%61fter=1",
     ] {
         let raw = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let body = read_all(request(fake.project(), raw.as_bytes())?)?;
@@ -1910,7 +1913,7 @@ fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
     }
     let log = proxy.stop()?;
     let r = requests(&log);
-    assert_eq!(r.len(), 2, "{log:?}");
+    assert_eq!(r.len(), 4, "{log:?}");
     let of = |path: &str| {
         *r.iter()
             .find(|r| r["path"] == path)
@@ -1922,5 +1925,164 @@ fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
         json!(["limit"]),
         "{log:?}"
     );
+    assert_eq!(
+        of("/v1/project/events")["query_repeated"],
+        json!(["limit"]),
+        "{log:?}"
+    );
+    assert_eq!(
+        of("/v1/runs/r2/timeline")["query_repeated"],
+        json!(["after"]),
+        "{log:?}"
+    );
+    Ok(())
+}
+
+// ---- DC-T10S2B-OBS r3 E3: request timing on a full close, unattributed bytes, a command body after its response ---
+
+/// A `POST /v1/commands` of `n` body bytes (a SendInput whose text pads it).
+fn big_command(id: &str, n: usize) -> Vec<u8> {
+    let head = format!(r#"{{"kind":"SendInput","command_id":"{id}","payload":{{"text":""#);
+    let tail = r#""}}"#;
+    let pad = "x".repeat(n.saturating_sub(head.len() + tail.len()));
+    let body = format!("{head}{pad}{tail}");
+    let mut out = format!(
+        "POST /v1/commands HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+/// E3 (R-403; the reviewer's detach.log and drain.log cases): a client writes a 300 kB SendInput, half closes, closes
+/// and the host takes the upload only 300 ms later. The request ends at the client's close (when the client stopped),
+/// never after the drain: a detach sample's Enter between the two finds no SendInput in flight. The drain's
+/// completion is its own field, at or after the host's read, and every accepted byte is still delivered (E2).
+#[test]
+fn t10s2b_fix3_proxy_a_full_close_ends_its_request_at_the_close_not_the_drain() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let mut marks = Vec::new();
+    for k in 0..5 {
+        let raw = big_command(&format!("m4-drain-{k}"), 300_000);
+        let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+        client.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut server = host.accept()?;
+        client.write_all(&raw)?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        drop(client);
+        let closed = mono_ns();
+        std::thread::sleep(Duration::from_millis(300));
+        let drain = mono_ns();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got)?;
+        assert!(
+            got == raw,
+            "request {k}: the host received {} of the {} bytes",
+            got.len(),
+            raw.len()
+        );
+        marks.push((closed, drain, raw.len()));
+    }
+    let (status, log, _) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 5, "{log:?}");
+    for (r, (closed, drain, len)) in r.iter().zip(&marks) {
+        assert!(
+            int(&r["end_mono_ns"]) < *drain,
+            "the request ended after the drain began ({drain}), not at the client's close (by {closed}): {r}"
+        );
+        assert_eq!(r["ended_by"], "client_close", "{r}");
+        assert!(
+            r["upload_done_mono_ns"]
+                .as_i64()
+                .is_some_and(|at| at >= *drain),
+            "the drain's completion is not its own field at or after the host's read ({drain}): {r}"
+        );
+        assert_eq!(r["upload_state"], "delivered", "{r}");
+        assert_eq!(r["wire_in"], *len, "{r}");
+    }
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// E3 (R-406; the reviewer's preline case): bytes the proxy accepted that no recorded request accounts for (a request
+/// line the client cut before its CRLF and closed) make the upload truncated: one `unattributed` line with the count
+/// (never the bytes), the summary not ok, the exit non-zero. An idle connection (no byte) still ends cleanly.
+#[test]
+fn t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let sock = host.project().join(".hoh/host.sock");
+    let idle = UnixStream::connect(&sock)?;
+    let mut server = host.accept()?;
+    drop(idle);
+    let mut nothing = Vec::new();
+    server.read_to_end(&mut nothing)?;
+    assert!(nothing.is_empty(), "{nothing:?}");
+    drop(server);
+    wait_log(&proxy.log, 5, |l| {
+        l.iter().any(|v| v["type"] == "connection")
+    })
+    .unwrap_or_else(|| panic!("the idle connection did not end"));
+    let partial = b"POST /v1/commands HTTP/1.";
+    let mut client = UnixStream::connect(&sock)?;
+    let mut server = host.accept()?;
+    client.write_all(partial)?;
+    drop(client);
+    let mut got = Vec::new();
+    server.read_to_end(&mut got)?;
+    assert_eq!(got, partial, "the accepted bytes were not passed on");
+    drop(server);
+    let (status, log, _) = proxy.stop_status()?;
+    let last = last_final(&log);
+    assert_eq!(
+        last["uploads_truncated"], 1,
+        "accepted bytes no request accounts for are not truncated: {log:?}"
+    );
+    let lost: Vec<&Value> = log.iter().filter(|l| l["type"] == "unattributed").collect();
+    assert_eq!(lost.len(), 1, "{log:?}");
+    assert_eq!(
+        (&lost[0]["conn"], &lost[0]["bytes"]),
+        (&json!(2), &json!(partial.len())),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.to_string().contains("/v1/commands")),
+        "a line carries the unattributed bytes: {log:?}"
+    );
+    assert_eq!(last["ok"], false, "{last}");
+    assert_eq!(status.code(), Some(1), "{status}");
+    Ok(())
+}
+
+/// E3 (R-410; the reviewer's early-response case): the host answers before the client sent the last bytes of a
+/// command's body; the body is still read to its end and the record names the command.
+#[test]
+fn t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read() -> R {
+    let host = Host::start()?;
+    let proxy = Proxy::start(host.project())?;
+    let raw = command_post("m4-early");
+    let cut = raw.len() - 20;
+    let (mut client, mut server) = host.pair(&raw[..cut])?;
+    take(&mut server, cut)?;
+    let answer = response(b"{}");
+    server.write_all(&answer)?;
+    assert_eq!(take(&mut client, answer.len())?, answer);
+    client.write_all(&raw[cut..])?;
+    assert_eq!(take(&mut server, raw.len() - cut)?, raw[cut..].to_vec());
+    drop((client, server));
+    let (status, log, _) = proxy.stop_status()?;
+    let r = requests(&log);
+    assert_eq!(r.len(), 1, "{log:?}");
+    assert_eq!(
+        r[0]["command"],
+        json!({"name": "SendInput", "command_id": "m4-early"}),
+        "the body's end after the response was not read: {}",
+        r[0]
+    );
+    assert_eq!(r[0]["upload_state"], "delivered", "{}", r[0]);
+    assert!(status.success(), "{status}");
     Ok(())
 }

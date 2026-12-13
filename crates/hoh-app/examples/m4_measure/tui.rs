@@ -2364,4 +2364,41 @@ mod tests {
         assert_eq!(last["read_mono_ns"], 12_345, "{last}");
         h.close(std::thread::spawn(|| {}));
     }
+
+    /// DC-T10S2B-OBS r3 F3 (R-413, LEAD-S2B-301; the reviewer's split.log case): the frame end arrives in a later
+    /// chunk than the frame's last screen change (`q` and the cursor after it in one read, the frame's final CUP
+    /// alone in the next, which changes neither the rows nor the cursor). The screen record of the visible instant
+    /// still exists: the chunk that ends the frame is recorded with its read and parse stamps and its frame end.
+    #[test]
+    fn t10s2b_fix3_a_frame_end_alone_in_its_chunk_has_its_screen_record() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 1000, false);
+        let mut tui = Tui::new(small);
+        h.d.screen = Screen::new(small).unwrap();
+        h.d.feed(1_000, &tui.draw("", "", 1, None)).unwrap();
+        let delta = tui.draw("", "q", 1, None);
+        let cut = delta.iter().rposition(|&b| b == 0x1b).unwrap();
+        assert_eq!(
+            &delta[cut..],
+            b"\x1b[23;4H",
+            "{:?}",
+            String::from_utf8_lossy(&delta)
+        );
+        h.d.current = Some("80x24/1".into());
+        let (_, first) = h.d.feed(2_000, &delta[..cut]).unwrap();
+        assert!(first.is_empty(), "{first:?}");
+        let (parsed, frames) = h.d.feed(3_000, &delta[cut..]).unwrap();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(Predicate::Editor("q".into()).holds_at(&frames[0]));
+        let rows = h.frames("80x24");
+        assert!(
+            rows.iter().any(|r| r["read_mono_ns"] == 3_000
+                && r["parsed_mono_ns"] == parsed
+                && r["input"] == "80x24/1"
+                && r["cursor"] == json!([22, 3])
+                && r["frame_ends"] == json!([frames[0].index])),
+            "no screen record at the visible instant: {rows:?}"
+        );
+        h.close(std::thread::spawn(|| {}));
+    }
 }
