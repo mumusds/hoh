@@ -218,6 +218,7 @@ fn skippable(head: &[u8]) -> Option<&'static str> {
 pub const SKIP: Skip = Skip {
     known: skippable,
     max_length: crate::frame::SKIP_LIMIT,
+    watched: None,
 };
 
 /// Dialog UI methods: they wait for an answer, which headless HoH gives as `cancelled`.

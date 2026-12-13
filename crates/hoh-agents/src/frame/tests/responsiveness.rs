@@ -77,6 +77,7 @@ fn skip_rule() -> Skip {
     Skip {
         known: super::big,
         max_length: SKIP_LIMIT,
+        watched: None,
     }
 }
 
@@ -84,6 +85,7 @@ fn reduce_rule() -> Skip {
     Skip {
         known: super::item_head,
         max_length: SKIP_LIMIT,
+        watched: None,
     }
 }
 
@@ -216,7 +218,15 @@ async fn test_027_06_m3r503_drop_mid_reduce_preserves_escaped_strings_and_routin
         interruptions > 10,
         "no mid-reduction suspension: {interruptions}"
     );
-    let [Frame::Reduced { line, original }, after] = frames.as_slice() else {
+    let [
+        Frame::Reduced {
+            line,
+            original,
+            provenance: _,
+        },
+        after,
+    ] = frames.as_slice()
+    else {
         return Err("expected reduced frame then after".into());
     };
     assert_eq!(after, &Frame::Line(b"after".to_vec()));

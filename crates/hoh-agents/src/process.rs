@@ -23,6 +23,8 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -113,6 +115,10 @@ pub struct Config {
     pub stdout_copy: Option<PathBuf>,
     /// Write every stderr byte to this file; the bounded tail is kept as well.
     pub stderr_copy: Option<PathBuf>,
+    /// Test-only: the raw copy handle spawn opened for a watched reduce rule (BR-2). Absent from the
+    /// library integration tests build (`cfg(test)`), so their `Config` literals stay unchanged.
+    #[cfg(test)]
+    pub(crate) copy_observe: Option<Arc<Mutex<Option<Arc<FileRawCopy>>>>>,
 }
 
 impl Default for Config {
@@ -131,8 +137,115 @@ impl Default for Config {
             drain_grace: Duration::from_secs(2),
             stdout_copy: None,
             stderr_copy: None,
+            #[cfg(test)]
+            copy_observe: None,
         }
     }
+}
+
+/// A positioned read of the stdout copy (BR-2). The reader does not use it yet.
+#[allow(dead_code)] // C1 opens the handle; C2 is the first caller of read_at/len.
+pub(crate) trait RawCopy: Send + Sync {
+    /// Read at absolute `off` without moving any other offset. Short reads are `Ok(n)`.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Current length of the copy.
+    fn len(&self) -> io::Result<u64>;
+}
+
+/// The tee file, opened read-only on the same inode as the writer (BR-2).
+#[derive(Debug)]
+#[allow(dead_code)] // fields are read by the trait impl; C2 calls it.
+pub(crate) struct FileRawCopy {
+    fd: OwnedFd,
+    dev: u64,
+    ino: u64,
+}
+
+impl FileRawCopy {
+    /// `(st_dev, st_ino)` captured when the handle was opened.
+    #[allow(dead_code)] // the C4 unit test is the caller; the library build is not cfg(test).
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+}
+
+impl RawCopy for FileRawCopy {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        rustix::io::pread(&self.fd, buf, off).map_err(io::Error::from)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        let stat = rustix::fs::fstat(&self.fd).map_err(io::Error::from)?;
+        u64::try_from(stat.st_size).map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+/// An in-memory copy for unit tests (BR-2). The re-read job is a later slice.
+#[cfg(test)]
+pub(crate) struct MemoryRawCopy {
+    bytes: Arc<[u8]>,
+}
+
+#[cfg(test)]
+impl MemoryRawCopy {
+    pub(crate) fn new(bytes: impl AsRef<[u8]>) -> Self {
+        Self {
+            bytes: Arc::<[u8]>::from(bytes.as_ref()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl RawCopy for MemoryRawCopy {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let start = usize::try_from(off).unwrap_or(usize::MAX);
+        if start >= self.bytes.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.bytes.len() - start);
+        buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+        Ok(n)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        Ok(u64::try_from(self.bytes.len()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Open `path` read-only and require it to be the same regular file `writer` already has.
+/// Any failure means the turn runs with no handle (BR-2).
+pub(crate) fn open_raw_copy(
+    path: &std::path::Path,
+    writer: &std::fs::File,
+) -> io::Result<FileRawCopy> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let opened = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    let wrote = rustix::fs::fstat(writer).map_err(io::Error::from)?;
+    let regular = FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile
+        && FileType::from_raw_mode(wrote.st_mode) == FileType::RegularFile;
+    if !regular || (opened.st_dev, opened.st_ino) != (wrote.st_dev, wrote.st_ino) {
+        return Err(io::Error::other("raw copy handle is not the tee file"));
+    }
+    Ok(FileRawCopy {
+        fd,
+        dev: opened.st_dev,
+        ino: opened.st_ino,
+    })
+}
+
+/// The handle when `reduce` carries a watched rule and the copy file checks out; otherwise none.
+fn watched_copy(config: &Config, writer: Option<&std::fs::File>) -> Option<Arc<FileRawCopy>> {
+    let rule = config.reduce.as_ref()?;
+    rule.watched?;
+    let path = config.stdout_copy.as_deref()?;
+    let writer = writer?;
+    open_raw_copy(path, writer).ok().map(Arc::new)
 }
 
 /// How the leader ended.
@@ -344,6 +457,16 @@ impl Process {
         let create = |path: &Option<PathBuf>| path.as_ref().map(std::fs::File::create).transpose();
         let stdout_copy = create(&config.stdout_copy)?;
         let stderr_copy = create(&config.stderr_copy)?;
+        // BR-2: right after the tee file exists, and only for a watched reduce rule. Failure leaves no handle.
+        let raw_copy = watched_copy(&config, stdout_copy.as_ref());
+        #[cfg(test)]
+        if let Some(slot) = &config.copy_observe
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = raw_copy.clone();
+        }
+        let raw_copy: Option<Arc<dyn RawCopy + Send + Sync>> =
+            raw_copy.map(|handle| handle as Arc<dyn RawCopy + Send + Sync>);
         // Without a pidfd the child cannot be supervised: the spawner ends it then (its group, its leader, a bounded
         // reap: M1T07R-103, CLT-700) rather than leave it running.
         let helper = spawner.helper(
@@ -392,6 +515,7 @@ impl Process {
             events_tx.clone(),
             abandon.clone(),
             config.public.take(),
+            raw_copy,
         ));
         let err = tokio::spawn(drain_stderr(
             stderr,
@@ -838,6 +962,8 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     events: mpsc::Sender<Judged>,
     mut abandon: watch::Receiver<bool>,
     mut public: Option<crate::public_stream::Publisher>,
+    // Held for the read. Nothing in this slice consumes it (BR-2; C2a/C2b do).
+    _raw_copy: Option<Arc<dyn RawCopy + Send + Sync>>,
 ) -> StreamReport {
     let mut report = StreamReport::default();
     let mut refused = false;
@@ -1135,7 +1261,7 @@ pub(crate) async fn read_stdout_for_test(
     // join! drops each future as it completes: the reader's end drops its event sender and its publisher, which ends
     // the collector and the drain.
     let (_report, (), delivered, parts) = tokio::join!(
-        read_stdout(reader, events, abandoned, Some(public)),
+        read_stdout(reader, events, abandoned, Some(public), None),
         writer,
         collect,
         drain
@@ -1148,6 +1274,94 @@ mod tests {
     use super::*;
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
     use std::os::fd::AsFd as _;
+
+    async fn frames_until_exit(process: &mut Process) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), process.next()).await {
+                Ok(Some(Event::Frame(frame))) => frames.push(frame),
+                Ok(Some(Event::Exit(_))) => return frames,
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn test_027_06_raw_copy_handle_is_the_tee_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stdout.copy");
+        let slot = Arc::new(Mutex::new(None));
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf 'hello\\n'"]);
+        let mut process = Process::spawn(
+            command,
+            Config {
+                stdout_copy: Some(path.clone()),
+                reduce: Some(crate::codex::app_server::REDUCE),
+                copy_observe: Some(Arc::clone(&slot)),
+                ..Config::default()
+            },
+            &hoh_core::spawn::Direct::plain(),
+            InheritedHoh::PlainInheritUnchanged,
+        )?;
+        let _frames = frames_until_exit(&mut process).await;
+        let handle = slot
+            .lock()
+            .expect("observe")
+            .clone()
+            .expect("spawn with v2 REDUCE opens a raw copy handle");
+        let file = std::fs::File::open(&path)?;
+        let stat = rustix::fs::fstat(&file).map_err(std::io::Error::from)?;
+        assert_eq!(handle.identity(), (stat.st_dev, stat.st_ino));
+        let mut buf = [0u8; 16];
+        let n = RawCopy::read_at(handle.as_ref(), 0, &mut buf)?;
+        assert_eq!(&buf[..n], b"hello\n");
+        drop(process);
+
+        let target = dir.path().join("target.copy");
+        std::fs::File::create(&target)?;
+        let link = dir.path().join("link.copy");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let link_slot = Arc::new(Mutex::new(None));
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "printf '%s\\n' '{\"ok\":1}'"]);
+        let mut process = Process::spawn(
+            command,
+            Config {
+                stdout_copy: Some(link),
+                reduce: Some(crate::codex::app_server::REDUCE),
+                copy_observe: Some(Arc::clone(&link_slot)),
+                ..Config::default()
+            },
+            &hoh_core::spawn::Direct::plain(),
+            InheritedHoh::PlainInheritUnchanged,
+        )?;
+        let frames = frames_until_exit(&mut process).await;
+        assert!(
+            link_slot.lock().expect("observe").is_none(),
+            "a pre-placed symlink opens no raw copy handle"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Line(line) if line == br#"{"ok":1}"#)),
+            "the turn runs as today"
+        );
+        drop(process);
+
+        let other = dir.path().join("other.copy");
+        let writer = std::fs::File::create(&path)?;
+        std::fs::File::create(&other)?;
+        assert!(
+            open_raw_copy(&other, &writer).is_err(),
+            "a different inode is not the tee file"
+        );
+        Ok(())
+    }
 
     // T09R-107 / AC-011-05: EOF belongs to the current native turn, even in a reused process.
     async fn low10_current_turn_gap(mode: crate::public_stream::Mode, start: &str, end: &str) {
@@ -1310,7 +1524,7 @@ mod tests {
             );
             let (events, mut delivered) = mpsc::channel(8);
             let (_stop, abandon) = watch::channel(false);
-            let report = read_stdout(reader, events, abandon, Some(publisher)).await;
+            let report = read_stdout(reader, events, abandon, Some(publisher), None).await;
             let mut count = 0;
             while delivered.recv().await.is_some() {
                 count += 1;
@@ -1414,7 +1628,7 @@ mod tests {
             2,
         );
         let (events, mut rx) = mpsc::channel(4);
-        let report = read_stdout(reader, events, abandoned, None).await;
+        let report = read_stdout(reader, events, abandoned, None, None).await;
         let count = reads.load(Ordering::SeqCst);
         assert!(count <= 2, "abandon starved for {} drain reads", count - 1);
         assert!(matches!(
@@ -1767,7 +1981,13 @@ mod tests {
         );
         let (events, mut rx) = mpsc::channel(4);
         let (stop, abandoned) = watch::channel(false);
-        let task = tokio::spawn(read_stdout(reader, events, abandoned, Some(publisher)));
+        let task = tokio::spawn(read_stdout(
+            reader,
+            events,
+            abandoned,
+            Some(publisher),
+            None,
+        ));
         write
             .write_all(
                 b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m\",\"delta\":\"line\\npassword tail\"}}\n",
@@ -1840,6 +2060,7 @@ mod tests {
             events,
             abandoned,
             Some(exec),
+            None,
         ));
         let frames = [
             json_line(r#"{"type":"thread.started","thread_id":"t"}"#),
@@ -1948,6 +2169,7 @@ mod tests {
             events,
             abandoned,
             Some(publisher),
+            None,
         ));
         let first = receiver.recv().await.ok_or("first part")?;
         receiver.loss.settled();
@@ -2015,6 +2237,7 @@ mod tests {
             events,
             abandoned,
             Some(publisher),
+            None,
         ));
         write
             .write_all(
