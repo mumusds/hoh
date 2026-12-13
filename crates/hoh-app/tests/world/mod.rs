@@ -2252,23 +2252,29 @@ impl World {
     /// The `hoh __host <project>` processes of the project (hosts its commands started), by their command lines. The
     /// client starts its host with the project's canonical path, so that is the path matched: a world under a symlinked
     /// TMPDIR finds its hosts too (ATTACH-106). A project path that cannot be resolved is an error, never "none"
-    /// (LOW21-R-100).
+    /// (LOW21-R-100). The match is on bytes ([`World::host_command_line`], LOW21-R-200).
     pub fn hosts(&self) -> R<Vec<u32>> {
         let wanted = self.host_command_line()?;
-        Ok(hoh_agents::identity::running_with(|c| {
-            c == wanted.as_bytes()
-        })?)
+        Ok(hoh_agents::identity::running_with(|c| c == wanted)?)
     }
 
-    /// The command line (NUL-terminated arguments) of the project's host: `hoh __host <canonical project>`.
-    fn host_command_line(&self) -> R<String> {
+    /// The command line (NUL-terminated arguments) of the project's host: `hoh __host <canonical project>`, as the bytes
+    /// `/proc/<pid>/cmdline` holds (DC-LOW21-OWN-FRAME O1, LOW21-R-200): the client passes the canonical path to its
+    /// host as the OS gave it (`Command::arg` of a `Path`), so the path goes in as its OS bytes, never a rendering of
+    /// them (`display()` puts U+FFFD for a byte that is not UTF-8: another project's path can render the same).
+    pub fn host_command_line(&self) -> R<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt as _;
         let project = std::fs::canonicalize(self.project()).map_err(|e| {
             format!(
                 "the world's project {} has no canonical path: {e}",
                 self.project().display()
             )
         })?;
-        Ok(format!("{HOH}\0__host\0{}\0", project.display()))
+        let mut line = HOH.as_bytes().to_vec();
+        line.extend_from_slice(b"\0__host\0");
+        line.extend_from_slice(project.as_os_str().as_bytes());
+        line.push(0);
+        Ok(line)
     }
 
     /// [`World::hosts`], each with the start time its command line was looked at again under ([`bound_claim`]).
@@ -2279,10 +2285,7 @@ impl World {
             if let Some(start) = bound_claim(
                 pid,
                 &mut |pid| hoh_agents::identity::start_id(pid),
-                &mut |pid| {
-                    std::fs::read(format!("/proc/{pid}/cmdline"))
-                        .is_ok_and(|c| c == wanted.as_bytes())
-                },
+                &mut |pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == wanted),
             )? {
                 found.push((pid, start));
             }
