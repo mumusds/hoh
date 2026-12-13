@@ -1214,7 +1214,10 @@ fn reducible(head: &[u8]) -> Option<&'static str> {
 pub const REDUCE: Skip = Skip {
     known: reducible,
     max_length: crate::frame::SKIP_LIMIT,
-    watched: None,
+    watched: Some(crate::frame::Watched {
+        kind: "commandExecution",
+        path: ["params", "item", "aggregatedOutput"],
+    }),
 };
 
 pub(super) async fn run(

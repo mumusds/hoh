@@ -126,7 +126,7 @@ pub struct FrameReader<R> {
     skip: Option<Skip>,
     skipping: Option<Skipping>,
     reduce: Option<Skip>,
-    reducing: Option<(Skipping, reduce::Json)>,
+    reducing: Option<(Skipping, reduce::Json, u64)>,
 }
 
 /// A known frame over the limit being read to its LF without being kept (CR-040).
@@ -262,11 +262,16 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 if content.len() > self.limit
                     && let Some(kind) = (rule.known)(&pending[..pending.len().min(HEAD_BYTES)])
                 {
-                    // BR-1: only a watched rule records a member. The stub reads the field and
-                    // still reduces exactly as before.
-                    let _ = rule.watched;
+                    // BR-1: record the watched path only when this frame's kind is the one the rule names.
+                    let watch = rule
+                        .watched
+                        .filter(|watched| watched.kind == kind)
+                        .map(|watched| watched.path);
                     self.buf.drain(..self.start);
                     self.buf.shrink_to(self.chunk.max(self.buf.len()));
+                    // F2: after the drain the buffer starts at the frame, so the copy offset is
+                    // bytes read minus what is still buffered.
+                    let frame_start = self.bytes - self.buf.len() as u64;
                     self.start = 0;
                     self.scanned = 0;
                     self.reducing = Some((
@@ -277,7 +282,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                             head: Vec::new(),
                             cr: false,
                         },
-                        reduce::Json::default(),
+                        reduce::Json::with_watch(watch),
+                        frame_start,
                     ));
                     continue;
                 }
@@ -404,7 +410,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             self.buf.drain(..used);
             self.buf.shrink_to(self.chunk.max(self.buf.len()));
             let bytes = &piece[..end.unwrap_or(n)];
-            let Some((original, json)) = &mut self.reducing else {
+            let Some((original, json, _)) = &mut self.reducing else {
                 return Ok(None);
             };
             if end.is_some() {
@@ -420,10 +426,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 return Ok(self.refuse_reduced(end.is_some()));
             }
             if end.is_some() {
-                let Some((original, json)) = self.reducing.take() else {
+                let Some((original, json, frame_start)) = self.reducing.take() else {
                     return Ok(None);
                 };
                 let truncated = json.truncated;
+                let provenance = json.provenance(frame_start);
                 self.start = 0;
                 self.scanned = 0;
                 let line = match json.finish() {
@@ -444,8 +451,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                         sha256: hex(&original.hasher.finalize()),
                         head: original.head,
                     },
-                    // Stub: the reader does not record provenance yet (old behaviour).
-                    provenance: None,
+                    provenance: Some(Box::new(provenance)),
                 }));
             }
             if self.buf.is_empty() {
@@ -455,7 +461,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 
     fn refuse_reduced(&mut self, mut ended: bool) -> Option<Frame> {
-        let (mut original, _) = self.reducing.take()?;
+        let (mut original, _, _) = self.reducing.take()?;
         // The transition may have read more of this frame than the reducer consumed before
         // refusing its structure. Diagnose all observed frame bytes, excluding later frames.
         if !ended {
