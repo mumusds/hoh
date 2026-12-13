@@ -832,8 +832,6 @@ struct Upstream {
     received: Vec<Vec<u8>>,
     /// Every byte each connection sent.
     sent: Vec<Vec<u8>>,
-    /// The last write of /slow's body returned at.
-    body_written: Option<i64>,
     /// Before the last write of /slow's body (a lower bound of its forwarding, R-115).
     body_sent_before: Option<i64>,
 }
@@ -903,13 +901,10 @@ fn serve(mut s: UnixStream, state: &Mutex<Upstream>) {
         std::thread::sleep(Duration::from_millis(400));
         let before = mono_ns();
         send(&mut s, br#"{"items":[1]}"#);
-        // A writer preempted before it reads its clock (R-115): the proxy may forward the body before the stamp.
-        std::thread::sleep(Duration::from_millis(50));
-        let mut st = state
+        state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.body_sent_before = Some(before);
-        st.body_written = Some(mono_ns());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .body_sent_before = Some(before);
     } else if path.starts_with("/page") {
         send(&mut s, b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n");
         send(&mut s, &[7u8; 1000]);
@@ -1076,17 +1071,18 @@ fn t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end() -> R
         int(&r["headers_mono_ns"]),
         int(&r["end_mono_ns"]),
     );
-    let written = fake
+    // R-115: the lower bound is the instant before the body's write (a stamp after it may come after the forwarding).
+    let sent_before = fake
         .state
         .lock()
         .unwrap()
-        .body_written
-        .expect("body written");
+        .body_sent_before
+        .expect("body sent");
     assert!(before <= start && start <= head, "{r}");
     assert!(end - head >= 300 * MS, "the page ended at its head: {r}");
     assert!(
-        end >= written && end <= got,
-        "the end is the body's last byte forwarded: {r} {written} {got}"
+        end >= sent_before && end <= got,
+        "the end is the body's last byte forwarded: {r} {sent_before} {got}"
     );
     Ok(())
 }
@@ -1113,7 +1109,9 @@ fn t10s2_proxy_records_the_end_of_a_page_the_client_abandoned() -> R {
     }
     let closed = mono_ns();
     drop(s);
-    std::thread::sleep(Duration::from_millis(200));
+    // R-115: a barrier, not a sleep: the record the client's close completes.
+    wait_log(&proxy.log, 10, |l| l.iter().any(|v| v["type"] == "request"))
+        .unwrap_or_else(|| panic!("no record after the client's close"));
     let log = proxy.stop()?;
     let r = requests(&log);
     assert_eq!(r.len(), 1, "{log:?}");
