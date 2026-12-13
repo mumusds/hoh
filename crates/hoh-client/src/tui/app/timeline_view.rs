@@ -21,7 +21,8 @@ pub(super) struct State {
     replay_watermark: Option<i64>,
     /// Committed issue/decision/candidate.frozen events from the S4 reader: detail sources, never list rows.
     facts: Facts,
-    /// Each Run's detail sources from the latest worker read.
+    continuation: Option<(String, String, detail::Frontier)>,
+    /// Only the open Run's detail sources from the latest worker read.
     sources: std::collections::BTreeMap<String, DetailSources>,
     detail_pending: Option<DetailQuery>,
     detail_reading: Option<DetailQuery>,
@@ -70,6 +71,7 @@ impl App {
     }
 
     pub(super) fn timeline_attach(&mut self, run_id: &str) {
+        self.timeline.query.seek = None;
         self.timeline.query.run_id = Some(run_id.to_owned());
         self.timeline.query.iteration_id = None;
         self.timeline.query.attempt_id = None;
@@ -112,8 +114,12 @@ impl App {
         }
     }
 
+    pub(super) fn timeline_descriptors(&self) -> usize {
+        self.timeline.blocks.descriptors().len()
+    }
+
     pub fn timeline_changed(&mut self) {
-        if self.timeline_active() {
+        if self.timeline_active() && self.timeline.query.seek.is_none() {
             self.timeline.pending = true;
         }
     }
@@ -144,6 +150,8 @@ impl App {
             return;
         };
         self.timeline.detail_error = None;
+        self.timeline.sources.clear();
+        self.timeline.continuation = None;
         if let Some(run_id) = self
             .timeline
             .fold
@@ -179,6 +187,8 @@ impl App {
     /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back.
     fn close_detail(&mut self) {
         self.timeline.blocks.apply(BlockAction::Return);
+        self.timeline.continuation = None;
+        self.timeline.sources.clear();
     }
 
     pub fn take_pending_timeline_detail(&mut self) -> Option<DetailQuery> {
@@ -195,19 +205,93 @@ impl App {
         query: &DetailQuery,
         result: Result<DetailSources, String>,
     ) {
-        if self.timeline.detail_reading.as_ref() == Some(query) {
-            self.timeline.detail_reading = None;
-            #[cfg(debug_assertions)]
-            {
-                self.timeline.reads_settled += 1;
-            }
+        if self.timeline.detail_reading.as_ref() != Some(query) {
+            return;
+        }
+        self.timeline.detail_reading = None;
+        #[cfg(debug_assertions)]
+        {
+            self.timeline.reads_settled += 1;
+        }
+        if !self.timeline_active()
+            || self
+                .detail_identity()
+                .is_none_or(|(_, id)| id != query.run_id)
+        {
+            return;
         }
         match result {
             Ok(sources) => {
                 self.timeline.detail_error = None;
+                self.timeline.sources.clear();
                 self.timeline.sources.insert(query.run_id.clone(), sources);
             }
             Err(error) => self.timeline.detail_error = Some(error),
+        }
+    }
+
+    fn detail_identity(&self) -> Option<(&str, &str)> {
+        let id = self.timeline.blocks.fullscreen_block()?;
+        let b = self.timeline.fold.blocks().find(|b| b.block_id == id)?;
+        Some((id, b.run_id.as_deref()?))
+    }
+
+    pub(in crate::tui) fn detail_next(&mut self) -> Option<(String, String, detail::Frontier)> {
+        self.timeline.continuation.take()
+    }
+
+    pub(in crate::tui) fn detail_arrived(
+        &mut self,
+        id: &str,
+        run: &str,
+        edge: &detail::Frontier,
+        result: Result<DetailSources, String>,
+    ) {
+        if !self.timeline_active() || self.detail_identity() != Some((id, run)) {
+            return;
+        }
+        let Some(old) = self
+            .timeline
+            .sources
+            .get_mut(run)
+            .filter(|s| &s.frontier == edge)
+        else {
+            return;
+        };
+        match result {
+            Ok(mut source) => {
+                source.run = std::mem::take(&mut old.run);
+                *old = source;
+                self.timeline.detail_error = None;
+            }
+            Err(e) => self.timeline.detail_error = Some(e),
+        }
+    }
+
+    fn scroll_timeline(&mut self, older: bool) {
+        let at_edge = if older {
+            self.body_scroll >= self.frame_body.borrow().scroll_max
+        } else {
+            self.body_scroll == 0
+        };
+        self.scroll_body(older);
+        if !at_edge {
+            return;
+        }
+        if let Some((id, run)) = self.detail_identity() {
+            if older
+                && let Some(source) = self.timeline.sources.get(run).filter(|s| s.frontier.more())
+            {
+                self.timeline.continuation =
+                    Some((id.to_owned(), run.to_owned(), source.frontier.clone()));
+            } else if !older {
+                self.timeline.detail_pending = Some(DetailQuery {
+                    run_id: run.to_owned(),
+                });
+            }
+        } else if let Some(seek) = self.timeline.fold.seek(older) {
+            self.timeline.query.seek = Some(seek);
+            self.timeline.pending = true;
         }
     }
 
@@ -220,6 +304,9 @@ impl App {
             return None;
         }
         self.timeline.pending = false;
+        if self.timeline.choose {
+            self.timeline.query.seek = None;
+        }
         let query = self.timeline.query.clone();
         self.timeline.reading = Some(query.clone());
         Some(query)
@@ -272,6 +359,30 @@ impl App {
             }
             _ => {}
         }
+        // A replaced page cannot accumulate hidden BlockState bodies. Preserve
+        // the selected identity and offset even across a level/filter change.
+        self.reserve_descriptors(
+            fold.blocks()
+                .count()
+                .saturating_sub(self.timeline.fold.blocks().count()),
+        );
+        let obsolete = self
+            .timeline
+            .blocks
+            .descriptors()
+            .iter()
+            .filter(|d| {
+                self.timeline
+                    .blocks
+                    .anchor()
+                    .is_none_or(|a| a.block_id != d.block_id)
+            })
+            .filter(|d| !fold.blocks().any(|b| b.block_id == d.block_id))
+            .map(|d| d.block_id.clone())
+            .collect::<Vec<_>>();
+        for id in obsolete {
+            self.timeline.blocks.apply(BlockAction::EvictDescriptor(id));
+        }
         for block in fold.blocks() {
             self.timeline.blocks.apply(BlockAction::UpsertBlock {
                 descriptor: BlockDescriptor {
@@ -291,12 +402,16 @@ impl App {
                 .apply(BlockAction::Select(first.block_id.clone()));
         }
         self.timeline.choose = false;
+        if let Some(edge) = &query.seek {
+            self.body_scroll = if edge.older { 0 } else { usize::MAX };
+            self.scroll_doc = 0;
+        }
         self.timeline.fold = fold;
         let behind = self
             .timeline
             .replay_watermark
             .is_some_and(|upto| self.timeline.fold.watermark() < upto);
-        if behind {
+        if behind && query.seek.is_none() {
             self.timeline.pending = true;
         }
         self.timeline.stale = self.timeline.stale && (self.timeline.replaying || behind);
@@ -313,15 +428,18 @@ impl App {
         if self.timeline.blocks.fullscreen_block().is_some() {
             match key.code {
                 KeyCode::Esc => self.close_detail(),
-                KeyCode::PageUp => self.scroll_body(true),
-                KeyCode::PageDown => self.scroll_body(false),
+                KeyCode::PageUp => self.scroll_timeline(true),
+                KeyCode::PageDown => self.scroll_timeline(false),
                 _ => {}
             }
             return;
         }
         match key.code {
             KeyCode::Enter => self.open_detail(),
-            KeyCode::Char('R') => self.timeline.pending = true,
+            KeyCode::Char('R') => {
+                self.timeline.query.seek = None;
+                self.timeline.pending = true;
+            }
             KeyCode::Char('p') => self.timeline_level(Level::Project),
             KeyCode::Char('i') => self.timeline_level(Level::Iteration),
             KeyCode::Char('a') => self.timeline_level(Level::Agent),
@@ -384,8 +502,8 @@ impl App {
                     },
                 ));
             }
-            KeyCode::PageUp => self.scroll_body(true),
-            KeyCode::PageDown => self.scroll_body(false),
+            KeyCode::PageUp => self.scroll_timeline(true),
+            KeyCode::PageDown => self.scroll_timeline(false),
             KeyCode::Esc => self.apply_action(Action::Workspace),
             _ => {}
         }
@@ -467,6 +585,8 @@ impl App {
                 blocks.push(BodyBlock::Prefix(Line::from(
                     if state.reading.is_some() || state.pending {
                         "读取中"
+                    } else if state.fold.seek(true).is_some() || state.fold.seek(false).is_some() {
+                        "本页无匹配 · 尚有未载入的历史"
                     } else {
                         "无匹配"
                     }
@@ -561,7 +681,6 @@ fn next(values: &[String], current: Option<&str>, forward: bool) -> Option<Strin
     values.get(at).cloned()
 }
 
-#[cfg(test)]
 impl App {
     pub(super) fn timeline_fact_count(&self) -> usize {
         self.timeline.facts.count()

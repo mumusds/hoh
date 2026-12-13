@@ -2155,18 +2155,15 @@ fn test_005_01_a_detached_run_survives_the_hangup_and_attach_sees_what_happened(
         ))?
         .parse()?;
     let (rows, cols) = (30, 120);
-    let apty = Pty::new(rows, cols)?;
-    // The seqs attach receives: its follower appends each to the debug build's trace (HOH_DEBUG_TUI_SEQS, docs/adr/
-    // ADR-031.md S5), outside the project.
-    let seqs = world.root().join("attach-received-seqs");
+    let mut apty = Pty::new(rows, cols)?;
+    let transport = world.root().join("attach-received-seqs");
     let mut attach = world.spawn_pty_with(
         &apty,
         std::ffi::OsStr::new(world::HOH),
         &["attach", &run],
         true,
-        &[("HOH_DEBUG_TUI_SEQS", seqs.as_os_str())],
+        &[("HOH_DEBUG_TUI_TRANSPORT", transport.as_os_str())],
     )?;
-    // Its status bar: `事件 N · #S`, S at least the run's latest seq at the attach.
     let counted = |s: &str| -> Option<(i64, i64)> {
         let status = s.lines().last()?;
         let rest = status.split("事件 ").nth(1)?;
@@ -2174,37 +2171,6 @@ fn test_005_01_a_detached_run_survives_the_hangup_and_attach_sees_what_happened(
         let s = rest.split(' ').next()?;
         Some((n.parse().ok()?, s.parse().ok()?))
     };
-    let screen = pty::screen_until(&apty, rows, cols, Duration::from_secs(15), |s| {
-        counted(s).is_some_and(|(_, seq)| seq >= watermark)
-    })?;
-    let (n, s) = counted(&screen).ok_or("no count")?;
-    let stored: i64 = world
-        .query(&format!(
-            "SELECT count(*) FROM events WHERE run_id = '{run}' AND seq <= {s}"
-        ))?
-        .parse()?;
-    assert_eq!(n, stored, "{screen}");
-    assert!(
-        s >= watermark && watermark > s0,
-        "S {s}, watermark {watermark}, S0 {s0}"
-    );
-    // Detach: Ctrl+C, 脱离.
-    let mut apty = apty;
-    apty.send(b"\x03")?;
-    pty::screen_until(&apty, rows, cols, WAIT, |s| s.contains("> 脱离"))?;
-    apty.send(b"\r")?;
-    assert_eq!(exit_within(&mut attach, WAIT)?.code(), Some(0));
-    // What attach received: strictly increasing, every one of the run's events in (S0, watermark] among them, none
-    // that is not one of the run's events; and its status bar counted exactly those up to its S.
-    let received: Vec<i64> = std::fs::read_to_string(&seqs)
-        .map_err(|e| format!("no trace of the seqs attach received: {e}"))?
-        .lines()
-        .map(str::parse)
-        .collect::<Result<_, _>>()?;
-    assert!(
-        received.windows(2).all(|w| w[0] < w[1]),
-        "not strictly increasing: {received:?}"
-    );
     let of_run = |range: &str| -> R<Vec<i64>> {
         let listed = world.query(&format!(
             "SELECT group_concat(seq, ' ') FROM (SELECT seq FROM events WHERE run_id = '{run}' {range} ORDER BY seq)"
@@ -2219,20 +2185,76 @@ fn test_005_01_a_detached_run_survives_the_hangup_and_attach_sees_what_happened(
         !after_s0.is_empty(),
         "no event of the run in (S0, watermark]"
     );
-    let missed: Vec<&i64> = after_s0.iter().filter(|q| !received.contains(q)).collect();
+
+    let screen = pty::screen_until(&apty, rows, cols, Duration::from_secs(15), |s| {
+        counted(s).is_some_and(|(_, seq)| seq >= watermark)
+            && s.contains("已载入事件")
+            && s.contains("已跟到")
+    })?;
+    let (n, s) = counted(&screen).ok_or("no count")?;
     assert!(
-        missed.is_empty(),
-        "attach did not receive {missed:?} of (S0 {s0}, watermark {watermark}]: {received:?}"
+        s >= watermark && watermark > s0,
+        "S {s}, watermark {watermark}, S0 {s0}"
     );
-    let all = of_run("")?;
-    let foreign: Vec<&i64> = received.iter().filter(|q| !all.contains(q)).collect();
-    assert!(foreign.is_empty(), "not the run's events: {foreign:?}");
-    assert!(received.contains(&s), "#{s} was not received: {received:?}");
+    let read = || -> R<(Vec<i64>, Vec<i64>, i64)> {
+        let data = std::fs::read_to_string(&transport)?;
+        let seqs = |prefix: &str| {
+            data.lines()
+                .filter_map(|s| s.strip_prefix(prefix))
+                .map(str::parse::<i64>)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let h = data
+            .lines()
+            .find_map(|s| s.strip_prefix(&format!("GET /v1/events?run_id={run}&after=")))
+            .ok_or("no Run stream")?
+            .parse()?;
+        Ok((seqs("paged ")?, seqs("sse ")?, h))
+    };
+    let (tail, live, h) = read()?;
     assert_eq!(
         usize::try_from(n)?,
-        received.iter().filter(|q| **q <= s).count(),
+        tail.iter().chain(&live).filter(|q| **q <= s).count(),
         "{screen}"
     );
+    let end = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let (paged, sse, _) = read()?;
+        let missing = after_s0
+            .iter()
+            .filter(|q| !paged.contains(q) && !sse.contains(q))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "unreachable in (S0 {s0}, {watermark}]: {missing:?}"
+        );
+        apty.send(b"\x1b[5~")?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Detach: Ctrl+C, 脱离.
+    apty.send(b"\x03")?;
+    pty::screen_until(&apty, rows, cols, WAIT, |s| s.contains("> 脱离"))?;
+    apty.send(b"\r")?;
+    assert_eq!(exit_within(&mut attach, WAIT)?.code(), Some(0));
+    let (paged, sse, h0) = read()?;
+    assert_eq!(h, h0);
+    assert!(paged.iter().all(|q| *q <= h0));
+    assert!(sse.iter().all(|q| *q > h0));
+    assert!(sse.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut received = paged;
+    received.extend(sse);
+    received.sort_unstable();
+    assert!(
+        received.windows(2).all(|pair| pair[0] < pair[1]),
+        "duplicates: {received:?}"
+    );
+    let all = of_run("")?;
+    assert!(received.iter().all(|q| all.contains(q)));
+    assert!(received.contains(&s));
+    assert!(after_s0.iter().all(|q| received.contains(q)));
     // All within the same attempt, still in flight: no attempt row and no Developer start more or fewer.
     assert_eq!(
         world.query(&format!(

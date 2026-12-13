@@ -137,12 +137,17 @@ pub fn is_diagnostic(block: &BlockDescriptor) -> bool {
 /// The blocks folded so far, keyed by project `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TimelineFold {
+    edges: crate::focus::Edges,
     blocks: BTreeMap<i64, BlockDescriptor>,
     /// The highest watermark of the pages folded so far.
     watermark: i64,
 }
 
 impl TimelineFold {
+    pub(crate) fn seek(&self, older: bool) -> Option<crate::focus::Seek> {
+        self.edges.get(older)
+    }
+
     /// An empty fold.
     pub fn new() -> Self {
         Self::default()
@@ -322,6 +327,7 @@ pub mod detail;
 /// Read-only selection for the three-level Timeline. Project is deliberately not Run-filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineQuery {
+    pub(crate) seek: Option<crate::focus::Seek>,
     pub level: hoh_core::kinds::Layer,
     pub run_id: Option<String>,
     pub iteration_id: Option<String>,
@@ -331,6 +337,7 @@ pub struct TimelineQuery {
 impl Default for TimelineQuery {
     fn default() -> Self {
         Self {
+            seek: None,
             level: hoh_core::kinds::Layer::Project,
             run_id: None,
             iteration_id: None,
@@ -377,11 +384,15 @@ pub fn load_timeline(
     host: &crate::client::HostInfo,
     query: &TimelineQuery,
 ) -> Result<TimelineFold, crate::focus::FocusError> {
-    let pages = crate::focus::read_pages(host, None, |h, c| query.path(h, c))?;
-    TimelineFold::from_snapshot(&pages).map_err(|error| crate::focus::FocusError {
-        status: None,
-        code: "FOLD_CONFLICT".into(),
-        message: error.to_string(),
-        snapshot_watermark: None,
-    })
+    let page = crate::focus::read_window(host, None, query.seek.as_ref(), |h| query.path(h, None))?;
+    let mut fold = TimelineFold::from_snapshot(std::slice::from_ref(&page)).map_err(|error| {
+        crate::focus::FocusError {
+            status: None,
+            code: "FOLD_CONFLICT".into(),
+            message: error.to_string(),
+            snapshot_watermark: None,
+        }
+    })?;
+    fold.edges = crate::focus::Edges::from_page(&page, query.seek.as_ref());
+    Ok(fold)
 }

@@ -170,7 +170,7 @@ fn t10tx_slow_consumer_bounds_queue_and_detach_wakes_it() -> R {
         }
         assert!(begin.elapsed() < Duration::from_secs(2));
     }
-    Ok(())
+    slow_page_live_burst()
 }
 
 #[test]
@@ -384,5 +384,172 @@ fn t10tx_403_410_and_old_generation_reads_share_one_gate() -> R {
         assert!(app.is_stale());
         assert_eq!(app.editor_text(), "草稿");
     }
+    history_generation_races()
+}
+
+// Keep an E request open across the live-stream and generation barriers.
+// Reaching the peer before it replies also proves the UI did not wait on E.
+fn older_in_flight(peer: &Peer) -> R<(App, UnixStream)> {
+    let mut app =
+        App::new("p".into(), history::History::load(peer.root.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    app.install_window(feed::Window {
+        snapshot: json!({"run_id":"R","watermark":10,"projection":{"mode":"AUTO"}}),
+        events: vec![
+            json!({"seq":10,"run_id":"R","kind":"future.kind","payload":{"summary":"held-tail"}}),
+        ],
+        bindings: vec![],
+        inputs: None,
+        mode: None,
+        older: true,
+    });
+    tests::typed(&mut app, "草稿");
+    app.key(tests::key(KeyCode::PageUp));
+    pages::poll(&mut app, &peer.conn);
+    let (s, path) = peer.accept()?;
+    assert!(
+        path.starts_with("/v1/runs/R/events?")
+            && path.contains("watermark=10")
+            && path.contains("order=desc&before_seq=10"),
+        "{path}"
+    );
+    Ok((app, s))
+}
+
+fn release_older(s: &mut UnixStream) -> R {
+    reply(
+        s,
+        200,
+        json!({"watermark":10,"next_cursor":null,"items":[
+            {"seq":7,"run_id":"R","kind":"future.kind","payload":{"summary":"old-seven"}}
+        ]}),
+    )
+}
+
+fn poll_to_page(peer: &Peer, app: &mut App) {
+    let start = Instant::now();
+    while !pages::poll(app, &peer.conn) {
+        assert!(start.elapsed() < WAIT, "no completion for E");
+        std::thread::yield_now();
+    }
+}
+
+fn slow_page_live_burst() -> R {
+    let peer = Peer::new()?;
+    let link = peer.conn.resume("R", false, 10);
+    let (mut s, _) = peer.accept()?;
+    start(&mut s)?;
+    let (mut app, mut slow) = older_in_flight(&peer)?;
+    for seq in 11..=100 {
+        chunk(&mut s, &event(seq, 1))?;
+    }
+    chunk(&mut s, ": upto 100\n\n")?;
+    let begin = Instant::now();
+    while !link.budget.observed().2 {
+        assert!(begin.elapsed() < WAIT, "no backpressure with E held");
+        std::thread::yield_now();
+    }
+    assert_eq!(link.budget.observed().0, 64);
+    // Drain while E is still outstanding, then merge the pinned older page.
+    while !app.notices().iter().any(|s| s.starts_with("#100 ")) {
+        take_events(&mut app, &link);
+        assert!(begin.elapsed() < WAIT, "UI blocked on E");
+        std::thread::yield_now();
+    }
+    release_older(&mut slow)?;
+    poll_to_page(&peer, &mut app);
+    let seqs = app
+        .notices()
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix('#')?
+                .split_whitespace()
+                .next()?
+                .parse::<i64>()
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seqs, std::iter::once(7).chain(10..=100).collect::<Vec<_>>());
+    assert_eq!(app.editor_text(), "草稿");
+    Ok(())
+}
+
+fn history_generation_races() -> R {
+    let peer = Peer::new()?;
+    let link = peer.conn.resume("R", false, 10);
+    let (mut s, _) = peer.accept()?;
+    start(&mut s)?;
+    let (mut app, mut slow) = older_in_flight(&peer)?;
+    drop(s);
+    let (mut again, path) = peer.accept()?;
+    assert_eq!(path, "/v1/events?run_id=R&after=10");
+    start(&mut again)?;
+    chunk(&mut again, &event(11, 1))?;
+    chunk(&mut again, ": upto 11\n\n")?;
+    let begin = Instant::now();
+    while !app.notices().iter().any(|s| s.starts_with("#11 ")) {
+        take_events(&mut app, &link);
+        assert!(begin.elapsed() < WAIT);
+        std::thread::yield_now();
+    }
+    release_older(&mut slow)?;
+    poll_to_page(&peer, &mut app);
+    for seq in [7, 10, 11] {
+        assert_eq!(
+            app.notices()
+                .iter()
+                .filter(|s| s.starts_with(&format!("#{seq} ")))
+                .count(),
+            1
+        );
+    }
+    for status in [410, 503] {
+        let peer = Peer::new()?;
+        let (mut app, mut old) = older_in_flight(&peer)?;
+        reply(
+            &mut old,
+            status,
+            json!({"code":if status==410 {"CURSOR_EXPIRED"} else {"DB_BUSY"},"snapshot_watermark":12}),
+        )?;
+        poll_to_page(&peer, &mut app);
+        assert_eq!(app.editor_text(), "草稿");
+        assert!(app.notices().iter().any(|s| s.contains("held-tail")));
+        if status == 410 {
+            assert_eq!(peer.accept()?.1, "/v1/runs/R");
+        } else {
+            assert!(app.notices().iter().any(|s| s.contains("暂不可用")));
+            assert!(
+                matches!(peer.listener.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            );
+        }
+    }
+    // A new snapshot replaces the receiver, even on the same Run.
+    let peer = Peer::new()?;
+    let (mut app, mut late) = older_in_flight(&peer)?;
+    app.install_window(feed::Window {
+        snapshot: json!({"run_id":"R","watermark":700,"projection":{"mode":"AUTO"}}),
+        events: vec![
+            json!({"run_id":"R","seq":700,"kind":"future.kind","payload":{"summary":"new-tail"}}),
+        ],
+        bindings: vec![],
+        mode: None,
+        inputs: None,
+        older: true,
+    });
+    release_older(&mut late)?;
+    app.key(tests::key(KeyCode::PageUp));
+    pages::poll(&mut app, &peer.conn);
+    let (mut now, path) = peer.accept()?;
+    assert!(path.contains("watermark=700") && path.contains("before_seq=700"));
+    reply(
+        &mut now,
+        200,
+        json!({"items":[],"next_cursor":null,"watermark":700}),
+    )?;
+    poll_to_page(&peer, &mut app);
+    let rows = app.notices().join("\n");
+    assert!(
+        rows.contains("new-tail") && !rows.contains("old-seven") && !rows.contains("held-tail")
+    );
     Ok(())
 }

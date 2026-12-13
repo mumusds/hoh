@@ -102,68 +102,81 @@ impl InputView {
 }
 
 /// Received facts for one input. A page covers only this ID through its own H; unrelated
-/// refreshes cannot advance that coverage. Facts survive display-cache eviction (DC-M4T02S3a).
+/// refreshes cannot advance that coverage. Eviction drops this ID’s base and deltas together.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct InputFacts {
     base: Option<(i64, hoh_core::persistence::InputStateItem)>,
-    deltas: BTreeMap<i64, InputDelta>,
+    delta: Option<InputDelta>,
 }
 
-/// Retain only input-state fields, without duplicating timeline text or public-block bodies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One sufficient statistic per ID. Reservation/release cycles can be
+/// arbitrarily long. For each metadata field we need only its last write.
+/// Transition order is by seq, independent of arrival order. Each state in
+/// the linear input state machine is entered at most once.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct InputDelta {
-    input_state: Option<String>,
-    role: Option<String>,
-    role_epoch: Option<i64>,
-    boundary: Option<String>,
-    reason: Option<String>,
+    latest: i64,
+    transitions: BTreeMap<i64, String>,
+    role: Option<(i64, String)>,
+    epoch: Option<(i64, i64)>,
+    boundary: Option<(i64, String)>,
+    reason: Option<(i64, String)>,
 }
 
-impl From<&SeqView> for InputDelta {
-    fn from(fact: &SeqView) -> Self {
-        Self {
-            input_state: fact.input_state.clone(),
-            role: fact.role.clone(),
-            role_epoch: fact.role_epoch,
-            boundary: fact.boundary.clone(),
-            // Reservation release is routing activity, never a rejection.
-            reason: if fact.kind == "input.rejected" {
-                fact.reason.clone()
-            } else {
-                None
-            },
+fn remember<T: Clone>(slot: &mut Option<(i64, T)>, seq: i64, value: Option<&T>) {
+    if let Some(value) = value
+        && slot.as_ref().is_none_or(|(old, _)| *old < seq)
+    {
+        *slot = Some((seq, value.clone()));
+    }
+}
+
+impl InputDelta {
+    fn push(&mut self, seq: i64, fact: &SeqView) {
+        self.latest = self.latest.max(seq);
+        if let Some(state) = &fact.input_state
+            && !self.transitions.values().any(|s| s == state)
+        {
+            self.transitions.insert(seq, state.clone());
         }
+        remember(&mut self.role, seq, fact.role.as_ref());
+        remember(&mut self.epoch, seq, fact.role_epoch.as_ref());
+        remember(&mut self.boundary, seq, fact.boundary.as_ref());
+        if fact.kind == "input.rejected" {
+            remember(&mut self.reason, seq, fact.reason.as_ref());
+        }
+    }
+
+    fn cover(&mut self, h: i64) {
+        self.transitions.retain(|seq, _| *seq > h);
+        self.role.take_if(|(seq, _)| *seq <= h);
+        self.epoch.take_if(|(seq, _)| *seq <= h);
+        self.boundary.take_if(|(seq, _)| *seq <= h);
+        self.reason.take_if(|(seq, _)| *seq <= h);
     }
 }
 
 impl InputFacts {
     fn view(&self, cached_base: Option<&InputView>) -> InputView {
-        let mut input = cached_base
-            .cloned()
-            .or_else(|| {
-                self.base
-                    .as_ref()
-                    .map(|(_, item)| InputView::from_page_item(item))
-            })
-            .unwrap_or_default();
-        for (seq, fact) in &self.deltas {
-            input.last_seq = input.last_seq.max(*seq);
-            if let Some(state) = &fact.input_state
-                && input.path.last() != Some(state)
-            {
-                input.path.push(state.clone());
+        let mut input = cached_base.cloned().unwrap_or_default();
+        if let Some(d) = &self.delta {
+            input.last_seq = input.last_seq.max(d.latest);
+            for state in d.transitions.values() {
+                if input.path.last() != Some(state) {
+                    input.path.push(state.clone());
+                }
             }
-            if fact.role.is_some() {
-                input.role.clone_from(&fact.role);
+            if let Some((_, role)) = &d.role {
+                input.role = Some(role.clone());
             }
-            if fact.role_epoch.is_some() {
-                input.role_epoch = fact.role_epoch;
+            if let Some((_, epoch)) = d.epoch {
+                input.role_epoch = Some(epoch);
             }
-            if fact.boundary.is_some() {
-                input.boundary.clone_from(&fact.boundary);
+            if let Some((_, boundary)) = &d.boundary {
+                input.boundary = Some(boundary.clone());
             }
-            if fact.reason.is_some() {
-                input.reason.clone_from(&fact.reason);
+            if let Some((_, reason)) = &d.reason {
+                input.reason = Some(reason.clone());
             }
         }
         input
@@ -178,44 +191,37 @@ pub struct Projection {
     pub seqs: BTreeMap<i64, SeqView>,
     pub inputs: BTreeMap<String, InputView>,
     pub seed_watermark: Option<i64>,
-    /// Latest received base and post-base-H deltas, including IDs outside the visible cache.
-    /// These compact facts grow with received IDs, just as the event seq log does. Dropping
-    /// them would violate the full-received-fact invariant when an evicted ID gets a new delta.
+    /// One independently covered base per resident ID (ADR-041 d27).
     input_facts: BTreeMap<String, InputFacts>,
     /// Materialized bases for visible inputs only (at most MAX_INPUT_CACHE). Reused across SSE
     /// folds; a covering page invalidates its cached base before the next fold.
     pub seeded_inputs: BTreeMap<String, InputView>,
-    /// Count of received inputs outside the bounded description cache (never silent).
+    /// Admission evictions and rejected older inputs, surfaced in the history footer.
     pub evicted_inputs: usize,
     #[cfg(test)]
     input_capacity: Option<usize>,
 }
 
-/// Evict the oldest entries (smallest `(last_seq, input_id)`) so `map` stays within `limit`
-/// while retaining the newest inputs. Returns how many entries were evicted.
-fn trim_oldest(map: &mut BTreeMap<String, InputView>, limit: usize) -> usize {
-    if map.len() <= limit {
-        return 0;
-    }
-    let excess = map.len() - limit;
-    let mut order: Vec<(i64, String)> = map
-        .iter()
-        .map(|(id, view)| (view.last_seq, id.clone()))
-        .collect();
-    order.sort();
-    for (_, id) in order.into_iter().take(excess) {
-        map.remove(&id);
-    }
-    excess
-}
-
 #[cfg(test)]
 impl Projection {
+    pub(super) fn input_counts(&self) -> [usize; 3] {
+        [
+            self.input_facts.len(),
+            self.input_facts
+                .values()
+                .filter(|f| f.base.is_some())
+                .count(),
+            self.input_facts
+                .values()
+                .filter(|f| f.delta.is_some())
+                .count(),
+        ]
+    }
     pub(super) fn input_stats(&self, id: &str) -> (usize, usize, Option<i64>, Option<&str>) {
         let facts = &self.input_facts[id];
         (
             self.input_facts.len(),
-            facts.deltas.len(),
+            usize::from(facts.delta.is_some()),
             facts.base.as_ref().map(|(h, _)| *h),
             facts
                 .base
@@ -242,20 +248,27 @@ impl Projection {
         self.merge_input_page(watermark, items);
     }
 
-    fn merge_input_page(
+    pub(super) fn merge_input_page(
         &mut self,
         watermark: i64,
         items: &[hoh_core::persistence::InputStateItem],
     ) {
         for item in items {
+            if !self.admit(&item.input_id, item.last_seq.max(item.accept_seq)) {
+                continue;
+            }
             let facts = self.input_facts.entry(item.input_id.clone()).or_default();
             if facts.base.as_ref().is_none_or(|(h, _)| watermark >= *h) {
                 facts.base = Some((watermark, item.clone()));
-                facts.deltas.retain(|seq, _| *seq > watermark);
-                self.seeded_inputs.remove(&item.input_id);
+                facts.delta.take_if(|d| d.latest <= watermark);
+                if let Some(d) = &mut facts.delta {
+                    d.cover(watermark);
+                }
+                self.seeded_inputs
+                    .insert(item.input_id.clone(), InputView::from_page_item(item));
+                self.update_input(&item.input_id);
             }
         }
-        self.recompute();
     }
 
     /// Seed the first input-history page for `requested_watermark` (CTO Q6). Ignores pages whose
@@ -289,6 +302,7 @@ impl Projection {
     }
 
     /// Fold `events` into this projection. A seq already present is unchanged.
+    #[cfg(test)]
     pub fn absorb_all(&mut self, events: &[Value]) {
         let mut changed = false;
         for event in events {
@@ -308,34 +322,20 @@ impl Projection {
         }
     }
 
-    /// Take seqs from `other` that this projection does not have yet, then fold again.
-    pub fn merge(&mut self, other: &Projection) {
-        let mut changed = false;
-        for (seq, view) in &other.seqs {
-            if self.seqs.contains_key(seq) {
-                continue;
-            }
-            self.remember_input(*seq, view);
-            self.seqs.insert(*seq, view.clone());
-            changed = true;
-        }
-        if changed {
-            self.recompute();
-        }
-    }
-
     fn remember_input(&mut self, seq: i64, fact: &SeqView) {
         if let Some(id) = &fact.input_id {
+            if !self.admit(id, seq) {
+                return;
+            }
             let facts = self.input_facts.entry(id.clone()).or_default();
             if facts.base.as_ref().is_none_or(|(h, _)| seq > *h) {
-                facts
-                    .deltas
-                    .entry(seq)
-                    .or_insert_with(|| InputDelta::from(fact));
+                facts.delta.get_or_insert_default().push(seq, fact);
+                self.update_input(id);
             }
         }
     }
 
+    #[cfg(test)]
     fn recompute(&mut self) {
         self.applied_mode = None;
         self.pending_mode = None;
@@ -350,37 +350,74 @@ impl Projection {
                 self.pending_mode = Some(pending.clone());
             }
         }
-        self.inputs = self
-            .input_facts
-            .iter()
-            .map(|(id, facts)| (id.clone(), facts.view(self.seeded_inputs.get(id))))
-            .collect();
-        let capacity = {
-            #[cfg(test)]
-            {
-                self.input_capacity.unwrap_or(MAX_INPUT_CACHE)
-            }
-            #[cfg(not(test))]
-            {
-                MAX_INPUT_CACHE
-            }
+    }
+
+    // Rank before allocation. An old page cannot displace a newer live input, and
+    // an evicted id has no tombstone or retained state outside these three maps.
+    fn admit(&mut self, id: &str, seq: i64) -> bool {
+        #[cfg(test)]
+        let cap = self.input_capacity.unwrap_or(MAX_INPUT_CACHE);
+        #[cfg(not(test))]
+        let cap = MAX_INPUT_CACHE;
+        if self.inputs.len() < cap || self.inputs.contains_key(id) {
+            return true;
+        }
+        let Some((old, v)) = self.inputs.iter().min_by_key(|(id, v)| (v.last_seq, *id)) else {
+            return false;
         };
-        self.evicted_inputs = trim_oldest(&mut self.inputs, capacity);
-        // Evict descriptions after folding by effective last_seq. Keep the received facts
-        // so an old ID that becomes recent again retains all its known base state/metadata.
-        self.seeded_inputs
-            .retain(|id, _| self.inputs.contains_key(id));
-        for id in self.inputs.keys() {
-            if let Some((_, base)) = self.input_facts[id].base.as_ref() {
-                self.seeded_inputs
-                    .entry(id.clone())
-                    .or_insert_with(|| InputView::from_page_item(base));
+        self.evicted_inputs = self.evicted_inputs.saturating_add(1);
+        if (seq, id) <= (v.last_seq, old.as_str()) {
+            return false;
+        }
+        let old = old.clone();
+        self.inputs.remove(&old);
+        self.seeded_inputs.remove(&old);
+        self.input_facts.remove(&old);
+        true
+    }
+
+    fn update_input(&mut self, id: &str) {
+        let view = self.input_facts[id].view(self.seeded_inputs.get(id));
+        self.inputs.insert(id.to_owned(), view);
+    }
+
+    pub(super) fn needs_base(&self, id: &str) -> bool {
+        self.input_facts.get(id).is_some_and(|f| {
+            f.base.is_none()
+                && f.delta
+                    .as_ref()
+                    .and_then(|d| d.transitions.values().next())
+                    .map(String::as_str)
+                    != Some("QUEUED")
+        })
+    }
+
+    pub(super) fn missing_base(&self) -> Option<&str> {
+        self.inputs
+            .keys()
+            .find(|id| self.needs_base(id))
+            .map(String::as_str)
+    }
+
+    /// The history reader inserts only the event projection. Only live admission
+    /// advances the per-input state and the applied/pending mode.
+    pub(super) fn insert_view(&mut self, seq: i64, view: SeqView, live: bool) {
+        if live {
+            self.remember_input(seq, &view);
+            if let Some(mode) = &view.mode_to {
+                self.applied_mode = Some(mode.clone());
+                self.pending_mode = None;
+            }
+            if let Some(mode) = &view.pending_to {
+                self.pending_mode = Some(mode.clone());
             }
         }
+        self.seqs.insert(seq, view);
     }
 }
 
 /// Fold `events` from an empty projection.
+#[cfg(test)]
 pub fn fold_events(events: &[Value]) -> Projection {
     let mut folded = Projection::default();
     folded.absorb_all(events);
@@ -391,7 +428,7 @@ pub fn fold_events(events: &[Value]) -> Projection {
 /// object; this fold shows a block reference and does not read it (that read is M4-T05).
 const INLINE_BYTES: usize = 16 * 1024;
 
-fn view_of(event: &Value) -> SeqView {
+pub(super) fn view_of(event: &Value) -> SeqView {
     let kind = event["kind"].as_str().unwrap_or("").to_owned();
     let payload = &event["payload"];
     let text = shown_text(&kind, payload);

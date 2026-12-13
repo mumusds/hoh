@@ -11,6 +11,7 @@ mod bindings;
 pub(crate) mod blocks;
 mod click;
 mod timeline_view;
+pub(super) mod transcript;
 #[cfg(test)]
 mod transcript_tests;
 
@@ -404,6 +405,9 @@ struct Unlinked {
 #[derive(Debug, Clone)]
 struct Row {
     id: u64,
+    // Unknown summaries may themselves fill the byte budget. Keep a single
+    // normalized owner and refer to it from the prefix until both are evicted.
+    summary_seq: Option<i64>,
     text: String,
     /// The public content block this event row belongs to (M4-T05 S5a), when its kind is one.
     block: Option<String>,
@@ -1547,6 +1551,7 @@ struct Member {
 /// `attempt.moved`, `attempt.ended`, `public.*`). Never synthesized from guesses.
 #[derive(Debug, Clone)]
 struct AttemptTrack {
+    epoch: Option<i64>,
     attempt_id: String,
     role: Option<String>,
     session_id: Option<String>,
@@ -1608,7 +1613,6 @@ struct Attached {
     pending_mode: Option<String>,
     run_id: String,
     label: String,
-    events: u64,
     last: i64,
     degraded: std::collections::BTreeSet<String>,
     /// `project_id` from an SSE event. The anchor uses this, not the directory name.
@@ -1740,6 +1744,8 @@ pub struct App {
     /// The Ctrl+C choice is open, with this item selected.
     menu: Option<usize>,
     messages: Vec<Row>,
+    transcript: transcript::Transcript,
+    transcript_preview: Option<Row>,
     run: Option<Attached>,
     /// The project's runs, those not ended first and newest first (list_runs, every page).
     runs: Vec<Listed>,
@@ -1770,6 +1776,10 @@ pub struct App {
     )>,
     /// Next read-only Focus timeline query owed after this frame.
     pending_focus_read: Option<crate::focus::FocusQuery>,
+    pub(super) focus_seek: Option<crate::focus::Seek>,
+    // A split Focus pane has its own height, wrap points and distance from the tail.
+    focus_scroll: usize,
+    focus_room: std::cell::Cell<Option<(usize, usize)>>,
     /// The agent whose roles the open Focus picker lists.
     focus_agent: Option<String>,
     /// Selected row while the Focus picker is open.
@@ -1898,6 +1908,7 @@ impl App {
         let messages = history
             .notice()
             .map(|text| Row {
+                summary_seq: None,
                 id: 0,
                 text: text.to_owned(),
                 block: None,
@@ -1927,6 +1938,8 @@ impl App {
             search: None,
             menu: None,
             messages,
+            transcript: Default::default(),
+            transcript_preview: None,
             run: None,
             runs: Vec::new(),
             picker: None,
@@ -1945,6 +1958,9 @@ impl App {
             focus_target: None,
             focus_view: None,
             pending_focus_read: None,
+            focus_seek: None,
+            focus_scroll: 0,
+            focus_room: std::cell::Cell::new(None),
             focus_agent: None,
             focus_at: None,
             team_at: 0,
@@ -2077,6 +2093,8 @@ impl App {
     pub(super) fn install_window(&mut self, window: super::feed::Window) {
         let super::feed::Window {
             events,
+            bindings,
+            older,
             mode,
             inputs,
             snapshot,
@@ -2087,15 +2105,17 @@ impl App {
         let run_id = run.run_id.clone();
         let h = snapshot["watermark"].as_i64().unwrap_or_default();
         if run.last != 0 {
-            run.events = 0;
             run.last = 0;
             run.folded = super::fold::Projection::default();
             run.input_paging = InputPaging::default();
             run.attempts.clear();
             run.task_roles.clear();
             self.messages.clear();
+            self.unlinked.clear();
+            self.pages = Default::default();
             self.reset_blocks();
         }
+        self.transcript.reset(h, older);
         self.mark_stale();
         if let Some(run) = self.run.as_mut() {
             run.catching_up = true;
@@ -2114,6 +2134,23 @@ impl App {
                 .filter(|m| m["kind"] == "run.mode_change_pending")
                 .and_then(|m| m["payload"]["to"].as_str())
                 .map(str::to_owned);
+        }
+        if let Some(run) = self.run.as_mut() {
+            // Snapshot identities are resolved by same-H E and T, even when
+            // there was a creation or a message in the tail. A session alone
+            // cannot prove which epoch an active attempt belongs to.
+            run.attempts
+                .retain(|_, a| !matches!(a.state.as_str(), "PREPARED" | "STARTING" | "RUNNING"));
+            for b in bindings {
+                run.track(
+                    &b.id,
+                    b.seq,
+                    Some(b.role),
+                    Some(b.epoch),
+                    b.session,
+                    Some(&b.state),
+                );
+            }
         }
         if let Some((limit, page)) = inputs {
             self.apply_inputs_first_page(&run_id, h, limit, &page);
@@ -2314,11 +2351,12 @@ impl App {
     /// The open stream's `: upto H`. Its events up to H were passed on before this, in order,
     /// so they are already applied. H is the host's reconnect point for this run's stream, not
     /// getRun's project-wide watermark.
-    pub fn stream_caught_up(&mut self, _upto: i64) {
+    pub fn stream_caught_up(&mut self, upto: i64) {
         if let Some(run) = self.run.as_mut()
             && run.stream_up
         {
             run.caught = true;
+            self.transcript.synced = Some(upto);
         }
     }
 
@@ -2363,7 +2401,6 @@ impl App {
             pending_mode: None,
             run_id: run_id.to_owned(),
             label: label.to_owned(),
-            events: 0,
             last: 0,
             degraded: std::collections::BTreeSet::new(),
             project_id: None,
@@ -2397,15 +2434,20 @@ impl App {
         self.withdraw_target_picker();
         self.pop_layer(Layer::RunPicker);
         self.body_scroll = 0;
+        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
         self.reset_blocks();
+        self.transcript = Default::default();
     }
 
     /// The content block state starts again (another Run attached, or the connection renewed: DC-T05S5A-FIX1 rule 2):
     /// list, facts, selection, expansion, fullscreen, the block search layer and the queued jobs; the answers of the
     /// older generation are dropped when they come. The draft is untouched.
     pub(crate) fn reset_blocks(&mut self) {
+        self.remember_anchor();
+        self.transcript.h = 0;
+        self.transcript_preview = None;
         self.blocks.reset();
         self.unplaced_block_notice = None;
         self.block_query = None;
@@ -2765,6 +2807,9 @@ impl App {
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
     /// input sent says whether it answered a question. True for a new `run.*` event (the run's label may change).
     pub fn event(&mut self, event: &Value) -> bool {
+        let Some((applied_seq, ordinal, start)) = self.begin_event(event) else {
+            return false;
+        };
         let applied = {
             let Some(run) = self.run.as_mut() else {
                 return false;
@@ -2773,8 +2818,6 @@ impl App {
             if let Some(project_id) = event["project_id"].as_str().filter(|id| !id.is_empty()) {
                 run.project_id = Some(project_id.to_owned());
             }
-            run.folded
-                .merge(&super::fold::fold_events(std::slice::from_ref(event)));
             let Some(seq) = event["seq"].as_i64().filter(|seq| *seq > run.last) else {
                 // A replayed event (the stream read again from its start after a reconnect) adds no row; its block
                 // comes back to the block state the reset emptied (DC-T05S5A-FIX1 rule 2).
@@ -2810,7 +2853,9 @@ impl App {
                 return false;
             };
             run.last = seq;
-            run.events += 1;
+            if self.transcript.synced.is_some() {
+                self.transcript.synced = Some(seq);
+            }
             let kind = event["kind"].as_str().unwrap_or_default();
             let payload = &event["payload"];
             if kind == "plan.imported"
@@ -2820,6 +2865,9 @@ impl App {
                     if let (Some(tid), Some(role)) =
                         (task["task_id"].as_str(), task["role"].as_str())
                     {
+                        if run.task_roles.len() >= crate::block_action::MAX_CACHED_DESCRIPTORS {
+                            run.task_roles.pop_first();
+                        }
                         run.task_roles.insert(tid.to_owned(), role.to_owned());
                     }
                 }
@@ -2837,39 +2885,20 @@ impl App {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let entry = run
-                    .attempts
-                    .entry(aid.to_owned())
-                    .or_insert_with(|| AttemptTrack {
-                        attempt_id: aid.to_owned(),
-                        role: payload_role.clone().or_else(|| task_role.clone()),
-                        session_id: payload_session.clone(),
-                        state: String::new(),
-                        last_seq: seq,
-                    });
-                entry.last_seq = entry.last_seq.max(seq);
-                if entry.role.is_none() {
-                    entry.role = payload_role.or(task_role);
-                }
-                if entry.session_id.is_none() {
-                    entry.session_id = payload_session;
-                }
-                match kind {
-                    "attempt.created" => {
-                        if let Some(st) = payload["state"].as_str() {
-                            entry.state = st.to_owned();
-                        }
-                    }
-                    "attempt.moved" => {
-                        if let Some(st) = payload["to"].as_str() {
-                            entry.state = st.to_owned();
-                        }
-                    }
-                    "attempt.ended" => {
-                        entry.state = "ENDED".to_owned();
-                    }
-                    _ => {}
-                }
+                let state = match kind {
+                    "attempt.created" => payload["state"].as_str(),
+                    "attempt.moved" => payload["to"].as_str(),
+                    "attempt.ended" => Some("ENDED"),
+                    _ => None,
+                };
+                run.track(
+                    aid,
+                    seq,
+                    payload_role.or(task_role),
+                    payload["role_epoch"].as_i64(),
+                    payload_session,
+                    state,
+                );
             }
             let pending_mode = if let Some(mode) = payload["to"].as_str() {
                 if kind == "run.mode_changed" {
@@ -2886,8 +2915,8 @@ impl App {
                 None
             };
             let (summary, unknown) = match run.folded.seqs.get(&seq) {
-                Some(view) => (view.text.clone(), view.code == Some("UI_UNKNOWN_EVENT")),
-                None => (kind.to_owned(), false),
+                Some(view) => (view.text.as_str(), view.code == Some("UI_UNKNOWN_EVENT")),
+                None => (kind, false),
             };
             // Unknown kinds stay visible: the code, the seq, the kind and the public summary.
             // A public message shows its inline text, or a block reference when the body is external.
@@ -2896,7 +2925,7 @@ impl App {
                 && payload["speaker"].as_str() == Some("user"))
             .then(|| format!("你：{summary}"));
             let line = if unknown {
-                format!("#{seq} {kind} UI_UNKNOWN_EVENT {summary}")
+                format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
             } else if kind == "public.message" {
                 // A: an assistant's public message names its role before its event row.
                 match payload["speaker"].as_str() {
@@ -2960,6 +2989,7 @@ impl App {
             }
             (
                 kind.to_owned(),
+                unknown.then_some(seq),
                 line,
                 user_echo,
                 payload["command_id"].as_str().map(str::to_owned),
@@ -2975,6 +3005,7 @@ impl App {
         };
         let (
             kind,
+            summary_seq,
             line,
             user_echo,
             command_id,
@@ -3048,6 +3079,7 @@ impl App {
                 let id = self.note_row(line);
                 if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
                     row.block = block;
+                    row.summary_seq = summary_seq;
                 }
             }
             self.flush_block_notes();
@@ -3119,6 +3151,7 @@ impl App {
                 self.request_focus_read();
             }
         }
+        self.finish_event(applied_seq, ordinal, start);
         kind.starts_with("question.")
             || kind.starts_with("run.")
             || kind.starts_with("team.")
@@ -3520,6 +3553,7 @@ impl App {
         } else {
             from_end + overflow
         };
+        self.transcript.prepended.set(None);
         self.scroll_doc = doc;
     }
 
@@ -3565,6 +3599,7 @@ impl App {
         let id = self.next_row;
         self.next_row += 1;
         self.messages.push(Row {
+            summary_seq: None,
             id,
             text,
             block: None,
@@ -3767,11 +3802,21 @@ impl App {
         self.drop_tail
     }
 
+    fn row_text(&self, row: &Row) -> String {
+        let mut line = row.text.clone();
+        if let Some(seq) = row.summary_seq
+            && let Some(view) = self.run.as_ref().and_then(|r| r.folded.seqs.get(&seq))
+        {
+            line.push_str(&view.text);
+        }
+        line
+    }
+
     /// The transcript's notices, oldest first (tests of the state machine: a refusal written a
     /// second time into the transcript is seen here, M4T02S4-602).
     #[cfg(test)]
     pub(crate) fn notices(&self) -> Vec<String> {
-        self.messages.iter().map(|row| row.text.clone()).collect()
+        self.messages.iter().map(|row| self.row_text(row)).collect()
     }
 
     /// Every exchange's user line, aliases, answer and error, oldest first (tests of the state
@@ -3844,6 +3889,7 @@ impl App {
         }
         self.input_target = None;
         self.body_scroll = 0;
+        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
     }
 
@@ -4614,7 +4660,7 @@ impl App {
         let growth = if self.body_scroll == 0 {
             0
         } else {
-            doc.saturating_sub(self.scroll_doc)
+            doc.saturating_sub(self.transcript.prepended.get().unwrap_or(self.scroll_doc))
         };
         let current = self.body_scroll.saturating_add(growth).min(max);
         let next = if older {
@@ -4623,9 +4669,44 @@ impl App {
             current.saturating_sub(page)
         };
         self.body_scroll = next.min(max);
+        self.transcript.prepended.set(None);
         self.scroll_doc = doc;
+        let near_edge = if older {
+            max.saturating_sub(self.body_scroll) <= page * 2
+        } else {
+            self.body_scroll <= page * 2
+        };
+        if self.view == View::Focus {
+            let edge = if let Some((room, limit)) = self.focus_room.get() {
+                let current = self.focus_scroll.min(limit);
+                self.focus_scroll = if older {
+                    current.saturating_add(room).min(limit)
+                } else {
+                    current.saturating_sub(room)
+                };
+                if older {
+                    current == limit
+                } else {
+                    current == 0
+                }
+            } else if older {
+                current == max
+            } else {
+                current == 0
+            };
+            if let Some((query, Ok(slice))) = &self.focus_view
+                && (edge || !slice.blocks.iter().any(is_focus_display_block))
+                && let Some(edge) = slice.seek(older)
+            {
+                self.focus_seek = Some(edge);
+                self.pending_focus_read = Some(query.clone());
+            }
+        } else if near_edge && !self.timeline_active() {
+            self.transcript.demand = Some(older);
+        }
         // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.
         if older
+            && !self.timeline_active()
             && self.pending_inputs_page.is_none()
             && let Some(run) = self.run.as_mut()
             && !run.input_paging.in_flight
@@ -4913,6 +4994,7 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.body_scroll = 0;
+        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
@@ -5013,6 +5095,7 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.body_scroll = 0;
+        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
@@ -5369,8 +5452,12 @@ impl App {
                     .values()
                     .filter(|t| is_active(&t.state))
                     .filter(|t| {
-                        (session != "无" && t.session_id.as_deref() == Some(session.as_str()))
-                            || t.role.as_deref() == Some(role.as_str())
+                        t.epoch.is_none_or(|n| member["role_epoch"] == n)
+                            && t.role.as_deref().is_none_or(|r| r == role)
+                            && match (session.as_str(), t.session_id.as_deref()) {
+                                ("无", _) | (_, None) => t.role.is_some(),
+                                (want, Some(found)) => want == found,
+                            }
                     })
                     .max_by_key(|t| {
                         (
@@ -5380,11 +5467,22 @@ impl App {
                     })
                     .map(|t| t.attempt_id.clone());
                 let latest_attempt = active_attempt.clone().or_else(|| {
-                    (session != "无")
+                    // A missing binding for an active role must never fall back to a
+                    // previous attempt from its reused session.
+                    let unresolved = run.snapshot["projection"]["active_roles"]
+                        .as_array()
+                        .is_some_and(|roles| {
+                            roles.iter().any(|r| r.as_str() == Some(role.as_str()))
+                        });
+                    (session != "无" && !unresolved)
                         .then(|| {
                             run.attempts
                                 .values()
-                                .filter(|t| t.session_id.as_deref() == Some(session.as_str()))
+                                .filter(|t| {
+                                    t.session_id.as_deref() == Some(session.as_str())
+                                        && t.role.as_ref().is_none_or(|r| r == &role)
+                                        && t.epoch.is_none_or(|n| member["role_epoch"] == n)
+                                })
                                 .max_by_key(|t| t.last_seq)
                                 .map(|t| t.attempt_id.clone())
                         })
@@ -5459,6 +5557,20 @@ impl App {
         self.request_focus_read();
     }
 
+    fn unresolved_focus(&self, target: &FocusTarget) -> bool {
+        !target.session_filter
+            && target.attempt_id.is_none()
+            && self.run.as_ref().is_some_and(|r| {
+                r.snapshot["projection"]["active_roles"]
+                    .as_array()
+                    .is_some_and(|roles| {
+                        roles
+                            .iter()
+                            .any(|role| role.as_str() == Some(target.role.as_str()))
+                    })
+            })
+    }
+
     fn focus_query(&self) -> Option<crate::focus::FocusQuery> {
         let run_id = self.run.as_ref()?.run_id.as_str();
         let target = self.focus_target.as_ref()?;
@@ -5475,6 +5587,8 @@ impl App {
                 aid,
                 (target.session != "无").then(|| target.session.clone()),
             ))
+        } else if self.unresolved_focus(target) {
+            None
         } else if target.epoch > 0 {
             Some(crate::focus::FocusQuery::for_role_epoch(
                 run_id,
@@ -5492,6 +5606,8 @@ impl App {
     }
 
     fn request_focus_read(&mut self) {
+        self.focus_seek = None;
+        self.focus_scroll = 0;
         self.pending_focus_read = self.focus_query();
     }
 
@@ -5505,6 +5621,28 @@ impl App {
         self.pending_focus_read.take()
     }
 
+    pub(in crate::tui) fn accept_focus_page(
+        &mut self,
+        query: &crate::focus::FocusQuery,
+        seek: Option<&crate::focus::Seek>,
+        view: Result<crate::focus::FocusView, String>,
+    ) {
+        if self.focus_query().as_ref() != Some(query) {
+            return;
+        }
+        if let Some(edge) = seek {
+            let scroll = if edge.older { 0 } else { usize::MAX };
+            if self.focus_room.get().is_some() {
+                self.focus_scroll = scroll;
+            } else {
+                self.body_scroll = scroll;
+                self.transcript.prepended.set(None);
+                self.scroll_doc = usize::MAX;
+            }
+        }
+        self.apply_focus_view(query, view);
+    }
+
     /// Apply the host's answer to `query`. Ignored when the pinned Focus target has moved on.
     pub fn apply_focus_view(
         &mut self,
@@ -5512,8 +5650,10 @@ impl App {
         view: Result<crate::focus::FocusView, String>,
     ) {
         if self.focus_query().as_ref() == Some(query) {
+            self.focus_view = None;
             // The slice's blocks are the content blocks' too (M4-T05 S5a, S5A1-002): its rows carry their identity.
             if let Ok(view) = &view {
+                self.reserve_descriptors(view.blocks.len());
                 for block in view
                     .groups
                     .iter()
@@ -5592,6 +5732,10 @@ impl App {
             .into_iter()
             .map(|line| (line, None)),
         );
+        if self.unresolved_focus(target) {
+            lines.push(("当前 Attempt 未解析".to_owned(), None));
+            return lines;
+        }
         match &self.focus_view {
             Some((_, Ok(view))) => {
                 let groups: Vec<(Option<&str>, Vec<&hoh_core::persistence::BlockDescriptor>)> =
@@ -5607,6 +5751,14 @@ impl App {
                         })
                         .collect();
                 let attempt_groups = groups.iter().filter(|(aid, _)| aid.is_some()).count();
+                if groups.is_empty() {
+                    if view.seek(true).is_some() {
+                        lines.push(("更早内容未载入 · PageUp".to_owned(), None));
+                    }
+                    if view.seek(false).is_some() {
+                        lines.push(("较新内容未载入 · PageDown".to_owned(), None));
+                    }
+                }
                 let show_boundaries = target.session_filter || attempt_groups > 1;
                 for (aid, blocks) in groups {
                     if show_boundaries {
@@ -6192,7 +6344,13 @@ impl App {
         ids.sort_by_key(|id| (run.folded.inputs[*id].last_seq, *id));
         let mut lines: Vec<String> = ids
             .into_iter()
-            .map(|id| run.folded.inputs[id].line_in(id, self.look.icons))
+            .map(|id| {
+                let mut line = run.folded.inputs[id].line_in(id, self.look.icons);
+                if run.folded.needs_base(id) {
+                    line.push_str(" 更早状态载入中");
+                }
+                line
+            })
             .collect();
         let has_more = run.input_paging.next_cursor.is_some() || run.input_paging.in_flight;
         let evicted = run.folded.evicted_inputs;
@@ -6267,16 +6425,48 @@ impl App {
             return Vec::new();
         };
         let icons = self.look.icons;
-        super::decisions::rows_in(
-            run.folded
+        let facts = run
+            .folded
+            .seqs
+            .iter()
+            .filter_map(|(seq, v)| v.decision.as_ref().map(|d| (*seq, d)));
+        let rows = super::decisions::rows_in(facts.clone(), icons);
+        let mut out = Vec::new();
+        let gaps = !self.transcript.gaps().is_empty();
+        let later = gaps
+            || run
+                .folded
                 .seqs
+                .last_key_value()
+                .is_some_and(|(&s, _)| s < run.last);
+        for row in &rows {
+            let mut lines = super::decisions::lines_in(row, icons);
+            // An absent field on the decision event itself is still unknown.
+            // Only a missing *source* outside the loaded window is unloaded.
+            if later
+                && row.effects.is_empty()
+                && row.note.is_none()
+                && let Some(line) = lines.last_mut()
+            {
+                *line = "  影响 未载入".into();
+            }
+            out.extend(lines);
+        }
+        if self.transcript.older || gaps {
+            let mut named = rows
                 .iter()
-                .filter_map(|(seq, view)| view.decision.as_ref().map(|fact| (*seq, fact))),
-            icons,
-        )
-        .iter()
-        .flat_map(|row| super::decisions::lines_in(row, icons))
-        .collect()
+                .map(|r| r.decision_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            for (_, fact) in facts {
+                if !fact.kind.starts_with("decision.")
+                    && let Some(id) = fact.payload["decision_id"].as_str()
+                    && named.insert(id)
+                {
+                    out.push(format!("决策 {} 依据 未载入", super::fold::visible(id)));
+                }
+            }
+        }
+        out
     }
 
     /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
@@ -6352,7 +6542,11 @@ impl App {
             }
         }
         let mut first = std::collections::BTreeSet::<&str>::new();
+        let gaps = self.transcript.gaps();
         for (i, row) in self.messages.iter().enumerate() {
+            if let Some(count) = gaps.get(&row.id) {
+                blocks.push(BodyBlock::Notice(format!("未载入 {count} 条")));
+            }
             match row.block.as_deref().filter(|id| last.contains_key(id)) {
                 Some(id) => {
                     let mark = if anchored.as_deref() == Some(id) {
@@ -6390,8 +6584,33 @@ impl App {
                         );
                     }
                 }
-                None => blocks.push(BodyBlock::Notice(row.text.clone())),
+                None => blocks.push(BodyBlock::Notice(self.row_text(row))),
             }
+        }
+        if let Some(preview) = self.transcript_preview.as_ref()
+            && let Some(id) = preview.block.as_ref()
+            && anchored.as_ref() == Some(id)
+        {
+            blocks.push(BodyBlock::Owned {
+                id: id.clone(),
+                text: preview.text.clone(),
+            });
+            blocks.extend(
+                self.blocks
+                    .rows_in(
+                        id,
+                        blocks::Room {
+                            width,
+                            rows: blocks::EXPANDED_LINES.min(height.saturating_sub(2)).max(1),
+                        },
+                        self.look.icons,
+                    )
+                    .into_iter()
+                    .map(|text| BodyBlock::Owned {
+                        id: id.clone(),
+                        text,
+                    }),
+            );
         }
         if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
             self.exchanges
@@ -6433,7 +6652,7 @@ impl App {
                 width,
                 height,
                 scroll_from_end: self.body_scroll,
-                scroll_doc: self.scroll_doc,
+                scroll_doc: self.transcript.prepended.get().unwrap_or(self.scroll_doc),
                 icons: self.look.icons,
             },
         )
@@ -6588,6 +6807,7 @@ impl App {
         );
         let mut extras = Vec::new();
         let mut hits = hit_rows(main, &laid.owners);
+        self.focus_room.set(None);
         if let Some(detail) = areas.get(1).copied() {
             // The Focus's rows name their blocks here too (M4-T05 S5a): the same routing rows act on them.
             let focus = self.focus_body(false, |_| true);
@@ -6596,11 +6816,13 @@ impl App {
                 BodyWindow {
                     width: usize::from(detail.width),
                     height: usize::from(detail.height),
-                    scroll_from_end: 0,
-                    scroll_doc: 0,
+                    scroll_from_end: self.focus_scroll,
+                    scroll_doc: usize::MAX,
                     icons: self.look.icons,
                 },
             );
+            self.focus_room
+                .set(Some((detail_lines.page.max(1), detail_lines.scroll_max)));
             hits.extend(hit_rows(detail, &detail_lines.owners));
             extras.push((detail, detail_lines.lines));
         }
@@ -6671,6 +6893,9 @@ impl App {
         let area = frame.area();
         self.drawn.set((area.width, area.height));
         let mut planned = self.plan_frame(area);
+        if self.transcript.prepended.get() == Some(usize::MAX) {
+            self.transcript.prepended.set(Some(planned.doc_len));
+        }
         planned.reveal.noticed = self.blocks.notice_named().map(str::to_owned);
         *self.frame_body.borrow_mut() = planned;
         let class = self.frame_body.borrow().class;
@@ -6782,10 +7007,10 @@ impl App {
                 if picker.leaves { "脱离" } else { "返回" }
             )),
             (None, Some(run)) => {
+                let (prefix, count) = self.transcript.status_count();
                 let mut spans = vec![Span::raw(format!(
-                    " {} {sep} 事件 {} {dot} #{}",
+                    " {} {sep} {prefix}事件 {count} {dot} #{}",
                     self.mode(),
-                    run.events,
                     run.last
                 ))];
                 // The link's stale and the degraded tracking are the bar's own facts of STALE and DEGRADED, drawn
@@ -6813,6 +7038,9 @@ impl App {
                     0 => String::new(),
                     waiting => format!(" {dot} 证明等待 {waiting}"),
                 };
+                if let Some(upto) = self.transcript.synced {
+                    spans.push(Span::raw(format!(" {dot} 已跟到 {upto}")));
+                }
                 spans.push(Span::raw(format!(
                     "{held} {sep} {navigation_hint} {dot} {ctrl_c_hint}"
                 )));
@@ -7762,41 +7990,3 @@ mod click_tests;
 
 #[cfg(test)]
 mod blocks_tests;
-
-#[cfg(test)]
-impl App {
-    fn set_transcript_capacity(&mut self, _capacity: usize) {}
-    fn history_page(&mut self, events: &[Value]) {
-        for event in events {
-            self.event(event);
-        }
-    }
-    fn evict_transcript_seq(&mut self, seq: i64) {
-        if let Some(run) = self.run.as_mut() {
-            run.folded.seqs.remove(&seq);
-        }
-    }
-    fn transcript_high_water(&self) -> (usize, usize, usize, usize) {
-        let run = self.run.as_ref().expect("attached");
-        (
-            run.folded.seqs.len(),
-            self.messages
-                .iter()
-                .map(|m| m.text.capacity())
-                .sum::<usize>()
-                + run
-                    .folded
-                    .seqs
-                    .values()
-                    .map(|s| s.text.capacity())
-                    .sum::<usize>()
-                + self.blocks.held().bytes,
-            run.folded
-                .seqs
-                .values()
-                .map(|s| std::mem::size_of_val(s) + s.block_id.capacity() + s.kind.capacity())
-                .sum(),
-            self.messages.iter().filter(|m| m.block.is_some()).count(),
-        )
-    }
-}

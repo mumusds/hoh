@@ -167,6 +167,7 @@ pub struct AttemptGroup {
 /// Folded Focus view at one committed watermark `H`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FocusView {
+    pub(crate) edges: Edges,
     pub watermark: i64,
     pub pages_fetched: usize,
     pub blocks: Vec<BlockDescriptor>,
@@ -259,6 +260,7 @@ pub fn fold_focus_pages(
         .collect();
     let groups = group_by_attempt(&blocks);
     Ok(FocusView {
+        edges: Edges::default(),
         watermark: fold.watermark(),
         pages_fetched: pages.len(),
         blocks,
@@ -302,36 +304,180 @@ pub(crate) fn fetch_path(host: &HostInfo, path: &str) -> Result<TimelinePage, Fo
     })
 }
 
-/// Fetch all pages of `query` at one watermark `H` and fold them through [`TimelineFold`].
-/// A `next_cursor` already followed ends the pages, so a host repeating cursors never loops the client (M4T02S6-101).
-pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, FocusError> {
-    let pages = read_pages(host, query.watermark, |h, cursor| query.path(h, cursor))?;
-    fold_focus_pages(&pages, query.attempt_id.as_deref())
+/// A window-end cursor can occur with zero visible descriptors. Retain its
+/// original filter and direction for the next gesture, including on empty pages.
+/// Reversing direction instead seeks immediately beyond the visible boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Seek {
+    pub(crate) h: i64,
+    pub(crate) older: bool,
+    seq: Option<i64>,
+    cursor: Option<String>,
 }
 
-/// Pin H on the first page, follow each cursor once, and share the exact path with Focus.
-pub(crate) fn read_pages(
-    host: &HostInfo,
-    watermark: Option<i64>,
-    path: impl Fn(Option<i64>, Option<&str>) -> String,
-) -> Result<Vec<TimelinePage>, FocusError> {
-    let mut pages = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut followed = std::collections::BTreeSet::new();
-    let mut pinned_watermark = watermark;
-    loop {
-        let page = fetch_path(host, &path(pinned_watermark, cursor.as_deref()))?;
-        if pinned_watermark.is_none() {
-            pinned_watermark = Some(page.watermark);
-        }
-        let next = page.next_cursor.clone();
-        pages.push(page);
-        match next {
-            Some(c) if followed.insert(c.clone()) => cursor = Some(c),
-            _ => break,
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Edges {
+    older: Option<Seek>,
+    newer: Option<Seek>,
+}
+
+impl Edges {
+    pub(crate) fn get(&self, older: bool) -> Option<Seek> {
+        if older {
+            self.older.clone()
+        } else {
+            self.newer.clone()
         }
     }
-    Ok(pages)
+
+    pub(crate) fn from_page(page: &TimelinePage, request: Option<&Seek>) -> Self {
+        let older = request.is_none_or(|s| s.older);
+        let h = page.watermark;
+        let forward = page.next_cursor.as_ref().map(|cursor| Seek {
+            h,
+            older,
+            seq: request.and_then(|s| s.seq),
+            cursor: Some(cursor.clone()),
+        });
+        let return_to = request.and_then(|s| {
+            // For an empty continuation, include the last visible row in the reverse seek.
+            let seq = page.items.first().map(|b| b.seq).or_else(|| {
+                s.seq.map(|n| {
+                    if older {
+                        n.saturating_sub(1)
+                    } else {
+                        n.saturating_add(1)
+                    }
+                })
+            })?;
+            Some(Seek {
+                h,
+                older: !older,
+                seq: Some(seq),
+                cursor: None,
+            })
+        });
+        if older {
+            Self {
+                older: forward,
+                newer: return_to,
+            }
+        } else {
+            Self {
+                older: return_to,
+                newer: forward,
+            }
+        }
+    }
+}
+
+impl FocusView {
+    pub(crate) fn seek(&self, older: bool) -> Option<Seek> {
+        self.edges.get(older)
+    }
+}
+
+/// Fetch one logical Focus window. Library callers can request smaller
+/// transport pages with with_limit. Limit the total requests to what would
+/// fit in one normal 100-item window even if every page is short. Interactive
+/// navigation uses focus_page directly, one HTTP request per user gesture.
+pub fn load_focus(host: &HostInfo, query: &FocusQuery) -> Result<FocusView, FocusError> {
+    let requests = (100 / query.limit.clamp(1, 500)).max(1);
+    if requests == 1 {
+        return focus_page(host, query, None);
+    }
+    let mut pages = Vec::new();
+    let mut h = query.watermark;
+    let mut cursor = None::<String>;
+    // A single checkpoint plus the frontier detects a cycle in constant space.
+    let mut checkpoint = None;
+    let mut span = 2;
+    let mut distance = 0;
+    for _ in 0..requests {
+        let mut path = query.path(h, cursor.as_deref());
+        let at = path.find("&cursor=").unwrap_or(path.len());
+        path.insert_str(at, "&order=desc");
+        let mut page = fetch_path(host, &path)?;
+        h.get_or_insert(page.watermark);
+        let next = page.next_cursor.take();
+        pages.push(page);
+        if next.is_none() || next == cursor || next == checkpoint {
+            cursor = None;
+            break;
+        }
+        if checkpoint.is_none() || distance == span {
+            checkpoint.clone_from(&next);
+            span *= 2;
+            distance = 0;
+        }
+        distance += 1;
+        cursor = next;
+    }
+    let mut result = fold_focus_pages(&pages, query.attempt_id.as_deref())?;
+    if let Some(page) = pages.last_mut() {
+        page.next_cursor = cursor;
+        result.edges = Edges::from_page(page, None);
+    }
+    Ok(result)
+}
+
+pub(crate) fn focus_page(
+    host: &HostInfo,
+    query: &FocusQuery,
+    seek: Option<&Seek>,
+) -> Result<FocusView, FocusError> {
+    let page = read_window(host, query.watermark, seek, |h| query.path(h, None))?;
+    let mut view = fold_focus_pages(std::slice::from_ref(&page), query.attempt_id.as_deref())?;
+    view.edges = Edges::from_page(&page, seek);
+    Ok(view)
+}
+
+/// A key dispatches one read, newest first or immediately beyond the current
+/// frontier. Never derive the next Run boundary by subtracting a page size.
+pub(crate) fn read_window(
+    host: &HostInfo,
+    h: Option<i64>,
+    seek: Option<&Seek>,
+    path: impl FnOnce(Option<i64>) -> String,
+) -> Result<TimelinePage, FocusError> {
+    let h = seek.map(|q| q.h).or(h);
+    let mut path = path(h);
+    match seek {
+        None => path.push_str("&order=desc"),
+        Some(edge) => {
+            let (order, side) = if edge.older {
+                ("desc", "before_seq")
+            } else {
+                ("asc", "after_seq")
+            };
+            path.push_str(&format!("&order={order}"));
+            if let Some(seq) = edge.seq {
+                path.push_str(&format!("&{side}={seq}"));
+            }
+            if let Some(cursor) = &edge.cursor {
+                path.push_str(&format!("&cursor={}", encode(cursor)));
+            }
+        }
+    }
+    let page = fetch_path(host, &path)?;
+    if h.is_some_and(|h| page.watermark != h)
+        || seek.is_some_and(|q| {
+            (q.cursor.is_some() && page.next_cursor == q.cursor)
+                || q.seq.is_some_and(|seq| {
+                    page.items
+                        .iter()
+                        .any(|r| if q.older { r.seq >= seq } else { r.seq <= seq })
+                })
+        })
+    {
+        return Err(FocusError {
+            status: None,
+            code: "FOLD_CONFLICT".into(),
+            message: "invalid timeline page frontier".into(),
+            snapshot_watermark: None,
+        });
+    }
+    Ok(page)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

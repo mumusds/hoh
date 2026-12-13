@@ -430,3 +430,125 @@ fn t10tx_key_ownership_survives_page_load_and_eviction() -> R {
         Ok(())
     })
 }
+
+/// AC-011-02 shape, with a real reused session on the product host. Keep A2
+/// active, push its creation and public content completely out of the window,
+/// then attach a fresh TUI. Only explicit session filtering may reveal A1.
+#[test]
+fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty() -> R {
+    let world = world::World::named("t10c-focus")?;
+    world.commit_project(&world::fixture_spec())?;
+    world.configure(&T010_TEAM, "")?;
+    world.register()?;
+    world.verifier(
+        "qa",
+        &world::Verifier {
+            checks: vec![world::fixture_spec()[0].criteria[0].check_id()],
+            ..world::Verifier::default()
+        },
+    )?;
+    let old = "PREVIOUS_ATTEMPT_TEXT";
+    let active = "ACTIVE_ATTEMPT_TEXT";
+    let gate = "t10c-hold-active";
+    world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix":"t1","role":"developer","writer":true},
+            {"suffix":"t2","role":"developer","writer":true}
+        ]),
+    )?;
+    world.setting(
+        &["developer", "tasks"],
+        json!({
+            "t1":{"public_text":old,"commit":true},
+            "t2":{"public_text":active,"assistant_first":true,"hold_gate":gate,"commit":true}
+        }),
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        world.seed_spec()?;
+        let run = runtime.block_on(world::start_run(&host, "t10c-focus", "focus history"))?;
+        let first = format!("{run}-t1/attempt-1");
+        let current = format!("{run}-t2/attempt-1");
+        world.wait(&format!("SELECT count(*) FROM events WHERE run_id='{run}' AND kind='public.message' AND json_extract(payload_json,'$.attempt_id')='{current}' AND json_extract(payload_json,'$.text')='{active}'"),"1",Duration::from_secs(75))?;
+        let session = |a: &str| {
+            world.query(&format!(
+                "SELECT session_id FROM attempts WHERE attempt_id='{a}'"
+            ))
+        };
+        let reused = session(&first)?;
+        assert!(!reused.is_empty());
+        assert_eq!(session(&current)?, reused);
+        let case = Case {
+            project: &world.project(),
+            root: world.root(),
+            runtime: &runtime,
+            host: &host,
+            project_id: world.query("SELECT project_id FROM projects")?,
+        };
+        case.append(
+            &run,
+            "focus-padding",
+            1101,
+            ProducedEventKind::PublicMessage,
+        )?;
+        let running = || {
+            world.query(&format!(
+                "SELECT state FROM attempts WHERE attempt_id='{current}'"
+            ))
+        };
+        assert_eq!(running()?, "RUNNING");
+        let (rows, cols) = (40, 180);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("tx-focus-padding-1100")
+        })?;
+        t010_palette(&mut pty, 1)?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("团队 ·") && s.contains("developer")
+        })?;
+        pty.send(b"\x1b[B\x1b[B\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("选择聚焦") && s.contains("developer")
+        })?;
+        pty.send(b"\x1b[B\r")?;
+        let focused = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("聚焦 developer") && s.contains(active)
+        })?;
+        assert!(
+            focused.contains(&current) && !focused.contains(&first) && !focused.contains(old),
+            "{focused}"
+        );
+        t010_palette(&mut pty, 10)?;
+        // A Run-scoped session filter exhausts the first index window on
+        // unrelated activity. Do not read through that window automatically.
+        let empty = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("会话筛选") && s.contains("更早内容未载入")
+        })?;
+        assert!(!empty.contains(old) && !empty.contains(active), "{empty}");
+        pty.send(b"\x1b[5~")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("会话筛选")
+                && s.contains(old)
+                && s.contains(active)
+                && s.contains(&first)
+                && s.contains(&current)
+        })?;
+        assert_eq!(running()?, "RUNNING");
+        pty.send(b"\x03")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("脱离"))?;
+        pty.send(b"\r")?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(0));
+        pty.drained(WAIT)?;
+        Ok(())
+    }));
+    let release = std::fs::write(world.fakes().join(gate), b"go\n");
+    runtime.block_on(host.shutdown());
+    release?;
+    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}

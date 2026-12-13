@@ -1336,7 +1336,21 @@ pub fn inputs_page(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<hoh_core::persistence::InputsPage, Failure> {
+    input_states(host, run_id, watermark, limit, cursor, None)
+}
+
+pub(crate) fn input_states(
+    host: &HostInfo,
+    run_id: &str,
+    watermark: Option<i64>,
+    limit: usize,
+    cursor: Option<&str>,
+    input_id: Option<&str>,
+) -> Result<hoh_core::persistence::InputsPage, Failure> {
     let mut path = format!("/v1/runs/{}/inputs?limit={limit}", encode(run_id));
+    if let Some(id) = input_id {
+        path.push_str(&format!("&input_id={}", encode(id)));
+    }
     if let Some(h) = watermark {
         path.push_str(&format!("&watermark={h}"));
     }

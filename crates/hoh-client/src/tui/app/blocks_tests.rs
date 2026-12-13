@@ -321,6 +321,9 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                         .pieces
                         .iter()
                         .map(|p| match p {
+                            Piece::Earlier { .. } => {
+                                panic!("small block fixture unexpectedly needed a history read")
+                            }
                             Piece::Inline(inline) => referenced_text(&tag.block_id, inline),
                             Piece::Segment(s) => s.artifact_id.clone(),
                             Piece::Text { .. } => {

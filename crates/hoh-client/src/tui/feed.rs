@@ -163,6 +163,8 @@ pub(super) fn event_page(
 pub(super) struct Window {
     pub(super) snapshot: Value,
     pub(super) events: Vec<Value>,
+    pub(super) older: bool,
+    pub(super) bindings: Vec<Binding>,
     pub(super) mode: Option<Value>,
     pub(super) inputs: Option<(usize, InputsPage)>,
 }
@@ -170,6 +172,17 @@ pub(super) struct Window {
 impl Window {
     fn bytes(&self) -> usize {
         size(&self.snapshot)
+            + self
+                .bindings
+                .iter()
+                .map(|b| {
+                    std::mem::size_of::<Binding>()
+                        + b.id.capacity()
+                        + b.role.capacity()
+                        + b.session.as_ref().map_or(0, String::capacity)
+                        + b.state.capacity()
+                })
+                .sum::<usize>()
             + self.events.iter().map(size).sum::<usize>()
             + self.mode.as_ref().map_or(0, size)
             + self.inputs.as_ref().map_or(0, |(_, p)| {
@@ -177,6 +190,141 @@ impl Window {
                     + serde_json::to_vec(p).map_or(0, |v| v.len())
             })
     }
+}
+
+/// At H the lifecycle event carries the state, and the public Attempt descriptor
+/// supplies the role and binding epoch. A reused session alone is not an identity.
+#[derive(Debug)]
+pub(super) struct Binding {
+    pub(super) id: String,
+    pub(super) role: String,
+    pub(super) epoch: i64,
+    pub(super) session: Option<String>,
+    pub(super) state: String,
+    pub(super) seq: i64,
+}
+
+fn active_attempts(
+    host: &HostInfo,
+    run: &str,
+    snapshot: &Value,
+    h: i64,
+) -> Result<Vec<Binding>, Failure> {
+    let projection = &snapshot["projection"];
+    let Some(team) = projection["team"].as_array().filter(|t| !t.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut searching = projection["active_roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut bindings = Vec::new();
+    let lifecycle = "order=desc&kinds=attempt.created,attempt.moved,attempt.ended";
+    let mut cursor = None::<String>;
+    // Only retain the current frontier. Beyond page one verify each candidate's
+    // latest transition independently, so a terminal transition in an earlier page
+    // cannot turn an old creation back into an active attempt.
+    loop {
+        let mut query = format!("{lifecycle}&limit=100");
+        if let Some(c) = &cursor {
+            query.push_str(&format!("&cursor={}", encode(c)));
+        }
+        let page = event_page(host, run, h, &query)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for event in page["items"].as_array().into_iter().flatten() {
+            let payload = &event["payload"];
+            let Some(id) = payload["attempt_id"].as_str() else {
+                continue;
+            };
+            if !seen.insert(id) || event["kind"] == "attempt.ended" {
+                continue;
+            }
+            let Some(state) = payload["to"]
+                .as_str()
+                .or_else(|| payload["state"].as_str())
+                .filter(|s| matches!(*s, "PREPARED" | "STARTING" | "RUNNING"))
+            else {
+                continue;
+            };
+            if cursor.is_some() {
+                let check = event_page(
+                    host,
+                    run,
+                    h,
+                    &format!("{lifecycle}&limit=1&attempt_id={}", encode(id)),
+                )?;
+                if check["items"][0]["seq"] != event["seq"] {
+                    continue;
+                }
+            }
+            let path = format!(
+                "/v1/runs/{}/timeline?level=agent&order=desc&limit=1&watermark={h}&attempt_id={}",
+                encode(run),
+                encode(id)
+            );
+            let response =
+                call(host, "GET", &path, None).map_err(|e| Failure::unreachable(e.to_string()))?;
+            let doc = response.json();
+            if response.status != 200 || doc["watermark"] != h {
+                return Err(Failure {
+                    status: Some(response.status),
+                    ..Failure::unreachable("attempt binding unavailable")
+                });
+            }
+            let row = &doc["items"][0];
+            // A session can be shared by several attempts. Without an exact
+            // T row there is no proof of the role/epoch for this active id.
+            if row.is_null() {
+                continue;
+            }
+            if row["attempt_id"] != id || row["run_id"] != run {
+                return Err(Failure::unreachable("attempt binding mismatch"));
+            }
+            let (Some(role), Some(epoch)) = (row["role"].as_str(), row["role_epoch"].as_i64())
+            else {
+                continue;
+            };
+            let session = row["session_id"].as_str();
+            let mut matches = team.iter().filter(|m| {
+                m["removed"] != true
+                    && m["role"] == role
+                    && m["role_epoch"] == epoch
+                    && session.is_none_or(|s| m["session_id"].as_str().is_none_or(|v| v == s))
+            });
+            let Some(member) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() {
+                continue;
+            }
+            if state == "RUNNING" {
+                searching.remove(role);
+            }
+            bindings.push(Binding {
+                id: id.into(),
+                role: role.into(),
+                epoch,
+                session: session
+                    .or_else(|| member["session_id"].as_str())
+                    .map(str::to_owned),
+                state: state.into(),
+                seq: event["seq"].as_i64().unwrap_or_default(),
+            });
+        }
+        if searching.is_empty() {
+            break;
+        }
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        if cursor.as_deref() == Some(next) {
+            return Err(Failure::unreachable("attempt frontier stalled"));
+        }
+        cursor = Some(next.into());
+    }
+    Ok(bindings)
 }
 
 fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, Failure> {
@@ -237,6 +385,8 @@ fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, 
     };
     Ok(Window {
         snapshot: Value::Null,
+        older: next.is_some(),
+        bindings: active_attempts(host, run, snapshot, h)?,
         events,
         mode,
         inputs,

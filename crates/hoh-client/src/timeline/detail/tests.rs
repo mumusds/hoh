@@ -33,6 +33,7 @@ fn block(run: Option<&str>, refs: &[(&str, &str, Option<&str>)]) -> BlockDescrip
 
 fn sources() -> DetailSources {
     DetailSources {
+        frontier: Default::default(),
         run: json!({"projection": {
             "ui": {"spec": {"id": "S", "revision": 2, "sha256": "SPEC-SHA"}},
             "trace": {"candidate_id": "C", "requirements": [{"requirement_id": "REQ-1"}],

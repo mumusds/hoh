@@ -292,11 +292,78 @@ fn s5a_fix2_mem1_the_ledger_equals_every_held_byte() {
     check(&blocks, "a copy queued");
 }
 
+/// Exercise the product E reader for a compacted prefix and verify each
+/// original part. This helper enumerates the test oracle, never the client.
+fn logical_stream_offsets(blocks: &Blocks, host: &Host) -> Vec<u64> {
+    use crate::block_action::MAX_PAGE_BYTES;
+    use crate::tui::t10tx_tests::{Peer, reply};
+    let (run, version, end) = blocks
+        .prefix_for_test("stream")
+        .expect("a compacted prefix");
+    assert_eq!(run.as_deref(), Some("R"));
+    let remaining = blocks.piece_offsets("stream");
+    assert!(remaining.len() <= 1000);
+    assert_eq!(remaining.first(), Some(&0));
+    assert_eq!(remaining.get(1), Some(&end));
+    let peer = Peer::new().expect("E");
+    let fetch = crate::tui::block_fetch(&peer.conn);
+    let read = std::thread::spawn(move || {
+        let mut offsets = Vec::new();
+        for start in (0..end).step_by(MAX_PAGE_BYTES) {
+            let stop = end.min(start + MAX_PAGE_BYTES as u64);
+            let bytes = fetch
+                .earlier(run.as_deref(), version, "stream", start, stop)
+                .expect("E prefix");
+            assert_eq!(bytes.len() as u64, stop - start);
+            for (i, part) in bytes.chunks(PART).enumerate() {
+                let offset = start + i as u64 * PART as u64;
+                assert_eq!(part.len(), PART);
+                assert_eq!(
+                    &part[..4],
+                    format!("{:04}", offset / PART as u64).as_bytes()
+                );
+                assert!(part[4..].iter().all(|&b| b == b'x'));
+                offsets.push(offset);
+            }
+        }
+        offsets
+    });
+    let events = host.events.lock().expect("committed events");
+    for start in (0..end).step_by(MAX_PAGE_BYTES) {
+        let mut before = version + 1;
+        loop {
+            let (mut socket, path) = peer.accept().expect("older part query");
+            assert!(
+                path.starts_with("/v1/runs/R/events?")
+                    && path.contains("order=desc")
+                    && path.contains(&format!("before_seq={before}&watermark={version}&")),
+                "{path}"
+            );
+            let page = events
+                .iter()
+                .rev()
+                .filter(|v| v["seq"].as_u64().is_some_and(|s| s < before))
+                .take(12)
+                .collect::<Vec<_>>();
+            let last = page.last().expect("page progresses");
+            before = last["seq"].as_u64().expect("seq");
+            let done = last["payload"]["first_offset"].as_u64().expect("offset") <= start;
+            reply(&mut socket,200,json!({"items":page,"watermark":version,"next_cursor":if done{None}else{Some("more")}})).expect("E page");
+            if done {
+                break;
+            }
+        }
+    }
+    let mut offsets = read.join().expect("prefix reader");
+    offsets.extend(remaining.into_iter().skip(1));
+    offsets
+}
+
 #[test]
 fn s5a_fix2_mem2_selected_stream_cannot_grow_past_the_budget() {
     // MEM-2 (Codex S5AF-R-100, rv_f02) with S5AMEM-R-107: the selected block streams 1024 parts of 16 KiB (16 MiB).
     // The bytes held stay within 4 MiB; the block keeps its identity, its selection and its latest seq; a body longer
-    // than the bound keeps every part as a reference (none cached).
+    // than the bound names every part through references or E (none cached).
     let host = Arc::new(Host::default());
     let mut blocks = Blocks::new(host.clone());
     let text = "x".repeat(PART);
@@ -304,7 +371,13 @@ fn s5a_fix2_mem2_selected_stream_cannot_grow_past_the_budget() {
         add(
             &mut blocks,
             &host,
-            &part(i + 1, Some("R"), "stream", (i as u64) * PART as u64, &text),
+            &part(
+                i + 1,
+                Some("R"),
+                "stream",
+                (i as u64) * PART as u64,
+                &format!("{i:04}{}", &text[4..]),
+            ),
         );
         if i == 0 {
             blocks.select("stream");
@@ -317,10 +390,11 @@ fn s5a_fix2_mem2_selected_stream_cannot_grow_past_the_budget() {
     );
     assert!(blocks.knows("stream"), "its identity stays");
     assert_eq!(selected_of(&blocks).as_deref(), Some("stream"));
+    let offsets = logical_stream_offsets(&blocks, &host);
+    assert_eq!(offsets.len(), 1024, "every part named");
     assert_eq!(
-        blocks.piece_offsets("stream").len(),
-        1024,
-        "every part named"
+        offsets,
+        (0..1024).map(|i| i * PART as u64).collect::<Vec<_>>()
     );
     assert!(
         blocks.cached_offsets("stream").is_empty(),
