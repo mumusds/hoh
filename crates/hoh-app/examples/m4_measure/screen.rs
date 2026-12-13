@@ -315,7 +315,7 @@ mod tests {
 
     /// O3: the frame of the new size is the TUI's frame: every prefix of ratatui's frame before its cursor move fails
     /// (the reviewer's 708-byte frame passed the old predicate at byte 463 with ` B` on the bottom row); a bottom row
-    /// without the status line's fixed text never passes.
+    /// without the status line's fixed text, or a top row without the top bar's, never passes.
     #[test]
     fn t10s2b_frame_predicate_needs_the_whole_frame_of_the_new_size() {
         let (small, large) = sizes();
@@ -360,6 +360,11 @@ mod tests {
         s.feed(&frame);
         s.feed(b"\x1b[40;1H\x1b[2K B\x1b[39;3H");
         assert!(!predicate.holds(&s), "{:?}", s.rows().last());
+        // The new size's frame with another top row: not the top bar's fixed text (a non-empty row is not enough).
+        let mut s = Screen::new(large).unwrap();
+        s.feed(&frame);
+        s.feed(b"\x1b[1;1H\x1b[2K m4in:1\x1b[39;3H");
+        assert!(!predicate.holds(&s), "{:?}", s.rows().first());
         // And the old size's frame, resized without a redraw: the bottom row of the new size is blank.
         let mut s = Screen::new(small).unwrap();
         s.feed(&ratatui_frame(small, ""));
