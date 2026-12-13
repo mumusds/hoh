@@ -60,8 +60,27 @@ struct Swap {
     swapped: bool,
 }
 
+/// Red stub: the names' exchange as round 1 did it.
+fn exchange(a: &Path, b: &Path) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        a,
+        rustix::fs::CWD,
+        b,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+}
+
 impl Swap {
     fn bind(project: &Path) -> R<(Swap, UnixListener)> {
+        Swap::bind_with(project, exchange)
+    }
+
+    /// Red stub: round 1's bind with the exchange as a parameter (a failed exchange returns, its side socket left).
+    fn bind_with(
+        project: &Path,
+        exchange: fn(&Path, &Path) -> rustix::io::Result<()>,
+    ) -> R<(Swap, UnixListener)> {
         use std::os::unix::fs::FileTypeExt as _;
         let dir = project.join(".hoh");
         let host = dir.join(HOST);
@@ -77,13 +96,7 @@ impl Swap {
         }
         let listener = UnixListener::bind(&side)?;
         let ours = file_id(&side).ok_or("the proxy socket vanished after its bind")?;
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &side,
-            rustix::fs::CWD,
-            &host,
-            rustix::fs::RenameFlags::EXCHANGE,
-        )?;
+        exchange(&side, &host)?;
         let swap = Swap {
             host,
             side,
@@ -655,5 +668,31 @@ impl Relay {
     fn done(&self, ex: Exchange) {
         self.requests.fetch_add(1, Ordering::SeqCst);
         self.log.line(&Value::Object(ex.record));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-201: a failed exchange leaves no side socket behind.
+    #[test]
+    fn t10s2b_a_failed_exchange_unlinks_the_side_socket() {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t10s2b-swap-")
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir(dir.path().join(".hoh")).unwrap();
+        let _host = UnixListener::bind(dir.path().join(".hoh").join(HOST)).unwrap();
+        let failed: fn(&Path, &Path) -> rustix::io::Result<()> =
+            |_, _| Err(rustix::io::Errno::PERM);
+        let got = Swap::bind_with(dir.path(), failed);
+        assert!(got.is_err(), "the exchange failed but the bind returned Ok");
+        assert!(
+            std::fs::symlink_metadata(dir.path().join(".hoh").join(SIDE)).is_err(),
+            "the side socket is left after a failed exchange"
+        );
+        let (mut swap, _listener) = Swap::bind(dir.path()).unwrap();
+        assert_eq!(swap.restore()["restored"], true);
     }
 }
