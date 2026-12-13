@@ -2208,6 +2208,172 @@ async fn m4low4_104_with_fifo_host_shuts_down_host_before_returning_error() -> R
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn low20_r150_with_fifo_host_unblocks_and_awaits_shutdown_on_panic() -> R {
+    use futures_util::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let port = host.port;
+    let token = host.token.clone();
+    let sock = dir.path().join(".hoh/host.sock");
+    let rel = ".hoh/attempts/low20-r150-panic/data.txt";
+    std::fs::create_dir_all(dir.path().join(".hoh/attempts/low20-r150-panic"))?;
+    let bytes = b"hello needle";
+    std::fs::write(dir.path().join(rel), bytes)?;
+    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+             VALUES('art-r150-panic', '{sha}', '{rel}', {}, 'text/plain');",
+            bytes.len()
+        ),
+    )?;
+
+    let fifo = dir.path().join(".hoh/attempts/low20-r150-panic/block.fifo");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo.success(), "mkfifo");
+    // Ensure the test process itself never hangs on runtime teardown if with_fifo_host fails to unblock.
+    let _test_cleanup = FifoUnblockGuard(Some(fifo.clone()));
+
+    let search_entered = Arc::new(AtomicBool::new(false));
+    let search_finished = Arc::new(AtomicBool::new(false));
+    let entered_hook = search_entered.clone();
+    let finished_hook = search_finished.clone();
+    let fifo_for_hook = fifo.clone();
+
+    let mut client_task: Option<tokio::task::JoinHandle<()>> = None;
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::panic::AssertUnwindSafe(with_fifo_host(host, async |host, unblock| {
+            unblock.arm(fifo);
+            host.debug_before_artifact_search_file_open(move |_| {
+                entered_hook.store(true, Ordering::SeqCst);
+                let _ = std::fs::File::open(&fifo_for_hook);
+                std::thread::sleep(Duration::from_millis(150));
+                finished_hook.store(true, Ordering::SeqCst);
+            });
+            client_task = Some(tokio::spawn(async move {
+                if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let req = format!(
+                        "GET /v1/artifacts/art-r150-panic/search?query=needle HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(req.as_bytes()).await;
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf).await;
+                }
+            }));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !search_entered.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return Err("hung search hook never entered within 2 s".into());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("LOW20-R-150 simulated panic inside with_fifo_host");
+        }))
+        .catch_unwind(),
+    )
+    .await
+    .expect("LOW20-R-150: with_fifo_host panic path must complete within 5s (not hang on FIFO)");
+
+    assert!(res.is_err(), "panic must be resumed after shutdown");
+    assert!(
+        search_finished.load(Ordering::SeqCst),
+        "LOW20-R-150: panic path must unblock FIFO and await Host::shutdown until begun searches finish"
+    );
+    assert!(
+        !sock.exists(),
+        "LOW20-R-150: panic path must await Host::shutdown (removing host.sock) before resuming panic"
+    );
+    if let Some(task) = client_task {
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn low20_r150_with_fifo_host_unblocks_before_shutdown_on_ok() -> R {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let port = host.port;
+    let token = host.token.clone();
+    let rel = ".hoh/attempts/low20-r150-ok/data.txt";
+    std::fs::create_dir_all(dir.path().join(".hoh/attempts/low20-r150-ok"))?;
+    let bytes = b"hello needle";
+    std::fs::write(dir.path().join(rel), bytes)?;
+    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+             VALUES('art-r150-ok', '{sha}', '{rel}', {}, 'text/plain');",
+            bytes.len()
+        ),
+    )?;
+
+    let fifo = dir.path().join(".hoh/attempts/low20-r150-ok/block.fifo");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo.success(), "mkfifo");
+    // Ensure the test process itself never hangs on runtime teardown if with_fifo_host fails to unblock.
+    let _test_cleanup = FifoUnblockGuard(Some(fifo.clone()));
+
+    let search_entered = Arc::new(AtomicBool::new(false));
+    let search_finished = Arc::new(AtomicBool::new(false));
+    let entered_hook = search_entered.clone();
+    let finished_hook = search_finished.clone();
+    let fifo_for_hook = fifo.clone();
+
+    let mut client_task: Option<tokio::task::JoinHandle<()>> = None;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        with_fifo_host(host, async |host, unblock| {
+            unblock.arm(fifo);
+            host.debug_before_artifact_search_file_open(move |_| {
+                entered_hook.store(true, Ordering::SeqCst);
+                let _ = std::fs::File::open(&fifo_for_hook);
+                std::thread::sleep(Duration::from_millis(100));
+                finished_hook.store(true, Ordering::SeqCst);
+            });
+            client_task = Some(tokio::spawn(async move {
+                if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let req = format!(
+                        "GET /v1/artifacts/art-r150-ok/search?query=needle HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(req.as_bytes()).await;
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf).await;
+                }
+            }));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !search_entered.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return Err("hung search hook never entered within 2 s".into());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .expect("LOW20-R-150: with_fifo_host Ok path must unblock FIFO before awaiting Host::shutdown (must not hang)")?;
+
+    assert!(
+        search_finished.load(Ordering::SeqCst),
+        "LOW20-R-150: Ok path must unblock FIFO and drain begun search threads before returning"
+    );
+    if let Some(task) = client_task {
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_lookup_and_open() -> R
 {
     // M4T03INT2-R1 (= M4T03I2-101/205): the route takes slice 4's read pin after its lookup and re-reads the

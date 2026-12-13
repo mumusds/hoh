@@ -296,20 +296,25 @@ const HOST_SOCKET_PATH_MAX: usize = 107;
 /// Longest child socket path relative to the fanout test's temporary root (`before-99/.hoh/host.sock`).
 const WORST_CHILD_SOCKET: &str = "before-99/.hoh/host.sock";
 
-/// Create the fanout test's temporary root with a short prefix and check its worst-case `host.sock`
-/// path against `Host::start`'s 107-byte Unix socket limit upfront (LEAD-LOW-7; never relaxes Host).
-fn fanout_tempdir_in(base: &Path) -> R<tempfile::TempDir> {
-    let dir = tempfile::Builder::new().prefix("cf-").tempdir_in(base)?;
-    let worst = dir.path().join(WORST_CHILD_SOCKET);
+fn check_fanout_socket_budget(root: &Path, _max_target: usize) -> R {
+    let worst = root.join(WORST_CHILD_SOCKET);
     let len = worst.as_os_str().len();
     if len > HOST_SOCKET_PATH_MAX {
         return Err(format!(
             "fanout temp root {} exceeds the {HOST_SOCKET_PATH_MAX}-byte Host socket path budget ({len} bytes at {}); set a shorter TMPDIR",
-            dir.path().display(),
+            root.display(),
             worst.display()
         )
         .into());
     }
+    Ok(())
+}
+
+/// Create the fanout test's temporary root with a short prefix and check its worst-case `host.sock`
+/// path against `Host::start`'s 107-byte Unix socket limit upfront (LEAD-LOW-7; never relaxes Host).
+fn fanout_tempdir_in(base: &Path) -> R<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().prefix("cf-").tempdir_in(base)?;
+    check_fanout_socket_budget(dir.path(), 99)?;
     Ok(dir)
 }
 
@@ -594,6 +599,34 @@ async fn lead_low_7_fanout_temp_root_budget_and_child_stderr_reporting() -> R {
     assert!(
         err.to_string().contains("longer than 107 bytes"),
         "LEAD-LOW-7: parent error must include child stderr ('longer than 107 bytes'), got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn low20_r151_fanout_budget_uses_actual_longest_dir_name_99_vs_100() -> R {
+    // Construct a directory whose `before-99/.hoh/host.sock` (24 bytes) is exactly 107 bytes,
+    // so `before-100/.hoh/host.sock` (25 bytes) is 108 bytes (> 107).
+    let holder = tempfile::Builder::new().prefix("r151-").tempdir()?;
+    let target_root_len = HOST_SOCKET_PATH_MAX - 1 - "before-99/.hoh/host.sock".len();
+    let pad_len = target_root_len.saturating_sub(holder.path().as_os_str().len() + 1);
+    let root = holder.path().join("x".repeat(pad_len));
+    std::fs::create_dir_all(&root)?;
+    assert_eq!(
+        root.join("before-99/.hoh/host.sock").as_os_str().len(),
+        HOST_SOCKET_PATH_MAX
+    );
+    assert_eq!(
+        root.join("before-100/.hoh/host.sock").as_os_str().len(),
+        HOST_SOCKET_PATH_MAX + 1
+    );
+
+    check_fanout_socket_budget(&root, 99)?;
+    let err = check_fanout_socket_budget(&root, 100)
+        .expect_err("LOW20-R-151: 100 traces produces before-100/.hoh/host.sock (108 bytes > 107)");
+    assert!(
+        err.to_string().contains("107"),
+        "over-budget error should mention 107: {err}"
     );
     Ok(())
 }
