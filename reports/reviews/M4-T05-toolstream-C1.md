@@ -51,4 +51,14 @@ shared with builds of other sessions: a timing under load, not a claim about R-1
 Fix 1 (Grok, `.hoh-dev/self-tests/m4t05/ts-c1/fix1/` of the worktree): reds 102 and 103 rc 101 as stated; green slot
 rc 0; three mutants rc 101; `cargo test -p hoh-agents --locked --no-fail-fast` 632 passed, 0 failed, 17 ignored;
 static and bundle (1843 OK) rc 0 on the red and green trees. Branch rebased by the lead onto main b0041606 (4/4 '=').
-Pre-pr on this record commit.
+
+## Pre-pr failure and lead fix
+
+The first pre-pr on the record commit failed (`.hoh-dev/m4t05/tsc1-final/pre-pr.log`, workspace step):
+`hoh-client --test ui_glyph_inventory` refused the release MIR of `frame/reduce.rs` `Tracker::on_key_byte`
+(`u8::try_from(end).unwrap_or(u8::MAX)`, C1's key buffer length): `u8::MAX is not listed in EXTERNAL_CONSTS`. The
+inventory scans every product crate's MIR; neither the developer's hoh-agents runs nor the review ran that hoh-client
+target. `u8::MAX` is the only production use of a `u8` constant path. The lead added `u8` to `EXTERNAL_CONSTS` with
+the text of its siblings `i32`, `i64`, `u16`, `u32`, `u64` and `usize` ("primitive integer MIN/MAX boundaries;
+numeric, no text"): a numeric constant cannot carry a UI glyph, and the inventory still refuses every other new
+external prefix. Pre-pr re-run on that commit.
