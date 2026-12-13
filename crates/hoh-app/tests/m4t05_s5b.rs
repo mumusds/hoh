@@ -13,10 +13,9 @@ mod world;
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use world::{R, World};
 
 const FIVE_MIB: usize = 5 * 1024 * 1024;
@@ -51,9 +50,13 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
-fn http_get(port: u16, token: &str, path: &str, extra_headers: &[(&str, &str)]) -> R<HttpResponse> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+async fn http_get(
+    port: u16,
+    token: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> R<HttpResponse> {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\nConnection: close\r\n"
     );
@@ -61,9 +64,9 @@ fn http_get(port: u16, token: &str, path: &str, extra_headers: &[(&str, &str)]) 
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
+    stream.write_all(req.as_bytes()).await?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut raw)).await??;
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -237,13 +240,14 @@ struct Reassembled {
     event_count: usize,
 }
 
-fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Reassembled> {
-    let run_resp = http_get(port, token, &format!("/v1/runs/{run_id}"), &[])?;
+async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Reassembled> {
+    let run_resp = http_get(port, token, &format!("/v1/runs/{run_id}"), &[]).await?;
     assert_eq!(run_resp.status, 200, "GET /v1/runs/{run_id} failed");
     let run_json: Value = serde_json::from_slice(&run_resp.body)?;
-    let watermark = run_json["snapshot_watermark"]
+    let watermark = run_json["watermark"]
         .as_i64()
-        .ok_or("missing snapshot_watermark")?;
+        .or_else(|| run_json["snapshot_watermark"].as_i64())
+        .ok_or("missing watermark")?;
 
     let mut events = Vec::new();
     let mut cursor: Option<String> = None;
@@ -254,7 +258,7 @@ fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Reassemb
                 "/v1/runs/{run_id}/events?after_seq=0&watermark={watermark}&limit=200&cursor={c}"
             ),
         };
-        let resp = http_get(port, token, &path, &[])?;
+        let resp = http_get(port, token, &path, &[]).await?;
         assert_eq!(resp.status, 200, "GET {path} failed");
         let page: Value = serde_json::from_slice(&resp.body)?;
         let items = page["items"]
@@ -326,12 +330,17 @@ fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Reassemb
                     continue;
                 }
                 let range = format!("bytes=0-{}", seg_bytes - 1);
+                let encoded_id = art_id
+                    .replace('%', "%25")
+                    .replace('/', "%2F")
+                    .replace(':', "%3A");
                 let resp = http_get(
                     port,
                     token,
-                    &format!("/v1/artifacts/{art_id}"),
+                    &format!("/v1/artifacts/{encoded_id}"),
                     &[("Range", &range)],
-                )?;
+                )
+                .await?;
                 assert!(
                     resp.status == 206 || resp.status == 200,
                     "GET /v1/artifacts/{art_id} Range {range} returned {}",
@@ -363,11 +372,20 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
         .project()
         .join(format!(".hoh-s5bp-record-{delta_bytes}.json"));
     // Configure developer role to use pi so the first task of a started Run invokes our scripted pi binary.
-    let cfg_path = world.project().join(".hoh/hoh.toml");
-    if let Ok(mut cfg) = std::fs::read_to_string(&cfg_path) {
-        cfg = cfg.replace("agent = \"claude\"", "agent = \"pi\"");
-        std::fs::write(&cfg_path, cfg)?;
-    }
+    world.commit_project(&world::fixture_spec())?;
+    world.init_store().await?;
+    world.seed_spec()?;
+    world.configure(
+        &[
+            ("commander", "codex"),
+            ("cto", "claude"),
+            ("developer", "pi"),
+            ("qa", "pi"),
+            ("reviewer", "claude"),
+            ("researcher", "pi"),
+        ],
+        "",
+    )?;
     install_pi_block_launcher(
         &world,
         &m4_measure,
@@ -376,6 +394,7 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
         "S5BP",
         &record_path,
     )?;
+    world.register()?;
 
     let host = world.start_host().await?;
     let port = host.port;
@@ -385,7 +404,7 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
         let run = world::start_run(&host, &format!("s5bp-{delta_bytes}"), "s5bp message block").await?;
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
-            let resp = http_get(port, &token, &format!("/v1/runs/{run}"), &[])?;
+            let resp = http_get(port, &token, &format!("/v1/runs/{run}"), &[]).await?;
             if resp.status == 200 {
                 let v: Value = serde_json::from_slice(&resp.body)?;
                 let state = v["state"].as_str().unwrap_or("");
@@ -394,7 +413,7 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
                         // Wait briefly for the host to commit message_end.
                         let ev_deadline = Instant::now() + Duration::from_secs(15);
                         while Instant::now() < ev_deadline {
-                            if let Ok(re) = reassemble_public_message(port, &token, &run)
+                            if let Ok(re) = reassemble_public_message(port, &token, &run).await
                                 && re.body.len() == FIVE_MIB
                             {
                                 break;
@@ -406,7 +425,11 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
                 }
             }
             if Instant::now() >= deadline {
-                return Err("timed out waiting for s5bp run to finish".into());
+                let diag = http_get(port, &token, &format!("/v1/runs/{run}"), &[])
+                    .await
+                    .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                    .unwrap_or_default();
+                return Err(format!("timed out waiting for s5bp run to finish: {diag}").into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -417,7 +440,7 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
         assert_eq!(record["delta_bytes"].as_u64(), Some(delta_bytes as u64));
         let expected_sha = record["sha256"].as_str().ok_or("missing sha256")?;
 
-        let reassembled = reassemble_public_message(port, &token, &run)?;
+        let reassembled = reassemble_public_message(port, &token, &run).await?;
         assert_eq!(
             reassembled.body.len(),
             FIVE_MIB,
