@@ -196,11 +196,135 @@ enum Binding {
     RouteReads,
 }
 
+fn contains_ident(text: &str, ident: &str) -> bool {
+    let clean = text.replace("r#", "");
+    clean.match_indices(ident).any(|(at, _)| {
+        let before_ok = !clean[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let after_ok =
+            !clean[at + ident.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        before_ok && after_ok
+    })
+}
+
+fn local_route_fns(source: &str) -> std::collections::BTreeSet<String> {
+    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
+    [
+        source,
+        include_str!("../input_page.rs"),
+        include_str!("../timeline.rs"),
+        include_str!("../evidence_page.rs"),
+        include_str!("../ui_task.rs"),
+        include_str!("../ui_projection.rs"),
+        include_str!("../pages.rs"),
+        include_str!("../ui/baseline.rs"),
+    ]
+    .into_iter()
+    .flat_map(|s| {
+        definitions
+            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
+            .map(|c| c[1].to_owned())
+    })
+    .collect()
+}
+
+fn is_allowed_connection_callee(name: &str, local: &std::collections::BTreeSet<String>) -> bool {
+    matches!(
+        name,
+        "stmt"
+            | "super::query_sql::stmt"
+            | "drop"
+            | "stats.registered_row"
+            | "stats.registered_row_optional"
+            | "stats.read_row"
+            | "stats.read_row_optional"
+            | "super::ui::status_counted"
+            | "super::ui::serving_at"
+            | "super::ui::tail_hidden_counted"
+            | "super::ui_task::ui_task_in"
+            | "super::ui_task::ui_task_in_counted"
+            | "status_counted"
+    ) || (!name.contains([':', '.']) && local.contains(name))
+}
+
+fn matching_delim(text: &str, open_idx: usize, open: char, close: char) -> usize {
+    let mut depth = 0usize;
+    for (offset, ch) in text[open_idx..].char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return open_idx + offset + ch.len_utf8();
+            }
+        }
+    }
+    text.len()
+}
+
+/// Blank allowlisted non-connection calls (registered helpers, local route fns, `.is_autocommit()`,
+/// `.registered(...)`, `.execute_batch(...)`) so checking whether a `let` initializer or outer call
+/// argument carries a connection binding never false-positives on query results like `Ok(local_fn(conn)?)`
+/// while still catching every direct/container/block/destructuring escape (M4T03S5-901).
+fn strip_allowed_non_tx_calls(expr: &str, local: &std::collections::BTreeSet<String>) -> String {
+    let mut current = expr.to_owned();
+    let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
+    let methods = regex::Regex::new(
+        r"[A-Za-z_][A-Za-z0-9_]*\s*\.\s*(is_autocommit|registered|execute_batch)\s*\(",
+    )
+    .unwrap();
+    loop {
+        let mut changed = false;
+        if let Some(m) = methods.find(&current) {
+            let open = current[m.start()..m.end()].rfind('(').unwrap() + m.start();
+            let end = matching_delim(&current, open, '(', ')');
+            current.replace_range(m.start()..end, " _ ");
+            changed = true;
+        } else if let Some((start, end)) = calls.captures_iter(&current).find_map(|c| {
+            let name = &c[1];
+            let m = c.get(0).unwrap();
+            let before_ok = m.start() == 0
+                || !current[..m.start()]
+                    .ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+            if !before_ok {
+                return None;
+            }
+            if is_allowed_connection_callee(name, local) {
+                let open = m.end() - 1;
+                Some((m.start(), matching_delim(&current, open, '(', ')')))
+            } else {
+                None
+            }
+        }) {
+            current.replace_range(start..end, " _ ");
+            changed = true;
+        }
+        if !changed {
+            return current;
+        }
+    }
+}
+
+/// Extract every bound variable identifier from a `let` pattern (including destructuring patterns
+/// like `let (c, _) = ...`, M4T03S5-901).
+fn pattern_idents(pattern: &str) -> Vec<String> {
+    // Drop any trailing `: Type` annotation at top-level.
+    let head = pattern.split(':').next().unwrap_or(pattern);
+    let ident_re = regex::Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\b").unwrap();
+    ident_re
+        .captures_iter(head)
+        .map(|c| c[1].to_owned())
+        .filter(|name| !matches!(name.as_str(), "_" | "mut" | "ref" | "let"))
+        .collect()
+}
+
 /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
-/// alias of a binding (the same kinds). A name bound as both kinds keeps both, and is held to what both allow.
+/// alias (including block, tuple, container, or destructuring initializers, M4T03S5-901). A name bound as both kinds
+/// keeps both, and is held to what both allow.
 fn bindings(
     source: &str,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
+    let code = call_chain::code_only(source);
+    let local = local_route_fns(&code);
     let parameters =
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
             .unwrap();
@@ -212,20 +336,28 @@ fn bindings(
         (&parameters, Binding::Connection),
         (&route, Binding::RouteReads),
     ] {
-        for c in re.captures_iter(source) {
+        for c in re.captures_iter(&code) {
             out.entry(c[1].to_owned()).or_default().insert(kind);
         }
     }
-    let aliases =
-        regex::Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);").unwrap();
+    let aliases = regex::Regex::new(r"\blet\s+([^=;]+?)\s*=\s*([^;]+);").unwrap();
     loop {
         let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
-        for c in aliases.captures_iter(source) {
-            let raw = c[2].split(".unchecked_transaction(").next().unwrap();
-            if c[1] != *"_"
-                && let Some(kinds) = out.get(&connection_expression(raw)).cloned()
-            {
-                out.entry(c[1].to_owned()).or_default().extend(kinds);
+        for c in aliases.captures_iter(&code) {
+            let pat = c[1].trim();
+            let rhs = strip_allowed_non_tx_calls(c[2].trim(), &local);
+            let mut matched_kinds = std::collections::BTreeSet::new();
+            for (existing, kinds) in &out {
+                if contains_ident(&rhs, existing) {
+                    matched_kinds.extend(kinds.iter().copied());
+                }
+            }
+            if !matched_kinds.is_empty() {
+                for name in pattern_idents(pat) {
+                    out.entry(name)
+                        .or_default()
+                        .extend(matched_kinds.iter().copied());
+                }
             }
         }
         if out
@@ -260,9 +392,10 @@ fn allowed_methods(kinds: &std::collections::BTreeSet<Binding>) -> Vec<&'static 
 }
 
 fn forbidden_connection_method(source: &str) -> bool {
-    let connections = bindings(source);
+    let code = call_chain::code_only(source);
+    let connections = bindings(&code);
     let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
-    let source = deref.replace_all(source, "");
+    let source = deref.replace_all(&code, "");
     let methods = regex::Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
     for c in methods.captures_iter(&source) {
         let prefix = source[..c.get(0).unwrap().start()].trim_end();
@@ -298,85 +431,75 @@ fn forbidden_connection_method(source: &str) -> bool {
 }
 
 fn connection_escapes(source: &str) -> bool {
-    use std::collections::BTreeSet;
-    let connections = connection_bindings(source);
-    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
-    let local: BTreeSet<String> = [
-        source,
-        include_str!("../input_page.rs"),
-        include_str!("../timeline.rs"),
-        include_str!("../evidence_page.rs"),
-        include_str!("../ui_task.rs"),
-        include_str!("../ui_projection.rs"),
-        include_str!("../pages.rs"),
-        include_str!("../ui/baseline.rs"),
-    ]
-    .into_iter()
-    .flat_map(|s| {
-        definitions
-            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
-            .map(|c| c[1].to_owned())
-    })
-    .collect();
+    let code = call_chain::code_only(source);
+    let connections = connection_bindings(&code);
+    if connections.is_empty() {
+        return false;
+    }
+    let local = local_route_fns(&code);
+
+    // M4T03S5-901: refuse any non-allowlisted macro invocation carrying a connection binding identifier.
+    let macros = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:]*)\s*!\s*([(\[{])").unwrap();
+    for c in macros.captures_iter(&code) {
+        let open_match = c.get(2).unwrap();
+        let (open, close) = match open_match.as_str() {
+            "(" => ('(', ')'),
+            "[" => ('[', ']'),
+            "{" => ('{', '}'),
+            _ => continue,
+        };
+        let end = matching_delim(&code, open_match.start(), open, close);
+        let body =
+            strip_allowed_non_tx_calls(&code[open_match.end()..end.saturating_sub(1)], &local);
+        if connections.iter().any(|b| contains_ident(&body, b)) {
+            eprintln!("unregistered macro carrying Connection binding: {}!", &c[1]);
+            return true;
+        }
+    }
+
+    // M4T03S5-901: refuse calls through a parenthesised expression (e.g. `(|c| scan(c))(conn)`).
+    let paren_calls = regex::Regex::new(r"\)\s*\(").unwrap();
+    for m in paren_calls.find_iter(&code) {
+        let open = m.end() - 1;
+        let end = matching_delim(&code, open, '(', ')');
+        let args_text = strip_allowed_non_tx_calls(&code[open + 1..end.saturating_sub(1)], &local);
+        if connections.iter().any(|b| contains_ident(&args_text, b)) {
+            eprintln!("unregistered indirect/closure call carrying Connection binding");
+            return true;
+        }
+    }
+
     let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
-    for c in calls.captures_iter(source) {
+    for c in calls.captures_iter(&code) {
         let name = &c[1];
         let begin = c.get(0).unwrap().end();
         let mut nesting = 0;
-        let mut quoted = false;
-        let mut escaped = false;
         let mut start = begin;
         let mut args = Vec::new();
-        for (offset, ch) in source[begin..].char_indices() {
+        for (offset, ch) in code[begin..].char_indices() {
             let at = begin + offset;
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    quoted = false;
-                }
-                continue;
-            }
             match ch {
-                '"' => quoted = true,
                 '(' | '[' | '{' => nesting += 1,
                 ')' if nesting == 0 => {
-                    args.push(source[start..at].trim());
+                    args.push(code[start..at].trim());
                     break;
                 }
                 ')' | ']' | '}' => nesting -= 1,
                 ',' if nesting == 0 => {
-                    args.push(source[start..at].trim());
+                    args.push(code[start..at].trim());
                     start = at + 1;
                 }
                 _ => {}
             }
         }
-        let passes = args
-            .iter()
-            .any(|a| connections.contains(&connection_expression(a)));
+        let passes = args.iter().any(|a| {
+            let cleaned = strip_allowed_non_tx_calls(a, &local);
+            connections.iter().any(|b| contains_ident(&cleaned, b))
+        });
         if !passes {
             continue;
         }
-        let allowed = matches!(
-            name,
-            "stmt"
-                | "super::query_sql::stmt"
-                | "drop"
-                | "stats.registered_row"
-                | "stats.registered_row_optional"
-                | "stats.read_row"
-                | "stats.read_row_optional"
-                | "super::ui::status_counted"
-                | "super::ui::serving_at"
-                | "super::ui::tail_hidden_counted"
-                | "super::ui_task::ui_task_in"
-                | "super::ui_task::ui_task_in_counted"
-                | "status_counted"
-        ) || (!name.contains([':', '.']) && local.contains(name));
-        if !allowed {
+        if !is_allowed_connection_callee(name, &local) {
             eprintln!("unregistered Connection callee {name}, args={args:?}");
             return true;
         }

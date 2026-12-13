@@ -207,6 +207,15 @@ async fn cr044_host_fanout_child() -> R {
     complete?;
     Ok(())
 }
+fn read_child_log(root: &Path, target: usize, mode: &str) -> String {
+    let path = root.join(format!("child-{mode}-{target}.log"));
+    match std::fs::read_to_string(&path) {
+        Ok(content) if !content.trim().is_empty() => content,
+        Ok(_) => format!("<empty child log {}>", path.display()),
+        Err(e) => format!("<could not read child log {}: {e}>", path.display()),
+    }
+}
+
 async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitStatus> {
     let output = std::fs::File::create(root.join(format!("child-{mode}-{target}.log")))?;
     let selected_test = format!(
@@ -232,7 +241,13 @@ async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitSt
     loop {
         if let Some(status) = child.try_wait()? {
             let registered = root.join("owned-process.json");
-            let raw = std::fs::read(&registered).map_err(|e| format!("Host child {selected_test}, pid={pid}, exited {status} without registration {}: {e}", registered.display()))?;
+            let raw = std::fs::read(&registered).map_err(|e| {
+                let log = read_child_log(root, target, mode);
+                format!(
+                    "Host child {selected_test}, pid={pid}, exited {status} without registration {}: {e}\nchild output:\n{log}",
+                    registered.display()
+                )
+            })?;
             let owned: Value = serde_json::from_slice(&raw)?;
             assert_eq!(
                 owned["pid"],
@@ -246,7 +261,11 @@ async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitSt
             assert_eq!(process_start(pid)?, start);
             child.kill()?;
             let _ = child.wait();
-            return Err(format!("owned Host child timed out pid={pid} start={start}").into());
+            let log = read_child_log(root, target, mode);
+            return Err(format!(
+                "owned Host child timed out pid={pid} start={start}\nchild output:\n{log}"
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -272,16 +291,33 @@ print(json.dumps(out))
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
+/// Unix domain socket limit enforced by `Host::start` (`SOCKET_PATH_MAX = 107`, LEAD-LOW-7).
+const HOST_SOCKET_PATH_MAX: usize = 107;
+/// Longest child socket path relative to the fanout test's temporary root (`before-99/.hoh/host.sock`).
+const WORST_CHILD_SOCKET: &str = "before-99/.hoh/host.sock";
+
+/// Create the fanout test's temporary root with a short prefix and check its worst-case `host.sock`
+/// path against `Host::start`'s 107-byte Unix socket limit upfront (LEAD-LOW-7; never relaxes Host).
 fn fanout_tempdir_in(base: &Path) -> R<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .prefix("m4t03-s5-impl3-host-kill-")
-        .tempdir_in(base)?)
+    let dir = tempfile::Builder::new().prefix("cf-").tempdir_in(base)?;
+    let worst = dir.path().join(WORST_CHILD_SOCKET);
+    let len = worst.as_os_str().len();
+    if len > HOST_SOCKET_PATH_MAX {
+        return Err(format!(
+            "fanout temp root {} exceeds the {HOST_SOCKET_PATH_MAX}-byte Host socket path budget ({len} bytes at {}); set a shorter TMPDIR",
+            dir.path().display(),
+            worst.display()
+        )
+        .into());
+    }
+    Ok(dir)
 }
 
 async fn run_child_checked(root: &Path, target: usize, mode: &str, label: &str) -> R {
     let status = child(root, target, mode).await?;
     if !status.success() {
-        return Err(format!("{label}: {status}").into());
+        let log = read_child_log(root, target, mode);
+        return Err(format!("{label}: {status}\nchild output:\n{log}").into());
     }
     Ok(())
 }
@@ -500,7 +536,12 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
         for target in 1..=traces.len() {
             let root = clone(&format!("{mode}-{target}"))?;
             let killed = child(&root, target, mode).await?;
-            assert_eq!(killed.signal(), Some(9), "{mode}/{target}: {killed}");
+            assert_eq!(
+                killed.signal(),
+                Some(9),
+                "{mode}/{target}: {killed}\nchild output:\n{}",
+                read_child_log(&root, target, mode)
+            );
             run_child_checked(&root, 0, "after", &format!("reopen {mode}/{target}")).await?;
             assert_eq!(
                 snapshot(&root.join(".hoh/state.db"))?,

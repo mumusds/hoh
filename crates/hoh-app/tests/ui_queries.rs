@@ -1769,63 +1769,101 @@ async fn m4t03s5_203_artifact_search_cache_key_includes_stat_identity_and_is_inv
     Ok(())
 }
 
-#[tokio::test]
-async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
-    // M4T03S5-205: a blocking open of a FIFO for reading waits until a writer appears, which would pin the
-    // begun-counted search thread and hang the host's shutdown; the file is opened nonblocking and its type checked
-    // on the descriptor (M4LOW4-004).
-    let dir = tempfile::tempdir()?;
-    let host = start_host(dir.path()).await?;
-    let bytes = b"fifo text";
-    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
-    let rel = ".hoh/attempts/m4t03-s5-205/stdout.fifo";
-    std::fs::create_dir_all(dir.path().join(".hoh/attempts/m4t03-s5-205"))?;
-    let fifo = dir.path().join(rel);
-    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
-    assert!(mkfifo.success(), "mkfifo");
-    seed_sql(
-        &dir.path().join(".hoh/state.db"),
-        &format!(
-            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
-             VALUES('art-fifo', '{sha}', '{rel}', {}, 'text/plain');",
-            bytes.len()
-        ),
-    )?;
-    let began = std::time::Instant::now();
-    let reply = match tokio::time::timeout(
-        Duration::from_secs(10),
-        get(&host, "/v1/artifacts/art-fifo/search?query=fifo"),
-    )
-    .await
-    {
-        Ok(reply) => reply?,
-        Err(_) => {
-            // Unfixed behaviour: the search thread is blocked in open(). Release it (a nonblocking writer) so this
-            // process can exit, then fail.
+/// Owner guard for FIFO artifact-search tests (M4LOW4-104): unblocks any armed FIFO path on
+/// error/drop and runs `host.shutdown().await` on EVERY exit path (Ok, Err, or timeout) before
+/// `TempDir` drops, so no `begun`-counted search thread or `Host` outlives the test.
+struct FifoUnblockGuard(Option<std::path::PathBuf>);
+impl FifoUnblockGuard {
+    fn arm(&mut self, fifo: std::path::PathBuf) {
+        self.0 = Some(fifo);
+    }
+    fn unblock(&mut self) {
+        if let Some(fifo) = self.0.take() {
             let _ = rustix::fs::open(
                 &fifo,
                 rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
                 rustix::fs::Mode::empty(),
             );
-            return Err("artifact search opened the FIFO and blocked for 10 s (file type checked after open)".into());
         }
-    };
-    assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "the refusal must not wait on the FIFO"
-    );
-    assert_eq!(
-        reply.status,
-        503,
-        "{}",
-        String::from_utf8_lossy(&reply.body)
-    );
-    let body = reply.json()?;
-    assert_eq!(body["code"], json!("ARTIFACT_UNREADABLE"));
-    assert_eq!(body["details"]["reason"], json!("io"));
-    assert!(!body["retryable"].as_bool().unwrap_or(true));
-    assert!(host.shutdown().await, "no search thread is left blocked");
-    Ok(())
+    }
+}
+impl Drop for FifoUnblockGuard {
+    fn drop(&mut self) {
+        self.unblock();
+    }
+}
+
+async fn with_fifo_host<F>(host: Host, body: F) -> R
+where
+    F: AsyncFnOnce(&Host, &mut FifoUnblockGuard) -> R,
+{
+    let mut unblock = FifoUnblockGuard(None);
+    let outcome = body(&host, &mut unblock).await;
+    match outcome {
+        Ok(()) => {
+            unblock.0 = None;
+            assert!(host.shutdown().await, "no search thread is left blocked");
+            Ok(())
+        }
+        Err(err) => {
+            unblock.unblock();
+            let _ = tokio::time::timeout(Duration::from_secs(2), host.shutdown()).await;
+            Err(err)
+        }
+    }
+}
+
+#[tokio::test]
+async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
+    // M4T03S5-205: a blocking open of a FIFO for reading waits until a writer appears, which would pin the
+    // begun-counted search thread and hang the host's shutdown; the file is opened nonblocking and its type checked
+    // on the descriptor (M4LOW4-004). M4LOW4-104: `with_fifo_host` guarantees host.shutdown() on failure paths too.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let dir_path = dir.path();
+    with_fifo_host(host, async |host, unblock| {
+        let bytes = b"fifo text";
+        let sha = hoh_core::objects::put(dir_path, bytes)?.to_string();
+        let rel = ".hoh/attempts/m4t03-s5-205/stdout.fifo";
+        std::fs::create_dir_all(dir_path.join(".hoh/attempts/m4t03-s5-205"))?;
+        let fifo = dir_path.join(rel);
+        let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(mkfifo.success(), "mkfifo");
+        unblock.arm(fifo);
+        seed_sql(
+            &dir_path.join(".hoh/state.db"),
+            &format!(
+                "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+                 VALUES('art-fifo', '{sha}', '{rel}', {}, 'text/plain');",
+                bytes.len()
+            ),
+        )?;
+        let began = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            get(host, "/v1/artifacts/art-fifo/search?query=fifo"),
+        )
+        .await
+        .map_err(|_| {
+            "artifact search opened the FIFO and blocked for 10 s (file type checked after open)"
+        })??;
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the refusal must not wait on the FIFO"
+        );
+        assert_eq!(
+            reply.status,
+            503,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let body = reply.json()?;
+        assert_eq!(body["code"], json!("ARTIFACT_UNREADABLE"));
+        assert_eq!(body["details"]["reason"], json!("io"));
+        assert!(!body["retryable"].as_bool().unwrap_or(true));
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(debug_assertions)]
@@ -1835,84 +1873,79 @@ async fn m4low4_004_artifact_search_never_blocks_on_a_fifo_renamed_onto_the_path
     // M4LOW4-004: a check on the path before the open leaves a window in which a FIFO can take the file's place;
     // a blocking open would then wait for a writer on the begun-counted search thread. The file is opened
     // nonblocking without following a final symlink, and its type is checked on the open descriptor. The debug seam
-    // renames a FIFO onto the path after every path check, right before the open.
+    // renames a FIFO onto the path after every path check, right before the open. M4LOW4-104: `with_fifo_host`
+    // guarantees host.shutdown() on failure paths too.
     let dir = tempfile::tempdir()?;
     let host = start_host(dir.path()).await?;
-    let bytes = b"needle before the swap";
-    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
-    let sub = dir.path().join(".hoh/attempts/m4low4-004");
-    std::fs::create_dir_all(&sub)?;
-    let rel = ".hoh/attempts/m4low4-004/stdout.txt";
-    let file = dir.path().join(rel);
-    std::fs::write(&file, bytes)?;
-    // An in-root symlink to the file is still searched at its target (the escape check is unchanged).
-    std::os::unix::fs::symlink("stdout.txt", sub.join("stdout.link"))?;
-    seed_sql(
-        &dir.path().join(".hoh/state.db"),
-        &format!(
-            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
-             VALUES('art-swap', '{sha}', '{rel}', {n}, 'text/plain'), \
-             ('art-link', '{sha}', '.hoh/attempts/m4low4-004/stdout.link', {n}, 'text/plain');",
-            n = bytes.len()
-        ),
-    )?;
-    let linked = get(&host, "/v1/artifacts/art-link/search?query=needle").await?;
-    assert_eq!(
-        linked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&linked.body)
-    );
-    assert_eq!(linked.json()?["items"][0]["byte_offset"], json!(0));
-    let fifo = sub.join("swap.fifo");
-    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
-    assert!(mkfifo.success(), "mkfifo");
-    let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (from, done) = (fifo.clone(), swapped.clone());
-    host.debug_before_artifact_search_file_open(move |path| {
-        if std::fs::rename(&from, path).is_ok() {
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    let began = std::time::Instant::now();
-    let reply = match tokio::time::timeout(
-        Duration::from_secs(10),
-        get(&host, "/v1/artifacts/art-swap/search?query=needle"),
-    )
+    let dir_path = dir.path();
+    with_fifo_host(host, async |host, unblock| {
+        let bytes = b"needle before the swap";
+        let sha = hoh_core::objects::put(dir_path, bytes)?.to_string();
+        let sub = dir_path.join(".hoh/attempts/m4low4-004");
+        std::fs::create_dir_all(&sub)?;
+        let rel = ".hoh/attempts/m4low4-004/stdout.txt";
+        let file = dir_path.join(rel);
+        std::fs::write(&file, bytes)?;
+        // An in-root symlink to the file is still searched at its target (the escape check is unchanged).
+        std::os::unix::fs::symlink("stdout.txt", sub.join("stdout.link"))?;
+        seed_sql(
+            &dir_path.join(".hoh/state.db"),
+            &format!(
+                "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+                 VALUES('art-swap', '{sha}', '{rel}', {n}, 'text/plain'), \
+                 ('art-link', '{sha}', '.hoh/attempts/m4low4-004/stdout.link', {n}, 'text/plain');",
+                n = bytes.len()
+            ),
+        )?;
+        let linked = get(host, "/v1/artifacts/art-link/search?query=needle").await?;
+        assert_eq!(
+            linked.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&linked.body)
+        );
+        assert_eq!(linked.json()?["items"][0]["byte_offset"], json!(0));
+        let fifo = sub.join("swap.fifo");
+        let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(mkfifo.success(), "mkfifo");
+        unblock.arm(file);
+        let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (from, done) = (fifo.clone(), swapped.clone());
+        host.debug_before_artifact_search_file_open(move |path| {
+            if std::fs::rename(&from, path).is_ok() {
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let began = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            get(host, "/v1/artifacts/art-swap/search?query=needle"),
+        )
+        .await
+        .map_err(|_| {
+            "artifact search blocked for 10 s opening a FIFO renamed onto the path after its type check"
+        })??;
+        assert!(
+            swapped.load(std::sync::atomic::Ordering::SeqCst),
+            "the seam must have renamed the FIFO onto the path"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the refusal must not wait on the FIFO"
+        );
+        assert_eq!(
+            reply.status,
+            503,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let body = reply.json()?;
+        assert_eq!(body["code"], json!("ARTIFACT_UNREADABLE"));
+        assert_eq!(body["details"]["reason"], json!("io"));
+        assert!(!body["retryable"].as_bool().unwrap_or(true));
+        Ok(())
+    })
     .await
-    {
-        Ok(reply) => reply?,
-        Err(_) => {
-            // Unfixed behaviour: the search thread is blocked opening the FIFO now at the path. Release it (a
-            // nonblocking writer) so this process can exit, then fail.
-            let _ = rustix::fs::open(
-                &file,
-                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
-                rustix::fs::Mode::empty(),
-            );
-            return Err("artifact search blocked for 10 s opening a FIFO renamed onto the path after its type check".into());
-        }
-    };
-    assert!(
-        swapped.load(std::sync::atomic::Ordering::SeqCst),
-        "the seam must have renamed the FIFO onto the path"
-    );
-    assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "the refusal must not wait on the FIFO"
-    );
-    assert_eq!(
-        reply.status,
-        503,
-        "{}",
-        String::from_utf8_lossy(&reply.body)
-    );
-    let body = reply.json()?;
-    assert_eq!(body["code"], json!("ARTIFACT_UNREADABLE"));
-    assert_eq!(body["details"]["reason"], json!("io"));
-    assert!(!body["retryable"].as_bool().unwrap_or(true));
-    assert!(host.shutdown().await, "no search thread is left blocked");
-    Ok(())
 }
 
 #[cfg(debug_assertions)]
@@ -2003,18 +2036,27 @@ async fn m4low4_102_artifact_search_keeps_post_pin_reread_record() -> R {
     let db = dir.path().join(".hoh/state.db");
     // Before the post-pin re-read, record binary text_kind in ui_object_metadata; if search_artifact
     // keeps `now`, run_search observes `now.text_kind == Some("binary")` and returns 422 ARTIFACT_NOT_TEXT.
+    let hook_err = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let hook_err_writer = hook_err.clone();
     host.debug_before_artifact_search_reread(move || {
-        let _ = seed_sql(
+        if let Err(e) = seed_sql(
             &db,
             &format!(
-                "INSERT INTO ui_object_metadata(object_sha256, bytes, text_kind, classified_at) \
+                "INSERT INTO ui_object_metadata(object_sha256, bytes, text_kind, validated_at) \
                  VALUES('{sha}', {}, 'binary', '2026-12-12T00:00:00Z') \
-                 ON CONFLICT(object_sha256) DO UPDATE SET text_kind = 'binary';",
+                 ON CONFLICT(object_sha256) DO UPDATE SET text_kind = 'binary', validated_at = '2026-12-12T00:00:00Z';",
                 bytes.len()
             ),
-        );
+        ) {
+            *hook_err_writer.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+        }
     });
     let reply = get(&host, "/v1/artifacts/art-reread/search?query=needle").await?;
+    let seed_err = hook_err.lock().unwrap_or_else(|p| p.into_inner()).take();
+    assert!(
+        seed_err.is_none(),
+        "M4LOW4-102: post-pin metadata update hook failed: {seed_err:?}"
+    );
     assert_eq!(
         reply.status,
         422,
@@ -2075,6 +2117,25 @@ fn m4low4_104_fifo_tests_shut_down_host_through_an_owner_guard() {
             "M4LOW4-104: {name} must run inside with_fifo_host owner guard so failure/timeout paths shut down Host before TempDir drops"
         );
     }
+}
+
+#[tokio::test]
+async fn m4low4_104_with_fifo_host_shuts_down_host_before_returning_error() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let sock = dir.path().join(".hoh/host.sock");
+    assert!(sock.exists(), "host socket exists while running");
+    let err = with_fifo_host(host, async |_host, _unblock| {
+        Err("simulated FIFO timeout".into())
+    })
+    .await
+    .expect_err("simulated error must propagate");
+    assert!(err.to_string().contains("simulated FIFO timeout"));
+    assert!(
+        !sock.exists(),
+        "M4LOW4-104: with_fifo_host must shut down Host (removing host.sock) before returning Err"
+    );
+    Ok(())
 }
 
 #[cfg(debug_assertions)]

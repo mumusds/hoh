@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -226,7 +226,7 @@ pub(super) async fn search_artifact(
     #[cfg(debug_assertions)]
     debug_before_reread(&shared);
     let lookup_id = artifact_id.clone();
-    match read(&shared, move |r| r.artifact_record(&lookup_id)).await {
+    let record = match read(&shared, move |r| r.artifact_record(&lookup_id)).await {
         Ok(Some(now)) if now.tombstoned => {
             return artifact_error(
                 StatusCode::NOT_FOUND,
@@ -236,7 +236,7 @@ pub(super) async fn search_artifact(
                 json!({"artifact_id": artifact_id, "reason": "collected"}),
             );
         }
-        Ok(Some(_)) => {}
+        Ok(Some(now)) => now,
         Ok(None) => {
             return artifact_error(
                 StatusCode::NOT_FOUND,
@@ -247,7 +247,7 @@ pub(super) async fn search_artifact(
             );
         }
         Err(e) => return store_error(&shared, "", e).await,
-    }
+    };
     #[cfg(debug_assertions)]
     debug_collect(&shared, SearchGcSeam::AfterReread).await;
 
@@ -401,7 +401,7 @@ fn debug_before_reread(shared: &Shared) {
     }
 }
 
-fn resolve_artifact_path(root: &Path, rel: &str) -> Option<PathBuf> {
+fn normal_components(rel: &str) -> Option<Vec<std::ffi::OsString>> {
     if rel.is_empty() {
         return None;
     }
@@ -409,19 +409,45 @@ fn resolve_artifact_path(root: &Path, rel: &str) -> Option<PathBuf> {
     if p.is_absolute() {
         return None;
     }
+    let mut out = Vec::new();
     for comp in p.components() {
         match comp {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg.to_os_string()),
+            Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    Some(root.join(p))
+    (!out.is_empty()).then_some(out)
 }
 
-fn open_nonblocking(path: &Path) -> std::io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        path,
+/// Walk intermediate directory components relative to `root` using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// so no intermediate symlink can escape the project root (M4LOW4-101, matching `artifacts::open` and `objects::open_relative`).
+fn open_parent_nofollow(
+    root: &Path,
+    components: &[std::ffi::OsString],
+) -> std::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let mut dir = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for comp in &components[..components.len() - 1] {
+        dir = openat(
+            &dir,
+            comp,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+    }
+    Ok(dir)
+}
+
+fn openat_nonblocking(dir: &rustix::fd::OwnedFd, name: &std::ffi::OsStr) -> std::io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fd = openat(
+        dir,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
@@ -429,6 +455,17 @@ fn open_nonblocking(path: &Path) -> std::io::Result<File> {
 }
 
 fn map_open_err(err: std::io::Error) -> SearchError {
+    if matches!(
+        rustix::io::Errno::from_io_error(&err),
+        Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+    ) {
+        return SearchError::Unreadable {
+            reason: "io",
+            retryable: false,
+            message: "artifact path contains a disallowed symlink or non-directory component"
+                .to_owned(),
+        };
+    }
     match err.kind() {
         ErrorKind::NotFound => SearchError::NotFound {
             reason: "missing_file",
@@ -454,35 +491,74 @@ fn run_search(
     limit: usize,
     raw_cursor: Option<&str>,
 ) -> Result<SearchPage, SearchError> {
-    let Some(full_path) = resolve_artifact_path(&shared.root, &record.path) else {
+    let Some(components) = normal_components(&record.path) else {
         return Err(SearchError::NotFound {
             reason: "missing_file",
             message: "artifact path is invalid".to_owned(),
         });
     };
+    let mut full_path = shared.root.clone();
+    for c in &components {
+        full_path.push(c);
+    }
 
-    // Refuse symlinks that escape the project root; one inside it is opened at its resolved target.
-    let open_path = match std::fs::symlink_metadata(&full_path) {
-        Ok(smeta) if smeta.file_type().is_symlink() => {
-            let root_canon = std::fs::canonicalize(&shared.root).map_err(map_open_err)?;
-            let target_canon = std::fs::canonicalize(&full_path).map_err(map_open_err)?;
-            if !target_canon.starts_with(&root_canon) {
-                return Err(SearchError::NotFound {
-                    reason: "missing_file",
-                    message: "artifact symlink escapes project root".to_owned(),
-                });
-            }
-            target_canon
+    // M4LOW4-101: walk intermediate directories with `openat(..., O_DIRECTORY | O_NOFOLLOW)` so an
+    // intermediate symlink is refused with ELOOP (retryable=false). A final symlink whose target
+    // stays inside the project root is still resolved and then opened component-wise via openat.
+    let parent = open_parent_nofollow(&shared.root, &components).map_err(map_open_err)?;
+    let Some(last) = components.last() else {
+        return Err(SearchError::NotFound {
+            reason: "missing_file",
+            message: "artifact path is invalid".to_owned(),
+        });
+    };
+    let final_is_symlink = rustix::fs::statat(&parent, last, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Symlink)
+        .unwrap_or(false);
+    let (open_dir, open_name, open_path) = if final_is_symlink {
+        let root_canon = std::fs::canonicalize(&shared.root).map_err(map_open_err)?;
+        let target_canon = std::fs::canonicalize(&full_path).map_err(map_open_err)?;
+        let Ok(rel_target) = target_canon.strip_prefix(&root_canon) else {
+            return Err(SearchError::NotFound {
+                reason: "missing_file",
+                message: "artifact symlink escapes project root".to_owned(),
+            });
+        };
+        let target_comps: Vec<std::ffi::OsString> = rel_target
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(seg) => Some(seg.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        if target_comps.is_empty() {
+            return Err(SearchError::NotFound {
+                reason: "missing_file",
+                message: "artifact symlink target is invalid".to_owned(),
+            });
         }
-        _ => full_path,
+        let target_parent =
+            open_parent_nofollow(&root_canon, &target_comps).map_err(map_open_err)?;
+        let Some(target_last) = target_comps.last().cloned() else {
+            return Err(SearchError::NotFound {
+                reason: "missing_file",
+                message: "artifact symlink target is invalid".to_owned(),
+            });
+        };
+        (target_parent, target_last, target_canon)
+    } else {
+        (parent, last.clone(), full_path)
     };
 
-    // Opened as `GET /v1/artifacts/{id}` and `objects::open_relative` open (M4T03S5-205, M4LOW4-004): nonblocking,
-    // so a FIFO put at the path after the checks above never waits for a writer on this begun-counted thread, and
-    // without following a final symlink put there; the type is checked on the open descriptor.
+    // Opened as `GET /v1/artifacts/{id}` and `objects::open_relative` open (M4T03S5-205, M4LOW4-004,
+    // M4LOW4-101): component-wise openat + nonblocking, so a FIFO put at the path after the checks
+    // never waits for a writer on this begun-counted thread, and without following a final symlink
+    // swapped in before open (ELOOP -> retryable=false); the type is checked on the open descriptor.
     #[cfg(debug_assertions)]
     debug_before_file_open(shared, &open_path);
-    let mut file = open_nonblocking(&open_path).map_err(map_open_err)?;
+    #[cfg(not(debug_assertions))]
+    let _ = open_path;
+    let mut file = openat_nonblocking(&open_dir, &open_name).map_err(map_open_err)?;
     let meta = file.metadata().map_err(map_open_err)?;
     if !meta.is_file() {
         return Err(SearchError::Unreadable {

@@ -725,25 +725,22 @@ fn matches_filters(
         return false;
     }
 
-    // 4. Role / role_epoch / session_id filter with H13 handoff tuple semantics (CR-028 lines 408-410).
+    // 4. Role / role_epoch / session_id filter with shared H13 handoff tuple semantics (CR-028 lines 408-410, M4T03S5-952).
     let has_identity_filter =
         filter.role.is_some() || filter.role_epoch.is_some() || filter.session_id.is_some();
     if has_identity_filter {
-        let matched = match row.kind.as_str() {
-            "handoff.prepared" => match_handoff_prepared(payload, filter),
-            "handoff.delivered"
-            | "handoff.undelivered"
-            | "handoff.superseded"
-            | "session.start" => {
-                let role = payload["role"].as_str().or(row.role.as_deref());
-                let epoch = payload["role_epoch"]
-                    .as_i64()
-                    .filter(|&n| n > 0)
-                    .or(row.role_epoch);
-                let session = payload["session_id"].as_str().or(row.session_id.as_deref());
-                tuple_matches(role, epoch, session, filter)
-            }
-            _ => tuple_matches(
+        let matched = match super::ui::h13_membership(&row.kind, payload) {
+            super::ui::H13Membership::Prepared { from, to } => [from, to]
+                .into_iter()
+                .flatten()
+                .any(|t| tuple_matches(t.role, t.epoch, t.session, filter)),
+            super::ui::H13Membership::Single(t) => tuple_matches(
+                t.role.or(row.role.as_deref()),
+                t.epoch.or(row.role_epoch),
+                t.session.or(row.session_id.as_deref()),
+                filter,
+            ),
+            super::ui::H13Membership::None => tuple_matches(
                 row.role.as_deref(),
                 row.role_epoch,
                 row.session_id.as_deref(),
@@ -774,22 +771,6 @@ fn matches_filters(
     }
 
     true
-}
-
-/// H13: `handoff.prepared` sender tuple `(role, from.role_epoch, from.session_id)` and receiver tuple
-/// `(role, to.role_epoch, to.session_id)`; all active `(role, role_epoch, session_id)` filters must match
-/// on the SAME tuple (never mixing `from.session_id` with `to.role_epoch`).
-fn match_handoff_prepared(payload: &Value, filter: &TimelineFilter) -> bool {
-    let role = payload["role"].as_str();
-    let check_side = |side: &Value| -> bool {
-        if !side.is_object() {
-            return false;
-        }
-        let epoch = side["role_epoch"].as_i64().filter(|&n| n > 0);
-        let session = side["session_id"].as_str().filter(|s| !s.is_empty());
-        tuple_matches(role, epoch, session, filter)
-    };
-    check_side(&payload["from"]) || check_side(&payload["to"])
 }
 
 fn tuple_matches(

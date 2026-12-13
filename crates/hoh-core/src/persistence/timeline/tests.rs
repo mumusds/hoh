@@ -1432,3 +1432,86 @@ fn m4t03s5_952_timeline_and_ui_share_one_h13_extractor() {
         "M4T03S5-952: timeline.rs must not re-parse handoff from/to payload tuples directly"
     );
 }
+
+#[test]
+fn m4t03s5_952_shared_h13_extractor_keeps_write_seek_columns_superset_of_read_residual() -> R {
+    let conn = seeded_db()?;
+    let shapes = [
+        (
+            "prep-both",
+            "handoff.prepared",
+            json!({"role":"developer","from":{"role_epoch":1,"session_id":"s-from"},"to":{"role_epoch":2,"session_id":"s-to"}}),
+        ),
+        (
+            "prep-null-from",
+            "handoff.prepared",
+            json!({"role":"developer","from":null,"to":{"role_epoch":3,"session_id":"s-to2"}}),
+        ),
+        (
+            "prep-bad-epoch",
+            "handoff.prepared",
+            json!({"role":"developer","from":{"role_epoch":0,"session_id":""},"to":{"role_epoch":4,"session_id":"s-to3"}}),
+        ),
+        (
+            "delivered-raw",
+            "handoff.delivered",
+            json!({"role":"developer","role_epoch":5,"session_id":"s-deliv"}),
+        ),
+        (
+            "session-start",
+            "session.start",
+            json!({"role":"qa","role_epoch":6,"session_id":"s-start"}),
+        ),
+    ];
+    for (id, kind, payload) in &shapes {
+        insert_indexed(&conn, id, Some("r1"), kind, payload)?;
+    }
+    // Every (session_id, role_epoch) tuple returned by h13_membership must be found by the timeline route.
+    for (id, kind, payload) in &shapes {
+        let membership = super::super::ui::h13_membership(kind, payload);
+        let tuples: Vec<_> = match membership {
+            super::super::ui::H13Membership::Prepared { from, to } => {
+                [from, to].into_iter().flatten().collect()
+            }
+            super::super::ui::H13Membership::Single(t) => vec![t],
+            super::super::ui::H13Membership::None => Vec::new(),
+        };
+        for t in tuples {
+            if let Some(sess) = t.session {
+                let page = query(
+                    &conn,
+                    "run_timeline",
+                    &TimelineFilter {
+                        run_id: Some("r1".into()),
+                        session_id: Some(sess.into()),
+                        limit: 50,
+                        ..TimelineFilter::default()
+                    },
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                assert!(
+                    page.items.iter().any(|b| b.kind == *kind),
+                    "M4T03S5-952: {id} session={sess} missing from timeline"
+                );
+            }
+            if let Some(ep) = t.epoch {
+                let page = query(
+                    &conn,
+                    "run_timeline",
+                    &TimelineFilter {
+                        run_id: Some("r1".into()),
+                        role_epoch: Some(ep),
+                        limit: 50,
+                        ..TimelineFilter::default()
+                    },
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                assert!(
+                    page.items.iter().any(|b| b.kind == *kind),
+                    "M4T03S5-952: {id} epoch={ep} missing from timeline"
+                );
+            }
+        }
+    }
+    Ok(())
+}
