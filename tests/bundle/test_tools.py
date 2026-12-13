@@ -2798,6 +2798,17 @@ class ProcessLifecycle(unittest.TestCase):
                 if stat.exists():self.assertEqual(stat.read_bytes().rsplit(b')',1)[1].split()[0],b'Z','grandchild still running')
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)
+    def test_flake58_exists_then_read_races_the_reap(self):
+        # FLAKE-58: exists() then read_bytes() on /proc/<pid>/stat. A reap between them raises ProcessLookupError
+        # (ESRCH). Gone was already a pass when exists() was false. This stat says it exists and the read raises.
+        class Gone:
+            def exists(self):return True
+            def read_bytes(self):raise ProcessLookupError(3,'No such process')
+        stat=Gone();deadline=time.monotonic()+2
+        while stat.exists() and time.monotonic()<deadline:
+            if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':break
+            time.sleep(.02)
+        if stat.exists():self.assertEqual(stat.read_bytes().rsplit(b')',1)[1].split()[0],b'Z','grandchild still running')
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')

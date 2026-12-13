@@ -146,6 +146,24 @@ class Facility(unittest.TestCase):
         fac=locks.check_facility(self.ls,deadline=time.monotonic()+5)
         self.assertEqual((fac['registration'],fac['registry']['lock']),('new','registry'))
         self.assertLess(fac['registry']['waited_s'],5)
+    def test_flake57_registry_wait_is_the_caller_clock(self):
+        # FLAKE-57: locks.py:133 inspect_facility runs before locks.py:164 stamps requested_mono, so a deadline
+        # the caller already chose can record waited_s under that budget (0.299 was observed against >= 0.3).
+        # The sleep is that missing time, injected before the registry clock starts. The old assertion reads waited_s.
+        from unittest import mock
+        fd=os.open(self.ls.registry,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd)
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        real=locks.inspect_facility
+        def slow(ls):
+            time.sleep(0.25)
+            return real(ls)
+        start=time.monotonic();deadline=start+0.3
+        with mock.patch.object(locks,'inspect_facility',slow):
+            with self.assertRaises(locks.RegistryBusy) as c:
+                locks.check_facility(self.ls,deadline=deadline)
+        self.assertLess(time.monotonic()-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
+        rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
+        self.assertGreaterEqual(rec['waited_s'],0.3)
 
 class Admission(unittest.TestCase):
     """Slot first, then the D4 lock, both within one wait budget (C1); a busy pair is MEASUREMENT_BUSY."""
@@ -459,6 +477,24 @@ def unit_state(unit):
     r=subprocess.run(['systemctl','--user','show',unit,'-p','ActiveState','--value'],capture_output=True,text=True)
     return r.stdout.strip()
 
+def _delay_work_scope_write(seconds):
+    """A wrapper launch that sleeps inside proc.write_json only when the record contains work_scope.
+
+    wrapper.py binds the name with `from proc import write_json` at import, so the patch is installed first.
+    The handoff (wrapper.py:452) has no work_scope; the write after gate.release (wrapper.py:538, then :542) does.
+    The sleep is that window: the workload's ready file is already visible and wrapper.json is still the handoff."""
+    code=('import runpy,sys,time\n'
+          f'sys.path.insert(0,{str(PKG)!r})\n'
+          'import proc\n'
+          '_real=proc.write_json\n'
+          'def _slow(path,data):\n'
+          f'    if isinstance(data,dict) and "work_scope" in data:time.sleep({float(seconds)!r})\n'
+          '    return _real(path,data)\n'
+          'proc.write_json=_slow\n'
+          f'sys.argv=[{str(PKG)!r},*sys.argv[1:]]\n'
+          f'runpy.run_path({str(PKG)!r},run_name="__main__")\n')
+    return [sys.executable,'-c',code]
+
 @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
                      'needs a systemd user manager (CI provides one: then this never skips)')
 class Exclusive(unittest.TestCase):
@@ -466,8 +502,8 @@ class Exclusive(unittest.TestCase):
     def setUp(self):
         self.dir=tmpdir(self);self.locks=self.dir/'locks';self.ls=locks.LockSet.fixture(self.locks);locks.fixture_init(self.ls)
         self.out=self.dir/'out'
-    def wrap(self,*cmd,extra=(),timeout=120,wait=True,log=None,env=None):
-        argv=CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),*extra,'--',*cmd]
+    def wrap(self,*cmd,extra=(),timeout=120,wait=True,log=None,env=None,launch=None):
+        argv=(list(launch) if launch is not None else CLI)+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),*extra,'--',*cmd]
         if not wait:
             sink=subprocess.DEVNULL
             if log is not None:
@@ -545,6 +581,35 @@ class Exclusive(unittest.TestCase):
         rows={r['role']:r for r in cleanup['steps']['processes']}
         self.assertIn('SIGTERM',rows['setsid-descendant']['signals']);self.assertEqual(rows['workload']['result'],'ended')
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+
+    def _flake34_scope(self,exec_id):
+        for name in (f'hoh-m4-work-{exec_id}.scope',f'hoh-m4-guardian-{exec_id}.service'):
+            self.addCleanup(lambda name=name:subprocess.run(['systemctl','--user','stop',name],capture_output=True,text=True,timeout=20))
+
+    def test_flake34_kill_before_the_work_scope_write(self):
+        # FLAKE-34, the killed-wrapper read. wrapper.py:538 releases the workload, wrapper.py:542 then writes
+        # work_scope; the handoff at wrapper.py:452 has none. The old test SIGKILLs on the ready file and reads at once.
+        ready=self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}';self._flake34_scope(exec_id)
+        p=self.wrap('bash','-c',f'echo ok > {ready}; sleep 600',extra=['--exec-id',exec_id,'--scope-max-s','30'],
+                    wait=False,launch=_delay_work_scope_write(3))
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(ready,p=p)
+        os.kill(p.pid,signal.SIGKILL);p.wait()
+        rec=self.record();self.assertEqual([r['lock'] for r in rec['admission']],['slot','measure'])
+        self.assertIn('identity',rec['guardian']);self.assertTrue(rec['work_scope']['cgroup']);self.assertNotIn('exit',rec)
+
+    def test_flake34_read_before_the_work_scope_write(self):
+        # FLAKE-34, the both-died read (the equality on unit and runtime_max_s). Same window: ready and the guardian
+        # manifest exist before wrapper.py:542, and the old test reads wrapper.json immediately.
+        ready=self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}';self._flake34_scope(exec_id)
+        p=self.wrap(sys.executable,'-c',f'open("{ready}","w").write("ok")\nimport time;time.sleep(600)\n',
+                    extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False,launch=_delay_work_scope_write(3))
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(ready,p=p);self.ready_files(self.out/'guardian/manifest.json',p=p)
+        man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
+        scope=next(x for x in man['scopes'] if x['role']=='work')
+        self.assertEqual(scope['name'],f'hoh-m4-work-{exec_id}.scope')
+        rec=self.record();self.assertEqual((rec['work_scope']['unit'],rec['work_scope']['runtime_max_s']),(scope['name'],4))
 
     def test_a_phase_leader_that_leaves_its_scope_populated_is_not_pass(self):
         # M4T03R1-002: the leader exits 0 while a setsid descendant still occupies the phase scope.
