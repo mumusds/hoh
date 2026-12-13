@@ -91,7 +91,7 @@ pub fn guard_of(
     family_id: &str,
     raw: &[u8],
 ) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
-    use hoh_agents::compat::public::{keys::Finding, reviewed_keys};
+    use hoh_agents::compat::public::reviewed_keys;
     let table = reviewed_keys(family_id)
         .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
     let family = Family::of(family_id).ok_or_else(|| format!("no family {family_id}"))?;
@@ -102,18 +102,21 @@ pub fn guard_of(
             continue;
         };
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
-            let findings = table.check(&v);
-            let verdict = if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
-                Guard::Unreviewed
-            } else if findings.is_empty() {
-                Guard::Clean
-            } else {
-                Guard::Unprojected
-            };
-            out.insert(offset, verdict);
+            out.insert(offset, verdict(&table.check(&v)));
         }
     }
     Ok(out)
+}
+/// The [`Guard`] of the reviewed keys' findings on one frame value.
+fn verdict(findings: &[hoh_agents::compat::public::keys::Finding]) -> Guard {
+    use hoh_agents::compat::public::keys::Finding;
+    if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
+        Guard::Unreviewed
+    } else if findings.is_empty() {
+        Guard::Clean
+    } else {
+        Guard::Unprojected
+    }
 }
 
 /// DC-S2C-FRAMES (ADR-045): the frames of a native log of `family` as the PRODUCT's frame reader yields them, each with
@@ -241,6 +244,9 @@ impl Frame {
 pub struct Log {
     pub family: Family,
     pub frames: Vec<Frame>,
+    /// DC-T05-TOOLSTREAM BR-12: the B' blocks of the parts the table was built with ([`Log::with_parts`]); none in
+    /// [`Log::new`]'s table, which judges every part by the rules below alone.
+    pub reread: super::reread::Blocks,
 }
 
 fn tag(v: &Value) -> Option<&str> {
@@ -291,18 +297,33 @@ fn item(id: &str, key: String, kind: &'static str, text: String, end: bool, inde
 }
 
 impl Log {
-    /// BR-12 (slice D red): the table of `raw` judged together with the attempt's parts on its native stream. Until
-    /// the B' branch lands it is [`Log::new`]'s table.
-    pub fn with_parts(family: Family, raw: &[u8], _parts: &[&Part]) -> Self {
-        Self::new(family, raw)
+    /// DC-T05-TOOLSTREAM BR-12: [`Log::new`]'s table of `raw` judged together with `parts`, the attempt's parts on its
+    /// native stream. Under the holding family every B' part among them (BR-12.3: [`super::reread::Blocks`]) is
+    /// located, ended and carried only by its block's verdict (BR-12.4), never by the rules of [`Log::new`]; every other
+    /// part is judged exactly as [`Log::new`] judges it (BR-12.2).
+    pub fn with_parts(family: Family, raw: &[u8], parts: &[&Part]) -> Self {
+        let mut log = Self::new(family, raw);
+        log.reread = super::reread::Blocks::of(&log, raw, parts);
+        log
     }
-    /// BR-12.5 (slice D red): [`guard_of`] of this table's frames. Until the B' branch lands it is [`guard_of`].
+    /// [`guard_of`] as the product's guard judges this table's frames (BR-12.5): the frame of a B' block that passed
+    /// BR-12.4 by its substituted value (the member replaced by an empty string, BR-3, BR-4.8), as the product judges a
+    /// granted frame; every other frame as [`guard_of`] judges it.
     pub fn guard_of(
         &self,
         family_id: &str,
         raw: &[u8],
     ) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
-        guard_of(family_id, raw)
+        let mut out = guard_of(family_id, raw)?;
+        let mut substituted = self.reread.substituted().peekable();
+        if substituted.peek().is_some() {
+            let table = hoh_agents::compat::public::reviewed_keys(family_id)
+                .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
+            for (offset, value) in substituted {
+                out.insert(offset, verdict(&table.check(value)));
+            }
+        }
+        Ok(out)
     }
 
     /// The table of every frame of `raw` the product's reader gives ([`frames`]), each at its received offset: the
@@ -357,6 +378,7 @@ impl Log {
         Self {
             family,
             frames: mapped_frames,
+            reread: Default::default(),
         }
     }
     /// The last frame the normaliser judged (fed as JSON): the one the product flushes held text on at the stream's
@@ -415,6 +437,10 @@ impl Log {
         Vec::new()
     }
     pub fn identity_holds(&self, p: &Part) -> bool {
+        // BR-12.5: a B' part is located only by its block's verdict.
+        if let Some(block) = self.reread.verdict(p) {
+            return block.is_ok();
+        }
         if p.received_offset.is_none() {
             return p.kind == "public.gap";
         }
@@ -789,6 +815,10 @@ impl Log {
         })
     }
     pub fn ended(&self, p: &Part) -> bool {
+        // BR-12.5: a B' part ends with its block's verified completion.
+        if let Some(block) = self.reread.verdict(p) {
+            return block.is_ok();
+        }
         if !self.identity_holds(p) {
             return false;
         }
@@ -814,6 +844,10 @@ impl Log {
             })
     }
     pub fn carries_text(&self, p: &Part, text: &str) -> bool {
+        // BR-12.5: a B' part carries a text only when its block passed and the text lies in its verified text.
+        if let Some(block) = self.reread.verdict(p) {
+            return block.is_ok_and(|block| block.carries(p, text));
+        }
         let own = self.located(p);
         own.iter().any(|source| {
             if p.kind != "public.message" {

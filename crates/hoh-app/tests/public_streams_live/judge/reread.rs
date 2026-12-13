@@ -3,8 +3,143 @@
 //! native stream judged under `codex-app-server-v2` (BR-12.3). Its block is verified here, against the raw frame the
 //! product's reader located, by the judge's own checks (BR-12.4); nothing here runs the product's re-read code.
 
+use super::Part;
+use super::native::{self, Family, Log};
 use hoh_agents::frame::Frame as Read;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The judge's own copies of BR-6.2's line and part caps and of the product's line rule (public_stream.rs
+/// `SECRET_KEYWORDS`, `push_marker`), from which it computes a block's expected parts (BR-12.4 item 5). Slice C2b
+/// exposes the product's constants; D7 then pins these to them.
+const LINE_CAP: usize = 262_144;
+const PART_CAP: usize = 262_144;
+const KEYWORDS: [&str; 10] = [
+    "authorization:",
+    "bearer ",
+    "api_key",
+    "api-key",
+    "apikey",
+    "password",
+    "access_token",
+    "secret",
+    "private_key",
+    "token=",
+];
+const REDACTED: &str = "[redacted]";
+
+/// The gap reasons of a B' block (BR-10, BR-6.8): a withheld line, and the two terminal gaps of a failure.
+const LINE_WITHHELD: &str = "native_tool_output_line_withheld";
+const MISMATCH: &str = "native_tool_output_mismatch";
+const UNFINISHED: &str = "native_tool_output_unfinished";
+const TOOL_END: &str = "public.tool_completed";
+const GAP: &str = "public.gap";
+
+/// BR-12.3: the item id of a part that may be a B' part by its own fields, an ordinal >= 1 on `item/completed/{id}`
+/// (whether it is one is the reader's frame at its received offset, under the grant).
+pub fn candidate(p: &Part) -> Option<&str> {
+    p.native_item_id
+        .strip_prefix("item/completed/")
+        .filter(|_| p.part >= 1)
+}
+
+/// BR-1's acceptance condition on the provenance the product's reader gives a reduced frame: exactly one reduction,
+/// the watched member, each of its three keys once on the path.
+fn accepted(frame: &Read) -> bool {
+    matches!(frame, Read::Reduced { provenance: Some(p), .. }
+        if p.reductions == 1 && p.watched.is_some() && p.watched_keys == [1, 1, 1])
+}
+
+/// The B' blocks of one raw log judged under the holding family, with BR-12.4's verdict on each.
+#[derive(Debug, Default)]
+pub struct Blocks {
+    /// The received offsets of the frames the product's reader reduced with accepted provenance.
+    accepted: BTreeSet<u64>,
+    /// Each block (native stream, received offset, item id) a B' part names, and its verdict.
+    verdicts: BTreeMap<(String, u64, String), Result<Verified, String>>,
+}
+
+/// A block that passed BR-12.4.
+#[derive(Debug)]
+pub struct Verified {
+    shape: Shape,
+    /// Each part's verified text by its ordinal: a body's expected redacted text, a gap's or the empty end's "".
+    texts: BTreeMap<u64, String>,
+    /// The frame's reduced value with the member replaced by an empty string: what the product's guard judges for a
+    /// granted frame (BR-3, BR-4.8).
+    substituted: Value,
+}
+
+/// The BR-6.8 shape a verified block has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Success { withheld: bool },
+    Failure,
+}
+
+impl Verified {
+    /// BR-12.5: a marker in a B' part is carried only when it lies in that part's verified text.
+    pub fn carries(&self, p: &Part, marker: &str) -> bool {
+        self.texts.get(&p.part).is_some_and(|t| t.contains(marker))
+    }
+    /// BR-12.5 (AC-027-06): a B' part reads its file only from a success with no withheld entry.
+    pub fn reads_file(&self) -> bool {
+        self.shape == Shape::Success { withheld: false }
+    }
+}
+
+impl Blocks {
+    /// The B' blocks among `parts` (the parts of `log`'s raw log `raw`, one native stream) and their verdicts; none when
+    /// `log` is not the holding family's table.
+    pub fn of(log: &Log, raw: &[u8], parts: &[&Part]) -> Self {
+        if log.family != Family::CodexHeld || !parts.iter().any(|p| candidate(p).is_some()) {
+            return Self::default();
+        }
+        let frames = native::frames(Family::CodexHeld, raw);
+        let accepted: BTreeSet<u64> = frames
+            .iter()
+            .filter(|(_, frame)| accepted(frame))
+            .map(|(at, _)| *at)
+            .collect();
+        let mut verdicts = BTreeMap::new();
+        for p in parts {
+            let (Some(id), Some(at)) = (candidate(p), p.received_offset) else {
+                continue;
+            };
+            let key = (p.native_stream.clone(), at, id.to_owned());
+            if accepted.contains(&at) && !verdicts.contains_key(&key) {
+                let verdict = verify(log, raw, &frames, parts, &key);
+                verdicts.insert(key, verdict);
+            }
+        }
+        Self { accepted, verdicts }
+    }
+
+    /// BR-12.3: the verdict of `p`'s block when `p` is a B' part of this log; `None` for every other part, which the
+    /// existing rules judge (BR-12.2).
+    pub fn verdict(&self, p: &Part) -> Option<Result<&Verified, &str>> {
+        let id = candidate(p)?;
+        let at = p.received_offset.filter(|at| self.accepted.contains(at))?;
+        Some(
+            match self
+                .verdicts
+                .get(&(p.native_stream.clone(), at, id.to_owned()))
+            {
+                Some(Ok(block)) => Ok(block),
+                Some(Err(why)) => Err(why.as_str()),
+                None => Err("its block was not judged with the attempt's parts"),
+            },
+        )
+    }
+
+    /// The frames whose B' block passed BR-12.4, each with its substituted value.
+    pub fn substituted(&self) -> impl Iterator<Item = (u64, &Value)> {
+        self.verdicts
+            .iter()
+            .filter_map(|((_, at, _), v)| v.as_ref().ok().map(|b| (*at, &b.substituted)))
+    }
+}
 
 /// BR-12.4 item 1: the raw frame the product's reader reduced, found by the reader's own `frame_start` and `original`
 /// (never by a splitter of the judge's, ADR-045 DC-S2C-FRAMES): the `original.length` bytes at `frame_start`, when they
@@ -30,6 +165,489 @@ pub fn raw_frame<'r>(raw: &'r [u8], frame: &Read) -> Option<&'r [u8]> {
 /// Lowercase hex, as the reader writes `original.sha256` and the reducer the marker's `sha256`.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// BR-12.4 items 2-4: the judge's own strict parse. Every object of the JSON text `line`, at any depth (arrays
+/// included), has pairwise distinct keys as serde decodes them (escapes resolved); a text that is no JSON is not unique.
+pub fn unique_keys(line: &[u8]) -> bool {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Strict;
+    impl<'de> DeserializeSeed<'de> for Strict {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Strict {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON whose objects have distinct keys")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Strict)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut keys = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(A::Error::custom("duplicate key"));
+                }
+                map.next_value_seed(Strict)?;
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(line);
+    Strict.deserialize(&mut de).and_then(|()| de.end()).is_ok()
+}
+
+/// The JSON value of a frame the reader gave whole (a line, or a reduced line).
+fn value_of(frame: &Read) -> Option<(&[u8], Value)> {
+    let (Read::Line(line) | Read::Reduced { line, .. }) = frame else {
+        return None;
+    };
+    serde_json::from_slice(line)
+        .ok()
+        .map(|v| (line.as_slice(), v))
+}
+
+/// BR-12.4 for the block `(stream, at, id)` of `parts` (one native stream's) over `raw`, whose frames are the product
+/// reader's (`frames`, [`native::frames`]) and whose table is `log` ([`Log::new`]).
+fn verify(
+    log: &Log,
+    raw: &[u8],
+    frames: &[(u64, Read)],
+    parts: &[&Part],
+    (stream, at, id): &(String, u64, String),
+) -> Result<Verified, String> {
+    let at = *at;
+    let frame = frames
+        .iter()
+        .find(|(offset, _)| *offset == at)
+        .map(|(_, frame)| frame)
+        .ok_or("the reader gives no frame at its offset")?;
+    let Read::Reduced {
+        line: reduced,
+        provenance: Some(provenance),
+        ..
+    } = frame
+    else {
+        return Err("its frame is no reduced frame".into());
+    };
+    // 1. The raw frame, by the reader's boundaries; its content checked here.
+    let bytes = raw_frame(raw, frame).ok_or(
+        "item 1: the bytes at the reader's frame_start do not hash to its original or end without LF",
+    )?;
+    // 2. The member, from the judge's own strict parse of the raw frame.
+    if !unique_keys(bytes) {
+        return Err("item 2: the raw frame is no JSON with distinct keys".into());
+    }
+    let completion: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("item 2: the raw frame: {e}"))?;
+    let item = &completion["params"]["item"];
+    if completion["method"] != "item/completed"
+        || item["type"] != "commandExecution"
+        || item["id"] != id.as_str()
+    {
+        return Err(format!(
+            "item 2: the raw frame is no commandExecution completion of {id}"
+        ));
+    }
+    let output = item["aggregatedOutput"]
+        .as_str()
+        .ok_or("item 2: the raw member is no string")?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&Sha256::digest(output.as_bytes()));
+    let mut substituted: Value =
+        serde_json::from_slice(reduced).map_err(|e| format!("item 2: the reduced line: {e}"))?;
+    let member = provenance
+        .watched
+        .as_ref()
+        .ok_or("item 2: no watched member")?;
+    let marker = substituted["params"]["item"]["aggregatedOutput"]
+        .as_object()
+        .ok_or("item 2: the reduced member is no marker")?;
+    let marked = marker.len() == 4
+        && marker.get("truncated") == Some(&Value::Bool(true))
+        && marker.get("prefix").is_some_and(Value::is_string)
+        && marker.get("original_bytes").and_then(Value::as_u64) == Some(output.len() as u64)
+        && marker.get("sha256").and_then(Value::as_str) == Some(hex(&digest).as_str());
+    if !marked || member.length != output.len() as u64 || member.sha256 != digest {
+        return Err(
+            "item 2: the raw member's length or sha256 is not the marker's and the reducer's"
+                .into(),
+        );
+    }
+    substituted["params"]["item"]["aggregatedOutput"] = Value::String(String::new());
+    // 3. The routing: the attempt's one Thread and one TurnStart success response.
+    let (thread, turn) = scope(frames)?;
+    if completion["params"]["threadId"] != thread || completion["params"]["turnId"] != turn {
+        return Err(
+            "item 3: the completion's threadId or turnId is not the unique responses'".into(),
+        );
+    }
+    // 4. The real start, and its public part.
+    let start = real_start(log, frames, parts, stream, at, id, &thread, &turn)?;
+    // 6. No reduced gap at the frame.
+    if parts.iter().any(|p| {
+        p.native_stream == *stream
+            && p.received_offset == Some(at)
+            && p.kind == GAP
+            && p.activity.as_deref() == Some(native::REDUCED)
+    }) {
+        return Err("item 6: the frame has a native_frame_reduced gap".into());
+    }
+    // 5. The parts: exactly one BR-6.8 shape of the member's entries.
+    let completed = format!("item/completed/{id}");
+    let block: Vec<&Part> = parts
+        .iter()
+        .copied()
+        .filter(|p| p.native_stream == *stream && p.received_offset == Some(at))
+        .filter(|p| p.native_item_id == completed || p.block_id == start.block_id)
+        .collect();
+    let (shape, texts) = shape_of(
+        &block,
+        &plan(output),
+        output.len() as u64,
+        start,
+        &completed,
+    )?;
+    Ok(Verified {
+        shape,
+        texts,
+        substituted,
+    })
+}
+
+/// BR-12.4 item 3: the thread and turn ids of the raw log's exactly one response frame carrying `result.thread.id` and
+/// exactly one carrying `result.turn.id`: each strict-unique, a success response (an `id`, no `method`, no `error`),
+/// with distinct response ids.
+fn scope(frames: &[(u64, Read)]) -> Result<(Value, Value), String> {
+    let carrying = |path: &str| -> Vec<(&[u8], Value)> {
+        frames
+            .iter()
+            .filter_map(|(_, frame)| value_of(frame))
+            .filter(|(_, v)| v.pointer(path).is_some())
+            .collect()
+    };
+    let response = |what: &str, path: &str| -> Result<Value, String> {
+        let [(line, v)] = carrying(path).try_into().map_err(|found: Vec<_>| {
+            format!(
+                "item 3: {} response frames carry {what}, not exactly one",
+                found.len()
+            )
+        })?;
+        let id = &v["id"];
+        if !unique_keys(line)
+            || !(id.is_string() || id.is_number())
+            || v.get("method").is_some()
+            || v.get("error").is_some()
+            || !v.pointer(path).is_some_and(Value::is_string)
+        {
+            return Err(format!(
+                "item 3: the response carrying {what} is no strict-unique success response"
+            ));
+        }
+        Ok(v)
+    };
+    let thread = response("result.thread.id", "/result/thread/id")?;
+    let turn = response("result.turn.id", "/result/turn/id")?;
+    if thread["id"] == turn["id"] {
+        return Err("item 3: the Thread and TurnStart responses share their id".into());
+    }
+    Ok((
+        thread["result"]["thread"]["id"].clone(),
+        turn["result"]["turn"]["id"].clone(),
+    ))
+}
+
+/// BR-12.4 item 4: the public `tool_started` part of the only `item/started` of `id` in the raw log, an earlier,
+/// strict-unique `commandExecution` start of the same thread and turn, located by the existing identity rule, stream
+/// `input`, on the block `tool/{id}`.
+#[allow(clippy::too_many_arguments)]
+fn real_start<'p>(
+    log: &Log,
+    frames: &[(u64, Read)],
+    parts: &[&'p Part],
+    stream: &str,
+    at: u64,
+    id: &str,
+    thread: &Value,
+    turn: &Value,
+) -> Result<&'p Part, String> {
+    let starts: Vec<(u64, &Read, Value)> = frames
+        .iter()
+        .filter_map(|(offset, frame)| value_of(frame).map(|(_, v)| (*offset, frame, v)))
+        .filter(|(_, _, v)| v["method"] == "item/started" && v["params"]["item"]["id"] == id)
+        .collect();
+    let [(offset, frame, v)] = starts.as_slice() else {
+        return Err(format!(
+            "item 4: {} item/started frames of {id}, not exactly one",
+            starts.len()
+        ));
+    };
+    let Read::Line(line) = frame else {
+        return Err("item 4: the start is no whole line".into());
+    };
+    if *offset >= at
+        || !unique_keys(line)
+        || v["params"]["item"]["type"] != "commandExecution"
+        || v["params"]["threadId"] != *thread
+        || v["params"]["turnId"] != *turn
+    {
+        return Err(format!(
+            "item 4: the start of {id} is no earlier strict-unique commandExecution start of the turn"
+        ));
+    }
+    let started = format!("item/started/{id}");
+    let public: Vec<&'p Part> = parts
+        .iter()
+        .copied()
+        .filter(|p| p.native_stream == stream && p.received_offset == Some(*offset))
+        .filter(|p| p.kind == "public.tool_started" && p.native_item_id == started)
+        .collect();
+    let [start] = public.as_slice() else {
+        return Err(format!(
+            "item 4: {} tool_started parts at the start, not exactly one",
+            public.len()
+        ));
+    };
+    let start = *start;
+    let block = super::persisted_block(&start.attempt_id, stream, &format!("tool/{id}"));
+    if !log.identity_holds(start) || start.stream != "input" || start.block_id != block {
+        return Err(
+            "item 4: the start's part is not located, not on stream input or not on its block"
+                .into(),
+        );
+    }
+    Ok(start)
+}
+
+/// One planned entry of the member (BR-6.3 step 5): a body with its expected public text, or a withheld line.
+#[derive(Debug)]
+enum Entry {
+    Body { len: u64, text: String },
+    Withheld { len: u64 },
+}
+
+impl Entry {
+    /// The decoded member bytes it names (BR-6.7's unit).
+    fn len(&self) -> u64 {
+        match self {
+            Entry::Body { len, .. } | Entry::Withheld { len } => *len,
+        }
+    }
+}
+
+/// BR-6.3 step 5 with the judge's caps: whole lines (LF included) of at most L into bodies of at most P decoded bytes,
+/// a longer line withheld whole; each body's public text by the line rule.
+fn plan(output: &str) -> Vec<Entry> {
+    fn close(body: &mut String, entries: &mut Vec<Entry>) {
+        if !body.is_empty() {
+            entries.push(Entry::Body {
+                len: body.len() as u64,
+                text: redact(body),
+            });
+            body.clear();
+        }
+    }
+    let mut entries = Vec::new();
+    let mut body = String::new();
+    for line in output.split_inclusive('\n') {
+        if line.len() > LINE_CAP {
+            close(&mut body, &mut entries);
+            entries.push(Entry::Withheld {
+                len: line.len() as u64,
+            });
+        } else {
+            if body.len() + line.len() > PART_CAP {
+                close(&mut body, &mut entries);
+            }
+            body.push_str(line);
+        }
+    }
+    close(&mut body, &mut entries);
+    entries
+}
+
+/// The product's line rule, the judge's copy: a line holding a keyword (ASCII case-insensitive) is replaced whole by
+/// the marker, its LF kept.
+fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let low = line.to_ascii_lowercase();
+        if KEYWORDS.iter().any(|k| low.contains(k)) {
+            out.push_str(REDACTED);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// One expected part of a shape.
+#[derive(Debug)]
+struct Want {
+    kind: &'static str,
+    part: u64,
+    first_offset: u64,
+    text: String,
+    complete: bool,
+    /// A gap's reason (its `activity`).
+    reason: Option<&'static str>,
+    withheld: Option<u64>,
+}
+
+impl Want {
+    fn body(part: u64, first_offset: u64, text: &str, complete: bool) -> Self {
+        Want {
+            kind: TOOL_END,
+            part,
+            first_offset,
+            text: text.to_owned(),
+            complete,
+            reason: None,
+            withheld: None,
+        }
+    }
+    fn gap(part: u64, first_offset: u64, reason: &'static str, withheld: u64) -> Self {
+        Want {
+            kind: GAP,
+            part,
+            first_offset,
+            text: String::new(),
+            complete: false,
+            reason: Some(reason),
+            withheld: Some(withheld),
+        }
+    }
+    fn holds(&self, p: &Part) -> bool {
+        p.kind == self.kind
+            && p.part == self.part
+            && p.first_offset == self.first_offset
+            && p.text == self.text
+            && p.complete == self.complete
+            && p.withheld_bytes == self.withheld
+            && (self.kind != GAP || p.activity.as_deref() == self.reason)
+    }
+}
+
+/// BR-6.8's success shape of `entries`: every entry in order (ordinals from 1, public offsets from 0), the last body
+/// complete iff no entry is withheld, and an empty end when no body was published.
+fn success(entries: &[Entry]) -> Vec<Want> {
+    let withheld = entries.iter().any(|e| matches!(e, Entry::Withheld { .. }));
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    for (k, entry) in entries.iter().enumerate() {
+        let part = k as u64 + 1;
+        match entry {
+            Entry::Body { text, .. } => {
+                let last = k + 1 == entries.len();
+                out.push(Want::body(part, offset, text, last && !withheld));
+                offset += text.len() as u64;
+            }
+            Entry::Withheld { len } => out.push(Want::gap(part, offset, LINE_WITHHELD, *len)),
+        }
+    }
+    if !entries.iter().any(|e| matches!(e, Entry::Body { .. })) {
+        out.push(Want::body(entries.len() as u64 + 1, offset, "", false));
+    }
+    out
+}
+
+/// BR-12.4 item 5: `block` (in persisted order, its seq increasing) is exactly one BR-6.8 shape of `entries` of a member
+/// of `member` decoded bytes: the success shape, or a failure (entries 1..k-1 as in success, at most one consumed
+/// ordinal skipped, one terminal gap naming every decoded byte no published entry names, then an empty incomplete end
+/// iff no body was published). Every part is on the start's block and attempt, stream `output`, `item/completed/{id}`.
+fn shape_of(
+    block: &[&Part],
+    entries: &[Entry],
+    member: u64,
+    start: &Part,
+    completed: &str,
+) -> Result<(Shape, BTreeMap<u64, String>), String> {
+    if let Some(p) = block.iter().find(|p| {
+        p.native_item_id != completed
+            || p.block_id != start.block_id
+            || p.attempt_id != start.attempt_id
+            || p.stream != "output"
+    }) {
+        return Err(format!(
+            "item 5: part {} ({}) is not of the block's item, block, attempt and output stream",
+            p.seq, p.native_item_id
+        ));
+    }
+    if !block.windows(2).all(|w| w[0].seq < w[1].seq) {
+        return Err("item 5: the block's parts are not in persisted order".into());
+    }
+    let texts = |wants: &[Want]| -> BTreeMap<u64, String> {
+        wants.iter().map(|w| (w.part, w.text.clone())).collect()
+    };
+    let all = success(entries);
+    if block.len() == all.len() && all.iter().zip(block).all(|(w, p)| w.holds(p)) {
+        let withheld = entries.iter().any(|e| matches!(e, Entry::Withheld { .. }));
+        return Ok((Shape::Success { withheld }, texts(&all)));
+    }
+    let terminal = |p: &Part| {
+        p.kind == GAP && matches!(p.activity.as_deref(), Some(MISMATCH) | Some(UNFINISHED))
+    };
+    let failure = || -> Option<Vec<Want>> {
+        let k = block.iter().position(|p| terminal(p))?;
+        if k >= entries.len() {
+            return None;
+        }
+        let mut wants: Vec<Want> = all.into_iter().take(k).collect();
+        let offset = wants
+            .iter()
+            .filter(|w| w.kind == TOOL_END)
+            .map(|w| w.text.len() as u64)
+            .sum();
+        let named: u64 = entries[..k].iter().map(Entry::len).sum();
+        let reason = if block[k].activity.as_deref() == Some(MISMATCH) {
+            MISMATCH
+        } else {
+            UNFINISHED
+        };
+        let ordinal = block[k].part;
+        if ordinal != k as u64 + 1 && ordinal != k as u64 + 2 {
+            return None;
+        }
+        wants.push(Want::gap(ordinal, offset, reason, member - named));
+        if !entries[..k].iter().any(|e| matches!(e, Entry::Body { .. })) {
+            wants.push(Want::body(ordinal + 1, offset, "", false));
+        }
+        Some(wants)
+    };
+    match failure() {
+        Some(wants)
+            if block.len() == wants.len() && wants.iter().zip(block).all(|(w, p)| w.holds(p)) =>
+        {
+            Ok((Shape::Failure, texts(&wants)))
+        }
+        _ => Err("item 5: the block's parts are no BR-6.8 shape of the member".into()),
+    }
 }
 
 #[cfg(test)]
