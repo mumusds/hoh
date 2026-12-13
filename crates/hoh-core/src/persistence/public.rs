@@ -69,7 +69,7 @@ fn identity(tx: &Transaction<'_>, attempt: &str) -> Result<Option<Identity>, Per
     }))
 }
 
-const GAP_KIND: crate::kinds::ProducedEventKind = PublicKind::Gap.produced_kind();
+static GAP_KIND: crate::kinds::ProducedEventKind = PublicKind::Gap.produced_kind();
 
 /// The one builder of a `public.gap` event (DC-M4T09c), whatever left the hole: a native stream left unfinished, a
 /// dropped body, an interrupted attempt, or output lost by process end or a lost drain. Every gap carries the
