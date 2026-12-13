@@ -1491,4 +1491,130 @@ mod tests {
         );
         assert_eq!(mismatch.cost.missing[0].reason, "identity_mismatch");
     }
+
+    /// The activity window is 256 rows (`activity_projection::WINDOW`). A caller that passes this
+    /// many facts for one binding is passing a full window, which is that module's `covered` flag.
+    const FULL_WINDOW: i64 = 256;
+
+    /// Latest `FULL_WINDOW` `tool_completed` rows of block B: tool A's start, and B's start, are
+    /// outside the window the projection would pass in.
+    fn full_window_of_b_completions() -> Vec<FactInput> {
+        (1..=FULL_WINDOW)
+            .map(|seq| tool(seq, "public.tool_completed", "tool/B", "tb"))
+            .collect()
+    }
+
+    /// REQ-014 / BR-11. Kills reporting idle whenever a tool end set `closed`. A full window with
+    /// no attempt boundary has not proved the close: an older tool start may lie outside it.
+    /// The projection variant of this name drives the same history through real SQL.
+    #[test]
+    fn test_014_04_a_parallel_tool_outside_a_full_window_is_not_idle() {
+        let window = full_window_of_b_completions();
+        let running = project(&[binding("developer", 1)], &[attempt("RUNNING")], &window);
+        let dev = row(&running, "developer");
+        assert_eq!(
+            (dev.state.as_deref(), dev.reason.as_deref()),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "full window, no attempt boundary, attempt running with a pid: {dev:?}"
+        );
+        let commander_window: Vec<FactInput> = (1..=FULL_WINDOW)
+            .map(|seq| {
+                fact(
+                    seq,
+                    "public.tool_completed",
+                    json!({"role": "commander", "role_epoch": 1, "block_id": "tool/B"}),
+                    "tb",
+                )
+            })
+            .collect();
+        let commander = project(&[binding("commander", 1)], &[], &commander_window);
+        let lead = row(&commander, "commander");
+        assert_eq!(
+            lead.state.as_deref(),
+            Some(MONITORING),
+            "full window, no boundary, Commander with no in-flight attempt: {lead:?}"
+        );
+        let none = project(&[binding("developer", 1)], &[], &window);
+        let dev = row(&none, "developer");
+        assert!(
+            dev.state.is_none(),
+            "full window, no boundary, no running attempt: {dev:?}"
+        );
+    }
+
+    /// REQ-014 / BR-11. Green guard. Kills "never idle on a full window" and "a boundary inside
+    /// the window is ignored": (a) a window that is not full still goes idle when B is done;
+    /// (b) a full window that holds `attempt.moved` RUNNING, then a tool start and its completion,
+    /// still goes idle.
+    #[test]
+    fn test_014_04_full_window_with_a_boundary_or_a_partial_window_still_reports_idle() {
+        let partial = project(
+            &[binding("developer", 1)],
+            &[attempt("RUNNING")],
+            &[
+                tool(1, "public.tool_started", "tool/B", "t1"),
+                tool(2, "public.tool_completed", "tool/B", "t2"),
+            ],
+        );
+        let dev = row(&partial, "developer");
+        assert_eq!(
+            dev.state.as_deref(),
+            Some(IDLE),
+            "window not full, B done: {dev:?}"
+        );
+        assert!(dev.reason.is_none(), "{dev:?}");
+
+        let mut facts = Vec::with_capacity(FULL_WINDOW as usize);
+        for seq in 1..=FULL_WINDOW - 3 {
+            facts.push(fact(
+                seq,
+                "public.message",
+                json!({"role": "developer", "role_epoch": 1, "speaker": "assistant", "text": "m"}),
+                "tm",
+            ));
+        }
+        facts.push(moved(FULL_WINDOW - 2, "RUNNING", "tr"));
+        facts.push(tool(FULL_WINDOW - 1, "public.tool_started", "tool/B", "ts"));
+        facts.push(tool(FULL_WINDOW, "public.tool_completed", "tool/B", "te"));
+        assert_eq!(facts.len(), FULL_WINDOW as usize, "the window is full");
+        let full = project(&[binding("developer", 1)], &[attempt("RUNNING")], &facts);
+        let dev = row(&full, "developer");
+        assert_eq!(
+            dev.state.as_deref(),
+            Some(IDLE),
+            "full window holding attempt.moved RUNNING, then the tool's start and completion: {dev:?}"
+        );
+        assert!(dev.reason.is_none(), "{dev:?}");
+        assert_eq!(dev.last_activity_at, "te");
+    }
+
+    /// REQ-014 / BR-11. Green guard. Kills each end part toggling the block back open: ten
+    /// `tool_completed` rows after X's start leave X closed (idle when X is alone; an even toggle
+    /// would leave it running), and parallel tool Y stays running.
+    #[test]
+    fn test_014_04_many_end_parts_of_one_tool_close_it_once() {
+        let mut only_x = vec![tool(1, "public.tool_started", "tool/X", "t0")];
+        for n in 0..10 {
+            only_x.push(tool(2 + n, "public.tool_completed", "tool/X", "tx"));
+        }
+        let closed = project(&[binding("developer", 1)], &[], &only_x);
+        assert_eq!(
+            row(&closed, "developer").state.as_deref(),
+            Some(IDLE),
+            "ten end parts of X close it once: {closed:?}"
+        );
+        let mut both = vec![
+            tool(1, "public.tool_started", "tool/X", "t0"),
+            tool(2, "public.tool_started", "tool/Y", "t1"),
+        ];
+        for n in 0..10 {
+            both.push(tool(3 + n, "public.tool_completed", "tool/X", "tx"));
+        }
+        let running = project(&[binding("developer", 1)], &[], &both);
+        assert_eq!(
+            row(&running, "developer").state.as_deref(),
+            Some(TOOL_RUNNING),
+            "parallel tool Y stays running: {running:?}"
+        );
+    }
 }
