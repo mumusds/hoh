@@ -1135,8 +1135,9 @@ fn test_016_04_f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text() 
 /// in the workspace and in the Run picker, R's input row (its rejection reason wider than every frame) and R's factual
 /// status rows. Each cut row ends in the ellipsis of its look (`...` in ascii, `…` in auto, so the check is not
 /// vacuous) and loses its tail. The status rows never cut a field: the branch, wider than every frame, is left out
-/// and named on the Status page, and the rows end in `<ellipsis> 状态页` where that hint fits (it does not at 120,
-/// where the rows are full: `render_factual_lines` adds it only when it fits), so they must never draw the branch,
+/// and named on the Status page, and the rows end in `<ellipsis> 状态页` where that hint is drawn
+/// (`render_factual_lines` puts it at the end of the last row when it fits there, else on a row of its own while the
+/// row budget has one and that row fits the width, else nowhere: T08S2-R-200), so they must never draw the branch,
 /// must end in the hint where they draw it, and must draw it at some width in each look. Widths by the committed
 /// table, one grapheme at a time.
 #[test]
