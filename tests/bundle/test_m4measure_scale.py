@@ -5,6 +5,7 @@ by position in that statement's golden register entry. Check the original file's
 backfill.json projects the two clone records, the phase clocks, the scale record's control Runs and the manifest
 readback. Execution identities and file refs are created afresh.
 """
+import ast
 import hashlib
 import json
 import os
@@ -133,25 +134,40 @@ class T10S4Backfill(unittest.TestCase):
         self.original = (self.ev / self.SCALE).read_bytes()
         self.scale_stat = (self.ev / self.SCALE).stat()
 
-    def run_phase(self, elapsed=None):
+    def drive_phase(self, elapsed, *, timeout=False, residue=False):
         limit = self.facts['phase']['limit_seconds']
-        elapsed = self.facts['phase']['elapsed_seconds'] if elapsed is None else elapsed
         limits = dict.fromkeys(phases.PHASES, limit)
         gate = mock.Mock(cgroup='/component')
         gate.release.side_effect = self.finish
+        clock = SimpleNamespace(monotonic=mock.Mock(return_value=0))
+        state = mock.Mock(return_value='populated' if residue else 'empty')
 
         def wait_end(child, deadline):
-            return 0, deadline - limit + elapsed, False
+            clock.monotonic.return_value = deadline - limit + elapsed
+            return None if timeout else 0, clock.monotonic(), timeout
+
+        def kill(cgroup, ident):
+            state.return_value = 'empty'
+            return 'killed'
 
         with (mock.patch.object(phases.client, 'from_env', return_value={'ok': True}),
               mock.patch.object(phases.lifecycle, 'Scoped', return_value=gate),
               mock.patch.object(phases.lifecycle, 'bounded', return_value=limit),
               mock.patch.object(phases.lifecycle, 'cgroup_id', return_value=(1, 2)),
-              mock.patch.object(phases.lifecycle, 'cgroup_state', return_value='empty'),
+              mock.patch.object(phases.lifecycle, 'cgroup_state', state),
+              mock.patch.object(phases.lifecycle, 'cgroup_kill', side_effect=kill),
+              mock.patch.object(phases.lifecycle, 'send', return_value='signalled'),
+              mock.patch.object(phases.signal, 'signal'),
+              mock.patch.object(phases, 'time', clock),
+              mock.patch.object(phases, 'settle', return_value=('populated', elapsed, False)),
               mock.patch.object(os, 'pidfd_open', side_effect=lambda pid: os.open(os.devnull, os.O_RDONLY)),
               mock.patch.object(phases, 'wait_end', side_effect=wait_end)):
             rc = phases.run_phase('backfill', ['component'], None, limits, self.messages.append)
-        phase = collect.read_bound(self.ev, self.ev / self.PHASE)
+        return rc, collect.read_bound(self.ev, self.ev / self.PHASE)
+
+    def run_phase(self, elapsed=None):
+        elapsed = self.facts['phase']['elapsed_seconds'] if elapsed is None else elapsed
+        rc, phase = self.drive_phase(elapsed)
         self.assertEqual((rc, phase['status'], phase['elapsed_seconds']), (0, 'PASS', elapsed))
         return phase
 
@@ -169,6 +185,69 @@ class T10S4Backfill(unittest.TestCase):
         self.assertEqual(got, scale_judge.backfill_clause(phase, self.facts['clones'], self.facts['readback'],
                                                           self.facts['control_runs']))
 
+    def published_clause(self):
+        path = self.ev / self.LATE
+        self.assertTrue(path.is_file(), f'{self.LATE} missing after publication')
+        record = collect.read_bound(self.ev, path)
+        self.assertEqual(record['sources'][self.PHASE], collect.sha256_file(self.ev / self.PHASE))
+        return record['clause']
+
+    def test_timeout_judges_the_published_phase(self):
+        limit = self.facts['phase']['limit_seconds']
+        rc, phase = self.drive_phase(limit + 1, timeout=True)
+        self.assertEqual((rc, phase['status'], phase['reason'], phase['elapsed_seconds']),
+                         (1, 'FAIL', 'PHASE_TIMEOUT', limit + 1))
+        self.assertIn('stopped', phase)
+        got = self.published_clause()
+        self.assertEqual((got['status'], got['reason'], got['elapsed_s'], got['bound_s']),
+                         ('FAIL', 'BACKFILL_ELAPSED', limit + 1, limit))
+        # The timeout is also published before stopping the scope. Keep that observation independently verifiable.
+        snapshot = 'm4/scale/backfill-timeout-phase.json'
+        first = collect.read_bound(self.ev, self.ev / snapshot)
+        self.assertNotIn('stopped', first)
+        self.assertEqual((first['reason'], first['elapsed_seconds']), ('PHASE_TIMEOUT', limit + 1))
+        before = collect.read_bound(self.ev, self.ev / 'm4/scale/backfill-timeout-clause.json')
+        self.assertEqual(before['sources'][snapshot], collect.sha256_file(self.ev / snapshot))
+        self.assertEqual(before['clause'], got)
+
+    def test_residue_judges_the_published_phase(self):
+        elapsed = self.facts['phase']['elapsed_seconds']
+        rc, phase = self.drive_phase(elapsed, residue=True)
+        self.assertEqual((rc, phase['status'], phase['reason'], phase['elapsed_seconds']),
+                         (1, 'FAIL', 'PHASE_RESIDUE', elapsed))
+        # The S1 facts satisfy clause (2). This cannot undo the phase failure (Q11).
+        got = self.published_clause()
+        self.assertEqual((got['status'], got['elapsed_s']), ('PASS', elapsed))
+
+    def test_refused_phase_judges_missing_sources(self):
+        with (mock.patch.object(phases.lifecycle, 'bounded', return_value=1),
+              mock.patch.object(phases.client, 'from_env', return_value={'ok': False, 'error': 'refused'})):
+            rc = phases.run_phase('backfill', ['component'], None, dict.fromkeys(phases.PHASES, 1), self.messages.append)
+        phase = collect.read_bound(self.ev, self.ev / self.PHASE)
+        self.assertEqual((rc, phase['status'], phase['reason']), (1, 'FAIL', 'PHASE_REFUSED'))
+        self.assertEqual(self.published_clause(), dict(self.MISSING, path=self.SCALE))
+
+    def test_not_executed_judges_missing_sources(self):
+        rc = phases.not_executed('backfill', 'PHASE_TIMEOUT_EARLIER', 'release_build')
+        phase = collect.read_bound(self.ev, self.ev / self.PHASE)
+        self.assertEqual((rc, phase['status'], phase['reason'], phase['cause_phase']),
+                         (0, 'not_executed', 'PHASE_TIMEOUT_EARLIER', 'release_build'))
+        self.assertEqual(self.published_clause(), dict(self.MISSING, path=self.SCALE))
+
+    def test_phase_record_has_one_publisher(self):
+        tree = ast.parse((PKG / 'phases.py').read_text())
+        writers = {'bound_json', 'write_json', 'write_text', 'write_bytes', 'write', 'dump', 'open'}
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        writes = [node for node in calls if getattr(node.func, 'attr', getattr(node.func, 'id', None)) in writers]
+        self.assertEqual(len(writes), 1, f'phase write sites: {[node.lineno for node in writes]}')
+        publisher = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_publish_phase')
+        self.assertIn(writes[0], ast.walk(publisher))
+        self.assertEqual(ast.unparse(writes[0].func), 'collect.bound_json')
+        judges = [node for node in calls if getattr(node.func, 'attr', None) == 'finish_backfill']
+        self.assertEqual(len(judges), 1)
+        self.assertIn(judges[0], ast.walk(publisher))
+        self.assertLess(writes[0].lineno, judges[0].lineno)
+
     def test_missing_phase_is_still_not_run(self):
         self.finish()
         scale_probe.finish_backfill(self.ev)
@@ -177,7 +256,7 @@ class T10S4Backfill(unittest.TestCase):
     def test_every_source_is_bound_and_phase_changes_are_visible(self):
         self.run_phase()
         sources = self.late()['sources']
-        required = {self.PHASE, self.SCALE, 'm4/fixture.json', 'm4/fixture/manifest.json',
+        required = {'.m4-run.json', self.PHASE, self.SCALE, 'm4/fixture.json', 'm4/fixture/manifest.json',
                     'm4/backfill/backfill-normal.json', 'm4/backfill/backfill-kill.json'}
         self.assertLessEqual(required, set(sources))
         for path, digest in sources.items():
