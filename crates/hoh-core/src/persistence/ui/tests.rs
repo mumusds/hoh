@@ -1929,3 +1929,40 @@ fn low20_r104_damaged_derived_close_seq_with_authoritative_close_rebuilds() -> R
     );
     Ok(())
 }
+
+#[test]
+fn low20_r206_iteration_1_closed_iteration_2_missing_close_takes_804_path() -> R {
+    let mut conn = db()?;
+    conn.execute_batch(
+        "INSERT INTO iterations VALUES('round-1','r',1);\
+         INSERT INTO iterations VALUES('round-2','r',2);",
+    )?;
+    append(&conn, "task.started", json!({"task_id": "p"}))?;
+    append(&conn, "iteration.completed", json!({"iteration": 1}))?;
+    let prev = status(&conn)?;
+    assert!(prev.index_ready);
+    assert!(missing_boundary(&conn, prev.generation)?.is_some());
+    assert!(!has_holes(&conn, prev.generation, prev.indexed_through)?);
+
+    // Iteration 1 has an authoritative close, iteration 2 does not: backfill must take the
+    // M4T03S5-804 path (no rebuild, invalidate + ui_missing_close diagnostic for iteration 2).
+    let after = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(
+        !after.index_ready,
+        "LOW20-R-206: missing authoritative close for iteration 2 must not stay ready"
+    );
+    assert_eq!(
+        after.generation, prev.generation,
+        "LOW20-R-206: must take 804 path without rebuilding a new generation"
+    );
+    let diag: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='ui_missing_close' AND json_extract(payload_json,'$.iteration')=2",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        diag, 1,
+        "LOW20-R-206: must emit one ui_missing_close diagnostic for iteration 2"
+    );
+    Ok(())
+}

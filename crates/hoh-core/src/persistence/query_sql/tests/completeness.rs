@@ -535,23 +535,31 @@ fn low20_r100_r101_guard_detects_match_cond_let_closure_field_rename_uppercase_a
         "LOW20-R-100 canary: input_page::query_in_tx match-tuple escape to super::user_version must be rejected"
     );
 
-    // Reviewer live mutant canary 2 (LOW20-R-101): insert_live running an extra pragma through
-    // a capitalised `let Alias = conn;` alias.
-    let insert_live_mutant = include_str!("../../ui.rs").replacen(
-        "if active.index_ready {",
-        "if active.index_ready {\n        let Alias = conn;\n        let _ver: i64 = Alias.pragma_query_value(None, \"user_version\", |r| r.get(0)).map_err(sqlite_error)?;",
-        1,
-    );
-    let live_slice = insert_live_mutant
-        .split("fn insert_live(")
-        .nth(1)
-        .expect("insert_live")
-        .split("pub(super) fn index_event(")
-        .next()
-        .expect("index_event");
+    // Reviewer live mutant canary 2 (LOW20-R-101, fixed per LOW20-R-204): anchor inside
+    // insert_live, assert the unmutated slice gives false first, then assert the capitalised
+    // `let Alias = conn;` pragma_query_value mutant is rejected.
+    let ui_src = include_str!("../../ui.rs");
+    let pristine_live_slice = insert_live_slice(ui_src);
     assert!(
-        unregistered(&format!("fn insert_live({live_slice}")),
+        !forbidden_connection_method(&pristine_live_slice),
+        "LOW20-R-204: unmutated insert_live slice must not be flagged by forbidden_connection_method"
+    );
+    assert!(
+        cr046_501_live_path_raw_sql(ui_src).is_empty(),
+        "LOW20-R-204: unmutated ui.rs must not be flagged by cr046_501_live_path_raw_sql"
+    );
+    let insert_live_mutant = inject_in_insert_live(
+        ui_src,
+        "\n        let Alias = conn;\n        let _ver: i64 = Alias.pragma_query_value(None, \"user_version\", |r| r.get(0)).map_err(sqlite_error)?;",
+    );
+    let mutated_live_slice = insert_live_slice(&insert_live_mutant);
+    assert!(
+        forbidden_connection_method(&mutated_live_slice),
         "LOW20-R-101 canary: insert_live capitalised `let Alias = conn` pragma_query_value must be rejected"
+    );
+    assert!(
+        !cr046_501_live_path_raw_sql(&insert_live_mutant).is_empty(),
+        "LOW20-R-101 canary: cr046_501_live_path_raw_sql must reject insert_live mutant"
     );
 
     // Narrowing preserved: typed `&dyn RouteReads` and unrelated call results are not flagged.
@@ -622,22 +630,363 @@ fn has_holes_outside_backfill(ui_source: &str) -> bool {
     false
 }
 
+fn insert_live_slice(ui_src: &str) -> String {
+    let start = ui_src
+        .find("fn insert_live(")
+        .expect("insert_live in ui.rs");
+    let end = ui_src
+        .find("pub(super) fn index_event(")
+        .expect("index_event in ui.rs");
+    assert!(start < end, "insert_live must precede index_event");
+    ui_src[start..end].to_owned()
+}
+
+fn inject_in_insert_live(ui_src: &str, injection: &str) -> String {
+    let start = ui_src
+        .find("fn insert_live(")
+        .expect("insert_live in ui.rs");
+    let end = ui_src
+        .find("pub(super) fn index_event(")
+        .expect("index_event in ui.rs");
+    let anchor = "    // A building generation is never a live target, even while it is the newest generation.\n    let active = status_counted(conn, &mut super::pages::QueryStats::default())?;\n    if active.index_ready {";
+    let at = ui_src
+        .find(anchor)
+        .expect("insert_live active.index_ready anchor");
+    assert!(
+        (start..end).contains(&at),
+        "LOW20-R-204: canary anchor must be inside insert_live (start={start}, end={end}, at={at})"
+    );
+    let mut out = String::with_capacity(ui_src.len() + injection.len());
+    out.push_str(&ui_src[..at + anchor.len()]);
+    out.push_str(injection);
+    out.push_str(&ui_src[at + anchor.len()..]);
+    out
+}
+
+#[test]
+fn low20_r200_r201_guard_probe_table_and_canaries() {
+    // DC-LOW20-GUARD G1 + G2: every round-1 escape sample (21), every round-2 sample (n1..n14),
+    // the 5 clean samples, and an unknown literal prefix sample (fail closed).
+    // (name, source, expected_caught)
+    let table: &[(&str, &str, bool)] = &[
+        // Round-1 (21 escape samples)
+        (
+            "r1_tuple_nested",
+            "fn tuple_nested(conn: &Connection, ok: bool) { let ((a,b),_) = ((0,conn),1); external::scan(b); }",
+            true,
+        ),
+        (
+            "r1_tuple_projection",
+            "fn tuple_projection(conn: &Connection, ok: bool) { let p = (conn, 0); let c = p.0; external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_captured_closure",
+            "fn captured_closure(conn: &Connection, ok: bool) { let scan = || external::scan(conn); scan(); }",
+            true,
+        ),
+        (
+            "r1_closure_return",
+            "fn closure_return(conn: &Connection, ok: bool) { let pick = || conn; let c = pick(); external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_field_projection",
+            "fn field_projection(conn: &Connection, ok: bool) { let w = Holder { db: conn }; external::scan(w.db); }",
+            true,
+        ),
+        (
+            "r1_field_rename",
+            "fn field_rename(conn: &Connection, ok: bool) { let w = Holder { db: conn }; let Holder { db: c } = w; external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_method_chain",
+            "fn method_chain(conn: &Connection, ok: bool) { let c = [conn].first().copied().unwrap(); external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_method_tx",
+            "fn method_tx(conn: &Connection, ok: bool) { let tx = conn.unchecked_transaction().unwrap(); external::scan(&tx); }",
+            true,
+        ),
+        (
+            "r1_shadow_alias",
+            "fn shadow_alias(conn: &Connection, ok: bool) { let c = 1; let c = &*conn; external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_if_let_ctor",
+            "fn if_let_ctor(conn: &Connection, ok: bool) { if let Some(c) = Some(conn) { external::scan(c); } }",
+            true,
+        ),
+        (
+            "r1_if_let_slice",
+            "fn if_let_slice(conn: &Connection, ok: bool) { if let Some(c) = [conn].first().copied() { external::scan(c); } }",
+            true,
+        ),
+        (
+            "r1_if_let_pair",
+            "fn if_let_pair(conn: &Connection, ok: bool) { if let (true,c) = (ok,conn) { external::scan(c); } }",
+            true,
+        ),
+        (
+            "r1_match_bare",
+            "fn match_bare(conn: &Connection, ok: bool) { match conn { c => external::scan(c) } }",
+            true,
+        ),
+        (
+            "r1_match_pair",
+            "fn match_pair(conn: &Connection, ok: bool) { match (conn, ok) { (c,true) => external::scan(c), _=>{} } }",
+            true,
+        ),
+        (
+            "r1_match_parentheses",
+            "fn match_parentheses(conn: &Connection, ok: bool) { match (conn) { c => external::scan(c) } }",
+            true,
+        ),
+        (
+            "r1_reborrow",
+            "fn reborrow(conn: &Connection, ok: bool) { let c = &&(&*conn); external::scan(&**c); }",
+            true,
+        ),
+        (
+            "r1_macro_nested",
+            "fn macro_nested(conn: &Connection, ok: bool) { let alias = conn; escaped!{pass(&*alias)}; }",
+            true,
+        ),
+        (
+            "r1_keyword_return",
+            "fn keyword_return(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { return (db); } external::scan(pick(conn)); }",
+            true,
+        ),
+        (
+            "r1_uppercase_let",
+            "fn uppercase_let(conn: &Connection, ok: bool) { let Alias = conn; external::scan(Alias); }",
+            true,
+        ),
+        (
+            "r1_local_alias",
+            "fn local_alias(conn: &Connection, ok: bool) { fn pick(db:&Connection)->&Connection { db } let c = pick(conn); external::scan(c); }",
+            true,
+        ),
+        (
+            "r1_nested_block",
+            "fn nested_block(conn: &Connection, ok: bool) { let outer = {let inner = &*conn; inner}; external::scan(outer); }",
+            true,
+        ),
+        // Round-2 (n1..n14): n1..n5, n14 are G1/G2 regressions vs main (must be CAUGHT);
+        // n13 is caught by branch; n6..n12 are R-202 backlog (both main and branch miss).
+        (
+            "n1_closure_paren_return",
+            "fn n1(conn: &Connection, ok: bool) { let pick = || { return (conn, 0).0; }; let c = pick(); external::scan(c); }",
+            true,
+        ),
+        (
+            "n2_alias_return_type",
+            "fn n2(conn: &Connection, ok: bool) { type Db<'a> = &'a Connection; fn pick(db: &Connection) -> Db<'_> { return (db, 0).0; } external::scan(pick(conn)); }",
+            true,
+        ),
+        (
+            "n3_nested_generic_return",
+            "fn n3(conn: &Connection, ok: bool) { fn pick<T: Into<u8>>(db: &Connection, t: T) -> &Connection { return (db, t.into()).0; } external::scan(pick(conn, 0u8)); }",
+            true,
+        ),
+        (
+            "n4_raw_c_string_hides_call",
+            r##"fn n4(conn: &Connection, ok: bool) { let _x = cr"\"; external::scan(conn); let _q = '"'; }"##,
+            true,
+        ),
+        (
+            "n5_raw_c_string_hides_alias",
+            r##"fn n5(conn: &Connection, ok: bool) { let _x = cr"\"; let c = conn; let _q = '"'; external::scan(c); }"##,
+            true,
+        ),
+        (
+            "n6_if_let_block_rhs",
+            "fn n6(conn: &Connection, ok: bool) { if let (c, true) = { (conn, ok) } { external::scan(c); } }",
+            false,
+        ),
+        (
+            "n7_match_block_scrutinee",
+            "fn n7(conn: &Connection, ok: bool) { match { conn } { c => external::scan(c) } }",
+            false,
+        ),
+        (
+            "n8_for_loop_binding",
+            "fn n8(conn: &Connection, ok: bool) { for c in [conn, conn] { external::scan(c); } }",
+            false,
+        ),
+        (
+            "n9_late_init",
+            "fn n9(conn: &Connection, ok: bool) { let c; c = conn; external::scan(c); }",
+            false,
+        ),
+        (
+            "n10_closure_param_iter",
+            "fn n10(conn: &Connection, ok: bool) { [conn].iter().for_each(|c| external::scan(c)); }",
+            false,
+        ),
+        (
+            "n11_raw_ident_alias",
+            "fn n11(conn: &Connection, ok: bool) { let r#match = conn; external::scan(r#match); }",
+            false,
+        ),
+        (
+            "n12_while_let_block_rhs",
+            "fn n12(conn: &Connection, ok: bool) { while let (c, true) = { (conn, ok) } { external::scan(c); break; } }",
+            false,
+        ),
+        (
+            "n13_let_else_alias",
+            "fn n13(conn: &Connection, ok: bool) { let [c] = [conn] else { return; }; external::scan(c); }",
+            true,
+        ),
+        (
+            "n14_closure_paren_return_mid",
+            "fn n14(conn: &Connection, ok: bool) { let pick = |k: bool| { if k { return (conn, 0).0; } unreachable!() }; let c = pick(ok); external::scan(c); }",
+            true,
+        ),
+        // G2 unknown literal prefix (fail closed)
+        (
+            "u1_unknown_literal_prefix",
+            r#"fn u1(conn: &Connection) { let _x = foo"bar"; }"#,
+            true,
+        ),
+        // 5 clean samples (must not be flagged)
+        (
+            "c1_route_reads_typed",
+            "fn c1(conn: &Connection) { let r: &dyn RouteReads = conn; let _ = r.registered(RouteSql::ServingGeneration); }",
+            false,
+        ),
+        (
+            "c2_unrelated_result",
+            "fn c2(conn: &Connection, ok: bool) { let ok = conn.is_autocommit(); external::record(ok); }",
+            false,
+        ),
+        (
+            "c3_local_bool_fn",
+            "fn c3(conn: &Connection, ok: bool) { fn inspect(c:&Connection)->bool { c.is_autocommit() } let n = inspect(conn); external::record(n); }",
+            false,
+        ),
+        (
+            "c4_match_registered_row",
+            "fn c4(conn: &Connection, run_id: &str) { let mut stats = QueryStats::default(); match stats.registered_row(conn, StmtId::RunExists, params![run_id], |r| r.get(0)) { Ok(true) => external::record(1), _ => {} } }",
+            false,
+        ),
+        (
+            "c5_if_let_registered_row",
+            "fn c5(conn: &Connection, run_id: &str) { let mut stats = QueryStats::default(); if let Ok(n) = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get::<_, i64>(0)) { external::record(n); } }",
+            false,
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (name, src, expected) in table {
+        let got = unregistered(src);
+        if got != *expected {
+            mismatches.push(format!("{name}: expected={expected}, got={got}"));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "DC-LOW20-GUARD probe table mismatches: {mismatches:?}"
+    );
+
+    // Reviewer live mutants m-e1, m-e1b, m-e2, m-e3 as named canaries on input_page.rs.
+    let pristine = include_str!("../../input_page.rs");
+    assert!(
+        !unregistered(pristine),
+        "pristine input_page.rs must not be flagged"
+    );
+    let anchor = "let mut stats = QueryStats::default();";
+    for (name, injection) in [
+        (
+            "m-e1",
+            "\n    let review_pick = || { return (conn, 0).0; };\n    let review_db = review_pick();\n    let _review_v = super::user_version(review_db)?;",
+        ),
+        (
+            "m-e1b",
+            "\n    let review_pick = || { if limit < usize::MAX { return (conn, 0).0; } unreachable!() };\n    let review_db = review_pick();\n    let _review_v = super::user_version(review_db)?;",
+        ),
+        (
+            "m-e2",
+            "\n    type ReviewDb<'a> = &'a Connection;\n    fn review_pick(db: &Connection) -> ReviewDb<'_> { return (db, 0).0; }\n    let _review_v = super::user_version(review_pick(conn))?;",
+        ),
+        (
+            "m-e3",
+            "\n    let _review_x = cr\"\\\";\n    let _review_v = super::user_version(conn)?;\n    let _review_q = '\"';",
+        ),
+    ] {
+        let mutated = pristine.replacen(anchor, &format!("{anchor}{injection}"), 1);
+        assert!(
+            unregistered(&mutated),
+            "DC-LOW20-GUARD canary {name} must be rejected by unregistered()"
+        );
+    }
+}
+
+#[test]
+fn low20_r203_cfg_test_const_generic_and_raw_c_string() -> R {
+    for (name, sample) in [
+        (
+            "s7_const_generic_block_return",
+            "#[cfg(test)] fn t() -> Foo<{ 2 }> { let _ = StmtId::RunSpec; }\n",
+        ),
+        (
+            "s8_raw_c_string_reveals_literal",
+            "fn prod() { let _x = cr\"\\\"; let _y = \"StmtId::RunSpec\"; let _q = '\"'; }\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let crates = crate::source_tree::write_tree(
+            dir.path(),
+            &[
+                ("hoh-core/src/lib.rs", "pub mod persistence;\n"),
+                ("hoh-core/src/persistence/mod.rs", "pub mod sample;\n"),
+                ("hoh-core/src/persistence/sample.rs", sample),
+            ],
+        )?;
+        let prod = production_text(&crates.join("hoh-core/src/persistence"))?;
+        let missing = unreferenced(&prod);
+        assert!(
+            missing.contains(&StmtId::RunSpec),
+            "LOW20-R-203 ({name}): must not count as a production reference to StmtId::RunSpec; prod={prod:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn low20_r105_has_holes_is_called_only_from_backfill() {
     let ui_src = include_str!("../../ui.rs");
     assert!(
         !has_holes_outside_backfill(ui_src),
-        "LOW20-R-105: has_holes() must only be called from backfill()"
+        "LOW20-R-105/R-205: maintenance helpers must only be used from backfill()"
     );
-    let mutant = ui_src.replacen(
-        "if active.index_ready {",
-        "if active.index_ready {\n        let _ = has_holes(conn, active.generation, active.indexed_through)?;",
-        1,
-    );
-    assert!(
-        has_holes_outside_backfill(&mutant),
-        "LOW20-R-105 canary: wiring has_holes() into insert_live() must be flagged"
-    );
+    for (name, injection) in [
+        (
+            "m-105-has-holes",
+            "\n        let _ = has_holes(conn, active.generation, active.indexed_through)?;",
+        ),
+        (
+            "m-105mb",
+            "\n        let _ = missing_boundary(conn, active.generation)?;",
+        ),
+        (
+            "m-105ac",
+            "\n        let _ = has_authoritative_close(conn, \"review-run\", 1)?;",
+        ),
+        (
+            "m-105fp",
+            "\n        let review_h = has_holes;\n        let _ = review_h(conn, active.generation, active.indexed_through)?;",
+        ),
+    ] {
+        let mutant = inject_in_insert_live(ui_src, injection);
+        assert!(
+            has_holes_outside_backfill(&mutant),
+            "LOW20-R-205 canary {name}: wiring maintenance helper into insert_live() must be flagged"
+        );
+    }
 }
 
 /// The classifier's product files under `dir` except query_sql and except a directory with no module file: the set
