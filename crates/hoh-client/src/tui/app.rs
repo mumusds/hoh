@@ -197,6 +197,19 @@ pub struct Outcome {
     pub error_title: Option<String>,
 }
 
+/// A submission result normally announces itself. When a committed event
+/// owns the result, return the announcement to that event for pricing.
+pub enum OutcomeDelivery<'a> {
+    Notice(Outcome),
+    Event(Outcome, &'a mut Option<String>),
+}
+
+impl From<Outcome> for OutcomeDelivery<'_> {
+    fn from(outcome: Outcome) -> Self {
+        Self::Notice(outcome)
+    }
+}
+
 impl Outcome {
     pub fn answer(text: impl Into<String>) -> Self {
         Self {
@@ -3032,8 +3045,13 @@ impl App {
     }
 
     /// Record one result of the submission `exchange_id`. An unknown id is a notice: it answers nothing.
-    pub fn outcome(&mut self, exchange_id: &str, outcome: Outcome) {
-        self.record_outcome(exchange_id, outcome, true);
+    pub fn outcome<'a>(&mut self, exchange_id: &str, delivery: impl Into<OutcomeDelivery<'a>>) {
+        match delivery.into() {
+            OutcomeDelivery::Notice(outcome) => self.record_outcome(exchange_id, outcome, true),
+            OutcomeDelivery::Event(outcome, row) => {
+                *row = self.outcome_notice(exchange_id, outcome, true);
+            }
+        }
     }
 
     /// Store `outcome` on the exchange. `announce` writes a settled or non-latest result back into
@@ -3271,7 +3289,7 @@ impl App {
             } else {
                 Outcome::error("输入未应用", text)
             };
-            rows.outcome = self.outcome_notice(key, outcome, true);
+            self.outcome(key, OutcomeDelivery::Event(outcome, &mut rows.outcome));
         }
         self.store_live(event, view, rows, ordinal, reading);
         self.flush_block_notes();
