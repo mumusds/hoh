@@ -183,7 +183,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         quote(&fixture.run_b)
     );
     let (a8, b8) = (prefix(&fixture.run), prefix(&fixture.run_b));
-    let mut client = fixture.open_s3a("s3b-palette-resume")?;
+    let mut client = open_attached(&fixture, "s3b-palette-resume")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
     let draft = "甲".as_bytes();
@@ -391,7 +391,7 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     fn open(fixture: &'a Fixture, label: &'static str) -> R<Self> {
-        let mut client = fixture.open_s3a(label)?;
+        let mut client = open_attached(fixture, label)?;
         client.send("甲".as_bytes())?;
         client.escaped()?;
         Ok(Self {
@@ -407,9 +407,13 @@ impl<'a> Walk<'a> {
 
     fn screen(&mut self, tag: &str) -> R<String> {
         let screen = screen_at(&self.client, self.cols)?;
-        self.screens += 1;
-        keep_screen(self.label, self.screens, tag, &screen);
+        self.keep(tag, &screen);
         Ok(screen)
+    }
+
+    fn keep(&mut self, tag: &str, screen: &str) {
+        self.screens += 1;
+        keep_screen(self.label, self.screens, tag, screen);
     }
 
     /// A setup key (not a record).
@@ -443,6 +447,11 @@ impl<'a> Walk<'a> {
         commands: &[&str],
     ) -> R {
         let before = look(&self.client)?;
+        let read_start = match id {
+            "timeline" => Some(TimelineLoad::read(&self.client)?.settled),
+            "list.retry" | "list.copy" => Some(settled(&self.client)?),
+            _ => None,
+        };
         let posts_before = self.client.posts()?.len();
         let rows_before = self.fixture.command_rows()?.len();
         let invoked = match via {
@@ -462,6 +471,13 @@ impl<'a> Walk<'a> {
             }
         };
         let end = Instant::now() + WAIT;
+        if let Some(start) = read_start {
+            if id == "timeline" {
+                timeline_frame(&mut self.client, id, start + 1)?;
+            } else {
+                wait_block_job(&mut self.client, id, start)?;
+            }
+        }
         let mut after = look(&self.client)?;
         while !want(&after) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
@@ -845,6 +861,29 @@ pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R 
     walk.finish(Part::Views)
 }
 
+/// A folded retry can clear its failure before resolution completes, and
+/// an export can exist before the UI receives the copy receipt. Neither
+/// intermediate frame may become the next action's baseline.
+fn wait_block_job(client: &mut Client, id: &str, start: u64) -> R {
+    let end = Instant::now() + WAIT;
+    loop {
+        let record = debug_record(client)?;
+        let finished = record["block_settled"].as_u64().is_some_and(|n| n > start);
+        let ready = match id {
+            "list.retry" => matches!(record["block_load"].as_str(), Some("idle" | "loaded")),
+            "list.copy" => shown(client)?.contains("copied to file"),
+            _ => return Err(format!("unexpected block job {id}").into()),
+        };
+        if finished && ready {
+            return client.fence();
+        }
+        if Instant::now() >= end {
+            return Err(format!("{id}: block job did not settle after {start}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The block actions (every [`Part::Blocks`] action) on Run A's task block, each from a state in which it has an
 /// effect (lead rulings Q2, A1): a failed resolution for `list.retry` (the host's socket is closed to the client
 /// while the block opens), a folded block for `list.expand`, an expanded one for `list.fold`, a block search at its
@@ -954,7 +993,7 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
     walk.key(b"\r")?;
     let expanded = Instant::now() + WAIT;
     while debug_record(&walk.client)?["block_layers"] != json!(["expand"])
-        || debug_record(&walk.client)?["block_load"] == "resolving"
+        || debug_record(&walk.client)?["block_load"] != "loaded"
     {
         if Instant::now() > expanded {
             return Err("Enter did not expand the task block for its search".into());
@@ -1013,8 +1052,113 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
     walk.finish(Part::Blocks)
 }
 
+/// At 80x32 the Timeline has no Workspace band. The top bar is row 1, the
+/// body rows 2..=28, the fixture's two factual rows 29..=30 (including
+/// elapsed), then the editor and hints (app.rs:6463-6471,7087-7090,
+/// statusline.rs:38-40). Keep even wrapped body rows, never a status row.
 fn timeline_observable(screen: &str) -> String {
-    screen.to_owned()
+    screen
+        .lines()
+        .skip(1)
+        .take(27)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+struct TimelineLoad {
+    pending: bool,
+    settled: u64,
+}
+
+impl TimelineLoad {
+    fn ready(self, minimum: u64) -> bool {
+        !self.pending && self.settled >= minimum
+    }
+
+    fn read(client: &Client) -> R<Self> {
+        Ok(serde_json::from_value(
+            debug_record(client)?["timeline"].take(),
+        )?)
+    }
+}
+
+/// The debug record follows the draw. A discovery read may queue the
+/// filtered read in the very same frame, even as the counter advances.
+fn wait_timeline(
+    key: &str,
+    minimum: u64,
+    mut sample: impl FnMut() -> R<(TimelineLoad, String, TimelineLoad)>,
+) -> R<(u64, String)> {
+    let end = Instant::now() + WAIT;
+    loop {
+        let (load, screen, next) = sample()?;
+        if load.ready(minimum) && load == next {
+            return Ok((load.settled, screen));
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "Timeline {key}: timed out waiting for no pending reads and settled >= {minimum}, got {load:?} -> {next:?}"
+            ).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn timeline_frame(client: &mut Client, key: &str, minimum: u64) -> R<(u64, String)> {
+    let (count, screen) = wait_timeline(key, minimum, || {
+        let load = TimelineLoad::read(client)?;
+        // SIGWINCH interrupts the input wait before the loop dispatches
+        // queued reads (tui.rs:1911,1963-1995). Fence only an idle frame.
+        if load.ready(minimum) {
+            client.fence()?;
+        }
+        Ok((load, shown(client)?, TimelineLoad::read(client)?))
+    })?;
+    // Paging can move the prefix within the body (app.rs:946-964).
+    let body = timeline_observable(&screen);
+    if body.lines().any(|line| {
+        line == "读取中" || line.starts_with("Timeline:") || line.starts_with("Timeline 详情:")
+    }) || !body.lines().any(|line| line.starts_with("Timeline "))
+        || timeline_anchor(&body).is_err()
+    {
+        return Err(format!("Timeline {key}: no loaded Timeline body:\n{body}").into());
+    }
+    Ok((count, screen))
+}
+
+#[test]
+fn test_016_01_timeline_pending_or_old_frame_cannot_settle_a_key() -> R {
+    let old = TimelineLoad {
+        pending: false,
+        settled: 3,
+    };
+    let discovering = TimelineLoad {
+        pending: true,
+        settled: 4,
+    };
+    let done = TimelineLoad {
+        pending: false,
+        settled: 5,
+    };
+    let mut frames = [
+        (old, "Timeline Project - #59", old),
+        (discovering, "Timeline Iteration - #59", discovering),
+        (discovering, "Timeline Iteration - #59", done),
+        (
+            done,
+            "Timeline Iteration - #59\nIteration A/iteration/1",
+            done,
+        ),
+    ]
+    .into_iter();
+    let (count, frame) = wait_timeline("i", 4, || {
+        let (load, screen, next) = frames.next().ok_or("missed the completed read")?;
+        Ok((load, screen.to_owned(), next))
+    })?;
+    assert_eq!(count, 5, "the wait accepted an old or pending frame");
+    assert!(frame.contains("Iteration A/iteration/1"));
+    Ok(())
 }
 
 #[test]
@@ -1040,10 +1184,175 @@ fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
     assert_ne!(before, timeline_observable(&frame.join("\n")));
 }
 
-/// The Timeline view: the `timeline` action and the view's own fixed keys (lead ruling Q3; `timeline_key`, T06's
-/// view-local table outside the registry), each key a UI record. Keys whose effect needs data this fixture does not
-/// have (a second iteration for `[`/`]`, a body longer than the screen for PageUp/PageDown, a pending read for `R`)
-/// are recorded with their unchanged observable; every key posts nothing and leaves the draft.
+/// Input, name, required visible effect. The fixture has one iteration,
+/// a short detail and no new events for Retry. All other keys must act.
+const TIMELINE_KEYS: &[(&[u8], &str, bool)] = &[
+    (b"\x1b[F", "End", true),
+    (UP, "Up", true),
+    (DOWN, "Down", true),
+    (b"l", "l", true),
+    (b"h", "h", true),
+    (b"\r", "Enter", true),
+    (b"\x1b[6~", "PageDown (detail)", false),
+    (b"\x1b[5~", "PageUp (detail)", false),
+    (b"\x1b", "Esc (detail)", true),
+    (b"\x1b[H", "Home", true),
+    (b"i", "i", true),
+    (b"]", "]", false),
+    (b"[", "[", false),
+    (b"a", "a", true),
+    (b"r", "r", true),
+    (b"p", "p", true),
+    (b"R", "R", false),
+    (b"\x1b[5~", "PageUp", true),
+    (b"\x1b[6~", "PageDown", true),
+];
+
+/// Anchor ids are `event:<project>:<seq>:0` followed by `/<grapheme offset>`.
+/// The selected row can be outside the visible window, even after a load.
+fn timeline_anchor(body: &str) -> R<(&str, u64, u64)> {
+    let (id, offset) = body
+        .lines()
+        .find_map(|line| line.strip_prefix("锚 event:"))
+        .and_then(|line| line.rsplit_once('/'))
+        .ok_or("missing Timeline event anchor")?;
+    let (_, seq) = id
+        .strip_suffix(":0")
+        .and_then(|id| id.rsplit_once(':'))
+        .ok_or("invalid Timeline event id")?;
+    Ok((id, seq.parse()?, offset.parse()?))
+}
+
+/// Wrapped continuation rows do not start with the list's marker and event number.
+fn visible_events(body: &str) -> Vec<u64> {
+    body.lines()
+        .filter_map(|line| {
+            let number = line
+                .strip_prefix("  #")
+                .or_else(|| line.strip_prefix("> #"))?;
+            number.split_whitespace().next()?.parse().ok()
+        })
+        .collect()
+}
+
+const LIST_HINT: &str = "p Project - i Iteration";
+const DETAIL_HINT: &str = "详情 - Esc 返回列表";
+
+/// Only the five keys with no new content in this fixture may return Ok(false).
+/// A refresh/reselection must still have completed its read (timeline_frame).
+fn timeline_effect(
+    name: &str,
+    changes: bool,
+    before: &str,
+    after: &str,
+    run_a: &str,
+    run_b: &str,
+) -> R<bool> {
+    if !changes {
+        if before != after {
+            return Err(
+                format!("timeline key {name}: the settled body changed unexpectedly").into(),
+            );
+        }
+        return Ok(false);
+    }
+    if before == after {
+        return Err(format!("timeline key {name}: the screen did not change").into());
+    }
+    let (old_id, old_seq, old_offset) = timeline_anchor(before)?;
+    let (id, seq, offset) = timeline_anchor(after)?;
+    let old = visible_events(before);
+    let new = visible_events(after);
+    let header = |body: &str, level: &str| body.starts_with(&format!("Timeline {level} - #"));
+    let run = |body: &str, id: &str| {
+        body.lines()
+            .any(|line| line.strip_prefix("Run ") == Some(id))
+    };
+    let marker = format!("> #{seq} ");
+    let selected = after.lines().any(|line| line.starts_with(&marker));
+    let wanted = match name {
+        // The header gives the last applied event. The fresh project's first is #1.
+        "End" => {
+            old_seq != seq
+                && selected
+                && new.last() == Some(&seq)
+                && after.lines().next() == Some(format!("Timeline Project - #{seq}").as_str())
+        }
+        "Home" => old_seq != 1 && seq == 1 && offset == 0,
+        // Project events can have gaps. Compare neighbours in the actual list.
+        "Up" => selected && old.windows(2).any(|pair| pair == [seq, old_seq]),
+        "Down" => selected && old.windows(2).any(|pair| pair == [old_seq, seq]),
+        "l" => old_id == id && old_offset.checked_add(1) == Some(offset),
+        "h" => old_id == id && offset.checked_add(1) == Some(old_offset),
+        "Enter" => {
+            before.contains(LIST_HINT)
+                && after.contains(DETAIL_HINT)
+                && old_id == id
+                && after.contains(&format!("详情 #{seq} "))
+        }
+        "Esc (detail)" => {
+            before.contains(DETAIL_HINT)
+                && after.contains(LIST_HINT)
+                && old_id == id
+                && old_offset == offset
+                && selected
+        }
+        "i" => {
+            header(before, "Project")
+                && header(after, "Iteration")
+                && run(after, run_a)
+                && after.contains(&format!("Iteration {run_a}/iteration/1"))
+        }
+        "a" => header(before, "Iteration") && header(after, "Agent") && run(after, run_a),
+        "r" => {
+            header(before, "Agent")
+                && header(after, "Agent")
+                && run(before, run_a)
+                && run(after, run_b)
+        }
+        "p" => header(before, "Agent") && header(after, "Project") && !new.is_empty(),
+        "PageUp" => {
+            !old.is_empty()
+                && !new.is_empty()
+                && new.first() < old.first()
+                && new.last() < old.last()
+        }
+        "PageDown" => {
+            !old.is_empty()
+                && !new.is_empty()
+                && new.first() > old.first()
+                && new.last() > old.last()
+        }
+        _ => return Err(format!("no predicate for timeline key {name}").into()),
+    };
+    if !wanted {
+        return Err(format!("timeline key {name}: missing the wanted effect").into());
+    }
+    Ok(true)
+}
+
+#[test]
+fn test_016_01_timeline_no_effect_keys_reject_a_changed_body() {
+    for key in ["]", "[", "PageDown (detail)", "PageUp (detail)", "R"] {
+        let before = "Timeline Project - #59\n锚 event:project:1:0/0";
+        let after = "Timeline Project - #59\n锚 event:project:2:0/0";
+        assert!(
+            matches!(
+                timeline_effect(key, false, before, before, "A", "B"),
+                Ok(false)
+            ),
+            "{key}"
+        );
+        assert!(
+            timeline_effect(key, false, before, after, "A", "B").is_err(),
+            "{key} accepted a changed body"
+        );
+    }
+}
+
+/// The Timeline entry and its fixed keys (Q3). All comparisons are between
+/// settled bodies. End makes the selection visible for its neighbours and
+/// detail, Home takes it back to #1, and PageUp leaves room for PageDown.
 pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off() -> R {
     let fixture = Fixture::s3a()?;
     let mut walk = Walk::open(&fixture, "s3b-trav-timeline")?;
@@ -1056,69 +1365,38 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
         &is_true,
         &[],
     )?;
-    // Reproduce the loaded case on a fenced frame. timeline_view.rs draws the fold's
-    // last seq in the header and the selected block in the anchor prefix.
-    pty::screen_until(&walk.client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
-        screen.contains("Timeline Project - #")
-            && !screen.contains("Timeline Project - #0")
-            && !screen.contains("读取中")
-            && screen
-                .lines()
-                .any(|line| line.starts_with("锚 event:") && line.ends_with(":1:0/0"))
-    })?;
-    walk.client.fence()?;
-    let whole = |client: &Client| shown(client).map(|screen| timeline_observable(&screen));
-    let keys: &[(&[u8], &str, bool)] = &[
-        (b"\x1b[H".as_slice(), "Home", true),
-        (b"\x1b[F", "End", true),
-        (b"\x1b[A", "Up", true),
-        (b"\x1b[B", "Down", true),
-        (b"l", "l", true),
-        (b"h", "h", true),
-        (b"\r", "Enter", true),
-        (b"\x1b[6~", "PageDown (detail)", false),
-        (b"\x1b[5~", "PageUp (detail)", false),
-        (b"\x1b", "Esc (detail)", true),
-        (b"i", "i", true),
-        (b"]", "]", false),
-        (b"[", "[", false),
-        (b"a", "a", true),
-        (b"r", "r", true),
-        (b"p", "p", true),
-        (b"R", "R", false),
-        (b"\x1b[6~", "PageDown", false),
-        (b"\x1b[5~", "PageUp", false),
-    ];
-    for (bytes, name, changes) in keys {
-        let before = whole(&walk.client)?;
+    let mut minimum = 1;
+    for &(bytes, name, changes) in TIMELINE_KEYS {
+        // Refresh/reselection completes a read even when the settled body stays the same.
+        let reads = matches!(name, "Enter" | "i" | "]" | "[" | "a" | "r" | "p" | "R");
+        let (count, screen) = timeline_frame(&mut walk.client, name, minimum)?;
+        let before = timeline_observable(&screen);
         let posts = walk.client.posts()?.len();
         let rows = fixture.command_rows()?.len();
-        if *bytes == b"\x1b" {
+        if bytes == b"\x1b" {
             walk.client.escaped()?;
         } else {
             walk.key(bytes)?;
         }
-        let after =
-            timeline_observable(&walk.screen(&format!("timeline-{}", name.replace(' ', "_")))?);
-        // A concurrent tick must not hide Home's unchanged selection in this reproduction.
-        let changed = before != after
-            && (*name != "Home"
-                || before.lines().find(|line| line.starts_with("锚 "))
-                    != after.lines().find(|line| line.starts_with("锚 ")));
+        minimum = count + u64::from(reads);
+        let (settled, screen) = timeline_frame(&mut walk.client, name, minimum)?;
+        walk.keep(&format!("timeline-{}", name.replace(' ', "_")), &screen);
+        let after = timeline_observable(&screen);
+        let effect = timeline_effect(name, changes, &before, &after, &fixture.run, &fixture.run_b)
+            .unwrap_or_else(|error| {
+                walk.problems
+                    .push(format!("{error}:\n{before}\n->\n{after}"));
+                false
+            });
         let record = json!({
             "id": format!("timeline key {name}"), "via": format!("key {name}"),
-            "state": "Timeline view", "observable": "Timeline screen",
-            "before": before, "after": after, "effect": changed,
+            "state": "Timeline view", "observable": "settled Timeline body (rows 2-28)",
+            "before": before, "after": after, "effect": effect,
+            "settled_before": count, "settled_after": settled,
             "posts": walk.client.posts()?[posts..].to_vec(),
             "commands": fixture.command_rows()?[rows..].to_vec(),
         });
-        if *changes && !changed {
-            walk.problems.push(format!(
-                "timeline key {name}: the screen did not change:\n{after}"
-            ));
-        }
-        if !after.contains("p Project - i Iteration") && !after.contains("详情 - Esc 返回列表")
-        {
+        if !after.contains(LIST_HINT) && !after.contains(DETAIL_HINT) {
             walk.problems
                 .push(format!("timeline key {name} left the Timeline:\n{after}"));
         }
@@ -1233,7 +1511,7 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     let runs = fixture.world.rows(&runs_sql)?;
     let commands = fixture.command_rows()?;
     let mut problems = Vec::new();
-    let mut client = fixture.open_s3a("s3b-copy")?;
+    let mut client = open_attached(&fixture, "s3b-copy")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
     client.send(b"\t")?;

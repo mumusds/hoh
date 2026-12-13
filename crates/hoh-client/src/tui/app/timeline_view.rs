@@ -26,6 +26,8 @@ pub(super) struct State {
     detail_pending: Option<DetailQuery>,
     detail_reading: Option<DetailQuery>,
     detail_error: Option<String>,
+    #[cfg(debug_assertions)]
+    reads_settled: u64,
 }
 
 /// Why the history search row does nothing here (T06S5-R-102).
@@ -79,6 +81,19 @@ impl App {
 
     pub fn timeline_active(&self) -> bool {
         self.view == View::Timeline
+    }
+
+    /// Matches the list and detail work queued or in flight at this draw.
+    /// Discovery can finish one read and queue the next without becoming idle.
+    #[cfg(debug_assertions)]
+    pub(crate) fn timeline_load_debug(&self) -> (bool, u64) {
+        let state = &self.timeline;
+        let pending = state.pending
+            || state.reading.is_some()
+            || state.detail_pending.is_some()
+            || state.detail_reading.is_some()
+            || state.replaying;
+        (pending, state.reads_settled)
     }
 
     /// Test builds: the Timeline's block selection, expansion and detail state (M4-T07 S3c).
@@ -182,6 +197,10 @@ impl App {
     ) {
         if self.timeline.detail_reading.as_ref() == Some(query) {
             self.timeline.detail_reading = None;
+            #[cfg(debug_assertions)]
+            {
+                self.timeline.reads_settled += 1;
+            }
         }
         match result {
             Ok(sources) => {
@@ -215,6 +234,10 @@ impl App {
             return;
         }
         self.timeline.reading = None;
+        #[cfg(debug_assertions)]
+        {
+            self.timeline.reads_settled += 1;
+        }
         if &self.timeline.query != query {
             self.timeline.pending = true;
             return;

@@ -2496,6 +2496,7 @@ fn write_debug_draft_at(app: &App, path: &Path) {
     // and after a block action (M4-T05 S5a, lead ruling Q10; S4 201).
     let (block, offset) = app.block_anchor_debug();
     let (load, settled) = app.block_load_debug();
+    let (pending, timeline_settled) = app.timeline_load_debug();
     let body = json!({
         "draft": app.draft_debug(),
         "target": app.target_debug(),
@@ -2505,6 +2506,7 @@ fn write_debug_draft_at(app: &App, path: &Path) {
         "block_layers": app.block_layers_debug(),
         "block_load": load,
         "block_settled": settled,
+        "timeline": { "pending": pending, "settled": timeline_settled },
         "legacy_anchor": app.legacy_anchor_debug(),
     });
     crate::debug_hold::publish(path, body.to_string().as_bytes());
@@ -2759,6 +2761,7 @@ mod debug_draft_publish {
             "block_layers": serde_json::json!([]),
             "block_load": "",
             "block_settled": 0,
+            "timeline": { "pending": false, "settled": 0 },
             "legacy_anchor": app.legacy_anchor_debug(),
         })
         .to_string();
