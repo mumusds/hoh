@@ -504,6 +504,23 @@ pub(crate) mod testing {
             events: u64,
             mark: Option<u16>,
         ) -> Vec<u8> {
+            self.draw_with(top_row, line, events, mark, true)
+        }
+
+        /// A frame that sets no cursor: ratatui ends it with `CSI ?25l` (hide_cursor), no CUP (the reviewer's hide.log
+        /// case, R-409).
+        pub(crate) fn draw_hidden(&mut self, top_row: &str, line: &str, events: u64) -> Vec<u8> {
+            self.draw_with(top_row, line, events, None, false)
+        }
+
+        fn draw_with(
+            &mut self,
+            top_row: &str,
+            line: &str,
+            events: u64,
+            mark: Option<u16>,
+            cursor: bool,
+        ) -> Vec<u8> {
             let size = self.size;
             self.term
                 .draw(|frame| {
@@ -530,8 +547,10 @@ pub(crate) mod testing {
                         .style(bar),
                         Rect::new(0, size.rows - 1, size.cols, 1),
                     );
-                    let (row, col) = size.cursor_after(line);
-                    frame.set_cursor_position((col, row));
+                    if cursor {
+                        let (row, col) = size.cursor_after(line);
+                        frame.set_cursor_position((col, row));
+                    }
                 })
                 .unwrap();
             std::mem::take(
@@ -722,5 +741,53 @@ mod tests {
                 String::from_utf8_lossy(&delta)
             );
         }
+    }
+
+    /// DC-T10S2B-OBS r3 F3 (R-409, the reviewer's hide.log case): a frame that sets no cursor ends at `CSI ?25l` with
+    /// the cursor wherever its last cell left it: here after `b`, at (22, 4), the column the editor predicate expects
+    /// for `ab`. A Hide frame end keeps its type and never satisfies a predicate that reads the editor cursor; the next
+    /// frame's `CSI ?25h` and CUP does.
+    #[test]
+    fn t10s2b_fix3_a_hide_frame_end_never_satisfies_a_cursor_predicate() {
+        let (small, _) = sizes();
+        let mut tui = super::testing::Tui::new(small);
+        let mut s = Screen::new(small).unwrap();
+        s.feed(&tui.draw("top", "a", 1, None));
+        assert!(Predicate::Editor("a".into()).holds(&s));
+        let hidden = tui.draw_hidden("top", "ab", 1);
+        assert!(
+            hidden.ends_with(b"\x1b[?25l") && !hidden.windows(6).any(|w| w == b"\x1b[?25h"),
+            "{:?}",
+            String::from_utf8_lossy(&hidden)
+        );
+        let frames = s.feed(&hidden);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            (s.editor_row(), s.cursor()),
+            ("> ab".to_owned(), small.cursor_after("ab")),
+            "the hide.log state: the row and the cursor are the editor predicate's"
+        );
+        let page = Predicate::TopRow {
+            row: 1,
+            text: "top".into(),
+            line: "ab".into(),
+        };
+        for p in [Predicate::Editor("ab".into()), page.clone()] {
+            assert!(
+                !p.holds_at(&frames[0]) && !p.holds(&s),
+                "a Hide frame end satisfied {p:?}: {:?}",
+                frames[0].state()
+            );
+        }
+        assert_eq!(frames[0].state()["end"], "hide", "{:?}", frames[0].state());
+        let shown = s.feed(&tui.draw("top", "ab", 1, None));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(
+            shown[0].state()["end"],
+            "show_cup",
+            "{:?}",
+            shown[0].state()
+        );
+        assert!(Predicate::Editor("ab".into()).holds(&s) && page.holds(&s));
     }
 }

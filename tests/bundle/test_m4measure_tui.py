@@ -4,7 +4,7 @@
 T10S2RssPoll runs the sampler on processes these tests start (python sleepers), or in-process on a /proc tree of its own
 with a clock of its own. T10S2TuiJudge feeds synthetic facts. Nothing here is measurement evidence, and no test name
 carries a TEST id: S2-A closes no AC (derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None)."""
-import copy, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
+import copy, inspect, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -1572,6 +1572,9 @@ def proxy_request(**kw):
          # Fix 2b (Q5): the decoded query keys the request repeated (none).
          'query_repeated': []}
     r.update(kw)
+    # DC-T10S2B-OBS r3 E3: when the request's upload was written to the host in full (its drain's completion on a full
+    # close); a delivered upload has it, a truncated one is null.
+    r.setdefault('upload_done_mono_ns', r['start_mono_ns'] if r['upload_state'] == 'delivered' else None)
     return r
 
 
@@ -1647,7 +1650,8 @@ class T10S2BTuiPathFacts(unittest.TestCase):
         self.assertEqual(facts['by_id']['c1']['attempts'][0]['response_mono_ns'], 11 * MS)
 
     def test_s2b_driver_samples_feed_terminal_p95_and_an_unseen_input_is_lost(self):
-        timer, renderer = {'pid': 10, 'start_time': 5}, {'pid': 11, 'start_time': 6}
+        # DC-T10S2B-OBS r3 V1 (samples.owner): the samples are timed by the run's driver, the TUI is the run's.
+        timer, renderer = TIMER, TUI
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / 'samples').mkdir()
@@ -1699,12 +1703,22 @@ def proxy_log(records, **final):
 ATTACH = {'start_mono_ns': 0, 'stable_mono_ns': 5 * MS, 'head_seq': 0}
 
 
-def driver_result(attach=ATTACH, proxy_exit=0, sent=None, seen=None):
+def run_timer(k):
+    """Run k's driver (the outer timer) and TUI: one run per detach sample (DC-T10S2B-OBS r3 V1, R-402); run 0's are
+    TIMER and TUI."""
+    return {'pid': TIMER['pid'] + 10 * k, 'start_time': TIMER['start_time'] + k}
+
+
+def run_tui(k):
+    return {'pid': TUI['pid'] + 10 * k, 'start_time': TUI['start_time'] + k}
+
+
+def driver_result(attach=ATTACH, proxy_exit=0, sent=None, seen=None, run=0):
     """The driver's result.json of a run (tui.rs `run`): done, valid, the proxy's exit, one boot, the attach settled quiet,
-    every settle quiet (the first screen's and each size's end)."""
+    every settle quiet (the first screen's and each size's end); run `run`'s driver and TUI."""
     sent = {} if sent is None else sent
     seen = dict(sent) if seen is None else seen
-    return {'ended_by': 'done', 'driver': TIMER, 'tui': TUI, 'clocks': {'driver': CLOCK, 'proxy': dict(CLOCK)},
+    return {'ended_by': 'done', 'driver': run_timer(run), 'tui': run_tui(run), 'clocks': {'driver': CLOCK, 'proxy': dict(CLOCK)},
             'attach': {'start_mono_ns': attach['start_mono_ns'], 'first_screen_mono_ns': attach['stable_mono_ns'],
                        'stable_mono_ns': attach['stable_mono_ns'], 'settled': 'quiet'},
             'sent': sent, 'seen': seen, 'unseen': [], 'retracted': [], 'interrupted': [], 'unconfirmed': [],
@@ -1719,22 +1733,41 @@ def ev_of(log, attach=ATTACH, proxy_exit=0, samples=None, sent=None):
 
 
 def post(seq, name, cid, start, head=None, end=None, **kw):
-    """A `POST /v1/commands` record (its response head at `head`, null when none came)."""
+    """A `POST /v1/commands` record (its response head at `head`, null when none came). Without a response the attempt
+    ended at the client's close with no body byte (DC-T10S2B-OBS r3 V1, R-401: a body end or body bytes only after a
+    response head; the detach's SendInput ends when its TUI exits)."""
+    if head is None:
+        kw = dict(dict(ended_by='client_close', body_state='cancelled', bytes=0, wire_out=0), **kw)
     return proxy_request(seq=seq, conn=seq, method='POST', path='/v1/commands', range=None, status=None if head is None else 200,
                          command=None if name is None else {'name': name, 'command_id': cid}, start_mono_ns=start,
                          headers_mono_ns=head, end_mono_ns=start + 2 * MS if end is None else end, **kw)
 
 
-def samples_from(ev, enters):
-    """Detach samples as the round builds them from the evidence (DC-T10S2B-OBS r2 E1, R-312: tui_path.detach_sample, its
-    commands by time window and ownership, never by the SendInput's id); the TUI's end, restore and the lock as
-    detach_sample (this file) makes them."""
-    out = []
-    for enter, _ in enters:
+# DC-T10S2B-OBS r3 V1 (R-402): detach_verdict takes one run's evidence per sample. The red commit's adapter calls the
+# round-3 API (one evidence, its samples as given) on 66173c1a.
+R3_DETACH = 'runs' in inspect.signature(tui_path.detach_verdict).parameters
+
+
+def detach_judge(runs, registered, enters, clocks=DETACH_CLOCKS, readers=NO_AGENT):
+    """The round's detach samples as the round builds them (DC-T10S2B-OBS r2 E1, R-312; r3 V1, R-402): sample k from
+    run k's evidence with the TUI run k's readback registered (tui_path.detach_sample: its commands by time window and
+    ownership, never by the SendInput's id; the TUI's end, restore and the lock as detach_sample (this file) makes
+    them), judged together (tui_path.detach_verdict)."""
+    samples = []
+    for ev, tui, (enter, _) in zip(runs, registered, enters):
         shape = detach_sample(enter=enter)
-        out.append(tui_path.detach_sample(ev, id=shape['id'], tui=shape['tui'], enter=enter, exit=shape['exit_mono_ns'],
-                                          restore=shape['restore_mono_ns'], lock=shape['lock']))
-    return out
+        samples.append(tui_path.detach_sample(ev, id=shape['id'], tui=tui, enter=enter, exit=shape['exit_mono_ns'],
+                                              restore=shape['restore_mono_ns'], lock=shape['lock']))
+    if R3_DETACH:
+        return tui_path.detach_verdict(tuple(runs), samples, clocks, readers)
+    return tui_path.detach_verdict(runs[0], samples, clocks, readers)
+
+
+def detach_of(log, enters, attach=ATTACH):
+    """The detach verdict of five runs that each recorded the proxy log `log` (run k: its own driver and TUI)."""
+    runs = [tui_path.evidence(copy.deepcopy(log), driver_result(attach, run=k), {}, attach['head_seq'])
+            for k in range(len(enters))]
+    return detach_judge(runs, [run_tui(k) for k in range(len(enters))], enters)
 
 
 class T10S2BFix1Facts(unittest.TestCase):
@@ -1825,21 +1858,18 @@ class T10S2BFix1Facts(unittest.TestCase):
         naive = tui_judge.detach_clause(merged, DETACH_CLOCKS, NO_AGENT)
         self.assertNotEqual(naive['status'], 'PASS', f'a CancelRun merged into the SendInput of its id: {naive}')
         self.assertEqual(naive['reason'], 'DETACH_COMMAND', naive)
-        ev = ev_of(proxy_log(clash))
-        got = tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)
+        got = detach_of(proxy_log(clash), enters)
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
         ev = ev_of(proxy_log(good))
         facts = tui_path.command_facts(ev)
         self.assertEqual(facts.get('invalid'), [])
-        self.assertEqual(tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)['status'],
-                         'PASS')
+        self.assertEqual(detach_of(proxy_log(good), enters)['status'], 'PASS')
         unparsed = good + [post(6, None, None, enters[2][0] - 10 * MS)]
         ev = ev_of(proxy_log(unparsed))
         facts = tui_path.command_facts(ev)
         self.assertTrue(facts.get('invalid'), facts)
         # r2 E1: a command that does not parse makes the evidence invalid at the boundary: no command is converted.
-        self.assertEqual(tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)['reason'],
-                         'OBSERVATION_INVALID')
+        self.assertEqual(detach_of(proxy_log(unparsed), enters)['reason'], 'OBSERVATION_INVALID')
 
     def test_s2b_fix1_an_attempt_without_a_response_has_no_response_time(self):
         # Y4: the first attempt was cut (its end before the Enter, no response head) and the retry is outstanding:
@@ -1852,8 +1882,7 @@ class T10S2BFix1Facts(unittest.TestCase):
         enters = [(enter, 'c0')] + [((15 + 5 * k) * S, f'c{k + 1}') for k in range(4)]
         # r2 E1 (R-312, D8): each outstanding SendInput's attempt spans its Enter.
         records += [post(3 + k, 'SendInput', cid, at - 50 * MS, end=at + 500 * MS) for k, (at, cid) in enumerate(enters[1:])]
-        ev = ev_of(proxy_log(records))
-        got = tui_path.detach_verdict(ev, samples_from(ev, enters), DETACH_CLOCKS, NO_AGENT)
+        got = detach_of(proxy_log(records), enters)
         self.assertEqual(got['status'], 'PASS', got)
 
     def test_s2b_fix1_a_descriptor_page_without_limit_reads_the_route_default(self):
@@ -1866,7 +1895,8 @@ class T10S2BFix1Facts(unittest.TestCase):
                 self.assertEqual(self.verdict([body, dict(page, items=101)])[:2], ('FAIL', 'CACHE_PAGE_LIMIT'))
         page = proxy_request(conn=2, seq=2, path='/v1/runs/r1/timeline', range=None, items=10)
         self.assertEqual(self.verdict([body, dict(page, query={'limit': 'abc'})])[:2], ('FAIL', 'OBSERVATION_INVALID'))
-        self.assertEqual(self.verdict([body, dict(page, query={'limit': '0'})])[:2], ('FAIL', 'CACHE_PAGE_LIMIT'))
+        # DC-T10S2B-OBS r3 V1 (R-408): a limit the host refuses (outside 1..=500) is no page it served as recorded.
+        self.assertEqual(self.verdict([body, dict(page, query={'limit': '0'})])[:2], ('FAIL', 'OBSERVATION_INVALID'))
 
     def test_s2b_fix1_a_recorded_input_sample_names_its_start_reader(self):
         # R-114 compat: the driver's sample shape (tui.rs record) carries start_reader, the timer.
@@ -1929,13 +1959,15 @@ def fix2_consumers(es):
         (d / 'samples').mkdir(parents=True)
         for size, rows in es['samples'].items():
             (d / 'samples' / f'tui_input-{size}.jsonl').write_text(fix2_text(rows))
-        # The boundary's API (r2 E1; the red commit's adapter called the round-2 converters on raw records).
-        ev = tui_path.evidence(tui_path.read_jsonl(log), es['driver'], {
-            size: tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl') for size in es['samples']},
-            es['head_seq'])
+        # The boundary's API (r2 E1; the red commit's adapter called the round-2 converters on raw records). Run k
+        # (r3 V1, R-402: one run per detach sample) recorded the same files under its own driver and TUI.
+        runs = [tui_path.evidence(tui_path.read_jsonl(log), fix2_rekey(es['driver'], k), {
+            size: fix2_rekey(tui_path.read_jsonl(d / 'samples' / f'tui_input-{size}.jsonl'), k)
+            for size in es['samples']}, es['head_seq']) for k in range(len(FIX2_ENTERS))]
+        ev = runs[0]
         for name, run in (
                 ('cache', lambda: tui_path.cache_verdict(ev)),
-                ('detach', lambda: fix2_detach(ev)),
+                ('detach', lambda: fix2_detach(runs)),
                 ('samples', lambda: fix2_samples([tui_path.input_samples(ev, size) for size in FIX2_SIZES]))):
             try:
                 got = run()
@@ -1945,8 +1977,25 @@ def fix2_consumers(es):
     return out
 
 
-def fix2_detach(ev):
-    return tui_path.detach_verdict(ev, samples_from(ev, FIX2_ENTERS), DETACH_CLOCKS, NO_AGENT)
+def fix2_rekey(value, k):
+    """Run k's copy of a run-0 record: FIX2_TIMER and FIX2_TUI become run k's driver and TUI (run 0 unchanged)."""
+    if k == 0:
+        return value
+    if value == FIX2_TIMER:
+        return {'pid': FIX2_TIMER['pid'] + 100 * k, 'start_time': FIX2_TIMER['start_time'] + k}
+    if value == FIX2_TUI:
+        return {'pid': FIX2_TUI['pid'] + 100 * k, 'start_time': FIX2_TUI['start_time'] + k}
+    if isinstance(value, dict):
+        return {key: fix2_rekey(v, k) for key, v in value.items()}
+    if isinstance(value, list):
+        return [fix2_rekey(v, k) for v in value]
+    return value
+
+
+def fix2_detach(runs):
+    """The detach verdict of the five runs, sample k registered with run k's TUI as its readback gave it."""
+    registered = [fix2_rekey(FIX2_TUI, k) for k in range(len(runs))]
+    return detach_judge(runs, registered, FIX2_ENTERS)
 
 
 def fix2_samples(got):
@@ -2054,8 +2103,10 @@ def fix2_rows():
         ('C11 limit with a leading blank', limit(' 10')),
         ('C11 limit in full-width digits', limit('１０')),
         ('C11 limit abc', limit('abc')),
-        ('C11 limit 0', limit('0'), {'cache': 'CACHE_PAGE_LIMIT', 'detach': 'PASS', 'samples': 'PASS'}),
-        ('C11 limit 501', limit('501'), {'cache': 'CACHE_PAGE_LIMIT', 'detach': 'PASS', 'samples': 'PASS'}),
+        # DC-T10S2B-OBS r3 V1 (R-408): the host refuses a limit outside 1..=500 (query.rs parse_limit), so such a
+        # page was never served as recorded: the boundary refuses it (round 2 judged it CACHE_PAGE_LIMIT).
+        ('C11 limit 0', limit('0')),
+        ('C11 limit 501', limit('501')),
         ('C11 limit +200', limit('+200'), {'cache': 'PASS', 'detach': 'PASS', 'samples': 'PASS'}),
         # Fix 2b (Q5): the host refuses a repeated query key (query.rs:54-75, Duplicate), so a repeated key is never a
         # page the host served as recorded: a repeated `limit` (the key a converter reads) or any other repeated key is
@@ -2151,7 +2202,734 @@ class T10S2BFix2Boundary(unittest.TestCase):
             fn = getattr(tui_path, name, None)
             self.assertIsNotNone(fn, name)
             first = next(iter(inspect.signature(fn).parameters))
-            self.assertIs(typing.get_type_hints(fn).get(first), tui_path.Evidence, name)
+            # DC-T10S2B-OBS r3 V1 (R-402): the detach verdict takes one run's evidence per sample.
+            want = tuple[tui_path.Evidence, ...] if name == 'detach_verdict' else tui_path.Evidence
+            self.assertEqual(typing.get_type_hints(fn).get(first), want, name)
+
+
+# ---- DC-T10S2B-OBS r3 V1/V2/V3: the declared schema, the generated single-fact corruptions, the converters -------------
+FIX3_ALL_INVALID = {'attach': 'INVALID', 'cache_facts': 'INVALID', 'cache': 'OBSERVATION_INVALID',
+                    'commands': 'INVALID', 'detach_sample': 'INVALID', 'detach': 'OBSERVATION_INVALID',
+                    'samples': 'OBSERVATION_INVALID'}
+FIX3_ALL_VALID = {'attach': 'VALID', 'cache_facts': 'VALID', 'cache': 'PASS', 'commands': 'VALID',
+                  'detach_sample': 'VALID', 'detach': 'PASS', 'samples': 'PASS'}
+DELETE = object()      # a corruption that removes the field
+
+
+def fix3_set():
+    """The recorded evidence every converter's valid set is (fix2_set plus one record of every declared type the fix 2
+    set lacks): an input of 80x24 unseen as late (its settle before the size's end), an input of 180x40 retracted, a
+    hold released, the attach's read of the first screen and the child's pid."""
+    es = fix2_set()
+    d = es['driver']
+    d['sent']['80x24'].append('80x24/4')
+    d['sent']['180x40'].append('180x40/4')
+    d['unseen'] = [{'size': '80x24', 'id': '80x24/4', 'status': 'late'}]
+    d['retracted'] = [{'size': '180x40', 'id': '180x40/4'}]
+    d['log'] = [{'settle': 'first-screen', 'outcome': 'quiet'}, {'settle': '80x24/4', 'outcome': 'quiet'},
+                {'settle': '80x24/end', 'outcome': 'quiet'}, {'hold': 'h1', 'off': {'released_mono_ns': 33 * S}},
+                {'settle': '180x40/end', 'outcome': 'quiet'}]
+    d['attach'].update(first_screen_read_mono_ns=18 * MS, child_pid=4242)
+    return es
+
+
+def fix3_bytes(lines):
+    """A JSON-lines file's bytes: an object as JSON, a str or bytes line as written (a non-object, a non-UTF-8 line)."""
+    out = b''
+    for line in lines:
+        if isinstance(line, bytes):
+            out += line + b'\n'
+        else:
+            out += (line if isinstance(line, str) else json.dumps(line)).encode() + b'\n'
+    return out
+
+
+def fix3_files(es, tmp):
+    """Write the set's proxy log and sample files and read them back as the round does (tui_path.read_jsonl)."""
+    log = Path(tmp) / 'proxy.jsonl'
+    log.write_bytes(fix3_bytes(es['proxy']))
+    lines = tui_path.read_jsonl(log)
+    samples = {}
+    for size, rows in es['samples'].items():
+        path = Path(tmp) / f'tui_input-{size}.jsonl'
+        path.write_bytes(fix3_bytes(rows))
+        samples[size] = tui_path.read_jsonl(path)
+    return lines, samples
+
+
+def fix3_runs(es, tmp, driver_edits=None):
+    """The five runs of the round (r3 V1, R-402): run k recorded the set's files under its own driver and TUI
+    (fix2_rekey); `driver_edits` {k: edit} changes run k's driver result first."""
+    lines, samples = fix3_files(es, tmp)
+    runs = []
+    for k in range(len(FIX2_ENTERS)):
+        driver = fix2_rekey(copy.deepcopy(es['driver']), k)
+        if driver_edits and k in driver_edits:
+            driver_edits[k](driver)
+        runs.append(tui_path.evidence(copy.deepcopy(lines), driver, fix2_rekey(copy.deepcopy(samples), k),
+                                      es.get('head_seq')))
+    return runs
+
+
+def fix3_round(runs, registered=None, edit=None):
+    """The round's detach samples, sample k built by detach_sample from run k with its registered TUI, then `edit`."""
+    registered = [fix2_rekey(FIX2_TUI, k) for k in range(len(runs))] if registered is None else registered
+    samples = []
+    for ev, tui, (enter, _) in zip(runs, registered, FIX2_ENTERS):
+        shape = detach_sample(enter=enter)
+        samples.append(tui_path.detach_sample(ev, id=shape['id'], tui=tui, enter=enter, exit=shape['exit_mono_ns'],
+                                              restore=shape['restore_mono_ns'], lock=shape['lock']))
+    if edit is not None:
+        edit(samples)
+    return samples
+
+
+def fix3_detach(runs, samples):
+    if R3_DETACH:
+        return tui_path.detach_verdict(tuple(runs), samples, DETACH_CLOCKS, NO_AGENT)
+    return tui_path.detach_verdict(runs[0], samples, DETACH_CLOCKS, NO_AGENT)
+
+
+def fix3_label(got):
+    return got.get('reason') or got['status']
+
+
+def fix3_consumers(es):
+    """Every public converter on one evidence set: attach_window, cache_facts, cache_verdict, command_facts,
+    detach_sample (every sample of the round), detach_verdict (five runs) and input_samples (every size); with run 0's
+    evidence. A raised exception is the outcome `raised <type>`."""
+    out, ev = {}, None
+    with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+        try:
+            runs = fix3_runs(es, tmp)
+        except Exception as exc:
+            return {name: f'raised {type(exc).__name__}' for name in FIX3_ALL_VALID}, None
+        ev = runs[0]
+        samples = []
+
+        def built():
+            samples[:] = fix3_round(runs)
+            return 'INVALID' if any('invalid' in s for s in samples) else 'VALID'
+
+        for name, run in (
+                ('attach', lambda: 'INVALID' if 'invalid' in tui_path.attach_window(ev) else 'VALID'),
+                ('cache_facts', lambda: 'INVALID' if tui_path.cache_facts(ev)['invalid'] else 'VALID'),
+                ('cache', lambda: fix3_label(tui_path.cache_verdict(ev))),
+                ('commands', lambda: 'INVALID' if tui_path.command_facts(ev)['invalid'] else 'VALID'),
+                ('detach_sample', built),
+                ('detach', lambda: fix3_label(fix3_detach(runs, samples))),
+                ('samples', lambda: fix3_label(fix2_samples([tui_path.input_samples(ev, size) for size in FIX2_SIZES])))):
+            try:
+                out[name] = run()
+            except Exception as exc:   # a converter that raises gave no verdict
+                out[name] = f'raised {type(exc).__name__}'
+    return out, ev
+
+
+def fix3_records(es):
+    """Every declared record type's records in the set: (type, its records, the list holding them or None)."""
+    d, proxy = es['driver'], es['proxy']
+    log = d.get('log') if isinstance(d.get('log'), list) else []
+    out = {kind: ([r for r in proxy if isinstance(r, dict) and r.get('type') == kind], proxy)
+           for kind in ('start', 'request', 'sse', 'connection', 'final')}
+    out['driver'] = ([d], None)
+    out['clock'] = ([d['clocks']['driver'], d['clocks']['proxy']], None)
+    out['attach'] = ([d['attach']], None)
+    out['observation'] = ([d['observation']], None)
+    out['teardown'] = ([d['teardown']], None)
+    out['proxy_exit'] = ([d['teardown']['proxy']], None)
+    out['settle'] = ([e for e in log if 'settle' in e], log)
+    out['hold'] = ([e for e in log if 'hold' in e], log)
+    out['state'] = ([e for name in ('retracted', 'interrupted', 'unconfirmed') for e in d[name]], d['retracted'])
+    out['unseen'] = (list(d['unseen']), d['unseen'])
+    out['sample'] = (list(es['samples']['80x24']), es['samples']['80x24'])
+    out['watermark'] = ([es], None)
+    return out
+
+
+def fix3_wrong(f, value):
+    """The out-of-declaration values of a field by its kind: (name, value) pairs."""
+    kind, out = f.kind, []
+    wrong = {'int': '1', 'str': 1, 'enum': 1, 'bool': 1, 'flag': 1, 'object': [], 'list': {}, 'entries': {},
+             'query': [], 'names': 'x', 'range': 'x', 'command': [], 'identity': [], 'ids': []}
+    out.append(('type', wrong[kind]))
+    if kind == 'int':
+        out += [('below', f.lo - 1), ('above', f.hi + 1), ('bool', True)]
+    elif kind == 'str':
+        out.append(('long', 'x' * (tui_path.TEXT_MAX + 1)))
+        if f.grammar is not None:
+            out.append(('grammar', f'{value} '))
+    elif kind == 'enum':
+        out.append(('value', f'not-{f.values[0]}'))
+    elif kind == 'flag':
+        out.append(('false', False))
+    elif kind == 'entries':
+        out.append(('item', [1]))
+    elif kind == 'query':
+        out.append(('value', {'limit': 1}))
+    elif kind == 'names':
+        out.append(('item', [1]))
+    elif kind == 'range':
+        out += [('order', [5, 1]), ('length', [1])]
+    elif kind == 'command':
+        out.append(('keys', {'name': 'SendInput'}))
+    elif kind == 'identity':
+        out += [('pid', {'pid': 0, 'start_time': 1}), ('bool', {'pid': True, 'start_time': 1})]
+    elif kind == 'ids':
+        out += [('size', {'80x24 ': []}), ('id', {'80x24': ['80x24/0']})]
+    return out
+
+
+def fix3_field_corruptions():
+    """V2: from SCHEMA, for every declared field of every record type, the single-fact corruptions of its first record
+    in the set: delete (a required field), null (a field that is not nullable), a wrong type, out of range or grammar
+    (by its kind), and for an optional refusal field its presence. Each: (key, edit, the problem tags one of which the
+    evidence's reasons must start with)."""
+    out = []
+    for kind, fields in tui_path.SCHEMA.items():
+        for f in fields:
+            tags = ('log.types',) if f.name == 'type' else (f'{kind}.{f.name}',)
+            if kind in ('settle', 'hold') and f.name in ('settle', 'hold'):
+                tags += ('settle.points',)      # the entry is then neither a settle nor a hold
+            values = []
+            if f.required:
+                values.append(('delete', DELETE))
+            if not f.nullable:
+                values.append(('null', None))
+            values += fix3_wrong(f, None)
+            if not f.required and kind == 'request':
+                values.append(('present', 'x' if f.kind == 'str' else True))
+                tags += ('request.readable',)
+            for how, bad in values:
+                def edit(es, kind=kind, name=f.name, bad=bad, how=how):
+                    record = fix3_records(es)[kind][0][0]
+                    if bad is DELETE:
+                        record.pop(name)
+                    elif how == 'grammar':
+                        record[name] = f'{record[name]} '
+                    else:
+                        record[name] = copy.deepcopy(bad)
+                out.append((f'{kind}.{f.name}:{how}', edit, tags))
+    return out
+
+
+def fix3_list_corruptions():
+    """V2: from SCHEMA, a duplicate record of every record type the set holds in a list, and a reorder of every type
+    whose order is declared (the log ends at its summary; settles and samples in order)."""
+    tags = {'start': ('start.unique',), 'request': ('request.unique',), 'sse': ('final.counts', 'connection.events'),
+            'connection': ('connection.unique',), 'final': ('final.last',), 'settle': ('settle.points',),
+            'state': ('inputs.terminal',), 'unseen': ('inputs.terminal',), 'sample': ('samples.seen',)}
+    out = []
+    for kind, tag in tags.items():
+        def dup(es, kind=kind):
+            records, holder = fix3_records(es)[kind]
+            holder.insert(holder.index(records[0]) + 1, copy.deepcopy(records[0]))
+        out.append((f'{kind}:duplicate', dup, tag))
+    for kind in ('start', 'request', 'sse', 'connection'):
+        def after_final(es, kind=kind):
+            records, holder = fix3_records(es)[kind]
+            holder.remove(records[0])
+            holder.append(records[0])
+        out.append((f'{kind}:reorder', after_final, ('final.last',)))
+    out.append(('final:reorder', lambda es: es['proxy'].insert(0, es['proxy'].pop()), ('final.last',)))
+    out.append(('settle:reorder', lambda es: es['driver']['log'].reverse(), ('settle.points',)))
+    out.append(('sample:reorder', lambda es: es['samples']['80x24'].reverse(), ('samples.seen',)))
+    return out
+
+
+def fix3_line(es, kind, **match):
+    return next(r for r in es['proxy'] if isinstance(r, dict) and r.get('type') == kind
+                and all(r.get(k) == v for k, v in match.items()))
+
+
+def fix3_set_line(kind, match, **values):
+    return lambda es: fix3_line(es, kind, **match).update(values)
+
+
+def fix3_before_final(line):
+    return lambda es: es['proxy'].insert(-1, copy.deepcopy(line))
+
+
+def fix3_final(**values):
+    return lambda es: fix2_final(es).update(values)
+
+
+def fix3_bump_final(**deltas):
+    def edit(es):
+        final = fix2_final(es)
+        for key, delta in deltas.items():
+            final[key] += delta
+    return edit
+
+
+def fix3_replay(es):
+    # p95.log "same conn/seq pair replayed, totals match": the first start line and record repeated, the summary's
+    # request totals raised to match.
+    start, record = fix3_line(es, 'start', conn=1), fix3_line(es, 'request', conn=1)
+    at = es['proxy'].index(record) + 1
+    es['proxy'][at:at] = [copy.deepcopy(start), copy.deepcopy(record)]
+    fix3_bump_final(requests=1, requests_started=1, requests_ended=1)(es)
+
+
+def fix3_conn6(es):
+    # p95.log "conn 6 absent": the first request's start line and record on a connection the log has no line for.
+    for kind in ('start', 'request'):
+        fix3_line(es, kind, conn=1)['conn'] = 12
+
+
+def fix3_drop(kind, **match):
+    return lambda es: es['proxy'].remove(fix3_line(es, kind, **match))
+
+
+def fix3_driver(edit):
+    return lambda es: edit(es['driver'])
+
+
+def fix3_sample(index, **values):
+    return lambda es: es['samples']['80x24'][index].update(values)
+
+
+def fix3_relation_corruptions():
+    """V2: per declared relation (tui_path.RELATIONS) the values that contradict a related record; the reviewer's
+    round-3 probes (raw-facts.log, extra.log, p95.log) are named rows. Each: (key, edit, tags)."""
+    other = {'pid': 77, 'start_time': 77}
+    rows = [
+        ('log.objects', 'a non-object line (raw-facts.log nonobject)', fix3_before_final('[]')),
+        ('log.objects', 'a line cut inside its object (raw-facts.log broken)', fix3_before_final('{"type":"final"')),
+        ('log.objects', 'a non-UTF-8 line (raw-facts.log nonutf8, R-407)', lambda es: es['proxy'].insert(-1, b'\xff')),
+        ('log.types', 'a line of an undeclared type', fix3_before_final({'type': 'other', 'conn': 1})),
+        ('log.refused', 'unattributed accepted bytes (R-406, extra.log partial-line)',
+         fix3_before_final({'type': 'unattributed', 'conn': 3, 'bytes': 25, 'mono_ns': 99 * S})),
+        ('log.refused', 'stray bytes', fix3_before_final({'type': 'stray', 'conn': 3, 'bytes': 4, 'mono_ns': 99 * S})),
+        ('log.refused', 'a failed connect', fix3_before_final({'type': 'connect_failed', 'conn': 11, 'mono_ns': 99 * S})),
+        ('final.last', 'a second summary', lambda es: es['proxy'].append(copy.deepcopy(fix2_final(es)))),
+        ('final.ok', 'the summary not ok', fix3_final(ok=False)),
+        ('final.ok', 'a truncated upload counted', fix3_final(uploads_truncated=1)),
+        ('final.ok', 'an unjoined relay counted', fix3_final(unjoined_relays=1)),
+        ('final.relays', 'a relay not joined', fix3_bump_final(relays_joined=-1)),
+        ('final.requests', 'a request started, not ended', fix3_bump_final(requests_started=1)),
+        ('final.counts', 'an event counted the log lacks', fix3_bump_final(sse_frames=1)),
+        ('start.time', 'a start line stamped before its start', fix3_set_line('start', {'conn': 3}, mono_ns=MS)),
+        ('start.unique', 'a start line twice', lambda es: es['proxy'].insert(1, copy.deepcopy(es['proxy'][0]))),
+        ('request.start', 'a record without its start line (raw-facts.log no start timestamp)',
+         fix3_drop('start', conn=3)),
+        ('request.start', 'a start line of another method', fix3_set_line('start', {'conn': 3}, method='HEAD')),
+        ('request.start', 'a start contradicting its record (raw-facts.log real 3 pages)',
+         fix3_set_line('request', {'conn': 3}, start_mono_ns=14 * MS)),
+        ('request.unique', 'the same (conn, seq) replayed, totals match (p95.log, R-405)', fix3_replay),
+        ('request.connection', 'a request on a connection the log lacks (p95.log conn 6 absent, R-405)', fix3_conn6),
+        ('request.span', 'an end before the start', fix3_set_line('request', {'conn': 3}, end_mono_ns=12 * MS)),
+        ('request.span', 'an upload done before the start', fix3_set_line('request', {'conn': 3}, upload_done_mono_ns=MS)),
+        ('request.head', 'the head time erased, 200 and body kept (raw-facts.log, extra.log erased, R-401)',
+         fix3_set_line('request', {'conn': 3}, headers_mono_ns=None)),
+        ('request.head', 'the status erased, the head kept (p95.log request status None)',
+         fix3_set_line('request', {'conn': 3}, status=None)),
+        ('request.head', 'no response, a body end', fix3_set_line('request', {'conn': 5}, ended_by='body')),
+        ('request.head', 'no response, body bytes', fix3_set_line('request', {'conn': 5}, bytes=10)),
+        ('request.upload', 'an upload truncated', fix3_set_line('request', {'conn': 3}, upload_state='truncated')),
+        ('request.upload', 'an upload written short', fix3_set_line('request', {'conn': 3}, wire_in=40)),
+        ('request.upload', 'an upload without its done time (E3)',
+         fix3_set_line('request', {'conn': 3}, upload_done_mono_ns=None)),
+        ('request.readable', 'the proxy could not read the request', fix3_set_line('request', {'conn': 3}, invalid='x')),
+        ('request.readable', 'an event that is not JSON (raw-facts.log conflicting json)',
+         fix3_set_line('sse', {'conn': 2}, json=False)),
+        ('request.query', 'a repeated key (Q5)', fix3_set_line('request', {'conn': 4}, query_repeated=['limit'])),
+        ('request.query', 'limit 0 (extra.log wire query, R-408)',
+         fix3_set_line('request', {'conn': 4}, query={'limit': '0', 'after': '0'})),
+        ('request.query', 'limit 501 (extra.log wire query, R-408)',
+         fix3_set_line('request', {'conn': 4}, query={'limit': '501', 'after': '0'})),
+        ('request.query', "limit ' 200' (extra.log wire query)",
+         fix3_set_line('request', {'conn': 4}, query={'limit': ' 200', 'after': '0'})),
+        ('request.query', 'limit of 4500 digits (p95.log long int, R-407)',
+         fix3_set_line('request', {'conn': 4}, query={'limit': '1' * 4500, 'after': '0'})),
+        ('request.command', 'a command without its name', fix3_set_line('request', {'conn': 5}, command={
+            'name': '', 'command_id': 'c0'})),
+        ('request.command', 'a command on a GET', fix3_set_line('request', {'conn': 3}, command={
+            'name': 'SendInput', 'command_id': 'x'})),
+        ('request.command', 'one id, two names (raw-facts.log retry conflict)', fix3_set_line('request', {'conn': 6}, command={
+            'name': 'CancelRun', 'command_id': 'c0'})),
+        ('request.range', 'a body page without its range (p95.log request range None)',
+         fix3_set_line('request', {'conn': 3}, range=None)),
+        ('request.frames', 'events counted on a body page', fix3_set_line('request', {'conn': 3}, frames=1)),
+        ('connection.unique', 'a connection line twice', lambda es: es['proxy'].insert(
+            -1, copy.deepcopy(fix3_line(es, 'connection', conn=1)))),
+        ('connection.unique', 'a connection line omitted (raw-facts.log one connection omitted)',
+         fix3_drop('connection', conn=1)),
+        ('connection.events', 'an event line omitted (raw-facts.log one sse omitted)', fix3_drop('sse', conn=2)),
+        ('connection.events', 'a connection counting another number of events',
+         fix3_set_line('connection', {'conn': 2}, sse_frames=2)),
+        ('sse.stream', 'an event before its stream\'s head', fix3_set_line('sse', {'conn': 2}, mono_ns=MS)),
+        ('sse.id', 'an id that is not its seq (raw-facts.log SSE id6 seq101, R-400)',
+         fix3_set_line('sse', {'conn': 2}, seq=101)),
+        ('sse.order', "a seq not above its stream's after (R-400)",
+         fix3_set_line('request', {'conn': 2}, query={'after': '41'})),
+        ('sse.bytes', 'more text than data (raw-facts.log SSE negative size, in range)',
+         fix3_set_line('sse', {'conn': 2}, text_bytes=32)),
+        ('run.identity', 'the TUI is the driver', fix3_driver(lambda d: d.update(tui=copy.deepcopy(d['driver'])))),
+        ('run.boot', 'the proxy on another boot', fix3_driver(lambda d: d['clocks']['proxy'].update(boot_id='other'))),
+        ('run.boot', 'the proxy in another time namespace', fix3_driver(
+            lambda d: d['clocks']['proxy'].update(time_ns='time:[1]'))),
+        ('attach.window', 'stable before the first screen', fix3_driver(
+            lambda d: d['attach'].update(stable_mono_ns=10 * MS))),
+        ('attach.window', 'the first screen read after the first screen', fix3_driver(
+            lambda d: d['attach'].update(first_screen_read_mono_ns=19 * MS + 1))),
+        ('inputs.terminal', 'a seen input also retracted (p95.log seen also retracted, R-404)', fix3_driver(
+            lambda d: d['retracted'].append({'size': '80x24', 'id': '80x24/1'}))),
+        ('inputs.terminal', 'a seen input also unconfirmed (p95.log, more.py conflicting driver observation)',
+         fix3_driver(lambda d: d['unconfirmed'].append({'size': '80x24', 'id': '80x24/1'}))),
+        ('inputs.terminal', 'an input sent twice (more.py duplicate sent)', fix3_driver(
+            lambda d: d['sent']['80x24'].append('80x24/1'))),
+        ('inputs.terminal', 'an input sent without a state', fix3_driver(lambda d: d['sent']['80x24'].append('80x24/9'))),
+        ('inputs.terminal', 'an input sent under another size', fix3_driver(
+            lambda d: d['sent']['80x24'].append('180x40/9'))),
+        ('settle.points', 'the settles reversed (p95.log reverse settlement sequence, R-404)',
+         fix3_driver(lambda d: d['log'].reverse())),
+        ('settle.points', 'a settle twice (p95.log duplicate settlement)', fix3_driver(
+            lambda d: d['log'].append(copy.deepcopy(d['log'][1])))),
+        ('settle.points', 'no first-screen settle', fix3_driver(lambda d: d['log'].pop(0))),
+        ('settle.points', 'a settle of no point', fix3_driver(lambda d: d['log'].append({'settle': 'x', 'outcome': 'quiet'}))),
+        ('settle.points', "a late input settled after its size's end", fix3_driver(
+            lambda d: d['log'].insert(3, d['log'].pop(1)))),
+        ('settle.points', 'a log entry neither a settle nor a hold', fix3_driver(lambda d: d['log'].append({'x': 1}))),
+        ('samples.seen', 'the samples reversed (p95.log reverse samples, R-404)',
+         lambda es: es['samples']['80x24'].reverse()),
+        ('samples.seen', 'a sample lost (p95.log lost control)', lambda es: es['samples']['80x24'].pop()),
+        ('samples.seen', "a sample in another size's file", lambda es: es['samples']['180x40'].append(
+            copy.deepcopy(es['samples']['80x24'][0]))),
+        ('samples.time', 'a latency that is not visible - start', fix3_sample(0, latency_ns=20 * MS + 1)),
+        ('samples.time', 'a sample started before the attach was stable', fix3_driver(
+            lambda d: d['attach'].update(stable_mono_ns=40 * S))),
+        ('samples.time', 'a read after the visible time', fix3_sample(0, read_mono_ns=31 * S + 21 * MS)),
+        ('samples.frame', 'the same frame for two inputs (p95.log, R-404)', fix3_sample(1, frame_index=4)),
+        ('samples.owner', 'a sample timed by another process (more.py missing timer, bound)', fix3_sample(0, timer=other)),
+        ('samples.owner', 'a sample whose start was read by another process', fix3_sample(0, start_reader=other)),
+    ]
+    return [(f'{rel}:{label}', edit, (rel,)) for rel, label, edit in rows]
+
+
+def fix3_round_corruptions():
+    """V2: the detach relations (detach.runs, detach.bound: R-402) over the round of five runs: each (key, runs edit,
+    registered edit, samples edit, the detach verdict's reason)."""
+    def same_run(runs):
+        return [runs[0]] * len(runs)
+
+    def drop_one(runs):
+        return runs[:-1]
+
+    def rows(es, tmp):
+        base = fix3_runs(es, tmp)
+        tuis = [fix2_rekey(FIX2_TUI, k) for k in range(len(base))]
+        shared = fix3_runs(es, tmp, {1: lambda d: d.update(driver=fix2_rekey(FIX2_TIMER, 0))})
+        shared_tui = fix3_runs(es, tmp, {1: lambda d: d.update(tui=fix2_rekey(FIX2_TUI, 0))})
+        invalid = fix3_runs(es, tmp, {2: lambda d: d['observation'].update(status='invalid')})
+        boot = fix3_runs(es, tmp, {3: lambda d: [c.update(boot_id='other-boot') for c in d['clocks'].values()]})
+        return [
+            # raw-facts.log "single proxy relabelled as five owners": one run's evidence, five registered TUIs.
+            ('detach.bound:one run relabelled as five owners (raw-facts.log, R-402)', same_run(base), tuis, None,
+             'OBSERVATION_INVALID'),
+            # raw-facts.log "bound owner repeated": one run's evidence and its TUI for all five samples.
+            ('detach.runs:one run bound five times (raw-facts.log bound owner repeated, R-402)', same_run(base),
+             [tuis[0]] * len(base), None, 'OBSERVATION_INVALID'),
+            ('detach.bound:a registered TUI not its run\'s', base, [tuis[1]] + tuis[1:], None, 'OBSERVATION_INVALID'),
+            ('detach.bound:samples swapped between runs', base, tuis,
+             lambda s: s.__setitem__(slice(0, 2), [s[1], s[0]]), 'OBSERVATION_INVALID'),
+            ('detach.bound:a sample changed after its build', base, tuis,
+             lambda s: s[0].update(enter_mono_ns=s[0]['enter_mono_ns'] + 1), 'OBSERVATION_INVALID'),
+            ('detach.bound:a sample not built by detach_sample', base, tuis,
+             lambda s: s.__setitem__(0, dict(s[0])), 'OBSERVATION_INVALID'),
+            ('detach.runs:four runs for five samples', drop_one(base) + [None], tuis, None, 'OBSERVATION_INVALID'),
+            ('detach.runs:two runs share a driver', shared, tuis, None, 'OBSERVATION_INVALID'),
+            ('detach.runs:two runs share a TUI', shared_tui, [tuis[0], tuis[0]] + tuis[2:], None,
+             'OBSERVATION_INVALID'),
+            ('detach.runs:one run invalid', invalid, tuis, None, 'OBSERVATION_INVALID'),
+            ('detach.runs:one run on another boot', boot, tuis, None, 'CLOCK_IDENTITY'),
+        ]
+    return rows
+
+
+def fix3_round_verdict(runs, registered, edit):
+    """The detach verdict of a corrupted round (a None run: the runs are one fewer than the samples)."""
+    built = [r for r in runs if r is not None]
+    samples = fix3_round([r if r is not None else built[0] for r in runs], registered, edit)
+    return fix3_label(fix3_detach(built, samples))
+
+
+def fix3_corruptions():
+    return fix3_field_corruptions() + fix3_list_corruptions() + fix3_relation_corruptions()
+
+
+class T10S2BFix3Schema(unittest.TestCase):
+    """DC-T10S2B-OBS r3 V1/V2: the boundary is a declared schema (record types, fields, relations); single-fact
+    corruptions are generated from it over the valid recorded set, and every one is OBSERVATION_INVALID in every
+    converter that consumes it, never PASS, never an exception."""
+
+    def schema(self):
+        schema = getattr(tui_path, 'SCHEMA', None)
+        self.assertIsNotNone(schema, 'tui_path declares no schema (DC-T10S2B-OBS r3 V1)')
+        return schema
+
+    def test_s2b_fix3_the_valid_set_passes_every_converter(self):
+        got, ev = fix3_consumers(fix3_set())
+        self.assertEqual(got, FIX3_ALL_VALID, ev and ev.invalid)
+
+    def test_s2b_fix3_the_schema_declares_every_type_field_and_relation(self):
+        # Completeness: every declared type has a record in the valid set, every declared field and relation at
+        # least one generated corruption; every validated value's field comes from declared fields (DERIVED) and
+        # no other field exists on it.
+        import dataclasses
+        schema = self.schema()
+        records = fix3_records(fix3_set())
+        self.assertEqual(set(records), set(schema))
+        self.assertEqual([k for k, (rs, _) in records.items() if not rs], [], 'a declared type without a record')
+        keys = [key for key, _, _ in fix3_corruptions()]
+        fields = {f'{kind}.{f.name}' for kind, fs in schema.items() for f in fs}
+        self.assertEqual(sorted(x for x in fields if not any(k.startswith(x + ':') for k in keys)), [])
+        relations = set(tui_path.RELATIONS)
+        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+            rounds = [row[0] for row in fix3_round_corruptions()(fix3_set(), tmp)]
+        self.assertEqual(sorted(r for r in relations if not any(k.startswith(r + ':') for k in keys + rounds)), [])
+        for cls, derived in tui_path.DERIVED.items():
+            declared = {f.name for f in dataclasses.fields(getattr(tui_path, cls))}
+            self.assertEqual(set(derived), declared, cls)
+            self.assertEqual([s for sources in derived.values() for s in sources if s not in fields], [], cls)
+        self.assertEqual({f.name for f in dataclasses.fields(tui_path.Evidence)},
+                         {'invalid', 'run', 'requests', 'events', 'attach', 'samples', 'sent'})
+
+    def test_s2b_fix3_every_generated_corruption_is_invalid_in_every_converter(self):
+        # The property over the generated corruptions (V2): each, applied alone to the valid set, makes every
+        # converter OBSERVATION_INVALID (the boundary refuses the whole set), with a reason naming its field or
+        # relation, and raises nothing.
+        self.schema()
+        wrong, counts = [], {}
+        for key, edit, tags in fix3_corruptions():
+            es = copy.deepcopy(fix3_set())
+            edit(es)
+            got, ev = fix3_consumers(es)
+            reasons = () if ev is None else ev.invalid
+            if got != FIX3_ALL_INVALID or not any(str(p).startswith(t) for p in reasons for t in tags):
+                wrong.append(f'{key}: {got} {list(reasons)[:3]}')
+            counts[key.split(':')[0].split('.')[0]] = counts.get(key.split(':')[0].split('.')[0], 0) + 1
+        self.assertEqual(wrong, [], '\n'.join(wrong))
+        print(f'\nfix3 generated corruptions: {sum(counts.values())} {json.dumps(counts, sort_keys=True)}',
+              file=sys.stderr)
+
+    def test_s2b_fix3_every_round_corruption_fails_the_detach(self):
+        # The detach relations over the round's five runs (R-402): never PASS; the other converters read one run.
+        wrong = []
+        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+            rows = fix3_round_corruptions()(fix3_set(), tmp)
+            for key, runs, registered, edit, reason in rows:
+                try:
+                    got = fix3_round_verdict(runs, registered, edit)
+                except Exception as exc:
+                    got = f'raised {type(exc).__name__}'
+                if got != reason:
+                    wrong.append(f'{key}: {got}')
+        self.assertEqual(wrong, [], '\n'.join(wrong))
+
+    def test_s2b_fix3_the_reviewers_probes_are_generated_rows(self):
+        # The round-3 probes (raw-facts.log, extra.log, p95.log for R-400..R-405, R-407, R-408) are generator keys.
+        self.schema()
+        keys = {key for key, _, _ in fix3_corruptions()}
+        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+            keys |= {row[0] for row in fix3_round_corruptions()(fix3_set(), tmp)}
+        probes = [
+            'sse.id:an id that is not its seq (raw-facts.log SSE id6 seq101, R-400)',
+            'sse.seq:delete', 'sse.seq:null', 'sse.text_bytes:below',
+            'request.readable:an event that is not JSON (raw-facts.log conflicting json)',
+            'request.conn:type', 'request.conn:delete', 'request.frames:null', 'request.bytes:null',
+            'request.head:the head time erased, 200 and body kept (raw-facts.log, extra.log erased, R-401)',
+            'request.head:the status erased, the head kept (p95.log request status None)',
+            'request.range:a body page without its range (p95.log request range None)',
+            'driver.tui:delete',
+            'detach.bound:one run relabelled as five owners (raw-facts.log, R-402)',
+            'detach.runs:one run bound five times (raw-facts.log bound owner repeated, R-402)',
+            'settle.points:the settles reversed (p95.log reverse settlement sequence, R-404)',
+            'settle.points:a settle twice (p95.log duplicate settlement)',
+            'samples.seen:the samples reversed (p95.log reverse samples, R-404)',
+            'samples.frame:the same frame for two inputs (p95.log, R-404)', 'sample.frame_index:below',
+            'inputs.terminal:a seen input also retracted (p95.log seen also retracted, R-404)',
+            'inputs.terminal:a seen input also unconfirmed (p95.log, more.py conflicting driver observation)',
+            'inputs.terminal:an input sent twice (more.py duplicate sent)', 'sample.timer:delete',
+            'attach.first_screen_mono_ns:delete',
+            'request.connection:a request on a connection the log lacks (p95.log conn 6 absent, R-405)',
+            'request.unique:the same (conn, seq) replayed, totals match (p95.log, R-405)',
+            'log.objects:a non-UTF-8 line (raw-facts.log nonutf8, R-407)',
+            'request.query:limit of 4500 digits (p95.log long int, R-407)', 'clock.boot_id:type', 'settle.settle:type',
+            'request.query:limit 0 (extra.log wire query, R-408)', 'request.query:limit 501 (extra.log wire query, R-408)',
+        ]
+        self.assertEqual([p for p in probes if p not in keys], [])
+
+    def test_s2b_fix3_the_reviewers_probes_are_observation_invalid(self):
+        # The probes as the reviewer ran them (their own edits on the valid set), each OBSERVATION_INVALID in every
+        # converter (round 3: VALID, PASS or an exception).
+        cases = {
+            'SSE id6 seq101 (R-400)': fix3_set_line('sse', {'conn': 2}, seq=101),
+            'SSE missing seq': fix3_set_line('sse', {'conn': 2}, seq=None),
+            'SSE negative size': fix3_set_line('sse', {'conn': 2}, text_bytes=-1),
+            'no request conn': lambda es: [fix3_line(es, k, conn=1).update(conn=88) for k in ('start', 'request')],
+            'unhashable conn (R-407)': lambda es: [fix3_line(es, k, conn=1).update(conn=[]) for k in ('start', 'request')],
+            'no frames': fix3_set_line('request', {'conn': 1}, frames=None),
+            'request bytes None': fix3_set_line('request', {'conn': 3}, bytes=None),
+            'request range None': fix3_set_line('request', {'conn': 3}, range=None),
+            'request status None': fix3_set_line('request', {'conn': 3}, status=None),
+            'request headers_mono_ns None (R-401)': fix3_set_line('request', {'conn': 3}, headers_mono_ns=None),
+            'erased SendInput head, 200 and body (R-401)': fix3_set_line('request', {'conn': 5}, status=200,
+                                                                         ended_by='body'),
+            'conn 6 absent (R-405)': fix3_conn6,
+            'same conn/seq pair replayed, totals match (R-405)': fix3_replay,
+            'long int (R-407)': fix3_set_line('request', {'conn': 4}, query={'limit': '1' * 4500, 'after': '0'}),
+            'boot id array (R-407)': fix3_driver(lambda d: d['clocks']['proxy'].update(boot_id=[])),
+            'settle key array (R-407)': fix3_driver(lambda d: d['log'][0].update(settle=[])),
+            'nonutf8 (R-407)': lambda es: es['proxy'].insert(-1, b'\xff'),
+            'reorder settles (R-404)': fix3_driver(lambda d: d['log'].reverse()),
+            'duplicate settle (R-404)': fix3_driver(lambda d: d['log'].append(copy.deepcopy(d['log'][1]))),
+            'duplicate sent (R-404)': fix3_driver(lambda d: d['sent']['80x24'].append('80x24/1')),
+            'reorder samples (R-404)': lambda es: es['samples']['80x24'].reverse(),
+            'missing timer (R-402)': lambda es: es['samples']['80x24'][0].pop('timer'),
+            'repeated frame (R-404)': fix3_sample(1, frame_index=4),
+            'negative frame (R-404)': fix3_sample(0, frame_index=-1),
+            'seen is also retracted (R-404)': fix3_driver(lambda d: d['retracted'].append({'size': '80x24',
+                                                                                          'id': '80x24/1'})),
+            'missing first screen': fix3_driver(lambda d: d['attach'].pop('first_screen_mono_ns')),
+            'conflicting driver observation': fix3_driver(lambda d: d['unconfirmed'].append({'size': '80x24',
+                                                                                            'id': '80x24/1'})),
+            'wire query limit 0 (R-408)': fix3_set_line('request', {'conn': 4}, query={'limit': '0', 'after': '0'}),
+            'wire query limit 501 (R-408)': fix3_set_line('request', {'conn': 4}, query={'limit': '501', 'after': '0'}),
+            'no owner (R-402)': fix3_driver(lambda d: d.pop('tui')),
+        }
+        wrong = []
+        for name, edit in cases.items():
+            es = copy.deepcopy(fix3_set())
+            edit(es)
+            got, _ = fix3_consumers(es)
+            if got != FIX3_ALL_INVALID:
+                wrong.append(f'{name}: {got}')
+        self.assertEqual(wrong, [], '\n'.join(wrong))
+
+
+class T10S2BFix3Converters(unittest.TestCase):
+    """DC-T10S2B-OBS r3 V3 (R-411): each public converter's positive test (its exact output on the valid set) and a
+    negative test per invalid path it owns; RP3 (attach always invalid), RP4 (the command end time dropped) and RP8 (a
+    raw-input entry) killed by name."""
+
+    def run0(self, es=None):
+        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+            return fix3_runs(fix3_set() if es is None else es, tmp)
+
+    def invalid(self):
+        es = fix3_set()
+        fix3_set_line('sse', {'conn': 2}, seq=101)(es)
+        return self.run0(es)[0]
+
+    def test_s2b_fix3_attach_window_reads_the_attach_and_refuses_invalid_evidence(self):
+        # RP3 (`if True:` in attach_window: always invalid) fails the positive half.
+        self.assertEqual(tui_path.attach_window(self.run0()[0]), {
+            'start_mono_ns': 8 * MS, 'first_screen_mono_ns': 19 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
+        got = tui_path.attach_window(self.invalid())
+        self.assertEqual(list(got), ['invalid'])
+        self.assertTrue(got['invalid'] and all(isinstance(x, str) for x in got['invalid']), got)
+
+    def test_s2b_fix3_cache_facts_are_the_validated_requests_and_events(self):
+        facts = tui_path.cache_facts(self.run0()[0])
+        self.assertEqual(facts['invalid'], [])
+        self.assertEqual([r['kind'] for r in facts['requests']], ['run', 'events', 'body', 'descriptors'] + ['command'] * 5)
+        body, page = facts['requests'][2], facts['requests'][3]
+        self.assertEqual(body, {'kind': 'body', 'start_mono_ns': 13 * MS, 'headers_mono_ns': 14 * MS,
+                                'end_mono_ns': 15 * MS, 'ended_by': 'body', 'bytes': 1024, 'limit': None,
+                                'items': None, 'range': [0, 1023], 'path': '/v1/artifacts/a1', 'status': 206})
+        self.assertEqual((page['limit'], page['items'], page['end_mono_ns']), (200, 150, 18 * MS))
+        self.assertEqual(facts['sse_frames'], [{'seq': 41, 'body_bytes': 0}])
+        self.assertEqual(facts['attach'], {'start_mono_ns': 8 * MS, 'stable_mono_ns': 20 * MS, 'head_seq': 40})
+        bad = tui_path.cache_facts(self.invalid())
+        self.assertEqual((bad['requests'][0]['kind'], bad['sse_frames']), (None, []))
+        self.assertTrue(bad['invalid'], bad)
+
+    def test_s2b_fix3_cache_verdict_passes_the_valid_set_and_refuses_invalid_evidence(self):
+        self.assertEqual(tui_path.cache_verdict(self.run0()[0])['status'], 'PASS')
+        got = tui_path.cache_verdict(self.invalid())
+        self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), got)
+        self.assertTrue(got['error'], got)
+
+    def test_s2b_fix3_command_facts_keep_each_attempts_end(self):
+        # RP4 (`_attempt` without end_mono_ns) fails here: a detach verdict reads the end (E3, R-403).
+        facts = tui_path.command_facts(self.run0()[0])
+        self.assertEqual(facts['invalid'], [])
+        want = [{'name': 'SendInput', 'command_id': cid, 'start_mono_ns': t - 50 * MS, 'response_mono_ns': None,
+                 'end_mono_ns': t + 500 * MS, 'status': None, 'ended_by': 'client_close'} for t, cid in FIX2_ENTERS]
+        self.assertEqual(facts['attempts'], want)
+        self.assertEqual(facts['commands'], [{'name': 'SendInput', 'command_id': cid} for _, cid in FIX2_ENTERS])
+        self.assertEqual(facts['by_id']['c2'], {'name': 'SendInput', 'command_id': 'c2', 'attempts': [want[2]]})
+        bad = tui_path.command_facts(self.invalid())
+        self.assertEqual((bad['commands'], bad['attempts'], bad['by_id']), ([], [], {}))
+        self.assertTrue(bad['invalid'], bad)
+
+    def test_s2b_fix3_detach_sample_is_built_from_its_own_run(self):
+        runs = self.run0()
+        shape = detach_sample(enter=FIX2_ENTERS[0][0])
+        kw = dict(id=shape['id'], enter=FIX2_ENTERS[0][0], exit=shape['exit_mono_ns'], restore=shape['restore_mono_ns'],
+                  lock=shape['lock'])
+        got = tui_path.detach_sample(runs[0], tui=dict(FIX2_TUI), **kw)
+        self.assertEqual(dict(got), {'id': shape['id'], 'tui': FIX2_TUI, 'enter_mono_ns': FIX2_ENTERS[0][0],
+                                     'exit_mono_ns': shape['exit_mono_ns'], 'restore_mono_ns': shape['restore_mono_ns'],
+                                     'lock': shape['lock'],
+                                     'send_input': {'command_id': 'c0', 'start_mono_ns': FIX2_ENTERS[0][0] - 50 * MS,
+                                                    'response_mono_ns': None},
+                                     'commands': [{'name': 'SendInput', 'command_id': 'c0'}]})
+        for name, ev, tui, extra in (('invalid evidence', self.invalid(), FIX2_TUI, {}),
+                                     ("another run's TUI (R-402)", runs[0], fix2_rekey(FIX2_TUI, 1), {}),
+                                     ('a time that is not an integer', runs[0], FIX2_TUI, {'enter': '10'})):
+            with self.subTest(name):
+                try:
+                    bad = tui_path.detach_sample(ev, tui=dict(tui), **dict(kw, **extra))
+                except Exception as exc:   # R-407: a verdict, never an exception
+                    self.fail(f'detach_sample raised {type(exc).__name__}')
+                self.assertEqual((bad['send_input'], bad['commands']), (None, []))
+                self.assertTrue(bad.get('invalid'), bad)
+
+    def test_s2b_fix3_detach_verdict_judges_five_bound_runs(self):
+        with tempfile.TemporaryDirectory(prefix='t10s2bg-') as tmp:
+            runs = fix3_runs(fix3_set(), tmp)
+        samples = fix3_round(runs)
+        got = fix3_detach(runs, samples)
+        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
+        if R3_DETACH:
+            got = tui_path.detach_verdict(list(runs), samples, DETACH_CLOCKS, NO_AGENT)
+            self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), 'runs not a tuple')
+
+    def test_s2b_fix3_input_samples_are_the_declared_fields_of_one_size(self):
+        ev = self.run0()[0]
+        got = tui_path.input_samples(ev, '80x24')
+        self.assertEqual(got['invalid'], [])
+        self.assertEqual(got['sent'], ['80x24/1', '80x24/2', '80x24/3', '80x24/4'])
+        self.assertEqual(got['samples'], [dict(driver_sample('80x24', k, (30 + k) * S, 20 * MS, FIX2_TIMER),
+                                               frame_index=k + 3) for k in range(1, 4)])
+        self.assertEqual(tui_path.input_samples(ev, '99x99'), {'samples': [], 'sent': [], 'invalid': []})
+        bad = tui_path.input_samples(self.invalid(), '80x24')
+        self.assertEqual((bad['samples'], bad['sent']), ([], []))
+        self.assertTrue(bad['invalid'], bad)
+
+    def test_s2b_fix3_the_converters_take_only_the_validated_value(self):
+        # RP8 (a raw-input parameter added to a converter) fails here: the facts section's public functions and each
+        # converter's parameters are pinned; the boundary `evidence` is the one entry taking raw records.
+        import ast, inspect
+        source = (PKG / 'tui_path.py').read_text()
+        start = source[:source.index('# -- the proxy\'s facts')].count('\n') + 1
+        public = sorted(f.name for f in ast.parse(source).body
+                        if isinstance(f, ast.FunctionDef) and f.lineno >= start and not f.name.startswith('_'))
+        self.assertEqual(public, ['F', 'attach_window', 'cache_facts', 'cache_verdict', 'classify', 'command_facts',
+                                  'detach_sample', 'detach_verdict', 'evidence', 'input_samples', 'read_jsonl'])
+        P, K = inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+        pinned = {
+            'attach_window': [('ev', P)], 'cache_facts': [('ev', P)], 'cache_verdict': [('ev', P)],
+            'command_facts': [('ev', P)], 'input_samples': [('ev', P), ('size', P)],
+            'detach_sample': [('ev', P)] + [(n, K) for n in ('id', 'tui', 'enter', 'exit', 'restore', 'lock')],
+            'detach_verdict': [('runs', P), ('samples', P), ('clocks', P), ('readers', P)],
+            'evidence': [('proxy_lines', P), ('driver', P), ('samples', P), ('head_seq', P)],
+        }
+        for name, params in pinned.items():
+            got = [(p.name, p.kind) for p in inspect.signature(getattr(tui_path, name)).parameters.values()]
+            self.assertEqual(got, params, name)
 
 
 class FakePrivate:
