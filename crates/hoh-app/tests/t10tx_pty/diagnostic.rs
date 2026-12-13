@@ -222,7 +222,7 @@ fn settled(case: &Case<'_>, from: usize, barrier: &str) -> R<Vec<String>> {
 
 fn other_views(case: &Case<'_>, s: &mut Session, checkpoints: &mut Vec<usize>) -> R {
     let start = case.trace()?.len();
-    t010_palette(&mut s.pty, 2)?;
+    t010_palette(&mut s.pty, 30, 100, "聚焦")?;
     // Unbound slots precede the developer in some team projections.
     let picker = pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
         v.contains("选择聚焦") && v.contains("developer")
@@ -262,11 +262,11 @@ fn other_views(case: &Case<'_>, s: &mut Session, checkpoints: &mut Vec<usize>) -
     assert!(focus[15] > 0, "Focus did not load A1");
     println!("focus resident={focus:?}");
     checkpoints.extend(focus);
-    t010_palette(&mut s.pty, 0)?;
+    t010_palette(&mut s.pty, 30, 100, "工作区")?;
     pty::screen_until(&s.pty, 30, 100, WAIT, |v| {
         v.contains("tx-last-0") && !v.contains("聚焦 developer")
     })?;
-    t010_palette(&mut s.pty, 29)?;
+    t010_palette(&mut s.pty, 30, 100, "Timeline 时间线")?;
     case.wait(|t| {
         t[start..].iter().any(|l| {
             l.starts_with("GET /v1/timeline?")
@@ -396,7 +396,7 @@ fn exercise(case: &Case<'_>, s: &mut Session, h: i64) -> R<Vec<usize>> {
     let stable = followed.iter().filter(|s| s.as_str() == "stable").count();
     let cursor = followed.len();
     // The registry's penultimate palette action is connection.reconnect.
-    t010_palette(&mut s.pty, 28)?;
+    t010_palette(&mut s.pty, 30, 100, "重新连接")?;
     let after = case.wait(|t| t.iter().filter(|s| s.as_str() == "stable").count() > stable)?;
     assert!(
         after[cursor..]

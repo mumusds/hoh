@@ -13,6 +13,7 @@ pub struct SeqView {
     pub code: Option<&'static str>,
     /// Visible text. Control bytes are tokens, never a raw ESC.
     pub text: String,
+    pub(super) summary_truncated: bool,
     pub mode_to: Option<String>,
     pub pending_to: Option<String>,
     pub input_id: Option<String>,
@@ -459,7 +460,7 @@ const INLINE_BYTES: usize = 16 * 1024;
 pub(super) fn view_of(event: &Value) -> SeqView {
     let kind = event["kind"].as_str().unwrap_or("").to_owned();
     let payload = &event["payload"];
-    let text = shown_text(&kind, payload);
+    let (text, summary_truncated) = shown_text(&kind, payload);
     let known = !hoh_core::kinds::EventKind::from_wire(&kind).is_unknown();
     // Reservation and release are routing activity. They are not QUEUED, DELIVERED,
     // APPLIED or REJECTED, even when the payload carries `to` or a release reason.
@@ -514,6 +515,7 @@ pub(super) fn view_of(event: &Value) -> SeqView {
         ),
         kind,
         text,
+        summary_truncated,
     }
 }
 
@@ -535,19 +537,34 @@ fn block_identity(event: &Value, kind: &str) -> String {
 /// What the Workspace may show. `public.message` uses `text` when that field is present and at
 /// most [`INLINE_BYTES`]; otherwise the line names `block_id` and leaves the body for a later read.
 /// Any other kind prefers `summary`, then a short `text`/`message`/`body`.
-fn shown_text(kind: &str, payload: &Value) -> String {
+fn shown_text(kind: &str, payload: &Value) -> (String, bool) {
     if kind == "public.message" {
-        return message_line(payload);
+        return (message_line(payload), false);
     }
     if let Some(summary) = payload["summary"].as_str() {
-        return visible(summary);
+        // E and SSE admit one oversize event. Reserve room for the row
+        // heading and bound even the escaped form of a hostile summary.
+        const LIMIT: usize = crate::block_action::MAX_CACHED_BODY_BYTES - 1024;
+        if summary.len() <= LIMIT {
+            let mut text = visible_until(summary, LIMIT);
+            if text.len() <= LIMIT {
+                text.shrink_to_fit();
+                return (text, false);
+            }
+        }
+        let mut prefix = visible(&summary[..summary.floor_char_boundary(512)]);
+        prefix.push_str("…[已截断]");
+        return (prefix, true);
     }
     if let Some(text) = payload_body(payload)
         && text.len() <= INLINE_BYTES
     {
-        return visible(text);
+        return (visible(text), false);
     }
-    block_reference(payload).unwrap_or_else(|| kind.to_owned())
+    (
+        block_reference(payload).unwrap_or_else(|| kind.to_owned()),
+        false,
+    )
 }
 
 fn message_line(payload: &Value) -> String {
@@ -573,6 +590,11 @@ fn block_reference(payload: &Value) -> Option<String> {
 
 /// ESC, OSC (`ESC ]`) and other C0/DEL as visible tokens. The result holds no raw ESC.
 pub fn visible(text: &str) -> String {
+    visible_until(text, usize::MAX)
+}
+
+/// Stop after the first token that takes the escaped string over the limit.
+fn visible_until(text: &str, limit: usize) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -587,6 +609,9 @@ pub fn visible(text: &str) -> String {
             out.push_str(&format!("<C0:{:02X}>", u32::from(c)));
         } else {
             out.push(c);
+        }
+        if out.len() > limit {
+            break;
         }
     }
     out

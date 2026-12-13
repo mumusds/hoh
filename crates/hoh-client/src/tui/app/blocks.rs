@@ -1504,6 +1504,14 @@ impl Blocks {
             self.trim();
         }
     }
+    /// Even after the cold cache has yielded, a loaded anchor or a
+    /// reservation may still prevent admission of a single committed event.
+    pub(super) fn yield_bodies(&mut self) {
+        self.list.yield_bodies();
+        self.after_list();
+        self.layout_revision += 1;
+    }
+
     /// Invalidate the geometry on changes of block identity, expansion,
     /// search position, notice or read result. Empty polls do not redraw.
     pub(super) fn layout_version(&self) -> (u64, u64) {
@@ -2849,7 +2857,14 @@ impl Blocks {
                     self.advance_copy(&block_id);
                 }
                 LoadEvent::Discarded { block_id, seq, .. } => {
-                    self.list.reader_mut().unbind(&block_id, seq);
+                    // The same version can already be loading again after
+                    // its previous assembly yielded to the transcript.
+                    if !matches!(
+                        self.list.body_load(&block_id),
+                        Some(BodyLoad::Loading { .. })
+                    ) {
+                        self.list.reader_mut().unbind(&block_id, seq);
+                    }
                     self.advance_copy(&block_id);
                 }
             }

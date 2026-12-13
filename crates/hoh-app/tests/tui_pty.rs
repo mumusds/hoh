@@ -8422,15 +8422,38 @@ fn tui_frame_matches(
     }
 }
 
-/// Ctrl+P, `down` rows down, Enter: the palette's action at that row (ADR-041 decision 62).
+/// Select by the actual palette label, including rows below the fold.
 #[cfg(debug_assertions)]
-fn t010_palette(pty: &mut Pty, down: usize) -> R {
+fn t010_palette(pty: &mut Pty, rows: u16, cols: u16, label: &str) -> R {
+    fn selected(screen: &str) -> Option<&str> {
+        screen.lines().find_map(|line| {
+            let row = line.split_once("│> ")?.1;
+            Some(row.split_once("  [")?.0)
+        })
+    }
     pty.send(&[0x10])?;
-    for _ in 0..down {
+    let end = std::time::Instant::now() + WAIT * 3;
+    let mut previous = None::<String>;
+    while std::time::Instant::now() < end {
+        let screen = pty::screen_until(
+            pty,
+            rows,
+            cols,
+            end.saturating_duration_since(std::time::Instant::now()),
+            |s| {
+                s.contains("命令面板")
+                    && selected(s).is_some_and(|s| Some(s) != previous.as_deref())
+            },
+        )?;
+        let current = selected(&screen).ok_or("missing selected palette action")?;
+        if current == label {
+            pty.send(b"\r")?;
+            return Ok(());
+        }
+        previous = Some(current.to_owned());
         pty.send(b"\x1b[B")?;
     }
-    pty.send(b"\r")?;
-    Ok(())
+    Err(format!("palette action missing: {label}").into())
 }
 
 /// TEST-010-01 (AC-010-01) at 120×32 with real producers only, then the seeded ui.task sub-cases.
@@ -8815,7 +8838,7 @@ fn t010_workspace_from_real_producers() -> R {
             let mut samples = 0usize;
             loop {
                 samples += 1;
-                t010_palette(pty, 7)?;
+                t010_palette(pty, rows, cols, "Task 清单")?;
                 let shown = pty::screen_until(pty, rows, cols, WAIT, |s| {
                     s.contains("Task 清单 ") && s.contains("当前 Task（ui.task @H")
                 })?;
@@ -9144,18 +9167,18 @@ fn t010_workspace_from_real_producers() -> R {
         // 8. Navigation: nothing of it posts or adds a Task or Attempt.
         let before = counts()?;
         // Team summary collapsed and expanded again (client state).
-        t010_palette(&mut pty, 5)?;
+        t010_palette(&mut pty, rows, cols, "团队摘要 收起/展开")?;
         let collapsed = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("已收起"))?;
         if collapsed.lines().nth(1).map(str::trim)
             != Some(&format!("团队 {} 个职位 · 已收起", members.len()))
         {
             failures.push(format!("collapsed band: {:?}", collapsed.lines().nth(1)));
         }
-        t010_palette(&mut pty, 5)?;
+        t010_palette(&mut pty, rows, cols, "团队摘要 收起/展开")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("已收起"))?;
         // The Team view lists commander, developer and qa with their Agents (codex, claude, pi),
         // each row as the team route has it.
-        t010_palette(&mut pty, 1)?;
+        t010_palette(&mut pty, rows, cols, "团队")?;
         let team_view = pty::screen_until(&pty, rows, cols, WAIT, |s| {
             members.iter().filter(|m| s.contains(m.as_str())).count() >= 3
         })?;
@@ -9172,7 +9195,7 @@ fn t010_workspace_from_real_producers() -> R {
                 failures.push(format!("Team view lacks {role} held by {agent}: {line}"));
             }
         }
-        t010_palette(&mut pty, 0)?;
+        t010_palette(&mut pty, rows, cols, "工作区")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("另 "))?;
         // The palette lists every action.
         pty.send(&[0x10])?;
@@ -9196,7 +9219,7 @@ fn t010_workspace_from_real_producers() -> R {
         pty.send(b"\x1b")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("命令面板"))?;
         // The baseline detail: B on its first line, B0 below; the top bar keeps B.
-        t010_palette(&mut pty, 6)?;
+        t010_palette(&mut pty, rows, cols, "基线详情")?;
         let detail = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("基线详情 ·"))?;
         tui_frame_matches(
             &pty,
@@ -9230,14 +9253,14 @@ fn t010_workspace_from_real_producers() -> R {
             ));
         }
         // The three drawers against their routes, each row's id, state and evidence reference.
-        for (down, route, title) in [
-            (7usize, "tasks", "Task 清单"),
-            (8, "issues", "Issue 清单"),
-            (9, "evidence", "Evidence 清单"),
+        for (route, title) in [
+            ("tasks", "Task 清单"),
+            ("issues", "Issue 清单"),
+            ("evidence", "Evidence 清单"),
         ] {
             let page = get(&format!("/v1/runs/{r}/{route}?limit=100"))?;
             let items = page["items"].as_array().cloned().unwrap_or_default();
-            t010_palette(&mut pty, down)?;
+            t010_palette(&mut pty, rows, cols, title)?;
             let shown = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.contains(&format!("{title} {} 条", items.len()))
             })?;

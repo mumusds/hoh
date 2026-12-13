@@ -545,15 +545,28 @@ impl<R: PageReader> BlockList<R> {
     /// descriptors stay; [`BlockList::take_released`] names them. The anchor's bytes are the
     /// caller's to drop last.
     pub fn trim(&mut self) {
+        self.trim_to_allowance(false);
+    }
+
+    /// Last resort for a committed event that cannot fit beside the
+    /// anchor or a pending load. Keep descriptors and in-flight slots.
+    /// An abandoned assembly's reply is discarded by request id in poll.
+    pub(crate) fn yield_bodies(&mut self) {
+        self.trim_to_allowance(true);
+    }
+
+    fn trim_to_allowance(&mut self, include_pinned: bool) {
         while self.body_bytes() > self.allowance() {
             let positions = self.positions();
             let reference = self.reference(&positions);
             let Some(victim) = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.held() > 0 && !matches!(e.load, Load::Loading(_)))
+                .filter(|(_, e)| {
+                    e.held() > 0 && (include_pinned || !matches!(e.load, Load::Loading(_)))
+                })
                 .map(|(id, _)| (self.eviction_key(id, &positions, reference), id))
-                .filter(|(key, _)| key.0 < 2)
+                .filter(|(key, _)| include_pinned || key.0 < 2)
                 .min()
                 .map(|(_, id)| id.clone())
             else {
@@ -569,7 +582,7 @@ impl<R: PageReader> BlockList<R> {
             return;
         };
         let loaded = matches!(entry.load, Load::Loaded);
-        if loaded {
+        if loaded || matches!(entry.load, Load::Loading(_)) {
             entry.load = Load::Idle;
         }
         entry.retained = 0;
