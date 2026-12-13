@@ -64,6 +64,25 @@ impl Drop for ReaderPause {
     }
 }
 
+/// [`Pty::drained`] gave up: what was written to the terminal before the call was not all read within `timeout`
+/// (LOW21-R-401). A caller returns it unchanged ([`scroll_step_checked`] step 3).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotDrained {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for NotDrained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the terminal's output was not read within {:?}",
+            self.timeout
+        )
+    }
+}
+
+impl std::error::Error for NotDrained {}
+
 /// Append `chunk` to `sink`, pausing after every occurrence of an armed [`PauseRule::after`] marker
 /// without holding any lock during the sleep so callers polling `Pty::output` observe the split frame.
 fn deliver_chunk(
@@ -830,16 +849,29 @@ fn stdin_queue_gone(pid: u32, err: &std::io::Error) -> R<bool> {
 /// Wait until `pid` is idle in poll. A child exposes `/proc/<pid>/syscall`; a wrapped pane (tmux's
 /// server is reparented to init, so yama refuses syscall) is judged by `wchan` containing `poll`.
 pub fn in_input_wait(pid: u32, timeout: Duration) -> R {
+    input_wait_by(pid, timeout, &mut |path| std::fs::read_to_string(path))
+}
+
+/// [`in_input_wait`] reading each `/proc` file it looks at through `read` (`std::fs::read_to_string`; a test's answers in
+/// the tests of its sampling, LOW21-R-405 and R-412). Its outcomes: `Ok` once `/proc/<pid>/syscall` names `poll` or
+/// `ppoll`, or, that file refused (`PermissionDenied`), once `/proc/<pid>/wchan` holds `poll`; a read that fails
+/// otherwise (the wchan read included) is that error at once; neither seen within `timeout` is an error naming the pid.
+/// It looks again only after a pause of 2 ms, never after the deadline.
+pub fn input_wait_by(
+    pid: u32,
+    timeout: Duration,
+    read: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> R {
     #[cfg(target_arch = "x86_64")]
     const POLL: &[&str] = &["7", "271"];
     #[cfg(target_arch = "aarch64")]
     const POLL: &[&str] = &["73"];
     let end = Instant::now() + timeout;
     while Instant::now() < end {
-        let waiting = match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
+        let waiting = match read(&format!("/proc/{pid}/syscall")) {
             Ok(text) => text.split(' ').next().is_some_and(|n| POLL.contains(&n)),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::fs::read_to_string(format!("/proc/{pid}/wchan"))?.contains("poll")
+                read(&format!("/proc/{pid}/wchan"))?.contains("poll")
             }
             Err(e) => return Err(e.into()),
         };
@@ -1307,6 +1339,68 @@ pub fn send_fence(
             pid,
             cause,
         })),
+    }
+}
+
+/// What a fence on this thread answers instead of signalling while a [`FenceFaultGuard`] lives (test-only,
+/// LOW21-R-402): the call fails with this errno, or answers "not delivered".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceFault {
+    Errno(i32),
+    NotDelivered,
+}
+
+/// What fences asked while a [`FenceFault`] was armed: (pid, start time, signal), in order.
+pub type FenceAsked = Vec<(u32, String, rustix::process::Signal)>;
+
+thread_local! {
+    /// The armed [`FenceFault`] of this thread and what each fence asked while it was armed.
+    static FENCE_FAULT: std::cell::RefCell<Option<(FenceFault, FenceAsked)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arms `fault` for the fences of [`scroll_step_checked`] on this thread until the guard is dropped (test-only,
+/// LOW21-R-402): the fence's call is not made; [`send_fence`] gets `fault`'s answer at the call boundary instead.
+pub fn fail_fences(fault: FenceFault) -> FenceFaultGuard {
+    FENCE_FAULT.with(|armed| *armed.borrow_mut() = Some((fault, Vec::new())));
+    FenceFaultGuard(())
+}
+
+/// Disarms [`fail_fences`] when dropped.
+pub struct FenceFaultGuard(());
+
+impl FenceFaultGuard {
+    /// What the fences asked while armed.
+    pub fn asked(&self) -> FenceAsked {
+        FENCE_FAULT.with(|armed| {
+            armed
+                .borrow()
+                .as_ref()
+                .map(|(_, asked)| asked.clone())
+                .unwrap_or_default()
+        })
+    }
+}
+
+impl Drop for FenceFaultGuard {
+    fn drop(&mut self) {
+        FENCE_FAULT.with(|armed| *armed.borrow_mut() = None);
+    }
+}
+
+/// The fence's call ([`send_fence`]'s `send`): [`hoh_agents::identity::signal_if_same`], or the answer of a
+/// [`FenceFault`] armed on this thread, recorded with what it was asked.
+fn fence_call(pid: u32, start: &str, signal: rustix::process::Signal) -> std::io::Result<bool> {
+    let fault = FENCE_FAULT.with(|armed| {
+        armed.borrow_mut().as_mut().map(|(fault, asked)| {
+            asked.push((pid, start.to_owned(), signal));
+            *fault
+        })
+    });
+    match fault {
+        Some(FenceFault::Errno(errno)) => Err(std::io::Error::from_raw_os_error(errno)),
+        Some(FenceFault::NotDelivered) => Ok(false),
+        None => hoh_agents::identity::signal_if_same(pid, start, signal),
     }
 }
 

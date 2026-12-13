@@ -213,6 +213,9 @@ fn scroll_case_with(
     })
 }
 
+/// The key every scroll step of these tests types (Down).
+const DOWN: &[u8] = b"\x1b[B";
+
 /// The screen the scroll tests' 10x60 terminal shows for `bytes`.
 fn scroll_screen(bytes: &[u8]) -> R<String> {
     pty::snapshot(bytes, 10, 60)
@@ -254,7 +257,11 @@ fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
         step, took, queued, ..
     } = scroll_case(&world, &["time.sleep(30)"], timeout)?;
     match scroll_error("never reads", step)? {
-        pty::ScrollStepError::NotRead { queued: 3, .. } => {}
+        pty::ScrollStepError::NotRead {
+            key,
+            queued: 3,
+            timeout: t,
+        } if key == DOWN && t == timeout => {}
         other => return Err(format!("never reads: {other:?}").into()),
     }
     assert!(queued, "never reads: the key is still queued");
@@ -263,7 +270,9 @@ fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
         step, took, queued, ..
     } = scroll_case(&world, &["read_key()", "idle()"], timeout)?;
     match scroll_error("reads, never draws", step)? {
-        pty::ScrollStepError::NoFrame { .. } => {}
+        pty::ScrollStepError::NoFrame {
+            key, timeout: t, ..
+        } if key == DOWN && t == timeout => {}
         other => return Err(format!("reads, never draws: {other:?}").into()),
     }
     assert!(!queued, "reads, never draws: the key was read");
@@ -291,7 +300,7 @@ fn low21_r_201_a_key_read_without_a_return_to_the_input_wait_is_not_waiting() ->
         timeout,
     )?;
     match scroll_error("reads, never waits", step)? {
-        pty::ScrollStepError::NotWaiting { .. } => {}
+        pty::ScrollStepError::NotWaiting { key, timeout: t } if key == DOWN && t == timeout => {}
         other => return Err(format!("reads, never waits: {other:?}").into()),
     }
     assert!(!queued, "reads, never waits: the key was read");
@@ -323,7 +332,11 @@ fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
         timeout,
     )?;
     match scroll_error("half frame", step)? {
-        pty::ScrollStepError::NoFrame { screen, .. } => {
+        pty::ScrollStepError::NoFrame {
+            key,
+            timeout: t,
+            screen,
+        } if key == DOWN && t == timeout => {
             assert!(
                 screen.contains("partial"),
                 "the half frame was written: {screen}"
@@ -1143,6 +1156,799 @@ fn low21_r_303_a_fence_signal_that_fails_names_sigwinch_and_the_pid_and_keeps_it
         "not delivered: {gone}"
     );
     pty::send_fence(4242, "100", |_, _, _| Ok(true))
+}
+
+/// Python lines for a scroll program that notes in the file `log` of its working directory (the project) each signal
+/// it handles: `winch` on SIGWINCH (then it draws, `draw`), `io` on SIGIO ([`noted_after_sigio`]).
+fn noting(log: &str) -> Vec<String> {
+    vec![
+        "def note(what):".to_owned(),
+        format!("    with open('{log}', 'a') as f: f.write(what + '\\n')"),
+        "signal.signal(signal.SIGIO, lambda *_: note('io'))".to_owned(),
+        "on_winch(lambda: (note('winch'), draw()))".to_owned(),
+    ]
+}
+
+/// [`scroll_script`] of [`noting`]`(log)` followed by `then`.
+fn noting_script(log: &str, then: &[&str]) -> String {
+    let mut lines = noting(log);
+    lines.extend(then.iter().map(|line| (*line).to_owned()));
+    scroll_script(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// What the [`noting`] program `pid` (started at `start`, a child of this test) noted in `log` up to the SIGIO this sends
+/// it once a step is over: a SIGWINCH sent before that SIGIO is noted before it (the kernel delivers the lower-numbered
+/// of two pending signals first and Python runs pending handlers in signal-number order: SIGWINCH 28, SIGIO 29).
+fn noted_after_sigio(world: &World, log: &str, pid: u32, start: &str) -> R<String> {
+    if !hoh_agents::identity::signal_if_same(pid, start, rustix::process::Signal::IO)? {
+        return Err("the program ended before its SIGIO".into());
+    }
+    let path = world.project().join(log);
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let noted = std::fs::read_to_string(&path).unwrap_or_default();
+        if noted.lines().any(|line| line == "io") {
+            return Ok(noted);
+        }
+        if Instant::now() > end {
+            return Err(format!("no SIGIO noted within 10 s: {noted:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// LOW21-R-400 (DC-LOW21-OUTCOMES C2, C3). A frame ends only at the exact `SHOW_CURSOR` (`ESC [ ? 2 5 h`): on SIGWINCH the
+/// program writes a sequence one byte off it, then its real frame `ready / next`, and the answer is that real frame,
+/// never one ending at the near miss: the cursor hidden (`ESC [ ? 2 5 l`, the last byte other; a frame ending there
+/// would be the unchanged `ready`) and `[?25h` written after a visible `early` (the first byte, ESC, other: `y`; a frame
+/// ending there would be `readyearly[?25h`).
+#[test]
+fn low21_r_400_a_marker_one_byte_off_before_the_real_frame_never_ends_it() -> R {
+    let world = World::new()?;
+    for (case, near) in [
+        ("last byte", r"b'\x1b[?25l'"),
+        ("first byte", "b'early[?25h'"),
+    ] {
+        let on_winch = format!("on_winch(lambda: os.write(1, {near} + frame(state)))");
+        let run = scroll_case(
+            &world,
+            &[
+                &on_winch,
+                "read_key()",
+                r"state = b'ready\r\nnext'",
+                "idle()",
+            ],
+            Duration::from_secs(5),
+        )?;
+        assert!(!run.queued, "{case}: the key was read");
+        let near = match case {
+            "last byte" => &b"\x1b[?25l"[..],
+            _ => &b"early[?25h"[..],
+        };
+        assert!(
+            pty::find(&run.output, near, 0).is_some(),
+            "{case}: the near miss was written"
+        );
+        scroll_answer(case, run.step, b"ready\r\nnext", true)?;
+    }
+    Ok(())
+}
+
+/// LOW21-R-401 (C2). The drain's failure is the step's answer, unchanged: the terminal's reader paused for 3 s after
+/// `holdold` (a frame the program writes once it read the key, its `SHOW_CURSOR` held back), the drain of a step with a
+/// 1 s timeout gives up and the step returns that `NotDrained` carrying its 1 s, once the 1 s is out and before the
+/// pause is; no fence follows (the program notes no SIGWINCH before the SIGIO sent after the step) and no frame is an
+/// answer.
+#[test]
+fn low21_r_401_a_drain_past_its_deadline_is_the_answer_unchanged_and_no_fence_follows() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_secs(1);
+    let script = noting_script(
+        "signals",
+        &[
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "os.write(1, frame(b'holdold'))",
+            "idle()",
+        ],
+    );
+    let mut pty = pty::Pty::new(10, 60)?;
+    let mut child =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+    let pid = child.0.id();
+    let start = hoh_agents::identity::start_id(pid)?.ok_or("the program is running")?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+        s.contains("ready")
+    })?;
+    let pause = pty.pause_after_every(b"holdold", Duration::from_secs(3));
+    let started = Instant::now();
+    let step = pty::scroll_step_checked(&mut pty, 10, 60, DOWN, &prev, timeout, &|| Ok(()));
+    let took = started.elapsed();
+    let pauses = pause.hits();
+    let noted = noted_after_sigio(&world, "signals", pid, &start);
+    drop(pause);
+    child.0.kill()?;
+    child.0.wait()?;
+    let noted = noted?;
+    assert_eq!(pauses, 1, "the reader paused once, after holdold");
+    match &step {
+        Err(e) => match e.downcast_ref::<pty::NotDrained>() {
+            Some(not) => assert_eq!(*not, pty::NotDrained { timeout }),
+            None => return Err(format!("the drain's failure: not NotDrained: {e}").into()),
+        },
+        Ok((screen, changed)) => {
+            return Err(format!("the drain's failure: Ok(changed={changed}):\n{screen}").into());
+        }
+    }
+    assert!(
+        took >= timeout && took < Duration::from_secs(3),
+        "the step took {took:?}"
+    );
+    assert!(
+        !noted.lines().any(|line| line == "winch"),
+        "a fence followed the drain's failure: {noted:?}"
+    );
+    Ok(())
+}
+
+/// LOW21-R-402 (C2). A fence whose call fails is the step's answer, a `SignalFailed` through `scroll_step_checked`: the
+/// call failing with EMFILE, and again with ESRCH (injected at the call boundary, `pty::fail_fences`), the step returns
+/// `SignalFailed` naming SIGWINCH and the program's pid with the injected errno as its cause (`source`); the call was
+/// asked once, for that pid, its start time and SIGWINCH; no frame was looked for (the step's check ran once, before
+/// the key) and no signal reached the program. A call answering "not delivered" is the error naming SIGWINCH and the pid
+/// as gone.
+#[test]
+fn low21_r_402_a_fence_that_fails_is_the_steps_signal_failed_with_its_errno() -> R {
+    use pty::FenceFault;
+    let world = World::new()?;
+    for (case, fault) in [
+        ("EMFILE", FenceFault::Errno(24)),
+        ("ESRCH", FenceFault::Errno(3)),
+        ("not delivered", FenceFault::NotDelivered),
+    ] {
+        let log = format!("signals-{}", case.replace(' ', "-"));
+        let script = noting_script(&log, &["read_key()", r"state = b'ready\r\nnext'", "idle()"]);
+        let mut pty = pty::Pty::new(10, 60)?;
+        let mut child =
+            world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+        let pid = child.0.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the program is running")?;
+        let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+            s.contains("ready")
+        })?;
+        let looks = std::cell::Cell::new(0u32);
+        let armed = pty::fail_fences(fault);
+        let step = pty::scroll_step_checked(
+            &mut pty,
+            10,
+            60,
+            DOWN,
+            &prev,
+            Duration::from_secs(2),
+            &|| {
+                looks.set(looks.get() + 1);
+                Ok(())
+            },
+        );
+        let asked = armed.asked();
+        drop(armed);
+        let noted = noted_after_sigio(&world, &log, pid, &start);
+        child.0.kill()?;
+        child.0.wait()?;
+        let noted = noted?;
+        assert_eq!(
+            asked,
+            [(pid, start.clone(), rustix::process::Signal::WINCH)],
+            "{case}: what the fence's call was asked"
+        );
+        assert_eq!(looks.get(), 1, "{case}: the check ran before the key only");
+        assert!(
+            !noted.lines().any(|line| line == "winch"),
+            "{case}: a signal reached the program: {noted:?}"
+        );
+        let e = match step {
+            Err(e) => e,
+            Ok((screen, changed)) => {
+                return Err(format!("{case}: Ok(changed={changed}):\n{screen}").into());
+            }
+        };
+        match fault {
+            FenceFault::Errno(errno) => {
+                let failed = e
+                    .downcast_ref::<pty::SignalFailed>()
+                    .ok_or_else(|| format!("{case}: not SignalFailed: {e:?}"))?;
+                assert_eq!(
+                    (failed.signal, failed.pid),
+                    ("SIGWINCH", pid),
+                    "{case}: the signal and the pid"
+                );
+                let cause = e
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+                    .and_then(std::io::Error::raw_os_error);
+                assert_eq!(cause, Some(errno), "{case}: the failed call's errno");
+            }
+            FenceFault::NotDelivered => assert_eq!(
+                e.to_string(),
+                format!(
+                    "SIGWINCH was not delivered: the terminal's foreground program {pid} is gone"
+                ),
+                "{case}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Set, to the name of the `#[ignore]` test to run, in a child process [`in_own_process`] starts: a test that changes
+/// state of the whole process (its descriptor table, its working directory) runs in a process of its own.
+const LOW21_CHILD: &str = "HOH_LOW21_CHILD_TEST";
+
+/// Run this binary's `#[ignore]` test `name` in a child process of its own; an error unless it ran (it says
+/// `<name>: ran`) and passed.
+fn in_own_process(name: &str) -> R {
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(LOW21_CHILD, name)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success()
+        && said.contains("test result: ok. 1 passed")
+        && said.contains(&format!("{name}: ran"))
+    {
+        Ok(())
+    } else {
+        Err(format!("{name} in a process of its own ({}):\n{said}", out.status).into())
+    }
+}
+
+/// Whether this process is the one [`in_own_process`] started for `name`.
+fn own_process_of(name: &str) -> bool {
+    std::env::var_os(LOW21_CHILD).is_some_and(|value| value == name)
+}
+
+/// The system call numbers of a thread asleep in `std::thread::sleep` (nanosleep, clock_nanosleep).
+#[cfg(target_arch = "x86_64")]
+const SLEEPS: &[&str] = &["35", "230"];
+#[cfg(target_arch = "aarch64")]
+const SLEEPS: &[&str] = &["101", "115"];
+
+/// LOW21-R-403 (C4, inventory SC-18). The fence goes by pid and start time (`signal_if_same`, whose call holds a pidfd and
+/// reads the stat file: two descriptors), never by pid alone (which needs none): run in a process of its own
+/// ([`child_low21_r_403_a_fence_short_of_descriptors`]), with one descriptor left the fence fails with EMFILE and the
+/// step returns that `SignalFailed`.
+#[test]
+fn low21_r_403_a_fence_short_of_descriptors_fails_by_its_call_never_by_pid_alone() -> R {
+    in_own_process("child_low21_r_403_a_fence_short_of_descriptors")
+}
+
+/// [`low21_r_403_a_fence_short_of_descriptors_fails_by_its_call_never_by_pid_alone`] in its own process. The program
+/// waits for a file `go` before it reads the key. Once the key is typed (3 bytes queued) and the program resumed (not
+/// stopped), this thread is asleep in its wait for the key to be read (its only sleep from the resume to the read), so
+/// it holds no descriptor of its own: another thread then lowers the soft descriptor limit to just above the highest
+/// open one, opens `/dev/null` until EMFILE, closes one and makes `go` (with that one, closed again). Every step before
+/// the fence opens one file at a time; the fence's call needs a second, so it fails with EMFILE: the step's answer is
+/// `SignalFailed` (SIGWINCH, the pid, errno 24), its check run only before the key, no SIGWINCH noted by the program.
+#[test]
+#[ignore = "run in a process of its own by low21_r_403_a_fence_short_of_descriptors_fails_by_its_call_never_by_pid_alone"]
+fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const NAME: &str = "child_low21_r_403_a_fence_short_of_descriptors";
+    if !own_process_of(NAME) {
+        return Ok(());
+    }
+    eprintln!("{NAME}: ran");
+    let world = World::new()?;
+    let mut pty = pty::Pty::new(10, 60)?;
+    let script = noting_script(
+        "signals",
+        &[
+            "while not os.path.exists('go'):",
+            "    time.sleep(0.005)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "idle()",
+        ],
+    );
+    let mut child =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+    let program = child.0.id();
+    let start = hoh_agents::identity::start_id(program)?.ok_or("the program is running")?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+        s.contains("ready")
+    })?;
+    let slave = pty.raw_slave()?;
+    let stepper = rustix::thread::gettid().as_raw_nonzero().get();
+    let go = world.project().join("go");
+    let limit = getrlimit(Resource::Nofile);
+    let soft = limit;
+    let filler = std::thread::spawn(move || {
+        (move || -> R<(Vec<rustix::fd::OwnedFd>, bool, std::fs::File)> {
+            let end = Instant::now() + Duration::from_secs(10);
+            let until = |what: &str, done: &mut dyn FnMut() -> R<bool>| -> R {
+                while !done()? {
+                    if Instant::now() > end {
+                        return Err(format!("{what}: not within 10 s").into());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            };
+            until("the key typed and the program resumed", &mut || {
+                Ok(rustix::io::ioctl_fionread(&slave)? == 3
+                    && pty::proc_state(program)? != Some('T'))
+            })?;
+            until("the step's thread asleep", &mut || {
+                let call = std::fs::read_to_string(format!("/proc/self/task/{stepper}/syscall"))?;
+                Ok(SLEEPS.contains(&call.split(' ').next().unwrap_or("")))
+            })?;
+            let highest = std::fs::read_dir("/proc/self/fd")?
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u64>().ok())
+                .max()
+                .ok_or("no open descriptor")?;
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(highest + 16),
+                    maximum: soft.maximum,
+                },
+            )?;
+            let mut held = Vec::new();
+            let full = loop {
+                match rustix::fs::open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                {
+                    Ok(fd) => held.push(fd),
+                    Err(rustix::io::Errno::MFILE) => break true,
+                    Err(e) => return Err(e.into()),
+                }
+                if held.len() > 4096 {
+                    break false;
+                }
+            };
+            held.pop();
+            std::fs::write(&go, b"")?;
+            // The slave's descriptor goes back with the others: closed here, it would leave the fence a second one.
+            Ok((held, full, slave))
+        })()
+        .map_err(|e| e.to_string())
+    });
+    let looks = std::cell::Cell::new(0u32);
+    let step = pty::scroll_step_checked(
+        &mut pty,
+        10,
+        60,
+        DOWN,
+        &prev,
+        Duration::from_secs(5),
+        &|| {
+            looks.set(looks.get() + 1);
+            Ok(())
+        },
+    );
+    let filled = filler
+        .join()
+        .map_err(|_| "the filler panicked")?
+        .map(|(held, full, slave)| {
+            drop((held, slave));
+            full
+        });
+    setrlimit(Resource::Nofile, limit)?;
+    let noted = noted_after_sigio(&world, "signals", program, &start);
+    child.0.kill()?;
+    child.0.wait()?;
+    assert!(filled?, "the descriptor table was filled up to its limit");
+    let noted = noted?;
+    let e = match step {
+        Err(e) => e,
+        Ok((screen, changed)) => {
+            return Err(format!("one descriptor left: Ok(changed={changed}):\n{screen}").into());
+        }
+    };
+    let failed = e
+        .downcast_ref::<pty::SignalFailed>()
+        .ok_or_else(|| format!("one descriptor left: not SignalFailed: {e:?}"))?;
+    assert_eq!((failed.signal, failed.pid), ("SIGWINCH", program));
+    let cause = e
+        .source()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error);
+    assert_eq!(cause, Some(24), "the fence's call failed with EMFILE");
+    assert_eq!(looks.get(), 1, "the check ran before the key only");
+    assert!(
+        !noted.lines().any(|line| line == "winch"),
+        "a signal reached the program: {noted:?}"
+    );
+    Ok(())
+}
+
+/// LOW21-R-404 (C4, inventory FC-02). The terminal's foreground program must lead its session, not only be this test's
+/// child: a session leader this test started clones a sibling with CLONE_PARENT (whose parent is then this test too), the
+/// sibling makes a process group of its own in that session and the leader gives it the terminal. A step fails at once
+/// naming it as not a session leader this test started; nothing is typed.
+#[test]
+fn low21_r_404_a_foreground_group_that_does_not_lead_its_session_is_never_typed_to() -> R {
+    let world = World::new()?;
+    let mut pty = pty::Pty::new(10, 60)?;
+    let script = r"import ctypes, os, signal, time
+clone = {'x86_64': 56, 'aarch64': 220}[os.uname().machine]
+r, w = os.pipe()
+pid = ctypes.CDLL(None).syscall(clone, 0x8000 | signal.SIGCHLD, 0, 0, 0, 0)
+assert pid >= 0
+if pid == 0:
+    os.close(r)
+    os.setpgid(0, 0)
+    os.write(w, b'G')
+    time.sleep(30)
+    os._exit(0)
+os.close(w)
+assert os.read(r, 1) == b'G'
+os.tcsetpgrp(0, pid)
+os.write(1, b'fg %d\n' % pid)
+time.sleep(30)
+";
+    let mut leader =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", script], true)?;
+    let shown = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+        s.starts_with("fg ")
+    });
+    let sibling: Option<u32> = shown
+        .as_ref()
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("fg ")?.parse().ok());
+    let sibling_start = sibling
+        .map(hoh_agents::identity::start_id)
+        .transpose()?
+        .flatten();
+    /// What the step gave, how long it took, and which program had the terminal.
+    struct Seen {
+        step: R<(String, bool)>,
+        took: Duration,
+        sibling: u32,
+        foreground: u32,
+    }
+    let outcome = (|| -> R<Seen> {
+        let sibling = sibling.ok_or("the sibling's pid was shown")?;
+        let prev = shown.as_ref().map_err(|e| e.to_string())?.clone();
+        let foreground = pty.foreground()?;
+        let started = Instant::now();
+        let step = pty::scroll_step_checked(
+            &mut pty,
+            10,
+            60,
+            DOWN,
+            &prev,
+            Duration::from_secs(2),
+            &|| Ok(()),
+        );
+        Ok(Seen {
+            step,
+            took: started.elapsed(),
+            sibling,
+            foreground,
+        })
+    })();
+    let queued = pty.wait_for_queued(0, Duration::from_millis(200));
+    let mut premise = Vec::new();
+    if let (Some(pid), Some(start)) = (sibling, &sibling_start) {
+        // (ppid, session) of the sibling, then it is killed by pid and start time and reaped (it is this test's child).
+        let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+        let fields: Vec<String> = hoh_agents::identity::after_command_name(&stat)
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        premise.push((fields.get(1).cloned(), fields.get(3).cloned()));
+        hoh_agents::identity::signal_if_same(pid, start, rustix::process::Signal::KILL)?;
+        let raw = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("a pid")?;
+        rustix::process::waitpid(Some(raw), rustix::process::WaitOptions::empty())?;
+    }
+    leader.0.kill()?;
+    leader.0.wait()?;
+    let Seen {
+        step,
+        took,
+        sibling,
+        foreground,
+    } = outcome?;
+    let leader_pid = leader.0.id().to_string();
+    assert_eq!(
+        premise,
+        [(Some(std::process::id().to_string()), Some(leader_pid))],
+        "the sibling is this test's child in the leader's session"
+    );
+    assert_eq!(foreground, sibling, "the sibling has the terminal");
+    queued.map_err(|e| format!("something was typed: {e}"))?;
+    assert!(took < Duration::from_secs(1), "the step took {took:?}");
+    match step {
+        Err(e)
+            if e.downcast_ref::<pty::ScrollStepError>().is_none()
+                && e.to_string().contains(&format!(
+                    "the terminal's foreground program {sibling} is not a session leader this test started"
+                )) =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "a foreground group that does not lead its session: {:?}",
+            other.map_err(|e| e.to_string())
+        )
+        .into()),
+    }
+}
+
+/// LOW21-R-405 (C4, inventory SC-28). While it waits for a frame the step looks (its check, then the output) at most
+/// every 20 ms: a program that reads the key and never draws keeps a 300 ms step looking until `NoFrame`, each look at
+/// least 20 ms after the one before it, never in a busy loop.
+#[test]
+fn low21_r_405_a_step_waiting_for_a_frame_looks_at_most_every_20_ms() -> R {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let world = World::new()?;
+    let looks: Rc<RefCell<Vec<Instant>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen = looks.clone();
+    let check = move |_: &pty::Pty| -> Box<dyn Fn() -> R> {
+        let seen = seen.clone();
+        Box::new(move || {
+            seen.borrow_mut().push(Instant::now());
+            Ok(())
+        })
+    };
+    let case = scroll_case_with(
+        &world,
+        &scroll_script(&["read_key()", "idle()"]),
+        Duration::from_millis(300),
+        None,
+        &check,
+    )?;
+    match scroll_error("never draws", case.step)? {
+        pty::ScrollStepError::NoFrame { .. } => {}
+        other => return Err(format!("never draws: {other:?}").into()),
+    }
+    let looks = looks.borrow();
+    let waits: Vec<Duration> = looks
+        .get(1..)
+        .unwrap_or_default()
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    assert!(
+        waits.len() >= 3,
+        "the step looked for its frame {} times",
+        waits.len() + 1
+    );
+    assert!(
+        waits.iter().all(|wait| *wait >= Duration::from_millis(20)),
+        "looks closer than 20 ms: {waits:?}"
+    );
+    Ok(())
+}
+
+/// The number `/proc/<pid>/syscall` gives a thread in poll(2).
+#[cfg(target_arch = "x86_64")]
+const POLL_CALL: &str = "7";
+#[cfg(target_arch = "aarch64")]
+const POLL_CALL: &str = "73";
+
+/// LOW21-R-405 (C4, inventory IW-06). `pty::in_input_wait` reads the program's system call at most every 2 ms and never
+/// after its deadline (its reads through `pty::input_wait_by`): a program never seen in poll is read at most 51 times in
+/// 100 ms; one in poll only from the second read on is not seen within 1 ms (the pause after the first read outlasts
+/// it).
+#[test]
+fn low21_r_405_input_wait_reads_at_most_every_2_ms() -> R {
+    let mut reads = 0u32;
+    let never = pty::input_wait_by(4242, Duration::from_millis(100), &mut |path| {
+        assert_eq!(path, "/proc/4242/syscall");
+        reads += 1;
+        Ok("35 0x0 0x0\n".to_owned())
+    });
+    assert!(
+        never.is_err() && (1..=51).contains(&reads),
+        "never in poll: {never:?} after {reads} reads"
+    );
+    let mut reads = 0u32;
+    let second = pty::input_wait_by(4242, Duration::from_millis(1), &mut |_| {
+        reads += 1;
+        Ok(if reads == 1 {
+            "35 0x0\n".to_owned()
+        } else {
+            format!("{POLL_CALL} 0x0\n")
+        })
+    });
+    assert!(
+        second.is_err() && reads == 1,
+        "in poll from the second read: {second:?} after {reads} reads"
+    );
+    Ok(())
+}
+
+/// LOW21-R-407 (C4, inventory SW-02). Step 1 waits to see the program stopped (state `T`) before it types: a foreground
+/// program whose `/proc/<pid>/stat` cannot be read as text (its command name holds a byte that is not UTF-8) ends the
+/// step there with that read's error (InvalidData); the key is never typed and never read.
+#[test]
+fn low21_r_407_a_program_whose_state_cannot_be_read_is_never_typed_to() -> R {
+    let world = World::new()?;
+    let script = format!(
+        "import ctypes\nassert ctypes.CDLL(None).prctl(15, b'low21-\\xff', 0, 0, 0) == 0\n{}",
+        scroll_script(&[
+            "on_winch(draw)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "os.write(1, b'KEYREAD')",
+            "idle()",
+        ])
+    );
+    let case = scroll_case_with(&world, &script, Duration::from_secs(2), None, &no_check)?;
+    match &case.step {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
+                == Some(std::io::ErrorKind::InvalidData) => {}
+        other => {
+            return Err(format!(
+                "a state that cannot be read: {:?}",
+                other.as_ref().map_err(|e| format!("{e:?}"))
+            )
+            .into());
+        }
+    }
+    assert!(!case.queued, "the key was never typed");
+    assert!(
+        !String::from_utf8_lossy(&case.output).contains("KEYREAD"),
+        "the key was read"
+    );
+    Ok(())
+}
+
+/// LOW21-R-407 (C4, inventory SW-05). A program that ends while step 1 holds it stopped is named so, never `NotRead`: a
+/// byte typed before the step keeps the queue one longer than the key; once the key is queued behind it (4 bytes, the
+/// program stopped), a thread of this test kills its child by pid and start time, reaps it and reads that one byte, so
+/// the step sees its key queued, resumes a program that is gone and says it ended while stopped.
+#[test]
+fn low21_r_407_a_program_that_ends_while_stopped_is_named_so_never_not_read() -> R {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let world = World::new()?;
+    let mut pty = pty::Pty::new(10, 60)?;
+    let mut slave = pty.raw_slave()?;
+    let child = world.spawn_pty(
+        &pty,
+        OsStr::new("/usr/bin/python3"),
+        &["-c", &scroll_script(&["time.sleep(30)"])],
+        true,
+    )?;
+    let pid = child.0.id();
+    let start = hoh_agents::identity::start_id(pid)?.ok_or("the program is running")?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| s == "ready")?;
+    pty.send(b"x")?;
+    pty.wait_for_queued(1, Duration::from_secs(5))?;
+    let worker = std::thread::spawn(move || {
+        (move || -> R<std::process::ExitStatus> {
+            let mut child = child;
+            let end = Instant::now() + Duration::from_secs(10);
+            while rustix::io::ioctl_fionread(&slave)? != 4 {
+                if Instant::now() > end {
+                    return Err("the key was not queued behind the byte within 10 s".into());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if pty::proc_state(pid)? != Some('T') {
+                return Err("the program is not stopped with the key queued".into());
+            }
+            if !hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::KILL)? {
+                return Err("the program was gone before its SIGKILL".into());
+            }
+            let status = child.0.wait()?;
+            let mut byte = [0u8];
+            slave.read_exact(&mut byte)?;
+            if byte != *b"x" {
+                return Err(format!("read {byte:?}, not the byte typed before the step").into());
+            }
+            Ok(status)
+        })()
+        .map_err(|e| e.to_string())
+    });
+    let step = pty::scroll_step_checked(
+        &mut pty,
+        10,
+        60,
+        DOWN,
+        &prev,
+        Duration::from_secs(5),
+        &|| Ok(()),
+    );
+    let status = worker.join().map_err(|_| "the worker panicked")??;
+    assert_eq!(status.signal(), Some(9), "the program was killed");
+    match step {
+        Err(e)
+            if e.downcast_ref::<pty::ScrollStepError>().is_none()
+                && e.to_string()
+                    == format!("the terminal's foreground program {pid} ended while stopped") =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "ended while stopped: {:?}",
+            other.map_err(|e| format!("{e:?}"))
+        )
+        .into()),
+    }
+}
+
+/// LOW21-R-412 (C4). The wchan fallback of `pty::in_input_wait` (the system call unreadable) takes only a wait in poll:
+/// with `PermissionDenied` for the system call (through `pty::input_wait_by`) and a wchan naming a sleep elsewhere, the
+/// program is not seen waiting (an error once 100 ms are out); with a wchan in poll it is; a wchan that cannot be read
+/// is that error at once. A real one too: a sleeping program this test cannot read the system call of (not its
+/// descendant: yama) is not seen waiting within 1 s.
+#[test]
+fn low21_r_412_the_wchan_fallback_never_takes_a_sleep_elsewhere() -> R {
+    use std::io::ErrorKind;
+    use std::process::{Command, Stdio};
+    let by_wchan = |wchan: Result<&'static str, ErrorKind>| {
+        let started = Instant::now();
+        let seen = pty::input_wait_by(4242, Duration::from_millis(100), &mut |path| {
+            if path.ends_with("/syscall") {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            } else {
+                assert_eq!(path, "/proc/4242/wchan");
+                wchan.map(str::to_owned).map_err(std::io::Error::from)
+            }
+        });
+        (seen, started.elapsed())
+    };
+    let (asleep, took) = by_wchan(Ok("do_nanosleep"));
+    assert!(
+        asleep.is_err() && took >= Duration::from_millis(100),
+        "asleep elsewhere: {asleep:?} after {took:?}"
+    );
+    let (in_poll, _) = by_wchan(Ok("poll_schedule_timeout.constprop.0"));
+    assert!(in_poll.is_ok(), "in poll: {in_poll:?}");
+    let (unreadable, took) = by_wchan(Err(ErrorKind::NotFound));
+    let kind = unreadable
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    assert!(
+        kind == Some(ErrorKind::NotFound) && took < Duration::from_millis(100),
+        "a wchan that cannot be read: {unreadable:?} after {took:?}"
+    );
+    let out = Command::new("/usr/bin/setsid")
+        .args([
+            "--fork",
+            "/usr/bin/python3",
+            "-c",
+            "import os, time\nprint(os.getpid(), flush=True)\nos.close(1)\ntime.sleep(20)\n",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()?;
+    let orphan: u32 = String::from_utf8(out.stdout)?.trim().parse()?;
+    let start = hoh_agents::identity::start_id(orphan)?;
+    let unreadable = std::fs::read_to_string(format!("/proc/{orphan}/syscall")).is_err();
+    let started = Instant::now();
+    let seen = pty::in_input_wait(orphan, Duration::from_secs(1));
+    let took = started.elapsed();
+    if let Some(start) = &start {
+        hoh_agents::identity::signal_if_same(orphan, start, rustix::process::Signal::KILL)?;
+    }
+    assert!(unreadable, "the orphan's system call cannot be read");
+    assert!(
+        seen.is_err() && took >= Duration::from_secs(1),
+        "an orphan asleep: {seen:?} after {took:?}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -2242,11 +3048,24 @@ fn bytes_world(prefix: &str) -> R<BytesWorld> {
 /// A `yes` of this test with the command line `hoh __host <project>`, blocked writing to a pipe nobody reads; it ends
 /// on SIGTERM.
 fn yes_host(project: &std::path::Path, cwd: &std::path::Path) -> R<std::process::Child> {
+    yes_with(
+        &[
+            OsStr::new(world::HOH),
+            OsStr::new("__host"),
+            project.as_os_str(),
+        ],
+        cwd,
+    )
+}
+
+/// A `yes` of this test whose command line is `argv` (its argv[0] the first), blocked writing to a pipe nobody reads;
+/// it ends on SIGTERM.
+fn yes_with(argv: &[&OsStr], cwd: &std::path::Path) -> R<std::process::Child> {
     use std::os::unix::process::CommandExt as _;
+    let (arg0, args) = argv.split_first().ok_or("a command line")?;
     Ok(std::process::Command::new("/usr/bin/yes")
-        .arg0(world::HOH)
-        .arg("__host")
-        .arg(project)
+        .arg0(arg0)
+        .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2306,17 +3125,20 @@ signal.signal(signal.SIGTERM, stop)";
 const STUBBORN: &str = "import signal
 signal.signal(signal.SIGTERM, signal.SIG_IGN)";
 
-/// How long `stop` took. A watchdog SIGKILLs `stubborn` (pid, start time; a process of this test that ignores SIGTERM)
-/// if `stop` has not returned after `bound`, which ends any wait for it: a stop that would wait forever returns late.
-fn timed_stop(stop: impl FnOnce(), stubborn: (u32, String), bound: Duration) -> R<Duration> {
+/// How long `stop` took. A watchdog SIGKILLs each of `stubborn` (pid, start time; processes of this test that ignore
+/// SIGTERM) if `stop` has not returned after `bound`, which ends any wait for them: a stop that would wait forever
+/// returns late.
+fn timed_stop(stop: impl FnOnce(), stubborn: Vec<(u32, String)>, bound: Duration) -> R<Duration> {
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
         if finished.recv_timeout(bound).is_err() {
-            let _ = hoh_agents::identity::signal_if_same(
-                stubborn.0,
-                &stubborn.1,
-                rustix::process::Signal::KILL,
-            );
+            for (pid, start) in &stubborn {
+                let _ = hoh_agents::identity::signal_if_same(
+                    *pid,
+                    start,
+                    rustix::process::Signal::KILL,
+                );
+            }
         }
     });
     let started = Instant::now();
@@ -2325,6 +3147,56 @@ fn timed_stop(stop: impl FnOnce(), stubborn: (u32, String), bound: Duration) -> 
     let _ = done.send(());
     watchdog.join().map_err(|_| "the watchdog panicked")?;
     Ok(took)
+}
+
+/// The stop policy (LOW21-R-411): the SIGKILL of a host that ignores SIGTERM comes 10 s after its SIGTERM, not before.
+const STOP_POLICY: Duration = Duration::from_secs(10);
+
+/// How much later than [`STOP_POLICY`] such a SIGKILL may land (the listings of /proc, the stop's 50 ms pauses): under
+/// 1 s, so a stop that waits 1 s longer fails. Not the watchdog's bound ([`timed_stop`]), which only ends a stop that
+/// would never return.
+const KILL_TOLERANCE: Duration = Duration::from_millis(750);
+
+/// A thread that waits (at most `bound`) for process `pid` (a child of this test) to end, on its pidfd: the instant it
+/// saw it end, `None` past `bound`.
+fn death_watch(pid: u32, bound: Duration) -> R<std::thread::JoinHandle<Option<Instant>>> {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let raw = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("a pid")?;
+    let fd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())?;
+    let wait = Timespec {
+        tv_sec: i64::try_from(bound.as_secs())?,
+        tv_nsec: 0,
+    };
+    Ok(std::thread::spawn(move || {
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, Some(&wait)) {
+            Ok(n) if n > 0 => Some(Instant::now()),
+            _ => None,
+        }
+    }))
+}
+
+/// What is wrong with when the watched `stubborn` hosts ended ([`death_watch`]), counted from `started` (just before the
+/// stop): each in [`STOP_POLICY`] .. [`STOP_POLICY`] + [`KILL_TOLERANCE`].
+fn killed_on_time(
+    watches: Vec<(&str, std::thread::JoinHandle<Option<Instant>>)>,
+    started: Instant,
+) -> R<Vec<String>> {
+    let mut wrong = Vec::new();
+    for (name, watch) in watches {
+        match watch.join().map_err(|_| "a death watch panicked")? {
+            Some(at) => {
+                let after = at - started;
+                if after < STOP_POLICY || after > STOP_POLICY + KILL_TOLERANCE {
+                    wrong.push(format!(
+                        "{name} ended {after:?} after the stop began, not in {STOP_POLICY:?} + {KILL_TOLERANCE:?}"
+                    ));
+                }
+            }
+            None => wrong.push(format!("{name} never ended")),
+        }
+    }
+    Ok(wrong)
 }
 
 /// What each of `children` (named) did by `bound` after a stop, against what it should have: `Some(Ok(signal))` ended
@@ -2351,13 +3223,15 @@ fn ends(
 
 /// DC-LOW21-MUT, `World::stop` on the bytes (O1): its hosts get SIGTERM by pid and start time, it waits for them at
 /// most 10 s, then SIGKILLs every process of the world left. Under a directory whose name is not UTF-8 (as in
-/// LOW21-R-200): a host that ends on SIGTERM (`yes`), one that ends 0.3 s after it with its own status 0, and one that
-/// ignores it (SIGKILLed once the 10 s are out), all with the exact bytes of `hoh __host <canonical project>`, and a
-/// process working in the project (SIGKILLed); the lossy twin host, and a process working in the twin of the world's
-/// directory, are left running. The stop takes the 10 s and not much more (a watchdog SIGKILLs the stubborn host at
-/// 40 s, so a stop that would wait forever returns late).
+/// LOW21-R-200): a host that ends on SIGTERM (`yes`), one that ends 0.3 s after it with its own status 0, and TWO that
+/// ignore it (LOW21-R-411: each SIGKILLed no earlier than the 10 s policy deadline and no later than the deadline plus
+/// [`KILL_TOLERANCE`]), all with the exact bytes of `hoh __host <canonical project>`, and two processes working in the
+/// project (SIGKILLed: four processes for the SIGKILL rounds); the lossy twin host, and a process working in the twin
+/// of the world's directory, are left running. A watchdog SIGKILLs the stubborn hosts at 40 s, so a stop that would
+/// wait forever returns late.
 #[test]
 fn low21_mut_world_stop_terms_its_hosts_waits_at_most_ten_seconds_and_kills_the_rest() -> R {
+    assert_eq!(world::STOP_DEADLINE, STOP_POLICY, "the stop's deadline");
     let bytes = bytes_world("low21-mut-stop-")?;
     let outside = bytes.base.path();
     let mut children = OwnChildren(Vec::new());
@@ -2368,13 +3242,22 @@ fn low21_mut_world_stop_terms_its_hosts_waits_at_most_ten_seconds_and_kills_the_
         &outside.join("graceful"),
         GRACEFUL,
     )?;
-    let stubborn = python_host(
-        &mut children,
-        &bytes.canonical,
-        &outside.join("stubborn"),
-        STUBBORN,
-    )?;
-    for cwd in [bytes.world.project(), bytes.twin_root.clone()] {
+    let mut stubborn = Vec::new();
+    for name in ["stubborn", "stubborn2"] {
+        let pid = python_host(
+            &mut children,
+            &bytes.canonical,
+            &outside.join(name),
+            STUBBORN,
+        )?;
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the stubborn host is running")?;
+        stubborn.push((pid, start));
+    }
+    for cwd in [
+        bytes.world.project(),
+        bytes.world.project(),
+        bytes.twin_root.clone(),
+    ] {
         children.0.push(
             std::process::Command::new("/bin/sleep")
                 .arg("60")
@@ -2384,25 +3267,34 @@ fn low21_mut_world_stop_terms_its_hosts_waits_at_most_ten_seconds_and_kills_the_
         );
     }
     children.0.push(yes_host(&bytes.lossy, outside)?);
-    let start = hoh_agents::identity::start_id(stubborn)?.ok_or("the stubborn host is running")?;
-    let took = timed_stop(
-        || bytes.world.stop(),
-        (stubborn, start),
-        Duration::from_secs(40),
-    )?;
-    let mut wrong = ends(
+    let watches = vec![
+        (
+            "the first host that ignores SIGTERM",
+            death_watch(stubborn[0].0, Duration::from_secs(60))?,
+        ),
+        (
+            "the second host that ignores SIGTERM",
+            death_watch(stubborn[1].0, Duration::from_secs(60))?,
+        ),
+    ];
+    let started = Instant::now();
+    let took = timed_stop(|| bytes.world.stop(), stubborn, Duration::from_secs(40))?;
+    let mut wrong = killed_on_time(watches, started)?;
+    wrong.extend(ends(
         &mut children,
         &[
             ("the host that ends on SIGTERM", Some(Ok(15))),
             ("the host that ends 0.3 s after SIGTERM", Some(Err(0))),
-            ("the host that ignores SIGTERM", Some(Ok(9))),
+            ("the first host that ignores SIGTERM", Some(Ok(9))),
+            ("the second host that ignores SIGTERM", Some(Ok(9))),
             ("a process working in the project", Some(Ok(9))),
+            ("another process working in the project", Some(Ok(9))),
             ("a process working in the twin directory", None),
             ("the lossy twin host", None),
         ],
         Duration::from_secs(5),
-    )?;
-    if took < Duration::from_secs(10) || took >= Duration::from_secs(30) {
+    )?);
+    if took < STOP_POLICY || took >= Duration::from_secs(30) {
         wrong.push(format!("World::stop took {took:?}, not its 10 s bound"));
     }
     drop(children);
@@ -2410,28 +3302,71 @@ fn low21_mut_world_stop_terms_its_hosts_waits_at_most_ten_seconds_and_kills_the_
     Ok(())
 }
 
+/// `line` with its byte at `at` (from the end when negative) replaced: a command line one byte off another.
+fn one_byte_off(line: &[u8], at: isize) -> Vec<u8> {
+    let mut off = line.to_vec();
+    let at = if at < 0 {
+        off.len() - at.unsigned_abs()
+    } else {
+        at.unsigned_abs()
+    };
+    off[at] = if off[at] == b'X' { b'Y' } else { b'X' };
+    off
+}
+
 /// DC-LOW21-MUT, ATTACH-106's [`HostStopGuard`] on its own: dropped, it sends SIGTERM to the processes with its
-/// command line's exact bytes, by pid and start time, waits for them at most 10 s and SIGKILLs what is left of them;
-/// the lossy twin host is left running. With every host ending on SIGTERM it returns at once; with one that ignores
-/// SIGTERM it takes the 10 s and not much more (a watchdog SIGKILLs that host at 40 s, so a guard that would wait
-/// forever returns late).
+/// command line's exact bytes whose command line, read again between two reads of the start time, is those bytes too,
+/// by pid and start time, waits for the listed ones at most 10 s and SIGKILLs those of them it claims again; nothing is
+/// reported. First with every claimed host ending on SIGTERM (it returns at once): the lossy twin host, and hosts whose
+/// command lines are one byte off (LOW21-R-409, C3: argv[0]'s first byte, the project path's last byte) or the exact
+/// bytes followed by another argument, are never listed and are left running. Then with TWO hosts that ignore SIGTERM
+/// (LOW21-R-411: each SIGKILLed no earlier than the 10 s policy deadline and no later than the deadline plus
+/// [`KILL_TOLERANCE`]; a watchdog SIGKILLs them at 40 s, so a guard that would wait forever returns late), and four
+/// hosts with the exact bytes whose command line, read again, is one byte off (its first, its last), the exact bytes
+/// followed by another argument, or the lossy rendering of the project (given by the guard's `recheck`): those four
+/// are never claimed, never signalled.
 #[test]
 fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores_it() -> R {
+    use std::os::unix::ffi::OsStrExt as _;
+    assert_eq!(world::STOP_DEADLINE, STOP_POLICY, "the guard's deadline");
     let bytes = bytes_world("low21-mut-guard-")?;
     let outside = bytes.base.path();
     let wanted = bytes.world.host_command_line()?;
+    let first_off = one_byte_off(world::HOH.as_bytes(), 0);
+    let last_off = one_byte_off(bytes.canonical.as_os_str().as_bytes(), -1);
     let mut quick = OwnChildren(vec![
         yes_host(&bytes.canonical, outside)?,
         yes_host(&bytes.lossy, outside)?,
+        yes_with(
+            &[
+                OsStr::from_bytes(&first_off),
+                OsStr::new("__host"),
+                bytes.canonical.as_os_str(),
+            ],
+            outside,
+        )?,
+        yes_host(std::path::Path::new(OsStr::from_bytes(&last_off)), outside)?,
+        yes_with(
+            &[
+                OsStr::new(world::HOH),
+                OsStr::new("__host"),
+                bytes.canonical.as_os_str(),
+                OsStr::new("extra"),
+            ],
+            outside,
+        )?,
     ]);
     let started = Instant::now();
-    drop(HostStopGuard(wanted.clone()));
+    drop(HostStopGuard::new(wanted.clone()));
     let took = started.elapsed();
     let mut wrong = ends(
         &mut quick,
         &[
             ("the host that ends on SIGTERM", Some(Ok(15))),
             ("the lossy twin host", None),
+            ("a host whose argv[0] is one byte off", None),
+            ("a host whose project path is one byte off", None),
+            ("a host with an argument more", None),
         ],
         Duration::from_secs(5),
     )?;
@@ -2448,30 +3383,71 @@ fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores
         &outside.join("graceful"),
         GRACEFUL,
     )?;
-    let stubborn = python_host(
-        &mut children,
-        &bytes.canonical,
-        &outside.join("stubborn"),
-        STUBBORN,
-    )?;
+    let mut stubborn = Vec::new();
+    for name in ["stubborn", "stubborn2"] {
+        let pid = python_host(
+            &mut children,
+            &bytes.canonical,
+            &outside.join(name),
+            STUBBORN,
+        )?;
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("the stubborn host is running")?;
+        stubborn.push((pid, start));
+    }
+    let mut lossy_line = world::HOH.as_bytes().to_vec();
+    lossy_line.extend_from_slice(b"\0__host\0");
+    lossy_line.extend_from_slice(bytes.lossy.as_os_str().as_bytes());
+    lossy_line.push(0);
+    let mut extra = wanted.clone();
+    extra.extend_from_slice(b"extra\0");
+    let mut answers = std::collections::HashMap::new();
+    for answer in [
+        one_byte_off(&wanted, 0),
+        one_byte_off(&wanted, -1),
+        extra,
+        lossy_line,
+    ] {
+        let host = yes_host(&bytes.canonical, outside)?;
+        answers.insert(host.id(), answer);
+        children.0.push(host);
+    }
     children.0.push(yes_host(&bytes.lossy, outside)?);
-    let start = hoh_agents::identity::start_id(stubborn)?.ok_or("the stubborn host is running")?;
-    let took = timed_stop(
-        || drop(HostStopGuard(wanted.clone())),
-        (stubborn, start),
-        Duration::from_secs(40),
-    )?;
+    let watches = vec![
+        (
+            "the first host that ignores SIGTERM",
+            death_watch(stubborn[0].0, Duration::from_secs(60))?,
+        ),
+        (
+            "the second host that ignores SIGTERM",
+            death_watch(stubborn[1].0, Duration::from_secs(60))?,
+        ),
+    ];
+    let recheck: Box<dyn Fn(u32) -> std::io::Result<Vec<u8>>> = Box::new(move |pid| {
+        answers
+            .get(&pid)
+            .cloned()
+            .map_or_else(|| std::fs::read(format!("/proc/{pid}/cmdline")), Ok)
+    });
+    let guard = HostStopGuard::with_recheck(wanted.clone(), recheck);
+    let started = Instant::now();
+    let took = timed_stop(|| drop(guard), stubborn, Duration::from_secs(40))?;
+    wrong.extend(killed_on_time(watches, started)?);
     wrong.extend(ends(
         &mut children,
         &[
             ("the host that ends on SIGTERM", Some(Ok(15))),
             ("the host that ends 0.3 s after SIGTERM", Some(Err(0))),
-            ("the host that ignores SIGTERM", Some(Ok(9))),
+            ("the first host that ignores SIGTERM", Some(Ok(9))),
+            ("the second host that ignores SIGTERM", Some(Ok(9))),
+            ("a host read again one byte off at its first byte", None),
+            ("a host read again one byte off at its last byte", None),
+            ("a host read again with an argument more", None),
+            ("a host read again as the lossy project", None),
             ("the lossy twin host", None),
         ],
         Duration::from_secs(5),
     )?);
-    if took < Duration::from_secs(10) || took >= Duration::from_secs(30) {
+    if took < STOP_POLICY || took >= Duration::from_secs(30) {
         wrong.push(format!("the guard took {took:?}, not its 10 s bound"));
     }
     drop(children);
@@ -2627,24 +3603,128 @@ fn low21_r_101_a_claim_counts_only_for_the_start_time_read_before_and_after_it()
     Ok(())
 }
 
+/// LOW21-R-406, R-408 (C4, inventory WO-14, WO-15: `world::kill_rounds`, the SIGKILL rounds of `World::stop`). The rounds
+/// end at the first listing that is empty (a process listed only after it is never signalled), go on while each
+/// listing finds more (at most 3 rounds, so a fourth listing is never made), signal every process of a listing with its
+/// start time, and end with the error of a listing that fails, the kills of the rounds before it done.
+#[test]
+fn low21_r_406_the_kill_rounds_end_on_an_empty_listing_and_go_on_while_one_finds_more() -> R {
+    type Listing = R<Vec<(u32, String)>>;
+    let run = |lists: Vec<Listing>| {
+        let mut lists = lists.into_iter();
+        let mut listings = 0;
+        let mut killed = Vec::new();
+        let out = world::kill_rounds(
+            &mut || {
+                listings += 1;
+                lists.next().unwrap_or_else(|| Ok(Vec::new()))
+            },
+            &mut |pid, start| killed.push((pid, start.to_owned())),
+        );
+        (out.map_err(|e| e.to_string()), listings, killed)
+    };
+    let one = |pid: u32| Ok(vec![(pid, format!("t{pid}"))]);
+    let killed = |pids: &[u32]| -> Vec<(u32, String)> {
+        pids.iter().map(|pid| (*pid, format!("t{pid}"))).collect()
+    };
+    assert_eq!(
+        run(vec![Ok(Vec::new()), one(7)]),
+        (Ok(()), 1, Vec::new()),
+        "an empty first listing"
+    );
+    assert_eq!(
+        run(vec![one(1), one(2), one(3), one(4)]),
+        (Ok(()), 3, killed(&[1, 2, 3])),
+        "a listing that finds more each round"
+    );
+    assert_eq!(
+        run(vec![
+            Ok(vec![(1, "t1".into()), (2, "t2".into())]),
+            Ok(Vec::new())
+        ]),
+        (Ok(()), 2, killed(&[1, 2])),
+        "two in one listing"
+    );
+    assert_eq!(
+        run(vec![one(1), Err("the listing failed".into()), one(3)]),
+        (Err("the listing failed".to_owned()), 2, killed(&[1])),
+        "a listing that fails"
+    );
+    Ok(())
+}
+
+/// LOW21-R-406 (C4, inventory WO-25). `World::processes` never lists this process, even working in the world: run in a
+/// process of its own ([`child_low21_r_406_world_processes_skip_this_process_working_in_the_world`]), which works in
+/// the world's directory while it lists.
+#[test]
+fn low21_r_406_world_processes_never_list_this_process_working_in_the_world() -> R {
+    in_own_process("child_low21_r_406_world_processes_skip_this_process_working_in_the_world")
+}
+
+/// [`low21_r_406_world_processes_never_list_this_process_working_in_the_world`] in its own process: its working
+/// directory is the world's while `World::processes` lists, and back before anything else.
+#[test]
+#[ignore = "run in a process of its own by low21_r_406_world_processes_never_list_this_process_working_in_the_world"]
+fn child_low21_r_406_world_processes_skip_this_process_working_in_the_world() -> R {
+    const NAME: &str = "child_low21_r_406_world_processes_skip_this_process_working_in_the_world";
+    if !own_process_of(NAME) {
+        return Ok(());
+    }
+    eprintln!("{NAME}: ran");
+    let world = World::new()?;
+    let back = std::env::current_dir()?;
+    std::env::set_current_dir(world.root())?;
+    let here = std::fs::read_link("/proc/self/cwd");
+    let listed = world.processes();
+    std::env::set_current_dir(&back)?;
+    assert_eq!(
+        here?,
+        std::fs::canonicalize(world.root())?,
+        "this process worked in the world while it listed"
+    );
+    let listed = listed?;
+    assert!(
+        !listed.contains(&std::process::id()),
+        "World::processes listed this process: {listed:?}"
+    );
+    Ok(())
+}
+
 /// ATTACH-106's stop guard: dropped, it stops every process whose command line is these bytes (a host's, as
 /// `World::host_command_line` gives them), by pid and start time: SIGTERM, then SIGKILL to what is left once 10 s are
 /// out. Each command line is looked at again between two reads of the start time, the one the signal goes by
 /// (`world::bound_claim`, LOW21-R-101); the command line is compared as bytes (LOW21-R-200).
-struct HostStopGuard(Vec<u8>);
+struct HostStopGuard {
+    line: Vec<u8>,
+    /// Reads a listed process's command line again for its claim: `/proc/<pid>/cmdline`, or a test's answers
+    /// ([`HostStopGuard::with_recheck`], LOW21-R-409).
+    recheck: Box<dyn Fn(u32) -> std::io::Result<Vec<u8>>>,
+}
+
+impl HostStopGuard {
+    fn new(line: Vec<u8>) -> Self {
+        Self::with_recheck(
+            line,
+            Box::new(|p| std::fs::read(format!("/proc/{p}/cmdline"))),
+        )
+    }
+
+    /// The guard whose claims read a listed process's command line with `recheck`.
+    fn with_recheck(line: Vec<u8>, recheck: Box<dyn Fn(u32) -> std::io::Result<Vec<u8>>>) -> Self {
+        Self { line, recheck }
+    }
+}
 
 impl Drop for HostStopGuard {
     fn drop(&mut self) {
-        let listed = || hoh_agents::identity::running_with(|c| c == self.0).unwrap_or_default();
+        let listed = || hoh_agents::identity::running_with(|c| c == self.line).unwrap_or_default();
         let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
             pids.into_iter()
                 .filter_map(|p| {
                     let start = world::bound_claim(
                         p,
                         &mut |p| hoh_agents::identity::start_id(p),
-                        &mut |p| {
-                            std::fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|c| c == self.0)
-                        },
+                        &mut |p| (self.recheck)(p).is_ok_and(|c| c == self.line),
                     )
                     .ok()??;
                     Some((p, start))
@@ -2655,7 +3735,7 @@ impl Drop for HostStopGuard {
             let _ =
                 hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::TERM);
         }
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + world::STOP_DEADLINE;
         while !listed().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -2687,7 +3767,7 @@ async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host
     // pid and start time ([`HostStopGuard`]: TERM, then KILL after 10 s; tested on its own by
     // low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores_it).
     let wanted = world.host_command_line()?;
-    let _stop = HostStopGuard(wanted.clone());
+    let _stop = HostStopGuard::new(wanted.clone());
     world.commit_project(&world::fixture_spec())?;
     world.register()?;
     world.init_store().await?;
