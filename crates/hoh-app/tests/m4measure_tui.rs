@@ -1469,8 +1469,9 @@ fn t10s2b_proxy_a_full_close_after_a_half_close_ends_the_request_at_that_close()
     let mut rest = Vec::new();
     server.read_to_end(&mut rest)?;
     assert!(rest.is_empty(), "the half close was not passed on");
-    drop(client);
+    // R-309: the close time's lower bound is read before the close; the record is waited for below (the barrier).
     let closed = mono_ns();
+    drop(client);
     let log = wait_log(&proxy.log, 3, |l| l.iter().any(|v| v["type"] == "request"));
     let log = log.unwrap_or_else(|| panic!("the client's full close did not end its request"));
     let r = requests(&log);
@@ -1739,9 +1740,11 @@ fn t10s2b_fix2_proxy_an_upload_it_could_not_deliver_is_truncated() -> R {
     let r = requests(&log);
     assert_eq!(r.len(), 1, "{log:?}");
     assert_eq!(r[0]["upload_state"], "truncated", "{}", r[0]);
-    assert_eq!(r[0]["upload_bytes"], raw.len(), "{}", r[0]);
+    // The bytes the proxy accepted (read from the client) by the stop: at most what the client wrote (the stop may come
+    // while the rest still waits in the socket), more than the host took.
+    let accepted = int(&r[0]["upload_bytes"]);
     assert!(
-        int(&r[0]["wire_in"]) < int(&r[0]["upload_bytes"]),
+        accepted <= i64::try_from(raw.len())? && int(&r[0]["wire_in"]) < accepted,
         "{}",
         r[0]
     );
