@@ -17,6 +17,11 @@
 //! - Proxy tests: the proxy in front of a scripted Unix-socket upstream at `<dir>/.hoh/host.sock`.
 //! - Lifetime: a SIGTERM to the driver and a failed required predicate each end with the TUI, its scope, the proxy and
 //!   the driver gone, the socket names restored, the ledger's every duty ended and no process left in the slice.
+//! - Evidence (DC-T10S2B-OBS r4): the driver and the proxy each write one log of primitive observations
+//!   (`D/driver.jsonl`, `D/proxy.jsonl`); every assertion on a run reads those lines or the model `tui_path.derive`
+//!   gives (the one derivation the measurement uses), and each valid run's logs carry the grammar's generated
+//!   corruptions (every one OBSERVATION_INVALID). With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
+//!   view are copied there (the real baselines' record).
 //!
 //! Like `m4_client_identity_read_before_release` they need a user manager to create the private manager's scope (CI
 //! runs one).
@@ -117,16 +122,13 @@ def own_processes(where):
     return found
 def unit_state(p, unit):
     return p.show(unit, 'LoadState,ActiveState,SubState')
-def scope_after(p, unit, bound_s=2.0):
-    # systemd stops an emptied scope asynchronously (fix 2b, Q3): the scope's state read until it leaves
-    # active/deactivating, at most bound_s on CLOCK_MONOTONIC; the caller asserts on the last state read, the wait kept.
-    began = time.monotonic()
-    while True:
-        state = unit_state(p, unit)
-        waited = time.monotonic() - began
-        if state.get('ActiveState') not in ('active', 'deactivating') or waited >= bound_s:
-            return state, round(waited * 1000)
-        time.sleep(0.02)
+def scope_readback(p, unit, tui):
+    # Q3-PAR (lead ruling): right after the driver, the TUI scope's cgroup holds no process (cgroup.procs of the unit's
+    # ControlGroup, the subtree included; a removed cgroup holds none), read once, no time bound; the unit's end is
+    # proven by the ledger's scope duty at close; the unit's state at this instant is recorded, not asserted.
+    cg = p.records['slice']['ControlGroup'].rstrip('/') + '/' + unit
+    read = tui['scope'].get('ControlGroup') if tui is not None else None
+    return {'cgroup': cg, 'readback_cgroup': read, 'procs': private.subtree_pids(cg), 'state': unit_state(p, unit)}
 out = {'mode': mode, 'holds': []}
 registered = []
 project, home = root / 'p', root / 'home'
@@ -225,10 +227,9 @@ try:
         while time.monotonic() < end and (alive_as(proxy['pid'], proxy['start_time']) or (
                 tui is not None and alive_as(int(tui['tui']['pid']), str(tui['tui']['start_time'])))):
             time.sleep(0.02)
-    scope, scope_wait_ms = scope_after(p, unit + '.scope')
-    after = {'driver_alive': alive_as(int(driver['pid']), str(driver['start_time'])),
+    after = {'tui_scope': scope_readback(p, unit + '.scope', tui),
+             'driver_alive': alive_as(int(driver['pid']), str(driver['start_time'])),
              'proxy_alive': alive_as(proxy['pid'], proxy['start_time']),
-             'tui_scope': scope, 'tui_scope_wait_ms': scope_wait_ms,
              'host_sock_restored': (sock.stat().st_dev, sock.stat().st_ino) == host_sock,
              'side_sock_exists': (project / '.hoh/m4px.sock').exists()}
     if tui is not None:
@@ -260,16 +261,52 @@ struct Run {
 }
 
 impl Run {
-    fn result(&self) -> R<Value> {
-        Ok(serde_json::from_slice(&std::fs::read(
-            self.dir.join("result.json"),
-        )?)?)
+    /// The driver's log, `D/driver.jsonl`.
+    fn driver(&self) -> Vec<Value> {
+        lines(&self.dir.join("driver.jsonl"))
     }
-    fn samples(&self, size: &str) -> Vec<Value> {
-        lines(&self.dir.join(format!("samples/tui_input-{size}.jsonl")))
+    /// The proxy's log, `D/proxy.jsonl`.
+    fn proxy(&self) -> Vec<Value> {
+        lines(&self.dir.join("proxy.jsonl"))
     }
-    fn frames(&self, size: &str) -> Vec<Value> {
-        lines(&self.dir.join(format!("samples/tui_screen-{size}.jsonl")))
+    /// The run through `tui_path` (VIEW): the model, every converter's output, with `corrupt` the generated
+    /// corruptions of both logs; recorded under `HOH_M4T10_RECORD` when it is set.
+    fn view(&self, mode: &str, corrupt: bool) -> R<Value> {
+        let out = Command::new("python3")
+            .args(["-c", VIEW])
+            .arg(repository())
+            .arg(&self.dir)
+            .arg(if corrupt { "1" } else { "0" })
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let view: Value = serde_json::from_slice(&out.stdout)?;
+        if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+            let to = Path::new(&record).join(mode);
+            std::fs::create_dir_all(&to)?;
+            for name in ["driver.jsonl", "proxy.jsonl"] {
+                if self.dir.join(name).exists() {
+                    std::fs::copy(self.dir.join(name), to.join(name))?;
+                }
+            }
+            std::fs::write(to.join("view.json"), serde_json::to_vec_pretty(&view)?)?;
+            std::fs::write(to.join("out.json"), serde_json::to_vec_pretty(&self.out)?)?;
+        }
+        if corrupt {
+            let c = &view["corruptions"];
+            assert_eq!(
+                c["survived"],
+                json!([]),
+                "a generated corruption of a real log derived a valid model: {c}"
+            );
+            assert!(int(&c["total"]) > 0, "{c}");
+        }
+        Ok(view)
     }
     fn hold(&self, id: &str) -> Value {
         self.out["holds"]
@@ -278,6 +315,90 @@ impl Run {
             .cloned()
             .unwrap_or_else(|| panic!("no hold served for {id}: {}", self.out["holds"]))
     }
+}
+
+/// A run's view through tui_path (argv: repo dir corrupt): the one derivation's model, every converter's output,
+/// start_identity on the input samples, and with `corrupt` the grammar's generated corruptions of both logs (P5),
+/// each derived with the other log unchanged: counts per producer and kind, and the labels of any that derived valid.
+const VIEW: &str = r##"
+import dataclasses, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
+import tui_judge, tui_path
+d, corrupt = Path(sys.argv[2]), sys.argv[3] == '1'
+proxy, driver = tui_path.read_jsonl(d / 'proxy.jsonl'), tui_path.read_jsonl(d / 'driver.jsonl')
+m = tui_path.derive(proxy, driver)
+out = {'model': dataclasses.asdict(m), 'attach': tui_path.attach_window(m), 'cache': tui_path.cache_verdict(m),
+       'commands': tui_path.command_facts(m), 'detach': tui_path.detach_sample(m),
+       'input': tui_path.input_samples(m), 'input_verdict': tui_path.input_verdict(m)}
+if not m.invalid:
+    facts, clock = out['input'], {'boot_id': m.boot[0], 'time_ns': m.boot[1]}
+    out['start_identity'] = tui_judge.start_identity(
+        'input', facts['samples'], {'timer': facts['timer'], 'renderer': facts['renderer'], 'agent': None},
+        {'driver': clock, 'proxy': clock, 'lock_poller': clock})
+if corrupt:
+    counts, survived = {}, []
+    for producer, log in (('proxy', proxy), ('driver', driver)):
+        for label, kind, bad in tui_path.corruptions(log, producer):
+            c = tui_path.derive(bad, driver) if producer == 'proxy' else tui_path.derive(proxy, bad)
+            counts[f'{producer}:{kind}'] = counts.get(f'{producer}:{kind}', 0) + 1
+            if not c.invalid:
+                survived.append(label)
+    out['corruptions'] = {'total': sum(counts.values()), 'counts': counts, 'survived': survived[:20],
+                          'lines': {'proxy': len(proxy), 'driver': len(driver)}}
+print(json.dumps(out))
+"##;
+
+/// The lines of `log` of `kind`.
+fn kind<'a>(log: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    log.iter().filter(|l| l["kind"] == kind).collect()
+}
+
+/// The one line of `log` of `kind`.
+fn one<'a>(log: &'a [Value], k: &str) -> &'a Value {
+    let found = kind(log, k);
+    assert_eq!(found.len(), 1, "{k}: {found:?}");
+    found[0]
+}
+
+/// The line `line` refers to by its `of`.
+fn of<'a>(log: &'a [Value], line: &Value) -> &'a Value {
+    &log[usize::try_from(int(&line["of"])).unwrap_or(usize::MAX)]
+}
+
+/// The lines whose `of` is `line`'s seq, of `k`.
+fn under<'a>(log: &'a [Value], line: &Value, k: &str) -> Vec<&'a Value> {
+    log.iter()
+        .filter(|l| l["kind"] == k && l["of"] == line["seq"])
+        .collect()
+}
+
+/// The driver's `stop` reason and its `exit` status (none: the line is missing).
+fn ended(log: &[Value]) -> (Option<String>, Option<i64>) {
+    let why = kind(log, "stop")
+        .first()
+        .and_then(|l| l["why"].as_str().map(str::to_owned));
+    let status = log
+        .last()
+        .filter(|l| l["kind"] == "exit")
+        .map(|l| int(&l["status"]));
+    (why, status)
+}
+
+/// The input samples of `size` the derivation gave (tui_path.input_samples).
+fn samples_of<'a>(view: &'a Value, size: &str) -> Vec<&'a Value> {
+    view["input"]["samples"]
+        .as_array()
+        .map(|a| a.iter().filter(|s| s["size"] == size).collect())
+        .unwrap_or_default()
+}
+
+/// The editor row of the last frame the driver logged.
+fn final_editor(log: &[Value]) -> Value {
+    kind(log, "frame")
+        .last()
+        .map(|f| f["editor"].clone())
+        .unwrap_or(Value::Null)
 }
 
 fn lines(path: &Path) -> Vec<Value> {
@@ -352,8 +473,9 @@ fn int(value: &Value) -> i64 {
         .unwrap_or_else(|| panic!("not an integer: {value}"))
 }
 
-/// Every process the run started has ended and every unit is gone: the TUI, its scope (read until it left
-/// active/deactivating, at most 2 s: systemd stops an emptied scope asynchronously), the proxy, the driver; the
+/// Every process the run started has ended and every unit is gone: the TUI, the proxy, the driver; the TUI scope's
+/// cgroup holds no process right after the driver (Q3-PAR: read once, no time bound; a removed cgroup holds none) and
+/// the scope is proven ended by the ledger's scope duty at close (its state at the driver's end is recorded only); the
 /// socket names are restored, the ledger proved each duty ended, nothing is left in the slice or the run's root.
 fn assert_all_ended(run: &Run) {
     let out = &run.out;
@@ -362,12 +484,14 @@ fn assert_all_ended(run: &Run) {
     assert_eq!(after["proxy_alive"], false, "{after}");
     assert_ne!(after["tui_alive"], true, "{after}");
     let scope = &after["tui_scope"];
-    assert!(
-        scope["LoadState"] == "not-found"
-            || scope["ActiveState"] == "inactive"
-            || scope["ActiveState"] == "failed",
-        "the TUI's scope outlived the driver: {scope}"
+    assert_eq!(
+        scope["procs"],
+        json!([]),
+        "the TUI's scope holds a process after the driver: {scope}"
     );
+    if !scope["readback_cgroup"].is_null() {
+        assert_eq!(scope["readback_cgroup"], scope["cgroup"], "{scope}");
+    }
     assert_eq!(after["host_sock_restored"], true, "{after}");
     assert_eq!(after["side_sock_exists"], false, "{after}");
     let rows = out["ledger"]
@@ -377,72 +501,88 @@ fn assert_all_ended(run: &Run) {
     for row in rows {
         assert_eq!(row["ended"], true, "a duty not proven ended: {row}");
     }
+    let unit = format!("{}.scope", out["tui_unit"].as_str().unwrap_or_default());
+    assert!(
+        rows.iter()
+            .any(|r| r["kind"] == "scope" && r["identity"] == unit.as_str()),
+        "no scope duty for {unit}: {rows:?}"
+    );
     assert_eq!(out["slice_procs"], json!([]), "{out}");
     assert_eq!(out["closed"]["ok"], true, "{}", out["closed"]);
     assert_eq!(out["host_alive"], false);
     assert_eq!(out["left"], json!([]), "a process of the run is left");
 }
 
-/// The teardown the driver recorded: the TUI hung up and reaped, the proxy stopped by its SIGTERM (exit 0) after
-/// exchanging the socket names back.
-fn assert_driver_teardown(run: &Run, result: &Value) {
-    let teardown = &result["teardown"];
-    assert_eq!(teardown["master_closed"], true, "{teardown}");
-    assert!(teardown["tui"]["pid"].is_u64(), "{teardown}");
-    assert_eq!(teardown["tui"]["killed"], false, "{teardown}");
-    assert_eq!(teardown["proxy"]["exit"], 0, "{teardown}");
-    let proxy = lines(&run.dir.join("proxy.jsonl"));
+/// The teardown the driver logged: the master closed (the TUI hung up), the TUI reaped (not killed), the proxy stopped
+/// by its SIGTERM (exit 0) after exchanging the socket names back; the proxy's log ends before its reaped end.
+fn assert_driver_teardown(run: &Run) {
+    let driver = run.driver();
+    assert_eq!(one(&driver, "hangup")["master_closed"], true, "{driver:?}");
+    let tui = one(&driver, "tui_exit");
+    assert!(of(&driver, tui)["pid"].is_u64(), "{tui}");
+    assert_eq!(tui["killed"], false, "{tui}");
+    let proxy_exit = one(&driver, "proxy_exit");
+    assert_eq!(proxy_exit["exit"], 0, "{proxy_exit}");
+    let proxy = run.proxy();
+    assert_eq!(one(&proxy, "swap_back")["restored"], true, "{proxy:?}");
     let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
-    assert_eq!(last["type"], "final", "{last}");
-    assert_eq!(last["swap"]["restored"], true, "{last}");
+    assert_eq!(
+        (&last["kind"], &last["status"]),
+        (&json!("exit"), &json!(0)),
+        "{last}"
+    );
     assert!(
-        int(&last["mono_ns"]) <= int(&teardown["proxy"]["ended_mono_ns"]),
-        "the proxy's final line after its reaped end"
+        int(&last["mono_ns"]) <= int(&proxy_exit["mono_ns"]),
+        "the proxy's last line after its reaped end"
     );
 }
 
-/// tui_judge.start_identity on the driver's recorded input samples (R-114): the timer is the driver, the renderer the
-/// TUI, no load agent; the clocks the driver's and the proxy's (the lock poller's, S3-A's, stands in as the driver's).
-fn start_identity(run: &Run, result: &Value, size: &str) -> R<Value> {
-    let script = r#"
-import json, sys
-sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
-import tui_judge
-samples = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
-readers, clocks = json.loads(sys.argv[3]), json.loads(sys.argv[4])
-print(json.dumps(tui_judge.start_identity('input', samples, readers, clocks)))
-"#;
-    let clocks = &result["clocks"];
-    let out = Command::new("python3")
-        .args(["-c", script])
-        .arg(repository())
-        .arg(run.dir.join(format!("samples/tui_input-{size}.jsonl")))
-        .arg(json!({"timer": result["driver"], "renderer": result["tui"], "agent": null}).to_string())
-        .arg(json!({"driver": clocks["driver"], "proxy": clocks["proxy"], "lock_poller": clocks["driver"]}).to_string())
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+/// The frame line at a sample's visible instant: a frame of the sample's input line whose chunk (the `out` line just
+/// before it) was read at the sample's read time.
+fn frame_at<'a>(driver: &'a [Value], s: &Value) -> &'a Value {
+    let found: Vec<&Value> = kind(driver, "frame")
+        .into_iter()
+        .filter(|f| f["mono_ns"] == s["visible_mono_ns"])
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "no single frame at the visible instant: {s} {found:?}"
     );
-    Ok(serde_json::from_slice(&out.stdout)?)
+    let f = found[0];
+    let chunk = driver[..usize::try_from(int(&f["seq"])).unwrap_or(0)]
+        .iter()
+        .rev()
+        .find(|l| l["kind"] == "out")
+        .unwrap_or_else(|| panic!("a frame with no chunk: {f}"));
+    assert_eq!(chunk["read_ns"], s["read_mono_ns"], "{f} {chunk} {s}");
+    f
+}
+
+/// The input line of the `k`-th input (1-based) of `size`'s phase.
+fn input<'a>(driver: &'a [Value], size: &str, k: usize) -> &'a Value {
+    let phase = kind(driver, "phase")
+        .into_iter()
+        .find(|p| p["size"] == size)
+        .unwrap_or_else(|| panic!("no phase {size}"));
+    under(driver, phase, "input")[k - 1]
 }
 
 /// DR1: an input's visible time is the stamp taken after the parse of the first chunk, read after the write, after
 /// which the outer screen shows the expected draft with the cursor after it (DC-T10S2B-OBS O1, O2): never the write's
 /// return, a sleep or the chunk's read time. Output held back for 800 ms makes the effect reach the PTY master only
-/// after its TCOON instant.
+/// after its TCOON instant. One size only: the input verdict is OBSERVATION_INVALID (a size's sent ids missing).
 #[test]
 fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "q", "hold_ms": 800}]}]);
     let run = component("dr1", &plan, &[], "none")?;
-    let result = run.result()?;
-    assert_eq!(result["ended_by"], "done", "{result}");
-    let samples = run.samples("80x24");
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    let view = run.view("dr1", true)?;
+    assert_eq!(view["model"]["invalid"], json!([]), "{}", view["model"]);
+    let samples = samples_of(&view, "80x24");
     assert_eq!(samples.len(), 1, "{samples:?}");
-    let s = &samples[0];
+    let s = samples[0];
     let hold = run.hold("80x24/1");
     assert_eq!(s["id"], "80x24/1");
     assert_eq!(s["kind"], "input");
@@ -467,76 +607,82 @@ fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
         int(&s["visible_mono_ns"]) - int(&s["start_mono_ns"])
     );
     assert!(int(&s["latency_ns"]) >= 700 * MS, "{s}");
-    // The timer is the driver (pid, integer start time), never the renderer.
-    let driver = &run.out["ready"]["driver"];
-    assert_eq!(s["timer"], *driver);
-    assert!(driver["start_time"].is_u64());
-    assert_ne!(s["timer"]["pid"], run.out["tui_readback"]["tui"]["pid"]);
-    // The screen record has the frame of this input parsed at the visible instant, read at the sample's read time
-    // (O1: the record's read and parse stamps are separate; the round-1 record had one `mono_ns`, the read time).
-    let frames = run.frames("80x24");
-    assert!(
-        frames
-            .iter()
-            .any(|f| f["parsed_mono_ns"] == s["visible_mono_ns"]
-                && f["read_mono_ns"] == s["read_mono_ns"]
-                && f["input"] == "80x24/1"
-                && f["cursor"] == json!([22, 3])),
-        "no frame at the visible instant: {frames:?}"
+    // The timer is the driver (pid, integer start time), never the renderer; it is the log's first line.
+    let ready = &run.out["ready"]["driver"];
+    assert_eq!(s["timer"], *ready);
+    assert!(ready["start_time"].is_u64());
+    let begin = &driver[0];
+    assert_eq!(
+        (&begin["kind"], &begin["pid"], &begin["start_time"]),
+        (&json!("begin"), &ready["pid"], &ready["start_time"])
     );
-    // R-114: the recorded sample names its start reader, the timer: start_identity accepts it.
-    assert_eq!(s["start_reader"], *driver);
-    let verdict = start_identity(&run, &result, "80x24")?;
-    assert_eq!(verdict["status"], "PASS", "{verdict}");
-    assert_eq!(result["sent"]["80x24"], json!(["80x24/1"]));
-    assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
-    for name in ["driver", "proxy"] {
-        let c = &result["clocks"][name];
-        assert!(
-            c["boot_id"].is_string() && c["time_ns"].is_string(),
-            "{name}: {c}"
-        );
+    assert_ne!(s["timer"]["pid"], run.out["tui_readback"]["tui"]["pid"]);
+    // The frame line at the visible instant is this input's, read at the sample's read time (O1: the chunk's read
+    // and parse stamps are separate lines' facts), its cursor after the draft.
+    let f = frame_at(&driver, s);
+    assert_eq!(of(&driver, f), input(&driver, "80x24", 1), "{f}");
+    assert_eq!(f["cursor"], json!([22, 3]), "{f}");
+    // R-114: the sample names its start reader, the timer: start_identity accepts it.
+    assert_eq!(s["start_reader"], *ready);
+    assert_eq!(view["start_identity"]["status"], "PASS", "{view}");
+    assert_eq!(view["input"]["sent"], json!({"80x24": ["80x24/1"]}));
+    // R-508: the real run's input verdict, consuming the converter's sent and samples.
+    assert_eq!(
+        (
+            &view["input_verdict"]["status"],
+            &view["input_verdict"]["reason"]
+        ),
+        (&json!("FAIL"), &json!("OBSERVATION_INVALID")),
+        "{}",
+        view["input_verdict"]
+    );
+    for log in [&driver, &run.proxy()] {
+        let c = &log[0];
+        assert!(c["boot_id"].is_string() && c["time_ns"].is_string(), "{c}");
     }
+    assert_eq!(
+        view["model"]["boot"],
+        json!([driver[0]["boot_id"], driver[0]["time_ns"]])
+    );
     assert_all_ended(&run);
     Ok(())
 }
 
 /// DR2: a resize sample starts just before the TIOCSWINSZ and ends at the first completed frame of the new size read
 /// from the master (DC-T10S2B-OBS O3: the top bar's and the status line's fixed text, the editor row, the cursor after
-/// the prompt, in one parsed state), never at the ioctl's return or at a chunk that only starts the frame.
+/// the prompt, in one parsed state), never at the ioctl's return or at a chunk that only starts the frame. R-508: the
+/// complete real run (every sent id seen at both sizes) is SAMPLE_COUNT, never a PASS below 1000 samples a size.
 #[test]
 fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
     let plan = json!([{"size": "80x24", "steps": []},
                       {"size": "180x40", "resize_hold_ms": 800, "steps": [step("char", Some("r"))]}]);
     let run = component("dr2", &plan, &[], "none")?;
-    let result = run.result()?;
-    assert_eq!(result["ended_by"], "done", "{result}");
-    let samples = run.samples("180x40");
-    let resize = samples
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    let view = run.view("dr2", true)?;
+    let samples = samples_of(&view, "180x40");
+    let resize = *samples
         .iter()
         .find(|s| s["id"] == "180x40/1")
-        .unwrap_or_else(|| panic!("no resize sample: {result}"));
+        .unwrap_or_else(|| panic!("no resize sample: {view}"));
     assert_eq!(resize["input"], "resize");
     let hold = run.hold("180x40/1");
     assert!(
         int(&resize["visible_mono_ns"]) >= int(&hold["released_mono_ns"]),
         "the resize sample ended before the new size's frame could be read: {resize} {hold}"
     );
-    // O3: the sample is the first state of the new size whose cursor is back on the new editor row after the
-    // resume, parsed at its visible instant; no earlier state after the resume had it.
-    let frames = run.frames("180x40");
+    // O3: the sample is the first frame of the new size whose cursor is back on the new editor row after the resume,
+    // at its visible instant; no earlier frame after the resume had it.
+    let frames = kind(&driver, "frame");
     let first = frames
         .iter()
         .find(|f| {
-            int(&f["read_mono_ns"]) >= int(&hold["released_mono_ns"])
+            f["size"] == "180x40"
                 && f["cursor"] == json!([38, 2])
+                && int(&f["mono_ns"]) >= int(&hold["released_mono_ns"])
         })
         .unwrap_or_else(|| panic!("no completed 180x40 frame after the resume: {frames:?}"));
-    assert_eq!(
-        first["parsed_mono_ns"], resize["visible_mono_ns"],
-        "{resize} {frames:?}"
-    );
-    assert_eq!(first["read_mono_ns"], resize["read_mono_ns"]);
+    assert_eq!(*first, frame_at(&driver, resize), "{resize}");
     // The key after the resize is drawn at the new size's editor row.
     assert!(
         samples
@@ -544,70 +690,127 @@ fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
             .any(|s| s["id"] == "180x40/2" && s["expected"] == "> r"),
         "{samples:?}"
     );
-    assert_eq!(result["final_editor"], "> r");
+    assert_eq!(final_editor(&driver), "> r");
+    // R-504: frames are indexed over the whole round: the samples' frame indices increase across both sizes.
+    let index: Vec<i64> = view["input"]["samples"]
+        .as_array()
+        .map(|a| a.iter().map(|s| int(&s["frame_index"])).collect())
+        .unwrap_or_default();
+    assert!(
+        index.windows(2).all(|w| w[0] < w[1]) && index[0] > 1,
+        "{index:?}"
+    );
+    assert_eq!(
+        view["input"]["sent"],
+        json!({"80x24": [], "180x40": ["180x40/1", "180x40/2"]})
+    );
+    assert_eq!(
+        view["input_verdict"]["reason"], "SAMPLE_COUNT",
+        "{}",
+        view["input_verdict"]
+    );
+    // R-508: the real run's cache verdict: the small project's TUI reads no body page (CACHE_UNOBSERVED, never PASS).
+    assert_eq!(
+        (&view["cache"]["reason"], &view["cache"]["what"]),
+        (&json!("CACHE_UNOBSERVED"), &json!("no body page")),
+        "{}",
+        view["cache"]
+    );
     assert_all_ended(&run);
     Ok(())
 }
 
 /// DR3: an input whose effect does not show within its bound is sent, not seen, and never sent again: the next input
-/// starts from the draft the screen shows.
+/// starts from the draft the screen shows. R-508: the real run with this lost sample is SAMPLE_LOST at its size (the
+/// plan measures both sizes, the first ending with an empty draft as a resize needs, so the verdict reaches the
+/// comparison of sent and seen ids).
 #[test]
 fn t10s2_driver_an_input_whose_effect_never_shows_is_sent_not_seen() -> R {
-    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 2500}, step("char", Some("b"))]}]);
+    let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 2500}, step("char", Some("b")),
+                                                  step("backspace", None), step("backspace", None)]},
+                      {"size": "180x40", "steps": []}]);
     let run = component("dr3", &plan, &["--bound-ms", "1000"], "none")?;
-    let result = run.result()?;
-    assert_eq!(result["ended_by"], "done", "{result}");
-    assert_eq!(result["sent"]["80x24"], json!(["80x24/1", "80x24/2"]));
-    assert_eq!(result["seen"]["80x24"], json!(["80x24/2"]));
-    let unseen = result["unseen"].as_array().expect("unseen");
-    assert_eq!(unseen.len(), 1, "{result}");
-    assert_eq!(unseen[0]["id"], "80x24/1");
-    let samples = run.samples("80x24");
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    let view = run.view("dr3", true)?;
+    assert_eq!(
+        view["input"]["sent"]["80x24"],
+        json!(["80x24/1", "80x24/2", "80x24/3", "80x24/4"])
+    );
+    let first = input(&driver, "80x24", 1);
+    assert_eq!(under(&driver, first, "timeout").len(), 1, "{driver:?}");
+    let samples = samples_of(&view, "80x24");
     assert!(
         samples.iter().all(|s| s["id"] != "80x24/1"),
         "an unseen input has no sample"
     );
-    assert!(
-        samples
-            .iter()
-            .any(|s| s["id"] == "80x24/2" && s["expected"] == "> ab"),
-        "{samples:?}"
+    let second = samples
+        .iter()
+        .find(|s| s["id"] == "80x24/2" && s["expected"] == "> ab")
+        .unwrap_or_else(|| panic!("{samples:?}"));
+    assert_eq!(
+        frame_at(&driver, second)["editor"],
+        "> ab",
+        "the key was typed once"
     );
-    assert_eq!(result["final_editor"], "> ab", "the key was typed once");
+    let verdict = &view["input_verdict"];
+    assert_eq!(
+        (&verdict["reason"], &verdict["size"], &verdict["missing"]),
+        (&json!("SAMPLE_LOST"), &json!("80x24"), &json!(1)),
+        "{verdict}"
+    );
     assert_all_ended(&run);
     Ok(())
 }
 
 /// DR4: the editor row must EQUAL the expected draft: a key the TUI took twice shows `> abb`, which contains the
-/// expected `> ab` but is a mismatch, so the input is never counted seen. DC-T10S2B-OBS O2 changed the outcome: the
-/// chain check after the input (whether its first chunk showed `> ab` or not) finds `> abb`, the size's run is
-/// OBSERVATION_INVALID and the driver stops (round 1: `done` with the input unseen).
+/// expected `> ab` but is a mismatch, so the input is never counted seen. DC-T10S2B-OBS O2: the chain check after the
+/// input (whether its first chunk showed `> ab` or not) finds `> abb`, the run is OBSERVATION_INVALID (the model names
+/// the failed check's line) and the driver stops.
 #[test]
 fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
     let plan = json!([{"size": "80x24", "steps": [step("char", Some("a")),
                                                   {"key": "char", "text": "b", "double": true}]}]);
     let run = component("dr4", &plan, &["--bound-ms", "1500"], "none")?;
-    let result = run.result()?;
     assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    let driver = run.driver();
+    let (why, status) = ended(&driver);
     assert!(
-        result["ended_by"]
-            .as_str()
+        why.as_deref()
             .is_some_and(|e| e.starts_with("observation_invalid")),
-        "{result}"
+        "{why:?}"
     );
-    assert_eq!(result["seen"]["80x24"], json!(["80x24/1"]));
-    let invalid = &result["observation"];
-    assert_eq!(invalid["status"], "OBSERVATION_INVALID", "{result}");
-    assert_eq!(invalid["after"], "80x24/2");
-    assert_eq!(invalid["expected"], "> ab");
-    assert_eq!(invalid["shown"]["editor"], "> abb");
-    assert_eq!(result["final_editor"], "> abb");
+    assert_eq!(status, Some(1));
+    let one_ = input(&driver, "80x24", 1);
+    let outcome = kind(&driver, "outcome")
+        .into_iter()
+        .find(|o| of(&driver, of(&driver, o)) == one_)
+        .unwrap_or_else(|| panic!("no outcome of 80x24/1"));
+    assert_eq!(outcome["status"], "seen");
+    let failed: Vec<&Value> = kind(&driver, "check")
+        .into_iter()
+        .filter(|c| c["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{driver:?}");
+    let after = of(&driver, failed[0]);
+    assert_eq!(after, input(&driver, "80x24", 2), "{}", failed[0]);
+    assert_eq!(after["expected"], "> ab");
+    assert_eq!(final_editor(&driver), "> abb");
+    let view = run.view("dr4", false)?;
+    let invalid = view["model"]["invalid"].to_string();
+    assert!(
+        invalid.contains(&format!("driver line {} (check)", failed[0]["seq"])),
+        "{invalid}"
+    );
+    assert_eq!(view["input_verdict"]["reason"], "OBSERVATION_INVALID");
     assert_all_ended(&run);
     Ok(())
 }
 
 /// DR5: the TUI runs in its own literal scope `hoh-m4-tui-<exec>-1.scope` in the slice, never in the driver's scope,
-/// as a session leader whose controlling terminal and stdio are the PTY slave, its affinity within 0-3.
+/// as a session leader whose controlling terminal and stdio are the PTY slave, its affinity within 0-3. The real run's
+/// converters (R-508): the attach window has the getRun watermark, no command was sent, the detach sample has no
+/// Enter (the S3-A step), the input verdict is OBSERVATION_INVALID (one size).
 #[test]
 fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
     let plan = json!([{"size": "80x24", "steps": [step("char", Some("a")), step("char", Some("b")), step("backspace", None)]}]);
@@ -633,14 +836,14 @@ fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
     assert_eq!(process["cgroup"], scope);
     let slice = out["slice"]["ControlGroup"].as_str().expect("slice");
     assert!(scope.starts_with(&format!("{slice}/")), "{scope} {slice}");
-    let driver = out["driver_readback"]["driver"]["cgroup"]
+    let driver_cg = out["driver_readback"]["driver"]["cgroup"]
         .as_str()
         .expect("driver cgroup");
     assert_ne!(
-        process["cgroup"], driver,
+        process["cgroup"], driver_cg,
         "the TUI stayed in the driver's scope"
     );
-    assert!(driver.ends_with("-tui-run.scope"), "{driver}");
+    assert!(driver_cg.ends_with("-tui-run.scope"), "{driver_cg}");
     let pid = int(&read["tui"]["pid"]);
     assert_eq!(int(&process["session"]), pid);
     assert_eq!(int(&process["pgrp"]), pid);
@@ -663,20 +866,64 @@ fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
     assert_eq!(read["checks"]["cpus"], true, "{process}");
     assert_eq!(process["Cpus_allowed_list"], "0-3");
     assert_eq!(read["tui"]["master_foreground"], read["tui"]["pid"]);
-    let result = run.result()?;
-    assert_eq!(result["ended_by"], "done", "{result}");
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    // R-503, R-509: the registered TUI is the one published and the child spawned.
+    let registered = one(&driver, "registered");
     assert_eq!(
-        result["seen"]["80x24"],
-        json!(["80x24/1", "80x24/2", "80x24/3"])
+        (
+            &registered["unit"],
+            &registered["pid"],
+            &registered["start_time"]
+        ),
+        (
+            &json!(format!("{unit}.scope")),
+            &read["tui"]["pid"],
+            &read["tui"]["start_time"]
+        )
     );
-    assert_eq!(result["final_editor"], "> a");
-    assert_driver_teardown(&run, &result);
+    assert_eq!(one(&driver, "child")["pid"], read["tui"]["pid"]);
+    let view = run.view("dr5", true)?;
+    let ids: Vec<&Value> = samples_of(&view, "80x24")
+        .iter()
+        .map(|s| &s["id"])
+        .collect();
+    assert_eq!(
+        ids,
+        [&json!("80x24/1"), &json!("80x24/2"), &json!("80x24/3")]
+    );
+    assert_eq!(final_editor(&driver), "> a");
+    assert_eq!(
+        view["model"]["tui"],
+        json!([read["tui"]["pid"], read["tui"]["start_time"]])
+    );
+    assert_eq!(view["model"]["attach"]["child_pid"], read["tui"]["pid"]);
+    let attach = &view["attach"];
+    assert!(
+        attach["head_seq"].is_u64()
+            && int(&attach["stable_mono_ns"]) >= int(&attach["first_screen_mono_ns"]),
+        "{attach}"
+    );
+    assert_eq!(
+        view["commands"]["commands"],
+        json!([]),
+        "{}",
+        view["commands"]
+    );
+    assert!(view["detach"]["id"].is_null(), "{}", view["detach"]);
+    assert_eq!(
+        view["cache"]["reason"], "CACHE_UNOBSERVED",
+        "{}",
+        view["cache"]
+    );
+    assert_eq!(view["input_verdict"]["reason"], "OBSERVATION_INVALID");
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
 
 /// Lifetime: a SIGTERM to the driver while an input is held ends the run the same way: the TUI hung up, the proxy
-/// stopped, result.json written, exit 143; then nothing is left.
+/// stopped, the driver's log ended (`stop` signal, exit 143); then nothing is left.
 #[test]
 fn t10s2_driver_sigterm_leaves_no_scope_and_no_process() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
@@ -684,12 +931,19 @@ fn t10s2_driver_sigterm_leaves_no_scope_and_no_process() -> R {
     assert_eq!(run.out["driver_exit"], "143", "{}", run.out);
     // The slave was hung up by the driver before it exited: the test's TCOON after the exit answers EIO.
     assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
-    let result = run.result()?;
-    assert_eq!(result["ended_by"], "signal", "{result}");
-    // R-108: the input written before the signal is sent (and interrupted), not lost.
-    assert_eq!(result["sent"]["80x24"], json!(["80x24/1"]), "{result}");
-    assert_eq!(result["interrupted"][0]["id"], "80x24/1", "{result}");
-    assert_driver_teardown(&run, &result);
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (Some("signal".to_owned()), Some(143)));
+    // R-108: the input written before the signal is sent (its line) and interrupted (no outcome, no timeout), not lost.
+    let sent = input(&driver, "80x24", 1);
+    assert_eq!(sent["expected"], "> a");
+    assert!(
+        under(&driver, sent, "timeout").is_empty()
+            && !kind(&driver, "outcome")
+                .iter()
+                .any(|o| of(&driver, of(&driver, o)) == sent),
+        "{driver:?}"
+    );
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
@@ -701,21 +955,20 @@ fn t10s2_driver_a_failed_predicate_leaves_no_scope_and_no_process() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 2500, "require": true}]}]);
     let run = component("predicate", &plan, &["--bound-ms", "1000"], "none")?;
     assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
-    let result = run.result()?;
+    let (why, status) = ended(&run.driver());
     assert!(
-        result["ended_by"]
-            .as_str()
-            .is_some_and(|e| e.starts_with("predicate")),
-        "{result}"
+        why.as_deref().is_some_and(|e| e.starts_with("predicate")),
+        "{why:?}"
     );
-    assert_driver_teardown(&run, &result);
+    assert_eq!(status, Some(1));
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
 
 /// Lifetime on the driver's own deadline: the TUI draws no first screen within `--first-screen-s 0`, so the driver
-/// hangs it up, reaps it, stops its proxy, writes `result.json` and exits 1, before the TUI was ever published or
-/// registered (the orchestration's TUI readback ends unread with the driver).
+/// hangs it up, reaps it, stops its proxy, logs its stop and exits 1, before the TUI was ever published or registered
+/// (the orchestration's TUI readback ends unread with the driver).
 #[test]
 fn t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a"}]}]);
@@ -726,55 +979,69 @@ fn t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process() -> R {
         "{}",
         run.out
     );
-    let result = run.result()?;
+    let driver = run.driver();
     assert_eq!(
-        result["ended_by"], "error: the TUI drew no first screen",
-        "{result}"
+        ended(&driver),
+        (
+            Some("error: the TUI drew no first screen".to_owned()),
+            Some(1)
+        )
     );
-    assert_eq!(result["tui"], Value::Null, "{result}");
-    assert_eq!(result["sent"], json!({}), "{result}");
-    assert_driver_teardown(&run, &result);
+    for k in ["tui", "registered", "input"] {
+        assert!(kind(&driver, k).is_empty(), "{k}: {driver:?}");
+    }
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
 
 /// O2 (R-101) on the real TUI: a Ctrl+J the TUI took twice adds an empty line the editor row cannot show; the
-/// rejoining Backspace (the next input) shows `>` instead of `> ka`, the chain check after it retracts the Ctrl+J's
-/// sample and the size's run is OBSERVATION_INVALID: at the next input, not at a later Backspace.
+/// rejoining Backspace (the next input) shows `>` instead of `> ka`, the chain check after it fails: the Ctrl+J's seen
+/// outcome was never confirmed (it is no single-line state) and the run is OBSERVATION_INVALID at the next input, not
+/// at a later Backspace.
 #[test]
 fn t10s2b_driver_a_doubled_ctrl_j_is_retracted_at_the_next_input() -> R {
     let plan = json!([{"size": "80x24", "steps": [step("char", Some("k")), step("char", Some("a")),
                                                   {"key": "ctrl_j", "double": true}, step("backspace", None)]}]);
     let run = component("ctrlj", &plan, &["--bound-ms", "1000"], "none")?;
-    let result = run.result()?;
     assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
+    let driver = run.driver();
+    let (why, _) = ended(&driver);
     assert!(
-        result["ended_by"]
-            .as_str()
+        why.as_deref()
             .is_some_and(|e| e.starts_with("observation_invalid")),
-        "{result}"
+        "{why:?}"
     );
+    let phase = one(&driver, "phase");
+    assert_eq!(under(&driver, phase, "input").len(), 4, "{driver:?}");
+    let ctrl_j = input(&driver, "80x24", 3);
     assert_eq!(
-        result["sent"]["80x24"],
-        json!(["80x24/1", "80x24/2", "80x24/3", "80x24/4"])
+        (&ctrl_j["key"], &ctrl_j["single_line"]),
+        (&json!("ctrl_j"), &json!(false))
     );
-    assert_eq!(
-        result["seen"]["80x24"],
-        json!(["80x24/1", "80x24/2"]),
-        "{result}"
-    );
-    let retracted = result["retracted"].as_array().expect("retracted");
-    assert_eq!(retracted.len(), 1, "{result}");
-    assert_eq!(retracted[0]["id"], "80x24/3");
-    assert_eq!(retracted[0]["failed"]["after"], "80x24/4");
-    assert_eq!(retracted[0]["failed"]["expected"], "> ka");
-    assert_eq!(retracted[0]["failed"]["shown"]["editor"], ">");
-    assert_eq!(result["observation"]["status"], "OBSERVATION_INVALID");
+    let failed: Vec<&Value> = kind(&driver, "check")
+        .into_iter()
+        .filter(|c| c["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{driver:?}");
+    let after = of(&driver, failed[0]);
+    assert_eq!(after, input(&driver, "80x24", 4));
+    assert_eq!(after["expected"], "> ka");
+    assert_eq!(final_editor(&driver), ">");
+    let view = run.view("ctrlj", false)?;
     assert!(
-        run.samples("80x24").iter().all(|s| s["id"] != "80x24/3"),
-        "a retracted sample is in the samples file"
+        view["model"]["invalid"]
+            .to_string()
+            .contains(&format!("driver line {} (check)", failed[0]["seq"])),
+        "{}",
+        view["model"]
     );
-    assert_driver_teardown(&run, &result);
+    assert_eq!(
+        view["input"]["samples"],
+        json!([]),
+        "a retracted run yields no sample"
+    );
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
@@ -791,27 +1058,26 @@ fn t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once() -> R {
         "none",
     )?;
     assert_eq!(run.out["driver_exit"], "1", "{}", run.out);
-    let result = run.result()?;
+    let driver = run.driver();
     assert_eq!(
-        result["ended_by"], "error: the TUI ended before its first screen",
-        "{result}"
+        ended(&driver),
+        (
+            Some("error: the TUI ended before its first screen".to_owned()),
+            Some(1)
+        )
     );
-    let waited =
-        int(&result["teardown"]["hangup_mono_ns"]) - int(&result["attach"]["start_mono_ns"]);
-    assert!(
-        waited < 10_000 * MS,
-        "the driver waited {waited} ns: {result}"
-    );
-    assert_eq!(result["teardown"]["tui"]["exit"], 1, "{result}");
-    assert_eq!(result["sent"], json!({}), "{result}");
-    assert_driver_teardown(&run, &result);
+    let waited = int(&one(&driver, "hangup")["mono_ns"]) - int(&one(&driver, "attach")["mono_ns"]);
+    assert!(waited < 10_000 * MS, "the driver waited {waited} ns");
+    assert_eq!(one(&driver, "tui_exit")["exit"], 1, "{driver:?}");
+    assert!(kind(&driver, "input").is_empty(), "{driver:?}");
+    assert_driver_teardown(&run);
     assert_all_ended(&run);
     Ok(())
 }
 
-/// R-202: SIGKILL to the driver: no teardown of its own runs; the kernel closes the master (the TUI hangs up) and
-/// PR_SET_PDEATHSIG stops the proxy, which exchanges the socket names back, writes its final line and ends; then
-/// nothing is left.
+/// R-202: SIGKILL to the driver: no teardown of its own runs (its log has no hangup and no exit line); the kernel
+/// closes the master (the TUI hangs up) and PR_SET_PDEATHSIG stops the proxy, which exchanges the socket names back,
+/// logs its exit and ends; then nothing is left.
 #[test]
 fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
@@ -819,17 +1085,29 @@ fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
     assert_eq!(run.out["driver_exit"], "137", "{}", run.out);
     assert!(run.out["sigkill"]["mono_ns"].is_i64(), "{}", run.out);
     assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
-    assert!(
-        !run.dir.join("result.json").exists(),
-        "a SIGKILLed driver wrote its result"
+    let driver = run.driver();
+    assert_eq!(
+        ended(&driver),
+        (None, None),
+        "a SIGKILLed driver logged its end"
     );
-    let proxy = lines(&run.dir.join("proxy.jsonl"));
+    assert!(kind(&driver, "hangup").is_empty(), "{driver:?}");
+    let proxy = run.proxy();
+    assert_eq!(one(&proxy, "swap_back")["restored"], true, "{proxy:?}");
     let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
-    assert_eq!(last["type"], "final", "{last}");
-    assert_eq!(last["swap"]["restored"], true, "{last}");
+    assert_eq!(
+        (&last["kind"], &last["status"]),
+        (&json!("exit"), &json!(0)),
+        "{last}"
+    );
     assert!(
         int(&last["mono_ns"]) > int(&run.out["sigkill"]["mono_ns"]),
         "{last}"
+    );
+    assert!(
+        run.view("sigkill", false)?["model"]["invalid"]
+            .as_array()
+            .is_some_and(|i| !i.is_empty())
     );
     assert_all_ended(&run);
     Ok(())
@@ -1026,15 +1304,15 @@ impl Proxy {
         Ok(Proxy { child, log })
     }
 
-    /// SIGTERM to the proxy (this test's own child), its exit, its log.
-    fn stop(mut self) -> R<Vec<Value>> {
+    /// SIGTERM to the proxy (this test's own child), its exit (0), its log through PVIEW.
+    fn stop(mut self) -> R<Value> {
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&self.child),
             rustix::process::Signal::TERM,
         )?;
         let status = self.child.wait()?;
         assert!(status.success(), "the proxy's exit: {status}");
-        Ok(lines(&self.log))
+        pview(&self.log)
     }
 }
 
@@ -1050,8 +1328,101 @@ fn read_all(mut s: UnixStream) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn requests(log: &[Value]) -> Vec<&Value> {
-    log.iter().filter(|l| l["type"] == "request").collect()
+/// A proxy log through tui_path (argv: repo log): `load`'s generic invariants and the proxy log's one pass
+/// (connections, requests with their P4 ends and upload completion, responses, events), the raw lines, and for a log
+/// that derives the grammar's generated corruptions of it (P5), each through the same pass.
+const PVIEW: &str = r##"
+import dataclasses, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
+import tui_path
+def one_pass(raw):
+    lines, problems = tui_path.load(raw, 'proxy')
+    if problems:
+        return list(problems), (), ()
+    p = tui_path._Proxy(lines)
+    try:
+        p.run()
+        requests, events = p.model()
+    except tui_path.Unplaced as exc:
+        return [str(exc)], (), ()
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+        return [f'the log did not derive: {type(exc).__name__}'], (), ()
+    return [], requests, events
+raw = tui_path.read_jsonl(Path(sys.argv[2]))
+invalid, requests, events = one_pass(raw)
+out = {'invalid': invalid, 'requests': [dataclasses.asdict(r) for r in requests],
+       'events': [dataclasses.asdict(e) for e in events], 'lines': raw}
+if not invalid:
+    counts, survived = {}, []
+    for label, kind, bad in tui_path.corruptions(raw, 'proxy'):
+        counts[kind] = counts.get(kind, 0) + 1
+        if not one_pass(bad)[0]:
+            survived.append(label)
+    out['corruptions'] = {'total': sum(counts.values()), 'counts': counts, 'survived': survived[:20]}
+print(json.dumps(out))
+"##;
+
+/// The proxy log at `log` through PVIEW; a log that derives also proves every generated corruption of it invalid.
+fn pview(log: &Path) -> R<Value> {
+    let out = Command::new("python3")
+        .args(["-c", PVIEW])
+        .arg(repository())
+        .arg(log)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: Value = serde_json::from_slice(&out.stdout)?;
+    if let Some(c) = view.get("corruptions") {
+        assert_eq!(
+            c["survived"],
+            json!([]),
+            "a generated corruption of a real proxy log derived: {c}"
+        );
+        assert!(int(&c["total"]) > 0, "{c}");
+    }
+    Ok(view)
+}
+
+/// The requests the proxy log's pass derived (tui_path.Request as JSON: conn, seq, kind, method, path, start, head,
+/// status, end, ended_by, bytes, limit, items, watermark, range, command, upload_done).
+fn requests(view: &Value) -> Vec<&Value> {
+    view["requests"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+/// The raw lines of `k` in the view.
+fn lines_of<'a>(view: &'a Value, k: &str) -> Vec<&'a Value> {
+    view["lines"]
+        .as_array()
+        .map(|a| a.iter().filter(|l| l["kind"] == k).collect())
+        .unwrap_or_default()
+}
+
+/// The view derived: no problem named.
+fn assert_derived(view: &Value) {
+    assert_eq!(view["invalid"], json!([]), "{}", view["invalid"]);
+}
+
+/// The view is OBSERVATION_INVALID with a problem containing `word`.
+fn assert_invalid(view: &Value, word: &str) {
+    let why = view["invalid"].to_string();
+    assert!(
+        view["invalid"].as_array().is_some_and(|a| !a.is_empty()) && why.contains(word),
+        "not invalid for {word:?}: {why}"
+    );
+}
+
+/// A page request (a body page carries its Range, else the derivation refuses it).
+fn page(path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-262143\r\n\r\n").into_bytes()
 }
 
 /// A page is in flight from its request's first byte to its body's last byte forwarded to the client, never only to
@@ -1068,22 +1439,22 @@ fn t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end() -> R
     let body = read_all(s)?;
     let got = mono_ns();
     assert!(body.ends_with(br#"{"items":[1]}"#));
-    let log = proxy.stop()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
+    let view = proxy.stop()?;
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 1, "{view}");
     let r = r[0];
     assert_eq!(r["path"], "/slow");
-    assert_eq!(r["query"], json!({"limit": "5", "after": "0"}));
+    assert_eq!(
+        lines_of(&view, "request")[0]["query"],
+        json!({"limit": "5", "after": "0"})
+    );
     assert_eq!(r["range"], json!([0, 12]));
     assert_eq!(r["status"], 200);
     assert_eq!(r["ended_by"], "body");
     assert_eq!(r["bytes"], 13);
     assert_eq!(r["items"], 1);
-    let (start, head, end) = (
-        int(&r["start_mono_ns"]),
-        int(&r["headers_mono_ns"]),
-        int(&r["end_mono_ns"]),
-    );
+    let (start, head, end) = (int(&r["start"]), int(&r["head"]), int(&r["end"]));
     // R-115: the lower bound is the instant before the body's write (a stamp after it may come after the forwarding).
     let sent_before = fake
         .state
@@ -1122,23 +1493,22 @@ fn t10s2_proxy_records_the_end_of_a_page_the_client_abandoned() -> R {
     }
     let closed = mono_ns();
     drop(s);
-    // R-115: a barrier, not a sleep: the record the client's close completes.
-    wait_log(&proxy.log, 10, |l| l.iter().any(|v| v["type"] == "request"))
-        .unwrap_or_else(|| panic!("no record after the client's close"));
-    let log = proxy.stop()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
+    // R-115: a barrier, not a sleep: the client's full close logged.
+    wait_log(&proxy.log, 10, |l| {
+        l.iter().any(|v| v["kind"] == "client_close")
+    })
+    .unwrap_or_else(|| panic!("no client_close line after the client's close"));
+    let view = proxy.stop()?;
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 1, "{view}");
     let r = r[0];
     assert_eq!(r["status"], 200, "{r}");
     assert_eq!(r["ended_by"], "client_close", "{r}");
     assert_eq!(r["bytes"], 1000, "{r}");
-    let end = r["end_mono_ns"]
-        .as_i64()
-        .unwrap_or_else(|| panic!("no end recorded: {r}"));
-    assert!(
-        end >= closed && end > int(&r["headers_mono_ns"]),
-        "{r} {closed}"
-    );
+    let end = int(&r["end"]);
+    assert!(end >= closed && end > int(&r["head"]), "{r} {closed}");
+    assert_eq!(end, int(&lines_of(&view, "client_close")[0]["mono_ns"]));
     Ok(())
 }
 
@@ -1155,7 +1525,8 @@ fn t10s2_proxy_passes_every_byte_unchanged() -> R {
     .into_bytes();
     raw.extend_from_slice(body);
     let got = read_all(request(fake.project(), &raw)?)?;
-    let log = proxy.stop()?;
+    let view = proxy.stop()?;
+    assert_derived(&view);
     let state = fake.state.lock().unwrap();
     assert_eq!(
         state.received,
@@ -1169,10 +1540,20 @@ fn t10s2_proxy_passes_every_byte_unchanged() -> R {
         got.len(),
         state.sent[0].len()
     );
-    let r = requests(&log);
+    let r = requests(&view);
     let (decoded, _) = chunked(300_000);
     assert_eq!(r[0]["bytes"], decoded.len(), "{}", r[0]);
     assert_eq!(r[0]["ended_by"], "body");
+    // The client's bytes as cumulative offsets, the first and the last included: all accepted, all written.
+    let len = json!(state.received[0].len());
+    assert_eq!(
+        lines_of(&view, "client_read").last().map(|l| &l["offset"]),
+        Some(&len)
+    );
+    assert_eq!(
+        lines_of(&view, "host_write").last().map(|l| &l["offset"]),
+        Some(&len)
+    );
     Ok(())
 }
 
@@ -1193,17 +1574,18 @@ fn t10s2_proxy_records_each_command_id_as_sent() -> R {
         let got = read_all(request(fake.project(), raw.as_bytes())?)?;
         assert!(got.ends_with(b"{\"ok\":true}"));
     }
-    let log = proxy.stop()?;
-    let commands: Vec<Value> = requests(&log)
+    let view = proxy.stop()?;
+    assert_derived(&view);
+    let commands: Vec<Value> = requests(&view)
         .iter()
         .map(|r| r["command"].clone())
         .collect();
     assert_eq!(
         commands,
         vec![
-            json!({"name": "SendInput", "command_id": "m4-send-1"}),
-            json!({"name": "SendInput", "command_id": "m4-send-1"}),
-            json!({"name": "SendInput", "command_id": "m4-send-2"}),
+            json!(["SendInput", "m4-send-1"]),
+            json!(["SendInput", "m4-send-1"]),
+            json!(["SendInput", "m4-send-2"]),
         ]
     );
     Ok(())
@@ -1330,8 +1712,8 @@ const SSE_HEAD: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 impl Proxy {
-    /// SIGTERM to the proxy: its exit status, its log, how long it took to end.
-    fn stop_status(mut self) -> R<(std::process::ExitStatus, Vec<Value>, i64)> {
+    /// SIGTERM to the proxy: its exit status, its log through PVIEW, how long it took to end.
+    fn stop_status(mut self) -> R<(std::process::ExitStatus, Value, i64)> {
         let at = mono_ns();
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&self.child),
@@ -1339,7 +1721,13 @@ impl Proxy {
         )?;
         let status = self.child.wait()?;
         let took = mono_ns() - at;
-        Ok((status, lines_lenient(&self.log), took))
+        // A log that is not a regular file (/dev/full reads as endless zeros) has no view.
+        let view = if std::fs::metadata(&self.log).is_ok_and(|m| m.is_file()) {
+            pview(&self.log)?
+        } else {
+            Value::Null
+        };
+        Ok((status, view, took))
     }
 }
 
@@ -1355,54 +1743,61 @@ fn lines_lenient(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn last_final(log: &[Value]) -> &Value {
-    log.iter()
-        .rev()
-        .find(|l| l["type"] == "final")
-        .unwrap_or_else(|| panic!("no final line: {log:?}"))
+/// The line `line` refers to by its `of`, in the view's raw lines.
+fn of_line<'a>(view: &'a Value, line: &Value) -> &'a Value {
+    &view["lines"][usize::try_from(int(&line["of"])).unwrap_or(usize::MAX)]
+}
+
+/// The proxy log's terminator: its exit status.
+fn exit_status(view: &Value) -> Value {
+    lines_of(view, "exit")
+        .last()
+        .map(|l| l["status"].clone())
+        .unwrap_or(Value::Null)
 }
 
 /// R-104: a client that stops reading holds its relay in back-pressure; the stop still ends the relay within a tick,
-/// the request in flight is recorded (ended by the stop, its body truncated, the bytes forwarded so far), and the
-/// final line accounts for every request started and every relay.
+/// the request in flight is derived (ended by the stop, no body end, the bytes forwarded so far), and every accepted
+/// connection's relay ended after the stop (joined).
 #[test]
 fn t10s2b_proxy_a_relay_blocked_by_back_pressure_ends_at_stop_with_its_record() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let (mut client, mut server) = host.pair(&get("/v1/artifacts/a"))?;
-    let head = b"GET /v1/artifacts/a HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
-    take(&mut server, head)?;
+    let (mut client, mut server) = host.pair(&page("/v1/artifacts/a"))?;
+    take(&mut server, page("/v1/artifacts/a").len())?;
     server.set_write_timeout(Some(Duration::from_millis(500)))?;
-    let page = response(&vec![b'x'; 4 << 20]);
+    let body = response(&vec![b'x'; 4 << 20]);
     let mut written = 0;
-    while written < page.len() {
-        match server.write(&page[written..]) {
+    while written < body.len() {
+        match server.write(&body[written..]) {
             Ok(n) => written += n,
             Err(_) => break,
         }
     }
     assert!(
-        written < page.len(),
+        written < body.len(),
         "the client's back-pressure did not stop the host"
     );
-    let mut one = [0u8; 1];
-    client.read_exact(&mut one)?;
-    let (status, log, took) = proxy.stop_status()?;
-    let r = requests(&log);
+    let mut one_byte = [0u8; 1];
+    client.read_exact(&mut one_byte)?;
+    let (status, view, took) = proxy.stop_status()?;
+    assert_derived(&view);
+    let r = requests(&view);
     assert_eq!(
         r.len(),
         1,
-        "the blocked relay's request has no record: {log:?}"
+        "the blocked relay's request was not derived: {view}"
     );
     assert_eq!(r[0]["ended_by"], "proxy_stop", "{}", r[0]);
-    assert_eq!(r[0]["body_state"], "truncated", "{}", r[0]);
+    assert!(lines_of(&view, "body_end").is_empty(), "{view}");
     assert!(int(&r[0]["bytes"]) > 0, "{}", r[0]);
     assert!(took < 2_000 * MS, "the proxy took {took} ns to stop");
-    let last = last_final(&log);
-    assert_eq!(last["unjoined_relays"], 0, "{last}");
-    assert_eq!(last["requests_started"], 1, "{last}");
-    assert_eq!(last["requests_ended"], 1, "{last}");
-    assert_eq!(last["ok"], true, "{last}");
+    // Every relay joined: each accepted connection's relay ended, after the stop.
+    let stop = int(&lines_of(&view, "stop")[0]["seq"]);
+    let ends = lines_of(&view, "relay_end");
+    assert_eq!(ends.len(), lines_of(&view, "accept").len(), "{view}");
+    assert!(ends.iter().all(|e| int(&e["seq"]) > stop), "{view}");
+    assert_eq!(exit_status(&view), 0);
     assert!(status.success(), "{status}");
     drop((client, server));
     Ok(())
@@ -1427,16 +1822,13 @@ fn t10s2b_proxy_a_log_that_cannot_be_written_makes_the_exit_non_zero() -> R {
         Some(1),
         "the proxy's exit with its log unwritten: {status}; stderr {stderr:?}"
     );
-    // The summary the log could not take is on stderr: it counts the log errors and is not ok.
-    let summary: Value = stderr
-        .lines()
-        .find_map(|l| {
-            l.split_once("incomplete evidence: ")
-                .and_then(|(_, s)| serde_json::from_str(s).ok())
-        })
-        .unwrap_or_else(|| panic!("no summary on the proxy's stderr: {stderr:?}"));
-    assert!(int(&summary["log_errors"]) > 0, "{summary}");
-    assert_eq!(summary["ok"], false, "{summary}");
+    // The exit status's reason is on stderr (the log holds observations only): the log errors counted.
+    let errors: i64 = stderr
+        .split_once("log errors ")
+        .and_then(|(_, rest)| rest.split(',').next())
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no log error count on the proxy's stderr: {stderr:?}"));
+    assert!(errors > 0, "{stderr}");
     Ok(())
 }
 
@@ -1447,24 +1839,34 @@ fn t10s2b_proxy_logs_a_request_start_before_forwarding_it() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
     let before = mono_ns();
-    let raw = get("/v1/timeline?limit=7");
-    let (client, mut server) = host.pair(&raw)?;
-    assert_eq!(take(&mut server, raw.len())?, raw);
+    let raw_request = get("/v1/timeline?limit=7");
+    let (client, mut server) = host.pair(&raw_request)?;
+    assert_eq!(take(&mut server, raw_request.len())?, raw_request);
     let log = lines_lenient(&proxy.log);
     let start = log
         .iter()
-        .find(|l| l["type"] == "start")
-        .unwrap_or_else(|| panic!("the host has the request but the log has no start: {log:?}"));
-    assert_eq!(start["conn"], 1, "{start}");
-    assert_eq!(start["seq"], 1, "{start}");
+        .find(|l| l["kind"] == "request")
+        .unwrap_or_else(|| {
+            panic!("the host has the request but the log has no request line: {log:?}")
+        });
+    let accept = &log[usize::try_from(int(&start["of"]))?];
+    assert_eq!(accept["kind"], "accept", "{start}");
     assert_eq!(start["path"], "/v1/timeline", "{start}");
-    assert!(int(&start["start_mono_ns"]) >= before, "{start}");
+    assert!(int(&start["mono_ns"]) >= before, "{start}");
+    // The bytes written to the host follow the request line.
+    let written = log
+        .iter()
+        .find(|l| l["kind"] == "host_write")
+        .unwrap_or_else(|| panic!("no host_write line: {log:?}"));
+    assert!(int(&written["seq"]) > int(&start["seq"]), "{log:?}");
     drop((client, server));
-    let (status, log, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
-    assert_eq!(r[0]["start_mono_ns"], start["start_mono_ns"]);
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 1, "{view}");
+    assert_eq!(r[0]["start"], start["mono_ns"]);
+    assert_eq!(r[0]["limit"], 7);
     Ok(())
 }
 
@@ -1474,25 +1876,28 @@ fn t10s2b_proxy_logs_a_request_start_before_forwarding_it() -> R {
 fn t10s2b_proxy_a_full_close_after_a_half_close_ends_the_request_at_that_close() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/artifacts/b");
-    let (client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = page("/v1/artifacts/b");
+    let (client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     client.shutdown(std::net::Shutdown::Write)?;
     let mut rest = Vec::new();
     server.read_to_end(&mut rest)?;
     assert!(rest.is_empty(), "the half close was not passed on");
-    // R-309: the close time's lower bound is read before the close; the record is waited for below (the barrier).
+    // R-309: the close time's lower bound is read before the close; its line is waited for below (the barrier).
     let closed = mono_ns();
     drop(client);
-    let log = wait_log(&proxy.log, 3, |l| l.iter().any(|v| v["type"] == "request"));
-    let log = log.unwrap_or_else(|| panic!("the client's full close did not end its request"));
-    let r = requests(&log);
-    assert_eq!(r[0]["ended_by"], "client_close", "{}", r[0]);
-    assert_eq!(r[0]["body_state"], "cancelled", "{}", r[0]);
-    assert!(int(&r[0]["end_mono_ns"]) >= closed, "{} {closed}", r[0]);
+    wait_log(&proxy.log, 3, |l| {
+        l.iter().any(|v| v["kind"] == "client_close")
+    })
+    .unwrap_or_else(|| panic!("the client's full close was not logged"));
     drop(server);
-    let (status, _, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r[0]["ended_by"], "client_close", "{}", r[0]);
+    assert_eq!(r[0]["head"], Value::Null, "{}", r[0]);
+    assert!(int(&r[0]["end"]) >= closed, "{} {closed}", r[0]);
     Ok(())
 }
 
@@ -1523,9 +1928,16 @@ fn t10s2b_proxy_a_host_half_close_does_not_cut_the_upload() -> R {
     let got = server.read(&mut rest)?;
     assert_eq!(&rest[..got], b"def", "the host's half close cut the upload");
     drop((client, server));
-    let (status, log, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
-    assert_eq!(requests(&log)[0]["bytes"], 2, "{log:?}");
+    assert_derived(&view);
+    assert_eq!(requests(&view)[0]["bytes"], 2, "{view}");
+    // The upload's rest reached the host after the host's half close: its completion is the last write's instant.
+    let last = lines_of(&view, "host_write");
+    assert_eq!(
+        requests(&view)[0]["upload_done"],
+        last[last.len() - 1]["mono_ns"]
+    );
     Ok(())
 }
 
@@ -1534,7 +1946,7 @@ fn t10s2b_proxy_a_host_half_close_does_not_cut_the_upload() -> R {
 fn t10s2b_proxy_parses_pipelined_responses_in_one_read() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = [get("/v1/artifacts/a"), get("/v1/artifacts/b")].concat();
+    let raw = [page("/v1/artifacts/a"), page("/v1/artifacts/b")].concat();
     let (mut client, mut server) = host.pair(&raw)?;
     take(&mut server, raw.len())?;
     let wire = [response(b"abc"), response(&vec![b'B'; 262_145])].concat();
@@ -1549,15 +1961,16 @@ fn t10s2b_proxy_parses_pipelined_responses_in_one_read() -> R {
     client.read_to_end(&mut end)?;
     assert!(end.is_empty());
     drop(client);
-    let (status, log, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
-    let bytes: Vec<Value> = requests(&log)
+    assert_derived(&view);
+    let bytes: Vec<Value> = requests(&view)
         .into_iter()
         .map(|r| r["bytes"].clone())
         .collect();
-    assert_eq!(bytes, vec![json!(3), json!(262_145)], "{log:?}");
-    for r in requests(&log) {
-        assert_eq!(r["body_state"], "complete", "{r}");
+    assert_eq!(bytes, vec![json!(3), json!(262_145)], "{view}");
+    for r in requests(&view) {
+        assert_eq!(r["ended_by"], "body", "{r}");
     }
     Ok(())
 }
@@ -1567,36 +1980,39 @@ fn t10s2b_proxy_parses_pipelined_responses_in_one_read() -> R {
 fn t10s2b_proxy_counts_the_bytes_of_a_chunk_cancelled_midway() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/artifacts/c");
-    let (mut client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = page("/v1/artifacts/c");
+    let (mut client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     let mut wire =
         b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n".to_vec();
     wire.extend_from_slice(&[b'a'; 1000]);
     server.write_all(&wire)?;
     assert_eq!(take(&mut client, wire.len())?, wire);
     drop(client);
-    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
-        .unwrap_or_else(|| panic!("no record after the client's close"));
-    let r = requests(&log);
+    wait_log(&proxy.log, 5, |l| {
+        l.iter().any(|v| v["kind"] == "client_close")
+    })
+    .unwrap_or_else(|| panic!("no client_close line after the client's close"));
+    drop(server);
+    let (status, view, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    assert_derived(&view);
+    let r = requests(&view);
     assert_eq!(r[0]["bytes"], 1000, "{}", r[0]);
     assert_eq!(r[0]["ended_by"], "client_close", "{}", r[0]);
-    assert_eq!(r[0]["body_state"], "cancelled", "{}", r[0]);
-    drop(server);
-    let (status, _, _) = proxy.stop_status()?;
-    assert!(status.success(), "{status}");
+    assert!(lines_of(&view, "body_end").is_empty(), "{view}");
     Ok(())
 }
 
 /// R-111: a chunked body ends after its trailer section, which is not body: the end is the trailer's last byte
-/// forwarded and the wire count holds the trailers.
+/// forwarded (its `body_end` line).
 #[test]
 fn t10s2b_proxy_ends_a_chunked_body_after_its_trailers() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/artifacts/d");
-    let (mut client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = page("/v1/artifacts/d");
+    let (mut client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     let mut wire =
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Count\r\n\r\n".to_vec();
     wire.extend_from_slice(&chunk(b"xyz"));
@@ -1607,20 +2023,20 @@ fn t10s2b_proxy_ends_a_chunked_body_after_its_trailers() -> R {
     let trailer = b"X-Count: 3\r\n\r\n";
     server.write_all(trailer)?;
     assert_eq!(take(&mut client, trailer.len())?, trailer);
-    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
-        .unwrap_or_else(|| panic!("no record after the trailers"));
-    let r = requests(&log);
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
+        .unwrap_or_else(|| panic!("no body_end after the trailers"));
+    drop((client, server));
+    let (status, view, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    assert_derived(&view);
+    let r = requests(&view);
     assert!(
-        int(&r[0]["end_mono_ns"]) >= before,
+        int(&r[0]["end"]) >= before,
         "the body ended before its trailers: {}",
         r[0]
     );
-    assert_eq!(r[0]["wire_out"], wire.len() + trailer.len(), "{}", r[0]);
     assert_eq!(r[0]["bytes"], 3, "{}", r[0]);
-    assert_eq!(r[0]["body_state"], "complete", "{}", r[0]);
-    drop((client, server));
-    let (status, _, _) = proxy.stop_status()?;
-    assert!(status.success(), "{status}");
+    assert_eq!(r[0]["ended_by"], "body", "{}", r[0]);
     Ok(())
 }
 
@@ -1629,21 +2045,29 @@ fn t10s2b_proxy_ends_a_chunked_body_after_its_trailers() -> R {
 fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/events");
-    let (mut client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = get("/v1/events");
+    let (mut client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     let event = b"id: 6\ndata: {\"payload\":{\"text\":\"replayed\"}}\n\n";
     let wire = [SSE_HEAD, b"1000\r\n", event].concat();
     server.write_all(&wire)?;
     assert_eq!(take(&mut client, wire.len())?, wire);
-    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "sse"));
-    let log = log.unwrap_or_else(|| panic!("the forwarded event has no sse line"));
-    let sse: Vec<&Value> = log.iter().filter(|l| l["type"] == "sse").collect();
-    assert_eq!(sse[0]["seq"], 6, "{sse:?}");
-    assert_eq!(sse[0]["text_bytes"], 8, "{sse:?}");
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "event"))
+        .unwrap_or_else(|| panic!("the forwarded event has no event line"));
     drop((client, server));
-    let (status, _, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
+    assert_derived(&view);
+    assert_eq!(
+        view["events"],
+        json!([{"request": requests(&view)[0]["seq"], "seq": 6, "text_bytes": 8}])
+    );
+    let e = lines_of(&view, "event");
+    assert_eq!(
+        (&e[0]["id"], &e[0]["json"]),
+        (&json!("6"), &json!(true)),
+        "{e:?}"
+    );
     Ok(())
 }
 
@@ -1669,17 +2093,21 @@ fn t10s2b_proxy_reads_each_event_once_across_byte_splits() -> R {
         server.write_all(std::slice::from_ref(b))?;
         assert_eq!(take(&mut client, 1)?, [*b]);
     }
-    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
-        .unwrap_or_else(|| panic!("no record after the last chunk"));
-    let seq: Vec<(Value, Value)> = log
-        .iter()
-        .filter(|l| l["type"] == "sse")
-        .map(|l| (l["seq"].clone(), l["text_bytes"].clone()))
-        .collect();
-    assert_eq!(seq, [(json!(41), json!(4)), (json!(42), json!(1))]);
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
+        .unwrap_or_else(|| panic!("no body_end after the last chunk"));
     drop((client, server));
-    let (status, _, _) = proxy.stop_status()?;
+    let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
+    assert_derived(&view);
+    let seq: Vec<(Value, Value)> = view["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|e| (e["seq"].clone(), e["text_bytes"].clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(seq, [(json!(41), json!(4)), (json!(42), json!(1))]);
     Ok(())
 }
 
@@ -1703,28 +2131,40 @@ fn t10s2b_fix2_proxy_an_upload_before_a_full_close_reaches_the_host() -> R {
     let proxy = Proxy::start(host.project())?;
     let mut sent = Vec::new();
     for k in 0..10 {
-        let raw = command_post(&format!("m4-close-{k}"));
+        let raw_request = command_post(&format!("m4-close-{k}"));
         let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
-        client.write_all(&raw)?;
+        client.write_all(&raw_request)?;
         drop(client);
         let mut server = host.accept()?;
         let mut got = Vec::new();
         server.read_to_end(&mut got)?;
         assert!(
-            got == raw,
+            got == raw_request,
             "request {k}: the host received {} of the {} bytes the client wrote",
             got.len(),
-            raw.len()
+            raw_request.len()
         );
-        sent.push(raw.len());
+        sent.push(raw_request.len());
     }
-    let (status, log, _) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 10, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 10, "{view}");
     for (r, len) in r.iter().zip(&sent) {
-        assert_eq!(r["wire_in"], *len, "{r}");
-        assert_eq!(r["upload_bytes"], *len, "{r}");
-        assert_eq!(r["upload_state"], "delivered", "{r}");
+        // Each connection's bytes accepted and written to the host, as its last offsets; the upload's completion.
+        let conn = &r["conn"];
+        let last = |k: &str| {
+            lines_of(&view, k)
+                .into_iter()
+                .rfind(|l| l["of"] == *conn)
+                .map(|l| l["offset"].clone())
+        };
+        assert_eq!(
+            (last("client_read"), last("host_write")),
+            (Some(json!(len)), Some(json!(len))),
+            "{r}"
+        );
+        assert!(int(&r["upload_done"]) >= int(&r["start"]), "{r}");
     }
     assert!(status.success(), "{status}");
     Ok(())
@@ -1732,37 +2172,38 @@ fn t10s2b_fix2_proxy_an_upload_before_a_full_close_reaches_the_host() -> R {
 
 /// E2 (R-301): an upload the proxy accepted but could not write to the host (the host never reads; the client wrote
 /// 400 kB and closed) is not delivered: the drain observes the stop, the request ends with its upload truncated (the
-/// bytes written to the host fewer than those accepted), the final line is not ok and the exit is non-zero.
+/// bytes written to the host fewer than those accepted), the exit line is 1 and the log does not derive.
 #[test]
 fn t10s2b_fix2_proxy_an_upload_it_could_not_deliver_is_truncated() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let mut raw =
+    let mut raw_request =
         b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 400000\r\n\r\n".to_vec();
-    raw.extend_from_slice(&vec![b'u'; 400_000]);
+    raw_request.extend_from_slice(&vec![b'u'; 400_000]);
     let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
-    client.write_all(&raw)?;
+    client.write_all(&raw_request)?;
     drop(client);
     // Accepted, never read: the host's socket takes what its buffer holds.
     let server = host.accept()?;
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "start"))
-        .unwrap_or_else(|| panic!("no request start"));
-    let (status, log, took) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
-    assert_eq!(r[0]["upload_state"], "truncated", "{}", r[0]);
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "request"))
+        .unwrap_or_else(|| panic!("no request line"));
+    let (status, view, took) = proxy.stop_status()?;
+    assert_eq!(lines_of(&view, "request").len(), 1, "{view}");
     // The bytes the proxy accepted (read from the client) by the stop: at most what the client wrote (the stop may come
-    // while the rest still waits in the socket), more than the host took.
-    let accepted = int(&r[0]["upload_bytes"]);
+    // while the rest still waits in the socket), more than the host took: an upload not delivered, never derived.
+    let accepted = lines_of(&view, "client_read")
+        .last()
+        .map_or(0, |l| int(&l["offset"]));
+    let written = lines_of(&view, "host_write")
+        .last()
+        .map_or(0, |l| int(&l["offset"]));
     assert!(
-        accepted <= i64::try_from(raw.len())? && int(&r[0]["wire_in"]) < accepted,
-        "{}",
-        r[0]
+        accepted <= i64::try_from(raw_request.len())? && written < accepted,
+        "{accepted} {written}"
     );
-    let last = last_final(&log);
-    assert_eq!(last["uploads_truncated"], 1, "{last}");
-    assert_eq!(last["ok"], false, "{last}");
+    assert_invalid(&view, "exited 1");
+    assert_eq!(exit_status(&view), 1);
     assert_eq!(status.code(), Some(1), "{status}");
     assert!(took < 2_000 * MS, "the proxy took {took} ns to stop");
     drop(server);
@@ -1801,101 +2242,90 @@ fn t10s2b_fix2_proxy_a_connect_to_a_full_listen_queue_ends_at_stop() -> R {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(100));
-    let (status, log, took) = proxy.stop_status()?;
+    let (status, view, took) = proxy.stop_status()?;
     assert!(
         took < 2_000 * MS,
-        "the proxy took {took} ns to stop: {log:?}"
+        "the proxy took {took} ns to stop: {view}"
     );
-    let last = last_final(&log);
-    assert_eq!(last["unjoined_relays"], 0, "{last}");
-    assert_eq!(last["connections"], 3, "{last}");
-    assert_eq!(last["connect_failed"], 2, "{last}");
-    let failed: Vec<&Value> = log
-        .iter()
-        .filter(|l| l["type"] == "connect_failed")
-        .collect();
-    assert_eq!(failed.len(), 2, "{log:?}");
+    // Every relay joined (each accept has its relay_end), three accepted, two failed connects at the stop.
+    assert_eq!(lines_of(&view, "accept").len(), 3, "{view}");
+    assert_eq!(lines_of(&view, "relay_end").len(), 3, "{view}");
+    let failed = lines_of(&view, "connect_failed");
+    assert_eq!(failed.len(), 2, "{view}");
     assert!(
         failed.iter().all(|f| f["why"] == "proxy_stop"),
         "{failed:?}"
     );
+    assert_invalid(&view, "connect to the host failed");
+    assert_eq!(exit_status(&view), 1);
     assert_eq!(status.code(), Some(1), "{status}");
     drop((clients, listener));
     Ok(())
 }
 
-/// R-313, E1: an event whose data is not JSON is recorded as such and makes its request's facts unreadable
-/// (`invalid`, never zero text); each connection's line and the final summary count the events recorded.
+/// R-313, E1: an event whose data is not JSON is logged as such (`json: false`) and makes the log OBSERVATION_INVALID at
+/// that line, never zero text.
 #[test]
 fn t10s2b_fix2_proxy_an_event_that_is_not_json_makes_its_request_invalid() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/events");
-    let (mut client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = get("/v1/events");
+    let (mut client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     let events = b"id: 6\ndata: {\"payload\":{\"text\":\"ok\"}}\n\nid: 7\ndata: {not json\n\n";
     let wire = [SSE_HEAD, &chunk(events), b"0\r\n\r\n"].concat();
     server.write_all(&wire)?;
     assert_eq!(take(&mut client, wire.len())?, wire);
-    let log = wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["type"] == "request"))
-        .unwrap_or_else(|| panic!("no record after the last chunk"));
-    let sse: Vec<&Value> = log.iter().filter(|l| l["type"] == "sse").collect();
-    assert_eq!(sse.len(), 2, "{sse:?}");
-    assert_eq!(
-        (&sse[0]["json"], &sse[1]["json"]),
-        (&json!(true), &json!(false)),
-        "{sse:?}"
-    );
-    let r = requests(&log);
-    assert!(
-        r[0]["invalid"]
-            .as_str()
-            .is_some_and(|why| why.contains("not JSON")),
-        "{}",
-        r[0]
-    );
+    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
+        .unwrap_or_else(|| panic!("no body_end after the last chunk"));
     drop((client, server));
-    let (status, log, _) = proxy.stop_status()?;
-    let conn = log
-        .iter()
-        .find(|l| l["type"] == "connection")
-        .unwrap_or_else(|| panic!("no connection line: {log:?}"));
-    assert_eq!(conn["sse_frames"], 2, "{conn}");
-    assert_eq!(last_final(&log)["sse_frames"], 2, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    let e = lines_of(&view, "event");
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert_eq!(
+        (&e[0]["json"], &e[1]["json"]),
+        (&json!(true), &json!(false)),
+        "{e:?}"
+    );
+    // An event whose data is not JSON makes the log OBSERVATION_INVALID at that line, never zero text.
+    assert_invalid(&view, &format!("proxy line {} (event)", e[1]["seq"]));
     assert!(status.success(), "{status}");
     Ok(())
 }
 
-/// R-310 (O9 additive): a chunk framing error keeps the round-1 flag `framing_error` beside `invalid`.
+/// R-310: a chunk framing error is an `invalid` line of its response (the round-1 flag `framing_error` lapses with the
+/// summary record, DC-T10S2B-OBS r4 P1); the log does not derive.
 #[test]
 fn t10s2b_fix2_proxy_a_chunk_framing_error_keeps_framing_error() -> R {
     let host = Host::start()?;
     let proxy = Proxy::start(host.project())?;
-    let raw = get("/v1/artifacts/e");
-    let (mut client, mut server) = host.pair(&raw)?;
-    take(&mut server, raw.len())?;
+    let raw_request = page("/v1/artifacts/e");
+    let (mut client, mut server) = host.pair(&raw_request)?;
+    take(&mut server, raw_request.len())?;
     let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
     server.write_all(wire)?;
     assert_eq!(take(&mut client, wire.len())?, wire);
     drop((client, server));
-    let (status, log, _) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    assert_eq!(lines_of(&view, "request").len(), 1, "{view}");
+    let invalid = lines_of(&view, "invalid");
+    assert_eq!(invalid.len(), 1, "{view}");
     assert!(
-        r[0]["invalid"]
+        invalid[0]["why"]
             .as_str()
             .is_some_and(|why| why.starts_with("chunk framing")),
         "{}",
-        r[0]
+        invalid[0]
     );
-    assert_eq!(r[0]["framing_error"], true, "{}", r[0]);
+    assert_eq!(of_line(&view, invalid[0])["kind"], "response");
+    assert_invalid(&view, "chunk framing");
     assert!(status.success(), "{status}");
     Ok(())
 }
 
 /// Q5 (fix 2b): the host refuses a repeated query key (crates/hoh-app/src/host/query.rs:54-75, `Duplicate`, after
-/// percent-decoding the key) while the proxy's decoded query keeps one value per key: the record names every repeated
-/// decoded key once, in the order it repeated, and an empty list when no key repeats.
+/// percent-decoding the key) while the proxy's decoded query keeps one value per key: the request line names every
+/// repeated decoded key once, in the order it repeated, and an empty list when no key repeats; the log does not derive.
 #[test]
 fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
     let fake = Fake::start()?;
@@ -1911,30 +2341,32 @@ fn t10s2b_fix2b_proxy_records_the_repeated_query_keys() -> R {
         let body = read_all(request(fake.project(), raw.as_bytes())?)?;
         assert!(body.ends_with(br#"{"ok":true}"#), "{target}");
     }
-    let log = proxy.stop()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 4, "{log:?}");
-    let of = |path: &str| {
+    let view = proxy.stop()?;
+    let r = lines_of(&view, "request");
+    assert_eq!(r.len(), 4, "{view}");
+    let line = |path: &str| {
         *r.iter()
             .find(|r| r["path"] == path)
-            .unwrap_or_else(|| panic!("no record of {path}: {log:?}"))
+            .unwrap_or_else(|| panic!("no request line of {path}: {view}"))
     };
-    assert_eq!(of("/v1/timeline")["query_repeated"], json!([]), "{log:?}");
+    assert_eq!(line("/v1/timeline")["query_repeated"], json!([]), "{view}");
     assert_eq!(
-        of("/v1/runs/r1/events")["query_repeated"],
+        line("/v1/runs/r1/events")["query_repeated"],
         json!(["limit"]),
-        "{log:?}"
+        "{view}"
     );
     assert_eq!(
-        of("/v1/project/events")["query_repeated"],
+        line("/v1/project/events")["query_repeated"],
         json!(["limit"]),
-        "{log:?}"
+        "{view}"
     );
     assert_eq!(
-        of("/v1/runs/r2/timeline")["query_repeated"],
+        line("/v1/runs/r2/timeline")["query_repeated"],
         json!(["after"]),
-        "{log:?}"
+        "{view}"
     );
+    // The host refuses a repeated key: the derivation refuses it too (Q5).
+    assert_invalid(&view, "repeated");
     Ok(())
 }
 
@@ -1985,23 +2417,26 @@ fn t10s2b_fix3_proxy_a_full_close_ends_its_request_at_the_close_not_the_drain() 
         );
         marks.push((closed, drain, raw.len()));
     }
-    let (status, log, _) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 5, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 5, "{view}");
     for (r, (closed, drain, len)) in r.iter().zip(&marks) {
         assert!(
-            int(&r["end_mono_ns"]) < *drain,
+            int(&r["end"]) < *drain,
             "the request ended after the drain began ({drain}), not at the client's close (by {closed}): {r}"
         );
         assert_eq!(r["ended_by"], "client_close", "{r}");
         assert!(
-            r["upload_done_mono_ns"]
-                .as_i64()
-                .is_some_and(|at| at >= *drain),
-            "the drain's completion is not its own field at or after the host's read ({drain}): {r}"
+            int(&r["upload_done"]) >= *drain,
+            "the drain's completion is not its own line at or after the host's read ({drain}): {r}"
         );
-        assert_eq!(r["upload_state"], "delivered", "{r}");
-        assert_eq!(r["wire_in"], *len, "{r}");
+        let conn = &r["conn"];
+        let read = lines_of(&view, "client_read")
+            .into_iter()
+            .rfind(|l| l["of"] == *conn)
+            .map(|l| l["offset"].clone());
+        assert_eq!(read, Some(json!(len)), "{r}");
     }
     assert!(status.success(), "{status}");
     Ok(())
@@ -2053,35 +2488,48 @@ fn t10s2b_fix3_proxy_a_close_under_back_pressure_ends_its_request_at_the_close()
         );
         marks.push((closed, drain, wrote));
     }
-    let (_, log, _) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 3, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    let r = lines_of(&view, "request");
+    assert_eq!(r.len(), 3, "{view}");
     for (k, (r, (closed, drain, wrote))) in r.iter().zip(&marks).enumerate() {
-        let conn = log
-            .iter()
-            .find(|l| l["type"] == "connection" && l["conn"] == r["conn"])
-            .unwrap_or_else(|| panic!("no connection line for {r}"));
+        let conn = &r["of"];
+        let line = |kind: &str| {
+            *lines_of(&view, kind)
+                .iter()
+                .find(|l| l["of"] == *conn)
+                .unwrap_or_else(|| panic!("request {k}: no {kind} line: {view}"))
+        };
         assert!(
-            int(&conn["client_eof_mono_ns"]) >= *drain,
-            "request {k}: the proxy read the client's end before the drain: no back pressure at the close: {conn}"
+            int(&line("client_eof")["mono_ns"]) >= *drain,
+            "request {k}: the proxy read the client's end before the drain: no back pressure at the close"
         );
+        // P4: the request's end is the client's full close (its hang-up), before the drain began, never the drain.
+        let close = line("client_close");
         assert!(
-            int(&r["end_mono_ns"]) < *drain,
-            "request {k}: ended after the drain began ({drain}), not at the client's close (by {closed}): {r}"
+            int(&close["mono_ns"]) < *drain && int(&close["mono_ns"]) >= *closed - 1_000 * MS,
+            "request {k}: the full close logged at {close} after the drain began ({drain}), not at the close ({closed})"
         );
-        assert_eq!(r["ended_by"], "client_close", "{r}");
+        let last = |kind: &str| {
+            lines_of(&view, kind)
+                .into_iter()
+                .rfind(|l| l["of"] == *conn)
+                .map(|l| l["offset"].clone())
+        };
         assert_eq!(
-            (&r["upload_bytes"], &r["wire_in"], &r["upload_state"]),
-            (&json!(wrote), &json!(wrote), &json!("truncated")),
-            "{r}"
+            (last("client_read"), last("host_write")),
+            (Some(json!(wrote)), Some(json!(wrote))),
+            "{k}"
         );
     }
+    // The bodies were cut: uploads not delivered (R-406), the exit non-zero, the log OBSERVATION_INVALID.
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert_invalid(&view, "exited 1");
     Ok(())
 }
 
-/// E3 (R-406; the reviewer's preline case): bytes the proxy accepted that no recorded request accounts for (a request
-/// line the client cut before its CRLF and closed) make the upload truncated: one `unattributed` line with the count
-/// (never the bytes), the summary not ok, the exit non-zero. An idle connection (no byte) still ends cleanly.
+/// E3 (R-406; the reviewer's preline case): bytes the proxy accepted that no request line accounts for (a request
+/// line the client cut before its CRLF and closed): their offset on a `client_read` line (never the bytes), no request,
+/// the exit non-zero and the log OBSERVATION_INVALID. An idle connection (no byte) still ends cleanly.
 #[test]
 fn t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated() -> R {
     let host = Host::start()?;
@@ -2095,7 +2543,7 @@ fn t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated() -> R {
     assert!(nothing.is_empty(), "{nothing:?}");
     drop(server);
     wait_log(&proxy.log, 5, |l| {
-        l.iter().any(|v| v["type"] == "connection")
+        l.iter().any(|v| v["kind"] == "relay_end")
     })
     .unwrap_or_else(|| panic!("the idle connection did not end"));
     let partial = b"POST /v1/commands HTTP/1.";
@@ -2107,24 +2555,28 @@ fn t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated() -> R {
     server.read_to_end(&mut got)?;
     assert_eq!(got, partial, "the accepted bytes were not passed on");
     drop(server);
-    let (status, log, _) = proxy.stop_status()?;
-    let last = last_final(&log);
+    let (status, view, _) = proxy.stop_status()?;
+    // The second connection accepted the partial line's bytes, no request line accounts for them: an upload not
+    // delivered (R-406), the exit non-zero, the derivation names the connection.
+    let accepts = lines_of(&view, "accept");
+    assert_eq!(accepts.len(), 2, "{view}");
+    let second = &accepts[1]["seq"];
+    let read: Vec<&Value> = lines_of(&view, "client_read")
+        .into_iter()
+        .filter(|l| l["of"] == *second)
+        .collect();
     assert_eq!(
-        last["uploads_truncated"], 1,
-        "accepted bytes no request accounts for are not truncated: {log:?}"
+        read.last().map(|l| &l["offset"]),
+        Some(&json!(partial.len())),
+        "{view}"
     );
-    let lost: Vec<&Value> = log.iter().filter(|l| l["type"] == "unattributed").collect();
-    assert_eq!(lost.len(), 1, "{log:?}");
-    assert_eq!(
-        (&lost[0]["conn"], &lost[0]["bytes"]),
-        (&json!(2), &json!(partial.len())),
-        "{log:?}"
-    );
+    assert!(lines_of(&view, "request").is_empty(), "{view}");
     assert!(
-        !log.iter().any(|l| l.to_string().contains("/v1/commands")),
-        "a line carries the unattributed bytes: {log:?}"
+        !view["lines"].to_string().contains("/v1/commands"),
+        "a line carries the accepted bytes: {view}"
     );
-    assert_eq!(last["ok"], false, "{last}");
+    assert_invalid(&view, "exited 1");
+    assert_eq!(exit_status(&view), 1);
     assert_eq!(status.code(), Some(1), "{status}");
     Ok(())
 }
@@ -2145,16 +2597,360 @@ fn t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read() -> R {
     client.write_all(&raw[cut..])?;
     assert_eq!(take(&mut server, raw.len() - cut)?, raw[cut..].to_vec());
     drop((client, server));
-    let (status, log, _) = proxy.stop_status()?;
-    let r = requests(&log);
-    assert_eq!(r.len(), 1, "{log:?}");
+    let (status, view, _) = proxy.stop_status()?;
+    assert_derived(&view);
+    let r = requests(&view);
+    assert_eq!(r.len(), 1, "{view}");
     assert_eq!(
         r[0]["command"],
-        json!({"name": "SendInput", "command_id": "m4-early"}),
+        json!(["SendInput", "m4-early"]),
         "the body's end after the response was not read: {}",
         r[0]
     );
-    assert_eq!(r[0]["upload_state"], "delivered", "{}", r[0]);
+    assert!(int(&r[0]["upload_done"]) > int(&r[0]["head"]), "{}", r[0]);
     assert!(status.success(), "{status}");
+    Ok(())
+}
+
+// ---- DC-T10S2B-OBS r4: P4 and the real baselines of the detach and cache verdicts (R-500, R-508) -----------------
+
+/// A run's driver log built around a REAL proxy log (argv: repo spec): S2-B's driver has no detach step and no lock
+/// poller (S3-A writes the Enter, the restore and the lock window), so the driver half of these baselines is a log
+/// that conforms to the grammar, written here around the proxy's own lines: its begin at the proxy's, the proxy line
+/// naming the real proxy, the attach just before the first accept, the first screen and the stable instant at
+/// `stable`, and with `enter` the lock held from 50 ms before it, the Enter, the restore 300 ms and the TUI's exit
+/// 400 ms after it. Each run has its own driver and TUI identity (k). The spec: {runs: [{proxy, k, enter, stable}]};
+/// out: every run's model (invalid), cache verdict and detach sample, and the round's detach verdict (tuple of models).
+const SYNTH: &str = r##"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
+import tui_path
+MS = 1_000_000
+def driver(proxy, k, enter, stable):
+    p0 = proxy[0]
+    accepts = [l['mono_ns'] for l in proxy if l['kind'] == 'accept']
+    lines = []
+    def add(kind, at, of=None, **fields):
+        line = {'seq': len(lines), 'mono_ns': max(at, lines[-1]['mono_ns'] if lines else at), 'kind': kind}
+        if of is not None:
+            line['of'] = of
+        line.update(fields)
+        lines.append(line)
+        return line['seq']
+    t0 = p0['mono_ns']
+    attach_at = min(accepts) - 1 if accepts else t0
+    tui = {'unit': f'hoh-m4-tui-synth-{k}.scope', 'pid': 2_100_000 + k, 'start_time': 1 + k}
+    add('begin', t0, pid=2_000_000 + k, start_time=1 + k, boot_id=p0['boot_id'], time_ns=p0['time_ns'])
+    add('plan', t0, of=0, bound_ns=2000 * MS, settle_ns=300 * MS)
+    proxy_line = add('proxy', t0, of=0, pid=p0['pid'], start_time=p0['start_time'])
+    release = add('release', t0, of=0)
+    phase = add('phase', t0, of=0, size='80x24')
+    attach = add('attach', attach_at, of=release)
+    child = add('child', attach_at, of=attach, pid=tui['pid'])
+    add('out', stable, read_ns=stable, offset=1)
+    frame = add('frame', stable, of=phase, end='show_cup', size='80x24', cursor=[22, 2], editor='>')
+    add('outcome', stable, of=frame, status='seen')
+    add('settle', stable, of=attach, outcome='quiet')
+    published = add('tui', stable, of=child, **tui)
+    add('registered', stable, of=published, **tui)
+    add('check', stable, of=attach, ok=True)
+    add('settle', stable, of=phase, outcome='quiet')
+    end = stable
+    if enter is not None:
+        held = add('lock_held', enter - 50 * MS, of=0)
+        add('enter', enter, of=phase)
+        add('restore', enter + 300 * MS, of=child)
+        end = enter + 400 * MS
+    add('hangup', end - 1, of=0, master_closed=True)
+    add('tui_exit', end, of=child, exit=0, signal=None, killed=False)
+    if enter is not None:
+        add('lock_free', end + 50 * MS, of=held)
+    add('proxy_exit', max(end + 50 * MS, proxy[-1]['mono_ns']), of=proxy_line, exit=0, signal=None, killed=False)
+    add('exit', 0, status=0)
+    return lines
+spec = json.loads(sys.argv[2])
+models, out = [], {'runs': []}
+for r in spec['runs']:
+    proxy = tui_path.read_jsonl(Path(r['proxy']))
+    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']))
+    models.append(m)
+    out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
+                        'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})
+out['detach'] = tui_path.detach_verdict(tuple(models))
+print(json.dumps(out))
+"##;
+
+/// The SYNTH view of the runs (each: its proxy log, k, the Enter or none, the stable instant).
+fn synth(runs: &[(PathBuf, i64, Option<i64>, i64)]) -> R<Value> {
+    let spec = json!({"runs": runs.iter().map(|(p, k, enter, stable)| json!({
+        "proxy": p, "k": k, "enter": enter, "stable": stable})).collect::<Vec<_>>()});
+    let out = Command::new("python3")
+        .args(["-c", SYNTH])
+        .arg(repository())
+        .arg(spec.to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: Value = serde_json::from_slice(&out.stdout)?;
+    if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+        let to = Path::new(&record).join("synth");
+        std::fs::create_dir_all(&to)?;
+        for (p, k, _, _) in runs {
+            let name = format!(
+                "{}-{k}.jsonl",
+                p.parent()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            );
+            std::fs::copy(p, to.join(name))?;
+        }
+    }
+    Ok(view)
+}
+
+/// One detach run's proxy evidence on a real proxy (scripted host): a SendInput's client, with the host's ends in the
+/// writer's `shape`: `busy` (the host reads the command, the Enter, then its response 200 ms later), `idle` (the
+/// response before the Enter) or `fin` (round 4's fin.py: the host reads one byte and shuts its write side, the client
+/// sees the end and closes, the Enter, then the host drains the rest). The proxy log's path (kept in `keep`) and the
+/// Enter's instant on the shared CLOCK_MONOTONIC.
+fn detach_run(shape: &str, k: usize, keep: &Path) -> R<(PathBuf, i64)> {
+    let host = Host::start()?;
+    let log = keep.join(format!("{shape}{k}")).join("proxy.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap_or(keep))?;
+    let proxy = Proxy::start_with_log(host.project(), &log)?;
+    let raw_request = big_command(
+        &format!("m4-{shape}-{k}"),
+        if shape == "fin" { 300_000 } else { 200 },
+    );
+    let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut server = host.accept()?;
+    let enter;
+    if shape == "fin" {
+        client.write_all(&raw_request)?;
+        assert_eq!(take(&mut server, 1)?, raw_request[..1]);
+        server.shutdown(std::net::Shutdown::Write)?;
+        let mut end = [0u8; 1];
+        assert_eq!(
+            client.read(&mut end)?,
+            0,
+            "the host's end was not passed on"
+        );
+        drop(client);
+        std::thread::sleep(Duration::from_millis(100));
+        enter = mono_ns();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(take(&mut server, raw_request.len() - 1)?, raw_request[1..]);
+    } else {
+        client.write_all(&raw_request)?;
+        assert_eq!(take(&mut server, raw_request.len())?, raw_request);
+        let answer = response(b"{}");
+        if shape == "idle" {
+            server.write_all(&answer)?;
+            assert_eq!(take(&mut client, answer.len())?, answer);
+            std::thread::sleep(Duration::from_millis(50));
+            enter = mono_ns();
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            enter = mono_ns();
+            std::thread::sleep(Duration::from_millis(200));
+            server.write_all(&answer)?;
+            assert_eq!(take(&mut client, answer.len())?, answer);
+        }
+        drop(client);
+    }
+    drop(server);
+    let view = proxy.stop()?;
+    assert_derived(&view);
+    Ok((log, enter))
+}
+
+/// The five runs of one writer shape through SYNTH: the round's detach verdict.
+fn detach_round(shape: &str) -> R<Value> {
+    let keep = tempfile::Builder::new().prefix("m4t10s2b-dt-").tempdir()?;
+    let mut runs = Vec::new();
+    for k in 0..5 {
+        let (log, enter) = detach_run(shape, k, keep.path())?;
+        let first = lines(&log)
+            .iter()
+            .find(|l| l["kind"] == "accept")
+            .map_or(0, |l| int(&l["mono_ns"]));
+        runs.push((log, i64::try_from(k)?, Some(enter), first + MS));
+    }
+    let view = synth(&runs)?;
+    for r in view["runs"].as_array().into_iter().flatten() {
+        assert_eq!(r["invalid"], json!([]), "{r}");
+    }
+    Ok(view)
+}
+
+/// R-508 (real baseline, busy writer): a SendInput the host answers 200 ms after the Enter is outstanding at it; five
+/// real proxy runs (one command each) with the S3-A instants around them: the detach verdict is PASS.
+#[test]
+fn t10s2b_fix4_detach_baseline_a_busy_writer_passes() -> R {
+    let view = detach_round("busy")?;
+    assert_eq!(view["detach"]["status"], "PASS", "{}", view["detach"]);
+    for r in view["runs"].as_array().into_iter().flatten() {
+        assert!(
+            r["detach"]["send_input"]["response_mono_ns"].is_i64(),
+            "{r}"
+        );
+        assert_eq!(r["commands"]["attempts"][0]["ended_by"], "body", "{r}");
+    }
+    Ok(())
+}
+
+/// R-508 (real baseline, idle writer): the host answered the SendInput before the Enter: no SendInput outstanding, the
+/// detach verdict is OBSERVATION_INVALID (the busy proof fails), never a PASS.
+#[test]
+fn t10s2b_fix4_detach_baseline_an_idle_writer_is_not_busy() -> R {
+    let view = detach_round("idle")?;
+    let verdict = &view["detach"];
+    assert_eq!(
+        (&verdict["status"], &verdict["reason"], &verdict["busy"]),
+        (
+            &json!("FAIL"),
+            &json!("OBSERVATION_INVALID"),
+            &json!("no SendInput outstanding at the Enter")
+        ),
+        "{verdict}"
+    );
+    Ok(())
+}
+
+/// P4 (R-500, round 4's fin.py): the host's FIN first, passed on to the client, then the client's full close, then the
+/// Enter, then the drain: no response can still come after the FIN passed on, so the request ends there (`host_close`)
+/// and the drain is only its upload's completion; at the Enter no SendInput is outstanding and the five runs' detach
+/// verdict is not PASS (the round-4 candidate ended the request at the drain: PASS).
+#[test]
+fn t10s2b_fix4_p4_a_command_nobody_can_await_is_not_a_busy_writer() -> R {
+    let view = detach_round("fin")?;
+    for r in view["runs"].as_array().into_iter().flatten() {
+        let a = &r["commands"]["attempts"][0];
+        assert_eq!(a["ended_by"], "host_close", "{r}");
+        assert!(
+            int(&a["end_mono_ns"]) < int(&r["detach"]["enter_mono_ns"]),
+            "{r}"
+        );
+        assert!(
+            int(&a["upload_done_mono_ns"]) > int(&r["detach"]["enter_mono_ns"]),
+            "{r}"
+        );
+        assert!(r["detach"]["send_input"].is_null(), "{r}");
+    }
+    let verdict = &view["detach"];
+    assert_ne!(verdict["status"], "PASS", "{verdict}");
+    assert_eq!(verdict["reason"], "OBSERVATION_INVALID", "{verdict}");
+    Ok(())
+}
+
+/// One cache run on a real proxy (scripted host): the getRun (watermark 5), a body page (bytes=0-1023), a descriptor
+/// page (limit 200, 3 items), then the event stream: `drop` false gives events 6 and 7 after=5; `drop` true is the SSE
+/// drop: the stream after=5 delivers event 6 and is cut by the host mid-chunk, the client reconnects after=0 and gets
+/// events 1-3 again, each with its text (a replay of bodies the getRun's watermark already covers). The proxy log, the
+/// instant after the body page (the stable screen), and the proxy's view.
+fn cache_run(drop_stream: bool, keep: &Path) -> R<(PathBuf, i64)> {
+    let host = Host::start()?;
+    let log = keep
+        .join(if drop_stream { "ssedrop" } else { "cache" })
+        .join("proxy.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap_or(keep))?;
+    let proxy = Proxy::start_with_log(host.project(), &log)?;
+    let json_response = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let exchange = |raw_request: &[u8], answer: &[u8]| -> R {
+        let (mut client, mut server) = host.pair(raw_request)?;
+        take(&mut server, raw_request.len())?;
+        server.write_all(answer)?;
+        assert_eq!(take(&mut client, answer.len())?, answer);
+        drop((client, server));
+        Ok(())
+    };
+    exchange(
+        &get("/v1/runs/r1"),
+        &json_response(r#"{"run_id":"r1","watermark":5}"#),
+    )?;
+    let mut body_page =
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: 1024\r\n\r\n"
+            .to_vec();
+    body_page.extend_from_slice(&[b'b'; 1024]);
+    exchange(
+        b"GET /v1/artifacts/a1 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1023\r\n\r\n",
+        &body_page,
+    )?;
+    let stable = mono_ns();
+    exchange(
+        &get("/v1/runs/r1/timeline?limit=200"),
+        &json_response(r#"{"items":[1,2,3]}"#),
+    )?;
+    let event = |id: u32| {
+        format!("id: {id}\ndata: {{\"payload\":{{\"text\":\"t{id}\"}}}}\n\n").into_bytes()
+    };
+    let (mut client, mut server) = host.pair(&get("/v1/events?after=5"))?;
+    take(&mut server, get("/v1/events?after=5").len())?;
+    let wire = [SSE_HEAD, &chunk(&event(6))].concat();
+    server.write_all(&wire)?;
+    assert_eq!(take(&mut client, wire.len())?, wire);
+    if drop_stream {
+        // The host cuts the stream inside the next chunk; the client sees the end and reconnects from the start.
+        server.write_all(b"40\r\nid: 7")?;
+        assert_eq!(take(&mut client, 9)?, b"40\r\nid: 7");
+        drop(server);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest)?;
+        drop(client);
+        let (mut client, mut server) = host.pair(&get("/v1/events?after=0"))?;
+        take(&mut server, get("/v1/events?after=0").len())?;
+        let replay = [SSE_HEAD, &chunk(&[event(1), event(2), event(3)].concat())].concat();
+        server.write_all(&replay)?;
+        assert_eq!(take(&mut client, replay.len())?, replay);
+        drop((client, server));
+    } else {
+        let more = chunk(&event(7));
+        server.write_all(&more)?;
+        assert_eq!(take(&mut client, more.len())?, more);
+        drop((client, server));
+    }
+    let view = proxy.stop()?;
+    assert_derived(&view);
+    Ok((log, stable))
+}
+
+/// R-508 (real baselines of the cache verdict): a real proxy run whose attach window holds one getRun (watermark 5),
+/// a body page and only events after the watermark is PASS; the SSE drop (the stream cut, the client reconnecting from
+/// the start and receiving events 1-3 with their text again) is INITIAL_REPLAY. Each consumes the converter's facts.
+#[test]
+fn t10s2b_fix4_cache_baselines_pass_and_an_sse_drop_replays() -> R {
+    let keep = tempfile::Builder::new()
+        .prefix("m4t10s2b-cache-")
+        .tempdir()?;
+    let (log, stable) = cache_run(false, keep.path())?;
+    let (drop_log, drop_stable) = cache_run(true, keep.path())?;
+    let view = synth(&[(log, 0, None, stable), (drop_log, 1, None, drop_stable)])?;
+    let runs = view["runs"].as_array().cloned().unwrap_or_default();
+    assert_eq!(runs.len(), 2, "{view}");
+    for r in &runs {
+        assert_eq!(r["invalid"], json!([]), "{r}");
+    }
+    assert_eq!(runs[0]["cache"]["status"], "PASS", "{}", runs[0]["cache"]);
+    let replay = &runs[1]["cache"];
+    assert_eq!(
+        (&replay["status"], &replay["reason"], &replay["frames"]),
+        (&json!("FAIL"), &json!("INITIAL_REPLAY"), &json!(3)),
+        "{replay}"
+    );
     Ok(())
 }
