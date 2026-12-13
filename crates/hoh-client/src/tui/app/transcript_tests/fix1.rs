@@ -41,7 +41,6 @@ fn visible(app: &App) -> Vec<i64> {
 fn reading(app: &mut App, first: i64) {
     let pane = app.pane_lines(true, 80, 2);
     app.scroll_doc = pane.doc_len;
-    app.transcript.prepended.set(None);
     for scroll in 0..=pane.scroll_max {
         app.body_scroll = scroll;
         if visible(app) == [first, first + 1] {

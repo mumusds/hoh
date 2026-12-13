@@ -586,7 +586,7 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
         pty::screen_until(&pty, rows, cols, WAIT, |s| {
             s.contains("tx-focus-padding-1100")
         })?;
-        t010_palette(&mut pty, 1)?;
+        t010_palette(&mut pty, rows, cols, "团队")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| {
             s.contains("团队 ·") && s.contains("developer")
         })?;
@@ -602,7 +602,7 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
             focused.contains(&current) && !focused.contains(&first) && !focused.contains(old),
             "{focused}"
         );
-        t010_palette(&mut pty, 10)?;
+        t010_palette(&mut pty, rows, cols, "聚焦 会话筛选")?;
         // A Run-scoped session filter exhausts the first index window on
         // unrelated activity. Do not read through that window automatically.
         let empty = pty::screen_until(&pty, rows, cols, WAIT, |s| {

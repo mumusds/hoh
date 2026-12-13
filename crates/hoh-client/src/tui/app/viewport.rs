@@ -237,6 +237,33 @@ impl Owners {
         found
     }
 
+    /// Map event lines back into document coordinates, including wrapped
+    /// rows, notices and expansions. Dialogue may straddle the input band.
+    pub(super) fn events(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        self.bands.iter().flat_map(|(doc, from, slots)| {
+            let mut at = 0;
+            let mut event = None;
+            slots.iter().filter_map(move |slot| {
+                let start = at;
+                at = slot.end;
+                event = match slot.item {
+                    Item::Event(i) => Some(i),
+                    Item::Expanded(_) | Item::Notice => event,
+                    _ => None,
+                };
+                let i = event?;
+                if start >= from + doc.len() || slot.end <= *from {
+                    return None;
+                }
+                Some((
+                    i,
+                    doc.start + start.saturating_sub(*from)
+                        ..doc.start + (slot.end - from).min(doc.len()),
+                ))
+            })
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = &Owner> {
         let end = self.bands.last().map_or(0, |b| b.0.end);
@@ -357,18 +384,6 @@ impl App {
 }
 
 impl Index {
-    /// Compare the same surviving seam before and after admitting a page.
-    /// Row ids are stable even when insertion rotates the messages vector.
-    pub(super) fn distance_to_tail(&self, app: &App, row: u64) -> Option<usize> {
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, slot)| match slot.item {
-                Item::Event(n) if app.messages[n].id == row => Some(self.len() - self.before(i)),
-                _ => None,
-            })
-    }
-
     pub(super) fn len(&self) -> usize {
         self.slots.last().map_or(0, |s| s.end)
     }

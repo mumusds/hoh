@@ -237,7 +237,11 @@ fn active_attempts(
     // Only retain the current frontier. Beyond page one verify each candidate's
     // latest transition independently, so a terminal transition in an earlier page
     // cannot turn an old creation back into an active attempt.
-    loop {
+    // Two 100-row lifecycle pages per bootstrap. This covers a transition
+    // split at a page boundary while bounding both startup work (R3/R14)
+    // and retained bindings (at most 200 of the 1000 descriptors, R2).
+    const LIFECYCLE_PAGES: usize = 2;
+    for _ in 0..LIFECYCLE_PAGES {
         let mut query = format!("{lifecycle}&limit=100");
         if let Some(c) = &cursor {
             query.push_str(&format!("&cursor={}", encode(c)));
@@ -270,8 +274,10 @@ fn active_attempts(
                     continue;
                 }
             }
+            // Before the first Agent event the identity is available only
+            // on the Iteration layer. Keep the exact attempt and H across layers.
             let path = format!(
-                "/v1/runs/{}/timeline?level=agent&order=desc&limit=1&watermark={h}&attempt_id={}",
+                "/v1/runs/{}/timeline?order=desc&limit=1&watermark={h}&attempt_id={}",
                 encode(run),
                 encode(id)
             );
@@ -334,6 +340,8 @@ fn active_attempts(
         }
         cursor = Some(next.into());
     }
+    // A prepared attempt cannot stand in for an unresolved RUNNING role.
+    bindings.retain(|b| !searching.contains(b.role.as_str()));
     Ok(bindings)
 }
 

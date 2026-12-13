@@ -415,7 +415,7 @@ struct Unlinked {
 #[derive(Debug, Clone)]
 struct Row {
     id: u64,
-    // Unknown summaries may themselves fill the byte budget. Keep a single
+    // Summaries may themselves fill the byte budget. Keep a single
     // normalized owner and refer to it from the prefix until both are evicted.
     summary_seq: Option<i64>,
     breaks: std::cell::RefCell<viewport::Breaks>,
@@ -468,10 +468,6 @@ struct Reveal {
     /// Rows above the dialogue (e.g. older input states) are not part
     /// of the distance to the oldest loaded Run event.
     before_dialogue: usize,
-    /// Input/prefix rows inside the tail also lie below every older page.
-    tail_chrome: usize,
-    /// The exact geometry after accounting for pinned lines.
-    geometry: (usize, usize),
     /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
     /// the next frame adds.
     noticed: Option<String>,
@@ -827,8 +823,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         from_end,
         question_overflow,
         before_dialogue: prefix.len() - shares.0 + inputs - shares.1,
-        geometry: (width, height),
-        tail_chrome: shares.0 + shares.1 + extra,
         ..Default::default()
     };
     // Prefer the previous page when following the tail. Near the beginning
@@ -2372,13 +2366,7 @@ impl App {
             let frame = self.frame_body.borrow();
             if frame.scroll_max.saturating_sub(self.body_scroll) >= frame.reveal.before_dialogue {
                 let growth = self.input_count().saturating_sub(before);
-                if let Some(baseline) = self.transcript.prepended.get() {
-                    self.transcript
-                        .prepended
-                        .set(Some(baseline.saturating_add(growth)));
-                } else {
-                    self.scroll_doc = self.scroll_doc.saturating_add(growth);
-                }
+                self.scroll_doc = self.scroll_doc.saturating_add(growth);
             }
         }
         true
@@ -2557,7 +2545,6 @@ impl App {
         self.withdraw_target_picker();
         self.pop_layer(Layer::RunPicker);
         self.body_scroll = 0;
-        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
         self.reset_blocks();
@@ -2930,7 +2917,7 @@ impl App {
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
     /// input sent says whether it answered a question. True for a new `run.*` event (the run's label may change).
     pub fn event(&mut self, event: &Value) -> bool {
-        let Some((applied_seq, ordinal, start)) = self.begin_event(event) else {
+        let Some((applied_seq, ordinal, start, reading)) = self.begin_event(event) else {
             return false;
         };
         let applied = {
@@ -3037,9 +3024,13 @@ impl App {
             } else {
                 None
             };
-            let (summary, unknown) = match run.folded.seqs.get(&seq) {
-                Some(view) => (view.text.as_str(), view.code == Some("UI_UNKNOWN_EVENT")),
-                None => (kind, false),
+            let (summary, unknown, truncated) = match run.folded.seqs.get(&seq) {
+                Some(view) => (
+                    view.text.as_str(),
+                    view.code == Some("UI_UNKNOWN_EVENT"),
+                    view.summary_truncated,
+                ),
+                None => (kind, false, false),
             };
             // Unknown kinds stay visible: the code, the seq, the kind and the public summary.
             // A public message shows its inline text, or a block reference when the body is external.
@@ -3049,6 +3040,8 @@ impl App {
             .then(|| format!("你：{summary}"));
             let line = if unknown {
                 format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
+            } else if truncated {
+                format!("#{seq} {kind} ")
             } else if kind == "public.message" {
                 // A: an assistant's public message names its role before its event row.
                 match payload["speaker"].as_str() {
@@ -3112,7 +3105,7 @@ impl App {
             }
             (
                 kind.to_owned(),
-                unknown.then_some(seq),
+                (unknown || truncated).then_some(seq),
                 line,
                 user_echo,
                 payload["command_id"].as_str().map(str::to_owned),
@@ -3180,6 +3173,9 @@ impl App {
                     )
                 });
                 self.note_row(line);
+                if let Some(row) = self.messages.last_mut() {
+                    row.summary_seq = summary_seq;
+                }
                 for (block, text) in tasks {
                     let id = self.note_row(text);
                     if let Some(row) = self.messages.iter_mut().rev().find(|row| row.id == id) {
@@ -3275,6 +3271,7 @@ impl App {
             }
         }
         self.finish_event(applied_seq, ordinal, start);
+        self.reanchor(reading);
         kind.starts_with("question.")
             || kind.starts_with("run.")
             || kind.starts_with("team.")
@@ -3669,7 +3666,6 @@ impl App {
         } else {
             from_end + overflow
         };
-        self.transcript.prepended.set(None);
         self.scroll_doc = doc;
     }
 
@@ -4007,7 +4003,6 @@ impl App {
         }
         self.input_target = None;
         self.body_scroll = 0;
-        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
     }
 
@@ -4779,7 +4774,7 @@ impl App {
         let growth = if self.body_scroll == 0 {
             0
         } else {
-            doc.saturating_sub(self.transcript.prepended.get().unwrap_or(self.scroll_doc))
+            doc.saturating_sub(self.scroll_doc)
         };
         let current = self.body_scroll.saturating_add(growth).min(max);
         let next = if older {
@@ -4788,7 +4783,6 @@ impl App {
             current.saturating_sub(page)
         };
         self.body_scroll = next.min(max);
-        self.transcript.prepended.set(None);
         self.scroll_doc = doc;
         let near_edge = if older {
             max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
@@ -4820,7 +4814,7 @@ impl App {
                 self.focus_seek = Some(edge);
                 self.pending_focus_read = Some(query.clone());
             }
-        } else if near_edge && !self.timeline_active() {
+        } else if !self.timeline_active() && (near_edge || self.transcript.has_gap()) {
             self.transcript.demand = Some(older);
         }
         // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.
@@ -5113,7 +5107,6 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.body_scroll = 0;
-        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
@@ -5214,7 +5207,6 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.body_scroll = 0;
-        self.transcript.prepended.set(None);
         self.scroll_doc = 0;
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
@@ -5755,7 +5747,6 @@ impl App {
                 self.focus_scroll = scroll;
             } else {
                 self.body_scroll = scroll;
-                self.transcript.prepended.set(None);
                 self.scroll_doc = usize::MAX;
             }
         }
@@ -6772,7 +6763,7 @@ impl App {
                 width,
                 height,
                 scroll_from_end: self.body_scroll,
-                scroll_doc: self.transcript.prepended.get().unwrap_or(self.scroll_doc),
+                scroll_doc: self.scroll_doc,
                 icons: self.look.icons,
             },
         )
@@ -7017,9 +7008,6 @@ impl App {
         let area = frame.area();
         self.drawn.set((area.width, area.height));
         let mut planned = self.plan_frame(area);
-        if self.transcript.prepended.get() == Some(usize::MAX) {
-            self.transcript.prepended.set(Some(planned.doc_len));
-        }
         planned.reveal.noticed = self.blocks.notice_named().map(str::to_owned);
         *self.frame_body.borrow_mut() = planned;
         let class = self.frame_body.borrow().class;
