@@ -2005,6 +2005,11 @@ fn event_loop(
                     }
                     #[cfg(debug_assertions)]
                     if std::env::var_os("HOH_DEBUG_TUI_TRANSPORT").is_some() {
+                        if let Some(sample) = app
+                            .owner_sample(current.budget.counters(), conn.connection.page_counts())
+                        {
+                            crate::client::transport(&format!("owners {sample}"));
+                        }
                         crate::client::transport(&format!(
                             "queue {:?} pages {:?}",
                             current.budget.counters(),

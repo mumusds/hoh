@@ -708,3 +708,79 @@ impl App {
         self.prepend_baseline(older, before);
     }
 }
+
+#[cfg(debug_assertions)]
+impl App {
+    /// One record per paint boundary. No project strings, paths or event text.
+    /// Use positional groups so an omitted owner changes the diagnostic shape.
+    pub(in crate::tui) fn owner_sample(
+        &self,
+        queue: [usize; 4],
+        pages: (usize, usize),
+    ) -> Option<serde_json::Value> {
+        let run = self.run.as_ref()?;
+        let tx = &self.transcript;
+        let blocks = self.blocks.owner_counts();
+        let focus = self
+            .focus_view
+            .as_ref()
+            .and_then(|(_, v)| v.as_ref().ok())
+            .map_or(0, |v| v.blocks.len());
+        let mut resident = vec![
+            tx.entries.len() + self.other_descriptors(),
+            tx.bodies + self.blocks.resident_bytes(),
+            tx.metadata + self.auxiliary_metadata(),
+            self.blocks.part_count(),
+            run.folded.seqs.len(),
+            self.messages.len(),
+            run.folded.inputs.len(),
+            run.folded.seeded_inputs.len(),
+            run.attempts.len(),
+            run.task_roles.len(),
+            run.held.len(),
+            run.degraded.len(),
+            self.unlinked.len(),
+            self.exchanges.len(),
+            self.submissions.len(),
+            focus,
+            self.timeline_descriptors(),
+            self.runs.len(),
+            usize::from(self.transcript_preview.is_some()),
+            tx.entries.len(),
+            tx.bodies,
+            crate::tui::feed::size(&run.snapshot),
+        ];
+        resident.extend(run.folded.input_counts());
+        resident.extend(blocks);
+        resident.extend(self.timeline_owners());
+        let costs = self.paint_cost.get();
+        resident.extend([
+            queue[0],
+            queue[1],
+            pages.0,
+            self.messages.capacity(),
+            self.unlinked.capacity(),
+            self.exchanges.capacity(),
+            self.submissions.capacity(),
+            self.runs.capacity(),
+            self.frame_body.borrow().hits.len(),
+        ]);
+        resident.extend(&costs[..3]);
+        resident.push(costs[4]);
+        let mut peaks = self.owner_peaks.borrow_mut();
+        peaks.resize(resident.len(), 0);
+        for (high, value) in peaks.iter_mut().zip(&resident) {
+            *high = (*high).max(*value);
+        }
+        for (high, value) in peaks.iter_mut().zip(tx.high) {
+            *high = (*high).max(value);
+        }
+        peaks[64] = peaks[64].max(costs[3]);
+        peaks[53] = peaks[53].max(queue[2]);
+        peaks[54] = peaks[54].max(queue[3]);
+        peaks[55] = peaks[55].max(pages.1);
+        Some(
+            serde_json::json!({"resident":resident,"peak":&*peaks,"paint":costs,"h":tx.h,"applied":run.last}),
+        )
+    }
+}

@@ -503,7 +503,7 @@ impl<R: PageReader> BlockList<R> {
     }
 
     /// Bytes reserved by the loads in progress (tests).
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn reserved_bytes(&self) -> usize {
         self.entries
             .values()

@@ -552,3 +552,5 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
     release?;
     outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
+
+mod diagnostic;

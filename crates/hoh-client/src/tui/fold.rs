@@ -202,7 +202,7 @@ pub struct Projection {
     input_capacity: Option<usize>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Projection {
     pub(super) fn input_counts(&self) -> [usize; 3] {
         [
@@ -217,6 +217,10 @@ impl Projection {
                 .count(),
         ]
     }
+}
+
+#[cfg(test)]
+impl Projection {
     pub(super) fn input_stats(&self, id: &str) -> (usize, usize, Option<i64>, Option<&str>) {
         let facts = &self.input_facts[id];
         (
