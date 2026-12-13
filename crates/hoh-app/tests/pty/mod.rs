@@ -1173,7 +1173,8 @@ impl std::error::Error for ScrollStepError {}
 ///    the queue empty; else [`ScrollStepError::NotWaiting`]. A wait begun after the read means that all it did for the
 ///    key on its main thread, its paint included, is done;
 /// 3. its output is drained ([`Pty::drained`]); `from` is the output's length then;
-/// 4. SIGWINCH goes to it by pid and start time (the fence); not delivered is an error naming it;
+/// 4. SIGWINCH goes to it by pid and start time (the fence, [`send_fence`]); not delivered, or a call that fails, is an
+///    error naming SIGWINCH and the pid;
 /// 5. the answer is the FIRST complete frame (ending in `SHOW_CURSOR`) that ends after `from`, the screen judged up to
 ///    that end, never with a byte after it; none within `timeout` is [`ScrollStepError::NoFrame`], never "unchanged".
 ///
@@ -1262,21 +1263,51 @@ fn press_down_to_the_end(
     .into())
 }
 
+/// A signal to the terminal's foreground program that could not be sent (LOW21-R-303): which signal, to which pid, and
+/// the failed call as its cause ([`std::error::Error::source`]).
+#[derive(Debug)]
+pub struct SignalFailed {
+    pub signal: &'static str,
+    pub pid: u32,
+    pub cause: std::io::Error,
+}
+
+impl std::fmt::Display for SignalFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} to the terminal's foreground program {} could not be sent: {}",
+            self.signal, self.pid, self.cause
+        )
+    }
+}
+
+impl std::error::Error for SignalFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 /// Step 4 of [`scroll_step_checked`], the fence: SIGWINCH to `pid` while it is the process started at `start`, through
 /// `send` ([`hoh_agents::identity::signal_if_same`] there; a stub in its unit test). Not delivered (the process gone)
-/// is an error naming SIGWINCH and `pid`.
+/// is an error naming SIGWINCH and `pid`; a call that fails is a [`SignalFailed`] naming them, its cause kept.
 pub fn send_fence(
     pid: u32,
     start: &str,
     send: impl FnOnce(u32, &str, rustix::process::Signal) -> std::io::Result<bool>,
 ) -> R {
-    if !send(pid, start, rustix::process::Signal::WINCH)? {
-        return Err(format!(
+    match send(pid, start, rustix::process::Signal::WINCH) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
             "SIGWINCH was not delivered: the terminal's foreground program {pid} is gone"
         )
-        .into());
+        .into()),
+        Err(cause) => Err(Box::new(SignalFailed {
+            signal: "SIGWINCH",
+            pid,
+            cause,
+        })),
     }
-    Ok(())
 }
 
 /// The end (just past its `SHOW_CURSOR`) of the first complete frame in `out` that ends after byte `from`.
