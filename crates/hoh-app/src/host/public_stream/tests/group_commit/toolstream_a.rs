@@ -633,3 +633,5 @@ async fn test_011_05_preparing_a_batch_preserves_handover_exclusion() {
     assert_eq!(receiver.loss.summary().unrecorded, 2);
     assert_eq!(receiver.loss.summary().downgraded, 1);
 }
+
+mod fix1;
