@@ -117,6 +117,16 @@ def own_processes(where):
     return found
 def unit_state(p, unit):
     return p.show(unit, 'LoadState,ActiveState,SubState')
+def scope_after(p, unit, bound_s=2.0):
+    # systemd stops an emptied scope asynchronously (fix 2b, Q3): the scope's state read until it leaves
+    # active/deactivating, at most bound_s on CLOCK_MONOTONIC; the caller asserts on the last state read, the wait kept.
+    began = time.monotonic()
+    while True:
+        state = unit_state(p, unit)
+        waited = time.monotonic() - began
+        if state.get('ActiveState') not in ('active', 'deactivating') or waited >= bound_s:
+            return state, round(waited * 1000)
+        time.sleep(0.02)
 out = {'mode': mode, 'holds': []}
 registered = []
 project, home = root / 'p', root / 'home'
@@ -215,9 +225,10 @@ try:
         while time.monotonic() < end and (alive_as(proxy['pid'], proxy['start_time']) or (
                 tui is not None and alive_as(int(tui['tui']['pid']), str(tui['tui']['start_time'])))):
             time.sleep(0.02)
+    scope, scope_wait_ms = scope_after(p, unit + '.scope')
     after = {'driver_alive': alive_as(int(driver['pid']), str(driver['start_time'])),
              'proxy_alive': alive_as(proxy['pid'], proxy['start_time']),
-             'tui_scope': unit_state(p, unit + '.scope'),
+             'tui_scope': scope, 'tui_scope_wait_ms': scope_wait_ms,
              'host_sock_restored': (sock.stat().st_dev, sock.stat().st_ino) == host_sock,
              'side_sock_exists': (project / '.hoh/m4px.sock').exists()}
     if tui is not None:
@@ -341,7 +352,8 @@ fn int(value: &Value) -> i64 {
         .unwrap_or_else(|| panic!("not an integer: {value}"))
 }
 
-/// Every process the run started has ended and every unit is gone: the TUI, its scope, the proxy, the driver; the
+/// Every process the run started has ended and every unit is gone: the TUI, its scope (read until it left
+/// active/deactivating, at most 2 s: systemd stops an emptied scope asynchronously), the proxy, the driver; the
 /// socket names are restored, the ledger proved each duty ended, nothing is left in the slice or the run's root.
 fn assert_all_ended(run: &Run) {
     let out = &run.out;

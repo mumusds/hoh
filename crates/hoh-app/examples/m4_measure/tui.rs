@@ -1806,10 +1806,11 @@ mod tests {
         let mut h = H::new("80x24", 500, false);
         let fake = h.on_keys(move |key, tx| {
             if key == b'c' {
-                // Read "before the write" (a stale chunk still queued), then an SGR read after it.
+                // Read "before the write" (a stale chunk still queued), then an SGR read after it. The driver may
+                // have stopped at the stale chunk and `close()` dropped its receiver before this late send (fix 2b,
+                // Q4): a send that finds no receiver is no failure of the fake.
                 tx.send(Chunk::Bytes(1, editor(small, "c"))).unwrap();
-                tx.send(Chunk::Bytes(parts::mono_ns(), b"\x1b[0m".to_vec()))
-                    .unwrap();
+                let _ = tx.send(Chunk::Bytes(parts::mono_ns(), b"\x1b[0m".to_vec()));
             }
         });
         let r = h.d.key("80x24", &char_step('c'), "80x24/1");
