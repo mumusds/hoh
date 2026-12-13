@@ -109,6 +109,53 @@ fn the_screen_snapshot_shows_only_what_erases_and_overwrites_left() -> R {
     Ok(())
 }
 
+/// T06S4-F8-L1. `pty::scroll_step_checked` says "unchanged" only after a complete frame that follows the key's read
+/// by the foreground program. A program that never reads the key, or reads it and draws no frame, ends the step with
+/// an error within its timeout, never with "unchanged".
+#[test]
+fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
+    let world = World::new()?;
+    for (case, script) in [
+        ("never reads", "stty raw -echo; printf ready; exec sleep 30"),
+        (
+            "reads, never draws",
+            "stty raw -echo; printf ready; exec cat >/dev/null",
+        ),
+    ] {
+        let mut pty = pty::Pty::new(10, 60)?;
+        let mut child = world.spawn_pty(&pty, OsStr::new("sh"), &["-c", script], true)?;
+        let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
+            s.contains("ready")
+        })?;
+        let started = Instant::now();
+        let step = pty::scroll_step_checked(
+            &mut pty,
+            10,
+            60,
+            b"\x1b[B",
+            &prev,
+            Duration::from_secs(1),
+            &|| Ok(()),
+        );
+        let took = started.elapsed();
+        child.0.kill()?;
+        child.0.wait()?;
+        match step {
+            Ok((screen, changed)) => {
+                return Err(format!(
+                    "{case}: Ok(changed={changed}) after {took:?} with no frame after the read:\n{screen}"
+                )
+                .into());
+            }
+            Err(e) => {
+                assert!(took < Duration::from_secs(5), "{case}: {took:?}");
+                eprintln!("{case}: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_world_directory_that_was_not_removed_is_reported_with_what_is_left_and_who_holds_it() -> R {
     // World::drop removes its directory itself and, when that fails, writes this report to stderr: the error, every
@@ -920,6 +967,85 @@ async fn a_host_the_worlds_hoh_starts_has_the_worlds_environment_and_runs_its_fa
     world.stop();
     assert!(world.hosts()?.is_empty());
     assert!(world.processes().is_empty(), "{:?}", world.processes());
+    Ok(())
+}
+
+/// ATTACH-106. A world whose directory is reached through a symlink (a symlinked TMPDIR) finds and stops the host its
+/// `hoh` started: the client gives its host the project's canonical path, which `World::hosts` matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_106_a_world_under_a_symlinked_directory_finds_and_stops_its_host() -> R {
+    let base = tempfile::Builder::new().prefix("hl").tempdir()?;
+    std::fs::create_dir(base.path().join("r"))?;
+    std::os::unix::fs::symlink(base.path().join("r"), base.path().join("l"))?;
+    let dir = tempfile::Builder::new()
+        .prefix("hohw")
+        .tempdir_in(base.path().join("l"))?;
+    let world = World::in_directory(dir, "p")?;
+    let canonical = std::fs::canonicalize(world.project())?;
+    assert_ne!(
+        canonical,
+        world.project(),
+        "the world is reached through the symlink"
+    );
+    // Whatever the assertions below find, the host this test starts is stopped here, by its canonical command line
+    // and its pid and start time (TERM, then KILL after 10 s).
+    struct Stop(String);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let listed = || {
+                hoh_agents::identity::running_with(|c| c == self.0.as_bytes()).unwrap_or_default()
+            };
+            let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
+                pids.into_iter()
+                    .filter_map(|p| Some((p, hoh_agents::identity::start_id(p).ok()??)))
+                    .collect()
+            };
+            for (pid, start) in owned(listed()) {
+                let _ = hoh_agents::identity::signal_if_same(
+                    pid,
+                    &start,
+                    rustix::process::Signal::TERM,
+                );
+            }
+            let end = Instant::now() + Duration::from_secs(10);
+            while !listed().is_empty() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            for (pid, start) in owned(listed()) {
+                let _ = hoh_agents::identity::signal_if_same(
+                    pid,
+                    &start,
+                    rustix::process::Signal::KILL,
+                );
+            }
+        }
+    }
+    let wanted = format!("{}\0__host\0{}\0", world::HOH, canonical.display());
+    let _stop = Stop(wanted.clone());
+    world.commit_project(&world::fixture_spec())?;
+    world.register()?;
+    world.init_store().await?;
+    world.seed_spec()?;
+    let out = world.hoh(&["-p", "完成fixture目标", "--detach", "--output", "json"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started = hoh_agents::identity::running_with(|c| c == wanted.as_bytes())?;
+    assert_eq!(started.len(), 1, "the detach started one host: {started:?}");
+    assert_eq!(
+        world.hosts()?,
+        started,
+        "World::hosts finds the host by its canonical path"
+    );
+    world.stop();
+    assert!(world.hosts()?.is_empty());
+    assert!(
+        hoh_agents::identity::running_with(|c| c == wanted.as_bytes())?.is_empty(),
+        "World::stop stopped the host"
+    );
     Ok(())
 }
 

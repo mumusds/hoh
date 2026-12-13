@@ -3432,17 +3432,16 @@ mod splice_fake_tests {
         src.contains(FAKE_AGENT_FILE)
     }
 
-    #[test]
-    fn fake_agent_file_name_appears_in_no_test_source_outside_world() {
-        assert_eq!(FAKE_AGENT_FILE, "agent.py");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    /// Every `.rs` file under `root` (relative, sorted) but `world/mod.rs` that names the fake's
+    /// file by its literal: the scan the guard below runs over the real test tree (T06S4-F-101).
+    fn sources_naming_fake_agent_file(root: &Path) -> Vec<String> {
         let mut files = Vec::new();
-        collect_rs(&root, &mut files);
+        collect_rs(root, &mut files);
         let mut bad = Vec::new();
         for path in files {
             let rel = path
-                .strip_prefix(&root)
-                .expect("under tests")
+                .strip_prefix(root)
+                .expect("under root")
                 .to_string_lossy()
                 .replace('\\', "/");
             if rel == "world/mod.rs" {
@@ -3453,6 +3452,15 @@ mod splice_fake_tests {
                 bad.push(rel);
             }
         }
+        bad.sort();
+        bad
+    }
+
+    #[test]
+    fn fake_agent_file_name_appears_in_no_test_source_outside_world() {
+        assert_eq!(FAKE_AGENT_FILE, "agent.py");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let bad = sources_naming_fake_agent_file(&root);
         assert!(
             bad.is_empty(),
             "fake agent file name {FAKE_AGENT_FILE:?} outside world/mod.rs:\n{}",
@@ -3499,6 +3507,43 @@ mod splice_fake_tests {
         assert!(
             source_names_fake_agent_file(hidden),
             "a wrapped read must fail the guard"
+        );
+    }
+
+    /// T06S4-F-101. The block-expression bypass and its siblings, each in a file of a fixture
+    /// source tree, are found by the same scan the guard runs over the real tree: nested
+    /// directories are walked, only `world/mod.rs` itself is exempt (not the rest of `world/`),
+    /// and a file using only the opaque API is not reported.
+    #[test]
+    fn fake_agent_scan_reports_each_bypass_file_of_a_fixture_tree() {
+        let tree = tempfile::tempdir().expect("fixture tree");
+        let root = tree.path();
+        let block = "fn live() {\n    let agent = world.fakes().join(\"agent.py\");\n    let script: String = {\n        let loaded = std::fs::read_to_string(&agent)?;\n        loaded\n    };\n    let script = script.replace(\"elif role == 'developer':\", \"x\");\n}\n";
+        let direct = "fn live() {\n    let text = std::fs::read_to_string(world.fakes().join(\"agent.py\"))?;\n}\n";
+        let legal = "fn live() {\n    let mut text = world.fake_agent_text()?;\n    world.write_fake_agent(&text)?;\n}\n";
+        let files = [
+            ("world/mod.rs", direct),
+            ("world/approval.rs", direct),
+            ("template_deployment/mod.rs", block),
+            ("recovery/spec/change.rs", block),
+            ("tui_pty.rs", direct),
+            ("clean.rs", legal),
+            ("notes.txt", direct),
+        ];
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+            std::fs::write(&path, text).expect("fixture file");
+        }
+        assert_eq!(
+            sources_naming_fake_agent_file(root),
+            vec![
+                "recovery/spec/change.rs".to_owned(),
+                "template_deployment/mod.rs".to_owned(),
+                "tui_pty.rs".to_owned(),
+                "world/approval.rs".to_owned(),
+            ],
+            "every .rs file naming the fake by its literal, outside world/mod.rs, at any depth"
         );
     }
 
