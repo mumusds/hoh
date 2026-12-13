@@ -1266,3 +1266,109 @@ fn m4t06s3_304_the_plan_check_refuses_a_sort_or_automatic_index_under_a_limit() 
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// One public tool fact in the shape the drain persists (`public.rs` native part payload):
+/// a start is `stream: "input"`, an output row or the completion is `stream: "output"`.
+fn drain_tool(block: &str, stream: &str, part: u64, complete: bool) -> Value {
+    json!({
+        "block_id": block,
+        "attempt_id": "a-b1",
+        "run_id": "R1",
+        "task_id": "T-dev",
+        "role": "developer",
+        "role_epoch": 1,
+        "session_id": Value::Null,
+        "config_revision": 1,
+        "spec_id": "s1",
+        "native_stream": "claude",
+        "native_item_id": block,
+        "received_offset": part,
+        "part": part,
+        "stream": stream,
+        "first_offset": 0,
+        "speaker": Value::Null,
+        "name": "Bash",
+        "activity": Value::Null,
+        "model": Value::Null,
+        "usage": Value::Null,
+        "redacted": false,
+        "complete": complete,
+        "current": 1,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    })
+}
+
+/// REQ-014 / BR-11 projection variant of
+/// `activity_view::tests::test_014_04_a_parallel_tool_outside_a_full_window_is_not_idle`.
+/// Real `BINDING_WINDOW` SQL. History, in drain event shapes: `attempt.moved` RUNNING, tool A
+/// starts, tool B starts, 300 output rows of B, B completes. The window of [`WINDOW`] is full and
+/// the boundary and both starts sit outside it. The attempt is RUNNING with a pid, so the binding
+/// is `unknown` / `process_alive`, not `idle`.
+#[test]
+fn test_014_04_a_parallel_tool_outside_a_full_window_is_not_idle() -> R {
+    let dir = tempfile::tempdir()?;
+    let world = Marks::new(&dir, 1)?;
+    world.conn.execute(
+        "UPDATE tasks SET state = 'RUNNING' WHERE task_id = 'T-dev'",
+        [],
+    )?;
+    world.conn.execute(
+        "INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision, pid) \
+         VALUES ('a-b1', 'T-dev', 'RUNNING', 1, 1, 1, 4242)",
+        [],
+    )?;
+    let at = "2026-12-03T04:00:00Z";
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "attempt.moved",
+        json!({"attempt_id": "a-b1", "to": "RUNNING", "role": "developer", "role_epoch": 1}),
+        at,
+    )?;
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_started",
+        drain_tool("tool/A", "input", 0, false),
+        at,
+    )?;
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_started",
+        drain_tool("tool/B", "input", 0, false),
+        at,
+    )?;
+    for part in 1..=300 {
+        world.fact(
+            "R1",
+            Some(("developer", 1)),
+            "public.tool_completed",
+            drain_tool("tool/B", "output", part, false),
+            at,
+        )?;
+    }
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_completed",
+        drain_tool("tool/B", "output", 301, true),
+        at,
+    )?;
+    let indexed: i64 = world.conn.query_row(
+        "SELECT count(*) FROM ui_event_index WHERE generation = ?1 AND run_id = 'R1' AND role = 'developer' AND role_epoch = 1",
+        [world.generation],
+        |row| row.get(0),
+    )?;
+    assert!(
+        indexed > i64::try_from(WINDOW).expect("window fits") + 2,
+        "the boundary and both tool starts must fall outside a full window, indexed {indexed}"
+    );
+    let row = world.developer()?;
+    assert_eq!(
+        (row.state.as_deref(), row.reason.as_deref()),
+        (Some("unknown"), Some("process_alive")),
+        "full window, no attempt boundary inside it, attempt running with a pid: {row:?}"
+    );
+    Ok(())
+}
