@@ -570,12 +570,18 @@ pub(super) fn render_factual_lines(
             omitted.push(name.to_owned());
         }
     }
+    // The hint that the Status page shows what was left out: on the last row where it fits, else on a row of its own
+    // while the row budget has one, else nowhere (T08S2-R-200: at 120 columns a full single row hid it).
     if !omitted.is_empty()
         && let Some(last) = lines.last_mut()
     {
-        let hint = format!("{sep}{} 状态页", Icon::Ellipsis.glyph(input.icons));
+        let ellipsis = Icon::Ellipsis.glyph(input.icons);
+        let hint = format!("{sep}{ellipsis} 状态页");
+        let own_row = format!(" {ellipsis} 状态页");
         if text_width(last) + text_width(&hint) <= width {
             last.push_str(&hint);
+        } else if lines.len() < max_lines && text_width(&own_row) <= width {
+            lines.push(own_row);
         }
     }
     (lines, omitted)

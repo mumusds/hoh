@@ -1067,7 +1067,10 @@ sys.exit({'claude': claude, 'codex-app-server': codex_app_server, 'codex-exec': 
 "##;
 
 /// File name of the deployed shared fake agent. Private to this module (DC-FAKE-SPLICE-2):
-/// the literal appears in no other test source, so no other test can open the file by path.
+/// the literal appears in no other test source, so no other test names the file by this literal.
+/// The guard is literal naming only (T06S4-F-100): a test that builds the name without the
+/// literal (`format!`), walks `fakes()` with `read_dir`, or parses the `bin/` wrapper scripts can
+/// still open the deployed fake; such deliberate non-literal naming is outside it.
 const FAKE_AGENT_FILE: &str = "agent.py";
 
 /// The product binary's WAL self-test probe.
@@ -2246,61 +2249,105 @@ impl World {
         Ok(String::from_utf8(out.stdout)?)
     }
 
-    /// The `hoh __host <project>` processes of the project (hosts its commands started), by their command lines.
+    /// The `hoh __host <project>` processes of the project (hosts its commands started), by their command lines. The
+    /// client starts its host with the project's canonical path, so that is the path matched: a world under a symlinked
+    /// TMPDIR finds its hosts too (ATTACH-106).
     pub fn hosts(&self) -> R<Vec<u32>> {
-        let wanted = format!("{HOH}\0__host\0{}\0", self.project().display());
+        let project = std::fs::canonicalize(self.project()).unwrap_or_else(|_| self.project());
+        let wanted = format!("{HOH}\0__host\0{}\0", project.display());
         Ok(hoh_agents::identity::running_with(|c| {
             c == wanted.as_bytes()
         })?)
     }
 
     /// Every process of the world but this one: its command line names the world's directory, or it works in it.
+    /// A listing of /proc that fails is none here; [`World::stop`] uses the fallible listing.
     pub fn processes(&self) -> Vec<u32> {
+        self.listed_processes().unwrap_or_default()
+    }
+
+    /// [`World::processes`], a failed listing of /proc an error. The directory is matched as given and canonical: the
+    /// client gives its host the canonical project path (ATTACH-106).
+    fn listed_processes(&self) -> R<Vec<u32>> {
         let me = std::process::id();
         let root = self.root().display().to_string();
         let canonical = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().into());
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| *pid != me)
-            .filter(|pid| {
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&root))
-                    || std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| {
-                        cwd.starts_with(&canonical) || cwd.starts_with(self.root())
-                    })
-            })
-            .collect()
+        let canonical_text = canonical.display().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let Some(pid) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let named = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+                let c = String::from_utf8_lossy(&c);
+                c.contains(&root) || c.contains(&canonical_text)
+            });
+            if named
+                || std::fs::read_link(format!("/proc/{pid}/cwd"))
+                    .is_ok_and(|cwd| cwd.starts_with(&canonical) || cwd.starts_with(self.root()))
+            {
+                found.push(pid);
+            }
+        }
+        Ok(found)
     }
 
     /// Stop what the world's commands left running: its hosts (SIGTERM, SIGKILL after 10 s), then every other
     /// process of the world (SIGKILL). An in-process host is the test's to shut down before.
+    ///
+    /// Each process is signalled by its pid and the start time read when it was listed, so a pid reused meanwhile is
+    /// never signalled (T07S3B-A-104). A listing that fails ends the stop at once and is recorded on stderr with the
+    /// world's directory and the error (ATTACH-103): what cannot be listed cannot be stopped, and waiting out the bound
+    /// would list nothing more.
     pub fn stop(&self) {
-        let signal = |pid: u32, signal: rustix::process::Signal| {
-            if let Some(pid) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process(pid, signal);
-            }
+        use rustix::process::Signal;
+        let owned = |pids: Vec<u32>| -> Vec<(u32, String)> {
+            pids.into_iter()
+                .filter_map(|pid| Some((pid, hoh_agents::identity::start_id(pid).ok()??)))
+                .collect()
         };
-        for pid in self.hosts().unwrap_or_default() {
-            signal(pid, rustix::process::Signal::TERM);
+        let failed = |what: &str, e: &dyn std::fmt::Display| {
+            eprintln!(
+                "World::stop {}: listing {what} failed, stopping nothing more: {e}",
+                self.root().display()
+            );
+        };
+        let hosts = match self.hosts() {
+            Ok(hosts) => owned(hosts),
+            Err(e) => return failed("its hosts", &e),
+        };
+        for (pid, start) in &hosts {
+            let _ = hoh_agents::identity::signal_if_same(*pid, start, Signal::TERM);
         }
         let end = Instant::now() + Duration::from_secs(10);
-        while self.hosts().is_ok_and(|h| !h.is_empty()) && Instant::now() < end {
+        loop {
+            match self.hosts() {
+                Ok(left) if left.is_empty() => break,
+                Ok(_) => {}
+                Err(e) => return failed("its hosts", &e),
+            }
+            if Instant::now() >= end {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         for _ in 0..3 {
-            let left = self.processes();
+            let left = match self.listed_processes() {
+                Ok(left) => owned(left),
+                Err(e) => return failed("its processes", &e),
+            };
             if left.is_empty() {
                 break;
             }
-            for pid in left {
-                signal(pid, rustix::process::Signal::KILL);
+            for (pid, start) in left {
+                let _ = hoh_agents::identity::signal_if_same(pid, &start, Signal::KILL);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -3426,8 +3473,9 @@ mod splice_fake_tests {
         }
     }
 
-    /// DC-FAKE-SPLICE-2. Naming the deployed fake's file is enough to open it. The literal
-    /// occurs in no test source outside `world/mod.rs`, so no other test can.
+    /// DC-FAKE-SPLICE-2. Naming the deployed fake's file by its literal is enough to open it. The
+    /// literal occurs in no test source outside `world/mod.rs`, so no other test names it that way
+    /// (non-literal naming is outside this guard: T06S4-F-100).
     fn source_names_fake_agent_file(src: &str) -> bool {
         src.contains(FAKE_AGENT_FILE)
     }

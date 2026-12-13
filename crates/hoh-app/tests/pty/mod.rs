@@ -405,6 +405,29 @@ impl Pty {
         self.wait_for_queued(0, timeout)
     }
 
+    /// [`Pty::send_and_wait_until_read`] for the program in the terminal's foreground ([`foreground_child`]),
+    /// signalled by its pid and start time: for a caller that holds no [`Hoh`] (T06S4-F8-L1).
+    fn send_and_wait_until_read_by_foreground(&mut self, bytes: &[u8], timeout: Duration) -> R {
+        use rustix::process::Signal;
+        let (pid, start) = foreground_child(self)?;
+        if !hoh_agents::identity::signal_if_same(pid, &start, Signal::STOP)? {
+            return Err(format!("the terminal's foreground program {pid} is gone").into());
+        }
+        let continued = (|| {
+            wait_for_pid_state(pid, 'T', timeout)?;
+            self.send(bytes)?;
+            self.wait_for_queued(u64::try_from(bytes.len())?, timeout)
+        })();
+        let resumed = hoh_agents::identity::signal_if_same(pid, &start, Signal::CONT);
+        continued?;
+        if !resumed? {
+            return Err(
+                format!("the terminal's foreground program {pid} ended while stopped").into(),
+            );
+        }
+        self.wait_for_queued(0, timeout)
+    }
+
     /// Type `bytes` as the user would.
     pub fn send(&mut self, bytes: &[u8]) -> R {
         let master = self.master.as_mut().ok_or("the terminal was hung up")?;
@@ -707,7 +730,12 @@ pub fn exit_within(Hoh(child): &mut Hoh, timeout: Duration) -> R<ExitStatus> {
 
 /// Wait until `hoh` is in `state` (`/proc/<pid>/stat`: `T` stopped).
 fn wait_for_state(Hoh(child): &Hoh, state: char, timeout: Duration) -> R {
-    let path = format!("/proc/{}/stat", child.id());
+    wait_for_pid_state(child.id(), state, timeout)
+}
+
+/// [`wait_for_state`] of process `pid`.
+fn wait_for_pid_state(pid: u32, state: char, timeout: Duration) -> R {
+    let path = format!("/proc/{pid}/stat");
     let end = Instant::now() + timeout;
     loop {
         let stat = std::fs::read_to_string(&path)?;
@@ -825,6 +853,34 @@ pub fn proc_state(pid: u32) -> R<Option<char>> {
     };
     Ok(hoh_agents::identity::after_command_name(&stat)
         .and_then(|rest| rest.trim_start().chars().next()))
+}
+
+/// The program in `pty`'s foreground, with its start time: the leader of the terminal's foreground process group,
+/// which leads its own session and which this test process started (its parent is this process), as `setsid --ctty`
+/// starts `hoh` here ([`spawn_in`], `World::spawn_pty`). Anything else in the foreground is an error, never signalled.
+pub fn foreground_child(pty: &Pty) -> R<(u32, String)> {
+    let pid = pty.foreground()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let fields: Vec<String> = hoh_agents::identity::after_command_name(&stat)
+        .ok_or("no command name in the foreground program's stat")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    // After the command name: state, ppid, pgrp, session, ...; the start time is the 20th.
+    let field = |i: usize| fields.get(i).map(String::as_str).unwrap_or("");
+    let me = std::process::id().to_string();
+    if field(1) != me || field(3) != pid.to_string() {
+        return Err(format!(
+            "the terminal's foreground program {pid} is not a session leader this test started (ppid {}, session {})",
+            field(1),
+            field(3)
+        )
+        .into());
+    }
+    let start = fields
+        .get(19)
+        .ok_or("no start time in the foreground program's stat")?;
+    Ok((pid, start.clone()))
 }
 
 /// Send `signal` to the process `child`.
@@ -1044,8 +1100,11 @@ pub fn focus_role_checked(
 }
 
 /// Send one scroll key (`key`) and wait for the rendered screen to change from `prev`, or—when
-/// clamped at the boundary—for the key to be read and a complete frame (`SHOW_CURSOR`) to settle
-/// unchanged. Returns `(screen, changed)`. Never breaks prematurely on a single fixed sleep.
+/// clamped at the boundary—for a complete frame (`SHOW_CURSOR`) after the key was read to settle
+/// unchanged for 150 ms. Returns `(screen, changed)`. The key is proven read by the foreground
+/// program ([`foreground_child`], stopped while it is typed, then seen gone from the input queue),
+/// and only a frame whose end arrives after that read point counts (T06S4-F8-L1). No such frame
+/// within `timeout` is an error, never "unchanged". Never breaks prematurely on a fixed sleep.
 pub fn scroll_step_checked(
     pty: &mut Pty,
     rows: u16,
@@ -1056,9 +1115,9 @@ pub fn scroll_step_checked(
     check: &impl Fn() -> R,
 ) -> R<(String, bool)> {
     check()?;
-    let from = pty.output().len();
-    pty.send(key)?;
     let end = Instant::now() + timeout;
+    pty.send_and_wait_until_read_by_foreground(key, timeout)?;
+    let read_at = pty.output().len();
     let mut frame_seen_at: Option<Instant> = None;
     loop {
         check()?;
@@ -1068,10 +1127,7 @@ pub fn scroll_step_checked(
             check()?;
             return Ok((screen, true));
         }
-        if frame_seen_at.is_none()
-            && pty.wait_for_queued(0, Duration::from_millis(1)).is_ok()
-            && find(&out, SHOW_CURSOR, from).is_some()
-        {
+        if frame_seen_at.is_none() && find(&out, SHOW_CURSOR, read_at).is_some() {
             frame_seen_at = Some(Instant::now());
         }
         if frame_seen_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
@@ -1079,7 +1135,10 @@ pub fn scroll_step_checked(
             return Ok((screen, false));
         }
         if Instant::now() > end {
-            return Ok((screen, false));
+            return Err(format!(
+                "scroll key {key:?}: no complete frame after it was read within {timeout:?}; screen:\n{screen}"
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
