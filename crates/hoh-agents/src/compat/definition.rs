@@ -118,8 +118,16 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../frame/reduce.rs") as &[u8],
     ),
     (
+        "crates/hoh-agents/src/frame/reduce/tests/reduce_c1.rs",
+        include_bytes!("../frame/reduce/tests/reduce_c1.rs") as &[u8],
+    ),
+    (
         "crates/hoh-agents/src/frame/tests/responsiveness.rs",
         include_bytes!("../frame/tests/responsiveness.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/frame/tests/toolstream_c1.rs",
+        include_bytes!("../frame/tests/toolstream_c1.rs") as &[u8],
     ),
     (
         "crates/hoh-agents/src/frame.rs",
