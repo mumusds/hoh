@@ -212,3 +212,33 @@ async fn test_027_06_reader_peak_stays_bounded_with_provenance() {
         reader.max_buffered()
     );
 }
+
+/// TSC1-R-101. `app_server::REDUCE` watches `commandExecution` only. A `fileChange` item that
+/// carries `aggregatedOutput` still reduces, and the member is not the watched candidate.
+/// Green while the kind filter is in place; dropping `watched.kind == kind` records the member.
+#[tokio::test]
+async fn test_027_06_file_change_aggregated_output_is_not_watched() {
+    let pad = "a".repeat(FRAME_LIMIT);
+    let frame = format!(
+        r#"{{"method":"item/completed","params":{{"item":{{"type":"fileChange","id":"i","aggregatedOutput":"{pad}","x_future":{{"n":7}}}},"threadId":"t","turnId":"u"}}}}"#
+    );
+    assert!(frame.len() > FRAME_LIMIT, "frame {}", frame.len());
+    let input = format!("{frame}\n");
+    let mut reader = FrameReader::new(input.as_bytes(), FRAME_LIMIT, READ_CHUNK)
+        .reducing(crate::codex::app_server::REDUCE);
+    let got = reader.next().await.expect("read").expect("a frame");
+    let Frame::Reduced { provenance, .. } = got else {
+        panic!(
+            "expected a reduced fileChange, got {:?}",
+            std::mem::discriminant(&got)
+        );
+    };
+    let prov = provenance.expect("provenance");
+    assert!(
+        prov.watched.is_none(),
+        "fileChange must not hit watched: reductions={} keys={:?}",
+        prov.reductions,
+        prov.watched_keys
+    );
+    assert_eq!(prov.watched_keys, [0, 0, 0]);
+}
