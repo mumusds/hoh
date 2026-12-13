@@ -741,6 +741,11 @@ def finish(evidence, probe):
     return collect.subrecord(evidence, 'scale', record, paths)
 
 
+def finish_backfill(evidence):
+    """S4-E2 red: as in S1, leave only the in-phase observation."""
+    return None
+
+
 def failed(evidence, exc):
     """A scale record that could not be written: the error kept beside it (the phase stays T03's, Q11)."""
     out = Path(evidence) / 'm4/scale'

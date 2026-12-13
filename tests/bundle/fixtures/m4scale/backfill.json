@@ -1,0 +1,199 @@
+{
+  "phase": {
+    "elapsed_seconds": 310.042,
+    "limit_seconds": 600
+  },
+  "control_runs": [
+    "cc147fd7-2fa7-4380-8a4a-31f34b9c9a99"
+  ],
+  "readback": {
+    "max_seq": 1000027,
+    "events_by_kind": {
+      "adapter.item": 936103,
+      "attempt.artifacts": 3001,
+      "attempt.moved": 9003,
+      "attempt.tracking": 3001,
+      "attempt.workspace_start": 3001,
+      "candidate.frozen": 1000,
+      "candidate.rejected": 1000,
+      "candidate_ready": 1000,
+      "decision.applied": 400,
+      "effect.committed": 3001,
+      "effect.observed": 3001,
+      "effect.started": 3001,
+      "handoff.delivered": 2000,
+      "issue.observation": 1000,
+      "issue.opened": 1000,
+      "iteration.completed": 1000,
+      "plan.imported": 100,
+      "progress.observed": 1000,
+      "question.answer_accepted": 1,
+      "question.answered": 1,
+      "question.asked": 1,
+      "readiness.passed": 100,
+      "repair.local": 1000,
+      "report.native_sessions": 2000,
+      "report.stale": 900,
+      "resource.pinned": 600,
+      "run.baseline": 100,
+      "run.blocked": 1,
+      "run.blocker_claimed": 1,
+      "run.blocker_released": 1,
+      "run.created": 100,
+      "run.result": 101,
+      "run.resumed": 1,
+      "runner.received": 3001,
+      "schedule.round": 3001,
+      "session.native": 3000,
+      "spec.changed": 101,
+      "spec_review.opened": 1,
+      "spec_review.reported": 1,
+      "supervisor.superseded": 1100,
+      "task.implemented": 3001,
+      "task.rework": 1000,
+      "team.configured": 1,
+      "team.session_bound": 300,
+      "verification.failures": 1000,
+      "verification.failures_consumed": 1000,
+      "verification.report": 2000,
+      "verification.result": 2000,
+      "verification.round_closed": 1000,
+      "verification.round_opened": 1000
+    },
+    "tasks_by_role_state": {
+      "developer/READY": 100,
+      "qa/ACCEPTED": 1000,
+      "reviewer/ACCEPTED": 1001
+    }
+  },
+  "clones": {
+    "backfill-normal": {
+      "clone": "backfill-normal",
+      "status": "PASS",
+      "reason": null,
+      "failures": [],
+      "resources_ended": true,
+      "t0_mono": 1182577.650448277,
+      "first_ready_s": 1.4341102030593902,
+      "index_ready_s": 66.74588804505765,
+      "stop": {
+        "mono": 1182647.849686532
+      },
+      "project_row": {
+        "integrity_s": 0.920074834022671
+      },
+      "invariants": {
+        "events_after_upgrade_by_kind": {
+          "cancel.workspace": 1,
+          "reconcile.completed": 1,
+          "reconcile.started": 1,
+          "resource.pinned": 6,
+          "run.cancel_requested": 1,
+          "run.cancelled": 1,
+          "run.created": 1,
+          "run.pause_requested": 1,
+          "run.paused": 1,
+          "run.result": 2,
+          "runner.diagnostic": 3001,
+          "spec.changed": 1,
+          "supervisor.superseded": 7,
+          "team.binding_blocked": 6
+        },
+        "control": {
+          "runs": [
+            "cc147fd7-2fa7-4380-8a4a-31f34b9c9a99"
+          ],
+          "events_by_kind": {
+            "cancel.workspace": 1,
+            "resource.pinned": 6,
+            "run.cancel_requested": 1,
+            "run.cancelled": 1,
+            "run.created": 1,
+            "run.pause_requested": 1,
+            "run.paused": 1,
+            "run.result": 2,
+            "spec.changed": 1,
+            "supervisor.superseded": 7,
+            "team.binding_blocked": 6
+          },
+          "rows": {
+            "runs": 1,
+            "tasks": 0,
+            "candidates": 0,
+            "independent_reports": 0,
+            "iterations": 0,
+            "commands": 3,
+            "outbox": 2,
+            "receipts": 0,
+            "events": 28
+          }
+        }
+      },
+      "index": {
+        "digest": "a14e32173394e5b095fb02521b746786673fbc8adc7b0bbaa4058591c8466239",
+        "complete": true,
+        "h": 1000027,
+        "tables": {
+          "ui_task_heads": {
+            "rows": 2101,
+            "sha256": "1c42ceadc057e7182732c8827cfa6cfb9a3a6a4f1106d96d38670ff82d37bb97"
+          }
+        }
+      }
+    },
+    "backfill-kill": {
+      "clone": "backfill-kill",
+      "status": "PASS",
+      "reason": null,
+      "failures": [],
+      "resources_ended": true,
+      "t0_mono": 1182730.510687111,
+      "first_ready_s": 1.3528039690572768,
+      "index_ready_s": 69.89868939993903,
+      "stop": {
+        "mono": 1182800.449675551
+      },
+      "project_row": {
+        "integrity_s": 0.9184095030650496
+      },
+      "invariants": {
+        "events_after_upgrade_by_kind": {
+          "reconcile.completed": 2,
+          "reconcile.started": 2,
+          "runner.diagnostic": 3001
+        }
+      },
+      "index": {
+        "digest": "a14e32173394e5b095fb02521b746786673fbc8adc7b0bbaa4058591c8466239",
+        "complete": true,
+        "h": 1000027,
+        "tables": {
+          "ui_task_heads": {
+            "rows": 2101,
+            "sha256": "1c42ceadc057e7182732c8827cfa6cfb9a3a6a4f1106d96d38670ff82d37bb97"
+          }
+        }
+      },
+      "trigger": {
+        "offset": 460,
+        "generation": 1,
+        "indexed_through": 389,
+        "target_watermark": 1000031
+      },
+      "checkpoint": {
+        "P_seen": 389,
+        "g_kill": 1,
+        "P_last": 389,
+        "g_r": 1,
+        "T_r": 389,
+        "h_r": 1000031,
+        "ready_r": false,
+        "unobserved": 0
+      },
+      "kill_mono": 1182731.881298836,
+      "kill_ready_s": 5.869467654963955,
+      "kill_reconcile_s": 5.905199337983504,
+      "index_ready_mono": 1182800.409376511
+    }
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "plans": {
+    "AttemptRun": [
+      0,
+      1
+    ],
+    "IterationRange": [
+      0
+    ],
+    "IterationRun": [
+      0
+    ],
+    "LegacyIterationRun": [
+      0
+    ],
+    "RunExists": [
+      "SCAN CONSTANT ROW",
+      "SCALAR SUBQUERY 1",
+      0
+    ],
+    "ServingGeneration": [
+      0
+    ],
+    "TailKind": [
+      0,
+      1
+    ],
+    "TailReconcile": [
+      0
+    ],
+    "TailResumed": [
+      0,
+      1
+    ],
+    "TimelineAttempt": [
+      0,
+      1,
+      2
+    ],
+    "TimelineIteration": [
+      0,
+      1,
+      2
+    ],
+    "TimelineRun": [
+      0,
+      1,
+      2
+    ],
+    "Watermark": [
+      "SCAN CONSTANT ROW",
+      "SCALAR SUBQUERY 1",
+      0
+    ]
+  },
+  "register_sha256": "07555650cc7610ed49bbc36015d3736bbf02dea5358d049ebb1ebb4cb3cac328",
+  "explain_sha256": "6584e98f94baa8ff964580121d432828bb77aff12b0dad1e1de118f14c801b08"
+}
