@@ -142,6 +142,12 @@ fn event(seq: i64, id: &str, state: &str) -> Value {
 fn check(app: &App, log: &[Fact], capacity: usize, context: &str) -> Result<(), String> {
     let (expected, dropped) = model(log, capacity);
     let store = &app.run.as_ref().unwrap().folded;
+    if store.input_counts().into_iter().any(|n| n > capacity) {
+        return Err(format!(
+            "{context}: excessive input owners {:?}",
+            store.input_counts()
+        ));
+    }
     if store.inputs != expected {
         let id = expected
             .keys()
@@ -303,6 +309,19 @@ fn sequence_run(
                 let fact = event(seq, &id, state);
                 app.event(&fact);
                 log.push(Fact::Event(fact));
+                // ADR-041 d27. Only the synthetic server retains the full log.
+                // Answer the same id-scoped request as the real asynchronous reader.
+                if let Some((_, missing, at)) = app.input_lookup() {
+                    assert_eq!((missing.as_str(), at), (id.as_str(), seq));
+                    let (all, _) = model_at(&log, usize::MAX, at);
+                    let v = &all[&missing];
+                    let mut answer = item(&missing, v.last_seq, v.path.last().unwrap());
+                    answer.role.clone_from(&v.role);
+                    answer.role_epoch = v.role_epoch;
+                    answer.boundary.clone_from(&v.boundary);
+                    answer.rejection_reason.clone_from(&v.reason);
+                    app.input_answer(&missing, at, &page(at, vec![answer]));
+                }
             }
             1 => {
                 // Continuation contains previously unseen old inputs and may force eviction.
@@ -481,6 +500,9 @@ fn s3_m4t02s3_203_evicted_input_later_delta_retains_received_base() {
     assert!(store.append_inputs_page(10, &page(10, vec![item("new-3", 4, "QUEUED")])));
     assert!(!store.inputs.contains_key("old"));
     store.absorb_all(&[event(11, "old", "DELIVERED")]);
+    assert!(store.needs_base("old"));
+    assert_eq!(store.inputs["old"].path, ["DELIVERED"]);
+    store.merge_input_page(11, &[item("old", 11, "DELIVERED")]);
     assert_eq!(store.inputs["old"].path, ["QUEUED", "DELIVERED"]);
     assert_eq!(store.inputs["old"].last_seq, 11);
     assert_eq!(store.inputs.len(), 3);

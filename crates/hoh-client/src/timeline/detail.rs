@@ -17,7 +17,7 @@
 use crate::client::{HostInfo, call, encode};
 use hoh_core::persistence::BlockDescriptor;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The Run whose detail sources one worker read fetches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,9 +25,22 @@ pub struct DetailQuery {
     pub run_id: String,
 }
 
-/// One Run's detail sources: getRun and every page of its evidence and issues.
+/// One Run's detail sources at the current frontier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Frontier {
+    evidence: Option<String>,
+    issues: Option<String>,
+}
+
+impl Frontier {
+    pub(crate) fn more(&self) -> bool {
+        self.evidence.is_some() || self.issues.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DetailSources {
+    pub(crate) frontier: Frontier,
     pub run: Value,
     pub evidence: Vec<Value>,
     pub issues: Vec<Value>,
@@ -36,10 +49,45 @@ pub struct DetailSources {
 /// Read `query`'s sources with GETs only (the T02 S4 worker calls this).
 pub fn load_detail(host: &HostInfo, query: &DetailQuery) -> Result<DetailSources, String> {
     let run = format!("/v1/runs/{}", encode(&query.run_id));
+    let snapshot = get_json(host, &run)?;
+    let mut page = detail_page(host, &query.run_id, None)?;
+    page.run = snapshot;
+    Ok(page)
+}
+
+pub(crate) fn detail_page(
+    host: &HostInfo,
+    id: &str,
+    frontier: Option<&Frontier>,
+) -> Result<DetailSources, String> {
+    let route = format!("/v1/runs/{}", encode(id));
+    let read =
+        |name: &str, previous: Option<&String>| -> Result<(Vec<Value>, Option<String>), String> {
+            if frontier.is_some() && previous.is_none() {
+                return Ok((Vec::new(), None));
+            }
+            let mut path = format!("{route}/{name}?limit=100");
+            if let Some(c) = previous {
+                path.push_str(&format!("&cursor={}", encode(c)));
+            }
+            let mut page = get_json(host, &path)?;
+            let next = page["next_cursor"].as_str().map(str::to_owned);
+            if previous.is_some() && previous == next.as_ref() {
+                return Err("detail cursor stalled".into());
+            }
+            let rows = page["items"].as_array_mut().ok_or("no detail items")?;
+            Ok((std::mem::take(rows), next))
+        };
+    let (evidence, e) = read("evidence", frontier.and_then(|f| f.evidence.as_ref()))?;
+    let (issues, i) = read("issues", frontier.and_then(|f| f.issues.as_ref()))?;
     Ok(DetailSources {
-        run: get_json(host, &run)?,
-        evidence: all_items(host, &format!("{run}/evidence?limit=100"))?,
-        issues: all_items(host, &format!("{run}/issues?limit=100"))?,
+        run: Value::Null,
+        evidence,
+        issues,
+        frontier: Frontier {
+            evidence: e,
+            issues: i,
+        },
     })
 }
 
@@ -55,23 +103,6 @@ fn get_json(host: &HostInfo, path: &str) -> Result<Value, String> {
         ));
     }
     Ok(body)
-}
-
-/// Every page of a Page route; a cursor already followed ends the pages.
-fn all_items(host: &HostInfo, first: &str) -> Result<Vec<Value>, String> {
-    let mut items = Vec::new();
-    let mut followed = BTreeSet::new();
-    let mut path = first.to_owned();
-    loop {
-        let page = get_json(host, &path)?;
-        items.extend(page["items"].as_array().cloned().unwrap_or_default());
-        match page["next_cursor"].as_str() {
-            Some(cursor) if followed.insert(cursor.to_owned()) => {
-                path = format!("{first}&cursor={}", encode(cursor));
-            }
-            _ => return Ok(items),
-        }
-    }
 }
 
 /// One committed event kept as a detail source.
@@ -97,6 +128,54 @@ impl Facts {
     /// candidate's freeze.
     pub fn record(&mut self, event: &Value) {
         let kind = event["kind"].as_str().unwrap_or_default();
+        if !matches!(
+            kind,
+            "candidate.frozen" | "issue.opened" | "decision.applied" | "decision.rejected"
+        ) {
+            return;
+        }
+        // Keep only the fields that feed the source lines. Account a fixed
+        // descriptor charge plus payload capacity, independent of open/closed.
+        let payload = Value::Object(
+            [
+                "spec_id",
+                "candidate_id",
+                "fingerprint",
+                "spec_sha256",
+                "git_tree",
+                "git_commit",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                event["payload"]
+                    .get(key)
+                    .map(|v| (key.to_owned(), v.clone()))
+            })
+            .collect(),
+        );
+        if self.count() >= 1000 {
+            let first = self
+                .issues
+                .iter()
+                .map(|(id, f)| (f.seq, 0, id))
+                .chain(self.decisions.iter().map(|(id, f)| (f.seq, 1, id)))
+                .min()
+                .map(|(s, k, id)| (s, k, id.clone()));
+            match first {
+                Some((seq, k, id))
+                    if self.frozen.first_key_value().is_none_or(|(s, _)| seq < *s) =>
+                {
+                    if k == 0 {
+                        self.issues.remove(&id);
+                    } else {
+                        self.decisions.remove(&id);
+                    }
+                }
+                _ => {
+                    self.frozen.pop_first();
+                }
+            }
+        }
         if kind == "candidate.frozen" {
             if let Some(seq) = event["seq"].as_i64() {
                 self.frozen.insert(
@@ -104,7 +183,7 @@ impl Facts {
                     Fact {
                         seq,
                         kind: kind.to_owned(),
-                        payload: event["payload"].clone(),
+                        payload,
                     },
                 );
             }
@@ -124,7 +203,7 @@ impl Facts {
                 Fact {
                     seq,
                     kind: kind.to_owned(),
-                    payload: event["payload"].clone(),
+                    payload,
                 },
             );
         }
@@ -230,6 +309,9 @@ fn evidence(run: &str, id: &str, sources: Option<&DetailSources>) -> DetailEntry
             source: route,
             extra: Vec::new(),
         },
+        None if sources.frontier.evidence.is_some() => {
+            DetailEntry::unresolved("evidence", id, format!("{route} 未载入"))
+        }
         None => DetailEntry::unresolved("evidence", id, format!("{route} 无该记录")),
     }
 }
@@ -318,6 +400,7 @@ fn issue(run: &str, id: &str, sources: Option<&DetailSources>, facts: &Facts) ->
     let state = match (sources, row) {
         (None, _) => "读取中".to_owned(),
         (Some(_), Some(row)) => text(&row["state"]).unwrap_or_else(|| "unknown".to_owned()),
+        (Some(source), None) if source.frontier.issues.is_some() => "未载入".to_owned(),
         (Some(_), None) => "无该行".to_owned(),
     };
     entry.extra.push(format!("  issues 接口 {state}"));
@@ -391,7 +474,6 @@ pub fn lines(entries: &[DetailEntry]) -> Vec<String> {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
 impl Facts {
     pub(crate) fn count(&self) -> usize {
         self.issues.len() + self.decisions.len() + self.frozen.len()

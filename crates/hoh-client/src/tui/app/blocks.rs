@@ -65,6 +65,20 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
             detail: "no events route to read the part again".to_owned(),
         })
     }
+    /// Materialize at most one page of a non-resident prefix.
+    fn earlier(
+        &self,
+        _run: Option<&str>,
+        _version: u64,
+        _id: &str,
+        _start: u64,
+        _end: u64,
+    ) -> Result<Vec<u8>, ReaderError> {
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "no earlier event source".into(),
+        })
+    }
     /// The current row of `task_id` in `GET /v1/runs/{run_id}/tasks` as its public JSON text (a copy of a task block,
     /// lead ruling Q8). A source without the tasks route answers it as a transport failure.
     fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
@@ -83,6 +97,16 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
 pub(crate) struct HostFetch(pub(crate) Arc<crate::connection::Connection>);
 
 impl SegmentFetch for HostFetch {
+    fn earlier(
+        &self,
+        run: Option<&str>,
+        version: u64,
+        id: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, ReaderError> {
+        earlier_bytes(&self.0.host(), run, version, id, start, end)
+    }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
         AtHost(self.0.host()).range(segment, start, end)
     }
@@ -106,6 +130,16 @@ impl SegmentFetch for HostFetch {
 struct AtHost(HostInfo);
 
 impl SegmentFetch for AtHost {
+    fn earlier(
+        &self,
+        run: Option<&str>,
+        version: u64,
+        id: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, ReaderError> {
+        earlier_bytes(&self.0, run, version, id, start, end)
+    }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
         get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
             .map_err(|failure| failure.reader())
@@ -130,6 +164,114 @@ impl SegmentFetch for AtHost {
             }),
         })
     }
+}
+
+/// The window can begin inside a streamed block. Instead of an array of all
+/// earlier part references, keep one exclusive byte frontier and the version
+/// whose committed events define it. Resolve only the requested page. A
+/// discontiguous or missing source is an error, never an empty successful page.
+fn earlier_bytes(
+    host: &HostInfo,
+    run: Option<&str>,
+    version: u64,
+    id: &str,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, ReaderError> {
+    use crate::client::{call, encode};
+    let bad = |reason: &str| ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail: format!("{id}: {reason}"),
+    };
+    let route = run.map_or_else(
+        || "/v1/project/events".to_owned(),
+        |run| format!("/v1/runs/{}/events", encode(run)),
+    );
+    let mut before = version.saturating_add(1);
+    let mut bytes = vec![0; usize::try_from(end - start).map_err(|_| bad("part length"))?];
+    let mut needed = end;
+    while needed > start {
+        let path = format!(
+            "{route}?limit=100&order=desc&before_seq={before}&watermark={version}&kinds=public.message,public.tool_started,public.tool_completed"
+        );
+        let reply =
+            call(host, "GET", &path, None).map_err(|e| crate::artifact::fail_io(e).reader())?;
+        if reply.status != 200 {
+            return Err(crate::artifact::failure_status(reply.status, &reply.body, false).reader());
+        }
+        let page = reply.json();
+        if page["watermark"] != version {
+            return Err(bad("wrong page watermark"));
+        }
+        let items = page["items"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| bad("missing earlier part"))?;
+        for event in items {
+            let seq = event["seq"]
+                .as_u64()
+                .filter(|s| *s < before)
+                .ok_or_else(|| bad("non-progressing event page"))?;
+            before = seq;
+            let payload = &event["payload"];
+            if payload["block_id"] != id || event["run_id"].as_str() != run {
+                continue;
+            }
+            let offset = payload["first_offset"].as_u64().unwrap_or(0);
+            if offset >= needed {
+                continue;
+            }
+            let lo = offset.max(start);
+            let target = &mut bytes[(lo - start) as usize..(needed - start) as usize];
+            if let Some(text) = payload["text"].as_str() {
+                let range = (lo - offset) as usize..(needed - offset) as usize;
+                let slice = text
+                    .as_bytes()
+                    .get(range)
+                    .ok_or_else(|| bad("inline gap"))?;
+                target.copy_from_slice(slice);
+            } else {
+                let mut at = offset;
+                for r in payload["refs"]
+                    .as_array()
+                    .ok_or_else(|| bad("no segment references"))?
+                {
+                    let len = r["bytes"]
+                        .as_u64()
+                        .ok_or_else(|| bad("no segment length"))?;
+                    let last = at
+                        .checked_add(len)
+                        .ok_or_else(|| bad("segment length overflow"))?;
+                    let (a, b) = (at.max(lo), last.min(needed));
+                    if a < b {
+                        if r["mime"].as_str().is_some_and(|m| !m.starts_with("text/")) {
+                            return Err(ReaderError {
+                                kind: ReaderErrorKind::NotText,
+                                detail: id.to_owned(),
+                            });
+                        }
+                        let object = r["artifact_id"].as_str().ok_or_else(|| bad("no object"))?;
+                        let sha = r["sha256"].as_str().ok_or_else(|| bad("no sha"))?;
+                        let data = get_range(host, object, sha, a - at, b - at - 1)
+                            .map_err(|e| e.reader())?;
+                        if data.len() as u64 != b - a {
+                            return Err(bad("short segment"));
+                        }
+                        target[(a - lo) as usize..(b - lo) as usize].copy_from_slice(&data);
+                    }
+                    at = last;
+                }
+                if at < needed {
+                    return Err(bad("segment gap"));
+                }
+            }
+            needed = lo;
+            if needed == start {
+                break;
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// The line under a block whose read met a 403 or was stopped by the stale connection (M4-T05 S5a-2, lead ruling Q2):
@@ -188,7 +330,15 @@ pub(crate) struct InlineRef {
 /// [`Piece::Text`] is a resolution's answer (a task row), taken into the reader's cache when it is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Piece {
-    Text { offset: u64, text: String },
+    Earlier {
+        run: Option<String>,
+        version: u64,
+        end: u64,
+    },
+    Text {
+        offset: u64,
+        text: String,
+    },
     Inline(InlineRef),
     Segment(BodySegment),
 }
@@ -196,6 +346,7 @@ pub(crate) enum Piece {
 impl Piece {
     fn offset(&self) -> u64 {
         match self {
+            Piece::Earlier { .. } => 0,
             Piece::Text { offset, .. } => *offset,
             Piece::Inline(inline) => inline.offset,
             Piece::Segment(segment) => segment.first_offset,
@@ -204,6 +355,7 @@ impl Piece {
 
     fn len(&self) -> u64 {
         match self {
+            Piece::Earlier { end, .. } => *end,
             Piece::Text { text, .. } => text.len() as u64,
             Piece::Inline(inline) => inline.len,
             Piece::Segment(segment) => segment.len,
@@ -588,6 +740,9 @@ fn read_page(fetch: &dyn SegmentFetch, job: &PageJob) -> Result<Vec<u8>, ReaderE
                 })
         };
         match piece {
+            Piece::Earlier { run, version, .. } => {
+                out.extend(fetch.earlier(run.as_deref(), *version, &job.block_id, lo, hi)?)
+            }
             Piece::Text { text, .. } => out.extend(cut(text.as_bytes())?),
             Piece::Inline(inline) => match job.slices.get(&inline.offset) {
                 Some(slice) => out.extend_from_slice(slice),
@@ -805,7 +960,7 @@ impl Job {
                 .iter()
                 .map(|p| match p {
                     Piece::Text { text, .. } => text.len(),
-                    Piece::Inline(_) | Piece::Segment(_) => 0,
+                    Piece::Earlier { .. } | Piece::Inline(_) | Piece::Segment(_) => 0,
                 })
                 .sum(),
         }
@@ -1318,7 +1473,7 @@ impl Blocks {
     fn trim(&mut self) {
         self.list.trim();
         self.after_list();
-        if self.list.body_bytes() <= MAX_CACHED_BODY_BYTES {
+        if self.list.body_bytes() <= self.list.allowance() {
             return;
         }
         let Some(id) = self.anchor().map(|a| a.block_id.clone()) else {
@@ -1327,7 +1482,7 @@ impl Blocks {
         if matches!(self.list.body_load(&id), Some(BodyLoad::Loading { .. })) {
             return;
         }
-        while self.list.body_bytes() > MAX_CACHED_BODY_BYTES {
+        while self.list.body_bytes() > self.list.allowance() {
             let reader = self.list.reader_mut();
             let Some((_, texts)) = reader.cached.get_mut(&id) else {
                 break;
@@ -1339,6 +1494,91 @@ impl Blocks {
             self.retain(&id);
         }
         self.restore_task(&id);
+    }
+
+    pub(super) fn set_external(&mut self, bytes: usize) {
+        self.list.set_external(bytes);
+        if self.list.body_bytes() > self.list.allowance() {
+            self.trim();
+        }
+    }
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.list.body_bytes()
+    }
+    pub(super) fn part_count(&self) -> usize {
+        self.facts.values().map(|f| f.pieces.len()).sum()
+    }
+    // A stream can occupy the entire reference budget before the next
+    // descriptor arrives. Replace a different stream's references with
+    // its exact E frontier. A loaded page is independent of these refs.
+    fn part_allowance(&mut self) -> usize {
+        let space = crate::block_action::MAX_CACHED_DESCRIPTORS.saturating_sub(self.part_count());
+        if space != 0 {
+            return space;
+        }
+        let victim = self
+            .facts
+            .iter()
+            .filter(|(_, f)| {
+                matches!(f.kind, BlockKind::Message | BlockKind::Tool) && f.pieces.len() > 1
+            })
+            .max_by_key(|(_, f)| f.pieces.len())
+            .map(|(id, _)| id.clone());
+        if let Some(id) = victim
+            && let Some(fact) = self.facts.get_mut(&id)
+        {
+            let free = fact.pieces.len() - 1;
+            let end = fact.body_len();
+            let run = match fact.pieces.first_key_value().map(|(_, p)| p) {
+                Some(Piece::Earlier { run, .. }) => run.clone(),
+                Some(Piece::Inline(InlineRef {
+                    source: Source::Part { run_id, .. },
+                    ..
+                })) => run_id.clone(),
+                _ => fact.run_id.clone(),
+            };
+            fact.pieces.clear();
+            fact.pieces.insert(
+                0,
+                Piece::Earlier {
+                    run,
+                    version: fact.seq,
+                    end,
+                },
+            );
+            let reader = self.list.reader_mut();
+            reader.cached.remove(&id);
+            reader.bodies.remove(&id);
+            self.retain(&id);
+            return free;
+        }
+        // One reference per descriptor. Upsert retires a descriptor.
+        1
+    }
+
+    pub(super) fn version(&self, id: &str) -> Option<u64> {
+        self.facts.get(id).map(|f| f.seq)
+    }
+    pub(super) fn restore(&mut self, anchor: &Anchor, expanded: bool) {
+        self.select(&anchor.block_id);
+        if expanded {
+            self.open();
+        }
+        self.act(BlockAction::SetGraphemeOffset(anchor.grapheme_offset));
+    }
+    pub(super) fn forget_event(&mut self, seq: i64) {
+        let ids = self
+            .facts
+            .iter()
+            .filter(|(id, f)| {
+                f.seq == seq as u64 && self.anchor().is_none_or(|a| a.block_id != **id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.list.drop_descriptor(&id);
+        }
+        self.forget_dropped();
     }
 
     pub(crate) fn knows(&self, block_id: &str) -> bool {
@@ -1397,7 +1637,7 @@ impl Blocks {
             pieces
                 .map(|p| match p {
                     Piece::Text { text, .. } => text.len(),
-                    Piece::Inline(_) | Piece::Segment(_) => 0,
+                    Piece::Earlier { .. } | Piece::Inline(_) | Piece::Segment(_) => 0,
                 })
                 .sum()
         };
@@ -1440,6 +1680,14 @@ impl Blocks {
     #[cfg(test)]
     pub(crate) fn copy_records(&self) -> usize {
         self.copies.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefix_for_test(&self, id: &str) -> Option<(Option<String>, u64, u64)> {
+        match self.facts.get(id)?.pieces.get(&0)? {
+            Piece::Earlier { run, version, end } => Some((run.clone(), *version, *end)),
+            _ => None,
+        }
     }
 
     /// The offsets of `block_id`'s pieces (tests).
@@ -1617,10 +1865,23 @@ impl Blocks {
         if fact.run_id.is_none() {
             fact.run_id = run_id;
         }
+        let free = self.part_allowance();
         let reader = self.list.reader_mut();
         match block_kind {
             BlockKind::Message | BlockKind::Tool => {
                 let first = payload["first_offset"].as_u64().unwrap_or(0);
+                // If the first resident event begins inside the block its earlier
+                // bytes are still on the host, reachable by version and block id.
+                if first > 0 && fact.pieces.is_empty() {
+                    fact.pieces.insert(
+                        0,
+                        Piece::Earlier {
+                            run: own_run.clone(),
+                            version: seq_u,
+                            end: first,
+                        },
+                    );
+                }
                 if let Some(text) = payload["text"].as_str() {
                     fact.pieces.insert(
                         first,
@@ -1629,12 +1890,16 @@ impl Blocks {
                             len: text.len() as u64,
                             sha256: sha256_hex(text),
                             source: Source::Part {
-                                run_id: own_run,
+                                run_id: own_run.clone(),
                                 seq: seq_u,
                             },
                         }),
                     );
-                    reader.cache(&block_id, seq_u, first, text.to_owned());
+                    // A project-only inline shown inside a Run keeps a
+                    // project locator, never a duplicate in that Run's cache.
+                    if own_run.is_some() || route_run.is_none() {
+                        reader.cache(&block_id, seq_u, first, text.to_owned());
+                    }
                 } else if let Some(refs) = payload["refs"].as_array() {
                     let mut offset = first;
                     for r in refs {
@@ -1677,6 +1942,30 @@ impl Blocks {
                         }
                         offset = offset.saturating_add(bytes);
                     }
+                }
+                if fact.pieces.len() > free {
+                    // Replace the oldest references with one byte frontier. No
+                    // cached pieces may outlive the corresponding reference.
+                    let end = fact
+                        .pieces
+                        .keys()
+                        .rev()
+                        .nth(free.saturating_sub(2))
+                        .copied()
+                        .filter(|_| free > 1)
+                        .unwrap_or_else(|| fact.body_len());
+                    fact.pieces.retain(|offset, _| *offset >= end);
+                    if let Some((_, cached)) = reader.cached.get_mut(&block_id) {
+                        cached.retain(|offset, _| *offset >= end);
+                    }
+                    fact.pieces.insert(
+                        0,
+                        Piece::Earlier {
+                            run: own_run,
+                            version: seq_u,
+                            end,
+                        },
+                    );
                 }
             }
             BlockKind::Evidence => {
@@ -1794,7 +2083,7 @@ impl Blocks {
                     body.get(from..to)
                         .map(|text| (inline.offset, text.to_owned()))
                 }
-                Piece::Text { .. } | Piece::Segment(_) => None,
+                Piece::Earlier { .. } | Piece::Text { .. } | Piece::Segment(_) => None,
             })
             .collect();
         let seq = fact.seq;
@@ -3010,6 +3299,18 @@ fn copy_pieces(
     let mut i = 0;
     while let Some(piece) = pieces.get(i) {
         match piece {
+            Piece::Earlier { run, version, end } => {
+                let mut start = 0u64;
+                while start < *end {
+                    let stop = (*end).min(start.saturating_add(MAX_PAGE_BYTES as u64));
+                    let bytes = fetch
+                        .earlier(run.as_deref(), *version, block_id, start, stop)
+                        .map_err(fail)?;
+                    emit(&bytes)?;
+                    start = stop;
+                }
+                i += 1;
+            }
             Piece::Text { text, .. } => {
                 for chunk in text.as_bytes().chunks(MAX_PAGE_BYTES) {
                     emit(chunk)?;

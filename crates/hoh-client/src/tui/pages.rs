@@ -54,9 +54,36 @@ pub(super) struct Reads {
     input: Option<Pending<InputsPage>>,
     input_query: Option<(InputsPageRequest, bool)>,
     runs: Option<Pending<RunsPage>>,
+    lookup: Option<Pending<InputsPage>>,
+    input_id: Option<(String, String, i64)>,
+    history: Option<Pending<Value>>,
+    edge: Option<super::app::transcript::HistoryRead>,
+    anchor: Option<Pending<Value>>,
+    bookmark: Option<super::app::transcript::Bookmark>,
+    retry: Option<std::time::Instant>,
+    detail: Option<Pending<crate::timeline::detail::DetailSources>>,
+    detail_query: Option<(String, String, crate::timeline::detail::Frontier)>,
+    focus: Option<Pending<crate::focus::FocusView>>,
+    focus_query: Option<(crate::focus::FocusQuery, Option<crate::focus::Seek>)>,
 }
 
 impl Reads {
+    pub(super) fn focus(
+        &mut self,
+        connection: &Arc<Connection>,
+        query: crate::focus::FocusQuery,
+        seek: Option<crate::focus::Seek>,
+    ) {
+        self.focus_query = Some((query.clone(), seek.clone()));
+        self.focus = Some(Pending::start(connection, move |host| {
+            crate::focus::focus_page(host, &query, seek.as_ref()).map_err(|e| Failure {
+                status: e.status,
+                snapshot_watermark: e.snapshot_watermark,
+                ..Failure::unreachable(e.to_string())
+            })
+        }));
+    }
+
     pub(super) fn refresh(&mut self, connection: &Arc<Connection>, id: &str) {
         let id = id.to_owned();
         self.snapshot = Some(Pending::start(connection, move |host| {
@@ -91,7 +118,37 @@ impl Reads {
 }
 
 pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
-    let mut dirty = false;
+    let mut dirty = poll_workspace(app, conn);
+    if app.pages.detail.is_none()
+        && let Some((id, run, edge)) = app.detail_next()
+    {
+        app.pages.detail_query = Some((id, run.clone(), edge.clone()));
+        app.pages.detail = Some(Pending::start(&conn.connection, move |host| {
+            crate::timeline::detail::detail_page(host, &run, Some(&edge))
+                .map_err(Failure::unreachable)
+        }));
+    }
+    if let Some(result) = Pending::poll(&mut app.pages.detail, conn)
+        && let Some((id, run, edge)) = app.pages.detail_query.take()
+    {
+        dirty = true;
+        app.detail_arrived(&id, &run, &edge, result.map_err(|e| e.message));
+    }
+    if let Some(result) = Pending::poll(&mut app.pages.focus, conn)
+        && let Some((query, seek)) = app.pages.focus_query.take()
+    {
+        dirty = true;
+        match result {
+            Err(e) if e.status == Some(410) => {
+                failed(app, conn, &query.run_id, e);
+                app.read_focus_again();
+            }
+            Err(e) if seek.is_some() || e.status == Some(503) => {
+                failed(app, conn, &query.run_id, e)
+            }
+            other => app.accept_focus_page(&query, seek.as_ref(), other.map_err(|e| e.message)),
+        }
+    }
     if std::mem::take(&mut app.more_runs)
         && app.pages.runs.is_none()
         && let Some(cursor) = app.runs_cursor()
@@ -154,10 +211,137 @@ pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
     dirty
 }
 
+fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
+    if conn.connection.refused().is_some() {
+        return false;
+    }
+    let retry = app
+        .pages
+        .retry
+        .is_none_or(|when| std::time::Instant::now() >= when);
+    let mut dirty = false;
+    if app.pages.history.is_none()
+        && let Some(query) = app.history_query()
+    {
+        app.pages.edge = Some(query.clone());
+        app.pages.history = Some(Pending::start(&conn.connection, move |host| {
+            crate::debug_hold::at("tx-older");
+            let side = if query.older {
+                "order=desc&before_seq"
+            } else {
+                "order=asc&after_seq"
+            };
+            let doc = super::feed::event_page(
+                host,
+                &query.run,
+                query.h,
+                &format!("limit={}&{side}={}", query.limit, query.boundary),
+            )?;
+            let mut prev = query.boundary;
+            let rows = doc["items"]
+                .as_array()
+                .ok_or_else(|| Failure::unreachable("no history"))?;
+            if rows.len() > query.limit
+                || rows.iter().any(|event| {
+                    let seq = event["seq"].as_i64().unwrap_or_default();
+                    let invalid = if query.older {
+                        seq >= prev
+                    } else {
+                        seq <= prev
+                    };
+                    prev = seq;
+                    invalid
+                })
+            {
+                return Err(Failure::unreachable("nonprogressing history page"));
+            }
+            Ok(doc)
+        }));
+    }
+    if let Some(result) = Pending::poll(&mut app.pages.history, conn)
+        && let Some(query) = app.pages.edge.take()
+        && app.attached_run_id() == Some(query.run.as_str())
+    {
+        dirty = true;
+        match result {
+            Ok(doc) => app.install_history(doc, &query),
+            Err(e) => failed(app, conn, &query.run, e),
+        }
+    }
+    if app.pages.lookup.is_none()
+        && retry
+        && let Some((run, id, h)) = app.input_lookup()
+    {
+        app.pages.input_id = Some((run.clone(), id.clone(), h));
+        app.pages.lookup = Some(Pending::start(&conn.connection, move |host| {
+            client::input_states(host, &run, Some(h), 1, None, Some(&id))
+        }));
+    }
+    if let Some(result) = Pending::poll(&mut app.pages.lookup, conn)
+        && let Some((run, id, h)) = app.pages.input_id.take()
+        && app.attached_run_id() == Some(&run)
+    {
+        dirty = true;
+        match result {
+            Ok(page) if app.input_answer(&id, h, &page) => {}
+            Ok(_) => failed(
+                app,
+                conn,
+                &run,
+                Failure::unreachable("input state unavailable"),
+            ),
+            Err(e) => failed(app, conn, &run, e),
+        }
+    }
+    if app.pages.anchor.is_none()
+        && let Some(bookmark) = app.take_anchor()
+    {
+        let seq = bookmark.version;
+        let run = bookmark.run.clone();
+        app.pages.bookmark = Some(bookmark);
+        app.pages.anchor = Some(Pending::start(&conn.connection, move |host| {
+            let mut found = Value::Null;
+            client::exact_events(
+                host,
+                Some(&run),
+                &[seq],
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                &mut |e| {
+                    found = e.clone();
+                    Ok(())
+                },
+            )
+            .map_err(|e| Failure::unreachable(e.detail))?;
+            Ok(found)
+        }));
+    }
+    if let Some(result) = Pending::poll(&mut app.pages.anchor, conn)
+        && let Some(bookmark) = app.pages.bookmark.take()
+        && app.attached_run_id() == Some(&bookmark.run)
+    {
+        dirty = true;
+        match result {
+            Ok(ev) => app.restore_anchor(&bookmark, Some(&ev)),
+            Err(e) => failed(app, conn, &bookmark.run, e),
+        }
+    }
+    dirty
+}
+
+fn failed(app: &mut App, conn: &Conn, id: &str, e: Failure) {
+    app.pages.retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    if e.status == Some(410) || e.code == "CURSOR_EXPIRED" {
+        app.note_expired_snapshot(e.snapshot_watermark);
+        app.pages.refresh(&conn.connection, id);
+    } else {
+        app.say(format!("暂不可用：{}", e.message));
+    }
+}
+
 #[cfg(test)]
 pub(super) fn drain(app: &mut App, conn: &Conn) {
     let start = std::time::Instant::now();
-    while app.pages.input.is_some() || app.pages.snapshot.is_some() {
+    while app.pages.input.is_some() || app.pages.snapshot.is_some() || app.pages.focus.is_some() {
         poll(app, conn);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         std::thread::yield_now();

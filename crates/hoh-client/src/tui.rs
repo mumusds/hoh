@@ -2199,8 +2199,10 @@ fn block_fetch(conn: &Conn) -> app::blocks::HostFetch {
 }
 
 fn load_focus_view(app: &mut App, conn: &Conn, query: &crate::focus::FocusQuery) {
-    let view = crate::focus::load_focus(&conn.host(), query).map_err(|err| err.to_string());
-    app.apply_focus_view(query, view);
+    let seek = app.focus_seek.take();
+    app.pages.focus(&conn.connection, query.clone(), seek);
+    #[cfg(test)]
+    pages::drain(app, conn);
 }
 
 /// The first page of a drawer's read-only route (`GET /v1/runs/{run_id}/{tasks|issues|evidence}`,

@@ -439,6 +439,7 @@ impl Entry {
 pub struct BlockList<R> {
     state: BlockState,
     reader: R,
+    external: usize,
     entries: BTreeMap<String, Entry>,
     viewport: BTreeSet<String>,
     in_flight: Vec<PageRequest>,
@@ -459,6 +460,7 @@ impl<R: PageReader> BlockList<R> {
         Self {
             state: BlockState::new(),
             reader,
+            external: 0,
             entries: BTreeMap::new(),
             viewport: BTreeSet::new(),
             in_flight: Vec::new(),
@@ -490,6 +492,14 @@ impl<R: PageReader> BlockList<R> {
     /// [`MAX_CACHED_BODY_BYTES`] once [`BlockList::trim`] ran and the anchor's retained bytes fit.
     pub fn body_bytes(&self) -> usize {
         self.entries.values().map(Entry::held).sum()
+    }
+
+    /// Capacity already reserved by the transcript sharing this list's budget.
+    pub(crate) fn set_external(&mut self, bytes: usize) {
+        self.external = bytes;
+    }
+    pub(crate) fn allowance(&self) -> usize {
+        MAX_CACHED_BODY_BYTES.saturating_sub(self.external)
     }
 
     /// Bytes reserved by the loads in progress (tests).
@@ -535,7 +545,7 @@ impl<R: PageReader> BlockList<R> {
     /// descriptors stay; [`BlockList::take_released`] names them. The anchor's bytes are the
     /// caller's to drop last.
     pub fn trim(&mut self) {
-        while self.body_bytes() > MAX_CACHED_BODY_BYTES {
+        while self.body_bytes() > self.allowance() {
             let positions = self.positions();
             let reference = self.reference(&positions);
             let Some(victim) = self
@@ -929,7 +939,7 @@ impl<R: PageReader> BlockList<R> {
             .map(|(_, id)| id.clone())
     }
 
-    fn drop_descriptor(&mut self, block_id: &str) {
+    pub(crate) fn drop_descriptor(&mut self, block_id: &str) {
         self.state
             .apply(BlockAction::EvictDescriptor(block_id.to_owned()));
         if self.state.descriptor(block_id).is_none() {
@@ -950,7 +960,7 @@ impl<R: PageReader> BlockList<R> {
         needed: usize,
         own: bool,
     ) -> Result<Vec<String>, Refusal> {
-        let free = MAX_CACHED_BODY_BYTES.saturating_sub(self.body_bytes());
+        let free = self.allowance().saturating_sub(self.body_bytes());
         if needed <= free {
             return Ok(Vec::new());
         }

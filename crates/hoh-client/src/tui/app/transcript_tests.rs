@@ -25,6 +25,8 @@ fn window(h: i64, events: Vec<Value>) -> feed::Window {
     feed::Window {
         events,
         mode: None,
+        bindings: Vec::new(),
+        older: false,
         inputs: None,
         snapshot: json!({"run_id":"R","state":"RUNNING","watermark":h,"projection":{"mode":"AUTO","ui":{}}}),
     }
@@ -34,7 +36,9 @@ fn window(h: i64, events: Vec<Value>) -> feed::Window {
 fn t10tx_resident_bytes_include_rows_folds_and_transient_replacement() -> R {
     let (_dir, mut app) = app()?;
     for seq in 1..=1150 {
-        let event = if seq % 11 == 0 {
+        let event = if seq == 1090 {
+            json!({"seq":seq,"run_id":"R","project_id":"P","kind":"future.oversize","payload":{"summary":"z".repeat(2 * 1024 * 1024)}})
+        } else if seq % 11 == 0 {
             json!({"seq":seq,"run_id":"R","project_id":"P","kind":"future.opaque","payload":{"summary":"字".repeat(16000)}})
         } else {
             message(seq, &"a".repeat(16384))
@@ -62,6 +66,15 @@ fn t10tx_resident_bytes_include_rows_folds_and_transient_replacement() -> R {
             run.folded.seqs.contains_key(&seq),
             "unknown or current event was skipped"
         );
+        if seq == 1090 {
+            assert!(run.folded.seqs[&seq].text.len() == 2 * 1024 * 1024);
+            assert!(
+                app.notices()
+                    .iter()
+                    .any(|row| row.contains("UI_UNKNOWN_EVENT")
+                        && row.ends_with(&"z".repeat(2 * 1024 * 1024)))
+            );
+        }
         let (descriptors, bodies, metadata, parts) = app.transcript_high_water();
         assert!(
             descriptors <= 1000
@@ -154,6 +167,16 @@ fn t10tx_one_block_many_parts_has_bounded_reference_state() -> R {
             }
         }
         assert!(app.blocks.knows("stream"));
+        // A second block cannot allocate its first reference on top of the
+        // first block's entire budget.
+        for seq in 2302..=2306 {
+            app.event(&message(seq, "new"));
+            assert!(
+                app.blocks.part_count() <= 1000,
+                "references across blocks at {seq}"
+            );
+            assert!(app.blocks.knows(&format!("b{seq}")));
+        }
     }
     Ok(())
 }
@@ -253,6 +276,11 @@ fn t10tx_evicted_anchor_refetches_original_identity_and_version() -> R {
     assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
     assert_eq!(app.editor_text(), "草稿");
     assert!(screen(&app, 120, 30).join("\n").contains("a界"));
+    app.event(&message(2020, "live-after-jump"));
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+    let shown = screen(&app, 120, 30).join("\n");
+    assert!(shown.contains("a界") && shown.contains("live-after-jump"));
+    assert_eq!(app.editor_text(), "草稿");
     Ok(())
 }
 
@@ -284,6 +312,12 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window() ->
                     json!({"seq":1,"run_id":"R","kind":"attempt.created","payload":{"attempt_id":"old","session_id":"same","state":"PREPARED"}}),
                 ]
             } else if path.contains("/timeline?") {
+                assert!(
+                    path.contains("attempt_id=live")
+                        && path.contains("order=desc")
+                        && path.contains("limit=1"),
+                    "{path}"
+                );
                 vec![
                     json!({"seq":3,"event_id":"E3","kind":"attempt.created","level":"agent","role":"developer","role_epoch":1,
                     "session_id":"same","attempt_id":"live","run_id":"R","block_id":"b3","summary":"live","refs":[]}),
@@ -316,6 +350,20 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window() ->
     let query = app.focus_query().ok_or("focus query")?;
     assert_eq!(query.attempt_id.as_deref(), Some("live"));
     assert!(app.run.as_ref().expect("attached").attempts.len() <= 1000);
+    // Simulate a lifecycle fact not yet backed by an exact identity in T.
+    // Even with an older attempt known for this same session, do not mix it in.
+    app.run.as_mut().expect("attached").attempts.clear();
+    app.event(&json!({"run_id":"R","seq":5000,"kind":"attempt.ended",
+        "payload":{"attempt_id":"old","session_id":"same","role":"developer","role_epoch":1}}));
+    let member = app.members().into_iter().next().ok_or("member")?;
+    app.pin_focus(member);
+    assert!(app.focus_query().is_none());
+    app.view = View::Focus;
+    assert!(
+        app.focus_rows()
+            .iter()
+            .any(|(line, _)| line.contains("未解析"))
+    );
     Ok(())
 }
 
@@ -325,6 +373,7 @@ fn t10tx_input_reactivation_fetches_its_own_covered_base() -> R {
     for capacity in [3, 7, 17, 1000] {
         let (_dir, mut app) = app()?;
         let peer = Peer::new()?;
+        app.install_window(window(1100, Vec::new()));
         let item = |id: &str, n: i64| -> InputStateItem {
             serde_json::from_value(json!({
                 "input_id":id,"accept_seq":n,"last_seq":n,"kind":"REPLY","state":"QUEUED","role":"qa",
@@ -413,6 +462,7 @@ fn t10tx_input_reactivation_fetches_its_own_covered_base() -> R {
 
 #[test]
 fn t10tx_workspace_focus_timeline_page_without_hidden_archives() -> R {
+    check_sparse_focus_frontier()?;
     use crate::{
         focus::{FocusQuery, load_focus},
         timeline::{
@@ -488,5 +538,114 @@ fn t10tx_workspace_focus_timeline_page_without_hidden_archives() -> R {
             }
         }
     }
+    Ok(())
+}
+
+/// AC-064-01 permits empty pages when the Timeline index scan window is
+/// exhausted. H and the cursor's *original* filter must survive such a page.
+fn check_sparse_focus_frontier() -> R {
+    use crate::focus::{FocusQuery, focus_page};
+    let peer = Peer::new()?;
+    let host = peer.conn.host();
+    let work = std::thread::spawn(move || -> Result<(), String> {
+        let q = FocusQuery::for_attempt("R", "developer", 1, "A", None);
+        let mut slice = focus_page(&host, &q, None).map_err(|e| e.to_string())?;
+        assert_eq!(slice.blocks[0].seq, 6200);
+        for older in [true, true, false] {
+            let edge = slice.seek(older).ok_or("lost the sparse frontier")?;
+            slice = focus_page(&host, &q, Some(&edge)).map_err(|e| e.to_string())?;
+            assert_eq!(slice.watermark, 6200);
+        }
+        assert_eq!(slice.blocks[0].seq, 6200);
+        Ok(())
+    });
+    for (step, (seq, cursor)) in [(6200, Some("c1")), (0, Some("c2")), (3, None), (6200, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut socket, path) = peer.accept()?;
+        assert!(path.contains("attempt_id=A") && path.contains("role_epoch=1"));
+        if step > 0 {
+            assert!(path.contains("watermark=6200"), "{path}");
+        }
+        if step == 3 {
+            assert!(
+                path.contains("order=asc")
+                    && path.contains("after_seq=3")
+                    && !path.contains("cursor="),
+                "{path}"
+            );
+        } else {
+            assert!(
+                path.contains("order=desc") && !path.contains("before_seq="),
+                "{path}"
+            );
+            if step > 0 {
+                assert!(path.ends_with(&format!("cursor=c{step}")), "{path}");
+            }
+        }
+        let mut rows = Vec::new();
+        if seq != 0 {
+            rows.push(json!({"seq":seq,"event_id":format!("e-{seq}"),"kind":"public.message","level":"agent","role":"developer",
+                "role_epoch":1,"attempt_id":"A","run_id":"R","block_id":format!("b-{seq}"),"summary":"visible","refs":[]}));
+        }
+        reply(
+            &mut socket,
+            200,
+            json!({"watermark":6200,"items":rows,"next_cursor":cursor}),
+        )?;
+    }
+    work.join().map_err(|_| "focus worker failed")??;
+    Ok(())
+}
+
+#[test]
+fn t10tx_prepending_wrapped_history_does_not_skip_a_screen_row() -> R {
+    use crate::tui::tests::key;
+    let (_dir, mut app) = app()?;
+    let mut w = window(
+        120,
+        (61..=120)
+            .map(|seq| message(seq, &format!("keep-{seq}")))
+            .collect(),
+    );
+    w.older = true;
+    app.install_window(w);
+    let visible = |app: &App| {
+        screen(app, 80, 24)
+            .into_iter()
+            .filter(|s| s.contains("public.message keep-"))
+            .collect::<Vec<_>>()
+    };
+    let mut previous = visible(&app);
+    let query = loop {
+        app.key(key(KeyCode::PageUp));
+        let next = visible(&app);
+        assert_ne!(next, previous);
+        previous = next;
+        if let Some(query) = app.history_query() {
+            break query;
+        }
+    };
+    assert!(!previous.is_empty());
+    let older = (1..61)
+        .rev()
+        .map(|seq| message(seq, &format!("older-{seq} {}", "x".repeat(112))))
+        .collect::<Vec<_>>();
+    app.install_history(
+        json!({"items":older,"watermark":120,"next_cursor":null}),
+        &query,
+    );
+    assert_eq!(
+        visible(&app),
+        previous,
+        "inserting rows above the viewport moved the page"
+    );
+    app.event(&message(121, "new-live-row"));
+    assert_eq!(
+        visible(&app),
+        previous,
+        "a live row below displaced the page"
+    );
     Ok(())
 }
