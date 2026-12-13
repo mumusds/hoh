@@ -12,10 +12,10 @@ PHASE_TIMEOUT{phase,limit_seconds,elapsed_seconds}, stops the phase (SIGTERM to 
 cgroup.kill of its registered scope) and exits 1. The guardian enforces the same limit (plus a grace) should this runner die or hang.
 """
 from __future__ import annotations
-import json, os, signal, subprocess, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 import admission, client, lifecycle, locks, collect
-from proc import now, write_json
+from proc import now
 from deadline import Deadline, now as clock_now
 
 PHASES = ('debug_integration', 'release_build', 'fixture_verify', 'backfill', 'measure')
@@ -129,6 +129,20 @@ def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
     return last['state'], got.at, got.ok
 
 
+def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> None:
+    """Publish the phase first. Only the subsequent Q11 diagnostic is warning-only."""
+    evidence = out.parent.parent
+    name = rec['phase']
+    collect.bound_json(evidence, out / f'{name}.json', rec)
+    if name == 'backfill':
+        try:
+            import scale_probe
+            scale_probe.finish_backfill(evidence, before_stop=before_stop)
+        except Exception as exc:
+            target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
+            say(f'warning: m4/scale/{target}: {type(exc).__name__}: {exc}')
+
+
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
     if name not in PHASES:
         say(f'unknown phase {name!r}; phases are {list(PHASES)}')
@@ -146,7 +160,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     if 'HOH_M4_LOCKS' not in os.environ:
         rec.update(status='SKIPPED', reason='MEASUREMENT_NOISE', classes=['lock_coverage_unverifiable'],
                    detail='no measurement wrapper above this phase')
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         say('MEASUREMENT_NOISE: lock coverage unverifiable (no measurement wrapper); the phase does not run')
         return EXIT_SKIPPED
     try:
@@ -160,7 +174,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             limits = validate(dry_run_limits) if dry_run_limits is not None else load_limits(environment)
     except (locks.InheritError, LimitsError) as exc:
         rec.update(status='FAIL', reason=type(exc).__name__, detail=str(exc))
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         say(f'FAIL: {exc}')
         return 1
     limit = limits[name]
@@ -169,7 +183,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
     except lifecycle.BoundError as exc:  # the phase could outlive the work scope: it does not start (M4T03A-501)
         rec.update(status='FAIL', reason='WORK_SCOPE_END', detail=str(exc))
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         say(f'FAIL: {exc}')
         return 1
     t0 = time.monotonic()
@@ -180,7 +194,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
         rec.update(status='FAIL', reason='PHASE_REFUSED', detail=r.get('error'))
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         say(f'FAIL: phase {name} refused: {r.get("error")}')
         return 1
     rec['started'] = now()
@@ -210,7 +224,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         gate.abort()
         os.close(leader)
         rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': time.monotonic()-t0})
         say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
         return 1
@@ -223,7 +237,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     if late:
         timeout = {'reason': 'PHASE_TIMEOUT', 'phase': name, 'limit_seconds': limit, 'elapsed_seconds': round(elapsed, 3)}
         rec.update(status='FAIL', **timeout, **({'exit': rc} if rc is not None else {}))
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say, before_stop=True)
         say(f'PHASE_TIMEOUT: phase {name} exceeded its {limit} s limit; stopping it')
         try:
             client.from_env({'op': 'phase_timeout', **timeout})
@@ -247,7 +261,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             pass
         os.close(leader)
         rec['stopped'] = now()
-        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        _publish_phase(out, rec, say)
         return 1
     for s, h in old.items():
         signal.signal(s, h)
@@ -271,7 +285,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
                 client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': rec['elapsed_seconds']})
             except client.GuardianError as exc:
                 say(f'warning: {exc}')
-            collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+            _publish_phase(out, rec, say)
             say(f'FAIL: phase {name} PHASE_RESIDUE: its scope was still populated after the leader exited')
             return 1
     os.close(leader)
@@ -308,14 +322,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         client.from_env({'op': 'phase_end', 'phase': name, 'status': rec['status'], 'elapsed_s': rec['elapsed_seconds']})
     except client.GuardianError as exc:
         say(f'warning: {exc}')
-    collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
-    if name == 'backfill':
-        # The phase duration is first available here, even if the command failed and measure will never start.
-        try:
-            import scale_probe
-            scale_probe.finish_backfill(out.parent.parent)
-        except Exception as exc:  # Q11: a diagnostic write failure must not change the phase outcome.
-            say(f'warning: m4/scale/backfill-clause.json: {type(exc).__name__}: {exc}')
+    _publish_phase(out, rec, say)
     return rc if rc >= 0 else 128 - rc
 
 
@@ -329,5 +336,5 @@ def not_executed(name: str, reason: str, cause_phase: str | None = None) -> int:
     target = out / (name + '.json')
     if target.exists():
         raise LimitsError(f'{name}: refusing to overwrite an earlier phase')
-    collect.bound_json(out.parent.parent, target, rec)
+    _publish_phase(out, rec, lambda msg: print(f'm4measure: {msg}', file=sys.stderr, flush=True))
     return 0

@@ -117,10 +117,13 @@ TEST-064-01 AC-064-01 的 release 规模子句 (1)–(5) 各有一个纯判定�
 从已有的阶段、fixture 与克隆记录判定子句 (1)(2)，把源文件摘要列入 `sources`。此时阶段总耗时尚未写出，
 所以保留 `clauses.backfill` 当时的 `NOT_RUN / SOURCE_MISSING`，不回写这份记录。
 
-回填命令结束后，`phases.run_phase` 写完 `m4/phases/backfill.json` 立即调用 `scale_probe.finish_backfill`。
-此时首次能读到阶段总耗时和上限，也无需等下一阶段启动。它用原判定函数重新判定子句 (2)，单独写一次
-`m4/scale/backfill-clause.json`。其中 `run` 绑定本次执行，`clause` 是判定结果，`sources` 按相对路径列出所读文件的
-SHA-256，包含 `.m4-run.json`、阶段记录、阶段内的 scale 记录（控制 Run）、`m4/fixture.json`、其指向的
+`phases.run_phase` 与 `phases.not_executed` 统一经 `_publish_phase` 写阶段记录。每次写完 `m4/phases/backfill.json`
+立即调用 `scale_probe.finish_backfill`，包括跳过、拒绝、未登记、超时、残留和未执行。它按已发布的事实判定子句 (2)，
+单独写入 `m4/scale/backfill-clause.json`。超时时先发布超时记录，再补入停止信息。首次发布的原始字节和判定分别保存在
+`m4/scale/backfill-timeout-phase.json` 和 `m4/scale/backfill-timeout-clause.json`，后者绑定前者的摘要。
+第二次判定的 `backfill-clause.json` 绑定包含停止信息的最终阶段记录，两份判定均拒绝覆盖。
+其中 `run` 绑定本次执行，`clause` 是判定结果，`sources` 按相对路径列出所读文件的 SHA-256。
+来源齐全时包含 `.m4-run.json`、阶段记录、阶段内的 scale 记录（控制 Run）、`m4/fixture.json`、其指向的
 `m4/fixture/manifest.json`（readback）和两份克隆记录。判定来源缺失仍为 `NOT_RUN / SOURCE_MISSING` 并列出路径，
 运行身份或已有摘要不符为 `FAIL / OBSERVATION_INVALID`。写入失败或目标已存在时报告警告，保留先前记录。
 
