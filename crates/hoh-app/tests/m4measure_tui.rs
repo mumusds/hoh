@@ -1001,6 +1001,7 @@ impl Proxy {
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(std::fs::File::create(project.join("proxy.stderr"))?)
             .spawn()?;
         let end = mono_ns() + 20_000 * MS;
         while !ready.exists() {
@@ -1387,11 +1388,22 @@ fn t10s2b_proxy_a_log_that_cannot_be_written_makes_the_exit_non_zero() -> R {
     client.read_to_end(&mut got)?;
     assert!(got.ends_with(b"{}"));
     let (status, _, _) = proxy.stop_status()?;
+    let stderr = std::fs::read_to_string(host.project().join("proxy.stderr"))?;
     assert_eq!(
         status.code(),
         Some(1),
-        "the proxy's exit with its log unwritten: {status}"
+        "the proxy's exit with its log unwritten: {status}; stderr {stderr:?}"
     );
+    // The summary the log could not take is on stderr: it counts the log errors and is not ok.
+    let summary: Value = stderr
+        .lines()
+        .find_map(|l| {
+            l.split_once("incomplete evidence: ")
+                .and_then(|(_, s)| serde_json::from_str(s).ok())
+        })
+        .unwrap_or_else(|| panic!("no summary on the proxy's stderr: {stderr:?}"));
+    assert!(int(&summary["log_errors"]) > 0, "{summary}");
+    assert_eq!(summary["ok"], false, "{summary}");
     Ok(())
 }
 
