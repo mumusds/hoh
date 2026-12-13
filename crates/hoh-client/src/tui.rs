@@ -186,13 +186,19 @@ impl Conn {
                     }
                     if booting {
                         if run_id.is_empty() {
-                            let Ok(page) = crate::client::call(
-                                &connection.host(),
-                                "GET",
+                            let page = match get_from_while(
+                                &connection,
                                 "/v1/project/events?order=desc&limit=1",
-                                None,
-                            ) else {
-                                return;
+                                || {
+                                    !stop.load(Ordering::Acquire)
+                                        && connection.generation() == generation
+                                },
+                            ) {
+                                Ok(page) => page,
+                                Err(e) => {
+                                    let _ = send.send(Got::Unavailable(e));
+                                    return;
+                                }
                             };
                             h0 = page.json()["watermark"].as_i64().unwrap_or_default();
                             if page.status != 200 || h0 <= 0 {
@@ -206,9 +212,14 @@ impl Conn {
                             send.1.applied.store(h0, Ordering::Release);
                         } else {
                             crate::debug_hold::at("tx-snapshot");
-                            let Some(h) =
-                                feed::bootstrap(&connection, &run_id, seed.take(), &send, &stop)
-                            else {
+                            let Some(h) = feed::bootstrap(
+                                &connection,
+                                &run_id,
+                                seed.take(),
+                                &send,
+                                &stop,
+                                generation,
+                            ) else {
                                 return;
                             };
                             h0 = h;
@@ -286,7 +297,17 @@ impl Conn {
                             let _ = send.send(Got::Down);
                             return;
                         }
-                        match stream.next_frame() {
+                        let frame = stream.next_frame();
+                        // Scope switches retire a Link while its socket read may still be
+                        // in flight. Its completion is not a delivery on the new Link.
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if connection.generation() != generation {
+                            let _ = send.send(Got::Down);
+                            return;
+                        }
+                        match frame {
                             Ok(Some(crate::client::Frame::Upto(upto))) => {
                                 backlog = None;
                                 if send.send(Got::Caught(upto)).is_err() {
@@ -643,14 +664,30 @@ fn input_to(
 /// answer (the transport marked the connection stale), and a request the stale connection stopped is not retried
 /// (M4-T05 S5a-2, lead ruling Q2).
 fn get_from(connection: &Connection, path: &str) -> Result<crate::client::Reply, String> {
+    get_from_while(connection, path, || true)
+}
+
+fn get_from_while(
+    connection: &Connection,
+    path: &str,
+    current: impl Fn() -> bool,
+) -> Result<crate::client::Reply, String> {
+    let check = || {
+        current()
+            .then_some(())
+            .ok_or_else(|| "连接已更改".to_owned())
+    };
+    check()?;
     match crate::client::call(&connection.host(), "GET", path, None) {
         Ok(reply) => return Ok(reply),
         Err(e) if crate::connection::is_stale(&e) => return Err(e.to_string()),
         Err(_) => {}
     }
+    check()?;
     let found = connection
         .find_again()
         .map_err(|f| format!("{}: {}", f.code, f.message))?;
+    check()?;
     crate::client::call(&found, "GET", path, None).map_err(|e| e.to_string())
 }
 
@@ -881,6 +918,11 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
             Got::Up => app.mark_stream_up(),
             Got::Caught(upto) => {
                 link.budget.caught.store(true, Ordering::Release);
+                crate::client::transport(if link.project_events {
+                    "caught project"
+                } else {
+                    "caught run"
+                });
                 app.stream_caught_up(upto);
                 app.timeline_caught_up(upto);
             }

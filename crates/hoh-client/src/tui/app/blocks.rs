@@ -1060,6 +1060,7 @@ impl Fact {
 /// The Workspace's blocks: the bounded list and what each block's body is read from.
 #[derive(Debug)]
 pub(crate) struct Blocks {
+    layout_revision: u64,
     list: BlockList<BodyReader>,
     facts: BTreeMap<String, Fact>,
     /// A resolution that failed (evidence or task route), shown as the block's error view until a retry.
@@ -1292,6 +1293,7 @@ impl Blocks {
             jobs: Vec::new(),
             notes: Vec::new(),
             generation,
+            layout_revision: 0,
             queue,
             settled,
             drawn: std::cell::Cell::new(None),
@@ -1502,6 +1504,12 @@ impl Blocks {
             self.trim();
         }
     }
+    /// Invalidate the geometry on changes of block identity, expansion,
+    /// search position, notice or read result. Empty polls do not redraw.
+    pub(super) fn layout_version(&self) -> (u64, u64) {
+        (self.generation, self.layout_revision)
+    }
+
     pub(super) fn resident_bytes(&self) -> usize {
         self.list.body_bytes()
     }
@@ -1587,6 +1595,7 @@ impl Blocks {
         self.facts.get(id).map(|f| f.seq)
     }
     pub(super) fn restore(&mut self, anchor: &Anchor, expanded: bool) {
+        self.layout_revision += 1;
         self.select(&anchor.block_id);
         if expanded {
             self.open();
@@ -1594,6 +1603,7 @@ impl Blocks {
         self.act(BlockAction::SetGraphemeOffset(anchor.grapheme_offset));
     }
     pub(super) fn forget_event(&mut self, seq: i64) {
+        self.layout_revision += 1;
         let ids = self
             .facts
             .iter()
@@ -1811,6 +1821,7 @@ impl Blocks {
     }
 
     fn act(&mut self, action: BlockAction) -> Option<BlockEffect> {
+        self.layout_revision += 1;
         match self.list.apply(action) {
             Ok(outcome) => {
                 self.notices(&outcome.notices);
@@ -1847,6 +1858,7 @@ impl Blocks {
         kind: &str,
         payload: &Value,
     ) -> Option<String> {
+        self.layout_revision += 1;
         let block_kind = crate::block_kinds::classify(kind, payload)?;
         let seq_u = u64::try_from(seq).ok()?;
         let block_id = crate::block_kinds::block_identity(project_id, seq, block_kind, payload);
@@ -2130,6 +2142,7 @@ impl Blocks {
         payload: &Value,
         icons: IconSet,
     ) -> Vec<(String, String)> {
+        self.layout_revision += 1;
         let dot = Icon::Dot.glyph(icons);
         let ids = crate::block_kinds::block_identities(project_id, seq, BlockKind::Task, payload);
         let tasks = payload["tasks"].as_array().cloned().unwrap_or_default();
@@ -2166,6 +2179,7 @@ impl Blocks {
         &mut self,
         descriptor: &hoh_core::persistence::BlockDescriptor,
     ) -> Option<String> {
+        self.layout_revision += 1;
         let kind = crate::block_kinds::classify(&descriptor.kind, &Value::Null)?;
         let block_id = descriptor.block_id.clone();
         if self.knows(&block_id) {
@@ -2268,6 +2282,7 @@ impl Blocks {
 
     /// Read the selected block again after a failure or a budget wait; nothing for an untouched healthy block.
     pub(crate) fn retry(&mut self) {
+        self.layout_revision += 1;
         let Some(id) = self.anchored() else {
             return;
         };
@@ -2499,6 +2514,7 @@ impl Blocks {
     /// The full-text search of the selected block: run now when its body is loaded, else once it is. A body above the
     /// cache bound is not searchable in S5a: the block says so in place, and nothing waits for it (MEM-6, Q7).
     pub(crate) fn search_for(&mut self, query: &str) {
+        self.layout_revision += 1;
         let Some(id) = self.anchored() else {
             return;
         };
@@ -2525,6 +2541,7 @@ impl Blocks {
     }
 
     pub(crate) fn next_match(&mut self, forward: bool) {
+        self.layout_revision += 1;
         if self.anchored().is_none() {
             return;
         }
@@ -2548,6 +2565,7 @@ impl Blocks {
     /// row grid. The grid is scanned keeping one window of row starts, not one per body row (MEM-7). False when the
     /// block is neither expanded nor fullscreen (the list scrolls).
     pub(crate) fn page(&mut self, forward: bool) -> bool {
+        self.layout_revision += 1;
         let Some(id) = self.anchored() else {
             return false;
         };
@@ -2593,6 +2611,7 @@ impl Blocks {
     /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7); while the block's
     /// copy record exists another asks nothing and the block says so (MEM-5, DC-T05S5A-COPY C1).
     pub(crate) fn copy(&mut self) {
+        self.layout_revision += 1;
         let Some(id) = self.anchored() else {
             return;
         };
@@ -2794,6 +2813,9 @@ impl Blocks {
         let events = self.list.poll();
         self.after_list();
         let changed = !events.is_empty();
+        if changed {
+            self.layout_revision += 1;
+        }
         for event in events {
             match event {
                 LoadEvent::Loaded {
@@ -2841,6 +2863,7 @@ impl Blocks {
     /// A job's result. One of an older generation (another Run, or before the connection was renewed) is dropped
     /// before it touches anything (DC-T05S5A-FIX1 rule 2).
     pub(crate) fn done(&mut self, done: JobDone) {
+        self.layout_revision += 1;
         let (JobDone::Resolved { tag, .. } | JobDone::Copied { tag, .. }) = &done;
         if tag.generation != self.generation {
             return;

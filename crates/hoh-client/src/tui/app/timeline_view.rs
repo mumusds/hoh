@@ -419,6 +419,7 @@ impl App {
             self.body_scroll = if edge.older { 0 } else { usize::MAX };
             self.scroll_doc = 0;
         }
+        self.page_heights.get_mut().reset();
         self.timeline.fold = fold;
         let behind = self
             .timeline
@@ -534,6 +535,10 @@ impl App {
         self.scroll_doc = 0;
     }
 
+    pub(super) fn timeline_row(&self, seq: i64) -> Option<&hoh_core::persistence::BlockDescriptor> {
+        self.timeline.fold.get(seq)
+    }
+
     pub(super) fn timeline_blocks(&self) -> Vec<BodyBlock> {
         let state = &self.timeline;
         let level = match state.query.level {
@@ -607,24 +612,14 @@ impl App {
                 )));
             }
             for block in state.fold.blocks() {
-                let marker = if state
-                    .blocks
-                    .anchor()
-                    .is_some_and(|a| a.block_id == block.block_id)
-                {
-                    ">"
-                } else {
-                    " "
-                };
-                // Its identity rides on every row it is laid on: the frame's hit map (M4-T07 S3c).
-                blocks.push(BodyBlock::Owned {
-                    id: block.block_id.clone(),
-                    text: format!(
-                        "{marker} #{} {} {}",
-                        block.seq,
-                        super::super::fold::visible(&block.kind),
-                        super::super::fold::visible(&block.summary)
-                    ),
+                blocks.push(BodyBlock::Descriptor {
+                    source: viewport::Descriptor::Timeline(block.seq),
+                    marked: state
+                        .blocks
+                        .anchor()
+                        .is_some_and(|a| a.block_id == block.block_id),
+                    id: Some(block.block_id.clone()),
+                    prefix: false,
                 });
             }
         }

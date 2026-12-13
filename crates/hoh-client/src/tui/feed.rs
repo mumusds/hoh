@@ -130,8 +130,19 @@ pub(super) fn event_page(
     h: i64,
     query: &str,
 ) -> Result<Value, Failure> {
+    read_events(
+        &|path| call(host, "GET", path, None).map_err(|e| Failure::unreachable(e.to_string())),
+        run,
+        h,
+        query,
+    )
+}
+
+type Get<'a> = dyn Fn(&str) -> Result<crate::client::Reply, Failure> + 'a;
+
+fn read_events(get: &Get<'_>, run: &str, h: i64, query: &str) -> Result<Value, Failure> {
     let path = format!("/v1/runs/{}/events?watermark={h}&{query}", encode(run));
-    let reply = call(host, "GET", &path, None).map_err(|e| Failure::unreachable(e.to_string()))?;
+    let reply = get(&path)?;
     let doc = reply.json();
     if reply.status != 200 {
         return Err(Failure {
@@ -205,7 +216,7 @@ pub(super) struct Binding {
 }
 
 fn active_attempts(
-    host: &HostInfo,
+    get: &Get<'_>,
     run: &str,
     snapshot: &Value,
     h: i64,
@@ -231,7 +242,7 @@ fn active_attempts(
         if let Some(c) = &cursor {
             query.push_str(&format!("&cursor={}", encode(c)));
         }
-        let page = event_page(host, run, h, &query)?;
+        let page = read_events(get, run, h, &query)?;
         let mut seen = std::collections::BTreeSet::new();
         for event in page["items"].as_array().into_iter().flatten() {
             let payload = &event["payload"];
@@ -249,8 +260,8 @@ fn active_attempts(
                 continue;
             };
             if cursor.is_some() {
-                let check = event_page(
-                    host,
+                let check = read_events(
+                    get,
                     run,
                     h,
                     &format!("{lifecycle}&limit=1&attempt_id={}", encode(id)),
@@ -264,8 +275,7 @@ fn active_attempts(
                 encode(run),
                 encode(id)
             );
-            let response =
-                call(host, "GET", &path, None).map_err(|e| Failure::unreachable(e.to_string()))?;
+            let response = get(&path)?;
             let doc = response.json();
             if response.status != 200 || doc["watermark"] != h {
                 return Err(Failure {
@@ -327,7 +337,7 @@ fn active_attempts(
     Ok(bindings)
 }
 
-fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, Failure> {
+fn tail(get: &Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Failure> {
     let mut events = Vec::new();
     let mut next: Option<String> = None;
     let mut bytes = 0;
@@ -336,7 +346,7 @@ fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, 
         if let Some(cursor) = next.take() {
             query.push_str(&format!("&cursor={}", encode(&cursor)));
         }
-        let mut page = event_page(host, run, h, &query)?;
+        let mut page = read_events(get, run, h, &query)?;
         let rows = page["items"]
             .as_array_mut()
             .ok_or_else(|| Failure::unreachable("no events"))?;
@@ -361,8 +371,8 @@ fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, 
         }
     }
     events.reverse();
-    let mode = event_page(
-        host,
+    let mode = read_events(
+        get,
         run,
         h,
         "order=desc&limit=1&kinds=run.mode_changed,run.mode_change_pending",
@@ -375,7 +385,7 @@ fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, 
             return Err(Failure::unreachable("inconsistent input page reference"));
         }
         let limit = inputs_page_limit(reference["limit"].as_u64().unwrap_or(100) as usize);
-        let page = crate::client::inputs_page(host, run, Some(h), limit, None)?;
+        let page = crate::client::read_inputs(get, run, Some(h), limit, None, None)?;
         if page.watermark != h {
             return Err(Failure::unreachable("inconsistent inputs watermark"));
         }
@@ -386,7 +396,7 @@ fn tail(host: &HostInfo, run: &str, snapshot: &Value, h: i64) -> Result<Window, 
     Ok(Window {
         snapshot: Value::Null,
         older: next.is_some(),
-        bindings: active_attempts(host, run, snapshot, h)?,
+        bindings: active_attempts(get, run, snapshot, h)?,
         events,
         mode,
         inputs,
@@ -401,12 +411,27 @@ pub(super) fn bootstrap(
     mut snapshot: Option<Value>,
     send: &Sender,
     stop: &AtomicBool,
+    generation: u64,
 ) -> Option<i64> {
+    // A dead socket during E/T/I has the same one rediscovery as a shell GET.
+    // Keep its exact query and H. A reply (including 403) is never a lost socket.
+    let current = || !stop.load(Ordering::Acquire) && connection.generation() == generation;
+    let get =
+        |path: &str| super::get_from_while(connection, path, current).map_err(Failure::unreachable);
     let mut notified = false;
-    while !stop.load(Ordering::Acquire) && connection.refused().is_none() {
+    while current() && connection.refused().is_none() {
         if snapshot.is_none() {
-            match crate::client::get_run(&connection.host(), run) {
-                Ok(Some(v)) => snapshot = Some(v),
+            match get(&format!("/v1/runs/{}", encode(run))) {
+                Ok(reply) if reply.status == 200 => snapshot = Some(reply.json()),
+                Ok(reply) if reply.status == 503 => {
+                    if !notified {
+                        send.send(Got::Unavailable("getRun HTTP 503".to_owned()))
+                            .ok()?;
+                        notified = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
                 _ => {
                     send.send(Got::Unavailable("getRun unavailable".to_owned()))
                         .ok()?;
@@ -421,7 +446,15 @@ pub(super) fn bootstrap(
                 .ok()?;
             return None;
         }
-        match tail(&connection.host(), run, value, h) {
+        match tail(&get, run, value, h) {
+            // A 403 itself advances the generation. Report this refusal on
+            // its own link, then end without retrying or installing a window.
+            Err(e) if e.status == Some(403) => {
+                send.send(Got::Unavailable(format!("{} {}", e.code, e.message)))
+                    .ok()?;
+                return None;
+            }
+            _ if !current() => return None,
             Ok(mut window) if h > 0 => {
                 let mut trace = super::received_trace();
                 for event in &window.events {
@@ -440,15 +473,11 @@ pub(super) fn bootstrap(
                 // A fixture can have a Run without a positive project seq. There is no
                 // valid SSE cursor yet. Wait for a real watermark before resnapshotting.
                 loop {
-                    if stop.load(Ordering::Acquire) || connection.refused().is_some() {
+                    if !current() || connection.refused().is_some() {
                         return None;
                     }
-                    if let Ok(page) = call(
-                        &connection.host(),
-                        "GET",
-                        "/v1/project/events?order=desc&limit=1",
-                        None,
-                    ) && page.status == 200
+                    if let Ok(page) = get("/v1/project/events?order=desc&limit=1")
+                        && page.status == 200
                         && page.json()["watermark"].as_i64().is_some_and(|h| h > 0)
                     {
                         break;
