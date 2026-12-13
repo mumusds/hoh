@@ -279,6 +279,61 @@ fn index_base(
     Ok(())
 }
 
+/// One H13 membership tuple `(role, role_epoch, session_id)` extracted from a handoff or
+/// `session.start` payload (CR-028 H13, M4T03S5-952). Shared between write-side seek columns
+/// (`ui::index_base`) and read-side timeline residual filtering (`timeline::matches_filters`) so
+/// the two sides cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct H13Tuple<'a> {
+    pub role: Option<&'a str>,
+    pub epoch: Option<i64>,
+    pub session: Option<&'a str>,
+}
+
+/// All H13 membership tuples carried by one event payload (M4T03S5-952).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum H13Membership<'a> {
+    /// `handoff.prepared`: independent sender (`from`) and receiver (`to`) tuples; a side is
+    /// `Some` only when `payload[side]` is a JSON object.
+    Prepared {
+        from: Option<H13Tuple<'a>>,
+        to: Option<H13Tuple<'a>>,
+    },
+    /// `handoff.delivered` / `handoff.undelivered` / `handoff.superseded` / `session.start`:
+    /// single payload-derived tuple (raw unregistered `session_id` preserved).
+    Single(H13Tuple<'a>),
+    /// Non-H13 event: use the standard `ui_event_index` identity columns.
+    None,
+}
+
+pub(super) fn h13_membership<'a>(kind: &str, payload: &'a Value) -> H13Membership<'a> {
+    match kind {
+        "handoff.prepared" => {
+            let role = payload["role"].as_str();
+            let side = |key: &str| {
+                let value = &payload[key];
+                value.is_object().then(|| H13Tuple {
+                    role,
+                    epoch: value["role_epoch"].as_i64().filter(|&e| e > 0),
+                    session: value["session_id"].as_str().filter(|s| !s.is_empty()),
+                })
+            };
+            H13Membership::Prepared {
+                from: side("from"),
+                to: side("to"),
+            }
+        }
+        "handoff.delivered" | "handoff.undelivered" | "handoff.superseded" | "session.start" => {
+            H13Membership::Single(H13Tuple {
+                role: payload["role"].as_str(),
+                epoch: payload["role_epoch"].as_i64().filter(|&e| e > 0),
+                session: payload["session_id"].as_str(),
+            })
+        }
+        _ => H13Membership::None,
+    }
+}
+
 /// Exact H13 member facts. Session keys need not have a registered sessions row;
 /// they are source identities, not foreign keys and never imply an Attempt.
 #[derive(Debug, PartialEq, Eq)]
@@ -291,32 +346,28 @@ struct H13Members<'a> {
 }
 
 fn h13_members<'a>(kind: &str, payload: &'a Value) -> H13Members<'a> {
-    let prepared = kind == "handoff.prepared";
-    let side_session = |side: &str| {
-        prepared
-            .then(|| {
-                payload[side]["session_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-            })
-            .flatten()
-    };
-    let side_epoch = |side: &str| {
-        prepared
-            .then(|| payload[side]["role_epoch"].as_i64().filter(|e| *e > 0))
-            .flatten()
-    };
-    H13Members {
-        session: matches!(
-            kind,
-            "handoff.delivered" | "handoff.undelivered" | "handoff.superseded" | "session.start"
-        )
-        .then(|| payload["session_id"].as_str())
-        .flatten(),
-        from_session: side_session("from"),
-        to_session: side_session("to"),
-        from_epoch: side_epoch("from"),
-        to_epoch: side_epoch("to"),
+    match h13_membership(kind, payload) {
+        H13Membership::Prepared { from, to } => H13Members {
+            session: None,
+            from_session: from.and_then(|t| t.session),
+            to_session: to.and_then(|t| t.session),
+            from_epoch: from.and_then(|t| t.epoch),
+            to_epoch: to.and_then(|t| t.epoch),
+        },
+        H13Membership::Single(t) => H13Members {
+            session: t.session,
+            from_session: None,
+            to_session: None,
+            from_epoch: None,
+            to_epoch: None,
+        },
+        H13Membership::None => H13Members {
+            session: None,
+            from_session: None,
+            to_session: None,
+            from_epoch: None,
+            to_epoch: None,
+        },
     }
 }
 
@@ -448,18 +499,46 @@ fn activate(conn: &Connection, generation: i64, watermark: i64) -> Result<(), Pe
     exact_one(changed, "GenerationReady")
 }
 
+/// One-shot startup integrity hole check (M4T03S5-805):
+///
+/// - **When it runs**: once per Host startup on the single `hoh-db-writer` thread (when the index
+///   worker's initial `first = true` probe calls `ui_backfill()` on an already-ready generation),
+///   and on direct `Store::ui_backfill()` calls; never on live event commits or HTTP reads.
+/// - **Exact cost**: read-only (no write lock or command hook consumed), scanning `events.seq <=
+///   indexed_through` in PK order and probing `ui_event_index(generation, seq)` for each row —
+///   `O(N)` in `indexed_through` (short-circuiting on the first missing row; visiting all `N` rows
+///   on a healthy store). Coupled with `missing_boundary` (`O(|iterations|)`), this one-shot read
+///   runs on the writer thread during startup and is not O(1)-bounded at 1M events.
+/// - **What is covered**: detects any missing `ui_event_index` row for `seq <= indexed_through`
+///   and (with `missing_boundary`) any closed `iterations` row missing its `ui_iteration_ranges`
+///   close; **not covered**: column-level corruption of existing derived rows (requires explicit
+///   rebuild).
+fn has_holes(
+    conn: &Connection,
+    generation: i64,
+    indexed_through: i64,
+) -> Result<bool, PersistError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)",
+        params![generation, indexed_through],
+        |r| r.get(0),
+    )
+    .map_err(sqlite_error)
+}
+
 pub(super) fn backfill(
     conn: &mut Connection,
     ctx: &super::writer::Ctx<'_>,
 ) -> Result<UiIndexStatus, PersistError> {
     // A healthy index needs an integrity read, not an empty write transaction. In particular,
     // starting the background observer must not acquire a write lock or consume a command's write hooks.
+    // Startup integrity cost is O(N) in `indexed_through` (see `has_holes`, M4T03S5-805).
     let current = status(conn)?;
     if current.index_ready {
-        let max: i64 = conn
-            .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
+        let max: i64 = stmt(conn, StmtId::Watermark)?
+            .query_row([], |r| r.get(0))
             .map_err(sqlite_error)?;
-        let holes: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)", params![current.generation,current.indexed_through], |r| r.get(0)).map_err(sqlite_error)?;
+        let holes = has_holes(conn, current.generation, current.indexed_through)?;
         if current.indexed_through == max
             && !holes
             && missing_boundary(conn, current.generation)?.is_none()
@@ -469,8 +548,8 @@ pub(super) fn backfill(
     }
     let tx = super::writer::begin(conn, ctx)?;
     let changes_before = tx.total_changes();
-    let max: i64 = tx
-        .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
+    let max: i64 = stmt(&tx, StmtId::Watermark)?
+        .query_row([], |r| r.get(0))
         .map_err(sqlite_error)?;
     if status(&tx)?.generation == 0 {
         stmt(&tx, StmtId::GenerationCreate)?
@@ -481,11 +560,20 @@ pub(super) fn backfill(
     // A damaged active generation must stop serving, whereas an explicitly requested
     // later v4 rebuild retains its healthy predecessor until the final atomic switch.
     if state.index_ready {
-        tx.execute(
-            "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
-            [state.generation],
-        )
-        .map_err(sqlite_error)?;
+        // M4T03S5-804: a ready, hole-free, caught-up generation that only fails `missing_boundary`
+        // takes `complete_boundaries` directly (invalidate + one diagnostic) instead of creating a
+        // new generation and rebuilding the whole history only to stop in the same not-ready state.
+        if state.indexed_through == max
+            && !has_holes(&tx, state.generation, state.indexed_through)?
+            && missing_boundary(&tx, state.generation)?.is_some()
+        {
+            complete_boundaries(&tx, state.generation)?;
+            super::writer::commit(tx, ctx)?;
+            return status(conn);
+        }
+        stmt(&tx, StmtId::GenerationInvalidate)?
+            .execute([state.generation])
+            .map_err(sqlite_error)?;
         begin_new_generation(&tx, state.generation, max)?;
         state = status(&tx)?;
     }
@@ -587,22 +675,18 @@ fn complete_boundaries(conn: &Connection, generation: i64) -> Result<bool, Persi
     let Some((project, run, number)) = missing_boundary(conn, generation)? else {
         return Ok(true);
     };
-    conn.execute(
-        "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
-        [generation],
-    )
-    .map_err(sqlite_error)?;
+    stmt(conn, StmtId::GenerationInvalidate)?
+        .execute([generation])
+        .map_err(sqlite_error)?;
     let event_id = child_id(
         &run,
         &format!("ui-index/{generation}/missing-close/{number}"),
     );
-    let recorded: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
-            [&event_id],
-            |r| r.get(0),
-        )
-        .map_err(sqlite_error)?;
+    let recorded = stmt(conn, StmtId::SourceEventById)?
+        .query_row([&event_id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(sqlite_error)?
+        .is_some();
     if !recorded {
         super::writer::insert_event(
             conn,
@@ -730,18 +814,14 @@ fn diagnose(
     reason: &str,
 ) -> Result<(), PersistError> {
     let event_id = format!("ui-index/{generation}/invalid/{seq}");
-    let recorded: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
-            [&event_id],
-            |r| r.get(0),
-        )
-        .map_err(sqlite_error)?;
+    let recorded = stmt(conn, StmtId::SourceEventById)?
+        .query_row([&event_id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(sqlite_error)?
+        .is_some();
     if !recorded {
-        let project: String = conn
-            .query_row("SELECT project_id FROM events WHERE seq=?1", [seq], |r| {
-                r.get(0)
-            })
+        let project: String = stmt(conn, StmtId::LiveFailureProject)?
+            .query_row([seq], |r| r.get(0))
             .map_err(sqlite_error)?;
         super::writer::insert_event(
             conn,

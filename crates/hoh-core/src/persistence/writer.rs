@@ -1022,6 +1022,7 @@ impl Writer {
                 // When each of its transactions committed, by the store's clock (docs/adr/ADR-025.md decision 2).
                 let commits = std::cell::RefCell::new(super::supervise::CommitTimes::default());
                 let mut pending_index_failure: Option<super::ui::LiveIndexFailure> = None;
+                let mut last_backfill_error: Option<String> = None;
                 loop {
                     // The priority lane first; a queued request after it (ADR-021 decision 8a). When every handle is
                     // gone, what is left of the lane is still done.
@@ -1125,8 +1126,14 @@ impl Writer {
                             ));
                         }
                         Job::UiBackfill(reply) => {
-                            deferred =
-                                Some(answer(&ctx, reply, super::ui::backfill(&mut conn, &ctx)));
+                            let outcome = super::ui::backfill(&mut conn, &ctx);
+                            match &outcome {
+                                Ok(_) => last_backfill_error = None,
+                                Err(error) => {
+                                    last_backfill_error = Some(format!("backfill: {error}"));
+                                }
+                            }
+                            deferred = Some(answer(&ctx, reply, outcome));
                         }
                         #[cfg(debug_assertions)]
                         Job::DebugRebuildUiIndex(finish, reply) => {
@@ -1416,10 +1423,22 @@ impl Writer {
                         });
                     }
                     // Publish only the durable state visible after the request's transaction.
-                    // Errors are retained as data for the Host supervisor, never converted to ready.
+                    // Errors (including the latest failed UiBackfill batch until a later batch
+                    // succeeds or the index becomes ready, M4T03S5-801) are retained as data for
+                    // observers and the Host supervisor, never converted to ready.
                     let index_state = match recovery_error {
                         Some(error) => Err(error),
-                        None => super::ui::status(&conn).map_err(|error| error.to_string()),
+                        None => match super::ui::status(&conn) {
+                            Ok(status) if status.index_ready => {
+                                last_backfill_error = None;
+                                Ok(status)
+                            }
+                            Ok(status) => match last_backfill_error.as_ref() {
+                                Some(error) => Err(error.clone()),
+                                None => Ok(status),
+                            },
+                            Err(error) => Err(error.to_string()),
+                        },
                     };
                     index_changed.send_if_modified(|previous| {
                         if *previous == index_state {

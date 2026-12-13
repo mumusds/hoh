@@ -102,6 +102,12 @@ pub(super) fn query_filtered(
             message: "watermark must be non-negative".to_owned(),
         });
     }
+    if input_id == Some("") {
+        return Err(QueryError::Invalid {
+            param: "input_id",
+            message: "input_id must not be empty".to_owned(),
+        });
+    }
     let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
     let result = query_in_tx(&tx, run_id, watermark, limit, cursor, input_id);
     drop(tx); // A read snapshot has no writer commit hooks.

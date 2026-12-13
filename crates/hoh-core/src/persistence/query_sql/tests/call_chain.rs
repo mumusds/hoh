@@ -95,11 +95,13 @@ fn block_end(code: &str, open: usize) -> usize {
     code.len()
 }
 
-/// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain.
-fn without_test_items(code: &str) -> String {
+/// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain or reference scan.
+pub(super) fn without_test_items(code: &str) -> String {
+    let attr = regex::Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap();
     let mut code = code.to_owned();
-    while let Some(at) = code.find("#[cfg(test)]") {
-        let after = at + "#[cfg(test)]".len();
+    while let Some(found) = attr.find(&code) {
+        let at = found.start();
+        let after = found.end();
         let semi = code[after..].find(';').map(|n| after + n);
         let brace = code[after..].find('{').map(|n| after + n);
         let end = match (semi, brace) {

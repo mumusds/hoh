@@ -27,24 +27,28 @@ fn s5_impl5_701_reviewers_four_canaries_and_normalised_arguments() {
     assert!(missed.is_empty(), "guard missed: {missed:#?}");
 }
 
-/// The registered statements no production text references: by `StmtId::X`, or (ADR-044 D7 item 4, S1) by a
-/// `RouteSql::X` whose `id()` is `StmtId::X`, evaluated in process (D2's same-name rule).
+/// The registered statements no production text references: by `StmtId::X` (whole identifier, M4T03S5-902),
+/// or (ADR-044 D7 item 4, S1) by a `RouteSql::X` whose `id()` is `StmtId::X`, evaluated in process (D2's same-name rule).
 fn unreferenced(production: &str) -> Vec<StmtId> {
+    let has_path = |prefix: &str, name: &str| {
+        let path = format!("{prefix}{name}");
+        production.match_indices(&path).any(|(at, _)| {
+            let before_ok =
+                !production[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            let after_ok = !production[at + path.len()..]
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            before_ok && after_ok
+        })
+    };
     let route = |id: StmtId| {
         read_sql::RouteSql::ALL
             .iter()
             .filter(|v| v.id() == id)
-            .any(|v| {
-                let path = format!("RouteSql::{v:?}");
-                production.match_indices(&path).any(|(at, _)| {
-                    !production[at + path.len()..]
-                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                })
-            })
+            .any(|v| has_path("RouteSql::", &format!("{v:?}")))
     };
     REGISTER
         .iter()
-        .filter(|p| !production.contains(&format!("StmtId::{:?}", p.id)) && !route(p.id))
+        .filter(|p| !has_path("StmtId::", &format!("{:?}", p.id)) && !route(p.id))
         .map(|p| p.id)
         .collect()
 }
@@ -90,22 +94,15 @@ fn cr053_s1_item4_a_route_variant_references_its_statement() -> R {
 
 /// The production text of the persistence sources under `dir` (`src/persistence`, or a fixture tree's in the guard's
 /// own test) that [`s5_impl5_703_every_stmtid_has_a_production_reference`] reads: every product file but query_sql's,
-/// in a directory whose module file exists, before its inline test module, comment lines left out.
+/// in a directory whose module file exists, with comments, string literals and every `#[cfg(test)]` item stripped
+/// (M4T03S5-902).
 fn production_text(dir: &std::path::Path) -> R<String> {
     let mut text = String::new();
     for path in production_files(dir)? {
         let source = std::fs::read_to_string(&path)?;
-        for line in source
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap()
-            .lines()
-        {
-            if !line.trim_start().starts_with("//") {
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
+        let code = call_chain::without_test_items(&call_chain::code_only(&source));
+        text.push_str(&code);
+        text.push('\n');
     }
     Ok(text)
 }

@@ -37,15 +37,6 @@ impl QueryParamError {
             Self::Duplicate(key) => format!("query parameter `{key}` is repeated"),
         }
     }
-
-    /// `details.param` on the timeline, evidence and inputs routes: an unknown key is still named `query` there, as
-    /// before; only `searchArtifact` names the unknown key itself (M4T03S5-206).
-    fn route_param(&self) -> &str {
-        match self {
-            Self::Unknown(_) => "query",
-            other => other.param(),
-        }
-    }
 }
 
 /// Parse a raw URL query string into `key -> value` pairs in one pass in URL order: the first pair whose key or
@@ -315,7 +306,7 @@ pub(super) async fn list_project_timeline(
 ) -> Response {
     let params = match parse_raw_query(raw_query.as_deref(), |k| timeline_param_known(k, true)) {
         Ok(p) => p,
-        Err(e) => return invalid_query(true, e.route_param(), e.message()),
+        Err(e) => return invalid_query(true, e.param(), e.message()),
     };
     let filter = match parse_timeline_filter(&params, true, None) {
         Ok(f) => f,
@@ -344,7 +335,7 @@ pub(super) async fn list_run_timeline(
     };
     let params = match parse_raw_query(raw_query.as_deref(), |k| timeline_param_known(k, false)) {
         Ok(p) => p,
-        Err(e) => return invalid_query(false, e.route_param(), e.message()),
+        Err(e) => return invalid_query(false, e.param(), e.message()),
     };
     let filter = match parse_timeline_filter(&params, false, Some(run_id.clone())) {
         Ok(f) => f,
@@ -374,7 +365,7 @@ pub(super) async fn list_evidence(
         matches!(k, "limit" | "cursor" | "candidate_id" | "test_id")
     }) {
         Ok(p) => p,
-        Err(e) => return invalid_query(false, e.route_param(), e.message()),
+        Err(e) => return invalid_query(false, e.param(), e.message()),
     };
     let limit = match parse_limit(&params, 100, 500) {
         Ok(n) => n,
@@ -423,7 +414,7 @@ pub(super) async fn list_inputs(
         matches!(k, "limit" | "cursor" | "watermark" | "input_id")
     }) {
         Ok(p) => p,
-        Err(e) => return invalid_query(false, e.route_param(), e.message()),
+        Err(e) => return invalid_query(false, e.param(), e.message()),
     };
     let limit = match parse_limit(&params, 100, 500) {
         Ok(n) => n,

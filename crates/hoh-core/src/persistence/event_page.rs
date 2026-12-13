@@ -82,6 +82,16 @@ pub(super) fn query_in_tx(
     conn: &Connection,
     filter: &EventFilter,
 ) -> Result<EventPage, QueryError> {
+    let in_tx = !conn.is_autocommit();
+    debug_assert!(
+        in_tx,
+        "event_page::query_in_tx requires an active read transaction"
+    );
+    if !in_tx {
+        return Err(QueryError::Store(PersistError::IntegrityViolation(
+            "event_page::query_in_tx requires an active read transaction".into(),
+        )));
+    }
     let mut stats = QueryStats::default();
     let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
     let route = if let Some(run) = &filter.run_id {

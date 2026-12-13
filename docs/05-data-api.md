@@ -66,6 +66,8 @@ cursor绑定Run/query（含limit）/H/generation，错配为404 BAD_REQUEST。�
 next_cursor=null、watermark=H，末页next_cursor=null。AC-064-01逐项核对。
 不新增输入命令或投递循环。该扩展由 T03 交付，T02 消费，旧路由与错误语义保持。
 
+启动时 Host 索引监督循环会在单写者线程上对已就绪代执行一次只读完整性检查（`ui::backfill` → `has_holes` + `missing_boundary`）：按主键顺序扫描 `events.seq <= indexed_through` 并对 `ui_event_index(generation, seq)` 做逐行 PK 探针（代价为 `O(N)`，遇首个空洞短路，健康库遍历全部 `N` 行），再扫描 `iterations`（`O(|iterations|)`）核对关闭边界；该检查不获取写锁、不触发命令钩子，也不在实时提交或 HTTP 读取路径上执行，覆盖缺失索引行与缺失关闭边界，不覆盖既有派生行字段级篡改，也不承诺百万事件下启动为 O(1)。
+
 ui.task在同一H的RUNNING Task中，排序时间仅取该Task于H唯一RUNNING Attempt的attempts.started_at（runner接收派发、进入STARTING时持久化的启动事实）；重试使用当前新Attempt，忽略已结束历史Attempt，不用Task创建时间/首次启动/客户端时钟替代。按解析后的UTC时刻降序、同时间按task_id升序；无唯一RUNNING Attempt或started_at缺失/不可解析时排序值为unknown，排在已知时间之后，unknown之间仍按task_id升序，不借旧Attempt补值。没有RUNNING Task时ui.task=null；其它Task仍由tasks路由可查。决策依据取公开 basis/reason/note，
 影响取已提交 effects，分别带来源；缺失显示 unknown 且不计 PASS。T02 经 refinement CR
 以加法可选协议字段补齐缺失类别的真实生产者，fixture 不捏造依据或影响。
