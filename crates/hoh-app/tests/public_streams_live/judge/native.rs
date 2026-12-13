@@ -291,6 +291,20 @@ fn item(id: &str, key: String, kind: &'static str, text: String, end: bool, inde
 }
 
 impl Log {
+    /// BR-12 (slice D red): the table of `raw` judged together with the attempt's parts on its native stream. Until
+    /// the B' branch lands it is [`Log::new`]'s table.
+    pub fn with_parts(family: Family, raw: &[u8], _parts: &[&Part]) -> Self {
+        Self::new(family, raw)
+    }
+    /// BR-12.5 (slice D red): [`guard_of`] of this table's frames. Until the B' branch lands it is [`guard_of`].
+    pub fn guard_of(
+        &self,
+        family_id: &str,
+        raw: &[u8],
+    ) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
+        guard_of(family_id, raw)
+    }
+
     /// The table of every frame of `raw` the product's reader gives ([`frames`]), each at its received offset: the
     /// frames the normaliser is fed (a JSON line, reduced or not) mapped by the table, the others unread with the
     /// reason of the product's gap.

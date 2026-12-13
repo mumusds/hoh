@@ -2136,12 +2136,12 @@ pub fn judge_attempt(
     push(
         "marker_origins",
         Class::PreFFact,
-        judge::marker_origins_hold_by(&parts, raw_for, scope.reply, files),
+        judge::marker_origins_hold_by(&parts, &granted, raw_for, scope.reply, files),
     );
     push(
         "markers",
         output,
-        judge::markers_hold_by(&parts, raw_for, scope.reply, files),
+        judge::markers_hold_by(&parts, &granted, raw_for, scope.reply, files),
     );
     push(
         "seq_order",
@@ -2151,7 +2151,9 @@ pub fn judge_attempt(
     push(
         "complete_with_native_end",
         Class::ProductAction,
-        judge::no_invented_complete(&parts, |p| judge::native_end_in(&granted, p, raw_for(p))),
+        judge::no_invented_complete(&parts, |p| {
+            judge::native_end_by(&parts, &granted, p, raw_for(p))
+        }),
     );
     if let Some(result) = scope.result_file.clone() {
         push("result_file", output, result);

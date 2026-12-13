@@ -94,6 +94,8 @@ fn gap(stream: &str, at: u64, reason: &str) -> Part {
         complete: false,
         current: true,
         text: String::new(),
+        stream: String::new(),
+        withheld_bytes: None,
     }
 }
 
