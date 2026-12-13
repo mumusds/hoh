@@ -1,0 +1,88 @@
+# Review record: M4-T05 TOOLSTREAM slice A (a public completion needs its committed prefix and no gap of its block)
+
+## What
+
+DC-T05-TOOLSTREAM (draft 4 under r4 final, r5 and r5 final; binding lead design, `.hoh-dev/m4t05/`) slice A, rules
+BR-9 and BR-10 with r4-final Q4/Q6/Q9 and r5 R-400 (REQ-011 AC-011-05; groundwork for REQ-027 AC-027-06 and REQ-012
+AC-012-01). A needs-coverage public part (a block's end) is stored `complete=true` only when the block's prefix is
+committed and contiguous and no gap fact of the block exists when the part is written (DC-T05-TSA-COVER, below).
+
+Files: `crates/hoh-agents/src/public_stream.rs` (the drain's coverage, the queued-gap horizon, the downgrade count,
+a debug-only `debug_try_publish` test seam), `crates/hoh-app/src/host/public_stream.rs` (re-prepare before every
+store attempt), `crates/hoh-core/src/persistence/public.rs` (the in-transaction gap read; the Prior-ordering rollback
+removed), `crates/hoh-core/src/public_output.rs` (`Row.complete`), `crates/hoh-core/src/persistence/writer.rs` and
+`persistence/mod.rs` (the writer replies with the committed rows: `NativeHit`), their tests (one-line fixture updates
+in `compat/public.rs`, `f13/mod.rs`, `activity_projection/tests.rs` and `tests/delivery_public/mod.rs`), and
+`docs/m4-native-public-streams.md`. No CR, contract or SQL change (the gap read uses the existing `events_run_kind`
+index).
+
+Developer: Codex gpt-6.3-astra (run, fix 1, fix 2). Commits: 'M4-T05: toolstream A red: prove missing prefix, replay
+and handover failures (REQ-011)', 'M4-T05: toolstream A: require committed prefixes for public completions (REQ-011)',
+'M4-T05: toolstream A fix1 red: expose block gaps and missing writer rows (TSA-R-100..102, R-150..152) (REQ-011)',
+'M4-T05: toolstream A fix1: break coverage across block gaps and return committed rows directly (REQ-011)', 'M4-T05:
+toolstream A fix2 red: expose completion gaps across drain and writer orderings (TSA-R-250, R-251) (REQ-011)',
+'M4-T05: toolstream A fix2: check all queued and committed block gaps before completion (REQ-011)'.
+
+## Round 1 (two complementary reviewers: concurrency and write path / semantics)
+
+| Reviewer, ids | Verdict |
+|---|---|
+| agy gemini-4-neon-high, half A (concurrency, write path, receipt), TSA-R-100..149 | FAIL. High 100; mediums 101, 102. |
+| Grok, half B (BR-9/BR-10 semantics, R-400, nothing loosened), TSA-R-150..199 | PASS. Lows 150-152. |
+
+- **100 (high) FIX:** a gap did not break the block's coverage on four paths (a gap committed before the first body; a
+  queued uncommitted gap at reconciliation or handover; a gap dropped, lost or cancelled in `store_one`; a Prior(gap)
+  hit of another stream in the same group): a block with a persisted `public.gap` stored its end `complete=true`.
+- **101 (medium) FIX:** the receipt side channel (`PublicPart.write_receipt`, set after commit) replaced: `writer.rs`
+  returns the committed rows (`NativeHit` / `Vec<NativeHit>`); scope extended by the lead.
+- **102 (medium) FIX:** a real commit-then-abort test (`WritePoint::Committed`); A7(b) decoupled; the
+  `[Gap(stderr), End(text)]` stash case.
+- **150-152 (low) FIX:** the handover downgrade count, R-400's bytes conjunct and the segmented body's coverage are
+  asserted.
+
+## Round 2 (fix diff 053ccfee..d1b0cf85)
+
+| Reviewer, ids | Verdict |
+|---|---|
+| agy, half A, TSA-R-200..249 | PASS, no findings. |
+| Grok, half B, TSA-R-250..299 | FAIL. High 250, 251. |
+
+- **250 (high):** `Coverage::covers` read only committed gaps: a later gap of the same block in the batch, or still in
+  the channel, was unseen (`[body, end, gap]` stored the end `complete=true`).
+- **251 (high):** `native_group` rejected a Fresh completion only after an EARLIER Prior(gap) of its block; a later
+  Prior(gap), and the single fallback, stored the end `complete=true`.
+
+Round 1's R-100 is the same class ("completeness decided from the facts seen in one ordering"), so the lead wrote the
+binding design correction DC-T05-TSA-COVER (`.hoh-dev/m4t05/dc-t05-ts-a-cover.md`): a completion is decided against
+every gap fact existing when it is written: (1) the store, read inside the writing transaction (replacing the
+Prior-ordering rollback); (2) the drain's horizon: the batch at any position, the stash, every queued part and every
+lost or cancelled gap; (3) the ledger. A downgrade is counted once; the writer never upgrades. Proof: one table test
+over the orderings and four named mutants.
+
+## Fix 2 and round 3 (fix diff d1b0cf85..7cd6c073)
+
+Fix 2 (Codex): `Loss::queued` keeps an entry from send reservation to drain settlement, so `Pending::prepare` scans
+the batch, the stash, the channel and waiting tickets under one state lock; `store_group` and `store_one` re-prepare
+before every attempt (Busy retries included); `native_in` reads `BLOCK_HAS_GAP` inside the transaction and stores
+`part.complete && !has_gap`; the drain counts a writer downgrade once by comparing the prepared and the stored
+`complete`. The table test `test_011_05_completion_against_every_known_gap` covers 14 orderings at group limits 8
+and 1 (28 rows): on the red tree 17 rows stored `(true, 0)`; on the fix only the two Late rows (the gap sent after the
+end committed) are `(true, 0)`, the rest `(false, 1)`. Mutants no-read, only-before, no-queue and double are killed by
+it.
+
+| Reviewer, ids | Verdict |
+|---|---|
+| agy, half A (concurrency and ordering), TSA-R-300..349 | PASS, no findings; 17 probes and own interleavings. |
+| Grok, half B (the write path and the table), TSA-R-350..399 | PASS, no findings; round-2 probes now `(false, 1)`. |
+
+Both reviewers judged the debug-only `debug_try_publish` seam (`#[cfg(debug_assertions)]`, `#[doc(hidden)]`, callers
+only in host tests) the workspace's established cross-crate test seam, not a finding. Grok reported one timing
+failure outside the fix diff (`test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_backpressure`,
+`delay < 20ms` once under parallel threads, passed with `--test-threads=1`): M4 low backlog FLAKE-59.
+
+## Checks
+
+Fix 2 (Codex, `.hoh-dev/self-tests/m4t05/ts-a/fix2/` of the worktree): four reds rc 101 for their stated reasons;
+green; four mutants rc 101; `hoh-core persistence::` 1104 passed, `hoh-agents` 619 passed, hoh-app
+`host::public_stream::` 64 passed, db_faults 22 passed, f13 1 passed; static and bundle rc 0. Branch rebased by the
+lead onto main 1b355a1f (6/6 '='). Pre-pr on this record commit.
