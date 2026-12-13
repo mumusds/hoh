@@ -3,7 +3,7 @@ import copy,errno,fcntl,importlib.util,json,os,shutil,signal,subprocess,sys,temp
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
-from test_snapshot import StandIn,lock_state,make_writable,scratch_outside_tmp,scratch_parent
+from test_snapshot import StandIn,lock_state,make_writable,scratch_outside_tmp,scratch_parent,sigkill_gone_ok
 import agent_snapshot as snapshot_tool
 
 spec=importlib.util.spec_from_file_location('record',ROOT/'tests/fixtures/protocol/record.py')
@@ -932,7 +932,7 @@ class BoundedStop(unittest.TestCase):
     def proc(self,mode):
         p=record.Proc([sys.executable,str(self.script),mode,str(self.dir/'escaped.pid')],self.dir,dict(os.environ))
         self.addCleanup(lambda:p.signal(signal.SIGKILL))
-        self.addCleanup(lambda:(self.dir/'escaped.pid').exists() and record.alive(int((self.dir/'escaped.pid').read_text())) and os.kill(int((self.dir/'escaped.pid').read_text()),signal.SIGKILL))
+        self.addCleanup(lambda:(self.dir/'escaped.pid').exists() and record.alive(int((self.dir/'escaped.pid').read_text())) and sigkill_gone_ok(int((self.dir/'escaped.pid').read_text())))
         return p
     def timed_stop(self,p,**kw):
         t=time.monotonic();how=p.stop(**kw);return how,time.monotonic()-t
@@ -1195,7 +1195,7 @@ record.record('pi',root)
         while not info.exists() and time.monotonic()<deadline:time.sleep(0.05)
         time.sleep(0.5);child=json.loads(info.read_text());p.send_signal(sig);out,err=p.communicate(timeout=60)
         still=record.alive(child['pid'])
-        if still:os.kill(child['pid'],signal.SIGKILL)
+        if still:sigkill_gone_ok(child['pid'])
         self.assertFalse(still,err.decode()[-2000:]);self.assertFalse(Path(child['cwd']).exists())
     def test_sigint_during_stop(self):self.stop_interrupted(signal.SIGINT)
     def test_sigterm_during_stop(self):self.stop_interrupted(signal.SIGTERM)
@@ -1233,7 +1233,7 @@ sys.argv=['record.py','--agents','pi'];sys.exit(record.main())
         while not pidfile.exists() and time.monotonic()<deadline:time.sleep(0.05)
         time.sleep(0.3);pid=int(pidfile.read_text());p.send_signal(signal.SIGTERM);out,err=p.communicate(timeout=60)
         still=record.alive(pid)
-        if still:os.kill(pid,signal.SIGKILL)
+        if still:sigkill_gone_ok(pid)
         self.assertEqual(p.returncode,128+signal.SIGTERM,err.decode()[-2000:]);self.assertFalse(still)
     def test_sigterm_while_constructing_the_version_probe(self):
         # M0R8-01: the version probe runs before the recording; a signal while its Proc is built must still stop it.
@@ -1270,7 +1270,7 @@ sys.argv=['record.py','--agents','pi'];sys.exit(record.main())
             try:  # the probe creates its pidfile before writing it: an empty one is not written yet (TR-02)
                 pid=pidfile.read_text().strip() if pidfile.exists() else ''
                 leaked=pid.isdigit() and record.alive(int(pid))
-                if leaked:os.kill(int(pid),signal.SIGKILL)
+                if leaked:sigkill_gone_ok(int(pid))
             finally:
                 for unit in seen:subprocess.run(['systemctl','--user','stop',unit],capture_output=True)
         self.assertEqual(p.returncode,128+signal.SIGTERM,p.stderr[-2000:]);self.assertEqual(occupied,{});self.assertEqual(listed,[])
@@ -1279,7 +1279,7 @@ sys.argv=['record.py','--agents','pi'];sys.exit(record.main())
         t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);d=Path(t.name);script=d/'child.py';script.write_text(SLEEPER)
         self.assertEqual(record.first_line([sys.executable,str(script),'version-probe',str(d/'probe.pid')]),'9.9.9')
         pid=int((d/'probe.pid').read_text());still=record.alive(pid)
-        if still:os.kill(pid,signal.SIGKILL)
+        if still:sigkill_gone_ok(pid)
         self.assertFalse(still)
     def test_signal_while_constructing_a_child(self):
         # M0R5-01: SIGTERM arriving inside Proc() is handled only once the child is registered, so it is still stopped.

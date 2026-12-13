@@ -5,6 +5,7 @@ development test slot or the D4 measurement lock. Synthetic fixtures, never meas
 import atexit,fcntl,json,os,re,shlex,shutil,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from helpers import ROOT
+from test_snapshot import sigkill_gone_ok
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
@@ -484,7 +485,7 @@ class Exclusive(unittest.TestCase):
             self.assertLess(time.monotonic(),end,f'{paths} not ready within {limit} s');time.sleep(0.05)
     def kill_ids(self,ids):
         for pid,start in ids:
-            if alive(pid,start):os.kill(pid,signal.SIGKILL)
+            if alive(pid,start):sigkill_gone_ok(pid)
     def test_a_killed_guardian_leaves_the_cleanup_to_the_wrapper_which_then_releases(self):
         # M4T03A-100 / DC-M4T03A (1)(2): SIGKILL of the guardian only. The wrapper keeps both locks, ends the registered
         # workload and its child (through the work scope's cgroup) from the guardian's manifest, proves it, and only
@@ -861,7 +862,7 @@ class Exclusive(unittest.TestCase):
             problems=[]
             if info.exists():
                 m=json.loads(info.read_text())
-                if alive(m['pid'],m['start']):os.kill(m['pid'],signal.SIGKILL)
+                if alive(m['pid'],m['start']):sigkill_gone_ok(m['pid'])
                 try:wait_for(lambda:not alive(m['pid'],m['start']),10,'the moved spinner ended')
                 except AssertionError as exc:problems.append(str(exc))
             if planned.exists():
@@ -1655,7 +1656,7 @@ class Cleanup(unittest.TestCase):
         self.assertIsNone(newcomer.child.poll(),'the newcomer was touched')
     def kill_ids(self,ids):
         for pid,start in ids:
-            if alive(pid,start):os.kill(pid,signal.SIGKILL)
+            if alive(pid,start):sigkill_gone_ok(pid)
     @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
                          'needs a systemd user manager (CI provides one: then this never skips)')
     def test_a_scope_registered_before_its_cgroup_proves_empty_only_when_systemd_confirms_no_such_unit(self):
@@ -2041,7 +2042,7 @@ class Noise(unittest.TestCase):
         code=f'import os,subprocess,sys,time\np=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"])\nprint(p.pid,flush=True)\ntime.sleep(600)'
         mid=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,text=True)
         grand=int(mid.stdout.readline());gstart=locks.start_time(grand)
-        self.addCleanup(lambda:(alive(grand,gstart) and os.kill(grand,signal.SIGKILL),mid.kill(),mid.wait(),mid.stdout.close()))
+        self.addCleanup(lambda:(alive(grand,gstart) and sigkill_gone_ok(grand),mid.kill(),mid.wait(),mid.stdout.close()))
         seen=None;end=time.monotonic()+10
         while seen is None and time.monotonic()<end:
             w=admission.sample({cpu},me,True);seen=next((t for t in w['tasks'] if t['pid']==grand),None)
