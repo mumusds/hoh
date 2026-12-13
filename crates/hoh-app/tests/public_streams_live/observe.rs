@@ -3455,4 +3455,335 @@ pub(super) mod tests {
         assert!(real_uid(me, start).unwrap().is_some());
         assert_eq!(may_be_ours(me, start), Ok(true));
     }
+
+    /// LOW22-R-101: `real_uid_by` fails closed on the whole `Uid:` line — exactly four fields, each a strict ASCII
+    /// decimal `u32`, returning the real (first) UID; any truncated, malformed, extra-field, overflowing, duplicate or
+    /// missing `Uid:` line is an `Err` naming the line, never `Ok(Some(_))`.
+    #[test]
+    fn s2d1_low22_fix1_r101_real_uid_by_validates_whole_four_field_uid_line() {
+        let me = std::process::id();
+        let start = stat_read(me).unwrap().unwrap().start;
+        let check = |status: &[u8]| real_uid_by(&Faulty::bytes(me, "status", status), me, start);
+
+        // Valid four-field lines where real and effective UIDs differ: the REAL (first) UID is returned.
+        for (label, status, expected) in [
+            (
+                "real != effective (setuid root)",
+                &b"Name:\tx\xff\nUid:\t1000\t0\t2000\t3000\n"[..],
+                1000u32,
+            ),
+            (
+                "real 0 != effective 123",
+                &b"Name:\tx\xff\nUid:\t0\t123\t9\t12\n"[..],
+                0u32,
+            ),
+            (
+                "real u32::MAX != effective",
+                &b"Uid:\t4294967295\t1000\t0\t65534\n"[..],
+                u32::MAX,
+            ),
+        ] {
+            assert_eq!(check(status), Ok(Some(expected)), "{label}");
+        }
+
+        // Reviewer matrix + whole-line boundary matrix: every malformed Uid: line fails closed and names the line.
+        let malformed: &[(&str, &[u8], &str)] = &[
+            (
+                "truncated one-field line",
+                b"Name:\tx\nUid:\t11\n",
+                "Uid:\t11",
+            ),
+            (
+                "truncated two-field line",
+                b"Name:\tx\nUid:\t11\t12\n",
+                "Uid:\t11\t12",
+            ),
+            (
+                "truncated three-field line",
+                b"Name:\tx\nUid:\t11\t12\t13\n",
+                "Uid:\t11\t12\t13",
+            ),
+            (
+                "non-numeric second field",
+                b"Name:\tx\nUid:\t12\tX\t3\t4\n",
+                "Uid:\t12\tX\t3\t4",
+            ),
+            (
+                "non-numeric third field",
+                b"Name:\tx\nUid:\t12\t13\tX\t4\n",
+                "Uid:\t12\t13\tX\t4",
+            ),
+            (
+                "non-numeric fourth field",
+                b"Name:\tx\nUid:\t12\t13\t14\tX\n",
+                "Uid:\t12\t13\t14\tX",
+            ),
+            (
+                "non-UTF-8 byte in second field",
+                b"Name:\tx\nUid:\t12\t13\xff\t14\t15\n",
+                "Uid:\t12\t13\u{fffd}\t14\t15",
+            ),
+            (
+                "five fields",
+                b"Name:\tx\nUid:\t1\t2\t3\t4\t5\n",
+                "Uid:\t1\t2\t3\t4\t5",
+            ),
+            (
+                "overflow 4294967296 in first field",
+                b"Name:\tx\nUid:\t4294967296\t0\t0\t0\n",
+                "Uid:\t4294967296\t0\t0\t0",
+            ),
+            (
+                "overflow 4294967296 in fourth field",
+                b"Name:\tx\nUid:\t1\t2\t3\t4294967296\n",
+                "Uid:\t1\t2\t3\t4294967296",
+            ),
+            (
+                "signed plus first field",
+                b"Uid:\t+1\t0\t0\t0\n",
+                "Uid:\t+1\t0\t0\t0",
+            ),
+            (
+                "negative second field",
+                b"Uid:\t1\t-2\t0\t0\n",
+                "Uid:\t1\t-2\t0\t0",
+            ),
+            (
+                "non-ASCII whitespace U+00A0",
+                b"Uid:\t1\xc2\xa02\t3\t4\n",
+                "Uid:\t1\u{a0}2\t3\t4",
+            ),
+            ("empty Uid line", b"Name:\tx\nUid:\t\t\n", "Uid:\t\t"),
+            (
+                "duplicate Uid line",
+                b"Uid:\t1\t2\t3\t4\nUid:\t5\t6\t7\t8\n",
+                "Uid:\t5\t6\t7\t8",
+            ),
+        ];
+        let proc_path = format!("/proc/{me}/status");
+        for &(label, status, expected_line) in malformed {
+            let got = check(status);
+            let err = got.expect_err(&format!("{label}: expected Err, got Ok"));
+            assert!(
+                err.contains(&proc_path),
+                "{label}: error must name {proc_path}: {err}"
+            );
+            let quoted = format!("{expected_line:?}");
+            assert!(
+                err.contains(&quoted),
+                "{label}: error must name offending Uid line {quoted}: {err}"
+            );
+        }
+
+        let missing = check(b"Name:\tx\n");
+        let missing_err = missing.expect_err("missing Uid line must be Err");
+        assert!(
+            missing_err.contains(&proc_path) && missing_err.contains("Uid"),
+            "missing Uid line error must name status path and Uid: {missing_err}"
+        );
+    }
+
+    /// LOW22-R-102 (kills V6): `NODE_PATH`-only environment samples set `node_env == Some(true)` (for both `pi` and
+    /// `claude`), and `node_env == Some(true)` latches across subsequent clean samples.
+    #[test]
+    fn s2d1_low22_fix1_r102_environ_node_path_only_and_cross_sample_latch() {
+        struct SyntheticEnv<'a> {
+            env: &'a [u8],
+        }
+        impl Reads for SyntheticEnv<'_> {
+            fn pids(&self) -> Result<Vec<u32>, String> {
+                Ok(vec![41])
+            }
+            fn read(&self, _pid: u32, file: &str) -> io::Result<Vec<u8>> {
+                Ok(match file {
+                    "stat" => b"41 (node) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7\n".to_vec(),
+                    "cmdline" => b"/low22-fix1/snap/node\0/low22-fix1/snap/cli\0".to_vec(),
+                    "maps" => Vec::new(),
+                    "environ" => self.env.to_vec(),
+                    other => panic!("unexpected proc read: {other}"),
+                })
+            }
+            fn link(&self, _pid: u32, _link: &str) -> io::Result<PathBuf> {
+                Ok(PathBuf::from("/low22-fix1/snap/node"))
+            }
+        }
+
+        let classes = Classes {
+            snapshot: PathBuf::from("/low22-fix1/snap"),
+            owned: Vec::new(),
+            home: PathBuf::from("/low22-fix1/home"),
+            xdg_config: PathBuf::from("/low22-fix1/cfg"),
+            xdg_cache: PathBuf::from("/low22-fix1/cache"),
+            extensions: Vec::new(),
+        };
+        let gate = Path::new("/low22-fix1/gate");
+
+        // Positive NODE_PATH-only samples (no NODE_OPTIONS present).
+        for (label, env) in [
+            ("NODE_PATH with value", &b"NODE_PATH=/x\0"[..]),
+            (
+                "NODE_PATH with raw 0xFF byte value",
+                &b"NODE_PATH=\xff\0"[..],
+            ),
+            ("NODE_PATH bare name", &b"NODE_PATH\0"[..]),
+        ] {
+            let reads = SyntheticEnv { env };
+            for agent in ["pi", "claude"] {
+                let mut obs = Observation::default();
+                obs.sample_by(&reads, 41, agent, &classes, gate);
+                assert!(
+                    obs.problems.is_empty() && obs.k1_seen,
+                    "{label} ({agent}): problems={:?} k1_seen={}",
+                    obs.problems,
+                    obs.k1_seen
+                );
+                assert_eq!(
+                    obs.node_env,
+                    Some(true),
+                    "{label} ({agent}): NODE_PATH-only environ must set node_env=Some(true)"
+                );
+            }
+        }
+
+        // Cross-sample latch: clean -> NODE_PATH-only -> clean stays latched at Some(true).
+        let clean = SyntheticEnv {
+            env: b"HOME=/tmp\0",
+        };
+        let node_path_only = SyntheticEnv {
+            env: b"NODE_PATH=/x\0",
+        };
+        for agent in ["pi", "claude"] {
+            let mut latched = Observation::default();
+            latched.sample_by(&clean, 41, agent, &classes, gate);
+            assert_eq!(
+                latched.node_env,
+                Some(false),
+                "{agent}: initial clean sample must be Some(false)"
+            );
+            latched.sample_by(&node_path_only, 41, agent, &classes, gate);
+            assert_eq!(
+                latched.node_env,
+                Some(true),
+                "{agent}: NODE_PATH-only sample must latch node_env to Some(true)"
+            );
+            latched.sample_by(&clean, 41, agent, &classes, gate);
+            assert_eq!(
+                latched.node_env,
+                Some(true),
+                "{agent}: node_env must stay latched Some(true) on later clean sample"
+            );
+            assert!(
+                latched.problems.is_empty(),
+                "{agent}: unexpected problems: {:?}",
+                latched.problems
+            );
+        }
+
+        // Non-matching raw/replacement/prefix names do not trigger NODE_PATH.
+        let non_matching = SyntheticEnv {
+            env: b"NODE_PATH\xff=1\0NODE_PATH\xef\xbf\xbd=1\0NODE_PATH_EXTRA=1\0",
+        };
+        let mut neg = Observation::default();
+        neg.sample_by(&non_matching, 41, "pi", &classes, gate);
+        assert!(neg.problems.is_empty(), "{:?}", neg.problems);
+        assert_eq!(neg.node_env, Some(false));
+    }
+
+    /// LOW22-R-103 (kills V8): `Observation::proof` canonicalizes `argv[1]` so a symlink pointing to a raw non-UTF-8
+    /// implementation proves `Proof::E2Kernel` against that implementation, while never aliasing a sibling `U+FFFD`
+    /// implementation.
+    #[test]
+    fn s2d1_low22_fix1_r103_proof_canonicalizes_symlink_to_raw_non_utf8_impl() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let node = root.join("node");
+        let raw_impl = root.join(OsStr::from_bytes(b"cli-\xff.js"));
+        let fffd_impl = root.join("cli-\u{FFFD}.js");
+        for file in [&node, &raw_impl, &fffd_impl] {
+            std::fs::write(file, b"#").unwrap();
+        }
+        let node = std::fs::canonicalize(&node).unwrap();
+        let raw_impl = std::fs::canonicalize(&raw_impl).unwrap();
+        let fffd_impl = std::fs::canonicalize(&fffd_impl).unwrap();
+        let link = root.join("pi-symlink.js");
+        symlink(&raw_impl, &link).unwrap();
+        assert_ne!(link, raw_impl, "premise: symlink path is uncanonicalized");
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            raw_impl,
+            "premise: symlink resolves to raw non-UTF-8 implementation"
+        );
+
+        let mut cmdline = node.as_os_str().as_bytes().to_vec();
+        cmdline.push(0);
+        cmdline.extend_from_slice(link.as_os_str().as_bytes());
+        cmdline.push(0);
+        let obs = Observation {
+            samples: 1,
+            k1_seen: true,
+            identity: Some(Identity {
+                by: "watcher",
+                pid: 41,
+                start: Some(7),
+                exe: node.clone(),
+                cmdline,
+            }),
+            expected: Some((41, 7)),
+            node_env: Some(false),
+            ..Observation::default()
+        };
+        let none = GateFacts::default();
+        assert_eq!(
+            obs.proof("pi", &raw_impl, &node, &none),
+            Ok(Proof::E2Kernel),
+            "symlink argv[1] to raw non-UTF-8 implementation must prove E2-kernel after canonicalize"
+        );
+        assert!(
+            obs.proof("pi", &fffd_impl, &node, &none).is_err(),
+            "symlink to raw-0xFF implementation must not prove U+FFFD implementation"
+        );
+    }
+
+    /// LOW22-R-104 (kills V9 and V10): `real_uid_by` returns the real (first) UID when real and effective UIDs differ,
+    /// accepts `u32::MAX` (`4294967295`), and rejects decimal overflow (`4294967296`) without wrapping.
+    #[test]
+    fn s2d1_low22_fix1_r104_real_uid_distinct_fields_and_u32_boundary() {
+        let me = std::process::id();
+        let start = stat_read(me).unwrap().unwrap().start;
+        let check = |status: &[u8]| real_uid_by(&Faulty::bytes(me, "status", status), me, start);
+
+        // Distinct real vs effective UIDs (kills V10: returning second field after validating first).
+        for (uid, eff) in [
+            (0u32, 123u32),
+            (1000, 0),
+            (65534, 65535),
+            (u32::MAX - 1, u32::MAX - 123),
+            (u32::MAX, 123),
+        ] {
+            let mut status = b"Name:\tx\xff\n".to_vec();
+            status.extend_from_slice(format!("Uid:\t{uid}\t{eff}\t9\t12\n").as_bytes());
+            assert_eq!(
+                check(&status),
+                Ok(Some(uid)),
+                "must return real UID {uid}, not effective UID {eff}"
+            );
+        }
+
+        // u32 decimal overflow (kills V9: wrapping_mul / wrapping_add).
+        let proc_path = format!("/proc/{me}/status");
+        for overflow in [
+            &b"Name:\tx\nUid:\t4294967296\t0\t0\t0\n"[..],
+            &b"Name:\tx\nUid:\t42949672960\t0\t0\t0\n"[..],
+        ] {
+            let got = check(overflow);
+            assert!(
+                got.as_ref().is_err_and(|p| p.contains(&proc_path)),
+                "overflow Uid must be Err naming {proc_path}: {got:?}"
+            );
+        }
+    }
 }
