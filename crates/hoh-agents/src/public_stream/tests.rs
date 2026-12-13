@@ -2747,3 +2747,54 @@ async fn test_011_05_lost_facts_are_capped_and_counted() {
     assert!(facts.iter().map(|p| p.received_offset).eq(905..=5000));
     assert_eq!(loss.summary().facts_evicted, 904);
 }
+
+/// REQ-011 TSA-R-100: a full byte budget loses this gap in try_send before
+/// it can even obtain a ticket. A later matching row must not repair the block.
+#[tokio::test]
+async fn test_011_05_gap_lost_before_enqueue_breaks_the_entire_block() {
+    let (publisher, mut receiver) = channel(Mode::Pi, &testing::admitted(Transport::Rpc));
+    let mut filler = gap(Mode::Pi, 0, "filler");
+    filler.kind = PublicKind::Message;
+    filler.text = "a".repeat(1 << 20);
+    publisher.send(filler).await.expect("fills budget");
+    let mut lost = gap(Mode::Pi, 1, "withheld");
+    lost.stream = "stderr".into();
+    try_publish(&publisher, vec![lost.clone()]);
+    drop(receiver.recv().await.expect("filler"));
+    let loss = publisher.loss();
+    loss.settled();
+    assert_eq!((loss.summary().unrecorded, loss.summary().bytes), (1, 0));
+
+    let mut body = lost.clone();
+    body.stream = "text".into();
+    body.kind = PublicKind::Message;
+    body.part = 2;
+    body.text = "body".into();
+    body.complete = false;
+    publisher.send(body.clone()).await.expect("body");
+    let _first = receiver.recv().await.expect("body");
+    loss.committed(
+        "a",
+        &NativeHit::Fresh(Row {
+            seq: 1,
+            kind: body.kind.event_kind().into(),
+            block_id: PublicPart::block_id("a", &body.native_stream, &body.block_key),
+            stream: Some(body.stream.clone()),
+            first_offset: Some(body.first_offset),
+            bytes: Some(4),
+            sha256: Some(body.digest()),
+        }),
+    );
+    let mut last = body;
+    last.part = 3;
+    last.first_offset += 4;
+    last.complete = true;
+    last.text.clear();
+    publisher.send(last).await.expect("end");
+    let mut pending = receiver.recv().await.expect("end");
+    pending.prepare(&loss);
+    assert_eq!(
+        (pending.part.complete, loss.summary().downgraded),
+        (false, 1)
+    );
+}

@@ -2879,3 +2879,79 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
     );
     Ok(())
 }
+
+/// REQ-011 TSA-R-101: the writer reply itself must identify the actual row.
+/// The red revision checks the reply dynamically so the seq-only writer also builds.
+#[tokio::test]
+async fn test_011_05_writer_returns_the_fresh_row_in_the_reply() -> R {
+    use crate::public_output::NativeHit;
+    let (_dir, store, _path) = open_attempt()?;
+    let first = part("first", 0, 0);
+    let reply = store
+        .writer
+        .record_public("a".into(), 1, first.clone())
+        .await?;
+    let rows = store
+        .committed_public_parts("a", vec![(first.native_stream, first.native_item_id, 0)])
+        .await?;
+    assert_eq!(rows.len(), 1);
+    let hit = (&reply as &dyn std::any::Any)
+        .downcast_ref::<NativeHit>()
+        .expect("writer returned only a sequence, not the fresh row");
+    assert_eq!(hit, &NativeHit::Fresh(rows[0].row.clone()));
+    Ok(())
+}
+
+/// A read-only replay returns Prior for every occurrence, in request order.
+#[tokio::test]
+async fn test_011_05_writer_returns_prior_rows_when_the_group_stores_nothing() -> R {
+    use crate::public_output::NativeHit;
+    let (_dir, store, path) = open_attempt()?;
+    let a = part("a", 0, 0);
+    let b = part("b", 0, 0);
+    let first = store.record_public("a", 1, &a).await?;
+    let second = store.record_public("a", 1, &b).await?;
+    let reply = store
+        .writer
+        .record_public_group("a".into(), 1, vec![b, a])
+        .await?;
+    assert_eq!(table_count(&path, "public_native_parts")?, 2);
+    let hits = (&reply as &dyn std::any::Any)
+        .downcast_ref::<Vec<NativeHit>>()
+        .expect("writer returned only sequences, not the prior rows");
+    assert_eq!(
+        hits,
+        &[
+            NativeHit::Prior(second.row().clone()),
+            NativeHit::Prior(first.row().clone()),
+        ]
+    );
+    Ok(())
+}
+
+/// Neither a prior hit nor a tentative fresh hit escapes a rolled-back group.
+#[tokio::test]
+async fn test_011_05_batch_limit_returns_no_hits_or_partial_writes() -> R {
+    use crate::{persistence::PersistError, public_output::NativeHit};
+    let (_dir, store, path) = open_attempt()?;
+    let old = part("prior", 0, 0);
+    let prior = store.record_public("a", 1, &old).await?;
+    let mut batch = vec![old];
+    batch.extend((0..501).map(|n| {
+        let mut p = part(&format!("new-{n}"), 0, 0);
+        p.text = "x".into();
+        p
+    }));
+    let result = store
+        .record_public_group("a", 1, batch.iter().collect())
+        .await;
+    assert!(matches!(result, Err(PersistError::BatchLimit { .. })));
+    assert_eq!(table_count(&path, "public_native_parts")?, 1);
+    assert_eq!(table_count(&path, "events")?, 1);
+    let replay = store
+        .record_public_group("a", 1, vec![&batch[0], &batch[1]])
+        .await?;
+    assert_eq!(replay[0], NativeHit::Prior(prior.row().clone()));
+    assert!(matches!(replay[1], NativeHit::Fresh(_)));
+    Ok(())
+}
