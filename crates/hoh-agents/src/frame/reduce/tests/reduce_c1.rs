@@ -44,8 +44,8 @@ fn decode_units(raw: &[u8]) -> Vec<u8> {
     let mut unit = Unit::default();
     let mut out = Vec::new();
     for &b in raw {
-        if let Some(decoded) = unit.push(b).expect("body unit") {
-            out.extend_from_slice(&decoded);
+        if let Some((bytes, n)) = unit.push(b).expect("body unit") {
+            out.extend_from_slice(&bytes[..usize::from(n)]);
             unit.clear();
         }
     }
@@ -272,31 +272,33 @@ fn test_027_06_string_close_peak_counts_the_tracker() {
     );
 }
 
-/// TSC1-R-103. An ASCII unit is a fixed stack value of at most 8 bytes. `Vec<u8>` is 24 and is
-/// what `Unit::push` clones on every plain byte today.
+/// TSC1-R-103. An ASCII unit is a fixed stack value of at most 8 bytes (`Vec<u8>` is 24).
+/// `frame::Unit` is the crate-visible re-export C2b's re-read pass uses.
 #[test]
 fn test_027_06_unit_push_ascii_is_a_stack_buffer() {
-    let mut unit = Unit::default();
-    let decoded = unit.push(b'a').expect("unit").expect("one byte");
-    assert_eq!(decoded.as_slice(), b"a");
-    let width = std::mem::size_of_val(&decoded);
-    assert!(
-        width <= 8,
-        "ASCII push returned a {width}-byte value; a heap Vec is 24 and a stack buffer is at most 8"
-    );
-    unit.clear();
-    let mut out = Vec::new();
-    for &b in b"Ab0" {
-        let part = unit.push(b).expect("unit").expect("byte");
-        assert!(
-            std::mem::size_of_val(&part) <= 8,
-            "per-byte value is {} bytes",
-            std::mem::size_of_val(&part)
-        );
-        out.extend_from_slice(part.as_slice());
-        unit.clear();
+    fn push_all(raw: &[u8]) -> Vec<u8> {
+        let mut unit = crate::frame::Unit::default();
+        let mut out = Vec::new();
+        for &b in raw {
+            if let Some((bytes, n)) = unit.push(b).expect("unit") {
+                let width = std::mem::size_of_val(&(bytes, n));
+                assert!(
+                    width <= 8,
+                    "push returned a {width}-byte value; a heap Vec is 24 and a stack buffer is at most 8"
+                );
+                out.extend_from_slice(&bytes[..usize::from(n)]);
+                unit.clear();
+            }
+        }
+        assert!(unit.is_empty(), "ended inside a unit");
+        out
     }
-    assert_eq!(out, b"Ab0");
+    assert_eq!(push_all(b"Ab0"), b"Ab0");
+    assert_eq!(push_all(br"\n"), b"\n");
+    assert_eq!(push_all(br"\/"), b"/");
+    assert_eq!(push_all("é".as_bytes()), "é".as_bytes());
+    // U+1F600 is four UTF-8 bytes, the stack buffer's limit.
+    assert_eq!(push_all(br"\uD83D\uDE00"), &[0xf0, 0x9f, 0x98, 0x80]);
 }
 
 fn assert_raw_member(raw_body: &str, prefix_len: usize) {

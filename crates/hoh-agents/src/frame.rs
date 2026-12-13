@@ -18,6 +18,9 @@
 
 mod reduce;
 
+/// Shared string-unit decoder (BR-5). C2b's re-read pass calls it; crate-visible, not a product export.
+#[allow(unused_imports)] // C2b is not in this slice; the lib build has no caller yet
+pub(crate) use reduce::Unit;
 pub use reduce::{Member, Provenance};
 
 use sha2::{Digest, Sha256};
