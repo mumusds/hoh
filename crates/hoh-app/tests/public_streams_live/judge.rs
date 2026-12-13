@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 mod native;
+mod reread;
 use std::path::{Path, PathBuf};
 
 /// A committed public part of one attempt as the driver read it (timeline or the host's export of `public.%`).
@@ -35,6 +36,11 @@ pub struct Part {
     pub complete: bool,
     pub current: bool,
     pub text: String,
+    /// The payload's `stream` (persistence/public.rs): the part's stream in its block (`input`, `output`, `text`, ...),
+    /// not its native stream; empty when the payload has none.
+    pub stream: String,
+    /// The payload's `withheld_bytes` (DC-T05-TOOLSTREAM BR-10): the decoded member bytes a tool output gap names.
+    pub withheld_bytes: Option<u64>,
 }
 
 impl Part {
@@ -58,6 +64,8 @@ impl Part {
             complete: payload["complete"] == Value::Bool(true),
             current: payload["current"] != Value::Bool(false),
             text,
+            stream: s("stream"),
+            withheld_bytes: payload["withheld_bytes"].as_u64(),
         }
     }
 }
@@ -363,15 +371,16 @@ pub fn markers_hold(
     reply: &str,
     files: &[(&str, &str)],
 ) -> Result<(), String> {
-    markers_hold_by(parts, |_| raw, reply, files)
+    markers_hold_by(parts, &[], |_| raw, reply, files)
 }
 pub fn markers_hold_by<'a>(
     parts: &[Part],
+    granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
     reply: &str,
     files: &[(&str, &str)],
 ) -> Result<(), String> {
-    marker_origins_hold_by(parts, &raw, reply, files)?;
+    marker_origins_hold_by(parts, granted, &raw, reply, files)?;
     let mut assistant: Vec<&Part> = parts
         .iter()
         .filter(|p| p.kind == "public.message" && p.speaker.as_deref() == Some("assistant"))
@@ -417,6 +426,7 @@ pub fn markers_hold_by<'a>(
 /// A marker already committed is a pre-F fact even when later agent output is unavailable.
 pub fn marker_origins_hold_by<'a>(
     parts: &[Part],
+    _granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
     reply: &str,
     files: &[(&str, &str)],
@@ -495,6 +505,11 @@ pub fn native_end_after(_parts: &[Part], part: &Part, raw: &[u8]) -> bool {
 pub fn native_end_in(granted: &[&str], part: &Part, raw: &[u8]) -> bool {
     native::Family::of(judged_family(&part.native_stream, granted))
         .is_some_and(|family| native::Log::new(family, raw).ended(part))
+}
+/// BR-12.5 (slice D red): [`native_end_in`] judged together with the attempt's `parts`. Until the B' branch lands it
+/// is [`native_end_in`].
+pub fn native_end_by(_parts: &[Part], granted: &[&str], part: &Part, raw: &[u8]) -> bool {
+    native_end_in(granted, part, raw)
 }
 
 /// Mapped usage is checked field for field against the parsed raw numbers. The same closed table supplies
@@ -882,6 +897,8 @@ mod tests {
             complete: true,
             current: true,
             text: text.to_owned(),
+            stream: String::new(),
+            withheld_bytes: None,
         }
     }
 

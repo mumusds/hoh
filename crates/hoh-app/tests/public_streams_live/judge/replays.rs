@@ -143,6 +143,8 @@ pub(super) fn replay_with(mode: Mode, mut normalizer: Normalizer, raw: &[u8]) ->
             complete: p.complete,
             current: true,
             text: p.text,
+            stream: p.stream,
+            withheld_bytes: None,
         })
         .collect()
 }
