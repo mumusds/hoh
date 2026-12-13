@@ -196,390 +196,11 @@ enum Binding {
     RouteReads,
 }
 
-fn contains_ident(text: &str, ident: &str) -> bool {
-    let clean = text.replace("r#", "");
-    clean.match_indices(ident).any(|(at, _)| {
-        let before_ok = !clean[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        let after_ok =
-            !clean[at + ident.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        before_ok && after_ok
-    })
-}
-
-fn local_route_fns(source: &str) -> std::collections::BTreeSet<String> {
-    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
-    [
-        source,
-        include_str!("../input_page.rs"),
-        include_str!("../timeline.rs"),
-        include_str!("../evidence_page.rs"),
-        include_str!("../ui_task.rs"),
-        include_str!("../ui_projection.rs"),
-        include_str!("../pages.rs"),
-        include_str!("../ui/baseline.rs"),
-    ]
-    .into_iter()
-    .flat_map(|s| {
-        definitions
-            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
-            .map(|c| c[1].to_owned())
-    })
-    .collect()
-}
-
-fn is_allowed_connection_callee(name: &str, local: &std::collections::BTreeSet<String>) -> bool {
-    matches!(
-        name,
-        "stmt"
-            | "super::query_sql::stmt"
-            | "drop"
-            | "stats.registered_row"
-            | "stats.registered_row_optional"
-            | "stats.read_row"
-            | "stats.read_row_optional"
-            | "super::ui::status_counted"
-            | "super::ui::serving_at"
-            | "super::ui::tail_hidden_counted"
-            | "super::ui_task::ui_task_in"
-            | "super::ui_task::ui_task_in_counted"
-            | "status_counted"
-    ) || (!name.contains([':', '.']) && local.contains(name))
-}
-
-fn matching_delim(text: &str, open_idx: usize, open: char, close: char) -> usize {
-    let mut depth = 0usize;
-    for (offset, ch) in text[open_idx..].char_indices() {
-        if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return open_idx + offset + ch.len_utf8();
-            }
-        }
-    }
-    text.len()
-}
-
-/// Blank allowlisted non-connection calls (registered helpers, local route fns, `.is_autocommit()`,
-/// `.registered(...)`, `.execute_batch(...)`) so checking whether a `let` initializer or outer call
-/// argument carries a connection binding never false-positives on query results like `Ok(local_fn(conn)?)`
-/// while still catching every direct/container/block/destructuring escape (M4T03S5-901).
-fn strip_allowed_non_tx_calls(expr: &str, local: &std::collections::BTreeSet<String>) -> String {
-    let mut current = expr.to_owned();
-    let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
-    let methods = regex::Regex::new(
-        r"[A-Za-z_][A-Za-z0-9_]*\s*\.\s*(is_autocommit|registered|execute_batch)\s*\(",
-    )
-    .unwrap();
-    loop {
-        let mut changed = false;
-        if let Some(m) = methods.find(&current) {
-            let open = current[m.start()..m.end()].rfind('(').unwrap() + m.start();
-            let end = matching_delim(&current, open, '(', ')');
-            current.replace_range(m.start()..end, " _ ");
-            changed = true;
-        } else if let Some((start, end)) = calls.captures_iter(&current).find_map(|c| {
-            let name = &c[1];
-            let m = c.get(0).unwrap();
-            let before_ok = m.start() == 0
-                || !current[..m.start()]
-                    .ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
-            if !before_ok {
-                return None;
-            }
-            if is_allowed_connection_callee(name, local) {
-                let open = m.end() - 1;
-                Some((m.start(), matching_delim(&current, open, '(', ')')))
-            } else {
-                None
-            }
-        }) {
-            current.replace_range(start..end, " _ ");
-            changed = true;
-        }
-        if !changed {
-            return current;
-        }
-    }
-}
-
-/// Extract every bound variable identifier from a `let` or `match` arm pattern (including
-/// destructuring patterns like `let (c, _) = ...`, struct field renames `Holder { db: c }`,
-/// and capitalised bindings like `let Alias = conn`, M4T03S5-901 / LOW20-R-100 / LOW20-R-101).
-fn pattern_idents(pattern: &str) -> Vec<String> {
-    // Drop any trailing `: Type` annotation at top-level (depth 0 only, never inside `{ ... }`).
-    let mut depth = 0usize;
-    let mut top_colon = None;
-    for (i, ch) in pattern.char_indices() {
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => {
-                let bytes = pattern.as_bytes();
-                let prev_colon = i > 0 && bytes[i - 1] == b':';
-                let next_colon = bytes.get(i + 1) == Some(&b':');
-                if !prev_colon && !next_colon {
-                    top_colon = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let head = top_colon.map_or(pattern, |i| &pattern[..i]);
-    let ident_re = regex::Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
-    ident_re
-        .captures_iter(head)
-        .filter_map(|c| {
-            let m = c.get(1)?;
-            let name = m.as_str();
-            if matches!(
-                name,
-                "_" | "mut" | "ref" | "let" | "true" | "false" | "if" | "match"
-            ) {
-                return None;
-            }
-            let after = head[m.end()..].trim_start();
-            // Skip path prefixes and struct/enum constructors (`Holder {`, `Some(`, `std::...`).
-            if after.starts_with("::") || after.starts_with('{') || after.starts_with('(') {
-                return None;
-            }
-            // In `Holder { db: c }`, `db:` is a field name rather than a binding.
-            if after.starts_with(':') && !after.starts_with("::") {
-                return None;
-            }
-            Some(name.to_owned())
-        })
-        .collect()
-}
-
-/// Local functions whose return type mentions `Connection` or `Transaction` (LOW20-R-100).
-fn conn_returning_fns(code: &str) -> std::collections::BTreeSet<String> {
-    let re = regex::Regex::new(
-        r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->\s*([^{;]+)",
-    )
-    .unwrap();
-    re.captures_iter(code)
-        .filter(|c| c[2].contains("Connection") || c[2].contains("Transaction"))
-        .map(|c| c[1].to_owned())
-        .collect()
-}
-
-/// Blank non-alias function/method calls inside an initializer/scrutinee so values returned by
-/// unrelated calls (e.g. `let result = insert_live(conn, ...);` or `r.registered(...)`) do not
-/// taint the LHS as a `Connection` binding, while direct/container/block/tuple/conditional/macro/
-/// constructor aliases and calls to known connection-carrying closures or connection-returning
-/// local functions still propagate (M4T03S5-901 / LOW20-R-100).
-fn strip_non_alias_calls(expr: &str, keep_callees: &std::collections::BTreeSet<String>) -> String {
-    let mut current = expr.to_owned();
-    let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
-    loop {
-        let found = calls.captures_iter(&current).find_map(|c| {
-            let name = &c[1];
-            let m = c.get(0).unwrap();
-            let before_ok = m.start() == 0
-                || !current[..m.start()]
-                    .ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
-            if !before_ok {
-                return None;
-            }
-            let last_seg = name.rsplit([':', '.']).next().unwrap_or(name);
-            let is_lowercase_call = last_seg
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_');
-            let keeps_connection = keep_callees.contains(name)
-                || keep_callees.contains(last_seg)
-                || matches!(
-                    last_seg,
-                    "deref"
-                        | "deref_mut"
-                        | "unchecked_transaction"
-                        | "as_ref"
-                        | "as_mut"
-                        | "borrow"
-                        | "borrow_mut"
-                        | "clone"
-                );
-            if is_lowercase_call && !keeps_connection {
-                let open = m.end() - 1;
-                Some((m.start(), matching_delim(&current, open, '(', ')')))
-            } else {
-                None
-            }
-        });
-        if let Some((start, end)) = found {
-            current.replace_range(start..end, " _ ");
-        } else {
-            return current;
-        }
-    }
-}
-
-/// Extract statement-level `let <pat> = <rhs>;` and conditional `if let` / `while let` / `&& let`
-/// `<pat> = <rhs>` pairs from `code_only` source, tracking balanced delimiters in both pattern
-/// and RHS (M4T03S5-901 / LOW20-R-100).
-fn let_statements(code: &str) -> Vec<(&str, &str)> {
-    let kw = regex::Regex::new(r"\blet\b").unwrap();
-    let mut out = Vec::new();
-    for m in kw.find_iter(code) {
-        let before = code[..m.start()].trim_end();
-        let is_cond_let = before.ends_with("&&")
-            || ["if", "while"].iter().any(|word| {
-                before.ends_with(word)
-                    && !before[..before.len() - word.len()]
-                        .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            });
-        let rest_start = m.end();
-        let mut depth = 0usize;
-        let mut eq_pos = None;
-        for (offset, ch) in code[rest_start..].char_indices() {
-            match ch {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                ';' if depth == 0 => break,
-                '=' if depth == 0 => {
-                    let after_eq = &code[rest_start + offset + 1..];
-                    if !after_eq.starts_with('=') && !after_eq.starts_with('>') {
-                        eq_pos = Some(rest_start + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(eq_pos) = eq_pos else {
-            continue;
-        };
-        let pat = code[rest_start..eq_pos].trim();
-        let rhs_start = eq_pos + 1;
-        let mut depth = 0usize;
-        let mut end_pos = None;
-        let bytes = code.as_bytes();
-        for (offset, ch) in code[rhs_start..].char_indices() {
-            let at = rhs_start + offset;
-            if is_cond_let
-                && depth == 0
-                && (ch == '{' || (ch == '&' && bytes.get(at + 1) == Some(&b'&')) || ch == ';')
-            {
-                end_pos = Some(at);
-                break;
-            }
-            match ch {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                ';' if depth == 0 => {
-                    end_pos = Some(at);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some(end_pos) = end_pos {
-            out.push((pat, code[rhs_start..end_pos].trim()));
-        }
-    }
-    out
-}
-
-/// Extract `(scrutinee, arm_patterns)` from every `match <scrutinee> { <pat> => ... }` in
-/// `code_only` source (LOW20-R-100).
-fn match_arm_bindings(code: &str) -> Vec<(&str, Vec<&str>)> {
-    let kw = regex::Regex::new(r"\bmatch\b").unwrap();
-    let mut out = Vec::new();
-    for m in kw.find_iter(code) {
-        let rest_start = m.end();
-        let mut depth = 0usize;
-        let mut brace_pos = None;
-        for (offset, ch) in code[rest_start..].char_indices() {
-            match ch {
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth = depth.saturating_sub(1),
-                '{' if depth == 0 => {
-                    brace_pos = Some(rest_start + offset);
-                    break;
-                }
-                ';' if depth == 0 => break,
-                _ => {}
-            }
-        }
-        let Some(brace_pos) = brace_pos else {
-            continue;
-        };
-        let scrutinee = code[rest_start..brace_pos].trim();
-        let block_end = matching_delim(code, brace_pos, '{', '}');
-        if block_end <= brace_pos + 1 {
-            continue;
-        }
-        let body = &code[brace_pos + 1..block_end - 1];
-        let mut pats = Vec::new();
-        let mut depth = 0usize;
-        let mut arm_start = 0usize;
-        let mut in_pat = true;
-        let bytes = body.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' | b']' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                }
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                    if depth == 0 && !in_pat {
-                        // A block arm `{ ... }` ends without requiring a trailing comma.
-                        in_pat = true;
-                        arm_start = i;
-                    }
-                }
-                b'=' if depth == 0 && in_pat && bytes.get(i + 1) == Some(&b'>') => {
-                    let raw_pat = body[arm_start..i].trim();
-                    // Drop any `if <guard>` suffix at depth 0.
-                    let pat = raw_pat.split(" if ").next().unwrap_or(raw_pat).trim();
-                    if !pat.is_empty() {
-                        pats.push(pat);
-                    }
-                    in_pat = false;
-                    i += 2;
-                }
-                b',' if depth == 0 && !in_pat => {
-                    in_pat = true;
-                    arm_start = i + 1;
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        if !pats.is_empty() {
-            out.push((scrutinee, pats));
-        }
-    }
-    out
-}
-
 /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
-/// alias (including block, tuple, container, conditional `let`, `match` arm, or destructuring initializers,
-/// M4T03S5-901 / LOW20-R-100 / LOW20-R-101). A name bound as both kinds keeps both, and is held to what both allow.
+/// alias of a binding (the same kinds). A name bound as both kinds keeps both, and is held to what both allow.
 fn bindings(
     source: &str,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
-    let code = call_chain::code_only(source);
     let parameters =
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
             .unwrap();
@@ -591,54 +212,20 @@ fn bindings(
         (&parameters, Binding::Connection),
         (&route, Binding::RouteReads),
     ] {
-        for c in re.captures_iter(&code) {
+        for c in re.captures_iter(source) {
             out.entry(c[1].to_owned()).or_default().insert(kind);
         }
     }
-    let stmts = let_statements(&code);
-    let matches = match_arm_bindings(&code);
-    let conn_ret = conn_returning_fns(&code);
+    let aliases =
+        regex::Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);").unwrap();
     loop {
         let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
-        let mut keep_callees = conn_ret.clone();
-        keep_callees.extend(out.keys().cloned());
-        for &(pat, raw_rhs) in &stmts {
-            // An explicitly typed `let r: &dyn RouteReads = conn;` narrows `&Connection` to a
-            // `RouteReads` handle (TS1-R-200) and must not inherit `Binding::Connection`.
-            if route.is_match(pat) {
-                continue;
-            }
-            let rhs = strip_non_alias_calls(raw_rhs, &keep_callees);
-            let mut matched_kinds = std::collections::BTreeSet::new();
-            for (existing, kinds) in &out {
-                if contains_ident(&rhs, existing) {
-                    matched_kinds.extend(kinds.iter().copied());
-                }
-            }
-            if !matched_kinds.is_empty() {
-                for name in pattern_idents(pat) {
-                    out.entry(name)
-                        .or_default()
-                        .extend(matched_kinds.iter().copied());
-                }
-            }
-        }
-        for (raw_scrutinee, arm_pats) in &matches {
-            let scrutinee = strip_non_alias_calls(raw_scrutinee, &keep_callees);
-            let mut matched_kinds = std::collections::BTreeSet::new();
-            for (existing, kinds) in &out {
-                if contains_ident(&scrutinee, existing) {
-                    matched_kinds.extend(kinds.iter().copied());
-                }
-            }
-            if !matched_kinds.is_empty() {
-                for pat in arm_pats {
-                    for name in pattern_idents(pat) {
-                        out.entry(name)
-                            .or_default()
-                            .extend(matched_kinds.iter().copied());
-                    }
-                }
+        for c in aliases.captures_iter(source) {
+            let raw = c[2].split(".unchecked_transaction(").next().unwrap();
+            if c[1] != *"_"
+                && let Some(kinds) = out.get(&connection_expression(raw)).cloned()
+            {
+                out.entry(c[1].to_owned()).or_default().extend(kinds);
             }
         }
         if out
@@ -673,10 +260,9 @@ fn allowed_methods(kinds: &std::collections::BTreeSet<Binding>) -> Vec<&'static 
 }
 
 fn forbidden_connection_method(source: &str) -> bool {
-    let code = call_chain::code_only(source);
-    let connections = bindings(&code);
+    let connections = bindings(source);
     let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
-    let source = deref.replace_all(&code, "");
+    let source = deref.replace_all(source, "");
     let methods = regex::Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
     for c in methods.captures_iter(&source) {
         let prefix = source[..c.get(0).unwrap().start()].trim_end();
@@ -712,84 +298,85 @@ fn forbidden_connection_method(source: &str) -> bool {
 }
 
 fn connection_escapes(source: &str) -> bool {
-    let code = call_chain::code_only(source);
-    let connections = connection_bindings(&code);
-    if connections.is_empty() {
-        return false;
-    }
-    let mut local = local_route_fns(&code);
-    for fn_name in conn_returning_fns(&code) {
-        local.remove(&fn_name);
-    }
-
-    // M4T03S5-901: refuse any non-allowlisted macro invocation carrying a connection binding identifier.
-    let macros = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:]*)\s*!\s*([(\[{])").unwrap();
-    for c in macros.captures_iter(&code) {
-        let open_match = c.get(2).unwrap();
-        let (open, close) = match open_match.as_str() {
-            "(" => ('(', ')'),
-            "[" => ('[', ']'),
-            "{" => ('{', '}'),
-            _ => continue,
-        };
-        let end = matching_delim(&code, open_match.start(), open, close);
-        let body =
-            strip_allowed_non_tx_calls(&code[open_match.end()..end.saturating_sub(1)], &local);
-        if connections.iter().any(|b| contains_ident(&body, b)) {
-            eprintln!("unregistered macro carrying Connection binding: {}!", &c[1]);
-            return true;
-        }
-    }
-
-    // M4T03S5-901: refuse calls through a parenthesised expression (e.g. `(|c| scan(c))(conn)`).
-    let paren_calls = regex::Regex::new(r"\)\s*\(").unwrap();
-    for m in paren_calls.find_iter(&code) {
-        let open = m.end() - 1;
-        let end = matching_delim(&code, open, '(', ')');
-        let args_text = strip_allowed_non_tx_calls(&code[open + 1..end.saturating_sub(1)], &local);
-        if connections.iter().any(|b| contains_ident(&args_text, b)) {
-            eprintln!("unregistered indirect/closure call carrying Connection binding");
-            return true;
-        }
-    }
-
+    use std::collections::BTreeSet;
+    let connections = connection_bindings(source);
+    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
+    let local: BTreeSet<String> = [
+        source,
+        include_str!("../input_page.rs"),
+        include_str!("../timeline.rs"),
+        include_str!("../evidence_page.rs"),
+        include_str!("../ui_task.rs"),
+        include_str!("../ui_projection.rs"),
+        include_str!("../pages.rs"),
+        include_str!("../ui/baseline.rs"),
+    ]
+    .into_iter()
+    .flat_map(|s| {
+        definitions
+            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
+            .map(|c| c[1].to_owned())
+    })
+    .collect();
     let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
-    for c in calls.captures_iter(&code) {
+    for c in calls.captures_iter(source) {
         let name = &c[1];
-        if matches!(
-            name,
-            "let" | "if" | "while" | "match" | "for" | "return" | "in" | "else"
-        ) {
-            continue;
-        }
         let begin = c.get(0).unwrap().end();
         let mut nesting = 0;
+        let mut quoted = false;
+        let mut escaped = false;
         let mut start = begin;
         let mut args = Vec::new();
-        for (offset, ch) in code[begin..].char_indices() {
+        for (offset, ch) in source[begin..].char_indices() {
             let at = begin + offset;
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quoted = false;
+                }
+                continue;
+            }
             match ch {
+                '"' => quoted = true,
                 '(' | '[' | '{' => nesting += 1,
                 ')' if nesting == 0 => {
-                    args.push(code[start..at].trim());
+                    args.push(source[start..at].trim());
                     break;
                 }
                 ')' | ']' | '}' => nesting -= 1,
                 ',' if nesting == 0 => {
-                    args.push(code[start..at].trim());
+                    args.push(source[start..at].trim());
                     start = at + 1;
                 }
                 _ => {}
             }
         }
-        let passes = args.iter().any(|a| {
-            let cleaned = strip_allowed_non_tx_calls(a, &local);
-            connections.iter().any(|b| contains_ident(&cleaned, b))
-        });
+        let passes = args
+            .iter()
+            .any(|a| connections.contains(&connection_expression(a)));
         if !passes {
             continue;
         }
-        if !is_allowed_connection_callee(name, &local) {
+        let allowed = matches!(
+            name,
+            "stmt"
+                | "super::query_sql::stmt"
+                | "drop"
+                | "stats.registered_row"
+                | "stats.registered_row_optional"
+                | "stats.read_row"
+                | "stats.read_row_optional"
+                | "super::ui::status_counted"
+                | "super::ui::serving_at"
+                | "super::ui::tail_hidden_counted"
+                | "super::ui_task::ui_task_in"
+                | "super::ui_task::ui_task_in_counted"
+                | "status_counted"
+        ) || (!name.contains([':', '.']) && local.contains(name));
+        if !allowed {
             eprintln!("unregistered Connection callee {name}, args={args:?}");
             return true;
         }
@@ -872,34 +459,15 @@ fn call_arguments(text: &str, open: usize) -> Vec<String> {
 /// in the code (whole identifiers, so `RouteReads` is not `Reads`: CR053-R-103). By name: a renamed `Reads` is not in
 /// its claim, the handle's type keeps that property (ADR-044 §13 item 6).
 fn route_problems(file: &str, source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for pipeline in call_chain::Pipeline::BOTH {
-        for problem in route_problems_for(file, source, pipeline) {
-            if !out.contains(&problem) {
-                out.push(problem);
-            }
-        }
-    }
-    out
-}
-
-fn route_problems_for(file: &str, source: &str, pipeline: call_chain::Pipeline) -> Vec<String> {
-    let code = pipeline.code_only(source);
+    let code = call_chain::code_only(source);
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let forwarders = route_forwarders(file, &compact);
     let forwarded = |at: usize| forwarders.iter().any(|r| r.contains(&at));
-    let route_bindings: Vec<String> = match pipeline {
-        call_chain::Pipeline::Main => main_baseline::bindings(&code)
-            .into_iter()
-            .filter(|(_, kinds)| kinds.contains(&main_baseline::Binding::RouteReads))
-            .map(|(name, _)| name)
-            .collect(),
-        call_chain::Pipeline::Branch => bindings(&code)
-            .into_iter()
-            .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
-            .map(|(name, _)| name)
-            .collect(),
-    };
+    let route_bindings: Vec<String> = bindings(&code)
+        .into_iter()
+        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
+        .map(|(name, _)| name)
+        .collect();
     let mut out = Vec::new();
     let tokens = regex::Regex::new(r"\b(ReadSql|Reads|GetRunTx)\b").unwrap();
     for found in tokens.find_iter(&code) {
@@ -958,249 +526,8 @@ fn registered_statement(value: &str, route_bindings: &[String], forwarded: bool)
     })
 }
 
-// DC-LOW20-GUARD G1: main (b0041606) detection code restored byte-identical apart from
-// `pub(super)` on the two entry points; runs on RAW source in union with the branch guard.
-#[rustfmt::skip]
-mod main_baseline {
-    fn connection_expression(raw: &str) -> String {
-        let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
-        let cast = regex::Regex::new(r"\bas\s*&\s*(?:mut\s+)?(?:rusqlite::)?Connection\b").unwrap();
-        let raw = deref.replace_all(raw, "");
-        let raw = cast.replace_all(&raw, "");
-        let mut value = raw.trim();
-        loop {
-            let previous = value;
-            value = value.trim_start_matches(['&', '*']).trim_start();
-            if let Some(rest) = value.strip_prefix("mut ") {
-                value = rest.trim_start();
-            }
-            if value.starts_with('(') && value.ends_with(')') {
-                let mut depth = 0;
-                let wraps = value.char_indices().all(|(i, c)| {
-                    if c == '(' {
-                        depth += 1;
-                    }
-                    if c == ')' {
-                        depth -= 1;
-                    }
-                    depth != 0 || i == value.len() - 1
-                });
-                if wraps {
-                    value = value[1..value.len() - 1].trim();
-                }
-            }
-            if value == previous {
-                return value.replace("r#", "");
-            }
-        }
-    }
-
-    /// What a binding of a CR-044 route's source holds: a `&Connection`, or (ADR-044 D7 item 3, CR-053 §3.3) the route
-    /// handle `&dyn RouteReads`, recognised by that type name as `&Connection` is by its own.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub(super) enum Binding {
-        Connection,
-        RouteReads,
-    }
-
-    /// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
-    /// alias of a binding (the same kinds). A name bound as both kinds keeps both, and is held to what both allow.
-    pub(super) fn bindings(
-        source: &str,
-    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
-        let parameters =
-            regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
-                .unwrap();
-        let route =
-            regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*dyn\s+RouteReads\b").unwrap();
-        let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> =
-            std::collections::BTreeMap::new();
-        for (re, kind) in [
-            (&parameters, Binding::Connection),
-            (&route, Binding::RouteReads),
-        ] {
-            for c in re.captures_iter(source) {
-                out.entry(c[1].to_owned()).or_default().insert(kind);
-            }
-        }
-        let aliases =
-            regex::Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);").unwrap();
-        loop {
-            let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
-            for c in aliases.captures_iter(source) {
-                let raw = c[2].split(".unchecked_transaction(").next().unwrap();
-                if c[1] != *"_"
-                    && let Some(kinds) = out.get(&connection_expression(raw)).cloned()
-                {
-                    out.entry(c[1].to_owned()).or_default().extend(kinds);
-                }
-            }
-            if out
-                .values()
-                .map(std::collections::BTreeSet::len)
-                .sum::<usize>()
-                == before
-            {
-                return out;
-            }
-        }
-    }
-
-    fn connection_bindings(source: &str) -> std::collections::BTreeSet<String> {
-        bindings(source).into_keys().collect()
-    }
-
-    /// The methods a binding may call: on `&Connection` as before; on `&dyn RouteReads` its two methods. A name bound as
-    /// both may call what both allow.
-    fn allowed_methods(kinds: &std::collections::BTreeSet<Binding>) -> Vec<&'static str> {
-        let of = |kind: &Binding| match kind {
-            Binding::Connection => vec!["is_autocommit", "unchecked_transaction", "execute_batch"],
-            Binding::RouteReads => vec!["registered", "is_autocommit"],
-        };
-        let mut kinds = kinds.iter();
-        let mut allowed = kinds.next().map(of).unwrap_or_default();
-        for kind in kinds {
-            let other = of(kind);
-            allowed.retain(|m| other.contains(m));
-        }
-        allowed
-    }
-
-    pub(super) fn forbidden_connection_method(source: &str) -> bool {
-        let connections = bindings(source);
-        let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
-        let source = deref.replace_all(source, "");
-        let methods = regex::Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
-        for c in methods.captures_iter(&source) {
-            let prefix = source[..c.get(0).unwrap().start()].trim_end();
-            let start = if prefix.ends_with(')') {
-                let mut depth = 0;
-                prefix
-                    .char_indices()
-                    .rev()
-                    .find_map(|(i, ch)| {
-                        if ch == ')' {
-                            depth += 1;
-                        }
-                        if ch == '(' {
-                            depth -= 1;
-                        }
-                        (depth == 0).then_some(i)
-                    })
-                    .unwrap_or(0)
-            } else {
-                prefix
-                    .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '#')
-                    .map_or(0, |i| i + 1)
-            };
-            let receiver = connection_expression(&prefix[start..]);
-            if let Some(kinds) = connections.get(&receiver)
-                && !allowed_methods(kinds).contains(&&c[1])
-            {
-                eprintln!("Connection method is not allowlisted: {receiver}.{}", &c[1]);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) fn connection_escapes(source: &str) -> bool {
-        use std::collections::BTreeSet;
-        let connections = connection_bindings(source);
-        let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
-        let local: BTreeSet<String> = [
-            source,
-            include_str!("../input_page.rs"),
-            include_str!("../timeline.rs"),
-            include_str!("../evidence_page.rs"),
-            include_str!("../ui_task.rs"),
-            include_str!("../ui_projection.rs"),
-            include_str!("../pages.rs"),
-            include_str!("../ui/baseline.rs"),
-        ]
-        .into_iter()
-        .flat_map(|s| {
-            definitions
-                .captures_iter(s.split("#[cfg(test)]").next().unwrap())
-                .map(|c| c[1].to_owned())
-        })
-        .collect();
-        let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
-        for c in calls.captures_iter(source) {
-            let name = &c[1];
-            let begin = c.get(0).unwrap().end();
-            let mut nesting = 0;
-            let mut quoted = false;
-            let mut escaped = false;
-            let mut start = begin;
-            let mut args = Vec::new();
-            for (offset, ch) in source[begin..].char_indices() {
-                let at = begin + offset;
-                if quoted {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        quoted = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => quoted = true,
-                    '(' | '[' | '{' => nesting += 1,
-                    ')' if nesting == 0 => {
-                        args.push(source[start..at].trim());
-                        break;
-                    }
-                    ')' | ']' | '}' => nesting -= 1,
-                    ',' if nesting == 0 => {
-                        args.push(source[start..at].trim());
-                        start = at + 1;
-                    }
-                    _ => {}
-                }
-            }
-            let passes = args
-                .iter()
-                .any(|a| connections.contains(&connection_expression(a)));
-            if !passes {
-                continue;
-            }
-            let allowed = matches!(
-                name,
-                "stmt"
-                    | "super::query_sql::stmt"
-                    | "drop"
-                    | "stats.registered_row"
-                    | "stats.registered_row_optional"
-                    | "stats.read_row"
-                    | "stats.read_row_optional"
-                    | "super::ui::status_counted"
-                    | "super::ui::serving_at"
-                    | "super::ui::tail_hidden_counted"
-                    | "super::ui_task::ui_task_in"
-                    | "super::ui_task::ui_task_in_counted"
-                    | "status_counted"
-            ) || (!name.contains([':', '.']) && local.contains(name));
-            if !allowed {
-                eprintln!("unregistered Connection callee {name}, args={args:?}");
-                return true;
-            }
-        }
-        false
-    }
-}
-
 fn unregistered_in(file: &str, source: &str) -> bool {
-    if let Some(prefix) = call_chain::unrecognised_literal_prefix(source) {
-        eprintln!("unrecognised literal prefix: {prefix}");
-        return true;
-    }
-    let baseline_hit = main_baseline::forbidden_connection_method(source)
-        || main_baseline::connection_escapes(source);
-    let branch_hit = forbidden_connection_method(source) || connection_escapes(source);
-    if baseline_hit || branch_hit {
+    if forbidden_connection_method(source) || connection_escapes(source) {
         return true;
     }
     let problems = route_problems(file, source);
@@ -1213,16 +540,9 @@ fn unregistered_in(file: &str, source: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
-    let main_route_bindings: std::collections::BTreeSet<String> = main_baseline::bindings(source)
-        .into_iter()
-        .filter(|(_, kinds)| kinds.contains(&main_baseline::Binding::RouteReads))
-        .map(|(name, _)| name)
-        .collect();
     let route_bindings: Vec<String> = bindings(source)
         .into_iter()
-        .filter(|(name, kinds)| {
-            kinds.contains(&Binding::RouteReads) && main_route_bindings.contains(name)
-        })
+        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
         .map(|(name, _)| name)
         .collect();
     let forwarders = route_forwarders(file, &compact);
@@ -1972,6 +1292,7 @@ fn ts1_r200_typed_let_is_a_recognized_route_handle() {
 mod admission;
 mod call_chain;
 mod completeness;
+mod low20;
 mod typed;
 
 // Run cache checks through the real per-connection configuration on a private WAL database.
@@ -2082,41 +1403,28 @@ fn cr046_501_live_path_raw_sql(source: &str) -> Vec<String> {
     )
     .unwrap();
     let direct = regex::Regex::new(r"\b(conn|tx|c)\s*\.\s*(prepare|prepare_cached|execute|execute_batch|query_row|query_map|query)\s*\(").unwrap();
+    let code = call_chain::code_only(source);
+    // Comments blanked, literal contents kept: code_only fills a comment with spaces and a
+    // literal with letters, and leaves every other byte as it is.
+    let text = String::from_utf8(
+        source
+            .bytes()
+            .zip(code.bytes())
+            .map(|(raw, blank)| if blank == b' ' { b' ' } else { raw })
+            .collect(),
+    )
+    .unwrap();
     let mut found = Vec::new();
-    if let Some(prefix) = call_chain::unrecognised_literal_prefix(source) {
-        found.push(format!("unrecognised literal prefix: {prefix}"));
-    }
-    for pipeline in call_chain::Pipeline::BOTH {
-        let code = pipeline.code_only(source);
-        // Comments blanked, literal contents kept: code_only fills a comment with spaces and a
-        // literal with letters, and leaves every other byte as it is.
-        let text = String::from_utf8(
-            source
-                .bytes()
-                .zip(code.bytes())
-                .map(|(raw, blank)| if blank == b' ' { b' ' } else { raw })
-                .collect(),
-        )
-        .unwrap();
-        for name in CR046_501_LIVE_PATH {
-            let span = cr046_501_fn_span(&code, name);
-            for m in literal
-                .find_iter(&text[span.clone()])
-                .chain(direct.find_iter(&code[span.clone()]))
-            {
-                let msg = format!("{name}: {}", m.as_str());
-                if !found.contains(&msg) {
-                    found.push(msg);
-                }
-            }
-            if main_baseline::forbidden_connection_method(&code[span.clone()])
-                || forbidden_connection_method(&code[span])
-            {
-                let msg = format!("{name}: a Connection method outside the allowlist");
-                if !found.contains(&msg) {
-                    found.push(msg);
-                }
-            }
+    for name in CR046_501_LIVE_PATH {
+        let span = cr046_501_fn_span(&code, name);
+        for m in literal
+            .find_iter(&text[span.clone()])
+            .chain(direct.find_iter(&code[span.clone()]))
+        {
+            found.push(format!("{name}: {}", m.as_str()));
+        }
+        if forbidden_connection_method(&code[span]) {
+            found.push(format!("{name}: a Connection method outside the allowlist"));
         }
     }
     found
