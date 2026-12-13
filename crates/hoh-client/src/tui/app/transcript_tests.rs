@@ -649,3 +649,108 @@ fn t10tx_prepending_wrapped_history_does_not_skip_a_screen_row() -> R {
     );
     Ok(())
 }
+
+/// AC-010-04, AC-064-02. Identical tail at 100x history. Count all rows
+/// prepared, including those eventually clipped, and check the actual grid.
+#[test]
+fn t10tx_render_cost_tracks_viewport_not_history() -> R {
+    use crate::tui::tests::key;
+    let mut costs = Vec::new();
+    for n in [10, 1000] {
+        let (_dir, mut app) = app()?;
+        for seq in 2000 - n..2000 {
+            app.event(&message(
+                seq,
+                &format!(
+                    "event-{seq} {} \u{1b}]x e\u{301}界 END-{seq}",
+                    "a".repeat(680)
+                ),
+            ));
+        }
+        let shown = screen(&app, 80, 24).join("\n");
+        assert!(
+            shown.contains("END-1999") && shown.contains("e\u{301}界"),
+            "{shown}"
+        );
+        assert!(shown.contains("<OSC>") && !shown.contains('\u{1b}'));
+        let again = screen(&app, 80, 24).join("\n");
+        assert_eq!(again, shown);
+        let [rows, bytes, scratch, peak, prefetched, room] = app.paint_cost.get();
+        assert!(
+            rows > 0 && rows <= 2 * room,
+            "N={n} prepared {rows} rows for {room}"
+        );
+        assert!(
+            bytes > 0 && bytes <= 2 * room * 80 * 4,
+            "N={n} materialized {bytes} bytes"
+        );
+        assert!(
+            peak >= scratch && peak <= 512 * 1024,
+            "N={n} scratch {scratch} peak {peak}"
+        );
+        assert!(room > 0 && room <= 24);
+        assert_eq!(prefetched, room, "missing one screen of overscan");
+        costs.push((rows, bytes, prefetched));
+        let hits = app.frame_body.borrow().hits.clone();
+        assert!(hits.iter().any(|(_, id)| id == "b1999"));
+        for (rect, id) in hits {
+            let line = again
+                .lines()
+                .nth(usize::from(rect.y))
+                .ok_or("outside grid")?;
+            if line.contains("END-1999") {
+                assert_eq!(id, "b1999");
+            }
+            assert_ne!(id, "b1995", "overscan must not get hits");
+        }
+        app.key(key(KeyCode::PageUp));
+        let older = screen(&app, 80, 24).join("\n");
+        assert!(older.contains("END-1997"), "{older}");
+        app.key(key(KeyCode::PageDown));
+        assert_eq!(screen(&app, 80, 24).join("\n"), again);
+        // Long words and escaped, combining and double-width graphemes,
+        // including a logical body much larger than the scratch observation.
+        let summary = format!(
+            "{} {} HUGE-END",
+            "y".repeat(2 * 1024 * 1024 - 256),
+            "\u{1}".repeat(16)
+        );
+        app.event(
+            &json!({"seq":2000,"run_id":"R","kind":"future.huge","payload":{"summary":summary}}),
+        );
+        let end = screen(&app, 96, 30).join("\n");
+        assert!(end.contains("HUGE-END") && end.contains("<C0:01>"), "{end}");
+        assert!(app.paint_cost.get()[3] <= 512 * 1024);
+        app.key(key(KeyCode::PageUp));
+        assert!(screen(&app, 96, 30).join("\n").contains(&"y".repeat(60)));
+    }
+    assert_eq!(costs[0], costs[1]);
+    let (_dir, mut app) = app()?;
+    for seq in 1..=800 {
+        let event = if seq % 2 == 0 {
+            json!({"seq":seq,"run_id":"R","kind":"input.queued","payload":{"input_id":format!("i{seq}")}})
+        } else {
+            json!({"seq":seq,"run_id":"R","kind":"decision.applied","event_id":format!("e{seq}"),
+                "payload":{"kind":"dispatch","decision_id":format!("d{seq}"),"payload":{"note":"visible-basis"}}})
+        };
+        app.event(&event);
+    }
+    let last = screen(&app, 120, 32).join("\n");
+    assert!(last.contains("i800") && last.contains("QUEUED"), "{last}");
+    let _ = screen(&app, 120, 32);
+    let [rows, bytes, _, peak, _, room] = app.paint_cost.get();
+    assert!(
+        rows <= 2 * room && bytes <= 2 * room * 120 * 4 && peak <= 512 * 1024,
+        "eager inputs or decisions: {rows} {bytes} {peak}"
+    );
+    let mut found = false;
+    for _ in 0..80 {
+        app.key(key(KeyCode::PageUp));
+        if screen(&app, 120, 32).join("\n").contains("visible-basis") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "offscreen decisions must remain reachable");
+    Ok(())
+}

@@ -1745,6 +1745,10 @@ pub struct App {
     menu: Option<usize>,
     messages: Vec<Row>,
     transcript: transcript::Transcript,
+    #[cfg(any(debug_assertions, test))]
+    paint_cost: std::cell::Cell<[usize; 6]>,
+    #[cfg(debug_assertions)]
+    owner_peaks: std::cell::RefCell<Vec<usize>>,
     transcript_preview: Option<Row>,
     run: Option<Attached>,
     /// The project's runs, those not ended first and newest first (list_runs, every page).
@@ -1939,6 +1943,10 @@ impl App {
             menu: None,
             messages,
             transcript: Default::default(),
+            #[cfg(any(debug_assertions, test))]
+            paint_cost: Default::default(),
+            #[cfg(debug_assertions)]
+            owner_peaks: Default::default(),
             transcript_preview: None,
             run: None,
             runs: Vec::new(),
@@ -6646,8 +6654,30 @@ impl App {
     /// The main pane through the one body layout. `body_scroll` is rows above the tail.
     fn pane_lines(&self, with_focus: bool, width: usize, height: usize) -> Laid {
         self.pane.set(Some((with_focus, width, height)));
+        let blocks = self.body_blocks(with_focus);
+        #[cfg(any(debug_assertions, test))]
+        {
+            let bytes: usize = blocks
+                .iter()
+                .map(|b| match b {
+                    BodyBlock::Notice(s)
+                    | BodyBlock::Owned { text: s, .. }
+                    | BodyBlock::Input(s) => s.capacity(),
+                    _ => 0,
+                })
+                .sum();
+            let scratch = bytes + blocks.capacity() * std::mem::size_of::<BodyBlock>();
+            self.paint_cost.set([
+                blocks.len(),
+                bytes,
+                scratch,
+                scratch.max(self.paint_cost.get()[3]),
+                0,
+                height,
+            ]);
+        }
         layout_body(
-            &self.body_blocks(with_focus),
+            &blocks,
             BodyWindow {
                 width,
                 height,

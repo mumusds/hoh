@@ -1505,6 +1505,33 @@ impl Blocks {
     pub(super) fn resident_bytes(&self) -> usize {
         self.list.body_bytes()
     }
+    #[cfg(debug_assertions)]
+    pub(super) fn owner_counts(&self) -> [usize; 21] {
+        let reader = self.list.reader();
+        [
+            self.list.descriptor_count(),
+            self.facts.len(),
+            reader.bodies.len(),
+            reader.cached.len(),
+            self.list.body_bytes(),
+            self.list.reserved_bytes(),
+            self.list.in_flight().len(),
+            self.waiting.len(),
+            self.jobs.len(),
+            self.copies.len(),
+            self.unresolved.len(),
+            reader.ready.len(),
+            reader.pending.len(),
+            reader.deferred.len(),
+            reader.fresh.len(),
+            self.resolving.len(),
+            self.resolution_budget.len(),
+            self.results.len(),
+            self.copy_jobs.len(),
+            self.notes.len(),
+            reader.bodies.values().map(|(_, p)| p.len()).sum(),
+        ]
+    }
     pub(super) fn part_count(&self) -> usize {
         self.facts.values().map(|f| f.pieces.len()).sum()
     }

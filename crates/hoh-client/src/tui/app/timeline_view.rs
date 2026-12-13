@@ -114,6 +114,19 @@ impl App {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn timeline_owners(&self) -> [usize; 7] {
+        let t = &self.timeline;
+        [
+            t.facts.count(),
+            t.sources.len(),
+            t.iterations.len(),
+            t.attempts.len(),
+            t.fold.len(),
+            t.sources.values().map(|s| s.evidence.len()).sum(),
+            t.sources.values().map(|s| s.issues.len()).sum(),
+        ]
+    }
     pub(super) fn timeline_descriptors(&self) -> usize {
         self.timeline.blocks.descriptors().len()
     }
