@@ -1126,6 +1126,9 @@ pub enum ScrollStepError {
         queued: u64,
         timeout: Duration,
     },
+    /// The key was read, but the program was not seen back in its wait for input (`poll` on its main thread) within the
+    /// timeout (DC-LOW21-OWN-FRAME F1 step 2).
+    NotWaiting { key: Vec<u8>, timeout: Duration },
     /// The key was read, and no complete frame (one ending in `SHOW_CURSOR`) followed within the timeout.
     NoFrame {
         key: Vec<u8>,
@@ -1144,6 +1147,10 @@ impl std::fmt::Display for ScrollStepError {
             } => write!(
                 f,
                 "scroll key {key:?} not read within {timeout:?}: {queued} bytes still queued"
+            ),
+            Self::NotWaiting { key, timeout } => write!(
+                f,
+                "scroll key {key:?} was read, but the program was not seen back in its input wait within {timeout:?}"
             ),
             Self::NoFrame {
                 key,

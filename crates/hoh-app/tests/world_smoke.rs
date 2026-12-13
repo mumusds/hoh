@@ -109,17 +109,36 @@ fn the_screen_snapshot_shows_only_what_erases_and_overwrites_left() -> R {
     Ok(())
 }
 
-/// A raw-mode Python program in the terminal's foreground for the scroll-step tests: it prints `ready`, then runs
-/// `then`, where `read_key()` reads the down key and fails on anything else.
-fn scroll_program(then: &str) -> String {
-    format!(
-        "import os, select, time, tty\n\
-tty.setraw(0)\n\
-os.write(1, b'ready')\n\
-def read_key():\n    assert select.select([0], [], [], 30)[0]\n    assert os.read(0, 3) == b'\\x1b[B'\n\
-{then}\n"
-    )
-}
+/// The scroll-step test programs' prelude (DC-LOW21-OWN-FRAME F1): a raw-mode Python program in the terminal's
+/// foreground that prints `ready` and holds its screen in `state`. It keeps `pty::scroll_step_checked`'s contract: it
+/// reads input and waits for it in `poll` on its main thread (`queued`, `read_key`, `wait_for`, `idle`), and
+/// `on_winch(write)` has it run `write` on SIGWINCH; `draw` writes `state` as one complete frame (the screen cleared,
+/// the text, `SHOW_CURSOR`). A wait that SIGWINCH interrupts goes on after its handler (PEP 475).
+const SCROLL_PRELUDE: &str = r"import os, select, signal, time, tty
+tty.setraw(0)
+os.write(1, b'ready')
+state = b'ready'
+poller = select.poll()
+poller.register(0, select.POLLIN)
+def frame(text):
+    return b'\x1b[H\x1b[2J' + text + b'\x1b[?25h'
+def draw():
+    os.write(1, frame(state))
+def on_winch(write):
+    signal.signal(signal.SIGWINCH, lambda *_: write())
+def queued():
+    assert poller.poll(30000)
+def read_key():
+    queued()
+    assert os.read(0, 3) == b'\x1b[B'
+def wait_for(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        poller.poll(max(1, int((end - time.monotonic()) * 1000)))
+def idle():
+    while True:
+        poller.poll()
+";
 
 /// What one [`scroll_case`] saw.
 struct ScrollCase {
@@ -133,10 +152,11 @@ struct ScrollCase {
     queued: bool,
 }
 
-/// One `pty::scroll_step_checked` (key Down, `timeout`) against [`scroll_program`]`(then)` in a 10x60 terminal.
-fn scroll_case(world: &World, then: &str, timeout: Duration) -> R<ScrollCase> {
+/// One `pty::scroll_step_checked` (key Down, `timeout`) in a 10x60 terminal against [`SCROLL_PRELUDE`] followed by
+/// the Python lines `then` (top level: `state = ...` sets what `draw` writes).
+fn scroll_case(world: &World, then: &[&str], timeout: Duration) -> R<ScrollCase> {
     let mut pty = pty::Pty::new(10, 60)?;
-    let script = scroll_program(then);
+    let script = format!("{SCROLL_PRELUDE}{}\n", then.join("\n"));
     let mut child =
         world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
     let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
@@ -160,6 +180,11 @@ fn scroll_case(world: &World, then: &str, timeout: Duration) -> R<ScrollCase> {
     })
 }
 
+/// The screen the scroll tests' 10x60 terminal shows for `bytes`.
+fn scroll_screen(bytes: &[u8]) -> R<String> {
+    pty::snapshot(bytes, 10, 60)
+}
+
 /// The [`pty::ScrollStepError`] an answer of [`scroll_case`] is, else what it is instead.
 fn scroll_error(case: &str, step: R<(String, bool)>) -> R<pty::ScrollStepError> {
     match step {
@@ -171,17 +196,30 @@ fn scroll_error(case: &str, step: R<(String, bool)>) -> R<pty::ScrollStepError> 
     }
 }
 
-/// T06S4-F8-L1, LOW21-R-105. `pty::scroll_step_checked` says "unchanged" only after a complete frame that follows the
-/// key's read by the foreground program, and each way it gives no answer is told apart: a program that never reads
-/// the key ends the step with `NotRead` (the key still queued), one that reads it and draws nothing with `NoFrame`;
-/// both within the timeout, never "unchanged".
+/// The answer of `step` when it is `(want, changed)`, else what it is instead (`case` names it).
+fn scroll_answer(case: &str, step: R<(String, bool)>, want: &[u8], changed: bool) -> R {
+    let want = scroll_screen(want)?;
+    match step {
+        Ok((screen, got)) if screen == want && got == changed => Ok(()),
+        Ok((screen, got)) => Err(format!(
+            "{case}: Ok(changed={got}):\n{screen}\n--- wanted (changed={changed}):\n{want}"
+        )
+        .into()),
+        Err(e) => Err(format!("{case}: {e}").into()),
+    }
+}
+
+/// T06S4-F8-L1, LOW21-R-105. `pty::scroll_step_checked` answers only from a complete frame drawn after the key was
+/// read, and each way it gives no answer is told apart: a program that never reads the key ends the step with
+/// `NotRead` (the key still queued); one that reads it, waits for input again and draws nothing (it does not redraw on
+/// SIGWINCH either) with `NoFrame`; both within the timeout, never "unchanged".
 #[test]
 fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
     let world = World::new()?;
     let timeout = Duration::from_secs(1);
     let ScrollCase {
         step, took, queued, ..
-    } = scroll_case(&world, "time.sleep(30)", timeout)?;
+    } = scroll_case(&world, &["time.sleep(30)"], timeout)?;
     match scroll_error("never reads", step)? {
         pty::ScrollStepError::NotRead { queued: 3, .. } => {}
         other => return Err(format!("never reads: {other:?}").into()),
@@ -190,7 +228,7 @@ fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
     assert!(took < timeout * 5, "never reads: {took:?}");
     let ScrollCase {
         step, took, queued, ..
-    } = scroll_case(&world, "read_key()\ntime.sleep(30)", timeout)?;
+    } = scroll_case(&world, &["read_key()", "idle()"], timeout)?;
     match scroll_error("reads, never draws", step)? {
         pty::ScrollStepError::NoFrame { .. } => {}
         other => return Err(format!("reads, never draws: {other:?}").into()),
@@ -200,8 +238,40 @@ fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
     Ok(())
 }
 
-/// LOW21-R-104. A program that reads the key and then writes part of a frame (visible text, no `SHOW_CURSOR`) has drawn
-/// no complete frame: the step ends with `NoFrame` when its timeout is out, never "changed" on that half frame.
+/// LOW21-R-201 (DC-LOW21-OWN-FRAME F1 step 2). A program that reads the key, draws, and never waits for input again
+/// (it sleeps) gives no answer: the step ends with `NotWaiting` once its timeout is out, never with that frame.
+#[test]
+fn low21_r_201_a_key_read_without_a_return_to_the_input_wait_is_not_waiting() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_secs(1);
+    let ScrollCase {
+        step, took, queued, ..
+    } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "draw()",
+            "time.sleep(30)",
+        ],
+        timeout,
+    )?;
+    match scroll_error("reads, never waits", step)? {
+        pty::ScrollStepError::NotWaiting { .. } => {}
+        other => return Err(format!("reads, never waits: {other:?}").into()),
+    }
+    assert!(!queued, "reads, never waits: the key was read");
+    assert!(
+        took >= timeout && took < timeout * 5,
+        "reads, never waits: {took:?}"
+    );
+    Ok(())
+}
+
+/// LOW21-R-104. A program that reads the key and writes part of a frame (visible text, no `SHOW_CURSOR`), and on
+/// SIGWINCH again only part of one, has drawn no complete frame: the step ends with `NoFrame` when its timeout is out,
+/// never "changed" on that half frame.
 #[test]
 fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
     let world = World::new()?;
@@ -210,7 +280,13 @@ fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
         step, took, queued, ..
     } = scroll_case(
         &world,
-        "read_key()\ntime.sleep(0.1)\nos.write(1, b'partial')\ntime.sleep(30)",
+        &[
+            r"on_winch(lambda: os.write(1, b'\x1b[H\x1b[2Jready\r\npartial'))",
+            "read_key()",
+            "time.sleep(0.1)",
+            r"os.write(1, b'\r\npartial')",
+            "idle()",
+        ],
         timeout,
     )?;
     match scroll_error("half frame", step)? {
@@ -230,8 +306,9 @@ fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
     Ok(())
 }
 
-/// LOW21-R-105. With a complete frame drawn right after the key is read, the step answers from that frame: "changed"
-/// with the new text when it differs from the screen before, "unchanged" (that same screen) when it does not.
+/// LOW21-R-105. With a complete frame drawn after the key is read (and on SIGWINCH, the first time only after 100 ms),
+/// the step answers from such a frame: "changed" with the new text when it differs from the screen before,
+/// "unchanged" (that same screen) when it does not.
 #[test]
 fn low21_r_105_a_scroll_step_with_a_complete_frame_after_the_read_tells_changed_and_unchanged() -> R
 {
@@ -241,28 +318,235 @@ fn low21_r_105_a_scroll_step_with_a_complete_frame_after_the_read_tells_changed_
         step, prev, queued, ..
     } = scroll_case(
         &world,
-        "read_key()\nos.write(1, b'\\r\\nnext\\x1b[?25h')\ntime.sleep(30)",
+        &[
+            "on_winch(lambda: (time.sleep(0.1), draw()))",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "draw()",
+            "idle()",
+        ],
         timeout,
     )?;
-    let (screen, changed) = step.map_err(|e| format!("changed: {e}"))?;
-    assert!(
-        changed && screen.contains("next") && screen != prev,
-        "changed: {changed}:\n{screen}"
-    );
+    scroll_answer("changed", step, b"ready\r\nnext", true)?;
+    assert_ne!(scroll_screen(b"ready\r\nnext")?, prev, "changed");
     assert!(!queued, "changed: the key was read");
     let ScrollCase {
         step, prev, queued, ..
     } = scroll_case(
         &world,
-        "read_key()\nos.write(1, b'\\x1b[?25h')\ntime.sleep(30)",
+        &["on_winch(draw)", "read_key()", "draw()", "idle()"],
         timeout,
     )?;
-    let (screen, changed) = step.map_err(|e| format!("unchanged: {e}"))?;
-    assert!(
-        !changed && screen == prev,
-        "unchanged: {changed}:\n{screen}"
-    );
+    scroll_answer("unchanged", step, b"ready", false)?;
+    assert_eq!(scroll_screen(b"ready")?, prev, "unchanged");
     assert!(!queued, "unchanged: the key was read");
+    Ok(())
+}
+
+/// LOW21-R-201, the reviewer's first counterexample. A program that sees the key queued, finishes a CHANGED frame
+/// (`readyold`) and only then reads the key (its state then `ready / next`, drawn on SIGWINCH) is answered from its
+/// state after the read, never from the frame finished before it.
+#[test]
+fn low21_r_201_a_changed_frame_finished_before_the_read_is_not_the_answer() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "queued()",
+            "os.write(1, frame(b'readyold'))",
+            "time.sleep(0.08)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer(
+        "a changed frame before the read",
+        step,
+        b"ready\r\nnext",
+        true,
+    )?;
+    assert!(!queued, "the key was read");
+    Ok(())
+}
+
+/// LOW21-R-201, the reviewer's second counterexample: as the first, with the frame finished before the read UNCHANGED
+/// (`ready` again). The answer is the state after the read, "changed", never "unchanged" from that frame.
+#[test]
+fn low21_r_201_an_unchanged_frame_finished_before_the_read_is_not_the_answer() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "queued()",
+            "draw()",
+            "time.sleep(0.08)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer(
+        "an unchanged frame before the read",
+        step,
+        b"ready\r\nnext",
+        true,
+    )?;
+    assert!(!queued, "the key was read");
+    Ok(())
+}
+
+/// LOW21-R-201, the reviewer's third counterexample: as the second, the state after the read `ready / mid` (drawn on
+/// SIGWINCH), and 320 ms after the read a real frame `ready / next`. The answer is whichever of the two comes first
+/// after the program was back in its input wait (the SIGWINCH frame, or the 320 ms frame on a slow machine), never
+/// the unchanged frame finished before the read.
+#[test]
+fn low21_r_201_a_frame_before_the_read_and_a_later_real_frame_answer_after_the_read() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "queued()",
+            "draw()",
+            "time.sleep(0.08)",
+            "read_key()",
+            r"state = b'ready\r\nmid'",
+            "wait_for(0.32)",
+            r"state = b'ready\r\nnext'",
+            "draw()",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    let fence = scroll_screen(b"ready\r\nmid")?;
+    let later = scroll_screen(b"ready\r\nnext")?;
+    match step {
+        Ok((screen, true)) if screen == fence || screen == later => {}
+        other => {
+            return Err(format!(
+                "a frame before the read, a real one 320 ms after it: {:?}",
+                other.map_err(|e| e.to_string())
+            )
+            .into());
+        }
+    }
+    assert!(!queued, "the key was read");
+    Ok(())
+}
+
+/// LOW21-R-202, the stale frame. A complete frame already in the output before the key is never the answer: a program
+/// that reads the key, waits and never redraws ends the step with `NoFrame`; one that redraws on SIGWINCH is answered
+/// from that redraw (its state after the read).
+#[test]
+fn low21_r_202_a_frame_from_before_the_key_is_never_the_answer() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_secs(1);
+    let ScrollCase {
+        step, took, queued, ..
+    } = scroll_case(
+        &world,
+        &[r"os.write(1, b'\x1b[?25h')", "read_key()", "idle()"],
+        timeout,
+    )?;
+    match scroll_error("an old frame, no redraw", step)? {
+        pty::ScrollStepError::NoFrame { .. } => {}
+        other => return Err(format!("an old frame, no redraw: {other:?}").into()),
+    }
+    assert!(!queued, "an old frame, no redraw: the key was read");
+    assert!(took < timeout * 5, "an old frame, no redraw: {took:?}");
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            r"os.write(1, b'\x1b[?25h')",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer(
+        "an old frame, a redraw on SIGWINCH",
+        step,
+        b"ready\r\nnext",
+        true,
+    )?;
+    assert!(!queued, "an old frame, a redraw: the key was read");
+    Ok(())
+}
+
+/// LOW21-R-202, the tail. A program whose every draw is one write of a complete frame followed by part of the next
+/// (the screen cleared, `tail`, no `SHOW_CURSOR`) is answered from that frame alone, never with the tail on it.
+#[test]
+fn low21_r_202_a_frame_and_part_of_the_next_in_one_write_answer_without_the_tail() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "def draw_tail():",
+            r"    os.write(1, frame(state) + b'\x1b[H\x1b[2Jtail')",
+            "on_winch(draw_tail)",
+            "read_key()",
+            r"state = b'ready\r\nnext'",
+            "draw_tail()",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer("a frame and part of the next", step, b"ready\r\nnext", true)?;
+    assert!(!queued, "the key was read");
+    Ok(())
+}
+
+/// LOW21-R-202, a later frame. A program whose every draw is one write of a frame (`ready / mid`) followed by another
+/// complete frame (`late`) is answered from the first complete frame after the point the step waited from, never
+/// from the one after it.
+#[test]
+fn low21_r_202_a_frame_after_the_first_one_is_not_taken_over_it() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "def draw_two():",
+            "    os.write(1, frame(state) + frame(b'late'))",
+            "on_winch(draw_two)",
+            "read_key()",
+            r"state = b'ready\r\nmid'",
+            "draw_two()",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer("two frames in one write", step, b"ready\r\nmid", true)?;
+    assert!(!queued, "the key was read");
+    Ok(())
+}
+
+/// LOW21-R-201 (DC-LOW21-OWN-FRAME F1 step 2). A program that handles the key for half a second before it draws (and
+/// redraws on SIGWINCH what its state is at the time) is answered from its state once that handling is done, never
+/// from a redraw in the middle of it.
+#[test]
+fn low21_r_201_a_key_handled_for_half_a_second_is_answered_after_the_handling() -> R {
+    let world = World::new()?;
+    let ScrollCase { step, queued, .. } = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "read_key()",
+            "time.sleep(0.5)",
+            r"state = b'ready\r\nnext'",
+            "draw()",
+            "idle()",
+        ],
+        Duration::from_secs(5),
+    )?;
+    scroll_answer("a slow handling", step, b"ready\r\nnext", true)?;
+    assert!(!queued, "the key was read");
     Ok(())
 }
 
@@ -1200,6 +1484,156 @@ fn low21_r_100_world_processes_match_the_root_by_path_component_and_an_unresolva
             "processes() on a symlink loop: {processes_on_loop:?}"
         ));
     }
+    drop(children);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// This test's own children, killed and reaped by it whatever its assertions find.
+struct OwnChildren(Vec<std::process::Child>);
+
+impl Drop for OwnChildren {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// LOW21-R-200 (DC-LOW21-OWN-FRAME O1). A host is the world's by the bytes of its project's canonical path, never by a
+/// rendering of them. The world is reached through a UTF-8 symlink to a directory whose name holds a byte that is not
+/// UTF-8, so the canonical project path the client gives its host does too. A process whose command line is `hoh
+/// __host <that path rendered lossily>` (the same text on display, other bytes) is not one of `World::hosts` and
+/// `World::stop` leaves it running; one with the path's exact bytes is selected and stopped. Both are host-shaped
+/// command lines of this test's own `yes` processes (`exec -a`), blocked writing to a pipe nobody reads; no `hoh`.
+#[test]
+fn low21_r_200_a_host_is_the_worlds_by_the_bytes_of_its_canonical_path() -> R {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::{Path, PathBuf};
+    let base = tempfile::Builder::new().prefix("low21-r200-").tempdir()?;
+    let real = base.path().join(OsStr::from_bytes(b"physical-\xff"));
+    let alias = base.path().join("alias");
+    std::fs::create_dir(&real)?;
+    std::os::unix::fs::symlink(&real, &alias)?;
+    let world = World::in_directory(
+        tempfile::Builder::new().prefix("hohw").tempdir_in(&alias)?,
+        "p",
+    )?;
+    let canonical = std::fs::canonicalize(world.project())?;
+    let lossy = PathBuf::from(canonical.to_string_lossy().into_owned());
+    assert_ne!(
+        lossy.as_os_str().as_bytes(),
+        canonical.as_os_str().as_bytes(),
+        "the lossy rendering has other bytes"
+    );
+    assert_eq!(
+        lossy.display().to_string(),
+        canonical.display().to_string(),
+        "the two render alike"
+    );
+    let host_like = |project: &Path| {
+        std::process::Command::new("/usr/bin/yes")
+            .arg0(world::HOH)
+            .arg("__host")
+            .arg(project)
+            .current_dir(base.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    // Dropped before the world (declared after it): never left for the world's stop.
+    let mut children = OwnChildren(Vec::new());
+    children.0.push(host_like(&lossy)?);
+    children.0.push(host_like(&canonical)?);
+    let (twin, exact) = (children.0[0].id(), children.0[1].id());
+    let mut wrong = Vec::new();
+    let hosts = world.hosts()?;
+    if hosts.contains(&twin) {
+        wrong.push(format!(
+            "the lossy twin {twin} is one of the world's hosts {hosts:?}"
+        ));
+    }
+    if !hosts.contains(&exact) {
+        wrong.push(format!(
+            "the host {exact} with the exact bytes is not one of {hosts:?}"
+        ));
+    }
+    world.stop();
+    if children.0[0].try_wait()?.is_some() {
+        wrong.push("World::stop stopped the lossy twin".to_owned());
+    }
+    if children.0[1].try_wait()?.is_none() {
+        wrong.push("World::stop left the host with the exact bytes running".to_owned());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// LOW21-R-203. The path-component rule of `World::processes` holds for every argv element, not only the first: a
+/// process (argv[0] `/usr/bin/python3`, cwd outside the world) is the world's when a LATER element is the root, as given
+/// or canonical, or starts with it and a '/'; it is not when a later element names the sibling `<root>-other` or holds
+/// the root inside a longer string (`--dir=<root>/x`).
+#[test]
+fn low21_r_203_a_later_argv_element_names_the_world_by_path_component() -> R {
+    use std::ffi::OsString;
+    let base = tempfile::Builder::new().prefix("low21-r203-").tempdir()?;
+    let real = base.path().join("physical");
+    let alias = base.path().join("alias");
+    std::fs::create_dir(&real)?;
+    std::os::unix::fs::symlink(&real, &alias)?;
+    let world = World::in_directory(
+        tempfile::Builder::new().prefix("hohw").tempdir_in(&alias)?,
+        "p",
+    )?;
+    let root = world.root().to_path_buf();
+    let canon = std::fs::canonicalize(&root)?;
+    assert_ne!(canon, root, "the world is reached through the symlink");
+    let mut peer = canon.clone().into_os_string();
+    peer.push("-other");
+    let mut peer_file = peer.clone();
+    peer_file.push("/x");
+    let mut inside = OsString::from("--dir=");
+    inside.push(canon.join("x"));
+    let cases: [(&str, OsString, bool); 5] = [
+        ("the root as given", root.clone().into_os_string(), true),
+        (
+            "a file under the canonical root",
+            canon.join("bin/x").into_os_string(),
+            true,
+        ),
+        ("the sibling <root>-other", peer, false),
+        ("a file under the sibling", peer_file, false),
+        ("the root inside a longer element", inside, false),
+    ];
+    let mut children = OwnChildren(Vec::new());
+    let mut theirs = Vec::new();
+    for (name, element, world_s) in cases {
+        children.0.push(
+            std::process::Command::new("/usr/bin/python3")
+                .args(["-c", "import time; time.sleep(30)"])
+                .arg(element)
+                .current_dir(base.path())
+                .stdin(std::process::Stdio::null())
+                .spawn()?,
+        );
+        theirs.push((name, world_s));
+    }
+    let listed = world.processes()?;
+    let wrong: Vec<String> = children
+        .0
+        .iter()
+        .zip(&theirs)
+        .filter(|(child, (_, world_s))| listed.contains(&child.id()) != *world_s)
+        .map(|(_, (name, world_s))| {
+            format!(
+                "{name} as a later argv element: the world's {world_s}, selected {}",
+                !world_s
+            )
+        })
+        .collect();
     drop(children);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
