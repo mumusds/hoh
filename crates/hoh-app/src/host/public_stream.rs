@@ -301,13 +301,13 @@ async fn store_group(
     run: &str,
     mut pending: Vec<hoh_agents::public_stream::Pending>,
 ) {
-    for item in &mut pending {
-        item.prepare(&receiver.loss);
-    }
-    let parts: Vec<_> = pending.iter().map(|item| item.part.clone()).collect();
     let mut blocked = None;
     let mut since = None;
     loop {
+        for item in &mut pending {
+            item.prepare(&receiver.loss);
+        }
+        let parts: Vec<_> = pending.iter().map(|item| item.part.clone()).collect();
         match store
             .record_public_group(attempt, epoch, parts.iter().collect())
             .await
@@ -390,12 +390,12 @@ async fn store_one(
     run: &str,
     mut pending: hoh_agents::public_stream::Pending,
 ) {
-    pending.prepare(&receiver.loss);
-    let part = &pending.part;
     let mut blocked = None;
     let mut since = None;
     let mut persisted = false;
     loop {
+        pending.prepare(&receiver.loss);
+        let part = &pending.part;
         match store.record_public(attempt, epoch, part).await {
             Ok(hit) => {
                 receiver.loss.committed(attempt, &hit);
@@ -451,7 +451,7 @@ async fn store_one(
     }
     drop(blocked);
     if persisted && let Some(since) = since {
-        record_backpressure(store, attempt, epoch, project, run, part, since).await;
+        record_backpressure(store, attempt, epoch, project, run, &pending.part, since).await;
     }
     drop(pending);
 }

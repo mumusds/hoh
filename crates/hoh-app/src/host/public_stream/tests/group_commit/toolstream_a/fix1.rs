@@ -444,8 +444,8 @@ async fn test_011_05_public_reply_waits_for_commit_and_returns_the_committed_row
     }
 }
 
-/// Matching only the declared keys cannot catch this dependency. The group
-/// must fall back to single writes before the fresh end becomes visible.
+/// Matching only the declared keys cannot catch this dependency. The writer
+/// checks the stored block even when the replay declares a different one.
 #[tokio::test]
 async fn test_011_05_prior_gap_hidden_by_a_different_block_in_the_batch() {
     let dir = tempfile::tempdir().expect("dir");

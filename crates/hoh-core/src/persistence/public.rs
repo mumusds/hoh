@@ -69,6 +69,8 @@ fn identity(tx: &Transaction<'_>, attempt: &str) -> Result<Option<Identity>, Per
     }))
 }
 
+const GAP_KIND: crate::kinds::ProducedEventKind = PublicKind::Gap.produced_kind();
+
 /// The one builder of a `public.gap` event (DC-M4T09c), whatever left the hole: a native stream left unfinished, a
 /// dropped body, an interrupted attempt, or output lost by process end or a lost drain. Every gap carries the
 /// attempt's identity, so a session-filtered view shows it beside the session's blocks; `fields` add what is specific
@@ -92,7 +94,7 @@ fn gap(
         project_id: id.project.clone(),
         run_id: Some(id.run.clone()),
         event_id: child_id(attempt, key),
-        kind: PublicKind::Gap.produced_kind(),
+        kind: GAP_KIND,
         payload,
     }
 }
@@ -206,21 +208,6 @@ pub(super) fn native_group(
     let mut hits: Vec<NativeHit> = Vec::with_capacity(parts.len());
     for part in parts {
         let hit = native_in(&tx, attempt, epoch, part, ctx)?;
-        // A replay may name a different block from its stored gap. The drain
-        // could not see that dependency when grouping. Roll back so it can
-        // settle the prior hit before preparing the completion again.
-        if let NativeHit::Fresh(row) = &hit
-            && part.needs_coverage()
-            && hits.iter().any(|earlier| {
-                matches!(earlier, NativeHit::Prior(prior)
-                    if prior.block_id == row.block_id
-                        && crate::kinds::ProducedEventKind::is_public_gap(&prior.kind))
-            })
-        {
-            return Err(PersistError::IntegrityViolation(
-                "public completion grouped behind a prior gap of its block".into(),
-            ));
-        }
         stored_now |= matches!(hit, NativeHit::Fresh(_));
         hits.push(hit);
         let written = meter.written();
@@ -264,6 +251,9 @@ impl Row {
                     PersistError::IntegrityViolation("public event has no block id".into())
                 })?
                 .to_owned(),
+            complete: payload["complete"].as_bool().ok_or_else(|| {
+                PersistError::IntegrityViolation("public event has no completion flag".into())
+            })?,
             stream: payload["stream"].as_str().map(str::to_owned),
             first_offset: payload["first_offset"].as_u64(),
             bytes,
@@ -334,6 +324,10 @@ pub(super) fn committed_parts(
     }
     Ok(found)
 }
+
+// events_run_kind(run_id, kind, seq) narrows the lookup to this run's gap events.
+// Read their actual block ids, independent of native-key aliases and replay order.
+const BLOCK_HAS_GAP: &str = "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind=?2 AND json_extract(payload_json,'$.block_id')=?3)";
 
 /// [`native`] in `tx`: the event actually linked to the native key, including a prior hit.
 fn native_in(
@@ -483,7 +477,16 @@ fn native_in(
         )?;
         return Ok(NativeHit::Fresh(row));
     }
-    let mut payload = json!({"block_id":block,"attempt_id":attempt,"run_id":run,"task_id":task,"role":role,"role_epoch":epoch,"session_id":session,"config_revision":revision,"spec_id":spec,"native_stream":part.native_stream,"native_item_id":part.native_item_id,"received_offset":part.received_offset,"part":part.part,"stream":part.stream,"first_offset":part.first_offset,"speaker":part.speaker,"name":part.name,"activity":part.activity,"model":part.model,"usage":part.usage,"redacted":part.redacted,"complete":part.complete,"current":current,"sha256":part.digest()});
+    // This transaction also sees gaps inserted by earlier members of the group.
+    // A drain downgrade is final, including during end takeover.
+    let has_gap = part.needs_coverage()
+        && tx
+            .query_row(BLOCK_HAS_GAP, params![run, GAP_KIND.as_str(), block], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(sqlite_error)?;
+    let complete = part.complete && !has_gap;
+    let mut payload = json!({"block_id":block,"attempt_id":attempt,"run_id":run,"task_id":task,"role":role,"role_epoch":epoch,"session_id":session,"config_revision":revision,"spec_id":spec,"native_stream":part.native_stream,"native_item_id":part.native_item_id,"received_offset":part.received_offset,"part":part.part,"stream":part.stream,"first_offset":part.first_offset,"speaker":part.speaker,"name":part.name,"activity":part.activity,"model":part.model,"usage":part.usage,"redacted":part.redacted,"complete":complete,"current":current,"sha256":part.digest()});
     if let Some(frame_kind) = &part.frame_kind {
         payload["frame_kind"] = json!(frame_kind);
     }
