@@ -2038,6 +2038,9 @@ def fix2_rows():
         ('an event without its JSON fact', lambda es: fix2_lines(es, 'sse')[0].pop('json')),
         # E2: an upload not delivered; a connect that failed.
         ('E2 an upload truncated', req(3, upload_state='truncated', wire_in=40)),
+        # The client closed inside its body: every byte read was written, the upload still short of its length.
+        ('E2 an upload the client cut', req(3, upload_state='truncated')),
+        ('E2 an upload written short of the bytes read', req(3, wire_in=40)),
         ('E2 a failed connect', lambda es: es['proxy'].insert(-1, {'type': 'connect_failed', 'conn': 11,
                                                                    'why': 'proxy_stop', 'mono_ns': 99 * S})),
         # Commands per attempt (D5, D9, R-304).
