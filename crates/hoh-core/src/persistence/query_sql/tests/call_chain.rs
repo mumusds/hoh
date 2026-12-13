@@ -8,13 +8,11 @@ use crate::persistence::query_sql::read_sql::{ReadSql, RouteSql};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Replace comment bytes and string/char literal contents with ASCII filler, keeping offsets,
-/// so braces, calls and keywords are searched in code only. Comments become spaces, literal
-/// contents `s` (strings) or `c` (chars); newlines stay.
-pub(super) fn code_only(src: &str) -> String {
+fn lex_code_only(src: &str) -> (String, Option<String>) {
     let b = src.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
+    let mut unknown_prefix: Option<String> = None;
     let blank = |out: &mut Vec<u8>, from: usize, to: usize, fill: u8| {
         for byte in &mut out[from..to] {
             if *byte != b'\n' {
@@ -22,8 +20,20 @@ pub(super) fn code_only(src: &str) -> String {
             }
         }
     };
+    let lex_char = |b: &[u8], src: &str, quote_at: usize| -> Option<usize> {
+        if b.get(quote_at + 1) == Some(&b'\\') {
+            src.get(quote_at + 3..)
+                .and_then(|rest| rest.find('\''))
+                .map(|n| quote_at + 3 + n)
+        } else {
+            src[quote_at + 1..]
+                .char_indices()
+                .nth(1)
+                .filter(|(_, c)| *c == '\'')
+                .map(|(n, _)| quote_at + 1 + n)
+        }
+    };
     while i < b.len() {
-        let ident_before = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
         if b[i..].starts_with(b"//") {
             let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
             blank(&mut out, i, end, b' ');
@@ -45,17 +55,73 @@ pub(super) fn code_only(src: &str) -> String {
             let end = if depth == 0 { j } else { b.len() };
             blank(&mut out, i, end, b' ');
             i = end;
-        } else if !ident_before && (b[i] == b'r' || (b[i] == b'b' && b.get(i + 1) == Some(&b'r'))) {
-            let start = if b[i] == b'b' { i + 2 } else { i + 1 };
-            let hashes = b[start..].iter().take_while(|c| **c == b'#').count();
-            if b.get(start + hashes) == Some(&b'"') {
-                let close = format!("\"{}", "#".repeat(hashes));
-                let body = start + hashes + 1;
-                let end = src[body..].find(&close).map_or(b.len(), |n| body + n);
-                blank(&mut out, body, end, b's');
-                i = end + close.len();
+        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let ident = &src[i..j];
+            if b.get(j) == Some(&b'"') {
+                if matches!(ident, "r" | "br" | "cr") {
+                    let body = j + 1;
+                    let end = src[body..].find('"').map_or(b.len(), |n| body + n);
+                    blank(&mut out, body, end, b's');
+                    i = (end + 1).min(b.len());
+                } else if matches!(ident, "b" | "c") {
+                    let mut k = j + 1;
+                    while k < b.len() && b[k] != b'"' {
+                        k += if b[k] == b'\\' { 2 } else { 1 };
+                    }
+                    blank(&mut out, j + 1, k.min(b.len()), b's');
+                    i = (k + 1).min(b.len());
+                } else {
+                    if unknown_prefix.is_none() {
+                        unknown_prefix = Some(ident.to_owned());
+                    }
+                    i = j;
+                }
+            } else if b.get(j) == Some(&b'\'') {
+                if ident == "b" {
+                    match lex_char(b, src, j) {
+                        Some(end) => {
+                            blank(&mut out, j + 1, end, b'c');
+                            i = end + 1;
+                        }
+                        None => i = j + 1,
+                    }
+                } else {
+                    if unknown_prefix.is_none() {
+                        unknown_prefix = Some(ident.to_owned());
+                    }
+                    i = j;
+                }
+            } else if b.get(j) == Some(&b'#') {
+                let hashes = b[j..].iter().take_while(|c| **c == b'#').count();
+                if b.get(j + hashes) == Some(&b'"') {
+                    if matches!(ident, "r" | "br" | "cr") {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let body = j + hashes + 1;
+                        let end = src[body..].find(&close).map_or(b.len(), |n| body + n);
+                        blank(&mut out, body, end, b's');
+                        i = (end + close.len()).min(b.len());
+                    } else {
+                        if unknown_prefix.is_none() {
+                            unknown_prefix = Some(ident.to_owned());
+                        }
+                        i = j + hashes;
+                    }
+                } else if hashes == 1
+                    && ident == "r"
+                    && b.get(j + 1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
+                    // Raw identifier `r#ident`: advance past `r#` and keep the identifier intact.
+                    i = j + 1;
+                } else {
+                    i = j;
+                }
             } else {
-                i += 1;
+                i = j;
             }
         } else if b[i] == b'"' {
             let mut j = i + 1;
@@ -63,21 +129,10 @@ pub(super) fn code_only(src: &str) -> String {
                 j += if b[j] == b'\\' { 2 } else { 1 };
             }
             blank(&mut out, i + 1, j.min(b.len()), b's');
-            i = j + 1;
+            i = (j + 1).min(b.len());
         } else if b[i] == b'\'' {
             // A char literal ('x', '\n', '\u{..}'); a lifetime has no closing quote nearby.
-            let end = if b.get(i + 1) == Some(&b'\\') {
-                src.get(i + 3..)
-                    .and_then(|rest| rest.find('\''))
-                    .map(|n| i + 3 + n)
-            } else {
-                src[i + 1..]
-                    .char_indices()
-                    .nth(1)
-                    .filter(|(_, c)| *c == '\'')
-                    .map(|(n, _)| i + 1 + n)
-            };
-            match end {
+            match lex_char(b, src, i) {
                 Some(end) => {
                     blank(&mut out, i + 1, end, b'c');
                     i = end + 1;
@@ -88,7 +143,23 @@ pub(super) fn code_only(src: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).expect("ASCII filler keeps UTF-8")
+    (
+        String::from_utf8(out).expect("ASCII filler keeps UTF-8"),
+        unknown_prefix,
+    )
+}
+
+/// Replace comment bytes and string/char literal contents with ASCII filler, keeping offsets,
+/// so braces, calls and keywords are searched in code only. Comments become spaces, literal
+/// contents `s` (strings) or `c` (chars); newlines stay.
+pub(super) fn code_only(src: &str) -> String {
+    lex_code_only(src).0
+}
+
+/// DC-LOW20-GUARD G2: return the first identifier immediately followed by `"`, `'`, or `#"` that
+/// is not a Rust 2021 literal prefix (`b'`, `b"`, `br"`/`br#"`, `c"`, `cr"`/`cr#"`, `r"`/`r#"`).
+pub(super) fn unrecognised_literal_prefix(src: &str) -> Option<String> {
+    lex_code_only(src).1
 }
 
 fn block_end(code: &str, open: usize) -> usize {
@@ -117,23 +188,45 @@ pub(super) fn without_test_items(code: &str) -> String {
         let after = found.end();
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
+        let mut angle_depth = 0usize;
+        let mut inner_brace_depth = 0usize;
         let mut end = code.len();
-        for (offset, byte) in code.as_bytes()[after..].iter().enumerate() {
+        let bytes = &code.as_bytes()[after..];
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let byte = bytes[offset];
+            if byte == b'-' && bytes.get(offset + 1) == Some(&b'>') {
+                offset += 2;
+                continue;
+            }
             match byte {
                 b'(' => paren_depth += 1,
                 b')' => paren_depth = paren_depth.saturating_sub(1),
                 b'[' => bracket_depth += 1,
                 b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                b';' if paren_depth == 0 && bracket_depth == 0 => {
+                b'<' if inner_brace_depth == 0 => angle_depth += 1,
+                b'>' if inner_brace_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
+                b';' if paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && inner_brace_depth == 0 =>
+                {
                     end = after + offset + 1;
                     break;
                 }
-                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                b'{' if paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && inner_brace_depth == 0 =>
+                {
                     end = block_end(&code, after + offset);
                     break;
                 }
+                b'{' => inner_brace_depth += 1,
+                b'}' => inner_brace_depth = inner_brace_depth.saturating_sub(1),
                 _ => {}
             }
+            offset += 1;
         }
         // Keep byte offsets: every byte of the item becomes a space, newlines stay.
         let filler: String = code[at..end]

@@ -1423,9 +1423,10 @@ impl Writer {
                         });
                     }
                     // Publish only the durable state visible after the request's transaction.
-                    // Errors (including the latest failed UiBackfill batch until a later batch
-                    // succeeds or the index becomes ready, M4T03S5-801) are retained as data for
-                    // observers and the Host supervisor, never converted to ready.
+                    // Errors (including the latest failed UiBackfill batch until a later
+                    // UiBackfill batch succeeds, M4T03S5-801 / LOW20-R-102 / LOW20-R-207) are
+                    // retained as data for observers and the Host supervisor, never converted to
+                    // ready.
                     let index_state = match recovery_error {
                         Some(error) => Err(error),
                         None => match last_backfill_error.as_ref() {
