@@ -1187,7 +1187,6 @@ pub fn scroll_step_checked(
     timeout: Duration,
     check: &impl Fn() -> R,
 ) -> R<(String, bool)> {
-    use rustix::process::Signal;
     check()?;
     let (pid, start) = pty.send_and_wait_until_read_by_foreground(key, timeout)?;
     if let Err(e) = in_input_wait(pid, timeout) {
@@ -1211,12 +1210,7 @@ pub fn scroll_step_checked(
     }
     pty.drained(timeout)?;
     let from = pty.output().len();
-    if !hoh_agents::identity::signal_if_same(pid, &start, Signal::WINCH)? {
-        return Err(format!(
-            "SIGWINCH was not delivered: the terminal's foreground program {pid} is gone"
-        )
-        .into());
-    }
+    send_fence(pid, &start, hoh_agents::identity::signal_if_same)?;
     let end = Instant::now() + timeout;
     loop {
         check()?;
@@ -1266,6 +1260,23 @@ fn press_down_to_the_end(
         "status page {rows}x{cols}: {max_rows} Down presses without reaching the end of the page"
     )
     .into())
+}
+
+/// Step 4 of [`scroll_step_checked`], the fence: SIGWINCH to `pid` while it is the process started at `start`, through
+/// `send` ([`hoh_agents::identity::signal_if_same`] there; a stub in its unit test). Not delivered (the process gone)
+/// is an error naming SIGWINCH and `pid`.
+pub fn send_fence(
+    pid: u32,
+    start: &str,
+    send: impl FnOnce(u32, &str, rustix::process::Signal) -> std::io::Result<bool>,
+) -> R {
+    if !send(pid, start, rustix::process::Signal::WINCH)? {
+        return Err(format!(
+            "SIGWINCH was not delivered: the terminal's foreground program {pid} is gone"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// The end (just past its `SHOW_CURSOR`) of the first complete frame in `out` that ends after byte `from`.
