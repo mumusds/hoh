@@ -134,6 +134,67 @@ def same(fd: int, ident) -> bool:
     return (st.st_dev, st.st_ino) == tuple(ident)
 
 
+class _ObjectFault(Exception):
+    """Stops one registered object's cleanup body. The per-object guard continues with the next object."""
+
+
+def _tag(exc: OSError, step: str, identity_confirmed: bool) -> OSError:
+    """Name the primitive step on the OSError the caught form returns. Untagged errors carry no step."""
+    exc.step = step
+    exc.identity_confirmed = identity_confirmed
+    return exc
+
+
+def fault_text(exc: BaseException) -> str:
+    """`step=<name>; errno=<NAME>: ...` when the primitive tagged the error. An untagged OSError names neither."""
+    step = getattr(exc, 'step', '') or ''
+    code = ''
+    if isinstance(exc, OSError) and exc.errno is not None:
+        code = errno.errorcode.get(exc.errno, '')
+    parts = []
+    if step:
+        parts.append(f'step={step}')
+    if code:
+        parts.append(f'errno={code}')
+    body = str(exc)
+    if not parts:
+        return body
+    return f'{"; ".join(parts)}: {body}'
+
+
+def _kill_error(exc: OSError, step: str, identity_confirmed: bool) -> str:
+    _tag(exc, step, identity_confirmed)
+    code = errno.errorcode.get(exc.errno, '') if exc.errno is not None else ''
+    flag = '1' if identity_confirmed else '0'
+    return f'error: step={step}; errno={code}; identity={flag}: {exc}'
+
+
+def _parse_kill_error(result: str) -> OSError:
+    """Rebuild the tagged OSError from cgroup_kill's error string. A string with no step stays untagged."""
+    body = result.split(':', 1)[1].strip() if result.startswith('error:') else result
+    meta, sep, rest = body.partition(': ')
+    step, code, confirmed = '', '', True
+    if sep and 'step=' in meta:
+        for part in meta.split(';'):
+            part = part.strip()
+            if part.startswith('step='):
+                step = part[len('step='):]
+            elif part.startswith('errno='):
+                code = part[len('errno='):]
+            elif part.startswith('identity='):
+                confirmed = part.rsplit('=', 1)[-1] == '1'
+        message = rest
+    else:
+        message = body
+    number = getattr(errno, code, None) if code else None
+    exc = OSError(number if isinstance(number, int) else 0, message)
+    if not isinstance(number, int):
+        exc.errno = None
+    if step:
+        _tag(exc, step, confirmed)
+    return exc
+
+
 def populated(path: str) -> bool | None:
     """populated from cgroup.events; None when the cgroup is gone."""
     try:
@@ -160,6 +221,7 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
     except OSError as exc:
         if procs_gone(exc):
             return 'removed'
+        _tag(exc, 'directory open', False)
         raise
     try:
         if not same(dfd, ident):
@@ -169,12 +231,14 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
         except OSError as exc:
             if procs_gone(exc):
                 return 'removed'
+            _tag(exc, 'cgroup.events open', True)
             raise
         try:
             text = os.read(fd, 4096).decode()
         except OSError as exc:
             if exc.errno == errno.ENODEV:  # cgroupfs: the cgroup was removed after the open (FLK-19)
                 return 'removed'
+            _tag(exc, 'cgroup.events read', True)
             raise
         finally:
             os.close(fd)
@@ -196,27 +260,54 @@ def caught_cgroup_state(path: str, ident: tuple[int, int]) -> tuple[str, OSError
 
 
 def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
-    """cgroup.kill of the registered cgroup only: written beneath a descriptor of the directory whose inode matched."""
+    """cgroup.kill of the registered cgroup only: written beneath a descriptor of the directory whose inode matched.
+
+    GONE (ENOENT, ENODEV) is `removed`. Any other OSError is `error:` with the step and errno, never raised:
+    a directory that cannot be opened is not `removed` and is not ours to kill (DC-LOW24-CLEANUP C1)."""
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return 'removed'
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        return _kill_error(exc, 'directory open', False)
     try:
-        if not same(dfd, ident):
+        try:
+            matched = same(dfd, ident)
+        except OSError as exc:
+            if procs_gone(exc):
+                return 'removed'
+            return _kill_error(exc, 'identity check', False)
+        if not matched:
             return 'replaced'
         try:
             fd = os.open('cgroup.kill', os.O_WRONLY | os.O_CLOEXEC, dir_fd=dfd)
-        except FileNotFoundError:
-            return 'removed'
+        except OSError as exc:
+            if procs_gone(exc):
+                return 'removed'
+            return _kill_error(exc, 'cgroup.kill open', True)
         try:
-            os.write(fd, b'1')
+            try:
+                os.write(fd, b'1')
+            except OSError as exc:
+                if procs_gone(exc):
+                    return 'removed'
+                return _kill_error(exc, 'kill write', True)
+            return 'killed'
         finally:
             os.close(fd)
-        return 'killed'
-    except OSError as exc:
-        return f'error: {exc}'
     finally:
         os.close(dfd)
+
+
+def caught_cgroup_kill(path: str, ident: tuple[int, int]) -> tuple[str, OSError | None]:
+    """cgroup_kill for cleanup and reap. A raising mutant is an error with only the tags the primitive set."""
+    try:
+        result = cgroup_kill(path, ident)
+    except OSError as exc:
+        return 'error', exc
+    if isinstance(result, str) and result.startswith('error:'):
+        return 'error', _parse_kill_error(result)
+    return result, None
 
 
 # ENOENT: the path was already gone at open. ENODEV: cgroupfs returns this from os.read of a cgroup.procs whose
@@ -277,8 +368,11 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     out = {'signalled': 0, 'ended': 0, 'skipped': 0}
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return 'removed'
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        _tag(exc, 'directory open', False)
+        raise
     try:
         if not same(dfd, ident):
             return 'replaced'
@@ -290,6 +384,7 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
             except OSError as exc:
                 if procs_gone(exc):
                     continue
+                _tag(exc, 'cgroup.procs read', True)
                 raise
             try:
                 try:
@@ -297,6 +392,7 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
                 except OSError as exc:
                     if procs_gone(exc):
                         continue
+                    _tag(exc, 'cgroup.procs read', True)
                     raise
             finally:
                 os.close(fd)
@@ -317,6 +413,14 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
         return out
     finally:
         os.close(dfd)
+
+
+def caught_cgroup_signal(path: str, ident: tuple[int, int], sig) -> tuple[dict | str, OSError | None]:
+    """cgroup_signal for cleanup and reap. A non-GONE OSError is returned, not raised into the caller."""
+    try:
+        return cgroup_signal(path, ident, sig), None
+    except OSError as exc:
+        return 'error', exc
 
 
 WORK_END_ENV = 'HOH_M4_WORK_SCOPE_END'
@@ -744,26 +848,34 @@ class Manifest:
             # workload, which ends its own children), cgroup.kill after the grace. A member list that cannot be read
             # is recorded and the proof fails; cleanup still walks the other cgroups.
             if c['kind'] == 'cgroup':
-                c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['id'])}]
+                outcome, exc = caught_cgroup_kill(c['path'], c['id'])
+                c['actions'] = [{'cgroup.kill': outcome if exc is None else f'error: {fault_text(exc)}'}]
+                if exc is not None:
+                    # Named at readback, after a still-populated sentence, so that sentence stays problems[0]
+                    # (M4T03A-201). The step and errno are still in the problem list.
+                    c['kill_fault'] = fault_text(exc)
             else:
-                try:
-                    signalled = cgroup_signal(c['path'], c['id'], signal.SIGTERM)
-                except OSError as exc:
-                    signalled = f'error: {exc}'
-                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup.procs unreadable: {exc}')
+                signalled, exc = caught_cgroup_signal(c['path'], c['id'], signal.SIGTERM)
+                if exc is not None:
+                    # A directory that did not open is not a member list. The state read names that step.
+                    if getattr(exc, 'step', None) != 'directory open':
+                        if not getattr(exc, 'step', None):
+                            exc.step = 'cgroup.procs read'
+                        problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup.procs unreadable: '
+                                        f'{fault_text(exc)}')
+                    signalled = f'error: {fault_text(exc)}'
                 c['actions'] = [{'SIGTERM': signalled}]
         for u in self.units:
             if interrupted():
                 return aborted()
             if u.get('cgroup'):
-                try:
-                    state = cgroup_state(u['cgroup'], (u['dev'], u['ino']))
-                except OSError as exc:
+                state, exc = caught_cgroup_state(u['cgroup'], (u['dev'], u['ino']))
+                if exc is not None:
                     # Not ours to stop: the read did not prove this is the registered cgroup.
-                    problems.append(f'unit {u["name"]} cgroup state unreadable: {exc}')
+                    problems.append(f'unit {u["name"]} cgroup state unreadable: {fault_text(exc)}')
                     steps['units'].append({'name': u['name'], 'role': u['role'],
                                            'stopped_mono': time.monotonic(), 'exit': None,
-                                           'result': f'unreadable: {exc}'})
+                                           'result': f'unreadable: {fault_text(exc)}'})
                     continue
             else:
                 state = None
@@ -782,9 +894,10 @@ class Manifest:
 
         def state_of(c) -> str:
             state, exc = caught_cgroup_state(c['path'], c['id'])
-            if exc is not None and c.get('state_error') is None:
-                c['state_error'] = f'{type(exc).__name__}: {exc}'
-                problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup state unreadable: {exc}')
+            if exc is not None and c.get('state_exc') is None:
+                c['state_exc'] = exc
+                c['state_error'] = fault_text(exc)
+                problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup state unreadable: {fault_text(exc)}')
             return state
 
         def settled() -> bool:
@@ -808,15 +921,27 @@ class Manifest:
                 if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
                     t['signals'].append('SIGKILL')
         for c in cgs:
+            # One guard per object (C2). Expected faults raise _ObjectFault after the decision is recorded,
+            # so removing this except lets that object's error skip every later cgroup.kill.
             try:
-                if cgroup_state(c['path'], c['id']) == 'populated':
-                    c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
-            except OSError as exc:
-                if c.get('state_error') is None:
-                    c['state_error'] = f'{type(exc).__name__}: {exc}'
-                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup state unreadable: {exc}')
-                c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
+                state = state_of(c)
+                exc = c.get('state_exc')
+                unread = state == 'unreadable'
+                confirmed = bool(exc is not None and getattr(exc, 'identity_confirmed', False))
+                # Identity matched under the open directory: still write cgroup.kill. Otherwise it is not ours.
+                if state == 'populated' or (unread and confirmed):
+                    outcome, kerr = caught_cgroup_kill(c['path'], c['id'])
+                    c['actions'].append({'cgroup.kill': outcome if kerr is None else f'error: {fault_text(kerr)}'})
+                    if kerr is not None:
+                        c['kill_fault'] = fault_text(kerr)
+                        forced.add(id(c))
+                        raise _ObjectFault()
+                if unread:
+                    forced.add(id(c))
+                    raise _ObjectFault()
+            except _ObjectFault:
                 forced.add(id(c))
+                continue
         while not settled() and not bound.expired() and not interrupted():
             bound.sleep(0.05)
         def readbacks() -> list:
@@ -857,6 +982,8 @@ class Manifest:
                     steps['cgroups'].append(row)
                 if state == 'populated':
                     problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup {c["path"]} is still populated')
+                if c.get('kill_fault'):
+                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} {c["kill_fault"]}')
             for s in self.scopes:
                 if s.get('cgroup') and s.get('ino') is not None:
                     continue
@@ -887,10 +1014,9 @@ class Manifest:
                     continue
                 cg = u.get('cgroup')
                 if cg:
-                    try:
-                        state = cgroup_state(cg, (u['dev'], u['ino']))
-                    except OSError as exc:
-                        state = f'unreadable: {exc}'
+                    state, exc = caught_cgroup_state(cg, (u['dev'], u['ino']))
+                    if exc is not None:
+                        state = f'unreadable: {fault_text(exc)}'
                 else:
                     state = 'unknown'
                 step['cgroup_result'] = state
