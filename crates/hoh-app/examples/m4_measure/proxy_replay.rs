@@ -19,6 +19,9 @@
 //! items, watermark, ended_by and invalid reasons, per SSE stream its ordered events; the stray bytes and the
 //! unfinished request bytes. Never journal lines (progress lines legitimately differ by chunking, R-1055).
 //!
+//! The proxy runs this code in memory over its masked buffers before it writes a byte (the dry replay, Amendment 3
+//! C1.3: [`dry`], the decoders' values scanned), and publishes its journal and replay.json.
+//!
 //! D/replay.json: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict (valid,
 //! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
 //! calls file's sha256, so a rebuild gives the same file), the capture's account (the `end` record). Exit 0 when
@@ -35,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::proxy::{Counts, Exchange, Relay, Requests, Response};
-use crate::proxy_env::{C2H, CALLS, Facts, H2C, Replay};
+use crate::proxy_env::{C2H, CALLS, Facts, H2C, Replay, Scan};
 use crate::tui::{Opts, R, write_json};
 
 pub fn run(argv: &[String]) -> R<i32> {
@@ -248,11 +251,11 @@ fn digest(bytes: &[u8]) -> String {
 /// that writes it (`store.line(None, ..)`, the exit line by `append_line` after the write-out). A line outside every
 /// relay is one of these or `foreign_line`.
 pub const MAIN_KINDS: [(&str, &str); 5] = [
-    ("begin", "proxy.rs:255"),
-    ("accept", "proxy.rs:283"),
-    ("stop", "proxy.rs:299"),
-    ("swap_back", "proxy.rs:314"),
-    ("exit", "proxy.rs:333"),
+    ("begin", "proxy.rs:259"),
+    ("accept", "proxy.rs:287"),
+    ("stop", "proxy.rs:303"),
+    ("swap_back", "proxy.rs:318"),
+    ("exit", "proxy.rs:339"),
 ];
 
 /// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp.
@@ -263,10 +266,11 @@ struct LineRec {
     ns: Option<i64>,
 }
 
-/// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (parsed) and the
-/// problems, each named by its kind.
+/// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (raw, each with its
+/// `\n`, and parsed) and the problems, each named by its kind.
 #[derive(Debug, Default)]
 struct Compared {
+    published: Vec<u8>,
     journal: Vec<Value>,
     problems: Vec<String>,
 }
@@ -368,7 +372,11 @@ fn compare(
             ))
         };
         match verdict {
-            Ok(()) => out.journal.push(v),
+            Ok(()) => {
+                out.published.extend_from_slice(line);
+                out.published.push(b'\n');
+                out.journal.push(v);
+            }
             Err(why) => out.problems.push(why),
         }
     }
@@ -413,18 +421,26 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
     let c2h = std::fs::read(dir.join(C2H))?;
     let h2c = std::fs::read(dir.join(H2C))?;
     let live = std::fs::read(log)?;
-    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed))
+    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None).0)
+}
+
+/// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
+/// is written, the decoders' values scanned by `scan`: (replay.json's value, the journal it publishes: the verified
+/// lines, raw).
+pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> (Value, Vec<u8>) {
+    replay_buffers(calls, c2h, h2c, live, None, Some(scan))
 }
 
 /// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
-/// journal), in memory: replay.json's value.
+/// journal), in memory: the file mode's and the dry replay's one code. (replay.json's value, the published journal.)
 fn replay_buffers(
     calls: &[u8],
     c2h_file: &[u8],
     h2c_file: &[u8],
     live: &[u8],
     seed: Option<u64>,
-) -> Value {
+    scan: Option<&Scan>,
+) -> (Value, Vec<u8>) {
     let files = [c2h_file, h2c_file];
     let mut problems: Vec<String> = Vec::new();
     let mut recs = Vec::new();
@@ -461,6 +477,13 @@ fn replay_buffers(
         problems.push(format!(
             "token_invalid: {} X-HoH-Token header value(s) shorter than 16 bytes or not printable ASCII",
             count("invalid")
+        ));
+    }
+    if count("unparsed_heads") > 0 || end["token"]["set_overflow"] == true {
+        problems.push(format!(
+            "token: {} unparsed head(s) with the header name, the known set over its bound: {}",
+            count("unparsed_heads"),
+            end["token"]["set_overflow"]
         ));
     }
     let seed = seed.unwrap_or_else(|| {
@@ -516,7 +539,7 @@ fn replay_buffers(
             ));
             continue;
         };
-        let env = Replay::new(recs.clone(), c2h, h2c);
+        let env = Replay::new(*conn, recs.clone(), c2h, h2c, scan);
         Relay::new(*conn, &env, Arc::new(Counts::default())).run();
         let written = usize::try_from(crate::proxy_env::Env::totals(&env).client_written)
             .unwrap_or(usize::MAX)
@@ -560,7 +583,7 @@ fn replay_buffers(
     problems.extend(relation_iv(&compared.journal));
     let equal = compared.problems.is_empty();
     let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
-    json!({
+    let report = json!({
         "schema": "m4_measure.proxy_replay/1",
         "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
                     "journal_equal": equal,
@@ -568,5 +591,6 @@ fn replay_buffers(
         "metamorphic": {"seed": seed, "connections": checked, "differences": differences},
         "capture": end,
         "journal": compared.journal,
-    })
+    });
+    (report, compared.published)
 }

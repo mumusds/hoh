@@ -13,12 +13,22 @@
 //!   mismatch, a missing record or an unconsumed one is a DIVERGENCE naming the record.
 //! - [`Facts`] journals only (the metamorphic check feeds the parsers through it; it makes no syscall).
 //!
-//! The write-out (B3, B8) runs after the relays ended and the names were exchanged back: every known token value
-//! (the measured host's token read at start, and each distinct X-HoH-Token header value the client sent) is masked
-//! in memory with `*` of the same length in every buffer (captures, call records, journal), and in the client's
-//! stream each line starting with `x-hoh-token:` (any case) from after its colon to its line end or the stream's end;
-//! an occurrence elsewhere is counted (`token_elsewhere`: INVALID, the masked files still written). Only then is the
-//! first byte written. The token is held in memory only, to mask it.
+//! The write-out (Amendment 3 C1, B8) runs after the relays ended and the names were exchanged back, and proves the
+//! exact output before it writes a byte. The known set K is the measured host's token (read at start) and every
+//! non-empty X-HoH-Token value the relays forwarded in a parsed request head (collected by the relay through
+//! [`Env::head`], whatever the capture's cap; at most [`KNOWN_MAX`] values of at most [`KNOWN_LEN_MAX`] bytes). The
+//! streams are joined into the files' layout first; then in every final buffer (the two capture files, the journal,
+//! the call records) the union of all occurrence ranges of all values of K is masked with `*` of the same length, and
+//! within each request head (and only there) each `x-hoh-token:` line from after its colon to its line end (B3's
+//! header-line mask). An occurrence outside those header values is a hit (`token_elsewhere`). The proxy then runs
+//! `m4_measure replay`'s own code over the masked buffers in memory (the dry replay) with a [`Scan`] of every value
+//! the producer's decoders yield (C1.3, the decoder table: [`Decoder`]) and scans the journal and replay.json it would
+//! publish. Any hit, an extra header value that is no usable token (`token_invalid`), K over its bound
+//! (`token_set_overflow`), a capture overflow (`capture_overflow`: the dry replay cannot cover bytes not captured) or
+//! an unparsed head holding the header name (`token_in_unparsed_head`) makes the observation INVALID: only
+//! `token-verdict.json` is written (counts, reasons, connection ids, offsets, lengths; never bytes). Otherwise the
+//! masked capture files, the dry replay's journal and replay.json, then the call records are written. K is held in
+//! memory only.
 //!
 //! Record lines (`proxy-calls.jsonl`, one JSON object per call; `c` the connection, absent on the main thread):
 //! `line` (jk: the journal kind, j: its seq), `stop` (pre: the clock before the load, r: its result; `ns` is read
@@ -53,6 +63,12 @@ pub const TICK: rustix::time::Timespec = rustix::time::Timespec {
 };
 /// The shortest token the producer measures with (B3).
 pub const TOKEN_MIN: usize = 16;
+/// K's bound (Amendment 3 C1.1): at most this many distinct values, each of at most [`KNOWN_LEN_MAX`] bytes.
+pub const KNOWN_MAX: usize = 64;
+pub const KNOWN_LEN_MAX: usize = 8 * 1024;
+/// The file an INVALID token verdict writes instead of any content (C1.4).
+pub const TOKEN_VERDICT: &str = "token-verdict.json";
+pub const REPLAY: &str = "replay.json";
 pub const CALLS: &str = "proxy-calls.jsonl";
 pub const C2H: &str = "proxy-c2h.bin";
 pub const H2C: &str = "proxy-h2c.bin";
@@ -79,6 +95,49 @@ pub struct Totals {
     pub host_written: u64,
     pub host_read: u64,
     pub client_written: u64,
+}
+
+/// Where a request head the relay forwarded ends (Amendment 3 C1.1): its CRLFCRLF (the head's length from its request
+/// line), cut by the connection's end, or not parseable (the rest of the client's stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadEnd {
+    Complete(usize),
+    Partial,
+    Unparsed,
+}
+
+/// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
+/// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
+/// names the same lines.
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:676,
+///   `Requests::feed`; `decode` proxy.rs:536, `target` proxy.rs:612).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:590): a command body (proxy.rs:780,
+///   `Requests::command`), an SSE event's data (proxy.rs:991, `Response::body`), a JSON page (proxy.rs:1027,
+///   `Response::end`).
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:971, `Response::body`;
+///   `Dechunk::feed` proxy.rs:441).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:991, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:721, `Requests::feed`; proxy.rs:866,
+///   `Response::feed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoder {
+    Query,
+    Json,
+    Body,
+    Sse,
+    Header,
+}
+
+impl Decoder {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Decoder::Query => "query",
+            Decoder::Json => "json",
+            Decoder::Body => "body",
+            Decoder::Sse => "sse",
+            Decoder::Header => "header",
+        }
+    }
 }
 
 /// Every nondeterministic input or effect of the replayed section.
@@ -109,6 +168,13 @@ pub trait Env {
     fn shutdown(&self, side: Side) -> std::io::Result<()>;
     /// The sums of the accepted results so far (bookkeeping of the calls above, not a call).
     fn totals(&self) -> Totals;
+    /// A request head the relay forwards (Amendment 3 C1.1; bookkeeping, not a call): it starts at offset `from` of
+    /// the connection's client stream and ends at `end`; `tokens`: its non-empty X-HoH-Token values (K's members).
+    fn head(&self, from: u64, end: HeadEnd, tokens: &[&[u8]]);
+    /// Whether the decoders' values are scanned (the dry replay, C1.3): the parsers yield them only then.
+    fn scanning(&self) -> bool;
+    /// A value decoder `decoder` yielded for journal line `of` (C1.3 (ii)).
+    fn decoded(&self, decoder: Decoder, of: u64, value: &[u8]);
 }
 
 /// An Env borrowed: the replay keeps its Env to read what the run consumed.
@@ -149,6 +215,15 @@ impl<T: Env + ?Sized> Env for &T {
     }
     fn totals(&self) -> Totals {
         (**self).totals()
+    }
+    fn head(&self, from: u64, end: HeadEnd, tokens: &[&[u8]]) {
+        (**self).head(from, end, tokens);
+    }
+    fn scanning(&self) -> bool {
+        (**self).scanning()
+    }
+    fn decoded(&self, decoder: Decoder, of: u64, value: &[u8]) {
+        (**self).decoded(decoder, of, value);
     }
 }
 
@@ -213,6 +288,12 @@ struct Inner {
     /// The write-out took the buffers: a later call (a relay that did not end) is counted, not kept.
     closed: bool,
     late: u64,
+    /// K's forwarded values (C1.1), distinct, each with the connection that first sent it; beyond the bound: the
+    /// set's overflow. Kept whatever the capture's cap (R-1203).
+    known: Vec<(u64, Vec<u8>)>,
+    known_overflow: bool,
+    /// Each connection's request heads: (offset in its client stream, end).
+    heads: BTreeMap<u64, Vec<(u64, HeadEnd)>>,
 }
 
 impl Inner {
@@ -322,6 +403,26 @@ impl Store {
         );
         inner.keep(g, &rec, Some(&text), None);
         (j, ns)
+    }
+
+    /// A request head a relay forwarded (C1.1): its place and its X-HoH-Token values, added to K.
+    pub fn head(&self, conn: u64, from: u64, end: HeadEnd, tokens: &[&[u8]]) {
+        let mut inner = self.lock();
+        if inner.closed {
+            inner.late += 1;
+            return;
+        }
+        inner.heads.entry(conn).or_default().push((from, end));
+        for value in tokens {
+            if value.is_empty() || inner.known.iter().any(|(_, k)| k.as_slice() == *value) {
+                continue;
+            }
+            if inner.known.len() >= KNOWN_MAX || value.len() > KNOWN_LEN_MAX {
+                inner.known_overflow = true;
+                continue;
+            }
+            inner.known.push((conn, value.to_vec()));
+        }
     }
 
     /// The main thread's stop store (B5b): the clock before it, the store, its record.
@@ -566,6 +667,16 @@ impl Env for Live {
     fn totals(&self) -> Totals {
         self.totals.get()
     }
+
+    fn head(&self, from: u64, end: HeadEnd, tokens: &[&[u8]]) {
+        self.store.head(self.conn, from, end, tokens);
+    }
+
+    fn scanning(&self) -> bool {
+        false
+    }
+
+    fn decoded(&self, _decoder: Decoder, _of: u64, _value: &[u8]) {}
 }
 
 // ---- the replay Env -----------------------------------------------------------------------------------------------
@@ -573,6 +684,8 @@ impl Env for Live {
 /// One connection's recorded calls, returned in order after their kind and arguments matched the code's call.
 #[derive(Debug)]
 pub struct Replay<'a> {
+    conn: u64,
+    scan: Option<&'a Scan>,
     recs: Vec<&'a Value>,
     at: Cell<usize>,
     streams: [&'a [u8]; 2],
@@ -587,8 +700,17 @@ fn rec_g(r: &Value) -> String {
 }
 
 impl<'a> Replay<'a> {
-    pub fn new(recs: Vec<&'a Value>, c2h: &'a [u8], h2c: &'a [u8]) -> Replay<'a> {
+    /// Connection `conn`'s replay over its records and streams; `scan`: the dry replay's decoder scan (C1.3).
+    pub fn new(
+        conn: u64,
+        recs: Vec<&'a Value>,
+        c2h: &'a [u8],
+        h2c: &'a [u8],
+        scan: Option<&'a Scan>,
+    ) -> Replay<'a> {
         Replay {
+            conn,
+            scan,
             recs,
             at: Cell::new(0),
             streams: [c2h, h2c],
@@ -875,6 +997,18 @@ impl Env for Replay<'_> {
     fn totals(&self) -> Totals {
         self.totals.get()
     }
+
+    fn head(&self, _from: u64, _end: HeadEnd, _tokens: &[&[u8]]) {}
+
+    fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    fn decoded(&self, decoder: Decoder, of: u64, value: &[u8]) {
+        if let Some(scan) = self.scan {
+            scan.feed(self.conn, decoder, of, value);
+        }
+    }
 }
 
 // ---- the facts Env (the metamorphic check) ------------------------------------------------------------------------
@@ -927,6 +1061,11 @@ impl Env for Facts {
     fn totals(&self) -> Totals {
         Totals::default()
     }
+    fn head(&self, _from: u64, _end: HeadEnd, _tokens: &[&[u8]]) {}
+    fn scanning(&self) -> bool {
+        false
+    }
+    fn decoded(&self, _decoder: Decoder, _of: u64, _value: &[u8]) {}
 }
 
 // ---- the token (B3) -----------------------------------------------------------------------------------------------
@@ -980,83 +1119,230 @@ pub fn header_spans(stream: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Every occurrence of `needle` in `buf`, each overwritten with `*`: their count.
-pub fn mask_all(buf: &mut [u8], needle: &[u8]) -> u64 {
+/// Every occurrence of `needle` in `buf`, overlapping ones too: their start offsets.
+fn occurrences(buf: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
     if needle.is_empty() || needle.len() > buf.len() {
-        return 0;
+        return out;
     }
-    let mut count = 0;
-    let mut i = 0;
-    while i + needle.len() <= buf.len() {
+    for i in 0..=buf.len() - needle.len() {
         if buf[i] == needle[0] && &buf[i..i + needle.len()] == needle {
-            buf[i..i + needle.len()].fill(b'*');
-            count += 1;
-            i += needle.len();
-        } else {
-            i += 1;
+            out.push(i);
         }
     }
-    count
+    out
 }
 
-/// What the masking did: the known values, the header values masked, the occurrences elsewhere, the header values
-/// not usable as a token (too short or not printable).
+/// The dry replay's scan of the producer decoders' values (Amendment 3 C1.3 (ii)): every value of K as a substring of
+/// each value a [`Decoder`] yields; a response's decoded body is one stream (each piece scanned behind the last
+/// `longest - 1` bytes of the pieces before it, a hit counted once).
+#[derive(Debug, Default)]
+pub struct Scan {
+    known: Vec<Vec<u8>>,
+    tails: RefCell<BTreeMap<u64, Vec<u8>>>,
+    hits: RefCell<Vec<Value>>,
+    count: Cell<u64>,
+}
+
+impl Scan {
+    pub fn new(known: Vec<Vec<u8>>) -> Scan {
+        Scan {
+            known,
+            ..Scan::default()
+        }
+    }
+
+    pub fn feed(&self, conn: u64, decoder: Decoder, of: u64, value: &[u8]) {
+        let longest = self.known.iter().map(Vec::len).max().unwrap_or(0);
+        if longest == 0 {
+            return;
+        }
+        if decoder == Decoder::Body {
+            let mut tails = self.tails.borrow_mut();
+            let tail = tails.entry(of).or_default();
+            let carried = tail.len();
+            tail.extend_from_slice(value);
+            for k in &self.known {
+                for at in occurrences(tail, k) {
+                    if at + k.len() > carried {
+                        self.hit(conn, decoder, of, k.len());
+                    }
+                }
+            }
+            let keep = longest - 1;
+            if tail.len() > keep {
+                let cut = tail.len() - keep;
+                tail.drain(..cut);
+            }
+            return;
+        }
+        for k in &self.known {
+            for _ in occurrences(value, k) {
+                self.hit(conn, decoder, of, k.len());
+            }
+        }
+    }
+
+    fn hit(&self, conn: u64, decoder: Decoder, of: u64, length: usize) {
+        self.count.set(self.count.get() + 1);
+        let mut hits = self.hits.borrow_mut();
+        if hits.len() < KNOWN_MAX {
+            hits.push(
+                json!({"reason": "token_decoded", "in": decoder.tag(), "c": conn, "of": of,
+                             "length": length}),
+            );
+        }
+    }
+
+    /// (the decoded hits' count, the first of them).
+    pub fn found(&self) -> (u64, Vec<Value>) {
+        (self.count.get(), self.hits.borrow().clone())
+    }
+}
+
+/// The token proof's counts (C1.4: token-verdict.json's `counts`, the end record's `token`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Masked {
     pub known: u64,
     pub header_values: u64,
     pub elsewhere: u64,
+    pub decoded: u64,
     pub invalid: u64,
+    pub unparsed_heads: u64,
+    pub residual: u64,
+    pub set_overflow: bool,
 }
 
-/// B3's masking over the buffers the write-out writes, in memory, before any byte is written.
-fn mask(token: &[u8], inner: &mut Inner) -> Masked {
-    let mut m = Masked::default();
-    let mut known: Vec<Vec<u8>> = vec![token.to_vec()];
-    for streams in inner.streams.values_mut() {
-        let c2h = &mut streams[0];
-        for (from, to) in header_spans(c2h) {
-            let value = c2h[from..to].trim_ascii();
-            if !value.is_empty() {
-                if token_ok(value) {
-                    if !known.iter().any(|k| k.as_slice() == value) {
-                        known.push(value.to_vec());
-                    }
-                } else {
-                    m.invalid += 1;
+/// The output buffers the proof masks and scans, by the name the verdict gives them.
+const BUFFERS: [&str; 4] = [C2H, H2C, "journal", CALLS];
+
+/// The proof over the final buffers (C1.1, C1.2): K (the host token, then the forwarded values), the header-value
+/// ranges inside the request heads (the allowed occurrences), the union of every occurrence range of every value of K
+/// masked with `*` (each outside a header value a hit), and B3's header-line mask within the heads.
+#[derive(Debug, Default)]
+struct Proof {
+    known: Vec<Vec<u8>>,
+    masked: Masked,
+    hits: Vec<Value>,
+}
+
+impl Proof {
+    fn hit(&mut self, hit: Value) {
+        if self.hits.len() < KNOWN_MAX {
+            self.hits.push(hit);
+        }
+    }
+}
+
+/// The connection whose stream holds offset `at` of a capture file (`dir` 0: c2h, 1: h2c).
+fn conn_at(places: &BTreeMap<u64, [(usize, usize); 2]>, dir: usize, at: usize) -> Option<u64> {
+    places
+        .iter()
+        .find(|(_, p)| p[dir].0 <= at && at < p[dir].0 + p[dir].1)
+        .map(|(c, _)| *c)
+}
+
+/// C1.1, C1.2 over `bufs` (the c2h file, the h2c file, the journal, the call records), in place.
+fn prove(
+    token: &[u8],
+    inner: &Inner,
+    places: &BTreeMap<u64, [(usize, usize); 2]>,
+    bufs: [&mut Vec<u8>; 4],
+) -> Proof {
+    let mut proof = Proof::default();
+    proof.known.push(token.to_vec());
+    for (conn, value) in &inner.known {
+        if value.as_slice() == token {
+            continue;
+        }
+        if !token_ok(value) {
+            proof.masked.invalid += 1;
+            proof.hit(json!({"reason": "token_invalid", "in": "header", "c": conn, "length": value.len()}));
+        }
+        proof.known.push(value.clone());
+    }
+    proof.masked.known = proof.known.len() as u64;
+    proof.masked.set_overflow = inner.known_overflow || proof.known.len() > KNOWN_MAX;
+    // The header values: within each complete or cut request head, each x-hoh-token line from after its colon.
+    let mut allowed: Vec<(usize, usize)> = Vec::new();
+    for (conn, heads) in &inner.heads {
+        let Some(&[(base, len), _]) = places.get(conn) else {
+            continue;
+        };
+        for &(from, end) in heads {
+            let from = usize::try_from(from).unwrap_or(usize::MAX);
+            if from >= len {
+                continue;
+            }
+            let to = match end {
+                HeadEnd::Complete(n) => from.saturating_add(n).min(len),
+                HeadEnd::Partial | HeadEnd::Unparsed => len,
+            };
+            let head = &bufs[0][base + from..base + to];
+            if end == HeadEnd::Unparsed {
+                if head
+                    .windows(b"x-hoh-token".len())
+                    .any(|w| w.eq_ignore_ascii_case(b"x-hoh-token"))
+                {
+                    proof.masked.unparsed_heads += 1;
+                    proof.hit(
+                        json!({"reason": "token_in_unparsed_head", "in": C2H, "c": conn,
+                                     "offset": base + from, "length": to - from}),
+                    );
                 }
+                continue;
             }
-            c2h[from..to].fill(b'*');
-            m.header_values += 1;
-        }
-    }
-    m.known = known.len() as u64;
-    for value in &known {
-        // The journal holds a value as a JSON string: its escaped form too.
-        let escaped = serde_json::to_string(&String::from_utf8_lossy(value).into_owned())
-            .map(|s| s.as_bytes()[1..s.len() - 1].to_vec())
-            .unwrap_or_default();
-        for streams in inner.streams.values_mut() {
-            for s in streams.iter_mut() {
-                m.elsewhere += mask_all(s, value);
+            for (a, b) in header_spans(head) {
+                allowed.push((base + from + a, base + from + b));
+                proof.masked.header_values += 1;
             }
         }
-        m.elsewhere += mask_all(&mut inner.journal, value);
-        if escaped != *value {
-            m.elsewhere += mask_all(&mut inner.journal, &escaped);
-        }
-        m.elsewhere += mask_all(&mut inner.calls, value);
     }
-    m
+    allowed.sort_unstable();
+    for (i, buf) in bufs.into_iter().enumerate() {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for k in &proof.known {
+            for at in occurrences(buf, k) {
+                ranges.push((at, at + k.len()));
+            }
+        }
+        ranges.sort_unstable();
+        for &(a, b) in &ranges {
+            let inside = i == 0 && {
+                let j = allowed.partition_point(|s| s.0 <= a);
+                allowed[..j].iter().rev().any(|s| a >= s.0 && b <= s.1)
+            };
+            if !inside {
+                proof.masked.elsewhere += 1;
+                let conn = if i < 2 { conn_at(places, i, a) } else { None };
+                proof.hit(
+                    json!({"reason": "token_elsewhere", "in": BUFFERS[i], "c": conn, "offset": a,
+                                 "length": b - a}),
+                );
+            }
+        }
+        if i == 0 {
+            ranges.extend_from_slice(&allowed);
+        }
+        let len = buf.len();
+        for (a, b) in ranges {
+            buf[a..b.min(len)].fill(b'*');
+        }
+    }
+    proof
 }
 
-/// The write-out's account (its `end` record holds it).
+/// The write-out's account (its `end` record and token-verdict.json hold it).
 #[derive(Debug, Default)]
 pub struct WriteOut {
     pub masked: Masked,
     pub overflow: bool,
     pub late: u64,
     pub errors: Vec<String>,
+    /// The token verdict's reasons (empty: the content was written, C1.4).
+    pub reasons: Vec<&'static str>,
+    /// The dry replay's verdict.
+    pub replay_valid: bool,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1066,9 +1352,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The write-out (A1.4, B3, B8): the store's buffers taken, masked, then written: the capture files and the calls
-/// (its `end` record last) under `dir`, the journal at `journal`. A test may pause after the first file written
-/// (`pause`: a marker file created, then a sleep), to be killed there.
+/// The write-out (A1.4, B8, Amendment 3 C1): the store's buffers taken, the streams joined, masked and proved, the dry
+/// replay run over them in memory; then either only `dir/token-verdict.json` (INVALID), or the capture files, the
+/// journal at `journal` and `dir/replay.json` (the dry replay's), and the calls (its `end` record last) under `dir`.
+/// A test may pause after the first file written (`pause`: a marker file created, then a sleep), to be killed there.
 pub fn write_out(
     store: &Store,
     token: &[u8],
@@ -1085,47 +1372,115 @@ pub fn write_out(
         guard.j = taken.j;
         taken
     };
-    let masked = mask(token, &mut inner);
-    let mut out = WriteOut {
-        masked,
-        overflow: inner.overflow.is_some(),
-        late: 0,
-        errors: Vec::new(),
-    };
+    // C1.2: the final buffers, the streams joined in the files' layout before anything is masked (R-1202).
     let mut files: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let mut index = Vec::new();
+    let mut places: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
     for (conn, streams) in &inner.streams {
-        let mut place = Vec::new();
+        let mut place = [(0, 0); 2];
         for (dir_i, s) in streams.iter().enumerate() {
-            place.push(json!([files[dir_i].len(), s.len()]));
+            place[dir_i] = (files[dir_i].len(), s.len());
             files[dir_i].extend_from_slice(s);
         }
-        index.push(json!({"c": conn, "c2h": place[0], "h2c": place[1]}));
+        places.insert(*conn, place);
+        index.push(
+            json!({"c": conn, "c2h": [place[0].0, place[0].1], "h2c": [place[1].0, place[1].1]}),
+        );
     }
-    let mut write = |path: &Path, bytes: &[u8]| {
-        if let Err(e) = std::fs::write(path, bytes) {
-            out.errors.push(format!("{}: {}", path.display(), e.kind()));
-        }
-    };
-    write(&dir.join(C2H), &files[0]);
-    if let Some(marker) = pause {
-        let _ = std::fs::write(marker, b"{}");
-        std::thread::sleep(Duration::from_secs(30));
-    }
-    write(&dir.join(H2C), &files[1]);
-    write(journal, &inner.journal);
+    inner.streams.clear();
+    let mut journal_buf = std::mem::take(&mut inner.journal);
+    let mut calls = std::mem::take(&mut inner.calls);
+    let [c2h_file, h2c_file] = &mut files;
+    let proof = prove(
+        token,
+        &inner,
+        &places,
+        [c2h_file, h2c_file, &mut journal_buf, &mut calls],
+    );
+    let mut masked = proof.masked;
     let end = json!({
         "k": "end", "records": inner.g, "lines": inner.j, "cap": inner.cap, "cap_option": inner.cap_option,
         "overflow": inner.overflow, "conns": index,
         "c2h": {"len": files[0].len(), "sha256": sha256_hex(&files[0])},
         "h2c": {"len": files[1].len(), "sha256": sha256_hex(&files[1])},
         "token": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
-                  "invalid": masked.invalid},
+                  "invalid": masked.invalid, "unparsed_heads": masked.unparsed_heads,
+                  "set_overflow": masked.set_overflow},
         "write_out_ns": parts::mono_ns() - started,
     });
-    let mut calls = std::mem::take(&mut inner.calls);
     calls.extend_from_slice(end.to_string().as_bytes());
     calls.push(b'\n');
+    // C1.3: the dry replay over the masked buffers, the decoders' values scanned; then what it would publish.
+    let scan = Scan::new(proof.known.clone());
+    let (report, published) =
+        crate::proxy_replay::dry(&calls, &files[0], &files[1], &journal_buf, &scan);
+    let (decoded, decoded_hits) = scan.found();
+    masked.decoded = decoded;
+    let report_bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
+    let mut hits = proof.hits;
+    hits.extend(decoded_hits);
+    for (name, bytes) in [("journal", &published), (REPLAY, &report_bytes)] {
+        for k in &proof.known {
+            for at in occurrences(bytes, k) {
+                masked.residual += 1;
+                if hits.len() < 2 * KNOWN_MAX {
+                    hits.push(json!({"reason": "token_elsewhere", "in": name, "offset": at, "length": k.len()}));
+                }
+            }
+        }
+    }
+    let mut reasons = Vec::new();
+    for (reason, bad) in [
+        ("token_elsewhere", masked.elsewhere + masked.residual > 0),
+        ("token_decoded", masked.decoded > 0),
+        ("token_invalid", masked.invalid > 0),
+        ("token_set_overflow", masked.set_overflow),
+        ("capture_overflow", inner.overflow.is_some()),
+        ("token_in_unparsed_head", masked.unparsed_heads > 0),
+    ] {
+        if bad {
+            reasons.push(reason);
+        }
+    }
+    let mut out = WriteOut {
+        masked,
+        overflow: inner.overflow.is_some(),
+        late: 0,
+        errors: Vec::new(),
+        reasons,
+        replay_valid: report["verdict"]["valid"] == true,
+    };
+    let mut write = |path: &Path, bytes: &[u8]| {
+        if let Err(e) = std::fs::write(path, bytes) {
+            out.errors.push(format!("{}: {}", path.display(), e.kind()));
+        }
+    };
+    if !out.reasons.is_empty() {
+        // C1.4: INVALID writes no capture, call record, journal or replay content: the verdict only.
+        let verdict = json!({
+            "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": out.reasons,
+            "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
+                       "decoded": masked.decoded, "invalid": masked.invalid,
+                       "unparsed_heads": masked.unparsed_heads, "residual": masked.residual},
+            "set_overflow": masked.set_overflow,
+            "capture": {"cap": inner.cap, "cap_option": inner.cap_option, "overflow": inner.overflow},
+            "hits": hits,
+        });
+        write(
+            &dir.join(TOKEN_VERDICT),
+            &serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
+        );
+        out.late = store.lock().late;
+        return out;
+    }
+    write(&dir.join(C2H), &files[0]);
+    if let Some(marker) = pause {
+        let _ = std::fs::write(marker, b"{}");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+    write(&dir.join(H2C), &files[1]);
+    write(journal, &published);
+    write(&dir.join(REPLAY), &report_bytes);
     write(&dir.join(CALLS), &calls);
     out.late = store.lock().late;
     out
@@ -1163,28 +1518,88 @@ mod tests {
         assert_eq!(values, vec![&b" abc"[..], b"def", b" gh"]);
     }
 
+    fn holds(buf: &[u8], value: &[u8]) -> bool {
+        buf.windows(value.len()).any(|w| w == value)
+    }
+
     #[test]
     fn t10s2b_r6_masking_keeps_lengths_and_counts_occurrences_elsewhere() {
-        let mut inner = Inner::default();
-        let mut c2h = b"POST /v1/commands HTTP/1.1\r\nx-hoh-token: ".to_vec();
-        c2h.extend_from_slice(TOKEN);
-        c2h.extend_from_slice(b"\r\nContent-Length: 40\r\n\r\n{\"text\":\"");
-        c2h.extend_from_slice(TOKEN);
-        c2h.extend_from_slice(b"\"}");
+        // Amendment 3 C1.2 (R-1251, R-1204): the forwarded value LONG-<token>-LONG holds the host token; in its header
+        // both are allowed, in the body (a header-shaped line) both are hits and their union is masked whole; the
+        // header-line mask applies inside the head only.
+        let long = [&b"LONG-"[..], TOKEN, b"-LONG"].concat();
+        let mut c2h = b"POST /v1/upload HTTP/1.1\r\nx-hoh-token: ".to_vec();
+        c2h.extend_from_slice(&long);
+        c2h.extend_from_slice(b"\r\nContent-Length: 55\r\n\r\n");
+        let head_len = c2h.len();
+        c2h.extend_from_slice(b"x-hoh-token: ");
+        c2h.extend_from_slice(&long);
         let len = c2h.len();
+        let mut inner = Inner::default();
+        inner.known.push((1, long.clone()));
         inner
-            .streams
-            .insert(1, [c2h, b"HTTP/1.1 200 OK\r\n\r\n".to_vec()]);
-        inner.journal = b"{\"kind\":\"request\"}\n".to_vec();
-        let m = mask(TOKEN, &mut inner);
+            .heads
+            .insert(1, vec![(0, HeadEnd::Complete(head_len))]);
+        let places = BTreeMap::from([(1, [(0, len), (0, 0)])]);
+        let (mut h2c, mut journal, mut calls) =
+            (Vec::new(), b"{\"kind\":\"request\"}\n".to_vec(), Vec::new());
+        let proof = prove(
+            TOKEN,
+            &inner,
+            &places,
+            [&mut c2h, &mut h2c, &mut journal, &mut calls],
+        );
+        let m = proof.masked;
         assert_eq!(
             (m.known, m.header_values, m.elsewhere, m.invalid),
-            (1, 1, 1, 0)
+            (2, 1, 2, 0)
         );
-        let c2h = &inner.streams[&1][0];
         assert_eq!(c2h.len(), len);
-        assert!(!c2h.windows(TOKEN.len()).any(|w| w == TOKEN));
-        assert!(c2h.starts_with(b"POST /v1/commands HTTP/1.1\r\nx-hoh-token:*"));
+        for part in [TOKEN, &long, b"LONG-", b"-LONG"] {
+            assert!(!holds(&c2h, part));
+        }
+        assert!(c2h.starts_with(b"POST /v1/upload HTTP/1.1\r\nx-hoh-token:*"));
+        assert!(c2h[head_len..].starts_with(b"x-hoh-token: *"));
+        assert!(proof.hits.iter().all(|h| h["reason"] == "token_elsewhere"));
+    }
+
+    #[test]
+    fn t10s2b_r6_fix1_a_short_forwarded_value_is_invalid_and_k_is_bounded() {
+        let store = Store::new(CAP, false);
+        let mut values: Vec<Vec<u8>> = vec![b"short".to_vec()];
+        values.extend((0..KNOWN_MAX).map(|i| format!("value-{i:04}-0123456789").into_bytes()));
+        let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+        store.head(1, 0, HeadEnd::Complete(10), &refs);
+        let inner = store.lock();
+        assert_eq!(inner.known.len(), KNOWN_MAX);
+        assert!(inner.known_overflow);
+        let proof = prove(
+            TOKEN,
+            &inner,
+            &BTreeMap::new(),
+            [
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ],
+        );
+        assert_eq!(proof.masked.invalid, 1);
+        assert!(proof.masked.set_overflow);
+    }
+
+    #[test]
+    fn t10s2b_r6_fix1_the_scan_finds_a_value_split_across_body_pieces_once() {
+        let scan = Scan::new(vec![TOKEN.to_vec()]);
+        scan.feed(1, Decoder::Body, 5, &TOKEN[..10]);
+        scan.feed(1, Decoder::Body, 5, &TOKEN[10..]);
+        scan.feed(1, Decoder::Body, 5, b"more");
+        scan.feed(1, Decoder::Body, 6, &TOKEN[10..]);
+        assert_eq!(scan.found().0, 1);
+        scan.feed(1, Decoder::Query, 7, &[&b"a="[..], TOKEN].concat());
+        let (count, hits) = scan.found();
+        assert_eq!(count, 2);
+        assert_eq!(hits[1]["in"], "query");
     }
 
     #[test]

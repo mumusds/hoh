@@ -585,6 +585,24 @@ class T10S2BR6Structure(unittest.TestCase):
         self.assertTrue(written)
         self.assertEqual(sorted(table), sorted(written))
 
+    def test_s2b_r6_fix1_the_decoder_table_names_each_call_site(self):
+        # Amendment 3 C1.3: the decoders are a closed list, each named by file:line in the code (the Decoder enum's
+        # doc) and in the docs' table: every `C1.3 decoder` comment of proxy.rs is named in both, every proxy.rs line
+        # they name is such a comment or the function it names.
+        text = (DIR / PROXY).read_text(encoding='utf-8').split('\n')
+        sites = {str(i + 1) for i, l in enumerate(text) if l.lstrip().startswith('// C1.3 decoder')}
+        env = (DIR / ENV).read_text(encoding='utf-8')
+        enum_doc = env[env.index("/// The producer's decoders"):env.index('pub enum Decoder')]
+        docs = (ROOT / 'docs/m4-fixture-verification.md').read_text(encoding='utf-8')
+        at = docs.index('| 解码器（`Decoder`）')
+        table = docs[at:docs.index('\n\n', at)]
+        self.assertEqual(len(sites), 7)
+        for where in (enum_doc, table):
+            named = set(re.findall(r'proxy\.rs:(\d+)', where))
+            self.assertTrue(sites <= named, (sorted(sites - named), where[:80]))
+            for n in named - sites:
+                self.assertRegex(text[int(n) - 1], r'\bfn \w+', n)
+
     def test_s2b_r6_the_proxys_journal_has_one_writer(self):
         # r6's form of r5's "each journal has one writer" (tui_machines' proxy assertion, gone with the table): a
         # journal line's text is made only by journal_line, called by the store's line (live, in memory), append_line
