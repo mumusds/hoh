@@ -8,14 +8,17 @@ Amendment 2 B4, B5 (b)). Small and closed: nothing here models the proxy's contr
   from 0, each read's n positive, at most its requested length and the bytes it appended (the stream's length is the
   sum), the streams laid out in the files in connection order without a gap, the files' lengths and sha256 those of
   the end record. B5 (b): a relay's load of the stop flag returns true only after the main thread's store began (the
-  store's pre-time at or before the load's post-time, its own `ns`); each load's pre-time at or before its post-time.
+  store's pre-time at or before the load's post-time, its own `ns`); the store's and each load's pre-time between its
+  thread's previous clock value and its own (Amendment 3 C3, R-1205: previous_ns <= pre <= ns).
 - `relation_problems(journal)`: B4's relations on the replay journal (each line a dict). (i) a length-framed
   response that ended by its body has decoded_bytes == declared_len (framing none: HEAD, 204, 304, and the skipped
   1xx heads are exempt); (ii) per connection, relay_end.client_written == the wire_bytes of its ended responses +
   relay_end.unfinished_response + its stray host bytes; (iii) per connection, relay_end.client_read == the lengths of
   its request heads + relay_end.unfinished_request (a request whose body was cut fails (iii): the same observation
-  R-406 refuses). The Env's totals anchor (ii) and (iii) independently of the parsers. Stated limit (A1.3): a parser
-  defect invariant under chunking and consistent with these relations and every known-answer test is not detected.
+  R-406 refuses); (iv) (Amendment 3 C2.5, R-1200) an ended response's last `body` offset (0 without one) is its
+  body_end.decoded_bytes, the fact the consumer's request byte count is bound to (tui_path `on_body_end`). The Env's
+  totals anchor (ii) and (iii) independently of the parsers. Stated limit (A1.3): a parser defect invariant under
+  chunking and consistent with these relations and every known-answer test is not detected.
 
 Each returns a list of problems (strings naming the record or line); empty: the check holds.
 """
@@ -85,6 +88,14 @@ def primitive_problems(d: Path) -> list:
         if t in last and ns < last[t]:
             problems.append(f'record g={r.get("g")}: its clock value precedes its thread\'s previous one')
             break
+        # Amendment 3 C3 (R-1205): the stop store's and each stop load's pre-time is read on the thread after its
+        # previous record and before its own: previous_ns <= pre <= ns.
+        if r.get('k') in ('stop', 'stop_store'):
+            pre = r.get('pre')
+            if not _int(pre) or pre > ns or (t in last and pre < last[t]):
+                problems.append(f'record g={r.get("g")}: its pre-time {str(pre)[:20]} is not between its thread\'s '
+                                f'previous clock value and its own')
+                break
         last[t] = ns
     pos = {}
     for r in recs:
@@ -151,10 +162,10 @@ def primitive_problems(d: Path) -> list:
 
 
 def relation_problems(journal) -> list:
-    """B4's relations (i)-(iii) on the replay journal (a list of line dicts)."""
+    """B4's relations (i)-(iii) and Amendment 3's (iv) on the replay journal (a list of line dicts)."""
     problems = []
     request_conn, response = {}, {}
-    sums = {}
+    sums, last_body = {}, {}
 
     def conn(c):
         return sums.setdefault(c, {'requests': 0, 'wire': 0, 'stray': 0})
@@ -170,11 +181,16 @@ def relation_problems(journal) -> list:
                 conn(request_conn[of])['requests'] += line['length']
             elif kind == 'response':
                 response[seq] = (request_conn[of], line['framing'], line['declared_len'])
+            elif kind == 'body':
+                last_body[of] = line['offset']
             elif kind == 'body_end':
                 c, framing, declared = response[of]
                 if framing == 'length' and line['decoded_bytes'] != declared:
                     problems.append(f'line {seq} (body_end): {line["decoded_bytes"]} decoded byte(s) of a '
                                     f'Content-Length {declared} response that ended by its body (B4 i)')
+                if line['decoded_bytes'] != last_body.get(of, 0):
+                    problems.append(f'line {seq} (body_end): {line["decoded_bytes"]} decoded byte(s), its last body '
+                                    f'offset {last_body.get(of, 0)} (B4 iv)')
                 conn(c)['wire'] += line['wire_bytes']
             elif kind == 'stray' and line.get('side') == 'host':
                 conn(of)['stray'] += line['bytes']

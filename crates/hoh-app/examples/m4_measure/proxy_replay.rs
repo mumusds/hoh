@@ -4,10 +4,13 @@
 //! It reads the proxy's write-out in D (`proxy-calls.jsonl`, `proxy-c2h.bin`, `proxy-h2c.bin`) and its live journal
 //! (L, default D/proxy.jsonl). Each connection (the `c` of its records: its `accept` line's seq) runs `Relay::run`
 //! over a [`Replay`] Env of its own records in their global order; the journal lines it writes carry the recorded
-//! (seq, mono_ns), so every `of` is reproduced and the merge by seq is the live order. A kind or argument mismatch, a
-//! missing or an unconsumed record is a DIVERGENCE naming the record. The live journal must equal the replay's, byte
-//! for byte, over the replayed sections' lines (those whose `line` record belongs to a connection); the main thread's
-//! lines (begin, accept, stop, swap_back, exit: the lifecycle, R4) are taken from the live journal.
+//! (seq, mono_ns). A kind or argument mismatch, a missing or an unconsumed record is a DIVERGENCE naming the record.
+//! The live journal is then compared as raw bytes (Amendment 3 C2): split on `\n` only, every line ending with exactly
+//! `\n` (`journal_framing`), its seq values 0..n-1 in physical order (`journal_seq`), each relay line equal byte for
+//! byte to the replay's line of its seq (`line_differs`, `unreplayed_line`), each line outside the relays one of the
+//! main thread's closed list [`MAIN_KINDS`] (begin, accept, stop, swap_back by their `line` records, exit last; else
+//! `foreign_line`), every replayed or recorded line present (`missing_line`). Only verified lines are published, and
+//! relation (iv) holds on them (an ended response's last body offset is its decoded_bytes).
 //!
 //! The metamorphic check (A1.3 (b), B6) re-feeds each connection's client-read stream (the requests, `head_only` for
 //! HEAD) and its client-write accepted prefix (the responses fed through `forwarded` against those requests) in the
@@ -16,8 +19,8 @@
 //! items, watermark, ended_by and invalid reasons, per SSE stream its ordered events; the stray bytes and the
 //! unfinished request bytes. Never journal lines (progress lines legitimately differ by chunking, R-1055).
 //!
-//! D/replay.json: the journal (the replay's, the only input of tui_path's proxy facts), the verdict (valid, problems,
-//! divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
+//! D/replay.json: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict (valid,
+//! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
 //! calls file's sha256, so a rebuild gives the same file), the capture's account (the `end` record). Exit 0 when
 //! valid, 1 when INVALID (the file is written either way).
 //!
@@ -241,11 +244,188 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The proxy main thread's journal kinds (Amendment 3 C2.3): a closed list, each with the line of proxy.rs's `run`
+/// that writes it (`store.line(None, ..)`, the exit line by `append_line` after the write-out). A line outside every
+/// relay is one of these or `foreign_line`.
+pub const MAIN_KINDS: [(&str, &str); 5] = [
+    ("begin", "proxy.rs:255"),
+    ("accept", "proxy.rs:283"),
+    ("stop", "proxy.rs:299"),
+    ("swap_back", "proxy.rs:314"),
+    ("exit", "proxy.rs:333"),
+];
+
+/// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp.
+#[derive(Debug)]
+struct LineRec {
+    conn: Option<u64>,
+    kind: String,
+    ns: Option<i64>,
+}
+
+/// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (parsed) and the
+/// problems, each named by its kind.
+#[derive(Debug, Default)]
+struct Compared {
+    journal: Vec<Value>,
+    problems: Vec<String>,
+}
+
+/// C2.1-C2.4: the live journal split on `\n` only, every line ending with exactly `\n` (`journal_framing`); its seq
+/// values exactly 0..n-1 in physical order, checked before any table (`journal_seq`); then each line by its `line`
+/// record: a relay's line equal byte for byte to the replay's line of that seq (`unreplayed_line` when the replay
+/// wrote none, `line_differs` when it wrote another), a main-thread line of its record's kind from MAIN_KINDS at its
+/// record's stamp with no `of`, the exit line only last and only at the recorded line count (else `foreign_line`); a
+/// replay line or a line record the live journal lacks is `missing_line`. Only verified lines are published, in the
+/// live order.
+fn compare(
+    live: &[u8],
+    recs: &BTreeMap<u64, LineRec>,
+    recorded: u64,
+    replayed: &BTreeMap<u64, String>,
+) -> Compared {
+    let mut out = Compared::default();
+    if !live.is_empty() && live.last() != Some(&b'\n') {
+        out.problems
+            .push("journal_framing: the journal does not end with a newline".to_owned());
+    }
+    if let Some(at) = live.iter().position(|b| *b == b'\r') {
+        out.problems.push(format!(
+            "journal_framing: a CR at byte {at} (every line ends with exactly a newline)"
+        ));
+    }
+    let body = live.strip_suffix(b"\n").unwrap_or(live);
+    let raw: Vec<&[u8]> = if live.is_empty() {
+        Vec::new()
+    } else {
+        body.split(|b| *b == b'\n').collect()
+    };
+    if let Some(i) = raw.iter().position(|l| l.is_empty()) {
+        out.problems
+            .push(format!("journal_framing: line {i} is empty"));
+    }
+    if !out.problems.is_empty() {
+        return out;
+    }
+    let mut parsed = Vec::with_capacity(raw.len());
+    for (i, line) in raw.iter().enumerate() {
+        let v: Option<Value> = serde_json::from_slice(line).ok();
+        let seq = v
+            .as_ref()
+            .and_then(|v| v.get("seq"))
+            .and_then(Value::as_u64);
+        if seq != Some(i as u64) {
+            out.problems.push(format!(
+                "journal_seq: line {i} has seq {} (the seq values are exactly 0..n-1 in physical order)",
+                seq.map_or_else(|| "none".to_owned(), |s| s.to_string())
+            ));
+            return out;
+        }
+        parsed.push(v.unwrap_or(Value::Null));
+    }
+    let main = |k: &str| MAIN_KINDS.iter().any(|(m, _)| *m == k && *m != "exit");
+    for (i, (line, v)) in raw.iter().zip(parsed).enumerate() {
+        let seq = i as u64;
+        let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+        let verdict = if seq < recorded {
+            match recs.get(&seq) {
+                Some(LineRec { conn: Some(c), .. }) => match replayed.get(&seq) {
+                    Some(text) if text.as_bytes() == *line => Ok(()),
+                    Some(_) => Err(format!(
+                        "line_differs: seq {seq} (kind {kind:?}, connection {c}): the live line is not the replay's"
+                    )),
+                    None => Err(format!(
+                        "unreplayed_line: seq {seq} (kind {kind:?}, connection {c}): the replay wrote no such line"
+                    )),
+                },
+                Some(LineRec {
+                    conn: None,
+                    kind: rk,
+                    ns,
+                }) => {
+                    if kind == rk
+                        && main(kind)
+                        && v.get("of").is_none()
+                        && v.get("mono_ns").and_then(Value::as_i64) == *ns
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "foreign_line: seq {seq} (kind {kind:?}): its record is the main thread's {rk:?} line; \
+                             a line outside the relays is a lifecycle kind at its record's stamp"
+                        ))
+                    }
+                }
+                None => Err(format!(
+                    "foreign_line: seq {seq} (kind {kind:?}): no line record"
+                )),
+            }
+        } else if seq == recorded && kind == "exit" && i + 1 == raw.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "foreign_line: seq {seq} (kind {kind:?}): beyond the {recorded} recorded line(s) only the exit line, last"
+            ))
+        };
+        match verdict {
+            Ok(()) => out.journal.push(v),
+            Err(why) => out.problems.push(why),
+        }
+    }
+    let wanted: std::collections::BTreeSet<u64> =
+        replayed.keys().chain(recs.keys()).copied().collect();
+    for seq in wanted.into_iter().filter(|j| *j >= raw.len() as u64) {
+        out.problems.push(format!(
+            "missing_line: seq {seq} (a recorded or replayed line the live journal lacks)"
+        ));
+    }
+    out
+}
+
+/// Relation (iv) (Amendment 3 C2.5): an ended response's last `body` offset is its `decoded_bytes` (no body line: 0).
+fn relation_iv(journal: &[Value]) -> Vec<String> {
+    let mut last: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut out = Vec::new();
+    for l in journal {
+        let of = l.get("of").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        match l.get("kind").and_then(Value::as_str) {
+            Some("body") => {
+                last.insert(of, l["offset"].as_u64().unwrap_or(u64::MAX));
+            }
+            Some("body_end") => {
+                let at = last.get(&of).copied().unwrap_or(0);
+                if l["decoded_bytes"].as_u64() != Some(at) {
+                    out.push(format!(
+                        "relation (iv): line {} (body_end): decoded_bytes {}, the response's last body offset {at}",
+                        l["seq"], l["decoded_bytes"]
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The replay of the write-out in `dir` against the live journal `log`: replay.json's value.
 pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
     let calls = std::fs::read(dir.join(CALLS))?;
-    let files = [std::fs::read(dir.join(C2H))?, std::fs::read(dir.join(H2C))?];
-    let live_text = std::fs::read_to_string(log)?;
+    let c2h = std::fs::read(dir.join(C2H))?;
+    let h2c = std::fs::read(dir.join(H2C))?;
+    let live = std::fs::read(log)?;
+    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed))
+}
+
+/// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
+/// journal), in memory: replay.json's value.
+fn replay_buffers(
+    calls: &[u8],
+    c2h_file: &[u8],
+    h2c_file: &[u8],
+    live: &[u8],
+    seed: Option<u64>,
+) -> Value {
+    let files = [c2h_file, h2c_file];
     let mut problems: Vec<String> = Vec::new();
     let mut recs = Vec::new();
     let mut end = None;
@@ -284,7 +464,7 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
         ));
     }
     let seed = seed.unwrap_or_else(|| {
-        let d = Sha256::digest(&calls);
+        let d = Sha256::digest(calls);
         u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
     });
     let mut index: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
@@ -294,16 +474,32 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
         }
     }
     let mut threads: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
-    let mut owner: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    let mut lines: BTreeMap<u64, LineRec> = BTreeMap::new();
+    let recorded = end["lines"].as_u64().unwrap_or(0);
     for r in &recs {
         let conn = r["c"].as_u64();
         if let Some(c) = conn {
             threads.entry(c).or_default().push(r);
         }
-        if r["k"] == "line"
-            && let Some(j) = r["j"].as_u64()
-        {
-            owner.insert(j, conn);
+        if r["k"] == "line" {
+            let Some(j) = r["j"].as_u64().filter(|j| *j < recorded) else {
+                problems.push(format!(
+                    "record g={}: a line record whose seq is outside the {recorded} recorded line(s)",
+                    r["g"]
+                ));
+                continue;
+            };
+            let rec = LineRec {
+                conn,
+                kind: r["jk"].as_str().unwrap_or("").to_owned(),
+                ns: r["ns"].as_i64(),
+            };
+            if lines.insert(j, rec).is_some() {
+                problems.push(format!(
+                    "record g={}: a second line record of seq {j}",
+                    r["g"]
+                ));
+            }
         }
     }
     let mut replayed: BTreeMap<u64, String> = BTreeMap::new();
@@ -313,7 +509,7 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
     let mut differences = Vec::new();
     for (conn, recs) in &threads {
         let streams = index.get(conn).copied().unwrap_or_default();
-        let (Some(c2h), Some(h2c)) = (slice(&files[0], streams[0]), slice(&files[1], streams[1]))
+        let (Some(c2h), Some(h2c)) = (slice(files[0], streams[0]), slice(files[1], streams[1]))
         else {
             problems.push(format!(
                 "connection {conn}: its streams lie outside the capture files"
@@ -359,59 +555,18 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
             "client_read": c2h.len(), "client_written": written}),
         );
     }
-    // The journal: the replayed lines where a connection wrote them, the lifecycle lines from the live journal.
-    let mut live: BTreeMap<u64, &str> = BTreeMap::new();
-    for (i, text) in live_text.lines().enumerate() {
-        match serde_json::from_str::<Value>(text)
-            .ok()
-            .and_then(|v| v["seq"].as_u64())
-        {
-            Some(seq) => {
-                live.insert(seq, text);
-            }
-            None => problems.push(format!("live journal line {i}: no seq")),
-        }
-    }
-    let mut mismatches = Vec::new();
-    for (j, who) in &owner {
-        if who.is_none() {
-            continue;
-        }
-        match (live.get(j), replayed.get(j)) {
-            (Some(a), Some(b)) if *a == b.as_str() => {}
-            (a, b) => {
-                mismatches.push(json!({"seq": j, "live": a.is_some(), "replay": b.is_some()}))
-            }
-        }
-    }
-    for j in replayed.keys() {
-        if owner.get(j).is_none_or(Option::is_none) {
-            mismatches.push(
-                json!({"seq": j, "live": live.contains_key(j), "replay": true, "unowned": true}),
-            );
-        }
-    }
-    let mut journal = Vec::new();
-    let seqs: std::collections::BTreeSet<u64> =
-        live.keys().chain(replayed.keys()).copied().collect();
-    for j in seqs {
-        let text = match owner.get(&j) {
-            Some(Some(_)) => replayed.get(&j).map(String::as_str),
-            _ => live.get(&j).copied(),
-        };
-        match text.and_then(|t| serde_json::from_str::<Value>(t).ok()) {
-            Some(v) => journal.push(v),
-            None => problems.push(format!("journal seq {j}: no line")),
-        }
-    }
-    let equal = mismatches.is_empty();
+    // C2: the live journal compared as raw bytes; only verified lines are published.
+    let compared = compare(live, &lines, recorded, &replayed);
+    problems.extend(relation_iv(&compared.journal));
+    let equal = compared.problems.is_empty();
     let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
-    Ok(json!({
+    json!({
         "schema": "m4_measure.proxy_replay/1",
         "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
-                    "journal_equal": equal, "journal_mismatches": mismatches.iter().take(20).collect::<Vec<_>>()},
+                    "journal_equal": equal,
+                    "journal_problems": compared.problems.iter().take(20).collect::<Vec<_>>()},
         "metamorphic": {"seed": seed, "connections": checked, "differences": differences},
         "capture": end,
-        "journal": journal,
-    }))
+        "journal": compared.journal,
+    })
 }

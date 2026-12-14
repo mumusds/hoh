@@ -2491,11 +2491,16 @@ class T10S2BFix4Fix1Properties(unittest.TestCase):
         proxy, driver = valid_run()
         self.assertEqual(tui_path.cache_verdict(model(proxy, driver))['status'], 'PASS')
         replayed = edit(edit(edit(proxy, 'request', 3, query={'after': '0'}), 'event', 0, id='2'), 'event', 1, id='3')
+        # Amendment 3 C2.5 (relation (iv), R-1200): an ended response's body_end decoded_bytes is its last body offset,
+        # so Y6's larger body changes both lines (a body offset alone is an observation the consumer refuses).
+        y6 = edit(proxy, 'body', 1, offset=300_000)
+        nth(y6, 'body_end', next(i for i, x in enumerate(x for x in y6 if x['kind'] == 'body_end')
+                                 if x['of'] == nth(y6, 'body', 1)['of'])).update(decoded_bytes=300_000)
         cases = {
             'Y1 an event at or below the watermark with text': (replayed, 'INITIAL_REPLAY'),
             'Y2 a range over 256 KiB': (edit(proxy, 'request_head', 1, range=[0, 262144]), 'CACHE_PAGE_BYTES'),
             'Y5 items over the limit': (edit(proxy, 'body_end', 2, items=201), 'CACHE_PAGE_LIMIT'),
-            'Y6 body bytes over 256 KiB': (edit(proxy, 'body', 1, offset=300_000), 'CACHE_PAGE_BYTES'),
+            'Y6 body bytes over 256 KiB': (y6, 'CACHE_PAGE_BYTES'),
         }
         for name, (bad, reason) in cases.items():
             with self.subTest(case=name):

@@ -12,6 +12,17 @@ function's owner type and trait).
 - The Env module (proxy_env.rs): a listed call kind is made only in `impl Env for Live`, whose every method that makes
   one records it (`rec`, `record`, `record_read` or the store's `line`), or in a function ALLOWED names; the
   Replay and Facts impls make none; HashMap and HashSet are hits by name.
+- Amendment 3 C3 (review round 1, R-1208, R-1253, R-1254): the recv and send families are watched by prefix, and
+  read_vectored by name; a module's `use X as Y` makes Y what X is (watched, or a hit by name); a watched function
+  named as a value (`Instant::now` passed or bound, not called) is a hit; the receiver exemption holds only for an
+  Env-typed parameter or field (`self.env` in a `Relay` method, `<p>.env` with p a `Relay` parameter, `env` a parameter
+  typed by an Env-bounded generic), never for a root the body rebinds (a `let`, a closure parameter, a `for` or a
+  match pattern); a Live recording method records on every return path: each `return` and `?` outside closures has a
+  record call before it in its block, and each arm of its tail `match` records.
+- What this test is: a LEXICAL TRIPWIRE over the source text, not a proof. A call it cannot see (a macro, a trait
+  object reached by another name, a function pointer built elsewhere) is not found. The proof that the published
+  journal is the replayed code's is the replay's byte equality (Amendment 3 C2: every relay line equal byte for byte
+  to the replay's line of its seq, the rest a closed list of main-thread kinds).
 - The baseline has no hit. agy's proxy.rs structural mutants (round 4: M1-M5, M8; round 5: M10-M14), injected after
   the client shutdown in `Relay::relay` (their round-5 anchor `client.shutdown(..)` is now `self.env.shutdown(Side::
   Client)`), are each a named hit; so are three Env-module mutants. agy's driver mutants (M6, M7, M9, M15) are phase
@@ -25,7 +36,7 @@ import persistence_scan as ps  # noqa: E402
 DIR = ROOT / 'crates/hoh-app/examples/m4_measure'
 PROXY, ENV, PARTS = 'proxy.rs', 'proxy_env.rs', 'parts.rs'
 ROOTS = ((PROXY, 'Relay', 'run'), (PROXY, '', 'connect'))
-IO = {'read', 'write', 'read_exact', 'write_all', 'write_vectored', 'readv', 'writev', 'recv', 'recv_from', 'recvfrom',
+IO = {'read', 'write', 'read_exact', 'read_vectored', 'write_all', 'write_vectored', 'readv', 'writev', 'recv', 'recv_from', 'recvfrom',
       'recvmsg', 'send', 'send_to', 'sendto', 'sendmsg', 'copy', 'splice', 'poll', 'accept', 'connect', 'shutdown',
       'ioctl', 'tcsetwinsize', 'tcgetpgrp', 'socket', 'socket_with', 'set_nonblocking'}
 CLOCK = {'mono_ns', 'now', 'clock_gettime', 'clock_nanosleep_absolute', 'sleep', 'sleep_until'}
@@ -33,6 +44,8 @@ FLAG = {'recv_timeout', 'try_recv', 'load'}
 PROCESS = {'spawn', 'var', 'var_os', 'vars', 'current_exe', 'read_to_string', 'read_link', 'symlink_metadata',
            'remove_file', 'rename', 'open', 'create', 'thread_rng', 'getrandom', 'random'}
 WATCHED = IO | CLOCK | FLAG | PROCESS
+# Amendment 3 C3 (R-1253): every recv* and send* name is I/O (recv_with, send_with, recvmmsg, sendfile, ...).
+PREFIXES = ('recv', 'send')
 MODULES = {'fs', 'env', 'rand', 'process', 'Command', 'File', 'OpenOptions'}
 BY_NAME = {'HashMap', 'HashSet'}
 RECORDS = {'rec', 'record', 'record_read', 'line'}
@@ -162,6 +175,17 @@ class Source:
             ty, tr = (max(owner)[1], max(owner)[2]) if owner else ('', '')
             self.fns.append((start, end, ty, tr, fn))
         self.tokens = ps.identifier_tokens(self.code)
+        # Amendment 3 C3 (R-1254): the `use X as Y` table, Y -> X (a grouped `use a::{X as Y}` too).
+        self.aliases = {}
+        for m in re.finditer(r'\buse\b([^;]*);', self.code):
+            for x, y in re.findall(r'(\w+)\s+as\s+(\w+)', m.group(1)):
+                self.aliases[y] = x
+        self.sigs = {}
+        heads = [m for m in re.finditer(r'\bfn\s+(?:r#)?\w+', self.code)]
+        for start, end, ty, tr, fn in self.fns:
+            head = max((m.start() for m in heads if m.start() < start), default=start)
+            self.sigs[start] = self.code[head:start]
+        self.impl_heads = [(s, e, self.code[s:self.code.find('{', s)]) for s, e, _, _ in blocks]
 
     def line_of(self, offset):
         return self.text.count('\n', 0, offset) + 1
@@ -192,6 +216,72 @@ class Source:
         for s, e, name in self.tokens:
             if start < s <= end:
                 yield s, name
+
+    def plain(self, name):
+        """What a name stands for: X for a `use X as name` alias, else the name."""
+        return self.aliases.get(name, name)
+
+    def watched(self, name):
+        name = self.plain(name)
+        return name in WATCHED or name.startswith(PREFIXES)
+
+    def by_name(self, name):
+        return self.plain(name) in BY_NAME
+
+    def receiver(self, s):
+        """A method call's receiver at `s`: (root, field) for `root.field.name(`, (None, root) for `root.name(`."""
+        k = s - 2 if self.code[s - 2:s] == 'r#' else s
+        before = self.code[:k].rstrip()[:-1].rstrip()
+        m = re.search(r'(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)$', before)
+        if not m:
+            return None, None
+        if before[:m.start()].rstrip().endswith(('.', '::')):
+            return '', m.group(2)
+        return m.group(1), m.group(2)
+
+    def env_call(self, f, s):
+        """Amendment 3 C3 (R-1208, R-1254): the method call at `s` in `f` is on an Env: `self.env` in a `Relay`
+        method (the struct's `env` field typed by its Env-bounded parameter), `<p>.env` with p a `Relay` parameter of
+        the function, or `env` a parameter typed by an Env-bounded generic; and the root is not rebound in the body."""
+        root, field = self.receiver(s)
+        inner = innermost(self.fns, s) or f
+        sig = self.sigs.get(inner[0], '')
+        impl = ''.join(h for a, b, h in self.impl_heads if a < inner[0] <= b)
+        body = self.code[inner[0]:inner[1]]
+        if root == 'self' and field == 'env':
+            return inner[2] == 'Relay' and relay_env_field(self.code)
+        if root and field == 'env':
+            typed = re.search(r'\b' + re.escape(root) + r'\s*:\s*&?\s*(?:mut\s+)?Relay\s*<', sig)
+            return bool(typed) and not rebound(body, root)
+        if root is None and field == 'env':
+            bounds = set(re.findall(r'\b(\w+)\s*:\s*(?:\?Sized\s*\+\s*)?Env\b', sig + impl))
+            m = re.search(r'\benv\s*:\s*&?\s*(?:mut\s+)?(impl\s+Env|dyn\s+Env|\w+)\s*[,)]', sig)
+            typed = m is not None and (m.group(1) in bounds or m.group(1).split()[0] in ('impl', 'dyn'))
+            return typed and not rebound(body, 'env')
+        return False
+
+
+def relay_env_field(code):
+    """`struct Relay<E: Env> { .. env: E, .. }`: the field is the Env."""
+    m = re.search(r'\bstruct\s+Relay\s*<\s*(\w+)\s*:\s*Env\s*>\s*\{', code)
+    if not m:
+        return False
+    body = code[m.end():matching(code, m.end() - 1)]
+    return re.search(r'\benv\s*:\s*' + m.group(1) + r'\s*,', body) is not None
+
+
+def rebound(body, root):
+    """`root` is bound again in the body: a `let` pattern, a closure parameter, a `for` pattern, a match or `if let`
+    pattern (`root =>`, `Some(root) =>`, `root @`)."""
+    name = r'\b' + re.escape(root) + r'\b'
+    if re.search(r'\blet\b[^=;]*' + name, body):
+        return True
+    for params in re.findall(r'\|([^|]*)\|', body):
+        if re.search(name, params) and '.' not in params and '(' not in params:
+            return True
+    if any(re.search(name, pat) for pat in re.findall(r'\bfor\b([^{;]*?)\bin\b', body)):
+        return True
+    return re.search(name + r'\s*(?:\)\s*)*(?:=>|@)', body) is not None
 
 
 def innermost(fns, offset):
@@ -228,7 +318,7 @@ def section(proxy, parts):
         seen.add((fname, f[0]))
         resolved = set()
         for s, name, how, qual in files[fname].calls(f[0], f[1]):
-            if how == 'method' and qual == 'env':
+            if how == 'method' and files[fname].env_call(f, s):
                 continue
             found = find(how, name, qual, f[2])
             if found:
@@ -253,16 +343,25 @@ def hits_in(src, f, allowed, resolved=frozenset()):
         inner = innermost(src.fns, s)
         if inner is not None and inner[0] != f[0]:
             continue
-        if (how == 'method' and qual == 'env') or s in resolved:
+        if (how == 'method' and src.env_call(f, s)) or s in resolved:
             continue
-        if name in WATCHED or (how == 'path' and qual in MODULES):
-            key = f'{src.name}:{owner_name(f)}:{name}'
+        if src.watched(name) or (how == 'path' and src.plain(qual) in MODULES):
+            key = f'{src.name}:{owner_name(f)}:{src.plain(name)}'
             if key not in allowed:
                 out.append(f'{src.name}:{src.line_of(s)} {name} in {owner_name(f)}')
+    code = src.code
     for s, name in src.names(f[0], f[1]):
         inner = innermost(src.fns, s)
-        if name in BY_NAME and (inner is None or inner[0] == f[0]):
+        if inner is not None and inner[0] != f[0]:
+            continue
+        if src.by_name(name):
             out.append(f'{src.name}:{src.line_of(s)} {name} in {owner_name(f)}')
+            continue
+        # A watched function named as a value (a path not called: `Instant::now` bound or passed), R-1208.
+        after = code[s + len(name):].lstrip()
+        if (src.watched(name) and code[:s].rstrip().endswith('::')
+                and not after.startswith(('(', '::', '!'))):
+            out.append(f'{src.name}:{src.line_of(s)} {name} (named as a value) in {owner_name(f)}')
     return out
 
 
@@ -290,12 +389,97 @@ def env_hits(text=None):
                                 or how == 'method' and name in RECORDS
                                 for _, name, how, qual in src.calls(f[0], f[1])):
                 out.append(f'{ENV}: Live::{f[4]} makes {body[0].split()[1]} and records nothing')
+            if body:
+                out += unrecorded_paths(src, f)
             continue
         out += hits_in(src, f, ALLOWED)
     for s, name in src.names(0, len(src.code)):
         if name in BY_NAME:
             out.append(f'{ENV}:{src.line_of(s)} {name}')
     return sorted(set(out))
+
+
+RECORD_CALL = re.compile(r'\.\s*(?:' + '|'.join(sorted(RECORDS)) + r')\s*\(')
+
+
+def closures(code, start, end):
+    """The block bodies of the closures in code[start:end]: (open, close)."""
+    out = []
+    for m in re.finditer(r'\|([^|]*)\|\s*\{', code[start:end]):
+        if '.' in m.group(1) or '(' in m.group(1):
+            continue
+        at = start + m.end() - 1
+        out.append((at, matching(code, at)))
+    return out
+
+
+def block_start(code, start, at):
+    """The `{` of the innermost block holding `at` (inside the body opening at `start`)."""
+    level = 0
+    for j in range(at - 1, start - 1, -1):
+        level += {'}': 1, '{': -1}.get(code[j], 0)
+        if level < 0:
+            return j
+    return start
+
+
+def depth_zero(code, i, end, stops):
+    """The first index from i before `end` where code starts with one of `stops` outside any bracket."""
+    depth = 0
+    while i < end:
+        c = code[i]
+        if depth == 0 and code.startswith(stops, i):
+            return i
+        depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(c, 0)
+        i += 1
+    return end
+
+
+def unrecorded_paths(src, f):
+    """Amendment 3 C3 (R-1208, Codex's live_return): a Live recording method's return paths. Each `return` and `?`
+    outside closures has a record call before it in its innermost block; each arm of the body's tail `match` (its
+    last expression) holds a record call."""
+    code, (start, end) = src.code, (f[0], f[1])
+    inside = closures(code, start, end)
+    out = []
+    exits = [s for s, name in src.names(start, end) if name == 'return']
+    exits += [start + i for i, c in enumerate(code[start:end]) if c == '?']
+    for at in sorted(exits):
+        if innermost(src.fns, at)[0] != start or any(a < at <= b for a, b in inside):
+            continue
+        if not RECORD_CALL.search(code, block_start(code, start, at), at):
+            out.append(f'{ENV}:{src.line_of(at)} return in Live::{f[4]} with no record before it')
+    for s, name in src.names(start, end):
+        if name != 'match' or block_start(code, start, s) != start:
+            continue
+        open_ = depth_zero(code, s, end, ('{',))
+        close = matching(code, open_)
+        if code[close + 1:end].strip():
+            continue
+        i = open_ + 1
+        while True:
+            while i < close and code[i].isspace():
+                i += 1
+            if i >= close:
+                break
+            arrow = depth_zero(code, i, close, ('=>',))
+            if arrow >= close:
+                break
+            j = arrow + 2
+            while j < close and code[j].isspace():
+                j += 1
+            if code[j] == '{':
+                k = matching(code, j) + 1
+                arm, i = code[j:k], k
+                while i < close and code[i].isspace():
+                    i += 1
+                i += code[i] == ','
+            else:
+                k = depth_zero(code, j, close, (',',))
+                arm, i = code[j:k], k + 1
+            if not RECORD_CALL.search(arm):
+                out.append(f'{ENV}:{src.line_of(arrow)} arm in Live::{f[4]} records nothing')
+    return out
 
 
 def inject(text, snippet):

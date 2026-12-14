@@ -239,6 +239,14 @@ pub fn run(argv: &[String]) -> R<i32> {
     let pause = opts.opt("pause-write-out").map(PathBuf::from);
     let token = proxy_env::read_token(Path::new(opts.get("token-file")?))?;
     let cap: usize = opts.num_or("capture-cap", proxy_env::CAP)?;
+    if cap > proxy_env::CAP {
+        // Amendment 3 C3 (R-1206): the test option only lowers the cap.
+        return Err(format!(
+            "--capture-cap {cap}: above the production cap {} (the test option only lowers it)",
+            proxy_env::CAP
+        )
+        .into());
+    }
     let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some()));
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
@@ -727,7 +735,7 @@ impl Requests {
 
 impl Response {
     /// Host bytes forwarded to the client: (consumed, ended); bytes after the response's end are left for the next
-    /// one (pipelining). An interim 1xx head (101 aside) is skipped.
+    /// one (pipelining). An interim 1xx head (101 aside: an upgrade, unmetered) is skipped.
     fn feed<E: Env>(&mut self, ex: &mut Exchange, relay: &Relay<E>, input: &[u8]) -> (usize, bool) {
         let mut used = 0;
         loop {
@@ -757,7 +765,26 @@ impl Response {
             };
             used += len - before;
             let status = response.code.unwrap_or(0);
-            if (100..200).contains(&status) && status != 101 {
+            if status == 101 {
+                // Amendment 3 C3 (R-1207): a 101 switches the connection to another protocol: its head has framing
+                // none, and the upgraded stream after it cannot be metered (`upgrade_unmetered`, the observation
+                // INVALID; the TUI client never upgrades): every later byte is this open response's.
+                let resp = relay.env.line(
+                    "response",
+                    Some(ex.request),
+                    json!({"status": status, "media": "other", "framing": "none", "declared_len": null}),
+                );
+                ex.response = Some(resp);
+                relay.env.line(
+                    "invalid",
+                    Some(resp),
+                    json!({"why": "upgrade_unmetered: a 101 switches the connection to a protocol the proxy does not meter"}),
+                );
+                self.head.clear();
+                self.broken = true;
+                return (input.len(), false);
+            }
+            if (100..200).contains(&status) {
                 // An interim response: the final head follows.
                 self.head.clear();
                 continue;
