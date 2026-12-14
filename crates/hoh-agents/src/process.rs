@@ -2734,7 +2734,7 @@ pub(crate) mod toolstream_c2a {
 
     pub(crate) const START: &str = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"X","command":"ls"},"threadId":"T","turnId":"U"}}"#;
 
-    fn completion(id: &str) -> String {
+    pub(crate) fn completion(id: &str) -> String {
         // CR-041 requires this exact byte prefix, including the order of the keys.
         format!(
             r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"{id}","command":"ls","status":"completed","exitCode":0,"aggregatedOutput":"{}"}},"threadId":"T","turnId":"U"}}}}"#,
