@@ -6,6 +6,8 @@ in the reap scan and the two envelope walks makes a live process look absent. GO
 cgroup; any other error must be raised or reported.
 """
 import ast
+import collections
+import contextlib
 import errno
 import json
 import os
@@ -27,6 +29,7 @@ import envelope  # noqa: E402
 import lifecycle  # noqa: E402
 import prepare_wrap  # noqa: E402
 import private  # noqa: E402
+import proc  # noqa: E402
 import scopes  # noqa: E402
 import setup  # noqa: E402
 
@@ -1286,6 +1289,13 @@ class Low24Fix3(Low24Support, unittest.TestCase):
     reap writes reap.json, stops the unit only after the inode was confirmed, and recorded_gone follows C3.
     Claude P1-P3 and the Codex edge.py cells are rows of this matrix. Red on 5f427162 where the directory open
     still escapes.
+
+    DC-LOW24-CLEANUP-2 D5 extends both matrices: the identity check (and, for reap, the scan's identity stat) and
+    the cgroup.procs open are steps; each step starts failing before any confirmation ('start'), after the failing
+    object's first descriptor identity match ('confirmed'), or only once ('once': the recovery rows, R-401). Every
+    cell also asserts that its fault fired, the failing object's own kill file per D2 (R-405), its fault in
+    `problems` with step and errno and 'still populated' first (R-402, R-403), the recorded pid in `problems`
+    (R-455), and for standalone reap a stop iff some observation confirmed the identity.
     """
 
     _NAMES = (
@@ -1296,21 +1306,53 @@ class Low24Fix3(Low24Support, unittest.TestCase):
     _POS = {'first': 0, 'middle': 1, 'last': 2}
     _STEPS = (
         'directory open',
+        'identity check',
         'cgroup.events open',
         'cgroup.events read',
         'cgroup.kill open',
         'kill write',
+        'cgroup.procs open',
         'cgroup.procs read',
     )
+    # The scan's path identity stat is a reap step only: cleanup reads every registered cgroup beneath a descriptor.
+    _REAP_STEPS = _STEPS + ('identity stat',)
+    _ONSETS = ('start', 'confirmed', 'once')
     _ERRNOS = (('EACCES', errno.EACCES), ('EIO', errno.EIO))
-    _CONFIRMED = frozenset({
-        'cgroup.events open', 'cgroup.events read', 'cgroup.kill open', 'kill write', 'cgroup.procs read',
-    })
+    # The steps before the descriptor identity match: a fault there leaves that call unconfirmed.
+    _UNCONFIRMED = frozenset({'directory open', 'identity check'})
 
     def _oserr(self, eno, filename):
         if eno == errno.EACCES:
             return PermissionError(eno, os.strerror(eno), filename)
         return OSError(eno, os.strerror(eno), filename)
+
+    def _killed(self, step, onset):
+        """D2: the failing object's cgroup.kill is written iff the read made for the kill decision saw it populated
+        or confirmed its identity, and the kill itself did not fail."""
+        if step in ('cgroup.kill open', 'kill write'):
+            return False
+        if step in self._UNCONFIRMED:
+            return onset == 'once'  # only the first descriptor call failed; the decision read confirmed it
+        return True
+
+    def _stopped(self, step, onset):
+        """D2: the standalone stop runs iff some observation of the pass confirmed the identity (monotone)."""
+        return not (step in self._UNCONFIRMED and onset == 'start')
+
+    def _assert_object_lines(self, problems, name, step, eno):
+        """The failing object's lines: its fault names step and errno, every errno line names a step, and a
+        'still populated' sentence comes before every fault line (D1)."""
+        lines = [line for line in problems if name in line]
+        code = errno.errorcode[eno]
+        self.assertTrue(any(f'step={step};' in line and f'errno={code}' in line for line in lines),
+                        f'{step}/{code} is not in the problems of {name}: {problems}')
+        for line in problems:
+            if 'errno=' in line:
+                self.assertRegex(line, r'step=[^;=\s][^;]*;', f'a fault without a step: {line}')
+        faults = [i for i, line in enumerate(lines) if 'step=' in line]
+        populated = [i for i, line in enumerate(lines) if 'still populated' in line]
+        if populated:
+            self.assertTrue(all(populated[0] < i for i in faults), f'still populated is not first: {lines}')
 
     def _scopes(self, names):
         root = _root(self)
@@ -1324,11 +1366,18 @@ class Low24Fix3(Low24Support, unittest.TestCase):
             dirs[name] = directory
         return root, dirs
 
-    def _fault(self, step, eno, fail_dir):
-        """Persistent OS error at one step of the failing scope. Other scopes are untouched."""
+    def _fault(self, step, eno, fail_dir, onset='start', fired=None):
+        """An OS error at one step of the failing scope only. `onset` 'start': from the first call; 'confirmed':
+        from the failing scope's first descriptor identity match on; 'once': the first occurrence of the step only.
+        Every injected error is appended to `fired`, so a cell proves its fault reached production code."""
         real_open, real_read, real_write, real_close = os.open, os.read, os.write, os.close
-        fail_ino = fail_dir.stat().st_ino
+        real_stat, real_fstat = os.stat, os.fstat
+        fail_st = real_stat(fail_dir)
+        fail_id = (fail_st.st_dev, fail_st.st_ino)
+        fail_ino = fail_st.st_ino
         fail_path = os.fspath(fail_dir)
+        fired = [] if fired is None else fired
+        gate = {'active': onset == 'start', 'seen': 0}
         fd_kind = {}
         events_of = {}
         parent = fail_dir.parent
@@ -1337,14 +1386,39 @@ class Low24Fix3(Low24Support, unittest.TestCase):
             if directory.is_dir():
                 events_of[directory.stat().st_ino] = directory / 'cgroup.events'
 
+        def hit(this):
+            if this != step:
+                return False
+            if onset == 'once':
+                gate['seen'] += 1
+                go = gate['seen'] == 1
+            else:
+                go = gate['active']
+            if go:
+                fired.append(this)
+            return go
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)) and kwargs.get('dir_fd') is None \
+                    and os.fspath(path) == fail_path and hit('identity stat'):
+                raise self._oserr(eno, fail_path)
+            return real_stat(path, *args, **kwargs)
+
+        def fstat(fd):
+            st = real_fstat(fd)
+            if (st.st_dev, st.st_ino) == fail_id:
+                if hit('identity check'):
+                    raise self._oserr(eno, fail_path)
+                if onset == 'confirmed':
+                    gate['active'] = True
+            return st
+
         def opened(path, flags, mode=0o777, *, dir_fd=None):
             name = os.fspath(path)
-            ino = os.fstat(dir_fd).st_ino if dir_fd is not None else None
-            if step == 'directory open' and dir_fd is None and name == fail_path:
+            ino = real_fstat(dir_fd).st_ino if dir_fd is not None else None
+            if dir_fd is None and name == fail_path and hit('directory open'):
                 raise self._oserr(eno, name)
-            if step == 'cgroup.events open' and name == 'cgroup.events' and ino == fail_ino:
-                raise self._oserr(eno, name)
-            if step == 'cgroup.kill open' and name == 'cgroup.kill' and ino == fail_ino:
+            if ino == fail_ino and name in ('cgroup.events', 'cgroup.kill', 'cgroup.procs') and hit(f'{name} open'):
                 raise self._oserr(eno, name)
             fd = real_open(path, flags, mode, dir_fd=dir_fd)
             if ino is not None and name in ('cgroup.events', 'cgroup.kill', 'cgroup.procs'):
@@ -1353,16 +1427,13 @@ class Low24Fix3(Low24Support, unittest.TestCase):
 
         def reading(fd, size):
             kind = fd_kind.get(fd)
-            if kind is not None and kind[0] == fail_ino:
-                if step == 'cgroup.events read' and kind[1] == 'cgroup.events':
-                    raise self._oserr(eno, kind[1])
-                if step == 'cgroup.procs read' and kind[1] == 'cgroup.procs':
-                    raise self._oserr(eno, kind[1])
+            if kind is not None and kind[0] == fail_ino and kind[1] != 'cgroup.kill' and hit(f'{kind[1]} read'):
+                raise self._oserr(eno, kind[1])
             return real_read(fd, size)
 
         def writing(fd, data):
             kind = fd_kind.get(fd)
-            if kind is not None and step == 'kill write' and kind[0] == fail_ino and kind[1] == 'cgroup.kill':
+            if kind is not None and kind[0] == fail_ino and kind[1] == 'cgroup.kill' and hit('kill write'):
                 raise self._oserr(eno, 'cgroup.kill')
             n = real_write(fd, data)
             if kind is not None and kind[1] == 'cgroup.kill' and data == b'1':
@@ -1380,6 +1451,8 @@ class Low24Fix3(Low24Support, unittest.TestCase):
             return real_close(fd)
 
         return (
+            mock.patch.object(os, 'stat', stat),
+            mock.patch.object(os, 'fstat', fstat),
             mock.patch.object(os, 'open', opened),
             mock.patch.object(os, 'read', reading),
             mock.patch.object(os, 'write', writing),
@@ -1401,7 +1474,7 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         self.assertIn(step, blob, blob)
         self.assertIn(errno.errorcode[eno], blob, blob)
 
-    def _cleanup_cell(self, step, eno, position):
+    def _cleanup_cell(self, step, eno, position, onset):
         names = self._NAMES
         index = self._POS[position]
         root, dirs = self._scopes(names)
@@ -1409,7 +1482,8 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         before = self._fds()
         raised = None
         proof = None
-        patches = self._fault(step, eno, dirs[names[index]])
+        fired = []
+        patches = self._fault(step, eno, dirs[names[index]], onset, fired)
         try:
             with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
                     mock.patch.object(lifecycle, 'KILL_GRACE', 0):
@@ -1430,35 +1504,59 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         leaked = self._fds() - before
         self._release_new_fds(before)
         kills = {name: (dirs[name] / 'cgroup.kill').read_text() for name in names}
-        blob = '' if proof is None else '\n'.join(str(item) for item in proof.get('problems', []))
+        problems = [] if proof is None else [str(item) for item in proof.get('problems', [])]
+        blob = '\n'.join(problems)
         self.assertIsNone(
             raised,
             f'cleanup raised {type(raised).__name__}: {raised}; kills={kills}; problems={blob}')
         self.assertIsNotNone(proof)
+        self.assertTrue(fired, f'the {step} fault never reached production code')
         self.assertIs(proof['ok'], False, proof)
         failing = names[index]
         self._assert_reported(blob, failing, step, eno)
+        self._assert_object_lines(problems, failing, step, eno)
         for name in names:
             if name == failing:
                 continue
             self.assertEqual(kills[name], '1', f'{name} did not get cgroup.kill; kills={kills}; problems={blob}')
-        if step == 'directory open':
-            self.assertEqual(kills[failing], '', kills)
-        elif step in ('cgroup.events open', 'cgroup.events read', 'cgroup.procs read'):
-            self.assertEqual(kills[failing], '1', kills)
-        else:
-            self.assertNotEqual(kills[failing], '1', kills)
+        # The failing scope's own kill file follows the read made for the kill decision (D2, R-405).
+        self.assertEqual(kills[failing], '1' if self._killed(step, onset) else '', f'kills={kills}; problems={blob}')
+        if any('still populated' in line for line in problems):
+            self.assertIn('still populated', problems[0], problems)
         self.assertEqual(leaked, set(), 'a pidfd or directory fd stayed open')
 
     def test_dc_low24_cleanup_fault_matrix(self):
-        # P1 and edge.py test_1 are the directory-open / EACCES / first row.
+        # P1 and edge.py test_1 are the directory-open / EACCES / first row; Codex round 4's cleanup_term_directory
+        # is the directory-open / once row (R-402), cleanup_fstat the identity-check rows (R-404).
         for step in self._STEPS:
             for ename, eno in self._ERRNOS:
                 for position in self._POS:
-                    with self.subTest(entry='cleanup', step=step, errno=ename, position=position):
-                        self._cleanup_cell(step, eno, position)
+                    for onset in self._ONSETS:
+                        with self.subTest(entry='cleanup', step=step, errno=ename, position=position, onset=onset):
+                            self._cleanup_cell(step, eno, position, onset)
 
-    def _reap_one(self, root, out, name, step, eno, fail_dir, opened):
+    def test_d1_a_persistent_fault_is_one_line_per_phase(self):
+        # D1: one append-only ledger per object, deduplicated on (phase, step, errno) only. A persistent events
+        # read EIO on the first scope is read in several phases (grace, forced, drain, readback): one line each,
+        # none repeated however often the drain loop reads it. A single slot (R-403) or 'the first error only'
+        # (fix 3's state_exc) keeps one line.
+        names = self._NAMES
+        root, dirs = self._scopes(names)
+        manifest = lifecycle.Manifest({})
+        self.addCleanup(manifest.close)
+        patches = self._fault('cgroup.events read', errno.EIO, dirs[names[0]])
+        with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), mock.patch.object(lifecycle, 'KILL_GRACE', 0):
+            for name in names:
+                manifest.register({'kind': 'scope', 'name': name, 'role': 'work', 'cgroup': '/' + name})
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                proof = manifest.cleanup(time.monotonic() + 0.25)
+        lines = [line for line in proof['problems'] if names[0] in line and 'step=cgroup.events read;' in line]
+        self.assertGreaterEqual(len(lines), 2, proof['problems'])
+        self.assertEqual(len(lines), len(set(lines)), proof['problems'])
+
+    def _reap_one(self, root, out, name, step, eno, fail_dir, opened, onset='start', fired=None):
         path = '/' + name
         leader = os.getpid()
         start = lifecycle.start_time(leader)
@@ -1491,7 +1589,7 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         ]
         raised = None
         rc = None
-        fault = self._fault(step, eno, fail_dir) if fail_dir is not None else ()
+        fault = self._fault(step, eno, fail_dir, onset, fired) if fail_dir is not None else ()
         try:
             for patch in patches:
                 patch.start()
@@ -1509,7 +1607,9 @@ class Low24Fix3(Low24Support, unittest.TestCase):
             for patch in fault:
                 patch.start()
             try:
-                rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+                # A short grace, so the scan's identity stat after a confirmation is read (Codex's
+                # test_stat_after_confirmation): the leader is this process, so the grace runs out.
+                rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0.05)
             except Exception as exc:  # noqa: BLE001
                 raised = exc
         finally:
@@ -1521,24 +1621,21 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         return {'rc': rc, 'raised': raised, 'show': show.call_count, 'stops': stops, 'body': body,
                 'leader': leader}
 
-    def _reap_cell(self, step, eno, position):
+    def _reap_cell(self, step, eno, position, onset):
         names = self._NAMES
         index = self._POS[position]
         root, dirs = self._scopes(names)
         before = self._fds()
         opened = []
+        fired = []
         results = {}
         try:
             for i, name in enumerate(names):
                 out = root / f'out-{name}'
                 out.mkdir()
+                # The fault hook keys off the failing directory only; the other scopes run with no hook.
                 fault_dir = dirs[name] if i == index else None
-                # The fault hook keys off the failing directory only. Other scopes pass step checks
-                # because their inodes differ; pass step=None by using a hook that never matches.
-                if fault_dir is None:
-                    results[name] = self._reap_one(root, out, name, step, eno, None, opened)
-                else:
-                    results[name] = self._reap_one(root, out, name, step, eno, fault_dir, opened)
+                results[name] = self._reap_one(root, out, name, step, eno, fault_dir, opened, onset, fired)
             closed = []
             for fd in opened:
                 try:
@@ -1562,17 +1659,20 @@ class Low24Fix3(Low24Support, unittest.TestCase):
             f'{type(got["raised"]).__name__}: {got["raised"]}; rc={got["rc"]}; body={got["body"]}')
         self.assertEqual(got['rc'], 1, got)
         self.assertIsNotNone(got['body'], f'reap.json was not written; rc={got["rc"]} raised={got["raised"]}')
+        self.assertTrue(fired, f'the {step} fault never reached production code')
         self.assertIs(got['body'].get('ok'), False, got['body'])
         blob = json.dumps(got['body'])
+        problems = [str(item) for item in got['body'].get('problems', [])]
         self._assert_reported(blob, failing, step, eno)
+        self._assert_object_lines(problems, failing, step, eno)
         self.assertIs(got['body'].get('recorded_gone'), False, got['body'])
-        self.assertIn(str(got['leader']), blob, got['body'])
-        if step in self._CONFIRMED:
-            self.assertGreaterEqual(got['show'], 1, got)
-            self.assertTrue(any(args[:1] == ['stop'] for args in got['stops']), got['stops'])
-        else:
-            self.assertEqual(got['stops'], [], got['stops'])
-            self.assertGreaterEqual(got['show'], 1, 'show did not run after a directory-open fault')
+        # R-455: the recorded leader (this process, alive) is named by a problem, not only echoed in `recorded`.
+        self.assertTrue(any(str(got['leader']) in line for line in problems), problems)
+        self.assertGreaterEqual(got['show'], 1, 'show did not run')
+        stopped = any(args[:1] == ['stop'] for args in got['stops'])
+        self.assertEqual(stopped, self._stopped(step, onset), got['stops'])
+        kill = (dirs[failing] / 'cgroup.kill').read_text()
+        self.assertEqual(kill, '1' if self._killed(step, onset) else '', f'kill={kill!r}; problems={problems}')
         if step in ('directory open', 'cgroup.events open', 'cgroup.events read'):
             self.assertIn('skipped:', blob, blob)
             self.assertNotIn('not settled within its', blob, blob)
@@ -1587,13 +1687,16 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         self.assertEqual(leaked, set(), 'a pidfd or directory fd stayed open')
 
     def test_dc_low24_reap_fault_matrix(self):
-        # P2 and edge.py test_6 are directory-open rows. Events rows are edge.py test_5.
+        # P2 and edge.py test_6 are directory-open rows. Events rows are edge.py test_5. Codex round 4: stat_first
+        # and stat_after_confirmation are the identity-stat start/confirmed rows (R-400), reap_fstat the
+        # identity-check start rows (R-404); the directory-open / confirmed rows stop after the signal confirmed.
         # recorded_gone is false while this process is the recorded leader (C3, R-351 / R-302).
-        for step in self._STEPS:
+        for step in self._REAP_STEPS:
             for ename, eno in self._ERRNOS:
                 for position in self._POS:
-                    with self.subTest(entry='reap', step=step, errno=ename, position=position):
-                        self._reap_cell(step, eno, position)
+                    for onset in self._ONSETS:
+                        with self.subTest(entry='reap', step=step, errno=ename, position=position, onset=onset):
+                            self._reap_cell(step, eno, position, onset)
 
     def test_dc_low24_reap_pass_raise_does_not_claim_recorded_gone(self):
         # Claude P3: a pass that raises must not write recorded_gone true. The recorded pid is named.
@@ -1627,6 +1730,9 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         self.assertIs(got['body'].get('ok'), False, got['body'])
         self.assertIs(got['body'].get('recorded_gone'), False, got['body'])
         self.assertIn(str(got['leader']), json.dumps(got['body']), got['body'])
+        # R-455: a problem names the recorded pid; the `recorded` echo alone does not count.
+        self.assertTrue(any(str(got['leader']) in str(line) for line in got['body'].get('problems', [])),
+                        got['body'])
         self.assertTrue(opened and all(closed), closed)
 
     def test_dc_low24_reap_partial_registration_writes_reap_json_and_releases_pidfds(self):
@@ -1777,3 +1883,469 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         self.assertIs(body.get('ok'), False, body)
         self.assertIs(body.get('recorded_gone'), False, body)
         self.assertTrue(held and all(closed), closed)
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino
+
+
+class Low24Fix4Probes(Low24Support, unittest.TestCase):
+    """Codex round 4's probes (review4-codex-evidence/additional.py, ObjectChecks) as named rows of
+    DC-LOW24-CLEANUP-2: three populated scopes on ordinary files, the first one the target, faults injected at the
+    os calls. No signal is sent (send raises), no pidfd is held, the manager is a mock."""
+
+    _NAMES = tuple(f'hoh-m4-prepare-low24fix4-{s}.scope' for s in ('first', 'middle', 'last'))
+
+    def setUp(self):
+        self.root = _root(self)
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.patch(lifecycle, 'CGROUP_ROOT', self.root)
+        self.patch(lifecycle, 'KILL_GRACE', 0)
+        self.patch(lifecycle, 'send', mock.Mock(side_effect=AssertionError('no signal')))
+        self.patch(prepare_wrap, 'real_env', lambda: {})
+        self.patch(prepare_wrap, 'DRAIN_S', 0)
+        self.patch(prepare_wrap, 'SETTLE_S', 0.01)
+        self.dirs = [self.root / name for name in self._NAMES]
+        self.target = self.dirs[0]
+        self.name = self._NAMES[0]
+        self.path = '/' + self.name
+        self.kill_map = {}
+        for directory in self.dirs:
+            directory.mkdir()
+            (directory / 'cgroup.procs').write_text('')
+            (directory / 'cgroup.events').write_text('populated 1\n')
+            (directory / 'cgroup.kill').write_text('')
+            self.kill_map[_identity((directory / 'cgroup.kill').stat())] = directory
+        self.ident = lifecycle.cgroup_id(self.path)
+        self.ev_id = _identity((self.target / 'cgroup.events').stat())
+        self.stats = collections.Counter()
+        self.trace = []
+        self.stops = []
+        self.show = mock.Mock(return_value={'exit': 0, 'Id': self.name, 'ControlGroup': self.path,
+                                            'LoadState': 'loaded', 'ActiveState': 'active', 'InvocationID': 'ours'})
+        self.patch(prepare_wrap, 'show', self.show)
+
+        def stop(argv, env):
+            self.stops.append(argv)
+            return {'exit': 0}
+
+        self.patch(prepare_wrap, 'systemctl', stop)
+        self.patch(lifecycle, 'pidfd_for', lambda *args: None)
+        self.base_fds = set(os.listdir('/proc/self/fd'))
+
+    def patch(self, module, name, value, stack=None):
+        (stack or self.stack).enter_context(mock.patch.object(module, name, value))
+
+    def _fail(self, code, filename):
+        raise (PermissionError if code == errno.EACCES else OSError)(code, os.strerror(code), str(filename))
+
+    def inject(self, mode, stack=None):
+        """additional.py's inject: `mode` names the fault. The caller of os.open tells the primitive apart."""
+        real_stat, real_fstat, real_open = os.stat, os.fstat, os.open
+        real_read, real_write, real_text = os.read, os.write, Path.read_text
+
+        def stat(path, *args, **kwargs):
+            if path == self.target:
+                self.stats['stat'] += 1
+                if mode == 'stat' or (mode == 'stat_later' and self.stats['stat'] > 1):
+                    self.trace.append('stat EIO')
+                    self._fail(errno.EIO, path)
+            return real_stat(path, *args, **kwargs)
+
+        def fstat(fd):
+            st = real_fstat(fd)
+            if _identity(st) == self.ident:
+                caller = sys._getframe(1).f_code.co_name
+                self.stats['fstat'] += 1
+                if mode in ('fstat', 'fstat_gone'):
+                    self.trace.append(caller + ': fstat fault')
+                    self._fail(errno.EIO if mode == 'fstat' else errno.ENODEV, self.name)
+                self.trace.append(caller + ': dev+ino match')
+            return st
+
+        def opened(path, flags, modebits=0o777, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if path == self.target:
+                self.stats[caller] += 1
+                if (caller == 'cgroup_state' and mode in ('state_once', 'mixed') and self.stats[caller] == 1
+                        or caller == 'cgroup_signal' and mode == 'term_dir' or mode == 'dir_all'):
+                    self.trace.append(caller + ': directory open EACCES')
+                    self._fail(errno.EACCES, path)
+            if path == 'cgroup.kill' and dir_fd is not None and _identity(real_fstat(dir_fd)) == self.ident:
+                self.stats['kill_open'] += 1
+                if mode == 'deny_kill' or (self.stats['kill_open'] == 1 and mode in ('double', 'retry')):
+                    self.trace.append('cgroup.kill open EACCES')
+                    self._fail(errno.EACCES, path)
+            return real_open(path, flags, modebits, dir_fd=dir_fd)
+
+        def reading(fd, size):
+            if _identity(real_fstat(fd)) == self.ev_id:
+                if mode in ('mixed', 'events', 'events_gone'):
+                    self.trace.append('events read fault')
+                    self._fail(errno.ENOENT if mode == 'events_gone' else errno.EIO, 'cgroup.events')
+                result = real_read(fd, size)
+                self.trace.append('events ' + result.decode().strip())
+                return result
+            return real_read(fd, size)
+
+        def writing(fd, data):
+            directory = self.kill_map.get(_identity(real_fstat(fd)))
+            if directory == self.target and mode == 'double':
+                self.trace.append('kill write EIO')
+                self._fail(errno.EIO, 'cgroup.kill')
+            n = real_write(fd, data)
+            if directory and data == b'1':
+                self.trace.append(directory.name + ': kill written')
+                (directory / 'cgroup.events').write_text('populated 0\n')
+            return n
+
+        def members(path, *args, **kwargs):
+            if mode == 'members' and path == self.target / 'cgroup.procs':
+                self.trace.append('members read EIO')
+                self._fail(errno.EIO, path)
+            return real_text(path, *args, **kwargs)
+
+        for name, value in (('stat', stat), ('fstat', fstat), ('open', opened), ('read', reading),
+                            ('write', writing)):
+            self.patch(os, name, value, stack)
+        self.patch(Path, 'read_text', members, stack)
+
+    def save(self, entry, proof):
+        values = [(d / 'cgroup.kill').read_text() for d in self.dirs]
+        leaked = sorted(set(os.listdir('/proc/self/fd')) - self.base_fds)
+        self.assertFalse(leaked, f'{entry}: descriptors left open: {leaked}')
+        return values
+
+    def standalone(self, mode, grace=0):
+        record = {'scope': {'name': self.name, 'cgroup': self.path, 'dev': self.ident[0], 'ino': self.ident[1],
+                            'invocation_id': 'ours'},
+                  'wrapper': {'pid': 42003, 'start': 'synthetic'}}
+        (self.root / 'wrapper.json').write_text(json.dumps(record))
+        self.inject(mode)
+        rc = prepare_wrap.reap(self.root, lambda msg: None, kill_grace=grace)
+        proof = json.loads((self.root / 'reap.json').read_text())
+        if mode in ('stat', 'stat_later'):
+            # The descriptor lookup still matches while the path stat fault is active.
+            fd = os.open(self.target, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                self.assertTrue(lifecycle.same(fd, self.ident))
+            finally:
+                os.close(fd)
+        writes = self.save('reap', proof)
+        self.assertEqual(rc, 1, proof)
+        self.assertFalse(proof['ok'], proof)
+        return writes[0], proof
+
+    def cleanup(self, mode, kind='scope'):
+        manifest = lifecycle.Manifest({})
+        self.addCleanup(manifest.close)
+        for name in self._NAMES:
+            manifest.register({'kind': kind, 'name': name, 'role': 'work', 'path': '/' + name, 'cgroup': '/' + name})
+        self.inject(mode)
+        proof = manifest.cleanup(time.monotonic() + 0.09)
+        writes = self.save('cleanup', proof)
+        self.assertEqual(writes[1:], ['1', '1'], proof)
+        return writes[0], proof
+
+    def test_r400_stat_first(self):
+        # The scan's path identity stat fails from the first scan; the descriptor reads confirm the scope.
+        value, proof = self.standalone('stat')
+        self.assertEqual((value, self.stops), ('1', [['stop', self.name]]), proof)
+        self.assertIn('step=identity stat; errno=EIO', str(proof['problems']), proof)
+
+    def test_r400_stat_after_confirmation(self):
+        value, proof = self.standalone('stat_later', 0.05)
+        self.assertGreaterEqual(self.stats['stat'], 2)
+        self.assertEqual((value, self.stops), ('1', [['stop', self.name]]), proof)
+        self.assertIn('step=identity stat; errno=EIO', str(proof['problems']), proof)
+
+    def test_r400_direct_pass_stat(self):
+        self.inject('stat')
+        tracked = prepare_wrap.Tracked(self.path, self.ident, None)
+        try:
+            proof = prepare_wrap.reap_pass(tracked, self.name, 'ours', {}, 0)
+        finally:
+            tracked.close()
+        self.save('reap_pass', proof)
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn('step=identity stat; errno=EIO', str(proof['problems']), proof)
+
+    def test_r400_reap_members(self):
+        # The scan's path-based member read (not the matrix's descriptor read) fails: the kill and the stop run, and
+        # the fault names the step the walk primitive names.
+        value, proof = self.standalone('members')
+        self.assertEqual((value, self.stops), ('1', [['stop', self.name]]), proof)
+        self.assertIn('members unreadable', str(proof['problems']), proof)
+        self.assertIn('step=cgroup.procs read; errno=EIO', str(proof['problems']), proof)
+
+    def test_r401_reap_recovered_state(self):
+        # The first state read cannot open the directory; later reads confirm and read populated: kill and stop.
+        value, proof = self.standalone('state_once', 0.045)
+        self.assertIn('events populated 1', self.trace)
+        self.assertEqual((value, self.stops), ('1', [['stop', self.name]]), proof)
+        self.assertIn('step=directory open; errno=EACCES', str(proof['problems']), proof)
+
+    def test_r401_cleanup_changed_error(self):
+        # A directory error first, then a confirmed events read error: the kill follows the read made for it.
+        value, proof = self.cleanup('mixed')
+        self.assertIn('events read fault', self.trace)
+        self.assertEqual(value, '1', proof)
+        self.assertFalse(proof['ok'], proof)
+
+    def test_r402_cleanup_term_directory(self):
+        # Only the SIGTERM step's directory open fails; later reads succeed. The fault still fails the proof.
+        value, proof = self.cleanup('term_dir')
+        self.assertEqual(value, '1', proof)
+        self.assertIs(proof['ok'], False, proof)
+        self.assertIn('step=directory open; errno=EACCES', str(proof['problems']), proof)
+
+    def test_r403_order_two_faults(self):
+        # A kill open EACCES, then the retry's kill write EIO: both stay in problems, after 'still populated'.
+        value, proof = self.cleanup('double', 'cgroup')
+        self.assertEqual(value, '', proof)
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn('still populated', proof['problems'][0], proof)
+        self.assertIn('step=cgroup.kill open; errno=EACCES', str(proof['problems']), proof)
+        self.assertIn('step=kill write; errno=EIO', str(proof['problems']), proof)
+
+    def test_r403_order_still_populated(self):
+        value, proof = self.cleanup('deny_kill', 'cgroup')
+        self.assertEqual(value, '', proof)
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn('still populated', proof['problems'][0], proof)
+        self.assertIn('EACCES', str(proof['problems']), proof)
+
+    def test_r403_order_retry(self):
+        value, proof = self.cleanup('retry', 'cgroup')
+        self.assertEqual(value, '1', proof)
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn('EACCES', proof['problems'][0], proof)
+
+    def test_r404_cleanup_identity_check_is_named(self):
+        value, proof = self.cleanup('fstat')
+        self.assertEqual(value, '', proof)
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn('step=identity check; errno=EIO', str(proof['problems']), proof)
+        self.assertNotIn('step=cgroup.procs read', str(proof['problems']), proof)
+
+    def test_r404_reap_identity_check_is_named(self):
+        value, proof = self.standalone('fstat')
+        self.assertEqual((value, self.stops), ('', []), proof)
+        self.assertIn('step=identity check; errno=EIO', str(proof['problems']), proof)
+        self.assertNotIn('step=cgroup.procs read', str(proof['problems']), proof)
+
+    def test_r404_gone_at_every_step(self):
+        # PROCS_GONE at any step is removed: ENOENT at the events read, ENODEV at the identity check of each
+        # descriptor primitive.
+        for mode, calls in (('events_gone', ('state',)), ('fstat_gone', ('state', 'kill', 'signal'))):
+            for call in calls:
+                with self.subTest(mode=mode, primitive=call), contextlib.ExitStack() as sub:
+                    self.inject(mode, sub)
+                    if call == 'state':
+                        got = lifecycle.cgroup_state(self.path, self.ident)
+                    elif call == 'kill':
+                        got = lifecycle.cgroup_kill(self.path, self.ident)
+                    else:
+                        got = lifecycle.cgroup_signal(self.path, self.ident, 0)
+                    self.assertEqual(got, 'removed')
+
+
+class Low24Fix4(Low24Support, unittest.TestCase):
+    """DC-LOW24-CLEANUP-2 D4 and D6: the AST tripwire, and Pi round 4's R-450..456 cases. Injected /proc reads
+    (proc.open), a mocked manager and pidfds of this process only; nothing is signalled."""
+
+    _NAME = 'hoh-m4-prepare-low24fix4.scope'
+    _GONE = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'ControlGroup': '', 'InvocationID': ''}
+
+    def _oserr(self, eno, filename):
+        if eno == errno.EACCES:
+            return PermissionError(eno, os.strerror(eno), filename)
+        return OSError(eno, os.strerror(eno), filename)
+
+    def _absent_pid(self, k):
+        # Above pid_max: /proc/<pid> never exists, so the read says ENOENT (gone).
+        return int(Path('/proc/sys/kernel/pid_max').read_text()) + 100 + k
+
+    def _reap_records(self, leader, descendants, fail_pid=None, eno=None):
+        """Standalone reap of a scope whose cgroup is gone and whose unit is not loaded, so the pass itself proves;
+        only the recorded-pid checks can fail it. /proc/<fail_pid>/stat raises `eno`."""
+        root = _root(self)
+        out = root / 'out'
+        out.mkdir()
+        record = {'exec_id': 'low24fix4',
+                  'scope': {'name': self._NAME, 'cgroup': '/' + self._NAME, 'dev': 1, 'ino': 2,
+                            'invocation_id': 'ours'},
+                  'wrapper': {'pid': 42003, 'start': 'dead-wrapper'}, 'leader': leader}
+        (out / 'wrapper.json').write_text(json.dumps(record))
+        (out / 'descendants.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in descendants))
+        real_open = open
+
+        def proc_open(path, *args, **kwargs):
+            if fail_pid is not None and os.fspath(path) == f'/proc/{fail_pid}/stat':
+                raise self._oserr(eno, os.fspath(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                mock.patch.object(lifecycle, 'pidfd_for', lambda pid, start: None), \
+                mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                mock.patch.object(prepare_wrap, 'show', return_value=dict(self._GONE)), \
+                mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('no stop expected')), \
+                mock.patch.object(prepare_wrap, 'SETTLE_S', 0.5), \
+                mock.patch.object(prepare_wrap, 'DRAIN_S', 0), \
+                mock.patch.object(proc, 'open', proc_open, create=True):
+            rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+        return rc, json.loads((out / 'reap.json').read_text())
+
+    def test_r450_r451_a_recorded_pid_whose_read_fails_is_unchecked_and_named(self):
+        # R-450: alive_as swallowed EACCES/EIO as gone. R-451: every other recorded pid is gone, so only the
+        # unchecked one keeps recorded_gone false (mutant C3b, recorded_gone = not left, survives otherwise).
+        leader = {'pid': self._absent_pid(1), 'start': 'gone-leader', 'role': 'leader'}
+        target = self._absent_pid(2)
+        for ename, eno in (('EACCES', errno.EACCES), ('EIO', errno.EIO)):
+            with self.subTest(errno=ename):
+                rc, body = self._reap_records(leader, [{'pid': target, 'start': 'sb', 'role': 'descendant'}],
+                                              fail_pid=target, eno=eno)
+                self.assertEqual(rc, 1, body)
+                self.assertIs(body['ok'], False, body)
+                self.assertIs(body['recorded_gone'], False, body)
+                named = [line for line in body['problems'] if str(target) in line and 'not checked' in line]
+                self.assertTrue(named, body['problems'])
+                self.assertTrue(any(ename in line for line in named), body['problems'])
+                self.assertFalse(any(str(leader['pid']) in line for line in body['problems']), body['problems'])
+
+    def test_r452_a_recorded_pid_without_start_is_unchecked_and_named(self):
+        leader = {'pid': self._absent_pid(1), 'start': 'gone-leader', 'role': 'leader'}
+        bare = self._absent_pid(3)
+        rc, body = self._reap_records(leader, [{'pid': bare, 'role': 'descendant'}])
+        self.assertEqual(rc, 1, body)
+        self.assertIs(body['recorded_gone'], False, body)
+        self.assertTrue(any(str(bare) in line and 'not checked' in line for line in body['problems']),
+                        body['problems'])
+
+    def test_r454_the_failed_registration_names_its_pid_and_role(self):
+        root = _root(self)
+        out = root / 'out'
+        out.mkdir()
+        leader = os.getpid()
+        first, failed = self._absent_pid(4), self._absent_pid(5)
+        opened = []
+
+        def open_fd(pid, start):
+            if int(pid) == 42003:
+                return None
+            if int(pid) == failed:
+                raise OSError(errno.EMFILE, 'Too many open files', 'pidfd_open')
+            fd = os.pidfd_open(os.getpid())
+            opened.append(fd)
+            return fd
+
+        record = {'exec_id': 'low24fix4',
+                  'scope': {'name': self._NAME, 'cgroup': '/' + self._NAME, 'dev': 1, 'ino': 2,
+                            'invocation_id': 'ours'},
+                  'wrapper': {'pid': 42003, 'start': 'dead-wrapper'},
+                  'leader': {'pid': leader, 'start': lifecycle.start_time(leader), 'role': 'leader'}}
+        (out / 'wrapper.json').write_text(json.dumps(record))
+        (out / 'descendants.jsonl').write_text(
+            json.dumps({'pid': first, 'start': 'sa', 'role': 'descendant'}) + '\n'
+            + json.dumps({'pid': failed, 'start': 'sb', 'role': 'helper'}) + '\n')
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'pidfd_for', open_fd), \
+                    mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                    mock.patch.object(prepare_wrap, 'show', return_value=dict(self._GONE)), \
+                    mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('no stop expected')):
+                rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+            closed = []
+            for fd in opened:
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    closed.append(exc.errno == errno.EBADF)
+                else:
+                    closed.append(False)
+        finally:
+            for fd in opened:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        body = json.loads((out / 'reap.json').read_text())
+        self.assertEqual(rc, 1, body)
+        self.assertIs(body['recorded_gone'], False, body)
+        self.assertTrue(opened and all(closed), closed)
+        self.assertTrue(any(str(failed) in line and 'helper' in line and 'EMFILE' in line
+                            for line in body['problems']), body['problems'])
+
+    def _scan(self, patches):
+        root = self.fake(procs=f'{os.getpid()}\n')
+        with mock.patch.object(lifecycle, 'CGROUP_ROOT', root):
+            ident = lifecycle.cgroup_id('/u.slice/a.scope')
+            tracked = prepare_wrap.Tracked('/u.slice/a.scope', ident, None)
+            self.addCleanup(tracked.close)
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                tracked.scan()
+        return tracked
+
+    def test_r456_a_scan_records_a_pidfd_open_fault_and_does_not_raise(self):
+        # The wrapper's own per-second scan: pidfd_open EMFILE is recorded, not raised (D3, R-456).
+        def emfile(pid, start):
+            raise OSError(errno.EMFILE, 'Too many open files', 'pidfd_open')
+
+        tracked = self._scan([mock.patch.object(lifecycle, 'pidfd_for', emfile)])
+        self.assertFalse(tracked.all_ended(), 'a member that could not be held looked ended')
+        self.assertIn('step=pidfd open; errno=EMFILE', tracked.unreadable or '', tracked.unreadable)
+
+    def test_r456_a_scan_records_a_proc_fault_and_does_not_raise(self):
+        real_open = open
+        target = f'/proc/{os.getpid()}/stat'
+
+        def proc_open(path, *args, **kwargs):
+            if os.fspath(path) == target:
+                raise PermissionError(errno.EACCES, 'Permission denied', target)
+            return real_open(path, *args, **kwargs)
+
+        tracked = self._scan([mock.patch.object(proc, 'open', proc_open, create=True)])
+        self.assertFalse(tracked.all_ended(), 'a member whose /proc read failed looked ended')
+        self.assertIn('errno=EACCES', tracked.unreadable or '', tracked.unreadable)
+
+    _RAISING = frozenset({'cgroup_state', 'cgroup_kill', 'cgroup_signal', 'cgroup_id', 'cgroup_ino', 'same',
+                          'read_cgroup_procs', 'walk_cgroup_procs'})
+    _OS_CALLS = frozenset({'stat', 'open', 'read', 'write', 'fstat'})
+    _BODIES = (('lifecycle.py', 'Manifest', 'cleanup'), ('prepare_wrap.py', None, 'reap_pass'),
+               ('prepare_wrap.py', 'Tracked', 'scan'), ('prepare_wrap.py', 'Tracked', 'add'))
+
+    def _offences(self, function):
+        """Calls in `function` (nested definitions included) of a raising primitive or a raw os call."""
+        found = []
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in self._RAISING:
+                found.append(f'{function.name}:{node.lineno} {func.id}')
+            elif isinstance(func, ast.Attribute):
+                if func.attr in self._RAISING:
+                    found.append(f'{function.name}:{node.lineno} {ast.unparse(func)}')
+                elif isinstance(func.value, ast.Name) and func.value.id == 'os' and func.attr in self._OS_CALLS:
+                    found.append(f'{function.name}:{node.lineno} {ast.unparse(func)}')
+        return found
+
+    def test_d4_cleanup_and_reap_bodies_use_only_caught_primitives(self):
+        """A lexical tripwire, not a proof (DC-LOW24-CLEANUP-2 D4): the bodies of Manifest.cleanup, reap_pass,
+        Tracked.scan and Tracked.add call no raising primitive and no raw os stat/open/read/write/fstat, only their
+        caught forms. A call through another name or a helper is not seen; the fault matrices are the proof."""
+        probe = ast.parse('def f(x):\n    lifecycle.cgroup_id(x)\n    os.stat(x)\n    caught_cgroup_id(x)\n')
+        self.assertEqual(len(self._offences(probe.body[0])), 2, 'the tripwire does not see a raw call')
+        offences = []
+        for filename, owner, name in self._BODIES:
+            tree = ast.parse((PKG / filename).read_text())
+            scope = tree.body
+            if owner is not None:
+                scope = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner).body
+            function = next((node for node in scope if isinstance(node, ast.FunctionDef) and node.name == name), None)
+            self.assertIsNotNone(function, f'{filename}: {owner}.{name} not found')
+            offences += [f'{filename} {item}' for item in self._offences(function)]
+        self.assertEqual(offences, [], offences)
