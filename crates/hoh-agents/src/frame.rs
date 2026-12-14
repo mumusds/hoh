@@ -572,7 +572,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Uniq {
     Unique,
@@ -580,10 +579,92 @@ pub(crate) enum Uniq {
     TooComplex,
 }
 
-#[cfg(test)]
-pub(crate) fn unique_keys(_line: &[u8]) -> Uniq {
-    // Red interface: the baseline driver accepts serde_json::Value's last key.
-    Uniq::Unique
+/// BR-4.5: inspect the original keys, before Value discards duplicate members.
+/// Only the decoded key sets on the open path survive a visit to a child.
+pub(crate) fn unique_keys(line: &[u8]) -> Uniq {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    use std::cell::Cell;
+    use std::collections::HashSet;
+
+    #[derive(Clone, Copy)]
+    struct Keys<'a> {
+        remaining: u8,
+        duplicate: &'a Cell<bool>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Keys<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+            de.deserialize_any(self)
+        }
+    }
+
+    impl Keys<'_> {
+        fn descend<E: Error>(mut self) -> Result<Self, E> {
+            self.remaining = self
+                .remaining
+                .checked_sub(1)
+                .ok_or_else(|| E::custom("depth limit"))?;
+            Ok(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Keys<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON value with unique keys")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let child = self.descend()?;
+            let mut seen = HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if seen.len() == 1024 {
+                    return Err(M::Error::custom("member limit"));
+                }
+                if !seen.insert(key) {
+                    self.duplicate.set(true);
+                    return Err(M::Error::custom("duplicate member"));
+                }
+                map.next_value_seed(child)?;
+            }
+            Ok(())
+        }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            let child = self.descend()?;
+            while seq.next_element_seed(child)?.is_some() {}
+            Ok(())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let duplicate = Cell::new(false);
+    let keys = Keys {
+        remaining: 64,
+        duplicate: &duplicate,
+    };
+    let mut de = serde_json::Deserializer::from_slice(line);
+    match keys.deserialize(&mut de).and_then(|()| de.end()) {
+        Ok(()) => Uniq::Unique,
+        Err(_) if duplicate.get() => Uniq::Duplicate,
+        Err(_) => Uniq::TooComplex,
+    }
 }
 
 /// Recheck the exact kind and routing after JSON validation; a reduced identifier must never be used for correlation.
@@ -641,7 +722,7 @@ fn valid_item(line: &[u8], kind: &str) -> bool {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
