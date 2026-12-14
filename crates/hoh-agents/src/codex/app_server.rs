@@ -603,7 +603,7 @@ impl State<'_> {
                     if method == "item/completed" {
                         self.starts.remove(id);
                     } else if let Some(seq) = seq {
-                        self.remember_start(id, kind, seq, line);
+                        self.remember_start(id, kind == "commandExecution", seq, line);
                     }
                 }
                 let id = item["id"].as_str().unwrap_or_default().to_owned();
@@ -1069,7 +1069,7 @@ impl<'a> State<'a> {
         }
     }
 
-    fn remember_start(&mut self, id: &str, kind: &str, seq: u64, line: &[u8]) {
+    fn remember_start(&mut self, id: &str, command: bool, seq: u64, line: &[u8]) {
         if id.len() > 256 {
             return;
         }
@@ -1082,7 +1082,7 @@ impl<'a> State<'a> {
                 id.to_owned(),
                 Start {
                     seq,
-                    command: kind == "commandExecution",
+                    command,
                     unique: unique_keys(line) == Uniq::Unique,
                     repeated: false,
                 },
