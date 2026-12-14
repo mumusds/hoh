@@ -22,18 +22,22 @@
 //! the inodes it recorded (`swap_back`), removes its own socket and exits after its `exit` line: 0 when the evidence
 //! is complete, 1 when a relay did not end within the stop bound, a connect to the host failed, an upload was not
 //! delivered (accepted bytes not all written to the host, or not all in complete requests: a request line the client
-//! cut before its CRLF, r3 E3, R-406), or the write-out failed, the capture overflowed or a token occurred outside an
-//! X-HoH-Token header (stderr names the counts then, never a value). The token is held in memory only, to mask it
-//! (DC-T10S2B-OBS r6 B3): `--token-file` names the file the TUI client reads it from (`<project>/.hoh/host.json`); a
-//! token under 16 bytes or not printable ASCII is refused before anything is measured (`token_invalid`). Core dumps
-//! are off and a panic prints no buffer content.
+//! cut before its CRLF, r3 E3, R-406), the write-out failed, its dry replay of the masked capture was not valid, or
+//! its token verdict was not clean (Amendment 3 C1.4: a value of the known set outside an X-HoH-Token header value,
+//! raw or in a decoder's value, an unusable extra header value, the known set over its bound, a capture overflow, an
+//! unparsed head holding the header name: then only `token-verdict.json` is written and no `exit` line; stderr names
+//! the counts, never a value). The token is held in memory only, to mask it (DC-T10S2B-OBS r6 B3): `--token-file`
+//! names the file the TUI client reads it from (`<project>/.hoh/host.json`); a token under 16 bytes or not printable
+//! ASCII is refused before anything is measured (`token_invalid`). Core dumps are off and a panic prints no buffer
+//! content.
 //!
 //! Record and replay at the call boundary (DC-T10S2B-OBS r6 A1.1, A1.4, B8, B9; [`crate::proxy_env`]): the relay of
 //! one connection, `Relay::run` from the connect to `relay_end` with `relay`, `forwarded` and the parsers they call,
 //! is generic over one [`Env`]; the live Env records every call in memory (nothing is written on the timed path) and
 //! `m4_measure replay` re-runs the same code over the recorded results. The stop order: the stop, the relays joined
-//! within the stop bound, the names exchanged back, the masked write-out (`--capture DIR`: the calls and the two read
-//! streams; the journal at `--log`), then the `exit` line, then the exit.
+//! within the stop bound, the names exchanged back, the proved write-out (`--capture DIR`: the two read streams masked,
+//! replay.json and the journal at `--log` from the dry replay, the calls last; or `token-verdict.json` only), then the
+//! `exit` line (when the journal was written), then the exit.
 //!
 //! The log (`--log`; DC-T10S2B-OBS r4 P1): one JSON object per line, appended whole under one lock that
 //! also stamps it, so `seq` is contiguous from 0 and `mono_ns` (the starter's CLOCK_MONOTONIC) non-decreasing; `kind`
@@ -84,7 +88,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::parts::{self, SseParser};
-use crate::proxy_env::{self, Env, Live, Side, Store, TICK};
+use crate::proxy_env::{self, Decoder, Env, HeadEnd, Live, Side, Store, TICK};
 use crate::tui::{Opts, R, clock, identity, write_json};
 
 /// The proxy's own socket beside the host's: as many bytes as `host.sock`.
@@ -321,30 +325,43 @@ pub fn run(argv: &[String]) -> R<i32> {
     drop(token);
     let connect_failed = counts.connect_failed.load(Ordering::SeqCst);
     let truncated = counts.uploads_truncated.load(Ordering::SeqCst);
+    // C1.4: a token verdict that is not clean wrote no content (token-verdict.json only): no journal to end.
+    let written = out.reasons.is_empty();
     let ok = unjoined == 0
         && connect_failed == 0
         && truncated == 0
         && out.errors.is_empty()
-        && !out.overflow
-        && out.late == 0
-        && out.masked.elsewhere == 0
-        && out.masked.invalid == 0;
+        && written
+        && out.replay_valid
+        && out.late == 0;
     let status = i32::from(!ok);
-    let exit = proxy_env::append_line(&store, &journal, "exit", json!({"status": status}));
+    let exit = if written {
+        proxy_env::append_line(&store, &journal, "exit", json!({"status": status}))
+    } else {
+        Ok(())
+    };
     if ok && exit.is_ok() {
         return Ok(0);
     }
     eprintln!(
         "m4_measure proxy: incomplete evidence: unjoined relays {unjoined}, failed connects {connect_failed}, \
          uploads not delivered {truncated}, write-out errors {:?}, exit line {}, capture overflow {}, late calls {}, \
-         token occurrences elsewhere {}, unusable token header values {}, names {restored}",
+         token verdict {:?} (occurrences elsewhere {}, decoded {}, unusable header values {}), dry replay valid {}, \
+         names {restored}",
         out.errors,
-        exit.as_ref()
-            .map_or_else(|e| e.kind().to_string(), |()| "ok".to_owned()),
+        if written {
+            exit.as_ref()
+                .map_or_else(|e| e.kind().to_string(), |()| "ok".to_owned())
+        } else {
+            "not written (token-verdict.json only)".to_owned()
+        },
         out.overflow,
         out.late,
-        out.masked.elsewhere,
+        out.reasons,
+        out.masked.elsewhere + out.masked.residual,
+        out.masked.decoded,
         out.masked.invalid,
+        out.replay_valid,
     );
     Ok(1)
 }
@@ -394,6 +411,9 @@ pub(crate) struct Requests {
     invalid: bool,
     /// The bytes of an unparsed head and every byte after it (B4: part of `unfinished_request`).
     unparsed: u64,
+    /// The client stream's bytes fed so far, and the offset where the current head began (Amendment 3 C1.1).
+    fed: u64,
+    head_from: u64,
 }
 
 /// HTTP/1.1 chunked transfer decoding, incremental: every data byte is delivered as it is fed, a trailer section is
@@ -566,6 +586,26 @@ pub fn text_bytes(event: &Value) -> usize {
     event.get("payload").map_or(0, walk)
 }
 
+/// Every string of a parsed JSON value, object keys included (C1.3 decoder Json: what the parsers read).
+fn json_strings(value: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut todo = vec![value];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::String(s) => out.push(s.as_str()),
+            Value::Array(items) => todo.extend(items),
+            Value::Object(map) => {
+                for (k, v) in map {
+                    out.push(k.as_str());
+                    todo.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A request target's path, its decoded query (one value per key, the last) and each decoded key that repeats, once
 /// in the order it repeated: the host refuses a repeated key after decoding it (crates/hoh-app/src/host/query.rs:54-75,
 /// `Duplicate`), so the map alone would hide a query the host never served (fix 2b, Q5).
@@ -594,6 +634,8 @@ impl Requests {
         mut input: &[u8],
         pending: &mut VecDeque<Exchange>,
     ) {
+        let (base, total) = (self.fed, input.len());
+        self.fed += total as u64;
         if self.invalid {
             self.unparsed += input.len() as u64;
             return;
@@ -613,6 +655,9 @@ impl Requests {
                 continue;
             }
             let before = self.head.len();
+            if before == 0 {
+                self.head_from = base + (total - input.len()) as u64;
+            }
             self.head.extend_from_slice(input);
             if self.line.is_none()
                 && let Some(end) = self.head.windows(2).position(|w| w == b"\r\n")
@@ -620,12 +665,25 @@ impl Requests {
                 let line = String::from_utf8_lossy(&self.head[..end]).into_owned();
                 let mut words = line.split(' ');
                 let method = words.next().unwrap_or("").to_owned();
-                let (path, query, repeated) = target(words.next().unwrap_or(""));
+                let raw_target = words.next().unwrap_or("");
+                let (path, query, repeated) = target(raw_target);
                 let seq = relay.env.line(
                     "request",
                     Some(relay.conn),
                     json!({"method": method, "path": path, "query": query, "query_repeated": repeated}),
                 );
+                if relay.env.scanning() {
+                    // C1.3 decoder Query: the percent-decoded target, each decoded query key and value.
+                    relay
+                        .env
+                        .decoded(Decoder::Query, seq, decode(raw_target).as_bytes());
+                    for (k, v) in &query {
+                        relay.env.decoded(Decoder::Query, seq, k.as_bytes());
+                        relay
+                            .env
+                            .decoded(Decoder::Query, seq, v.as_str().unwrap_or("").as_bytes());
+                    }
+                }
                 let command = method == "POST" && path == "/v1/commands";
                 self.line = Some((seq, method, command));
             }
@@ -636,6 +694,7 @@ impl Requests {
                 Ok(httparse::Status::Partial) => return,
                 Err(e) => {
                     let of = self.line.as_ref().map_or(relay.conn, |l| l.0);
+                    relay.env.head(self.head_from, HeadEnd::Unparsed, &[]);
                     relay.env.line(
                         "invalid",
                         Some(of),
@@ -647,6 +706,24 @@ impl Requests {
                     return;
                 }
             };
+            // C1.1: the head's X-HoH-Token values, collected as it is forwarded (any non-empty value).
+            let tokens: Vec<&[u8]> = request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("x-hoh-token"))
+                .map(|h| h.value.trim_ascii())
+                .filter(|v| !v.is_empty())
+                .collect();
+            relay
+                .env
+                .head(self.head_from, HeadEnd::Complete(len), &tokens);
+            if relay.env.scanning() {
+                // C1.3 decoder Header: the request's header values.
+                let of = self.line.as_ref().map_or(relay.conn, |l| l.0);
+                for h in request.headers.iter() {
+                    relay.env.decoded(Decoder::Header, of, h.value);
+                }
+            }
             let length: usize = header(request.headers, "content-length")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0);
@@ -699,6 +776,12 @@ impl Requests {
             return;
         };
         let body: Value = serde_json::from_slice(&self.body).unwrap_or(Value::Null);
+        if relay.env.scanning() {
+            // C1.3 decoder Json: the command body's strings.
+            for s in json_strings(&body) {
+                relay.env.decoded(Decoder::Json, seq, s.as_bytes());
+            }
+        }
         match (
             body.get("kind").and_then(Value::as_str),
             body.get("command_id").and_then(Value::as_str),
@@ -719,6 +802,21 @@ impl Requests {
             }
         }
         self.body.clear();
+    }
+
+    /// The head cut by the connection's end (Amendment 3 C1.1): its place, and the values of its X-HoH-Token lines
+    /// that ended (the cut line is masked in place by the header-line mask).
+    fn cut<E: Env>(&self, relay: &Relay<E>) {
+        if self.head.is_empty() || self.invalid {
+            return;
+        }
+        let tokens: Vec<&[u8]> = proxy_env::header_spans(&self.head)
+            .into_iter()
+            .filter(|&(_, to)| to < self.head.len())
+            .map(|(from, to)| self.head[from..to].trim_ascii())
+            .filter(|v| !v.is_empty())
+            .collect();
+        relay.env.head(self.head_from, HeadEnd::Partial, &tokens);
     }
 
     /// Every accepted byte belongs to a complete request (no partial line or head, no body still due, nothing
@@ -764,6 +862,12 @@ impl Response {
                 }
             };
             used += len - before;
+            if relay.env.scanning() {
+                // C1.3 decoder Header: the response's header values.
+                for h in response.headers.iter() {
+                    relay.env.decoded(Decoder::Header, ex.request, h.value);
+                }
+            }
             let status = response.code.unwrap_or(0);
             if status == 101 {
                 // Amendment 3 C3 (R-1207): a 101 switches the connection to another protocol: its head has framing
@@ -863,6 +967,10 @@ impl Response {
             }
             Some(Framing::Empty) | None => (0, true),
         };
+        if relay.env.scanning() && !decoded.is_empty() {
+            // C1.3 decoder Body: the decoded (de-chunked) body, one stream per response.
+            relay.env.decoded(Decoder::Body, resp, &decoded);
+        }
         if !decoded.is_empty() {
             self.bytes += decoded.len();
             relay
@@ -879,6 +987,15 @@ impl Response {
                 Ok(frames) => {
                     for frame in frames {
                         let event = serde_json::from_str::<Value>(&frame.data);
+                        if relay.env.scanning() {
+                            // C1.3 decoders Sse (the id and data field values) and Json (the event's strings).
+                            let id = frame.id.as_deref().unwrap_or("");
+                            relay.env.decoded(Decoder::Sse, resp, id.as_bytes());
+                            relay.env.decoded(Decoder::Sse, resp, frame.data.as_bytes());
+                            for s in event.as_ref().map(json_strings).unwrap_or_default() {
+                                relay.env.decoded(Decoder::Json, resp, s.as_bytes());
+                            }
+                        }
                         relay.env.line(
                             "event",
                             Some(resp),
@@ -906,6 +1023,12 @@ impl Response {
             .keep
             .then(|| serde_json::from_slice::<Value>(&self.kept).ok())
             .flatten();
+        if relay.env.scanning() {
+            // C1.3 decoder Json: the JSON page's strings.
+            for s in page.as_ref().map(json_strings).unwrap_or_default() {
+                relay.env.decoded(Decoder::Json, resp, s.as_bytes());
+            }
+        }
         let items = page
             .as_ref()
             .and_then(|v| v.get("items").and_then(Value::as_array).map(Vec::len));
@@ -991,6 +1114,7 @@ impl<E: Env> Relay<E> {
         ) {
             self.relay(&mut requests, &mut pending, &mut response);
         }
+        requests.cut(&self);
         // Accepted bytes not all written to the host, or not all in complete requests (r3 E3, R-406): an upload not
         // delivered.
         if self.written.get() != self.read.get() || !requests.complete() {

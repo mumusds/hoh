@@ -603,7 +603,8 @@ Ratatui 新尺寸帧在光标移回编辑行之前的每个前缀都不通过）
 的代理日志）。计划只用可打印 ASCII（R-113：宽字形与组合序列的判定不在本驱动的可靠范围内，不改 vt100）；编辑行只显示光标所在行，
 所以多行草稿的输入只在回到单行时确认（Ctrl+J 必须紧跟 Backspace）。
 
-**r6 阶段 A：代理在调用边界上的记录与重放（DC-T10S2B-OBS r6，修订 1 A1.1–A1.10、修订 2 B1–B9，lead 决定 S2B-FINAL-A）。**
+**r6 阶段 A：代理在调用边界上的记录与重放（DC-T10S2B-OBS r6，修订 1 A1.1–A1.10、修订 2 B1–B9，lead 决定 S2B-FINAL-A；修订 3
+C1–C3 为阶段 A 第 1 轮评审后的根因修正，取代 B3 的写出规则与 A1.1/B9 的日志比较）。**
 r6 不再为代理建模：代理的每个数字都由代理自己的代码在记录下来的输入与时钟值上重新算出。本节只讲代理一半；驱动一半是阶段 B，
 `tui_path` 由 `replay.json` 重建模型、A1.7 的摘要绑定、转换函数、精简的 R4 与 B7 的扰动对照是阶段 C。下文 r5 的代理状态机表与其
 编码器、原子组、新字段已删去（R6：重放即代理控制流本身）；生成的“状态机”视图只剩驱动的表，直到阶段 B。
@@ -617,39 +618,81 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   n、would-block 或 errno；B2：不比内容摘要）、`shutdown`（侧、结果）；主线程的停止 store 带前时刻。每条调用记录是
   `{"g","c","ns","k",…}`：`g` 是全局锁下连续的全局序号，`ns` 是同一锁下读的 CLOCK_MONOTONIC，`c` 是连接（其 `accept` 行的 seq）。
 - 捕获（A1.4、B2）：调用记录与两条读流（客户端到 host、host 到客户端）只追加在内存里，硬上限 1 GiB；到上限记
-  `capture_overflow`（INVALID），转发照常；计时路径上不写任何文件。只有测试可用 `--capture-cap` 降低上限，`begin` 行的
-  `capture_cap` 与 end 记录的 `cap`、`cap_option` 记下它，`tui_path.read_proxy` 拒绝非生产上限。
-- 停止顺序（B8）：停止、等 relay（STOP_BOUND）、换回套接字名（`swap_back`）、遮蔽并写出（耗时记在 end 记录的 `write_out_ns`）、
-  `exit` 行、退出；写出中被杀，套接字名已换回，盘上只有已遮蔽的字节。驱动等代理退出的上限改为 60 s，并把 `--capture D`、
+  `capture_overflow`（INVALID），转发照常；计时路径上不写任何文件。只有测试可用 `--capture-cap` 降低上限（高于 1 GiB 是启动时
+  的用法错误，不写就绪文件；修订 3 C3，R-1206），`begin` 行的 `capture_cap` 与 end 记录的 `cap`、`cap_option` 记下它；
+  `tui_path.read_proxy` 三者一起核对：begin 与 end 的上限都须是生产值，`cap_option` 须为 false（为真即拒绝，等于 1 GiB 也拒绝）。
+- 停止顺序（B8，修订 3 C1）：停止、等 relay（STOP_BOUND）、换回套接字名（`swap_back`）、在内存中证明（拼接、遮蔽、干重放与
+  扫描）后写出、`exit` 行（只在日志写出时）、退出；写出中被杀，套接字名已换回，盘上只有已遮蔽的字节。
+  驱动等代理退出的上限改为 60 s，并把 `--capture D`、
   `--token-file <project>/.hoh/host.json` 交给代理（tui.rs 只改这两处）。
-- 令牌（B3）：代理在测量开始前从 `HostInfo.token` 的同一来源（`<project>/.hoh/host.json` 的 `token`，
-  crates/hoh-client/src/client.rs）把被测 host 的令牌读进内存，只拿文件路径；不足 16 字节或含非可打印 ASCII 即 `token_invalid`，
-  不测量。转发中出现的每个不同的非空 `X-HoH-Token` 值也记下。写出第一个字节之前在内存中遮蔽：每个已知值（去重）在每个要写的
-  缓冲区（捕获、调用记录、日志，含 JSON 转义形式）的每次出现，以及客户端到 host 流中以 `x-hoh-token:`（不分大小写）开头的行从
-  冒号到该行 CRLF 或缓冲区末尾（被截断的、Partial 的头也遮蔽），都换成同长度的 `*`。头值之外的出现计数，非零即
-  `token_elsewhere`（INVALID，遮蔽后的文件照写以便诊断）。RLIMIT_CORE 为 0；panic hook 只打印位置。
+- 令牌（B3 的拒绝不变；写出规则由修订 3 C1 取代：证明确切的输出，否则不写内容）：代理在测量开始前从 `HostInfo.token` 的同一
+  来源（`<project>/.hoh/host.json` 的 `token`，crates/hoh-client/src/client.rs）把被测 host 的令牌读进内存，只拿文件路径；不足
+  16 字节或含非可打印 ASCII 即 `token_invalid`，不测量。RLIMIT_CORE 为 0；panic hook 只打印位置。
+  - 已知集 K（C1.1）：host 的令牌，加上 relay 转发已解析的请求头（请求行到 CRLFCRLF）时收集的每个不同的非空 `X-HoH-Token`
+    值（任意长度与字节，proxy.rs:709 经 `Env::head` 交给 `Store::head`），所以 K 与捕获上限（R-1203）和值是否可用
+    （R-1252）无关；连接结束时被截断的头只收已结束的行（`Requests::cut`，proxy.rs:809）。正文里形如头的行不是头值，其中的
+    令牌是别处命中（R-1204）。上限 64 个值、每个至多 8 KiB，超出即 `token_set_overflow`。
+  - 遮蔽（C1.2）：各连接的流先按输出布局拼成最终缓冲区（R-1202），然后在每个最终缓冲区（两个捕获文件、日志、调用记录）里把
+    K 中所有值的所有出现范围（含重叠）的并集换成同长度的 `*`（与值的顺序无关，等价于最长者优先，R-1251）；B3 的头行遮蔽
+    （以 `x-hoh-token:` 开头的行，不分大小写，从冒号后到 CR/LF 或末尾）只在请求头之内。落在请求头内这些头值之中的出现是允许的，
+    其余每次出现都是 `token_elsewhere` 命中。
+  - 干重放（C1.3）：写第一个字节之前，代理在内存中以 `m4_measure replay` 自己的代码（`proxy_replay::dry`）重放遮蔽后的缓冲区，
+    `Scan` 把 K 的每个值当作子串在生产者解码器产出的每个值里找（下表是闭合列表，代码里每处调用以 `C1.3 decoder` 注释标出）；
+    再在它将发布的日志与 `replay.json` 的字节里找（`residual`）。
+
+    | 解码器（`Decoder`） | 产出的值 | 调用处 |
+    | --- | --- | --- |
+    | `Query` | 百分号解码后的整个请求目标，及每个解码后的查询键与值 | proxy.rs:676（`Requests::feed`；`decode` proxy.rs:536、`target` proxy.rs:612） |
+    | `Json` | 解析器读的 JSON 字符串（键与值）：命令正文、SSE 事件的 data、JSON 页 | proxy.rs:780（`Requests::command`）、proxy.rs:991（`Response::body`）、proxy.rs:1027（`Response::end`）；`json_strings` proxy.rs:590 |
+    | `Body` | 响应解码后（去分块）的正文，每个响应一条流（片间带最长值长度减一的尾巴，跨片的出现计一次） | proxy.rs:971（`Response::body`；`Dechunk::feed` proxy.rs:441） |
+    | `Sse` | SSE 事件的 `id` 与 `data` 字段值 | proxy.rs:991（`Response::body`；`SseParser::feed` parts.rs:222） |
+    | `Header` | 请求头值、响应头值 | proxy.rs:721（`Requests::feed`）、proxy.rs:866（`Response::feed`） |
+
+  - 判定（C1.4）：下列任一非零或为真即 INVALID：头值之外的出现（原样 `token_elsewhere`，含 `residual`；解码后
+    `token_decoded`）、额外头值不可用（`token_invalid`：短于 16 字节或非可打印 ASCII）、`token_set_overflow`、
+    `capture_overflow`（干重放覆盖不了未捕获的字节）、含头名的不可解析头（`token_in_unparsed_head`）。此时只写
+    `token-verdict.json`，不写捕获、调用记录、日志或 `replay.json`，也没有 `exit` 行，退出 1；B3 的“遮蔽后的文件照写以便诊断”
+    撤回。干净时写遮蔽后的两个捕获文件、干重放发布的日志（`--log`）与 `replay.json`，最后写 calls。
+  - `token-verdict.json`（`m4_measure.token_verdict/1`）：`valid`（false）、`reasons`（上面的原因名）、`counts`（`known`、
+    `header_values`、`elsewhere`、`decoded`、`invalid`、`unparsed_heads`、`residual`）、`set_overflow`、`capture`（`cap`、
+    `cap_option`、`overflow`：溢出处的 `g` 或 null）、`hits`（每项 `reason`、`in`：缓冲区名或解码器名、`c`：连接、`offset`
+    或 `of`、`length`），只有名字与数字，从不含字节。
 - 日志字段（B4）：`begin` 加 `capture_cap`；最终响应头 `response` 加 `framing`（length/chunked/close/none，HEAD、204、304 为
   none）与 `declared_len`（只来自头）；`body_end` 加 `wire_bytes`（它消耗的客户端写流字节，含中间 1xx 头与自己的头）与
   `decoded_bytes`；`relay_end` 加 Env 汇总的 `client_read`、`host_written`、`host_read`、`client_written`，以及
   `unfinished_response`（连接结束时未结束的响应已写字节：开着的 SSE、半个头、被截断的正文）与 `unfinished_request`。
-- 写出：`proxy-c2h.bin`、`proxy-h2c.bin`（各连接的流按连接顺序首尾相接）、日志（`--log`）、`proxy-calls.jsonl`（最后一条是
-  end 记录：记录数、行数、上限、是否溢出、每个连接两条流的 `[base, len]`、两个文件的长度与 sha256、令牌计数、写出耗时）。
+  101 响应的 `framing` 为 none，它之后升级的流无法计量：`invalid` 行 `upgrade_unmetered`，此后连接的字节都属这个开着的响应
+  （修订 3 C3，R-1207；TUI 客户端从不升级）。
+- 写出（令牌判定干净时）：`proxy-c2h.bin`、`proxy-h2c.bin`（各连接的流按连接顺序首尾相接）、日志（`--log`，干重放发布的行）、
+  `replay.json`（干重放的报告；其 journal 不含之后追加的 `exit` 行）、`proxy-calls.jsonl`（最后写；最后一条是 end 记录：记录数、
+  行数、上限、是否溢出、每个连接两条流的 `[base, len]`、两个文件的长度与 sha256、令牌计数 `known`、`header_values`、
+  `elsewhere`、`invalid`、`unparsed_heads`、`set_overflow`、写出耗时）；否则只有 `token-verdict.json`。
 - 重放（`m4_measure replay --dir D [--log L] [--out F] [--seed N]`）：每个连接以自己的记录（按 `g`）在 `Replay` 上重跑
-  `Relay::run`；它写的行带记录的 (seq, mono_ns)，按 seq 与主线程的行（`begin`、`accept`、`stop`、`swap_back`、`exit`，取自
-  实时日志，R4）合并，所以每个 `of` 都复现。种类或参数不符、缺记录、记录未被消费即 DIVERGENCE，并指出记录的 `g`；重放部分的
-  实时日志与重放日志须逐字节相等。蜕变检查（A1.3 b、B6）：每个连接的客户端读流与客户端写的已接受前缀，按记录的分块、整体、
+  `Relay::run`；它写的行带记录的 (seq, mono_ns)，所以每个 `of` 都复现。种类或参数不符、缺记录、记录未被消费即 DIVERGENCE，
+  并指出记录的 `g`。实时日志按原始字节比较（修订 3 C2，取代先建表再比的合并）：只按 `\n` 切分，每行须恰以 `\n` 结束（无 `\r`、
+  末行有换行，否则 `journal_framing`）；在建任何表之前先查物理顺序上的 seq 恰为 0..n-1（重复、缺口、换序即 `journal_seq`）；
+  然后按每行的 `line` 记录：relay 的行须与重放在同一 seq 写的行逐字节相等（重放没写即 `unreplayed_line`，写了别的即
+  `line_differs`）；relay 之外的行只能是主线程的闭合种类列表 `proxy_replay::MAIN_KINDS`：`begin`（proxy.rs:259）、
+  `accept`（proxy.rs:287）、`stop`（proxy.rs:303）、`swap_back`（proxy.rs:318）按其
+  `line` 记录的种类与戳、无 `of`，`exit`（proxy.rs:339，写出之后追加、无记录）只在最后且 seq 等于记录的行数，其余即
+  `foreign_line`；重放写了或有记录而实时日志缺的行即 `missing_line`。只发布核对过的行（relay 行即重放自己的行，加核对过的
+  生命期行），按实时顺序。蜕变检查（A1.3 b、B6）：每个连接的客户端读流与客户端写的已接受前缀，按记录的分块、整体、
   以及每块在种子给出的内部位置切开，各喂一遍代理自己的解析器，比较语义事实（每个交换的请求事实、状态、媒体、framing、
   declared_len、decoded_bytes、items、watermark、结束方式、invalid，每个 SSE 流的有序事件，stray 与未完请求字节），从不比较日志行；
   种子默认取 calls 文件 sha256 的前 8 字节，记在 `replay.json`。`D/replay.json`（`m4_measure.proxy_replay/1`）：`journal`（重放的，
-  `tui_path` 代理事实的唯一来源）、`verdict`（valid、problems、divergences、journal_equal）、`metamorphic`（seed、differences）、
+  `tui_path` 代理事实的唯一来源）、`verdict`（valid、problems、divergences、journal_equal、journal_problems：前 20 条）、`metamorphic`（seed、differences）、
   `capture`（end 记录）；有效退出 0，INVALID 退出 1，文件照写。`--c2h F --h2c F --out O [--c2h-chunks …] [--h2c-chunks …]` 是
   已知答案模式（A1.3 a）。
 - 检查：`proxy_checks.primitive_problems`（A1.2、B5 b：`g` 从 0 连续；每个线程的时钟不减；每条流的读偏移从 0 连续、n 为正且不超过
   请求长度、流长度等于 n 之和；文件按连接顺序无缝、长度与 sha256 等于 end 记录；停止标志只在主线程的 store 开始之后读为真，每次
-  读的前时刻不晚于后时刻）；`proxy_checks.relation_problems`（B4：(i) 按长度成帧且以正文结束的响应 `decoded_bytes ==
+  读的前时刻不晚于后时刻；每个线程上停止 store 与每次读的前时刻在该线程上一条记录的时钟值与自己的时钟值之间，即
+  `previous_ns <= pre <= ns`，修订 3 C3，R-1205）；`proxy_checks.relation_problems`（B4：(i) 按长度成帧且以正文结束的响应 `decoded_bytes ==
   declared_len`，framing none 豁免；(ii) 每个连接 `client_written` = 已结束响应的 `wire_bytes` 之和 + `unfinished_response` + host
-  侧 stray；(iii) `client_read` = 请求头 `length` 之和 + `unfinished_request`）。`tui_path.read_proxy` 读 `replay.json`：重放无效、
-  原始不变量不成立或上限非生产值都令观测 OBSERVATION_INVALID；推导的代理一趟末尾核对 B4 关系。
+  侧 stray；(iii) `client_read` = 请求头 `length` 之和 + `unfinished_request`；(iv) 已结束响应最后一个 `body` 的 offset（无则 0）等于其
+  `body_end.decoded_bytes`，修订 3 C2.5，R-1200，Rust 重放与 proxy_checks.py 各查一次，`tui_path` 的推导把请求的字节数绑定在
+  这个事实上：`on_body_end` 不等即 OBSERVATION_INVALID）。`tui_path.read_proxy` 读 `replay.json`：重放无效、
+  原始不变量不成立或上限非生产值都令观测 OBSERVATION_INVALID（日志不等时列出前 5 条 `journal_problems`）；推导的代理一趟
+  末尾核对 B4 关系。
 - 测试：`crates/hoh-app/tests/m4measure_replay.rs`（真实代理在脚本化 host 前：捕获重放到逐字节相等的日志、A1.2 与 B4 在真实
   捕获上成立；五个已知答案测试（请求：流水线、头任意切开、命令、重复与转义的查询键、Range、未完请求行；响应：1xx 中间头、长度、
   HEAD、204、304、close；Dechunk：扩展、大写长度、尾部字段、坏长度；SSE：id、多行 data、CRLF、注释、非 JSON、UTF-8 正文字节；
@@ -663,17 +706,31 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   `tests/bundle/test_m4measure_proxy_structure.py`（A1.6、B9：在 persistence_scan 的词法器上，从 `Relay::run` 与 `connect` 出发
   按调用解析到达的每个函数里，所列调用种类只能是对接收者 `env` 的 Env 调用，或在带理由的 `file:fn:token` 白名单里；
   `proxy_env.rs` 中这些调用只在 `impl Env for Live` 里且每个方法都记录；HashMap、HashSet 按名禁止；agy 的 11 个代理变异与 3 个
-  Env 模块变异各是具名命中，4 个驱动变异属阶段 B）。
+  Env 模块变异各是具名命中，4 个驱动变异属阶段 B）。修订 3（fix 1）：`m4measure_replay.rs` 加每个发现的复现：C2 的 Codex 探针
+  （已结束响应后多出的 body、partial 响应 stop 槽里的 body = `foreign_line`；重复 seq、换序 = `journal_seq`；CRLF、缺末尾换行
+  = `journal_framing`；`unreplayed_line`、`missing_line`），C3 的上限选项与 101，C1 的八个令牌复现（两条流的拼接处、溢出后
+  转发的头值、正文中形如头的行、百分号编码的查询值、JSON 转义的 command_id、被分块切开的 SSE id、长值内的短值、短的额外头值），
+  每个都断言写出的文件里没有合成令牌的原样或解码器表中的任一形式，INVALID 时只有 `token-verdict.json`；干净的写出发布干重放。
+  结构测试的新规则：recv 与 send 族按前缀、`read_vectored`；模块的 `use X as Y` 表让 Y 与 X 同样受监视；以值命名的受监视函数
+  （`Instant::now` 被绑定或传递而不调用）是命中；接收者豁免只对 Env 类型的参数或字段（`Relay` 方法里的 `self.env`、`Relay` 参数
+  的 `.env`、以 Env 约束的泛型为类型的参数 `env`），函数体重新绑定的根（`let`、闭包参数、`for`、match 模式）不豁免；`Live` 的
+  记录方法在每条返回路径上记录（闭包外的每个 `return` 与 `?` 前、同块内有记录调用；尾部 `match` 的每个分支都有记录调用）。
+  Codex 与 Grok 的探针是它的反例行，基线零命中。结构测试是词法绊线，不是证明；代理日志出自重放代码的证明是 C2 的逐字节相等。
 - R5（A1.9）：观测有效当且仅当 A1.2 成立、每段重放消费全部记录且无分歧、实时日志等于重放日志、A1.3 的检查通过、R4 接受生命期。
   保证：转换函数报告的每个代理数字都是代理自己的代码在记录的输入与时钟值上的输出。受信并受测：Env 如实记录（结构测试与单元
   测试）、解析器（已知答案）。重放部分之内不留未查的控制流（它被重新执行）；之外只有生命期行（R4，阶段 C 精简）。
 - 量（组件测试，debug 构建，2026-12-14）：最大的测试场景是背压测试（host 写 4 MiB 正文、客户端不读）：1 个连接，捕获
   h2c 327 680 字节、c2h 72 字节，191 条调用记录（`proxy-calls.jsonl` 16 153 字节），写出耗时 `write_out_ns` 9.7 ms；真实
   `hoh` 的驱动组件测试中最大的一轮（`dr3`）：6 个连接，c2h 1 045 字节、h2c 26 931 字节，638 条调用记录，写出 1.8 ms。
-  `write_out_ns` 包括遮蔽与两个捕获文件、日志的写出，不含 calls 文件本身（它记在其中）。测量场景的量（百万事件库）属阶段 C。
+  这些数字是 fix 1 之前的写出测的，那时 `write_out_ns` 包括遮蔽与两个捕获文件、日志的写出。修订 3 之后 end 记录是干重放的输入，
+  所以 `write_out_ns` 只覆盖取出缓冲区、拼接、遮蔽与证明（到 end 记录为止），不含干重放与任何文件写出。测量场景的量（百万事件库）属阶段 C。
 - 限度：对分块不变、又与 B4 关系与每个已知答案都一致的解析器语义错误（例如 items 被截在 500）查不出（A1.3 的既定限度）；close
   成帧正文的结束由 relay 在 host EOF 时写，已知答案模式不含它（由真实捕获覆盖）；回放只复现代理的 relay 线程，主线程的接受循环与
   生命期属 R4；`read_proxy` 目前由测试在代理退出后调用 `m4_measure replay`，测量阶段内的调用与 `collect.subrecord` 绑定属阶段 C。
+  令牌（修订 3 C1）：生产者不解码的形式不在范围内（例如 base64、压缩的正文、非命令请求正文的任何编码），TUI 客户端从不在头
+  之外发送令牌；被截断的头最后一行（无 CR/LF）的值只在原位遮蔽，不进 K、不在别处找；解码器的值只在干重放（记录的分块）里
+  扫描，蜕变检查的其他分块是同样的字节与解码器，不再扫描。结构测试（修订 3 C3）是词法绊线：宏、经别的名字到达的 trait 对象、
+  别处构造的函数指针它看不见。
 
 **r5 阶段 A（修订 2）：生产者的状态机（DC-T10S2B-OBS r5 M1/M2，设计第 1 轮 R-700..R-717，先评审规格再实现）。**
 `tui_machines.py` 把两个生产者写日志的状态机写成数据：代理一侧是 `proxy` 进程、每个 `accept` 一个 `connection` 及其三个正交区域
