@@ -498,7 +498,10 @@ class Chain:
             rec['unit_main_pid_is_host'] = int(rec['unit'].get('MainPID') or 0) == pid
         else:
             rec['unit']['MainPID'] = None
-            procs = private.subtree_pids(rec['unit'].get('ControlGroup', ''))
+            try:
+                procs = private.subtree_pids(rec['unit'].get('ControlGroup', ''))
+            except OSError as exc:
+                raise SetupError('IDENTITY_UNREAD', {'cgroup.procs': f'{type(exc).__name__}: {exc}'}) from None
             rec['unit_main_pid_is_host'] = pid in procs
         chain, cg = [], rec['host']['cgroup']
         while cg and cg != '/':
@@ -727,10 +730,21 @@ class Driver:
 
 def envelope(slice_cgroup: str) -> dict:
     """The slice subtree: each cgroup's limits and the strictest along its ancestors within the slice; every PID's
-    affinity (a subset of 0-3); a limit wider than the envelope or an affinity wider than 0-3 is a problem."""
+    affinity (a subset of 0-3); a limit wider than the envelope or an affinity wider than 0-3 is a problem.
+
+    A removed cgroup (ENOENT, ENODEV) was empty. Any other failure to read cgroup.procs, or to list a child cgroup,
+    is a problem (`unreadable`). It is not an empty member list. The error stays in this dict so identity() raises
+    SetupError rather than an uncaught OSError."""
     cgroups, pids, problems = [], [], []
     top = lifecycle.cgroup_dir(slice_cgroup)
-    for dirpath, _dirs, _files in os.walk(top):
+
+    def failed(exc: OSError) -> None:
+        if lifecycle.procs_gone(exc):
+            return
+        problems.append({'cgroup': getattr(exc, 'filename', None),
+                         'unreadable': f'{type(exc).__name__}: {exc}'})
+
+    for dirpath, _dirs, _files in os.walk(top, onerror=failed):
         d = Path(dirpath)
         rel = '/' + str(d.relative_to(lifecycle.CGROUP_ROOT))
         limits = {}
@@ -745,9 +759,10 @@ def envelope(slice_cgroup: str) -> dict:
         if not within_envelope(effective):
             problems.append({'cgroup': rel, 'effective': effective})
         try:
-            procs = [int(x) for x in (d / 'cgroup.procs').read_text().split()]
-        except OSError:
+            procs = lifecycle.read_cgroup_procs(d / 'cgroup.procs')
+        except OSError as exc:
             procs = []
+            problems.append({'cgroup': rel, 'unreadable': f'{type(exc).__name__}: {exc}'})
         for pid in procs:
             try:
                 row = {'pid': pid, 'start_time': start_time(pid), 'cgroup': rel, 'Cpus_allowed_list': cpus_allowed(pid)}

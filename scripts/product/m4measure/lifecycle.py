@@ -180,9 +180,51 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
         os.close(dfd)
 
 
+# ENOENT: the cgroup.procs path was already gone at open. ENODEV: cgroupfs returns this from os.read of a
+# cgroup.procs whose cgroup was removed after the open (FLK-19, FLAKE-64). Either one means that cgroup was removed
+# and was empty, so no member is missed. One set for every reader in this package.
+PROCS_GONE = (errno.ENOENT, errno.ENODEV)
+
+
+def procs_gone(exc: BaseException) -> bool:
+    """True only for that removed-cgroup case. Any other OSError is a member list that was not read."""
+    return isinstance(exc, OSError) and exc.errno in PROCS_GONE
+
+
+def _procs_walk_error(exc: OSError) -> None:
+    """os.walk / os.fwalk onerror. A removed cgroup is skipped. Any other error aborts the walk."""
+    if not procs_gone(exc):
+        raise exc
+
+
+def read_cgroup_procs(path: Path) -> list[int]:
+    """The pids in one cgroup.procs. ENOENT or ENODEV means that cgroup was removed and was empty.
+    Any other OSError is raised: an unreadable member list is not an empty one."""
+    try:
+        text = Path(path).read_text()
+    except OSError as exc:
+        if procs_gone(exc):
+            return []
+        raise
+    return [int(x) for x in text.split()]
+
+
+def walk_cgroup_procs(top: Path):
+    """(directory, pids) for every cgroup under `top`. A removed cgroup is skipped. Any other walk or read error is
+    raised, so an unlistable child is not an empty subtree."""
+    for dirpath, _dirs, files in os.walk(top, onerror=_procs_walk_error):
+        if 'cgroup.procs' not in files:
+            continue
+        yield dirpath, read_cgroup_procs(Path(dirpath) / 'cgroup.procs')
+
+
 def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     """`sig` to every process of the registered cgroup's subtree, each through a pidfd opened for it and confirmed in
-    that subtree after the open (never a bare pid); the directory is walked beneath a descriptor whose inode matched."""
+    that subtree after the open (never a bare pid); the directory is walked beneath a descriptor whose inode matched.
+
+    A cgroup.procs that is gone at open or at read (ENOENT or ENODEV, `PROCS_GONE`) was removed and was empty: that
+    cgroup is skipped. Any other OSError, including a child directory the walk cannot open, is raised. An unreadable
+    member list is not treated as no processes (FLAKE-64)."""
     out = {'signalled': 0, 'ended': 0, 'skipped': 0}
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -193,16 +235,23 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
             return 'replaced'
         path = cgroup_path(path)
         prefix = path.rstrip('/') + '/'
-        for _dirpath, _dirs, _files, sub in os.fwalk('.', dir_fd=dfd):
+        for _dirpath, _dirs, _files, sub in os.fwalk('.', dir_fd=dfd, onerror=_procs_walk_error):
             try:
                 fd = os.open('cgroup.procs', os.O_RDONLY | os.O_CLOEXEC, dir_fd=sub)
-            except OSError:
-                continue
+            except OSError as exc:
+                if procs_gone(exc):
+                    continue
+                raise
             try:
-                pids = os.read(fd, 1 << 20).split()
+                try:
+                    raw = os.read(fd, 1 << 20)
+                except OSError as exc:
+                    if procs_gone(exc):
+                        continue
+                    raise
             finally:
                 os.close(fd)
-            for pid in (int(x) for x in pids):
+            for pid in (int(x) for x in raw.split()):
                 try:
                     pfd = os.pidfd_open(pid)
                 except (ProcessLookupError, PermissionError):
@@ -643,9 +692,17 @@ class Manifest:
             if interrupted():
                 return aborted()
             # A registered cgroup is killed at once; a scope's processes get SIGTERM first (the work scope holds the
-            # workload, which ends its own children), cgroup.kill after the grace.
-            c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['id'])} if c['kind'] == 'cgroup'
-                            else {'SIGTERM': cgroup_signal(c['path'], c['id'], signal.SIGTERM)}]
+            # workload, which ends its own children), cgroup.kill after the grace. A member list that cannot be read
+            # is recorded and the proof fails; cleanup still walks the other cgroups.
+            if c['kind'] == 'cgroup':
+                c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['id'])}]
+            else:
+                try:
+                    signalled = cgroup_signal(c['path'], c['id'], signal.SIGTERM)
+                except OSError as exc:
+                    signalled = f'error: {exc}'
+                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup.procs unreadable: {exc}')
+                c['actions'] = [{'SIGTERM': signalled}]
         for u in self.units:
             if interrupted():
                 return aborted()

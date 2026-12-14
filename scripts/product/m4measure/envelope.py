@@ -20,6 +20,7 @@ import os, time
 from deadline import Deadline
 from pathlib import Path
 
+import lifecycle
 from proc import alive_as, cgroup_of as proc_cgroup_of, stat_fields, status_lines
 
 CGROUP_ROOT = Path('/sys/fs/cgroup')
@@ -48,12 +49,22 @@ def cpus(text: str) -> set[int]:
 
 
 def scan(slice_cgroup: str) -> dict | None:
-    """The slice subtree now (None once the slice's cgroup is gone): cgroups top-down with their limits, every PID."""
+    """The slice subtree now (None once the slice's cgroup is gone): cgroups top-down with their limits, every PID.
+
+    A removed cgroup (ENOENT, ENODEV) contributes no pids. Any other failure to read cgroup.procs, or to list a child,
+    is recorded on `unreadable` and judged as a violation. It is not an empty member list, and it does not raise:
+    the guardian samples this on its serve loop."""
     top = CGROUP_ROOT / slice_cgroup.lstrip('/')
     if not top.is_dir():
         return None
-    cgroups, pids = [], []
-    for dirpath, _dirs, _files in os.walk(top):
+    cgroups, pids, unreadable = [], [], []
+
+    def failed(exc: OSError) -> None:
+        if lifecycle.procs_gone(exc):
+            return
+        unreadable.append({'cgroup': getattr(exc, 'filename', None), 'error': f'{type(exc).__name__}: {exc}'})
+
+    for dirpath, _dirs, _files in os.walk(top, onerror=failed):
         d = Path(dirpath)
         rel = '/' + str(d.relative_to(CGROUP_ROOT))
         limits = {}
@@ -64,9 +75,10 @@ def scan(slice_cgroup: str) -> dict | None:
                 limits[f] = None
         cgroups.append({'cgroup': rel, 'limits': limits})
         try:
-            members = [int(x) for x in (d / 'cgroup.procs').read_text().split()]
-        except OSError:
+            members = lifecycle.read_cgroup_procs(d / 'cgroup.procs')
+        except OSError as exc:
             members = []
+            unreadable.append({'cgroup': rel, 'error': f'{type(exc).__name__}: {exc}'})
         for pid in members:
             try:
                 stat = stat_fields(pid)
@@ -75,7 +87,7 @@ def scan(slice_cgroup: str) -> dict | None:
                 continue  # ended between the read of cgroup.procs and its own
             allowed = next((l.split(':', 1)[1].strip() for l in status if l.startswith('Cpus_allowed_list:')), '')
             pids.append({'pid': pid, 'start': stat[19], 'cgroup': rel, 'cpus': allowed})
-    return {'cgroups': cgroups, 'pids': pids}
+    return {'cgroups': cgroups, 'pids': pids, 'unreadable': unreadable}
 
 
 def _memory(v):
@@ -109,7 +121,8 @@ def judge(env: dict, slice_cgroup: str, now_scan: dict, registered: set[str], st
           alive=alive_as, cgroup_of=proc_cgroup_of, mono: float | None = None) -> list[dict]:
     """The violations of one sample; `state` ({'seen', 'pending'}) carries what earlier samples saw."""
     allowed = set(env['allowed_cpus'])
-    out = []
+    out = [{'kind': 'unreadable', 'cgroup': row.get('cgroup'), 'error': row.get('error')}
+           for row in now_scan.get('unreadable') or []]
     inside = slice_cgroup.rstrip('/') + '/'
     limits = {c['cgroup']: c['limits'] for c in now_scan['cgroups']}
     for c in now_scan['cgroups']:

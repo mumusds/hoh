@@ -86,14 +86,13 @@ def show_text(text: str) -> dict:
 
 
 def subtree_pids(cgroup: str) -> list[int]:
-    """Every pid of `cgroup` and the cgroups below it (recursive cgroup.procs)."""
+    """Every pid of `cgroup` and the cgroups below it (recursive cgroup.procs).
+
+    A removed cgroup (ENOENT, ENODEV) was empty and is skipped. Any other OSError is raised: a PermissionError is not
+    an empty member list (T10S2B-R-613)."""
     out = []
-    for dirpath, _dirs, files in os.walk(lifecycle.cgroup_dir(cgroup)):
-        if 'cgroup.procs' in files:
-            try:
-                out += [int(x) for x in (Path(dirpath) / 'cgroup.procs').read_text().split()]
-            except OSError:
-                continue
+    for _dirpath, pids in lifecycle.walk_cgroup_procs(lifecycle.cgroup_dir(cgroup)):
+        out += pids
     return out
 
 
@@ -243,7 +242,11 @@ class Private:
         self.cgroup = own
         self.register({'kind': 'scope', 'name': self.scope, 'cgroup': own, 'role': 'outer', 'group': 'release'})
         # systemd --user moves itself into init.scope below its delegated cgroup: read the whole subtree.
-        procs = subtree_pids(own)
+        # An unreadable member list is the setup failing, not a manager that has no process.
+        try:
+            procs = subtree_pids(own)
+        except OSError as exc:
+            raise SetupError('ENVELOPE_SETUP', {'cgroup.procs': f'{type(exc).__name__}: {exc}'}) from None
         found = []
         for pid in procs:
             try:
