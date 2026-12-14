@@ -1493,3 +1493,132 @@ fn t10s2b_r6_fix1_c2_unreplayed_and_missing_lines_are_named() -> R {
     );
     Ok(())
 }
+
+// ---- fix 1 (Amendment 3 C3): the mediums ----------------------------------------------------------------------------
+
+/// The consumer over a write-out in `cap` (scripts/product/m4measure/tui_path.py): `read_proxy`'s problems, then
+/// the proxy journal's generic load and its one pass (`_Proxy`): {read_proxy, model} (the model's refusal or null).
+fn consumer(cap: &Path) -> R<Value> {
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import json, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')\n\
+             import tui_path\njournal, problems = tui_path.read_proxy(Path(sys.argv[2]))\nwhy = None\n\
+             lines, more = tui_path.load(journal, 'proxy')\nif more:\n    why = list(more)\nelse:\n    try:\n\
+             \x20       p = tui_path._Proxy(lines)\n        p.run()\n        p.model()\n    except tui_path.Unplaced as exc:\n\
+             \x20       why = str(exc)\nprint(json.dumps({'read_proxy': problems, 'model': why}))",
+        )
+        .arg(repository())
+        .arg(cap)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// R-1206 (Codex's limits.json): the test-only `--capture-cap` may only lower the cap: above 1 GiB it is a usage
+/// error at the start (no ready file); at exactly 1 GiB the proxy runs, but its cap_option makes the consumer refuse
+/// the observation (the begin line, the end record and cap_option are checked together).
+#[test]
+fn t10s2b_r6_fix1_r1206_a_cap_option_only_lowers_and_the_consumer_refuses_it() -> R {
+    let host = Host::start(TOKEN)?;
+    let got = Proxy::start(&host, &["--capture-cap", "1073741825"]);
+    if let Ok(proxy) = got {
+        let (status, _, _) = proxy.stop()?;
+        panic!("a capture cap above 1 GiB was accepted (exit {status})");
+    }
+    let stderr = std::fs::read_to_string(host.project().join("proxy.stderr"))?;
+    assert!(stderr.contains("capture-cap"), "{stderr}");
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &["--capture-cap", "1073741824"])?;
+    let wire = b"HTTP/1.1 204 No Content\r\n\r\n";
+    one_exchange(&host, wire, wire.len(), true)?;
+    let (status, cap, log) = proxy.stop()?;
+    assert!(status.success(), "{status}");
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(code, 0, "{}", verdict_text(&rep));
+    assert_eq!(rep["capture"]["cap_option"], true);
+    let seen = consumer(&cap)?;
+    assert!(
+        seen["read_proxy"].to_string().contains("cap_option"),
+        "the consumer took a test option's capture: {seen}"
+    );
+    Ok(())
+}
+
+/// R-1207 (Codex's framing101.json), known answer: a 101 response's framing is none, and the upgraded stream that
+/// follows cannot be metered: `invalid` upgrade_unmetered on its request; its bytes are the open response's.
+#[test]
+fn t10s2b_r6_fix1_r1207_a_101_has_framing_none_and_is_upgrade_unmetered() -> R {
+    let c2h = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n";
+    let h2c = [
+        &b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n"[..],
+        b"\x81\x05hello upgraded bytes",
+    ]
+    .concat();
+    for (name, cuts) in [("whole", vec![]), ("bytes", bytes(h2c.len()))] {
+        let got = known(c2h, &h2c, &[], &cuts)?;
+        let r = &got["requests"][0];
+        assert_eq!(r["response"]["status"], 101, "{name}: {got}");
+        assert_eq!(r["response"]["framing"], "none", "{name}: {got}");
+        assert_eq!(r["response"]["ended_by"], "open", "{name}: {got}");
+        assert!(
+            r["invalid"].to_string().contains("upgrade_unmetered"),
+            "{name}: {got}"
+        );
+        assert_eq!(got["stray"], 0, "{name}: {got}");
+    }
+    Ok(())
+}
+
+/// R-1207 through the proxy (Codex's review_101_framing): the 101's head is framing none, the journal names the
+/// upgrade unmetered, the replay still equals the live journal, and the consumer refuses the observation.
+#[test]
+fn t10s2b_r6_fix1_r1207_an_upgraded_connection_is_refused_by_the_consumer() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let (mut client, mut server) = host.pair()?;
+    let raw = head(
+        "GET",
+        "/v1/runs/r1",
+        "Connection: Upgrade\r\nUpgrade: demo\r\n",
+        b"",
+    );
+    client.write_all(&raw)?;
+    take(&mut server, raw.len())?;
+    let wire = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n";
+    server.write_all(wire)?;
+    drop(server);
+    let mut got = Vec::new();
+    client.read_to_end(&mut got)?;
+    assert_eq!(got, wire);
+    drop(client);
+    let (status, cap, log) = proxy.stop()?;
+    assert!(status.success(), "{status}");
+    let (_, rep) = replay(&cap, &log)?;
+    assert_eq!(
+        rep["verdict"]["journal_equal"],
+        true,
+        "{}",
+        verdict_text(&rep)
+    );
+    let heads = lines_of(&rep["journal"], "response");
+    assert_eq!(heads[0]["framing"], "none", "{}", heads[0]);
+    assert!(
+        lines_of(&rep["journal"], "invalid").iter().any(|l| l["why"]
+            .as_str()
+            .is_some_and(|w| w.starts_with("upgrade_unmetered"))),
+        "no upgrade_unmetered line"
+    );
+    let seen = consumer(&cap)?;
+    assert!(
+        seen["model"].to_string().contains("upgrade_unmetered"),
+        "the consumer took an upgraded connection: {seen}"
+    );
+    Ok(())
+}

@@ -71,6 +71,30 @@ PROXY_MUTANTS = {
     'M14_set_nonblocking_and_sleep': ('let _ = client.set_nonblocking(true); '
                                       'std::thread::sleep(Duration::from_millis(1));', 'set_nonblocking'),
 }
+# Review round 1's probes (DC-T10S2B-OBS r6 Amendment 3 C3: the structure test's negative rows). Codex
+# (crosscheck.py, R-1208) and Grok (probe_structure.py, R-1253, R-1254), each injected at ANCHOR (a `prefix` goes at
+# the file's top): (snippet, prefix, the token the hit names).
+REVIEW_PROBES = {
+    'codex_aliased_time': ('let stamp = parts::mono_ns; if stamp() % 2 == 0 { break; }', '', 'mono_ns'),
+    'codex_local_env_flag': ('let env = &self.counts.connect_failed; if env.load(Ordering::SeqCst) != 0 { break; }',
+                             '', 'load'),
+    'grok_read_vectored': ('let _ = (&*client).read_vectored(&mut []);', '', 'read_vectored'),
+    'grok_recv_with': ('let _ = rustix::net::recv_with(client, &mut [], rustix::net::RecvFlags::empty());', '',
+                       'recv_with'),
+    'grok_send_with': ('let _ = rustix::net::send_with(client, &[], rustix::net::SendFlags::empty());', '',
+                       'send_with'),
+    'grok_env_local_read': ('let env = &*client; let mut buf = [0u8; 8]; let _ = env.read(&mut buf);', '', 'read'),
+    'grok_hashmap_alias_module_use': ('let _m: Map<u8, u8> = Map::new();', 'use std::collections::HashMap as Map;\n',
+                                      'Map'),
+    'clock_alias_module_use': ('let _t = stamp();', 'use crate::parts::mono_ns as stamp;\n', 'stamp'),
+    'clock_named_as_a_value': ('let _f: fn() -> std::time::Instant = std::time::Instant::now;', '', 'now'),
+    'recv_family_by_prefix': ('let _ = rustix::net::recvmmsg_probe(client);', '', 'recvmmsg_probe'),
+    'send_family_by_prefix': ('let _ = client.sendfile_probe(&host);', '', 'sendfile_probe'),
+    'closure_env_param': ('let f = |env: &std::os::unix::net::UnixStream| { let _ = env.shutdown(std::net::Shutdown::Both); }; '
+                          'f(&client);', '', 'shutdown'),
+}
+# Codex's live_return (crosscheck.py, R-1208): an early return before Live::write's syscall that records nothing.
+LIVE_RETURN = ('let r = self.with(side, |mut s| s.write(bytes));', 'if parts::mono_ns() % 2 == 0 { return Ok(0); }')
 DRIVER_MUTANTS_PHASE_B = ('M6_unwrapped_pty_resize_ioctl', 'M7_unwrapped_pty_readv', 'M9_clock_mono_ns',
                           'M15_env_var_os_outside_env')
 
@@ -337,6 +361,30 @@ class T10S2BR6Structure(unittest.TestCase):
                 self.assertNotEqual(mutated, text)
                 hits = env_hits(mutated)
                 self.assertTrue(any(word in h for h in hits), hits)
+
+    def test_s2b_r6_fix1_review_probes_are_each_a_named_hit(self):
+        # Amendment 3 C3 (R-1208, R-1253, R-1254): the recv and send families by prefix, read_vectored, the module's
+        # `use X as Y` table, a watched function named as a value, the receiver exemption only for an Env-typed
+        # parameter or field (a local or closure rebinding of `env` is not exempt).
+        text = (DIR / PROXY).read_text(encoding='utf-8')
+        for probe, (snippet, prefix, token) in REVIEW_PROBES.items():
+            with self.subTest(probe=probe):
+                hits, _ = section_hits(proxy_text=prefix + inject(text, snippet))
+                self.assertTrue(any(f' {token} in Relay::relay' in h or f' {token} (' in h for h in hits), hits)
+
+    def test_s2b_r6_fix1_live_recording_methods_record_on_every_return_path(self):
+        # Amendment 3 C3 (R-1208, Codex's live_return): a return path of a Live recording method that records
+        # nothing is a hit; so is a match arm that records nothing.
+        text = (DIR / ENV).read_text(encoding='utf-8')
+        point, early = LIVE_RETURN
+        self.assertEqual(text.count(point), 1)
+        hits = env_hits(text.replace(point, early + '\n        ' + point))
+        self.assertTrue(any('Live::write' in h and 'return' in h for h in hits), hits)
+        arm = '            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {\n                self.rec("write"'
+        self.assertEqual(text.count(arm), 1)
+        bare = text.replace(arm, '            Err(e) if e.raw_os_error() == Some(4) => Ok(0),\n' + arm)
+        hits = env_hits(bare)
+        self.assertTrue(any('Live::write' in h and 'arm' in h for h in hits), hits)
 
     def test_s2b_r6_fix1_the_main_thread_kinds_are_the_closed_list(self):
         # Amendment 3 C2.3: the replay's closed list of the proxy main thread's journal kinds (proxy_replay.rs
