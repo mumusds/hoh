@@ -782,6 +782,10 @@ class _Proxy:
         p = self.response_of(line)
         if (line['items'] is not None or line['watermark'] is not None) and p['media'] != 'json':
             self.bad(line, 'items or a watermark of a body that is not JSON')
+        if line['decoded_bytes'] != p['bytes']:
+            # Amendment 3 C2.5 (R-1200): the request's byte count (its last body offset) is the ended response's
+            # decoded_bytes, the fact relation (iv) checks.
+            self.bad(line, f'{line["decoded_bytes"]} decoded byte(s), its last body offset {p["bytes"]}')
         p['end'], p['items'], p['watermark'] = line.mono_ns, line['items'], line['watermark']
 
     def on_invalid(self, line):
@@ -1184,7 +1188,8 @@ def read_proxy(d: Path) -> tuple[list, list]:
     """The proxy's journal as the replay wrote it (D/replay.json, DC-T10S2B-OBS r6 A1.1) and the problems that make
     the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
     metamorphic difference, a capture overflow, a token outside its header), the write-out's primitive invariants
-    (proxy_checks.primitive_problems), a capture cap other than the production one. (journal, problems)."""
+    (proxy_checks.primitive_problems), a capture cap other than the production one in the begin line or the end
+    record, a cap set by the test option (cap_option, Amendment 3 C3). (journal, problems)."""
     d = Path(d)
     try:
         replay = json.loads((d / 'replay.json').read_text())
@@ -1199,6 +1204,7 @@ def read_proxy(d: Path) -> tuple[list, list]:
         problems += [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
         if verdict.get('journal_equal') is not True:
             problems.append('replay: the live journal is not the replay\'s')
+            problems += [f'replay: {p}' for p in (verdict.get('journal_problems') or [])[:5]]
         if (replay.get('metamorphic') or {}).get('differences'):
             problems.append('replay: the metamorphic check found a difference')
         problems = problems or ['replay: not valid']
@@ -1206,6 +1212,14 @@ def read_proxy(d: Path) -> tuple[list, list]:
     begin = journal[0] if journal and isinstance(journal[0], dict) else {}
     if begin.get('capture_cap') != CAPTURE_CAP:
         problems.append(f'capture: the cap {str(begin.get("capture_cap"))[:20]} is a test option')
+    # Amendment 3 C3 (R-1206): the begin line, the end record's cap and its cap_option together: a capture taken
+    # under the test-only --capture-cap is never an observation, even at the production value.
+    end = replay.get('capture') if isinstance(replay.get('capture'), dict) else {}
+    if end.get('cap') != CAPTURE_CAP or end.get('cap') != begin.get('capture_cap'):
+        problems.append(f'capture: the end record\'s cap {str(end.get("cap"))[:20]} is not the begin line\'s '
+                        f'production cap')
+    if end.get('cap_option') is not False:
+        problems.append(f'capture: cap_option {str(end.get("cap_option"))[:10]}: the cap was set by the test option')
     return journal, problems
 
 
