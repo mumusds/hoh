@@ -104,7 +104,9 @@ def proc_state(pid: int) -> str | None:
 
 
 def alive(pid: int) -> bool:
-    return proc_state(pid) not in (None, 'Z')
+    # None is ESRCH/ENOENT. 'Z' is EXIT_ZOMBIE and 'X' is EXIT_DEAD: both are gone (S4PRE-01). A single read of 'X'
+    # is the kernel between exit_notify and the reap, not a live task that left the cgroup.
+    return proc_state(pid) not in (None, 'Z', 'X')
 
 
 def cmdline(pid: int) -> str:
