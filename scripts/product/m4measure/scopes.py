@@ -19,7 +19,7 @@ candidates (a cgroup a process made for itself has no unit); a service is forked
 measurement's mark in its unit environment can prove it (decision 4b).
 """
 from __future__ import annotations
-import ctypes, errno, os, re, struct, time
+import ctypes, os, re, struct, time
 import lifecycle
 from deadline import Deadline
 from proc import cgroup_of, parent, start_time

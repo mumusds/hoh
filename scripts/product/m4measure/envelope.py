@@ -53,7 +53,8 @@ def scan(slice_cgroup: str) -> dict | None:
 
     A removed cgroup (ENOENT, ENODEV) contributes no pids. Any other failure to read cgroup.procs, or to list a child,
     is recorded on `unreadable` and judged as a violation. It is not an empty member list, and it does not raise:
-    the guardian samples this on its serve loop."""
+    the guardian samples this on its serve loop. ENOENT or ESRCH from /proc stat or status means the process ended
+    between the member list and the read. Any other OSError on that read is recorded with the pid."""
     top = CGROUP_ROOT / slice_cgroup.lstrip('/')
     if not top.is_dir():
         return None
@@ -62,7 +63,8 @@ def scan(slice_cgroup: str) -> dict | None:
     def failed(exc: OSError) -> None:
         if lifecycle.procs_gone(exc):
             return
-        unreadable.append({'cgroup': getattr(exc, 'filename', None), 'error': f'{type(exc).__name__}: {exc}'})
+        unreadable.append({'cgroup': lifecycle.cgroup_form(getattr(exc, 'filename', None), CGROUP_ROOT),
+                           'error': f'{type(exc).__name__}: {exc}'})
 
     for dirpath, _dirs, _files in os.walk(top, onerror=failed):
         d = Path(dirpath)
@@ -83,8 +85,10 @@ def scan(slice_cgroup: str) -> dict | None:
             try:
                 stat = stat_fields(pid)
                 status = status_lines(pid)
-            except OSError:
-                continue  # ended between the read of cgroup.procs and its own
+            except OSError as exc:
+                if not lifecycle.proc_gone(exc):
+                    unreadable.append({'cgroup': rel, 'pid': pid, 'error': f'{type(exc).__name__}: {exc}'})
+                continue  # ENOENT or ESRCH: ended between the read of cgroup.procs and its own
             allowed = next((l.split(':', 1)[1].strip() for l in status if l.startswith('Cpus_allowed_list:')), '')
             pids.append({'pid': pid, 'start': stat[19], 'cgroup': rel, 'cpus': allowed})
     return {'cgroups': cgroups, 'pids': pids, 'unreadable': unreadable}

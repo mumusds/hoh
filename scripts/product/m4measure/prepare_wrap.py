@@ -35,9 +35,13 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    (or is loaded as another invocation); a failed or timed-out read proves nothing. Only after the proof is the lock
    descriptor closed and `wrapper.json` rewritten (atomically) with `proof_ok=true` and the release time; without it
    the lock stays, each failed pass is appended to `<W>/unproven.jsonl` and the reaping is repeated.
+   Wrap.reap's pass loop is unbounded by design: a pass that does not prove the scope empty does not release the lock
+   (fail-closed). It is self-healing when the scope's cgroup is removed: the next scan sees the cgroup id no longer
+   matches, clears unreadable, and can prove the scope removed.
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
-   pid is gone or another process, and writes `<W>/reap.json`. `exclusive` refuses at once (MEASUREMENT_BUSY,
+   pid is gone or another process, and writes `<W>/reap.json`. That reap uses the same pass loop: unbounded by
+   design, fail-closed, and self-healing when the scope's cgroup is removed. `exclusive` refuses at once (MEASUREMENT_BUSY,
    prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
    locks (a preparation that started while it waited).
 6. **Exit.** The command's exit (systemd-run's, which in scope mode runs it with the same pid and passes it back; the
@@ -485,7 +489,11 @@ class Wrap:
         return row['forwarded']
 
     def reap(self, tracked: Tracked, invocation: str) -> dict:
-        """Reaping passes until one proves the scope empty; the lock stays held until then."""
+        """Reaping passes until one proves the scope empty; the lock stays held until then.
+
+        The pass loop is unbounded by design and fail-closed: a pass that does not prove the scope empty does not
+        release the lock. It is self-healing when the scope's cgroup is removed: the next scan sees the cgroup id no
+        longer matches, clears unreadable, and can prove the scope removed."""
         passes = 0
         while True:
             passes += 1
@@ -510,7 +518,9 @@ def wrap(out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say, 
 
 
 def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
-    """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records."""
+    """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
+
+    The pass loop is unbounded by design and fail-closed, and self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
     try:
         rec = json.loads((out / 'wrapper.json').read_text())
