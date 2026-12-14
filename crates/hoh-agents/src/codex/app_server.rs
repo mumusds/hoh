@@ -21,7 +21,7 @@ use crate::adapter::{
 };
 use crate::frame::{Frame, Skip};
 use crate::known;
-use crate::process::{Config, Event, Process};
+use crate::process::{Config, Event, Grant, Process, Routing};
 use crate::public_stream::hold::Verdict;
 use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::{AttemptState, InputState};
@@ -267,6 +267,10 @@ struct State<'a> {
     /// public stream normaliser's own (DC-S2BP-ONE-VERDICT), and a completion that comes without one is withheld; with
     /// no channel judging, the completion's display decision alone decides.
     judged: bool,
+    #[cfg(test)]
+    starts: HashMap<String, ()>,
+    #[cfg(test)]
+    starts_overflow: bool,
     /// The agentMessage items whose withheld final text was diagnosed (one diagnostic per item).
     withheld: BTreeSet<String>,
     /// The prompt's own user message has been seen (it is matched before any steer).
@@ -950,10 +954,22 @@ impl<'a> State<'a> {
             sent: Vec::new(),
             seen_items: HashSet::new(),
             judged: normaliser_of(turn).is_some_and(|n| n.judges()),
+            #[cfg(test)]
+            starts: HashMap::new(),
+            #[cfg(test)]
+            starts_overflow: false,
             withheld: BTreeSet::new(),
             prompt_seen: false,
             early: Vec::new(),
             limits: RateLimits::default(),
+        }
+    }
+
+    // Red interface: the baseline driver has no grant.
+    fn grant(&self, seq: u64, _line: &[u8], _frame: &Value) -> Grant {
+        Grant::Refused {
+            seq,
+            why: "not_judged",
         }
     }
 
@@ -964,6 +980,7 @@ impl<'a> State<'a> {
         held: &mut Vec<Steer>,
         line: &[u8],
         verdict: Option<Verdict>,
+        routing: Routing,
     ) -> Result<(), PersistError> {
         let Ok(frame) = serde_json::from_slice::<Value>(line) else {
             return self
@@ -973,6 +990,9 @@ impl<'a> State<'a> {
                 )
                 .await;
         };
+        if let (Some(seq), Some(ask)) = (routing.seq, routing.ask) {
+            let _ = ask.send(self.grant(seq, line, &frame));
+        }
         match (frame["method"].as_str(), frame.get("id").cloned()) {
             (Some(method), Some(id)) => self.on_request(method, id, &frame, line).await,
             (Some(method), None) => self.on_notification(method, &frame, line, verdict).await,
@@ -1475,9 +1495,9 @@ pub(super) async fn drive(
             }
             event = process.next_judged() => event,
         };
-        let (event, verdict) = match event {
-            Some((event, verdict)) => (Some(event), verdict),
-            None => (None, None),
+        let (event, verdict, routing) = match event {
+            Some((event, verdict, routing)) => (Some(event), verdict, routing),
+            None => (None, None, Routing::default()),
         };
         let line = match event {
             Some(Event::Frame(Frame::Line(bytes) | Frame::Partial(bytes))) => bytes,
@@ -1524,7 +1544,8 @@ pub(super) async fn drive(
             Some(Event::Exit(report)) => break Some(*report),
             None => break None,
         };
-        s.on_line(Some(process), held, &line, verdict).await?;
+        s.on_line(Some(process), held, &line, verdict, routing)
+            .await?;
     };
     s.conn.close();
     // The process has exited: whatever is left to write goes nowhere, so the writer is not waited for.
@@ -1584,8 +1605,13 @@ pub(super) fn replay_facts(
             }
             Replay::Cancel => {}
             Replay::Frame(line) => {
-                match crate::adapter::at_once(s.on_line(None, &mut held, &line, judge.line(&line)))
-                {
+                match crate::adapter::at_once(s.on_line(
+                    None,
+                    &mut held,
+                    &line,
+                    judge.line(&line),
+                    Routing::default(),
+                )) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => return ReplayFacts::failed(format!("REPLAY_INCOMPLETE: {e}")),
                     None => {
@@ -1643,8 +1669,18 @@ pub(super) fn drove(bytes: &[u8], turn: &Turn) -> Result<Drove, String> {
 pub(super) fn drove_judged(
     bytes: &[u8],
     turn: &Turn,
-    mut verdict: impl FnMut(&[u8]) -> Option<Verdict>,
+    verdict: impl FnMut(&[u8]) -> Option<Verdict>,
 ) -> Result<Drove, String> {
+    drove_routed(bytes, turn, verdict, |_, _| None)
+}
+
+fn drove_routed(
+    bytes: &[u8],
+    turn: &Turn,
+    mut verdict: impl FnMut(&[u8]) -> Option<Verdict>,
+    mut ask: impl FnMut(u64, &mut State<'_>) -> Option<tokio::sync::oneshot::Sender<Grant>>,
+) -> Result<Drove, String> {
+    let mut seq = 0;
     let attempt = AttemptRef {
         attempt_id: "replay".to_owned(),
         session_id: "replay".to_owned(),
@@ -1664,7 +1700,12 @@ pub(super) fn drove_judged(
             Replay::Cancel => {}
             Replay::Frame(line) => {
                 let verdict = verdict(&line);
-                match crate::adapter::at_once(s.on_line(None, &mut held, &line, verdict)) {
+                let routing = Routing {
+                    seq: Some(seq),
+                    ask: ask(seq, &mut s),
+                };
+                seq += 1;
+                match crate::adapter::at_once(s.on_line(None, &mut held, &line, verdict, routing)) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => return Err(e.to_string()),
                     None => return Err("the judging waited".to_owned()),
@@ -2061,5 +2102,336 @@ mod tests {
         let mut cut = usage_limit_with(&[exhausted], json!("usageLimitExceeded"));
         cut.retain(|f| f["method"] != "turn/completed");
         assert_eq!(judged(&cut).1, None);
+    }
+}
+
+#[cfg(test)]
+mod toolstream_c2a {
+    //! G1-G12 (except G6) are New-interface (TEST-011-05). Behavioural partners:
+    //! process::toolstream_c2a::test_011_05_candidate_reaches_driver_before_its_public_parts
+    //! and slice E's E1. Replay raw lines, including duplicates that a Value would erase.
+
+    use super::*;
+    use crate::frame::{Uniq, unique_keys};
+    use crate::process::Grant;
+    use crate::process::toolstream_c2a::{self as reader, START};
+    use tokio::sync::oneshot;
+
+    const INIT: &str = r#"{"id":0,"result":{}}"#;
+    const THREAD: &str = r#"{"id":1,"result":{"thread":{"id":"T"}}}"#;
+    const TURN: &str = r#"{"id":2,"result":{"turn":{"id":"U"}}}"#;
+    const END: &str = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#;
+    const DONE: &str = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"X"},"threadId":"T","turnId":"U"}}"#;
+
+    fn eligible(seq: u64, start_seq: u64) -> Grant {
+        Grant::Eligible {
+            seq,
+            id: "X".into(),
+            start_seq,
+        }
+    }
+
+    fn refused(seq: u64, why: &'static str) -> Grant {
+        Grant::Refused { seq, why }
+    }
+
+    // Ask even for lines the reader would never propose. This isolates the driver's
+    // own checks, especially the ones the reducer also enforces (e.g. duplicate id).
+    fn replay(
+        lines: &[&str],
+        asks: &[u64],
+        mut before: impl FnMut(u64, &mut State<'_>),
+    ) -> (Box<Driven>, Vec<Grant>) {
+        let mut turn = super::super::replay_turn();
+        let (publisher, _receiver) = reader::v2();
+        turn.public = Some(publisher);
+        let mut judge = Judge::of(&turn);
+        let mut answers = Vec::new();
+        let result = drove_routed(
+            lines.join("\n").as_bytes(),
+            &turn,
+            |line| judge.line(line),
+            |seq, state| {
+                before(seq, state);
+                asks.contains(&seq).then(|| {
+                    let (ask, answer) = oneshot::channel();
+                    answers.push(answer);
+                    ask
+                })
+            },
+        )
+        .expect("replay completed");
+        let Drove::Ended(driven) = result else {
+            panic!("unexpected degrade")
+        };
+        assert_eq!(answers.len(), asks.len());
+        (
+            driven,
+            answers
+                .into_iter()
+                .map(|mut answer| answer.try_recv().expect("driver answered"))
+                .collect(),
+        )
+    }
+
+    fn grants(lines: &[&str], asks: &[u64]) -> Vec<Grant> {
+        replay(lines, asks, |_, _| {}).1
+    }
+
+    fn one(start: &str, completion: &str) -> Grant {
+        grants(&[INIT, THREAD, TURN, start, completion], &[4]).remove(0)
+    }
+
+    // G1
+    #[test]
+    fn test_011_05_grant_ignores_unsolicited_responses() {
+        let t9 = r#"{"id":90,"result":{"thread":{"id":"T9"}}}"#;
+        let u9 = r#"{"id":91,"result":{"turn":{"id":"U9"}}}"#;
+        let other = DONE.replace("\"T\"", "\"T9\"").replace("\"U\"", "\"U9\"");
+        let (driven, answers) = replay(
+            &[INIT, t9, u9, THREAD, TURN, t9, u9, START, &other, DONE],
+            &[8, 9],
+            |seq, state| {
+                if seq == 3 {
+                    assert!(state.thread_id.is_none() && state.turn_id.is_none());
+                }
+            },
+        );
+        assert_eq!(driven.thread_id.as_deref(), Some("T"));
+        assert_eq!(driven.turn_id.as_deref(), Some("U"));
+        assert_eq!(answers, [refused(8, "not_this_turn"), eligible(9, 7)]);
+    }
+
+    // G2
+    #[test]
+    fn test_011_05_grant_refuses_after_an_error_turn_start() {
+        let error = r#"{"id":2,"error":{"message":"no"},"result":{"turn":{"id":"U"}}}"#;
+        let (driven, answers) = replay(&[INIT, THREAD, error, START, DONE], &[4], |_, _| {});
+        assert!(driven.turn_id.is_none());
+        assert_eq!(answers, [refused(4, "not_this_turn")]);
+    }
+
+    // G3
+    #[test]
+    fn test_011_05_grant_refuses_after_termination() {
+        let (driven, answers) = replay(&[INIT, THREAD, TURN, START, DONE], &[4], |seq, s| {
+            if seq == 2 {
+                s.begin_stop(None);
+            }
+        });
+        assert!(driven.turn_id.is_none());
+        assert_eq!(answers, [refused(4, "not_this_turn")]);
+        assert_eq!(
+            grants(&[INIT, THREAD, TURN, START, END, DONE], &[5]),
+            [refused(5, "turn_not_active")]
+        );
+        for case in 0..8 {
+            let (_, answers) = replay(&[INIT, THREAD, TURN, START, DONE, END], &[4], |seq, s| {
+                if seq == 4 {
+                    match case {
+                        0 => s.begin_stop(None),
+                        1 => s.stopped = true,
+                        2 => s.cancelled = true,
+                        3 => s.too_large = true,
+                        4 => s.deadline = true,
+                        5 => s.conn.close(),
+                        6 => s.degrade = Some("closing".into()),
+                        _ => s.phase = Phase::Done,
+                    }
+                } else if seq == 5 {
+                    // After the answer, let the replay conclude without an exec fallback.
+                    s.degrade = None;
+                }
+            });
+            assert_eq!(answers, [refused(4, "turn_not_active")], "case {case}");
+        }
+    }
+
+    // G4
+    #[test]
+    fn test_011_05_grant_ignores_a_second_response_with_an_answered_id() {
+        let u1 = TURN.replace("\"U\"", "\"U1\"");
+        let u2 = TURN.replace("\"U\"", "\"U2\"");
+        let first = START.replace("\"U\"", "\"U1\"");
+        let second = DONE.replace("\"U\"", "\"U2\"");
+        let done = DONE.replace("\"U\"", "\"U1\"");
+        let (driven, answers) = replay(
+            &[INIT, THREAD, &u1, &u2, &first, &second, &done],
+            &[5, 6],
+            |_, _| {},
+        );
+        assert_eq!(driven.turn_id.as_deref(), Some("U1"));
+        assert_eq!(answers, [refused(5, "not_this_turn"), eligible(6, 4)]);
+    }
+
+    // G5
+    #[tokio::test]
+    async fn test_011_05_grant_refuses_a_repeated_start_of_another_type() {
+        let file = START
+            .replace("commandExecution", "fileChange")
+            .replace(r#""command":"ls""#, r#""changes":[]"#);
+        for (a, b) in [
+            (file.as_str(), START),
+            (START, file.as_str()),
+            (START, START),
+        ] {
+            assert_eq!(
+                grants(&[INIT, THREAD, TURN, a, b, DONE], &[5]),
+                [refused(5, "no_unique_start")]
+            );
+        }
+        reader::no_ask(&[&file, START]).await;
+    }
+
+    // G7
+    #[test]
+    fn test_011_05_grant_refuses_a_start_with_a_duplicate_turn_id() {
+        let start = START.replace(r#""turnId":"U""#, r#""turnId":"U0","turnId":"U""#);
+        assert_eq!(one(&start, DONE), refused(4, "no_unique_start"));
+    }
+
+    // G8
+    #[test]
+    fn test_011_05_grant_refuses_escaped_duplicate_keys() {
+        let start = START.replace(r#""turnId":"U""#, r#""turnId":"U0","\u0074urnId":"U""#);
+        let done = DONE.replace(r#""id":"X""#, r#""id":"Y","\u0069d":"X""#);
+        assert_eq!(one(&start, DONE), refused(4, "no_unique_start"));
+        assert_eq!(one(START, &done), refused(4, "duplicate_member"));
+        assert_eq!(
+            unique_keys(br#"{"a":[{"x":0,"\u0078":1}]}"#),
+            Uniq::Duplicate
+        );
+        assert_eq!(
+            unique_keys(br#"[{"x":null},{"x":true},42,1.5,"value"]"#),
+            Uniq::Unique
+        );
+        for (n, expected) in [(64, Uniq::Unique), (65, Uniq::TooComplex)] {
+            assert_eq!(
+                unique_keys(format!("{}0{}", "[".repeat(n), "]".repeat(n)).as_bytes()),
+                expected
+            );
+        }
+        for (n, expected) in [(1024, Uniq::Unique), (1025, Uniq::TooComplex)] {
+            let keys = (0..n)
+                .map(|i| format!(r#""{i}":0"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(unique_keys(format!("{{{keys}}}").as_bytes()), expected);
+        }
+    }
+
+    // G9
+    #[test]
+    fn test_011_05_grant_refuses_duplicate_item_type_or_id_in_the_completion() {
+        for (key, extra) in [("item", "{}"), ("type", "\"fileChange\""), ("id", "\"Y\"")] {
+            let member = format!("\"{key}\":");
+            let done = DONE.replace(&member, &format!("{member}{extra},{member}"));
+            assert_eq!(one(START, &done), refused(4, "duplicate_member"), "{key}");
+        }
+    }
+
+    // G10
+    #[test]
+    fn test_011_05_grant_refuses_a_duplicate_member_in_the_scope_responses() {
+        let thread = THREAD.replace(r#""thread":"#, r#""thread":{},"thread":"#);
+        let turn = TURN.replace(r#""turn":"#, r#""turn":{},"turn":"#);
+        for (t, u) in [(&*thread, TURN), (THREAD, &*turn)] {
+            assert_eq!(
+                grants(&[INIT, t, u, START, DONE], &[4]),
+                [refused(4, "scope_not_unique")]
+            );
+        }
+    }
+
+    // G11. R-503: this checks the driver's table. G16 covers the reader's.
+    #[tokio::test]
+    async fn test_011_05_grant_states_and_invalidation() {
+        let (_, answers) = replay(
+            &[
+                INIT,
+                THREAD,
+                START,
+                TURN,
+                DONE,
+                DONE,
+                &START.replace('X', "Y"),
+                END,
+                DONE,
+            ],
+            &[4, 5, 8],
+            |seq, s| match seq {
+                4 => assert_eq!(s.starts.len(), 1, "replayed early start"),
+                5 => assert!(s.starts.is_empty(), "completion consumed X"),
+                7 => assert!(s.starts.contains_key("Y")),
+                8 => assert!(s.starts.is_empty(), "turn end cleared Y"),
+                _ => {}
+            },
+        );
+        assert_eq!(
+            answers,
+            [
+                eligible(4, 2),
+                refused(5, "no_unique_start"),
+                refused(8, "turn_not_active")
+            ]
+        );
+        assert_eq!(one(START, DONE), eligible(4, 3));
+        let (_, answers) = replay(&[INIT, THREAD, TURN, START, DONE], &[4], |seq, s| {
+            if seq == 4 {
+                s.judged = false;
+            }
+        });
+        assert_eq!(answers, [refused(4, "not_judged")]);
+        assert_eq!(one(START, START), refused(4, "not_a_completion"));
+        assert_eq!(
+            one(START, &DONE.replace("commandExecution", "fileChange")),
+            refused(4, "not_a_command")
+        );
+
+        for (id, ok) in [("x".repeat(256), true), ("x".repeat(257), false)] {
+            let answer = one(&START.replace('X', &id), &DONE.replace('X', &id));
+            if ok {
+                assert_eq!(
+                    answer,
+                    Grant::Eligible {
+                        seq: 4,
+                        id,
+                        start_seq: 3
+                    }
+                );
+            } else {
+                assert_eq!(answer, refused(4, "no_unique_start"));
+            }
+        }
+        let ids: Vec<_> = (0..64)
+            .map(|i| START.replace('X', &format!("y{i}")))
+            .collect();
+        let mut lines = vec![INIT, THREAD, TURN, START];
+        lines.extend(ids.iter().map(String::as_str));
+        lines.extend([DONE, END, DONE]);
+        let (_, answers) = replay(&lines, &[68], |seq, s| {
+            if seq == 68 {
+                assert_eq!(s.starts.len(), 64);
+                assert!(s.starts_overflow);
+            }
+            if seq == 70 {
+                assert!(!s.starts_overflow && s.starts.is_empty());
+            }
+        });
+        assert_eq!(answers, [refused(68, "no_unique_start")]);
+        reader::binding_and_invalidation().await;
+    }
+
+    // G12. Prove that the reader proposes both frames. Only the driver knows
+    // the scope, including whether this completion will be buffered in early.
+    #[tokio::test]
+    async fn test_011_05_grant_routes_by_driver_state_not_by_the_normaliser() {
+        let other = DONE.replace("\"T\"", "\"other\"");
+        assert_eq!(one(START, &other), refused(4, "not_this_turn"));
+        assert_eq!(
+            grants(&[INIT, THREAD, START, DONE, TURN], &[3]),
+            [refused(3, "not_this_turn")]
+        );
+        reader::proposes_without_scope().await;
     }
 }

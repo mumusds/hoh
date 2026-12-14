@@ -2302,7 +2302,7 @@ async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_str
             crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
         let (delivered, parts) =
             crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, Some(receiver)).await;
-        let judged = |delivered: &[crate::process::Judged]| -> Vec<Option<Verdict>> {
+        let judged = |delivered: &[crate::process::JudgedFrame]| -> Vec<Option<Verdict>> {
             delivered
                 .iter()
                 .filter_map(|(event, verdict)| {
