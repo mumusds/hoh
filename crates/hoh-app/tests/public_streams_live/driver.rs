@@ -2143,7 +2143,7 @@ pub fn judge_attempt(
     let mut push = |name: &'static str, class: Class, result: Result<(), String>| {
         checks.push((name, class, result));
     };
-    // 1. The native session id from the raw frames equals the sessions row.
+    // 1. The native session id from the family's identity frame equals the sessions row (ADR-045:183, LOW25-R-100).
     let native = rows(
         project,
         &format!(
@@ -2159,18 +2159,7 @@ pub fn judge_attempt(
     push(
         "native_session",
         assertion_class_before_f("native_session", no_part_before_f),
-        if !native_id.is_empty()
-            && raw_bytes
-                .windows(native_id.len())
-                .any(|w| w == native_id.as_bytes())
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "native session {native_id:?} is not in {}",
-                log.display()
-            ))
-        },
+        native_session_holds(family, &log, &raw_bytes, &native_id),
     );
     // 2. Tool pairs with both files, and each part's identity at its frame.
     let files = scope.files;
@@ -2982,6 +2971,227 @@ pub fn family_id(family: Family) -> &'static str {
         Family::CodexExec => "codex-exec-v1",
         Family::Pi => "pi-rpc-v1",
     }
+}
+
+/// Poll an in-memory `FrameReader` future to completion synchronously without blocking a tokio runtime
+/// (same pattern as `judge/native.rs::ready`).
+fn poll_ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+/// Read complete raw JSON frames of `family` through the product's `FrameReader` (DC-S2C-FRAMES: no hand-rolled line
+/// splitter), configured identically to the live host for that transport.
+fn raw_frame_lines(family: Family, raw: &[u8]) -> Vec<Vec<u8>> {
+    use hoh_agents::codex::app_server;
+    use hoh_agents::frame::{FRAME_LIMIT, Frame, FrameReader, READ_CHUNK};
+    let reader = FrameReader::new(raw, FRAME_LIMIT, READ_CHUNK);
+    let mut reader = match family {
+        Family::Claude => reader.skipping(hoh_agents::claude::SKIP),
+        Family::Pi => reader.skipping(hoh_agents::pi::SKIP),
+        Family::CodexAppServer => reader
+            .reducing(app_server::REDUCE)
+            .skipping(app_server::SKIP),
+        Family::CodexExec => reader.reducing(hoh_agents::codex::EXEC_REDUCE),
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(frame)) = poll_ready(reader.next()) {
+        match frame {
+            Frame::Line(line) | Frame::Reduced { line, .. } => out.push(line),
+            Frame::Partial(_) | Frame::Skipped(_) | Frame::TooLarge(_) => {}
+        }
+    }
+    out
+}
+
+/// Strict JSON key uniqueness check for identity frames: every object at any depth has pairwise distinct decoded keys.
+fn json_unique_keys(line: &[u8]) -> bool {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Strict;
+    impl<'de> DeserializeSeed<'de> for Strict {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Strict {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON whose objects have distinct keys")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Strict)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut keys = std::collections::BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(A::Error::custom("duplicate key"));
+                }
+                map.next_value_seed(Strict)?;
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(line);
+    Strict.deserialize(&mut de).and_then(|()| de.end()).is_ok()
+}
+
+/// Extract the decoded native session id when `frame` is `family`'s ADR-045:183 identity frame:
+/// - Claude: `type == "system"` and `subtype == "init"` -> `session_id`
+/// - Codex App Server: JSON-RPC success response (`id`, no `method`, no `error`, `result.thread` object) -> `result.thread.id`
+/// - Codex Exec: `type == "thread.started"` -> `thread_id`
+/// - Pi: `type == "response"`, `success == true`, `command` in `{"get_state", "new_session"}` -> `data.sessionId`
+///
+/// Returns `None` for non-identity frames, `Some(None)` for an identity frame with missing/non-string/empty id, and
+/// `Some(Some(id))` for a non-empty decoded id.
+fn identity_frame_session_id<'a>(family: Family, frame: &'a Value) -> Option<Option<&'a str>> {
+    if !frame.is_object() {
+        return None;
+    }
+    let non_empty = |v: Option<&'a str>| v.filter(|s| !s.is_empty());
+    match family {
+        Family::Claude => {
+            if frame.get("type").and_then(Value::as_str) == Some("system")
+                && frame.get("subtype").and_then(Value::as_str) == Some("init")
+            {
+                Some(non_empty(frame.get("session_id").and_then(Value::as_str)))
+            } else {
+                None
+            }
+        }
+        Family::CodexAppServer => {
+            let is_thread_response = frame.get("id").is_some_and(|id| !id.is_null())
+                && frame.get("method").is_none()
+                && frame.get("error").is_none_or(Value::is_null)
+                && frame
+                    .get("result")
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("thread"))
+                    .is_some_and(Value::is_object);
+            if is_thread_response {
+                Some(non_empty(
+                    frame["result"]["thread"].get("id").and_then(Value::as_str),
+                ))
+            } else {
+                None
+            }
+        }
+        Family::CodexExec => {
+            if frame.get("type").and_then(Value::as_str) == Some("thread.started") {
+                Some(non_empty(frame.get("thread_id").and_then(Value::as_str)))
+            } else {
+                None
+            }
+        }
+        Family::Pi => {
+            let is_session_response = frame.get("type").and_then(Value::as_str) == Some("response")
+                && frame.get("success") == Some(&Value::Bool(true))
+                && matches!(
+                    frame.get("command").and_then(Value::as_str),
+                    Some("get_state" | "new_session")
+                );
+            if is_session_response {
+                Some(non_empty(
+                    frame
+                        .get("data")
+                        .and_then(Value::as_object)
+                        .and_then(|d| d.get("sessionId"))
+                        .and_then(Value::as_str),
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// ADR-045:183 (LOW25-R-100): parse `family`'s identity frame(s) from the recorded raw frames, JSON-decode the id
+/// field, and require it to be non-empty, unambiguous across identity frames, and whole-value equal to `native_id`.
+fn native_session_holds(
+    family: Family,
+    log: &Path,
+    raw_bytes: &[u8],
+    native_id: &str,
+) -> Result<(), String> {
+    let fam = family_id(family);
+    let expected = match family {
+        Family::Claude => "system/init frame with session_id",
+        Family::CodexAppServer => "thread/start or thread/resume response with result.thread.id",
+        Family::CodexExec => "thread.started frame with thread_id",
+        Family::Pi => "get_state or new_session response with data.sessionId",
+    };
+    if native_id.is_empty() {
+        return Err(format!(
+            "{fam} ({}): product sessions.native_id is empty (expected {expected})",
+            log.display()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for line in raw_frame_lines(family, raw_bytes) {
+        let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(extracted) = identity_frame_session_id(family, &frame) else {
+            continue;
+        };
+        if !json_unique_keys(&line) {
+            return Err(format!(
+                "{fam} ({}): duplicate JSON key in {expected}",
+                log.display()
+            ));
+        }
+        let Some(id) = extracted else {
+            return Err(format!(
+                "{fam} ({}): {expected} has missing or empty id",
+                log.display()
+            ));
+        };
+        seen.insert(id.to_owned());
+    }
+    if seen.len() > 1 {
+        return Err(format!(
+            "{fam} ({}): conflicting {expected} ids: {seen:?}",
+            log.display()
+        ));
+    }
+    let Some(frame_id) = seen.into_iter().next() else {
+        return Err(format!(
+            "{fam} ({}): no {expected} found (product native_id {native_id:?})",
+            log.display()
+        ));
+    };
+    if frame_id != native_id {
+        return Err(format!(
+            "{fam} ({}): {expected} id {frame_id:?} does not equal product native_id {native_id:?}",
+            log.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4537,10 +4747,26 @@ mod tests {
             check_bytes(b"{\"session_id\":\"sess-\xff\"}\n".to_vec()).is_err(),
             "raw 0xFF in stdout log must not match U+FFFD native_id via lossy UTF-8 rendering"
         );
+        assert!(
+            check_bytes(
+                b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-\xff\"}\n"
+                    .to_vec()
+            )
+            .is_err(),
+            "raw 0xFF in Claude init frame must not match U+FFFD native_id via lossy UTF-8 rendering"
+        );
+        assert!(
+            check_bytes("{\"session_id\":\"sess-\u{FFFD}\"}\n".as_bytes().to_vec()).is_err(),
+            "non-init frame must not satisfy Claude native_session even with exact U+FFFD bytes"
+        );
         assert_eq!(
-            check_bytes("{\"session_id\":\"sess-\u{FFFD}\"}\n".as_bytes().to_vec()),
+            check_bytes(
+                "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-\u{FFFD}\"}\n"
+                    .as_bytes()
+                    .to_vec()
+            ),
             Ok(()),
-            "exact UTF-8 native_id bytes must match"
+            "exact UTF-8 native_id in Claude init frame must match"
         );
     }
 
