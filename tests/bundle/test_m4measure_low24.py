@@ -1276,3 +1276,504 @@ for _helper in ('_assert_no_raise', '_scandir_raising', '_manifest', '_chain', '
     setattr(Low24Support, _helper, Low24Fix1.__dict__[_helper])
 # _tracked stayed on Low24CgroupProcs. Low24Fix1 no longer subclasses it (R-206), so publish the helper.
 setattr(Low24Support, '_tracked', Low24CgroupProcs.__dict__['_tracked'])
+
+
+class Low24Fix3(Low24Support, unittest.TestCase):
+    """DC-LOW24-CLEANUP C5: one fault matrix per entry point.
+
+    Three populated scopes, one persistent fault (step x errno x position). Cleanup must return, every other
+    scope's cgroup.kill must receive 1, and the failing scope must be named with its step and errno. Standalone
+    reap writes reap.json, stops the unit only after the inode was confirmed, and recorded_gone follows C3.
+    Claude P1-P3 and the Codex edge.py cells are rows of this matrix. Red on 5f427162 where the directory open
+    still escapes.
+    """
+
+    _NAMES = (
+        'hoh-m4-prepare-low24fix3-first.scope',
+        'hoh-m4-prepare-low24fix3-later.scope',
+        'hoh-m4-prepare-low24fix3-last.scope',
+    )
+    _POS = {'first': 0, 'middle': 1, 'last': 2}
+    _STEPS = (
+        'directory open',
+        'cgroup.events open',
+        'cgroup.events read',
+        'cgroup.kill open',
+        'kill write',
+        'cgroup.procs read',
+    )
+    _ERRNOS = (('EACCES', errno.EACCES), ('EIO', errno.EIO))
+    _CONFIRMED = frozenset({
+        'cgroup.events open', 'cgroup.events read', 'cgroup.kill open', 'kill write', 'cgroup.procs read',
+    })
+
+    def _oserr(self, eno, filename):
+        if eno == errno.EACCES:
+            return PermissionError(eno, os.strerror(eno), filename)
+        return OSError(eno, os.strerror(eno), filename)
+
+    def _scopes(self, names):
+        root = _root(self)
+        dirs = {}
+        for name in names:
+            directory = root / name
+            directory.mkdir(parents=True)
+            (directory / 'cgroup.events').write_text('populated 1\n')
+            (directory / 'cgroup.procs').write_text('')
+            (directory / 'cgroup.kill').write_text('')
+            dirs[name] = directory
+        return root, dirs
+
+    def _fault(self, step, eno, fail_dir):
+        """Persistent OS error at one step of the failing scope. Other scopes are untouched."""
+        real_open, real_read, real_write, real_close = os.open, os.read, os.write, os.close
+        fail_ino = fail_dir.stat().st_ino
+        fail_path = os.fspath(fail_dir)
+        fd_kind = {}
+        events_of = {}
+        parent = fail_dir.parent
+        for name in self._NAMES:
+            directory = parent / name
+            if directory.is_dir():
+                events_of[directory.stat().st_ino] = directory / 'cgroup.events'
+
+        def opened(path, flags, mode=0o777, *, dir_fd=None):
+            name = os.fspath(path)
+            ino = os.fstat(dir_fd).st_ino if dir_fd is not None else None
+            if step == 'directory open' and dir_fd is None and name == fail_path:
+                raise self._oserr(eno, name)
+            if step == 'cgroup.events open' and name == 'cgroup.events' and ino == fail_ino:
+                raise self._oserr(eno, name)
+            if step == 'cgroup.kill open' and name == 'cgroup.kill' and ino == fail_ino:
+                raise self._oserr(eno, name)
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if ino is not None and name in ('cgroup.events', 'cgroup.kill', 'cgroup.procs'):
+                fd_kind[fd] = (ino, name)
+            return fd
+
+        def reading(fd, size):
+            kind = fd_kind.get(fd)
+            if kind is not None and kind[0] == fail_ino:
+                if step == 'cgroup.events read' and kind[1] == 'cgroup.events':
+                    raise self._oserr(eno, kind[1])
+                if step == 'cgroup.procs read' and kind[1] == 'cgroup.procs':
+                    raise self._oserr(eno, kind[1])
+            return real_read(fd, size)
+
+        def writing(fd, data):
+            kind = fd_kind.get(fd)
+            if kind is not None and step == 'kill write' and kind[0] == fail_ino and kind[1] == 'cgroup.kill':
+                raise self._oserr(eno, 'cgroup.kill')
+            n = real_write(fd, data)
+            if kind is not None and kind[1] == 'cgroup.kill' and data == b'1':
+                ev = events_of.get(kind[0])
+                if ev is not None:
+                    efd = real_open(ev, os.O_WRONLY | os.O_TRUNC)
+                    try:
+                        real_write(efd, b'populated 0\n')
+                    finally:
+                        real_close(efd)
+            return n
+
+        def closing(fd):
+            fd_kind.pop(fd, None)
+            return real_close(fd)
+
+        return (
+            mock.patch.object(os, 'open', opened),
+            mock.patch.object(os, 'read', reading),
+            mock.patch.object(os, 'write', writing),
+            mock.patch.object(os, 'close', closing),
+        )
+
+    def _fds(self):
+        return set(os.listdir('/proc/self/fd'))
+
+    def _release_new_fds(self, before):
+        for name in set(os.listdir('/proc/self/fd')) - before:
+            try:
+                os.close(int(name))
+            except (OSError, ValueError):
+                pass
+
+    def _assert_reported(self, blob, name, step, eno):
+        self.assertIn(name, blob, blob)
+        self.assertIn(step, blob, blob)
+        self.assertIn(errno.errorcode[eno], blob, blob)
+
+    def _cleanup_cell(self, step, eno, position):
+        names = self._NAMES
+        index = self._POS[position]
+        root, dirs = self._scopes(names)
+        manifest = lifecycle.Manifest({})
+        before = self._fds()
+        raised = None
+        proof = None
+        patches = self._fault(step, eno, dirs[names[index]])
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'KILL_GRACE', 0):
+                for name in names:
+                    manifest.register({'kind': 'scope', 'name': name, 'role': 'work', 'cgroup': '/' + name})
+                for patch in patches:
+                    patch.start()
+                try:
+                    try:
+                        proof = manifest.cleanup(time.monotonic() + 0.25)
+                    except Exception as exc:  # noqa: BLE001 -- the cell's assertion is that this does not escape
+                        raised = exc
+                finally:
+                    for patch in reversed(patches):
+                        patch.stop()
+        finally:
+            manifest.close()
+        leaked = self._fds() - before
+        self._release_new_fds(before)
+        kills = {name: (dirs[name] / 'cgroup.kill').read_text() for name in names}
+        blob = '' if proof is None else '\n'.join(str(item) for item in proof.get('problems', []))
+        self.assertIsNone(
+            raised,
+            f'cleanup raised {type(raised).__name__}: {raised}; kills={kills}; problems={blob}')
+        self.assertIsNotNone(proof)
+        self.assertIs(proof['ok'], False, proof)
+        failing = names[index]
+        self._assert_reported(blob, failing, step, eno)
+        for name in names:
+            if name == failing:
+                continue
+            self.assertEqual(kills[name], '1', f'{name} did not get cgroup.kill; kills={kills}; problems={blob}')
+        if step == 'directory open':
+            self.assertEqual(kills[failing], '', kills)
+        elif step in ('cgroup.events open', 'cgroup.events read', 'cgroup.procs read'):
+            self.assertEqual(kills[failing], '1', kills)
+        else:
+            self.assertNotEqual(kills[failing], '1', kills)
+        self.assertEqual(leaked, set(), 'a pidfd or directory fd stayed open')
+
+    def test_dc_low24_cleanup_fault_matrix(self):
+        # P1 and edge.py test_1 are the directory-open / EACCES / first row.
+        for step in self._STEPS:
+            for ename, eno in self._ERRNOS:
+                for position in self._POS:
+                    with self.subTest(entry='cleanup', step=step, errno=ename, position=position):
+                        self._cleanup_cell(step, eno, position)
+
+    def _reap_one(self, root, out, name, step, eno, fail_dir, opened):
+        path = '/' + name
+        leader = os.getpid()
+        start = lifecycle.start_time(leader)
+        loaded = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'ControlGroup': path,
+                  'InvocationID': 'ours', 'Id': name}
+        show = mock.Mock(return_value=loaded)
+        stops = []
+
+        def systemctl(args, env):
+            stops.append(list(args))
+            return {'exit': 0}
+
+        def open_fd(pid, start_token):
+            if int(pid) == 42003:
+                return None
+            fd = os.pidfd_open(os.getpid())
+            opened.append(fd)
+            return fd
+
+        patches = [
+            mock.patch.object(lifecycle, 'CGROUP_ROOT', root),
+            mock.patch.object(lifecycle, 'pidfd_for', open_fd),
+            mock.patch.object(lifecycle, 'send', lambda fd, sig: 'signalled'),
+            mock.patch.object(prepare_wrap, 'real_env', return_value={}),
+            mock.patch.object(prepare_wrap, 'show', show),
+            mock.patch.object(prepare_wrap, 'systemctl', systemctl),
+            mock.patch.object(prepare_wrap, 'SETTLE_S', 0),
+            mock.patch.object(prepare_wrap, 'DRAIN_S', 0),
+            mock.patch.object(prepare_wrap, 'KILL_GRACE', 0),
+        ]
+        raised = None
+        rc = None
+        fault = self._fault(step, eno, fail_dir) if fail_dir is not None else ()
+        try:
+            for patch in patches:
+                patch.start()
+            dev, ino = lifecycle.cgroup_id(path)
+            record = {
+                'exec_id': 'low24fix3',
+                'scope': {'name': name, 'cgroup': path, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'},
+                'wrapper': {'pid': 42003, 'start': 'dead-wrapper'},
+                'leader': {'pid': leader, 'start': start, 'role': 'leader'},
+            }
+            (out / 'wrapper.json').write_text(json.dumps(record))
+            (out / 'descendants.jsonl').write_text(
+                json.dumps({'pid': leader + 1, 'start': 'synthetic-a', 'role': 'descendant'}) + '\n'
+                + json.dumps({'pid': leader + 2, 'start': 'synthetic-b', 'role': 'descendant'}) + '\n')
+            for patch in fault:
+                patch.start()
+            try:
+                rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+            except Exception as exc:  # noqa: BLE001
+                raised = exc
+        finally:
+            for patch in reversed(fault):
+                patch.stop()
+            for patch in reversed(patches):
+                patch.stop()
+        body = json.loads((out / 'reap.json').read_text()) if (out / 'reap.json').is_file() else None
+        return {'rc': rc, 'raised': raised, 'show': show.call_count, 'stops': stops, 'body': body,
+                'leader': leader}
+
+    def _reap_cell(self, step, eno, position):
+        names = self._NAMES
+        index = self._POS[position]
+        root, dirs = self._scopes(names)
+        before = self._fds()
+        opened = []
+        results = {}
+        try:
+            for i, name in enumerate(names):
+                out = root / f'out-{name}'
+                out.mkdir()
+                fault_dir = dirs[name] if i == index else None
+                # The fault hook keys off the failing directory only. Other scopes pass step checks
+                # because their inodes differ; pass step=None by using a hook that never matches.
+                if fault_dir is None:
+                    results[name] = self._reap_one(root, out, name, step, eno, None, opened)
+                else:
+                    results[name] = self._reap_one(root, out, name, step, eno, fault_dir, opened)
+            closed = []
+            for fd in opened:
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    closed.append(exc.errno == errno.EBADF)
+                else:
+                    closed.append(False)
+        finally:
+            for fd in opened:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        leaked = self._fds() - before
+        self._release_new_fds(before)
+        failing = names[index]
+        got = results[failing]
+        self.assertIsNone(
+            got['raised'],
+            f'{type(got["raised"]).__name__}: {got["raised"]}; rc={got["rc"]}; body={got["body"]}')
+        self.assertEqual(got['rc'], 1, got)
+        self.assertIsNotNone(got['body'], f'reap.json was not written; rc={got["rc"]} raised={got["raised"]}')
+        self.assertIs(got['body'].get('ok'), False, got['body'])
+        blob = json.dumps(got['body'])
+        self._assert_reported(blob, failing, step, eno)
+        self.assertIs(got['body'].get('recorded_gone'), False, got['body'])
+        self.assertIn(str(got['leader']), blob, got['body'])
+        if step in self._CONFIRMED:
+            self.assertGreaterEqual(got['show'], 1, got)
+            self.assertTrue(any(args[:1] == ['stop'] for args in got['stops']), got['stops'])
+        else:
+            self.assertEqual(got['stops'], [], got['stops'])
+            self.assertGreaterEqual(got['show'], 1, 'show did not run after a directory-open fault')
+        if step in ('directory open', 'cgroup.events open', 'cgroup.events read'):
+            self.assertIn('skipped:', blob, blob)
+            self.assertNotIn('not settled within its', blob, blob)
+        for name in names:
+            if name == failing:
+                continue
+            kill = (dirs[name] / 'cgroup.kill').read_text()
+            self.assertEqual(kill, '1', f'{name} kill={kill!r}; result={results[name]}')
+            self.assertIsNotNone(results[name]['body'], name)
+        self.assertTrue(opened, 'the reap opened no pidfd to release')
+        self.assertTrue(all(closed), f'pidfds still open: {list(zip(opened, closed))}')
+        self.assertEqual(leaked, set(), 'a pidfd or directory fd stayed open')
+
+    def test_dc_low24_reap_fault_matrix(self):
+        # P2 and edge.py test_6 are directory-open rows. Events rows are edge.py test_5.
+        # recorded_gone is false while this process is the recorded leader (C3, R-351 / R-302).
+        for step in self._STEPS:
+            for ename, eno in self._ERRNOS:
+                for position in self._POS:
+                    with self.subTest(entry='reap', step=step, errno=ename, position=position):
+                        self._reap_cell(step, eno, position)
+
+    def test_dc_low24_reap_pass_raise_does_not_claim_recorded_gone(self):
+        # Claude P3: a pass that raises must not write recorded_gone true. The recorded pid is named.
+        root, dirs = self._scopes(('hoh-m4-prepare-low24fix3.scope',))
+        name = 'hoh-m4-prepare-low24fix3.scope'
+        out = root / 'out'
+        out.mkdir()
+        opened = []
+        before = self._fds()
+        try:
+            with mock.patch.object(prepare_wrap, 'reap_pass', side_effect=RuntimeError('probe pass failure')):
+                got = self._reap_one(root, out, name, 'directory open', errno.EACCES, None, opened)
+            closed = []
+            for fd in opened:
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    closed.append(exc.errno == errno.EBADF)
+                else:
+                    closed.append(False)
+        finally:
+            for fd in opened:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._release_new_fds(before)
+        self.assertIsNone(got['raised'], got['raised'])
+        self.assertEqual(got['rc'], 1, got)
+        self.assertIsNotNone(got['body'])
+        self.assertIs(got['body'].get('ok'), False, got['body'])
+        self.assertIs(got['body'].get('recorded_gone'), False, got['body'])
+        self.assertIn(str(got['leader']), json.dumps(got['body']), got['body'])
+        self.assertTrue(opened and all(closed), closed)
+
+    def test_dc_low24_reap_partial_registration_writes_reap_json_and_releases_pidfds(self):
+        # C4 / edge.py test_7 / R-352: the third pidfd open raises. The fds already opened are closed and
+        # reap.json names the failed registration.
+        root, _dirs = self._scopes(('hoh-m4-prepare-low24fix3.scope',))
+        name = 'hoh-m4-prepare-low24fix3.scope'
+        out = root / 'out'
+        out.mkdir()
+        path = '/' + name
+        opened = []
+        before = self._fds()
+        calls = {'n': 0}
+
+        def open_fd(pid, start):
+            if int(pid) == 42003:
+                return None
+            calls['n'] += 1
+            if calls['n'] == 3:
+                raise OSError(errno.EMFILE, 'Too many open files', 'pidfd_open')
+            fd = os.pidfd_open(os.getpid())
+            opened.append(fd)
+            return fd
+
+        dev, ino = None, None
+        raised = None
+        rc = None
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'pidfd_for', open_fd), \
+                    mock.patch.object(lifecycle, 'send', lambda fd, sig: 'signalled'), \
+                    mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                    mock.patch.object(prepare_wrap, 'show', return_value={
+                        'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'ControlGroup': '',
+                        'InvocationID': ''}), \
+                    mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('no manager')), \
+                    mock.patch.object(prepare_wrap, 'SETTLE_S', 0), \
+                    mock.patch.object(prepare_wrap, 'DRAIN_S', 0):
+                dev, ino = lifecycle.cgroup_id(path)
+                leader = os.getpid()
+                record = {
+                    'exec_id': 'low24fix3',
+                    'scope': {'name': name, 'cgroup': path, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'},
+                    'wrapper': {'pid': 42003, 'start': 'dead-wrapper'},
+                    'leader': {'pid': leader, 'start': lifecycle.start_time(leader), 'role': 'leader'},
+                }
+                (out / 'wrapper.json').write_text(json.dumps(record))
+                (out / 'descendants.jsonl').write_text(
+                    json.dumps({'pid': leader + 1, 'start': 'synthetic-a'}) + '\n'
+                    + json.dumps({'pid': leader + 2, 'start': 'synthetic-b'}) + '\n')
+                try:
+                    rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+                except OSError as exc:
+                    raised = exc
+            closed = []
+            for fd in opened:
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    closed.append(exc.errno == errno.EBADF)
+                else:
+                    closed.append(False)
+        finally:
+            for fd in opened:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._release_new_fds(before)
+        self.assertIsNone(raised, f'registration error escaped: {raised}')
+        self.assertEqual(rc, 1)
+        body = json.loads((out / 'reap.json').read_text())
+        self.assertIs(body.get('ok'), False, body)
+        self.assertIs(body.get('recorded_gone'), False, body)
+        text = json.dumps(body)
+        self.assertIn('registration', text, body)
+        self.assertIn('EMFILE', text, body)
+        self.assertTrue(opened and all(closed), closed)
+        self.assertEqual(self._fds(), before)
+
+    def test_r304_early_reap_refusals_write_a_failure_record(self):
+        # The three returns before a pass each write reap.json (ok false) and return 1.
+        root = _root(self)
+
+        def run(name, prepare):
+            out = root / name
+            out.mkdir()
+            prepare(out)
+            rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+            body = json.loads((out / 'reap.json').read_text()) if (out / 'reap.json').is_file() else None
+            return rc, body
+
+        rc, body = run('missing', lambda out: None)
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(body, 'a missing scope record wrote no reap.json')
+        self.assertIs(body.get('ok'), False, body)
+        self.assertIs(body.get('recorded_gone'), False, body)
+
+        def incomplete(out):
+            (out / 'wrapper.json').write_text(json.dumps({
+                'scope': {'name': 'not-a-prepare-scope', 'cgroup': '', 'dev': None, 'ino': None},
+                'wrapper': {'pid': 1, 'start': 'x'}}))
+
+        rc, body = run('incomplete', incomplete)
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(body, 'an incomplete scope record wrote no reap.json')
+        self.assertIs(body.get('ok'), False, body)
+        self.assertIs(body.get('recorded_gone'), False, body)
+
+        out = root / 'running'
+        out.mkdir()
+        name = 'hoh-m4-prepare-low24fix3.scope'
+        directory = root / name
+        directory.mkdir()
+        (directory / 'cgroup.events').write_text('populated 0\n')
+        (directory / 'cgroup.procs').write_text('')
+        (directory / 'cgroup.kill').write_text('')
+        held = []
+
+        def open_fd(pid, start):
+            fd = os.pidfd_open(os.getpid())
+            held.append(fd)
+            return fd
+
+        with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                mock.patch.object(lifecycle, 'pidfd_for', open_fd):
+            dev, ino = lifecycle.cgroup_id('/' + name)
+            (out / 'wrapper.json').write_text(json.dumps({
+                'exec_id': 'low24fix3',
+                'scope': {'name': name, 'cgroup': '/' + name, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'},
+                'wrapper': {'pid': os.getpid(), 'start': lifecycle.start_time(os.getpid())}}))
+            rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
+        closed = []
+        for fd in held:
+            try:
+                os.fstat(fd)
+            except OSError as exc:
+                closed.append(exc.errno == errno.EBADF)
+            else:
+                closed.append(False)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        body = json.loads((out / 'reap.json').read_text()) if (out / 'reap.json').is_file() else None
+        self.assertEqual(rc, 1)
+        self.assertIsNotNone(body, 'a live wrapper wrote no reap.json')
+        self.assertIs(body.get('ok'), False, body)
+        self.assertIs(body.get('recorded_gone'), False, body)
+        self.assertTrue(held and all(closed), closed)
