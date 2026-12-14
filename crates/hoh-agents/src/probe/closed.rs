@@ -1302,7 +1302,7 @@ mod tests {
         // file stay undecided. Only codex-exec-v1 has the rule.
         let (truth, why) = display(&export("0.166.0"));
         assert_eq!(truth, Truth::Yes, "{why}");
-        for version in ["0.171.0", "0.174.0"] {
+        for version in ["0.171.0", "0.174.0", "0.177.3"] {
             let (truth, why) = display(&export(version));
             assert_eq!(truth, Truth::No, "{version}: {why}");
             assert!(
@@ -1634,11 +1634,13 @@ mod tests {
             v.as_object_mut().expect("object").remove("required");
         });
         assert_eq!(truth, Truth::Yes, "{why}");
-        // The recorded variants: 0.166.0 yes, 0.171.0 and 0.174.0 no (unchanged by the closed reading).
+        // The recorded variants: 0.166.0 yes, 0.171.0, 0.174.0 and 0.177.3 (M4-T11 S2-b4) no (unchanged by the closed
+        // reading).
         for (version, want) in [
             ("0.166.0", Truth::Yes),
             ("0.171.0", Truth::No),
             ("0.174.0", Truth::No),
+            ("0.177.3", Truth::No),
         ] {
             let mut file = export(version);
             let keys: BTreeSet<String> = agent_message(&mut file)
@@ -1679,6 +1681,24 @@ mod tests {
         ] {
             assert!(why.contains(named), "{named} in {why}");
         }
+    }
+
+    #[test]
+    fn test_027_01_s2b4_schema_closed_passes_the_snapshot_s_0_177_3_on_codex_app_server_v2() {
+        // M4-T11 S2-b4: codex 0.177.3 of the agent snapshot C'' selects codex-app-server-v2 alone and its reviewed
+        // subgraph equals v2's snapshot (0.174.0's) node by node: the export's changes (the notification
+        // thread/sample/textDelta, SpendControlUnit, Turn.clientTurnId, PlanType values, ImageGenerationInputImage and
+        // descriptions) are all outside it. Its agentMessage carries moderation, the display decision exec drops.
+        let (hits, got) = closed_in(&export("0.177.3"), "codex-app-server-v2");
+        assert_eq!(hits, ["codex-app-server-v2"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Yes, "{why}");
+        let (truth, why) = display(&export("0.177.3"));
+        assert_eq!(truth, Truth::No, "{why}");
+        assert!(
+            why.contains("moderation") && why.contains("AgentMessage { text, .. }"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -1740,7 +1760,7 @@ mod tests {
                 Box::new(|v: &mut Value| v["additionalProperties"] = json!(true)),
             ),
         ];
-        for version in ["0.166.0", "0.171.0", "0.174.0"] {
+        for version in ["0.166.0", "0.171.0", "0.174.0", "0.177.3"] {
             for (keyword, edit) in &shapes {
                 let label = format!("{version} {keyword}");
                 let mut file = export(version);
@@ -1842,7 +1862,7 @@ mod tests {
                 Box::new(|t: &mut Value| t["properties"]["turnId"] = json!({"type": "string"})),
             ),
         ];
-        for version in ["0.166.0", "0.171.0", "0.174.0"] {
+        for version in ["0.166.0", "0.171.0", "0.174.0", "0.177.3"] {
             let recorded = export(version);
             let base: Vec<&String> = recorded["definitions"]["ThreadItem"]["properties"]
                 .as_object()
@@ -1891,6 +1911,7 @@ mod tests {
         // Unchanged: the recorded exports select and decide as before.
         assert_eq!(closed(&export("0.166.0")).0, ["codex-app-server-v1"]);
         assert_eq!(closed(&export("0.174.0")).0, ["codex-app-server-v2"]);
+        assert_eq!(closed(&export("0.177.3")).0, ["codex-app-server-v2"]);
         let (hits, got) = closed_in(&export("0.171.0"), "codex-app-server-v2");
         assert_eq!(hits, ["codex-app-server-v2"]);
         assert_eq!(got.expect("compared").0, Truth::Unknown);
@@ -1898,6 +1919,7 @@ mod tests {
             ("0.166.0", Truth::Yes),
             ("0.171.0", Truth::No),
             ("0.174.0", Truth::No),
+            ("0.177.3", Truth::No),
         ] {
             let facts = facts(
                 table(),

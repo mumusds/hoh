@@ -1,0 +1,48 @@
+{
+ "schema_version": "1.0",
+ "agent": "claude",
+ "cli_version": "2.1.346",
+ "key": "stdout records of --output-format stream-json: \"type\", or \"type/subtype\" for system and result records",
+ "sources": {
+  "recorded": "stdout.jsonl of the cases recorded for this version (tests/fixtures/protocol/claude/2.1.346/*)",
+  "binary": "literals of the 2.1.346 executable: type:\"system\",subtype:\"...\" records, result subtypes (subtype:\"success\", subtype:\"error_*\"), and the top-level types of the 2.1.318 registry whose type:\"...\" literal it still contains"
+ },
+ "frames": [
+  {
+   "key": "assistant",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "rate_limit_event",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "result/success",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/commands_changed",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/init",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "user",
+   "sources": [
+    "recorded"
+   ]
+  }
+ ]
+}

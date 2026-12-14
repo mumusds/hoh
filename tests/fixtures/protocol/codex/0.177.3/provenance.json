@@ -1,0 +1,108 @@
+{
+  "cli_version": "0.177.3",
+  "auth": "AUTHENTICATED",
+  "recording_started_at": "2026-12-14T20:09:39.592374+00:00",
+  "recorded_at": "2026-12-14T20:09:52.007003+00:00",
+  "help_argv": [
+    "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6/bin/codex",
+    "exec",
+    "--help"
+  ],
+  "help_sha256": "1a988791a3a34197fbfd00bec7fd9fa064d233bc12e10526b2ae2db433a85dd5",
+  "agent_snapshot": {
+    "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6",
+    "snapshot_id": "snap-20261214-42be009140b6",
+    "closure_sha256": "42be009140b6d9a793cdd07b4e58b96171f897f174ad72098f259fcd3e018cc5",
+    "snapshot_json_sha256": "1457e9667b432094d7fbac0824b90284cda21180d78f34f1b1f38116f7daafd5"
+  },
+  "launcher_relpath": "bin/codex",
+  "launcher_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+  "implementation_relpath": "codex/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+  "implementation_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+  "node_relpath": "node/bin/node",
+  "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+  "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6/bin/codex",
+  "entry_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+  "recorded_cases": [
+    "app-server-read-file-success"
+  ],
+  "selection": "--cases app-server-read-file-success",
+  "identity_before": {
+    "agent_snapshot": {
+      "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6",
+      "snapshot_id": "snap-20261214-42be009140b6",
+      "closure_sha256": "42be009140b6d9a793cdd07b4e58b96171f897f174ad72098f259fcd3e018cc5",
+      "snapshot_json_sha256": "1457e9667b432094d7fbac0824b90284cda21180d78f34f1b1f38116f7daafd5"
+    },
+    "launcher_relpath": "bin/codex",
+    "launcher_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "implementation_relpath": "codex/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+    "implementation_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+    "node_relpath": "node/bin/node",
+    "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+    "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6/bin/codex",
+    "entry_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  },
+  "identity_after": {
+    "agent_snapshot": {
+      "path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6",
+      "snapshot_id": "snap-20261214-42be009140b6",
+      "closure_sha256": "42be009140b6d9a793cdd07b4e58b96171f897f174ad72098f259fcd3e018cc5",
+      "snapshot_json_sha256": "1457e9667b432094d7fbac0824b90284cda21180d78f34f1b1f38116f7daafd5"
+    },
+    "launcher_relpath": "bin/codex",
+    "launcher_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004",
+    "implementation_relpath": "codex/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+    "implementation_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+    "node_relpath": "node/bin/node",
+    "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+    "entry_path": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6/bin/codex",
+    "entry_sha256": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  },
+  "help_files": {
+    "help.txt": {
+      "sha256_before": "f2fd67261b18257273f3c33e479b0d9e104bac0a8508b7d9e5abbf32fe19fc10",
+      "sha256_after": "f2fd67261b18257273f3c33e479b0d9e104bac0a8508b7d9e5abbf32fe19fc10"
+    },
+    "help-exec.txt": {
+      "sha256_before": "1a988791a3a34197fbfd00bec7fd9fa064d233bc12e10526b2ae2db433a85dd5",
+      "sha256_after": "1a988791a3a34197fbfd00bec7fd9fa064d233bc12e10526b2ae2db433a85dd5"
+    },
+    "help-app-server.txt": {
+      "sha256_before": "9d34e7ff3f176f057359a6951a76b0b6384d69ecee616ff9ebd66f85981fa934",
+      "sha256_after": "9d34e7ff3f176f057359a6951a76b0b6384d69ecee616ff9ebd66f85981fa934"
+    }
+  },
+  "launch": {
+    "entry": "<C'>/bin/codex: the agent snapshot's registered copy snap-20261214-42be009140b6 with PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin; the user's login and HOME as in S1-b (npm codex.js execve of the vendored native binary)",
+    "env_set": {}
+  },
+  "observed": {
+    "app-server-read-file-success": {
+      "thread_id": "01a2762c-d816-7ba2-9013-f0c0aacea5be",
+      "turn_id": "01a2762c-e35e-7e41-bf5d-6ea3527b4355",
+      "model": "gpt-6.3-astra",
+      "model_provider": "openai",
+      "usage": {
+        "total": {
+          "totalTokens": 29841,
+          "inputTokens": 29764,
+          "cachedInputTokens": 14814,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 77,
+          "reasoningOutputTokens": 0
+        },
+        "last": {
+          "totalTokens": 14974,
+          "inputTokens": 14947,
+          "cachedInputTokens": 14814,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 27,
+          "reasoningOutputTokens": 0
+        },
+        "modelContextWindow": 258400
+      },
+      "native_retries": 0
+    }
+  }
+}

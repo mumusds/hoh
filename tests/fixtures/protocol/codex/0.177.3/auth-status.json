@@ -1,0 +1,11 @@
+{
+  "checked_at": "2026-12-14T20:09:39.983788+00:00",
+  "command": [
+    "codex",
+    "login",
+    "status"
+  ],
+  "exit_code": 0,
+  "output": "Logged in using ChatGPT",
+  "state": "AUTHENTICATED"
+}

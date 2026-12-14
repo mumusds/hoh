@@ -1098,6 +1098,75 @@ fn test_027_01_s2bp_codex_0_174_0_selects_codex_app_server_v2_and_its_app_server
     Ok(())
 }
 
+#[test]
+fn test_027_01_s2b4_codex_0_177_3_selects_codex_app_server_v2_and_its_app_server_group_passes() -> R
+{
+    // M4-T11 S2-b4: codex 0.177.3 of the agent snapshot C'' as recorded (helps and schema export) selects
+    // codex-app-server-v2 alone (its agentMessage has moderation); its reviewed subgraph equals v2's snapshot
+    // (0.174.0's), so schema_closed PASSes and every case of the App Server group PASSes; the core cases decide the
+    // status on their own; its exec group fails on display_decision_absent alone (exec drops the display decision, as
+    // on 0.171.0 and 0.174.0: M4-T11 S2-b3 fix 1). The detail is printed for the record.
+    let bin = Bin::new()?;
+    codex_as_recorded(
+        &bin,
+        "0.177.3",
+        &protocol().join("codex/0.177.3/app-server-schema"),
+    )?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    assert_eq!(looked.transport, Transport::AppServer);
+    assert_eq!(names(&result), every_held_case());
+    assert_eq!(core_status(&result), result.entry.suite.status);
+    let closed = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v2",
+            "schema_closed",
+        ))
+        .expect("schema_closed");
+    assert_eq!(closed.status, SuiteStatus::Pass, "{:#?}", closed.findings);
+    println!("codex 0.177.3 schema_closed: {}", closed.findings[0].detail);
+    let selection = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v2",
+            "family_selection",
+        ))
+        .expect("family_selection");
+    let detail: Value = serde_json::from_str(&selection.findings[0].detail)?;
+    assert_eq!(detail["hits"], serde_json::json!(["codex-app-server-v2"]));
+    let cases = result.entry.suite.cases.clone().unwrap_or_default();
+    let summary = public::summarize(&cases, Transport::AppServer);
+    assert_eq!(
+        (
+            summary.status,
+            summary.family.as_deref(),
+            summary.failed.clone(),
+            summary.not_run.clone(),
+            summary.missing.clone()
+        ),
+        (
+            SuiteStatus::Pass,
+            Some("codex-app-server-v2"),
+            vec![],
+            vec![],
+            vec![]
+        ),
+        "{cases:#?}"
+    );
+    let exec = public::summarize(&cases, Transport::Exec);
+    assert_eq!(
+        (exec.status, exec.failed, exec.not_run, exec.missing),
+        (
+            SuiteStatus::Fail,
+            vec!["display_decision_absent".to_owned()],
+            vec![],
+            vec![]
+        )
+    );
+    Ok(())
+}
+
 /// A codex `version` as recorded (its helps and its App Server's schema export) answering `exec resume --help` with
 /// the recorded [`recorded_resume_help`], so exec's supplemental group can hold and only the display decision decides.
 fn codex_recorded_with_exec_resume(bin: &Bin, version: &str) -> R {
