@@ -2402,6 +2402,56 @@ impl World {
 /// SIGKILLs what is left (LOW21-R-411): the policy, 10 s.
 pub const STOP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// One signal of the stop path ([`stop_signal`]) while a [`StopSignals`] is armed on this thread: the pid, its start
+/// time, the signal, and the instant just before the call.
+pub type SentSignal = (u32, String, rustix::process::Signal, Instant);
+
+thread_local! {
+    /// What [`stop_signal`] sent on this thread while a [`StopSignals`] is armed.
+    static STOP_SIGNALS: std::cell::RefCell<Option<Vec<SentSignal>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records each signal [`stop_signal`] sends on this thread (the stop path of [`World::stop`] and ATTACH-106's stop guard)
+/// until dropped (test-only, LOW21-R-504): a host's SIGTERM-to-SIGKILL time is measured from the instant its SIGTERM
+/// was sent, not from the stop's entry.
+pub fn record_stop_signals() -> StopSignals {
+    STOP_SIGNALS.with(|log| *log.borrow_mut() = Some(Vec::new()));
+    StopSignals(())
+}
+
+/// Disarms [`record_stop_signals`] when dropped.
+pub struct StopSignals(());
+
+impl StopSignals {
+    /// What was sent so far, in order.
+    pub fn sent(&self) -> Vec<SentSignal> {
+        STOP_SIGNALS.with(|log| log.borrow().clone().unwrap_or_default())
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        STOP_SIGNALS.with(|log| *log.borrow_mut() = None);
+    }
+}
+
+/// The stop path's signal call: `signal` to `pid` while it is the process started at `start`
+/// ([`hoh_agents::identity::signal_if_same`]), recorded first (with the instant) while a [`StopSignals`] is armed on
+/// this thread.
+pub fn stop_signal(
+    pid: u32,
+    start: &str,
+    signal: rustix::process::Signal,
+) -> std::io::Result<bool> {
+    STOP_SIGNALS.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            log.push((pid, start.to_owned(), signal, Instant::now()));
+        }
+    });
+    hoh_agents::identity::signal_if_same(pid, start, signal)
+}
+
 /// [`World::stop`]'s SIGKILL rounds: at most 3; each takes a fresh `list` (pid, start time) and, when it is empty, ends
 /// the rounds; else `kill` gets every pid of it with its start time, and the next round comes 50 ms later. A `list`
 /// that fails ends the rounds with its error (the kills of the rounds before it done).

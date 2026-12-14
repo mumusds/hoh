@@ -1386,6 +1386,12 @@ pub fn fail_fences(fault: FenceFault) -> FenceFaultGuard {
     FenceFaultGuard(())
 }
 
+/// Records the fences of [`scroll_step_checked`] on this thread until the guard is dropped (test-only, LOW21-R-500,
+/// R-508). Red: not yet consulted, nothing is recorded.
+pub fn watch_fences() -> FenceFaultGuard {
+    FenceFaultGuard(())
+}
+
 /// Disarms [`fail_fences`] when dropped.
 pub struct FenceFaultGuard(());
 
