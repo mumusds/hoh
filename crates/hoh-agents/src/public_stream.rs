@@ -223,8 +223,30 @@ impl From<PublicPart> for RedactedPart {
     }
 }
 
+/// Reader proposals are independent of turn routing (R-402). A full table
+/// preserves every prior start until that item's own completion arrives.
+#[derive(Debug, Default)]
+struct Starts {
+    open: BTreeMap<String, u64>,
+    refused: u64,
+}
+
+impl Starts {
+    fn record(&mut self, id: &str, seq: u64) {
+        if id.len() > 256 || self.open.contains_key(id) {
+            return;
+        }
+        if self.open.len() == 64 {
+            self.refused += 1;
+        } else {
+            self.open.insert(id.to_owned(), seq);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Normalizer {
+    starts: Option<Starts>,
     mode: Mode,
     /// Why this normaliser publishes only the unsupported diagnostic (its channel's authorization, docs/adr/ADR-043.md
     /// decision 5), `None` while it maps.
@@ -276,33 +298,63 @@ impl Normalizer {
         n.hold = hold && mode == Mode::CodexAppServer;
         n
     }
+    /// The reviewed family's mapping shared by admission and the offline suite.
+    pub(crate) fn for_family(
+        mode: Mode,
+        keys: Arc<keys::Table>,
+        family: &crate::compat::public::Family,
+        coalescing: bool,
+    ) -> Self {
+        let mut n = Self::reference_guarded(mode, keys, family.final_answer_hold.is_some());
+        n.coalescing = coalescing;
+        // Only this family proposes a handoff. C2b moves the opt-in to
+        // Family::reduced_output_reread with the projection revision.
+        if mode == Mode::CodexAppServer && family.id == "codex-app-server-v2" {
+            n.starts = Some(Starts::default());
+        }
+        n
+    }
+
+    pub(crate) fn rereads(&self) -> bool {
+        self.judges() && self.starts.is_some()
+    }
+
+    pub(crate) fn start_seq(&self, id: &str) -> Option<u64> {
+        self.starts.as_ref()?.open.get(id).copied()
+    }
+
+    pub(crate) fn starts_refused(&self) -> u64 {
+        self.starts.as_ref().map_or(0, |starts| starts.refused)
+    }
+
     /// A product normaliser of a channel's `authorization`: maps frames only while it is granted (its mode is the
     /// authorization's transport), each behind the guard of the granted family's reviewed keys; otherwise, or when
     /// those keys cannot be read, every frame is the aggregated unsupported diagnostic.
     pub fn admitted(authorization: &Authorization) -> Self {
+        Self::authorized(authorization, false)
+    }
+
+    fn authorized(authorization: &Authorization, coalescing: bool) -> Self {
         let mode = crate::compat::public::mode_of(authorization.transport());
         match authorization.granted() {
-            Some(grant) => match crate::compat::public::reviewed_keys(&grant.family_id) {
-                Ok(keys) => {
-                    let mut n = Self::with(mode, None, Some(keys));
-                    // CR-054: the granted family's final-answer hold (codex-app-server-v2).
-                    n.hold = mode == Mode::CodexAppServer
-                        && crate::compat::public::table().is_ok_and(|table| {
-                            table
-                                .family(&grant.family_id)
-                                .is_some_and(|f| f.final_answer_hold.is_some())
-                        });
-                    n
+            Some(grant) => {
+                match crate::compat::public::reviewed_keys(&grant.family_id).and_then(|keys| {
+                    let family = crate::compat::public::table()?
+                        .family(&grant.family_id)
+                        .ok_or_else(|| format!("this build has no family {}", grant.family_id))?;
+                    Ok(Self::for_family(mode, keys, family, coalescing))
+                }) {
+                    Ok(n) => n,
+                    Err(why) => Self::with(
+                        mode,
+                        Some(format!(
+                            "公开流 unsupported：族 {}；原因：{why}",
+                            grant.family_id
+                        )),
+                        None,
+                    ),
                 }
-                Err(why) => Self::with(
-                    mode,
-                    Some(format!(
-                        "公开流 unsupported：族 {}；原因：{why}",
-                        grant.family_id
-                    )),
-                    None,
-                ),
-            },
+            }
             None => Self::with(
                 mode,
                 Some(
@@ -316,14 +368,13 @@ impl Normalizer {
     }
     /// [`Normalizer::admitted`], coalescing streamed text (CR-028 §2.2).
     pub fn admitted_coalescing(authorization: &Authorization) -> Self {
-        let mut n = Self::admitted(authorization);
-        n.coalescing = true;
-        n
+        Self::authorized(authorization, true)
     }
     fn with(mode: Mode, unsupported: Option<String>, keys: Option<Arc<keys::Table>>) -> Self {
         Self {
             mode,
             unsupported,
+            starts: None,
             streams: BTreeMap::new(),
             pi_message: None,
             received: None,
@@ -999,6 +1050,13 @@ impl Normalizer {
             return Vec::new();
         }
         self.received = Some(offset);
+        // Even a completion rejected by reuse or the reviewed-key guard consumes the start.
+        if let Some(starts) = &mut self.starts
+            && frame["method"] == "item/completed"
+            && let Some(id) = frame["params"]["item"]["id"].as_str()
+        {
+            starts.open.remove(id);
+        }
         let native_key = match self.mode {
             Mode::Claude => frame["uuid"].as_str().map(str::to_owned),
             Mode::CodexAppServer => frame["params"]["item"]["id"]
@@ -1426,6 +1484,12 @@ impl Normalizer {
                         },
                         text.into(),
                     );
+                    if method == "item/started"
+                        && kind == "commandExecution"
+                        && let Some(starts) = &mut self.starts
+                    {
+                        starts.record(id, offset);
+                    }
                     p.name = Some("command".into());
                     p.stream = if done { "output" } else { "input" }.into();
                     p.complete = done && !unavailable;

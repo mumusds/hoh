@@ -19,7 +19,7 @@ use crate::adapter::{
     AdapterError, AttemptRef, Changed, Expect, Observer, Recorded, Replay, Replayed, Stop, Watch,
     finish, now, soft_move, step,
 };
-use crate::frame::{Frame, Skip};
+use crate::frame::{Frame, Skip, Uniq, unique_keys};
 use crate::known;
 use crate::process::{Config, Event, Grant, Process, Routing};
 use crate::public_stream::hold::Verdict;
@@ -214,6 +214,22 @@ struct SentSteer {
     acked: bool,
 }
 
+/// All starts of this turn count, even ones the public mapping rejected.
+struct Start {
+    seq: u64,
+    command: bool,
+    unique: bool,
+    repeated: bool,
+}
+
+struct Early {
+    method: String,
+    frame: Value,
+    line: Vec<u8>,
+    verdict: Option<Verdict>,
+    seq: Option<u64>,
+}
+
 /// Everything one App Server turn knows.
 struct State<'a> {
     /// The store in the direct mode; none in the runner's, which records what the turn saw (docs/adr/ADR-022.md
@@ -267,17 +283,18 @@ struct State<'a> {
     /// public stream normaliser's own (DC-S2BP-ONE-VERDICT), and a completion that comes without one is withheld; with
     /// no channel judging, the completion's display decision alone decides.
     judged: bool,
-    #[cfg(test)]
-    starts: HashMap<String, ()>,
-    #[cfg(test)]
+    starts: HashMap<String, Start>,
     starts_overflow: bool,
+    thread_unique: bool,
+    scope_unique: bool,
+    deadline_at: Option<Instant>,
     /// The agentMessage items whose withheld final text was diagnosed (one diagnostic per item).
     withheld: BTreeSet<String>,
     /// The prompt's own user message has been seen (it is matched before any steer).
     prompt_seen: bool,
     /// Turn-scoped notifications of this thread that came before this turn's id was known, with their bytes and the
     /// public stream's verdict on them.
-    early: Vec<(String, Value, Vec<u8>, Option<Verdict>)>,
+    early: Vec<Early>,
     /// The rate-limit windows codex reported during the turn.
     limits: RateLimits,
 }
@@ -547,7 +564,9 @@ impl State<'_> {
         &mut self,
         method: &str,
         frame: &Value,
+        line: &[u8],
         verdict: Option<Verdict>,
+        seq: Option<u64>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
         match method {
@@ -580,6 +599,13 @@ impl State<'_> {
                 if method == "item/started" && !is_text_item(kind) {
                     self.tool_started = true;
                 }
+                if let Some(id) = item["id"].as_str() {
+                    if method == "item/completed" {
+                        self.starts.remove(id);
+                    } else if let Some(seq) = seq {
+                        self.remember_start(id, kind, seq, line);
+                    }
+                }
                 let id = item["id"].as_str().unwrap_or_default().to_owned();
                 if method == "item/started"
                     && kind == "userMessage"
@@ -603,6 +629,8 @@ impl State<'_> {
             "turn/completed" => {
                 self.status = params["turn"]["status"].as_str().map(str::to_owned);
                 self.error = Some(params["turn"]["error"].clone()).filter(|e| !e.is_null());
+                self.starts.clear();
+                self.starts_overflow = false;
                 self.phase = Phase::Done;
                 self.close_gently();
             }
@@ -618,15 +646,22 @@ impl State<'_> {
         frame: &Value,
         line: &[u8],
         verdict: Option<Verdict>,
+        seq: Option<u64>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
         if let Some((thread, turn)) = scope_of(method, params) {
             let this_thread = self.thread_id.is_some() && thread == self.thread_id;
             if this_thread && self.turn_id.is_none() && self.phase < Phase::Done {
-                self.early
-                    .push((method.to_owned(), frame.clone(), line.to_vec(), verdict));
+                self.early.push(Early {
+                    method: method.to_owned(),
+                    frame: frame.clone(),
+                    line: line.to_vec(),
+                    verdict,
+                    seq,
+                });
             } else if this_thread && turn == self.turn_id {
-                self.on_turn_notification(method, frame, verdict).await?;
+                self.on_turn_notification(method, frame, line, verdict, seq)
+                    .await?;
             } else if method != "turn/started" {
                 self.diagnostic(
                     json!({"reason": "a notification of another thread or turn", "method": method,
@@ -709,6 +744,7 @@ impl State<'_> {
         process: Option<&Process>,
         held: &mut Vec<Steer>,
         frame: &Value,
+        line: &[u8],
     ) -> Result<(), PersistError> {
         use AttemptState::*;
         let Some(what) = frame["id"]
@@ -794,6 +830,7 @@ impl State<'_> {
                 }
                 None => {
                     let result = &frame["result"];
+                    self.thread_unique = unique_keys(line) == Uniq::Unique;
                     self.thread_result = Some(result.clone());
                     self.thread_id = result["thread"]["id"].as_str().map(str::to_owned);
                     self.model = result["model"].as_str().map(str::to_owned);
@@ -829,6 +866,7 @@ impl State<'_> {
                 }
                 None => {
                     self.turn_id = frame["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    self.scope_unique = self.thread_unique && unique_keys(line) == Uniq::Unique;
                     self.phase = Phase::Active;
                     self.event(
                         "turn",
@@ -837,8 +875,15 @@ impl State<'_> {
                     )
                     .await?;
                     // What came before this turn's id was known counts now, if it is this turn's.
-                    for (method, early, bytes, verdict) in std::mem::take(&mut self.early) {
-                        Box::pin(self.on_notification(&method, &early, &bytes, verdict)).await?;
+                    for early in std::mem::take(&mut self.early) {
+                        Box::pin(self.on_notification(
+                            &early.method,
+                            &early.frame,
+                            &early.line,
+                            early.verdict,
+                            early.seq,
+                        ))
+                        .await?;
                     }
                     for s in held.drain(..) {
                         if self.phase == Phase::Active {
@@ -954,10 +999,11 @@ impl<'a> State<'a> {
             sent: Vec::new(),
             seen_items: HashSet::new(),
             judged: normaliser_of(turn).is_some_and(|n| n.judges()),
-            #[cfg(test)]
             starts: HashMap::new(),
-            #[cfg(test)]
             starts_overflow: false,
+            thread_unique: false,
+            scope_unique: false,
+            deadline_at: None,
             withheld: BTreeSet::new(),
             prompt_seen: false,
             early: Vec::new(),
@@ -965,11 +1011,82 @@ impl<'a> State<'a> {
         }
     }
 
-    // Red interface: the baseline driver has no grant.
-    fn grant(&self, seq: u64, _line: &[u8], _frame: &Value) -> Grant {
-        Grant::Refused {
+    /// Answer before dispatching the line. The checks are ordered (BR-4.6).
+    fn grant(&self, seq: u64, line: &[u8], frame: &Value) -> Grant {
+        let refuse = |why| Grant::Refused { seq, why };
+        if !self.judged {
+            return refuse("not_judged");
+        }
+        if unique_keys(line) != Uniq::Unique {
+            return refuse("duplicate_member");
+        }
+        if frame["method"] != "item/completed" || frame.get("id").is_some() {
+            return refuse("not_a_completion");
+        }
+        let params = &frame["params"];
+        if self.thread_id.is_none()
+            || self.turn_id.is_none()
+            || self.thread_id.as_deref() != params["threadId"].as_str()
+            || self.turn_id.as_deref() != params["turnId"].as_str()
+        {
+            return refuse("not_this_turn");
+        }
+        let item = &params["item"];
+        let Some(id) = item["id"]
+            .as_str()
+            .filter(|_| item["type"] == "commandExecution")
+        else {
+            return refuse("not_a_command");
+        };
+        if self.phase != Phase::Active
+            || !self.conn.open()
+            || self.stopped
+            || self.interrupted
+            || self.cancelled
+            || self.too_large
+            || self.deadline
+            || self
+                .deadline_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            || self.degrade.is_some()
+        {
+            return refuse("turn_not_active");
+        }
+        if !self.scope_unique {
+            return refuse("scope_not_unique");
+        }
+        let Some(start) = self
+            .starts
+            .get(id)
+            .filter(|s| !self.starts_overflow && s.command && s.unique && !s.repeated)
+        else {
+            return refuse("no_unique_start");
+        };
+        Grant::Eligible {
             seq,
-            why: "not_judged",
+            id: id.to_owned(),
+            start_seq: start.seq,
+        }
+    }
+
+    fn remember_start(&mut self, id: &str, kind: &str, seq: u64, line: &[u8]) {
+        if id.len() > 256 {
+            return;
+        }
+        if let Some(start) = self.starts.get_mut(id) {
+            start.repeated = true;
+        } else if self.starts.len() == 64 {
+            self.starts_overflow = true;
+        } else {
+            self.starts.insert(
+                id.to_owned(),
+                Start {
+                    seq,
+                    command: kind == "commandExecution",
+                    unique: unique_keys(line) == Uniq::Unique,
+                    repeated: false,
+                },
+            );
         }
     }
 
@@ -995,8 +1112,11 @@ impl<'a> State<'a> {
         }
         match (frame["method"].as_str(), frame.get("id").cloned()) {
             (Some(method), Some(id)) => self.on_request(method, id, &frame, line).await,
-            (Some(method), None) => self.on_notification(method, &frame, line, verdict).await,
-            (None, _) => self.on_response(process, held, &frame).await,
+            (Some(method), None) => {
+                self.on_notification(method, &frame, line, verdict, routing.seq)
+                    .await
+            }
+            (None, _) => self.on_response(process, held, &frame, line).await,
         }
     }
 
@@ -1069,8 +1189,8 @@ impl<'a> State<'a> {
             let early = std::mem::take(&mut self.early);
             let started: Vec<Value> = early
                 .iter()
-                .filter(|(m, _, _, _)| m == "item/started")
-                .map(|(_, f, _, _)| f["params"]["item"].clone())
+                .filter(|e| e.method == "item/started")
+                .map(|e| e.frame["params"]["item"].clone())
                 .collect();
             if started
                 .iter()
@@ -1082,7 +1202,7 @@ impl<'a> State<'a> {
                 "unconfirmed-turn",
                 ProducedEventKind::AdapterDiagnostic,
                 json!({"reason": "notifications of this thread for a turn never confirmed",
-                       "methods": early.iter().map(|(m, _, _, _)| m.clone()).collect::<Vec<_>>(),
+                       "methods": early.iter().map(|e| e.method.clone()).collect::<Vec<_>>(),
                        "items_started": started.iter().map(|i| json!({"id": i["id"], "type": i["type"]})).collect::<Vec<_>>()}),
             )
             .await?;
@@ -1432,6 +1552,7 @@ pub(super) async fn drive(
     s.conn.request(Pending::Initialize, requests::initialize);
     let handshake_until = Instant::now() + turn.handshake_timeout;
     let deadline_at = turn.deadline.map(|d| Instant::now() + d);
+    s.deadline_at = deadline_at;
     let (mut steers_open, mut written) = (true, false);
     if s.cancelled {
         s.begin_stop(Some(process));
@@ -1597,6 +1718,7 @@ pub(super) fn replay_facts(
     s.conn.request(Pending::Initialize, requests::initialize);
     let mut held = Vec::new();
     let mut judge = Judge::of(turn);
+    let mut seq = 0;
     for step in crate::adapter::replay_steps(bytes) {
         match step {
             Replay::Cancel if !s.cancelled => {
@@ -1605,12 +1727,17 @@ pub(super) fn replay_facts(
             }
             Replay::Cancel => {}
             Replay::Frame(line) => {
+                let routing = Routing {
+                    seq: Some(seq),
+                    ask: None,
+                };
+                seq += 1;
                 match crate::adapter::at_once(s.on_line(
                     None,
                     &mut held,
                     &line,
                     judge.line(&line),
-                    Routing::default(),
+                    routing,
                 )) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => return ReplayFacts::failed(format!("REPLAY_INCOMPLETE: {e}")),

@@ -620,7 +620,7 @@ impl Process {
     }
 
     /// [`Process::next`] with the verdict of the turn's public stream normaliser on a frame it judges
-    /// (DC-S2BP-ONE-VERDICT): the stdout reader feeds every frame to the normaliser before it hands the frame on, so a
+    /// (DC-S2BP-ONE-VERDICT): only proposed command completions go to the driver first. A
     /// codex App Server agentMessage completion comes with what the stream decided of its item. A unit test's stand-in
     /// has no normaliser.
     pub async fn next_judged(&mut self) -> Option<Judged> {
@@ -943,10 +943,38 @@ pub(crate) fn normalise(
     Vec<hoh_core::public_output::PublicPart>,
     Option<crate::public_stream::hold::Verdict>,
 ) {
-    let mut parts = Vec::new();
-    let mut verdict;
-    if let Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } = frame {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+    normalise_parsed(
+        normalizer,
+        mode,
+        parse_frame(frame),
+        matches!(frame, Frame::Reduced { .. }),
+        offset,
+        settled,
+    )
+}
+
+fn parse_frame(frame: &Frame) -> Result<serde_json::Value, &'static str> {
+    match frame {
+        Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } => {
+            serde_json::from_slice(bytes).map_err(|_| "invalid_native_frame")
+        }
+        _ => Err("native_frame_incomplete_or_skipped"),
+    }
+}
+
+fn normalise_parsed(
+    normalizer: &mut crate::public_stream::Normalizer,
+    mode: crate::public_stream::Mode,
+    parsed: Result<serde_json::Value, &'static str>,
+    reduced: bool,
+    offset: u64,
+    settled: &mut bool,
+) -> (
+    Vec<hoh_core::public_output::PublicPart>,
+    Option<crate::public_stream::hold::Verdict>,
+) {
+    let (mut parts, mut verdict) = match parsed {
+        Ok(value) => {
             // Settlement belongs to the current native turn, not the lifetime of this stdout stream.
             let started = match mode {
                 crate::public_stream::Mode::Claude => {
@@ -964,26 +992,15 @@ pub(crate) fn normalise(
                 || value["type"] == "turn.completed"
                 || value["method"] == "turn/completed"
                 || value["type"] == "agent_settled";
-            (parts, verdict) = normalizer.judge_at(&value, offset, Instant::now());
-        } else {
-            parts.extend(normalizer.flush_text());
-            parts.push(crate::public_stream::gap(
-                mode,
-                offset,
-                "invalid_native_frame",
-            ));
-            verdict = normalizer.unread("invalid_native_frame");
+            normalizer.judge_at(&value, offset, Instant::now())
         }
-    } else {
-        parts.extend(normalizer.flush_text());
-        parts.push(crate::public_stream::gap(
-            mode,
-            offset,
-            "native_frame_incomplete_or_skipped",
-        ));
-        verdict = normalizer.unread("native_frame_incomplete_or_skipped");
-    }
-    if matches!(frame, Frame::Reduced { .. }) {
+        Err(why) => {
+            let mut parts = normalizer.flush_text();
+            parts.push(crate::public_stream::gap(mode, offset, why));
+            (parts, normalizer.unread(why))
+        }
+    };
+    if reduced {
         parts.extend(normalizer.flush_text());
         parts.push(crate::public_stream::gap(
             mode,
@@ -997,13 +1014,94 @@ pub(crate) fn normalise(
     (parts, verdict)
 }
 
+const VERDICT_WAIT: Duration = Duration::from_secs(30);
+
+/// Pipe provenance stays on the reader side as well as in the delivered frame.
+struct Candidate<'a> {
+    id: &'a str,
+    start_seq: u64,
+    member: crate::frame::Member,
+    frame_start: u64,
+}
+
+/// The reader proposes only typed reductions of a single, verified member.
+/// Thread and turn routing belong exclusively to the driver (BR-4.9).
+fn candidate<'a>(
+    normalizer: &crate::public_stream::Normalizer,
+    frame: &Frame,
+    value: &'a serde_json::Value,
+    seq: u64,
+) -> Option<Candidate<'a>> {
+    let Frame::Reduced {
+        provenance: Some(p),
+        ..
+    } = frame
+    else {
+        return None;
+    };
+    if !normalizer.rereads() || p.reductions != 1 || p.watched_keys != [1, 1, 1] {
+        return None;
+    }
+    let member = p.watched.as_ref()?;
+    let item = &value["params"]["item"];
+    let id = item["id"].as_str()?;
+    if value["method"] != "item/completed" || item["type"] != "commandExecution" || id.len() > 256 {
+        return None;
+    }
+    let start_seq = normalizer.start_seq(id).filter(|start| *start < seq)?;
+    let marker = &item["aggregatedOutput"];
+    if marker.as_object()?.len() != 4
+        || marker["truncated"] != true
+        || !marker["prefix"].is_string()
+        || marker["original_bytes"].as_u64() != Some(member.length)
+        || marker["sha256"] != crate::frame::hex(&member.sha256)
+    {
+        return None;
+    }
+    Some(Candidate {
+        id,
+        start_seq,
+        member: member.clone(),
+        frame_start: p.frame_start,
+    })
+}
+
+enum Answer {
+    Granted,
+    Refused,
+    Abandoned,
+}
+
+async fn wait_for_grant(
+    rx: tokio::sync::oneshot::Receiver<Grant>,
+    abandon: &mut watch::Receiver<bool>,
+    report: &mut StreamReport,
+    seq: u64,
+    candidate: &Candidate<'_>,
+) -> Answer {
+    tokio::select! {
+        biased;
+        _ = abandoned(abandon) => return Answer::Abandoned,
+        answer = rx => {
+            if let Ok(Grant::Eligible { seq: n, id, start_seq }) = answer
+                && n == seq && id == candidate.id && start_seq == candidate.start_seq
+            {
+                report.reread_granted += 1;
+                return Answer::Granted;
+            }
+        }
+        _ = tokio::time::sleep(VERDICT_WAIT) => report.reread_timeouts += 1,
+    }
+    report.reread_refused += 1;
+    Answer::Refused
+}
+
 async fn read_stdout<R: AsyncRead + Unpin>(
     mut reader: FrameReader<Tee<R>>,
     events: mpsc::Sender<Judged>,
     mut abandon: watch::Receiver<bool>,
     mut public: Option<crate::public_stream::Publisher>,
-    // Held for the read. Nothing in this slice consumes it (BR-2; C2a/C2b do).
-    _raw_copy: Option<Arc<dyn RawCopy + Send + Sync>>,
+    raw_copy: Option<Arc<dyn RawCopy + Send + Sync>>,
 ) -> StreamReport {
     let mut report = StreamReport::default();
     let mut refused = false;
@@ -1036,6 +1134,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
         }
     };
     let mut was_abandoned = false;
+    let mut abandoned_parts = Vec::new();
     loop {
         let flush_deadline = match (&public, normalizer.as_ref()) {
             (Some(_), Some(n)) => n.next_flush_deadline(),
@@ -1085,17 +1184,72 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                 }
                 // DC-S2BP-ONE-VERDICT: after close only a judging normaliser still needs frames for its verdict.
                 // Native delivery and receive/loss accounting continue for every mode (S2BP-R-654).
-                let mut verdict = None;
+                let seq = normalizer.as_ref().map(|_| receive_offset);
+                let mut pending = None;
                 if let (Some(normalizer), Some(mode)) = (normalizer.as_mut(), mode)
                     && (public.is_some() || normalizer.judges())
                 {
+                    let parsed = parse_frame(&frame);
+                    let reduced = matches!(frame, Frame::Reduced { .. });
+                    let proposal = match (&public, &raw_copy, &parsed) {
+                        (Some(_), Some(_), Ok(value)) => {
+                            candidate(normalizer, &frame, value, receive_offset)
+                        }
+                        _ => None,
+                    };
+                    if let Some(proposal) = proposal {
+                        let (ask, answer) = tokio::sync::oneshot::channel();
+                        let routing = Routing {
+                            seq,
+                            ask: Some(ask),
+                        };
+                        // Backpressure, as for every other event. Only the reply wait is bounded.
+                        if events
+                            .send((Event::Frame(frame), None, routing))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        match wait_for_grant(
+                            answer,
+                            &mut abandon,
+                            &mut report,
+                            receive_offset,
+                            &proposal,
+                        )
+                        .await
+                        {
+                            Answer::Granted => {
+                                // C2b consumes these with the copy handle. In C2a the public
+                                // mapping of the delivered marker stays the same in both cases.
+                                let _source = (proposal.frame_start, proposal.member);
+                            }
+                            Answer::Refused => {}
+                            Answer::Abandoned => was_abandoned = true,
+                        }
+                    } else {
+                        pending = Some((frame, None));
+                    }
                     #[cfg(test)]
                     {
                         report.normalized_frames += 1;
                     }
-                    let (parts, judged) =
-                        normalise(normalizer, mode, &frame, receive_offset, &mut settled);
-                    verdict = judged;
+                    let (parts, verdict) = normalise_parsed(
+                        normalizer,
+                        mode,
+                        parsed,
+                        reduced,
+                        receive_offset,
+                        &mut settled,
+                    );
+                    if let Some((_, slot)) = &mut pending {
+                        *slot = verdict;
+                    }
+                    if was_abandoned {
+                        abandoned_parts = parts;
+                        break;
+                    }
                     if let Some(sender) = &public {
                         match publish_batch(sender, parts, &mut abandon).await {
                             PublishState::Abandoned => {
@@ -1111,15 +1265,18 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                             }
                         }
                     }
+                } else {
+                    pending = Some((frame, None));
                 }
-                if normalizer.is_some() {
+                if seq.is_some() {
                     receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
-                if events
-                    .send((Event::Frame(frame), verdict, Routing::default()))
-                    .await
-                    .is_err()
+                if let Some((frame, verdict)) = pending
+                    && events
+                        .send((Event::Frame(frame), verdict, Routing { seq, ask: None }))
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -1146,7 +1303,8 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     if was_abandoned && let (Some(sender), Some(normalizer)) = (&public, normalizer.as_mut()) {
         // Abandoned: nothing may wait, but pending and held text (redacted per DC-M4T09b) and the unfinished gap are
         // still offered to the queue; what does not fit is counted lost for the process-end gap (M4T09R-305).
-        let mut parts = normalizer.flush();
+        let mut parts = abandoned_parts;
+        parts.extend(normalizer.flush());
         parts.push(crate::public_stream::gap(
             sender.mode,
             receive_offset,
@@ -1171,6 +1329,10 @@ async fn read_stdout<R: AsyncRead + Unpin>(
         if !started {
             crate::public_stream::try_publish(sender, vec![gap]);
         }
+    }
+    if let Some(n) = normalizer {
+        report.reread_starts_refused = n.starts_refused();
+        report.reread_refused += report.reread_starts_refused;
     }
     report.bytes = reader.bytes_read();
     report.max_buffered = reader.max_buffered();
