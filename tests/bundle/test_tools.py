@@ -2781,6 +2781,16 @@ def _proc_state(stat):
         return None
     return data.rsplit(b')',1)[1].split()[0]
 
+def _wait_proc_gone_or_zombie(stat, deadline):
+    # RED (LOW23-R-102): the old exists()-then-read loop. A reap between the two raises ProcessLookupError.
+    while stat.exists() and time.monotonic()<deadline:
+        if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':
+            return b'Z'
+        time.sleep(.02)
+    if stat.exists():
+        return stat.read_bytes().rsplit(b')',1)[1].split()[0]
+    return None
+
 class ProcessLifecycle(unittest.TestCase):
     def test_stdout_stderr_backpressure(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2809,7 +2819,10 @@ class ProcessLifecycle(unittest.TestCase):
     def test_flake58_exists_then_read_races_the_reap(self):
         # FLAKE-58: one read. ProcessLookupError (ESRCH) and FileNotFoundError (ENOENT) are gone, which the old
         # exists()==False path already passed. A state other than Z is still 'grandchild still running'.
+        # The live test waits with the same helper (LOW23-R-102): restoring exists() there fails this test.
+        import inspect
         class Gone:
+            def exists(self):return True
             def read_bytes(self):raise ProcessLookupError(3,'No such process')
         class Missing:
             def read_bytes(self):raise FileNotFoundError(2,'No such file or directory')
@@ -2821,10 +2834,14 @@ class ProcessLifecycle(unittest.TestCase):
         self.assertIsNone(_proc_state(Missing()))
         self.assertEqual(_proc_state(Running()),b'R')
         with self.assertRaises(PermissionError):_proc_state(Denied())
-        state=_proc_state(Running())
+        self.assertIsNone(_wait_proc_gone_or_zombie(Gone(),time.monotonic()+0.5))
+        state=_wait_proc_gone_or_zombie(Running(),time.monotonic())
         with self.assertRaises(AssertionError) as c:
             if state is not None:self.assertEqual(state,b'Z','grandchild still running')
         self.assertIn('grandchild still running',str(c.exception))
+        src=inspect.getsource(self.test_termination_kills_stubborn_grandchild)
+        self.assertIn('_wait_proc_gone_or_zombie(',src)
+        self.assertNotIn('stat.exists()',src)
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
