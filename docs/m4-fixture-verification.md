@@ -251,7 +251,10 @@ iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run
 202；PauseRun 与 CancelRun 各恰好是 202，或一次 409 STALE_REVISION 之后以重新读到的 revision 得到 202（`s1_control.rs` 的
 `pause_202` 与 `cancel_202` 接受的正是这两种序列，与 release 探针的裁定 G2 同一规则；T10S1-R-403），Pause 与 Cancel 已持久化，
 没有 Attempt、session、lease 或 task；窗口内 host 的进程按上文「子进程」规则 2–5 判定（该项目是 git 工作树，每条记录对应
-五个读），轮询线程在 StartRun 之前开始、在 host 退出后结束，每次读之间的等待与单次 HTTP 都受门禁自己的上限约束；门禁另要求
+五个读），轮询线程在 StartRun 之前开始、在 host 退出后结束，每次读之间的等待与单次 HTTP 都受门禁自己的上限约束；
+对轮询读到的残缺或 exec 撕裂命令行，`selected_argv` 按 DC-T10S1-EXECTEAR amendment 2（D2''）判定：同一 pid 有 trace2
+start argv `T`（按 sid 末段 `-P<十六进制>` 匹配）且全部非空读都与 `T` 一致（字节前缀或与 host 自身命令行的 exec 撕裂）时
+选 `T`（有不一致读则 `None`）；无 `T` 时保持 D2'(b)（单次残缺读维持残缺，由 `workspace_git_read` 拒绝）。门禁另要求
 轮询本身在窗口内看到过至少一个被跟踪的 git pid（`children_saw_a_traced_git`，不要求全部：活在一次轮询间隔之内的 git 看不到，
 规则 6），只靠 trace2 而看不到 host 子进程的轮询不能通过。`m4_backfill_release_service_path`（组件）的 normal fixture 由 fixture host
 的生产命令路径加入一个 Run（无规格，BLOCKED 后取消），service.py 在 normal 克隆上运行同一个 `Probe`，只核对与重建窗口长短
