@@ -1249,3 +1249,247 @@ fn t10s2b_r6_known_answers_of_the_json_page_counter() -> R {
     }
     Ok(())
 }
+
+// ---- fix 1 (Amendment 3 C2): the replay compares the raw journal it produced ---------------------------------------
+
+/// The live journal's lines as JSON values (the file read whole, split on `\n`).
+fn live_lines(log: &Path) -> R<Vec<Value>> {
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
+fn write_lines(log: &Path, lines: &[Value]) -> R {
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(log, text)?;
+    Ok(())
+}
+
+/// The replay's verdict as text: its validity, the journal comparison's problems (C2) and the other problems.
+fn verdict_text(rep: &Value) -> String {
+    rep["verdict"].to_string()
+}
+
+/// One connection whose GET gets `wire` from the host; the client reads `read` bytes of it; the host side is closed
+/// when `close` (else the relay stays open until the proxy's stop).
+fn one_exchange(host: &Host, wire: &[u8], read: usize, close: bool) -> R {
+    let (mut client, mut server) = host.pair()?;
+    let get = head("GET", "/v1/runs/r1/descriptors", "", b"");
+    client.write_all(&get)?;
+    take(&mut server, get.len())?;
+    server.write_all(wire)?;
+    assert_eq!(take(&mut client, read)?, &wire[..read]);
+    if close {
+        drop(client);
+        assert!(wait_hup(&server, 10), "the relay did not end");
+        drop(server);
+    } else {
+        std::mem::forget((client, server));
+    }
+    Ok(())
+}
+
+/// A capture of one ended 3-byte response (Content-Length 3): (cap, log).
+fn ended_capture(host: &Host) -> R<(PathBuf, PathBuf)> {
+    let proxy = Proxy::start(host, &[])?;
+    let wire = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n[1]";
+    one_exchange(host, wire, wire.len(), true)?;
+    let (status, cap, log) = proxy.stop()?;
+    assert!(status.success(), "the proxy's exit: {status}");
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(code, 0, "{}", verdict_text(&rep));
+    Ok((cap, log))
+}
+
+fn index_of(lines: &[Value], kind: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} line"))
+}
+
+/// R-1200 (Codex's ended_extra_body, probe2.jsonl): a `body` line no relay call wrote (offset 300000 after the
+/// response's real 3 bytes, every later seq, `of` and the calls' `j` moved on by one) is a line outside every relay
+/// whose kind is no lifecycle kind: `foreign_line`, never copied into the published journal.
+#[test]
+fn t10s2b_r6_fix1_r1200_an_extra_body_after_an_ended_response_is_foreign() -> R {
+    let host = Host::start(TOKEN)?;
+    let (cap, log) = ended_capture(&host)?;
+    let mut lines = live_lines(&log)?;
+    let at = index_of(&lines, "body_end");
+    let resp = lines[at]["of"].clone();
+    for l in &mut lines[at..] {
+        l["seq"] = json!(int(&l["seq"]) + 1);
+        if l["of"]
+            .as_i64()
+            .is_some_and(|of| of >= i64::try_from(at).unwrap())
+        {
+            l["of"] = json!(int(&l["of"]) + 1);
+        }
+    }
+    let extra = json!({"seq": at, "mono_ns": lines[at]["mono_ns"], "kind": "body", "of": resp, "offset": 300000});
+    lines.insert(at, extra);
+    write_lines(&log, &lines)?;
+    let mut recs = records(&cap)?;
+    for r in &mut recs {
+        if r["k"] == "line" && r["j"].as_u64().is_some_and(|j| j >= at as u64) {
+            r["j"] = json!(int(&r["j"]) + 1);
+        }
+        if r["k"] == "end" {
+            r["lines"] = json!(int(&r["lines"]) + 1);
+        }
+    }
+    write_records(&cap, &recs)?;
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(rep["verdict"]["valid"], false, "{}", verdict_text(&rep));
+    assert_ne!(code, 0);
+    let problems = rep["verdict"]["journal_problems"].to_string();
+    assert!(
+        problems.contains(&format!("foreign_line: seq {at} ")),
+        "{}",
+        verdict_text(&rep)
+    );
+    let offsets: Vec<&Value> = lines_of(&rep["journal"], "body")
+        .iter()
+        .map(|l| &l["offset"])
+        .collect();
+    assert!(
+        !offsets.contains(&&json!(300000)),
+        "an unverified line was published"
+    );
+    Ok(())
+}
+
+/// R-1200 (Codex's partial_extra_body): a partial response (3 of its 40 bytes) at the stop; only the live journal
+/// changes: the main thread's `stop` line becomes a `body` of the open response (offset 300000) at the same seq and
+/// stamp, a `stop` line is placed after `relay_end`. The lifecycle slot's kind is not its record's: `foreign_line`.
+#[test]
+fn t10s2b_r6_fix1_r1200_a_body_in_the_stop_slot_of_a_partial_response_is_foreign() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let wire =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n[1,";
+    one_exchange(&host, wire, wire.len(), false)?;
+    let (status, cap, log) = proxy.stop()?;
+    assert!(status.success(), "the proxy's exit: {status}");
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(code, 0, "{}", verdict_text(&rep));
+    let mut lines = live_lines(&log)?;
+    let stop = index_of(&lines, "stop");
+    let resp = lines[index_of(&lines, "response")]["seq"].clone();
+    lines[stop] = json!({"seq": stop, "mono_ns": lines[stop]["mono_ns"], "kind": "body", "of": resp,
+                         "offset": 300000});
+    let end = index_of(&lines, "relay_end");
+    for l in &mut lines[end + 1..] {
+        l["seq"] = json!(int(&l["seq"]) + 1);
+    }
+    lines.insert(
+        end + 1,
+        json!({"seq": end + 1, "mono_ns": lines[end]["mono_ns"], "kind": "stop"}),
+    );
+    write_lines(&log, &lines)?;
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(rep["verdict"]["valid"], false, "{}", verdict_text(&rep));
+    assert_ne!(code, 0);
+    assert!(
+        rep["verdict"]["journal_problems"]
+            .to_string()
+            .contains(&format!("foreign_line: seq {stop} ")),
+        "{}",
+        verdict_text(&rep)
+    );
+    Ok(())
+}
+
+/// R-1201 (Codex's duplicate_body, swapped_lines, crlf on model.jsonl): the live journal is compared as raw bytes:
+/// a second line with a body's seq (offset + 1000) before it and a body swapped with its body_end are `journal_seq`
+/// (the seq checked in physical order before any table); CRLF line ends and a missing final newline are
+/// `journal_framing`.
+#[test]
+fn t10s2b_r6_fix1_r1201_duplicate_swapped_and_crlf_journals_are_refused() -> R {
+    let host = Host::start(TOKEN)?;
+    let (cap, log) = ended_capture(&host)?;
+    let lines = live_lines(&log)?;
+    let text = std::fs::read_to_string(&log)?;
+    let body = index_of(&lines, "body");
+    let body_end = index_of(&lines, "body_end");
+    let mut duplicate = lines.clone();
+    let mut lie = lines[body].clone();
+    lie["offset"] = json!(int(&lie["offset"]) + 1000);
+    duplicate.insert(body, lie);
+    let mut swapped = lines.clone();
+    swapped.swap(body, body_end);
+    let encode = |ls: &[Value]| ls.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("duplicate_body", encode(&duplicate), "journal_seq"),
+        ("swapped_lines", encode(&swapped), "journal_seq"),
+        ("crlf", text.replace('\n', "\r\n"), "journal_framing"),
+        (
+            "no final newline",
+            text.trim_end_matches('\n').to_owned(),
+            "journal_framing",
+        ),
+    ];
+    for (name, mutated, kind) in cases {
+        let dir = host.project().join(format!("j-{}", name.replace(' ', "-")));
+        copy_dir(&cap, &dir)?;
+        std::fs::write(dir.join("proxy.jsonl"), mutated)?;
+        let (code, rep) = replay(&dir, &dir.join("proxy.jsonl"))?;
+        assert_eq!(
+            rep["verdict"]["valid"],
+            false,
+            "{name}: {}",
+            verdict_text(&rep)
+        );
+        assert_ne!(code, 0, "{name}");
+        assert!(
+            rep["verdict"]["journal_problems"]
+                .to_string()
+                .contains(kind),
+            "{name}: expected {kind}: {}",
+            verdict_text(&rep)
+        );
+    }
+    Ok(())
+}
+
+/// C2.3: a live relay line the replay does not write is `unreplayed_line` (a client write's recorded length moved
+/// by one: the replay diverges there, the live lines after it are not replayed); a replay line the live journal
+/// lacks is `missing_line` (the live journal cut after the request's head).
+#[test]
+fn t10s2b_r6_fix1_c2_unreplayed_and_missing_lines_are_named() -> R {
+    let host = Host::start(TOKEN)?;
+    let (cap, log) = ended_capture(&host)?;
+    let lines = live_lines(&log)?;
+    let dir = host.project().join("unreplayed");
+    copy_dir(&cap, &dir)?;
+    let mut recs = records(&dir)?;
+    let w = recs
+        .iter()
+        .position(|r| r["k"] == "write" && r["s"] == "c")
+        .ok_or("no client write")?;
+    recs[w]["len"] = json!(int(&recs[w]["len"]) + 1);
+    write_records(&dir, &recs)?;
+    let (_, rep) = replay(&dir, &dir.join("proxy.jsonl"))?;
+    assert!(
+        rep["verdict"]["journal_problems"]
+            .to_string()
+            .contains("unreplayed_line"),
+        "{}",
+        verdict_text(&rep)
+    );
+    let dir = host.project().join("missing");
+    copy_dir(&cap, &dir)?;
+    let cut = index_of(&lines, "request_head") + 1;
+    write_lines(&dir.join("proxy.jsonl"), &lines[..cut])?;
+    let (_, rep) = replay(&dir, &dir.join("proxy.jsonl"))?;
+    assert!(
+        rep["verdict"]["journal_problems"]
+            .to_string()
+            .contains(&format!("missing_line: seq {cut} ")),
+        "{}",
+        verdict_text(&rep)
+    );
+    Ok(())
+}

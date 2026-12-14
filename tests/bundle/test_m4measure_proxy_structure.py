@@ -338,6 +338,21 @@ class T10S2BR6Structure(unittest.TestCase):
                 hits = env_hits(mutated)
                 self.assertTrue(any(word in h for h in hits), hits)
 
+    def test_s2b_r6_fix1_the_main_thread_kinds_are_the_closed_list(self):
+        # Amendment 3 C2.3: the replay's closed list of the proxy main thread's journal kinds (proxy_replay.rs
+        # MAIN_KINDS) names each kind proxy.rs's `run` writes, at the line that writes it.
+        replay = (DIR / 'proxy_replay.rs').read_text(encoding='utf-8')
+        table = re.findall(r'\("([a-z_]+)", "proxy\.rs:(\d+)"\)', replay)
+        proxy = Source(PROXY)
+        run = next(f for f in proxy.fns if f[4] == 'run' and not f[2])
+        written = []
+        for m in re.finditer(r'(?:store\.line\(\s*None,\s*|append_line\(\s*&store,\s*&journal,\s*)"([a-z_]+)"',
+                             proxy.text):
+            if run[0] < m.start() <= run[1]:
+                written.append((m.group(1), str(proxy.line_of(m.start()))))
+        self.assertTrue(written)
+        self.assertEqual(sorted(table), sorted(written))
+
     def test_s2b_r6_the_proxys_journal_has_one_writer(self):
         # r6's form of r5's "each journal has one writer" (tui_machines' proxy assertion, gone with the table): a
         # journal line's text is made only by journal_line, called by the store's line (live, in memory), append_line
