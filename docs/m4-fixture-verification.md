@@ -603,45 +603,84 @@ Ratatui 新尺寸帧在光标移回编辑行之前的每个前缀都不通过）
 的代理日志）。计划只用可打印 ASCII（R-113：宽字形与组合序列的判定不在本驱动的可靠范围内，不改 vt100）；编辑行只显示光标所在行，
 所以多行草稿的输入只在回到单行时确认（Ctrl+J 必须紧跟 Backspace）。
 
-**r5 阶段 A：生产者的状态机（DC-T10S2B-OBS r5 M1/M2，先评审规格再实现）。** `tui_machines.py` 把两个生产者写日志的状态机写成
-数据：代理一侧是 `proxy` 进程、每个 `accept` 一个 `connection` 及其三个正交区域（`upload`、`download`、`client`）、每个请求行一个
-`request`、每个响应头一个 `response`；驱动一侧是 `run`、`attach`、每个阶段一个 `phase`（第一个阶段由 `release` 之后的
-`phase` 行打开为 `open`，后续阶段打开为 `awaiting_resize`）、每个输入一个 `input`，以及 S3-A 预留的 `detach` 与 `lock`。每一行是
-一个（机器，状态，种类）的允许转移：命名守卫全部成立才走，下一状态（“拒绝”即生产者能写这一行、证据却因此无效），命名效果，它
-打开的实例，以及在 `dcc327ed` 上写这一种类的生产者代码（写入点）和把它带到该状态的调用处（经由）。同一（机器，状态，种类）的
-几行以第一个守卫（选择子）区分。没有行的（状态，种类）默认拒绝；到生产者的终止行 `exit` 时，每个实例必须处在其机器允许的终止
-状态且终止守卫成立。守卫与效果在本阶段只是带一句契约的桩（调用即 `NotImplementedError`）；阶段 B 的通用解释器绑定它们，替换
-`_Proxy` 与 `_Driver` 的接受代码。跨日志守卫读代理日志的派生输出，所以代理的机器先走。模块不导入 `tui_path`、不做 I/O；下面
-的表由 `markdown()` 生成，`tests/bundle/test_m4measure_tui_machines.py` 比较两者，并检查每行的机器、状态、种类、守卫、效果都已
-声明，每个语法种类都有路由和行，每台机器有终止状态，每个引用指向写该种类的那一行，写入点就是生产者全部的写日志调用。
+**r5 阶段 A（修订 2）：生产者的状态机（DC-T10S2B-OBS r5 M1/M2，设计第 1 轮 R-700..R-717，先评审规格再实现）。**
+`tui_machines.py` 把两个生产者写日志的状态机写成数据：代理一侧是 `proxy` 进程、每个 `accept` 一个 `connection` 及其三个正交区域
+（`upload`、`download`、`client`）、每个请求行一个 `request`、每个响应头一个 `response`；驱动一侧是 `run`、`attach`、每个阶段一个
+`phase`（第一个阶段由 `release` 之后的 `phase` 行打开为 `open`，后续阶段打开为 `awaiting_resize`）、每个输入一个 `input`。S3-A 的
+`enter`、`restore`、`lock_held`、`lock_free` 保留语法名与路由、没有任何行（Q9，“拒绝的种类”表），修订 1 的 `detach` 与 `lock` 两台
+机器删除。每一行是一个（机器，状态，种类）的允许转移：命名守卫全部成立才走，下一状态（“拒绝”即生产者能写这一行、证据却因此
+无效），命名效果，它打开的实例，以及在 `dcc327ed` 上写这一种类的生产者代码（写入点；合并的拒绝行同时列出其余写入点）和把它带到
+该状态的调用处（经由）。同一（机器，状态，种类）的几行以第一个守卫（选择子）区分。没有行的（状态，种类）默认拒绝；到生产者的
+终止行 `exit` 时，每个实例必须处在其机器允许的终止状态且终止守卫成立。守卫与效果在本阶段只是带一句契约的桩（调用即
+`NotImplementedError`）；阶段 B 的通用解释器按契约实现它们，替换 `_Proxy` 与 `_Driver` 的接受代码。跨日志守卫读代理日志的派生输出，
+所以代理的机器先走。模块不导入 `tui_path`、不做 I/O；下面的表由 `markdown()` 生成，`tests/bundle/test_m4measure_tui_machines.py`
+比较两者，并检查每行的机器、状态、种类、守卫、效果都已声明，每个语法种类都有路由和行（拒绝的种类有路由、无行、无写入点），
+每台机器有终止状态，每个引用指向写该种类的那一行，写入点就是生产者全部的写日志调用，每个新字段只声明一次、被某个守卫读到、
+并出现在其种类每个写入点的生产者改动里，每个物理上限引用决定它的代码。
 
-M1 的规则在表里的位置：
+修订 2 对设计第 1 轮各项的处理（括号内为表中的守卫与新字段）：
 
-- 字节归属与队头（R-601）：`client_read` 推进读偏移（`read_advances`），`host_write` 不超过已读（`write_within_read`）；请求行
-  的字节已读入（`request_bytes_read`），`request_head` 在上传结束之前（`head_before_upload_end`）；只有队头且头已解析的请求能收
-  响应头，下一个最终响应头等前一个正文结束（`head_of_line`）；提前的响应（上传结束前）仍然允许。
-- 正文接收（R-600）：`response` 只在 `open` 接收 `body`、`event`、`body_end`；客户端完全关闭（`client_open`）、主机 EOF 已交付
-  给客户端（`download_open`）或正文完成（`ended`）即关闭；204、304 或 HEAD 的响应进入 `bodiless`，只接受紧跟其头、不带
-  JSON 事实的 `body_end`（`follows_its_head`、`no_json_facts`）；items 与 watermark 只来自承载它们的正文字节
-  （`json_facts_from_body`）；事件跟在承载它的正文之后、在正文之内（`event_follows_body`、`event_within_body`）。
-- 阶段与义务（R-603）：后续阶段的第一个输入必须是 resize（`key_is_resize`），其帧在下一个输入之前完成（resize 输入的
-  `outcome` 或 `timeout` 之后，链检查才允许下一个输入）；输入的 settle 与 check 是它自己的义务（`input` 的 `late`、`timed_out`
-  → `settled` → `checked`，`follows_own_settle`），在下一个输入、阶段或退出之前履行（`follows_chain_check`、
-  `no_chain_check_due`、`inputs_resolved`、`phase_close_checked`）；安静按 `plan.settle_ns` 与驱动的 5 s 上限在 `mono_ns` 上
-  检查（`quiet_for_settle_ns`、`settle_ns_within_cap`）。
-- 运行窗口（R-604）：`hangup` 只跟在最后一个阶段的关闭检查之后（`follows_phase_close`），之后没有 `out`、`frame` 或 `input`
-  （`run:hung_up` 没有 `out` 行，帧的行要求 `run_attached`，已关闭的阶段没有 `input` 行）；结束顺序为 hangup、TUI 回收、代理停止并回收、`exit`（`follows_hangup`、`follows_tui_exit`、
-  `proxy_stopped_after_tui_exit`、`proxy_log_within_run`）；退出行恰有退出码或信号之一（`exit_xor_signal`）；Enter 属于当前
-  阶段（`enter_of_current_phase`）；代理的 `begin` 不晚于驱动读到 proxy-ready（`proxy_begun_before`，同一 CLOCK_MONOTONIC 与
-  boot id：`same_clock_as_proxy`）。
-- 命中帧（R-602）：输入的命中行（`input:awaiting` + `outcome`）的守卫 `hit_predicate_holds` 在命中帧记录的事实上求值该输入的
-  谓词（ShowCup、编辑行、光标；resize 为目标尺寸的帧）；每个帧的光标行不超过 rows-1、列不超过 cols-1（hide 结束时不超过 cols，`cursor_within_size`），尺寸是
-  其阶段的尺寸（`frame_size_is_phase_size`）。
+- 读与解析同步（R-700）：一次读的字节在它的 `client_read` 行之后立即解析，连接的上一行是 `client_read` 或解析行（`in_feed`）；
+  请求行、头与命令正文各由补全它的那次读写出（`request_line_completed_by_read`、`head_completed_by_read`、
+  `command_completed_by_read`：`R_prev < at + 长度 <= R`，新字段 `request.line_bytes`、`request_head.head_bytes`）；下一请求行之前
+  上一请求的头与命令已解析（`previous_request_complete`）。
+- 物理上限（R-701，“上限”表）：一次客户端读不超过 READ_BUF，只在待写少于 PENDING_MAX 时读（`read_within_buffer`、
+  `read_with_room`），一次 body 增量不超过 WRITE_MAX（`body_increment_within_write`；代理改为每次写客户端至多 WRITE_MAX 字节，
+  proxy.rs:1073 的行为改动），一块终端输出不超过 CHUNK_MAX，一块的帧数受 CSI_MIN 限制（`chunk_within_buffer`、
+  `frames_within_chunk`）；请求行、头、命令、事件与 JSON 事实按最短编码核对（`request_line_minimal`、`head_minimal`、
+  `command_minimal`、`event_minimal`、`event_json`，`json_facts_from_body` 把 items 与 watermark 合在一个最短对象里、按
+  `min(offset, KEEP_BODY)` 核对）。
+- 临时响应（R-702）：100..199（101 除外）的头被代理跳过、从不记录（`final_status`）。
+- 无体与 JSON 事实（R-703）：见上；无体响应的 `body_end` 紧跟其头且不带事实（`follows_its_head`、`no_json_facts`）。
+- SSE（R-704）：事件记录它在解码正文中的起止偏移和之前跳过的注释、空行字节（`event.start`、`end`、`skipped`），由其 body 增量
+  补全（`event_completed_by_increment`），与上一事件连续（`event_contiguous`），id 是规范十进制且递增（`event_id_advances`）；
+  正文结束与中断时的尾段（`body_end.tail`、`relay_end.tail`，`sse_tail_closes`、`cut_tail_closes`）使删去首个或末个事件都可见。
+- 中继结束（R-705）：`relay_end` 记录原因与仍排队的交换数（`relay_end.cause`、`pending`；`relay_end_cause_consistent`、
+  `pending_matches`）；客户端 EOF 之后把上传排空的那一轮必须写 `host_shut`（`no_shut_due`、`shut_obligation_met`）；两个方向都
+  关闭之后没有 `client_close`（`close_via_consistent`，`client_close.via` 区分 hangup、read_error、write_error）。
+- 关闭与上传（R-706）：HUP 关闭不等于客户端离开（离开是 HUP 加上传 EOF，或读写错误：`client_not_gone`）；HUP 之后读到的缓冲
+  请求、主机 FIN 之后的上传、主机 EOF 时结束的 close 分帧正文、命令正文读完之前的早到响应都接受（`end_as_framed`、
+  `close_end_adjacent`）；响应头记录实际分帧与长度（`response.framing`、`length`，`framing_consistent`），完整的 length 正文一定有
+  `body_end`（`open_only_if_unfinished`）。
+- S3-A 种类（R-707）：见上。
+- 草稿重放（R-708）：按草稿重放核对 expected 与 single_line（`input_replays_draft`），按键改变编辑行（`key_changes_line`）、编辑行
+  放得下（`line_fits_editor`）、Ctrl+J 后紧跟 Backspace（`ctrl_j_then_backspace`、`no_ctrl_j_open`），非末阶段以空草稿结束
+  （`draft_is_empty`）。
+- 首次命中（R-709）：outcome 只指向等待中第一个满足谓词的帧（`is_first_hit`），有命中就没有 timeout（`no_hit_seen`），命中之后
+  与截止之后都不再接收块（`no_hit_pending`、`wait_not_expired`）；seen、late、premature 由块的读时刻、帧的时刻与上界决定，删除
+  `outcome.status`。
+- 链检查（R-710）：check 的 `ok` 等于当前期望的谓词在最后一帧上的值（`check_agrees_with_last_frame`），按键的谓词在按键之前不
+  成立（`predicate_not_on_screen`）。
+- 整屏与翻页（R-711）：帧记录行数、清屏计数、首末行令牌与翻页谓词的目标行文本（`frame.rows`、`clears`、`top_ok`、`status_ok`、
+  `target`；`target_within_rows`），resize 记录按键之前的清屏基准（`input.after_clear`，`resize_baseline`），翻页键记录按键时的行文本
+  （`input.pre_text`）。
+- 身份与次序（R-712）：代理的 `begin` 在驱动的 `plan` 与 `proxy` 行之间（`proxy_begun_before`），驱动、TUI 子进程与代理的 pid 两两
+  不同（`pids_distinct`）。
+- 输出块与安静（R-713）：读时刻非递减（`reads_in_order`）；settle 记录自己的开始（`settle.start_ns`，`settle_start_in_place`），
+  安静窗口与 5 s 上限都按开始与最后一次进料核对（`quiet_after_last_feed`、`quiet_within_cap`）。
+- 收尾（R-714）：`hangup` 关闭了 master（`master_closed`），TUI 未被强杀（`not_killed`），信号有效（`signal_valid`）；正常挂断时
+  TUI 的 exit=129 接受。
+- 尺寸与计划（R-715）：尺寸不小于 80x12（`size_at_least_minimum`），只排除相邻的相同尺寸（`size_differs_from_previous`，A→B→A
+  接受），bound 与 settle 是整毫秒、首屏上限是整秒（`plan_in_whole_units`，新字段 `plan.first_screen_ns`，`visible_within_first_screen_bound`），
+  unit 以 `.scope` 结尾（`unit_is_scope`）。
 
-符合性：proxy.rs 有 30 个写入点，tui.rs 有 22 个（screen.rs 不写日志，只计算 tui.rs:1089 记录的帧事实）。每个写入点可能处在的
-（机器，状态）都有一行，或在“无行”表里说明（只在 `connect_failed` 或驱动的 `stop` 之后才到达，那时证据已在更早的 seq 被拒绝）；
-没有写入点的行只有 S3-A 预留的 `enter`、`restore`、`lock_held`、`lock_free` 四行。生产者能写出、却被某个守卫拒绝的序列列在
-“拒绝的守卫”表里，各附理由。
+新字段与生产者改动：“新字段”表列出阶段 B 给 11 个种类新增的 21 个字段（以及删除的 `outcome.status`），“生产者改动”表列出每个
+写入点（file:line）要加的字段和一处行为改动。阶段 A 不改生产者，阶段 B 实现它们；同一清单在
+`.hoh-dev/self-tests/m4t10/s2b-r5a2/producer-changes.md`。
+
+符合性（R-716）：proxy.rs 有 30 个写入点，tui.rs 有 22 个（screen.rs 不写日志，只计算 tui.rs:1089 记录的帧事实）。写入点可能
+处在的 78 个（机器，状态）中 71 个有行，7 个在“无行”表里说明（只在 `connect_failed` 或驱动的 `stop` 之后才到达，那时证据已在
+更早的 seq 被拒绝；包括 tui.rs:765 在没有代理和 TUI 时从 `hung_up` 直接退出的失败路径），没有 MISSING，也没有引用未声明写入点
+的行；proxy.rs:664 的空命令只进入 `invalid`。生产者能写出、却被表拒绝的序列列在“生产者能写、表拒绝”表里，各附理由。修订 1 的
+`follows_begin`、`follows_release`、`follows_its_phase` 删除：所在状态里没有别的行，插入的任何行都先被别的守卫或缺行拒绝，它们
+不能单独拒绝任何轨迹。
+
+桌面检查（R-717，隔离）：`.hoh-dev/self-tests/m4t10/s2b-r5a2/walker.py` 只导入本表，按名字和一句契约实现每个守卫；修复 4 的真实
+日志按阶段 B 的字段加注（取与生产者一致的最宽松值，标为 ANNOTATED）。209 个用例：设计第 1 轮与 r5 的每个反例
+（R-600..R-609、R-700..R-717）、每个未被它们覆盖的守卫各一个负例（M7）、真实日志 dr1–dr5 与 ctrlj（dr4 与 ctrlj 是失败的检查，
+作为负例）、17 份代理日志和生产者可写的正例。每个负例在声明的 seq 被指名的守卫或缺行拒绝；去掉这些目标（守卫当作成立、拒绝行去掉或补一行、补终止
+状态）之后接受；多目标用例中每个目标单独去掉仍然拒绝。M7 的覆盖由此给出：59 条允许行都被接受轨迹走到，7 条拒绝行都在负例
+声明的 seq 命中，131 个守卫中 122 个是某个负例的目标，其余 9 个是互补的选择子（两支都被接受轨迹走到）。
 
 <!-- tui_machines:begin -->
 <!-- generated from scripts/product/m4measure/tui_machines.py (AT dcc327ed); do not edit by hand -->
@@ -649,18 +688,16 @@ M1 的规则在表里的位置：
 | 机器 | 生产者 | 状态 | 初始 | 实例 | 终止时允许 | 终止守卫 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `proxy` | proxy | init, listening, stopping, restored, exited | init | 每份日志一个 | exited | — | The proxy process: begin, accepts until the stop, the names exchanged back, exit (proxy.rs:229-345). |
-| `connection` | proxy | accepted, relaying, ended | accepted | 每个打开行一个 | ended | — | One client connection (its accept seq): connect, byte offsets R (accepted) and W (written to the host), requests cut in order, the relay's end (proxy.rs:938-1140). |
+| `connection` | proxy | accepted, relaying, ended | accepted | 每个打开行一个 | ended | — | One client connection (its accept seq): connect, byte offsets R (accepted), R_prev (before the last read) and W (written to the host), requests cut in order in each read's parse, the relay's end and its cause (proxy.rs:938-1140). |
 | `upload` | proxy | open, eof, shut | open | 每个打开行一个 | open, eof, shut | — | The client-to-host direction of a connection: the client's end of file, then passed on to the host. |
-| `download` | proxy | open, eof, shut | open | 每个打开行一个 | open, eof, shut | — | The host-to-client direction: the host's end of file, then passed on to the client. |
-| `client` | proxy | open, closed | open | 每个打开行一个 | open, closed | — | The client's full close (hang-up or a failed read or write), logged once (proxy.rs:965-971). |
-| `request` | proxy | line, awaiting_body, uploading | line | 每个打开行一个 | uploading | upload_delivered | One request (its request seq): its line, its head (the interval [at, at + length) of the connection's bytes), a command's body read to its end, its upload delivered to the host. |
-| `response` | proxy | open, bodiless, ended | open | 每个打开行一个 | open, ended | — | One response head forwarded whole (its response seq): its body, SSE events and body end while open; open at the terminator only when cut (the client's close, the host's end passed on, the stop). |
-| `run` | driver | init, begun, planned, proxy_ready, released, first_phase, attached, hung_up, tui_reaped, proxy_reaped, exited | init | 每份日志一个 | exited | — | The driver process: begin, plan, the proxy ready, the release, the first phase and the attach, chunks while attached, then hangup, TUI reaped, proxy stopped and reaped, exit (tui.rs:727-766, 1388-1421). |
-| `attach` | driver | spawning, spawned, first_screen, stable, published, registered, checked | spawning | 每个打开行一个 | checked | — | The attach (its attach seq): the child, the first screen, its quiet settle, the TUI published and registered, then checked as the first expectation (tui.rs:868-895, 1046-1069). |
+| `download` | proxy | open, eof, shut | open | 每个打开行一个 | open, eof, shut | — | The host-to-client direction: the host's end of file, then passed on to the client (bytes read before the end of file are still forwarded in `eof`). |
+| `client` | proxy | open, closed | open | 每个打开行一个 | open, closed | — | The client's full close (hang-up, a failed read or write: its `via`), logged once (proxy.rs:965-971); after a hang-up the bytes already in the socket are still read and parsed until its end of file. |
+| `request` | proxy | line, awaiting_body, uploading | line | 每个打开行一个 | uploading | upload_delivered | One request (its request seq): its line, its head (the interval [at, at + length) of the connection's bytes), a command's body read to its end, its upload delivered to the host; its P4 end set once. |
+| `response` | proxy | open, bodiless, ended | open | 每个打开行一个 | open, ended | open_only_if_unfinished | One final response head forwarded whole (its response seq) and its framing: its body and SSE events while open, its body end; open at the terminator only when the relay ended first. |
+| `run` | driver | init, begun, planned, proxy_ready, released, first_phase, attached, hung_up, tui_reaped, proxy_reaped, exited | init | 每份日志一个 | exited | — | The driver process: begin, plan, the proxy ready, the release, the first phase and the attach, chunks while attached, then hangup, TUI reaped, proxy stopped and reaped, exit (tui.rs:727-766, 1388-1421); the replayed draft, the last frame and the awaited point are its variables. |
+| `attach` | driver | spawning, spawned, first_screen, stable, published, registered, checked | spawning | 每个打开行一个 | checked | — | The attach (its attach seq): the child, the first screen (the first frame where its predicate holds), its quiet settle, the TUI published and registered, then checked as the first expectation (tui.rs:868-895, 1046-1069). |
 | `phase` | driver | open, awaiting_resize, settled | open | 每个打开行一个 | settled | phase_close_checked | A size's phase (its phase seq): the first opens open, a later one awaits its resize first; its frames when no input awaits, its inputs, its quiet settle followed by the chain check (tui.rs:902-926). |
-| `input` | driver | awaiting, seen, late, timed_out, settled, checked | awaiting | 每个打开行一个 | checked | — | One input (its input seq): sent, its frames, hit (seen or late) or timeout, the settle a late or timed-out input owes, the check it owes (tui.rs:1284-1385). |
-| `detach` | driver | idle, entered, restored | idle | 每份日志一个 | idle, restored | — | S3-A (reserved: no write point at the spec commit): the detach's Enter and the TUI's restore. |
-| `lock` | driver | idle, held, free | idle | 每份日志一个 | idle, free | — | S3-A (reserved: no write point at the spec commit): the host's write lock seen held, then free. |
+| `input` | driver | awaiting, seen, late, timed_out, settled, checked | awaiting | 每个打开行一个 | checked | — | One input (its input seq): sent, its frames, its first hit (seen or late) or timeout, the settle a late or timed-out input owes, the check it owes (tui.rs:1284-1385). |
 
 | 生产者 | 种类 | `of` 路径 | 机器 | 实例 |
 | --- | --- | --- | --- | --- |
@@ -716,10 +753,17 @@ M1 的规则在表里的位置：
 | driver | `timeout` | input | `input` | last |
 | driver | `settle` | input | `input` | last |
 | driver | `check` | input | `input` | last |
-| driver | `enter` | phase | `detach` | one |
-| driver | `restore` | child → attach | `detach` | one |
-| driver | `lock_held` | begin | `lock` | one |
-| driver | `lock_free` | lock_held | `lock` | one |
+| driver | `enter` | phase | `run` | one |
+| driver | `restore` | child → attach | `run` | one |
+| driver | `lock_held` | begin | `run` | one |
+| driver | `lock_free` | lock_held | `run` | one |
+
+| 生产者 | 无行的种类（默认拒绝） | 说明 |
+| --- | --- | --- |
+| driver | `enter` | S3-A's detach Enter: no write point at the spec commit (Q9) |
+| driver | `restore` | S3-A's restore of the TUI's screen: no write point at the spec commit (Q9) |
+| driver | `lock_held` | S3-A's lock-window poller: no write point at the spec commit (Q9) |
+| driver | `lock_free` | S3-A's lock-window poller: no write point at the spec commit (Q9) |
 
 | # | 机器 | 状态 | 种类 | 守卫 | 下一状态 | 效果 | 打开 | 写入点 | 经由 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -730,225 +774,306 @@ M1 的规则在表里的位置：
 | 4 | `proxy` | restored | `exit` | exit_status_zero | exited | exit_proxy | — | proxy.rs:337 | proxy.rs:333-337 |
 | 5 | `connection` | accepted | `connect` | — | relaying | connect | — | proxy.rs:949 | proxy.rs:939-949 |
 | 6 | `connection` | * | `connect_failed` | — | 拒绝 | refuse | — | proxy.rs:944 | proxy.rs:941-946 — the connect to the host failed (also `proxy_stop`): the producer exits 1 |
-| 7 | `connection` | relaying | `client_read` | read_advances, upload_open | relaying | advance_read | — | proxy.rs:1048 | proxy.rs:1039-1055 |
-| 8 | `connection` | relaying | `host_write` | write_within_read, upload_not_shut, command_bodies_logged | relaying | advance_write | — | proxy.rs:1105 | proxy.rs:1098-1112 |
-| 9 | `connection` | relaying | `request` | previous_request_has_head, request_bytes_read, upload_open, client_open, download_open, query_as_host_reads | relaying | open_request | request:line | proxy.rs:607 | proxy.rs:1053 -> 583-611 |
+| 7 | `connection` | relaying | `client_read` | read_advances, read_within_buffer, read_with_room, upload_open, client_not_gone | relaying | advance_read | — | proxy.rs:1048 | proxy.rs:1039-1055 |
+| 8 | `connection` | relaying | `host_write` | write_within_read | relaying | advance_write | — | proxy.rs:1105 | proxy.rs:1098-1112 |
+| 9 | `connection` | relaying | `request` | in_feed, previous_request_complete, request_line_completed_by_read, request_line_minimal, query_as_host_reads | relaying | open_request | request:line | proxy.rs:607 | proxy.rs:1053 -> 583-611 |
 | 10 | `connection` | * | `stray` | — | 拒绝 | refuse | — | proxy.rs:1150 | proxy.rs:1076 -> 1142-1155 — host bytes with no request waiting |
 | 11 | `connection` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:622 | proxy.rs:1053 -> 618-628 — a request head the proxy could not parse (before its request line) |
-| 12 | `connection` | relaying | `relay_end` | upload_delivered_whole | ended | end_relay | — | proxy.rs:961 | proxy.rs:952-961 |
-| 13 | `upload` | open | `client_eof` | relay_live | eof | record_client_eof | — | proxy.rs:1044 | proxy.rs:1039-1046 |
+| 12 | `connection` | relaying | `relay_end` | upload_delivered_whole, relay_end_cause_consistent, shut_obligation_met, pending_matches, cut_tail_closes, no_shut_due | ended | end_relay | — | proxy.rs:961 | proxy.rs:952-961 |
+| 13 | `upload` | open | `client_eof` | relay_live, read_with_room, client_not_gone | eof | record_client_eof | — | proxy.rs:1044 | proxy.rs:1039-1046 |
 | 14 | `upload` | eof | `host_shut` | relay_live, all_accepted_written | shut | record_host_shut | — | proxy.rs:1122 | proxy.rs:1117-1123 |
-| 15 | `download` | open | `host_eof` | relay_live | eof | record_host_eof | — | proxy.rs:1089 | proxy.rs:1084-1094 |
-| 16 | `download` | eof | `client_shut` | relay_live, client_not_gone | shut | record_client_shut | — | proxy.rs:1135 | proxy.rs:1124-1136 |
-| 17 | `client` | open | `client_close` | relay_live | closed | record_client_close | — | proxy.rs:968 | proxy.rs:1058 (read error), 1067 (hang-up), 1079 (write error) -> 965-971 |
-| 18 | `request` | line | `request_head` | routes_elsewhere, relay_live, head_before_upload_end, body_page_has_range | uploading | set_interval | — | proxy.rs:645 | proxy.rs:1053 -> 630-669 |
-| 19 | `request` | line | `request_head` | routes_to_command, relay_live, head_before_upload_end | awaiting_body | set_interval | — | proxy.rs:645 | proxy.rs:1053 -> 630-669 |
-| 20 | `request` | awaiting_body | `command` | relay_live, command_body_read, command_id_one_name | uploading | record_command | — | proxy.rs:686 | proxy.rs:594, 664 -> 676-691 |
-| 21 | `request` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:622 | proxy.rs:618-628 — a request head the proxy could not parse |
-| 22 | `request` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:651 | proxy.rs:650-655 — a Range that is not bytes=first-last |
-| 23 | `request` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:693 | proxy.rs:692-697 — a command body without kind and command_id |
-| 24 | `request` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:731 | proxy.rs:727-735 — a response head the proxy could not parse |
-| 25 | `request` | awaiting_body | `response` | response_has_body, relay_live, head_of_line, client_open, download_open | awaiting_body | open_response | response:open | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
-| 26 | `request` | awaiting_body | `response` | response_is_bodiless, relay_live, head_of_line, client_open, download_open | awaiting_body | open_response | response:bodiless | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
-| 27 | `request` | uploading | `response` | response_has_body, relay_live, head_of_line, client_open, download_open | uploading | open_response | response:open | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
-| 28 | `request` | uploading | `response` | response_is_bodiless, relay_live, head_of_line, client_open, download_open | uploading | open_response | response:bodiless | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
-| 29 | `response` | open | `body` | relay_live, body_advances, client_open, download_open | open | advance_body | — | proxy.rs:819 | proxy.rs:720 -> 788-822 |
-| 30 | `response` | open | `event` | relay_live, event_stream, event_follows_body, event_within_body, event_id_advances, event_json, client_open, download_open | open | record_event | — | proxy.rs:831 | proxy.rs:720 -> 826-837 |
-| 31 | `response` | open | `body_end` | relay_live, client_open, download_open, json_facts_from_body | ended | end_response | — | proxy.rs:865 | proxy.rs:1165 (framed end), 1130 (close-framed end at the host's EOF) -> 853-869 |
-| 32 | `response` | bodiless | `body_end` | relay_live, follows_its_head, client_open, no_json_facts | ended | end_response | — | proxy.rs:865 | proxy.rs:780-782 -> 1157-1165 -> 853-869 |
-| 33 | `response` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:800 | proxy.rs:797-804 — chunk framing the proxy could not read |
-| 34 | `response` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:840 | proxy.rs:839-844 — an SSE stream that does not decode |
-| 35 | `run` | init | `begin` | same_clock_as_proxy | begun | begin_run | — | tui.rs:780 | tui.rs:739 -> 770-785 |
-| 36 | `run` | begun | `plan` | follows_begin | planned | record_plan | — | tui.rs:786 | tui.rs:786-790 |
-| 37 | `run` | planned | `proxy` | proxy_named, proxy_begun_before | proxy_ready | record_proxy | — | tui.rs:957 | tui.rs:829 -> 928-965 |
-| 38 | `run` | proxy_ready | `release` | — | released | release | — | tui.rs:841 | tui.rs:835-841 |
-| 39 | `run` | released | `phase` | follows_release | first_phase | open_first_phase | phase:open | tui.rs:860 | tui.rs:842 -> 857-865 |
-| 40 | `run` | first_phase | `attach` | follows_its_phase, no_connection_before_attach | attached | open_attach | attach:spawning | tui.rs:1030 | tui.rs:843 -> 992-1033 |
-| 41 | `run` | attached | `out` | no_chain_check_due, read_not_after_parse, offset_advances | attached | record_chunk | — | tui.rs:1084 | tui.rs:1125 (drain), 1147 (wait), 1184 (settle) -> 1075-1086 |
-| 42 | `run` | attached | `phase` | follows_chain_check, previous_phase_closed, size_not_measured_before | attached | open_later_phase | phase:awaiting_resize | tui.rs:860 | tui.rs:908 -> 1356-1367 -> 857-865 |
-| 43 | `run` | attached | `hangup` | follows_phase_close | hung_up | hang_up | — | tui.rs:1406 | tui.rs:764 -> 1388-1406 |
-| 44 | `run` | hung_up | `tui_exit` | follows_hangup, exit_xor_signal | tui_reaped | record_tui_exit | — | tui.rs:1409 | tui.rs:1407-1410 |
-| 45 | `run` | tui_reaped | `proxy_exit` | follows_tui_exit, exit_xor_signal, proxy_exit_clean, proxy_log_within_run, proxy_stopped_after_tui_exit | proxy_reaped | record_proxy_exit | — | tui.rs:1419 | tui.rs:1411-1420 |
-| 46 | `run` | proxy_reaped | `exit` | exit_status_zero, three_processes | exited | exit_run | — | tui.rs:765 | tui.rs:764-766 |
-| 47 | `run` | * | `stop` | — | 拒绝 | refuse | — | tui.rs:756 | tui.rs:744-762 — the driver stopped before its plan's end (signal, a required input, an invalid chain, an error) |
-| 48 | `attach` | spawning | `child` | follows_attach | spawned | record_child | — | tui.rs:1037 | tui.rs:1034-1040 |
-| 49 | `attach` | spawned | `outcome` | status_seen, outcome_follows_its_chunk, hit_frame_of_first_phase, first_screen_holds, read_at_or_after_attach | first_screen | record_first_screen | — | tui.rs:879 | tui.rs:844 -> 868-880 |
-| 50 | `attach` | first_screen | `settle` | settle_quiet, quiet_for_settle_ns, settle_ns_within_cap | stable | record_attach_settle | — | tui.rs:1205 | tui.rs:886 -> 1197-1206 |
-| 51 | `attach` | stable | `tui` | follows_attach_settle, published_is_child | published | publish | — | tui.rs:1063 | tui.rs:845 -> 1046-1068 |
-| 52 | `attach` | published | `registered` | follows_tui, registered_is_published | registered | register | — | tui.rs:852 | tui.rs:846-852 |
-| 53 | `attach` | registered | `check` | check_ok, is_current_expectation, no_chain_check_due | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322 (first key), 925 (end of a first phase without inputs) -> 1226-1233 |
-| 54 | `attach` | checked | `check` | check_ok, is_current_expectation, no_chain_check_due | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1359 (the resize after an input-less first phase) -> 1226-1233 |
-| 55 | `phase` | open | `frame` | frame_follows_chunk, run_attached, frame_size_is_phase_size, cursor_within_size, is_current_phase, no_input_awaiting | open | record_frame | — | tui.rs:1089 | tui.rs:1125 (drain), 1147 (first screen), 1184 (settle) -> 1086-1097 |
-| 56 | `phase` | open | `input` | key_not_resize, follows_chain_check, is_current_phase, expectation_matches_key | open | open_input | input:awaiting | tui.rs:1274 | tui.rs:912 -> 1319-1341 -> 1273-1281 |
-| 57 | `phase` | awaiting_resize | `input` | key_is_resize, follows_its_phase_line, expects_phase_frame | open | open_input | input:awaiting | tui.rs:1274 | tui.rs:908 -> 1356-1372 -> 1273-1281 |
-| 58 | `phase` | open | `settle` | no_chain_check_due, settle_quiet, quiet_for_settle_ns, settle_ns_within_cap, is_current_phase, inputs_resolved, attach_registered | settled | record_settle | — | tui.rs:1205 | tui.rs:915 -> 921-924 -> 1211-1213 -> 1197-1206 |
-| 59 | `phase` | settled | `frame` | frame_follows_chunk, run_attached, frame_size_is_phase_size, cursor_within_size, is_current_phase, no_input_awaiting, phase_close_checked | settled | record_frame | — | tui.rs:1089 | tui.rs:1358 (the next size's drain) -> 1123-1126 -> 1086-1097 |
-| 60 | `input` | awaiting | `frame` | frame_follows_chunk, run_attached, frame_size_is_phase_size, cursor_within_size | awaiting | record_frame | — | tui.rs:1089 | tui.rs:1285 -> 1145-1147 -> 1086-1097 |
-| 61 | `input` | awaiting | `outcome` | status_seen, outcome_follows_its_chunk, hit_predicate_holds, read_at_or_after_start, visible_within_bound | seen | record_hit | — | tui.rs:1289 | tui.rs:1343, 1375 -> 1284-1290 |
-| 62 | `input` | awaiting | `outcome` | status_late, outcome_follows_its_chunk, hit_predicate_holds, read_at_or_after_start, visible_after_bound | late | record_late | — | tui.rs:1289 | tui.rs:1343, 1375 -> 1284-1290 |
-| 63 | `input` | awaiting | `outcome` | status_premature | 拒绝 | refuse | — | tui.rs:1289 | tui.rs:1284-1290, then 1302-1306 — the expected state was on screen from bytes read before the input: the driver stops |
-| 64 | `input` | awaiting | `timeout` | timeout_after_bound | timed_out | record_timeout | — | tui.rs:1292 | tui.rs:1343, 1375 -> 1284-1293 |
-| 65 | `input` | late | `settle` | settle_quiet, quiet_for_settle_ns, settle_ns_within_cap | settled | record_settle | — | tui.rs:1205 | tui.rs:1309 -> 1211-1213 -> 1197-1206 |
-| 66 | `input` | timed_out | `settle` | settle_quiet, quiet_for_settle_ns, settle_ns_within_cap | settled | record_settle | — | tui.rs:1205 | tui.rs:1309 -> 1211-1213 -> 1197-1206 |
-| 67 | `input` | settled | `check` | check_ok, follows_own_settle | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1310 -> 1226-1233 |
-| 68 | `input` | seen | `check` | check_ok, is_current_expectation, no_chain_check_due | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322 (next key), 1359 (next resize), 925 (end of its phase) -> 1226-1233 |
-| 69 | `input` | checked | `check` | check_ok, is_current_expectation, no_chain_check_due | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322, 1359, 925 (the chain check after its own) -> 1226-1233 |
-| 70 | `detach` | idle | `enter` | enter_of_current_phase, run_attached | entered | record_enter | — | （无：S3-A） |  — S3-A: no write point at the spec commit; provisional until S3-A's spec |
-| 71 | `detach` | entered | `restore` | after_enter_before_hangup | restored | record_restore | — | （无：S3-A） |  — S3-A: no write point at the spec commit; provisional until S3-A's spec |
-| 72 | `lock` | idle | `lock_held` | run_attached | held | record_lock_held | — | （无：S3-A） |  — S3-A: no write point at the spec commit; provisional until S3-A's spec |
-| 73 | `lock` | held | `lock_free` | — | free | record_lock_free | — | （无：S3-A） |  — S3-A: no write point at the spec commit; provisional until S3-A's spec |
+| 15 | `download` | open | `host_eof` | relay_live, no_shut_due | eof | record_host_eof | — | proxy.rs:1089 | proxy.rs:1084-1094 |
+| 16 | `download` | eof | `client_shut` | relay_live, client_not_gone, close_end_adjacent, no_shut_due | shut | record_client_shut | — | proxy.rs:1135 | proxy.rs:1124-1136 |
+| 17 | `client` | open | `client_close` | relay_live, close_via_consistent, no_shut_due | closed | record_client_close | — | proxy.rs:968 | proxy.rs:1058 (read error), 1067 (hang-up), 1079 (write error) -> 965-971 |
+| 18 | `request` | line | `request_head` | routes_elsewhere, in_feed, head_completed_by_read, head_minimal, body_page_has_range | uploading | set_interval | — | proxy.rs:645 | proxy.rs:1053 -> 630-669 |
+| 19 | `request` | line | `request_head` | routes_to_command, in_feed, head_completed_by_read, head_minimal | awaiting_body | set_interval | — | proxy.rs:645 | proxy.rs:1053 -> 630-669 |
+| 20 | `request` | awaiting_body | `command` | in_feed, command_completed_by_read, command_minimal, command_id_one_name | uploading | record_command | — | proxy.rs:686 | proxy.rs:594 -> 676-691 |
+| 21 | `request` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:622, proxy.rs:651, proxy.rs:693, proxy.rs:731 | proxy.rs:618-628; proxy.rs:650-655; proxy.rs:594, 664 -> 692-697; proxy.rs:727-735 — a request head, a Range, a command body or a response head the proxy could not parse |
+| 22 | `request` | awaiting_body | `response` | response_has_body, relay_live, final_status, framing_consistent, head_of_line, client_open, download_open, no_shut_due | awaiting_body | open_response | response:open | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
+| 23 | `request` | awaiting_body | `response` | response_is_bodiless, relay_live, final_status, framing_consistent, head_of_line, client_open, download_open, no_shut_due | awaiting_body | open_response | response:bodiless | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
+| 24 | `request` | uploading | `response` | response_has_body, relay_live, final_status, framing_consistent, head_of_line, client_open, download_open, no_shut_due | uploading | open_response | response:open | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
+| 25 | `request` | uploading | `response` | response_is_bodiless, relay_live, final_status, framing_consistent, head_of_line, client_open, download_open, no_shut_due | uploading | open_response | response:bodiless | proxy.rs:770 | proxy.rs:1076 -> 1157 -> 713-786; early response: before its upload or command body ended (R-410) |
+| 26 | `response` | open | `body` | relay_live, body_advances, body_increment_within_write, body_within_length, client_open, download_open, no_shut_due | open | advance_body | — | proxy.rs:819 | proxy.rs:720 -> 788-822 |
+| 27 | `response` | open | `event` | event_stream, event_follows_body, event_completed_by_increment, event_contiguous, event_minimal, event_id_advances, event_json | open | record_event | — | proxy.rs:831 | proxy.rs:720 -> 826-837 |
+| 28 | `response` | open | `body_end` | relay_live, end_as_framed, json_facts_from_body, sse_tail_closes, no_shut_due | ended | end_response | — | proxy.rs:865 | proxy.rs:1165 (framed end), 1130 (close-framed end at the host's EOF) -> 853-869 |
+| 29 | `response` | bodiless | `body_end` | follows_its_head, no_json_facts | ended | end_response | — | proxy.rs:865 | proxy.rs:780-782 -> 1157-1165 -> 853-869 |
+| 30 | `response` | * | `invalid` | — | 拒绝 | refuse | — | proxy.rs:800, proxy.rs:840 | proxy.rs:797-804; proxy.rs:839-844 — chunk framing the proxy could not read, or an SSE stream that does not decode |
+| 31 | `run` | init | `begin` | same_clock_as_proxy | begun | begin_run | — | tui.rs:780 | tui.rs:739 -> 770-785 |
+| 32 | `run` | begun | `plan` | plan_in_whole_units | planned | record_plan | — | tui.rs:786 | tui.rs:786-790 |
+| 33 | `run` | planned | `proxy` | proxy_named, proxy_begun_before | proxy_ready | record_proxy | — | tui.rs:957 | tui.rs:829 -> 928-965 |
+| 34 | `run` | proxy_ready | `release` | — | released | release | — | tui.rs:841 | tui.rs:835-841 |
+| 35 | `run` | released | `phase` | size_at_least_minimum | first_phase | open_first_phase | phase:open | tui.rs:860 | tui.rs:842 -> 857-865 |
+| 36 | `run` | first_phase | `attach` | no_connection_before_attach | attached | open_attach | attach:spawning | tui.rs:1030 | tui.rs:843 -> 992-1033 |
+| 37 | `run` | attached | `out` | no_chain_check_due, read_not_after_parse, offset_advances, chunk_within_buffer, reads_in_order, read_after_attach, wait_not_expired, no_hit_pending | attached | record_chunk | — | tui.rs:1084 | tui.rs:1125 (drain), 1147 (wait), 1184 (settle) -> 1075-1086 |
+| 38 | `run` | attached | `phase` | follows_chain_check, previous_phase_closed, size_differs_from_previous, size_at_least_minimum, draft_is_empty | attached | open_later_phase | phase:awaiting_resize | tui.rs:860 | tui.rs:908 -> 1356-1367 -> 857-865 |
+| 39 | `run` | attached | `hangup` | follows_phase_close, master_closed | hung_up | hang_up | — | tui.rs:1406 | tui.rs:764 -> 1388-1406 |
+| 40 | `run` | hung_up | `tui_exit` | follows_hangup, exit_xor_signal, signal_valid, not_killed | tui_reaped | record_tui_exit | — | tui.rs:1409 | tui.rs:1407-1410 |
+| 41 | `run` | tui_reaped | `proxy_exit` | follows_tui_exit, proxy_exit_clean, proxy_log_within_run, proxy_stopped_after_tui_exit | proxy_reaped | record_proxy_exit | — | tui.rs:1419 | tui.rs:1411-1420 |
+| 42 | `run` | proxy_reaped | `exit` | exit_status_zero, pids_distinct | exited | exit_run | — | tui.rs:765 | tui.rs:764-766 |
+| 43 | `run` | * | `stop` | — | 拒绝 | refuse | — | tui.rs:756 | tui.rs:744-762 — the driver stopped before its plan's end (signal, a required input, an invalid chain, an error) |
+| 44 | `attach` | spawning | `child` | follows_attach | spawned | record_child | — | tui.rs:1037 | tui.rs:1034-1040 |
+| 45 | `attach` | spawned | `outcome` | outcome_follows_its_chunk, hit_predicate_holds, is_first_hit, visible_within_first_screen_bound | first_screen | record_first_screen | — | tui.rs:879 | tui.rs:844 -> 868-880 |
+| 46 | `attach` | first_screen | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | stable | record_attach_settle | — | tui.rs:1205 | tui.rs:886 -> 1197-1206 |
+| 47 | `attach` | stable | `tui` | follows_attach_settle, published_is_child, unit_is_scope | published | publish | — | tui.rs:1063 | tui.rs:845 -> 1046-1068 |
+| 48 | `attach` | published | `registered` | follows_tui, registered_is_published | registered | register | — | tui.rs:852 | tui.rs:846-852 |
+| 49 | `attach` | registered | `check` | check_ok, is_current_expectation, no_chain_check_due, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322 (first key), 925 (end of a first phase without inputs) -> 1226-1233 |
+| 50 | `attach` | checked | `check` | check_ok, is_current_expectation, no_chain_check_due, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1359 (the resize after an input-less first phase) -> 1226-1233 |
+| 51 | `phase` | open | `frame` | frame_follows_chunk, frame_size_is_phase_size, cursor_within_size, frames_within_chunk, clears_non_decreasing, target_within_rows, is_current_phase, no_input_awaiting | open | record_frame | — | tui.rs:1089 | tui.rs:1125 (drain), 1147 (first screen), 1184 (settle) -> 1086-1097 |
+| 52 | `phase` | open | `input` | key_not_resize, follows_chain_check, is_current_phase, input_replays_draft, key_changes_line, line_fits_editor, ctrl_j_then_backspace, predicate_not_on_screen | open | open_input | input:awaiting | tui.rs:1274 | tui.rs:912 -> 1319-1341 -> 1273-1281 |
+| 53 | `phase` | awaiting_resize | `input` | key_is_resize, follows_its_phase_line, expects_phase_frame, resize_baseline | open | open_input | input:awaiting | tui.rs:1274 | tui.rs:908 -> 1356-1372 -> 1273-1281 |
+| 54 | `phase` | open | `settle` | no_chain_check_due, settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap, is_current_phase, inputs_resolved, attach_registered, no_ctrl_j_open | settled | record_settle | — | tui.rs:1205 | tui.rs:915 -> 921-924 -> 1211-1213 -> 1197-1206 |
+| 55 | `phase` | settled | `frame` | frame_follows_chunk, frame_size_is_phase_size, cursor_within_size, frames_within_chunk, clears_non_decreasing, target_within_rows, is_current_phase, phase_close_checked | settled | record_frame | — | tui.rs:1089 | tui.rs:1358 (the next size's drain) -> 1123-1126 -> 1086-1097 |
+| 56 | `input` | awaiting | `frame` | frame_follows_chunk, frame_size_is_phase_size, cursor_within_size, frames_within_chunk, clears_non_decreasing, target_within_rows | awaiting | record_frame | — | tui.rs:1089 | tui.rs:1285 -> 1145-1147 -> 1086-1097 |
+| 57 | `input` | awaiting | `outcome` | read_before_start, outcome_follows_its_chunk, hit_predicate_holds, is_first_hit | 拒绝 | refuse | — | tui.rs:1289 | tui.rs:1284-1290, then 1302-1306 — the expected state was on screen from bytes read before the input: the driver stops |
+| 58 | `input` | awaiting | `outcome` | visible_within_bound, read_at_or_after_start, outcome_follows_its_chunk, hit_predicate_holds, is_first_hit | seen | record_hit | — | tui.rs:1289 | tui.rs:1343, 1375 -> 1284-1290 |
+| 59 | `input` | awaiting | `outcome` | visible_after_bound, read_at_or_after_start, outcome_follows_its_chunk, hit_predicate_holds, is_first_hit | late | record_late | — | tui.rs:1289 | tui.rs:1343, 1375 -> 1284-1290 |
+| 60 | `input` | awaiting | `timeout` | timeout_after_bound, no_hit_seen | timed_out | record_timeout | — | tui.rs:1292 | tui.rs:1343, 1375 -> 1284-1293 |
+| 61 | `input` | late | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | settled | record_settle | — | tui.rs:1205 | tui.rs:1309 -> 1211-1213 -> 1197-1206 |
+| 62 | `input` | timed_out | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | settled | record_settle | — | tui.rs:1205 | tui.rs:1309 -> 1211-1213 -> 1197-1206 |
+| 63 | `input` | settled | `check` | check_ok, follows_own_settle, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1310 -> 1226-1233 |
+| 64 | `input` | seen | `check` | check_ok, is_current_expectation, no_chain_check_due, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322 (next key), 1359 (next resize), 925 (end of its phase) -> 1226-1233 |
+| 65 | `input` | checked | `check` | check_ok, is_current_expectation, no_chain_check_due, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1232 | tui.rs:1322, 1359, 925 (the chain check after its own) -> 1226-1233 |
 
 | 守卫 | 跨日志 | 契约 |
 | --- | --- | --- |
 | `restored` |  | The swap_back line says the socket names were exchanged back (`restored` true). |
 | `all_relays_ended` |  | Every connection of the log is in `ended`: the relays are joined before the names are exchanged back (proxy.rs:313-327). |
 | `exit_status_zero` |  | The exit line's status is 0: the producer found its evidence complete. |
-| `read_advances` |  | The client_read offset is above the connection's accepted offset R. |
-| `write_within_read` |  | The host_write offset is above the connection's written offset W and at most R. |
-| `command_bodies_logged` |  | No request of the connection in `awaiting_body` ends (at + length) at or before the new W: a body is read, and its command line written, before its bytes go to the host (proxy.rs:583-600, 1048-1054). |
-| `previous_request_has_head` |  | The connection's last request, if any, is past `line` (its head was parsed): requests are cut in order (proxy.rs:583-670). |
-| `request_bytes_read` |  | R is above the end of the previous request's interval (0 for the first): the request line was parsed from bytes the connection accepted. |
+| `read_advances` |  | The client_read offset is above the connection's R. |
+| `read_within_buffer` |  | The client_read offset minus R is at most READ_BUF (proxy.rs:984, 1040). |
+| `read_with_room` |  | R minus W is below PENDING_MAX before this read or end of file: the client is read only while fewer bytes wait for the host (proxy.rs:998-1000, 1039). |
+| `client_not_gone` |  | The client is not gone: no client_close with `via` read_error or write_error, and no client_close with `via` hangup together with a client_eof (proxy.rs:1039, 1069-1071, 1124: a gone client is neither read, written nor shut). |
+| `upload_open` |  | The connection's upload region is `open`: no read after the client's end of file (proxy.rs:1039). |
+| `write_within_read` |  | The host_write offset is above the connection's W and at most R. |
+| `in_feed` |  | The connection's previous line is a client_read or a feed line: a read's bytes are parsed right after its client_read line, before anything else of the connection (proxy.rs:1048-1054). |
+| `previous_request_complete` |  | The connection's last request, if any, is `uploading`: a request's head and a command's body are parsed before the next request line (proxy.rs:583-600). |
+| `request_line_completed_by_read` |  | R_prev < at + line_bytes <= R, with `at` the end of the previous request's interval (0 for the first): the line's CRLF arrived in this read (proxy.rs:598-611). |
+| `request_line_minimal` |  | line_bytes >= len(method) + 1 + u(path) + q + 1 + 8 + 2, with u() the UTF-8 length counting U+FFFD as 1 and q = 0 without a query, else 1 + sum(u(k) + (1 + u(v) if v else 0)) + (keys - 1) over the decoded query (the request line's shortest encoding, proxy.rs:602-605, 498-512). |
 | `query_as_host_reads` |  | No query key repeats (Q5), `limit` and `after` when present are the host's integers (R-308) and a descriptor page's limit (default 100) is within 1..=500. |
 | `relay_live` |  | The request's or region's connection is `relaying`: connected and its relay not ended. |
-| `upload_open` |  | The connection's upload region is `open`: no client_eof yet (no read after it, proxy.rs:1039-1046). |
-| `upload_not_shut` |  | The connection's upload region is not `shut`: nothing is written after the end of file was passed on (proxy.rs:1117-1123). |
-| `client_open` |  | The connection's client region is `open`: no response, body, event or body end is forwarded after the client's full close (a write then fails, proxy.rs:1071-1082; R-600). |
-| `download_open` |  | The connection's download region is not `shut`: nothing reaches the client after the host's end of file was passed on (proxy.rs:1124-1136). |
 | `all_accepted_written` |  | W equals R when the client's end of file is passed on (proxy.rs:1118). |
-| `client_not_gone` |  | Not both the client's full close and its end of file were logged: a gone client gets no shutdown (proxy.rs:1070, 1124). |
-| `upload_delivered_whole` |  | At the relay's end R equals W and the end of the last request's interval, and no request is in `line`: every accepted byte is in a complete request written to the host (proxy.rs:955-959, 703-707; R-406). |
+| `close_via_consistent` |  | A client_close with `via` hangup or write_error has the download not `shut` (no HUP is taken for a close after the proxy's own shut, proxy.rs:1066; nothing is written after the host's end of file was passed on, 1072-1079); with `via` read_error the upload is `open` and R - W < PENDING_MAX (a read was attempted, proxy.rs:1039, 1057); so no client_close follows both shuts (the loop ends at 991). |
+| `no_shut_due` |  | The connection's previous line is not a host_write that brought W to R after the client's end of file: the shut passing it on follows in the same pass (proxy.rs:1098-1123). |
+| `close_end_adjacent` |  | If the connection has a response whose framing is close, its body_end is the connection's previous line: the close-framed end is written right before the shut that passes the host's end of file on (proxy.rs:1124-1135). |
+| `upload_delivered_whole` |  | At the relay's end R equals W and the end of the last request's interval, and no request is in `line` or `awaiting_body`: every accepted byte is in a complete request written to the host (proxy.rs:955-959, 703-707; R-406). |
+| `relay_end_cause_consistent` |  | The relay_end `cause` agrees with the connection: nonblocking: its previous line is the connect; stop: the proxy's stop line precedes it; both_shut: the upload and the download are `shut`; client_gone: the client is gone (see client_not_gone) and W equals R; host_read_error: the download is `open`; host_write_error and host_error: W is below R; poll_error: no condition (proxy.rs:953-961, 991-996, 1029, 1093, 1112, 1115). |
+| `shut_obligation_met` |  | Unless `cause` is host_read_error, the upload is not in `eof` with W equal to R: the pass that empties the upload after the client's end of file shuts the host's side before the loop can end (proxy.rs:1117-1123; only the host read error at 1093 breaks between). |
+| `cut_tail_closes` |  | relay_end `tail` equals the body offset minus the last event's `end` (0 without an event) of the connection's `sse` response still `open`, and is null when none is: an event deleted at the end of a cut stream shows in the tail (parts.rs:222-254). |
+| `pending_matches` |  | relay_end `pending` equals the connection's requests with a parsed head whose response has no body_end (the exchanges still queued, proxy.rs:665-669, 1160-1166, 1126-1131). |
 | `routes_to_command` |  | Selector: the request is `POST /v1/commands`. |
 | `routes_elsewhere` |  | Selector: the request is not `POST /v1/commands`. |
-| `head_before_upload_end` |  | W is below at + length when the head is logged: bytes written before a request's head are never its own (R-601; proxy.rs:1048-1054 logs before it forwards). |
+| `head_completed_by_read` |  | R_prev < at + head_bytes <= R: the head's last byte arrived in this read (proxy.rs:613-645). |
+| `head_minimal` |  | head_bytes >= line_bytes + 2 and length >= head_bytes, and a declared body (length > head_bytes) has head_bytes >= line_bytes + 19 + digits(length - head_bytes) (its Content-Length header, proxy.rs:636-639). |
 | `body_page_has_range` |  | A body page (GET /v1/artifacts/<id>) has its `Range` as [first, last]. |
-| `command_body_read` |  | R is at least at + length: the command line is written once the body was read to its end (proxy.rs:583-595, 664). |
+| `command_completed_by_read` |  | R_prev < at + length <= R: the body's last byte arrived in this read and the command line is written in its parse (proxy.rs:583-595). |
+| `command_minimal` |  | length - head_bytes >= 27 + u(name) + u(command_id): the shortest JSON object carrying both strings (proxy.rs:676-691). |
 | `command_id_one_name` |  | A command_id already logged by this proxy carries the same name (R-304). |
-| `response_has_body` |  | Selector: the status is not 204 or 304 and the method is not HEAD. |
-| `response_is_bodiless` |  | Selector: the status is 204 or 304, or the method is HEAD: Framing::Empty (proxy.rs:748-749). |
+| `response_has_body` |  | Selector: framing is chunked or close, or length with `length` above 0. |
+| `response_is_bodiless` |  | Selector: framing is empty, or length with `length` 0: the response ends at its head (proxy.rs:780-782). |
+| `final_status` |  | The status is not 100..=199 other than 101: an interim head is skipped, never logged (proxy.rs:742-746). |
+| `framing_consistent` |  | framing is empty exactly when the status is 204 or 304 or the request is HEAD, and `length` is non-null exactly when framing is length (proxy.rs:748-759). |
 | `head_of_line` |  | The request has no response yet and every earlier request of its connection has a response in `ended`: a response head goes to the front of the pending queue only (proxy.rs:1142-1170; R-601). |
+| `client_open` |  | The connection's client region is `open`: no response or body is forwarded after the client's full close (a write then fails, proxy.rs:1064-1082; R-600). |
+| `download_open` |  | The connection's download region is not `shut`: nothing reaches the client after the host's end of file was passed on (proxy.rs:1124-1136). |
 | `body_advances` |  | The body offset is above the response's body bytes so far. |
+| `body_increment_within_write` |  | The body offset minus the response's body bytes so far is at most WRITE_MAX: one forward decodes at most the bytes one client write handed over. |
+| `body_within_length` |  | A length-framed response's body offset is at most its `length` (proxy.rs:790-795). |
 | `event_stream` |  | The response is `sse`, status 200, on a GET /v1/events request. |
 | `event_follows_body` |  | The connection's previous line is a body or event line of this response: events follow the body line of the bytes that completed them (proxy.rs:815-837). |
-| `event_within_body` |  | The events' cumulative data bytes stay within the response's body bytes. |
-| `event_id_advances` |  | The id is a decimal seq of at most I63 above the stream's previous event and its request's `after`. |
-| `event_json` |  | The event's data is JSON (`json` true, at least one data byte) and text_bytes <= data_bytes (the host's events are JSON: crates/hoh-app/src/host/http.rs:1912-1922). |
-| `json_facts_from_body` |  | Items and watermark are null unless the response is `json` and its body bytes can carry them: at least 12 + max(0, 2 * items - 1) bytes for items, 15 for a watermark (R-600; proxy.rs:853-869 parses only the forwarded body). |
-| `no_json_facts` |  | Items and watermark are null: a bodiless response forwarded no byte. |
+| `event_completed_by_increment` |  | The event's `end` is above the response's body offset before its last body line and at most its body offset: the bytes of that line completed it. |
+| `event_contiguous` |  | The event's `start` equals the previous event's `end` (0 for the first) plus its `skipped`: comments and blank lines are the only bytes between events (parts.rs:222-254). |
+| `event_minimal` |  | end - start >= (4 + u(id) if id is not null else 0) + (6 + data_bytes if data_bytes > 0 else 0) + 1: the `id:` line, one `data:` line and the blank line at their shortest (parts.rs:226-251). |
+| `event_id_advances` |  | The id is a canonical decimal (digits, no leading zero; the host writes seq.to_string(), crates/hoh-app/src/host/http.rs:2123) of at most I63 above the stream's previous event and its request's `after`. |
+| `event_json` |  | The event's data is JSON (`json` true, at least one data byte) and, when text_bytes > 0, text_bytes + 23 <= data_bytes (the shortest object holding payload.text: {"payload":{"text":""}}; the host's events are JSON, crates/hoh-app/src/host/http.rs:1912-1922). |
+| `end_as_framed` |  | The body_end matches the framing: length: the body offset equals `length`, the client is `open` and the download not `shut` (proxy.rs:1160-1165); chunked: the client is `open` and the download not `shut` (the zero chunk and the trailer end, proxy.rs:438-446); close: the download is in `eof` and the client is not gone (the close-framed end at the host's end of file, proxy.rs:1124-1131). |
+| `json_facts_from_body` |  | Items and watermark are null unless the response is `json` and min(offset, KEEP_BODY) >= 2 + (10 + max(0, 2 * items - 1) if items is not null) + (12 + digits(watermark) if watermark is not null) + (1 if both): the shortest object carrying them (proxy.rs:853-869). |
+| `sse_tail_closes` |  | For an `sse` response `tail` equals the body offset minus the last event's `end` (0 without an event): comments, blank lines and an unfinished event; for another media `tail` is null. |
+| `no_json_facts` |  | Items, watermark and tail are null: a bodiless response forwarded no byte. |
 | `follows_its_head` |  | The connection's previous line is this response's head: an empty body ends at its head (proxy.rs:780-782, 1157-1168). |
+| `open_only_if_unfinished` |  | A response still `open` at the terminator is not length-framed with its body offset at `length` (a complete body always gets its body_end, proxy.rs:1160-1166). |
+| `upload_delivered` |  | A host_write after the request's head reached the end of its interval (its upload completion is set). |
 | `same_clock_as_proxy` | 是 | The driver's boot_id and time_ns equal the proxy log's begin. |
-| `follows_begin` |  | The previous line is the begin line (Driver::new writes begin then plan, tui.rs:780-790). |
+| `plan_in_whole_units` |  | bound_ns and settle_ns are positive multiples of MS and first_screen_ns a positive multiple of SECOND (tui.rs:742-743, 844). |
 | `proxy_named` | 是 | The proxy line's (pid, start_time) equals the proxy log's begin identity. |
-| `proxy_begun_before` | 是 | The driver's begin <= the proxy log's begin <= this line: the proxy writes begin then its ready file (proxy.rs:270-282), the driver logs the proxy after reading it (tui.rs:950-965; R-604). |
-| `follows_release` |  | The previous line is the release line (tui.rs:841-842). |
-| `follows_its_phase` |  | The previous line is the first phase line (tui.rs:842-843, 1029-1030). |
+| `proxy_begun_before` | 是 | The driver's plan line <= the proxy log's begin <= this line: the proxy is started after Driver::new (tui.rs:739-746, 829) and writes begin before its ready file (proxy.rs:270-282), which the driver reads before this line (tui.rs:950-965). |
+| `size_at_least_minimum` |  | The phase's size is at least MIN_COLS x MIN_ROWS (screen.rs:63-68). |
 | `no_connection_before_attach` | 是 | No proxy accept is stamped before this line. |
+| `no_chain_check_due` |  | The previous line is not a chain check (a check not right after a settle): a chain check is followed by its input or phase line only (tui.rs:1321-1341, 1358-1367). |
+| `read_not_after_parse` |  | The out line's read_ns is at most its mono_ns. |
+| `offset_advances` |  | The out line's offset is above the previous out line's (0 for the first). |
+| `chunk_within_buffer` |  | The out line's offset minus the previous out line's is at most CHUNK_MAX. |
+| `reads_in_order` |  | The out line's read_ns is at least the previous out line's: one reader stamps its reads in order and the channel keeps them (tui.rs:545-569). |
+| `read_after_attach` |  | The out line's read_ns is at least the attach line's stamp: nothing writes to the terminal before the TUI is spawned after it (tui.rs:1028-1033). |
+| `wait_not_expired` |  | When the first screen or an input is awaited (no outcome or timeout yet), the line before this out is stamped before that wait's deadline (attach + first_screen_ns; input + bound_ns): a chunk is received only by a call made before the deadline (tui.rs:1102-1110). |
+| `no_hit_pending` |  | No awaited first screen or input has a first hit: the wait returns right after the chunk that held it (tui.rs:1145-1171). |
 | `follows_chain_check` |  | The previous line is a chain check: a check of the current expectation (the last input, else the attach) whose own previous line is not a settle (a check right after a settle closes an input or a phase; key and resize check the chain again right before they act, tui.rs:1321-1341, 1358-1367). |
 | `previous_phase_closed` |  | The current phase is `settled` and the line right after its settle is a check of the current expectation (end_phase, tui.rs:921-926). |
-| `size_not_measured_before` |  | The phase's size differs from every earlier phase's size. |
-| `run_attached` |  | The run is `attached`: the TUI was spawned and the master not yet hung up (no chunk before the attach or after the hangup; R-604). |
-| `read_not_after_parse` |  | The out line's read_ns is at most its mono_ns. |
-| `offset_advances` |  | The out line's offset is above the previous out line's. |
-| `follows_phase_close` |  | The last line before this one that is not an S3-A line (enter, restore, lock_held, lock_free) is a check of the current expectation and the line before that check is the current phase's quiet settle: the plan ended (tui.rs:902-917, 764). |
-| `follows_hangup` |  | The last line before this one that is not an S3-A line is the hangup (tui.rs:1406-1410). |
-| `follows_tui_exit` |  | The last line before this one that is not an S3-A line is the tui_exit (tui.rs:1409-1420). |
-| `no_chain_check_due` |  | The previous line is not a chain check (a check not right after a settle): a chain check is followed by its input or phase line only (tui.rs:1321-1341, 1358-1367). |
+| `size_differs_from_previous` |  | The phase's size differs from the previous phase's size: only a resize to the current size is refused (tui.rs:343-345). |
+| `draft_is_empty` |  | The replayed draft is the empty draft (one empty line): a size other than the last ends with an empty draft (tui.rs:380-382). |
+| `follows_phase_close` |  | The previous line is a check of the current expectation and the line before it is the current phase's quiet settle: the plan ended (tui.rs:902-917, 764). |
+| `master_closed` |  | The hangup's `master_closed` is true: the driver held the master's last reference (tui.rs:1394-1406). |
+| `follows_hangup` |  | The previous line is the hangup (tui.rs:1406-1410). |
 | `exit_xor_signal` |  | Exactly one of `exit` and `signal` is non-null (Rust ExitStatus: code xor signal, tui.rs:1427-1441; R-604). |
+| `signal_valid` |  | A non-null `signal` is within 1..=64. |
+| `not_killed` |  | The TUI was not killed: it ended within its bound after the hangup (tui.rs:1427-1441). |
+| `follows_tui_exit` |  | The previous line is the tui_exit (tui.rs:1409-1420). |
 | `proxy_exit_clean` |  | The proxy exited 0, no signal, not killed. |
 | `proxy_log_within_run` | 是 | The proxy log's exit line is stamped at or before this line. |
 | `proxy_stopped_after_tui_exit` | 是 | The proxy log's stop line is stamped at or after the run's tui_exit line: the driver signals the proxy after reaping the TUI (tui.rs:1409-1418; R-604). |
-| `three_processes` |  | The driver, the registered TUI and the proxy are three distinct (pid, start_time). |
+| `pids_distinct` |  | The driver's, the TUI child's (its child line) and the proxy's pids are pairwise distinct: the three processes live at once (tui.rs:943-948, 1033, 1407-1419). |
 | `follows_attach` |  | The previous line is the attach line (tui.rs:1030-1038). |
-| `status_seen` |  | Selector: the outcome's status is `seen`. |
-| `status_late` |  | Selector: the outcome's status is `late`. |
-| `status_premature` |  | Selector: the outcome's status is `premature`. |
 | `outcome_follows_its_chunk` |  | The previous line is a frame of the same owner and the hit frame (`of`) comes after the last out line: the outcome follows its chunk's frames (tui.rs:1145-1150, 1284-1293, 876-880). |
-| `hit_frame_of_first_phase` |  | The hit frame belongs to the first phase. |
-| `first_screen_holds` |  | The hit frame ended `show_cup`, its size is the first phase's, its editor row is `>` and its cursor (rows - 2, 2) (screen.rs:355-380 Frame with an empty line). |
-| `read_at_or_after_attach` |  | The hit chunk's read_ns is at or after the attach line. |
+| `hit_predicate_holds` |  | The waiting point's predicate holds at the hit frame: the frame ended `show_cup`, and Editor(line): editor == ("> " + line) without trailing blanks and cursor == (rows - 2, min(2 + len(line), cols - 1)); TopRow(row, text, line): `target` == text and the editor condition for line; Frame(size, line, after_clear): (after_clear is null or clears > after_clear), size and rows are the size's, top_ok and status_ok, and the editor condition for line; the attach waits for Frame(first size, "", null), a resize for Frame(its size, the draft line, its after_clear), a page key for TopRow, another key for Editor (screen.rs:337-385, tui.rs:262-272, 868-876, 1360-1366; R-602). |
+| `is_first_hit` |  | No frame of the same wait before the hit frame satisfies the waiting point's predicate: the wait returns at the first frame end where it holds (tui.rs:1145-1149). |
+| `visible_within_first_screen_bound` |  | The hit frame is stamped at most first_screen_ns after the attach line (tui.rs:876-886: a late first screen stops the driver). |
 | `settle_quiet` |  | The settle's outcome is `quiet` (cap and eof stop the driver, tui.rs:1209-1222). |
-| `quiet_for_settle_ns` |  | The settle line is at least plan.settle_ns after the previous line: no chunk for the full window (tui.rs:1175-1193; R-603). |
-| `settle_ns_within_cap` |  | plan.settle_ns is at most 5 s: a longer window always ends as a cap (tui.rs:1175-1181, 1197-1199; R-603). |
+| `settle_start_in_place` |  | start_ns is at or after the last line before the settle that is neither an out nor a frame, and at most the settle's stamp; for the attach's or an input's settle every out after that line is stamped at or after start_ns (only a phase's settle follows a drain, tui.rs:921-924, 1175, 1301-1310). |
+| `quiet_after_last_feed` |  | The settle is stamped at least settle_ns after max(start_ns, the last out stamped at or after start_ns): no chunk for the full window (tui.rs:1176-1193; R-603). |
+| `quiet_within_cap` |  | max(start_ns, the last out stamped at or after start_ns) + settle_ns <= start_ns + SETTLE_CAP_NS: the last window opened within the cap (tui.rs:1176-1181). |
 | `follows_attach_settle` |  | The previous line is the attach's settle (tui.rs:843-845, 1046-1068). |
 | `published_is_child` |  | The tui line's pid is the child line's pid (R-503). |
+| `unit_is_scope` |  | The tui line's unit ends with `.scope` (tui.rs:1056). |
 | `follows_tui` |  | The previous line is the tui line (tui.rs:845-852). |
 | `registered_is_published` |  | The registered line's (unit, pid, start_time) equals the tui line's (R-509). |
 | `check_ok` |  | The check's `ok` is true (a failed check stops the driver: O2, tui.rs:1236-1242). |
+| `check_agrees_with_last_frame` |  | The check's `ok` equals the current expectation's predicate (see hit_predicate_holds) at the run's last frame line, false without a frame: the driver evaluates it at the screen's last frame end (tui.rs:1226-1231, screen.rs:337-341). |
 | `is_current_expectation` |  | The checked line is the current expectation: the run's last input, else the attach. |
 | `key_not_resize` |  | Selector: the input's key is not `resize`. |
 | `key_is_resize` |  | Selector: the input's key is `resize`. |
-| `expectation_matches_key` |  | A char, backspace, ctrl_j or enter input expects `> <line>` (printable ASCII); a page_up or page_down input expects `row <n>: <text>` (tui.rs:262-272, screen.rs:387-392). |
 | `is_current_phase` |  | The phase is the run's last phase line. |
+| `input_replays_draft` |  | expected and single_line are the replayed draft's after the key: char: "> " + line + one printable ASCII character; backspace: the line without its last character, else the previous line when the line is empty and the draft has more lines; ctrl_j: a new empty line; enter: the empty draft; page_up/page_down: `row <n>: <text>` with the draft unchanged; single_line is whether the draft then has one line (tui.rs:262-272, 452-479, 1323-1341). |
+| `key_changes_line` |  | A key other than a page key expects an editor line (`expected` without "> ") other than the replayed draft's line, and a page key's (row, text) differs from the phase's previous page key's (validate_plan, tui.rs:356-369). |
+| `line_fits_editor` |  | The expected editor line is at most cols - 3 characters (tui.rs:346, 357-360). |
+| `ctrl_j_then_backspace` |  | When the phase's previous input is a ctrl_j this key is backspace (tui.rs:370-375). |
+| `predicate_not_on_screen` |  | The key's predicate (Editor(expected line), or TopRow(row, text, the replayed draft line) evaluated with the input's `pre_text` as that frame's row) does not hold at the run's last frame line: the driver stops instead of sending (tui.rs:1323-1331). |
 | `follows_its_phase_line` |  | The previous line is this phase's line: resize writes the phase then the input (tui.rs:1367-1372). |
-| `expects_phase_frame` |  | The resize's expected is `frame <the phase's size>` (screen.rs:387-392). |
+| `expects_phase_frame` |  | The resize's expected is `frame <the phase's size>` and its single_line is true (the draft is empty at a resize; screen.rs:387-392). |
+| `resize_baseline` |  | The resize's after_clear is at least the clears of the run's last frame line: the count of every CSI 2J parsed before the TIOCSWINSZ (tui.rs:1360-1366). |
 | `frame_follows_chunk` |  | The previous line is an out or a frame line: a chunk's frames follow its out line (tui.rs:1075-1098). |
 | `frame_size_is_phase_size` |  | The frame's size is its owner's phase's size: the screen takes the new size before any frame of the resize (tui.rs:1372-1374). |
 | `cursor_within_size` |  | The cursor row is at most rows - 1 and its column at most cols - 1 at a show_cup end, cols at a hide end (a CUP clamps, vt100-0.18.1 grid.rs:177-185, 911-921; screen.rs:82-87). |
+| `frames_within_chunk` |  | The frames after the last out line, this one included, are at most 1 + (b - 1) // CSI_MIN with b the chunk's bytes (its offset minus the previous out's): each frame end after the first needs a whole CSI sequence in the chunk (screen.rs:204-236). |
+| `target_within_rows` |  | The frame's `target` is non-null exactly when a page predicate is in force (the awaited input's, else the current expectation's) and its row is below the frame's rows (screen.rs:362: `rows.get(row)`). |
+| `clears_non_decreasing` |  | The frame's clears is at least the run's previous frame's (screen.rs:233, 268-270). |
 | `no_input_awaiting` |  | No input of the run is `awaiting`: frames are the awaiting input's, else the phase's (tui.rs:1086-1088). |
 | `inputs_resolved` |  | Every input of the phase is `seen` or `checked`: no outcome pending and every late or timed-out input settled and checked (R-603). |
 | `attach_registered` |  | The attach is `registered` or `checked`. |
+| `no_ctrl_j_open` |  | The phase's last input is not a ctrl_j: its rejoining backspace belongs to the same phase (tui.rs:370-375). |
 | `phase_close_checked` |  | The line right after the phase's settle is a check of the expectation current then. |
-| `hit_predicate_holds` |  | The hit frame ended `show_cup` and its logged facts satisfy the input's predicate (screen.rs:355-380): an editor key's editor row equals `expected` without trailing blanks and its cursor is (rows - 2, min(len(expected), cols - 1)); a resize's frame has the expected size, editor `>` and cursor (rows - 2, 2) (a size starts with an empty draft, tui.rs:383-385); a page key's editor row and cursor are those of the run's current draft line (R-602). |
-| `read_at_or_after_start` |  | The hit chunk's read_ns is at or after the input line. |
-| `visible_within_bound` |  | The hit frame is stamped at most plan.bound_ns after the input line. |
-| `visible_after_bound` |  | The hit frame is stamped more than plan.bound_ns after the input line. |
+| `read_before_start` |  | Selector: the hit chunk's read_ns is before the input line (premature, tui.rs:1150-1155). |
+| `read_at_or_after_start` |  | Selector: the hit chunk's read_ns is at or after the input line (the complement of read_before_start). |
+| `visible_within_bound` |  | Selector: the hit frame is stamped at most plan.bound_ns after the input line. |
+| `visible_after_bound` |  | Selector: the hit frame is stamped more than plan.bound_ns after the input line. |
 | `timeout_after_bound` |  | The timeout is stamped at least plan.bound_ns after the input line (wait returns at its deadline, tui.rs:1101-1110, 1145-1171). |
+| `no_hit_seen` |  | No frame of the input's wait satisfies its predicate: a hit is reported, never a timeout (tui.rs:1145-1171). |
 | `follows_own_settle` |  | The previous line is this input's settle (after, tui.rs:1308-1310). |
-| `upload_delivered` |  | A host_write after the request's head reached the end of its interval (its upload completion is set). |
-| `enter_of_current_phase` |  | The Enter names the run's current phase (R-604). |
-| `after_enter_before_hangup` |  | The restore follows the Enter and the run is still `attached`. |
 
 | 效果 | 契约 |
 | --- | --- |
 | `refuse` | OBSERVATION_INVALID naming the line's seq, machine, state, kind and the row's note. |
 | `begin_proxy` | Record the proxy's identity (pid, start_time) and clock (boot_id, time_ns). |
-| `open_connection` | Open the connection (R = W = 0, no request) and its upload, download and client regions, keyed by the accept seq. |
+| `open_connection` | Open the connection (R = W = R_prev = 0, no request) and its upload, download and client regions, keyed by the accept seq. |
 | `connect` | Record the connection as connected. |
-| `advance_read` | R := offset. |
+| `advance_read` | R_prev := R; R := offset. |
 | `advance_write` | W := offset; every request of the connection whose interval end <= W and that has no upload completion yet gets this line's mono_ns as its upload completion. |
-| `open_request` | Open a request (its line, start = mono_ns, at = the end of the previous request's interval, method, path, query) keyed by the request seq, last in the connection's order. |
-| `set_interval` | Record length and range: the request owns [at, at + length) and joins the pending queue. |
+| `open_request` | Open a request (its line, start = mono_ns, at = the end of the previous request's interval, line_bytes, method, path, query) keyed by the request seq, last in the connection's order; when the client is `closed` or the download `shut` its P4 end is set to its start (it can get no response). |
+| `set_interval` | Record head_bytes, length and range: the request owns [at, at + length) and joins the pending queue. |
 | `record_command` | Record the command's (name, command_id). |
-| `open_response` | Open the response (head = mono_ns, status, media, body bytes 0) keyed by the response seq; the request's response is it. |
-| `advance_body` | The response's body bytes := offset. |
-| `record_event` | Add data_bytes to the stream's data, record the event (its request, id, text_bytes). |
-| `end_response` | Record the body's end (mono_ns), items and watermark; the request ends here (P4, ended by body); the next pending request is at the head of the line. |
+| `open_response` | Open the response (head = mono_ns, status, media, framing, length, body bytes 0, no event) keyed by the response seq; the request's response is it. |
+| `advance_body` | The response's offset before the line := its body bytes; its body bytes := offset. |
+| `record_event` | Record the event (its request, id, start, end, text_bytes) as the stream's last. |
+| `end_response` | Record the body's end (mono_ns), items, watermark and tail; the request's P4 end is this line unless it already has one (a P4 end once set never moves); the response leaves the queue. |
 | `record_client_eof` | Record the client's end of file. |
 | `record_host_shut` | Record the end of file passed on to the host. |
 | `record_host_eof` | Record the host's end of file. |
-| `record_client_shut` | Record the host's end of file passed on to the client: a P4 end (host_close) for every request of the connection without a body end. |
-| `record_client_close` | Record the client's full close: a P4 end (client_close) for every request of the connection without a body end. |
-| `end_relay` | Record the relay's end: a P4 end (relay_end, or proxy_stop after the stop) for every request of the connection without a body end. |
+| `record_client_shut` | Record the host's end of file passed on to the client: a P4 end (host_close) for every request of the connection without one. |
+| `record_client_close` | Record the client's full close and its `via`: a P4 end (client_close) for every request of the connection without one. |
+| `end_relay` | Record the relay's end and cause: a P4 end (relay_end, or proxy_stop after the stop) for every request of the connection without one. |
 | `stop_proxy` | Record the stop's seq and instant. |
 | `swap_back` | Record the names exchanged back. |
 | `exit_proxy` | Close the proxy log; the model's requests and events are read from the instances. |
 | `begin_run` | Record the driver's identity and clock. |
-| `record_plan` | Record bound_ns and settle_ns. |
+| `record_plan` | Record bound_ns, settle_ns and first_screen_ns. |
 | `record_proxy` | Record the proxy's identity as the driver started it. |
 | `release` | Record the release. |
-| `open_first_phase` | Open the first phase (its size) as the current phase. |
-| `open_later_phase` | Open a later phase (its size) as the current phase. |
-| `open_attach` | Open the attach (start = mono_ns) as the current expectation; the run reads chunks from here. |
+| `open_first_phase` | Open the first phase (its size) as the current phase; the draft is empty. |
+| `open_later_phase` | Open a later phase (its size) as the current phase; samples are keyed by the phase's seq, so a size measured again is another phase. |
+| `open_attach` | Open the attach (start = mono_ns, deadline = start + first_screen_ns, no first hit) as the current expectation and the awaited point; the run reads chunks from here. |
 | `record_child` | Record the spawned child's pid. |
-| `record_chunk` | Record the chunk (read_ns, offset) as the last out line. |
-| `record_frame` | Record the frame with its index over the whole round (R-504) and its chunk. |
-| `record_first_screen` | Record the first screen (the hit frame, its chunk's read). |
+| `record_chunk` | Record the chunk (read_ns, offset, its bytes) as the last out line. |
+| `record_frame` | Record the frame (its facts, its index over the round, its chunk) as the run's last frame; when the first screen or an input is awaited without a first hit and its predicate holds at this frame, this frame is its first hit. |
+| `record_first_screen` | Record the first screen (the hit frame, its chunk's read); the attach is no longer awaited. |
 | `record_attach_settle` | Record the attach's stable time: the last out or frame line before the settle. |
 | `publish` | Record the published TUI (unit, pid, start_time). |
 | `register` | Record the registered TUI: the run's renderer. |
-| `open_input` | Open the input (start = mono_ns, key, expected, single_line, its id <size>/<k>) as sent and as the current expectation. |
-| `record_hit` | Record the hit (frame, visible time, chunk read): the input is a pending sample. |
+| `open_input` | Open the input (start = mono_ns, deadline = start + bound_ns, key, expected, single_line, its predicate with the replayed draft line and after_clear, no first hit) as sent, the awaited point and the current expectation; the draft becomes the replayed draft; a page key becomes the phase's last page key. |
+| `record_hit` | Record the hit (frame, visible time, chunk read): the input is a pending sample of its phase. |
 | `record_late` | Record the late hit: the input is sent, not a sample. |
 | `record_timeout` | Record the timeout: the input is sent, not a sample. |
-| `record_settle` | Record the settle (its quiet instant). |
+| `record_settle` | Record the settle (start_ns, its quiet instant). |
 | `confirm_if_single_line` | When the checked line is the attach or a single_line input, every pending sample is confirmed (O2; a multi-line draft's check confirms nothing). |
 | `hang_up` | Record the hangup: no chunk is read after it. |
 | `record_tui_exit` | Record the TUI's exit instant. |
 | `record_proxy_exit` | Record the proxy's reaping. |
 | `exit_run` | Close the driver log; sent ids and confirmed samples are read from the instances. |
-| `record_enter` | Record the Enter (S3-A). |
-| `record_restore` | Record the restore (S3-A). |
-| `record_lock_held` | Record the lock window's start (S3-A). |
-| `record_lock_free` | Record the lock window's end (S3-A). |
+
+| 物理上界 | 值 | 依据 |
+| --- | --- | --- |
+| `READ_BUF` | 65536 | proxy.rs:984: one client read fills at most `buf` (1 << 16) |
+| `PENDING_MAX` | 262144 | proxy.rs:79, 998: the client is read only while fewer bytes than this wait for the host |
+| `KEEP_BODY` | 8388608 | proxy.rs:77, 821-825: a JSON body is parsed from its first KEEP_BODY decoded bytes |
+| `WRITE_MAX` | 65536 | PRODUCER_CHANGES: one write to the client hands over at most this many bytes (proxy.rs:1073) |
+| `CHUNK_MAX` | 65536 | tui.rs:547, 563-566: one master read fills at most `buf` (1 << 16) |
+| `SETTLE_CAP_NS` | 5000000000 | tui.rs:1213 (settle(5 * SECOND)), 1176-1181: a settle ends as a cap past 5 s |
+| `MIN_COLS` | 80 | screen.rs:44, 63-68: a size narrower than this is refused |
+| `MIN_ROWS` | 12 | screen.rs:45, 63-68: a size lower than this is refused |
+| `MS` | 1000000 | tui.rs:74, 742-743: bound and settle are whole milliseconds |
+| `SECOND` | 1000000000 | tui.rs:75, 844: the first screen's bound is whole seconds |
+| `PROMPT` | 2 | screen.rs:37: the editor row starts with "> " |
+| `CSI_MIN` | 3 | screen.rs:204-236: a frame end is the last byte of a CSI sequence of at least 3 bytes (ESC [ H) |
+
+| 生产者 | 种类 | 新字段 | 类型 | 契约 |
+| --- | --- | --- | --- | --- |
+| proxy | `request` | `line_bytes` | int | Bytes from the request's start through its request line's CRLF (`end + 2` at proxy.rs:601). |
+| proxy | `request_head` | `head_bytes` | int | The head's bytes (`len` at proxy.rs:617); `length` stays the head and the declared body. |
+| proxy | `client_close` | `via` | enum（hangup, read_error, write_error） | The call site that saw the close: hangup (proxy.rs:1067), read_error (1058) or write_error (1079). |
+| proxy | `response` | `framing` | enum（empty, length, chunked, close） | The body framing chosen at proxy.rs:748-759. |
+| proxy | `response` | `length` | int 或 null | The Content-Length of a length framing, else null. |
+| proxy | `event` | `start` | int | The decoded body offset of the event's first field line (Q1). |
+| proxy | `event` | `end` | int | The decoded body offset just after the blank line that completed it (Q1). |
+| proxy | `event` | `skipped` | int | The bytes of comment and blank lines the parser skipped between the previous event's end (the body's start for the first) and this event's start (Q1, heartbeats). |
+| proxy | `body_end` | `tail` | int 或 null | For an `sse` response the decoded bytes after the last event's end (comments, blank lines, an unfinished event), else null (Q1). |
+| proxy | `relay_end` | `cause` | enum（connect_failed, nonblocking, stop, both_shut, client_gone, poll_error, host_read_error, host_write_error, host_error） | Why the relay ended (Q2): connect_failed (proxy.rs:945), nonblocking (953: relay not run), stop (991), both_shut (991), client_gone (994), poll_error (1029), host_read_error (1093), host_write_error (1112), host_error (1115). |
+| proxy | `relay_end` | `pending` | int | The exchanges still queued at the end: requests with a parsed head whose response did not end (`pending.len()`, Q3). |
+| proxy | `relay_end` | `tail` | int 或 null | For an `sse` response still open at the relay's end the decoded bytes after its last event's end, else null (Q1: a cut stream). |
+| driver | `plan` | `first_screen_ns` | int | The first screen's bound: first-screen-s * SECOND (tui.rs:844, Q4). |
+| driver | `input` | `pre_text` | str 或 null | For a page key the text of its row at the screen's last frame before the input (null without a frame or for another key; tui.rs:1326). |
+| driver | `input` | `after_clear` | int 或 null | For a resize the CSI 2J count at the TIOCSWINSZ (tui.rs:1365, Q7), else null. |
+| driver | `frame` | `rows` | int | The frame's row count (screen.rs:369, Q7). |
+| driver | `frame` | `clears` | int | The CSI 2J parsed through this frame end (screen.rs:233, Q7). |
+| driver | `frame` | `top_ok` | bool | Row 0 holds every TOP_TOKENS text (screen.rs:371-375, Q7). |
+| driver | `frame` | `status_ok` | bool | The last row holds every STATUS_TOKENS text (screen.rs:376-379, Q7). |
+| driver | `frame` | `target` | str 或 null | The text of the row a page predicate in force names (the awaited input's TopRow, else the current expectation's), null when the row is off the screen or no page predicate is in force (screen.rs:362, Q7). |
+| driver | `settle` | `start_ns` | int | The settle's start (`end - limit` at tui.rs:1176, R-713). |
+| driver | `outcome` | ~~`status`~~（删除） | — | R-611/Q4: derived from the hit chunk's read_ns, the hit frame's stamp and the bound; never written |
+
+| 生产者改动（阶段 B） | 种类 | 新增字段 | 改动 |
+| --- | --- | --- | --- |
+| proxy.rs:607 | `request` | line_bytes | add `line_bytes` (end + 2) to the request line. |
+| proxy.rs:645 | `request_head` | head_bytes | add `head_bytes` (len) to the request_head line. |
+| proxy.rs:968 | `client_close` | via | Relay::closed takes the call site (1058 read_error, 1067 hangup, 1079 write_error) and logs it. |
+| proxy.rs:770 | `response` | framing, length | compute the framing before the line and log it with the Content-Length of a length framing. |
+| proxy.rs:831 | `event` | start, end, skipped | parts.rs SseParser::feed (222-254) counts decoded offsets: a frame's first field line, its end after the blank line, and the comment and blank lines skipped before it; the event line logs them. |
+| proxy.rs:865 | `body_end` | tail | for an `sse` response log the decoded bytes after the last event's end, else null. |
+| proxy.rs:945 | `relay_end` | cause, pending, tail | log cause connect_failed, pending 0 and tail null. |
+| proxy.rs:961 | `relay_end` | cause, pending, tail | Relay::relay returns its exit cause (nonblocking when it did not run); log it with pending.len() and the in-flight `sse` response's parser tail (Relay::run holds `response`). |
+| proxy.rs:1073 | （行为） | — | behaviour: one client write hands over at most WRITE_MAX bytes (`&down.pending[..min(len, WRITE_MAX)]`), so a body line's increment is bounded. |
+| tui.rs:786 | `plan` | first_screen_ns | Driver::new takes first-screen-s and logs first_screen_ns. |
+| tui.rs:1274 | `input` | pre_text, after_clear | input_line logs a page key's row text at the last frame and a resize's after_clear. |
+| tui.rs:1089 | `frame` | rows, clears, top_ok, status_ok, target | feed logs the frame's row count, clears, the TOP/STATUS token checks and the page predicate's row text (the awaited predicate kept on the Driver beside `awaiting`). |
+| tui.rs:879 | `outcome` | — | drop `status` (R-611). |
+| tui.rs:1289 | `outcome` | — | drop `status` (R-611). |
+| tui.rs:1205 | `settle` | start_ns | settle returns its start; settle_logged logs it. |
 
 | 写入点 | 种类 | 该处可能的（机器, 状态） → 行 | 上下文 |
 | --- | --- | --- | --- |
@@ -960,16 +1085,16 @@ M1 的规则在表里的位置：
 | proxy.rs:607 | `request` | connection:relaying → #9 | Requests::feed on a client_read, a request line's CRLF found |
 | proxy.rs:622 | `invalid` | connection:relaying → #11, request:line → #21 | an unparsed request head: of its request line when parsed, else of the connection |
 | proxy.rs:645 | `request_head` | request:line → #18 #19 | a complete head |
-| proxy.rs:651 | `invalid` | request:awaiting_body → #22, request:uploading → #22 | a Range that is not bytes=first-last, right after its head |
+| proxy.rs:651 | `invalid` | request:awaiting_body → #21, request:uploading → #21 | a Range that is not bytes=first-last, right after its head |
 | proxy.rs:686 | `command` | request:awaiting_body → #20 | a command body read to its end |
-| proxy.rs:693 | `invalid` | request:awaiting_body → #23 | a command body without kind and command_id |
-| proxy.rs:731 | `invalid` | request:awaiting_body → #24, request:uploading → #24 | an unparsed response head (its request at the head of the line) |
-| proxy.rs:770 | `response` | request:awaiting_body → #25 #26, request:uploading → #27 #28 | a final response head forwarded whole, for the pending queue's front |
-| proxy.rs:800 | `invalid` | response:open → #33 | chunk framing |
-| proxy.rs:819 | `body` | response:open → #29 | decoded body bytes forwarded |
-| proxy.rs:831 | `event` | response:open → #30 | an SSE event completed by them |
-| proxy.rs:840 | `invalid` | response:open → #34 | an SSE stream that does not decode |
-| proxy.rs:865 | `body_end` | response:open → #31, response:bodiless → #32 | Response::end from forwarded (framed end) or the close-framed end at the host's EOF |
+| proxy.rs:693 | `invalid` | request:awaiting_body → #21 | a command body without kind and command_id |
+| proxy.rs:731 | `invalid` | request:awaiting_body → #21, request:uploading → #21 | an unparsed response head (its request at the head of the line) |
+| proxy.rs:770 | `response` | request:awaiting_body → #22 #23, request:uploading → #24 #25 | a final response head forwarded whole, for the pending queue's front |
+| proxy.rs:800 | `invalid` | response:open → #30 | chunk framing |
+| proxy.rs:819 | `body` | response:open → #26 | decoded body bytes forwarded |
+| proxy.rs:831 | `event` | response:open → #27 | an SSE event completed by them |
+| proxy.rs:840 | `invalid` | response:open → #30 | an SSE stream that does not decode |
+| proxy.rs:865 | `body_end` | response:open → #28, response:bodiless → #29 | Response::end from forwarded (framed end) or the close-framed end at the host's EOF |
 | proxy.rs:944 | `connect_failed` | connection:accepted → #6 | connect failed or the stop |
 | proxy.rs:945 | `relay_end` | connection:accepted → NO_ROW | right after connect_failed |
 | proxy.rs:949 | `connect` | connection:accepted → #5 | connected |
@@ -982,30 +1107,30 @@ M1 的规则在表里的位置：
 | proxy.rs:1122 | `host_shut` | upload:eof → #14 | the client's EOF passed on |
 | proxy.rs:1135 | `client_shut` | download:eof → #16 | the host's EOF passed on |
 | proxy.rs:1150 | `stray` | connection:relaying → #10 | host bytes with no request pending |
-| tui.rs:756 | `stop` | run:planned → #47, run:proxy_ready → #47, run:released → #47, run:first_phase → #47, run:attached → #47 | body returned an error: any state after plan |
-| tui.rs:765 | `exit` | run:proxy_reaped → #46 | last line (also after a stop: refused there) |
-| tui.rs:780 | `begin` | run:init → #35 | Driver::new |
-| tui.rs:786 | `plan` | run:begun → #36 | Driver::new |
-| tui.rs:841 | `release` | run:proxy_ready → #38 | body, after D/release |
-| tui.rs:852 | `registered` | attach:published → #52 | body, after D/tui-registered.json |
-| tui.rs:860 | `phase` | run:released → #39, run:attached → #42 | the first size (842), a resize (1367) |
-| tui.rs:879 | `outcome` | attach:spawned → #49 | first_screen: seen only |
-| tui.rs:957 | `proxy` | run:planned → #37 | start_proxy after the ready file |
-| tui.rs:1030 | `attach` | run:first_phase → #40 | start_tui, before the spawn |
-| tui.rs:1037 | `child` | attach:spawning → #48 | start_tui, after the spawn |
-| tui.rs:1063 | `tui` | attach:stable → #51 | publish_tui |
-| tui.rs:1084 | `out` | run:attached → #41 | feed from drain, wait or settle |
-| tui.rs:1089 | `frame` | phase:open → #55, phase:settled → #59, input:awaiting → #60 | feed: of the awaiting input, else the current phase |
-| tui.rs:1205 | `settle` | attach:first_screen → #50, phase:open → #58, input:late → #65, input:timed_out → #66 | settle_logged: the attach (886), a phase end (924), a late or unseen input (1309) |
-| tui.rs:1232 | `check` | attach:registered → #53, attach:checked → #54, input:seen → #68, input:settled → #67, input:checked → #69 | check_chain: key (1322), resize (1359), end_phase (925), after (1310) |
-| tui.rs:1274 | `input` | phase:open → #56, phase:awaiting_resize → #57 | input_line: key, resize |
-| tui.rs:1289 | `outcome` | input:awaiting → #61 #62 #63 | outcome: seen, late or premature |
-| tui.rs:1292 | `timeout` | input:awaiting → #64 | outcome: unseen |
-| tui.rs:1406 | `hangup` | run:planned → NO_ROW, run:proxy_ready → NO_ROW, run:released → NO_ROW, run:first_phase → NO_ROW, run:attached → #43 | finish: on every path (after a stop: refused there) |
-| tui.rs:1409 | `tui_exit` | run:hung_up → #44 | finish, when the TUI was spawned |
-| tui.rs:1419 | `proxy_exit` | run:hung_up → NO_ROW, run:tui_reaped → #45 | finish, when the proxy was started (hung_up: no TUI spawned, after a stop only) |
+| tui.rs:756 | `stop` | run:planned → #43, run:proxy_ready → #43, run:released → #43, run:first_phase → #43, run:attached → #43 | body returned an error: any state after plan |
+| tui.rs:765 | `exit` | run:proxy_reaped → #42, run:hung_up → NO_ROW | last line (also after a stop: refused there; hung_up: no child was started) |
+| tui.rs:780 | `begin` | run:init → #31 | Driver::new |
+| tui.rs:786 | `plan` | run:begun → #32 | Driver::new |
+| tui.rs:841 | `release` | run:proxy_ready → #34 | body, after D/release |
+| tui.rs:852 | `registered` | attach:published → #48 | body, after D/tui-registered.json |
+| tui.rs:860 | `phase` | run:released → #35, run:attached → #38 | the first size (842), a resize (1367) |
+| tui.rs:879 | `outcome` | attach:spawned → #45 | first_screen: a seen first screen only |
+| tui.rs:957 | `proxy` | run:planned → #33 | start_proxy after the ready file |
+| tui.rs:1030 | `attach` | run:first_phase → #36 | start_tui, before the spawn |
+| tui.rs:1037 | `child` | attach:spawning → #44 | start_tui, after the spawn |
+| tui.rs:1063 | `tui` | attach:stable → #47 | publish_tui |
+| tui.rs:1084 | `out` | run:attached → #37 | feed from drain, wait or settle |
+| tui.rs:1089 | `frame` | phase:open → #51, phase:settled → #55, input:awaiting → #56 | feed: of the awaiting input, else the current phase |
+| tui.rs:1205 | `settle` | attach:first_screen → #46, phase:open → #54, input:late → #61, input:timed_out → #62 | settle_logged: the attach (886), a phase end (924), a late or unseen input (1309) |
+| tui.rs:1232 | `check` | attach:registered → #49, attach:checked → #50, input:seen → #64, input:settled → #63, input:checked → #65 | check_chain: key (1322), resize (1359), end_phase (925), after (1310) |
+| tui.rs:1274 | `input` | phase:open → #52, phase:awaiting_resize → #53 | input_line: key, resize |
+| tui.rs:1289 | `outcome` | input:awaiting → #57 #58 #59 | outcome: seen, late or premature |
+| tui.rs:1292 | `timeout` | input:awaiting → #60 | outcome: unseen |
+| tui.rs:1406 | `hangup` | run:planned → NO_ROW, run:proxy_ready → NO_ROW, run:released → NO_ROW, run:first_phase → NO_ROW, run:attached → #39 | finish: on every path (after a stop: refused there) |
+| tui.rs:1409 | `tui_exit` | run:hung_up → #40 | finish, when the TUI was spawned |
+| tui.rs:1419 | `proxy_exit` | run:hung_up → NO_ROW, run:tui_reaped → #41 | finish, when the proxy was started (hung_up: no TUI spawned, after a stop only) |
 
-无写入点的行：#70 `enter`, #71 `restore`, #72 `lock_held`, #73 `lock_free`（S3-A 保留的种类 enter, restore, lock_held, lock_free）；引用未声明写入点的行：无。
+引用未声明写入点的行：无。
 
 | 写入点 | 无行的（机器, 状态） | 说明 |
 | --- | --- | --- |
@@ -1014,17 +1139,17 @@ M1 的规则在表里的位置：
 | tui.rs:1406 | run:proxy_ready | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
 | tui.rs:1406 | run:released | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
 | tui.rs:1406 | run:first_phase | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
-| tui.rs:1419 | run:hung_up | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed (no TUI was spawned) |
+| tui.rs:1419 | run:hung_up | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed (no TUI was spawned; when start_proxy failed after the spawn the line's `of` is null, tui.rs:943-957) |
+| tui.rs:765 | run:hung_up | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed (no proxy and no TUI: the project or the PTY failed before them, tui.rs:827-828, 1407-1420) |
 
 | 写入点 | 拒绝的守卫 | 说明 |
 | --- | --- | --- |
-| proxy.rs:865 via 1130 | client_open on body_end | the close-framed end at the host's EOF while the client's full close is logged and its end of file not yet read: no byte reached the client and the request already ended at the close (P4): refused (conservative: OBSERVATION_INVALID, never an end after the close, R-600) |
-| proxy.rs:607 | client_open, download_open on request | a request line read from bytes still in the socket after the client's full close or after the host's end was passed on can get no response: refused (conservative) |
-| proxy.rs:961 | upload_delivered_whole | an upload not delivered whole at the relay's end (the stop, a host error, a client gone with bytes unwritten): the proxy counts it truncated and exits 1 (proxy.rs:955-959, 333-336), refused here at its seq |
+| proxy.rs:961 | upload_delivered_whole, relay_end_cause_consistent | an upload not delivered whole at the relay's end (the stop, a host error, a client gone with bytes unwritten): the proxy counts it truncated and exits 1 (proxy.rs:955-959, 333-336), refused here at its seq |
 | proxy.rs:328 | all_relays_ended | a relay not joined within the stop bound: the proxy exits 1 (proxy.rs:318-325, 333-336), refused here |
 | tui.rs:1232 | check_ok | O2: a failed check stops the driver |
 | tui.rs:1205 | settle_quiet | a cap or eof settle stops the driver |
-| tui.rs:860 | size_not_measured_before | the producer refuses only consecutive equal sizes (tui.rs:330-335); the judge counts one phase per size |
+| tui.rs:1292 | timeout_after_bound | a timeout before the deadline when the TUI ended (tui.rs:1108): the settle that follows ends in eof and stops the driver, so the run is refused either way |
 | proxy.rs:831, 607 | event_stream, event_json, query_as_host_reads | stricter than the proxy, which logs what it forwards: the host serves no other (R-308, Q5, http.rs:1912-1922) |
 | tui.rs:1419, proxy.rs:337, tui.rs:765 | proxy_exit_clean, exit_status_zero | a non-zero exit is the producer's own statement that its evidence is incomplete |
+| tui.rs:1409 | not_killed, signal_valid, master_closed | a TUI killed after its bound or a master not closed: the run did not end by the normal hangup (Q5); the normal hangup's exit code (129 observed) is accepted |
 <!-- tui_machines:end -->
