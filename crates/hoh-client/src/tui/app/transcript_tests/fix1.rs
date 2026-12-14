@@ -116,22 +116,27 @@ fn t10tx_late_page_preserves_the_new_viewport_and_near_edge() -> R {
         let read = app.history_query().expect("page request");
         let anchor = if older { 18 } else { 12 };
         reading(&mut app, anchor);
-        // Only one opposite-side row is now replaceable. The rest must
-        // still be reachable on the next gesture.
+        // The nearest new row is at d8. Neither the opposite row at d1
+        // nor the intervening rows at d1..7 may pay for it (DC-R3 I4).
         let page = if older { [10, 9] } else { [21, 22] };
         app.install_history(
             json!({"items":page.map(row),"watermark":30,"next_cursor":null}),
             &read,
         );
-        let expected = if older { 10..=19 } else { 12..=21 };
+        let expected = 11..=20;
         assert_eq!(resident(&app), expected.collect::<Vec<_>>());
         assert_eq!(visible(&app), [anchor, anchor + 1]);
-        reading(&mut app, if older { 10 } else { 20 });
+        reading(&mut app, if older { 11 } else { 19 });
         app.transcript.demand = Some(older);
-        assert_eq!(
-            app.history_query().expect("unfinished page").boundary,
-            page[0]
+        let retry = app.history_query().expect("unfinished page");
+        assert_eq!(retry.boundary, if older { 11 } else { 20 });
+        app.install_history(
+            json!({"items":page.map(row),"watermark":30,"next_cursor":null}),
+            &retry,
         );
+        assert!(page.iter().all(|s| resident(&app).contains(s)));
+        reading(&mut app, if older { 9 } else { 21 });
+        assert_eq!(visible(&app), if older { [9, 10] } else { [21, 22] });
     }
     Ok(())
 }

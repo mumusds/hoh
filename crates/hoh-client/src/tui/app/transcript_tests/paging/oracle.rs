@@ -1,0 +1,150 @@
+//! The fake E server has consecutive seqs. Build the expected resident set
+//! by ranking *every* candidate independently of Transcript's endpoint code.
+use super::*;
+use crate::focus::Edges;
+use hoh_core::persistence::TimelinePage;
+
+pub(super) fn paint_model(a: &App, height: usize) -> Vec<i64> {
+    let mut ids = paint(a, height);
+    ids.dedup();
+    ids
+}
+
+// A visible expanded row has the same "item-N" marker as its owner. A
+// viewport of notices (or just the gap) has no marker. Use the positions
+// of the surrounding messages, never App::reading(), to bracket it.
+pub(super) fn protected(a: &App, visible: &[i64]) -> Vec<i64> {
+    if !visible.is_empty() {
+        return visible.to_vec();
+    }
+    let frame = a.frame_body.borrow();
+    let end = frame.doc_len - frame.reveal.from_end;
+    let start = end.saturating_sub(frame.reveal.room);
+    let mut before = None;
+    let mut after = None;
+    for (i, rows) in frame.reveal.owners.events() {
+        let Some(id) = a.messages[i]
+            .block
+            .as_deref()
+            .and_then(|b| b.strip_prefix('b'))
+        else {
+            continue;
+        };
+        let s = id.parse::<i64>().unwrap();
+        if rows.end <= start {
+            before = Some(s);
+        } else if rows.start >= end {
+            after = Some(s);
+            break;
+        } else {
+            panic!("missing visible marker for {s} in {rows:?} at {start}..{end}");
+        }
+    }
+    let neighbours: Vec<_> = before.into_iter().chain(after).collect();
+    assert!(!neighbours.is_empty(), "missing notice neighbours");
+    neighbours
+}
+
+pub(super) fn admission(
+    a: &App,
+    cap: usize,
+    old: &[i64],
+    window: &[i64],
+    mut page: Vec<i64>,
+    older: bool,
+) {
+    let after = resident(a);
+    assert!(
+        window.iter().all(|s| after.contains(s)),
+        "I1 {window:?} + {page:?} -> {after:?}"
+    );
+    let lo = window[0];
+    let hi = *window.last().unwrap();
+    // In a gap within the window the requested edge breaks the tie.
+    let from_left = page.first().is_some_and(|&s| s < lo || (s <= hi && older));
+    page.sort_unstable();
+    if from_left {
+        page.reverse();
+    }
+    let mut expected: BTreeSet<_> = old.iter().copied().collect();
+    let mut evictions = Vec::new();
+    let mut dropped = false;
+    for &s in &page {
+        if expected.contains(&s) {
+            continue;
+        }
+        if expected.len() == cap {
+            let distance = |x: i64| {
+                1 + expected
+                    .iter()
+                    .filter(|&&y| !page.contains(&y) && ((x < y && y < lo) || (hi < y && y < x)))
+                    .count()
+            };
+            let incoming = distance(s);
+            let victim = expected
+                .iter()
+                .copied()
+                .filter(|v| !window.contains(v) && !page.contains(v))
+                .filter(|&v| {
+                    let between = (s < v && v < lo) || (hi < v && v < s);
+                    distance(v) > incoming || (distance(v) == incoming && !between)
+                })
+                .max_by_key(|&v| (distance(v), (v > hi) == from_left));
+            let Some(v) = victim else {
+                dropped = true;
+                break;
+            };
+            evictions.push((s, incoming, v, distance(v)));
+            expected.remove(&v);
+        }
+        expected.insert(s);
+    }
+    assert_eq!(
+        after,
+        expected.into_iter().collect::<Vec<_>>(),
+        "I4 old={old:?} window={window:?} page={page:?} (a,d(a),v,d(v))={evictions:?}"
+    );
+    assert_eq!(
+        a.transcript.evictions,
+        evictions
+            .iter()
+            .map(|&(s, _, v, _)| (s, v))
+            .collect::<Vec<_>>(),
+        "I4 order old={old:?} window={window:?} page={page:?} (a,d(a),v,d(v))={evictions:?}"
+    );
+    if dropped {
+        // A gap between resident islands is itself an edge. At the two
+        // outer boundaries the older flag and committed tail are the edges.
+        for s in page.iter().filter(|s| !after.contains(s)) {
+            if s < &after[0] {
+                assert!(a.transcript.older, "lost older edge at {s}");
+            } else if s > after.last().unwrap() {
+                assert!(a.run.as_ref().unwrap().last >= *s, "lost newer edge at {s}");
+            } else {
+                assert!(a.transcript.has_gap(), "lost interior edge at {s}");
+            }
+        }
+    }
+}
+
+// Sparse Focus continuations share the PageUp/PageDown contract. Generate
+// the cursor and H with the model case, then round-trip through an empty
+// continuation. Reopening page one must give exactly the initial two edges.
+pub(super) fn focus(h: i64, cursor: usize) {
+    let page = TimelinePage {
+        items: vec![],
+        watermark: h,
+        next_cursor: Some(format!("c{cursor}")),
+    };
+    let initial = Edges::from_page(&page, None);
+    let up = initial.get(true).expect("continuation");
+    let empty = TimelinePage {
+        items: vec![],
+        watermark: h,
+        next_cursor: None,
+    };
+    let back = Edges::from_page(&empty, Some(&up))
+        .get(false)
+        .expect("back");
+    assert_eq!(Edges::from_page(&page, Some(&back)), initial, "R-302");
+}

@@ -1,4 +1,4 @@
-//! DC-T10-CLIENT-R2 H1-H3. Fake E has one Run, seq 1..=n. Observe the
+//! DC-T10-CLIENT-R2/R3 H1-H6. Fake E has one Run, seq 1..=n. Observe the
 //! rendered lines independently of the client's reading and gap predicates.
 use super::*;
 use crate::tui::tests::key;
@@ -206,10 +206,16 @@ fn t10tx_live_evicts_far_end_across_gap() -> R {
     islands(&mut a, 30, &[11, 12, 13, 14, 15, 16, 17, 18, 19, 30]);
     position(&mut a, 2, &[12, 13]);
     a.event(&row(31));
-    assert_eq!(resident(&a), (11..=19).chain([31]).collect::<Vec<_>>());
+    assert_eq!(resident(&a), (11..=19).chain([30]).collect::<Vec<_>>());
     assert_eq!(paint(&a, 2), [12, 13]);
+    // The newer edge is implicit: last resident < last committed seq.
+    assert_eq!(a.run.as_ref().unwrap().last, 31);
+    round3::visit(&mut a, 2, 31, false, 14..=31);
     Ok(())
 }
+
+mod oracle;
+mod round3;
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -219,6 +225,19 @@ enum Op {
     Say,
     Note,
     Height(usize),
+    Toggle(bool),
+    Deliver,
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    cap: usize,
+    height: usize,
+    // Number of left residents and size of the hole. Start at the tail
+    // or position the last line just above the right island.
+    split: Option<(usize, usize)>,
+    top: bool,
+    ops: Vec<Op>,
 }
 
 struct Model {
@@ -226,28 +245,71 @@ struct Model {
     n: i64,
     height: usize,
     cap: usize,
+    pending: Option<transcript::HistoryRead>,
 }
 
 impl Model {
-    fn start(dir: &std::path::Path, cap: usize, height: usize) -> Self {
+    fn start(dir: &std::path::Path, case: &Case) -> Self {
         let mut a = App::new("test".into(), History::load(dir)).with_global_root(None);
         a.attach("R", "RUNNING");
+        let (cap, height) = (case.cap, case.height);
         a.set_transcript_capacity(cap);
-        let n = cap as i64 + 6;
-        let mut w = window(n, (7..=n).map(row).collect());
+        let (left, gap) = case.split.unwrap_or((cap, 0));
+        let n = (cap + 6 + gap) as i64;
+        let first = 7 + left as i64;
+        let mut w = window(n, (7..first).map(row).collect());
         w.older = true;
         a.install_window(w);
-        Self { a, n, height, cap }
+        // Supply true Run ordinals without ever exceeding the small cap.
+        for seq in first..=n {
+            a.event(&row(seq));
+            if seq < first + gap as i64 {
+                a.evict_transcript_seq(seq);
+            }
+        }
+        if case.top {
+            let pane = a.pane_lines(true, 100, height);
+            a.scroll_doc = pane.doc_len;
+            a.body_scroll = pane.scroll_max;
+        }
+        let model = Self {
+            a,
+            n,
+            height,
+            cap,
+            pending: None,
+        };
+        model.budget();
+        model
     }
 
     fn step(&mut self, op: &Op) {
         let a = &mut self.a;
-        let before = paint(a, self.height);
+        a.transcript.evictions.clear();
+        let before = oracle::paint_model(a, self.height);
+        let protected = oracle::protected(a, &before);
         let old = resident(a);
         match *op {
             Op::Height(h) => self.height = h,
             Op::Say => a.say("say".into()),
             Op::Note => a.note("note".into()),
+            Op::Toggle(last) => {
+                let seq = if last {
+                    protected.last()
+                } else {
+                    protected.first()
+                }
+                .unwrap();
+                let id = format!("b{seq}");
+                let expanded = a.blocks.is_expanded(&id);
+                a.blocks.select(&id);
+                if expanded {
+                    a.blocks.fold();
+                } else {
+                    a.blocks.open();
+                }
+                assert_ne!(a.blocks.is_expanded(&id), expanded);
+            }
             Op::Live => {
                 let browsing = a.body_scroll > 0;
                 self.n += 1;
@@ -258,23 +320,16 @@ impl Model {
                         before.iter().all(|s| after.contains(s)),
                         "I1 live {before:?} -> {after:?}"
                     );
-                    if let (Some(&lo), Some(&hi)) = (before.first(), before.last())
-                        && old.len() == self.cap
-                        && before.len() < self.cap
-                    {
-                        let left = old[0];
-                        let right = old[old.len() - 1];
-                        // DC H1 counts transcript rows, even across a gap.
-                        let above = old.iter().filter(|&&s| s < lo).count();
-                        let below = old.iter().filter(|&&s| s > hi).count();
-                        if above != below {
-                            let far = if above > below { left } else { right };
-                            assert!(
-                                !after.contains(&far),
-                                "near eviction {old:?} at {before:?} -> {after:?}"
-                            );
-                        }
+                    oracle::admission(a, self.cap, &old, &protected, vec![self.n], false);
+                } else {
+                    // Following the tail explicitly advances past the oldest
+                    // resident. There is no stationary browsing window.
+                    let mut expected = old;
+                    if expected.len() == self.cap {
+                        expected.remove(0);
                     }
+                    expected.push(self.n);
+                    assert_eq!(after, expected);
                 }
             }
             Op::Up | Op::Down => {
@@ -284,14 +339,17 @@ impl Model {
                 } else {
                     KeyCode::PageDown
                 }));
-                let moved = paint(a, self.height);
-                if let Some(q) = a.history_query() {
+                let moved = oracle::paint_model(a, self.height);
+                let bracket = oracle::protected(a, &moved);
+                if self.pending.is_none()
+                    && let Some(q) = a.history_query()
+                {
                     assert_eq!(q.older, older);
                     assert!(
                         (1..=self.cap.saturating_sub(moved.len()).max(1)).contains(&q.limit),
                         "window {moved:?} request {q:?}"
                     );
-                    let window = paint(a, self.height);
+                    let window = oracle::paint_model(a, self.height);
                     if moved.len() < self.cap {
                         assert_eq!(moved, window, "the request displaced a non-full window");
                     } else {
@@ -301,15 +359,32 @@ impl Model {
                             "a full-screen gesture advances one row"
                         );
                     }
+                    if moved.is_empty() {
+                        let distance = old
+                            .windows(2)
+                            .find(|pair| pair[usize::from(older)] == q.boundary)
+                            .map_or(100, |pair| (pair[1] - pair[0] - 1) as usize);
+                        assert_eq!(
+                            q.limit,
+                            (self.cap - bracket.len()).min(distance),
+                            "notice neighbours {bracket:?} at {old:?}"
+                        );
+                    }
+                    self.pending = Some(q);
+                }
+            }
+            Op::Deliver => {
+                if let Some(q) = self.pending.take() {
                     let incoming = reply_e(a, &q, self.n);
-                    let after = resident(a);
-                    assert!(
-                        window.iter().chain(&incoming).all(|s| after.contains(s)),
-                        "I1 {window:?} + {incoming:?} -> {after:?}"
-                    );
+                    oracle::admission(a, self.cap, &old, &protected, incoming, q.older);
                 }
             }
         }
+        self.budget();
+    }
+
+    fn budget(&self) {
+        let a = &self.a;
         let ids = resident(a);
         let (count, bytes, _, _) = a.transcript_high_water();
         assert!(
@@ -323,13 +398,18 @@ impl Model {
     // Restart from precisely this operation prefix for each direction. The
     // oracle counts only rows that actually appeared, not page contents.
     fn walk(mut self, older: bool, steps: usize) {
-        let visible = paint(&self.a, self.height);
+        let visible = oracle::paint_model(&self.a, self.height);
         let mut missing = BTreeSet::new();
         let initial = resident(&self.a);
-        let start = visible.first().copied().unwrap_or_else(|| {
-            // A notice after the final resident row is still before any
-            // unloaded newer seqs. Assign those to the PageDown walk.
-            let pane = self.a.pane_lines(true, 100, self.height);
+        let neighbours = oracle::protected(&self.a, &visible);
+        assert_eq!(
+            self.a.reading_bounds(),
+            neighbours.first().copied().zip(neighbours.last().copied()),
+            "H1 visible={visible:?} neighbours={neighbours:?} initial={initial:?}"
+        );
+        let pane = self.a.pane_lines(true, 100, self.height);
+        let gap = |line: &Line<'_>| line.to_string().contains("未载入");
+        let mut start = visible.first().copied().unwrap_or_else(|| {
             let end = pane.doc_len - pane.reveal.from_end;
             pane.reveal
                 .owners
@@ -338,7 +418,25 @@ impl Model {
                 .find_map(|(i, _)| self.a.messages[i].text.split_once("item-")?.1.parse().ok())
                 .unwrap_or_else(|| initial.last().expect("resident tail") + 1)
         });
-        let end = visible.last().copied().unwrap_or(start - 1);
+        let mut end = visible.last().copied().unwrap_or(start - 1);
+        // A gap-only screen owns the missing interval in BOTH directions.
+        if pane.lines.first().is_some_and(gap) {
+            start = initial
+                .iter()
+                .rev()
+                .find(|&&s| s < start)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+        }
+        if pane.lines.last().is_some_and(gap) {
+            end = initial
+                .iter()
+                .find(|&&s| s > end)
+                .copied()
+                .unwrap_or(self.n + 1)
+                - 1;
+        }
         if older {
             missing.extend(1..=end);
         } else {
@@ -351,36 +449,83 @@ impl Model {
             if missing.is_empty() {
                 return;
             }
-            self.step(if older { &Op::Up } else { &Op::Down });
+            if self.pending.is_none() {
+                self.step(if older { &Op::Up } else { &Op::Down });
+                for s in paint(&self.a, self.height) {
+                    missing.remove(&s);
+                }
+            }
+            if self.pending.is_some() {
+                self.step(&Op::Deliver);
+            }
         }
         panic!(
-            "I3 older={older} initial={initial:?} visible={visible:?} missing={missing:?} final={:?}",
+            "I3 older={older} initial={initial:?} visible={visible:?} neighbours={neighbours:?} missing={missing:?} final={:?}",
             resident(&self.a)
         );
     }
 }
 
-#[test]
-fn t10tx_history_model_preserves_window_budget_and_reachability() -> R {
-    let (_dir, _) = app()?;
+fn cases() -> impl Strategy<Value = Case> {
     let op = prop_oneof![
         4 => Just(Op::Up), 3 => Just(Op::Down), 3 => Just(Op::Live),
         1 => Just(Op::Say), 1 => Just(Op::Note),
-        2 => (1usize..=13).prop_map(Op::Height), 1 => Just(Op::Height(24))
+        3 => (1usize..=24).prop_map(Op::Height), 2 => any::<bool>().prop_map(Op::Toggle)
     ];
-    let cases = (
+    let burst = prop_oneof![
+        3 => op.clone().prop_map(|op| vec![op, Op::Deliver]),
+        2 => (any::<bool>(), proptest::collection::vec(op, 0..=4)).prop_map(|(up, mid)| {
+            let mut ops = vec![if up {Op::Up} else {Op::Down}];
+            ops.extend(mid);
+            ops.push(Op::Deliver);
+            ops
+        })
+    ];
+    let random = (
         5usize..=12,
-        prop_oneof![1usize..=12, Just(24)],
-        prop_oneof![
-            5 => proptest::collection::vec(op, 2..=10),
-            // Live during a walk, then resize a split window to one screen.
-            1 => (1usize..=3, any::<bool>()).prop_map(|(n, up)| {
-                let mut ops = vec![Op::Up; n];
-                ops.extend([Op::Live,Op::Height(24),if up {Op::Up} else {Op::Down}]);
-                ops
-            })
-        ],
-    );
+        1usize..=24,
+        any::<bool>(),
+        proptest::option::of(1usize..=16),
+        proptest::collection::vec(burst, 2..=6),
+    )
+        .prop_map(|(cap, height, top, gap, bursts)| Case {
+            cap,
+            height,
+            split: gap.map(|n| (cap / 2, n)),
+            top,
+            ops: bursts.into_iter().flatten().collect(),
+        });
+    // Bias toward reachable seams a uniform operation stream rarely hits.
+    prop_oneof![
+        7 => random,
+        1 => (5usize..=12, any::<bool>()).prop_map(|(cap, up)| Case {
+            cap, height: 2, split: None, top: false,
+            ops: vec![Op::Say, Op::Note, Op::Live, Op::Live, Op::Up, Op::Deliver,
+                if up {Op::Up} else {Op::Down}, Op::Deliver],
+        }),
+        1 => (8usize..=12, 1usize..=2).prop_map(|(cap, height)| Case {
+            cap, height, split: None, top: true,
+            ops: vec![Op::Up, Op::Down, Op::Height(24), Op::Deliver],
+        }),
+        1 => (3usize..=6, 3usize..=16).prop_map(|(left, gap)| Case {
+            cap: left*2, height: left+1, split: Some((left,gap)), top: true,
+            ops: vec![Op::Height(1), Op::Toggle(true), Op::Toggle(true), Op::Down, Op::Deliver],
+        }),
+        1 => (5usize..=12, 3usize..=12).prop_map(|(cap, gap)| Case {
+            cap, height: 1, split: Some((cap-2,gap)), top: false,
+            ops: vec![Op::Up, Op::Toggle(false), Op::Down, Op::Deliver],
+        }),
+        1 => (5usize..=12, 1usize..=3, any::<bool>()).prop_map(|(cap, n, up)| {
+            let mut ops = vec![Op::Up; n];
+            ops.extend([Op::Live,Op::Height(24),Op::Deliver,if up {Op::Up} else {Op::Down},Op::Deliver]);
+            Case {cap,height: 3,split: None,top:false,ops}
+        })
+    ]
+}
+
+#[test]
+fn t10tx_history_model_preserves_window_budget_and_reachability() -> R {
+    let (_dir, _) = app()?;
     let config = Config {
         cases: 256,
         failure_persistence: None,
@@ -389,11 +534,12 @@ fn t10tx_history_model_preserves_window_budget_and_reachability() -> R {
     let mut runner =
         TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &[42; 32]));
     runner
-        .run(&cases, |(cap, height, ops)| {
-            for len in 0..=ops.len() {
+        .run(&cases(), |case| {
+            oracle::focus(case.cap as i64 + 6, case.height);
+            for len in 0..=case.ops.len() {
                 for older in [true, false] {
-                    let mut model = Model::start(_dir.path(), cap, height);
-                    for op in &ops[..len] {
+                    let mut model = Model::start(_dir.path(), &case);
+                    for op in &case.ops[..len] {
                         model.step(op);
                     }
                     model.walk(older, len);
@@ -401,6 +547,6 @@ fn t10tx_history_model_preserves_window_budget_and_reachability() -> R {
             }
             Ok(())
         })
-        .unwrap_or_else(|err| panic!("H3 ChaCha [42;32]: {err}"));
+        .unwrap_or_else(|err| panic!("H6 ChaCha [42;32]: {err}"));
     Ok(())
 }
