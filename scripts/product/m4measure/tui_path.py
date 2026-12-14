@@ -23,8 +23,8 @@ Here:
   tty_nr is the slave's device, tpgid its process group, fds 0-2 the slave, the master's foreground group), its
   Cpus_allowed_list is within 0-3, its exe the measured hoh. Then the scope (unit) and the process are registered
   with the guardian and D/tui-registered.json lets the driver send its first input.
-- The evidence is two append-only logs of primitive observations (DC-T10S2B-OBS r4 P1): the proxy's D/proxy.jsonl
-  and the driver's D/driver.jsonl, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
+- The evidence is two append-only logs of primitive observations (DC-T10S2B-OBS r4 P1): the proxy's journal and
+  the driver's D/driver.jsonl, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
   kind's fields, `of` to the earlier line it belongs to), no stored duration, end, total, count or summary. GRAMMAR
   declares every kind; `load` checks only the generic invariants; `derive` places every line in ONE pass per log and
   compares the two logs on the shared clock and boot (P2), giving an immutable `Model` (P3) or OBSERVATION_INVALID
@@ -33,6 +33,12 @@ Here:
   (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
   (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
+- The proxy's facts come from the REPLAY journal (DC-T10S2B-OBS r6 A1.1): `read_proxy` reads D/replay.json, which
+  `m4_measure replay` wrote by re-running the proxy's relays over their recorded calls, and refuses it unless the
+  replay is valid (no divergence, the live journal equal to the replay's, the metamorphic check clean, no capture
+  overflow and no token outside its header), the write-out's primitive invariants hold (proxy_checks, A1.2 and B5 b)
+  and the capture cap is the production one; the derivation checks B4's relations (proxy_checks.relation_problems).
+  The driver's half and the model's full rebuild from replay.json with its digest binding (A1.7) are phases B and C.
 """
 from __future__ import annotations
 
@@ -44,6 +50,7 @@ from pathlib import Path
 
 import judge
 import private
+import proxy_checks
 import tui_judge
 from deadline import Deadline
 from derive import result
@@ -273,11 +280,15 @@ CLOCK = (F('boot_id', 'str', grammar=BOOT_ID), F('time_ns', 'str', grammar=TIME_
 # the file's object as its `registered` line, and the derivation reads that line by this one declaration.
 REGISTRATION = (F('unit', 'str'), *IDENTITY)
 CONN = ('accept',)
+FRAMINGS = ('length', 'chunked', 'close', 'none')
+RELAY_TOTALS = ('client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
+                'unfinished_request')
+CAPTURE_CAP = 1 << 30        # the proxy's production capture cap (proxy_env.rs CAP): a lower one is a test option
 REQUEST = ('request',)
 RESPONSE = ('response',)
 GRAMMAR = {
     'proxy': {
-        'begin': Kind(IDENTITY + CLOCK),                     # the proxy (its pid, start time) and its clock
+        'begin': Kind(IDENTITY + CLOCK + (F('capture_cap', 'int', lo=1),)),   # the proxy, its clock, its capture cap
         'accept': Kind(()),                                  # a client connection accepted: its seq names it
         'connect': Kind((), CONN),                           # its relay connected to the host
         'connect_failed': Kind((F('why', 'str'),), CONN),
@@ -288,12 +299,14 @@ GRAMMAR = {
         'request_head': Kind((F('length', 'int', lo=1), F('range', 'range', nullable=True)), REQUEST),
         'command': Kind((F('name', 'str', grammar=re.compile(r'.+', re.S)),
                          F('command_id', 'str', grammar=re.compile(r'.+', re.S))), REQUEST),
-        'response': Kind((F('status', 'int', lo=100, hi=599), F('media', 'enum', values=('sse', 'json', 'other'))),
-                         REQUEST),                           # a response head forwarded whole
+        'response': Kind((F('status', 'int', lo=100, hi=599), F('media', 'enum', values=('sse', 'json', 'other')),
+                          F('framing', 'enum', values=FRAMINGS), F('declared_len', 'int', nullable=True)),
+                         REQUEST),                           # a response head forwarded whole (B4: its framing)
         'body': Kind((F('offset', 'int', lo=1),), RESPONSE),         # its body bytes forwarded so far (dechunked)
         'event': Kind((F('id', 'str', nullable=True), F('data_bytes', 'int'), F('json', 'bool'),
                        F('text_bytes', 'int')), RESPONSE),  # an SSE event completed by the last forwarded bytes
-        'body_end': Kind((F('items', 'int', nullable=True), F('watermark', 'int', nullable=True, hi=I63)),
+        'body_end': Kind((F('items', 'int', nullable=True), F('watermark', 'int', nullable=True, hi=I63),
+                          F('wire_bytes', 'int'), F('decoded_bytes', 'int')),
                          RESPONSE),                          # the body's last byte (and trailers) forwarded
         'invalid': Kind((F('why', 'str'),), ('accept', 'request', 'response')),   # a fact the proxy could not read
         'stray': Kind((F('side', 'enum', values=('client', 'host')), F('bytes', 'int', lo=1)), CONN),
@@ -302,7 +315,7 @@ GRAMMAR = {
         'host_shut': Kind((), CONN),                         # the client's end of file passed on to the host
         'host_eof': Kind((), CONN),                          # end of file read from the host
         'client_shut': Kind((), CONN),                       # the host's end of file passed on to the client
-        'relay_end': Kind((), CONN),                         # the relay ended
+        'relay_end': Kind(tuple(F(n, 'int') for n in RELAY_TOTALS), CONN),   # the relay ended (B4: its totals)
         'stop': Kind(()),                                    # the stop (signal or the starter's end) seen
         'swap_back': Kind((F('restored', 'bool'),)),         # the socket names exchanged back
         'exit': Kind((F('status', 'int', hi=255),)),
@@ -642,6 +655,10 @@ class _Proxy:
                                'written to the host (E2)')
         if self.restored is not True:
             raise Unplaced('proxy: the socket names were not exchanged back')
+        relations = proxy_checks.relation_problems(
+            [dict(line.fields, seq=line.seq, kind=line.kind, of=line.of) for line in self.lines])
+        if relations:
+            raise Unplaced(f'proxy: {relations[0]}')
 
     def on_begin(self, line):
         self.identity = (line['pid'], line['start_time'])
@@ -1116,14 +1133,17 @@ class _Driver:
                     sent=tuple(sent), samples=tuple(samples), detach=detach)
 
 
-def derive(proxy_raw: list, driver_raw: list) -> Model:
+def derive(proxy_raw: list, driver_raw: list, proxy_problems=()) -> Model:
     """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (as `read_jsonl` reads them) through
     `load`'s generic invariants, then ONE pass each that places every line, then the cross-log comparisons on the
     shared CLOCK_MONOTONIC and boot: both logs on one boot and time namespace (run.boot: every verdict); the proxy
     the driver started is the one that wrote the proxy log (run.proxy: every verdict); the proxy's lines within the
     driver's proxy-start and proxy-exit lines (run.window: every verdict); the getRun watermark read by a getRun
     request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID naming
-    the seq, and the model holds no fact. Never an exception."""
+    the seq, and the model holds no fact. Never an exception. `proxy_problems`: those `read_proxy` found in the
+    replay and the write-out (each makes the model invalid)."""
+    if proxy_problems:
+        return Model(invalid=tuple(str(p)[:300] for p in proxy_problems)[:10])
     try:
         plines, problems = load(proxy_raw, 'proxy')
         dlines, more = load(driver_raw, 'driver')
@@ -1160,9 +1180,39 @@ def derive(proxy_raw: list, driver_raw: list) -> Model:
         return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
 
 
+def read_proxy(d: Path) -> tuple[list, list]:
+    """The proxy's journal as the replay wrote it (D/replay.json, DC-T10S2B-OBS r6 A1.1) and the problems that make
+    the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
+    metamorphic difference, a capture overflow, a token outside its header), the write-out's primitive invariants
+    (proxy_checks.primitive_problems), a capture cap other than the production one. (journal, problems)."""
+    d = Path(d)
+    try:
+        replay = json.loads((d / 'replay.json').read_text())
+    except (OSError, ValueError) as exc:
+        return [], [f'replay.json: {type(exc).__name__}']
+    verdict = replay.get('verdict') if isinstance(replay, dict) else None
+    journal = replay.get('journal') if isinstance(replay, dict) else None
+    if not isinstance(verdict, dict) or not isinstance(journal, list):
+        return [], ['replay.json: no verdict or journal']
+    problems = []
+    if verdict.get('valid') is not True:
+        problems += [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
+        if verdict.get('journal_equal') is not True:
+            problems.append('replay: the live journal is not the replay\'s')
+        if (replay.get('metamorphic') or {}).get('differences'):
+            problems.append('replay: the metamorphic check found a difference')
+        problems = problems or ['replay: not valid']
+    problems += [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
+    begin = journal[0] if journal and isinstance(journal[0], dict) else {}
+    if begin.get('capture_cap') != CAPTURE_CAP:
+        problems.append(f'capture: the cap {str(begin.get("capture_cap"))[:20]} is a test option')
+    return journal, problems
+
+
 def read_run(d: Path) -> Model:
-    """A run's model from its directory: D/proxy.jsonl and D/driver.jsonl."""
-    return derive(read_jsonl(d / 'proxy.jsonl'), read_jsonl(d / 'driver.jsonl'))
+    """A run's model from its directory: the proxy's replay journal (`read_proxy`) and D/driver.jsonl."""
+    journal, problems = read_proxy(d)
+    return derive(journal, read_jsonl(d / 'driver.jsonl'), proxy_problems=problems)
 
 
 # -- the converters: each takes only the derived Model (P3) -----------------------------------------------------------

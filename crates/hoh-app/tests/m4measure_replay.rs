@@ -8,6 +8,8 @@
 //! the A1.2 checks (scripts/product/m4measure/proxy_checks.py). No test prints a token value: a failure names the file
 //! and the count only.
 
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::{Value, json};
