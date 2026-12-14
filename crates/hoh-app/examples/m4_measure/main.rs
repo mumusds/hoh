@@ -22,14 +22,18 @@
 //! - `m4_measure tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S ...`: the release TUI driver (M4-T10
 //!   S2-B, [`tui`]): the outer terminal of `hoh attach RUN` in its own literal scope, closed-loop input samples on the
 //!   driver's clock, the screen record.
-//! - `m4_measure proxy --project P --log L --ready F --parent PID`: the counting proxy on the TUI's host socket
-//!   ([`proxy`]), started by the TUI driver.
+//! - `m4_measure proxy --project P --log L --capture DIR --token-file T --ready F --parent PID`: the counting proxy on
+//!   the TUI's host socket ([`proxy`]), started by the TUI driver; it records its relays' calls ([`proxy_env`]).
+//! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays over its recorded calls
+//!   and writes `D/replay.json` ([`proxy_replay`]; DC-T10S2B-OBS r6 A1.1).
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
 mod block;
 mod parts;
 mod proxy;
+mod proxy_env;
+mod proxy_replay;
 mod screen;
 mod tui;
 
@@ -1323,9 +1327,10 @@ fn main() -> std::process::ExitCode {
         Some("drive") => Args::parse(&args[1..]).and_then(|a| drive(&a)),
         Some("tui") => tui::run(&args[1..]),
         Some("proxy") => proxy::run(&args[1..]),
-        _ => {
-            Err("usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ...".into())
-        }
+        Some("replay") => proxy_replay::run(&args[1..]),
+        _ => Err(
+            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ... | replay ...".into(),
+        ),
     };
     match done {
         Ok(0) => std::process::ExitCode::SUCCESS,

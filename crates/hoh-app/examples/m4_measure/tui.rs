@@ -932,6 +932,10 @@ impl Driver {
             &project.to_string_lossy(),
             "--log",
             &self.dir.join("proxy.jsonl").to_string_lossy(),
+            "--capture",
+            &self.dir.to_string_lossy(),
+            "--token-file",
+            &project.join(".hoh/host.json").to_string_lossy(),
             "--ready",
             &ready.to_string_lossy(),
             "--parent",
@@ -1415,7 +1419,8 @@ impl Driver {
             {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
-            let ended = end_child(&mut proxy, 10);
+            // B8: the proxy's masked write-out runs before its exit (A1.4: its time is in its capture's end record).
+            let ended = end_child(&mut proxy, 60);
             self.log.line("proxy_exit", self.proxy_line, ended)?;
         }
         Ok(())
