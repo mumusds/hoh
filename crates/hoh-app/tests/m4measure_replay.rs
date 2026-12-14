@@ -640,6 +640,24 @@ fn t10s2b_r6_b3_a_short_token_is_refused() -> R {
     Ok(())
 }
 
+/// B3: the proxy runs with core dumps off (RLIMIT_CORE 0, soft and hard), so an abnormal exit writes no buffer.
+#[test]
+fn t10s2b_r6_b3_the_proxy_runs_with_core_dumps_off() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", proxy.child.id()))?;
+    let core: Vec<&str> = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .ok_or("no core limit in /proc/<pid>/limits")?
+        .split_whitespace()
+        .collect();
+    let (status, _, _) = proxy.stop()?;
+    assert!(status.success(), "the proxy's exit: {status}");
+    assert_eq!(core.get(4..6), Some(&["0", "0"][..]), "{core:?}");
+    Ok(())
+}
+
 /// B3, B8: a kill during the write-out leaves only masked bytes on disk and the socket names restored (the
 /// write-out pauses after its first file under the test-only `--pause-write-out`).
 #[test]
