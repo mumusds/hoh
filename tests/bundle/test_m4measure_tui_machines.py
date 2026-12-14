@@ -1,5 +1,8 @@
-"""M4-T10 S2-B r5 phase A (revision 3): the consistency of the producers' state machines as data (scripts/product/
-m4measure/tui_machines.py; DC-T10S2B-OBS r5 M1/M2, design rounds 1 and 2: R-700..R-717, R-750..R-761): every row names
+"""M4-T10 S2-B r5 phase A (revision 3): the consistency of the driver's state machines as data (scripts/product/
+m4measure/tui_machines.py; DC-T10S2B-OBS r5 M1/M2, design rounds 1 and 2: R-700..R-717, R-750..R-761). r6 phase A
+(DC-T10S2B-OBS r6 R6, Amendment 2): the proxy's table and its assertions are gone (the proxy's journal is re-executed
+from its recorded calls: test_m4measure_proxy_checks.py, test_m4measure_proxy_structure.py and the Rust replay
+tests); this module asserts that no proxy machine, route, row or group is left. Every row names
 a declared machine, state, kind, guard and effect; every GRAMMAR kind and every NEW_KINDS kind is routed and has a row,
 except the S3-A kinds the table denies (Q9); every machine has an end state; every citation points at the producer line
 that writes the kind (a planned write point at the code it follows); the write points are every log write in proxy.rs
@@ -42,7 +45,7 @@ def production(lines):
 def scanned_write_points():
     """Every `.line("<kind>"` call outside the test module, as ('file:line', kind), and every other `.line(` call."""
     points, other = set(), []
-    for name in ('proxy.rs', 'tui.rs', 'screen.rs'):
+    for name in ('tui.rs', 'screen.rs'):
         lines = production(source(name))
         for i, line in enumerate(lines):
             if '.line(' not in line:
@@ -73,7 +76,7 @@ class T10S2BMachines(unittest.TestCase):
         self.assertEqual(len(M.MACHINES), len(M.MACHINE_LIST))
         for m in M.MACHINE_LIST:
             with self.subTest(machine=m.name):
-                self.assertIn(m.producer, ('proxy', 'driver'))
+                self.assertEqual(m.producer, 'driver', 'r6 R6: the proxy has no table')
                 self.assertEqual(len(set(m.states)), len(m.states))
                 self.assertNotIn(M.ANY, m.states)
                 self.assertIn(m.initial, m.states)
@@ -118,7 +121,12 @@ class T10S2BMachines(unittest.TestCase):
                     self.assertEqual(len(set(firsts)), len(firsts), firsts)
 
     def test_s2b_r5_every_grammar_kind_is_routed_and_has_a_row_unless_denied(self):
-        for producer, grammar in tui_path.GRAMMAR.items():
+        # r6 R6: the proxy's kinds have no route, row, group or write point (its journal is replayed, not tabled).
+        self.assertEqual([r for r in M.ROUTE_LIST if r.producer != 'driver'], [])
+        self.assertEqual([g.name for g in M.GROUP_LIST if g.producer != 'driver'], [])
+        self.assertEqual([w.at for w in M.WRITE_POINTS + M.PLANNED_WRITE_POINTS if not w.at.startswith('tui.rs:')], [])
+        self.assertEqual([f for f in M.FIELD_CHANGES if f.producer != 'driver'], [])
+        for producer, grammar in (('driver', tui_path.GRAMMAR['driver']),):
             for kind in grammar:
                 with self.subTest(producer=producer, kind=kind):
                     routes = M.routes_of(producer, kind)
@@ -208,8 +216,8 @@ class T10S2BMachines(unittest.TestCase):
         self.assertEqual(sorted(points), sorted((w.at, w.kind) for w in M.WRITE_POINTS))
         self.assertFalse({w.at for w in M.PLANNED_WRITE_POINTS} & {at for at, _ in points}, 'planned is not new')
         self.assertFalse(any(at.startswith('screen.rs') for at, _ in points), 'screen.rs computes, never writes')
-        # Each journal has one writer, its own `line` (proxy.rs Log::line, tui.rs Journal::line).
-        self.assertEqual(sum('writeln!(w.file' in x for x in production(source('proxy.rs'))), 1)
+        # The driver's journal has one writer, its own `line` (tui.rs Journal::line); the proxy's one writer is
+        # test_m4measure_proxy_structure's (r6: the store's journal bytes, written out once).
         self.assertEqual(sum('self.file.write_all(' in x for x in production(source('tui.rs'))), 1)
 
     def test_s2b_r5_every_write_point_state_has_a_row_or_an_explained_no_row(self):
@@ -300,7 +308,7 @@ class T10S2BMachines(unittest.TestCase):
         self.assertEqual(len(M.GROUPS), len(M.GROUP_LIST))
         for g in M.GROUP_LIST:
             with self.subTest(group=g.name):
-                self.assertIn(g.producer, ('proxy', 'driver'))
+                self.assertEqual(g.producer, 'driver', 'r6 R6: the proxy has no table')
                 self.assertIn(g.scope, ('connection', 'log'))
                 self.assertTrue(g.doc.strip() and REF.search(g.path))
                 self.assertGreaterEqual(len(g.members), 2, 'a group writes more than one line')
@@ -356,31 +364,8 @@ class T10S2BMachines(unittest.TestCase):
         """Each encoder against artifacts written out by hand from the producer's grammar: the shortest one's length,
         and a longer one never below it (phase B adds the generated cross-check against the producer, CROSS_CHECKS)."""
         b = lambda text: len(text.encode('utf-8'))  # noqa: E731
-        self.assertEqual(M.enc_request_line('GET', '/v1/x', {}, []), b('GET /v1/x HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/e', {'limit': '+1'}, []), b('GET /e?limit=%2B1 HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/e', {'a=b': 'c&d'}, []), b('GET /e?a%3Db=c%26d HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/e', {'q': 'x y'}, []), b('GET /e?q=x+y HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/e', {'q': '%41'}, []), b('GET /e?q=%2541 HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/e', {'k': '', '': ''}, ['k']), b('GET /e?k&k&= HTTP/1.1\r\n'))
-        self.assertEqual(M.enc_request_line('GET', '/\ufffd', {}, []), len(b'GET /\xff HTTP/1.1\r\n'))
-        line = b('GET /v1/artifacts/a HTTP/1.1\r\n')
-        self.assertEqual(M.enc_request_head(line, 0, None), line + 2)
-        self.assertEqual(M.enc_request_head(line, 0, [0, 1]), line + b('range:bytes=0-1\r\n\r\n'))
-        self.assertEqual(M.enc_request_head(line, 0, [123, None]), line + b('range:bytes=123-\r\n\r\n'))
-        self.assertEqual(M.enc_request_head(line, 42, None), line + b('content-length:42\r\n\r\n'))
-        self.assertEqual(M.enc_command('SendInput', 'a"b'), b('{"kind":"SendInput","command_id":"a\\"b"}'))
-        self.assertEqual(M.enc_command('k', 'a\\b\n\x01'), b('{"kind":"k","command_id":"a\\\\b\\n\\u0001"}'))
-        self.assertEqual(M.enc_response_head(200, 'sse', 'chunked', None),
-                         b('HTTP/1.1 200\r\ncontent-type:text/event-stream\r\ntransfer-encoding:chunked\r\n\r\n'))
-        self.assertEqual(M.enc_response_head(200, 'json', 'length', 15),
-                         b('HTTP/1.1 200\r\ncontent-type:application/json\r\ncontent-length:15\r\n\r\n'))
-        self.assertEqual(M.enc_response_head(204, 'other', 'empty', None), b('HTTP/1.1 204\r\n\r\n'))
-        self.assertEqual(M.enc_sse_event('6', 40), b('id:6\ndata:' + 'x' * 40 + '\n\n'))
-        self.assertEqual(M.enc_sse_event('', 0), b('id\n\n'))
-        self.assertEqual(M.enc_sse_event(None, 2), b('data:{}\n\n'))
-        self.assertEqual(M.enc_json_facts(2, 17), b('{"items":[0,0],"watermark":17}'))
-        self.assertEqual(M.enc_json_facts(0, None), b('{"items":[]}'))
-        self.assertEqual(M.enc_json_facts(None, None), 0)
+        # r6 R6: the proxy's encoders are gone with its table; its parsers' known answers are the Rust replay
+        # tests' (A1.3 (a), t10s2b_r6_known_answers_*).
         show, hide, clear = '\x1b[?25h' + '\x1b[H', '\x1b[?25l', '\x1b[2J'
         self.assertEqual(M.enc_frame_end('show_cup'), b(show))
         self.assertEqual(M.enc_frame_end('hide'), b(hide))

@@ -1594,10 +1594,50 @@ class ProxyLog(Log):
     """proxy.rs's log: a connection's accept, connect, client reads and host writes as cumulative offsets, a request's
     line, head and command, a response's head, body offsets, events and end, the connection's ends, the stop."""
 
+    HEAD = 60   # a synthetic response head's wire bytes (B4: a response's wire_bytes are its head and its body)
+
     def __init__(self, at=1 * S, ident=PROXY_ID):
         super().__init__()
         self.read, self.written = {}, {}
+        self.conn_of, self.decoded, self.open, self.sums = {}, {}, {}, {}
         self.add('begin', at, pid=ident[0], start_time=ident[1], boot_id=BOOT_ID, time_ns=TIME_NS)
+
+    def add(self, kind, at=None, of=None, **fields):
+        """A line as proxy.rs writes it, with r6's fields (B4) the proxy's Env totals would give: the capture cap,
+        a response's framing, a body end's wire and decoded bytes, a relay end's totals (so B4's relations hold)."""
+        if kind == 'begin':
+            fields.setdefault('capture_cap', tui_path.CAPTURE_CAP)
+        elif kind == 'response':
+            fields.setdefault('framing', 'chunked')
+            fields.setdefault('declared_len', None)
+        elif kind == 'body_end':
+            fields.setdefault('wire_bytes', self.HEAD + self.decoded.get(of, 0))
+            fields.setdefault('decoded_bytes', self.decoded.get(of, 0))
+        elif kind == 'relay_end':
+            s = self.sums.get(of, {'read': 0, 'written': 0, 'heads': 0, 'wire': 0})
+            unfinished = sum(self.HEAD + self.decoded.get(r, 0) for r in self.open if self.conn_of[r] == of)
+            out = s['wire'] + unfinished
+            for name, value in (('client_read', s['read']), ('host_written', s['written']), ('host_read', out),
+                                ('client_written', out), ('unfinished_response', unfinished),
+                                ('unfinished_request', s['read'] - s['heads'])):
+                fields.setdefault(name, value)
+        seq = super().add(kind, at, of, **fields)
+        if kind in ('client_read', 'host_write'):
+            self.sums.setdefault(of, {'read': 0, 'written': 0, 'heads': 0, 'wire': 0})[
+                'read' if kind == 'client_read' else 'written'] = fields['offset']
+        elif kind == 'request':
+            self.conn_of[seq] = of
+        elif kind == 'request_head':
+            self.sums[self.conn_of[of]]['heads'] += fields['length']
+        elif kind == 'response':
+            self.conn_of[seq] = self.conn_of[of]
+            self.open[seq] = True
+        elif kind == 'body':
+            self.decoded[of] = fields['offset']
+        elif kind == 'body_end':
+            self.open.pop(of, None)
+            self.sums[self.conn_of[of]]['wire'] += fields['wire_bytes']
+        return seq
 
     def conn(self, at=None):
         c = self.add('accept', at)
@@ -1823,19 +1863,22 @@ def is_invalid(test, m, *words):
 
 
 PINNED_GRAMMAR = {
-    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns'], ()), 'accept': ([], ()),
+    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap'], ()), 'accept': ([], ()),
               'connect': ([], ('accept',)), 'connect_failed': (['why'], ('accept',)),
               'client_read': (['offset'], ('accept',)), 'host_write': (['offset'], ('accept',)),
               'request': (['method', 'path', 'query', 'query_repeated'], ('accept',)),
               'request_head': (['length', 'range'], ('request',)),
               'command': (['name', 'command_id'], ('request',)),
-              'response': (['status', 'media'], ('request',)), 'body': (['offset'], ('response',)),
+              'response': (['status', 'media', 'framing', 'declared_len'], ('request',)),
+              'body': (['offset'], ('response',)),
               'event': (['id', 'data_bytes', 'json', 'text_bytes'], ('response',)),
-              'body_end': (['items', 'watermark'], ('response',)),
+              'body_end': (['items', 'watermark', 'wire_bytes', 'decoded_bytes'], ('response',)),
               'invalid': (['why'], ('accept', 'request', 'response')),
               'stray': (['side', 'bytes'], ('accept',)), 'client_eof': ([], ('accept',)),
               'client_close': ([], ('accept',)), 'host_shut': ([], ('accept',)), 'host_eof': ([], ('accept',)),
-              'client_shut': ([], ('accept',)), 'relay_end': ([], ('accept',)), 'stop': ([], ()),
+              'client_shut': ([], ('accept',)),
+              'relay_end': (['client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
+                             'unfinished_request'], ('accept',)), 'stop': ([], ()),
               'swap_back': (['restored'], ()), 'exit': (['status'], ())},
     'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns'], ()),
                'plan': (['bound_ns', 'settle_ns'], ('begin',)), 'proxy': (['pid', 'start_time'], ('begin',)),
@@ -2136,7 +2179,8 @@ class T10S2BFix4Derivation(unittest.TestCase):
             'a body progress of a request with no head': (insert(proxy, send, {'kind': 'body', 'of': send,
                                                                                'offset': 1}), 'proxy line'),
             'items of a command with no response head': (insert(proxy, send, {'kind': 'body_end', 'of': send,
-                                                                               'items': 3, 'watermark': None}),
+                                                                               'items': 3, 'watermark': None,
+                                                                               'wire_bytes': 0, 'decoded_bytes': 0}),
                                                          'proxy line'),
             'a request on a closed connection': (insert(proxy, nth(proxy, 'client_eof')['seq'], dict(
                 nth(proxy, 'request'), of=nth(proxy, 'accept')['seq'])), 'closed connection'),

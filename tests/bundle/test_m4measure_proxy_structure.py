@@ -1,0 +1,359 @@
+"""M4-T10 S2-B r6 phase A: the structural test of the proxy's replayed section and its Env module (DC-T10S2B-OBS r6
+Amendment 1 A1.6, Amendment 2 B9), on persistence_scan's lexer (split_rust, cfg_test_spans, identifier_tokens,
+function_bodies): comments, string literals and `#[cfg(test)]` modules are blank, impl blocks are tracked (each
+function's owner type and trait).
+
+- The replayed section: `Relay::run` and `connect` in proxy.rs and every function they reach by a call the lexer
+  resolves (a method call by name over proxy.rs's impls and parts.rs's SseParser, a `Type::f` path, a free call), the
+  Env calls excepted (a call on the receiver `env`: `self.env.read(..)`, `relay.env.line(..)`, `env.connect()`).
+  Every listed call kind (I/O, clock, channel and flag, process, file system, environment, randomness; A1.6 with
+  agy's round-5 gaps: set_nonblocking, sleep, clock_gettime, var_os, socket_with) made in the section is a hit unless
+  ALLOWED names it (`file:fn:token` with its reason); HashMap and HashSet are hits by name.
+- The Env module (proxy_env.rs): a listed call kind is made only in `impl Env for Live`, whose every method that makes
+  one records it (`rec`, `record`, `record_read` or the store's `line`), or in a function ALLOWED names; the
+  Replay and Facts impls make none; HashMap and HashSet are hits by name.
+- The baseline has no hit. agy's proxy.rs structural mutants (round 4: M1-M5, M8; round 5: M10-M14), injected after
+  the client shutdown in `Relay::relay` (their round-5 anchor `client.shutdown(..)` is now `self.env.shutdown(Side::
+  Client)`), are each a named hit; so are three Env-module mutants. agy's driver mutants (M6, M7, M9, M15) are phase
+  B's (the driver's Env)."""
+import re, sys, unittest
+from helpers import ROOT
+
+sys.path.insert(0, str(ROOT / 'scripts/product'))
+import persistence_scan as ps  # noqa: E402
+
+DIR = ROOT / 'crates/hoh-app/examples/m4_measure'
+PROXY, ENV, PARTS = 'proxy.rs', 'proxy_env.rs', 'parts.rs'
+ROOTS = ((PROXY, 'Relay', 'run'), (PROXY, '', 'connect'))
+IO = {'read', 'write', 'read_exact', 'write_all', 'write_vectored', 'readv', 'writev', 'recv', 'recv_from', 'recvfrom',
+      'recvmsg', 'send', 'send_to', 'sendto', 'sendmsg', 'copy', 'splice', 'poll', 'accept', 'connect', 'shutdown',
+      'ioctl', 'tcsetwinsize', 'tcgetpgrp', 'socket', 'socket_with', 'set_nonblocking'}
+CLOCK = {'mono_ns', 'now', 'clock_gettime', 'clock_nanosleep_absolute', 'sleep', 'sleep_until'}
+FLAG = {'recv_timeout', 'try_recv', 'load'}
+PROCESS = {'spawn', 'var', 'var_os', 'vars', 'current_exe', 'read_to_string', 'read_link', 'symlink_metadata',
+           'remove_file', 'rename', 'open', 'create', 'thread_rng', 'getrandom', 'random'}
+WATCHED = IO | CLOCK | FLAG | PROCESS
+MODULES = {'fs', 'env', 'rand', 'process', 'Command', 'File', 'OpenOptions'}
+BY_NAME = {'HashMap', 'HashSet'}
+RECORDS = {'rec', 'record', 'record_read', 'line'}
+# `file:fn:token` -> why the call is not replayed through the Env (A1.6: each with its reason).
+ALLOWED = {
+    'proxy_env.rs:Store::record:mono_ns': 'the one locked global stamp (A1.1, B5): every record\'s (g, ns), taken '
+                                          'under the store\'s lock; its value is in the record itself',
+    'proxy_env.rs:Store::record_read:mono_ns': 'the same stamp for a read record (its bytes appended under the lock)',
+    'proxy_env.rs:Store::line:mono_ns': 'the same stamp for a journal line\'s record (the line\'s mono_ns is it)',
+    'proxy_env.rs:Store::stop_store:mono_ns': 'the main thread\'s stop store\'s pre-time (B5 b), in its record',
+    'proxy_env.rs:read_token:read_to_string': 'the token file read once before the relays start (B3), never replayed',
+    'proxy_env.rs:write_out:write': 'the write-out\'s files after the relays joined (B8): not a replayed section',
+    'proxy_env.rs:write_out:sleep': 'the test-only pause of the write-out (--pause-write-out), after the relays',
+    'proxy_env.rs:write_out:mono_ns': 'the write-out\'s duration (A1.4, recorded in its end record)',
+    'proxy_env.rs:append_line:mono_ns': 'the exit line\'s stamp, after the write-out (B8): not a replayed section',
+    'proxy_env.rs:append_line:new': 'the exit line\'s append (OpenOptions) after the write-out (B8)',
+    'proxy_env.rs:append_line:open': 'the exit line\'s append (OpenOptions) after the write-out (B8)',
+}
+# The blanket `impl<T: Env + ?Sized> Env for &T` forwards each Env method to the Env it borrows, the same method.
+FORWARDING = ('T', 'Env')
+ANCHOR = '                let _ = self.env.shutdown(Side::Client);'
+PROXY_MUTANTS = {
+    'M1_unwrapped_socket_read': ('let _ = (&*client).read(&mut buf);', 'read'),
+    'M2_unwrapped_write_vectored': ('let _ = (&*client).write_vectored(&[]);', 'write_vectored'),
+    'M3_unwrapped_io_copy': ('let _ = std::io::copy(&mut &*client, &mut &*host);', 'copy'),
+    'M4_unwrapped_read_exact': ('let _ = (&*client).read_exact(&mut buf[..1]);', 'read_exact'),
+    'M5_unwrapped_sendmsg': ('let _ = rustix::net::sendto(client, &[], rustix::net::SendFlags::empty(), &addr);',
+                             'sendto'),
+    'M8_raw_ident_r_hash_read': ('let _ = (&*client).r#read(&mut buf);', 'read'),
+    'M10_clock_instant_now': ('let _t = std::time::Instant::now();', 'now'),
+    'M11_clock_gettime_direct': ('let _t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);',
+                                 'clock_gettime'),
+    'M12_atomic_load_outside_env': ('let _s = self.stop.load(Ordering::SeqCst);', 'load'),
+    'M13_hashmap_in_replayed': ('let _m: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();',
+                                'HashMap'),
+    'M14_set_nonblocking_and_sleep': ('let _ = client.set_nonblocking(true); '
+                                      'std::thread::sleep(Duration::from_millis(1));', 'set_nonblocking'),
+}
+DRIVER_MUTANTS_PHASE_B = ('M6_unwrapped_pty_resize_ioctl', 'M7_unwrapped_pty_readv', 'M9_clock_mono_ns',
+                          'M15_env_var_os_outside_env')
+
+
+def blank_tests(code):
+    chars = list(code)
+    for a, b in ps.cfg_test_spans(code):
+        for k in range(a, b):
+            if chars[k] != '\n':
+                chars[k] = ' '
+    return ''.join(chars)
+
+
+def matching(code, at):
+    """The index of the brace closing the one at `at`."""
+    level = 0
+    for j in range(at, len(code)):
+        level += {'{': 1, '}': -1}.get(code[j], 0)
+        if level == 0:
+            return j
+    return len(code)
+
+
+def impls(code):
+    """Each item-level impl block: (start, end, type, trait)."""
+    out = []
+    for m in re.finditer(r'\bimpl\b', code):
+        line = code[code.rfind('\n', 0, m.start()) + 1:m.start()]
+        if line.strip() not in ('', 'unsafe'):
+            continue
+        depth, i = 0, m.end()
+        while i < len(code):
+            c = code[i]
+            depth += {'<': 1, '>': -1}.get(c, 0) if not (c == '>' and code[i - 1] == '-') else 0
+            if depth == 0 and c in '{;':
+                break
+            i += 1
+        if i >= len(code) or code[i] != '{':
+            continue
+        header, plain, d = code[m.end():i], [], 0
+        for c in header:
+            d += {'<': 1, '>': -1}.get(c, 0)
+            if d == 0 and c not in '<>':
+                plain.append(c)
+        plain = ''.join(plain)
+        trait, _, ty = plain.rpartition(' for ')
+        names = re.findall(r'[A-Za-z_]\w*', ty)
+        out.append((m.start(), matching(code, i), names[-1] if names else '', trait.strip()))
+    return out
+
+
+class Source:
+    """One file through the lexer: its code (comments, literals and test modules blank), its functions with their
+    owners, its identifier tokens."""
+
+    def __init__(self, name, text=None):
+        self.name = name
+        self.text = (DIR / name).read_text(encoding='utf-8') if text is None else text
+        code, _ = ps.split_rust(self.text)
+        self.code = blank_tests(code)
+        blocks = impls(self.code)
+        self.fns = []
+        for start, end, fn in ps.function_bodies(self.code):
+            owner = [(s, ty, tr) for s, e, ty, tr in blocks if s < start <= e]
+            ty, tr = (max(owner)[1], max(owner)[2]) if owner else ('', '')
+            self.fns.append((start, end, ty, tr, fn))
+        self.tokens = ps.identifier_tokens(self.code)
+
+    def line_of(self, offset):
+        return self.text.count('\n', 0, offset) + 1
+
+    def calls(self, start, end):
+        """The call sites in a body: (offset, name, how, qualifier): how is 'method' (qualifier: the receiver's last
+        identifier, or the closing token), 'path' (qualifier: the segment before `::`) or 'free'."""
+        code = self.code
+        for s, e, name in self.tokens:
+            if not start < s <= end:
+                continue
+            after = code[e:].lstrip()
+            if not (after.startswith('(') or after.startswith('::<')):
+                continue
+            k = s - 2 if code[s - 2:s] == 'r#' else s
+            before = code[:k].rstrip()
+            if before.endswith('.'):
+                rec = before[:-1].rstrip()
+                m = re.search(r'([A-Za-z_]\w*)$', rec)
+                yield s, name, 'method', m.group(1) if m else rec[-1:]
+            elif before.endswith('::'):
+                m = re.search(r'([A-Za-z_]\w*)$', before[:-2].rstrip())
+                yield s, name, 'path', m.group(1) if m else ''
+            else:
+                yield s, name, 'free', ''
+
+    def names(self, start, end):
+        for s, e, name in self.tokens:
+            if start < s <= end:
+                yield s, name
+
+
+def innermost(fns, offset):
+    inside = [f for f in fns if f[0] < offset <= f[1]]
+    return max(inside) if inside else None
+
+
+def section(proxy, parts):
+    """The replayed section: the bodies reached from ROOTS, as (source, fn tuple)."""
+    files = {PROXY: proxy, PARTS: parts}
+
+    def find(how, name, qual, here):
+        out = []
+        for fname, src in files.items():
+            for f in src.fns:
+                ty = f[2]
+                if f[4] != name or (fname == PARTS and ty != 'SseParser'):
+                    continue
+                if how == 'method' and ty and not f[3]:
+                    out.append((fname, f))
+                elif how == 'path' and (ty == qual or (qual == 'Self' and ty == here)):
+                    out.append((fname, f))
+                elif how == 'free' and not ty and fname == PROXY:
+                    out.append((fname, f))
+        return out
+
+    free = {f[4] for f in proxy.fns if not f[2]}
+    todo = [(PROXY, f) for f in proxy.fns if (PROXY, f[2], f[4]) in ROOTS]
+    seen = set()
+    while todo:
+        fname, f = todo.pop()
+        if (fname, f[0]) in seen:
+            continue
+        seen.add((fname, f[0]))
+        resolved = set()
+        for s, name, how, qual in files[fname].calls(f[0], f[1]):
+            if how == 'method' and qual == 'env':
+                continue
+            found = find(how, name, qual, f[2])
+            if found:
+                resolved.add(s)
+            todo += found
+        # A free function passed by name (`.map(range)`, `.map_or(0, text_bytes)`) is reached too.
+        for s, name in files[fname].names(f[0], f[1]):
+            if fname == PROXY and name in free and not files[fname].code[:s].rstrip().endswith(('.', '::')):
+                todo += find('free', name, '', f[2])
+        yield files[fname], f, resolved
+
+
+def owner_name(f):
+    return f'{f[2]}::{f[4]}' if f[2] else f[4]
+
+
+def hits_in(src, f, allowed, resolved=frozenset()):
+    """The listed call kinds and the forbidden names in one body (innermost: a nested fn is its own body); `resolved`:
+    the call sites that name a function of the section (scanned as its own body)."""
+    out = []
+    for s, name, how, qual in src.calls(f[0], f[1]):
+        inner = innermost(src.fns, s)
+        if inner is not None and inner[0] != f[0]:
+            continue
+        if (how == 'method' and qual == 'env') or s in resolved:
+            continue
+        if name in WATCHED or (how == 'path' and qual in MODULES):
+            key = f'{src.name}:{owner_name(f)}:{name}'
+            if key not in allowed:
+                out.append(f'{src.name}:{src.line_of(s)} {name} in {owner_name(f)}')
+    for s, name in src.names(f[0], f[1]):
+        inner = innermost(src.fns, s)
+        if name in BY_NAME and (inner is None or inner[0] == f[0]):
+            out.append(f'{src.name}:{src.line_of(s)} {name} in {owner_name(f)}')
+    return out
+
+
+def section_hits(proxy_text=None, parts_text=None):
+    proxy, parts = Source(PROXY, proxy_text), Source(PARTS, parts_text)
+    out, reached = [], []
+    for src, f, resolved in section(proxy, parts):
+        reached.append(f'{src.name}:{owner_name(f)}')
+        out += hits_in(src, f, ALLOWED, resolved)
+    return sorted(set(out)), sorted(reached)
+
+
+def env_hits(text=None):
+    src = Source(ENV, text)
+    out = []
+    for f in src.fns:
+        if (f[2], f[3]) == FORWARDING:
+            calls = list(src.calls(f[0], f[1]))
+            if any(how != 'method' or name != f[4] for _, name, how, qual in calls):
+                out.append(f'{ENV}: &T::{f[4]} does more than forward to the borrowed Env')
+            continue
+        if f[2] == 'Live' and f[3] == 'Env':
+            body = hits_in(src, f, {})
+            if body and not any(how == 'method' and qual in ('self', 'store') and name in RECORDS
+                                or how == 'method' and name in RECORDS
+                                for _, name, how, qual in src.calls(f[0], f[1])):
+                out.append(f'{ENV}: Live::{f[4]} makes {body[0].split()[1]} and records nothing')
+            continue
+        out += hits_in(src, f, ALLOWED)
+    for s, name in src.names(0, len(src.code)):
+        if name in BY_NAME:
+            out.append(f'{ENV}:{src.line_of(s)} {name}')
+    return sorted(set(out))
+
+
+def inject(text, snippet):
+    assert text.count(ANCHOR) == 1, 'the mutants\' anchor is not in Relay::relay'
+    return text.replace(ANCHOR, ANCHOR + '\n                ' + snippet, 1)
+
+
+class T10S2BR6Structure(unittest.TestCase):
+    """A1.6, B9: the replayed section and the Env module make every listed call through the Env, or name why not."""
+
+    def test_s2b_r6_the_section_is_reached_from_the_roots(self):
+        _, reached = section_hits()
+        for name in ('proxy.rs:Relay::run', 'proxy.rs:Relay::relay', 'proxy.rs:Relay::forwarded',
+                     'proxy.rs:Relay::end_line', 'proxy.rs:Relay::closed', 'proxy.rs:connect',
+                     'proxy.rs:Requests::feed', 'proxy.rs:Requests::command', 'proxy.rs:Response::feed',
+                     'proxy.rs:Response::body', 'proxy.rs:Response::end', 'proxy.rs:Dechunk::feed',
+                     'proxy.rs:target', 'proxy.rs:decode', 'proxy.rs:range', 'proxy.rs:header',
+                     'proxy.rs:text_bytes', 'parts.rs:SseParser::feed'):
+            self.assertIn(name, reached)
+        for name in ('proxy.rs:run', 'proxy.rs:Swap::bind', 'proxy.rs:Swap::restore', 'proxy.rs:Relay::new'):
+            self.assertNotIn(name, reached)
+
+    def test_s2b_r6_the_baseline_has_no_hit(self):
+        self.assertEqual(section_hits()[0], [])
+        self.assertEqual(env_hits(), [])
+
+    def test_s2b_r6_every_allowance_is_used_and_has_its_reason(self):
+        src = Source(ENV)
+        used = set()
+        for f in src.fns:
+            for s, name, how, qual in src.calls(f[0], f[1]):
+                used.add(f'{ENV}:{owner_name(f)}:{name}')
+        for key, why in ALLOWED.items():
+            self.assertIn(key, used, key)
+            self.assertGreater(len(why), 20, key)
+
+    def test_s2b_r6_agy_proxy_mutants_are_each_a_named_hit(self):
+        text = (DIR / PROXY).read_text(encoding='utf-8')
+        for mutant, (snippet, token) in PROXY_MUTANTS.items():
+            with self.subTest(mutant=mutant):
+                hits, _ = section_hits(proxy_text=inject(text, snippet))
+                self.assertTrue(any(f' {token} in Relay::relay' in h for h in hits), hits)
+
+    def test_s2b_r6_env_module_mutants_are_each_a_named_hit(self):
+        text = (DIR / ENV).read_text(encoding='utf-8')
+        recorded = ('        let r = self.with(side, |s| s.shutdown(std::net::Shutdown::Write));\n        self.rec(\n'
+                    '            "shutdown",\n            &format!(",\\"s\\":\\"{}\\"{}", side.tag(), unit_tag(&r)),\n'
+                    '        );\n        r\n')
+        self.assertEqual(text.count(recorded), 1)
+        cases = {
+            'a Live method that does not record its call':
+                (text.replace(recorded, '        self.with(side, |s| s.shutdown(std::net::Shutdown::Write))\n'),
+                 'Live::shutdown makes shutdown and records nothing'),
+            'a syscall in the Replay impl':
+                (text.replace('impl Env for Replay<\'_> {\n',
+                              'impl Env for Replay<\'_> {\n    fn probe(&self) { let _ = std::fs::read(\"x\"); }\n', 1),
+                 'Replay::probe'),
+            'a HashMap in the Env module': (text + '\nfn probe() { let _m = std::collections::HashSet::<u8>::new(); }\n',
+                                            'HashSet'),
+        }
+        for name, (mutated, word) in cases.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(mutated, text)
+                hits = env_hits(mutated)
+                self.assertTrue(any(word in h for h in hits), hits)
+
+    def test_s2b_r6_the_proxys_journal_has_one_writer(self):
+        # r6's form of r5's "each journal has one writer" (tui_machines' proxy assertion, gone with the table): a
+        # journal line's text is made only by journal_line, called by the store's line (live, in memory), append_line
+        # (the exit line after the write-out) and the replay's line; proxy.rs writes no journal itself.
+        src = Source(ENV)
+        callers = sorted(owner_name(f) for f in src.fns for _, name, _, _ in src.calls(f[0], f[1])
+                         if name == 'journal_line')
+        self.assertEqual(callers, ['Replay::line', 'Store::line', 'append_line'])
+        proxy = Source(PROXY)
+        self.assertEqual([name for f in proxy.fns for _, name, _, _ in proxy.calls(f[0], f[1])
+                          if name in ('journal_line', 'write_all', 'writeln')], [])
+
+    def test_s2b_r6_the_driver_mutants_are_phase_b(self):
+        # agy's tui.rs mutants (round 4 M6, M7; round 5 M9, M15) test the driver's Env, phase B's (S2B-FINAL-A).
+        self.assertEqual(len(DRIVER_MUTANTS_PHASE_B) + len(PROXY_MUTANTS), 15)
+
+
+if __name__ == '__main__':
+    unittest.main()

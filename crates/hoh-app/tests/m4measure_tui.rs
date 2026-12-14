@@ -20,7 +20,10 @@
 //! - Evidence (DC-T10S2B-OBS r4): the driver and the proxy each write one log of primitive observations
 //!   (`D/driver.jsonl`, `D/proxy.jsonl`); every assertion on a run reads those lines or the model `tui_path.derive`
 //!   gives (the one derivation the measurement uses), and each valid run's logs carry the grammar's generated
-//!   corruptions (every one OBSERVATION_INVALID). With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
+//!   corruptions (every one OBSERVATION_INVALID). r6 (A1.1, A1.4): the proxy writes its journal and its capture only
+//!   at its exit; each test replays the capture (`m4_measure replay`) and reads the proxy's facts from the replay's
+//!   journal (`tui_path.read_proxy`, which refuses a capture that does not replay); the barriers read the proxy's
+//!   process (its relay threads) or the peers' sockets, never the journal. With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
 //!   view are copied there (the real baselines' record).
 //!
 //! Like `m4_client_identity_read_before_release` they need a user manager to create the private manager's scope (CI
@@ -265,9 +268,13 @@ impl Run {
     fn driver(&self) -> Vec<Value> {
         lines(&self.dir.join("driver.jsonl"))
     }
-    /// The proxy's log, `D/proxy.jsonl`.
+    /// The proxy's journal as its replay wrote it (`D/replay.json`, DC-T10S2B-OBS r6 A1.1), else none.
     fn proxy(&self) -> Vec<Value> {
-        lines(&self.dir.join("proxy.jsonl"))
+        std::fs::read(self.dir.join("replay.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["journal"].as_array().cloned())
+            .unwrap_or_default()
     }
     /// The run through `tui_path` (VIEW): the model, every converter's output, with `corrupt` the generated
     /// corruptions of both logs; recorded under `HOH_M4T10_RECORD` when it is set.
@@ -289,7 +296,7 @@ impl Run {
         if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
             let to = Path::new(&record).join(mode);
             std::fs::create_dir_all(&to)?;
-            for name in ["driver.jsonl", "proxy.jsonl"] {
+            for name in ["driver.jsonl", "proxy.jsonl", "replay.json"] {
                 if self.dir.join(name).exists() {
                     std::fs::copy(self.dir.join(name), to.join(name))?;
                 }
@@ -326,8 +333,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
 import tui_judge, tui_path
 d, corrupt = Path(sys.argv[2]), sys.argv[3] == '1'
-proxy, driver = tui_path.read_jsonl(d / 'proxy.jsonl'), tui_path.read_jsonl(d / 'driver.jsonl')
-m = tui_path.derive(proxy, driver)
+(proxy, refused), driver = tui_path.read_proxy(d), tui_path.read_jsonl(d / 'driver.jsonl')
+m = tui_path.derive(proxy, driver, proxy_problems=refused)
 out = {'model': dataclasses.asdict(m), 'attach': tui_path.attach_window(m), 'cache': tui_path.cache_verdict(m),
        'commands': tui_path.command_facts(m), 'detach': tui_path.detach_sample(m),
        'input': tui_path.input_samples(m), 'input_verdict': tui_path.input_verdict(m)}
@@ -452,6 +459,10 @@ fn component(mode: &str, plan: &Value, extra: &[&str], action: &str) -> R<Run> {
         String::from_utf8_lossy(&output.stderr)
     );
     let dir = root.path().join("d");
+    // The proxy's capture replayed (A1.1): its journal for the view and the assertions (read_proxy, Run::proxy).
+    if dir.join("proxy-calls.jsonl").exists() {
+        replay(&dir, &dir.join("proxy.jsonl"))?;
+    }
     Ok(Run {
         out,
         dir,
@@ -1266,21 +1277,36 @@ impl Drop for Fake {
 struct Proxy {
     child: Child,
     log: PathBuf,
+    /// Its capture directory (DC-T10S2B-OBS r6 A1.4: the calls, the two read streams), the replay's input and output.
+    cap: PathBuf,
 }
+
+/// The measured host's token in these tests (B3): synthetic, never a real host's.
+const TOKEN: &str = "m4t10-synthetic-token-0123456789abcdef";
 
 impl Proxy {
     fn start(project: &Path) -> R<Proxy> {
-        Proxy::start_with_log(project, &project.join("proxy.jsonl"))
+        Proxy::start_with_log(project, &project.join("proxy.jsonl"), project)
     }
 
-    fn start_with_log(project: &Path, log: &Path) -> R<Proxy> {
+    /// The proxy with its journal at `log` and its capture in `cap`; the token file is the project's
+    /// `.hoh/host.json` (HostInfo's source, B3), written with the synthetic token when the test's host has none.
+    fn start_with_log(project: &Path, log: &Path, cap: &Path) -> R<Proxy> {
         let log = log.to_path_buf();
         let ready = project.join("proxy-ready.json");
+        let token_file = project.join(".hoh/host.json");
+        if !token_file.exists() {
+            std::fs::write(&token_file, json!({ "token": TOKEN }).to_string())?;
+        }
         let args: Vec<String> = vec![
             "--project".into(),
             project.to_string_lossy().into_owned(),
             "--log".into(),
             log.to_string_lossy().into_owned(),
+            "--capture".into(),
+            cap.to_string_lossy().into_owned(),
+            "--token-file".into(),
+            token_file.to_string_lossy().into_owned(),
             "--ready".into(),
             ready.to_string_lossy().into_owned(),
             "--parent".into(),
@@ -1301,10 +1327,14 @@ impl Proxy {
             assert!(mono_ns() < end, "the proxy was not ready within 20 s");
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(Proxy { child, log })
+        Ok(Proxy {
+            child,
+            log,
+            cap: cap.to_path_buf(),
+        })
     }
 
-    /// SIGTERM to the proxy (this test's own child), its exit (0), its log through PVIEW.
+    /// SIGTERM to the proxy (this test's own child), its exit (0), its replay, its journal through PVIEW.
     fn stop(mut self) -> R<Value> {
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&self.child),
@@ -1312,8 +1342,44 @@ impl Proxy {
         )?;
         let status = self.child.wait()?;
         assert!(status.success(), "the proxy's exit: {status}");
-        pview(&self.log)
+        replay(&self.cap, &self.log)?;
+        pview(&self.cap)
     }
+
+    /// A barrier, not a sleep: polls (up to `seconds`) until the proxy runs `relays` relay threads (its threads are
+    /// the main thread and one relay per open connection; a relay's thread ends after its `relay_end`). The journal
+    /// is written only at the proxy's exit (A1.4), so the barriers read the process, never the log.
+    fn wait_relays(&self, relays: usize, seconds: i64) -> bool {
+        let tasks = PathBuf::from(format!("/proc/{}/task", self.child.id()));
+        let end = mono_ns() + seconds * 1000 * MS;
+        loop {
+            let n = std::fs::read_dir(&tasks).map_or(0, Iterator::count);
+            if n == relays + 1 {
+                return true;
+            }
+            if mono_ns() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// `m4_measure replay` over the proxy's capture in `cap` (its journal at `log`): D/replay.json, which PVIEW and VIEW
+/// read (tui_path.read_proxy). Its exit status is the replay's verdict; the view reports a refused replay.
+fn replay(cap: &Path, log: &Path) -> R<()> {
+    let out = Command::new(example()?)
+        .args(["replay", "--dir", &cap.to_string_lossy()])
+        .args(["--log", &log.to_string_lossy()])
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        cap.join("replay.json").exists(),
+        "replay wrote no replay.json (exit {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
 }
 
 fn request(project: &Path, raw: &[u8]) -> R<UnixStream> {
@@ -1328,7 +1394,9 @@ fn read_all(mut s: UnixStream) -> R<Vec<u8>> {
     Ok(out)
 }
 
-/// A proxy log through tui_path (argv: repo log): `load`'s generic invariants and the proxy log's one pass
+/// A proxy's journal through tui_path (argv: repo capture-dir): the replay's journal and what `read_proxy` refused
+/// (the replay's verdict, the write-out's primitive invariants; DC-T10S2B-OBS r6 A1.1, A1.2), `load`'s generic
+/// invariants and the proxy log's one pass
 /// (connections, requests with their P4 ends and upload completion, responses, events), the raw lines, and for a log
 /// that derives the grammar's generated corruptions of it (P5), each through the same pass.
 const PVIEW: &str = r##"
@@ -1349,9 +1417,10 @@ def one_pass(raw):
     except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
         return [f'the log did not derive: {type(exc).__name__}'], (), ()
     return [], requests, events
-raw = tui_path.read_jsonl(Path(sys.argv[2]))
+raw, refused = tui_path.read_proxy(Path(sys.argv[2]))
 invalid, requests, events = one_pass(raw)
-out = {'invalid': invalid, 'requests': [dataclasses.asdict(r) for r in requests],
+out = {'invalid': list(refused) + invalid, 'refused': list(refused),
+       'requests': [dataclasses.asdict(r) for r in requests],
        'events': [dataclasses.asdict(e) for e in events], 'lines': raw}
 if not invalid:
     counts, survived = {}, []
@@ -1363,12 +1432,13 @@ if not invalid:
 print(json.dumps(out))
 "##;
 
-/// The proxy log at `log` through PVIEW; a log that derives also proves every generated corruption of it invalid.
-fn pview(log: &Path) -> R<Value> {
+/// The proxy's replayed journal in `cap` through PVIEW: every real capture replays (nothing refused); a journal that
+/// derives also proves every generated corruption of it invalid.
+fn pview(cap: &Path) -> R<Value> {
     let out = Command::new("python3")
         .args(["-c", PVIEW])
         .arg(repository())
-        .arg(log)
+        .arg(cap)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .output()?;
@@ -1378,6 +1448,11 @@ fn pview(log: &Path) -> R<Value> {
         String::from_utf8_lossy(&out.stderr)
     );
     let view: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        view["refused"],
+        json!([]),
+        "the proxy's capture did not replay to its journal"
+    );
     if let Some(c) = view.get("corruptions") {
         assert_eq!(
             c["survived"],
@@ -1493,11 +1568,11 @@ fn t10s2_proxy_records_the_end_of_a_page_the_client_abandoned() -> R {
     }
     let closed = mono_ns();
     drop(s);
-    // R-115: a barrier, not a sleep: the client's full close logged.
-    wait_log(&proxy.log, 10, |l| {
-        l.iter().any(|v| v["kind"] == "client_close")
-    })
-    .unwrap_or_else(|| panic!("no client_close line after the client's close"));
+    // R-115: a barrier, not a sleep: the client's full close seen (its relay ended at it).
+    assert!(
+        proxy.wait_relays(0, 10),
+        "the relay did not end after the client's close"
+    );
     let view = proxy.stop()?;
     assert_derived(&view);
     let r = requests(&view);
@@ -1665,24 +1740,22 @@ fn take(s: &mut UnixStream, n: usize) -> R<Vec<u8>> {
     Ok(got)
 }
 
-/// The log's complete lines once `done` holds for them (a barrier: polled up to `seconds`), else None.
-fn wait_log(log: &Path, seconds: i64, done: impl Fn(&[Value]) -> bool) -> Option<Vec<Value>> {
+/// Whether `s` has bytes to read within `seconds` (a barrier: polled, nothing consumed).
+fn readable(s: &UnixStream, seconds: i64) -> bool {
     let end = mono_ns() + seconds * 1000 * MS;
-    loop {
-        let text = std::fs::read_to_string(log).unwrap_or_default();
-        let complete = text.rfind('\n').map_or("", |at| &text[..at]);
-        let got: Vec<Value> = complete
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        if done(&got) {
-            return Some(got);
+    while mono_ns() < end {
+        let mut fds = [rustix::event::PollFd::new(s, rustix::event::PollFlags::IN)];
+        let t = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        if rustix::event::poll(&mut fds, Some(&t)).is_ok()
+            && fds[0].revents().contains(rustix::event::PollFlags::IN)
+        {
+            return true;
         }
-        if mono_ns() >= end {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
+    false
 }
 
 fn get(path: &str) -> Vec<u8> {
@@ -1721,26 +1794,15 @@ impl Proxy {
         )?;
         let status = self.child.wait()?;
         let took = mono_ns() - at;
-        // A log that is not a regular file (/dev/full reads as endless zeros) has no view.
+        // A journal that is not a regular file (/dev/full reads as endless zeros) has no replay and no view.
         let view = if std::fs::metadata(&self.log).is_ok_and(|m| m.is_file()) {
-            pview(&self.log)?
+            replay(&self.cap, &self.log)?;
+            pview(&self.cap)?
         } else {
             Value::Null
         };
         Ok((status, view, took))
     }
-}
-
-/// A log's lines, any line that does not parse skipped (a log that could not be written may hold a partial one).
-fn lines_lenient(path: &Path) -> Vec<Value> {
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return Vec::new();
-    }
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
 }
 
 /// The line `line` refers to by its `of`, in the view's raw lines.
@@ -1803,11 +1865,12 @@ fn t10s2b_proxy_a_relay_blocked_by_back_pressure_ends_at_stop_with_its_record() 
     Ok(())
 }
 
-/// R-104: a log line that cannot be written (or flushed) is not swallowed: the proxy exits non-zero.
+/// R-104: a journal that cannot be written (or flushed) at the write-out (A1.4) is not swallowed: the proxy exits
+/// non-zero.
 #[test]
 fn t10s2b_proxy_a_log_that_cannot_be_written_makes_the_exit_non_zero() -> R {
     let host = Host::start()?;
-    let proxy = Proxy::start_with_log(host.project(), Path::new("/dev/full"))?;
+    let proxy = Proxy::start_with_log(host.project(), Path::new("/dev/full"), host.project())?;
     let (mut client, mut server) = host.pair(&get("/v1/runs/r"))?;
     take(&mut server, get("/v1/runs/r").len())?;
     server.write_all(&response(b"{}"))?;
@@ -1822,18 +1885,21 @@ fn t10s2b_proxy_a_log_that_cannot_be_written_makes_the_exit_non_zero() -> R {
         Some(1),
         "the proxy's exit with its log unwritten: {status}; stderr {stderr:?}"
     );
-    // The exit status's reason is on stderr (the log holds observations only): the log errors counted.
-    let errors: i64 = stderr
-        .split_once("log errors ")
-        .and_then(|(_, rest)| rest.split(',').next())
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no log error count on the proxy's stderr: {stderr:?}"));
-    assert!(errors > 0, "{stderr}");
+    // The exit status's reason is on stderr (the journal holds observations only): the write-out's errors named.
+    let errors = stderr
+        .split_once("write-out errors ")
+        .map(|(_, rest)| rest.trim_start())
+        .unwrap_or_else(|| panic!("no write-out errors on the proxy's stderr: {stderr:?}"));
+    assert!(
+        errors.starts_with('[') && !errors.starts_with("[]"),
+        "{stderr}"
+    );
     Ok(())
 }
 
-/// O6: a request's start is logged when its line is parsed, before its bytes are forwarded: when the host has the
-/// request, the log has its start.
+/// O6: a request's start is logged when its line is parsed, before its bytes are forwarded: its line's instant is at
+/// or before the host has the request (r6: the journal is written at the exit, so the order is read from the
+/// replayed journal's instants on the shared CLOCK_MONOTONIC).
 #[test]
 fn t10s2b_proxy_logs_a_request_start_before_forwarding_it() -> R {
     let host = Host::start()?;
@@ -1842,26 +1908,29 @@ fn t10s2b_proxy_logs_a_request_start_before_forwarding_it() -> R {
     let raw_request = get("/v1/timeline?limit=7");
     let (client, mut server) = host.pair(&raw_request)?;
     assert_eq!(take(&mut server, raw_request.len())?, raw_request);
-    let log = lines_lenient(&proxy.log);
+    let received = mono_ns();
+    drop((client, server));
+    let (status, view, _) = proxy.stop_status()?;
+    assert!(status.success(), "{status}");
+    let log = view["lines"].as_array().cloned().unwrap_or_default();
     let start = log
         .iter()
         .find(|l| l["kind"] == "request")
-        .unwrap_or_else(|| {
-            panic!("the host has the request but the log has no request line: {log:?}")
-        });
+        .unwrap_or_else(|| panic!("no request line: {log:?}"));
     let accept = &log[usize::try_from(int(&start["of"]))?];
     assert_eq!(accept["kind"], "accept", "{start}");
     assert_eq!(start["path"], "/v1/timeline", "{start}");
     assert!(int(&start["mono_ns"]) >= before, "{start}");
+    assert!(
+        int(&start["mono_ns"]) <= received,
+        "the request's start was recorded after the host had it: {start} {received}"
+    );
     // The bytes written to the host follow the request line.
     let written = log
         .iter()
         .find(|l| l["kind"] == "host_write")
         .unwrap_or_else(|| panic!("no host_write line: {log:?}"));
     assert!(int(&written["seq"]) > int(&start["seq"]), "{log:?}");
-    drop((client, server));
-    let (status, view, _) = proxy.stop_status()?;
-    assert!(status.success(), "{status}");
     assert_derived(&view);
     let r = requests(&view);
     assert_eq!(r.len(), 1, "{view}");
@@ -1886,10 +1955,10 @@ fn t10s2b_proxy_a_full_close_after_a_half_close_ends_the_request_at_that_close()
     // R-309: the close time's lower bound is read before the close; its line is waited for below (the barrier).
     let closed = mono_ns();
     drop(client);
-    wait_log(&proxy.log, 3, |l| {
-        l.iter().any(|v| v["kind"] == "client_close")
-    })
-    .unwrap_or_else(|| panic!("the client's full close was not logged"));
+    assert!(
+        proxy.wait_relays(0, 3),
+        "the relay did not end at the client's full close"
+    );
     drop(server);
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
@@ -1989,10 +2058,10 @@ fn t10s2b_proxy_counts_the_bytes_of_a_chunk_cancelled_midway() -> R {
     server.write_all(&wire)?;
     assert_eq!(take(&mut client, wire.len())?, wire);
     drop(client);
-    wait_log(&proxy.log, 5, |l| {
-        l.iter().any(|v| v["kind"] == "client_close")
-    })
-    .unwrap_or_else(|| panic!("no client_close line after the client's close"));
+    assert!(
+        proxy.wait_relays(0, 5),
+        "the relay did not end after the client's close"
+    );
     drop(server);
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
@@ -2022,9 +2091,9 @@ fn t10s2b_proxy_ends_a_chunked_body_after_its_trailers() -> R {
     let before = mono_ns();
     let trailer = b"X-Count: 3\r\n\r\n";
     server.write_all(trailer)?;
+    // The barrier is the client's receipt: a relay records a write's facts right after the write, before it reads
+    // the stop flag again, and the stop joins it.
     assert_eq!(take(&mut client, trailer.len())?, trailer);
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
-        .unwrap_or_else(|| panic!("no body_end after the trailers"));
     drop((client, server));
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
@@ -2051,9 +2120,8 @@ fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
     let event = b"id: 6\ndata: {\"payload\":{\"text\":\"replayed\"}}\n\n";
     let wire = [SSE_HEAD, b"1000\r\n", event].concat();
     server.write_all(&wire)?;
+    // The barrier is the client's receipt (the event's facts are recorded right after its write).
     assert_eq!(take(&mut client, wire.len())?, wire);
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "event"))
-        .unwrap_or_else(|| panic!("the forwarded event has no event line"));
     drop((client, server));
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
@@ -2093,8 +2161,7 @@ fn t10s2b_proxy_reads_each_event_once_across_byte_splits() -> R {
         server.write_all(std::slice::from_ref(b))?;
         assert_eq!(take(&mut client, 1)?, [*b]);
     }
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
-        .unwrap_or_else(|| panic!("no body_end after the last chunk"));
+    // The barrier is the client's receipt of the last chunk (its facts are recorded right after its write).
     drop((client, server));
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
@@ -2186,8 +2253,9 @@ fn t10s2b_fix2_proxy_an_upload_it_could_not_deliver_is_truncated() -> R {
     drop(client);
     // Accepted, never read: the host's socket takes what its buffer holds.
     let server = host.accept()?;
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "request"))
-        .unwrap_or_else(|| panic!("no request line"));
+    // The barrier: the host holds forwarded bytes (a read's bytes are parsed right after it, before they are
+    // forwarded: the request line is recorded).
+    assert!(readable(&server, 5), "nothing forwarded to the host");
     let (status, view, took) = proxy.stop_status()?;
     assert_eq!(lines_of(&view, "request").len(), 1, "{view}");
     // The bytes the proxy accepted (read from the client) by the stop: at most what the client wrote (the stop may come
@@ -2275,9 +2343,8 @@ fn t10s2b_fix2_proxy_an_event_that_is_not_json_makes_its_request_invalid() -> R 
     let events = b"id: 6\ndata: {\"payload\":{\"text\":\"ok\"}}\n\nid: 7\ndata: {not json\n\n";
     let wire = [SSE_HEAD, &chunk(events), b"0\r\n\r\n"].concat();
     server.write_all(&wire)?;
+    // The barrier is the client's receipt of the last chunk (its facts are recorded right after its write).
     assert_eq!(take(&mut client, wire.len())?, wire);
-    wait_log(&proxy.log, 5, |l| l.iter().any(|v| v["kind"] == "body_end"))
-        .unwrap_or_else(|| panic!("no body_end after the last chunk"));
     drop((client, server));
     let (status, view, _) = proxy.stop_status()?;
     let e = lines_of(&view, "event");
@@ -2542,10 +2609,7 @@ fn t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated() -> R {
     server.read_to_end(&mut nothing)?;
     assert!(nothing.is_empty(), "{nothing:?}");
     drop(server);
-    wait_log(&proxy.log, 5, |l| {
-        l.iter().any(|v| v["kind"] == "relay_end")
-    })
-    .unwrap_or_else(|| panic!("the idle connection did not end"));
+    assert!(proxy.wait_relays(0, 5), "the idle connection did not end");
     let partial = b"POST /v1/commands HTTP/1.";
     let mut client = UnixStream::connect(&sock)?;
     let mut server = host.accept()?;
@@ -2672,8 +2736,8 @@ def driver(proxy, k, enter, stable):
 spec = json.loads(sys.argv[2])
 models, out = [], {'runs': []}
 for r in spec['runs']:
-    proxy = tui_path.read_jsonl(Path(r['proxy']))
-    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']))
+    proxy, refused = tui_path.read_proxy(Path(r['proxy']).parent)
+    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), proxy_problems=refused)
     models.append(m)
     out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
                         'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})
@@ -2724,7 +2788,7 @@ fn detach_run(shape: &str, k: usize, keep: &Path) -> R<(PathBuf, i64)> {
     let host = Host::start()?;
     let log = keep.join(format!("{shape}{k}")).join("proxy.jsonl");
     std::fs::create_dir_all(log.parent().unwrap_or(keep))?;
-    let proxy = Proxy::start_with_log(host.project(), &log)?;
+    let proxy = Proxy::start_with_log(host.project(), &log, log.parent().unwrap_or(keep))?;
     let raw_request = big_command(
         &format!("m4-{shape}-{k}"),
         if shape == "fin" { 300_000 } else { 200 },
@@ -2863,7 +2927,7 @@ fn cache_run(drop_stream: bool, keep: &Path) -> R<(PathBuf, i64)> {
         .join(if drop_stream { "ssedrop" } else { "cache" })
         .join("proxy.jsonl");
     std::fs::create_dir_all(log.parent().unwrap_or(keep))?;
-    let proxy = Proxy::start_with_log(host.project(), &log)?;
+    let proxy = Proxy::start_with_log(host.project(), &log, log.parent().unwrap_or(keep))?;
     let json_response = |body: &str| {
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
