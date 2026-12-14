@@ -2906,6 +2906,11 @@ class ProcessLifecycle(unittest.TestCase):
                 self.test_termination_kills_stubborn_grandchild()
             self.assertEqual(seen, [999001], 'the live test did not read /proc through proc_stat')
             self.assertGreaterEqual(len(reads), 1, 'the live test did not read the stat proc_stat returned')
+        # LOW24-R-301: main f1d94dcc's source pins, restored beside the seam (LOW24-R-201).
+        import inspect
+        src = inspect.getsource(self.test_termination_kills_stubborn_grandchild)
+        self.assertIn('_wait_proc_gone_or_zombie(', src)
+        self.assertNotIn('stat.exists()', src)
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
