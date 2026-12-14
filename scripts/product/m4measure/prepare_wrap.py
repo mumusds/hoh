@@ -41,7 +41,7 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl` and runs one reap_pass (SIGTERM, then `cgroup.kill`, then one stop). It does
    not loop. It writes `<W>/reap.json` and releases the pidfds before it returns. It returns 1 when the scope is
-   unproven. A missing scope record, an incomplete record, or a wrapper that is still running also writes that
+   unproven. A missing scope record, an incomplete scope record, or a wrapper that is still running also writes that
    failure record (`ok` false) and returns 1. Re-invoke `--reap` for another pass. A later pass is self-healing
    when the scope's cgroup is removed.
    `exclusive` refuses at once (MEASUREMENT_BUSY,
@@ -178,13 +178,24 @@ class Tracked:
         self.unreadable: str | None = None
 
     def add(self, pid: int, start: str | None = None, role: str = 'descendant', record: bool = True) -> None:
+        """Hold `pid` by a pidfd. A process that is gone first (PROC_GONE, or no longer the one started at `start`) is
+        skipped. Any other OSError is raised with its step (`process stat`, `pidfd open`, `descendants record`): the
+        callers' caught forms (`scan`, `reap`) record it, so a process that could not be held is never a gone one."""
         if pid in self.rows:
             return
+        if not start:
+            try:
+                start = start_time(pid)
+            except IndexError:
+                return
+            except OSError as exc:
+                if lifecycle.proc_gone(exc):
+                    return
+                raise lifecycle.at_step(exc, 'process stat')
         try:
-            start = start or start_time(pid)
-        except (OSError, IndexError):
-            return
-        fd = lifecycle.pidfd_for(pid, start)
+            fd = lifecycle.pidfd_for(pid, start)
+        except OSError as exc:
+            raise lifecycle.at_step(exc, 'pidfd open')
         if fd is None:
             return
         prefix = self.cgroup.rstrip('/') + '/'
@@ -196,27 +207,35 @@ class Tracked:
                'signals': [], **ids(pid)}
         self.rows[pid] = row
         if record and self.out is not None:
-            append_jsonl(self.out / 'descendants.jsonl', {k: v for k, v in row.items() if k not in ('fd', 'signals',
-                                                                                                   'ended_mono')})
+            try:
+                append_jsonl(self.out / 'descendants.jsonl', {k: v for k, v in row.items()
+                                                              if k not in ('fd', 'signals', 'ended_mono')})
+            except OSError as exc:
+                raise lifecycle.at_step(exc, 'descendants record')
 
-    def scan(self) -> None:
-        """Every process of the cgroup's subtree, read beneath the directory whose inode is the recorded one.
+    def scan(self) -> list:
+        """Every process of the cgroup's subtree; the faults of this scan, in order. It never raises (D3, R-456).
 
-        A removed cgroup (ENOENT, ENODEV) was empty. Any other read or walk error is stored on `unreadable` and is not
+        A removed cgroup (ENOENT, ENODEV) or another inode at the path was empty for us. A path identity stat that
+        fails (`identity stat`) is a fault and the subtree is not walked; a walk or read error, and a member that could
+        not be held (its /proc read or its pidfd), is a fault too. The faults are stored on `unreadable`, which is not
         an empty subtree: `all_ended` is then false, so a reap cannot prove the scope empty."""
-        if lifecycle.cgroup_id(self.cgroup) != self.ident:
-            self.unreadable = None
-            self.update()
-            return
-        base = lifecycle.cgroup_dir(self.cgroup)
-        self.unreadable = None
-        try:
-            for _dirpath, pids in lifecycle.walk_cgroup_procs(base):
-                for pid in pids:
+        faults: list = []
+        seen = lifecycle.caught_cgroup_id(self.cgroup)
+        if seen.fault is not None:
+            faults.append(seen.fault)
+        elif seen.outcome == self.ident:
+            walked = lifecycle.caught_walk_cgroup_procs(lifecycle.cgroup_dir(self.cgroup))
+            for pid in walked.outcome:
+                try:
                     self.add(pid)
-        except OSError as exc:
-            self.unreadable = f'{type(exc).__name__}: {exc}'
+                except OSError as exc:
+                    faults.append(lifecycle.observed(exc, None, f'member {pid} not held').fault)
+            if walked.fault is not None:
+                faults.append(walked.fault)
+        self.unreadable = '; '.join(f'{fault.what}: {fault.render()}' for fault in faults) or None
         self.update()
+        return faults
 
     def update(self) -> None:
         for row in self.rows.values():
@@ -248,65 +267,70 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     scope stopped through the real manager when it is still our invocation; `steps.order` records the three steps in
     their order with their times (M4T03F1-004). The proof says ok only when every pidfd ended, the cgroup is empty or
     gone, and a successful read of the unit shows it not loaded or loaded as another invocation of that name, which is
-    not ours to stop (`not_ours`, M4T03F1-003): an unreadable unit leaves the pass unproven."""
+    not ours to stop (`not_ours`, M4T03F1-003): an unreadable unit leaves the pass unproven.
+
+    DC-LOW24-CLEANUP-2: every caught failure of the pass goes to one fault ledger, which fails the proof (D1). The
+    actions follow the current observation (D2): cgroup.kill when the read made for it is populated, or unreadable
+    after the dev/inode matched under that read's descriptor; the stop when any observation of this pass matched the
+    dev/inode (a monotone flag), or the read made for the kill decision had no fault."""
     t0 = time.monotonic()
     order: list = []
     steps: dict = {'started_mono': t0, 'order': order}
-    t.scan()
+    ledger = lifecycle.Ledger()
+    confirmed = False
+
+    def note(phase: str, seen):
+        nonlocal confirmed
+        ledger.add(phase, seen.fault)
+        confirmed = confirmed or seen.confirmed
+        return seen
+
+    def scan(phase: str) -> None:
+        for fault in t.scan():
+            ledger.add(phase, fault)
+
+    def read(phase: str):
+        return note(phase, lifecycle.caught_cgroup_state(t.cgroup, t.ident))
+
+    def unsettled(seen) -> bool:
+        return seen.outcome in ('populated', 'unreadable')
+    scan('scan')
     sigterm = {'step': 'sigterm', 'mono': time.monotonic()}
     t.signal(signal.SIGTERM)
-    signalled, sig_exc = lifecycle.caught_cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
-    if sig_exc is not None:
+    signalled = note('SIGTERM', lifecycle.caught_cgroup_signal(t.cgroup, t.ident, signal.SIGTERM))
+    sigterm['cgroup'] = steps['sigterm_cgroup'] = signalled.recorded()
+    if signalled.fault is not None:
         # --reap stores this pass. An unreadable member list fails the proof; it does not crash the pass.
-        if not getattr(sig_exc, 'step', None):
-            sig_exc.step = 'cgroup.procs read'
-        steps['sigterm_unreadable'] = lifecycle.fault_text(sig_exc)
-        sigterm['cgroup'] = steps['sigterm_cgroup'] = f'error: {steps["sigterm_unreadable"]}'
-    else:
-        sigterm['cgroup'] = steps['sigterm_cgroup'] = signalled
+        steps['sigterm_unreadable'] = signalled.fault.render()
     order.append(sigterm)
-
-    noted = {'error': None, 'confirmed': True, 'kill_error': None}
-
-    def read_state() -> str:
-        state, exc = lifecycle.caught_cgroup_state(t.cgroup, t.ident)
-        if exc is not None:
-            noted['error'] = exc
-            noted['confirmed'] = bool(getattr(exc, 'identity_confirmed', False))
-            return 'unreadable'
-        return state
-
-    def cgroup_empty() -> bool:
-        return read_state() not in ('populated', 'unreadable')
     end = Deadline.after(kill_grace)
-    while not end.reached() and not (t.all_ended() and cgroup_empty()):
-        t.scan()
+    while not end.reached() and not (t.all_ended() and not unsettled(read('grace'))):
+        scan('grace')
         end.sleep(0.02)
-    if not cgroup_empty():
+    decision = read('forced')
+    if unsettled(decision):
         kill = {'step': 'cgroup.kill', 'mono': time.monotonic(), 'cgroup': t.cgroup, 'ino': t.ident[1]}
-        # Identity not confirmed: the directory never matched under an open fd, so this object is not ours to kill.
-        if noted['error'] is not None and not noted['confirmed']:
-            kill['result'] = steps['cgroup.kill'] = 'not issued'
-            kill['drained'] = f'skipped: {lifecycle.fault_text(noted["error"])}'
-        else:
-            outcome, kerr = lifecycle.caught_cgroup_kill(t.cgroup, t.ident)
-            if kerr is not None:
-                noted['kill_error'] = kerr
-                kill['result'] = steps['cgroup.kill'] = f'error: {lifecycle.fault_text(kerr)}'
-            else:
-                kill['result'] = steps['cgroup.kill'] = outcome
-            if noted['error']:
-                kill['drained'] = f'skipped: {lifecycle.fault_text(noted["error"])}'
-            else:
+        if decision.outcome == 'populated' or decision.confirmed:
+            killed = note('kill', lifecycle.caught_cgroup_kill(t.cgroup, t.ident))
+            kill['result'] = steps['cgroup.kill'] = killed.recorded()
+            if decision.fault is None:
                 end = Deadline.after(DRAIN_S)
-                while not end.reached() and not cgroup_empty():
+                drained = read('drain')
+                while not end.reached() and unsettled(drained):
                     end.sleep(0.02)
-                kill['drained'] = read_state()
+                    drained = read('drain')
+                kill['drained'] = drained.outcome
+            else:
+                kill['drained'] = f'skipped: {decision.fault.render()}'
+        else:
+            # This read did not match the registered dev/inode under its own descriptor: not ours to kill.
+            kill['result'] = steps['cgroup.kill'] = 'not issued'
+            kill['drained'] = f'skipped: {decision.fault.render()}'
         order.append(kill)
     state = show(unit, env)
     stop = {'step': 'stop', 'mono': time.monotonic(), 'unit': state, 'issued': False}
-    # Stop only after the inode was confirmed. An earlier step's error does not cancel a confirmed stop.
-    if noted['confirmed'] and state.get('InvocationID') == invocation and not not_loaded(state):
+    # D2: whatever any fault was, the stop needs only that this pass saw the scope as ours.
+    if (confirmed or decision.fault is None) and state.get('InvocationID') == invocation and not not_loaded(state):
         steps['stop'] = systemctl(['stop', unit], env)
         stop.update(issued=True, systemctl=steps['stop'])
     order.append(stop)
@@ -315,15 +339,15 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     def settled() -> bool:
         t.update()
         last['state'] = show(unit, env)
-        return t.all_ended() and cgroup_empty() and not_ours(last['state'], invocation)
+        return t.all_ended() and not unsettled(read('settle')) and not_ours(last['state'], invocation)
     # DC-R23d item 6 (M4T03R23-704): judged by the wait primitive, so a state read settled only after SETTLE_S is no
     # settled state; what is still running is listed from the last read below. M4T03R23-800: every settle that is not
     # ok is a problem (a late success and an expired wait alike); the readback below adds diagnostics, never clears it.
-    # A non-GONE cgroup read error is already a failed proof: the wait did not run, so it is not a timeout (C3).
+    # A recorded fault already fails the proof: the wait does not run, so it is not a timeout (C3).
     problems = []
-    if noted['error']:
+    if ledger:
         last['state'] = state
-        problems.append(f'{unit}: skipped: {lifecycle.fault_text(noted["error"])}')
+        problems.append(f'{unit}: settle skipped: the pass recorded a fault')
     else:
         settle = Deadline.after(SETTLE_S).wait(settled, 0.05)
         if not settle.ok:
@@ -333,25 +357,19 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
             else:
                 problems.append(f'{unit}: not settled within its {SETTLE_S} s bound: unproven')
     state = last['state']
-    if t.unreadable:
-        problems.append(f'cgroup members unreadable: {t.unreadable}')
-    if steps.get('sigterm_unreadable'):
-        problems.append(f'cgroup members unreadable: {steps["sigterm_unreadable"]}')
     if not t.all_ended():
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
-    cg_state = read_state()
-    if noted['error']:
-        problems.append(f'cgroup state unreadable: {lifecycle.fault_text(noted["error"])}')
-    elif cg_state == 'populated':
+    final = read('readback')
+    if final.outcome == 'populated':
         problems.append(f'cgroup {t.cgroup} is still populated')
-    if noted['kill_error'] is not None:
-        problems.append(f'cgroup.kill {lifecycle.fault_text(noted["kill_error"])}')
+    # D1: every ledger entry, in order, after the still-populated sentence.
+    problems += ledger.lines(f'cgroup {t.cgroup}')
     if not readable(state):
         problems.append(f'{unit}: its state is unproven, systemctl show did not answer: {state}')
     elif not not_ours(state, invocation):
         problems.append(f'{unit} is still loaded: {state}' if state.get('InvocationID') == invocation else
                         f'{unit} is loaded without an invocation of its own: unproven: {state}')
-    steps.update(cgroup=cg_state, unit=state, elapsed_s=round(time.monotonic() - t0, 3))
+    steps.update(cgroup=final.outcome, unit=state, elapsed_s=round(time.monotonic() - t0, 3))
     return {'ok': not problems, 'problems': problems, 'steps': steps, 'processes': t.describe()}
 
 
@@ -568,11 +586,22 @@ def _reap_refused(out: Path, say, reason: str) -> int:
     return 1
 
 
+def recorded_alive(pid: int, start: str) -> bool:
+    """Whether the recorded process `pid` started at `start` is still running. Gone (PROC_GONE, or another start at
+    that pid) is False; any other error of the /proc read is raised, so the caller names that pid unchecked (R-450)."""
+    try:
+        return start_time(pid) == start
+    except OSError as exc:
+        if lifecycle.proc_gone(exc):
+            return False
+        raise
+
+
 def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
 
     One reap_pass, then this function returns 1 when the scope is unproven. It does not loop. The failure record
-    is `<W>/reap.json`, and the pidfds are released before the return. A missing scope record, an incomplete
+    is `<W>/reap.json`, and the pidfds are released before the return. A missing scope record, an incomplete scope
     record, or a wrapper that is still running writes that same failure record and returns 1. Re-invoke `--reap`
     for another pass. A later pass is self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
@@ -598,25 +627,34 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     left: list = []
     unchecked: list = []
     recorded_gone = False
+    registering: dict | None = None
     try:
         # Registration sits inside the same try/finally as the pass (C4): a partial add still releases pidfds
-        # and still writes reap.json.
+        # and still writes reap.json, and the failure names the registration that failed (R-454).
         for row in recorded:
             if row.get('pid') and row.get('start'):
+                registering = row
                 tracked.add(int(row['pid']), str(row['start']), role=row.get('role', 'descendant'), record=False)
+        registering = None
         try:
             proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
         except Exception as exc:  # noqa: BLE001 -- a failed pass still checks recorded pids and writes reap.json
             proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
         proof.setdefault('problems', [])
         for row in recorded:
-            if not (row.get('pid') and row.get('start')):
+            if not row.get('pid'):
+                continue
+            if not row.get('start'):
+                # R-452: no start time, no identity: never a gone claim.
+                unchecked.append(row['pid'])
+                proof['problems'].append(f'pid {row["pid"]} not checked: no start time recorded')
                 continue
             try:
-                still = lifecycle.alive_as(int(row['pid']), str(row['start']))
-            except Exception as exc:  # noqa: BLE001 -- a check that did not finish is not a gone claim
+                still = recorded_alive(int(row['pid']), str(row['start']))
+            except Exception as exc:  # noqa: BLE001 -- a check that did not finish is not a gone claim (R-450)
                 unchecked.append(row['pid'])
-                proof['problems'].append(f'pid {row["pid"]} not checked: {type(exc).__name__}: {exc}')
+                code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
+                proof['problems'].append(f'pid {row["pid"]} not checked: {code}: {exc}')
                 proof['ok'] = False
                 continue
             if still:
@@ -627,13 +665,18 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         if left:
             proof['ok'] = False
             proof['problems'].append(f'recorded processes still alive: {[row["pid"] for row in left]}')
-        # True only when every recorded pid was checked and every one was gone (C3).
+        # True only when every recorded pid was checked and every one was gone (C3, R-451).
         recorded_gone = not left and not unchecked
     except Exception as exc:  # noqa: BLE001 -- registration failed: release, record, return 1
-        code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
+        if registering is not None and isinstance(exc, OSError):
+            fault = lifecycle.observed(exc, None, 'registration failed').fault.render()
+            role = registering.get('role', 'descendant')
+            what = f'registration of pid {registering["pid"]} ({role}) failed: {fault}'
+        else:
+            code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
+            what = f'registration failed: {code}: {exc}'
         names = [row.get('pid') for row in recorded if row.get('pid')]
-        proof = {'ok': False, 'problems': [f'registration failed: {code}: {exc}', f'pids not checked: {names}'],
-                 'processes': tracked.describe()}
+        proof = {'ok': False, 'problems': [what, f'pids not checked: {names}'], 'processes': tracked.describe()}
         recorded_gone = False
     finally:
         tracked.close()
