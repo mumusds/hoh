@@ -638,6 +638,16 @@ class Exclusive(unittest.TestCase):
         self.work_scope_written(p)  # FLAKE-34: the manifest names the scope before wrapper.py:542 writes it
         rec=self.record();self.assertEqual((rec['work_scope']['unit'],rec['work_scope']['runtime_max_s']),(scope['name'],4))
 
+    def test_flake34_read_sees_work_scope_written_as_the_wrapper_exits(self):
+        # LOW23-R-103: the key is already on disk while poll() says the wrapper has exited (the write and the
+        # exit landed in one 50 ms slice). Reading wrapper.json before that failure must accept the key.
+        self.out.mkdir(parents=True,exist_ok=True)
+        (self.out/'wrapper.json').write_text(json.dumps({'work_scope':{'cgroup':'/sys/fs/cgroup/x','unit':'u','runtime_max_s':4}}))
+        class Exited:
+            returncode=0
+            def poll(self):return 0
+        self.work_scope_written(Exited(),limit=1)
+
     def test_a_phase_leader_that_leaves_its_scope_populated_is_not_pass(self):
         # M4T03R1-002: the leader exits 0 while a setsid descendant still occupies the phase scope.
         exec_id=f'r1fix{os.getpid()}p'

@@ -922,6 +922,38 @@ class PiCaseChain(unittest.TestCase):
         self.assertTrue(any('scope' in p for p in rec.problems.get('pi-isolation',[])),rec.problems)
         self.assertEqual(rec.problems.get('rpc-read-file-success'),None)  # the turn itself was valid
 
+# S4PRE-01 red: one read. cgroup_exit already let stop() return; /proc may still be a live letter or not yet 'X'.
+def _wait_killed_proc(pid, deadline):
+    state=record.proc_state(pid)
+    if state in (None,'Z','X'):
+        return state
+    raise AssertionError(f'escaped pid {pid} still {state!r} at the reap deadline; the kill guarantee is unchanged')
+
+class ExitDead(unittest.TestCase):
+    """S4PRE-01: EXIT_DEAD ('X') is dead, and the post-stop read must wait out the exit window."""
+    def test_s4pre01_exit_dead_x_is_not_alive(self):
+        # alive() fed a /proc stat in state X. EXIT_DEAD is gone, the same as Z and ESRCH.
+        with patch.object(record,'proc_state',return_value='X'):
+            self.assertFalse(record.alive(4242))
+        with patch.object(record,'proc_state',return_value='Z'):
+            self.assertFalse(record.alive(4242))
+        with patch.object(record,'proc_state',return_value='S'):
+            self.assertTrue(record.alive(4242))
+    def test_s4pre01_the_exit_window_is_a_bounded_poll(self):
+        # stop() has returned. The first reads are still 'D' (do_exit, before exit_notify), then 'X'.
+        # One read fails the kill check. A live letter still present at the deadline fails loudly.
+        seq=iter(['D','D','X'])
+        def scripted(_pid):
+            try:return next(seq)
+            except StopIteration:return 'X'
+        with patch.object(record,'proc_state',side_effect=scripted):
+            state=_wait_killed_proc(4242,time.monotonic()+2)
+        self.assertEqual(state,'X')
+        with patch.object(record,'proc_state',return_value='S'):
+            with self.assertRaises(AssertionError) as c:
+                _wait_killed_proc(4242,time.monotonic()+0.05)
+        self.assertIn('still',str(c.exception))
+
 @needs_scopes
 class BoundedStop(unittest.TestCase):
     """M0R3-03: stopping a child never waits without bound."""
