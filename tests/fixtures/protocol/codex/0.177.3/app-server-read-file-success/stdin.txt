@@ -1,0 +1,4 @@
+{"method": "initialize", "id": 0, "params": {"clientInfo": {"name": "hoh-recorder", "version": "0.0.0"}}}
+{"method": "initialized"}
+{"method": "thread/start", "id": 1, "params": {"approvalPolicy": "never", "sandbox": "danger-full-access"}}
+{"method": "turn/start", "id": 2, "params": {"threadId": "01a2762c-d816-7ba2-9013-f0c0aacea5be", "input": [{"type": "text", "text": "Use a shell command to read the file hoh-read-3fcbd89f.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file."}]}}

@@ -194,13 +194,26 @@ fn test_027_01_the_family_table_names_each_reviewed_family_and_its_required_case
         "codex-exec-v1 admits no joined version"
     );
     assert!(versions("pi-rpc-v1").contains(&("1.8.0".into(), "joined".into())));
+    // M4-T11 S2-b4: the versions of the agent snapshot C'' join their families; its App Server 0.177.3 joins v2
+    // (reference 0.174.0), its exec is no family's version (exec drops the display decision, S2-b3 fix 1).
+    assert!(versions("claude-stream-json-v1").contains(&("2.1.346".into(), "joined".into())));
+    assert!(versions("pi-rpc-v1").contains(&("1.10.0".into(), "joined".into())));
+    assert!(
+        !versions("codex-exec-v1")
+            .iter()
+            .any(|(version, _)| version == "0.177.3"),
+        "codex-exec-v1 lists no 0.177.3"
+    );
     assert_eq!(
         versions("codex-app-server-v1"),
         [("0.166.0".to_owned(), "recorded-reference".to_owned())]
     );
     assert_eq!(
         versions("codex-app-server-v2"),
-        [("0.174.0".to_owned(), "recorded-reference".to_owned())]
+        [
+            ("0.174.0".to_owned(), "recorded-reference".to_owned()),
+            ("0.177.3".to_owned(), "joined".to_owned())
+        ]
     );
     let v2 = table.family("codex-app-server-v2").expect("v2");
     assert_eq!(
@@ -262,6 +275,107 @@ fn test_027_01_s2b3_the_snapshot_s_recordings_pass_and_an_unreviewed_member_in_t
     let frame = json!({"type": "message_end", "message": {"role": "assistant", "content": [], "usage":
         {"input": 1, "output": 2, "totalTokens": 3, "imageOutput": 1, "cost": {"total": 0.0}}}});
     assert_eq!(pi.check(&frame), []);
+}
+
+#[test]
+fn test_027_01_s2b4_the_c2_recordings_pass_and_an_unreviewed_member_in_them_is_a_finding() {
+    // M4-T11 S2-b4: every frame of the recordings on the agent snapshot C'' (claude 2.1.346, codex App Server 0.177.3,
+    // pi 1.10.0) is reviewed key by key by its family's table, and the same frames with one member no table reviews
+    // are findings: the admission is a decision per member, not a version string.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for (id, path) in [
+        (
+            "claude-stream-json-v1",
+            "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
+        ),
+        (
+            "codex-app-server-v2",
+            "tests/fixtures/protocol/codex/0.177.3/app-server-read-file-success/stdout.jsonl",
+        ),
+        (
+            "pi-rpc-v1",
+            "tests/fixtures/protocol/pi/1.10.0/rpc-read-file-success/stdout.jsonl",
+        ),
+    ] {
+        let family = built().family(id).expect(id);
+        assert!(
+            family
+                .reference_versions
+                .iter()
+                .flat_map(|r| &r.recordings)
+                .any(|r| r.path == path),
+            "{id} declares {path}"
+        );
+        let keys = keys_of(id);
+        let text = std::fs::read_to_string(format!("{root}/{path}")).expect(path);
+        let mut checked = 0;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let frame: Value = serde_json::from_str(line).expect("a JSON frame");
+            assert_eq!(keys.check(&frame), [], "{id} {line}");
+            if keys.frame_spec_of(&frame).is_some() {
+                let mut mutant = frame.clone();
+                mutant["hoh_unreviewed_s2b4"] = json!(1);
+                assert!(
+                    keys.check(&mutant).iter().any(|f| matches!(f,
+                        keys::Finding::Unreviewed { key, .. } if key == "hoh_unreviewed_s2b4")),
+                    "{id} {line}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{id}: no projected frame in {path}");
+    }
+    // claude 2.1.346's one new member of a projected object: the assistant envelope's wire_tool_inputs (a map from a
+    // tool_use id to that call's input, recorded beside message.content's tool_use input) is reviewed_ignored -- never
+    // projected, its contents never read -- while message.content's tool_use input stays the one read.
+    let claude = keys_of("claude-stream-json-v1");
+    let frame = json!({"type": "assistant", "uuid": "u1", "session_id": "s1", "parent_tool_use_id": null,
+        "wire_tool_inputs": {"toolu_1": {"file_path": "/x", "anything": {"nested": [1]}}},
+        "message": {"id": "m1", "model": "claude", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/x"}}]}});
+    assert_eq!(claude.check(&frame), []);
+    // codex 0.177.3's one new registry key, the notification thread/sample/textDelta (provisional text of a
+    // thread/sample request HoH never sends), is reviewed as never projected by codex-app-server-v2.
+    let v2 = keys_of("codex-app-server-v2");
+    assert!(v2.covers("thread/sample/textDelta"));
+    let sample =
+        json!({"method": "thread/sample/textDelta", "params": {"requestId": 7, "delta": "x"}});
+    assert!(v2.frame_spec_of(&sample).is_none());
+    assert_eq!(v2.check(&sample), []);
+}
+
+#[test]
+fn test_027_01_s2b4_the_claude_accept_probes_cover_wire_tool_inputs() {
+    // As S2B3-R-200 for pi: the reviewed_ignored member S2-b4 adds (claude 2.1.346's assistant wire_tool_inputs) is
+    // probed by the family's own fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the
+    // table lost it. Adding only reviewed_ignored members keeps mapping_revision; SUITE_SET_SHA256 still changes.
+    let family = built()
+        .family("claude-stream-json-v1")
+        .expect("claude-stream-json-v1");
+    let fixture: PublicFixture =
+        serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("fixture");
+    assert!(
+        fixture
+            .reviewed_keys
+            .accept
+            .iter()
+            .any(|f| f["type"] == "assistant" && f["wire_tool_inputs"].is_object()),
+        "{:?}",
+        fixture.reviewed_keys.accept
+    );
+    let (truth, why) = reviewed_keys_case(&keys_of("claude-stream-json-v1"), &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    let mut table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    table["frames"]["assistant"]["reviewed_ignored"]
+        .as_array_mut()
+        .expect("the assistant envelope's reviewed_ignored")
+        .retain(|v| v != "wire_tool_inputs");
+    let without = keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).expect("keys");
+    let (truth, why) = reviewed_keys_case(&without, &fixture);
+    assert_eq!(truth, Truth::No, "{why}");
+    assert!(why.contains("accept probe"), "{why}");
+    assert_eq!(family.mapping_revision, 2);
 }
 
 #[test]

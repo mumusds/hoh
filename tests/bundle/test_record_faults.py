@@ -1123,6 +1123,67 @@ class LiveSnapshotBinding(unittest.TestCase):
         (pi/'rpc-read-file-success/meta.json').write_text('{')
         red('a pi case meta.json unreadable',lambda:(pi/'rpc-read-file-success/meta.json').write_text((PROTOCOL/'pi/1.8.0/rpc-read-file-success/meta.json').read_text()))
 
+# M4-T11 S2-b4: the live recordings on the agent snapshot C'' (record.py --cases --agent-snapshot): a group of their own
+# (binding_failures requires one snapshot per group, and the C' recordings above bind C'), each provenance held to what
+# LIVE's are (S2B3-R-100/300/301), claude's included: its help and its case run by the block's launcher.
+LIVE_CPP=('claude/2.1.346','codex/0.177.3','pi/1.10.0')
+C2346,C2177,P2110='live:claude/2.1.346','live:codex/0.177.3','live:pi/1.10.0'
+
+def live_cpp_bindings()->dict[str,dict]:
+    return {f'live:{v}':json.loads((PROTOCOL/v/'provenance.json').read_text()) for v in LIVE_CPP}
+
+def registration_cpp(provs:dict[str,dict])->tuple[dict,str]|None:
+    """The snapshot.json the C'' provenances name and its sha256, when this host has it (read only); else a stand-in
+    built from the provenances (registration_stand_in reads its block from the claude entry)."""
+    import hashlib
+    p=Path(provs[C2346]['agent_snapshot']['path'])/'snapshot.json'
+    if not p.is_file():return registration_stand_in({'claude/2.1.333':provs[C2346],**provs})
+    raw=p.read_bytes();return json.loads(raw),hashlib.sha256(raw).hexdigest()
+
+LIVE_CPP_MUTANTS=[
+    ('claude help_argv names a launcher outside the snapshot',[(C2346,('help_argv',0),'/usr/local/bin/claude')]),
+    ('claude help_argv another probe',[(C2346,('help_argv',),lambda a:a[:1]+['--version'])]),
+    ('claude help_sha256 only',[(C2346,('help_sha256',),flip)]),
+    ('claude help file after',[(C2346,('help_files','help.txt','sha256_after'),flip)]),
+    ('claude identity after the recording changed',[(C2346,('identity_after','implementation_sha256'),flip)]),
+    ('claude launcher hash everywhere in its provenance',[(C2346,path,flip) for path in
+                                                          (('launcher_sha256',),('identity_before','launcher_sha256'),('identity_after','launcher_sha256'))]),
+    ('claude recorded_cases naming a case with no directory',[(C2346,('recorded_cases',),lambda c:c+['other-case'])]),
+    ('claude closure of the block',[(C2346,('agent_snapshot','closure_sha256'),flip)]),
+    ('codex help_argv runs the app-server help for the exec help file',[(C2177,('help_argv',1),'app-server')]),
+    ('codex recorded_cases without app-server-read-file-success',[(C2177,('recorded_cases',),lambda c:[x for x in c if x!='app-server-read-file-success'])]),
+    ('pi child 4 (the case) as root',[(P2110,('launch','children',3,'uid'),0)]),
+    ('pi release another version',[(P2110,('release',),'1.8.0')]),
+    ('node hash of one recording',[(P2110,('node_sha256',),flip)]),
+]
+
+class LiveSnapshotBindingCpp(unittest.TestCase):
+    """S2-b4: the live recordings claude/2.1.346, codex/0.177.3 and pi/1.10.0 bind one agent snapshot, C'' (one
+    agent_snapshot block, one node, each agent's relpaths and hashes and, where this host has the registration,
+    snapshot.json's), and each provenance holds together: identity before = after, the committed help files' hashes,
+    help_argv and every case run by the block's launcher (Pi: node and the shown entry) and Pi's isolation reports."""
+    def test_s2b4_the_live_recordings_bind_one_snapshot(self):
+        provs=live_cpp_bindings()
+        self.assertEqual(sorted(provs),[C2346,C2177,P2110])
+        self.assertEqual({p['agent_snapshot']['snapshot_id'] for p in provs.values()},{'snap-20261214-42be009140b6'})
+        self.assertEqual(binding_failures(provs),[]);self.assertEqual(live_failures(provs),[])
+        self.assertEqual(binding_failures(provs,registration_cpp(provs)),[])
+    def test_s2b4_every_live_mutant_turns_the_check_red(self):
+        provs=live_cpp_bindings();reg=registration_cpp(provs)
+        def failures(ps:dict[str,dict])->set[str]:
+            return set(binding_failures(ps,reg))|set(live_failures(ps))
+        self.assertEqual(failures(provs),set())
+        for name,edits in LIVE_CPP_MUTANTS:
+            with self.subTest(mutant=name):self.assertTrue(failures(changed(provs,*edits)),name)
+    def test_s2b4_a_claude_case_run_by_another_launcher_is_red(self):
+        # On a copy of the claude live version directory: its case's meta.json run by a launcher outside the block.
+        t=tempfile.TemporaryDirectory(prefix='hoh-faults-live-cpp-',dir=scratch_parent());self.addCleanup(t.cleanup);root=Path(t.name)
+        shutil.copytree(PROTOCOL/'claude/2.1.346',root/'claude/2.1.346')
+        live={C2346:live_cpp_bindings()[C2346]};self.assertEqual(live_failures(live,root),[])
+        f=root/'claude/2.1.346/read-file-success/meta.json';m=json.loads(f.read_text())
+        f.write_text(json.dumps(m|{'argv':['/usr/local/bin/claude',*m['argv'][1:]]}))
+        self.assertTrue(live_failures(live,root))
+
 class RuleTable(unittest.TestCase):
     """ADR-045 S2-b2 item 13: decision 6's rule table cites the re-recordings on the snapshot versions row by row; each
     cited line exists and has the row's shape and tag (a negative or record-only row's lines carry none), every positive
