@@ -7,8 +7,10 @@ cgroup; any other error must be raised or reported.
 """
 import ast
 import errno
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,8 +54,9 @@ def _procs_reader(real, errno_no, *, kind=OSError, child_only=False):
     return read_text
 
 
-class Low24CgroupProcs(unittest.TestCase):
-    """What a failed cgroup.procs read means. Injected readers, never a sleep."""
+class Low24Support:
+    """Fakes shared by the low24 cases. Not a TestCase: a subclass of Low24CgroupProcs ran those tests twice
+    (LOW24-R-206)."""
 
     def fake(self, rel='/u.slice/a.scope', procs='42\n', child=None):
         root = _root(self)
@@ -91,6 +94,10 @@ class Low24CgroupProcs(unittest.TestCase):
 
             with mock.patch.object(os, 'open', opened), mock.patch.object(os, 'read', reading):
                 return lifecycle.cgroup_signal(rel, ident, 0)
+
+
+class Low24CgroupProcs(Low24Support, unittest.TestCase):
+    """What a failed cgroup.procs read means. Injected readers, never a sleep."""
 
     def test_flake64_enodev_between_open_and_read_is_skipped(self):
         # FLAKE-64: the open of cgroup.procs succeeds and the read raises ENODEV (the cgroup was removed). --reap
@@ -264,7 +271,7 @@ class Low24CgroupProcs(unittest.TestCase):
             self.assertEqual(scopes.look('/u.slice/a.scope', os.getpid())['state'], 'empty')
 
 
-class Low24Fix1(Low24CgroupProcs):
+class Low24Fix1(Low24Support, unittest.TestCase):
     """LOW24 round-1 fixes. Pins are green on 19a27b4b and kill the named mutants.
     Behavior tests are red on 19a27b4b. Injected seams, never a sleep and never a live agent."""
 
@@ -544,7 +551,7 @@ class Low24Fix1(Low24CgroupProcs):
         self.assertIn('not loaded', text)
         self.assertIn('not active', text)
 
-    def _cgroup_state(self, root, open_hook=None, read_hook=None):
+    def _cgroup_state(self, root, open_hook=None, read_hook=None, *, propagate=False):
         directory = root / 'u.slice/a.scope'
         (directory / 'cgroup.events').write_text('populated 0\n')
         with mock.patch.object(lifecycle, 'CGROUP_ROOT', root):
@@ -567,7 +574,10 @@ class Low24Fix1(Low24CgroupProcs):
                 return real_read(fd, size)
 
             with mock.patch.object(os, 'open', opened), mock.patch.object(os, 'read', reading):
-                return self._assert_no_raise(lambda: lifecycle.cgroup_state('/u.slice/a.scope', ident))
+                call = lambda: lifecycle.cgroup_state('/u.slice/a.scope', ident)
+                if propagate:
+                    return call()
+                return self._assert_no_raise(call)
 
     def test_r103_cgroup_state_enodev_at_directory_open_is_removed(self):
         # Seam: the directory open returns ENODEV (the node is already dead). That is removed, not a raise.
@@ -732,15 +742,537 @@ class Low24Fix1(Low24CgroupProcs):
         self.assertEqual([row['cgroup'] for row in got['unreadable']], ['/u.slice/a.scope'])
 
     def test_r151_reap_docs_say_the_pass_loop_is_unbounded_fail_closed_and_self_healing(self):
-        text = '\n'.join((prepare_wrap.__doc__ or '', prepare_wrap.Wrap.reap.__doc__ or '',
-                          prepare_wrap.reap.__doc__ or ''))
-        self.assertIn('unbounded by design', text)
-        self.assertIn('fail-closed', text)
-        self.assertIn('self-healing', text)
-        self.assertIn('cgroup is removed', text)
+        # LOW24-R-200 / R-254: each entry point's own text. Wrap.reap loops. Standalone --reap runs one
+        # reap_pass and returns 1 when the scope is unproven. A joined blob hid that the two were described
+        # as the same loop.
+        wrap = prepare_wrap.Wrap.reap.__doc__ or ''
+        standalone = prepare_wrap.reap.__doc__ or ''
+        module = prepare_wrap.__doc__ or ''
+        for phrase in ('unbounded by design', 'fail-closed', 'self-healing', 'cgroup is removed'):
+            self.assertIn(phrase, wrap, phrase)
+        self.assertIn('unbounded by design', module)
+        self.assertIn('one reap_pass', module)
+        self.assertIn('returns 1', module)
+        self.assertNotIn('same pass loop', module)
+        self.assertNotIn('unbounded', standalone)
+        self.assertIn('reap_pass', standalone)
+        self.assertIn('returns 1', standalone)
+        self.assertIn('does not loop', standalone)
 
     def test_r153_scopes_does_not_import_the_errno_module(self):
         # GONE is lifecycle.PROCS_GONE. `import errno` no longer names anything in this module.
         tree = ast.parse((PKG / 'scopes.py').read_text())
         imported = [alias.name for node in tree.body if isinstance(node, ast.Import) for alias in node.names]
         self.assertNotIn('errno', imported)
+
+    def test_r206_a_cgroup_procs_test_is_loaded_once(self):
+        # Low24Fix1 used to subclass Low24CgroupProcs, so each of those tests ran under both class names.
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        names = [case.id().rsplit('.', 1)[-1] for case in _iter_tests(suite)]
+        duplicated = sorted(name for name in set(names) if names.count(name) > 1)
+        self.assertEqual(duplicated, [], duplicated)
+
+
+def _iter_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_tests(item)
+        else:
+            yield item
+
+
+class Low24Fix2(Low24Support, unittest.TestCase):
+    """LOW24 round-2 fixes. Behavior that a5ace0c4 gets wrong fails here. Pins of behavior it already has
+    kill the reviewer's mutants. Injected readers and ordinary-file modes, never a live agent."""
+
+    def _populated(self, *names):
+        root = _root(self)
+        dirs = {}
+        for name in names:
+            directory = root / name
+            directory.mkdir(parents=True)
+            (directory / 'cgroup.events').write_text('populated 1\n')
+            (directory / 'cgroup.procs').write_text('')
+            (directory / 'cgroup.kill').write_text('')
+            dirs[name] = directory
+        return root, dirs
+
+    def _deny(self, directory, filenames):
+        held = []
+        for filename in filenames:
+            path = directory / filename
+            path.chmod(0)
+            held.append(path)
+        return held
+
+    def _restore(self, held):
+        for path in held:
+            try:
+                path.chmod(0o644)
+            except OSError:
+                pass
+
+    def _run_cleanup(self, root, names, deny, *, read_hook=None):
+        """Real cgroup_signal and cgroup_kill on ordinary files. `deny` maps a scope name to filenames made mode 0.
+        After a kill the events file is populated 0, so a later read can see the escalation."""
+        manifest = lifecycle.Manifest({})
+        attempted, killed = [], []
+        real_signal, real_kill = lifecycle.cgroup_signal, lifecycle.cgroup_kill
+        real_open, real_read = os.open, os.read
+        watched = set()
+        first = root / names[0]
+        first_ino = first.stat().st_ino
+        held = []
+
+        def term(path, *args):
+            attempted.append(path)
+            return real_signal(path, *args)
+
+        def escalate(path, ident):
+            killed.append(path)
+            rc = real_kill(path, ident)
+            events = lifecycle.cgroup_dir(path) / 'cgroup.events'
+            mode = events.stat().st_mode & 0o777
+            if mode == 0:
+                events.chmod(0o644)
+            events.write_text('populated 0\n')
+            if mode == 0:
+                events.chmod(0)
+            return rc
+
+        def opened(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if read_hook is not None and path == 'cgroup.events' and dir_fd is not None \
+                    and os.fstat(dir_fd).st_ino == first_ino:
+                watched.add(fd)
+            return fd
+
+        def reading(fd, size):
+            if fd in watched:
+                watched.discard(fd)
+                read_hook()
+            return real_read(fd, size)
+
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'KILL_GRACE', 0), \
+                    mock.patch.object(lifecycle, 'cgroup_signal', term), \
+                    mock.patch.object(lifecycle, 'cgroup_kill', escalate), \
+                    mock.patch.object(os, 'open', opened), \
+                    mock.patch.object(os, 'read', reading):
+                for name in names:
+                    manifest.register({'kind': 'scope', 'name': name, 'role': 'work', 'cgroup': '/' + name})
+                for name, filenames in deny.items():
+                    held.extend(self._deny(root / name, filenames))
+                try:
+                    proof = manifest.cleanup(time.monotonic() + 0.3)
+                except OSError as exc:
+                    self.fail(f'cleanup aborted on {type(exc).__name__}: {exc}')
+            return attempted, killed, proof
+        finally:
+            self._restore(held)
+            manifest.close()
+
+    def _assert_every_scope(self, names, attempted, killed, proof):
+        paths = ['/' + name for name in names]
+        self.assertEqual(attempted, paths, attempted)
+        self.assertEqual(killed, paths, killed)
+        self.assertFalse(proof['ok'], proof)
+        blob = '\n'.join(proof['problems'])
+        self.assertIn(names[0], blob, proof)
+        self.assertIn('unreadable', blob, proof)
+
+    def test_r250_an_unreadable_member_list_still_kills_every_populated_scope(self):
+        # The reviewer's members-only case. a5ace0c4 already continues. The pin is that the others are killed.
+        names = ('a.scope', 'b.scope')
+        root, _dirs = self._populated(*names)
+        attempted, killed, proof = self._run_cleanup(root, names, {'a.scope': ['cgroup.procs']})
+        self._assert_every_scope(names, attempted, killed, proof)
+        self.assertIn('cgroup.procs', '\n'.join(proof['problems']), proof)
+
+    def test_r250_unreadable_members_and_events_still_kill_every_populated_scope(self):
+        # check_permissions.py members-and-events: cgroup.events EACCES aborts before any cgroup.kill.
+        names = ('a.scope', 'b.scope')
+        root, _dirs = self._populated(*names)
+        attempted, killed, proof = self._run_cleanup(
+            root, names, {'a.scope': ['cgroup.procs', 'cgroup.events']})
+        self._assert_every_scope(names, attempted, killed, proof)
+
+    def test_r250_unreadable_events_still_kill_every_populated_scope(self):
+        # Events alone, on the first of two populated scopes. The second must still be SIGTERM'd and killed.
+        names = ('a.scope', 'b.scope')
+        root, _dirs = self._populated(*names)
+        attempted, killed, proof = self._run_cleanup(root, names, {'a.scope': ['cgroup.events']})
+        self._assert_every_scope(names, attempted, killed, proof)
+
+    def test_r250_an_events_read_error_still_kills_every_populated_scope(self):
+        # cgroup.events opens, then the read raises EIO. That is not GONE and must not skip the other scope.
+        names = ('a.scope', 'b.scope')
+        root, _dirs = self._populated(*names)
+
+        def read_hook():
+            raise OSError(errno.EIO, 'Input/output error')
+
+        attempted, killed, proof = self._run_cleanup(root, names, {}, read_hook=read_hook)
+        self._assert_every_scope(names, attempted, killed, proof)
+        self.assertIn('a.scope', '\n'.join(proof['problems']))
+
+    def test_r253_three_populated_scopes_are_killed_after_a_member_error(self):
+        # Mutant H skips every cgroup.kill once any problem is recorded. Three populated scopes, the first
+        # member list fails, and the other two are still forced.
+        names = ('a.scope', 'b.scope', 'c.scope')
+        root, dirs = self._populated(*names)
+        attempted, killed = [], []
+
+        def term(path, ident, sig):
+            attempted.append(path)
+            if path.endswith('/a.scope'):
+                raise OSError(errno.EIO, 'Input/output error', 'cgroup.procs')
+            return {'signalled': 1, 'ended': 0, 'skipped': 0}
+
+        def escalate(path, ident):
+            killed.append(path)
+            (dirs[path[1:]] / 'cgroup.events').write_text('populated 0\n')
+            return 'killed'
+
+        manifest = lifecycle.Manifest({})
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'KILL_GRACE', 0), \
+                    mock.patch.object(lifecycle, 'cgroup_signal', term), \
+                    mock.patch.object(lifecycle, 'cgroup_kill', escalate):
+                for name in names:
+                    manifest.register({'kind': 'scope', 'name': name, 'role': 'work', 'cgroup': '/' + name})
+                try:
+                    proof = manifest.cleanup(time.monotonic() + 0.3)
+                except OSError as exc:
+                    self.fail(f'cleanup aborted on {type(exc).__name__}: {exc}')
+        finally:
+            manifest.close()
+        self._assert_every_scope(names, attempted, killed, proof)
+        self.assertEqual(len(proof['problems']), 1, proof)
+
+    def test_r250_standalone_reap_writes_the_failure_and_releases_pidfds(self):
+        # check_permissions.py test_cli_error: events and members unreadable. --reap must write reap.json,
+        # close the pidfds it opened, and return 1. It must not raise before show or cgroup.kill.
+        # The recorded descendant is a pipe this test opened, not a live process: nothing is signalled.
+        root, dirs = self._populated('hoh-m4-prepare-low24fix2.scope')
+        name = 'hoh-m4-prepare-low24fix2.scope'
+        directory = dirs[name]
+        path = '/' + name
+        read_fd, write_fd = os.pipe()
+
+        def release(fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        self.addCleanup(release, read_fd)
+        self.addCleanup(release, write_fd)
+        sent = []
+
+        def fake_pidfd(pid, start):
+            if pid == 42004 and start == '456':
+                return read_fd
+            return None
+
+        def fake_send(fd, sig):
+            sent.append((fd, sig))
+            return 'ended'
+
+        kills = []
+        real_kill = lifecycle.cgroup_kill
+
+        def escalate(cgroup, ident):
+            kills.append(cgroup)
+            return real_kill(cgroup, ident)
+
+        stopped = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'ControlGroup': '',
+                   'InvocationID': ''}
+        show = mock.Mock(return_value=stopped)
+        held = []
+        try:
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(lifecycle, 'cgroup_kill', escalate), \
+                    mock.patch.object(lifecycle, 'pidfd_for', fake_pidfd), \
+                    mock.patch.object(lifecycle, 'send', fake_send), \
+                    mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                    mock.patch.object(prepare_wrap, 'show', show), \
+                    mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('unplanned systemctl')), \
+                    mock.patch.object(prepare_wrap, 'SETTLE_S', 0), \
+                    mock.patch.object(prepare_wrap, 'DRAIN_S', 0):
+                dev, ino = lifecycle.cgroup_id(path)
+                record = {'exec_id': 'low24fix2',
+                          'scope': {'name': name, 'cgroup': path, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'},
+                          'wrapper': {'pid': 42003, 'start': '123'}}
+                (root / 'wrapper.json').write_text(json.dumps(record))
+                (root / 'descendants.jsonl').write_text(
+                    json.dumps({'pid': 42004, 'start': '456', 'role': 'descendant'}) + '\n')
+                held = self._deny(directory, ['cgroup.procs', 'cgroup.events'])
+                try:
+                    rc = prepare_wrap.reap(root, lambda text: None, kill_grace=0)
+                except OSError as exc:
+                    self.fail(f'reap aborted on {type(exc).__name__}: {exc}')
+            self.assertEqual(rc, 1)
+            self.assertGreaterEqual(show.call_count, 1, 'show did not run')
+            self.assertEqual(kills, [path], kills)
+            self.assertIn((read_fd, signal.SIGTERM), sent, sent)
+            try:
+                os.fstat(read_fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF, exc)
+            else:
+                self.fail('a pidfd opened by --reap was not closed')
+            body = json.loads((root / 'reap.json').read_text())
+            self.assertFalse(body['ok'], body)
+            self.assertTrue(body.get('problems'), body)
+        finally:
+            self._restore(held)
+
+    def _proc_case(self, module_name, root, stage, code):
+        stat_ok = ['R'] + ['0'] * 18 + ['300']
+        status_ok = ['Name:\tunit', 'Cpus_allowed_list:\t0-3']
+
+        def stat_fields(pid, stage=stage, code=code):
+            if pid == 42001 and stage == 'stat':
+                raise OSError(code, os.strerror(code))
+            return list(stat_ok)
+
+        def status_lines(pid, stage=stage, code=code):
+            if pid == 42001 and stage == 'status':
+                raise OSError(code, os.strerror(code))
+            return list(status_ok)
+
+        if module_name == 'envelope':
+            with mock.patch.object(envelope, 'CGROUP_ROOT', root), \
+                    mock.patch.object(envelope, 'stat_fields', side_effect=stat_fields), \
+                    mock.patch.object(envelope, 'status_lines', side_effect=status_lines):
+                got = envelope.scan('/u.slice/a.scope')
+            rows = [row for row in got.get('unreadable') or [] if row.get('pid') == 42001]
+            text_of = lambda row: row.get('error', '')
+        else:
+            def start_time(pid, stage=stage, code=code):
+                if pid == 42001 and stage == 'stat':
+                    raise OSError(code, os.strerror(code))
+                return '300'
+
+            def cpus_allowed(pid, stage=stage, code=code):
+                if pid == 42001 and stage == 'status':
+                    raise OSError(code, os.strerror(code))
+                return '0-3'
+
+            with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                    mock.patch.object(setup, 'start_time', side_effect=start_time), \
+                    mock.patch.object(setup, 'cpus_allowed', side_effect=cpus_allowed):
+                got = setup.envelope('/u.slice/a.scope')
+            rows = [row for row in got['problems'] if row.get('pid') == 42001 and row.get('unreadable')]
+            text_of = lambda row: row.get('unreadable', '')
+        if code in (errno.ENOENT, errno.ESRCH):
+            self.assertEqual(rows, [], got)
+        else:
+            self.assertEqual(len(rows), 1, got)
+            self.assertIn(str(code), text_of(rows[0]), rows)
+            self.assertIn('42001', text_of(rows[0]) + str(rows[0].get('pid')), rows)
+        self.assertEqual([row['pid'] for row in got['pids']], [42002], got)
+        return got
+
+    def test_r251_envelope_stat_and_status_each_keep_a_later_pid(self):
+        # Mutant C puts ENODEV in PROC_GONE. Mutant D swallows a status OSError. Both reads, both loops.
+        root = self.fake(procs='42001\n42002\n')
+        for stage in ('stat', 'status'):
+            for code in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EIO, errno.ENODEV):
+                with self.subTest(stage=stage, errno=code):
+                    self._proc_case('envelope', root, stage, code)
+
+    def test_r251_setup_stat_and_status_each_keep_a_later_pid(self):
+        root = self.fake(procs='42001\n42002\n')
+        for stage in ('stat', 'status'):
+            for code in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EIO, errno.ENODEV):
+                with self.subTest(stage=stage, errno=code):
+                    self._proc_case('setup', root, stage, code)
+
+    def test_r252_judge_keeps_the_pid_and_the_sample_distinguishes_two_errors(self):
+        # Two filename-less EIO rows. judge used to drop the pid, so the written sample could not tell them apart.
+        import guardian
+        root = self.fake(procs='42001\n42002\n')
+        stat_ok = ['R'] + ['0'] * 18 + ['300']
+
+        def status_lines(_pid):
+            raise OSError(errno.EIO, 'Input/output error')
+
+        state = _root(self)
+        guardian_proc = guardian.Guardian(state, state / 'sock')
+        guardian_proc.manifest = lifecycle.Manifest({})
+        guardian_proc.hello = {'declared_cgroups': [], 'cpus': [0, 1, 2, 3]}
+        guardian_proc.sample_start = time.monotonic() - 1
+        guardian_proc.runner_cgroup = '/r'
+        self.assertTrue(guardian_proc.register_envelope(
+            {'kind': 'slice', 'cgroup': '/u.slice/a.scope', 'envelope': ENV, 'group': 'release'})['ok'])
+        with mock.patch.object(envelope, 'CGROUP_ROOT', root), \
+                mock.patch.object(envelope, 'stat_fields', return_value=stat_ok), \
+                mock.patch.object(envelope, 'status_lines', side_effect=status_lines):
+            found = envelope.scan('/u.slice/a.scope')
+            judged = envelope.judge(ENV, '/u.slice/a.scope', found, {'/u.slice/a.scope'},
+                                    {'seen': {}, 'pending': {}}, mono=0.0)
+            guardian_proc.take_envelope_sample()
+        unread = [row for row in judged if row['kind'] == 'unreadable']
+        self.assertEqual([row.get('pid') for row in unread], [42001, 42002], unread)
+        sample = json.loads((state / 'envelope-samples.jsonl').read_text())
+        stored = [row for row in sample['violations'] if row['kind'] == 'unreadable']
+        self.assertEqual([row.get('pid') for row in stored], [42001, 42002], stored)
+        self.assertEqual(len({json.dumps(row, sort_keys=True) for row in stored}), 2, stored)
+        verdict = guardian_proc.verdict(time.monotonic())
+        self.assertEqual(verdict['status'], 'MISMATCH', verdict)
+        self.assertEqual(verdict['reason'], 'REFERENCE_ENV_MISMATCH')
+
+    def test_r203_a_non_gone_directory_open_is_raised(self):
+        # O8: any directory-open error becomes 'removed'. EACCES must stay a PermissionError.
+        root = self.fake()
+
+        def hook(path, dir_fd, target):
+            if dir_fd is None and os.fspath(path) == target:
+                raise PermissionError(errno.EACCES, 'Permission denied')
+
+        with self.assertRaises(PermissionError) as caught:
+            self._cgroup_state(root, open_hook=hook, propagate=True)
+        self.assertEqual(caught.exception.errno, errno.EACCES)
+
+    def test_r203_a_non_gone_events_open_is_raised(self):
+        # O9 swallows every events-open error. Mutant F reports EACCES as removed. Neither is removed.
+        root = self.fake()
+
+        def hook(path, _dir_fd, _target):
+            if path == 'cgroup.events':
+                raise PermissionError(errno.EACCES, 'Permission denied')
+
+        with self.assertRaises(PermissionError) as caught:
+            self._cgroup_state(root, open_hook=hook, propagate=True)
+        self.assertEqual(caught.exception.errno, errno.EACCES)
+
+    def test_r203_a_non_gone_events_read_is_raised(self):
+        root = self.fake()
+
+        def hook():
+            raise OSError(errno.EIO, 'Input/output error')
+
+        with self.assertRaises(OSError) as caught:
+            self._cgroup_state(root, read_hook=hook, propagate=True)
+        self.assertEqual(caught.exception.errno, errno.EIO)
+
+    def test_r204_setup_proc_permission_reaches_the_identity_verdict(self):
+        # Probe P1. O6 stores a pid row and does not judge it, so identity passes.
+        root = self.fake(procs='42\n')
+        host = setup.cgroup_of(os.getpid())
+        show = {'Id': 'hoh-m4-host.scope', 'MainPID': '0', 'ControlGroup': host, 'InvocationID': 'inv',
+                'LoadState': 'loaded', 'ActiveState': 'active'}
+        chain = self._chain(show)
+        chain.p.records = {'slice': {'ControlGroup': '/u.slice/a.scope'}}
+        denied = PermissionError(errno.EACCES, 'Permission denied', '/proc/42/stat')
+        with mock.patch.object(setup.candidate_readback, 'attempt_registrations', return_value=[]), \
+                mock.patch.object(private, 'subtree_pids', return_value=[os.getpid()]), \
+                mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                mock.patch.object(setup, 'start_time', side_effect=lambda pid: (_ for _ in ()).throw(denied)
+                                  if pid == 42 else '1'):
+            try:
+                got = chain.identity(1)
+            except private.SetupError as exc:
+                got = exc
+        self.assertIsInstance(got, private.SetupError, got)
+        self.assertEqual(got.reason, 'IDENTITY_UNREAD', got)
+        self.assertTrue(any(isinstance(row, dict) and row.get('pid') == 42
+                            and 'PermissionError' in row.get('unreadable', '') for row in got.detail), got.detail)
+
+    def test_r204_envelope_proc_permission_is_a_judged_violation(self):
+        # Probe P2. O7 drops an unreadable row that carries a pid, so judge reports no violation.
+        root = self.fake(procs='42\n')
+        denied = PermissionError(errno.EACCES, 'Permission denied', '/proc/42/stat')
+        with mock.patch.object(envelope, 'CGROUP_ROOT', root), \
+                mock.patch.object(envelope, 'stat_fields', side_effect=denied):
+            found = envelope.scan('/u.slice/a.scope')
+        state = {'seen': {}, 'pending': {}}
+        out = envelope.judge(ENV, '/u.slice/a.scope', found, {'/u.slice/a.scope'}, state)
+        rows = [row for row in out if row['kind'] == 'unreadable']
+        self.assertTrue(rows, out)
+        self.assertTrue(any(row.get('pid') == 42 for row in rows), rows)
+        self.assertTrue(any('/proc/42/stat' in (row.get('error') or '') for row in rows), rows)
+
+    def test_r205_a_slash_control_group_is_not_the_cgroup_root_walk(self):
+        # O1 refuses only ''. ControlGroup='/' is the same root and must not be walked.
+        got, calls = self._run_identity(self._empty_show(ControlGroup='/'), lambda cgroup: [os.getpid()])
+        self.assertIsInstance(got, private.SetupError, (got, calls))
+        self.assertEqual(got.reason, 'IDENTITY_UNREAD')
+        self.assertFalse(any(self._walks_root(cgroup) for cgroup in calls), calls)
+
+    def test_r205_each_empty_control_group_branch_names_itself(self):
+        # O2 swaps the two messages. Each branch keeps its own sentence.
+        unit = 'hoh-m4-host-x.scope'
+        cases = (
+            ('loaded-active', {'LoadState': 'loaded', 'ActiveState': 'active'},
+             'empty ControlGroup is the cgroup root', 'holding nothing'),
+            ('unloaded', {'LoadState': 'not-found', 'ActiveState': 'inactive'},
+             'holding nothing', 'cgroup root'),
+        )
+        for name, over, present, absent in cases:
+            with self.subTest(branch=name):
+                got, calls = self._run_identity(self._empty_show(**over), lambda cgroup: [os.getpid()])
+                self.assertIsInstance(got, private.SetupError, (got, calls))
+                self.assertEqual(got.reason, 'IDENTITY_UNREAD')
+                text = str(got.detail)
+                self.assertIn(unit, text)
+                self.assertIn(present, text, text)
+                self.assertNotIn(absent, text, text)
+                self.assertFalse(any(self._walks_root(cgroup) for cgroup in calls), calls)
+
+    def test_r205_show_asks_for_load_state_and_active_state(self):
+        # O11 drops LoadState and ActiveState from the show properties.
+        show = self._empty_show(LoadState='loaded', ActiveState='active')
+        chain = self._chain(show)
+        with mock.patch.object(setup.candidate_readback, 'attempt_registrations', return_value=[]), \
+                mock.patch.object(setup, 'envelope', return_value={'problems': [], 'cgroups': [], 'pids': []}), \
+                mock.patch.object(private, 'subtree_pids', return_value=[os.getpid()]):
+            try:
+                chain.identity(1)
+            except private.SetupError:
+                pass
+        props = chain.p.show.call_args.args[1]
+        self.assertIn('LoadState', props, props)
+        self.assertIn('ActiveState', props, props)
+
+    def test_r255_a_transient_or_missing_state_does_not_claim_the_unit_is_empty(self):
+        # activating / deactivating / a missing state is an unconfirmed read. It records the states and does not
+        # say the unit holds nothing.
+        shows = []
+        activating = self._empty_show(LoadState='loaded', ActiveState='activating')
+        deactivating = self._empty_show(LoadState='loaded', ActiveState='deactivating')
+        missing_active = self._empty_show(LoadState='loaded')
+        del missing_active['ActiveState']
+        missing_load = self._empty_show(ActiveState='inactive')
+        del missing_load['LoadState']
+        shows = (
+            ('activating', activating, 'activating'),
+            ('deactivating', deactivating, 'deactivating'),
+            ('missing-active', missing_active, 'ActiveState'),
+            ('missing-load', missing_load, 'LoadState'),
+        )
+        for name, show, needle in shows:
+            with self.subTest(state=name):
+                got, calls = self._run_identity(show, lambda cgroup: [os.getpid()])
+                self.assertIsInstance(got, private.SetupError, (got, calls))
+                self.assertEqual(got.reason, 'IDENTITY_UNREAD')
+                text = str(got.detail)
+                self.assertIn('LoadState=', text, text)
+                self.assertIn('ActiveState=', text, text)
+                self.assertIn(needle, text, text)
+                self.assertNotIn('holding nothing', text, text)
+                self.assertNotIn('does not hold the host', text, text)
+                self.assertFalse(any(self._walks_root(cgroup) for cgroup in calls), calls)
+
+
+# Helpers live on Low24Fix1. Low24Fix2 does not subclass it (that would run its tests twice, R-206).
+for _helper in ('_assert_no_raise', '_scandir_raising', '_manifest', '_chain', '_run_identity',
+                '_empty_show', '_walks_root', '_cgroup_state', '_envelope_proc', '_setup_proc',
+                '_assert_cgroup_form'):
+    setattr(Low24Support, _helper, Low24Fix1.__dict__[_helper])
+# _tracked stayed on Low24CgroupProcs. Low24Fix1 no longer subclasses it (R-206), so publish the helper.
+setattr(Low24Support, '_tracked', Low24CgroupProcs.__dict__['_tracked'])

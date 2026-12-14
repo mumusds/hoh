@@ -2852,11 +2852,38 @@ class ProcessLifecycle(unittest.TestCase):
         with self.subTest('seam'):
             # LOW24-R-106: the live test reads /proc through proc_stat. A body that uses os.path and open
             # (M4e) never calls the seam, so this call list stays empty.
+            # LOW24-R-202: SeamPath exists() is true and read_bytes raises for /proc/*/stat, so a body that
+            # calls proc_stat and then reads a Path of its own still dies (O12). LOW24-R-201: the stat
+            # proc_stat returned was read at least once (O13 sets state to None and never reads it).
             seen = []
+            reads = []
+
+            class ReadStat:
+                def exists(self):
+                    return True
+
+                def read_bytes(self):
+                    reads.append(1)
+                    raise ProcessLookupError(3, 'No such process')
 
             def recording(pid):
                 seen.append(pid)
-                return Gone()
+                return ReadStat()
+
+            real = Path
+
+            class SeamPath(real):
+                def exists(self):
+                    parts = self.parts
+                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
+                        return True
+                    return super().exists()
+
+                def read_bytes(self):
+                    parts = self.parts
+                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
+                        raise ProcessLookupError(3, 'No such process')
+                    return super().read_bytes()
 
             def fake_popen(_argv, *args, **kwargs):
                 cwd = kwargs.get('cwd')
@@ -2872,11 +2899,13 @@ class ProcessLifecycle(unittest.TestCase):
                         return None
                 return Proc()
 
-            with patch('test_tools.subprocess.Popen', fake_popen), \
+            with patch('test_tools.Path', SeamPath), \
+                    patch('test_tools.subprocess.Popen', fake_popen), \
                     patch('test_tools.terminate_group', lambda *a, **k: None), \
                     patch('test_tools.proc_stat', recording):
                 self.test_termination_kills_stubborn_grandchild()
             self.assertEqual(seen, [999001], 'the live test did not read /proc through proc_stat')
+            self.assertGreaterEqual(len(reads), 1, 'the live test did not read the stat proc_stat returned')
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
