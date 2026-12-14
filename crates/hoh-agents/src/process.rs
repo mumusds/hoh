@@ -18,6 +18,7 @@
 
 use crate::frame::{FRAME_LIMIT, Frame, FrameReader, READ_CHUNK, Skip};
 use rustix::process::{Pid, Signal as RawSignal, test_kill_process_group};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -267,6 +268,8 @@ pub enum Cause {
 }
 
 /// What became of one output stream.
+///
+/// In slice E the host writes the debug log line from these counters and E1 records them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamReport {
     /// Test-only observation of work performed after public delivery closes (S2BP-R-654).
@@ -282,9 +285,17 @@ pub struct StreamReport {
     pub error: Option<String>,
     /// First receive offset where public frames were dropped because the public queue closed (DC-M4T09a).
     pub public_gap: Option<u64>,
-    /// Candidate handoffs accepted, refused or timed out (BR-4).
+    /// Candidate handoffs accepted (BR-4).
     pub reread_granted: u64,
+    /// Refused handoffs (including timeouts) and starts refused by the full reader table.
+    /// Abandoning a wait ends the stream without a refusal.
     pub reread_refused: u64,
+    /// Nonzero counts summing to `reread_refused` (BR-16). Only these keys can occur.
+    /// The driver supplies `not_judged`, `duplicate_member`, `not_a_completion`, `not_this_turn`,
+    /// `not_a_command`, `turn_not_active`, `scope_not_unique` or `no_unique_start`.
+    /// The reader records `seq_mismatch`, `id_mismatch`, `start_seq_mismatch`, `dropped_ask`,
+    /// `timeout`, `start_table_full` or `unknown_refusal` (an unrecognised driver reason).
+    pub reread_refused_by_reason: BTreeMap<&'static str, u64>,
     pub reread_timeouts: u64,
     /// New command starts that did not fit the reader table (R-402).
     pub reread_starts_refused: u64,
@@ -292,6 +303,15 @@ pub struct StreamReport {
     pub reread_jobs: u64,
     pub reread_peak: usize,
     pub reread_unnamed_bytes: u64,
+}
+
+impl StreamReport {
+    fn record_refusals(&mut self, reason: &'static str, count: u64) {
+        if count != 0 {
+            self.reread_refused += count;
+            *self.reread_refused_by_reason.entry(reason).or_default() += count;
+        }
+    }
 }
 
 /// The last event of a process.
@@ -1079,20 +1099,31 @@ async fn wait_for_grant(
     seq: u64,
     candidate: &Candidate<'_>,
 ) -> Answer {
-    tokio::select! {
+    let reason = tokio::select! {
         biased;
         _ = abandoned(abandon) => return Answer::Abandoned,
-        answer = rx => {
-            if let Ok(Grant::Eligible { seq: n, id, start_seq }) = answer
-                && n == seq && id == candidate.id && start_seq == candidate.start_seq
-            {
+        answer = rx => match answer {
+            Ok(Grant::Eligible { seq: n, .. }) if n != seq => "seq_mismatch",
+            Ok(Grant::Eligible { id, .. }) if id != candidate.id => "id_mismatch",
+            Ok(Grant::Eligible { start_seq, .. }) if start_seq != candidate.start_seq => "start_seq_mismatch",
+            Ok(Grant::Eligible { .. }) => {
                 report.reread_granted += 1;
                 return Answer::Granted;
             }
-        }
-        _ = tokio::time::sleep(VERDICT_WAIT) => report.reread_timeouts += 1,
-    }
-    report.reread_refused += 1;
+            // The public reply channel can carry arbitrary static strings. Keep only BR-4.6 keys.
+            Ok(Grant::Refused { why, .. }) => match why {
+                "not_judged" | "duplicate_member" | "not_a_completion" | "not_this_turn"
+                | "not_a_command" | "turn_not_active" | "scope_not_unique" | "no_unique_start" => why,
+                _ => "unknown_refusal",
+            },
+            Err(_) => "dropped_ask",
+        },
+        _ = tokio::time::sleep(VERDICT_WAIT) => {
+            report.reread_timeouts += 1;
+            "timeout"
+        },
+    };
+    report.record_refusals(reason, 1);
     Answer::Refused
 }
 
@@ -1332,7 +1363,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     }
     if let Some(n) = normalizer {
         report.reread_starts_refused = n.starts_refused();
-        report.reread_refused += report.reread_starts_refused;
+        report.record_refusals("start_table_full", report.reread_starts_refused);
     }
     report.bytes = reader.bytes_read();
     report.max_buffered = reader.max_buffered();
@@ -2883,6 +2914,10 @@ pub(crate) mod toolstream_c2a {
             .expect("bounded handoff");
         assert!(matches!(delivered.last(), Some(Event::Exit(exit)) if exit.stdout == report));
         assert!(report.error.is_none());
+        assert_eq!(
+            report.reread_refused_by_reason.values().sum::<u64>(),
+            report.reread_refused
+        );
         Read {
             seqs,
             asks,
@@ -2994,6 +3029,7 @@ pub(crate) mod toolstream_c2a {
         assert_eq!(timed.asks, [Some(1)]);
         assert_eq!(timed.waited, Duration::from_secs(30));
         assert_eq!(timed.report.reread_timeouts, 1);
+        assert_eq!(timed.report.reread_refused, 1);
         assert!(timed.report.eof);
         today(&timed);
 
@@ -3001,6 +3037,7 @@ pub(crate) mod toolstream_c2a {
         assert_eq!(abandoned.asks, [Some(1)]);
         assert_eq!(abandoned.waited, Duration::ZERO);
         assert_eq!(abandoned.report.reread_timeouts, 0);
+        assert!(abandoned.report.reread_refused_by_reason.is_empty());
         assert!(!abandoned.report.eof);
         assert_eq!(abandoned.seqs, [Some(0), Some(1), None]);
         assert!(
@@ -3078,13 +3115,11 @@ pub(crate) mod toolstream_c2a {
     // Q9 (BR-16). Exercise each reason in isolation so even a swap is observable.
     #[tokio::test(start_paused = true)]
     async fn test_011_05_reread_refusals_are_counted_by_reason() {
-        fn check(report: &StreamReport, reason: &str) {
+        fn check(report: &StreamReport, reason: &'static str) {
             assert_eq!(report.reread_refused, 1);
-            // Use the existing report surface for the red on f1fd5308.
-            let expected = format!("reread_refused_by_reason: {{\"{reason}\": 1}}");
-            assert!(
-                format!("{report:?}").contains(&expected),
-                "missing {expected} in {report:?}"
+            assert_eq!(
+                report.reread_refused_by_reason,
+                BTreeMap::from([(reason, 1)])
             );
         }
 
@@ -3125,6 +3160,13 @@ pub(crate) mod toolstream_c2a {
         let full = format!("{}{START}\n", full_reader_table());
         let got = read_stdout_with_copy_for_test(&full, "", Script::Next).await;
         check(&got.report, "start_table_full");
+
+        let twice = format!("{input}{}\n{}\n", START.replace('X', "Y"), completion("Y"));
+        let got = read_stdout_with_copy_for_test(&twice, "", Script::Next).await;
+        assert_eq!(
+            got.report.reread_refused_by_reason,
+            BTreeMap::from([("dropped_ask", 2)])
+        );
     }
 
     // G15 (R-402)
@@ -3146,6 +3188,10 @@ pub(crate) mod toolstream_c2a {
         )
         .await;
         assert_eq!(got.report.reread_starts_refused, 1);
+        assert_eq!(
+            got.report.reread_refused_by_reason,
+            BTreeMap::from([("start_table_full", 1), ("not_this_turn", 1)])
+        );
         assert_eq!(got.report.reread_granted, 0);
         assert_eq!(
             got.asks,
