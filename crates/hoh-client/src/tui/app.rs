@@ -4867,8 +4867,9 @@ impl App {
                 self.focus_seek = Some(edge);
                 self.pending_focus_read = Some(query.clone());
             }
-        } else if !self.timeline_active() && (at_gap || near_edge) {
-            self.transcript.demand = Some(older);
+        } else if !self.timeline_active() {
+            // A key can supersede a queued seek while the worker is busy.
+            self.transcript.demand = (at_gap || near_edge).then_some(older);
         }
         // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.
         if older

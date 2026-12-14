@@ -4,15 +4,33 @@ use super::*;
 use crate::focus::Edges;
 use hoh_core::persistence::TimelinePage;
 
+// A block's expansion can include status lines with no item marker.
+// Use the independent hit-map bounds for those rows and the neighbouring
+// blocks, not the event iterator under test.
 pub(super) fn paint_model(a: &App, height: usize) -> Vec<i64> {
     let mut ids = paint(a, height);
+    let frame = a.frame_body.borrow();
+    let end = frame.doc_len - frame.reveal.from_end;
+    let start = end.saturating_sub(frame.reveal.room);
+    let mut seen = BTreeSet::new();
+    for (i, _) in frame.reveal.owners.events() {
+        assert!(seen.insert(i), "H5 duplicate message index {i}");
+    }
+    for s in resident(a) {
+        let id = format!("b{s}");
+        if a.blocks.is_expanded(&id)
+            && let Some((first, last)) = frame.reveal.owners.bounds(&id)
+            && first < end
+            && start <= last
+        {
+            ids.push(s);
+        }
+    }
+    ids.sort_unstable();
     ids.dedup();
     ids
 }
 
-// A visible expanded row has the same "item-N" marker as its owner. A
-// viewport of notices (or just the gap) has no marker. Use the positions
-// of the surrounding messages, never App::reading(), to bracket it.
 pub(super) fn protected(a: &App, visible: &[i64]) -> Vec<i64> {
     if !visible.is_empty() {
         return visible.to_vec();
@@ -22,22 +40,19 @@ pub(super) fn protected(a: &App, visible: &[i64]) -> Vec<i64> {
     let start = end.saturating_sub(frame.reveal.room);
     let mut before = None;
     let mut after = None;
-    for (i, rows) in frame.reveal.owners.events() {
-        let Some(id) = a.messages[i]
-            .block
-            .as_deref()
-            .and_then(|b| b.strip_prefix('b'))
-        else {
-            continue;
-        };
-        let s = id.parse::<i64>().unwrap();
-        if rows.end <= start {
+    for s in resident(a) {
+        let (first, last) = frame
+            .reveal
+            .owners
+            .bounds(&format!("b{s}"))
+            .expect("message bounds");
+        if last < start {
             before = Some(s);
-        } else if rows.start >= end {
+        } else if first >= end {
             after = Some(s);
             break;
         } else {
-            panic!("missing visible marker for {s} in {rows:?} at {start}..{end}");
+            panic!("missing visible marker for {s} at {start}..{end}");
         }
     }
     let neighbours: Vec<_> = before.into_iter().chain(after).collect();
