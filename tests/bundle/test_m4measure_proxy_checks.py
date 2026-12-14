@@ -67,6 +67,10 @@ class WriteOut:
         return proxy_checks.primitive_problems(self.dir)
 
 
+def setf_(i, **fields):
+    return lambda r: r[i].update(fields)
+
+
 def changed(change):
     recs = capture()
     change(recs)
@@ -114,6 +118,23 @@ class T10S2BR6PrimitiveInvariants(unittest.TestCase):
         for name, (recs, _, word) in cases.items():
             with self.subTest(case=name):
                 self.assert_named(WriteOut(self, recs=recs, end=end_record(capture())), word)
+
+    def test_s2b_r6_fix1_r1205_a_pre_time_outside_its_threads_clock_is_named(self):
+        # R-1205 (Codex's crosscheck.log): per thread, previous_ns <= pre <= ns for the stop store and every stop
+        # load. capture(): the main thread's records g=0 (ns 110), 1 (120), 8 (the store, ns 130, pre 125); the
+        # relay's g=2 (the first load, ns 110), ..., 7 (ns 160), 9 (the last load, ns 170, pre 165).
+        cases = {
+            'the store\'s pre-time after its own stamp (Codex store_pre_after_post)': changed(setf_(8, pre=131)),
+            'the store\'s pre-time before its thread\'s previous record': changed(setf_(8, pre=119)),
+            'a load\'s pre-time before its thread\'s previous record (Codex load_pre_before_previous)':
+                changed(setf_(9, pre=1)),
+        }
+        for name, recs in cases.items():
+            with self.subTest(case=name):
+                self.assert_named(WriteOut(self, recs=recs, end=end_record(capture())),
+                                  "between its thread's previous clock value and its own")
+        self.assertEqual(WriteOut(self, recs=changed(setf_(8, pre=120)), end=end_record(capture())).problems(), [])
+        self.assertEqual(WriteOut(self, recs=changed(setf_(9, pre=160)), end=end_record(capture())).problems(), [])
 
     def test_s2b_r6_a_stream_that_is_not_its_reads_is_named(self):
         cases = {
