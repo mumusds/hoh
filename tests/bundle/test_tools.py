@@ -2850,20 +2850,13 @@ class ProcessLifecycle(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 _wait_proc_gone_or_zombie(Denied(), time.monotonic() + 0.5)
         with self.subTest('seam'):
-            real = Path
+            # LOW24-R-106: the live test reads /proc through proc_stat. A body that uses os.path and open
+            # (M4e) never calls the seam, so this call list stays empty.
+            seen = []
 
-            class SeamPath(real):
-                def exists(self):
-                    parts = self.parts
-                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
-                        return True
-                    return super().exists()
-
-                def read_bytes(self):
-                    parts = self.parts
-                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
-                        raise ProcessLookupError(3, 'No such process')
-                    return super().read_bytes()
+            def recording(pid):
+                seen.append(pid)
+                return Gone()
 
             def fake_popen(_argv, *args, **kwargs):
                 cwd = kwargs.get('cwd')
@@ -2879,11 +2872,11 @@ class ProcessLifecycle(unittest.TestCase):
                         return None
                 return Proc()
 
-            with patch('test_tools.Path', SeamPath), \
-                    patch('test_tools.subprocess.Popen', fake_popen), \
+            with patch('test_tools.subprocess.Popen', fake_popen), \
                     patch('test_tools.terminate_group', lambda *a, **k: None), \
-                    patch('test_tools.proc_stat', lambda pid: Gone()):
+                    patch('test_tools.proc_stat', recording):
                 self.test_termination_kills_stubborn_grandchild()
+            self.assertEqual(seen, [999001], 'the live test did not read /proc through proc_stat')
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
