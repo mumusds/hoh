@@ -374,18 +374,62 @@ fn maps_read(
     proc_read(reads, pid, start, "maps", read)
 }
 
+/// One observed `argv[0]` or cmdline read error on a process, keyed on raw OS bytes before lossy rendering
+/// (DC-LOW21-OWN-FRAME O1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Argv0 {
+    Raw(Vec<u8>),
+    Unreadable(String),
+}
+
+impl Argv0 {
+    fn render(&self) -> String {
+        match self {
+            Argv0::Raw(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Argv0::Unreadable(msg) => msg.clone(),
+        }
+    }
+}
+
 /// One process of the observation set as the samples saw it (S2D2-RCA-007).
 #[derive(Debug, Clone, Default)]
 pub struct Proc {
     pub ppid: u32,
     /// The process, its parent, ... up to `attempts.pid`.
     pub chain: Vec<u32>,
-    /// Every argv[0] it showed, in order (an exec or a title rewrite changes it).
+    /// Every argv[0] it showed, in order (an exec or a title rewrite changes it), rendered lossily on output.
     pub argv0: Vec<String>,
 }
 
 /// What an observation keeps of one image: its sha256, row ④'s directory for a K4a image, the pids it was seen in.
 pub type ImageFacts = (String, Option<PathBuf>, Vec<u32>);
+
+/// One raw row ④ (K4a) record before JSON rendering (CR-061, LOW22-R-100, DC-LOW21-OWN-FRAME O1): keeps the OS path
+/// bytes so cross-attempt merging keys on `(family, path.as_os_str().as_bytes(), sha256)` and renders lossily only on
+/// output.
+#[derive(Debug, Clone)]
+pub struct UserConfigDerived {
+    pub family: String,
+    pub path: PathBuf,
+    pub deleted: bool,
+    pub sha256: String,
+    pub config_dir: Option<PathBuf>,
+    pub processes: Vec<Value>,
+}
+
+impl UserConfigDerived {
+    /// Render this K4a record to JSON, converting OS paths lossily only on output (ADR-045 P5).
+    pub fn json(&self) -> Value {
+        json!({
+            "family": self.family,
+            "path": self.path.to_string_lossy(),
+            "deleted": self.deleted,
+            "sha256": self.sha256,
+            "config_dir": self.config_dir.as_deref().map(Path::to_string_lossy),
+            "processes": self.processes,
+        })
+    }
+}
 
 /// One attempt's observation over its RUNNING time.
 #[derive(Debug, Default)]
@@ -396,6 +440,8 @@ pub struct Observation {
     pub images: BTreeMap<(Mapped, String), ImageFacts>,
     /// Every process of the observation set (S2D2-RCA-007).
     pub procs: BTreeMap<u32, Proc>,
+    /// Raw OS-byte (or unreadable-error) dedup keys for each process's `argv0` list (DC-LOW21-OWN-FRAME O1).
+    argv0_seen: BTreeMap<u32, Vec<Argv0>>,
     pub problems: Vec<String>,
     /// The first sample whose root exe was K1.
     pub k1_seen: bool,
@@ -513,20 +559,20 @@ impl Observation {
                 }
             };
             any = true;
-            // A diagnostic field: an unreadable cmdline is recorded as such and is a problem.
+            // A diagnostic field: an unreadable cmdline is recorded as such and is a problem. Deduplicate on the raw
+            // OS bytes (distinct from read errors) and render lossily only when populating `process.argv0` for output.
             let cmdline = reads.read(pid, "cmdline");
             let kind = cmdline.as_ref().err().map(io::Error::kind);
             let argv0 = match proc_read(reads, pid, start, "cmdline", cmdline) {
-                Ok(c) => c.map(|c| {
-                    String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default())
-                        .into_owned()
-                }),
+                Ok(c) => {
+                    c.map(|c| Argv0::Raw(c.split(|b| *b == 0).next().unwrap_or_default().to_vec()))
+                }
                 Err(problem) => {
                     self.problem(problem);
-                    Some(kind.map_or_else(
+                    Some(Argv0::Unreadable(kind.map_or_else(
                         || "unreadable: its stat".to_owned(),
                         |k| format!("unreadable: {k:?}"),
-                    ))
+                    )))
                 }
             };
             let problems = &mut self.problems;
@@ -540,10 +586,12 @@ impl Observation {
                 }),
                 argv0: Vec::new(),
             });
-            if let Some(argv0) = argv0
-                && !process.argv0.contains(&argv0)
-            {
-                process.argv0.push(argv0);
+            if let Some(argv0) = argv0 {
+                let seen = self.argv0_seen.entry(pid).or_default();
+                if !seen.contains(&argv0) {
+                    process.argv0.push(argv0.render());
+                    seen.push(argv0);
+                }
             }
             let exe_image = resolved(image_name(&link));
             let exe_class = image_class(classes, agent, &exe_image, None);
@@ -761,17 +809,31 @@ impl Observation {
             .collect()
     }
 
-    /// Row ④'s records of this observation for `family`: one per K4a image (path and sha256), with its configuration
-    /// directory and its processes (S2D2-RCA-007).
-    pub fn user_config_derived(&self, family: &str) -> Vec<Value> {
+    /// Row ④'s raw records of this observation for `family`, keeping OS path bytes unrendered for cross-attempt
+    /// merging (CR-061, LOW22-R-100).
+    pub fn user_config_derived_raw(&self, family: &str) -> Vec<UserConfigDerived> {
         self.images
             .iter()
             .filter(|((_, class), _)| class == "K4a")
-            .map(|((image, _), (sha256, config_dir, pids))| {
-                json!({"family": family, "path": image.path.to_string_lossy(), "deleted": image.deleted,
-                    "sha256": sha256, "config_dir": config_dir.as_deref().map(Path::to_string_lossy),
-                    "processes": self.processes(pids)})
-            })
+            .map(
+                |((image, _), (sha256, config_dir, pids))| UserConfigDerived {
+                    family: family.to_owned(),
+                    path: image.path.clone(),
+                    deleted: image.deleted,
+                    sha256: sha256.clone(),
+                    config_dir: config_dir.clone(),
+                    processes: self.processes(pids),
+                },
+            )
+            .collect()
+    }
+
+    /// Row ④'s records of this observation for `family`: one per K4a image (path and sha256), with its configuration
+    /// directory and its processes (S2D2-RCA-007), rendered lossily on output (ADR-045 P5).
+    pub fn user_config_derived(&self, family: &str) -> Vec<Value> {
+        self.user_config_derived_raw(family)
+            .iter()
+            .map(UserConfigDerived::json)
             .collect()
     }
 
@@ -973,8 +1035,11 @@ impl GateFacts {
                         record["plan"]
                     ));
                 }
+                use std::os::unix::ffi::OsStrExt as _;
                 let implementation_record = &record["implementation"];
-                if implementation_record["path"].as_str().map(Path::new) != Some(implementation) {
+                if implementation_record["path"].as_str().map(str::as_bytes)
+                    != Some(implementation.as_os_str().as_bytes())
+                {
                     out.push(format!(
                         "the verified record's implementation.path is {} (not {})",
                         implementation_record["path"],
@@ -1216,40 +1281,38 @@ pub fn gate_record(project: &Path, attempt: &str) -> PathBuf {
 /// `observations.processes.user_config_derived`: row ④'s records of every `(attempt, family, observation)`, per family.
 pub fn user_config_derived_by_family(observed: &[(&str, &str, &Observation)]) -> Value {
     merge_user_config_derived(observed.iter().flat_map(|(attempt, family, o)| {
-        o.user_config_derived(family)
+        o.user_config_derived_raw(family)
             .into_iter()
             .map(|row| ((*attempt).to_owned(), row))
     }))
 }
 
-/// Row ④'s `(attempt, record)`s merged per family: one record per (family, path, sha256), its processes from every
-/// attempt, each naming its attempt (S2D2-RCA-007).
-pub fn merge_user_config_derived(rows: impl IntoIterator<Item = (String, Value)>) -> Value {
-    let mut merged: BTreeMap<(String, String, String), Value> = BTreeMap::new();
+/// Row ④'s `(attempt, record)`s merged per family: one record per `(family, raw path bytes, sha256)` (CR-061,
+/// LOW22-R-100, DC-LOW21-OWN-FRAME O1), its processes from every attempt, each naming its attempt (S2D2-RCA-007).
+/// Paths are rendered lossily only when writing output JSON (ADR-045 P5).
+pub fn merge_user_config_derived(
+    rows: impl IntoIterator<Item = (String, UserConfigDerived)>,
+) -> Value {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut merged: BTreeMap<(String, Vec<u8>, String), UserConfigDerived> = BTreeMap::new();
     for (attempt, mut row) in rows {
-        let processes: Vec<Value> = row["processes"]
-            .as_array()
+        let processes: Vec<Value> = row
+            .processes
             .into_iter()
-            .flatten()
-            .map(|p| {
-                let mut p = p.clone();
+            .map(|mut p| {
                 p["attempt"] = json!(attempt);
                 p
             })
             .collect();
         let key = (
-            row["family"].as_str().unwrap_or_default().to_owned(),
-            row["path"].to_string(),
-            row["sha256"].to_string(),
+            row.family.clone(),
+            row.path.as_os_str().as_bytes().to_vec(),
+            row.sha256.clone(),
         );
         match merged.get_mut(&key) {
-            Some(kept) => {
-                if let Some(kept) = kept["processes"].as_array_mut() {
-                    kept.extend(processes);
-                }
-            }
+            Some(kept) => kept.processes.extend(processes),
             None => {
-                row["processes"] = json!(processes);
+                row.processes = processes;
                 merged.insert(key, row);
             }
         }
@@ -1261,7 +1324,7 @@ pub fn merge_user_config_derived(rows: impl IntoIterator<Item = (String, Value)>
             .or_insert_with(|| json!([]))
             .as_array_mut()
         {
-            rows.push(row);
+            rows.push(row.json());
         }
     }
     Value::Object(out)

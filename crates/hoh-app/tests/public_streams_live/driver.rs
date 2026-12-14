@@ -677,7 +677,7 @@ pub async fn run(
         for (attempt, f) in &watch.followed {
             after.insert(attempt.clone(), after_read(&host, &run_id, f).await?);
         }
-        let cancel_turn = cancel_turn(
+        let (cancel_turn, cancel_observation) = cancel_turn_observed(
             &host,
             &info,
             &project,
@@ -693,7 +693,14 @@ pub async fn run(
             None,
         )
         .await;
-        Ok::<_, Box<dyn std::error::Error>>((run_id, watch, drained, after, cancel_turn))
+        Ok::<_, Box<dyn std::error::Error>>((
+            run_id,
+            watch,
+            drained,
+            after,
+            cancel_turn,
+            cancel_observation,
+        ))
     }
     .await;
     let sessions = host_io::native_sessions(&project).unwrap_or_default();
@@ -734,7 +741,7 @@ pub async fn run(
     observations["snapshot"] =
         json!({"root": snap.root.to_string_lossy(), "snapshot_id": snap.id()});
     let verdict = match outcome {
-        Ok((run_id, watch, drained, after, cancel_turn)) => {
+        Ok((run_id, watch, drained, after, cancel_turn, cancel_observation)) => {
             match judge_check(
                 &project,
                 &raw,
@@ -747,6 +754,7 @@ pub async fn run(
                 drained,
                 &after,
                 cancel_turn,
+                cancel_observation,
                 manifest.as_deref(),
                 &sessions,
                 observations,
@@ -1390,8 +1398,37 @@ pub async fn cancel_turn(
     gate: &Path,
     probe: Probe,
     prior_frames: Vec<Fault>,
-    mut before_cancel: Option<BeforeCancel<'_>>,
+    before_cancel: Option<BeforeCancel<'_>>,
 ) -> CancelObserved {
+    cancel_turn_observed(
+        host,
+        info,
+        project,
+        snap,
+        classes,
+        gate,
+        probe,
+        prior_frames,
+        before_cancel,
+    )
+    .await
+    .0
+}
+
+/// [`cancel_turn`] along with the raw `(attempt, Observation)` so [`judge_check`] merges row ④ K4a records on raw OS
+/// path bytes rather than reading lossily rendered paths back out of `cancel_turn.record` (LOW22-R-100).
+#[allow(clippy::too_many_arguments)]
+async fn cancel_turn_observed(
+    host: &Host,
+    info: &hoh_client::HostInfo,
+    project: &Path,
+    snap: &Snapshot,
+    classes: &Classes,
+    gate: &Path,
+    probe: Probe,
+    prior_frames: Vec<Fault>,
+    mut before_cancel: Option<BeforeCancel<'_>>,
+) -> (CancelObserved, Option<(String, Observation)>) {
     let mut facts = turn::TurnFacts::new("cancel", "claude", Family::Claude, probe);
     facts.prior_frames = prior_frames;
     let mut checks = Vec::new();
@@ -1421,8 +1458,11 @@ pub async fn cancel_turn(
             facts.staffing = staffing_binding(project, &run_id, "developer")?;
             attempt_rows = attempts(project, &run_id)?.into_iter().filter(|a| a["task_id"] == CANCEL_TASK).collect();
             if refused_before_wait(facts.staffing.as_ref(), &attempt_rows) {
-                return Ok::<Value, Box<dyn std::error::Error>>(json!({"run_id":run_id,"role_binding":facts.staffing,
-                    "attempt_rows":attempt_rows,"stopped_before_wait":"staffing refusal"}));
+                return Ok::<(Value, Option<(String, Observation)>), Box<dyn std::error::Error>>((
+                    json!({"run_id":run_id,"role_binding":facts.staffing,
+                        "attempt_rows":attempt_rows,"stopped_before_wait":"staffing refusal"}),
+                    None,
+                ));
             }
             // The loop follows the first attempt row it sees; any other row is judged by its row, not followed (S2C-R-400).
             if let Some(a) = attempt_rows
@@ -1549,16 +1589,17 @@ pub async fn cancel_turn(
             checks.push(("run_terminal",Class::ProductAction,run_cancelled(project, &run_id, CLEANUP, "cancel run").await?));
         }
         facts.assertions = turn::turn_assertions(turn::started(pid, facts.raw_log), facts.cancel.as_ref(), std::mem::take(&mut checks), reconnected.as_ref(), cleanup);
-        Ok(json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
+        let record = json!({"run_id":run_id,"attempt":attempt,"attempt_rows":attempt_rows,"role_binding":facts.staffing,
             "pid":pid,"start":start,"accepted":accepted,"answers":answers,"cancel":format!("{:?}",facts.cancel),
             "cancel_seq":judged.cancel_seq,"read_at_cancel":judged.read,
             "raw_file":facts.raw_file,"raw_log":facts.raw_log,"gone_after_ms":cleanup.and_then(|c| c.gone_after).map(|d|d.as_millis()),
             "cleanup_look_problems":looks,
             "ladder":ladder,"reconnect":reconnected,"open_tool_had_gap":open_tool && gap,"observation":observation.json(),
             "identity":observation.identity_json("claude", &snap.implementation("claude"), &snap.node(), &gate_facts),
-            "user_config_derived":observation.user_config_derived("claude")}))
+            "user_config_derived":observation.user_config_derived("claude")});
+        Ok((record, Some((attempt, observation))))
     }.await;
-    let record = result.unwrap_or_else(|e| {
+    let (record, cancel_observation) = result.unwrap_or_else(|e| {
         facts.cause = format!("the cancel turn stopped: {e}");
         if attempt_rows.iter().any(|a| a["pid"].is_u64()) {
             facts.assertions.push(Assertion::new(
@@ -1567,7 +1608,10 @@ pub async fn cancel_turn(
                 Seen::Fails(facts.cause.clone()),
             ));
         }
-        json!({"detail":facts.cause,"attempt_rows":attempt_rows,"role_binding":facts.staffing})
+        (
+            json!({"detail":facts.cause,"attempt_rows":attempt_rows,"role_binding":facts.staffing}),
+            None,
+        )
     });
     // S2C-R-400: one TurnFacts per attempt row; only the followed one carries the loop's observations.
     let mut template = facts.clone();
@@ -1586,11 +1630,14 @@ pub async fn cancel_turn(
             }
         })
         .collect();
-    CancelObserved {
-        facts: turn::turn_attempts(template, per_row),
-        record,
-        rows: judged,
-    }
+    (
+        CancelObserved {
+            facts: turn::turn_attempts(template, per_row),
+            record,
+            rows: judged,
+        },
+        cancel_observation,
+    )
 }
 
 /// The K0 world directory of the project (its parent).
@@ -1614,6 +1661,7 @@ fn judge_check(
     drained: Value,
     after: &BTreeMap<String, (bool, i64, Value, Vec<Value>)>,
     mut cancel_turn: CancelObserved,
+    cancel_observation: Option<(String, Observation)>,
     manifest: Option<&[u8]>,
     sessions: &[Value],
     mut observations: Value,
@@ -1787,29 +1835,16 @@ fn judge_check(
         )?,
     )?;
     observations["turns"] = Value::Object(turn_obs);
-    // Row ④'s records, one per (family, path, sha256) across the attempts, the cancel turn's included (S2D2-RCA-007).
-    let mut user_config_derived: Vec<(String, Value)> = Vec::new();
-    for f in watch.followed.values() {
-        user_config_derived.extend(
-            f.observation
-                .user_config_derived(&f.agent)
-                .into_iter()
-                .map(|row| (f.attempt.clone(), row)),
-        );
+    // Row ④'s records, one per (family, raw path bytes, sha256) across the attempts, the cancel turn's included
+    // (S2D2-RCA-007, LOW22-R-100). Never read lossily rendered paths back out of `cancel_turn.record`.
+    if let Some(record) = cancel_turn.record.as_object_mut() {
+        record.remove("user_config_derived");
     }
-    let cancel_attempt = cancel_turn.record["attempt"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if let Some(Value::Array(rows)) = cancel_turn
-        .record
-        .as_object_mut()
-        .and_then(|r| r.remove("user_config_derived"))
-    {
-        user_config_derived.extend(rows.into_iter().map(|row| (cancel_attempt.clone(), row)));
-    }
+    let cancel_k4a = cancel_observation
+        .as_ref()
+        .map(|(attempt, observation)| (attempt.as_str(), observation));
     observations["processes"] =
-        json!({"user_config_derived": observe::merge_user_config_derived(user_config_derived)});
+        json!({"user_config_derived": merge_check_user_config_derived(watch, cancel_k4a)});
     observations["cancel"] = cancel_turn.record;
     observations["run_id"] = json!(run_id);
     observations["drained"] = drained;
@@ -1828,6 +1863,23 @@ fn judge_check(
         sessions,
         observations,
     ))
+}
+
+/// Row ④'s records merged across all followed attempts and the cancel turn on raw OS path bytes (CR-061,
+/// LOW22-R-100, DC-LOW21-OWN-FRAME O1), rendering paths lossily only when writing the output JSON.
+pub fn merge_check_user_config_derived(
+    watch: &Watch,
+    cancel: Option<(&str, &Observation)>,
+) -> Value {
+    let mut observed: Vec<(&str, &str, &Observation)> = watch
+        .followed
+        .values()
+        .map(|f| (f.attempt.as_str(), f.agent.as_str(), &f.observation))
+        .collect();
+    if let Some((attempt, observation)) = cancel {
+        observed.push((attempt, "claude", observation));
+    }
+    observe::user_config_derived_by_family(&observed)
 }
 
 /// The family a turn of `agent` is judged by when it wrote no part (its first transport's).
@@ -2107,7 +2159,11 @@ pub fn judge_attempt(
     push(
         "native_session",
         assertion_class_before_f("native_session", no_part_before_f),
-        if !native_id.is_empty() && String::from_utf8_lossy(&raw_bytes).contains(&native_id) {
+        if !native_id.is_empty()
+            && raw_bytes
+                .windows(native_id.len())
+                .any(|w| w == native_id.as_bytes())
+        {
             Ok(())
         } else {
             Err(format!(
@@ -2450,9 +2506,15 @@ pub fn compat_holds(manifest: &Value, snap: &Snapshot, agent: &str) -> Result<()
     let Some(entry) = Agent::named(agent).and_then(|a| parsed.agents.get(&a)) else {
         return pending(format!("the manifest has no entry of {agent}"));
     };
+    use std::os::unix::ffi::OsStrExt as _;
     let reg = snap.agent(agent);
     let inside = |path: &str, rel: &str| {
-        Path::new(path) == snap.root.join(reg[rel].as_str().unwrap_or_default())
+        path.as_bytes()
+            == snap
+                .root
+                .join(reg[rel].as_str().unwrap_or_default())
+                .as_os_str()
+                .as_bytes()
     };
     let identity = inside(&entry.launcher_path, "launcher_relpath")
         && inside(&entry.implementation_path, "implementation_relpath")
@@ -4479,6 +4541,117 @@ mod tests {
             check_bytes("{\"session_id\":\"sess-\u{FFFD}\"}\n".as_bytes().to_vec()),
             Ok(()),
             "exact UTF-8 native_id bytes must match"
+        );
+    }
+
+    /// LOW22-R-100 (driver merge path, kills M-R100-DriverCancelLossy): `merge_check_user_config_derived` merges
+    /// followed turns and the cancel turn on raw OS path bytes, keeping `0xFF` and `U+FFFD` files with identical
+    /// content as two distinct records while merging the same raw `0xFF` path across normal and cancel attempts.
+    #[test]
+    fn s2d1_low25_r100_driver_merge_keeps_normal_and_cancel_raw_paths_separate() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let raw = root.join(OsStr::from_bytes(b"helper-\xff.so"));
+        let utf = root.join("helper-\u{FFFD}.so");
+        for path in [&raw, &utf] {
+            std::fs::write(path, b"identical helper bytes").unwrap();
+        }
+        let raw_img = judge::Mapped::new(raw.clone(), false);
+        let utf_img = judge::Mapped::new(utf.clone(), false);
+        let sha = observe::image_sha256(&raw_img);
+        assert_eq!(sha, observe::image_sha256(&utf_img));
+
+        let make_obs = |image: judge::Mapped, pid: u32| {
+            let mut obs = Observation::default();
+            obs.images.insert(
+                (image, "K4a".to_owned()),
+                (sha.clone(), Some(root.clone()), vec![pid]),
+            );
+            obs.procs.insert(
+                pid,
+                observe::Proc {
+                    ppid: 1,
+                    chain: vec![pid],
+                    argv0: vec![format!("p-{pid}")],
+                },
+            );
+            obs
+        };
+
+        let mut watch = Watch::default();
+        watch.followed.insert(
+            "norm-1".into(),
+            Followed {
+                attempt: "norm-1".into(),
+                role: "developer".into(),
+                agent: "claude".into(),
+                observation: make_obs(raw_img.clone(), 101),
+                ..Followed::default()
+            },
+        );
+        // Cancel turn sees U+FFFD twin -> must stay a second record under "claude".
+        let cancel_utf = make_obs(utf_img, 202);
+        let split = merge_check_user_config_derived(&watch, Some(("cancel-1", &cancel_utf)));
+        let rows = split["claude"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "normal raw-0xFF and cancel U+FFFD must remain two records: {split:#}"
+        );
+        let mut pairs: Vec<Vec<(String, u64)>> = rows
+            .iter()
+            .map(|r| {
+                r["processes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["attempt"].as_str().unwrap().to_owned(),
+                            p["pid"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                vec![("cancel-1".to_owned(), 202)],
+                vec![("norm-1".to_owned(), 101)],
+            ],
+            "{split:#}"
+        );
+
+        // Cancel turn sees the exact same raw-0xFF path -> merges into one record with both attempts.
+        let cancel_raw = make_obs(raw_img, 203);
+        let combined = merge_check_user_config_derived(&watch, Some(("cancel-2", &cancel_raw)));
+        let rows = combined["claude"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "same raw-0xFF path across normal and cancel must merge: {combined:#}"
+        );
+        let mut procs: Vec<(String, u64)> = rows[0]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["attempt"].as_str().unwrap().to_owned(),
+                    p["pid"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        procs.sort();
+        assert_eq!(
+            procs,
+            vec![("cancel-2".to_owned(), 203), ("norm-1".to_owned(), 101)],
+            "{combined:#}"
         );
     }
 }
