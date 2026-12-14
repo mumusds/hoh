@@ -41,7 +41,9 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl` and runs one reap_pass (SIGTERM, then `cgroup.kill`, then one stop). It does
    not loop. It writes `<W>/reap.json` and releases the pidfds before it returns. It returns 1 when the scope is
-   unproven. Re-invoke `--reap` for another pass. A later pass is self-healing when the scope's cgroup is removed.
+   unproven. A missing scope record, an incomplete record, or a wrapper that is still running also writes that
+   failure record (`ok` false) and returns 1. Re-invoke `--reap` for another pass. A later pass is self-healing
+   when the scope's cgroup is removed.
    `exclusive` refuses at once (MEASUREMENT_BUSY,
    prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
    locks (a preparation that started while it waited).
@@ -53,7 +55,7 @@ fixture lock directory, so `exclusive` on that pair sees exactly its own prepara
 `hoh-m4-prepare-*.scope` counts.
 """
 from __future__ import annotations
-import argparse, fcntl, hashlib, json, os, signal, subprocess, sys, time
+import argparse, errno, fcntl, hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 import lifecycle, locks
 from proc import Gated, append_jsonl, cgroup_of, now, start_time, stat_fields, write_json
@@ -253,22 +255,26 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     t.scan()
     sigterm = {'step': 'sigterm', 'mono': time.monotonic()}
     t.signal(signal.SIGTERM)
-    try:
-        sigterm['cgroup'] = steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
-    except OSError as exc:
+    signalled, sig_exc = lifecycle.caught_cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+    if sig_exc is not None:
         # --reap stores this pass. An unreadable member list fails the proof; it does not crash the pass.
-        steps['sigterm_unreadable'] = f'{type(exc).__name__}: {exc}'
-        sigterm['cgroup'] = steps['sigterm_cgroup'] = f'error: {exc}'
+        if not getattr(sig_exc, 'step', None):
+            sig_exc.step = 'cgroup.procs read'
+        steps['sigterm_unreadable'] = lifecycle.fault_text(sig_exc)
+        sigterm['cgroup'] = steps['sigterm_cgroup'] = f'error: {steps["sigterm_unreadable"]}'
+    else:
+        sigterm['cgroup'] = steps['sigterm_cgroup'] = signalled
     order.append(sigterm)
 
-    noted = {'error': None}
+    noted = {'error': None, 'confirmed': True, 'kill_error': None}
 
     def read_state() -> str:
-        try:
-            return lifecycle.cgroup_state(t.cgroup, t.ident)
-        except OSError as exc:
-            noted['error'] = f'{type(exc).__name__}: {exc}'
+        state, exc = lifecycle.caught_cgroup_state(t.cgroup, t.ident)
+        if exc is not None:
+            noted['error'] = exc
+            noted['confirmed'] = bool(getattr(exc, 'identity_confirmed', False))
             return 'unreadable'
+        return state
 
     def cgroup_empty() -> bool:
         return read_state() not in ('populated', 'unreadable')
@@ -278,18 +284,29 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         end.sleep(0.02)
     if not cgroup_empty():
         kill = {'step': 'cgroup.kill', 'mono': time.monotonic(), 'cgroup': t.cgroup, 'ino': t.ident[1]}
-        kill['result'] = steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
-        if noted['error']:
-            kill['drained'] = 'unreadable'
+        # Identity not confirmed: the directory never matched under an open fd, so this object is not ours to kill.
+        if noted['error'] is not None and not noted['confirmed']:
+            kill['result'] = steps['cgroup.kill'] = 'not issued'
+            kill['drained'] = f'skipped: {lifecycle.fault_text(noted["error"])}'
         else:
-            end = Deadline.after(DRAIN_S)
-            while not end.reached() and not cgroup_empty():
-                end.sleep(0.02)
-            kill['drained'] = read_state()
+            outcome, kerr = lifecycle.caught_cgroup_kill(t.cgroup, t.ident)
+            if kerr is not None:
+                noted['kill_error'] = kerr
+                kill['result'] = steps['cgroup.kill'] = f'error: {lifecycle.fault_text(kerr)}'
+            else:
+                kill['result'] = steps['cgroup.kill'] = outcome
+            if noted['error']:
+                kill['drained'] = f'skipped: {lifecycle.fault_text(noted["error"])}'
+            else:
+                end = Deadline.after(DRAIN_S)
+                while not end.reached() and not cgroup_empty():
+                    end.sleep(0.02)
+                kill['drained'] = read_state()
         order.append(kill)
     state = show(unit, env)
     stop = {'step': 'stop', 'mono': time.monotonic(), 'unit': state, 'issued': False}
-    if state.get('InvocationID') == invocation and not not_loaded(state):
+    # Stop only after the inode was confirmed. An earlier step's error does not cancel a confirmed stop.
+    if noted['confirmed'] and state.get('InvocationID') == invocation and not not_loaded(state):
         steps['stop'] = systemctl(['stop', unit], env)
         stop.update(issued=True, systemctl=steps['stop'])
     order.append(stop)
@@ -302,20 +319,20 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     # DC-R23d item 6 (M4T03R23-704): judged by the wait primitive, so a state read settled only after SETTLE_S is no
     # settled state; what is still running is listed from the last read below. M4T03R23-800: every settle that is not
     # ok is a problem (a late success and an expired wait alike); the readback below adds diagnostics, never clears it.
-    # A non-GONE cgroup.events error is already a failed proof: do not burn SETTLE_S re-reading it.
+    # A non-GONE cgroup read error is already a failed proof: the wait did not run, so it is not a timeout (C3).
+    problems = []
     if noted['error']:
         last['state'] = state
-        settle = Deadline.after(0).wait(lambda: False)
+        problems.append(f'{unit}: skipped: {lifecycle.fault_text(noted["error"])}')
     else:
         settle = Deadline.after(SETTLE_S).wait(settled, 0.05)
+        if not settle.ok:
+            if settle.value:
+                late = 'an unknown time' if settle.late is None else f'{settle.late:.3f} s'
+                problems.append(f'{unit}: settled only {late} after its {SETTLE_S} s bound: unproven within it')
+            else:
+                problems.append(f'{unit}: not settled within its {SETTLE_S} s bound: unproven')
     state = last['state']
-    problems = []
-    if not settle.ok:
-        if settle.value:
-            late = 'an unknown time' if settle.late is None else f'{settle.late:.3f} s'
-            problems.append(f'{unit}: settled only {late} after its {SETTLE_S} s bound: unproven within it')
-        else:
-            problems.append(f'{unit}: not settled within its {SETTLE_S} s bound: unproven')
     if t.unreadable:
         problems.append(f'cgroup members unreadable: {t.unreadable}')
     if steps.get('sigterm_unreadable'):
@@ -324,9 +341,11 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
     cg_state = read_state()
     if noted['error']:
-        problems.append(f'cgroup state unreadable: {noted["error"]}')
+        problems.append(f'cgroup state unreadable: {lifecycle.fault_text(noted["error"])}')
     elif cg_state == 'populated':
         problems.append(f'cgroup {t.cgroup} is still populated')
+    if noted['kill_error'] is not None:
+        problems.append(f'cgroup.kill {lifecycle.fault_text(noted["kill_error"])}')
     if not readable(state):
         problems.append(f'{unit}: its state is unproven, systemctl show did not answer: {state}')
     elif not not_ours(state, invocation):
@@ -537,52 +556,89 @@ def wrap(out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say, 
     return Wrap(Path(out).resolve(), ls, argv, Path(root).resolve() if root else None, say, **graces).run()
 
 
+def _reap_refused(out: Path, say, reason: str) -> int:
+    """An early --reap refusal still writes reap.json (ok false, recorded_gone false) and returns 1."""
+    record = {'ok': False, 'problems': [reason], 'recorded_gone': False, 'processes': []}
+    try:
+        write_json(out / 'reap.json', record)
+    except OSError as exc:
+        say(f'FAIL: {reason} ({exc})')
+        return 1
+    say(f'FAIL: {reason}')
+    return 1
+
+
 def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
 
     One reap_pass, then this function returns 1 when the scope is unproven. It does not loop. The failure record
-    is `<W>/reap.json`, and the pidfds are released before the return. Re-invoke `--reap` for another pass. A later
-    pass is self-healing when the scope's cgroup is removed."""
+    is `<W>/reap.json`, and the pidfds are released before the return. A missing scope record, an incomplete
+    record, or a wrapper that is still running writes that same failure record and returns 1. Re-invoke `--reap`
+    for another pass. A later pass is self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
     try:
         rec = json.loads((out / 'wrapper.json').read_text())
         scope, wrapper = rec['scope'], rec['wrapper']
         unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        say(f'FAIL: {out / "wrapper.json"}: no scope record ({exc})')
-        return 1
+        return _reap_refused(out, say, f'{out / "wrapper.json"}: no scope record ({exc})')
     if not unit.startswith(UNIT_PREFIX) or not cgroup or None in ident:
-        say(f'FAIL: {out / "wrapper.json"}: the scope record is incomplete')
-        return 1
+        return _reap_refused(out, say, f'{out / "wrapper.json"}: the scope record is incomplete')
     alive = lifecycle.pidfd_for(int(wrapper['pid']), str(wrapper['start']))
     if alive is not None:
         os.close(alive)
-        say(f'FAIL: the wrapper {wrapper["pid"]} is still running: it reaps its scope itself')
-        return 1
+        return _reap_refused(out, say, f'the wrapper {wrapper["pid"]} is still running: it reaps its scope itself')
     env = real_env()
     tracked = Tracked(cgroup, ident, None)
     recorded = [rec.get('leader') or {}]
     recorded += [json.loads(line) for line in (out / 'descendants.jsonl').read_text().splitlines() if line.strip()] \
         if (out / 'descendants.jsonl').exists() else []
-    for r in recorded:
-        if r.get('pid') and r.get('start'):
-            tracked.add(int(r['pid']), str(r['start']), role=r.get('role', 'descendant'), record=False)
     t0 = now()
     proof: dict = {'ok': False, 'problems': [], 'processes': []}
     left: list = []
+    unchecked: list = []
+    recorded_gone = False
     try:
-        proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
-        left = [r for r in recorded if r.get('pid') and r.get('start') and lifecycle.alive_as(int(r['pid']),
-                                                                                             str(r['start']))]
+        # Registration sits inside the same try/finally as the pass (C4): a partial add still releases pidfds
+        # and still writes reap.json.
+        for row in recorded:
+            if row.get('pid') and row.get('start'):
+                tracked.add(int(row['pid']), str(row['start']), role=row.get('role', 'descendant'), record=False)
+        try:
+            proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
+        except Exception as exc:  # noqa: BLE001 -- a failed pass still checks recorded pids and writes reap.json
+            proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
+        proof.setdefault('problems', [])
+        for row in recorded:
+            if not (row.get('pid') and row.get('start')):
+                continue
+            try:
+                still = lifecycle.alive_as(int(row['pid']), str(row['start']))
+            except Exception as exc:  # noqa: BLE001 -- a check that did not finish is not a gone claim
+                unchecked.append(row['pid'])
+                proof['problems'].append(f'pid {row["pid"]} not checked: {type(exc).__name__}: {exc}')
+                proof['ok'] = False
+                continue
+            if still:
+                left.append(row)
+        if unchecked:
+            proof['ok'] = False
+            proof['problems'].append(f'pids not checked: {unchecked}')
         if left:
             proof['ok'] = False
-            proof['problems'].append(f'recorded processes still alive: {[r["pid"] for r in left]}')
-    except Exception as exc:  # noqa: BLE001 -- a failed pass still writes reap.json and releases its pidfds
-        proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
+            proof['problems'].append(f'recorded processes still alive: {[row["pid"] for row in left]}')
+        # True only when every recorded pid was checked and every one was gone (C3).
+        recorded_gone = not left and not unchecked
+    except Exception as exc:  # noqa: BLE001 -- registration failed: release, record, return 1
+        code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
+        names = [row.get('pid') for row in recorded if row.get('pid')]
+        proof = {'ok': False, 'problems': [f'registration failed: {code}: {exc}', f'pids not checked: {names}'],
+                 'processes': tracked.describe()}
+        recorded_gone = False
     finally:
         tracked.close()
-    result = {'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(), 'recorded': recorded,
-              'recorded_gone': not left, **proof}
+    result = {**proof, 'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(),
+              'recorded': recorded, 'recorded_gone': recorded_gone}
     write_json(out / 'reap.json', result)
     if not proof['ok']:
         say(f'FAIL: {unit} not proven empty: {proof["problems"]}')
