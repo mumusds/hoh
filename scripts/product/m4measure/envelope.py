@@ -125,7 +125,8 @@ def judge(env: dict, slice_cgroup: str, now_scan: dict, registered: set[str], st
           alive=alive_as, cgroup_of=proc_cgroup_of, mono: float | None = None) -> list[dict]:
     """The violations of one sample; `state` ({'seen', 'pending'}) carries what earlier samples saw."""
     allowed = set(env['allowed_cpus'])
-    out = [{'kind': 'unreadable', 'cgroup': row.get('cgroup'), 'error': row.get('error')}
+    out = [{'kind': 'unreadable', 'cgroup': row.get('cgroup'), 'error': row.get('error'),
+            **({'pid': row['pid']} if row.get('pid') is not None else {})}
            for row in now_scan.get('unreadable') or []]
     inside = slice_cgroup.rstrip('/') + '/'
     limits = {c['cgroup']: c['limits'] for c in now_scan['cgroups']}

@@ -184,6 +184,17 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
         os.close(dfd)
 
 
+def caught_cgroup_state(path: str, ident: tuple[int, int]) -> tuple[str, OSError | None]:
+    """One cgroup_state read that does not abort the caller.
+
+    cgroup_state still raises a non-GONE OSError. ENOENT and ENODEV stay 'removed'. A cleanup or reap
+    that must keep going records ('unreadable', exc) and continues with the other objects."""
+    try:
+        return cgroup_state(path, ident), None
+    except OSError as exc:
+        return 'unreadable', exc
+
+
 def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
     """cgroup.kill of the registered cgroup only: written beneath a descriptor of the directory whose inode matched."""
     try:
@@ -744,7 +755,18 @@ class Manifest:
         for u in self.units:
             if interrupted():
                 return aborted()
-            state = cgroup_state(u['cgroup'], (u['dev'], u['ino'])) if u.get('cgroup') else None
+            if u.get('cgroup'):
+                try:
+                    state = cgroup_state(u['cgroup'], (u['dev'], u['ino']))
+                except OSError as exc:
+                    # Not ours to stop: the read did not prove this is the registered cgroup.
+                    problems.append(f'unit {u["name"]} cgroup state unreadable: {exc}')
+                    steps['units'].append({'name': u['name'], 'role': u['role'],
+                                           'stopped_mono': time.monotonic(), 'exit': None,
+                                           'result': f'unreadable: {exc}'})
+                    continue
+            else:
+                state = None
             if state in ('removed', 'replaced'):
                 stopped = {'exit': 0, 'result': state}  # never stop a new unit at the old name
             else:
@@ -756,9 +778,26 @@ class Manifest:
         stops = {s['name']: self.systemctl(['stop', '--no-block', s['name']], rt) for s in self.scopes
                  if not (s.get('cgroup') and s.get('ino') is not None)}
 
+        forced: set[int] = set()
+
+        def state_of(c) -> str:
+            state, exc = caught_cgroup_state(c['path'], c['id'])
+            if exc is not None and c.get('state_error') is None:
+                c['state_error'] = f'{type(exc).__name__}: {exc}'
+                problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup state unreadable: {exc}')
+            return state
+
         def settled() -> bool:
-            return all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs) and \
-                all(cgroup_state(c['path'], c['id']) != 'populated' for c in cgs)
+            if not all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs):
+                return False
+            for c in cgs:
+                state = state_of(c)
+                if state == 'populated':
+                    return False
+                # A hard unread is not empty, but once cgroup.kill has been issued it must not spin the deadline.
+                if state == 'unreadable' and id(c) not in forced:
+                    return False
+            return True
         grace = Deadline.after(KILL_GRACE).earliest(bound)
         while not settled() and not grace.expired() and not interrupted():
             grace.sleep(0.05)
@@ -769,8 +808,15 @@ class Manifest:
                 if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
                     t['signals'].append('SIGKILL')
         for c in cgs:
-            if cgroup_state(c['path'], c['id']) == 'populated':
+            try:
+                if cgroup_state(c['path'], c['id']) == 'populated':
+                    c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
+            except OSError as exc:
+                if c.get('state_error') is None:
+                    c['state_error'] = f'{type(exc).__name__}: {exc}'
+                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup state unreadable: {exc}')
                 c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
+                forced.add(id(c))
         while not settled() and not bound.expired() and not interrupted():
             bound.sleep(0.05)
         def readbacks() -> list:
@@ -799,7 +845,7 @@ class Manifest:
                     if not got.ok:
                         problems.append(f'service {c["name"]}: the manager does not answer it stopped with no restart '
                                         f'pending within the cleanup ({manager["readback_result"]}): {last.get("view")}')
-                state = cgroup_state(c['path'], c['id'])
+                state = state_of(c)
                 row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
                        'result': state}
                 if manager is not None:
@@ -840,7 +886,13 @@ class Manifest:
                 if not u.get('group'):
                     continue
                 cg = u.get('cgroup')
-                state = cgroup_state(cg, (u['dev'], u['ino'])) if cg else 'unknown'
+                if cg:
+                    try:
+                        state = cgroup_state(cg, (u['dev'], u['ino']))
+                    except OSError as exc:
+                        state = f'unreadable: {exc}'
+                else:
+                    state = 'unknown'
                 step['cgroup_result'] = state
                 # A dead private manager cannot answer stop. The recorded cgroup's empty/removal proof still can.
                 if state not in ('empty', 'removed', 'replaced'):

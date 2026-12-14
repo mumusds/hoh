@@ -484,7 +484,8 @@ class Chain:
 
         An empty ControlGroup is the cgroup root and is never walked. The unit is treated as holding nothing only
         when systemd says it is not loaded or not active. A loaded and active unit whose ControlGroup is empty is
-        IDENTITY_UNREAD, and the detail names the unit."""
+        IDENTITY_UNREAD, and the detail names the unit. A transient state (activating, deactivating) or a missing
+        LoadState or ActiveState is IDENTITY_UNREAD and records those states; it does not prove the unit is empty."""
         pid = self.info['pid']
         rec = {'boot_id': boot_id(), 'host_json': self.info, 'k': k, 'path': self.path, **now()}
         try:
@@ -506,14 +507,22 @@ class Chain:
             # An empty ControlGroup is the cgroup root and is never walked. Holding nothing is only when systemd
             # says the unit is not loaded or not active; a loaded active unit is refused here, before any walk.
             if not cg or lifecycle.cgroup_path(cg) == '/':
-                loaded = rec['unit'].get('LoadState') == 'loaded'
-                active = rec['unit'].get('ActiveState') == 'active'
+                load = rec['unit'].get('LoadState')
+                active_state = rec['unit'].get('ActiveState')
+                loaded = load == 'loaded'
+                active = active_state == 'active'
+                states = f'LoadState={load!r}, ActiveState={active_state!r}'
+                transient = active_state in ('activating', 'deactivating', 'reloading', 'maintenance')
+                missing = load in (None, '') or active_state in (None, '')
                 if loaded and active:
                     why = (f'the unit {unit} has an empty ControlGroup: an empty ControlGroup is the cgroup root '
-                           'and is never walked')
+                           f'and is never walked ({states})')
+                elif missing or transient:
+                    why = (f'the unit {unit} identity is unconfirmed ({states}): an empty ControlGroup is never '
+                           'walked and this read does not prove the unit holds nothing')
                 else:
                     why = (f'the unit {unit} does not hold the host: an empty ControlGroup is holding nothing '
-                           'because systemd says the unit is not loaded or not active')
+                           f'because systemd says the unit is not loaded or not active ({states})')
                 raise SetupError('IDENTITY_UNREAD', why)
             try:
                 procs = private.subtree_pids(rec['unit'].get('ControlGroup', ''))

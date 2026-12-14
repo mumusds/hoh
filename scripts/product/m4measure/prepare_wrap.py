@@ -39,9 +39,10 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    (fail-closed). It is self-healing when the scope's cgroup is removed: the next scan sees the cgroup id no longer
    matches, clears unreadable, and can prove the scope removed.
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
-   `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
-   pid is gone or another process, and writes `<W>/reap.json`. That reap uses the same pass loop: unbounded by
-   design, fail-closed, and self-healing when the scope's cgroup is removed. `exclusive` refuses at once (MEASUREMENT_BUSY,
+   `wrapper.json` and `descendants.jsonl` and runs one reap_pass (SIGTERM, then `cgroup.kill`, then one stop). It does
+   not loop. It writes `<W>/reap.json` and releases the pidfds before it returns. It returns 1 when the scope is
+   unproven. Re-invoke `--reap` for another pass. A later pass is self-healing when the scope's cgroup is removed.
+   `exclusive` refuses at once (MEASUREMENT_BUSY,
    prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
    locks (a preparation that started while it waited).
 6. **Exit.** The command's exit (systemd-run's, which in scope mode runs it with the same pid and passes it back; the
@@ -260,8 +261,17 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         sigterm['cgroup'] = steps['sigterm_cgroup'] = f'error: {exc}'
     order.append(sigterm)
 
+    noted = {'error': None}
+
+    def read_state() -> str:
+        try:
+            return lifecycle.cgroup_state(t.cgroup, t.ident)
+        except OSError as exc:
+            noted['error'] = f'{type(exc).__name__}: {exc}'
+            return 'unreadable'
+
     def cgroup_empty() -> bool:
-        return lifecycle.cgroup_state(t.cgroup, t.ident) != 'populated'
+        return read_state() not in ('populated', 'unreadable')
     end = Deadline.after(kill_grace)
     while not end.reached() and not (t.all_ended() and cgroup_empty()):
         t.scan()
@@ -269,10 +279,13 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     if not cgroup_empty():
         kill = {'step': 'cgroup.kill', 'mono': time.monotonic(), 'cgroup': t.cgroup, 'ino': t.ident[1]}
         kill['result'] = steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
-        end = Deadline.after(DRAIN_S)
-        while not end.reached() and not cgroup_empty():
-            end.sleep(0.02)
-        kill['drained'] = lifecycle.cgroup_state(t.cgroup, t.ident)
+        if noted['error']:
+            kill['drained'] = 'unreadable'
+        else:
+            end = Deadline.after(DRAIN_S)
+            while not end.reached() and not cgroup_empty():
+                end.sleep(0.02)
+            kill['drained'] = read_state()
         order.append(kill)
     state = show(unit, env)
     stop = {'step': 'stop', 'mono': time.monotonic(), 'unit': state, 'issued': False}
@@ -289,7 +302,12 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     # DC-R23d item 6 (M4T03R23-704): judged by the wait primitive, so a state read settled only after SETTLE_S is no
     # settled state; what is still running is listed from the last read below. M4T03R23-800: every settle that is not
     # ok is a problem (a late success and an expired wait alike); the readback below adds diagnostics, never clears it.
-    settle = Deadline.after(SETTLE_S).wait(settled, 0.05)
+    # A non-GONE cgroup.events error is already a failed proof: do not burn SETTLE_S re-reading it.
+    if noted['error']:
+        last['state'] = state
+        settle = Deadline.after(0).wait(lambda: False)
+    else:
+        settle = Deadline.after(SETTLE_S).wait(settled, 0.05)
     state = last['state']
     problems = []
     if not settle.ok:
@@ -304,8 +322,10 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         problems.append(f'cgroup members unreadable: {steps["sigterm_unreadable"]}')
     if not t.all_ended():
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
-    cg_state = lifecycle.cgroup_state(t.cgroup, t.ident)
-    if cg_state == 'populated':
+    cg_state = read_state()
+    if noted['error']:
+        problems.append(f'cgroup state unreadable: {noted["error"]}')
+    elif cg_state == 'populated':
         problems.append(f'cgroup {t.cgroup} is still populated')
     if not readable(state):
         problems.append(f'{unit}: its state is unproven, systemctl show did not answer: {state}')
@@ -520,7 +540,9 @@ def wrap(out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say, 
 def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
 
-    The pass loop is unbounded by design and fail-closed, and self-healing when the scope's cgroup is removed."""
+    One reap_pass, then this function returns 1 when the scope is unproven. It does not loop. The failure record
+    is `<W>/reap.json`, and the pidfds are released before the return. Re-invoke `--reap` for another pass. A later
+    pass is self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
     try:
         rec = json.loads((out / 'wrapper.json').read_text())
@@ -546,13 +568,19 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         if r.get('pid') and r.get('start'):
             tracked.add(int(r['pid']), str(r['start']), role=r.get('role', 'descendant'), record=False)
     t0 = now()
-    proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
-    left = [r for r in recorded if r.get('pid') and r.get('start') and lifecycle.alive_as(int(r['pid']),
-                                                                                         str(r['start']))]
-    if left:
-        proof['ok'] = False
-        proof['problems'].append(f'recorded processes still alive: {[r["pid"] for r in left]}')
-    tracked.close()
+    proof: dict = {'ok': False, 'problems': [], 'processes': []}
+    left: list = []
+    try:
+        proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
+        left = [r for r in recorded if r.get('pid') and r.get('start') and lifecycle.alive_as(int(r['pid']),
+                                                                                             str(r['start']))]
+        if left:
+            proof['ok'] = False
+            proof['problems'].append(f'recorded processes still alive: {[r["pid"] for r in left]}')
+    except Exception as exc:  # noqa: BLE001 -- a failed pass still writes reap.json and releases its pidfds
+        proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
+    finally:
+        tracked.close()
     result = {'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(), 'recorded': recorded,
               'recorded_gone': not left, **proof}
     write_json(out / 'reap.json', result)
