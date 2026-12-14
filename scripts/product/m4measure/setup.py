@@ -480,7 +480,11 @@ class Chain:
     def identity(self, k: int) -> dict:
         """Decision 1 身份与包络读回, before sampling: the host, its unit, the cgroup chain to the outer scope, every
         Attempt the database registered (candidate_readback over the helper) under the host's cgroup, and the
-        slice subtree's limits and every PID's affinity."""
+        slice subtree's limits and every PID's affinity.
+
+        An empty ControlGroup is the cgroup root and is never walked. The unit is treated as holding nothing only
+        when systemd says it is not loaded or not active. A loaded and active unit whose ControlGroup is empty is
+        IDENTITY_UNREAD, and the detail names the unit."""
         pid = self.info['pid']
         rec = {'boot_id': boot_id(), 'host_json': self.info, 'k': k, 'path': self.path, **now()}
         try:
@@ -493,11 +497,24 @@ class Chain:
             rec['pidfd'] = f'failed: {exc}'
         rec['host'] = {'pid': pid, 'start_time': start_time(pid), 'pgid': os.getpgid(pid), 'cgroup': cgroup_of(pid)}
         unit = self.host_unit()
-        rec['unit'] = self.p.show(unit, 'Id,MainPID,ControlGroup,InvocationID')
+        rec['unit'] = self.p.show(unit, 'Id,MainPID,ControlGroup,InvocationID,LoadState,ActiveState')
         if self.path == 'service':
             rec['unit_main_pid_is_host'] = int(rec['unit'].get('MainPID') or 0) == pid
         else:
             rec['unit']['MainPID'] = None
+            cg = rec['unit'].get('ControlGroup', '')
+            # An empty ControlGroup is the cgroup root and is never walked. Holding nothing is only when systemd
+            # says the unit is not loaded or not active; a loaded active unit is refused here, before any walk.
+            if not cg or lifecycle.cgroup_path(cg) == '/':
+                loaded = rec['unit'].get('LoadState') == 'loaded'
+                active = rec['unit'].get('ActiveState') == 'active'
+                if loaded and active:
+                    why = (f'the unit {unit} has an empty ControlGroup: an empty ControlGroup is the cgroup root '
+                           'and is never walked')
+                else:
+                    why = (f'the unit {unit} does not hold the host: an empty ControlGroup is holding nothing '
+                           'because systemd says the unit is not loaded or not active')
+                raise SetupError('IDENTITY_UNREAD', why)
             try:
                 procs = private.subtree_pids(rec['unit'].get('ControlGroup', ''))
             except OSError as exc:
@@ -527,12 +544,19 @@ class Chain:
             problems.append('the host cgroup is not below the outer scope')
         if not all(a['under_host'] for a in rec['attempts']):
             problems.append('an Attempt cgroup is not below the host cgroup')
-        rec['problems'] = problems + rec['envelope']['problems']
+        envelope_problems = rec['envelope']['problems']
+        unread = [row for row in envelope_problems if isinstance(row, dict) and 'unreadable' in row]
+        rest = [row for row in envelope_problems if row not in unread]
+        rec['problems'] = problems + envelope_problems
         self.record.setdefault('identities', []).append({'k': k, 'problems': rec['problems']})
+        # An unreadable member list is IDENTITY_UNREAD. A limit or affinity row stays REFERENCE_ENV_MISMATCH.
+        # Identity problems with no unread row keep the previous detail (the identity problems alone).
+        if unread:
+            raise SetupError('IDENTITY_UNREAD', problems + unread)
         if problems:
             raise SetupError('IDENTITY_UNREAD', problems)
-        if rec['envelope']['problems']:
-            raise SetupError('REFERENCE_ENV_MISMATCH', rec['envelope']['problems'], category='envelope')
+        if rest:
+            raise SetupError('REFERENCE_ENV_MISMATCH', rest, category='envelope')
         return rec
 
     # -- end ----------------------------------------------------------------------------------------------------
@@ -734,14 +758,15 @@ def envelope(slice_cgroup: str) -> dict:
 
     A removed cgroup (ENOENT, ENODEV) was empty. Any other failure to read cgroup.procs, or to list a child cgroup,
     is a problem (`unreadable`). It is not an empty member list. The error stays in this dict so identity() raises
-    SetupError rather than an uncaught OSError."""
+    SetupError rather than an uncaught OSError. ENOENT or ESRCH from /proc means that process ended. Any other
+    OSError on its stat or status is recorded with the pid and is not a silent skip."""
     cgroups, pids, problems = [], [], []
     top = lifecycle.cgroup_dir(slice_cgroup)
 
     def failed(exc: OSError) -> None:
         if lifecycle.procs_gone(exc):
             return
-        problems.append({'cgroup': getattr(exc, 'filename', None),
+        problems.append({'cgroup': lifecycle.cgroup_form(getattr(exc, 'filename', None)),
                          'unreadable': f'{type(exc).__name__}: {exc}'})
 
     for dirpath, _dirs, _files in os.walk(top, onerror=failed):
@@ -766,7 +791,12 @@ def envelope(slice_cgroup: str) -> dict:
         for pid in procs:
             try:
                 row = {'pid': pid, 'start_time': start_time(pid), 'cgroup': rel, 'Cpus_allowed_list': cpus_allowed(pid)}
-            except (OSError, ValueError, IndexError):
+            except (ValueError, IndexError):
+                continue
+            except OSError as exc:
+                if lifecycle.proc_gone(exc):
+                    continue
+                problems.append({'cgroup': rel, 'pid': pid, 'unreadable': f'{type(exc).__name__}: {exc}'})
                 continue
             pids.append(row)
             if not cpu_list(row['Cpus_allowed_list']) <= private.CPU_SET:

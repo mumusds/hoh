@@ -94,6 +94,27 @@ def cgroup_dir(path: str) -> Path:
     return CGROUP_ROOT / cgroup_path(path).lstrip('/')
 
 
+def cgroup_form(filename, root: Path | None = None) -> str:
+    """One cgroup-path spelling for an error row: '/' plus the path under the cgroup root.
+
+    A walk error's filename is an absolute filesystem path. A read error is already stored as
+    '/' + relative_to(root). Both become that spelling. Nothing is resolved: a removed path has
+    no directory to resolve, and a path outside root stays a lexical absolute path."""
+    root = CGROUP_ROOT if root is None else Path(root)
+    if filename in (None, ''):
+        return ''
+    text = os.fspath(filename)
+    root_s = os.fspath(root).rstrip('/')
+    if text == root_s:
+        return '/'
+    prefix = root_s + '/'
+    if text.startswith(prefix):
+        return '/' + text[len(prefix):]
+    if text.startswith('/'):
+        return os.path.normpath(text)
+    return '/' + text
+
+
 def cgroup_id(path: str) -> tuple[int, int] | None:
     """(device, inode) of the cgroup directory at `path` (ADR-021): the identity of the object, None when it is gone."""
     try:
@@ -130,18 +151,25 @@ def populated(path: str) -> bool | None:
 
 def cgroup_state(path: str, ident: tuple[int, int]) -> str:
     """removed (no cgroup at the path), replaced (another inode: the registered one was deleted), empty or populated;
-    read beneath a descriptor of the directory whose inode was checked, so the answer is about the registered object."""
+    read beneath a descriptor of the directory whose inode was checked, so the answer is about the registered object.
+
+    ENOENT or ENODEV at the directory open or the cgroup.events open is removed: cgroupfs returns ENODEV from open
+    of a dead node as well as from a later read. ENODEV at the read is removed (the cgroup went away after the open)."""
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return 'removed'
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        raise
     try:
         if not same(dfd, ident):
             return 'replaced'
         try:
             fd = os.open('cgroup.events', os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
-        except FileNotFoundError:
-            return 'removed'
+        except OSError as exc:
+            if procs_gone(exc):
+                return 'removed'
+            raise
         try:
             text = os.read(fd, 4096).decode()
         except OSError as exc:
@@ -180,15 +208,25 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
         os.close(dfd)
 
 
-# ENOENT: the cgroup.procs path was already gone at open. ENODEV: cgroupfs returns this from os.read of a
-# cgroup.procs whose cgroup was removed after the open (FLK-19, FLAKE-64). Either one means that cgroup was removed
-# and was empty, so no member is missed. One set for every reader in this package.
+# ENOENT: the path was already gone at open. ENODEV: cgroupfs returns this from os.read of a cgroup.procs whose
+# cgroup was removed after the open (FLK-19, FLAKE-64), and from open of a dead kernfs node. Either one means that
+# cgroup was removed and was empty, so no member is missed. One set for every reader in this package.
 PROCS_GONE = (errno.ENOENT, errno.ENODEV)
 
 
 def procs_gone(exc: BaseException) -> bool:
     """True only for that removed-cgroup case. Any other OSError is a member list that was not read."""
     return isinstance(exc, OSError) and exc.errno in PROCS_GONE
+
+
+# /proc stat and status, for the envelope and setup member loops only. ENOENT or ESRCH means the process ended
+# between the member list and the read. ESRCH is not a cgroup-gone errno and is not in PROCS_GONE.
+PROC_GONE = (errno.ENOENT, errno.ESRCH)
+
+
+def proc_gone(exc: BaseException) -> bool:
+    """True when /proc says the process is gone. Any other OSError on that read is not a silent skip."""
+    return isinstance(exc, OSError) and exc.errno in PROC_GONE
 
 
 def _procs_walk_error(exc: OSError) -> None:
