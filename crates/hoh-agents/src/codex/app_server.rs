@@ -2309,6 +2309,80 @@ mod toolstream_c2a {
         grants(&[INIT, THREAD, TURN, start, completion], &[4]).remove(0)
     }
 
+    // TS-C2A-R-100: only the peer is scripted. The stdout reader must get
+    // drive's answer to its own ask for the reduced command completion.
+    #[tokio::test]
+    async fn test_011_05_drive_answers_the_readers_ask() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let frames = dir.path().join("frames.jsonl");
+        let requests = dir.path().join("requests.json");
+        std::fs::write(
+            &frames,
+            [INIT, THREAD, TURN, START, &reader::completion("X"), END].join("\n"),
+        )?;
+        std::fs::write(
+            &requests,
+            r#"{"0":"initialize","1":"thread/start","2":"turn/start"}"#,
+        )?;
+        let mut peer = Command::new("python3");
+        peer.arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fakes/app_server.py"
+        ))
+        .arg(frames)
+        .arg(requests)
+        .arg(dir.path().join("peer"));
+
+        let (publisher, _receiver) = reader::v2();
+        let turn = Turn {
+            logs: dir.path().to_owned(),
+            public: Some(publisher),
+            ..super::super::replay_turn()
+        };
+        let mut process = Process::spawn(
+            peer,
+            Config {
+                deadline: Some(Duration::from_secs(45)),
+                ..config(&turn)
+            },
+            &hoh_core::spawn::Direct::plain(),
+            crate::process::InheritedHoh::PlainInheritUnchanged,
+        )?;
+        let attempt = AttemptRef {
+            attempt_id: "attempt".into(),
+            session_id: "session".into(),
+            role: "developer".into(),
+            agent_version: String::new(),
+        };
+        let (_, mut steers) = mpsc::channel(1);
+        let drove = drive(
+            None,
+            &attempt,
+            &turn,
+            &mut process,
+            Stop::Native(&tokio::sync::Notify::new()),
+            &mut steers,
+            &mut Vec::new(),
+            None,
+            &mut Watch::new(None),
+            Observer::default(),
+            judges(&turn),
+        )
+        .await?;
+        let Drove::Ended(driven) = drove else {
+            panic!("unexpected degrade")
+        };
+        assert_eq!(driven.state, AttemptState::Settled);
+        let stdout = driven.report.expect("process exit").stdout;
+        assert_eq!(
+            stdout.reread_granted, 1,
+            "reader refusals: {:?}",
+            stdout.reread_refused_by_reason
+        );
+        assert!(!stdout.reread_refused_by_reason.contains_key("dropped_ask"));
+        Ok(())
+    }
+
     // G1
     #[test]
     fn test_011_05_grant_ignores_unsolicited_responses() {
