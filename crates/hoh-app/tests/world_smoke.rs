@@ -152,6 +152,8 @@ struct ScrollCase {
     queued: bool,
     /// How many times the reader paused (the `pause` of [`scroll_case_with`]); 0 without one.
     pauses: usize,
+    /// What the step asked of the fence (`pty::watch_fences`: its calls made, each recorded; LOW21-R-500).
+    fences: pty::FenceAsked,
     /// The terminal's output once the program was killed.
     output: Vec<u8>,
 }
@@ -182,18 +184,34 @@ fn scroll_case_with(
     pause: Option<(&[u8], Duration)>,
     check: &dyn Fn(&pty::Pty) -> Box<dyn Fn() -> R>,
 ) -> R<ScrollCase> {
+    scroll_case_sized(world, script, timeout, pause, check, (10, 60))
+}
+
+/// [`scroll_case_with`] whose step judges the screen as a terminal of `size` (rows, columns) shows it; the terminal
+/// itself is 10x60 (LOW21-R-505: a size of zero rows or columns).
+fn scroll_case_sized(
+    world: &World,
+    script: &str,
+    timeout: Duration,
+    pause: Option<(&[u8], Duration)>,
+    check: &dyn Fn(&pty::Pty) -> Box<dyn Fn() -> R>,
+    (rows, cols): (u16, u16),
+) -> R<ScrollCase> {
     let mut pty = pty::Pty::new(10, 60)?;
     let mut child = world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", script], true)?;
     let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
         s.contains("ready")
     });
     let mut pauses = 0;
+    let mut fences = Vec::new();
     let step = prev.as_ref().map_err(|_| ()).map(|prev| {
         let armed = pause.map(|(after, wait)| pty.pause_after_every(after, wait));
         let check = check(&pty);
+        let watched = pty::watch_fences();
         let started = Instant::now();
-        let step = pty::scroll_step_checked(&mut pty, 10, 60, b"\x1b[B", prev, timeout, &check);
+        let step = pty::scroll_step_checked(&mut pty, rows, cols, b"\x1b[B", prev, timeout, &check);
         let took = started.elapsed();
+        fences = watched.asked();
         pauses = armed.map_or(0, |armed| armed.hits());
         (step, took)
     });
@@ -209,6 +227,7 @@ fn scroll_case_with(
         took,
         queued,
         pauses,
+        fences,
         output,
     })
 }
@@ -247,14 +266,19 @@ fn scroll_answer(case: &str, step: R<(String, bool)>, want: &[u8], changed: bool
 
 /// T06S4-F8-L1, LOW21-R-105. `pty::scroll_step_checked` answers only from a complete frame drawn after the key was
 /// read, and each way it gives no answer is told apart: a program that never reads the key ends the step with
-/// `NotRead` (the key still queued); one that reads it, waits for input again and draws nothing (it does not redraw on
-/// SIGWINCH either) with `NoFrame`; both within the timeout, never "unchanged".
+/// `NotRead` (the key still queued, no fence asked: LOW21-R-500); one that reads it, waits for input again and draws
+/// nothing (it does not redraw on SIGWINCH either) with `NoFrame` carrying the whole screen (`ready`), after its one
+/// fence; both within the timeout, never "unchanged".
 #[test]
 fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
     let world = World::new()?;
     let timeout = Duration::from_secs(1);
     let ScrollCase {
-        step, took, queued, ..
+        step,
+        took,
+        queued,
+        fences,
+        ..
     } = scroll_case(&world, &["time.sleep(30)"], timeout)?;
     match scroll_error("never reads", step)? {
         pty::ScrollStepError::NotRead {
@@ -265,29 +289,45 @@ fn t06s4_f8_l1_a_scroll_step_without_a_frame_after_the_read_is_an_error() -> R {
         other => return Err(format!("never reads: {other:?}").into()),
     }
     assert!(queued, "never reads: the key is still queued");
+    assert!(
+        fences.is_empty(),
+        "never reads: a fence was asked: {fences:?}"
+    );
     assert!(took < timeout * 5, "never reads: {took:?}");
     let ScrollCase {
-        step, took, queued, ..
+        step,
+        took,
+        queued,
+        fences,
+        ..
     } = scroll_case(&world, &["read_key()", "idle()"], timeout)?;
     match scroll_error("reads, never draws", step)? {
         pty::ScrollStepError::NoFrame {
-            key, timeout: t, ..
-        } if key == DOWN && t == timeout => {}
+            key,
+            timeout: t,
+            screen,
+        } if key == DOWN && t == timeout && screen == "ready" => {}
         other => return Err(format!("reads, never draws: {other:?}").into()),
     }
+    assert_eq!(fences.len(), 1, "reads, never draws: one fence: {fences:?}");
     assert!(!queued, "reads, never draws: the key was read");
     assert!(took < timeout * 5, "reads, never draws: {took:?}");
     Ok(())
 }
 
 /// LOW21-R-201 (DC-LOW21-OWN-FRAME F1 step 2). A program that reads the key, draws, and never waits for input again
-/// (it sleeps) gives no answer: the step ends with `NotWaiting` once its timeout is out, never with that frame.
+/// (it sleeps) gives no answer: the step ends with `NotWaiting` once its timeout is out, never with that frame, and no
+/// later step runs: no fence is asked (LOW21-R-500).
 #[test]
 fn low21_r_201_a_key_read_without_a_return_to_the_input_wait_is_not_waiting() -> R {
     let world = World::new()?;
     let timeout = Duration::from_secs(1);
     let ScrollCase {
-        step, took, queued, ..
+        step,
+        took,
+        queued,
+        fences,
+        ..
     } = scroll_case(
         &world,
         &[
@@ -303,6 +343,10 @@ fn low21_r_201_a_key_read_without_a_return_to_the_input_wait_is_not_waiting() ->
         pty::ScrollStepError::NotWaiting { key, timeout: t } if key == DOWN && t == timeout => {}
         other => return Err(format!("reads, never waits: {other:?}").into()),
     }
+    assert!(
+        fences.is_empty(),
+        "reads, never waits: a fence was asked after the wait failed: {fences:?}"
+    );
     assert!(!queued, "reads, never waits: the key was read");
     assert!(
         took >= timeout && took < timeout * 5,
@@ -313,7 +357,7 @@ fn low21_r_201_a_key_read_without_a_return_to_the_input_wait_is_not_waiting() ->
 
 /// LOW21-R-104. A program that reads the key and writes part of a frame (visible text, no `SHOW_CURSOR`), and on
 /// SIGWINCH again only part of one, has drawn no complete frame: the step ends with `NoFrame` when its timeout is out,
-/// never "changed" on that half frame.
+/// never "changed" on that half frame; `NoFrame` carries the whole screen, both its rows (LOW21-R-501).
 #[test]
 fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
     let world = World::new()?;
@@ -337,9 +381,9 @@ fn low21_r_104_a_half_frame_after_the_read_is_a_frame_timeout() -> R {
             timeout: t,
             screen,
         } if key == DOWN && t == timeout => {
-            assert!(
-                screen.contains("partial"),
-                "the half frame was written: {screen}"
+            assert_eq!(
+                screen, "ready\npartial",
+                "the whole screen of the half frame"
             );
         }
         other => return Err(format!("half frame: {other:?}").into()),
@@ -680,19 +724,22 @@ fn low21_r_301_a_marker_straddling_from_counts_and_a_frame_ending_at_from_does_n
 }
 
 /// DC-LOW21-MUT, the step's `check` (DC-T06S4-HOLD): a step ends with the check's own error where the check refuses,
-/// and never answers past it. Refused before the key, the key is never typed (the program never writes `KEYREAD`);
+/// and never answers past it. The check refuses with EIO (an `io::Error`), and the step's error is that `io::Error`,
+/// its errno 5 (LOW21-R-501: never a rendering of it), the check called no more after it. Refused before the key, the
+/// key is never typed (the program never writes `KEYREAD`, nothing queued) and no fence is asked (LOW21-R-500);
 /// refused at the first look for a frame of a program that never draws, the error is the check's, at once, never
 /// `NoFrame`; refused only once the fence frame is in the output (the second call waits for it), that frame is no
 /// answer.
 #[test]
 fn low21_mut_a_refused_check_ends_the_step_where_it_is_refused() -> R {
     use std::cell::Cell;
+    use std::rc::Rc;
     let world = World::new()?;
-    let refuse_from = |first: u32, wait_for_frame: bool| {
+    let refuse_from = |first: u32, wait_for_frame: bool, calls: Rc<Cell<u32>>| {
         move |pty: &pty::Pty| -> Box<dyn Fn() -> R> {
             let len = pty.len_probe();
             let before = pty.output().len();
-            let calls = Cell::new(0u32);
+            let calls = calls.clone();
             Box::new(move || {
                 calls.set(calls.get() + 1);
                 if wait_for_frame && calls.get() == 2 {
@@ -706,12 +753,32 @@ fn low21_mut_a_refused_check_ends_the_step_where_it_is_refused() -> R {
                     }
                 }
                 if calls.get() >= first {
-                    return Err(format!("check refused at call {}", calls.get()).into());
+                    return Err(std::io::Error::from_raw_os_error(5).into());
                 }
                 Ok(())
             })
         }
     };
+    // The step's error is the check's EIO, typed, from call `first`, the check not called after it.
+    let refused = |case: &str, step: R<(String, bool)>, calls: &Cell<u32>, first: u32| -> R {
+        match step {
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    == Some(5)
+                    && calls.get() == first =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "{case}: {:?} after {} calls of the check",
+                other.map_err(|e| format!("{e:?}")),
+                calls.get()
+            )
+            .into()),
+        }
+    };
+    let calls = Rc::new(Cell::new(0));
     let before_key = scroll_case_with(
         &world,
         &scroll_script(&[
@@ -722,44 +789,33 @@ fn low21_mut_a_refused_check_ends_the_step_where_it_is_refused() -> R {
         ]),
         Duration::from_secs(1),
         None,
-        &refuse_from(1, false),
+        &refuse_from(1, false, calls.clone()),
     )?;
-    match before_key.step {
-        Err(e) if e.to_string() == "check refused at call 1" => {}
-        other => {
-            return Err(format!(
-                "refused before the key: {:?}",
-                other.map_err(|e| e.to_string())
-            )
-            .into());
-        }
-    }
+    refused("refused before the key", before_key.step, &calls, 1)?;
     assert!(
-        !String::from_utf8_lossy(&before_key.output).contains("KEYREAD"),
-        "refused before the key: the key was typed and read"
+        !String::from_utf8_lossy(&before_key.output).contains("KEYREAD") && !before_key.queued,
+        "refused before the key: the key was typed"
     );
+    assert!(
+        before_key.fences.is_empty(),
+        "refused before the key: a fence was asked: {:?}",
+        before_key.fences
+    );
+    let calls = Rc::new(Cell::new(0));
     let no_frame = scroll_case_with(
         &world,
         &scroll_script(&["read_key()", "idle()"]),
         Duration::from_secs(1),
         None,
-        &refuse_from(2, false),
+        &refuse_from(2, false, calls.clone()),
     )?;
-    match no_frame.step {
-        Err(e) if e.to_string() == "check refused at call 2" => {}
-        other => {
-            return Err(format!(
-                "refused at the first look: {:?}",
-                other.map_err(|e| e.to_string())
-            )
-            .into());
-        }
-    }
+    refused("refused at the first look", no_frame.step, &calls, 2)?;
     assert!(
         no_frame.took < Duration::from_secs(1),
         "refused at the first look: {:?}",
         no_frame.took
     );
+    let calls = Rc::new(Cell::new(0));
     let over_frame = scroll_case_with(
         &world,
         &scroll_script(&[
@@ -770,21 +826,15 @@ fn low21_mut_a_refused_check_ends_the_step_where_it_is_refused() -> R {
         ]),
         Duration::from_secs(5),
         None,
-        &refuse_from(3, true),
+        &refuse_from(3, true, calls.clone()),
     )?;
-    match over_frame.step {
-        Err(e) if e.to_string() == "check refused at call 3" => Ok(()),
-        other => Err(format!(
-            "refused over the frame: {:?}",
-            other.map_err(|e| e.to_string())
-        )
-        .into()),
-    }
+    refused("refused over the frame", over_frame.step, &calls, 3)
 }
 
 /// DC-LOW21-MUT, F1 step 1: the key is proven read only once it was seen queued. A program whose terminal is in
 /// canonical mode (not raw) never shows the key queued (the line discipline holds it as an unfinished line), so the
-/// step fails at step 1, never answering from the redraw of a program that never saw the key.
+/// step fails at step 1, never answering from the redraw of a program that never saw the key: the error gives the
+/// count queued, the count wanted and the timeout (LOW21-R-501), and no fence is asked (LOW21-R-500).
 #[test]
 fn low21_mut_a_key_never_seen_queued_is_no_answer() -> R {
     let world = World::new()?;
@@ -797,8 +847,13 @@ while True:
     poller.poll()
 ";
     let case = scroll_case_with(&world, script, Duration::from_secs(1), None, &no_check)?;
+    assert!(
+        case.fences.is_empty(),
+        "a key never seen queued: a fence was asked: {:?}",
+        case.fences
+    );
     match case.step {
-        Err(e) if e.to_string().contains("bytes queued, not 3") => Ok(()),
+        Err(e) if e.to_string() == "0 bytes queued, not 3, after 1s" => Ok(()),
         other => Err(format!(
             "a key never seen queued: {:?}",
             other.map_err(|e| e.to_string())
@@ -863,7 +918,7 @@ fn low21_mut_the_answer_ends_at_the_last_byte_of_its_frame() -> R {
 }
 
 /// DC-LOW21-MUT, F1 step 2's identity: a program that reads the key and ends (reaped at once by a thread of this test)
-/// is named as ended after the read, never `NotWaiting`.
+/// is named as ended after the read, never `NotWaiting`; no fence is asked (LOW21-R-500).
 #[test]
 fn low21_mut_a_program_that_ends_after_the_read_is_named_ended_not_waiting() -> R {
     let world = World::new()?;
@@ -877,6 +932,7 @@ fn low21_mut_a_program_that_ends_after_the_read_is_named_ended_not_waiting() -> 
         let mut child = child;
         child.0.wait()
     });
+    let watched = pty::watch_fences();
     let step = pty::scroll_step_checked(
         &mut pty,
         10,
@@ -886,7 +942,10 @@ fn low21_mut_a_program_that_ends_after_the_read_is_named_ended_not_waiting() -> 
         Duration::from_secs(2),
         &|| Ok(()),
     );
+    let fences = watched.asked();
+    drop(watched);
     let status = reaper.join().map_err(|_| "the reaper panicked")??;
+    assert!(fences.is_empty(), "a fence was asked: {fences:?}");
     assert!(
         status.success(),
         "the program read the key and ended: {status}"
@@ -909,8 +968,8 @@ fn low21_mut_a_program_that_ends_after_the_read_is_named_ended_not_waiting() -> 
 /// DC-LOW21-MUT, F1 step 2's foreground re-check: once the key is read, the terminal's foreground program must still
 /// be the one that read it (pid and start time). A program that reads the key, lets the terminal go (TIOCNOTTY, its
 /// SIGHUP ignored) and waits for input again while another session leader this test started takes the terminal
-/// (TIOCSCTTY) is no answer. The two are started in the same clock tick (tried again until they are), so their start
-/// times are equal and only the pid tells them apart.
+/// (TIOCSCTTY) is no answer, and no fence is asked (LOW21-R-500). The two are started in the same clock tick (tried
+/// again until they are), so their start times are equal and only the pid tells them apart.
 #[test]
 fn low21_mut_another_program_in_the_foreground_after_the_read_is_an_error() -> R {
     use std::process::{Command, Stdio};
@@ -970,6 +1029,7 @@ time.sleep(30)
         let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| {
             s.contains("ready")
         })?;
+        let watched = pty::watch_fences();
         let step = pty::scroll_step_checked(
             &mut pty,
             10,
@@ -979,12 +1039,15 @@ time.sleep(30)
             Duration::from_secs(5),
             &|| Ok(()),
         );
+        let fences = watched.asked();
+        drop(watched);
         let took_over = taken.exists();
         program.0.kill()?;
         program.0.wait()?;
         other.0.kill()?;
         other.0.wait()?;
         assert!(took_over, "the second program took the terminal");
+        assert!(fences.is_empty(), "a fence was asked: {fences:?}");
         return match step {
             Err(e) if e.to_string().contains("changed after it read the key") => Ok(()),
             other => Err(format!(
@@ -998,8 +1061,8 @@ time.sleep(30)
 }
 
 /// DC-LOW21-MUT, `pty::foreground_child`: a program in the terminal's foreground that this test did not start itself
-/// (`setsid --fork` started it; its parent is gone) is never stopped, typed to or signalled: the step fails at once and
-/// the program never reads the key.
+/// (`setsid --fork` started it; its parent is gone) is never stopped, typed to or signalled: the step fails at once,
+/// the program never reads the key and no fence is asked (LOW21-R-500).
 #[test]
 fn low21_mut_a_foreground_program_this_test_did_not_start_is_never_signalled() -> R {
     use std::process::{Command, Stdio};
@@ -1025,6 +1088,7 @@ fn low21_mut_a_foreground_program_this_test_did_not_start_is_never_signalled() -
     });
     let program = pty.foreground()?;
     let start = hoh_agents::identity::start_id(program)?;
+    let watched = pty::watch_fences();
     let step = prev.as_ref().map_err(|e| e.to_string()).map(|prev| {
         pty::scroll_step_checked(
             &mut pty,
@@ -1037,6 +1101,8 @@ fn low21_mut_a_foreground_program_this_test_did_not_start_is_never_signalled() -
         )
         .map_err(|e| e.to_string())
     });
+    let fences = watched.asked();
+    drop(watched);
     std::thread::sleep(Duration::from_millis(300));
     let read = String::from_utf8_lossy(&pty.output()).contains("KEYREAD");
     if let Some(start) = &start {
@@ -1044,6 +1110,7 @@ fn low21_mut_a_foreground_program_this_test_did_not_start_is_never_signalled() -
     }
     assert!(forked.success(), "setsid --fork: {forked}");
     assert!(!read, "the program this test did not start read the key");
+    assert!(fences.is_empty(), "a fence was asked: {fences:?}");
     match step? {
         Err(e) if e.contains("is not a session leader this test started") => Ok(()),
         other => Err(format!("a foreground program this test did not start: {other:?}").into()),
@@ -1177,8 +1244,9 @@ fn noting_script(log: &str, then: &[&str]) -> String {
 }
 
 /// What the [`noting`] program `pid` (started at `start`, a child of this test) noted in `log` up to the SIGIO this sends
-/// it once a step is over: a SIGWINCH sent before that SIGIO is noted before it (the kernel delivers the lower-numbered
-/// of two pending signals first and Python runs pending handlers in signal-number order: SIGWINCH 28, SIGIO 29).
+/// it once a step is over. Corroboration only (LOW21-R-508): a SIGWINCH sent before that SIGIO is not always noted
+/// before it (a handler runs between the bytecodes of another: `io` was seen noted before `winch`), so a test counts the
+/// fences at their call (`pty::watch_fences`, `pty::fail_fences`) and reads this log beside that count.
 fn noted_after_sigio(world: &World, log: &str, pid: u32, start: &str) -> R<String> {
     if !hoh_agents::identity::signal_if_same(pid, start, rustix::process::Signal::IO)? {
         return Err("the program ended before its SIGIO".into());
@@ -1237,8 +1305,8 @@ fn low21_r_400_a_marker_one_byte_off_before_the_real_frame_never_ends_it() -> R 
 /// LOW21-R-401 (C2). The drain's failure is the step's answer, unchanged: the terminal's reader paused for 3 s after
 /// `holdold` (a frame the program writes once it read the key, its `SHOW_CURSOR` held back), the drain of a step with a
 /// 1 s timeout gives up and the step returns that `NotDrained` carrying its 1 s, once the 1 s is out and before the
-/// pause is; no fence follows (the program notes no SIGWINCH before the SIGIO sent after the step) and no frame is an
-/// answer.
+/// pause is; no fence follows (LOW21-R-508: none asked at its call, `pty::watch_fences`; and the program notes no
+/// SIGWINCH before the SIGIO sent after the step) and no frame is an answer.
 #[test]
 fn low21_r_401_a_drain_past_its_deadline_is_the_answer_unchanged_and_no_fence_follows() -> R {
     let world = World::new()?;
@@ -1261,15 +1329,22 @@ fn low21_r_401_a_drain_past_its_deadline_is_the_answer_unchanged_and_no_fence_fo
         s.contains("ready")
     })?;
     let pause = pty.pause_after_every(b"holdold", Duration::from_secs(3));
+    let watched = pty::watch_fences();
     let started = Instant::now();
     let step = pty::scroll_step_checked(&mut pty, 10, 60, DOWN, &prev, timeout, &|| Ok(()));
     let took = started.elapsed();
+    let fences = watched.asked();
+    drop(watched);
     let pauses = pause.hits();
     let noted = noted_after_sigio(&world, "signals", pid, &start);
     drop(pause);
     child.0.kill()?;
     child.0.wait()?;
     let noted = noted?;
+    assert!(
+        fences.is_empty(),
+        "a fence was asked after the drain's failure: {fences:?}"
+    );
     assert_eq!(pauses, 1, "the reader paused once, after holdold");
     match &step {
         Err(e) => match e.downcast_ref::<pty::NotDrained>() {
@@ -1387,6 +1462,11 @@ const LOW21_CHILD: &str = "HOH_LOW21_CHILD_TEST";
 /// Run this binary's `#[ignore]` test `name` in a child process of its own; an error unless it ran (it says
 /// `<name>: ran`) and passed.
 fn in_own_process(name: &str) -> R {
+    own_process_output(name).map(drop)
+}
+
+/// [`in_own_process`]: what the child said (its stdout, then its stderr) once it ran and passed.
+fn own_process_output(name: &str) -> R<String> {
     let out = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -1407,7 +1487,7 @@ fn in_own_process(name: &str) -> R {
         && said.contains("test result: ok. 1 passed")
         && said.contains(&format!("{name}: ran"))
     {
-        Ok(())
+        Ok(said)
     } else {
         Err(format!("{name} in a process of its own ({}):\n{said}", out.status).into())
     }
@@ -1439,7 +1519,8 @@ fn low21_r_403_a_fence_short_of_descriptors_fails_by_its_call_never_by_pid_alone
 /// it holds no descriptor of its own: another thread then lowers the soft descriptor limit to just above the highest
 /// open one, opens `/dev/null` until EMFILE, closes one and makes `go` (with that one, closed again). Every step before
 /// the fence opens one file at a time; the fence's call needs a second, so it fails with EMFILE: the step's answer is
-/// `SignalFailed` (SIGWINCH, the pid, errno 24), its check run only before the key, no SIGWINCH noted by the program.
+/// `SignalFailed` (SIGWINCH, the pid, errno 24), its check run only before the key, the fence's call made once (counted
+/// at the call, `pty::watch_fences`; LOW21-R-508) and no SIGWINCH noted by the program.
 #[test]
 #[ignore = "run in a process of its own by low21_r_403_a_fence_short_of_descriptors_fails_by_its_call_never_by_pid_alone"]
 fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
@@ -1525,6 +1606,7 @@ fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
         .map_err(|e| e.to_string())
     });
     let looks = std::cell::Cell::new(0u32);
+    let watched = pty::watch_fences();
     let step = pty::scroll_step_checked(
         &mut pty,
         10,
@@ -1537,6 +1619,8 @@ fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
             Ok(())
         },
     );
+    let fences = watched.asked();
+    drop(watched);
     let filled = filler
         .join()
         .map_err(|_| "the filler panicked")?
@@ -1565,6 +1649,11 @@ fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
         .and_then(|cause| cause.downcast_ref::<std::io::Error>())
         .and_then(std::io::Error::raw_os_error);
     assert_eq!(cause, Some(24), "the fence's call failed with EMFILE");
+    assert_eq!(
+        fences,
+        [(program, start.clone(), rustix::process::Signal::WINCH)],
+        "the fence's call was made once"
+    );
     assert_eq!(looks.get(), 1, "the check ran before the key only");
     assert!(
         !noted.lines().any(|line| line == "winch"),
@@ -1576,7 +1665,7 @@ fn child_low21_r_403_a_fence_short_of_descriptors() -> R {
 /// LOW21-R-404 (C4, inventory FC-02). The terminal's foreground program must lead its session, not only be this test's
 /// child: a session leader this test started clones a sibling with CLONE_PARENT (whose parent is then this test too), the
 /// sibling makes a process group of its own in that session and the leader gives it the terminal. A step fails at once
-/// naming it as not a session leader this test started; nothing is typed.
+/// naming it as not a session leader this test started; nothing is typed and no fence is asked (LOW21-R-500).
 #[test]
 fn low21_r_404_a_foreground_group_that_does_not_lead_its_session_is_never_typed_to() -> R {
     let world = World::new()?;
@@ -1618,6 +1707,7 @@ time.sleep(30)
         sibling: u32,
         foreground: u32,
     }
+    let watched = pty::watch_fences();
     let outcome = (|| -> R<Seen> {
         let sibling = sibling.ok_or("the sibling's pid was shown")?;
         let prev = shown.as_ref().map_err(|e| e.to_string())?.clone();
@@ -1639,6 +1729,8 @@ time.sleep(30)
             foreground,
         })
     })();
+    let fences = watched.asked();
+    drop(watched);
     let queued = pty.wait_for_queued(0, Duration::from_millis(200));
     let mut premise = Vec::new();
     if let (Some(pid), Some(start)) = (sibling, &sibling_start) {
@@ -1670,6 +1762,7 @@ time.sleep(30)
     );
     assert_eq!(foreground, sibling, "the sibling has the terminal");
     queued.map_err(|e| format!("something was typed: {e}"))?;
+    assert!(fences.is_empty(), "a fence was asked: {fences:?}");
     assert!(took < Duration::from_secs(1), "the step took {took:?}");
     match step {
         Err(e)
@@ -1775,7 +1868,8 @@ fn low21_r_405_input_wait_reads_at_most_every_2_ms() -> R {
 
 /// LOW21-R-407 (C4, inventory SW-02). Step 1 waits to see the program stopped (state `T`) before it types: a foreground
 /// program whose `/proc/<pid>/stat` cannot be read as text (its command name holds a byte that is not UTF-8) ends the
-/// step there with that read's error (InvalidData); the key is never typed and never read.
+/// step there with that read's error (InvalidData); the key is never typed and never read, and no fence is asked
+/// (LOW21-R-500).
 #[test]
 fn low21_r_407_a_program_whose_state_cannot_be_read_is_never_typed_to() -> R {
     let world = World::new()?;
@@ -1807,13 +1901,19 @@ fn low21_r_407_a_program_whose_state_cannot_be_read_is_never_typed_to() -> R {
         !String::from_utf8_lossy(&case.output).contains("KEYREAD"),
         "the key was read"
     );
+    assert!(
+        case.fences.is_empty(),
+        "a fence was asked: {:?}",
+        case.fences
+    );
     Ok(())
 }
 
 /// LOW21-R-407 (C4, inventory SW-05). A program that ends while step 1 holds it stopped is named so, never `NotRead`: a
 /// byte typed before the step keeps the queue one longer than the key; once the key is queued behind it (4 bytes, the
 /// program stopped), a thread of this test kills its child by pid and start time, reaps it and reads that one byte, so
-/// the step sees its key queued, resumes a program that is gone and says it ended while stopped.
+/// the step sees its key queued, resumes a program that is gone and says it ended while stopped; no fence is asked
+/// (LOW21-R-500).
 #[test]
 fn low21_r_407_a_program_that_ends_while_stopped_is_named_so_never_not_read() -> R {
     use std::io::Read as _;
@@ -1858,6 +1958,7 @@ fn low21_r_407_a_program_that_ends_while_stopped_is_named_so_never_not_read() ->
         })()
         .map_err(|e| e.to_string())
     });
+    let watched = pty::watch_fences();
     let step = pty::scroll_step_checked(
         &mut pty,
         10,
@@ -1867,8 +1968,11 @@ fn low21_r_407_a_program_that_ends_while_stopped_is_named_so_never_not_read() ->
         Duration::from_secs(5),
         &|| Ok(()),
     );
+    let fences = watched.asked();
+    drop(watched);
     let status = worker.join().map_err(|_| "the worker panicked")??;
     assert_eq!(status.signal(), Some(9), "the program was killed");
+    assert!(fences.is_empty(), "a fence was asked: {fences:?}");
     match step {
         Err(e)
             if e.downcast_ref::<pty::ScrollStepError>().is_none()
@@ -1948,6 +2052,434 @@ fn low21_r_412_the_wchan_fallback_never_takes_a_sleep_elsewhere() -> R {
         seen.is_err() && took >= Duration::from_secs(1),
         "an orphan asleep: {seen:?} after {took:?}"
     );
+    Ok(())
+}
+
+/// LOW21-R-501 (C2). `NotRead` gives how many bytes of the key are still queued, not the key's length: a program that
+/// reads one byte of the three-byte key (then writes `ONE` and sleeps) leaves two, and the step's `NotRead` says 2, with
+/// the key and the timeout; no fence is asked (LOW21-R-500).
+#[test]
+fn low21_r_501_a_key_read_in_part_is_not_read_with_the_bytes_left() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_secs(1);
+    let case = scroll_case(
+        &world,
+        &[
+            "queued()",
+            r"assert os.read(0, 1) == b'\x1b'",
+            "os.write(1, b'ONE')",
+            "time.sleep(30)",
+        ],
+        timeout,
+    )?;
+    assert!(
+        pty::find(&case.output, b"ONE", 0).is_some(),
+        "the program read one byte of the key"
+    );
+    assert!(
+        case.fences.is_empty(),
+        "read in part: a fence was asked: {:?}",
+        case.fences
+    );
+    match scroll_error("read in part", case.step)? {
+        pty::ScrollStepError::NotRead {
+            key,
+            queued: 2,
+            timeout: t,
+        } if key == DOWN && t == timeout => Ok(()),
+        other => Err(format!("read in part: {other:?}").into()),
+    }
+}
+
+/// LOW21-R-502 (C1, C2). A SIGSTOP or SIGCONT call of step 1 that fails is the step's answer, a `SignalFailed` naming
+/// that signal and the program's pid with the call's errno as its cause (`source`), each told apart by its signal and by
+/// what was done before it: run in a process of its own
+/// ([`child_low21_r_502_a_stop_or_cont_call_short_of_descriptors`]), with one descriptor left (the call opens a pidfd
+/// and reads the stat file: two) the SIGSTOP call fails with EMFILE before anything is typed, and the SIGCONT call fails
+/// with EMFILE once the key is typed and queued, the program left stopped; no fence is asked after either. An error while
+/// the program is stopped (the key not seen queued) comes before a SIGCONT call that fails too: the step's answer is that
+/// error, the program left stopped.
+#[test]
+fn low21_r_502_a_stop_or_cont_call_that_fails_is_signal_failed_with_its_errno() -> R {
+    in_own_process("child_low21_r_502_a_stop_or_cont_call_short_of_descriptors")
+}
+
+/// Lower this process's soft descriptor limit to just above its highest open descriptor, open `/dev/null` until EMFILE
+/// and close `free` of them again: the descriptors held (closed when dropped). The caller restores the limit.
+fn fill_descriptors(free: usize) -> R<Vec<rustix::fd::OwnedFd>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let highest = std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u64>().ok())
+        .max()
+        .ok_or("no open descriptor")?;
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(highest + 16),
+            maximum: getrlimit(Resource::Nofile).maximum,
+        },
+    )?;
+    let mut held = Vec::new();
+    loop {
+        match rustix::fs::open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => held.push(fd),
+            Err(rustix::io::Errno::MFILE) => break,
+            Err(e) => return Err(e.into()),
+        }
+        if held.len() > 4096 {
+            return Err("the descriptor table did not fill".into());
+        }
+    }
+    held.truncate(held.len().saturating_sub(free));
+    Ok(held)
+}
+
+/// What is wrong with `step` as the failed call of `signal` to `pid` with EMFILE: a `SignalFailed` naming them, errno 24
+/// its cause.
+fn failed_with_emfile(case: &str, step: &R<(String, bool)>, signal: &str, pid: u32) -> R {
+    let e = match step {
+        Err(e) => e,
+        Ok((screen, changed)) => {
+            return Err(format!("{case}: Ok(changed={changed}):\n{screen}").into());
+        }
+    };
+    let failed = e
+        .downcast_ref::<pty::SignalFailed>()
+        .ok_or_else(|| format!("{case}: not SignalFailed: {e:?}"))?;
+    assert_eq!(
+        (failed.signal, failed.pid),
+        (signal, pid),
+        "{case}: the signal and the pid"
+    );
+    let cause = e
+        .source()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error);
+    assert_eq!(cause, Some(24), "{case}: the failed call's errno");
+    Ok(())
+}
+
+/// [`low21_r_502_a_stop_or_cont_call_that_fails_is_signal_failed_with_its_errno`] in its own process. SIGSTOP: the
+/// step's check (its first call, before step 1) fills the descriptor table up to one free; `foreground_child` reads the
+/// stat file with that one, the SIGSTOP call needs two and fails: nothing typed, the program never stopped. SIGCONT: a
+/// byte typed before the step keeps the queue one longer than the key; once the key is queued behind it (4 bytes, the
+/// program stopped) a thread of this test fills the table up to one free and reads that byte, so the step sees its key
+/// queued and its SIGCONT call fails: the key stays queued and the program stopped ([`stopped_short_of_descriptors`]);
+/// that byte not read, the step's wait for its key queued times out and the SIGCONT call fails too: the answer is the
+/// queue's error. The check runs once in each, and no fence is asked.
+#[test]
+#[ignore = "run in a process of its own by low21_r_502_a_stop_or_cont_call_that_fails_is_signal_failed_with_its_errno"]
+fn child_low21_r_502_a_stop_or_cont_call_short_of_descriptors() -> R {
+    use rustix::process::{Resource, Signal, getrlimit, setrlimit};
+    use std::cell::{Cell, RefCell};
+    const NAME: &str = "child_low21_r_502_a_stop_or_cont_call_short_of_descriptors";
+    if !own_process_of(NAME) {
+        return Ok(());
+    }
+    eprintln!("{NAME}: ran");
+    let world = World::new()?;
+    let limit = getrlimit(Resource::Nofile);
+    // SIGSTOP.
+    let mut pty = pty::Pty::new(10, 60)?;
+    let script = scroll_script(&[
+        "on_winch(draw)",
+        "read_key()",
+        "os.write(1, b'KEYREAD')",
+        "idle()",
+    ]);
+    let mut child =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+    let program = child.0.id();
+    let start = hoh_agents::identity::start_id(program)?.ok_or("the program is running")?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| s == "ready")?;
+    let held = RefCell::new(Vec::new());
+    let looks = Cell::new(0u32);
+    let watched = pty::watch_fences();
+    let step = pty::scroll_step_checked(
+        &mut pty,
+        10,
+        60,
+        DOWN,
+        &prev,
+        Duration::from_secs(2),
+        &|| {
+            looks.set(looks.get() + 1);
+            *held.borrow_mut() = fill_descriptors(1)?;
+            Ok(())
+        },
+    );
+    let fences = watched.asked();
+    drop(watched);
+    drop(held);
+    setrlimit(Resource::Nofile, limit)?;
+    let state = pty::proc_state(program)?;
+    let queued = pty.wait_for_queued(0, Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
+    let read = String::from_utf8_lossy(&pty.output()).contains("KEYREAD");
+    hoh_agents::identity::signal_if_same(program, &start, Signal::KILL)?;
+    child.0.wait()?;
+    failed_with_emfile("SIGSTOP", &step, "SIGSTOP", program)?;
+    assert_eq!(looks.get(), 1, "SIGSTOP: the check ran before the key only");
+    assert!(fences.is_empty(), "SIGSTOP: a fence was asked: {fences:?}");
+    assert_ne!(state, Some('T'), "SIGSTOP: the program was stopped");
+    queued.map_err(|e| format!("SIGSTOP: something was typed: {e}"))?;
+    assert!(!read, "SIGSTOP: the key was read");
+    // SIGCONT, then SIGCONT failing too after an error while the program is stopped.
+    for read_byte in [true, false] {
+        let case = if read_byte {
+            "SIGCONT"
+        } else {
+            "the queue's error before a failed SIGCONT"
+        };
+        let held = stopped_short_of_descriptors(&world, read_byte, Duration::from_secs(2));
+        setrlimit(Resource::Nofile, limit)?;
+        let held = held?;
+        if read_byte {
+            failed_with_emfile(case, &held.step, "SIGCONT", held.program)?;
+            assert_eq!(held.queued, 3, "{case}: the key stays queued");
+        } else {
+            match &held.step {
+                Err(e) if e.to_string() == "4 bytes queued, not 3, after 2s" => {}
+                other => {
+                    return Err(format!(
+                        "{case}: {:?}",
+                        other.as_ref().map_err(|e| format!("{e:?}"))
+                    )
+                    .into());
+                }
+            }
+            assert_eq!(held.queued, 4, "{case}: the byte and the key stay queued");
+        }
+        assert_eq!(held.looks, 1, "{case}: the check ran before the key only");
+        assert!(
+            held.fences.is_empty(),
+            "{case}: a fence was asked: {:?}",
+            held.fences
+        );
+        assert_eq!(
+            held.state,
+            Some('T'),
+            "{case}: the program was left stopped"
+        );
+    }
+    Ok(())
+}
+
+/// What one [`stopped_short_of_descriptors`] saw.
+struct StoppedShort {
+    step: R<(String, bool)>,
+    program: u32,
+    /// The program's state once the step was over.
+    state: Option<char>,
+    /// Bytes in the terminal's input queue once the step was over.
+    queued: u64,
+    looks: u32,
+    fences: pty::FenceAsked,
+}
+
+/// A step (key Down, `timeout`) against a program that never reads, with a byte `x` typed before it, so the queue holds
+/// one byte more than the key: once the key is queued behind it (4 bytes, the program stopped) a thread of this test
+/// fills the descriptor table up to one free ([`fill_descriptors`]) and, with `read_byte`, reads the `x` (the step then
+/// sees its key queued and its SIGCONT call fails); without, the step's wait for 3 bytes queued times out and its SIGCONT
+/// call fails too. The program is SIGKILLed and reaped once the step is over. The caller restores the descriptor limit.
+fn stopped_short_of_descriptors(
+    world: &World,
+    read_byte: bool,
+    timeout: Duration,
+) -> R<StoppedShort> {
+    use std::io::Read as _;
+    let mut pty = pty::Pty::new(10, 60)?;
+    let mut slave = pty.raw_slave()?;
+    let mut child = world.spawn_pty(
+        &pty,
+        OsStr::new("/usr/bin/python3"),
+        &["-c", &scroll_script(&["time.sleep(30)"])],
+        true,
+    )?;
+    let program = child.0.id();
+    let start = hoh_agents::identity::start_id(program)?.ok_or("the program is running")?;
+    let prev = pty::screen_until(&pty, 10, 60, Duration::from_secs(10), |s| s == "ready")?;
+    pty.send(b"x")?;
+    pty.wait_for_queued(1, Duration::from_secs(5))?;
+    let filler = std::thread::spawn(move || {
+        (move || -> R<(Vec<rustix::fd::OwnedFd>, std::fs::File)> {
+            let end = Instant::now() + Duration::from_secs(10);
+            while rustix::io::ioctl_fionread(&slave)? != 4 || pty::proc_state(program)? != Some('T')
+            {
+                if Instant::now() > end {
+                    return Err("the key was not queued behind the byte within 10 s".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let held = fill_descriptors(1)?;
+            if read_byte {
+                let mut byte = [0u8];
+                slave.read_exact(&mut byte)?;
+                if byte != *b"x" {
+                    return Err(format!("read {byte:?}, not the byte typed before the step").into());
+                }
+            }
+            Ok((held, slave))
+        })()
+        .map_err(|e| e.to_string())
+    });
+    let looks = std::cell::Cell::new(0u32);
+    let watched = pty::watch_fences();
+    let step = pty::scroll_step_checked(&mut pty, 10, 60, DOWN, &prev, timeout, &|| {
+        looks.set(looks.get() + 1);
+        Ok(())
+    });
+    let fences = watched.asked();
+    drop(watched);
+    let filled = filler.join().map_err(|_| "the filler panicked")?;
+    let (held, slave) = filled?;
+    drop(held);
+    let queued = rustix::io::ioctl_fionread(&slave)?;
+    let state = pty::proc_state(program)?;
+    hoh_agents::identity::signal_if_same(program, &start, rustix::process::Signal::KILL)?;
+    child.0.wait()?;
+    Ok(StoppedShort {
+        step,
+        program,
+        state,
+        queued,
+        looks: looks.get(),
+        fences,
+    })
+}
+
+/// LOW21-R-505 (C1, C2). A terminal of zero rows or zero columns has no screen: a step whose `rows` or `cols` is 0
+/// answers with the snapshot's error "a terminal has at least one row and one column" (not a `ScrollStepError`), after
+/// the key was read and its one fence asked, where a frame came (in place of its screen) and where none did (in place of
+/// `NoFrame`). A terminal that was hung up (its master closed) fails the step at once with "the terminal was hung up",
+/// its check run once and no fence asked.
+#[test]
+fn low21_r_505_zero_rows_or_columns_and_a_hung_up_terminal_end_the_step_with_their_errors() -> R {
+    let world = World::new()?;
+    let frame: &[&str] = &[
+        "on_winch(draw)",
+        "read_key()",
+        r"state = b'ready\r\nnext'",
+        "idle()",
+    ];
+    let none: &[&str] = &["read_key()", "idle()"];
+    for size in [(0, 60), (10, 0)] {
+        for (case, then) in [("a frame", frame), ("no frame", none)] {
+            let run = scroll_case_sized(
+                &world,
+                &scroll_script(then),
+                Duration::from_millis(500),
+                None,
+                &no_check,
+                size,
+            )?;
+            let case = format!("{size:?}, {case}");
+            match &run.step {
+                Err(e)
+                    if e.downcast_ref::<pty::ScrollStepError>().is_none()
+                        && e.to_string() == "a terminal has at least one row and one column" => {}
+                other => {
+                    return Err(format!(
+                        "{case}: {:?}",
+                        other.as_ref().map_err(|e| format!("{e:?}"))
+                    )
+                    .into());
+                }
+            }
+            assert!(!run.queued, "{case}: the key was read");
+            assert_eq!(run.fences.len(), 1, "{case}: one fence: {:?}", run.fences);
+        }
+    }
+    let mut pty = pty::Pty::new(10, 60)?;
+    pty.hang_up()?;
+    let looks = std::cell::Cell::new(0u32);
+    let watched = pty::watch_fences();
+    let step =
+        pty::scroll_step_checked(&mut pty, 10, 60, DOWN, "", Duration::from_secs(1), &|| {
+            looks.set(looks.get() + 1);
+            Ok(())
+        });
+    let fences = watched.asked();
+    drop(watched);
+    assert_eq!(looks.get(), 1, "hung up: the check ran once");
+    assert!(fences.is_empty(), "hung up: a fence was asked: {fences:?}");
+    match step {
+        Err(e)
+            if e.downcast_ref::<pty::ScrollStepError>().is_none()
+                && e.to_string() == "the terminal was hung up" =>
+        {
+            Ok(())
+        }
+        other => Err(format!("hung up: {:?}", other.map_err(|e| format!("{e:?}"))).into()),
+    }
+}
+
+/// LOW21-R-506 (C3). `pty::in_input_wait`'s two text matches, through `pty::input_wait_by` with each answer given: the
+/// system call (the first field of `/proc/<pid>/syscall`) is taken only as exactly the number of poll or ppoll, never one
+/// byte off at its first or at its last byte, never that number with a digit appended or its last digit cut; the wchan
+/// (the system call refused) only when it holds `poll`, as `poll` and with a legal suffix
+/// (`poll_schedule_timeout.constprop.0`), never one byte off at its first or its last byte, never cut short (`pol`).
+#[test]
+fn low21_r_506_input_wait_matches_the_poll_numbers_and_the_wchan_by_their_bytes() -> R {
+    #[cfg(target_arch = "x86_64")]
+    const POLL_CALLS: &[&str] = &["7", "271"];
+    #[cfg(target_arch = "aarch64")]
+    const POLL_CALLS: &[&str] = &["73"];
+    let by = |syscall: Option<&str>, wchan: &str| {
+        pty::input_wait_by(4242, Duration::from_millis(12), &mut |path| {
+            if path.ends_with("/syscall") {
+                syscall
+                    .map(|n| format!("{n} 0x0 0x0\n"))
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(wchan.to_owned())
+            }
+        })
+    };
+    let not_seen = "pid 4242 was not seen waiting for input within 12ms";
+    // `text` with its byte at `at` replaced by the next digit.
+    let digit_off = |text: &str, at: usize| -> String {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes[at] = if bytes[at] == b'9' {
+            b'0'
+        } else {
+            bytes[at] + 1
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut wrong = Vec::new();
+    for call in POLL_CALLS {
+        if let Err(e) = by(Some(call), "") {
+            wrong.push(format!("system call {call}: not taken: {e}"));
+        }
+        let mut near = vec![
+            digit_off(call, 0),
+            digit_off(call, call.len() - 1),
+            format!("{call}0"),
+        ];
+        if call.len() > 1 {
+            near.push(call[..call.len() - 1].to_owned());
+        }
+        for n in near.iter().filter(|n| !POLL_CALLS.contains(&n.as_str())) {
+            match by(Some(n), "") {
+                Err(e) if e.to_string() == not_seen => {}
+                other => wrong.push(format!("system call {n} (near {call}): {other:?}")),
+            }
+        }
+    }
+    for wchan in ["poll", "poll_schedule_timeout.constprop.0"] {
+        if let Err(e) = by(None, wchan) {
+            wrong.push(format!("wchan {wchan}: not taken: {e}"));
+        }
+    }
+    for wchan in ["xoll", "polx", "pol"] {
+        match by(None, wchan) {
+            Err(e) if e.to_string() == not_seen => {}
+            other => wrong.push(format!("wchan {wchan}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -3176,26 +3708,49 @@ fn death_watch(pid: u32, bound: Duration) -> R<std::thread::JoinHandle<Option<In
     }))
 }
 
-/// What is wrong with when the watched `stubborn` hosts ended ([`death_watch`]), counted from `started` (just before the
-/// stop): each in [`STOP_POLICY`] .. [`STOP_POLICY`] + [`KILL_TOLERANCE`].
+/// What is wrong with when the stop path signalled each watched `stubborn` host (`pid`) and when it ended
+/// ([`death_watch`]), each counted from the instant its own SIGTERM was sent (`sent`, [`world::record_stop_signals`]:
+/// the send boundary, not the stop's entry; LOW21-R-504): one SIGTERM each, its first SIGKILL sent and its end both in
+/// [`STOP_POLICY`] .. [`STOP_POLICY`] + [`KILL_TOLERANCE`] after that SIGTERM.
 fn killed_on_time(
-    watches: Vec<(&str, std::thread::JoinHandle<Option<Instant>>)>,
-    started: Instant,
+    watches: Vec<(&str, u32, std::thread::JoinHandle<Option<Instant>>)>,
+    sent: &[world::SentSignal],
 ) -> R<Vec<String>> {
+    use rustix::process::Signal;
     let mut wrong = Vec::new();
-    for (name, watch) in watches {
-        match watch.join().map_err(|_| "a death watch panicked")? {
-            Some(at) => {
-                let after = at - started;
-                if after < STOP_POLICY || after > STOP_POLICY + KILL_TOLERANCE {
-                    wrong.push(format!(
-                        "{name} ended {after:?} after the stop began, not in {STOP_POLICY:?} + {KILL_TOLERANCE:?}"
-                    ));
-                }
-            }
-            None => wrong.push(format!("{name} never ended")),
+    let mut within = |name: &str, what: &str, after: Duration| {
+        if after < STOP_POLICY || after > STOP_POLICY + KILL_TOLERANCE {
+            wrong.push(format!(
+                "{name}: {what} {after:?} after its SIGTERM was sent, not in {STOP_POLICY:?} + {KILL_TOLERANCE:?}"
+            ));
+        }
+    };
+    let mut missing = Vec::new();
+    for (name, pid, watch) in watches {
+        let ended = watch.join().map_err(|_| "a death watch panicked")?;
+        let terms: Vec<Instant> = sent
+            .iter()
+            .filter(|s| s.0 == pid && s.2 == Signal::TERM)
+            .map(|s| s.3)
+            .collect();
+        let &[term] = &terms[..] else {
+            missing.push(format!("{name}: {} SIGTERMs sent, not one", terms.len()));
+            continue;
+        };
+        match sent.iter().find(|s| s.0 == pid && s.2 == Signal::KILL) {
+            Some(kill) => within(
+                name,
+                "its SIGKILL was sent",
+                kill.3.saturating_duration_since(term),
+            ),
+            None => missing.push(format!("{name}: no SIGKILL sent")),
+        }
+        match ended {
+            Some(at) => within(name, "it ended", at.saturating_duration_since(term)),
+            None => missing.push(format!("{name} never ended")),
         }
     }
+    wrong.extend(missing);
     Ok(wrong)
 }
 
@@ -3225,7 +3780,8 @@ fn ends(
 /// most 10 s, then SIGKILLs every process of the world left. Under a directory whose name is not UTF-8 (as in
 /// LOW21-R-200): a host that ends on SIGTERM (`yes`), one that ends 0.3 s after it with its own status 0, and TWO that
 /// ignore it (LOW21-R-411: each SIGKILLed no earlier than the 10 s policy deadline and no later than the deadline plus
-/// [`KILL_TOLERANCE`]), all with the exact bytes of `hoh __host <canonical project>`, and two processes working in the
+/// [`KILL_TOLERANCE`], counted from its own SIGTERM as sent: LOW21-R-504, [`killed_on_time`]), all with the exact bytes
+/// of `hoh __host <canonical project>`, and two processes working in the
 /// project (SIGKILLed: four processes for the SIGKILL rounds); the lossy twin host, and a process working in the twin
 /// of the world's directory, are left running. A watchdog SIGKILLs the stubborn hosts at 40 s, so a stop that would
 /// wait forever returns late.
@@ -3270,16 +3826,20 @@ fn low21_mut_world_stop_terms_its_hosts_waits_at_most_ten_seconds_and_kills_the_
     let watches = vec![
         (
             "the first host that ignores SIGTERM",
+            stubborn[0].0,
             death_watch(stubborn[0].0, Duration::from_secs(60))?,
         ),
         (
             "the second host that ignores SIGTERM",
+            stubborn[1].0,
             death_watch(stubborn[1].0, Duration::from_secs(60))?,
         ),
     ];
-    let started = Instant::now();
+    let recorded = world::record_stop_signals();
     let took = timed_stop(|| bytes.world.stop(), stubborn, Duration::from_secs(40))?;
-    let mut wrong = killed_on_time(watches, started)?;
+    let sent = recorded.sent();
+    drop(recorded);
+    let mut wrong = killed_on_time(watches, &sent)?;
     wrong.extend(ends(
         &mut children,
         &[
@@ -3321,10 +3881,13 @@ fn one_byte_off(line: &[u8], at: isize) -> Vec<u8> {
 /// command lines are one byte off (LOW21-R-409, C3: argv[0]'s first byte, the project path's last byte) or the exact
 /// bytes followed by another argument, are never listed and are left running. Then with TWO hosts that ignore SIGTERM
 /// (LOW21-R-411: each SIGKILLed no earlier than the 10 s policy deadline and no later than the deadline plus
-/// [`KILL_TOLERANCE`]; a watchdog SIGKILLs them at 40 s, so a guard that would wait forever returns late), and four
-/// hosts with the exact bytes whose command line, read again, is one byte off (its first, its last), the exact bytes
-/// followed by another argument, or the lossy rendering of the project (given by the guard's `recheck`): those four
-/// are never claimed, never signalled.
+/// [`KILL_TOLERANCE`], counted from its own SIGTERM as sent: LOW21-R-504, [`killed_on_time`]; a watchdog SIGKILLs them
+/// at 40 s, so a guard that would wait forever returns late), and four hosts with the exact bytes whose command line,
+/// read again, is one byte off (its first, its last), the exact bytes followed by another argument, or the lossy
+/// rendering of the project (given by the guard's `recheck`): those four are never claimed, never signalled. A read
+/// again that fails (LOW21-R-503, `PermissionDenied` from `recheck`) is no claim either: a host whose command line
+/// cannot be read again is never signalled; one that ignores SIGTERM and whose command line can be read again for its
+/// SIGTERM but not for its SIGKILL gets the SIGTERM only and is left running.
 #[test]
 fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores_it() -> R {
     use std::os::unix::ffi::OsStrExt as _;
@@ -3400,6 +3963,15 @@ fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores
     lossy_line.push(0);
     let mut extra = wanted.clone();
     extra.extend_from_slice(b"extra\0");
+    /// What the guard's `recheck` answers for a host of this test (others: its command line read).
+    enum Again {
+        /// These bytes.
+        Bytes(Vec<u8>),
+        /// `PermissionDenied`, every time.
+        Unreadable,
+        /// These bytes at the first read (the SIGTERM's claim), `PermissionDenied` after it.
+        FirstOnly(Vec<u8>),
+    }
     let mut answers = std::collections::HashMap::new();
     for answer in [
         one_byte_off(&wanted, 0),
@@ -3408,30 +3980,71 @@ fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores
         lossy_line,
     ] {
         let host = yes_host(&bytes.canonical, outside)?;
-        answers.insert(host.id(), answer);
+        answers.insert(host.id(), Again::Bytes(answer));
         children.0.push(host);
     }
     children.0.push(yes_host(&bytes.lossy, outside)?);
+    let unreadable = yes_host(&bytes.canonical, outside)?;
+    let unreadable_pid = unreadable.id();
+    answers.insert(unreadable_pid, Again::Unreadable);
+    children.0.push(unreadable);
+    let late = python_host(
+        &mut children,
+        &bytes.canonical,
+        &outside.join("stubborn3"),
+        STUBBORN,
+    )?;
+    answers.insert(late, Again::FirstOnly(wanted.clone()));
     let watches = vec![
         (
             "the first host that ignores SIGTERM",
+            stubborn[0].0,
             death_watch(stubborn[0].0, Duration::from_secs(60))?,
         ),
         (
             "the second host that ignores SIGTERM",
+            stubborn[1].0,
             death_watch(stubborn[1].0, Duration::from_secs(60))?,
         ),
     ];
+    let reads = std::cell::RefCell::new(std::collections::HashMap::<u32, u32>::new());
     let recheck: Box<dyn Fn(u32) -> std::io::Result<Vec<u8>>> = Box::new(move |pid| {
-        answers
-            .get(&pid)
-            .cloned()
-            .map_or_else(|| std::fs::read(format!("/proc/{pid}/cmdline")), Ok)
+        let read = {
+            let mut reads = reads.borrow_mut();
+            let n = reads.entry(pid).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        match answers.get(&pid) {
+            None => std::fs::read(format!("/proc/{pid}/cmdline")),
+            Some(Again::Bytes(answer)) => Ok(answer.clone()),
+            Some(Again::Unreadable) => Err(denied()),
+            Some(Again::FirstOnly(answer)) if read == 1 => Ok(answer.clone()),
+            Some(Again::FirstOnly(_)) => Err(denied()),
+        }
     });
     let guard = HostStopGuard::with_recheck(wanted.clone(), recheck);
-    let started = Instant::now();
+    let recorded = world::record_stop_signals();
     let took = timed_stop(|| drop(guard), stubborn, Duration::from_secs(40))?;
-    wrong.extend(killed_on_time(watches, started)?);
+    let sent = recorded.sent();
+    drop(recorded);
+    wrong.extend(killed_on_time(watches, &sent)?);
+    let signals_to = |pid: u32| -> Vec<rustix::process::Signal> {
+        sent.iter().filter(|s| s.0 == pid).map(|s| s.2).collect()
+    };
+    if !signals_to(unreadable_pid).is_empty() {
+        wrong.push(format!(
+            "a host whose command line cannot be read again was signalled: {:?}",
+            signals_to(unreadable_pid)
+        ));
+    }
+    if signals_to(late) != [rustix::process::Signal::TERM] {
+        wrong.push(format!(
+            "a host whose command line cannot be read again for its SIGKILL: {:?}, not SIGTERM only",
+            signals_to(late)
+        ));
+    }
     wrong.extend(ends(
         &mut children,
         &[
@@ -3444,6 +4057,11 @@ fn low21_mut_attach_106s_stop_guard_terms_the_exact_hosts_and_kills_what_ignores
             ("a host read again with an argument more", None),
             ("a host read again as the lossy project", None),
             ("the lossy twin host", None),
+            ("a host whose command line cannot be read again", None),
+            (
+                "a host ignoring SIGTERM whose command line cannot be read again for its SIGKILL",
+                None,
+            ),
         ],
         Duration::from_secs(5),
     )?);
@@ -3687,6 +4305,78 @@ fn child_low21_r_406_world_processes_skip_this_process_working_in_the_world() ->
         !listed.contains(&std::process::id()),
         "World::processes listed this process: {listed:?}"
     );
+    Ok(())
+}
+
+/// LOW21-R-507 (C1, C2). `World::stop` whose first listing fails (the world's project cannot be resolved: renamed away)
+/// reports it on stderr as one line naming the world's directory, the stage ("its hosts") and the cause, and stops
+/// there: no signal sent, no wait, no SIGKILL round (a process working in the world's directory is left running). Run in
+/// a process of its own ([`child_low21_r_507_world_stop_reports_a_first_listing_that_fails`]), whose stderr this reads.
+#[test]
+fn low21_r_507_world_stop_reports_a_first_listing_that_fails_and_stops_there() -> R {
+    let said =
+        own_process_output("child_low21_r_507_world_stop_reports_a_first_listing_that_fails")?;
+    let field = |key: &str| said.lines().find_map(|line| line.strip_prefix(key));
+    let root = field("low21-r507 root=").ok_or("the child named its world")?;
+    let cause = field("low21-r507 cause=").ok_or("the child named the cause")?;
+    let reports: Vec<&str> = said
+        .lines()
+        .filter(|line| line.starts_with("World::stop "))
+        .collect();
+    assert_eq!(
+        reports,
+        [format!(
+            "World::stop {root}: listing its hosts failed, stopping nothing more: {cause}"
+        )],
+        "the stop's report:\n{said}"
+    );
+    assert!(
+        cause.starts_with(&format!(
+            "the world's project {root}/p has no canonical path: "
+        )),
+        "the cause names the project: {cause}"
+    );
+    Ok(())
+}
+
+/// [`low21_r_507_world_stop_reports_a_first_listing_that_fails_and_stops_there`] in its own process: a process works in
+/// the world's directory, the project is renamed away, `World::stop` runs with its signals recorded
+/// ([`world::record_stop_signals`]), the project is put back; it says the world's directory and the error
+/// `World::hosts` gave meanwhile.
+#[test]
+#[ignore = "run in a process of its own by low21_r_507_world_stop_reports_a_first_listing_that_fails_and_stops_there"]
+fn child_low21_r_507_world_stop_reports_a_first_listing_that_fails() -> R {
+    const NAME: &str = "child_low21_r_507_world_stop_reports_a_first_listing_that_fails";
+    if !own_process_of(NAME) {
+        return Ok(());
+    }
+    eprintln!("{NAME}: ran");
+    let world = World::new()?;
+    let mut worker = OwnChildren(vec![
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(world.root())
+            .stdin(std::process::Stdio::null())
+            .spawn()?,
+    ]);
+    let moved = world.root().join("moved");
+    std::fs::rename(world.project(), &moved)?;
+    let cause = world.hosts().err().map(|e| e.to_string());
+    let recorded = world::record_stop_signals();
+    let started = Instant::now();
+    world.stop();
+    let took = started.elapsed();
+    let sent = recorded.sent();
+    drop(recorded);
+    let running = worker.0[0].try_wait()?.is_none();
+    std::fs::rename(&moved, world.project())?;
+    let cause = cause.ok_or("World::hosts of the moved project is an error")?;
+    eprintln!("low21-r507 root={}", world.root().display());
+    eprintln!("low21-r507 cause={cause}");
+    assert!(sent.is_empty(), "World::stop sent {sent:?}");
+    assert!(took < Duration::from_secs(1), "World::stop took {took:?}");
+    assert!(running, "the process working in the world was stopped");
+    drop(worker);
     Ok(())
 }
 
