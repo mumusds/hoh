@@ -148,21 +148,23 @@ class T10S2BR6PrimitiveInvariants(unittest.TestCase):
 
 
 def journal():
-    """A replay journal of one connection: a Content-Length page (40 bytes, its head 60), a HEAD (exempt: no body),
+    """A replay journal of one connection: a Content-Length page (40 bytes in one body line, its head 60), a HEAD
+    (exempt: no body),
     a chunked stream left open at the relay's end (its 70 wire bytes unfinished), 5 stray host bytes; the client's
     three request heads (30 + 31 + 29 bytes) and 7 bytes of a request line not finished."""
     return [
         {'seq': 0, 'kind': 'begin'}, {'seq': 1, 'kind': 'accept'},
         {'seq': 2, 'kind': 'request', 'of': 1}, {'seq': 3, 'kind': 'request_head', 'of': 2, 'length': 30},
         {'seq': 4, 'kind': 'response', 'of': 2, 'framing': 'length', 'declared_len': 40},
-        {'seq': 5, 'kind': 'body_end', 'of': 4, 'wire_bytes': 100, 'decoded_bytes': 40},
-        {'seq': 6, 'kind': 'request', 'of': 1}, {'seq': 7, 'kind': 'request_head', 'of': 6, 'length': 31},
-        {'seq': 8, 'kind': 'response', 'of': 6, 'framing': 'none', 'declared_len': None},
-        {'seq': 9, 'kind': 'body_end', 'of': 8, 'wire_bytes': 45, 'decoded_bytes': 0},
-        {'seq': 10, 'kind': 'request', 'of': 1}, {'seq': 11, 'kind': 'request_head', 'of': 10, 'length': 29},
-        {'seq': 12, 'kind': 'response', 'of': 10, 'framing': 'chunked', 'declared_len': None},
-        {'seq': 13, 'kind': 'stray', 'of': 1, 'side': 'host', 'bytes': 5},
-        {'seq': 14, 'kind': 'relay_end', 'of': 1, 'client_read': 97, 'host_written': 97, 'host_read': 220,
+        {'seq': 5, 'kind': 'body', 'of': 4, 'offset': 40},
+        {'seq': 6, 'kind': 'body_end', 'of': 4, 'wire_bytes': 100, 'decoded_bytes': 40},
+        {'seq': 7, 'kind': 'request', 'of': 1}, {'seq': 8, 'kind': 'request_head', 'of': 7, 'length': 31},
+        {'seq': 9, 'kind': 'response', 'of': 7, 'framing': 'none', 'declared_len': None},
+        {'seq': 10, 'kind': 'body_end', 'of': 9, 'wire_bytes': 45, 'decoded_bytes': 0},
+        {'seq': 11, 'kind': 'request', 'of': 1}, {'seq': 12, 'kind': 'request_head', 'of': 11, 'length': 29},
+        {'seq': 13, 'kind': 'response', 'of': 11, 'framing': 'chunked', 'declared_len': None},
+        {'seq': 14, 'kind': 'stray', 'of': 1, 'side': 'host', 'bytes': 5},
+        {'seq': 15, 'kind': 'relay_end', 'of': 1, 'client_read': 97, 'host_written': 97, 'host_read': 220,
          'client_written': 220, 'unfinished_response': 70, 'unfinished_request': 7},
     ]
 
@@ -184,36 +186,49 @@ class T10S2BR6Relations(unittest.TestCase):
     def test_s2b_r6_codex_counterexample_a_body_capped_at_one_byte_breaks_relation_i(self):
         # R-1050: a Length parser that stops after one byte of a Content-Length 40 body still ends the response; its
         # decoded bytes are 1. (ii) alone holds if the wire count was capped the same way; (i) refuses it.
-        bad = edit(journal(), 5, decoded_bytes=1)
+        bad = edit(edit(journal(), 5, offset=1), 6, decoded_bytes=1)
         problems = proxy_checks.relation_problems(bad)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn('B4 i', problems[0])
-        self.assertIn('line 5', problems[0])
+        self.assertIn('line 6', problems[0])
 
     def test_s2b_r6_codex_counterexample_37_of_40_bytes_written_breaks_relation_ii(self):
         # R-1050: the client accepted 37 of the body's 40 bytes, but a parser counting the offered bytes reports the
         # whole body; the Env's own sum of accepted writes (client_written) is 3 short of the wire bytes counted.
-        bad = edit(journal(), 14, client_written=217, host_read=217)
+        bad = edit(journal(), 15, client_written=217, host_read=217)
         problems = proxy_checks.relation_problems(bad)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn('B4 ii', problems[0])
 
     def test_s2b_r6_a_client_read_not_in_request_heads_breaks_relation_iii(self):
-        problems = proxy_checks.relation_problems(edit(journal(), 14, client_read=98))
+        problems = proxy_checks.relation_problems(edit(journal(), 15, client_read=98))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn('B4 iii', problems[0])
 
     def test_s2b_r6_the_exemptions_are_the_bodiless_framings(self):
         # A HEAD, a 204, a 304 (framing none) decode nothing whatever their Content-Length; a chunked or close body
         # has no declared length: (i) does not apply. A length body still open at the end is unfinished, not (i).
-        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 8, declared_len=500)), [])
-        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 12, framing='close')), [])
-        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 12, framing='length', declared_len=1000)),
+        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 9, declared_len=500)), [])
+        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 13, framing='close')), [])
+        self.assertEqual(proxy_checks.relation_problems(edit(journal(), 13, framing='length', declared_len=1000)),
                          [])
+
+    def test_s2b_r6_fix1_r1200_relation_iv_the_last_body_offset_is_the_decoded_bytes(self):
+        # R-1200 (Codex's probe2.jsonl, ended_extra_body): a body line of 300000 after the response's real 40 bytes,
+        # its body_end still decoded_bytes 40: (iv) an ended response's last body offset is its decoded bytes. The
+        # other relations hold (no wire byte moved), so (iv) alone names it.
+        lines = journal()
+        bad = lines[:6] + [{'seq': 99, 'kind': 'body', 'of': 4, 'offset': 300000}] + lines[6:]
+        problems = proxy_checks.relation_problems(bad)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn('B4 iv', problems[0])
+        none = [x for x in lines if x['kind'] != 'body']
+        self.assertIn('B4 iv', ' '.join(proxy_checks.relation_problems(none)))
+        self.assertEqual(proxy_checks.relation_problems(lines), [])
 
     def test_s2b_r6_missing_facts_are_named(self):
         bad = copy.deepcopy(journal())
-        del bad[5]['wire_bytes']
+        del bad[6]['wire_bytes']
         problems = proxy_checks.relation_problems(bad)
         self.assertTrue(any('facts are missing' in p for p in problems), problems)
         self.assertEqual(proxy_checks.relation_problems([None]), ['a journal line is not an object'])
