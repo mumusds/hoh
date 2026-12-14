@@ -572,6 +572,20 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Uniq {
+    Unique,
+    Duplicate,
+    TooComplex,
+}
+
+#[cfg(test)]
+pub(crate) fn unique_keys(_line: &[u8]) -> Uniq {
+    // Red interface: the baseline driver accepts serde_json::Value's last key.
+    Uniq::Unique
+}
+
 /// Recheck the exact kind and routing after JSON validation; a reduced identifier must never be used for correlation.
 fn valid_item(line: &[u8], kind: &str) -> bool {
     fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {

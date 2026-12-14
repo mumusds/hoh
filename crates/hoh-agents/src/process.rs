@@ -282,6 +282,16 @@ pub struct StreamReport {
     pub error: Option<String>,
     /// First receive offset where public frames were dropped because the public queue closed (DC-M4T09a).
     pub public_gap: Option<u64>,
+    /// Candidate handoffs accepted, refused or timed out (BR-4).
+    pub reread_granted: u64,
+    pub reread_refused: u64,
+    pub reread_timeouts: u64,
+    /// New command starts that did not fit the reader table (R-402).
+    pub reread_starts_refused: u64,
+    /// Re-read job accounting (BR-6.9). Zero until the job runs.
+    pub reread_jobs: u64,
+    pub reread_peak: usize,
+    pub reread_unnamed_bytes: u64,
 }
 
 /// The last event of a process.
@@ -309,9 +319,30 @@ pub enum Event {
     Exit(Box<ExitReport>),
 }
 
+/// The App Server driver's answer for one proposed completion (BR-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    Eligible {
+        seq: u64,
+        id: String,
+        start_seq: u64,
+    },
+    Refused {
+        seq: u64,
+        why: &'static str,
+    },
+}
+
+/// A receive offset when normalising, with a one-use reply channel only for a candidate.
+#[derive(Debug, Default)]
+pub struct Routing {
+    pub seq: Option<u64>,
+    pub ask: Option<tokio::sync::oneshot::Sender<Grant>>,
+}
+
 /// An event as the stdout reader hands it on (DC-S2BP-ONE-VERDICT): with a frame, its public stream normaliser's
 /// verdict on it when the frame is a codex App Server agentMessage completion the normaliser judges.
-pub type Judged = (Event, Option<crate::public_stream::hold::Verdict>);
+pub type Judged = (Event, Option<crate::public_stream::hold::Verdict>, Routing);
 
 /// Requests escalation from any task.
 #[derive(Debug, Clone)]
@@ -585,7 +616,7 @@ impl Process {
 
     /// The next frame, then the exit report; `None` after that.
     pub async fn next(&mut self) -> Option<Event> {
-        self.next_judged().await.map(|(event, _)| event)
+        self.next_judged().await.map(|(event, _, _)| event)
     }
 
     /// [`Process::next`] with the verdict of the turn's public stream normaliser on a frame it judges
@@ -596,7 +627,10 @@ impl Process {
         match &mut self.events {
             Events::Supervised(events) => events.recv().await,
             #[cfg(test)]
-            Events::Fake(events) => events.next().await.map(|event| (event, None)),
+            Events::Fake(events) => events
+                .next()
+                .await
+                .map(|event| (event, None, Routing::default())),
         }
     }
 
@@ -842,7 +876,13 @@ async fn supervise(mut s: Supervisor) {
         stderr,
         stderr_tail,
     };
-    let _ = s.events.send((Event::Exit(Box::new(report)), None)).await;
+    send_exit(s.events, report).await;
+}
+
+async fn send_exit(events: mpsc::Sender<Judged>, report: ExitReport) {
+    let _ = events
+        .send((Event::Exit(Box::new(report)), None, Routing::default()))
+        .await;
 }
 
 /// Wait until no process is left in group `pgid` (ESRCH), at most `grace`.
@@ -1076,7 +1116,11 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                     receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
-                if events.send((Event::Frame(frame), verdict)).await.is_err() {
+                if events
+                    .send((Event::Frame(frame), verdict, Routing::default()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1213,6 +1257,9 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
     (report, tail)
 }
 
+#[cfg(test)]
+pub(crate) type JudgedFrame = (Event, Option<crate::public_stream::hold::Verdict>);
+
 /// The stdout reader over `bytes` with the public channel `public` (DC-S2BP-ONE-VERDICT, for unit tests elsewhere in
 /// the crate): every event it hands on with its verdict, in order, and every part `receiver` got, drained as the reader
 /// publishes. Without a receiver the channel's queue is closed from the start (its receiver dropped). The reader, the
@@ -1223,7 +1270,7 @@ pub(crate) async fn read_stdout_for_test(
     bytes: &[u8],
     public: crate::public_stream::Publisher,
     receiver: Option<crate::public_stream::Receiver>,
-) -> (Vec<Judged>, Vec<hoh_core::public_output::PublicPart>) {
+) -> (Vec<JudgedFrame>, Vec<hoh_core::public_output::PublicPart>) {
     use tokio::io::AsyncWriteExt as _;
     let (mut write, read) = tokio::io::duplex(1 << 16);
     let reader = FrameReader::new(
@@ -1242,8 +1289,8 @@ pub(crate) async fn read_stdout_for_test(
     };
     let collect = async move {
         let mut delivered = Vec::new();
-        while let Some(event) = rx.recv().await {
-            delivered.push(event);
+        while let Some((event, verdict, _)) = rx.recv().await {
+            delivered.push((event, verdict));
         }
         delivered
     };
@@ -1753,7 +1800,7 @@ mod tests {
         assert!(count <= 2, "abandon starved for {} drain reads", count - 1);
         assert!(matches!(
             rx.recv().await,
-            Some((Event::Frame(Frame::TooLarge(_)), _))
+            Some((Event::Frame(Frame::TooLarge(_)), _, _))
         ));
         assert_eq!(report.discarded, 2);
         assert_eq!(report.bytes, 4);
@@ -2113,7 +2160,7 @@ mod tests {
                 b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m\",\"delta\":\"line\\npassword tail\"}}\n",
             )
             .await?;
-        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _))));
+        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _, _))));
         stop.send_replace(true);
         let report = task.await?;
         drop(write);
@@ -2204,7 +2251,7 @@ mod tests {
         drop(write);
         let mut seen = 0;
         while let Some(event) = rx.recv().await {
-            if matches!(event, (Event::Frame(_), _)) {
+            if matches!(event, (Event::Frame(_), _, _)) {
                 seen += 1;
             }
         }
@@ -2281,7 +2328,11 @@ mod tests {
         // The consumer is behind: the reader waits forwarding the first frame, which is never abandoned.
         let (events, mut rx) = mpsc::channel(1);
         events
-            .send((Event::Frame(Frame::Line(Vec::new())), None))
+            .send((
+                Event::Frame(Frame::Line(Vec::new())),
+                None,
+                Routing::default(),
+            ))
             .await?;
         let (stop, abandoned) = watch::channel(false);
         let task = tokio::spawn(read_stdout(
@@ -2364,7 +2415,7 @@ mod tests {
                 b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m\",\"delta\":\"line\\npassword tail\"}}\n",
             )
             .await?;
-        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _))));
+        assert!(matches!(rx.recv().await, Some((Event::Frame(_), _, _))));
         stop.send_replace(true);
         let report = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -2459,5 +2510,441 @@ print(json.dumps({'method':'turn/completed','params':{}}), flush=True)\n",
         // The deltas are 150 ms apart, so they never share a 50 ms window: the result cannot depend on it.
         assert_eq!(m2_text, "[redacted]\n");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod toolstream_c2a {
+    //! BR-4. Reader-side self-tests for TEST-011-05 and TEST-027-06. G1-G16 are
+    //! New-interface, paired with the behavioural red here and slice E's E1.
+
+    use super::*;
+    use crate::codex::app_server::{REDUCE, SKIP};
+    use crate::compat::{Agent, SuiteCase, SuiteStatus, Transport, admission::testing};
+    use crate::public_stream::{self, Mode, Publisher, Receiver};
+    use hoh_core::public_output::{PublicKind, PublicPart};
+
+    pub(crate) fn v2() -> (Publisher, Receiver) {
+        let table = crate::compat::public::table().expect("family table");
+        let family = table.family("codex-app-server-v2").expect("v2");
+        let mut cases = testing::core_cases();
+        cases.extend(family.cases.iter().map(|case| SuiteCase {
+            case: crate::compat::public::case_name(Transport::AppServer, &family.id, case),
+            status: SuiteStatus::Pass,
+        }));
+        let probed = testing::probed(Agent::Codex, Transport::AppServer, "codex-cli 0.174.0");
+        public_stream::channel(
+            Mode::CodexAppServer,
+            &testing::admission(Agent::Codex, &probed, cases),
+        )
+    }
+
+    pub(crate) const START: &str = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"X","command":"ls"},"threadId":"T","turnId":"U"}}"#;
+
+    fn completion(id: &str) -> String {
+        // CR-041 requires this exact byte prefix, including the order of the keys.
+        format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"{id}","command":"ls","status":"completed","exitCode":0,"aggregatedOutput":"{}"}},"threadId":"T","turnId":"U"}}}}"#,
+            "x".repeat(FRAME_LIMIT)
+        )
+    }
+
+    fn copied<R: AsyncRead + Unpin>(input: R) -> (FrameReader<Tee<R>>, Arc<FileRawCopy>) {
+        let file = tempfile::NamedTempFile::new().expect("tee file");
+        let handle = open_raw_copy(file.path(), file.as_file()).expect("reader of the tee file");
+        let tee = Tee {
+            inner: input,
+            copy: Some(file.into_file()),
+        };
+        (
+            FrameReader::new(tee, FRAME_LIMIT, READ_CHUNK)
+                .reducing(REDUCE)
+                .skipping(SKIP),
+            Arc::new(handle),
+        )
+    }
+
+    // Red on fb2c6e52, using only the existing reader API. The old reader publishes
+    // native_frame_reduced before delivery. Hold the delivered event until the check.
+    #[tokio::test]
+    async fn test_011_05_candidate_reaches_driver_before_its_public_parts() {
+        let input = format!("{START}\n{}\n", completion("X"));
+        let (reader, copy) = copied(input.as_bytes());
+        let (publisher, mut parts) = v2();
+        let (events, mut driver) = mpsc::channel::<Judged>(2);
+        let (_stop, abandon) = watch::channel(false);
+        let observe = async move {
+            let first = driver.recv().await.expect("start");
+            assert!(matches!(first.0, Event::Frame(Frame::Line(_))));
+            let start = parts.try_recv().expect("start published before delivery");
+            assert_eq!(start.part.kind, PublicKind::ToolStart);
+            let second = driver.recv().await.expect("completion");
+            assert!(matches!(
+                second.0,
+                Event::Frame(Frame::Reduced {
+                    provenance: Some(_),
+                    ..
+                })
+            ));
+            assert!(
+                parts.try_recv().is_none(),
+                "candidate parts preceded the driver answer"
+            );
+            drop(second);
+            while parts.recv().await.is_some() {}
+        };
+        let (report, ()) = tokio::join!(
+            read_stdout(reader, events, abandon, Some(publisher), Some(copy)),
+            observe
+        );
+        assert!(report.eof);
+    }
+
+    enum Script {
+        Answer(Grant),
+        Stall,
+        Abandon,
+        Next,
+    }
+
+    struct Read {
+        seqs: Vec<Option<u64>>,
+        asks: Vec<Option<u64>>,
+        delivered: Vec<Event>,
+        parts: Vec<PublicPart>,
+        report: StreamReport,
+        waited: Duration,
+    }
+
+    fn granted(seq: u64, start_seq: u64, id: &str) -> Grant {
+        Grant::Eligible {
+            seq,
+            id: id.into(),
+            start_seq,
+        }
+    }
+
+    // Run the actual stdout reader. The chained input exposes a new read after the
+    // candidate through the size of the tee file, even if no event has been sent.
+    async fn read_stdout_with_copy_for_test(input: &str, tail: &str, script: Script) -> Read {
+        let (reader, copy) = copied(input.as_bytes().chain(tail.as_bytes()));
+        let (publisher, mut receiver) = v2();
+        let (events, rx) = mpsc::channel(64);
+        let (stop, abandon) = watch::channel(false);
+        let (slot, _) = watch::channel(None);
+        let (leader, _) = mpsc::unbounded_channel();
+        let mut process = Process {
+            pid: 0,
+            stdin: None,
+            events: Events::Supervised(rx),
+            control: Control {
+                slot: Arc::new(slot),
+                leader,
+            },
+        };
+        let read = async {
+            let report = read_stdout(
+                reader,
+                events.clone(),
+                abandon,
+                Some(publisher),
+                Some(copy.clone()),
+            )
+            .await;
+            let mut exit = crate::adapter::replayed_exit();
+            exit.stdout = report.clone();
+            send_exit(events, exit).await;
+            report
+        };
+        let drive = async {
+            let mut seqs = Vec::new();
+            let mut asks = Vec::new();
+            let mut delivered = Vec::new();
+            let mut stalled = None;
+            let start = tokio::time::Instant::now();
+            loop {
+                if matches!(script, Script::Next) {
+                    let Some(event) = process.next().await else {
+                        break;
+                    };
+                    delivered.push(event);
+                    continue;
+                }
+                let Some((event, verdict, routing)) = process.next_judged().await else {
+                    break;
+                };
+                seqs.push(routing.seq);
+                if let Some(ask) = routing.ask {
+                    assert!(matches!(event, Event::Frame(Frame::Reduced { .. })));
+                    assert!(verdict.is_none());
+                    asks.push(routing.seq);
+                    match &script {
+                        Script::Answer(answer) => {
+                            if !tail.is_empty() {
+                                tokio::task::yield_now().await;
+                                assert_eq!(
+                                    copy.len().expect("tee length"),
+                                    input.len() as u64,
+                                    "read beyond candidate before answer"
+                                );
+                            }
+                            ask.send(answer.clone()).expect("reader waiting");
+                        }
+                        Script::Stall => stalled = Some(ask),
+                        Script::Abandon => {
+                            stalled = Some(ask);
+                            stop.send(true).expect("reader watching");
+                        }
+                        Script::Next => unreachable!(),
+                    }
+                }
+                delivered.push(event);
+            }
+            if let Some(ask) = stalled {
+                assert!(ask.send(granted(1, 0, "X")).is_err(), "late grant refused");
+            }
+            (seqs, asks, delivered, start.elapsed())
+        };
+        let drain = async {
+            let mut parts = Vec::new();
+            while let Some(pending) = receiver.recv().await {
+                receiver.loss.settled();
+                parts.push(pending.part);
+            }
+            parts
+        };
+        let (report, (seqs, asks, delivered, waited), parts) =
+            tokio::time::timeout(Duration::from_secs(35), async {
+                tokio::join!(read, drive, drain)
+            })
+            .await
+            .expect("bounded handoff");
+        assert!(matches!(delivered.last(), Some(Event::Exit(exit)) if exit.stdout == report));
+        assert!(report.error.is_none());
+        Read {
+            seqs,
+            asks,
+            delivered,
+            parts,
+            report,
+            waited,
+        }
+    }
+
+    fn today(read: &Read) {
+        assert!(
+            read.parts
+                .iter()
+                .any(|p| p.activity.as_deref() == Some("native_frame_reduced"))
+        );
+        assert!(
+            read.parts
+                .iter()
+                .any(|p| p.activity.as_deref() == Some("unreviewed_native_shape"))
+        );
+        assert!(
+            !read
+                .parts
+                .iter()
+                .any(|p| p.kind == PublicKind::ToolEnd && p.complete)
+        );
+    }
+
+    pub(crate) async fn no_ask(starts: &[&str]) -> Vec<PublicPart> {
+        let input = format!("{}\n{}\n", starts.join("\n"), completion("X"));
+        let got = read_stdout_with_copy_for_test(
+            &input,
+            "",
+            Script::Answer(granted(starts.len() as u64, 0, "X")),
+        )
+        .await;
+        assert!(got.asks.is_empty());
+        assert_eq!(got.report.reread_granted, 0);
+        assert!(matches!(
+            got.delivered[starts.len()],
+            Event::Frame(Frame::Reduced { .. })
+        ));
+        today(&got);
+        got.parts
+    }
+
+    // G6
+    #[tokio::test]
+    async fn test_011_05_a_guard_rejected_start_makes_no_candidate() {
+        let bad = START.replace("\"command\":", "\"unknown\":true,\"command\":");
+        let parts = no_ask(&[&bad]).await;
+        assert!(!parts.iter().any(|p| p.kind == PublicKind::ToolStart));
+        assert!(
+            parts.iter().any(|p| p.received_offset == 0
+                && p.activity.as_deref() == Some("unreviewed_native_shape"))
+        );
+    }
+
+    // G11, reader half.
+    pub(crate) async fn binding_and_invalidation() {
+        let done = completion("X");
+        let input = format!("{START}\n{done}\n{done}\n");
+        for answer in [
+            granted(2, 0, "X"),
+            granted(1, 1, "X"),
+            granted(1, 0, "Y"),
+            granted(1, 0, "X"),
+        ] {
+            let matched = u64::from(answer == granted(1, 0, "X"));
+            let got = read_stdout_with_copy_for_test(&input, "", Script::Answer(answer)).await;
+            assert_eq!(got.asks, [Some(1)], "the second completion has no start");
+            assert_eq!(got.report.reread_granted, matched);
+            assert_eq!(got.report.reread_refused, 1 - matched);
+            today(&got);
+        }
+    }
+
+    // G12, reader half.
+    pub(crate) async fn proposes_without_scope() {
+        for done in [
+            completion("X"),
+            completion("X").replace("\"T\"", "\"other\""),
+        ] {
+            let input = format!("{START}\n{done}\n");
+            let got = read_stdout_with_copy_for_test(
+                &input,
+                "",
+                Script::Answer(Grant::Refused {
+                    seq: 1,
+                    why: "not_this_turn",
+                }),
+            )
+            .await;
+            assert_eq!(got.asks, [Some(1)]);
+            assert_eq!(
+                (got.report.reread_granted, got.report.reread_refused),
+                (0, 1)
+            );
+            today(&got);
+        }
+    }
+
+    // G13
+    #[tokio::test(start_paused = true)]
+    async fn test_011_05_reader_wait_ends_on_timeout_abandon_and_a_dropped_ask() {
+        let input = format!("{START}\n{}\n", completion("X"));
+        let timed = read_stdout_with_copy_for_test(&input, "", Script::Stall).await;
+        assert_eq!(timed.asks, [Some(1)]);
+        assert_eq!(timed.waited, Duration::from_secs(30));
+        assert_eq!(timed.report.reread_timeouts, 1);
+        assert!(timed.report.eof);
+        today(&timed);
+
+        let abandoned = read_stdout_with_copy_for_test(&input, "{}\n", Script::Abandon).await;
+        assert_eq!(abandoned.asks, [Some(1)]);
+        assert_eq!(abandoned.waited, Duration::ZERO);
+        assert_eq!(abandoned.report.reread_timeouts, 0);
+        assert!(!abandoned.report.eof);
+        assert_eq!(abandoned.seqs, [Some(0), Some(1), None]);
+        assert!(
+            abandoned
+                .parts
+                .iter()
+                .any(|p| p.activity.as_deref() == Some("native_stream_unfinished"))
+        );
+        today(&abandoned);
+
+        let dropped = read_stdout_with_copy_for_test(&input, "", Script::Next).await;
+        assert_eq!(dropped.waited, Duration::ZERO);
+        assert_eq!(dropped.report.reread_timeouts, 0);
+        assert_eq!(dropped.report.reread_refused, 1);
+        assert_eq!(dropped.delivered.len(), 3);
+        today(&dropped);
+    }
+
+    // G14
+    #[tokio::test]
+    async fn test_011_05_candidate_frames_keep_receive_order() {
+        let input = format!("{{}}\n{START}\n{}\n", completion("X"));
+        let got =
+            read_stdout_with_copy_for_test(&input, "1\n2\n", Script::Answer(granted(2, 1, "X")))
+                .await;
+        assert_eq!(got.asks, [Some(2)]);
+        assert_eq!(
+            got.seqs,
+            [Some(0), Some(1), Some(2), Some(3), Some(4), None]
+        );
+        assert!(matches!(&got.delivered[..], [
+            Event::Frame(Frame::Line(a)), Event::Frame(Frame::Line(b)),
+            Event::Frame(Frame::Reduced { .. }), Event::Frame(Frame::Line(c)),
+            Event::Frame(Frame::Line(d)), Event::Exit(_)
+        ] if a == b"{}" && b == START.as_bytes() && c == b"1" && d == b"2"));
+        assert_eq!(got.report.reread_granted, 1);
+        assert_eq!(got.report.bytes, input.len() as u64 + 4);
+        today(&got);
+
+        // A second truncated member, or a marker supplied in the input in place
+        // of the watched string, must never cause the reader to ask (BR-1).
+        let two = completion("X").replace(
+            r#""command":"ls""#,
+            &format!(r#""command":"{}""#, "y".repeat(5000)),
+        );
+        let fake = completion("X")
+            .replace(r#""aggregatedOutput":"#, r#""aggregatedOutput":{"truncated":true,"prefix":"x","original_bytes":1048576,"sha256":"0"},"cwd":"#);
+        for done in [two, fake] {
+            let input = format!("{START}\n{done}\n");
+            let got =
+                read_stdout_with_copy_for_test(&input, "", Script::Answer(granted(1, 0, "X")))
+                    .await;
+            assert!(matches!(
+                got.delivered[1],
+                Event::Frame(Frame::Reduced { .. })
+            ));
+            assert!(got.asks.is_empty());
+            today(&got);
+        }
+    }
+
+    // G15 (R-402)
+    #[tokio::test]
+    async fn test_011_05_a_full_reader_table_refuses_only_the_new_start() {
+        let mut input = String::new();
+        for n in 0..64 {
+            input.push_str(
+                &START
+                    .replace('X', &format!("foreign{n}"))
+                    .replace("\"U\"", "\"other\""),
+            );
+            input.push('\n');
+        }
+        input.push_str(&format!(
+            "{START}\n{}\n{}\n",
+            completion("X"),
+            completion("foreign0")
+        ));
+        let got = read_stdout_with_copy_for_test(
+            &input,
+            "",
+            Script::Answer(Grant::Refused {
+                seq: 66,
+                why: "not_this_turn",
+            }),
+        )
+        .await;
+        assert_eq!(got.report.reread_starts_refused, 1);
+        assert_eq!(got.report.reread_granted, 0);
+        assert_eq!(
+            got.asks,
+            [Some(66)],
+            "only the retained first id was proposed"
+        );
+        today(&got);
+    }
+
+    // G16 (R-402, R-503)
+    #[tokio::test]
+    async fn test_011_05_another_turns_end_preserves_the_reader_start() {
+        let other = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"other","status":"completed"}}}"#;
+        let input = format!("{START}\n{other}\n{}\n", completion("X"));
+        let got =
+            read_stdout_with_copy_for_test(&input, "", Script::Answer(granted(2, 0, "X"))).await;
+        assert_eq!(got.asks, [Some(2)]);
+        assert_eq!(got.report.reread_granted, 1);
+        today(&got);
     }
 }
