@@ -894,13 +894,12 @@ fn consistent_with(read: &[u8], complete: &[u8], own: &[u8]) -> bool {
     complete.starts_with(read) || is_exec_tear(read, complete, own)
 }
 
-/// The argv judged for one polled process (DC-T10S1-EXECTEAR amendment 1, D2').
+/// The argv judged for one polled process (DC-T10S1-EXECTEAR amendment 2, D2'').
 ///
 /// Empty reads are ignored everywhere.
-/// (a) `fallback` (`T`, trace2's start argv of that pid) present: every non-empty read must be consistent
-/// with `T` under D1 (`consistent_with(r, T, own)`); otherwise `None`. Selects the longest non-empty read
-/// that is a byte-prefix of `T`, or `T` when no non-empty read is a byte-prefix of `T` (all reads are exec
-/// tears of `T`, or there are no non-empty reads).
+/// (a) `fallback` (`T`, trace2's start argv of that pid, matched by the sid's `-P<pid hex>`) present:
+/// every non-empty read must be consistent with `T` under D1 (`consistent_with(r, T, own)`); otherwise
+/// `None`. When every non-empty read is consistent with `T`, or there is no non-empty read, selects `T`.
 /// (b) `fallback` absent: candidates are the distinct non-empty reads that are not byte-prefixes of `own`.
 /// Selects the unique candidate `A` with which every non-empty read is consistent under D1; no such
 /// candidate, or more than one, -> `None`.
@@ -924,14 +923,7 @@ fn selected_argv(reads: &[Value], fallback: Option<Value>, own: &[u8]) -> Option
         {
             return None;
         }
-        return match non_empty
-            .iter()
-            .filter(|(_, bytes)| t.starts_with(bytes))
-            .max_by_key(|(_, bytes)| bytes.len())
-        {
-            Some(&(idx, _)) => Some(reads[idx].clone()),
-            None => Some(fb),
-        };
+        return Some(fb);
     }
 
     if non_empty.is_empty() {
@@ -1252,10 +1244,11 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
         records.as_array().map_or(&[][..], Vec::as_slice),
     );
     // Each process the watcher saw in the window, with the argv `selected_argv` judged (DC-T10S1-EXECTEAR
-    // amendment 1, D1/D2'/D3): empty reads ignored; with trace2 start `T`, every non-empty read must be
-    // consistent with `T` (byte-prefix or exec tear with `host_own`), selecting the longest byte-prefix of `T`
-    // or `T` itself; without `T`, the unique distinct non-empty read not a byte-prefix of `host_own` with
-    // which every non-empty read is consistent, else nothing; and every git the stream names.
+    // amendment 2, D1/D2''/D3): empty reads ignored; with trace2 start `T` of that pid (matched by sid's
+    // `-P<pid hex>`), every non-empty read must be consistent with `T` (byte-prefix or exec tear with
+    // `host_own`), otherwise `None`, and when all are consistent (or none are non-empty), selects `T`;
+    // without `T`, the unique distinct non-empty read not a byte-prefix of `host_own` with which every
+    // non-empty read is consistent, else nothing; and every git the stream names.
     let traced_argv = |pid: &Value| traced_argv_for_pid(&trace2.0, pid);
     // T10S1-R-303 (RM-V12): every pid git's trace2 stream names among its starts.
     let traced_pids: BTreeSet<u64> = trace2
