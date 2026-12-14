@@ -80,6 +80,8 @@ pub(super) struct Transcript {
     high: [usize; 4],
     #[cfg(test)]
     pub(super) reserved_text: usize,
+    #[cfg(test)]
+    pub(super) evictions: Vec<(i64, i64)>,
 }
 
 impl Transcript {
@@ -291,6 +293,11 @@ impl App {
     #[cfg(test)]
     pub(super) fn set_transcript_capacity(&mut self, n: usize) {
         self.transcript.cap = Some(n);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reading_bounds(&self) -> Option<(i64, i64)> {
+        self.reading().map(|v| (v.first, v.last))
     }
 
     #[cfg(test)]
@@ -682,6 +689,10 @@ impl App {
                 }
                 break;
             };
+            #[cfg(test)]
+            self.transcript
+                .evictions
+                .push((event["seq"].as_i64().unwrap(), seq));
             self.evict_transcript_seq(seq);
         }
         let tx = &mut self.transcript;
