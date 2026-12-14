@@ -34,7 +34,6 @@ pub(in crate::tui) struct HistoryRead {
     pub(in crate::tui) limit: usize,
     ordinal: i64,
     gap: bool,
-    window: Option<(i64, i64)>,
 }
 
 /// The first visible event row and its distance to the document tail.
@@ -46,19 +45,19 @@ pub(super) struct Reading {
     row: u64,
     distance: usize,
     scroll: usize,
+    // When the screen cuts a gap, one boundary may be offscreen. Include
+    // it in the directional seek, never in the set of protected rows.
+    top_gap: Option<i64>,
+    bottom_gap: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
 enum Admission {
     Live(Option<Reading>),
-    Advance {
-        older: bool,
-    },
     Page {
         window: Option<Reading>,
         incoming: (i64, i64),
         older: bool,
-        late: bool,
     },
     Unordered,
 }
@@ -128,85 +127,74 @@ impl Transcript {
             .is_some_and(|((_, a), (_, b))| b.ordinal - a.ordinal + 1 > self.entries.len() as i64)
     }
 
-    /// I1: keep every pre-install window entry and every admitted page
-    /// entry. I2: evict before reserving, until count <= cap and total body
-    /// bytes <= 4 MiB. I3: PageUp and PageDown must still reach every
-    /// committed event on their side in bounded steps. Evict the farther
-    /// end by resident row count, crossing gaps and ignoring project seq
-    /// distance. A tie favours eviction opposite the requested direction.
-    /// I1 protects the current reading window and the entire page requested
-    /// for it, but if the viewport moves before the reply, admit only the
-    /// near-edge prefix that fits without evicting entries closer to the
-    /// window than the page
-    /// (t10tx_late_page_preserves_the_new_viewport_and_near_edge).
-    fn victim(&self, admission: Admission) -> Option<i64> {
-        let (&first, _) = self.entries.first_key_value()?;
-        let (&last, _) = self.entries.last_key_value()?;
+    /// I1: neither the current reading window nor the incoming page is a
+    /// victim. I2: evict before admission, keeping count <= cap and body
+    /// bytes <= 4 MiB. I3: repeated PageUp and PageDown reach all committed
+    /// events on their side in bounded steps. Visit each message index once
+    /// at its first slot, including its expansion in its span. A viewport
+    /// inside or straddling gap rows is at that gap in both directions.
+    /// I4: distance is one plus intervening residents to the nearest window
+    /// row, across gaps, excluding the whole incoming page. Evict farthest
+    /// first, ties opposite the arrival. Equal distance can pay only opposite
+    /// or beyond it. For pages (including late replies) and single live rows,
+    /// stop at the first refusal and keep the dropped suffix seekable.
+    fn victims(&self, admission: Admission) -> impl Iterator<Item = i64> + '_ {
         let (window, incoming, older) = match admission {
-            Admission::Unordered => {
-                return self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.touched)
-                    .map(|(s, _)| *s);
-            }
-            Admission::Advance { older } => return Some(if older { last } else { first }),
-            Admission::Live(None) => return Some(first),
-            Admission::Live(Some(v)) => (v, None, false),
+            Admission::Live(window) => (window, None, false),
             Admission::Page {
                 window,
                 incoming,
                 older,
-                late,
-            } => {
-                // A moved reader invalidates an outstanding edge prefetch.
-                // Retain the existing late-reply contract: take its near
-                // prefix only while the opposite end can pay for it.
-                if late {
-                    return if older {
-                        (last > incoming.1.max(window.map_or(i64::MIN, |v| v.last))).then_some(last)
-                    } else {
-                        (first < incoming.0.min(window.map_or(i64::MAX, |v| v.first)))
-                            .then_some(first)
-                    };
-                }
-                let Some(v) = window else {
-                    return if older {
-                        (last > incoming.1).then_some(last)
-                    } else {
-                        (first < incoming.0).then_some(first)
-                    };
-                };
-                (v, Some(incoming), older)
-            }
+            } => (window, Some(incoming), older),
+            Admission::Unordered => (None, None, false),
         };
-        let eligible = |s: &i64| {
-            !(window.first..=window.last).contains(s)
-                && !incoming.is_some_and(|(lo, hi)| (lo..=hi).contains(s))
-        };
+        // Unordered replay has no paging direction and retains its LRU.
+        let mut replay = Vec::new();
+        if matches!(admission, Admission::Unordered) {
+            replay.extend(self.entries.iter().map(|(&s, e)| (e.touched, s)));
+            replay.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        let resident = move |s: &i64| !incoming.is_some_and(|(lo, hi)| (lo..=hi).contains(s));
+        let eligible =
+            move |s: &i64| resident(s) && window.is_none_or(|v| *s < v.first || *s > v.last);
         let mut ends = self.entries.keys().copied().filter(eligible);
-        let left = ends.next()?;
-        let Some(right) = ends.next_back() else {
-            return Some(left);
-        };
-        let l = self.entries.range(..window.first).count();
-        let r = self
-            .entries
-            .range((
-                std::ops::Bound::Excluded(window.last),
-                std::ops::Bound::Unbounded,
-            ))
-            .count();
-        if right < window.first {
-            return Some(left);
+        let (mut l, mut r, mut distance) = (0usize, 0usize, 1usize);
+        if let Some(v) = window {
+            // Only the two extreme eligible entries can be farthest. Taking
+            // one shortens that side by one. It never shortens the path to
+            // the arrival since intervening entries cannot pay.
+            for s in self.entries.keys().copied().filter(resident) {
+                if s < v.first {
+                    l += 1;
+                    distance += usize::from(incoming.is_some_and(|(_, hi)| hi < s));
+                } else if s > v.last {
+                    r += 1;
+                    // A live arrival is beyond every resident on the right.
+                    distance += usize::from(incoming.is_none_or(|(lo, _)| s < lo));
+                }
+            }
         }
-        if left > window.last {
-            return Some(right);
-        }
-        Some(if r > l || (l == r && older) {
-            right
-        } else {
-            left
+        std::iter::from_fn(move || {
+            if matches!(admission, Admission::Unordered) {
+                return replay.pop().map(|(_, s)| s);
+            }
+            if window.is_none() {
+                // Follow mode advances with the stream. There is no fixed
+                // reading window until the user browses.
+                return ends.next();
+            }
+            if l.max(r) < distance {
+                return None;
+            }
+            // A resident between the window and the arrival has distance
+            // strictly below the cutoff, including on the last tie.
+            if r > l || (l == r && older) {
+                r -= 1;
+                ends.next_back()
+            } else {
+                l -= 1;
+                ends.next()
+            }
         })
     }
 }
@@ -474,7 +462,7 @@ impl App {
     pub(super) fn reserve_descriptors(&mut self, incoming: usize) {
         let reserved = self.other_descriptors() + incoming;
         while self.transcript.entries.len() + reserved > MAX_CACHED_DESCRIPTORS {
-            let Some(s) = self.transcript.victim(Admission::Live(None)) else {
+            let Some(s) = self.transcript.entries.keys().next().copied() else {
                 break;
             };
             self.evict_transcript_seq(s);
@@ -507,6 +495,8 @@ impl App {
             row: entry.rows.start,
             distance: 0,
             scroll: 0,
+            top_gap: None,
+            bottom_gap: None,
         };
         let Some(pane) = self.history_layout() else {
             return Some(fallback);
@@ -527,21 +517,34 @@ impl App {
         let mut after = None;
         let mut first = None;
         let mut last = None;
-        let mut previous = None;
-        let mut top = 0;
+        let gaps = self.transcript.gaps();
+        let mut top_gap = None;
+        let mut bottom_gap = None;
+        let mut previous = 0;
         for (i, rows) in view.owners.events() {
             let row = self.messages[i].id;
+            let gap = previous..rows.start;
+            previous = rows.end;
             let Some((_, &(seq, until))) = by_row.range(..=row).next_back() else {
                 continue;
             };
             if row >= until {
                 continue;
             }
-            if previous != Some(row) {
-                previous = Some(row);
-                top = rows.start;
+            if gap.start < end && start < gap.end && gaps.contains_key(&row) {
+                if gap.start <= start {
+                    top_gap = self
+                        .transcript
+                        .entries
+                        .range(..seq)
+                        .next_back()
+                        .map(|(&s, _)| s);
+                }
+                if end <= gap.end {
+                    bottom_gap = Some(seq);
+                }
             }
-            let at = (seq, row, top);
+            let at = (seq, row, rows.start);
             if rows.end <= start {
                 before = Some(at);
             } else if rows.start >= end {
@@ -561,6 +564,8 @@ impl App {
             row,
             distance: pane.doc_len - top,
             scroll: view.from_end + view.question_overflow.min(self.body_scroll),
+            top_gap,
+            bottom_gap,
         })
     }
 
@@ -585,7 +590,18 @@ impl App {
                 .is_some_and(|r| gaps.contains_key(&r.id))
                 && rows.start >= previous
             {
-                let distance = if older && rows.start < end {
+                let distance = if start < rows.start && previous < end {
+                    // If only one island is visible, put the requested
+                    // boundary on screen before an in-flight reply can
+                    // evict it. A gap-only viewport already brackets both.
+                    if older && end <= rows.start && start < previous {
+                        return (current.saturating_sub(rows.start + 1 - end), true);
+                    }
+                    if !older && start >= previous && end > rows.start {
+                        return ((current + start - previous + 1).min(frame.scroll_max), true);
+                    }
+                    Some(0)
+                } else if older && rows.start < end {
                     Some(start.saturating_sub(rows.start))
                 } else if !older && previous > start {
                     Some(previous.saturating_sub(end))
@@ -670,25 +686,34 @@ impl App {
         if total + self.blocks.resident_bytes() > MAX_CACHED_BODY_BYTES {
             self.blocks.yield_bodies();
         }
-        loop {
-            let tx = &self.transcript;
-            let need = tx.bodies + total;
-            if tx.entries.len() < cap
-                && tx.metadata + meta <= METADATA
-                && need + self.blocks.resident_bytes() <= MAX_CACHED_BODY_BYTES
+        // A large row may need several victims. Plan the entire reservation
+        // first so that a refused row never consumes part of the cache.
+        let tx = &self.transcript;
+        let mut cost = tx.bodies + total + self.blocks.resident_bytes();
+        let mut metadata = tx.metadata + meta;
+        let mut plan = Vec::new();
+        if tx.entries.len() >= cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
+            let mut choices = tx.victims(admission);
+            while tx.entries.len() - plan.len() >= cap
+                || cost > MAX_CACHED_BODY_BYTES
+                || metadata > METADATA
             {
-                break;
+                let Some(seq) = choices.next() else {
+                    if matches!(admission, Admission::Page { .. } | Admission::Live(Some(_)))
+                        || cost > MAX_CACHED_BODY_BYTES
+                        || cap == 0
+                    {
+                        self.blocks.set_external(tx.bodies);
+                        return None;
+                    }
+                    break;
+                };
+                cost -= tx.entries[&seq].bodies;
+                metadata -= tx.entries[&seq].metadata;
+                plan.push(seq);
             }
-            let Some(seq) = tx.victim(admission) else {
-                if matches!(admission, Admission::Page { .. } | Admission::Live(Some(_)))
-                    || need > MAX_CACHED_BODY_BYTES
-                    || cap == 0
-                {
-                    self.blocks.set_external(tx.bodies);
-                    return None;
-                }
-                break;
-            };
+        }
+        for seq in plan {
             #[cfg(test)]
             self.transcript
                 .evictions
@@ -927,11 +952,11 @@ impl App {
         true
     }
 
-    /// I1: only window rows and the arriving page need protection. I2:
+    /// I1: neither window rows nor incoming entries are victims. I2:
     /// request at most cap - |window|, bounded by E, then check the 4 MiB
     /// ledger at admission. When all cap entries fit on screen, an explicit
-    /// page gesture advances by one row at the trailing edge before the
-    /// install, making room for one. I3: in either direction take a visible
+    /// page gesture advances one end before the install, making room
+    /// for one without removing the requested gap boundary. I3: in either direction take a visible
     /// gap first, then the nearest gap ahead, then the outer Run boundary.
     /// Repeated PageUp (PageDown) must visit all earlier (later) committed
     /// events in bounded steps. A gesture traverses resident rows or
@@ -949,9 +974,9 @@ impl App {
             let missing = right.1.ordinal - left.1.ordinal - 1;
             let ahead = reading.is_some_and(|v| {
                 if older {
-                    *right.0 <= v.last
+                    *right.0 <= v.last || v.bottom_gap == Some(*right.0)
                 } else {
-                    *left.0 >= v.first
+                    *left.0 >= v.first || v.top_gap == Some(*left.0)
                 }
             });
             if missing > 0 && ahead {
@@ -980,7 +1005,7 @@ impl App {
         if cap == 0 {
             return None;
         }
-        let mut request = HistoryRead {
+        let request = HistoryRead {
             run: run.run_id.clone(),
             h: if older && boundary <= tx.h {
                 tx.h
@@ -992,13 +1017,19 @@ impl App {
             ordinal: e.ordinal,
             older,
             gap: gap.is_some(),
-            window: reading.map(|v| (v.first, v.last)),
         };
-        if protected >= cap
-            && let Some(seq) = tx.victim(Admission::Advance { older })
-        {
-            self.evict_transcript_seq(seq);
-            request.window = self.reading().map(|v| (v.first, v.last));
+        if protected >= cap {
+            // A gap can start at the very first resident or end at the
+            // last. Keep the requested boundary as the scrolling anchor,
+            // even if this means advancing the other end of a full screen.
+            let first = *tx.entries.keys().next()?;
+            let last = *tx.entries.keys().next_back()?;
+            let evict_last = if request.gap && (first == boundary || last == boundary) {
+                first == boundary
+            } else {
+                older
+            };
+            self.evict_transcript_seq(if evict_last { last } else { first });
         }
         Some(request)
     }
@@ -1010,25 +1041,6 @@ impl App {
         };
         let mut reading = self.reading();
         let older = query.older;
-        // PageUp into a visible gap reveals its newest missing rows
-        // first. Keep the row below the gap in place so the following PageUp
-        // cannot jump over the rest of a multi-screen reply.
-        if older
-            && query.gap
-            && let Some(view) = &mut reading
-            && view.first < query.boundary
-            && query.boundary <= view.last
-            && let Some(edge) = self.transcript.entries.get(&query.boundary)
-            && let Some(pane) = self.history_layout()
-            && let Some((i, rows)) = pane
-                .reveal
-                .owners
-                .events()
-                .find(|(i, _)| edge.rows.contains(&self.messages[*i].id))
-        {
-            view.row = self.messages[i].id;
-            view.distance = pane.doc_len - rows.start;
-        }
         if older {
             events.reverse();
         }
@@ -1051,11 +1063,32 @@ impl App {
             return;
         };
         let hi = events.last().and_then(|e| e["seq"].as_i64()).unwrap_or(lo);
+        // A gesture can reverse, or a live tail turn an outer request
+        // into a gap, while E is in flight. For PageUp into a straddled
+        // gap, anchor the row below it so the next gesture cannot jump
+        // across the rest of a multi-screen reply.
+        let toward_older = self.transcript.demand.unwrap_or(older);
+        if toward_older
+            && let Some(view) = &mut reading
+            && view.first < lo
+            && hi < view.last
+            && let Some((_, edge)) = self.transcript.entries.range(hi..).next()
+            && let Some(pane) = self.history_layout()
+            && let Some((i, rows)) = pane
+                .reveal
+                .owners
+                .events()
+                .find(|(i, _)| edge.rows.contains(&self.messages[*i].id))
+        {
+            view.row = self.messages[i].id;
+            view.distance = pane.doc_len - rows.start;
+        }
         let admission = Admission::Page {
             window: reading,
             incoming: (lo, hi),
-            older,
-            late: !query.gap && query.window != reading.map(|v| (v.first, v.last)),
+            // If the reader crossed an outstanding gap, its other end
+            // is now nearest. Inside the window use the gesture direction.
+            older: reading.map_or(older, |v| hi < v.first || (lo <= v.last && older)),
         };
         let complete = self.merge_history(events, admission, first);
         if older && !query.gap {

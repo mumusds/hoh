@@ -442,6 +442,11 @@ impl Model {
         } else {
             missing.extend(start..=self.n);
         }
+        // An already visible expanded body can start below its header.
+        // Every other committed seq must expose its actual rendered marker.
+        for s in &visible {
+            missing.remove(s);
+        }
         for _ in 0..=2 * (self.n as usize + steps + 1) {
             for s in paint(&self.a, self.height) {
                 missing.remove(&s);
@@ -449,11 +454,11 @@ impl Model {
             if missing.is_empty() {
                 return;
             }
-            if self.pending.is_none() {
-                self.step(if older { &Op::Up } else { &Op::Down });
-                for s in paint(&self.a, self.height) {
-                    missing.remove(&s);
-                }
+            // A walk starts with its gesture, even when an earlier request
+            // is still in flight. Only the page worker waits for delivery.
+            self.step(if older { &Op::Up } else { &Op::Down });
+            for s in paint(&self.a, self.height) {
+                missing.remove(&s);
             }
             if self.pending.is_some() {
                 self.step(&Op::Deliver);

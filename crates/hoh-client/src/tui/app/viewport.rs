@@ -240,27 +240,40 @@ impl Owners {
     /// Map event lines back into document coordinates, including wrapped
     /// rows, notices and expansions. Dialogue may straddle the input band.
     pub(super) fn events(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
-        self.bands.iter().flat_map(|(doc, from, slots)| {
-            let mut at = 0;
-            let mut event = None;
-            slots.iter().filter_map(move |slot| {
-                let start = at;
-                at = slot.end;
-                event = match slot.item {
-                    Item::Event(i) => Some(i),
-                    Item::Expanded(_) | Item::Notice => event,
-                    _ => None,
-                };
-                let i = event?;
-                if start >= from + doc.len() || slot.end <= *from {
-                    return None;
-                }
-                Some((
-                    i,
-                    doc.start + start.saturating_sub(*from)
-                        ..doc.start + (slot.end - from).min(doc.len()),
-                ))
+        let mut slots = self
+            .bands
+            .iter()
+            .flat_map(|(doc, from, slots)| {
+                let mut at = 0;
+                let mut event = None;
+                slots.iter().filter_map(move |slot| {
+                    let start = at;
+                    at = slot.end;
+                    event = match slot.item {
+                        Item::Event(i) => Some(i),
+                        Item::Expanded(_) | Item::Notice => event,
+                        _ => None,
+                    };
+                    let i = event?;
+                    if start >= from + doc.len() || slot.end <= *from {
+                        return None;
+                    }
+                    Some((
+                        i,
+                        doc.start + start.saturating_sub(*from)
+                            ..doc.start + (slot.end - from).min(doc.len()),
+                    ))
+                })
             })
+            .peekable();
+        // First slot owns the message. Extend its span over any continuation
+        // so a viewport inside the expanded body still sees its owner.
+        std::iter::from_fn(move || {
+            let (i, mut rows) = slots.next()?;
+            while let Some((_, next)) = slots.next_if(|(j, _)| *j == i) {
+                rows.end = next.end;
+            }
+            Some((i, rows))
         })
     }
 

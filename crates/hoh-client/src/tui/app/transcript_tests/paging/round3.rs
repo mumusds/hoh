@@ -104,7 +104,15 @@ fn t10tx_p7a_moved_window_admits_only_the_near_prefix() -> R {
     assert_eq!(paint(&a, 2), [14, 15]);
     assert!(a.transcript.older);
     position(&mut a, 2, &[9, 10]);
-    assert_eq!(seek(&mut a, true).boundary, 9);
+    let retry = seek(&mut a, true);
+    assert_eq!(retry.boundary, 9);
+    // Grow the window while the retry is in flight. Even the entry at
+    // the far window boundary is now protected.
+    let full = paint(&a, 24);
+    assert_eq!(full, (9..=18).collect::<Vec<_>>());
+    reply_e(&mut a, &retry, 30);
+    assert_eq!(resident(&a), full);
+    assert!(a.transcript.older);
     Ok(())
 }
 
