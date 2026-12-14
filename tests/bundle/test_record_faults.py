@@ -971,7 +971,7 @@ def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
     recording equal to the one after it and to the top-level fields, the help hashes (before, after and help_sha256 of
     the help the recorder names) equal to the committed help files' sha256, help_argv the block's launcher (Pi: its
     shown entry) with the help probe of that file, every case directory (NO_CASE aside) named once by recorded_cases
-    and each case's meta.json that case run by the block's launcher (codex: argv[0]) or the block's node with no
+    and each case's meta.json that case run by the block's launcher (codex, claude: argv[0]) or the block's node with no
     managed install root (Pi: final_entry_environ, argv the shown entry), and Pi's isolation reports (S2B3-R-300/301)."""
     import hashlib
     out=[]
@@ -990,7 +990,7 @@ def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
         main=faults.record.HELP[agent][0]
         if p.get('help_sha256')!=(helps.get(main) or {}).get('sha256_before'):out.append(f'{k}: help_sha256 is not {main}\'s')
         root_path=(p.get('agent_snapshot') or {}).get('path')
-        shown=[f'{root_path}/{p.get("launcher_relpath")}'] if agent=='codex' else PI_SHOWN
+        shown=[f'{root_path}/{p.get("launcher_relpath")}'] if agent in ('codex','claude') else PI_SHOWN
         probe=dict(faults.record.LAUNCHES[agent].helps).get(main)
         if probe is None or p.get('help_argv')!=[*shown,*probe]:out.append(f'{k}: help_argv {p.get("help_argv")}, the recorder runs {[*shown,*(probe or [])]} for {main}')
         listed=p.get('recorded_cases') or [];dirs=sorted(x.name for x in d.iterdir() if x.is_dir() and x.name not in NO_CASE) if d.is_dir() else []
@@ -1001,7 +1001,7 @@ def live_failures(provs:dict[str,dict],root:Path=PROTOCOL)->list[str]:
             if not isinstance(meta,dict):out.append(f'{k}: {case}/meta.json is no object');continue
             argv=meta.get('argv') or [None]
             if meta.get('case')!=case:out.append(f'{k}: {case}/meta.json records the case {meta.get("case")}')
-            if agent=='codex' and argv[0]!=shown[0]:out.append(f'{k}: {case} ran {argv[0]}, not the snapshot\'s launcher')
+            if agent in ('codex','claude') and argv[0]!=shown[0]:out.append(f'{k}: {case} ran {argv[0]}, not the snapshot\'s launcher')
             if agent=='pi':
                 env=meta.get('final_entry_environ') or {}
                 if argv[:2]!=PI_SHOWN:out.append(f'{k}: {case} ran {argv[:2]}, not the shown entry {PI_SHOWN}')

@@ -127,6 +127,10 @@ compare raw bytes; the repository is private.
 | codex 0.174.0 | `exec-read-file-success` | live on the agent snapshot, logged in (`--cases --agent-snapshot`, under the test slot) | the same frame kinds, order and key paths as 0.171.0 (two config-warning error items before `turn.started`) |
 | codex 0.174.0 | `app-server-schema/` | offline | 332 files (0.171.0: 331, adds `v2/StartupGatewayOAuthChangedNotification.json`); tree hash in the manifest |
 | pi 1.8.0 | `rpc-read-file-success` | live on the agent snapshot, API key, entry under the snapshot's node (`--cases --agent-snapshot`) | the 1.6.1 shapes (system, user, assistant and toolResult messages, `tool_execution_start/end`), plus assistant `thinking` content blocks and `thinking_*` message events, which 1.6.1's turn at the same thinking level `max` did not have |
+| codex 0.177.3 | `app-server-read-file-success` | live on the agent snapshot C'', logged in (`--cases --agent-snapshot`, under the test slot; no exec turn: exec stays withdrawn) | the 0.174.0 shapes (a `commandExecution` with a `read` action, a commentary and a `final_answer` agentMessage with `moderation: null`); new: `skills/changed`, `turn.clientTurnId` on `turn/started`, `turn/completed` and the `turn/start` response |
+| codex 0.177.3 | `app-server-schema/` | offline | 333 files (0.174.0: 332, adds `v2/ThreadSampleTextDeltaNotification.json`); the reviewed App Server subgraph equals 0.174.0's; tree hash in the manifest |
+| claude 2.1.346 | `read-file-success` | live on the agent snapshot C'', logged in, updater disabled (`--cases --agent-snapshot`) | the 2.1.333 shapes; new: the assistant envelope's `wire_tool_inputs` (tool_use id to that call's input), objects in `result.usage.iterations`, `system/commands_changed`. The executable is Bun bytecode: the known-frames rule finds no `type:"system",subtype:"..."` literal in it, so its registry holds the six recorded keys |
+| pi 1.10.0 | `rpc-read-file-success` | live on the agent snapshot C'', API key, entry under the snapshot's node (`--cases --agent-snapshot`) | the 1.8.0 shapes; new: `sections.model` in the system message (and in `agent_end`'s messages) |
 
 Claude Code updates itself on the development VM: 2.1.318 replaced 2.1.317 on 2026-11-04 and was recorded
 with the same four cases (same frame types after SIGINT and in `success`, identical `--help`); the 2.1.317
@@ -145,7 +149,8 @@ public-stream fixture, its reviewed key table (`families/<id>/reviewed-keys.json
 closed schema subgraph (`families/<id>/schema-snapshot.json`, written from the 0.166.0 export by an independent reader).
 Recordings stay where they are; a newer version joins a family's source table only when its fields share the reviewed
 mapping (2.1.333 and 1.6.1 did, and in S2-b3 1.8.0; App Server 0.171.0 and 0.174.0 did not: unreviewed
-`agentMessage.moderation`). Exec 0.171.0 and 0.174.0 joined and were withdrawn in S2-b3 fix 1 (role `withdrawn`): exec
+`agentMessage.moderation`; S2-b' added `codex-app-server-v2` for 0.174.0, and S2-b4 joined the versions of the agent
+snapshot C'' (claude 2.1.346, pi 1.10.0 and App Server 0.177.3, the last into `codex-app-server-v2`). Exec 0.171.0 and 0.174.0 joined and were withdrawn in S2-b3 fix 1 (role `withdrawn`): exec
 drops the final-answer display decision (`AgentMessage { text, .. }` in `event_processor_with_jsonl_output.rs`), so
 `codex-exec-v1`'s `display_decision_absent` case reads the same implementation's App Server schema and fails when its
 `agentMessage` carries `moderation`; it reads only a closed object variant (type `object`, `properties`, `required`

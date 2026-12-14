@@ -79,9 +79,9 @@ const VARIANT_ANNOTATIONS: [&str; 5] =
     ["$comment", "description", "readOnly", "title", "writeOnly"];
 
 /// The members of `definitions.ThreadItem`'s own object beside its `oneOf` (its base object) that the review decided,
-/// shared by every variant (S2BP-R-400): each recorded export (0.166.0, 0.171.0, 0.174.0) has exactly these, the item's
-/// timestamps. A base member outside them could be every variant's (a display decision among them), so it is read as
-/// a change the review did not decide.
+/// shared by every variant (S2BP-R-400): each recorded export (0.166.0, 0.171.0, 0.174.0, 0.177.3) has exactly these,
+/// the item's timestamps. A base member outside them could be every variant's (a display decision among them), so it
+/// is read as a change the review did not decide.
 const THREAD_ITEM_BASE: [&str; 2] = ["completedAtMs", "startedAtMs"];
 
 fn read_of(keyword: &str) -> Option<Read> {
