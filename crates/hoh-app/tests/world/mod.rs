@@ -2351,7 +2351,10 @@ impl World {
     ///    reported about it.
     ///
     /// A root or project that cannot be resolved, or a listing that fails, ends the stop where it happens and is recorded
-    /// on stderr (below); a signal that cannot be sent is not reported (its process gone, or not this user's).
+    /// on stderr as one line, `World::stop <root>: listing <what> failed, stopping nothing more: <error>` (`<what>` "its
+    /// hosts" for the first listing and the waits', "its processes" for the SIGKILL rounds'): a first listing that fails
+    /// sends nothing and does not wait (LOW21-R-507). A signal that cannot be sent is not reported (its process gone, or
+    /// not this user's). Each signal goes through [`stop_signal`].
     ///
     /// A process is the world's only by a path component (LOW21-R-100): one of its NUL-separated argv elements is the
     /// world's root, as given or canonical, or starts with it followed by '/', or its cwd is that root or under it
@@ -2376,7 +2379,7 @@ impl World {
             Err(e) => return failed("its hosts", &e),
         };
         for (pid, start) in &hosts {
-            let _ = hoh_agents::identity::signal_if_same(*pid, start, Signal::TERM);
+            let _ = stop_signal(*pid, start, Signal::TERM);
         }
         let end = Instant::now() + STOP_DEADLINE;
         loop {
@@ -2391,7 +2394,7 @@ impl World {
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Err(e) = kill_rounds(&mut || self.owned_processes(), &mut |pid, start| {
-            let _ = hoh_agents::identity::signal_if_same(pid, start, Signal::KILL);
+            let _ = stop_signal(pid, start, Signal::KILL);
         }) {
             failed("its processes", &e);
         }
