@@ -1,4 +1,4 @@
-//! Round-three probes on the real scroll, query and install paths.
+//! DC-T10-CLIENT-R3 probes on the real scroll, query and install paths.
 use super::*;
 
 fn seek(a: &mut App, older: bool) -> transcript::HistoryRead {
@@ -87,6 +87,105 @@ fn t10tx_p6c_body_pressure_also_obeys_distance() -> R {
     assert_eq!(resident(&a), (101..=140).collect::<Vec<_>>());
     assert!(a.transcript.older);
     assert!(a.transcript_high_water().1 <= 4 * 1024 * 1024);
+    Ok(())
+}
+
+// T10C-R-550: mirror the live geometry for a final older page. All eight
+// residents outside the window are legal victims, but even together they
+// cannot fit the 1.2 MB arrival beside the protected 3.6 MB row.
+fn failed_plan(older_page: bool) -> R {
+    let (_dir, mut a) = app()?;
+    let waiting = |seq: i64, bytes| {
+        json!({"seq":seq,"run_id":"R","project_id":"P","kind":"run.waiting",
+            "payload":{"summary":format!("s{seq}-{}", "x".repeat(bytes))}})
+    };
+    let (ids, protected, incoming) = if older_page {
+        (2_i64..=10, 2, 1)
+    } else {
+        (1..=9, 9, 10)
+    };
+    let events = ids
+        .clone()
+        .map(|seq| {
+            let bytes = match seq.abs_diff(protected) {
+                0 => 3_600_000,
+                8 => 400_000,
+                _ => 32,
+            };
+            waiting(seq, bytes)
+        })
+        .collect();
+    let mut w = window(*ids.end(), events);
+    w.older = true;
+    a.install_window(w);
+    a.note("tail-notice".into());
+    let pane = a.pane_lines(true, 80, 1);
+    a.scroll_doc = pane.doc_len;
+    a.body_scroll = if older_page { pane.scroll_max } else { 1 };
+    assert_eq!(a.reading_bounds(), Some((protected, protected)));
+    let before = resident(&a);
+    assert_eq!(before, ids.collect::<Vec<_>>());
+    let high = a.transcript_high_water();
+    assert!(high.1 >= 4_000_000);
+    let reserved = a.transcript.reserved_text;
+    a.transcript.evictions.clear();
+
+    let event = waiting(incoming, 1_200_000);
+    if older_page {
+        let q = seek(&mut a, true);
+        assert_eq!(q.boundary, protected);
+        a.install_history(
+            json!({"items":[event],"watermark":q.h,"next_cursor":null}),
+            &q,
+        );
+    } else {
+        a.event(&event);
+    }
+
+    assert!(!resident(&a).contains(&incoming));
+    assert!(
+        a.transcript.evictions.is_empty(),
+        "refused {incoming} applied evictions: {:?}",
+        a.transcript.evictions
+    );
+    assert_eq!(resident(&a), before);
+    assert_eq!(a.transcript.reserved_text, reserved);
+    assert_eq!(a.transcript_high_water(), high);
+    assert!(a.transcript.older);
+    // The newer edge is implicit in the committed tail beyond the last resident.
+    assert_eq!(seek(&mut a, older_page).boundary, protected);
+    Ok(())
+}
+
+#[test]
+fn t10tx_failed_live_plan_preserves_residents_and_edges() -> R {
+    failed_plan(false)
+}
+
+#[test]
+fn t10tx_failed_page_plan_preserves_residents_and_edges() -> R {
+    failed_plan(true)
+}
+
+#[test]
+fn t10tx_i4_equal_distance_evicts_opposite_before_beyond() -> R {
+    // T10C-R-500: the gap contains just the arrival. Both potential
+    // victims have d=1, as does the arrival, in either direction.
+    for (older, keep, anchor, arrival, opposite, after) in [
+        (true, [1, 3, 4], 3, 2, 4, [1, 2, 3]),
+        (false, [1, 2, 4], 2, 3, 1, [2, 3, 4]),
+    ] {
+        let (_dir, mut a) = app()?;
+        islands(&mut a, 4, &keep);
+        position(&mut a, 1, &[anchor]);
+        let q = seek(&mut a, older);
+        assert_eq!((q.boundary, q.limit), (anchor, 1));
+        a.transcript.evictions.clear();
+        assert_eq!(reply_e(&mut a, &q, 4), [arrival]);
+        assert_eq!(a.transcript.evictions, [(arrival, opposite)]);
+        assert_eq!(resident(&a), after);
+        assert_eq!(paint(&a, 1), [anchor]);
+    }
     Ok(())
 }
 
