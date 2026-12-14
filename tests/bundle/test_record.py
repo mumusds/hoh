@@ -922,12 +922,19 @@ class PiCaseChain(unittest.TestCase):
         self.assertTrue(any('scope' in p for p in rec.problems.get('pi-isolation',[])),rec.problems)
         self.assertEqual(rec.problems.get('rpc-read-file-success'),None)  # the turn itself was valid
 
-# S4PRE-01 red: one read. cgroup_exit already let stop() return; /proc may still be a live letter or not yet 'X'.
 def _wait_killed_proc(pid, deadline):
-    state=record.proc_state(pid)
-    if state in (None,'Z','X'):
-        return state
-    raise AssertionError(f'escaped pid {pid} still {state!r} at the reap deadline; the kill guarantee is unchanged')
+    """Poll /proc until the pid is gone (ESRCH/ENOENT), 'Z' or 'X'. A live letter at `deadline` raises.
+
+    stop() returns when cgroup_exit has emptied the scope, which is before exit_notify sets Z/X. The bound is the
+    caller's. 2s (the call sites) is the exit-window publication, not a pardon: the 30s sleeper a kill missed is
+    still 'S' at 2s and this raises. That is the same kill check as one read, repeated until the kernel publishes it."""
+    while True:
+        state=record.proc_state(pid)
+        if state in (None,'Z','X'):
+            return state
+        if time.monotonic()>=deadline:
+            raise AssertionError(f'escaped pid {pid} still {state!r} at the reap deadline; the kill guarantee is unchanged')
+        time.sleep(0.02)
 
 class ExitDead(unittest.TestCase):
     """S4PRE-01: EXIT_DEAD ('X') is dead, and the post-stop read must wait out the exit window."""
@@ -988,14 +995,19 @@ class BoundedStop(unittest.TestCase):
     def escaped_alive(self)->bool:
         pid=int((self.dir/'escaped.pid').read_text())
         return record.alive(pid)
+    def wait_escaped_reaped(self):
+        # Bound 2.0s: cgroup_exit (scope empty, stop has returned) precedes exit_notify's Z/X by milliseconds.
+        # 2s matches the grandchild reap bound in test_tools. A live state at the deadline still fails, so an
+        # unkilled 30s sleeper is still a failure. Not a loosening of the kill.
+        _wait_killed_proc(int((self.dir/'escaped.pid').read_text()),time.monotonic()+2.0)
     def test_descendant_outside_group_killed(self):
         # M0R4-07: descendants that left the process group and hold a pipe are found by the Proc's token and killed.
         p=self.proc('escape');how,took=self.timed_stop(p,grace=0.5,term_grace=0.5,kill_grace=2)
-        self.assertIn('descendants-outlived',how);self.assertLess(took,6);self.assertFalse(self.escaped_alive())
+        self.assertIn('descendants-outlived',how);self.assertLess(took,6);self.wait_escaped_reaped();self.assertFalse(self.escaped_alive())
     def test_quiet_escaped_descendant_killed_after_clean_exit(self):
         # M0R5-02: the child exits normally but leaves a setsid descendant with closed stdio.
         p=self.proc('escape-quiet');how,_=self.timed_stop(p,grace=5)
-        self.assertEqual(how,'exited+descendants-outlived');self.assertFalse(self.escaped_alive())
+        self.assertEqual(how,'exited+descendants-outlived');self.wait_escaped_reaped();self.assertFalse(self.escaped_alive())
     def test_descendant_ending_on_its_own_is_only_recorded(self):
         # A descendant that exits within the grace period by itself is reported, not killed and not a failure.
         p=self.proc('linger');how=p.stop(grace=5)
@@ -1012,7 +1024,7 @@ class BoundedStop(unittest.TestCase):
     def test_nondumpable_descendant_killed(self):
         # M0R6-02: membership of the child's cgroup does not depend on reading /proc/<pid>/environ.
         p=self.proc('hidden');how=p.stop(grace=5,descendant_grace=1)
-        self.assertEqual(how,'exited+descendants-outlived');self.assertFalse(self.escaped_alive())
+        self.assertEqual(how,'exited+descendants-outlived');self.wait_escaped_reaped();self.assertFalse(self.escaped_alive())
         t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup)
         rec=record.Recording('pi','1.5.0',Path(t.name),Path(t.name)/'failed');d=FIXTURES/'pi/1.5.0/rpc-invalid-model'
         rec.save('rpc-invalid-model',['pi'],(d/'stdin.txt').read_bytes(),(d/'stdout.jsonl').read_bytes(),b'',0,'x',stop=how)
@@ -1037,7 +1049,7 @@ class BoundedStop(unittest.TestCase):
             got=real(cg);snaps.append(list(got));return got
         p=self.proc('escape-quiet')
         with patch.object(record,'members',side_effect=spy):how=p.stop(grace=5,descendant_grace=0.2)
-        self.assertEqual(how,'exited+descendants-outlived');self.assertEqual(len(how.descendants),1);self.assertFalse(self.escaped_alive())
+        self.assertEqual(how,'exited+descendants-outlived');self.assertEqual(len(how.descendants),1);self.wait_escaped_reaped();self.assertFalse(self.escaped_alive())
         self.assertTrue(any(snaps))
     def test_populated_flag_alone_does_not_mark_outlived(self):
         # M0R10-03: a scope that reads populated but lists no descendant at the deadline (the last one just exited)

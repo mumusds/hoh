@@ -2782,14 +2782,12 @@ def _proc_state(stat):
     return data.rsplit(b')',1)[1].split()[0]
 
 def _wait_proc_gone_or_zombie(stat, deadline):
-    # RED (LOW23-R-102): the old exists()-then-read loop. A reap between the two raises ProcessLookupError.
-    while stat.exists() and time.monotonic()<deadline:
-        if stat.read_bytes().rsplit(b')',1)[1].split()[0]==b'Z':
-            return b'Z'
+    """The live test's wait: one read per poll. ENOENT and ESRCH are gone. The deadline is the caller's."""
+    state=_proc_state(stat)
+    while state not in (b'Z',None) and time.monotonic()<deadline:
         time.sleep(.02)
-    if stat.exists():
-        return stat.read_bytes().rsplit(b')',1)[1].split()[0]
-    return None
+        state=_proc_state(stat)
+    return state
 
 class ProcessLifecycle(unittest.TestCase):
     def test_stdout_stderr_backpressure(self):
@@ -2810,9 +2808,7 @@ class ProcessLifecycle(unittest.TestCase):
                 self.assertTrue(pidfile.exists(),'child did not reach ready marker')
                 pid=int(pidfile.read_text());terminate_group(proc,grace=.4)
                 stat=Path('/proc')/str(pid)/'stat';deadline=time.monotonic()+2
-                state=_proc_state(stat)
-                while state not in (b'Z',None) and time.monotonic()<deadline:
-                    time.sleep(.02);state=_proc_state(stat)
+                state=_wait_proc_gone_or_zombie(stat,deadline)
                 if state is not None:self.assertEqual(state,b'Z','grandchild still running')
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)

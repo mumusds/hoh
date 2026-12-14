@@ -134,15 +134,31 @@ class Facility(unittest.TestCase):
         fcntl.flock(fd,fcntl.LOCK_EX)
         start=time.monotonic();deadline=start+0.3
         with self.assertRaises(locks.RegistryBusy) as c:locks.check_facility(self.ls,deadline=deadline)
-        self.assertLess(time.monotonic()-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
+        end=time.monotonic()
+        self.assertLess(end-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
         rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
-        # FLAKE-57: the caller's own clock. locks.py:164 stamps requested_mono after inspect_facility, so waited_s
-        # can sit under the budget this caller already chose. The bound stays 0.3.
-        self.assertGreaterEqual(time.monotonic()-start,0.3)
+        # FLAKE-57 / LOW23-R-100: the caller's clock stays (end-start >= 0.3). locks.py:164 stamps requested_mono
+        # after inspect_facility, and Deadline.wait returns only once got.at > deadline, so the product record is
+        # start <= requested_mono <= end and round(max(0, deadline-requested_mono), 3) <= waited_s <= round(end-requested_mono, 3).
+        self.assertGreaterEqual(end-start,0.3)
+        self.assertGreaterEqual(rec['requested_mono'],start);self.assertLessEqual(rec['requested_mono'],end)
+        self.assertGreaterEqual(rec['waited_s'],round(max(0.0,deadline-rec['requested_mono']),3))
+        self.assertLessEqual(rec['waited_s'],round(end-rec['requested_mono'],3))
         with mock.patch.object(locks,'REGISTRY_WAIT',0.3):
+            seen={}
+            real_deadline=locks.Deadline
+            def spy(bound):
+                seen['deadline']=bound
+                return real_deadline(bound)
             t=time.monotonic()
-            with self.assertRaises(locks.RegistryBusy):locks.check_facility(self.ls)
-            self.assertLess(time.monotonic()-t,2.0)
+            with mock.patch.object(locks,'Deadline',side_effect=spy):
+                with self.assertRaises(locks.RegistryBusy) as c2:locks.check_facility(self.ls)
+            end2=time.monotonic()
+            self.assertLess(end2-t,2.0);self.assertGreaterEqual(end2-t,0.3)
+            rec2=c2.exception.records[0];deadline2=seen['deadline']
+            self.assertGreaterEqual(rec2['requested_mono'],t);self.assertLessEqual(rec2['requested_mono'],end2)
+            self.assertGreaterEqual(rec2['waited_s'],round(max(0.0,deadline2-rec2['requested_mono']),3))
+            self.assertLessEqual(rec2['waited_s'],round(end2-rec2['requested_mono'],3))
         self.assertEqual(self.ls.registry.read_text(),'')
         fcntl.flock(fd,fcntl.LOCK_UN)
         fac=locks.check_facility(self.ls,deadline=time.monotonic()+5)
@@ -163,10 +179,16 @@ class Facility(unittest.TestCase):
         with mock.patch.object(locks,'inspect_facility',slow):
             with self.assertRaises(locks.RegistryBusy) as c:
                 locks.check_facility(self.ls,deadline=deadline)
-        self.assertLess(time.monotonic()-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
+        end=time.monotonic()
+        self.assertLess(end-start,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
         rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
-        self.assertGreaterEqual(time.monotonic()-start,0.3)
-        self.assertLess(rec['waited_s'],0.3)  # the injected inspect delay really shortened the function clock
+        # Caller clock stays >= 0.3, and the 0.25s inspect delay still shortens waited_s under 0.3.
+        # The product record is bounded by requested_mono and this deadline (LOW23-R-100); waited_s = 0.0 fails it.
+        self.assertGreaterEqual(end-start,0.3)
+        self.assertLess(rec['waited_s'],0.3)
+        self.assertGreaterEqual(rec['requested_mono'],start);self.assertLessEqual(rec['requested_mono'],end)
+        self.assertGreaterEqual(rec['waited_s'],round(max(0.0,deadline-rec['requested_mono']),3))
+        self.assertLessEqual(rec['waited_s'],round(end-rec['requested_mono'],3))
 
 class Admission(unittest.TestCase):
     """Slot first, then the D4 lock, both within one wait budget (C1); a busy pair is MEASUREMENT_BUSY."""
@@ -594,8 +616,7 @@ class Exclusive(unittest.TestCase):
         end=time.monotonic()+limit
         last=None
         while True:
-            if p.poll() is not None:
-                self.fail(f'the wrapper ended before work_scope was written ({p.returncode}); last={last!r}')
+            # Read before treating an exit as "never written" (LOW23-R-103): the write and the exit can share one 50 ms slice.
             try:
                 last=json.loads(path.read_text())
             except (OSError, ValueError):
@@ -603,6 +624,8 @@ class Exclusive(unittest.TestCase):
             else:
                 if isinstance(last, dict) and 'work_scope' in last:
                     return
+            if p.poll() is not None:
+                self.fail(f'the wrapper ended before work_scope was written ({p.returncode}); last={last!r}')
             self.assertLess(time.monotonic(), end, f'work_scope was not written within {limit} s; last={last!r}')
             time.sleep(0.05)
 
@@ -627,9 +650,11 @@ class Exclusive(unittest.TestCase):
     def test_flake34_read_before_the_work_scope_write(self):
         # FLAKE-34, the both-died read (the equality on unit and runtime_max_s). Same window: ready and the guardian
         # manifest exist before wrapper.py:542. The launch sleeps inside that write. Wait for the key, then read once.
+        # The sleep is 1.5s inside --scope-max-s 4. RuntimeMaxSec starts with the scope; 1.5s leaves 2.5s for scope
+        # startup, the write and this test's 50ms polls. 3s left about 1s, which the scope can eat before the read.
         ready=self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}';self._flake34_scope(exec_id)
         p=self.wrap(sys.executable,'-c',f'open("{ready}","w").write("ok")\nimport time;time.sleep(600)\n',
-                    extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False,launch=_delay_work_scope_write(3))
+                    extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False,launch=_delay_work_scope_write(1.5))
         self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
         self.ready_files(ready,p=p);self.ready_files(self.out/'guardian/manifest.json',p=p)
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
@@ -4442,6 +4467,7 @@ class IntegrationDispatch(unittest.TestCase):
                          '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                          env=env,capture_output=True,text=True,timeout=45)
         self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][1]['status'],'FAIL')
         self.assertTrue(all(p['reason']=='PHASE_FAILED_EARLIER' for p in summary['phases'][2:]))
@@ -4568,6 +4594,7 @@ def cmd_release(a):
                          '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                          env=env,capture_output=True,text=True,timeout=120)
         self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
         records={r['phase']:r for r in json.loads((ev/'m4-measurements.json').read_text())['phases']}
         self.assertEqual((records['release_build']['status'],records['release_build']['reason']),('FAIL','PHASE_TIMEOUT'),
                          records['release_build'])
