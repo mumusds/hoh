@@ -70,6 +70,25 @@
       }
      ],
      "evidence": "M4-T11 S1-c: every projected object of read-file-success (assistant/user envelopes, message, text/tool_use/tool_result blocks, result, result.usage, modelUsage values) has 2.1.318's keys but result.written_at (a timestamp, reviewed_ignored) and the Read tool_result without the optional is_error (mapped; absent is no error and no success claim); --help option set equal to 2.1.318's; known-frames adds six system subtypes, drops system/hook_callback (kept known through 2.1.318)"
+    },
+    {
+     "version": "2.1.346",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/claude/2.1.346/provenance.json",
+      "sha256": "9f0beac575d2652d1828841d283bbd8dd13beb53e31895bccbd2e53bdffbc977"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/claude/2.1.346/known-frames.json",
+      "sha256": "f75e5729a41aa21dca7921a74a865b1341b447c5ef09e4ec8e3f8cb618862935"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
+       "sha256": "3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f"
+      }
+     ],
+     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every projected object of read-file-success has 2.1.333's members but the assistant envelope's wire_tool_inputs (a map from a tool_use id to that call's input, here equal to message.content's tool_use input; reviewed_ignored, never projected, its contents never read; the projection keeps reading message.content's tool_use input); result.usage.iterations now holds objects (reviewed_ignored as a whole since S1-c); system/init and system/commands_changed are never projected. --help adds --allow-account-switch (resume with another account, --print only) and the accept-program command (neither used by HoH). The executable (sha256 b76dfbed...0d06) is Bun bytecode: the known-frames rule finds none of its type:\"system\",subtype:\"...\" literals (83 in 2.1.333's), so its registry holds the six recorded keys only; the family classifies by the union with 2.1.318's and 2.1.333's (98 keys)"
     }
    ],
    "known_frames": [
@@ -83,6 +102,14 @@
     },
     {
      "path": "tests/fixtures/protocol/claude/2.1.333/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.346/known-frames.json",
      "sections": [
       [
        "frames"
@@ -136,7 +163,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "cd231f60eed59adecceb650074526f4c6252498e9926f7a76a09db86c99056d8"
+    "sha256": "0cf9fa595266e9c6534f0dd51748f6b904ce21e3ec2e19bb6042aec3ca89dba4"
    },
    "public_derived_from": [
     {
@@ -150,11 +177,15 @@
     {
      "path": "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl",
      "sha256": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082"
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
+     "sha256": "3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f"
     }
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "edffabb26b8a6cf969b537cfc1ca3c836beec97f70903504446f1540bce1836d"
+    "sha256": "ec710c8b3a95a84c9c28c5c63ea0b4a1034193b6a9c13f924d207eb471a0c6af"
    },
    "selection": {
     "kind": "active"
@@ -391,11 +422,47 @@
       }
      ],
      "evidence": "M4-T11 S2-b' (CR-054, owner option A): the agent snapshot's codex 0.174.0 (snap-20261205-ac36c23c147a, recorded in S2-b3) adds agentMessage.moderation, the final answer's display decision (rust-v0.174.0: set only on a final_answer's item/completed; deltas and item/started are not gated), so its final answers are held until item/completed and published whole by that decision; a family of its own (ADR-043 decision 3: the agentMessage publication cannot be shared with codex-app-server-v1, and v1's snapshot stays 0.166.0's). Its reviewed subgraph (schema-snapshot.json, by an independent reader) adds, beside v1's: AgentMessageModeration, AgentMessageDisplay, AnswerAnnotation, AnswerReplacement, BlockReason, HelplineSubject, TrustedContacts (mapped: read by the hold's strict reader, the categories alone published), PromptWellbeingResult (reviewed_ignored), ItemCompletedNotification.contentTokenCount and mcpToolCall.environmentId (reviewed_ignored), CodexErrorInfo's new variants and UserInput's url|fileId (reviewed_ignored, as v1's); every frame of app-server-read-file-success is inside its reviewed keys; the registry adds thread/search/partial and thread/section/changed (never projected). 0.171.0's App Server is no version of it: its subgraph differs (no promptWellbeingResults, CodexErrorInfo's older variants) and its source was not verified (CR-054 section 6)."
+    },
+    {
+     "version": "0.177.3",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.177.3/provenance.json",
+      "sha256": "a7807ca4c8ed67351122c1af825dfd64b9f3da10338853ea66b66a1dc892bb19"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.177.3/known-frames.json",
+      "sha256": "7a0dab85d71af807d5059cffe194a0f8cf305cdc234f445e1393eb1206ba69b7"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.177.3/app-server-read-file-success/stdout.jsonl",
+       "sha256": "8109df5bdde9c61cb20c0053e0c02c229f5361226d2959d1d7cb08285f10a355"
+      },
+      {
+       "path": "tests/fixtures/protocol/codex/0.177.3/app-server-schema/ServerNotification.json",
+       "sha256": "8c62df3fbe7b913df98049db2e1a58ce88918b1b1ed5030fc1a5cee34a5a7bde"
+      }
+     ],
+     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): the export selects this family alone (agentMessage lists moderation) and its reviewed subgraph (60 nodes) equals schema-snapshot.json node by node, so no member to decide; the export's changes are all outside it (the notification thread/sample/textDelta and its ThreadSampleTextDeltaNotification, SpendControlUnit and SpendControlLimitSnapshot.unit, Turn.clientTurnId, PlanType and ApprovalsReviewer values, ImageGenerationInputImage.path, descriptions). Every frame of app-server-read-file-success is inside the reviewed keys (new in the recording: skills/changed, never projected; turn.clientTurnId on turn/started, turn/completed and the turn/start response, never projected); the registry adds thread/sample/textDelta (never projected). Its exec drops the display decision (display_decision_absent FAIL): no exec version."
     }
    ],
    "known_frames": [
     {
      "path": "tests/fixtures/protocol/codex/0.174.0/known-frames.json",
+     "sections": [
+      [
+       "app_server",
+       "notifications"
+      ],
+      [
+       "app_server",
+       "requests"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.177.3/known-frames.json",
      "sections": [
       [
        "app_server",
@@ -425,7 +492,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
-    "sha256": "f74796af111009cbdf55841bae60882fab716fa8aa88fedf20903cea771024d4"
+    "sha256": "f04288aefb134713317881b4509d014c9ff462b4e1b7ef17023153b7de21a1be"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",
@@ -792,6 +859,25 @@
       }
      ],
      "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of rpc-read-file-success has members 1.6.1's or 1.6.0's recordings already have or the table already reviews: the assistant thinking content block (thinking, thinkingSignature) and thinking_* message events are reviewed as never projected, the assistant message_end's durationMs, rawStopReason, thinkingLevel and usage reasoning are reviewed_ignored, the system message has 1.6.1's top-level members (its reviewed_ignored sections and toolsAdded hold fewer entries); so no new member to decide. pi-agent-core dist/types.d.ts is byte-identical (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d), docs/rpc.md, docs/json.md and docs/rpc-extension-ui.md are byte-identical to 1.6.1's (npm tarballs); dist/core/agent-session.d.ts (9aac1437... -> 20a47452...) adds only tree navigation and private prompt helpers, pi-ai dist/types.d.ts (e1cdc7dd... -> c45636137...) adds image API names and request options (not stream members) and an optional Usage.imageOutput (image output tokens, a subset of output like reasoning: reviewed_ignored in the assistant message_end's usage; not in this recording); known-frames equal 1.6.1's (26 keys, same sources); --help adds only --agent-dir (a launch option for the config directory, which HoH sets through PI_CODING_AGENT_DIR)"
+    },
+    {
+     "version": "1.10.0",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/pi/1.10.0/provenance.json",
+      "sha256": "d02097ef590b18467c03ed02d4475537ce528d35ad2b720a2f19612e735270c9"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/pi/1.10.0/known-frames.json",
+      "sha256": "584dce1879606aaee9740813a3f80d64343052c95c42fcd6e5efcc35fc0b2c67"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/pi/1.10.0/rpc-read-file-success/stdout.jsonl",
+       "sha256": "82c2e27d96ae0d34b21cd45fe5bfb2e84489ae529d9f2ae16eff036e8fc716f5"
+      }
+     ],
+     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every frame of rpc-read-file-success has members 1.8.0's recording already has or the table already reviews: the system message's sections gains model (sections is reviewed_ignored as a whole), agent_end is never projected; so no new member to decide. Type sources against 1.8.0's (C' copies): pi-agent-core dist/types.d.ts byte-identical (dbdda5a3...), docs/rpc.md, docs/json.md, docs/rpc-extension-ui.md, docs/rpc-commands.md and docs/cli.md byte-identical; dist/core/agent-session.d.ts (20a47452... -> c3827999...) adds two private members (_promptModel, _currentBaseSystemPromptOptions) and rewords one comment; pi-ai dist/types.d.ts (c4563613... -> 00a1cb4f...) adds the API name google-interactions and its request options, the provider name google-ai-ultra and Model.rank/label (model-list metadata, read only in the get_state response's data, reviewed_ignored as a whole), none a stream member; known-frames equal 1.8.0's (26 keys, same sources); --help equal to 1.8.0's"
     }
    ],
    "known_frames": [
@@ -821,6 +907,14 @@
     },
     {
      "path": "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.10.0/known-frames.json",
      "sections": [
       [
        "frames"
@@ -892,7 +986,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "9e07c629ac311d6738d48948afdd2da364e4451337b13fb86c65c900cf29d031"
+    "sha256": "c4061640825df8432a01e9d8bf20b667c84acced1412d08a8dffe6353598441f"
    },
    "selection": {
     "kind": "active"

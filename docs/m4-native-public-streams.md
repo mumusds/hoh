@@ -700,3 +700,81 @@ PASS（`schema_closed` PASS），exec 公开组仍只有 `display_decision_absen
 | `codex-app-server-v2` / 0.174.0 | 加入（`recorded-reference`） | 上表逐成员判定；最终回答按 CR-054 扣留 |
 | `codex-app-server-v1` / 0.174.0 | 不适用（选择 v2） | `agentMessage` 有 `moderation` |
 | `codex-app-server-v2` / 0.171.0 | **不加入**，`schema_closed=NOT_RUN` | 见上 |
+
+## S2-b4：智能体快照 C'' 上的录制与协议族准入（ADR-045；自测，非验收）
+
+M4-T11 S2-b4 补齐 C'' = `snap-20261214-42be009140b6`（claude 2.1.346、codex 0.177.3、pi 1.10.0、node v26.13.0；
+`tools/agent_snapshot.py verify` 录制前后均为 OK，闭包 `42be009140b6d9a7…`、`snapshot.json` `1457e9667b432094…`）所固定版本的
+协议录制与协议族准入。方法与 S2-b3 相同：`record.py --cases … --agent-snapshot <C''>`，录制器与认证处理都不变（C'' 不需要
+改录制器）。以下为自测记录，不是验收。
+
+**录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次三次 `record.py`（`--agents codex --cases app-server-read-file-success`、
+`--agents claude --cases read-file-success`、`--agents pi --cases rpc-read-file-success`，均 `--agent-snapshot <C''>`；以
+`PATH=/usr/bin:/bin` 和只保留白名单名字的环境启动，记录器把子进程的 PATH 换成 C'' 的），三个回合都在第 1 次有效，无重试
+（预算 3 回合、至多 2 次重试）；新目录 `claude/2.1.346`、`codex/0.177.3`、`pi/1.10.0`，旧目录不变；`compat-manifest.json` 由
+`record.py` 从磁盘重建，只新增这三项。三个 `provenance.json` 的 `identity_before` 等于 `identity_after`，`agent_snapshot` 为
+`snap-20261214-42be009140b6`。codex exec 不录制（`codex-exec-v1` 已撤回，见下），没有 exec live 回合。
+
+| 录制（`tests/fixtures/protocol/…/stdout.jsonl`） | 帧数 | SHA-256 |
+| --- | --- | --- |
+| `claude/2.1.346/read-file-success` | 7 | `3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f` |
+| `codex/0.177.3/app-server-read-file-success` | 59 | `8109df5bdde9c61cb20c0053e0c02c229f5361226d2959d1d7cb08285f10a355` |
+| `pi/1.10.0/rpc-read-file-success` | 214 | `82c2e27d96ae0d34b21cd45fe5bfb2e84489ae529d9f2ae16eff036e8fc716f5` |
+
+codex 0.177.3 的 schema 导出 333 个文件，树 hash `f81bb4db79ea8d0d60aa1ac89100871dff485ce2b55b19f5aa1ccdc566962213`，
+`ServerNotification.json` `8c62df3fbe7b913df98049db2e1a58ce88918b1b1ed5030fc1a5cee34a5a7bde`。
+
+| transport / 版本 | 认证 | session / 实际模型 / 用量 |
+| --- | --- | --- |
+| Claude stream-json 2.1.346 | `AUTHENTICATED (live turn recorded)`（操作者登录，HOME 不变） | session `6e7679ee-b350-4b9d-b7ca-99045dd79234`；init 与 `modelUsage` 都是 `claude-opus-5-5`；result usage input 4、cache_creation 13341、cache_read 36826、output 127，`total_cost_usd` 0.1166492，`num_turns` 2；`api_retry` 0 |
+| Codex App Server 0.177.3 | `codex login status` 退出 0（`Logged in using ChatGPT`） | thread `01a2762c-d816-7ba2-9013-f0c0aacea5be`、turn `01a2762c-e35e-7e41-bf5d-6ea3527b4355`；thread/start 报 `gpt-6.3-astra`（provider `openai`）；末次 `thread/tokenUsage/updated` total input 29764（cached 14814）、output 77，`modelContextWindow` 258400；`error` 通知 0；两条 agentMessage（`commentary`、`final_answer`）的 `moderation` 都是 `null` |
+| Pi RPC 1.10.0 | `pi auth check` 退出 0，`ready`/`api_key`（只读检查） | session `01a2762d-415d-7094-b4c6-32315a7094a4`；`zai-coding-cn` / `glm-5.4`，thinking `max`；两条 assistant 消息 input 1209/1435、output 64/130（reasoning 33/100）、cost 0.00204076/0.00261428（`totalFromProvider` false），`auto_retry_*` 0；6 个 Pi 子进程的报告都是 uid 1000、无有效能力、`no_new_privs` 1、`auth.json`、`~/.pi` 与 `<C''>` 只读，运行中的入口（`<C''>/node/bin/node`）在本 case 的 scope 内，环境不含 `PI_MANAGED_INSTALL_ROOT` |
+
+**准入（逐成员判定，不按版本字符串）。** 没有改变公开展示语义的成员，没有需要 lead 决定的 STOPPED 成员。
+
+| 族 / 版本 / 成员 | 判定 | 依据 |
+| --- | --- | --- |
+| `claude-stream-json-v1` / 2.1.346 | 加入（`joined`） | 录制每个投影对象的成员都是 2.1.333 已有的，除下一行 |
+| ↳ assistant 信封的 `wire_tool_inputs` | reviewed_ignored | 从 tool_use id 到该调用 input 的映射，本录制中等于 `message.content` 里 tool_use 的 `input`；不投影、不读其内容，投影仍读 `message.content` 的 tool_use input，展示不变。来源只有录制：可执行文件里该名字只出现在字符串池中，没有类型定义（审查时请注意这一来源限制） |
+| ↳ `result.usage.iterations[]` 现为对象 | 已受审（reviewed_ignored） | S1-c 起 `iterations` 整体为 reviewed_ignored |
+| ↳ `system/init` 的 `mcp_servers[]`、新帧 `system/commands_changed` | 不投影 | 两者都是已登记的不投影帧 |
+| ↳ `--help` 新增 `--allow-account-switch`、`accept-program` 命令 | 无需判定 | 不是流成员，HoH 不使用 |
+| `codex-app-server-v2` / 0.177.3 | 加入（`joined`，参考版本 0.174.0） | 导出只命中 v2（agentMessage 列出 `moderation`）；受审封闭子图（60 个节点）与 `schema-snapshot.json` 逐节点相同，`schema_closed` PASS，没有需要判定的子图成员；导出的变化都在子图之外：通知 `thread/sample/textDelta` 及 `ThreadSampleTextDeltaNotification`、`SpendControlUnit` 与 `SpendControlLimitSnapshot.unit`、`Turn.clientTurnId`、`PlanType` 与 `ApprovalsReviewer` 的取值、`ImageGenerationInputImage.path`、说明文字。最终回答扣留（CR-054）照旧适用 |
+| ↳ 登记表新键 `thread/sample/textDelta` | 不投影（`unprojected`） | `thread/sample` 请求的临时文本（`requestId`、`delta`）；HoH 的 App Server 请求只有 `thread/start`、`turn/start`、`turn/interrupt`（`codex/app_server/requests.rs`），不会收到 |
+| ↳ 录制新帧 `skills/changed`；`turn.clientTurnId`（turn/started、turn/completed、turn/start 响应） | 不投影 | 均为已登记的不投影帧 |
+| `pi-rpc-v1` / 1.10.0 | 加入（`joined`） | 录制每个成员 1.8.0 已有或表中已受审：system 消息的 `sections` 新增 `model`（`sections` 整体 reviewed_ignored），`agent_end` 不投影；无新成员。类型来源相对 1.8.0（C' 副本）：pi-agent-core `dist/types.d.ts` 字节相同（`dbdda5a3…`），`docs/rpc.md`、`docs/json.md`、`docs/rpc-extension-ui.md`、`docs/rpc-commands.md`、`docs/cli.md` 字节相同，`dist/core/agent-session.d.ts`（`20a47452…` → `c3827999…`）只多两个私有成员并改写一处注释，pi-ai `dist/types.d.ts`（`c4563613…` → `00a1cb4f…`）增加 API 名 `google-interactions` 及其请求选项、provider 名 `google-ai-ultra` 与 `Model.rank`/`label`（模型列表元数据，只出现在整体 reviewed_ignored 的 `get_state` 响应 `data` 中），都不是流成员；known-frames 与 1.8.0 相同（26 键，来源相同）；`--help` 与 1.8.0 相同 |
+
+族表（`families.json`）为三个版本各加一条 `joined` 参考版本（provenance、known-frames、录制的路径与 sha256、上表依据），登记
+三个 known-frames，claude 的 `public_derived_from` 加入新录制；`claude-stream-json-v1` 的受审表多一个 reviewed_ignored 成员
+`wire_tool_inputs`，`codex-app-server-v2` 的 `unprojected` 多 `thread/sample/textDelta`，`pi-rpc-v1` 只更新来源说明；映射修订
+不变（claude 2、v2 1、pi 2，均未新增投影）。按 S2B3-R-200，claude 公开 fixture 增加带 `wire_tool_inputs` 的 assistant accept
+探针，表若丢掉该成员，`reviewed_keys` 用例即不 PASS。三个新 known-frames 进入 `compat/definition.rs`，`SUITE_SET_SHA256` 由嵌入
+文件重新计算（无手写摘要）。`codex-exec-v1` 不加 0.177.3。
+
+**Codex exec 0.177.3：不接纳。** 0.177.3 的 `ServerNotification.json` 中 `ThreadItem` 的 `agentMessage` 变体列出 `moderation`，
+exec 的 `display_decision` 规则判定为 No：按录制的 help 与 schema 导出跑整套，App Server 公开组 PASS，exec 公开组只有
+`display_decision_absent` FAIL（exec 丢弃最终回答展示决定），exec 公开通道 unsupported；没有 exec 回合，也没有 exec 版本条目。
+
+**Claude 2.1.346 的登记表只有录制的 6 个键（发现，未改录制器）。** C'' 的 `bin/claude`（sha256 `b76dfbed…0d06`，305,488,744 字节；
+2.1.333 为 414,204,472 字节）是 Bun 字节码，`claude_known_frames` 的二进制规则找不到任何 `type:"system",subtype:"…"` 字面量
+（2.1.333 有 83 个），因此 `claude/2.1.346/known-frames.json` 只有录制来源的 6 个键（`assistant`、`rate_limit_event`、
+`result/success`、`system/commands_changed`、`system/init`、`user`）。族仍按 2.1.318、2.1.333 与 2.1.346 登记表的并集分类
+（98 个键），所以 2.1.346 可能新增而未被录制的 system 子类型不在登记表中，到达时由适配器记为未知原生事件
+（`AdapterUnknownEvent`）。
+二进制中没有可靠的结构化来源，本切片不改录制器，交由 lead 决定是否另找来源。
+
+**live 录制与快照的绑定。** S2-b2/S2-b3 的绑定检查（`tests/bundle/test_record_faults.py`）扩展到 `claude/2.1.346`、
+`codex/0.177.3`、`pi/1.10.0`：三者同一个 `agent_snapshot` 块与 node，relpath 与 hash 处处一致（本机有登记时与 `snapshot.json`
+比较），`identity_before` 等于 `identity_after` 与顶层身份，help hash 等于已提交 help 文件；claude 与 codex 一样由快照 launcher
+（`<C''>/bin/claude`，无 node）运行 help 与 case，Pi 的 6 个隔离报告按 `pi_isolation_problems` 判定。13 个变异（claude 的 help 由快照外
+launcher 或另一探针运行、help hash 或 help 文件 hash 不符、录制后身份变化、launcher hash 处处改变、`recorded_cases` 多出无目录的 case、
+块闭包不符；codex 的 exec help 由 app-server help 代替、`recorded_cases` 缺 case；Pi 的 case 子进程为 root、release 为另一版本、
+node hash 不符）都使检查变红；claude case 的 `meta.json` 改由快照外 launcher 运行也变红。
+
+**持久化扫描白名单。** `scripts/product/persistence-whitelist.json` 为 `codex/0.177.3` 的 7 个文件（含 `help.txt` 与 6 个 schema
+文件）加入与 0.174.0 相同形式、相同理由的条目（录制的 Codex help 与 schema 原文含持久化扫描的关键词，如 `migrate-nfs-db` 子命令
+与合并策略值 `upsert`）。
+
+**未做与 NOT_OBSERVED。** `thread/sample/textDelta` 与 2.1.346 可能新增的其他 system 子类型都未在录制中出现；
+`crates/hoh-agents/src/known.rs` 文档注释中的已接纳版本列表与 `docs/m4-native-public-stream-sources.json` 的 family_candidate
+未更新（不在本切片范围，报告给 lead）。

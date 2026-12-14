@@ -3,7 +3,7 @@
  "family": "claude-stream-json-v1",
  "mapping_revision": 2,
  "frame_key": "claude",
- "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
+ "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); claude 2.1.346 read-file-success (agent snapshot C'', M4-T11 S2-b4: the assistant envelope's wire_tool_inputs, a map from a tool_use id to that call's input recorded beside message.content's tool_use input, reviewed_ignored: never projected, its contents never read); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
  "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
    "prompt_suggestion", "rate_limit_event", "stream_event", "system/agents_killed", "system/api_error",
    "system/api_retry", "system/away_summary", "system/background_tasks_changed", "system/bridge_state",
@@ -30,7 +30,7 @@
  "frames": {
   "assistant": {
    "mapped": {"type": "string", "uuid": "string", "message": "object"},
-   "reviewed_ignored": ["parent_tool_use_id", "request_id", "session_id", "timestamp"],
+   "reviewed_ignored": ["parent_tool_use_id", "request_id", "session_id", "timestamp", "wire_tool_inputs"],
    "objects": {
     "message": {
      "mapped": {"content": "array", "id": "string", "model": "string"},
