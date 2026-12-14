@@ -4654,4 +4654,810 @@ mod tests {
             "{combined:#}"
         );
     }
+
+    fn low25_fix1_native_session_check(
+        family: Family,
+        agent: &str,
+        log_name: &str,
+        db_native_id: &str,
+        raw_bytes: &[u8],
+    ) -> Result<(), String> {
+        let dir = s2d1_fix2_judge_project(&[("R-ns", "SETTLED")]);
+        host_io::exec(
+            dir.path(),
+            &format!(
+                "INSERT INTO sessions(session_id, native_id) VALUES ('S-1', {}); \
+                 INSERT INTO attempts(attempt_id, session_id) VALUES ('R-ns/T/attempt-1', 'S-1');",
+                quoted(db_native_id)
+            ),
+        )
+        .unwrap();
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: Value::Null,
+        };
+        let f = Followed {
+            attempt: "R-ns/T/attempt-1".into(),
+            ..Followed::default()
+        };
+        let checks = judge_attempt(
+            dir.path(),
+            &Value::Null,
+            &snap,
+            &[],
+            &f,
+            None,
+            &AttemptScope {
+                run_id: "R-ns",
+                agent,
+                default_family: family,
+                reply: "",
+                files: &[],
+                result_file: None,
+                cancel: None,
+                order: CancelOrder::default(),
+                fault_cancel: None,
+            },
+            (
+                Vec::new(),
+                vec![(family, PathBuf::from(log_name), raw_bytes.to_vec())],
+            ),
+        )
+        .unwrap()
+        .checks;
+        s2d1_fix2_check(&checks, "native_session").unwrap().1
+    }
+
+    /// LOW25-R-100 (reviewer matrix 1/7): exact identity frame id is accepted for every family
+    /// (Claude system/init, Codex App Server thread/start|resume response, Codex Exec thread.started,
+    /// Pi get_state / new_session response, including repeated identical get_state responses).
+    #[test]
+    fn low25_fix1_r100_exact_init_id_accepted() {
+        assert_eq!(
+            low25_fix1_native_session_check(
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "review-123",
+                br#"{"type":"system","subtype":"init","session_id":"review-123","model":"m"}
+"#,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            low25_fix1_native_session_check(
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "thread-123",
+                br#"{"id":0,"result":{"userAgent":"codex"}}
+{"id":1,"result":{"thread":{"id":"thread-123"},"model":"m"}}
+"#,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            low25_fix1_native_session_check(
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "exec-123",
+                br#"{"type":"thread.started","thread_id":"exec-123"}
+"#,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            low25_fix1_native_session_check(
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-123",
+                br#"{"id":"s1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-123"}}
+{"id":"s2","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-123"}}
+"#,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            low25_fix1_native_session_check(
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-new-123",
+                br#"{"id":"n1","type":"response","command":"new_session","success":true,"data":{"sessionId":"pi-new-123"}}
+"#,
+            ),
+            Ok(())
+        );
+    }
+
+    /// LOW25-R-100 (reviewer matrix 2/7): an unrelated identity frame id is rejected with a reason
+    /// naming the family and the mismatched id.
+    #[test]
+    fn low25_fix1_r100_unrelated_init_id_rejected() {
+        let err = low25_fix1_native_session_check(
+            Family::Claude,
+            "claude",
+            "stdout.jsonl",
+            "review-123",
+            br#"{"type":"system","subtype":"init","session_id":"another","model":"m"}
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("claude-stream-json-v1") && err.contains("another"),
+            "unrelated init rejection must name family and frame id: {err}"
+        );
+    }
+
+    /// LOW25-R-100 (reviewer matrix 3/7): DB native_id that is only a PREFIX of the real identity
+    /// frame id is rejected across all families (kills M-LOW25-R100-Substring).
+    #[test]
+    fn low25_fix1_r100_prefix_id_rejected() {
+        for (family, agent, log, expected_family, db_id, line) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "review-123",
+                &br#"{"type":"system","subtype":"init","session_id":"review-1234","model":"m"}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread-123",
+                &br#"{"id":1,"result":{"thread":{"id":"thread-1234"},"model":"m"}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "codex-exec-v1",
+                "exec-123",
+                &br#"{"type":"thread.started","thread_id":"exec-1234"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "pi-123",
+                &br#"{"id":"s1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-1234"}}
+"#[..],
+            ),
+        ] {
+            let err = low25_fix1_native_session_check(family, agent, log, db_id, line)
+                .expect_err("DB native_id prefix of longer frame id must be rejected");
+            assert!(
+                err.contains(expected_family),
+                "{expected_family}: prefix rejection must name family: {err}"
+            );
+        }
+    }
+
+    /// LOW25-R-100 (reviewer matrix 4/7): wrong identity field with DB native_id appearing only in
+    /// another field (e.g. model) is rejected across all families (kills M-LOW25-R100-Substring).
+    #[test]
+    fn low25_fix1_r100_wrong_field_id_rejected() {
+        for (family, agent, log, expected_family, db_id, line) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "review-123",
+                &br#"{"type":"system","subtype":"init","session_id":"another","model":"review-123"}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread-123",
+                &br#"{"id":1,"result":{"thread":{"id":"another"},"model":"thread-123"}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "codex-exec-v1",
+                "exec-123",
+                &br#"{"type":"thread.started","thread_id":"another","extra":"exec-123"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "pi-123",
+                &br#"{"id":"s1","type":"response","command":"get_state","success":true,"data":{"sessionId":"another","sessionFile":"/tmp/pi-123.jsonl"}}
+"#[..],
+            ),
+        ] {
+            let err = low25_fix1_native_session_check(family, agent, log, db_id, line)
+                .expect_err("DB native_id only in a non-identity field must be rejected");
+            assert!(
+                err.contains(expected_family),
+                "{expected_family}: wrong-field rejection must name family: {err}"
+            );
+        }
+    }
+
+    /// LOW25-R-100 (reviewer matrix 5/7): a JSON-escaped id whose decoded value equals the DB
+    /// native_id is accepted across all families (kills M-LOW25-R100-Substring).
+    #[test]
+    fn low25_fix1_r100_json_escaped_id_accepted() {
+        for (family, agent, log, db_id, line) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "review-123",
+                &br#"{"type":"system","subtype":"init","session_id":"review-\u003123","model":"m"}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "thread-123",
+                &br#"{"id":1,"result":{"thread":{"id":"thread-\u003123"},"model":"m"}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "exec-123",
+                &br#"{"type":"thread.started","thread_id":"exec-\u003123"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-123",
+                &br#"{"id":"s1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-\u003123"}}
+"#[..],
+            ),
+        ] {
+            assert_eq!(
+                low25_fix1_native_session_check(family, agent, log, db_id, line),
+                Ok(()),
+                "{family:?}: JSON-escaped id decoding to DB native_id must be accepted"
+            );
+        }
+    }
+
+    /// LOW25-R-100 (reviewer matrix 6/7): DB native_id appearing only in a non-identity frame is
+    /// rejected across all families (kills M-LOW25-R100-Substring).
+    #[test]
+    fn low25_fix1_r100_non_identity_frame_rejected() {
+        for (family, agent, log, expected_family, db_id, line) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "review-123",
+                &br#"{"type":"result","session_id":"review-123"}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread-123",
+                &br#"{"method":"turn/started","params":{"threadId":"thread-123"}}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread-123",
+                &br#"{"id":1,"error":{"code":-1,"message":"denied"},"result":{"thread":{"id":"thread-123"}}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "codex-exec-v1",
+                "exec-123",
+                &br#"{"type":"turn.started","thread_id":"exec-123"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "pi-123",
+                &br#"{"id":"p1","type":"response","command":"prompt","success":true,"data":{"sessionId":"pi-123"}}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "pi-123",
+                &br#"{"id":"s1","type":"response","command":"get_state","success":false,"data":{"sessionId":"pi-123"}}
+"#[..],
+            ),
+        ] {
+            let err = low25_fix1_native_session_check(family, agent, log, db_id, line)
+                .expect_err("DB native_id only in a non-identity frame must be rejected");
+            assert!(
+                err.contains(expected_family),
+                "{expected_family}: non-identity rejection must name family: {err}"
+            );
+        }
+    }
+
+    /// LOW25-R-100 (reviewer matrix 7/7): zero identity frames (or an identity frame with an empty
+    /// or missing id) is rejected with a reason naming the family and what was missing.
+    #[test]
+    fn low25_fix1_r100_no_identity_frame_rejected() {
+        for (family, agent, log, expected_family, missing_hint, line) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "init",
+                &br#"{"type":"assistant","message":{"role":"assistant"}}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread",
+                &br#"{"id":0,"result":{"userAgent":"codex"}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "codex-exec-v1",
+                "thread.started",
+                &br#"{"type":"turn.started"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "get_state",
+                &br#"{"type":"agent_start"}
+"#[..],
+            ),
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "session_id",
+                &br#"{"type":"system","subtype":"init","session_id":"","model":"m"}
+"#[..],
+            ),
+        ] {
+            let err = low25_fix1_native_session_check(family, agent, log, "review-123", line)
+                .expect_err("missing or empty identity frame must be rejected");
+            assert!(
+                err.contains(expected_family) && err.contains(missing_hint),
+                "{expected_family}: rejection must name family and {missing_hint:?}: {err}"
+            );
+        }
+    }
+
+    /// LOW25-R-100: conflicting identity frames in the same raw log are rejected across all
+    /// families (kills M-LOW25-R100-Substring).
+    #[test]
+    fn low25_fix1_r100_conflicting_identity_frames_rejected() {
+        for (family, agent, log, expected_family, db_id, lines) in [
+            (
+                Family::Claude,
+                "claude",
+                "stdout.jsonl",
+                "claude-stream-json-v1",
+                "review-123",
+                &br#"{"type":"system","subtype":"init","session_id":"review-123","model":"m"}
+{"type":"system","subtype":"init","session_id":"other-456","model":"m"}
+"#[..],
+            ),
+            (
+                Family::CodexAppServer,
+                "codex",
+                "app-server.stdout.jsonl",
+                "codex-app-server-v1",
+                "thread-123",
+                &br#"{"id":1,"result":{"thread":{"id":"thread-123"}}}
+{"id":2,"result":{"thread":{"id":"thread-other"}}}
+"#[..],
+            ),
+            (
+                Family::CodexExec,
+                "codex",
+                "exec.stdout.jsonl",
+                "codex-exec-v1",
+                "exec-123",
+                &br#"{"type":"thread.started","thread_id":"exec-123"}
+{"type":"thread.started","thread_id":"exec-other"}
+"#[..],
+            ),
+            (
+                Family::Pi,
+                "pi",
+                "stdout.jsonl",
+                "pi-rpc-v1",
+                "pi-123",
+                &br#"{"id":"s1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-123"}}
+{"id":"n1","type":"response","command":"new_session","success":true,"data":{"sessionId":"pi-other"}}
+"#[..],
+            ),
+        ] {
+            let err = low25_fix1_native_session_check(family, agent, log, db_id, lines)
+                .expect_err("conflicting identity frames must be rejected");
+            assert!(
+                err.contains(expected_family) && err.contains("conflict"),
+                "{expected_family}: conflict rejection must name family and conflict: {err}"
+            );
+        }
+    }
+
+    /// LOW25-R-100 (reviewer e2e mismatch, `head-e2e-mismatch.log` recipe through the `s2c2_fix2_e2e`
+    /// scripted Claude replay): mutating the product-recorded raw log so the init frame carries a
+    /// different session_id while the DB's session_id appears only in a trailing diagnostic field
+    /// must FAIL `native_session` (kills M-LOW25-R100-Substring).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn low25_fix1_r100_e2e_claude_mismatched_init_fails_native_session() -> R {
+        use super::super::app_common::world::{self, World};
+
+        let world = World::new()?;
+        world.claude(None)?;
+        let claude = world
+            .claude_body(None)?
+            .replace("$f/success/stdout.jsonl", "$f/tool-success/stdout.jsonl");
+        world.script("claude", &claude)?;
+        world.codex("gpt-6-astra")?;
+        world.pi()?;
+        world.bind_installed()?;
+        let host = world::start_when_free(world.config()).await?;
+        let project = world.project();
+        world::exec(&project, &world::spec_s1("projects"))?;
+        let run = host_io::started(&host, "e2e-low25-r100", "Ship the parser").await?;
+        let task = "T%E2E-DEV";
+        let attempt = format!("{task}/attempt-1");
+        world::ready(&project, &run, &[(task, "developer")])?;
+        world::until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM attempts WHERE attempt_id = {} AND state NOT IN ('PREPARED', 'STARTING', 'RUNNING')",
+                quoted(&attempt)
+            ),
+            "1",
+            Duration::from_secs(90),
+        )
+        .await?;
+        let sessions = host_io::native_sessions(&project)?;
+        let manifest_bytes = read_manifest(&project).ok_or("no compat manifest")?;
+        let manifest = manifest_value(Some(&manifest_bytes));
+        let activities = run_activities(&project, &run)?;
+        let root = world.dir.path().to_path_buf();
+        let sha: String =
+            <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(root.join("bin/claude"))?)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+        let snap = Snapshot {
+            root,
+            registration: json!({
+                "snapshot_id": "low25-fix1-e2e",
+                "agents": {
+                    "claude": {
+                        "launcher_relpath": "bin/claude",
+                        "implementation_relpath": "bin/claude",
+                        "launcher_sha256": sha,
+                        "implementation_sha256": sha,
+                        "version_line": "2.1.318 (Claude Code)"
+                    }
+                },
+                "node": {"relpath": "tools/python3"}
+            }),
+        };
+        let followed = Followed {
+            attempt: attempt.clone(),
+            role: "developer".into(),
+            agent: "claude".into(),
+            ..Followed::default()
+        };
+        let scope = AttemptScope {
+            run_id: &run,
+            agent: "claude",
+            default_family: Family::Claude,
+            reply: "HOH_SAMPLE_OK",
+            files: &[("echo hoh", "hoh")],
+            result_file: None,
+            cancel: None,
+            order: CancelOrder::default(),
+            fault_cancel: None,
+        };
+        let clean = attempt_checks(
+            &project,
+            &manifest,
+            &snap,
+            &activities,
+            &followed,
+            None,
+            &scope,
+        )?;
+        let clean_native = s2d1_fix2_check(&clean.checks, "native_session").unwrap().1;
+
+        // Apply the reviewer's exact head-e2e-mismatch.log recipe to an in-memory clone of sources.
+        let mut sources = clean.sources.clone();
+        let bytes = &mut sources[0].2;
+        let frames = bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+        let init: Vec<Value> = frames
+            .filter(|f| f["type"] == "system" && f["subtype"] == "init")
+            .collect();
+        assert_eq!(init.len(), 1);
+        let sid = init[0]["session_id"].as_str().unwrap().as_bytes();
+        assert!(sid.len() > 1 && sid.is_ascii());
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s["agent"] == "claude" && s["session_id"] == init[0]["session_id"])
+        );
+        let mut replaced = 0usize;
+        for i in 0..=bytes.len() - sid.len() {
+            if &bytes[i..i + sid.len()] == sid {
+                bytes[i] = if sid[0] == b'a' { b'b' } else { b'a' };
+                replaced += 1;
+            }
+        }
+        assert!(replaced > 0);
+        assert!(!bytes.windows(sid.len()).any(|s| s == sid));
+        let pos = bytes.iter().rposition(|b| *b == b'}').unwrap();
+        let suffix = format!(",\"diagnostic\":{}", init[0]["session_id"]);
+        bytes.splice(pos..pos, suffix.bytes());
+        let rows: Vec<Value> = bytes
+            .split(|b| *b == b'\n')
+            .filter(|b| !b.is_empty())
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+            .collect();
+        let changed = rows
+            .iter()
+            .find(|f| f["type"] == "system" && f["subtype"] == "init")
+            .unwrap();
+        assert_ne!(changed["session_id"], init[0]["session_id"]);
+        assert!(
+            rows.iter()
+                .all(|f| f["session_id"] != init[0]["session_id"])
+        );
+        assert_eq!(rows.last().unwrap()["diagnostic"], init[0]["session_id"]);
+
+        let forged = judge_attempt(
+            &project,
+            &manifest,
+            &snap,
+            &activities,
+            &followed,
+            None,
+            &scope,
+            (clean.parts.clone(), sources),
+        )?;
+        let forged_native = s2d1_fix2_check(&forged.checks, "native_session").unwrap().1;
+
+        host.shutdown().await;
+        world.stop_fakes()?;
+
+        assert_eq!(
+            clean_native,
+            Ok(()),
+            "unmodified scripted Claude replay must pass native_session"
+        );
+        let err = forged_native.expect_err(
+            "mismatched init with DB session_id only in diagnostic field must FAIL native_session",
+        );
+        assert!(
+            err.contains("claude-stream-json-v1"),
+            "mismatched init rejection must name family: {err}"
+        );
+        Ok(())
+    }
+
+    /// LOW25-R-104 (kills V5-detach-cancel): through the real aggregation entry `judge_check`,
+    /// `observations.processes.user_config_derived` carries the cancel turn's attempt and pid and
+    /// performs the raw-byte cross-round merge with normal turns (without reading back any lossily
+    /// rendered `cancel.user_config_derived`).
+    #[test]
+    fn low25_fix1_r104_judge_check_merges_cancel_turn_k4a_into_verdict() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project_dir.path().join(".hoh")).unwrap();
+        host_io::exec(
+            project_dir.path(),
+            "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, role TEXT NOT NULL); \
+             CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT, pid INTEGER, failure_reason TEXT, cancel_requested INTEGER, agent TEXT); \
+             CREATE TABLE events (seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL); \
+             CREATE TABLE role_bindings (run_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT, blocked_reason TEXT, missing_json TEXT);",
+        )
+        .unwrap();
+
+        let files_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(files_dir.path()).unwrap();
+        let raw_path = root.join(OsStr::from_bytes(b"helper-\xff.so"));
+        let utf_path = root.join("helper-\u{FFFD}.so");
+        for path in [&raw_path, &utf_path] {
+            std::fs::write(path, b"identical helper bytes").unwrap();
+        }
+        let raw_img = judge::Mapped::new(raw_path, false);
+        let utf_img = judge::Mapped::new(utf_path, false);
+        let sha = observe::image_sha256(&raw_img);
+        assert_eq!(sha, observe::image_sha256(&utf_img));
+
+        let make_obs = |image: judge::Mapped, pid: u32| {
+            let mut obs = Observation::default();
+            obs.images.insert(
+                (image, "K4a".to_owned()),
+                (sha.clone(), Some(root.clone()), vec![pid]),
+            );
+            obs.procs.insert(
+                pid,
+                observe::Proc {
+                    ppid: 1,
+                    chain: vec![pid],
+                    argv0: vec![format!("p-{pid}")],
+                },
+            );
+            obs
+        };
+
+        let mut watch = Watch {
+            run_state: "SETTLED".into(),
+            ..Watch::default()
+        };
+        watch.followed.insert(
+            "norm-1".into(),
+            Followed {
+                attempt: "norm-1".into(),
+                role: "developer".into(),
+                agent: "claude".into(),
+                observation: make_obs(raw_img.clone(), 101),
+                ..Followed::default()
+            },
+        );
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: Value::Null,
+        };
+        let markers = Markers::new().unwrap();
+        let blobs = BTreeMap::new();
+        let logins = BTreeMap::new();
+        let after = BTreeMap::new();
+
+        let run_judge_check = |cancel_attempt: &str, cancel_obs: Observation| {
+            let raw_out = tempfile::tempdir().unwrap();
+            let cancel_turn = CancelObserved {
+                facts: vec![turn::TurnFacts::new(
+                    "cancel",
+                    "claude",
+                    Family::Claude,
+                    Probe::LoggedIn,
+                )],
+                record: json!({"user_config_derived": [{"stale": true}]}),
+                rows: CancelRows::default(),
+            };
+            judge_check(
+                project_dir.path(),
+                raw_out.path(),
+                &snap,
+                &markers,
+                &blobs,
+                &logins,
+                "R-k4a",
+                &watch,
+                json!([]),
+                &after,
+                cancel_turn,
+                Some((cancel_attempt.to_owned(), cancel_obs)),
+                None,
+                &[],
+                json!({}),
+            )
+            .unwrap()
+        };
+
+        // 1. Cancel turn with U+FFFD twin stays a distinct record carrying the cancel turn's attempt and pid.
+        let split = run_judge_check("cancel-1", make_obs(utf_img, 202));
+        assert!(
+            split["observations"]["cancel"]
+                .get("user_config_derived")
+                .is_none(),
+            "judge_check must strip lossy user_config_derived from cancel record: {split:#}"
+        );
+        let rows = split["observations"]["processes"]["user_config_derived"]["claude"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "judge_check must include cancel turn's distinct K4a record: {split:#}"
+        );
+        let mut pairs: Vec<Vec<(String, u64)>> = rows
+            .iter()
+            .map(|r| {
+                r["processes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["attempt"].as_str().unwrap().to_owned(),
+                            p["pid"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                vec![("cancel-1".to_owned(), 202)],
+                vec![("norm-1".to_owned(), 101)],
+            ],
+            "{split:#}"
+        );
+
+        // 2. Cancel turn with the exact same raw-0xFF path merges cross-round with the normal turn.
+        let combined = run_judge_check("cancel-2", make_obs(raw_img, 203));
+        let rows = combined["observations"]["processes"]["user_config_derived"]["claude"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "judge_check must merge same raw-0xFF path across normal and cancel rounds: {combined:#}"
+        );
+        let mut procs: Vec<(String, u64)> = rows[0]["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["attempt"].as_str().unwrap().to_owned(),
+                    p["pid"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        procs.sort();
+        assert_eq!(
+            procs,
+            vec![("cancel-2".to_owned(), 203), ("norm-1".to_owned(), 101)],
+            "{combined:#}"
+        );
+    }
 }
