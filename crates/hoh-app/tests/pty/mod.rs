@@ -425,7 +425,9 @@ impl Pty {
 
     /// [`Pty::send_and_wait_until_read`] for the program in the terminal's foreground ([`foreground_child`]),
     /// signalled by its pid and start time: for a caller that holds no [`Hoh`] (T06S4-F8-L1). Returns that pid and
-    /// start time. Bytes still queued at `timeout` after it resumed are [`ScrollStepError::NotRead`] (LOW21-R-105).
+    /// start time. Bytes still queued at `timeout` after it resumed are [`ScrollStepError::NotRead`] (LOW21-R-105). A
+    /// SIGSTOP or SIGCONT call that fails is a [`SignalFailed`] naming that signal and the pid, its `io::Error` kept as
+    /// the cause (LOW21-R-502); an error while the program is stopped comes before a SIGCONT that fails too.
     fn send_and_wait_until_read_by_foreground(
         &mut self,
         bytes: &[u8],
@@ -433,7 +435,10 @@ impl Pty {
     ) -> R<(u32, String)> {
         use rustix::process::Signal;
         let (pid, start) = foreground_child(self)?;
-        if !hoh_agents::identity::signal_if_same(pid, &start, Signal::STOP)? {
+        let failed = |signal: &'static str| move |cause| SignalFailed { signal, pid, cause };
+        if !hoh_agents::identity::signal_if_same(pid, &start, Signal::STOP)
+            .map_err(failed("SIGSTOP"))?
+        {
             return Err(format!("the terminal's foreground program {pid} is gone").into());
         }
         let continued = (|| {
@@ -441,7 +446,8 @@ impl Pty {
             self.send(bytes)?;
             self.wait_for_queued(u64::try_from(bytes.len())?, timeout)
         })();
-        let resumed = hoh_agents::identity::signal_if_same(pid, &start, Signal::CONT);
+        let resumed = hoh_agents::identity::signal_if_same(pid, &start, Signal::CONT)
+            .map_err(failed("SIGCONT"));
         continued?;
         if !resumed? {
             return Err(
@@ -1200,37 +1206,54 @@ impl std::error::Error for ScrollStepError {}
 /// loop's `paint_then_wait`, and signal-hook's SIGWINCH flag marks the frame dirty). No timed settle: each wait ends on
 /// what it waits for, or at its `timeout`.
 ///
-/// Its outcomes, closed (DC-LOW21-OUTCOMES C1), step by step in this order; an error ends the step where it arises and
-/// no later step runs:
+/// Its outcomes, closed (DC-LOW21-OUTCOMES C1; LOW21-R-500..R-506), step by step in this order. An error ends the step
+/// where it arises and no later step runs: an error before step 1 types the key leaves it untyped, one before step 4
+/// leaves the fence unasked (its call never made), one before step 5 looks for no frame. An error a call gives is
+/// returned unchanged: its type (a caller downcasts it) and, for an `io::Error`, its errno.
 /// - `check`'s error, unchanged: `check` runs before step 1, before every look for a frame in step 5 (looks at least
 ///   20 ms apart), and once more on the frame found before it is the answer.
 /// 1. The key is proven read: the program ([`foreground_child`]) is stopped while it is typed, the key is seen queued,
-///    the program resumed, the key seen gone. Errors: [`foreground_child`]'s (the foreground program not a session
-///    leader this test started, named with its pid, ppid and session; its stat unreadable); "the terminal's foreground
-///    program {pid} is gone" (SIGSTOP not delivered); the stop not seen within `timeout`, or `/proc/<pid>/stat` not
-///    readable as text (that read's `io::Error`: `InvalidData` for a command name that is not UTF-8), the key never
-///    typed; the key not seen queued ("{n} bytes queued, not {len}, after {timeout}"); "the terminal's foreground
-///    program {pid} ended while stopped" (SIGCONT not delivered); a SIGSTOP or SIGCONT call that fails (its
-///    `io::Error`); [`ScrollStepError::NotRead`] `{ key, queued, timeout }`, the key still queued `timeout` after the
-///    resume.
+///    the program resumed, the key seen gone. Errors, in this order:
+///    - [`foreground_child`]'s: "the terminal was hung up" (its master closed, [`Pty::hang_up`]); the terminal's
+///      foreground group or its leader's `/proc/<pid>/stat` unreadable (that call's `io::Error`); the foreground program
+///      not a session leader this test started (named with its pid, ppid and session). Nothing typed.
+///    - [`SignalFailed`] `{ signal: "SIGSTOP", pid, cause }`: the SIGSTOP call failed (reachable: the call opens a pidfd
+///      and reads the stat file, so one free descriptor is too few, EMFILE), nothing typed; "the terminal's foreground
+///      program {pid} is gone" when it was not delivered (the program is the caller's child, not reaped while the step
+///      runs: not reached by a caller that keeps that premise).
+///    - While the program is stopped: the stop not seen within `timeout` ("hoh not in state T within {timeout} (..)"),
+///      or `/proc/<pid>/stat` not readable as text (that read's `io::Error`: `InvalidData` for a command name that is
+///      not UTF-8), the key never typed; the key's write to the terminal failing (its `io::Error`); the key not seen
+///      queued ("{n} bytes queued, not {len}, after {timeout:?}"; FIONREAD's `io::Error`). SIGCONT is sent after each of
+///      them, and such an error is the answer even when that SIGCONT fails too (the program then stays stopped).
+///    - [`SignalFailed`] `{ signal: "SIGCONT", pid, cause }`: the SIGCONT call failed (as SIGSTOP's), the key typed and
+///      queued and the program left stopped; "the terminal's foreground program {pid} ended while stopped" when it was
+///      not delivered.
+///    - [`ScrollStepError::NotRead`] `{ key, queued, timeout }`: `queued` bytes (all of the key, or what a read of part of
+///      it left) still queued `timeout` after the resume (FIONREAD's `io::Error` when that count cannot be read).
 /// 2. The same program (pid and start time) is seen back in its wait for input ([`in_input_wait`]) after step 1 saw the
 ///    queue empty: a wait begun after the read means all it did for the key on its main thread, its paint included, is
-///    done. Errors, when it is not seen waiting within `timeout` (or a read of in_input_wait's `/proc` files fails): "the
-///    terminal's foreground program {pid} ended after it read the key: {why}" when its start time is gone or another,
-///    [`ScrollStepError::NotWaiting`] `{ key, timeout }` when it is the same; once it is seen waiting, "the terminal's
-///    foreground program {pid} changed after it read the key" when the foreground program (pid or start time) is
-///    another.
+///    done. When it is not seen waiting within `timeout`, or a read of in_input_wait's `/proc` files fails, its start
+///    time is read again: that read's `io::Error` (other than the process's absence) is the answer; "the terminal's
+///    foreground program {pid} ended after it read the key: {why}" when its start time is gone or another;
+///    [`ScrollStepError::NotWaiting`] `{ key, timeout }` when it is the same. Once it is seen waiting:
+///    [`foreground_child`]'s errors, and "the terminal's foreground program {pid} changed after it read the key" when the
+///    foreground program (pid or start time) is another.
 /// 3. Its output is drained ([`Pty::drained`]); `from` is the output's length then. Error: its [`NotDrained`]
 ///    `{ timeout }`, returned unchanged (LOW21-R-401).
 /// 4. The fence: SIGWINCH to it by pid and start time ([`send_fence`], its call [`hoh_agents::identity::signal_if_same`],
-///    or the answer of a [`FenceFault`] a test armed with [`fail_fences`]). Errors: "SIGWINCH was not delivered: the
-///    terminal's foreground program {pid} is gone"; [`SignalFailed`] `{ signal: "SIGWINCH", pid, cause }` when the call
-///    fails, its `io::Error` kept as `cause` and [`std::error::Error::source`], the errno unchanged (LOW21-R-402).
+///    or the answer of a [`FenceFault`] a test armed with [`fail_fences`]; counted by [`watch_fences`]). Errors:
+///    "SIGWINCH was not delivered: the terminal's foreground program {pid} is gone"; [`SignalFailed`] `{ signal:
+///    "SIGWINCH", pid, cause }` when the call fails, its `io::Error` kept as `cause` and
+///    [`std::error::Error::source`], the errno unchanged (LOW21-R-402).
 /// 5. The answer: the FIRST complete frame that ends after `from`, its end the last byte of an exact `SHOW_CURSOR`
-///    (`ESC [ ? 2 5 h`; a sequence that differs from it in any byte ends no frame, LOW21-R-400), the screen judged up to
-///    that end, never with a byte after it: `Ok((screen, screen != prev))`. None within `timeout`:
-///    [`ScrollStepError::NoFrame`] `{ key, timeout, screen }` (the screen of all output so far), never "unchanged". A
-///    snapshot that fails is its error (only a screen helper refused by its erase check: unreachable with [`screen`]).
+///    (`ESC [ ? 2 5 h`; a sequence that differs from it in any byte ends no frame, LOW21-R-400), the screen judged
+///    ([`snapshot`]) up to that end, never with a byte after it: `Ok((screen, screen != prev))`. None within `timeout`:
+///    [`ScrollStepError::NoFrame`] `{ key, timeout, screen }`, `screen` the whole screen (every row) of all output so
+///    far, never "unchanged". A terminal of zero rows or zero columns has no screen: with `rows` or `cols` 0 the answer
+///    is [`snapshot`]'s error "a terminal has at least one row and one column", in place of the frame's screen or of
+///    `NoFrame` (the size is looked at only here, after the key was read and the fence sent; LOW21-R-505). [`snapshot`]'s
+///    erase check fails only for another screen helper: unreachable with [`screen`].
 pub fn scroll_step_checked(
     pty: &mut Pty,
     rows: u16,
@@ -1374,25 +1397,28 @@ pub enum FenceFault {
 pub type FenceAsked = Vec<(u32, String, rustix::process::Signal)>;
 
 thread_local! {
-    /// The armed [`FenceFault`] of this thread and what each fence asked while it was armed.
-    static FENCE_FAULT: std::cell::RefCell<Option<(FenceFault, FenceAsked)>> =
+    /// What the fences of this thread answer while armed (a [`FenceFault`] of [`fail_fences`]; `None`, the call made, of
+    /// [`watch_fences`]) and what each fence asked while armed.
+    static FENCE_FAULT: std::cell::RefCell<Option<(Option<FenceFault>, FenceAsked)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Arms `fault` for the fences of [`scroll_step_checked`] on this thread until the guard is dropped (test-only,
 /// LOW21-R-402): the fence's call is not made; [`send_fence`] gets `fault`'s answer at the call boundary instead.
 pub fn fail_fences(fault: FenceFault) -> FenceFaultGuard {
-    FENCE_FAULT.with(|armed| *armed.borrow_mut() = Some((fault, Vec::new())));
+    FENCE_FAULT.with(|armed| *armed.borrow_mut() = Some((Some(fault), Vec::new())));
     FenceFaultGuard(())
 }
 
-/// Records the fences of [`scroll_step_checked`] on this thread until the guard is dropped (test-only, LOW21-R-500,
-/// R-508). Red: not yet consulted, nothing is recorded.
+/// Records the fences of [`scroll_step_checked`] on this thread until the guard is dropped, each call made as without
+/// it (test-only, LOW21-R-500, R-508): what a step asked of the fence ([`FenceFaultGuard::asked`]) is counted at its call,
+/// whatever the program noted of the signals it handled.
 pub fn watch_fences() -> FenceFaultGuard {
+    FENCE_FAULT.with(|armed| *armed.borrow_mut() = Some((None, Vec::new())));
     FenceFaultGuard(())
 }
 
-/// Disarms [`fail_fences`] when dropped.
+/// Disarms [`fail_fences`] and [`watch_fences`] when dropped.
 pub struct FenceFaultGuard(());
 
 impl FenceFaultGuard {
@@ -1415,10 +1441,11 @@ impl Drop for FenceFaultGuard {
 }
 
 /// The fence's call ([`send_fence`]'s `send`): [`hoh_agents::identity::signal_if_same`], or the answer of a
-/// [`FenceFault`] armed on this thread, recorded with what it was asked.
+/// [`FenceFault`] armed on this thread; recorded with what it was asked while [`fail_fences`] or [`watch_fences`] is
+/// armed.
 fn fence_call(pid: u32, start: &str, signal: rustix::process::Signal) -> std::io::Result<bool> {
     let fault = FENCE_FAULT.with(|armed| {
-        armed.borrow_mut().as_mut().map(|(fault, asked)| {
+        armed.borrow_mut().as_mut().and_then(|(fault, asked)| {
             asked.push((pid, start.to_owned(), signal));
             *fault
         })

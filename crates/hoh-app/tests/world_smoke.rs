@@ -4388,9 +4388,11 @@ fn child_low21_r_507_world_stop_reports_a_first_listing_that_fails() -> R {
 /// Its outcomes, closed (DC-LOW21-OUTCOMES C1), when dropped: each process listed with these exact bytes
 /// (`running_with`) whose command line read again (`recheck`) is these exact bytes too gets SIGTERM by that pid and start
 /// time; the guard waits, listing every 50 ms, until none is listed or [`world::STOP_DEADLINE`] (10 s) is out; then each
-/// one listed and claimed again gets SIGKILL. A process listed but not claimed (read again as other bytes, or gone) is
-/// never signalled. Nothing is reported (it runs in a destructor): a listing that fails counts as none, a signal that
-/// fails is not retried, and a process that ignores SIGTERM is SIGKILLed once the deadline is out.
+/// one listed and claimed again gets SIGKILL. A process listed but not claimed (read again as other bytes, its command
+/// line not readable again (`recheck`'s error, LOW21-R-503), or gone) is never signalled; one claimed for its SIGTERM
+/// but not for its SIGKILL gets the SIGTERM only. Each signal goes through [`world::stop_signal`]. Nothing is reported
+/// (it runs in a destructor): a listing that fails counts as none, a signal that fails is not retried, and a process
+/// that ignores SIGTERM is SIGKILLed once the deadline is out.
 struct HostStopGuard {
     line: Vec<u8>,
     /// Reads a listed process's command line again for its claim: `/proc/<pid>/cmdline`, or a test's answers
@@ -4429,16 +4431,14 @@ impl Drop for HostStopGuard {
                 .collect()
         };
         for (pid, start) in owned(listed()) {
-            let _ =
-                hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::TERM);
+            let _ = world::stop_signal(pid, &start, rustix::process::Signal::TERM);
         }
         let end = Instant::now() + world::STOP_DEADLINE;
         while !listed().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }
         for (pid, start) in owned(listed()) {
-            let _ =
-                hoh_agents::identity::signal_if_same(pid, &start, rustix::process::Signal::KILL);
+            let _ = world::stop_signal(pid, &start, rustix::process::Signal::KILL);
         }
     }
 }
