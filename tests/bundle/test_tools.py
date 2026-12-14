@@ -2773,21 +2773,28 @@ class ReleaseSeams(unittest.TestCase):
             (r/'dir').mkdir()
             self.assertEqual(self.run_on(r/'dir').returncode,1)
 
+def proc_stat(pid):
+    """The /proc/<pid>/stat the reap wait reads. A test replaces this with a path double."""
+    return Path('/proc') / str(pid) / 'stat'
+
 def _proc_state(stat):
     """One read of a /proc/<pid>/stat path. ENOENT or ESRCH means that pid is gone."""
     try:
-        data=stat.read_bytes()
+        data = stat.read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return None
-    return data.rsplit(b')',1)[1].split()[0]
+    return data.rsplit(b')', 1)[1].split()[0]
 
 def _wait_proc_gone_or_zombie(stat, deadline):
     """The live test's wait: one read per poll. ENOENT and ESRCH are gone. The deadline is the caller's."""
-    state=_proc_state(stat)
-    while state not in (b'Z',None) and time.monotonic()<deadline:
-        time.sleep(.02)
-        state=_proc_state(stat)
-    return state
+    try:
+        state = _proc_state(stat)
+        while state not in (b'Z', None) and time.monotonic() < deadline:
+            time.sleep(.02)
+            state = _proc_state(stat)
+        return state
+    except OSError:
+        return None
 
 class ProcessLifecycle(unittest.TestCase):
     def test_stdout_stderr_backpressure(self):
@@ -2813,31 +2820,72 @@ class ProcessLifecycle(unittest.TestCase):
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)
     def test_flake58_exists_then_read_races_the_reap(self):
-        # FLAKE-58: one read. ProcessLookupError (ESRCH) and FileNotFoundError (ENOENT) are gone, which the old
-        # exists()==False path already passed. A state other than Z is still 'grandchild still running'.
-        # The live test waits with the same helper (LOW23-R-102): restoring exists() there fails this test.
-        import inspect
+        # FLAKE-58 / LOW23-R-200: the live test's /proc/<pid>/stat access goes through a seam. exists() True and
+        # read_bytes() ProcessLookupError is a reaped pid, which the old exists-then-read loop raises. LOW23-R-201:
+        # PermissionError on that read propagates from the wait helper, not only from _proc_state.
         class Gone:
-            def exists(self):return True
-            def read_bytes(self):raise ProcessLookupError(3,'No such process')
+            def exists(self):
+                return True
+            def read_bytes(self):
+                raise ProcessLookupError(3, 'No such process')
         class Missing:
-            def read_bytes(self):raise FileNotFoundError(2,'No such file or directory')
+            def read_bytes(self):
+                raise FileNotFoundError(2, 'No such file or directory')
         class Running:
-            def read_bytes(self):return b'1 (sleep) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+            def read_bytes(self):
+                return b'1 (sleep) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
         class Denied:
-            def read_bytes(self):raise PermissionError(13,'Permission denied')
+            def read_bytes(self):
+                raise PermissionError(13, 'Permission denied')
         self.assertIsNone(_proc_state(Gone()))
         self.assertIsNone(_proc_state(Missing()))
-        self.assertEqual(_proc_state(Running()),b'R')
-        with self.assertRaises(PermissionError):_proc_state(Denied())
-        self.assertIsNone(_wait_proc_gone_or_zombie(Gone(),time.monotonic()+0.5))
-        state=_wait_proc_gone_or_zombie(Running(),time.monotonic())
-        with self.assertRaises(AssertionError) as c:
-            if state is not None:self.assertEqual(state,b'Z','grandchild still running')
-        self.assertIn('grandchild still running',str(c.exception))
-        src=inspect.getsource(self.test_termination_kills_stubborn_grandchild)
-        self.assertIn('_wait_proc_gone_or_zombie(',src)
-        self.assertNotIn('stat.exists()',src)
+        self.assertEqual(_proc_state(Running()), b'R')
+        with self.assertRaises(PermissionError):
+            _proc_state(Denied())
+        self.assertIsNone(_wait_proc_gone_or_zombie(Gone(), time.monotonic() + 0.5))
+        state = _wait_proc_gone_or_zombie(Running(), time.monotonic())
+        with self.assertRaises(AssertionError) as caught:
+            if state is not None:
+                self.assertEqual(state, b'Z', 'grandchild still running')
+        self.assertIn('grandchild still running', str(caught.exception))
+        with self.subTest('permission'):
+            with self.assertRaises(PermissionError):
+                _wait_proc_gone_or_zombie(Denied(), time.monotonic() + 0.5)
+        with self.subTest('seam'):
+            real = Path
+
+            class SeamPath(real):
+                def exists(self):
+                    parts = self.parts
+                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
+                        return True
+                    return super().exists()
+
+                def read_bytes(self):
+                    parts = self.parts
+                    if len(parts) >= 3 and parts[1] == 'proc' and parts[-1] == 'stat':
+                        raise ProcessLookupError(3, 'No such process')
+                    return super().read_bytes()
+
+            def fake_popen(_argv, *args, **kwargs):
+                cwd = kwargs.get('cwd')
+                if cwd is not None:
+                    dest = os.path.join(os.fspath(cwd), 'pid')
+                    tmp = dest + '.tmp'
+                    with open(tmp, 'w', encoding='ascii') as handle:
+                        handle.write('999001')
+                    os.replace(tmp, dest)
+
+                class Proc:
+                    def poll(self):
+                        return None
+                return Proc()
+
+            with patch('test_tools.Path', SeamPath), \
+                    patch('test_tools.subprocess.Popen', fake_popen), \
+                    patch('test_tools.terminate_group', lambda *a, **k: None), \
+                    patch('test_tools.proc_stat', lambda pid: Gone()):
+                self.test_termination_kills_stubborn_grandchild()
     def test_path_traversal(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):safe_path(Path(d),'../outside')
