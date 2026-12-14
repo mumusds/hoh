@@ -101,7 +101,7 @@ class Unreadable(Exception):
     """A part of a cgroup subtree's member list could not be read: the look is incomplete."""
 
 
-GONE = (errno.ENOENT, errno.ENODEV)  # a child cgroup removed meanwhile: it was empty, no member is missed
+GONE = lifecycle.PROCS_GONE  # the one removed-cgroup set: ENOENT and ENODEV, empty, no member is missed
 
 
 def members(path: str, ident: tuple[int, int]) -> list[int] | None:

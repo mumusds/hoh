@@ -168,6 +168,7 @@ class Tracked:
     def __init__(self, cgroup: str, ident: tuple[int, int], out: Path | None):
         self.cgroup, self.ident, self.out = lifecycle.cgroup_path(cgroup), tuple(ident), out
         self.rows: dict[int, dict] = {}
+        self.unreadable: str | None = None
 
     def add(self, pid: int, start: str | None = None, role: str = 'descendant', record: bool = True) -> None:
         if pid in self.rows:
@@ -192,20 +193,22 @@ class Tracked:
                                                                                                    'ended_mono')})
 
     def scan(self) -> None:
-        """Every process of the cgroup's subtree, read beneath the directory whose inode is the recorded one."""
+        """Every process of the cgroup's subtree, read beneath the directory whose inode is the recorded one.
+
+        A removed cgroup (ENOENT, ENODEV) was empty. Any other read or walk error is stored on `unreadable` and is not
+        an empty subtree: `all_ended` is then false, so a reap cannot prove the scope empty."""
         if lifecycle.cgroup_id(self.cgroup) != self.ident:
+            self.unreadable = None
             self.update()
             return
         base = lifecycle.cgroup_dir(self.cgroup)
-        for dirpath, _dirs, files in os.walk(base):
-            if 'cgroup.procs' not in files:
-                continue
-            try:
-                pids = Path(dirpath, 'cgroup.procs').read_text().split()
-            except OSError:
-                continue
-            for pid in pids:
-                self.add(int(pid))
+        self.unreadable = None
+        try:
+            for _dirpath, pids in lifecycle.walk_cgroup_procs(base):
+                for pid in pids:
+                    self.add(pid)
+        except OSError as exc:
+            self.unreadable = f'{type(exc).__name__}: {exc}'
         self.update()
 
     def update(self) -> None:
@@ -215,7 +218,7 @@ class Tracked:
 
     def all_ended(self) -> bool:
         self.update()
-        return all(r['ended_mono'] is not None for r in self.rows.values())
+        return self.unreadable is None and all(r['ended_mono'] is not None for r in self.rows.values())
 
     def signal(self, sig) -> None:
         for row in self.rows.values():
@@ -245,7 +248,12 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     t.scan()
     sigterm = {'step': 'sigterm', 'mono': time.monotonic()}
     t.signal(signal.SIGTERM)
-    sigterm['cgroup'] = steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+    try:
+        sigterm['cgroup'] = steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+    except OSError as exc:
+        # --reap stores this pass. An unreadable member list fails the proof; it does not crash the pass.
+        steps['sigterm_unreadable'] = f'{type(exc).__name__}: {exc}'
+        sigterm['cgroup'] = steps['sigterm_cgroup'] = f'error: {exc}'
     order.append(sigterm)
 
     def cgroup_empty() -> bool:
@@ -286,6 +294,10 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
             problems.append(f'{unit}: settled only {late} after its {SETTLE_S} s bound: unproven within it')
         else:
             problems.append(f'{unit}: not settled within its {SETTLE_S} s bound: unproven')
+    if t.unreadable:
+        problems.append(f'cgroup members unreadable: {t.unreadable}')
+    if steps.get('sigterm_unreadable'):
+        problems.append(f'cgroup members unreadable: {steps["sigterm_unreadable"]}')
     if not t.all_ended():
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
     cg_state = lifecycle.cgroup_state(t.cgroup, t.ident)

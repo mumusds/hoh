@@ -2786,15 +2786,13 @@ def _proc_state(stat):
     return data.rsplit(b')', 1)[1].split()[0]
 
 def _wait_proc_gone_or_zombie(stat, deadline):
-    """The live test's wait: one read per poll. ENOENT and ESRCH are gone. The deadline is the caller's."""
-    try:
+    """The live test's wait: one read per poll. ENOENT and ESRCH are gone. Any other OSError, including
+    PermissionError, propagates. The deadline is the caller's."""
+    state = _proc_state(stat)
+    while state not in (b'Z', None) and time.monotonic() < deadline:
+        time.sleep(.02)
         state = _proc_state(stat)
-        while state not in (b'Z', None) and time.monotonic() < deadline:
-            time.sleep(.02)
-            state = _proc_state(stat)
-        return state
-    except OSError:
-        return None
+    return state
 
 class ProcessLifecycle(unittest.TestCase):
     def test_stdout_stderr_backpressure(self):
@@ -2814,9 +2812,9 @@ class ProcessLifecycle(unittest.TestCase):
                 while time.monotonic()<deadline and not pidfile.exists():time.sleep(.02)
                 self.assertTrue(pidfile.exists(),'child did not reach ready marker')
                 pid=int(pidfile.read_text());terminate_group(proc,grace=.4)
-                stat=Path('/proc')/str(pid)/'stat';deadline=time.monotonic()+2
-                state=_wait_proc_gone_or_zombie(stat,deadline)
-                if state is not None:self.assertEqual(state,b'Z','grandchild still running')
+                stat=proc_stat(pid);deadline=time.monotonic()+2
+                state=_wait_proc_gone_or_zombie(stat, deadline)
+                if state is not None:self.assertEqual(state, b'Z', 'grandchild still running')
             finally:
                 if proc.poll() is None:terminate_group(proc,grace=.2)
     def test_flake58_exists_then_read_races_the_reap(self):
