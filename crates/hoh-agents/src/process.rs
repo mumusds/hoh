@@ -3062,9 +3062,7 @@ pub(crate) mod toolstream_c2a {
         }
     }
 
-    // G15 (R-402)
-    #[tokio::test]
-    async fn test_011_05_a_full_reader_table_refuses_only_the_new_start() {
+    fn full_reader_table() -> String {
         let mut input = String::new();
         for n in 0..64 {
             input.push_str(
@@ -3074,6 +3072,65 @@ pub(crate) mod toolstream_c2a {
             );
             input.push('\n');
         }
+        input
+    }
+
+    // Q9 (BR-16). Exercise each reason in isolation so even a swap is observable.
+    #[tokio::test(start_paused = true)]
+    async fn test_011_05_reread_refusals_are_counted_by_reason() {
+        fn check(report: &StreamReport, reason: &str) {
+            assert_eq!(report.reread_refused, 1);
+            // Use the existing report surface for the red on f1fd5308.
+            let expected = format!("reread_refused_by_reason: {{\"{reason}\": 1}}");
+            assert!(
+                format!("{report:?}").contains(&expected),
+                "missing {expected} in {report:?}"
+            );
+        }
+
+        let input = format!("{START}\n{}\n", completion("X"));
+        for why in [
+            "not_judged",
+            "duplicate_member",
+            "not_a_completion",
+            "not_this_turn",
+            "not_a_command",
+            "turn_not_active",
+            "scope_not_unique",
+            "no_unique_start",
+        ] {
+            let answer = Grant::Refused { seq: 1, why };
+            let got = read_stdout_with_copy_for_test(&input, "", Script::Answer(answer)).await;
+            check(&got.report, why);
+        }
+
+        for (script, reason) in [
+            (Script::Answer(granted(2, 0, "X")), "seq_mismatch"),
+            (Script::Answer(granted(1, 0, "Y")), "id_mismatch"),
+            (Script::Answer(granted(1, 1, "X")), "start_seq_mismatch"),
+            (Script::Stall, "timeout"),
+            (Script::Next, "dropped_ask"),
+            (
+                Script::Answer(Grant::Refused {
+                    seq: 1,
+                    why: "unlisted content",
+                }),
+                "unknown_refusal",
+            ),
+        ] {
+            let got = read_stdout_with_copy_for_test(&input, "", script).await;
+            check(&got.report, reason);
+        }
+
+        let full = format!("{}{START}\n", full_reader_table());
+        let got = read_stdout_with_copy_for_test(&full, "", Script::Next).await;
+        check(&got.report, "start_table_full");
+    }
+
+    // G15 (R-402)
+    #[tokio::test]
+    async fn test_011_05_a_full_reader_table_refuses_only_the_new_start() {
+        let mut input = full_reader_table();
         input.push_str(&format!(
             "{START}\n{}\n{}\n",
             completion("X"),
