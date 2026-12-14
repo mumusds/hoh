@@ -1,14 +1,17 @@
-"""M4-T10 S2-B r5 phase A (revision 2): the consistency of the producers' state machines as data (scripts/product/
-m4measure/tui_machines.py; DC-T10S2B-OBS r5 M1/M2, design round 1's R-700..R-717): every row names a declared machine,
-state, kind, guard and effect; every GRAMMAR kind is routed and has a row, except the S3-A kinds the table denies
-(Q9: routed, no row, no write point); every machine has an end state; every citation points at the producer line that
-writes the kind; the write points are every log write in proxy.rs and tui.rs (screen.rs writes none), each with a row
-or an explained NO_ROW; every new logged fact a guard needs is declared once, named by a guard, and listed at every
-write point of its kind in the producer change list (phase B implements it); the physical bounds cite their code; the
-module is data only; docs/m4-fixture-verification.md carries the generated view.
+"""M4-T10 S2-B r5 phase A (revision 3): the consistency of the producers' state machines as data (scripts/product/
+m4measure/tui_machines.py; DC-T10S2B-OBS r5 M1/M2, design rounds 1 and 2: R-700..R-717, R-750..R-761): every row names
+a declared machine, state, kind, guard and effect; every GRAMMAR kind and every NEW_KINDS kind is routed and has a row,
+except the S3-A kinds the table denies (Q9); every machine has an end state; every citation points at the producer line
+that writes the kind (a planned write point at the code it follows); the write points are every log write in proxy.rs
+and tui.rs (screen.rs writes none), each with a row or an explained NO_ROW; every atomic group (S1) names routed kinds,
+declared guards and producer lines, and every multi-write call path names its group or the boundary that separates
+its writes; every encoder (S2) gives the byte count of the shortest artifact the producer reads or writes, and every
+size guard names the encoders it calls; every new logged fact is declared once with its readers (R-761), and listed at
+every write point of its kind in the producer change list (phase B implements it); the physical bounds cite their code;
+the module is data and pure functions only; docs/m4-fixture-verification.md carries the generated view.
 
 These are the table's own tests: no interpreter runs here (phase B), no test name carries a TEST id. The desk check
-of the table against accepted and refused traces is evidence, not a test (.hoh-dev/self-tests/m4t10/s2b-r5a2/)."""
+of the table against accepted and refused traces is evidence, not a test (.hoh-dev/self-tests/m4t10/s2b-r5a3/)."""
 import ast, re, sys, unittest
 from helpers import ROOT
 
@@ -52,6 +55,19 @@ def scanned_write_points():
     return points, other
 
 
+def phase_b_kinds(producer):
+    """The kinds a producer's log may carry in phase B: the grammar's and NEW_KINDS."""
+    return set(tui_path.GRAMMAR[producer]) | {k.kind for k in M.NEW_KINDS if k.producer == producer}
+
+
+def declared_fields(producer, kind):
+    """A kind's fields in phase B: the grammar's (none for a new kind), FIELD_CHANGES', less REMOVED_FIELDS."""
+    base = {f.name for f in tui_path.GRAMMAR[producer][kind].fields} if kind in tui_path.GRAMMAR[producer] else set()
+    added = {f.name for f in M.FIELD_CHANGES if (f.producer, f.kind) == (producer, kind)}
+    removed = {n for p, k, n, _ in M.REMOVED_FIELDS if (p, k) == (producer, kind)}
+    return (base | added) - removed
+
+
 class T10S2BMachines(unittest.TestCase):
     def test_s2b_r5_machines_declare_states_initial_and_end_states(self):
         self.assertEqual(len(M.MACHINES), len(M.MACHINE_LIST))
@@ -71,7 +87,7 @@ class T10S2BMachines(unittest.TestCase):
             with self.subTest(row=i, machine=r.machine, state=r.state, kind=r.kind):
                 m = M.MACHINES[r.machine]
                 self.assertTrue(r.state == M.ANY or r.state in m.states)
-                self.assertIn(r.kind, tui_path.GRAMMAR[m.producer])
+                self.assertIn(r.kind, phase_b_kinds(m.producer))
                 self.assertLessEqual(set(r.guards), set(M.GUARDS))
                 self.assertIn(r.effect, M.EFFECTS)
                 self.assertTrue(r.next is None or r.next in m.states)
@@ -110,13 +126,21 @@ class T10S2BMachines(unittest.TestCase):
                     has_row = any(r.kind == kind and r.machine == route.machine for route in routes for r in M.ROW_LIST)
                     # Q9: S3-A's kinds keep their grammar name and route, and no row takes them (default deny).
                     self.assertEqual(has_row, (producer, kind) not in M.DENIED_KINDS)
+        for k in M.NEW_KINDS:
+            with self.subTest(new_kind=k.kind):
+                self.assertNotIn(k.kind, tui_path.GRAMMAR[k.producer], 'not new: the grammar already has it')
+                self.assertTrue(M.routes_of(k.producer, k.kind))
+                self.assertTrue([r for r in M.ROW_LIST if r.kind == k.kind and M.MACHINES[r.machine].producer ==
+                                 k.producer], 'a new kind without a row')
+                self.assertLessEqual(set(k.of), set(tui_path.GRAMMAR[k.producer]))
+                self.assertTrue([f for f in M.FIELD_CHANGES if (f.producer, f.kind) == (k.producer, k.kind)])
         for (producer, kind), why in M.DENIED_KINDS.items():
             with self.subTest(denied=kind):
                 self.assertIn(kind, tui_path.GRAMMAR[producer])
                 self.assertTrue(why.strip())
         for route in M.ROUTE_LIST:
             with self.subTest(route=route):
-                self.assertIn(route.kind, tui_path.GRAMMAR[route.producer])
+                self.assertIn(route.kind, phase_b_kinds(route.producer))
                 self.assertEqual(M.MACHINES[route.machine].producer, route.producer)
                 self.assertIn(route.instance, ('last', 'one'))
                 if M.MACHINES[route.machine].single:
@@ -143,14 +167,21 @@ class T10S2BMachines(unittest.TestCase):
                     self.assertTrue(x.contract.strip().endswith(('.', ')')), x.contract)
                     with self.assertRaises(NotImplementedError):
                         x()
-        used = {g for r in M.ROW_LIST for g in r.guards} | {g for m in M.MACHINE_LIST for g in m.end_guards}
-        self.assertEqual(sorted(set(M.GUARDS) - used), [], 'guards no row or end state uses')
+        used = {g for r in M.ROW_LIST for g in r.guards} | {g for m in M.MACHINE_LIST for g in m.end_guards} | \
+            M.group_guards()
+        self.assertEqual(sorted(set(M.GUARDS) - used), [], 'guards no row, end state or group uses')
         self.assertEqual(sorted(set(M.EFFECTS) - {r.effect for r in M.ROW_LIST}), [], 'effects no row uses')
 
     def test_s2b_r5_citations_point_at_the_lines_that_write_the_kind(self):
         files = {name: source(name) for name in M.SOURCES}
+        planned = {w.at: w.kind for w in M.PLANNED_WRITE_POINTS}
         for i, r in enumerate(M.ROW_LIST):
             for at in (r.writes,) + r.also:
+                if at in planned:
+                    with self.subTest(row=i, planned=at):
+                        self.assertEqual(planned[at], r.kind)
+                        self.assertIn(r.kind, {k.kind for k in M.NEW_KINDS})
+                    continue
                 with self.subTest(row=i, kind=r.kind, writes=at):
                     name, line = at.split(':')
                     window = ' '.join(files[name][int(line) - 1:int(line) + 2])
@@ -161,7 +192,10 @@ class T10S2BMachines(unittest.TestCase):
         refs = [ref for r in M.ROW_LIST for ref in r.via] + [w.at for w in M.WRITE_POINTS] + \
                [at for at, _, _ in M.PRODUCER_REFUSES] + [g.contract for g in M.GUARD_LIST] + \
                [e.contract for e in M.EFFECT_LIST] + [why for _, why in M.BOUNDS.values()] + \
-               [f.contract for f in M.FIELD_CHANGES] + [c.at + ' ' + c.change for c in M.PRODUCER_CHANGES]
+               [f.contract for f in M.FIELD_CHANGES] + [c.at + ' ' + c.change for c in M.PRODUCER_CHANGES] + \
+               [m.at for g in M.GROUP_LIST for m in g.members] + [g.path for g in M.GROUP_LIST] + \
+               [p + ' ' + w for _, p, _, w in M.PATHS] + [a for _, a in M.ENCODERS.values()] + \
+               [c for _, c, _ in M.CROSS_CHECKS] + [w.at for w in M.PLANNED_WRITE_POINTS]
         for ref in refs:
             for name, numbers in REF.findall(ref):
                 for number in re.findall(r'[0-9]+', numbers):
@@ -172,6 +206,7 @@ class T10S2BMachines(unittest.TestCase):
         points, other = scanned_write_points()
         self.assertEqual(other, [], 'a log write whose kind is not a literal')
         self.assertEqual(sorted(points), sorted((w.at, w.kind) for w in M.WRITE_POINTS))
+        self.assertFalse({w.at for w in M.PLANNED_WRITE_POINTS} & {at for at, _ in points}, 'planned is not new')
         self.assertFalse(any(at.startswith('screen.rs') for at, _ in points), 'screen.rs computes, never writes')
         # Each journal has one writer, its own `line` (proxy.rs Log::line, tui.rs Journal::line).
         self.assertEqual(sum('writeln!(w.file' in x for x in production(source('proxy.rs'))), 1)
@@ -193,12 +228,12 @@ class T10S2BMachines(unittest.TestCase):
         written = {kind for _, kind, _ in points}
         for producer, kind in M.DENIED_KINDS:
             self.assertNotIn(kind, written, 'a denied kind has a write point: give it rows instead')
-        declared = {(w.at, m, s) for w in M.WRITE_POINTS for m, s in w.states}
+        declared = {(w.at, m, s) for w in M.WRITE_POINTS + M.PLANNED_WRITE_POINTS for m, s in w.states}
         self.assertLessEqual(set(M.NO_ROW), declared, 'a NO_ROW entry for no write point state')
         for i, r in enumerate(M.ROW_LIST):
             if r.writes is not None and r.state != M.ANY:
                 with self.subTest(row=i):
-                    w = next(w for w in M.WRITE_POINTS if w.at == r.writes)
+                    w = next(w for w in M.WRITE_POINTS + M.PLANNED_WRITE_POINTS if w.at == r.writes)
                     self.assertEqual(w.kind, r.kind)
                     self.assertIn((r.machine, r.state), w.states, 'a row in a state its write point is never in')
         for at, guards, why in M.PRODUCER_REFUSES:
@@ -206,24 +241,42 @@ class T10S2BMachines(unittest.TestCase):
                 self.assertTrue(why.strip())
                 self.assertLessEqual({g.strip() for g in guards.split(',')}, set(M.GUARDS))
 
-    def test_s2b_r5_new_fields_are_declared_used_and_written_at_every_write_point(self):
+    def test_s2b_r5_new_fields_are_declared_read_and_written_at_every_write_point(self):
         points = {}
-        for w in M.WRITE_POINTS:
+        for w in M.WRITE_POINTS + M.PLANNED_WRITE_POINTS:
             points.setdefault(w.kind, set()).add(w.at)
-        contracts = ' '.join(g.contract for g in M.GUARD_LIST)
+        readers = set(M.GUARDS) | set(M.EFFECTS) | {f'group:{g.name}' for g in M.GROUP_LIST}
         seen = set()
         for f in M.FIELD_CHANGES:
             with self.subTest(kind=f.kind, field=f.name):
                 self.assertNotIn((f.producer, f.kind, f.name), seen, 'a new field declared twice')
                 seen.add((f.producer, f.kind, f.name))
-                kind = tui_path.GRAMMAR[f.producer][f.kind]
-                self.assertNotIn(f.name, [x.name for x in kind.fields], 'not new: the grammar already has it')
+                self.assertIn(f.kind, phase_b_kinds(f.producer))
+                if f.kind in tui_path.GRAMMAR[f.producer]:
+                    kind = tui_path.GRAMMAR[f.producer][f.kind]
+                    self.assertNotIn(f.name, [x.name for x in kind.fields], 'not new: the grammar already has it')
                 self.assertIn(f.type, ('int', 'bool', 'str', 'enum'))
                 self.assertEqual(bool(f.values), f.type == 'enum')
+                self.assertLessEqual(f.lo, f.hi)
                 self.assertTrue(f.contract.strip())
-                self.assertIn(f.name, contracts, 'a new field no guard reads')
+                # R-761: the read relation is declared data, never matched by name in the contracts' text.
+                read = M.READS.get((f.producer, f.kind, f.name))
+                self.assertTrue(read, 'a new field no guard, effect or group reads')
+                self.assertLessEqual(set(read), readers)
                 changes = {c.at for c in M.PRODUCER_CHANGES if c.kind == f.kind and f.name in c.fields}
                 self.assertEqual(changes, points[f.kind], 'every write point of the kind must log the field')
+        self.assertEqual(set(M.READS), seen, 'READS names exactly the new fields')
+        for (producer, kind, name), read in M.READS.items():
+            for reader in read:
+                if reader.startswith('group:'):
+                    with self.subTest(group_reads=(kind, name)):
+                        # A group reads a field through a member's filter, or through its selector or due rule
+                        # when that guard is itself a declared reader of the field.
+                        g = M.GROUPS[reader[6:]]
+                        through = {f for m in g.members if kind in m.kinds for f, _ in m.where}
+                        rules = {m.selector for m in g.members if kind in m.kinds} | \
+                            {m.when for m in g.members if m.when not in ('must', 'opt')}
+                        self.assertTrue(name in through or rules & set(read), (reader, kind, name))
         for producer, kind, name, why in M.REMOVED_FIELDS:
             with self.subTest(removed=(kind, name)):
                 self.assertIn(name, [x.name for x in tui_path.GRAMMAR[producer][kind].fields])
@@ -242,6 +295,107 @@ class T10S2BMachines(unittest.TestCase):
                 else:
                     self.assertEqual(c.fields, (), 'a behaviour change adds no field')
 
+    def test_s2b_r5_groups_name_routed_kinds_declared_guards_and_their_lines(self):
+        files = {name: source(name) for name in M.SOURCES}
+        self.assertEqual(len(M.GROUPS), len(M.GROUP_LIST))
+        for g in M.GROUP_LIST:
+            with self.subTest(group=g.name):
+                self.assertIn(g.producer, ('proxy', 'driver'))
+                self.assertIn(g.scope, ('connection', 'log'))
+                self.assertTrue(g.doc.strip() and REF.search(g.path))
+                self.assertGreaterEqual(len(g.members), 2, 'a group writes more than one line')
+                if not g.cyclic:
+                    # A strict group opens at its first `must` member or an optional one before it, never bound.
+                    first = next(i for i, m in enumerate(g.members) if m.when == 'must')
+                    self.assertTrue(all(m.when == 'opt' and not m.bound for m in g.members[:first + 1]
+                                        if m is not g.members[first]))
+                    self.assertFalse(g.members[first].bound)
+                for i, m in enumerate(g.members):
+                    self.assertTrue(m.kinds)
+                    self.assertLessEqual(set(m.kinds), M.kinds_of(g.producer))
+                    self.assertTrue(m.when in ('must', 'opt') or m.when in M.GUARDS, m.when)
+                    # A break ends the call path at the relay_end it writes, not at the member's other kinds.
+                    self.assertLessEqual(set(m.terminal), set(m.kinds) & {'relay_end'}, m.terminal)
+                    if m.when not in ('must', 'opt'):
+                        self.assertFalse(M.GUARDS[m.when].contract.startswith('Selector:'), 'a due rule is no selector')
+                    if m.selector:
+                        self.assertTrue(M.GUARDS[m.selector].contract.startswith('Selector:'), m.selector)
+                    for field, values in m.where:
+                        self.assertTrue(values)
+                        self.assertTrue(any(field in declared_fields(g.producer, k) for k in m.kinds), (field, m.kinds))
+                    found = REF.findall(m.at)
+                    self.assertTrue(found, m.at)
+                    for name, numbers in found:
+                        for number in re.findall(r'[0-9]+', numbers):
+                            self.assertTrue(1 <= int(number) <= len(files[name]))
+                    if g.cyclic:
+                        self.assertFalse(m.bound, 'every member of a cyclic group opens its next instance')
+        # A due rule, or a bound member, makes a group check more than one-line adjacency: each group has a reason.
+        self.assertTrue(all(any(m.when != 'opt' for m in g.members) for g in M.GROUP_LIST))
+
+    def test_s2b_r5_every_multi_write_path_names_its_group_or_its_boundary(self):
+        groups = {group for _, _, group, _ in M.PATHS if group}
+        self.assertEqual(groups, set(M.GROUPS), 'a group no path names, or a path naming no group')
+        declared = {w.at for w in M.WRITE_POINTS + M.PLANNED_WRITE_POINTS}
+        in_paths = set()
+        for name, points, group, why in M.PATHS:
+            with self.subTest(path=name):
+                cited = {f'{f}:{n}' for f, ns in REF.findall(points) for n in re.findall(r'[0-9]+', ns)}
+                self.assertGreaterEqual(len(points.split(',')), 2, 'a multi-write path writes two lines or more')
+                self.assertLessEqual(cited, declared, 'a path through a line that is not a write point')
+                in_paths |= cited
+                if group is None:
+                    self.assertTrue(REF.search(why) or 'follows_phase_close' in why, 'a boundary without its code')
+                else:
+                    self.assertEqual(why, '')
+                    for m in M.GROUPS[group].members:
+                        self.assertTrue(m.kinds)
+        self.assertEqual(sorted(declared - in_paths), [], 'a write point on no listed path')
+
+    def test_s2b_r5_encoders_give_the_shortest_artifacts_and_size_guards_call_them(self):
+        """Each encoder against artifacts written out by hand from the producer's grammar: the shortest one's length,
+        and a longer one never below it (phase B adds the generated cross-check against the producer, CROSS_CHECKS)."""
+        b = lambda text: len(text.encode('utf-8'))  # noqa: E731
+        self.assertEqual(M.enc_request_line('GET', '/v1/x', {}, []), b('GET /v1/x HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/e', {'limit': '+1'}, []), b('GET /e?limit=%2B1 HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/e', {'a=b': 'c&d'}, []), b('GET /e?a%3Db=c%26d HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/e', {'q': 'x y'}, []), b('GET /e?q=x+y HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/e', {'q': '%41'}, []), b('GET /e?q=%2541 HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/e', {'k': '', '': ''}, ['k']), b('GET /e?k&k&= HTTP/1.1\r\n'))
+        self.assertEqual(M.enc_request_line('GET', '/\ufffd', {}, []), len(b'GET /\xff HTTP/1.1\r\n'))
+        line = b('GET /v1/artifacts/a HTTP/1.1\r\n')
+        self.assertEqual(M.enc_request_head(line, 0, None), line + 2)
+        self.assertEqual(M.enc_request_head(line, 0, [0, 1]), line + b('range:bytes=0-1\r\n\r\n'))
+        self.assertEqual(M.enc_request_head(line, 0, [123, None]), line + b('range:bytes=123-\r\n\r\n'))
+        self.assertEqual(M.enc_request_head(line, 42, None), line + b('content-length:42\r\n\r\n'))
+        self.assertEqual(M.enc_command('SendInput', 'a"b'), b('{"kind":"SendInput","command_id":"a\\"b"}'))
+        self.assertEqual(M.enc_command('k', 'a\\b\n\x01'), b('{"kind":"k","command_id":"a\\\\b\\n\\u0001"}'))
+        self.assertEqual(M.enc_response_head(200, 'sse', 'chunked', None),
+                         b('HTTP/1.1 200\r\ncontent-type:text/event-stream\r\ntransfer-encoding:chunked\r\n\r\n'))
+        self.assertEqual(M.enc_response_head(200, 'json', 'length', 15),
+                         b('HTTP/1.1 200\r\ncontent-type:application/json\r\ncontent-length:15\r\n\r\n'))
+        self.assertEqual(M.enc_response_head(204, 'other', 'empty', None), b('HTTP/1.1 204\r\n\r\n'))
+        self.assertEqual(M.enc_sse_event('6', 40), b('id:6\ndata:' + 'x' * 40 + '\n\n'))
+        self.assertEqual(M.enc_sse_event('', 0), b('id\n\n'))
+        self.assertEqual(M.enc_sse_event(None, 2), b('data:{}\n\n'))
+        self.assertEqual(M.enc_json_facts(2, 17), b('{"items":[0,0],"watermark":17}'))
+        self.assertEqual(M.enc_json_facts(0, None), b('{"items":[]}'))
+        self.assertEqual(M.enc_json_facts(None, None), 0)
+        show, hide, clear = '\x1b[?25h' + '\x1b[H', '\x1b[?25l', '\x1b[2J'
+        self.assertEqual(M.enc_frame_end('show_cup'), b(show))
+        self.assertEqual(M.enc_frame_end('hide'), b(hide))
+        self.assertEqual(M.enc_screen_floor(0, 0, 'show_cup', 1, 0), b(clear + show))
+        self.assertEqual(M.enc_screen_floor(b(show), 0, 'hide', 0, 0), b(show + hide))
+        self.assertEqual(M.enc_screen_floor(9, 0, 'show_cup', 0, 100), 101, 'a frame end lies in its own chunk')
+        calls = {e for g in M.GUARD_LIST for e in g.calls}
+        self.assertLessEqual(calls, set(M.ENCODERS))
+        self.assertEqual(calls, set(M.ENCODERS), 'an encoder no guard calls')
+        for name, (fn, artifact) in M.ENCODERS.items():
+            with self.subTest(encoder=name):
+                self.assertEqual(fn.__name__, name)
+                self.assertTrue(REF.search(artifact) and fn.__doc__.strip())
+        self.assertEqual(sorted(n for n, _, _ in M.CROSS_CHECKS), sorted(M.ENCODERS), 'one phase B cross-check each')
+
     def test_s2b_r5_bounds_are_positive_and_cite_their_code(self):
         self.assertTrue(M.BOUNDS)
         for name, (value, why) in M.BOUNDS.items():
@@ -259,6 +413,8 @@ class T10S2BMachines(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
         self.assertEqual(imported, {'__future__', 'dataclasses'})
+        functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertLessEqual({n for n in functions if n.startswith('enc_')}, set(M.ENCODERS))
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
                 {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         for forbidden in ('open', 'print', 'tui_path', 'os', 'sys', 'Path', 'read_text', 'write_text', 'exec', 'eval'):
