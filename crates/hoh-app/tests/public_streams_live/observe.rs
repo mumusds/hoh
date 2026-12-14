@@ -3922,4 +3922,405 @@ pub(super) mod tests {
         };
         assert_eq!(may_be_ours_by(&gone_target, 10, 41, 7), Ok(true));
     }
+
+    /// LOW22-R-100 (kills M-R100-LossyKey): K4a records merge across rounds on raw OS path bytes
+    /// `(family, path.as_os_str().as_bytes(), sha256)` and render lossily only on output. Two files with identical
+    /// content and different inodes, one holding a raw `0xFF` byte and one `U+FFFD` in its place, remain two distinct
+    /// records after merging, each with its own process; the same raw `0xFF` path across two attempts merges into one
+    /// record carrying both attempts.
+    #[test]
+    fn s2d1_low25_r100_k4a_merge_keeps_distinct_raw_paths_separate() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let raw = root.join(OsStr::from_bytes(b"cli-\xff.js"));
+        let utf = root.join("cli-\u{FFFD}.js");
+        for path in [&raw, &utf] {
+            std::fs::write(path, b"identical contents").unwrap();
+        }
+        assert_ne!(
+            std::fs::metadata(&raw).unwrap().ino(),
+            std::fs::metadata(&utf).unwrap().ino(),
+            "premise: distinct inodes"
+        );
+        assert_ne!(
+            std::fs::canonicalize(&raw).unwrap(),
+            std::fs::canonicalize(&utf).unwrap(),
+            "premise: distinct canonical paths"
+        );
+        assert_eq!(
+            raw.to_string_lossy(),
+            utf.to_string_lossy(),
+            "premise: both paths render to the same lossy string"
+        );
+
+        let classes = Classes {
+            snapshot: "/nonexistent-snap".into(),
+            owned: Vec::new(),
+            home: "/nonexistent-home".into(),
+            xdg_config: root.clone(),
+            xdg_cache: "/nonexistent-cache".into(),
+            extensions: Vec::new(),
+        };
+        let raw_image = Mapped::new(raw.clone(), false);
+        let utf_image = Mapped::new(utf.clone(), false);
+        assert_eq!(
+            image_class(&classes, "pi", &raw_image, None),
+            Ok(ExeClass::K4a)
+        );
+        assert_eq!(
+            image_class(&classes, "pi", &utf_image, None),
+            Ok(ExeClass::K4a)
+        );
+        let sha_raw = image_sha256(&raw_image);
+        let sha_utf = image_sha256(&utf_image);
+        assert_eq!(sha_raw.len(), 64);
+        assert_eq!(sha_raw, sha_utf, "premise: identical file content sha256");
+
+        // Reviewer probe: two distinct raw images in one observation -> two records after merge, each with its own pid.
+        let mut o = Observation::default();
+        for (pid, image, sha) in [
+            (41u32, raw_image.clone(), sha_raw.clone()),
+            (42u32, utf_image.clone(), sha_utf.clone()),
+        ] {
+            o.images.insert(
+                (image, "K4a".to_owned()),
+                (sha, Some(root.clone()), vec![pid]),
+            );
+            o.procs.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    chain: vec![pid],
+                    argv0: vec![format!("proc-{pid}")],
+                },
+            );
+        }
+        assert_eq!(o.images.len(), 2, "premise: two raw images");
+        assert_eq!(
+            o.user_config_derived("pi").len(),
+            2,
+            "premise: two per-observation records"
+        );
+        let merged = user_config_derived_by_family(&[("a-1", "pi", &o)]);
+        let rows = merged["pi"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "two distinct raw K4a paths must remain two records after merge: {merged:#}"
+        );
+        let mut pid_groups: Vec<Vec<u64>> = rows
+            .iter()
+            .map(|r| {
+                assert_eq!(r["path"], raw.to_string_lossy().as_ref());
+                assert_eq!(r["sha256"], sha_raw);
+                assert_eq!(r["deleted"], false);
+                r["processes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        assert_eq!(p["attempt"], "a-1");
+                        p["pid"].as_u64().unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        pid_groups.sort();
+        assert_eq!(
+            pid_groups,
+            vec![vec![41], vec![42]],
+            "each merged record must carry only its own process: {merged:#}"
+        );
+
+        // Cross-attempt merge: same raw 0xFF path across a-1 and a-3 merges into one record; U+FFFD in a-2 stays separate.
+        let make_obs = |image: Mapped, sha: String, pid: u32| {
+            let mut obs = Observation::default();
+            obs.images.insert(
+                (image, "K4a".to_owned()),
+                (sha, Some(root.clone()), vec![pid]),
+            );
+            obs.procs.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    chain: vec![pid],
+                    argv0: vec![format!("proc-{pid}")],
+                },
+            );
+            obs
+        };
+        let o1 = make_obs(raw_image.clone(), sha_raw.clone(), 41);
+        let o2 = make_obs(utf_image, sha_utf, 42);
+        let o3 = make_obs(raw_image, sha_raw, 43);
+        let cross = user_config_derived_by_family(&[
+            ("a-1", "pi", &o1),
+            ("a-2", "pi", &o2),
+            ("a-3", "pi", &o3),
+            ("a-4", "claude", &o1),
+        ]);
+        let pi_rows = cross["pi"].as_array().unwrap();
+        assert_eq!(
+            pi_rows.len(),
+            2,
+            "raw 0xFF across a-1/a-3 merges while U+FFFD in a-2 stays separate: {cross:#}"
+        );
+        let mut cross_groups: Vec<Vec<(String, u64)>> = pi_rows
+            .iter()
+            .map(|r| {
+                r["processes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["attempt"].as_str().unwrap().to_owned(),
+                            p["pid"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        cross_groups.sort();
+        assert_eq!(
+            cross_groups,
+            vec![
+                vec![("a-1".to_owned(), 41), ("a-3".to_owned(), 43)],
+                vec![("a-2".to_owned(), 42)],
+            ],
+            "{cross:#}"
+        );
+        assert_eq!(
+            cross["claude"].as_array().unwrap().len(),
+            1,
+            "different family must stay in its own bucket: {cross:#}"
+        );
+    }
+
+    /// LOW22-R-105 (kills M-R105-Components): `GateFacts::verified` compares the recorded `implementation.path`
+    /// byte-exactly (`as_os_str().as_bytes()`) against the canonical implementation path the producer writes: interior
+    /// `./`, trailing `/`, double slash `//`, lossy `U+FFFD` against raw `0xFF`, and non-strings are all rejected; exact
+    /// canonical bytes pass.
+    #[test]
+    fn s2d1_low25_r105_gate_verified_compares_implementation_path_byte_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ascii = root.join("cli.js");
+        let raw = root.join(OsStr::from_bytes(b"cli-\xff.js"));
+        let utf = root.join("cli-\u{FFFD}.js");
+        for path in [&ascii, &raw, &utf] {
+            std::fs::write(path, b"#!/usr/bin/env node\n").unwrap();
+        }
+        let verify = |recorded_path: Value, imp: &Path| -> Result<(), Vec<String>> {
+            let m = std::fs::metadata(imp).unwrap();
+            let rec = json!({
+                "outcome": "verified",
+                "plan": "E2",
+                "implementation": {
+                    "path": recorded_path,
+                    "dev": m.dev(),
+                    "ino": m.ino(),
+                    "ctime_sec": m.ctime(),
+                    "ctime_nsec": m.ctime_nsec(),
+                }
+            });
+            let file = root.join("gate.jsonl");
+            std::fs::write(&file, serde_json::to_vec(&rec).unwrap()).unwrap();
+            GateFacts::read(&file, imp).verified("E2", imp)
+        };
+
+        // Exact canonical bytes pass.
+        assert_eq!(
+            verify(json!(ascii.to_str().unwrap()), &ascii),
+            Ok(()),
+            "exact canonical ASCII bytes must pass"
+        );
+        assert_eq!(
+            verify(json!(utf.to_str().unwrap()), &utf),
+            Ok(()),
+            "exact canonical UTF-8 bytes must pass"
+        );
+
+        // Counterexamples: interior `./`, trailing `/`, double `//`, U+FFFD vs raw 0xFF, non-string.
+        let mut wrong = Vec::new();
+        for (label, value, imp) in [
+            (
+                "interior ./ (ASCII)",
+                json!(format!("{}/./cli.js", root.display())),
+                ascii.as_path(),
+            ),
+            (
+                "interior ./ (UTF-8)",
+                json!(format!("{}/./cli-\u{FFFD}.js", root.display())),
+                utf.as_path(),
+            ),
+            (
+                "trailing / (ASCII)",
+                json!(format!("{}/", ascii.display())),
+                ascii.as_path(),
+            ),
+            (
+                "trailing / (UTF-8)",
+                json!(format!("{}/", utf.display())),
+                utf.as_path(),
+            ),
+            (
+                "double slash //",
+                json!(format!("{}//cli.js", root.display())),
+                ascii.as_path(),
+            ),
+            (
+                "U+FFFD record against raw 0xFF path",
+                json!(utf.to_str().unwrap()),
+                raw.as_path(),
+            ),
+            ("non-string path", json!(51), ascii.as_path()),
+        ] {
+            match verify(value, imp) {
+                Ok(()) => wrong.push(format!("{label}: unexpectedly accepted")),
+                Err(err) if !err.iter().any(|m| m.contains("implementation.path")) => {
+                    wrong.push(format!(
+                        "{label}: expected implementation.path error, got {err:?}"
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "non-exact implementation.path counterexamples failed: {wrong:?}"
+        );
+    }
+
+    /// Key audit O1 fix (kills M-Audit-Argv0Lossy): `Observation::sample_by` deduplicates `Proc::argv0` on raw OS bytes
+    /// (distinct from read errors) and renders lossily only on output, so raw `0xFF` and `U+FFFD` in `argv[0]` are not
+    /// collapsed into one entry, while identical raw bytes still deduplicate.
+    #[test]
+    fn s2d1_low25_audit_argv0_dedups_on_raw_bytes() {
+        struct CmdlineReads {
+            cmdline: io::Result<Vec<u8>>,
+        }
+        impl Reads for CmdlineReads {
+            fn pids(&self) -> Result<Vec<u32>, String> {
+                Ok(vec![41])
+            }
+            fn read(&self, pid: u32, file: &str) -> io::Result<Vec<u8>> {
+                assert_eq!(pid, 41);
+                match file {
+                    "stat" => Ok(b"41 (tool) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7\n".to_vec()),
+                    "cmdline" => match &self.cmdline {
+                        Ok(b) => Ok(b.clone()),
+                        Err(e) => Err(io::Error::from_raw_os_error(
+                            e.raw_os_error().unwrap_or(EACCES),
+                        )),
+                    },
+                    "maps" => Ok(Vec::new()),
+                    "environ" => Ok(b"PATH=/usr/bin\0".to_vec()),
+                    other => panic!("unexpected read: {other}"),
+                }
+            }
+            fn link(&self, _pid: u32, _link: &str) -> io::Result<PathBuf> {
+                Ok(PathBuf::from("/low25/snap/bin/tool"))
+            }
+        }
+
+        let classes = Classes {
+            snapshot: "/low25/snap".into(),
+            owned: Vec::new(),
+            home: "/low25/home".into(),
+            xdg_config: "/low25/cfg".into(),
+            xdg_cache: "/low25/cache".into(),
+            extensions: Vec::new(),
+        };
+        let gate = Path::new("/low25/gate");
+        let mut o = Observation {
+            exec_time: true,
+            ..Observation::default()
+        };
+
+        // Sample 1: raw 0xFF argv[0].
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Ok(b"tool-\xff\0--a\0".to_vec()),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        // Sample 2: same raw 0xFF argv[0] -> deduplicated.
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Ok(b"tool-\xff\0--b\0".to_vec()),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        assert_eq!(o.procs[&41].argv0.len(), 1, "{:?}", o.procs[&41].argv0);
+
+        // Sample 3: U+FFFD argv[0] -> different raw bytes, must NOT collapse with 0xFF.
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Ok(b"tool-\xef\xbf\xbd\0--a\0".to_vec()),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        assert_eq!(
+            o.procs[&41].argv0,
+            vec!["tool-\u{FFFD}", "tool-\u{FFFD}"],
+            "distinct raw argv[0] bytes (0xFF vs U+FFFD) must not collapse on lossy rendering"
+        );
+
+        // Sample 4 & 5: literal "unreadable: PermissionDenied" argv[0] vs actual EACCES read error stay distinct;
+        // repeated EACCES still deduplicates.
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Ok(b"unreadable: PermissionDenied\0".to_vec()),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Err(io::Error::from_raw_os_error(EACCES)),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        o.sample_by(
+            &CmdlineReads {
+                cmdline: Err(io::Error::from_raw_os_error(EACCES)),
+            },
+            41,
+            "pi",
+            &classes,
+            gate,
+        );
+        assert_eq!(
+            o.procs[&41].argv0,
+            vec![
+                "tool-\u{FFFD}",
+                "tool-\u{FFFD}",
+                "unreadable: PermissionDenied",
+                "unreadable: PermissionDenied",
+            ],
+            "literal argv[0] must not collide with unreadable diagnostic marker"
+        );
+    }
 }
