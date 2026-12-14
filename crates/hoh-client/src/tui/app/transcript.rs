@@ -132,6 +132,11 @@ impl Transcript {
     /// committed event on their side in bounded steps. Evict the farther
     /// end by resident row count, crossing gaps and ignoring project seq
     /// distance. A tie favours eviction opposite the requested direction.
+    /// I1 protects the current reading window and the entire page requested
+    /// for it, but if the viewport moves before the reply, admit only the
+    /// near-edge prefix that fits without evicting entries closer to the
+    /// window than the page
+    /// (t10tx_late_page_preserves_the_new_viewport_and_near_edge).
     fn victim(&self, admission: Admission) -> Option<i64> {
         let (&first, _) = self.entries.first_key_value()?;
         let (&last, _) = self.entries.last_key_value()?;
