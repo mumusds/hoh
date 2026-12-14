@@ -963,6 +963,20 @@ fn selected_argv(reads: &[Value], fallback: Option<Value>, own: &[u8]) -> Option
     Some(reads[first.0].clone())
 }
 
+fn traced_argv_for_pid(events: &[Value], pid: &Value) -> Option<Value> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "start")
+        .find(|e| {
+            e["sid"]
+                .as_str()
+                .and_then(|s| s.rsplit_once("-P"))
+                .and_then(|(_, p)| u32::from_str_radix(p, 16).ok())
+                .is_some_and(|p| pid.as_u64() == Some(u64::from(p)))
+        })
+        .map(|e| e["argv"].clone())
+}
+
 /// The cancel workspace record's git reads (crates/hoh-app/src/host/control.rs `git` and `workspace_within`): the
 /// exact argv each one runs with; `diff` names HEAD's object id (or the empty tree's) as its last argument.
 fn workspace_git_read(argv: &Value) -> Option<&'static str> {
@@ -1242,20 +1256,7 @@ fn t10s1_control_run_during_first_backfill_answers_202_persists_and_dispatches_n
     // consistent with `T` (byte-prefix or exec tear with `host_own`), selecting the longest byte-prefix of `T`
     // or `T` itself; without `T`, the unique distinct non-empty read not a byte-prefix of `host_own` with
     // which every non-empty read is consistent, else nothing; and every git the stream names.
-    let traced_argv = |pid: &Value| {
-        trace2
-            .0
-            .iter()
-            .filter(|e| e["event"] == "start")
-            .find(|e| {
-                e["sid"]
-                    .as_str()
-                    .and_then(|s| s.rsplit_once("-P"))
-                    .and_then(|(_, p)| u32::from_str_radix(p, 16).ok())
-                    .is_some_and(|p| pid.as_u64() == Some(u64::from(p)))
-            })
-            .map(|e| e["argv"].clone())
-    };
+    let traced_argv = |pid: &Value| traced_argv_for_pid(&trace2.0, pid);
     // T10S1-R-303 (RM-V12): every pid git's trace2 stream names among its starts.
     let traced_pids: BTreeSet<u64> = trace2
         .0
@@ -2036,25 +2037,29 @@ fn t10s1_exectear_rejects_read_inconsistent_with_trace2() {
     );
 }
 
-/// DC-T10S1-EXECTEAR amendment 1 (test 1): T present, reads = [strict byte-prefix P of T] -> Some(P).
-/// Kills RM5 ("always T when Some").
+/// DC-T10S1-EXECTEAR amendment 2 (consequence 2, reversing amendment 1 consequence 1):
+/// T present, reads = [strict byte-prefix P of T] -> Some(T).
 #[test]
 fn t10s1_exectear_amend1_t_present_strict_prefix_returns_prefix() {
     let own = synthetic_host_own();
     let full = git_ls_files_argv();
     let prefix = json!(["git", "--no-optional-locks"]);
     assert_eq!(
-        selected_argv(std::slice::from_ref(&prefix), Some(full), own),
-        Some(prefix),
-        "strict byte-prefix of T must stay truncated (not upgraded to T)"
+        selected_argv(std::slice::from_ref(&prefix), Some(full.clone()), own),
+        Some(full),
+        "strict byte-prefix of T with T present must select T under D2''"
     );
 
     let abs_full = json!(["/usr/bin/git", "status", "--porcelain", "-z"]);
     let abs_prefix = json!(["/usr/bin/git", "status"]);
     assert_eq!(
-        selected_argv(std::slice::from_ref(&abs_prefix), Some(abs_full), own),
-        Some(abs_prefix),
-        "strict byte-prefix of T sharing O[0] must stay truncated (not upgraded to T)"
+        selected_argv(
+            std::slice::from_ref(&abs_prefix),
+            Some(abs_full.clone()),
+            own
+        ),
+        Some(abs_full),
+        "strict byte-prefix of T sharing O[0] with T present must select T under D2''"
     );
 }
 
@@ -2119,11 +2124,11 @@ fn t10s1_exectear_amend1_same_first_byte_as_host_own() {
             Some(prefix.clone()),
             "without T, [P] sharing O[0] but not a prefix of O must return Some(P)"
         );
-        // With T = A: [P] -> Some(P), [tear] -> Some(A)
+        // With T = A: [P] -> Some(A) under D2'' (amendment 2), [tear] -> Some(A)
         assert_eq!(
             selected_argv(std::slice::from_ref(&prefix), Some(full.clone()), own),
-            Some(prefix),
-            "with T = A, [P] sharing O[0] must return Some(P)"
+            Some(full.clone()),
+            "with T = A, [P] sharing O[0] must return Some(A) under D2''"
         );
         assert_eq!(
             selected_argv(&[tear], Some(full.clone()), own),
@@ -2202,5 +2207,72 @@ fn t10s1_exectear_amend1_t_absent_ambiguity_and_pure_o_prefix() {
         selected_argv(&[split, embedded_nul], None, own),
         None,
         "two distinct candidates both consistent with all reads must return None"
+    );
+}
+
+/// DC-T10S1-EXECTEAR amendment 2 (consequence 1): FLAKE-63 vector (pid 874962, single 32-byte torn read
+/// with trace2 start argv T for status) -> Some(T), and workspace_git_read(T) == Some("status").
+#[test]
+fn t10s1_exectear_amend2_flake63_vector_selects_traced_status_argv() {
+    let own = synthetic_host_own();
+    let torn = json!(["git", "--no-optional-locks", "-c", "core."]);
+    let status = json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "-z"
+    ]);
+    let selected = selected_argv(std::slice::from_ref(&torn), Some(status.clone()), own);
+    assert_eq!(
+        selected,
+        Some(status.clone()),
+        "FLAKE-63: single 32-byte torn read with trace2 status argv T must select T"
+    );
+    assert_eq!(
+        workspace_git_read(&selected.unwrap()),
+        Some("status"),
+        "selected status argv must classify as workspace_git_read status"
+    );
+}
+
+/// DC-T10S1-EXECTEAR amendment 2 (consequence 4b): trace2 start argv T for a different pid must not be
+/// used for another pid.
+#[test]
+fn t10s1_exectear_amend2_other_pid_trace2_not_used() {
+    let own = synthetic_host_own();
+    let torn = json!(["git", "--no-optional-locks", "-c", "core."]);
+    let status = json!([
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "-z"
+    ]);
+    // trace2 event belongs to pid 874961 (0x000d59d1), not pid 874962 (0x000d59d2).
+    let events = vec![json!({
+        "event": "start",
+        "sid": "20261214T001408.321185Z-Ha5ae8de9-P000d59d1",
+        "argv": status
+    })];
+    let other_pid_t = traced_argv_for_pid(&events, &json!(874962));
+    assert_eq!(
+        other_pid_t, None,
+        "trace2 start for pid 874961 must not match pid 874962"
+    );
+    let selected = selected_argv(std::slice::from_ref(&torn), other_pid_t, own);
+    assert_eq!(
+        selected,
+        Some(torn.clone()),
+        "without T for its own pid, single torn read stays truncated under D2'(b)"
+    );
+    assert_eq!(
+        workspace_git_read(&selected.unwrap()),
+        None,
+        "truncated read without own-pid T must be rejected by workspace_git_read"
     );
 }
