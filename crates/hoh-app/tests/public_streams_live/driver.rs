@@ -4328,4 +4328,157 @@ mod tests {
             "{problems:?}"
         );
     }
+
+    /// Key audit (LOW22-R-105 sister issue, kills M-Audit-CompatComponents): `compat_holds` compares `launcher_path`
+    /// and `implementation_path` byte-exactly against the snapshot's canonical paths, rejecting interior `./`, trailing
+    /// `/`, and double `//` on either path while exact bytes pass.
+    #[test]
+    fn s2d1_low25_audit_compat_holds_compares_paths_byte_exact() {
+        use hoh_agents::compat::{self, Agent, AgentEntry, Suite, SuiteStatus, Transport};
+
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: json!({
+                "agents": {
+                    "pi": {
+                        "launcher_relpath": "bin/pi",
+                        "implementation_relpath": "pi/cli.js",
+                        "launcher_sha256": "a".repeat(64),
+                        "implementation_sha256": "b".repeat(64),
+                        "version_line": "1.8.0"
+                    }
+                }
+            }),
+        };
+        let exact = AgentEntry {
+            cli_version: "1.8.0".into(),
+            launcher_path: "/s/snap-1/bin/pi".into(),
+            launcher_sha256: "a".repeat(64),
+            implementation_path: "/s/snap-1/pi/cli.js".into(),
+            implementation_sha256: "b".repeat(64),
+            transport: Transport::Rpc,
+            help_sha256: "c".repeat(64),
+            schema_sha256: None,
+            capabilities: BTreeMap::new(),
+            suite: Suite {
+                status: SuiteStatus::Pass,
+                fixture_set_sha256: compat::SUITE_SET_SHA256.clone(),
+                run_at: Some(Some("2026-12-08T00:00:00Z".into())),
+                cases: Some(Vec::new()),
+            },
+        };
+        assert_eq!(
+            compat_holds(&written(Agent::Pi, &exact), &snap, "pi"),
+            Ok(())
+        );
+
+        let mut wrong = Vec::new();
+        for (label, launcher, implementation) in [
+            (
+                "launcher interior ./",
+                "/s/snap-1/./bin/pi",
+                "/s/snap-1/pi/cli.js",
+            ),
+            (
+                "launcher trailing /",
+                "/s/snap-1/bin/pi/",
+                "/s/snap-1/pi/cli.js",
+            ),
+            (
+                "launcher double //",
+                "/s/snap-1//bin/pi",
+                "/s/snap-1/pi/cli.js",
+            ),
+            (
+                "implementation interior ./",
+                "/s/snap-1/bin/pi",
+                "/s/snap-1/./pi/cli.js",
+            ),
+            (
+                "implementation trailing /",
+                "/s/snap-1/bin/pi",
+                "/s/snap-1/pi/cli.js/",
+            ),
+            (
+                "implementation double //",
+                "/s/snap-1/bin/pi",
+                "/s/snap-1//pi/cli.js",
+            ),
+        ] {
+            let mut e = exact.clone();
+            e.launcher_path = launcher.into();
+            e.implementation_path = implementation.into();
+            let got = compat_holds(&written(Agent::Pi, &e), &snap, "pi");
+            if !got
+                .as_ref()
+                .is_err_and(|why| why.starts_with("compat_pending"))
+            {
+                wrong.push(format!("{label}: got {got:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "non-exact compat manifest paths were not rejected: {wrong:?}"
+        );
+    }
+
+    /// Key audit O1 fix (kills M-Audit-NativeSessionLossy): `judge_attempt`'s `native_session` matches raw log bytes
+    /// without `String::from_utf8_lossy`, so raw `0xFF` in the log never aliases a `U+FFFD` `native_id`, while exact
+    /// UTF-8 bytes pass.
+    #[test]
+    fn s2d1_low25_audit_native_session_matches_raw_bytes() {
+        let dir = s2d1_fix2_judge_project(&[("R-ns", "SETTLED")]);
+        host_io::exec(
+            dir.path(),
+            "INSERT INTO sessions(session_id, native_id) VALUES ('S-1', 'sess-\u{FFFD}'); \
+             INSERT INTO attempts(attempt_id, session_id) VALUES ('R-ns/T/attempt-1', 'S-1');",
+        )
+        .unwrap();
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: Value::Null,
+        };
+        let f = Followed {
+            attempt: "R-ns/T/attempt-1".into(),
+            ..Followed::default()
+        };
+        let check_bytes = |bytes: Vec<u8>| {
+            let checks = judge_attempt(
+                dir.path(),
+                &Value::Null,
+                &snap,
+                &[],
+                &f,
+                None,
+                &AttemptScope {
+                    run_id: "R-ns",
+                    agent: "claude",
+                    default_family: Family::Claude,
+                    reply: "",
+                    files: &[],
+                    result_file: None,
+                    cancel: None,
+                    order: CancelOrder::default(),
+                    fault_cancel: None,
+                },
+                (
+                    Vec::new(),
+                    vec![(Family::Claude, PathBuf::from("stdout.jsonl"), bytes)],
+                ),
+            )
+            .unwrap()
+            .checks;
+            s2d1_fix2_check(&checks, "native_session").unwrap().1
+        };
+
+        assert!(
+            check_bytes(b"{\"session_id\":\"sess-\xff\"}\n".to_vec()).is_err(),
+            "raw 0xFF in stdout log must not match U+FFFD native_id via lossy UTF-8 rendering"
+        );
+        assert_eq!(
+            check_bytes("{\"session_id\":\"sess-\u{FFFD}\"}\n".as_bytes().to_vec()),
+            Ok(()),
+            "exact UTF-8 native_id bytes must match"
+        );
+    }
 }
