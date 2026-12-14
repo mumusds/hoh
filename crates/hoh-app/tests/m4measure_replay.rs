@@ -585,7 +585,8 @@ fn t10s2b_r6_b3_a_partial_head_at_the_end_is_masked() -> R {
     Ok(())
 }
 
-/// B3: the token in a request body is an occurrence elsewhere: `token_elsewhere`, INVALID, the masked files written.
+/// B3, C1.4: the token in a request body is an occurrence elsewhere: `token_elsewhere`, INVALID, and (Amendment 3
+/// C1.4 withdraws "the masked files still written") nothing but token-verdict.json is written.
 #[test]
 fn t10s2b_r6_b3_a_token_in_a_request_body_is_token_elsewhere() -> R {
     let host = Host::start(TOKEN)?;
@@ -605,20 +606,11 @@ fn t10s2b_r6_b3_a_token_in_a_request_body_is_token_elsewhere() -> R {
     server.write_all(ok)?;
     take(&mut client, ok.len())?;
     drop((client, server));
-    let (status, cap, log) = proxy.stop()?;
+    let (status, _, _) = proxy.stop()?;
     assert!(!status.success(), "token_elsewhere: exit 1");
     assert_no_token(&host);
-    assert!(cap.join("proxy-c2h.bin").exists() && log.exists());
-    let (code, rep) = replay(&cap, &log)?;
-    assert_eq!(code, 1);
-    assert_eq!(rep["verdict"]["valid"], false);
-    assert!(
-        rep["verdict"]["problems"]
-            .to_string()
-            .contains("token_elsewhere"),
-        "{}",
-        rep["verdict"]
-    );
+    assert_only_the_verdict(&host, "token_elsewhere")?;
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
     Ok(())
 }
 
@@ -700,8 +692,9 @@ fn t10s2b_r6_b3_a_kill_during_the_write_out_leaves_only_masked_bytes() -> R {
     Ok(())
 }
 
-/// A1.4, B3: an overflow of the (test-only, recorded) cap stops the capture, relaying continues, the observation is
-/// INVALID (`capture_overflow`) and the files written are masked.
+/// A1.4, B3, C1.4: an overflow of the (test-only, recorded) cap stops the capture, relaying continues, the observation
+/// is INVALID (`capture_overflow`: the dry replay cannot cover bytes not captured) and nothing but token-verdict.json
+/// is written (the cap and the option named there).
 #[test]
 fn t10s2b_r6_b3_an_overflow_is_invalid_and_masked() -> R {
     let host = Host::start(TOKEN)?;
@@ -714,20 +707,13 @@ fn t10s2b_r6_b3_an_overflow_is_invalid_and_masked() -> R {
     server.write_all(ok)?;
     take(&mut client, ok.len())?;
     drop((client, server));
-    let (status, cap, log) = proxy.stop()?;
+    let (status, _, _) = proxy.stop()?;
     assert!(!status.success(), "an overflow: exit 1");
     assert_no_token(&host);
-    let (code, rep) = replay(&cap, &log)?;
-    assert_eq!(code, 1);
-    assert_eq!(rep["capture"]["cap"], 4096);
-    assert_eq!(rep["capture"]["cap_option"], true);
-    assert!(
-        rep["verdict"]["problems"]
-            .to_string()
-            .contains("capture_overflow"),
-        "{}",
-        rep["verdict"]
-    );
+    let verdict = assert_only_the_verdict(&host, "capture_overflow")?;
+    assert_eq!(verdict["capture"]["cap"], 4096, "{verdict}");
+    assert_eq!(verdict["capture"]["cap_option"], true, "{verdict}");
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
     Ok(())
 }
 
@@ -1620,5 +1606,455 @@ fn t10s2b_r6_fix1_r1207_an_upgraded_connection_is_refused_by_the_consumer() -> R
         seen["model"].to_string().contains("upgrade_unmetered"),
         "the consumer took an upgraded connection: {seen}"
     );
+    Ok(())
+}
+
+// ---- fix 1 (Amendment 3 C1): prove the exact output, or write no content --------------------------------------------
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `%XX` and `+` decoded over the whole buffer (the query decoder's rule, proxy.rs `decode`).
+fn percent_decoded(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = bytes.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(hex).unwrap_or("-"), 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    out
+}
+
+/// Every chunk-size line (`CRLF hex [;ext] CRLF`) taken out of the buffer: what a de-chunker yields across the
+/// framing.
+fn dechunked(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\r\n") {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > i + 2 {
+                while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"\r\n") {
+                    i = j + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Every JSON string (keys and values) of the buffer read as one JSON value or as JSON lines.
+fn json_strings(bytes: &[u8]) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(m) => m.iter().for_each(|(k, x)| {
+                out.push(k.clone());
+                walk(x, out);
+            }),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut values: Vec<Value> = serde_json::from_slice(bytes).into_iter().collect();
+    for line in bytes.split(|b| *b == b'\n') {
+        values.extend(serde_json::from_slice::<Value>(line));
+    }
+    for start in 0..bytes.len() {
+        if bytes[start] == b'{' {
+            let mut stream =
+                serde_json::Deserializer::from_slice(&bytes[start..]).into_iter::<Value>();
+            if let Some(Ok(v)) = stream.next() {
+                values.push(v);
+            }
+        }
+    }
+    values.iter().for_each(|v| walk(v, &mut out));
+    out
+}
+
+/// C1.6's decoder table, applied by the test to every written file: the forms of `token` found (raw; the query
+/// decoder's percent-decoding; a JSON string; the de-chunked bytes, which hold the SSE field values and the bodies;
+/// header values are raw bytes). Names only.
+fn token_forms(bytes: &[u8], token: &[u8]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let unchunked = dechunked(bytes);
+    if contains(bytes, token) {
+        found.push("raw");
+    }
+    if contains(&percent_decoded(bytes), token) || contains(&percent_decoded(&unchunked), token) {
+        found.push("percent-decoded");
+    }
+    let text = String::from_utf8_lossy(token);
+    if json_strings(bytes)
+        .iter()
+        .chain(json_strings(&unchunked).iter())
+        .any(|s| s.contains(text.as_ref()))
+    {
+        found.push("JSON string");
+    }
+    if contains(&unchunked, token) {
+        found.push("de-chunked");
+    }
+    found
+}
+
+/// Every file under the project but the token's source (`.hoh/host.json`): (path, its bytes).
+fn written(host: &Host) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![host.project().to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if !path.ends_with(".hoh/host.json")
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                out.push((path.display().to_string(), bytes));
+            }
+        }
+    }
+    out
+}
+
+/// C1.6: no written file holds `value` in any form of the decoder table (the offline replay first runs over a
+/// write-out when one exists, R-1250's path to replay.json). Names the file and the forms, never the bytes.
+fn assert_no_token_forms(host: &Host, value: &[u8]) -> R {
+    let cap = host.cap();
+    if cap.join("proxy-calls.jsonl").exists() {
+        let _ = replay(&cap, &cap.join("proxy.jsonl"))?;
+    }
+    let found: Vec<String> = written(host)
+        .into_iter()
+        .filter_map(|(path, bytes)| {
+            let forms = token_forms(&bytes, value);
+            (!forms.is_empty()).then(|| format!("{path}: {forms:?}"))
+        })
+        .collect();
+    assert!(found.is_empty(), "the token is written: {found:?}");
+    Ok(())
+}
+
+/// C1.4: an INVALID token verdict writes token-verdict.json and nothing else (no capture, call record, journal or
+/// replay content); the verdict names `reason` and holds counts, reasons, connection ids, offsets and lengths only.
+fn assert_only_the_verdict(host: &Host, reason: &str) -> R<Value> {
+    let cap = host.cap();
+    let mut names: Vec<String> = std::fs::read_dir(&cap)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["token-verdict.json".to_owned()],
+        "an INVALID token verdict wrote content"
+    );
+    let verdict: Value = serde_json::from_slice(&std::fs::read(cap.join("token-verdict.json"))?)?;
+    assert_eq!(verdict["valid"], false, "{verdict}");
+    assert!(
+        verdict["reasons"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|x| x == reason)),
+        "expected {reason}: {verdict}"
+    );
+    fn bytes_free(v: &Value) -> bool {
+        match v {
+            Value::String(s) => {
+                s.len() <= 40
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.:/ ".contains(&b))
+            }
+            Value::Array(a) => a.iter().all(bytes_free),
+            Value::Object(m) => m.values().all(bytes_free),
+            _ => true,
+        }
+    }
+    assert!(
+        bytes_free(&verdict),
+        "the verdict holds more than names and numbers: {verdict}"
+    );
+    Ok(verdict)
+}
+
+/// One exchange on a new connection: the client's `raw`, the host's `wire`, the host closes, the client reads it
+/// all.
+fn exchange(host: &Host, raw: &[u8], wire: &[u8]) -> R {
+    let (mut client, mut server) = host.pair()?;
+    client.write_all(raw)?;
+    assert_eq!(take(&mut server, raw.len())?, raw);
+    server.write_all(wire)?;
+    drop(server);
+    let mut got = Vec::new();
+    client.read_to_end(&mut got)?;
+    assert_eq!(got, wire);
+    Ok(())
+}
+
+const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+/// R-1202 (Codex's join_boundary.json): the host token, `TOKEN[..17] + "HTTP/1.1 204 No Content"`, appears whole only
+/// where the first connection's host stream (ending in its first 17 bytes) meets the second's (a 204) in the written
+/// h2c file: masking runs on the final joined buffers, the hit is elsewhere, the write-out is the verdict only.
+#[test]
+fn t10s2b_r6_fix1_r1202_a_token_across_the_join_of_two_streams_writes_only_the_verdict() -> R {
+    let value = format!("{}HTTP/1.1 204 No Content", &TOKEN[..17]);
+    let host = Host::start(&value)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let raw =
+        format!("GET /v1/runs/r1 HTTP/1.1\r\nHost: localhost\r\nX-HoH-Token: {value}\r\n\r\n");
+    let mut first = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n".to_vec();
+    first.extend_from_slice(&value.as_bytes()[..17]);
+    exchange(&host, raw.as_bytes(), &first)?;
+    exchange(&host, raw.as_bytes(), NO_CONTENT)?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, value.as_bytes())?;
+    assert!(!status.success(), "an elsewhere hit: exit 1");
+    let verdict = assert_only_the_verdict(&host, "token_elsewhere")?;
+    assert!(
+        verdict["hits"].to_string().contains("proxy-h2c.bin"),
+        "{verdict}"
+    );
+    Ok(())
+}
+
+/// R-1203 (Codex's overflow_header.json): a value the host sent earlier (in a response body) is forwarded later in an
+/// X-HoH-Token header on the read that overflows the (test) capture cap; K is collected by the relay, not from the
+/// capture, and an overflow writes no content.
+#[test]
+fn t10s2b_r6_fix1_r1203_an_overflow_with_a_late_header_writes_only_the_verdict() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &["--capture-cap", "16384"])?;
+    let other: Vec<u8> = TOKEN.bytes().rev().collect();
+    let mut wire =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", other.len()).into_bytes();
+    wire.extend_from_slice(&other);
+    exchange(&host, &head("GET", "/v1/runs/r1", "", b""), &wire)?;
+    let mut raw = b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nX-HoH-Token: ".to_vec();
+    raw.extend_from_slice(&other);
+    raw.extend_from_slice(b"\r\nContent-Length: 32000\r\n\r\n");
+    raw.extend_from_slice(&[b'q'; 32000]);
+    exchange(&host, &raw, NO_CONTENT)?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, &other)?;
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
+    assert!(!status.success(), "an overflow: exit 1");
+    let verdict = assert_only_the_verdict(&host, "capture_overflow")?;
+    assert_eq!(verdict["capture"]["cap"], 16384, "{verdict}");
+    assert_eq!(verdict["capture"]["cap_option"], true, "{verdict}");
+    Ok(())
+}
+
+/// R-1204 (Codex's header_body.json): a header-shaped line in a request body is no header value (a value counts
+/// only inside a parsed request head): the token there is an elsewhere hit.
+#[test]
+fn t10s2b_r6_fix1_r1204_a_header_shaped_body_line_is_elsewhere() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let body = format!("x-hoh-token: {TOKEN}\r\n");
+    exchange(
+        &host,
+        &head("POST", "/v1/upload", "", body.as_bytes()),
+        NO_CONTENT,
+    )?;
+    let (status, _, _) = proxy.stop()?;
+    assert!(!status.success(), "a token in a request body: exit 1");
+    let verdict = assert_only_the_verdict(&host, "token_elsewhere")?;
+    assert_eq!(verdict["counts"]["header_values"], 1, "{verdict}");
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
+    Ok(())
+}
+
+/// R-1250 (Grok): the token percent-encoded in a query value is not a raw occurrence; the query decoder yields it
+/// (the request line's `query`): a decoded hit, no content.
+#[test]
+fn t10s2b_r6_fix1_r1250_a_percent_encoded_query_token_is_a_decoded_hit() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let encoded: String = TOKEN.bytes().map(|b| format!("%{b:02X}")).collect();
+    let path = format!("/v1/runs?after={encoded}");
+    exchange(&host, &head("GET", &path, "", b""), NO_CONTENT)?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
+    assert!(!status.success(), "a decoded hit: exit 1");
+    assert_only_the_verdict(&host, "token_decoded")?;
+    Ok(())
+}
+
+/// R-1250 (Grok): the token JSON-escaped (`\u00XX`) in a command's command_id is not a raw occurrence; the JSON
+/// decoder yields it: a decoded hit, no content.
+#[test]
+fn t10s2b_r6_fix1_r1250_a_json_escaped_command_token_is_a_decoded_hit() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let escaped: String = TOKEN.bytes().map(|b| format!("\\u{b:04x}")).collect();
+    let body =
+        format!(r#"{{"kind":"SendInput","command_id":"{escaped}","payload":{{"text":"hi"}}}}"#);
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+    exchange(
+        &host,
+        &head(
+            "POST",
+            "/v1/commands",
+            "Content-Type: application/json\r\n",
+            body.as_bytes(),
+        ),
+        ok,
+    )?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
+    assert!(!status.success(), "a decoded hit: exit 1");
+    assert_only_the_verdict(&host, "token_decoded")?;
+    Ok(())
+}
+
+/// R-1250 (Grok): an SSE id holding the token, split by the chunk framing (no raw occurrence on the wire); the
+/// de-chunker and the SSE parser yield it: a decoded hit, no content.
+#[test]
+fn t10s2b_r6_fix1_r1250_a_chunk_split_sse_id_token_is_a_decoded_hit() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    let first = format!("id: {}", &TOKEN[..10]);
+    let second = format!("{}\ndata: {{\"payload\":{{}}}}\n\n", &TOKEN[10..]);
+    let wire = [
+        &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        &chunk(first.as_bytes()),
+        &chunk(second.as_bytes()),
+        b"0\r\n\r\n",
+    ]
+    .concat();
+    assert!(
+        !contains(&wire, TOKEN.as_bytes()),
+        "the wire holds the token raw"
+    );
+    exchange(
+        &host,
+        &head("GET", "/v1/runs/r1/events?after=5", "", b""),
+        &wire,
+    )?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
+    assert!(!status.success(), "a decoded hit: exit 1");
+    assert_only_the_verdict(&host, "token_decoded")?;
+    Ok(())
+}
+
+/// R-1251 (Grok): a known value inside a longer known one is masked as the union of every occurrence range, longest
+/// first: the longer value's copy outside its header (a request body) is an elsewhere hit and nothing is written;
+/// with the longer value only in its header, the write-out holds neither value nor any part around the shorter.
+#[test]
+fn t10s2b_r6_fix1_r1251_a_short_value_inside_a_long_one_is_masked_whole() -> R {
+    let long = format!("LONGPREFIX-{TOKEN}-LONGSUFFIX");
+    let raw = format!(
+        "POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nX-HoH-Token: {long}\r\nContent-Length: {}\r\n\r\n{long}",
+        long.len()
+    );
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    exchange(&host, raw.as_bytes(), NO_CONTENT)?;
+    let (status, _, _) = proxy.stop()?;
+    for part in [&b"LONGPREFIX-"[..], b"-LONGSUFFIX", long.as_bytes()] {
+        assert_no_token_forms(&host, part)?;
+    }
+    assert!(!status.success(), "an elsewhere hit: exit 1");
+    assert_only_the_verdict(&host, "token_elsewhere")?;
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    exchange(
+        &host,
+        &head("GET", "/v1/runs", &format!("X-HoH-Token: {long}\r\n"), b""),
+        NO_CONTENT,
+    )?;
+    let (status, cap, log) = proxy.stop()?;
+    assert!(
+        status.success(),
+        "the longer value only in its header: {status}"
+    );
+    for part in [
+        &b"LONGPREFIX-"[..],
+        b"-LONGSUFFIX",
+        long.as_bytes(),
+        TOKEN.as_bytes(),
+    ] {
+        assert_no_token_forms(&host, part)?;
+    }
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(code, 0, "{}", verdict_text(&rep));
+    Ok(())
+}
+
+/// R-1252 (Grok): a short extra X-HoH-Token value is in K too (any non-empty value): its copy in a request body is
+/// an elsewhere hit, the value itself `token_invalid`; nothing is written.
+#[test]
+fn t10s2b_r6_fix1_r1252_a_short_extra_header_value_is_known_and_invalid() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    exchange(&host, &head("GET", "/v1/runs", "", b""), NO_CONTENT)?;
+    let short = "short-val-123";
+    let raw = format!(
+        "POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nX-HoH-Token: {short}\r\nContent-Length: {}\r\n\r\n{short}",
+        short.len()
+    );
+    exchange(&host, raw.as_bytes(), NO_CONTENT)?;
+    let (status, _, _) = proxy.stop()?;
+    assert_no_token_forms(&host, short.as_bytes())?;
+    assert!(!status.success(), "token_invalid: exit 1");
+    let verdict = assert_only_the_verdict(&host, "token_invalid")?;
+    assert!(
+        verdict["reasons"].to_string().contains("token_elsewhere"),
+        "{verdict}"
+    );
+    Ok(())
+}
+
+/// C1.4: a clean write-out publishes the dry replay: the proxy itself writes replay.json from its in-memory replay
+/// of the masked buffers (valid, before any offline replay), the journal at --log is that replay's journal (the
+/// exit line appended after it), and `m4_measure replay` over the written files derives the same journal.
+#[test]
+fn t10s2b_r6_fix1_c1_a_clean_write_out_publishes_the_dry_replay() -> R {
+    let host = Host::start(TOKEN)?;
+    let proxy = Proxy::start(&host, &[])?;
+    scenario(&host)?;
+    let (status, cap, log) = proxy.stop()?;
+    assert!(status.success(), "{status}");
+    assert!(
+        !cap.join("token-verdict.json").exists(),
+        "a clean write-out wrote a token verdict"
+    );
+    let dry: Value = serde_json::from_slice(
+        &std::fs::read(cap.join("replay.json"))
+            .map_err(|e| format!("no replay.json from the proxy: {e}"))?,
+    )?;
+    assert_eq!(dry["verdict"]["valid"], true, "{}", dry["verdict"]);
+    let live = live_lines(&log)?;
+    assert_eq!(live.last().map(|l| &l["kind"]), Some(&json!("exit")));
+    assert_eq!(
+        dry["journal"],
+        json!(live[..live.len() - 1]),
+        "the journal at --log is not the dry replay's"
+    );
+    let (code, rep) = replay(&cap, &log)?;
+    assert_eq!(code, 0, "{}", verdict_text(&rep));
+    assert_eq!(rep["journal"], json!(live));
+    assert_no_token_forms(&host, TOKEN.as_bytes())?;
     Ok(())
 }
