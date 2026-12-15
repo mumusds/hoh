@@ -25,8 +25,9 @@ function's owner type and trait).
   to the replay's line of its seq, the rest a closed list of main-thread kinds).
 - The baseline has no hit. agy's proxy.rs structural mutants (round 4: M1-M5, M8; round 5: M10-M14), injected after
   the client shutdown in `Relay::relay` (their round-5 anchor `client.shutdown(..)` is now `self.env.shutdown(Side::
-  Client)`), are each a named hit; so are three Env-module mutants. agy's driver mutants (M6, M7, M9, M15) are phase
-  B's (the driver's Env)."""
+  Client)`), are each a named hit; so are three Env-module mutants. agy's driver mutants (M6, M7, M9, M15) are
+  test_m4measure_driver_structure's (phase B: the driver's section and Env module, on this module's helpers: a
+  `Source` names the struct whose `env` field is the section's Env and the further call kinds its module watches)."""
 import re, sys, unittest
 from helpers import ROOT
 
@@ -57,9 +58,11 @@ ALLOWED = {
     'proxy_env.rs:Store::line:mono_ns': 'the same stamp for a journal line\'s record (the line\'s mono_ns is it)',
     'proxy_env.rs:Store::stop_store:mono_ns': 'the main thread\'s stop store\'s pre-time (B5 b), in its record',
     'proxy_env.rs:read_token:read_to_string': 'the token file read once before the relays start (B3), never replayed',
-    'proxy_env.rs:write_out:write': 'the write-out\'s files after the relays joined (B8): not a replayed section',
-    'proxy_env.rs:write_out:sleep': 'the test-only pause of the write-out (--pause-write-out), after the relays',
-    'proxy_env.rs:write_out:mono_ns': 'the write-out\'s duration (A1.4, recorded in its end record)',
+    'proxy_env.rs:write_out_as:write': 'the write-out\'s files after the relays joined (B8): not a replayed section',
+    'proxy_env.rs:write_out_as:read': 'the proxy\'s token verdict (names and counts), kept in the driver\'s INVALID one, '
+                                      'after the section (B8)',
+    'proxy_env.rs:write_out_as:sleep': 'the test-only pause of the write-out (--pause-write-out), after the relays',
+    'proxy_env.rs:write_out_as:mono_ns': 'the write-out\'s duration (A1.4, recorded in its end record)',
     'proxy_env.rs:append_line:mono_ns': 'the exit line\'s stamp, after the write-out (B8): not a replayed section',
     'proxy_env.rs:append_line:new': 'the exit line\'s append (OpenOptions) after the write-out (B8)',
     'proxy_env.rs:append_line:open': 'the exit line\'s append (OpenOptions) after the write-out (B8)',
@@ -108,8 +111,6 @@ REVIEW_PROBES = {
 }
 # Codex's live_return (crosscheck.py, R-1208): an early return before Live::write's syscall that records nothing.
 LIVE_RETURN = ('let r = self.with(side, |mut s| s.write(bytes));', 'if parts::mono_ns() % 2 == 0 { return Ok(0); }')
-DRIVER_MUTANTS_PHASE_B = ('M6_unwrapped_pty_resize_ioctl', 'M7_unwrapped_pty_readv', 'M9_clock_mono_ns',
-                          'M15_env_var_os_outside_env')
 
 
 def blank_tests(code):
@@ -161,10 +162,11 @@ def impls(code):
 
 class Source:
     """One file through the lexer: its code (comments, literals and test modules blank), its functions with their
-    owners, its identifier tokens."""
+    owners, its identifier tokens. `owner`: the struct whose `env` field is the section's Env; `extra`: call kinds
+    this file watches beyond WATCHED."""
 
-    def __init__(self, name, text=None):
-        self.name = name
+    def __init__(self, name, text=None, owner='Relay', extra=frozenset()):
+        self.name, self.owner, self.extra = name, owner, extra
         self.text = (DIR / name).read_text(encoding='utf-8') if text is None else text
         code, _ = ps.split_rust(self.text)
         self.code = blank_tests(code)
@@ -223,7 +225,7 @@ class Source:
 
     def watched(self, name):
         name = self.plain(name)
-        return name in WATCHED or name.startswith(PREFIXES)
+        return name in WATCHED or name in self.extra or name.startswith(PREFIXES)
 
     def by_name(self, name):
         return self.plain(name) in BY_NAME
@@ -240,34 +242,36 @@ class Source:
         return m.group(1), m.group(2)
 
     def env_call(self, f, s):
-        """Amendment 3 C3 (R-1208, R-1254): the method call at `s` in `f` is on an Env: `self.env` in a `Relay`
-        method (the struct's `env` field typed by its Env-bounded parameter), `<p>.env` with p a `Relay` parameter of
-        the function, or `env` a parameter typed by an Env-bounded generic; and the root is not rebound in the body."""
+        """Amendment 3 C3 (R-1208, R-1254): the method call at `s` in `f` is on an Env: `self.env` in a method of the
+        owner (`Relay`, the struct's `env` field typed by its Env-bounded parameter), `<p>.env` with p a parameter of
+        the owner's type, or `env` a parameter typed by an Env-bounded generic; and the root is not rebound in the
+        body."""
         root, field = self.receiver(s)
         inner = innermost(self.fns, s) or f
         sig = self.sigs.get(inner[0], '')
         impl = ''.join(h for a, b, h in self.impl_heads if a < inner[0] <= b)
         body = self.code[inner[0]:inner[1]]
         if root == 'self' and field == 'env':
-            return inner[2] == 'Relay' and relay_env_field(self.code)
+            return inner[2] == self.owner and env_field(self.code, self.owner)
         if root and field == 'env':
-            typed = re.search(r'\b' + re.escape(root) + r'\s*:\s*&?\s*(?:mut\s+)?Relay\s*<', sig)
+            typed = re.search(r'\b' + re.escape(root) + r'\s*:\s*&?\s*(?:mut\s+)?' + self.owner + r'\s*<', sig)
             return bool(typed) and not rebound(body, root)
         if root is None and field == 'env':
             bounds = set(re.findall(r'\b(\w+)\s*:\s*(?:\?Sized\s*\+\s*)?Env\b', sig + impl))
-            m = re.search(r'\benv\s*:\s*&?\s*(?:mut\s+)?(impl\s+Env|dyn\s+Env|\w+)\s*[,)]', sig)
+            m = re.search(r"\benv\s*:\s*&?\s*(?:'\w+\s+)?(?:mut\s+)?(impl\s+Env|dyn\s+Env|\w+)\s*[,)]", sig)
             typed = m is not None and (m.group(1) in bounds or m.group(1).split()[0] in ('impl', 'dyn'))
             return typed and not rebound(body, 'env')
         return False
 
 
-def relay_env_field(code):
-    """`struct Relay<E: Env> { .. env: E, .. }`: the field is the Env."""
-    m = re.search(r'\bstruct\s+Relay\s*<\s*(\w+)\s*:\s*Env\s*>\s*\{', code)
+def env_field(code, owner):
+    """`struct Relay<E: Env> { .. env: E, .. }`, `struct Section<'e, E: Env> { env: &'e E, .. }`: the field is the
+    Env."""
+    m = re.search(r"\bstruct\s+" + owner + r"\s*<\s*(?:'\w+\s*,\s*)?(\w+)\s*:\s*Env\s*>\s*\{", code)
     if not m:
         return False
     body = code[m.end():matching(code, m.end() - 1)]
-    return re.search(r'\benv\s*:\s*' + m.group(1) + r'\s*,', body) is not None
+    return re.search(r"\benv\s*:\s*(?:&\s*'\w+\s+)?" + m.group(1) + r'\s*,', body) is not None
 
 
 def rebound(body, root):
@@ -375,31 +379,32 @@ def section_hits(proxy_text=None, parts_text=None):
 
 
 def env_hits(text=None):
-    src = Source(ENV, text)
+    return module_hits(Source(ENV, text), ALLOWED, RECORDS, FORWARDING)
+
+
+def module_hits(src, allowed, records, forwarding=None):
+    """The Env module's hits: a listed call outside `impl Env for Live` that `allowed` does not name, a Live method or
+    return path that makes one and records nothing (`records`: the calls that record), HashMap and HashSet."""
     out = []
     for f in src.fns:
-        if (f[2], f[3]) == FORWARDING:
+        if (f[2], f[3]) == forwarding:
             calls = list(src.calls(f[0], f[1]))
             if any(how != 'method' or name != f[4] for _, name, how, qual in calls):
-                out.append(f'{ENV}: &T::{f[4]} does more than forward to the borrowed Env')
+                out.append(f'{src.name}: &T::{f[4]} does more than forward to the borrowed Env')
             continue
         if f[2] == 'Live' and f[3] == 'Env':
             body = hits_in(src, f, {})
-            if body and not any(how == 'method' and qual in ('self', 'store') and name in RECORDS
-                                or how == 'method' and name in RECORDS
+            if body and not any(how == 'method' and name in records
                                 for _, name, how, qual in src.calls(f[0], f[1])):
-                out.append(f'{ENV}: Live::{f[4]} makes {body[0].split()[1]} and records nothing')
+                out.append(f'{src.name}: Live::{f[4]} makes {body[0].split()[1]} and records nothing')
             if body:
-                out += unrecorded_paths(src, f)
+                out += unrecorded_paths(src, f, records)
             continue
-        out += hits_in(src, f, ALLOWED)
+        out += hits_in(src, f, allowed)
     for s, name in src.names(0, len(src.code)):
         if name in BY_NAME:
-            out.append(f'{ENV}:{src.line_of(s)} {name}')
+            out.append(f'{src.name}:{src.line_of(s)} {name}')
     return sorted(set(out))
-
-
-RECORD_CALL = re.compile(r'\.\s*(?:' + '|'.join(sorted(RECORDS)) + r')\s*\(')
 
 
 def closures(code, start, end):
@@ -435,10 +440,11 @@ def depth_zero(code, i, end, stops):
     return end
 
 
-def unrecorded_paths(src, f):
+def unrecorded_paths(src, f, records):
     """Amendment 3 C3 (R-1208, Codex's live_return): a Live recording method's return paths. Each `return` and `?`
     outside closures has a record call before it in its innermost block; each arm of the body's tail `match` (its
     last expression) holds a record call."""
+    record_call = re.compile(r'\.\s*(?:' + '|'.join(sorted(records)) + r')\s*\(')
     code, (start, end) = src.code, (f[0], f[1])
     inside = closures(code, start, end)
     out = []
@@ -447,8 +453,8 @@ def unrecorded_paths(src, f):
     for at in sorted(exits):
         if innermost(src.fns, at)[0] != start or any(a < at <= b for a, b in inside):
             continue
-        if not RECORD_CALL.search(code, block_start(code, start, at), at):
-            out.append(f'{ENV}:{src.line_of(at)} return in Live::{f[4]} with no record before it')
+        if not record_call.search(code, block_start(code, start, at), at):
+            out.append(f'{src.name}:{src.line_of(at)} return in Live::{f[4]} with no record before it')
     for s, name in src.names(start, end):
         if name != 'match' or block_start(code, start, s) != start:
             continue
@@ -477,8 +483,8 @@ def unrecorded_paths(src, f):
             else:
                 k = depth_zero(code, j, close, (',',))
                 arm, i = code[j:k], k + 1
-            if not RECORD_CALL.search(arm):
-                out.append(f'{ENV}:{src.line_of(arrow)} arm in Live::{f[4]} records nothing')
+            if not record_call.search(arm):
+                out.append(f'{src.name}:{src.line_of(arrow)} arm in Live::{f[4]} records nothing')
     return out
 
 
@@ -610,14 +616,11 @@ class T10S2BR6Structure(unittest.TestCase):
         src = Source(ENV)
         callers = sorted(owner_name(f) for f in src.fns for _, name, _, _ in src.calls(f[0], f[1])
                          if name == 'journal_line')
-        self.assertEqual(callers, ['Replay::line', 'Store::line', 'append_line'])
+        # The replay's cursor is the proxy's and the driver's (r6 phase B).
+        self.assertEqual(callers, ['Cursor::line', 'Store::line', 'append_line'])
         proxy = Source(PROXY)
         self.assertEqual([name for f in proxy.fns for _, name, _, _ in proxy.calls(f[0], f[1])
                           if name in ('journal_line', 'write_all', 'writeln')], [])
-
-    def test_s2b_r6_the_driver_mutants_are_phase_b(self):
-        # agy's tui.rs mutants (round 4 M6, M7; round 5 M9, M15) test the driver's Env, phase B's (S2B-FINAL-A).
-        self.assertEqual(len(DRIVER_MUTANTS_PHASE_B) + len(PROXY_MUTANTS), 15)
 
 
 if __name__ == '__main__':

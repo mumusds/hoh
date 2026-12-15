@@ -163,6 +163,10 @@ pub struct Screen {
     frames: u64,
     clears: u64,
     last: Option<Frame>,
+    /// The bytes fed so far, and the printable bytes outside every escape sequence since [`Screen::text`] last took
+    /// them (None: not kept; only the driver's dry replay scans them, DC-T10S2B-OBS r6 C1.3).
+    fed: u64,
+    text: Option<Vec<u8>>,
 }
 
 /// What a CSI sequence is to the frame model.
@@ -195,13 +199,36 @@ impl Screen {
             frames: 0,
             clears: 0,
             last: None,
+            fed: 0,
+            text: None,
         })
+    }
+
+    /// Keep the printable bytes of what is fed from now on for [`Screen::text`].
+    pub fn keep_text(&mut self) {
+        self.text = Some(Vec::new());
+    }
+
+    /// The printable bytes fed since the last call (the text the parser printed, in its order, whatever escape
+    /// sequences stood between two of them and whatever it erased later).
+    pub fn text(&mut self) -> Vec<u8> {
+        self.text.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Feed bytes as read: every frame end inside them is parsed up to its last byte, then the screen at that frame
     /// end is kept ([`Screen::frame`]) and returned, in order; the bytes after the last frame end are parsed too (a
     /// frame not yet ended, never evaluated).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Frame> {
+        self.feed_each(bytes, &mut |_, _, _| {})
+    }
+
+    /// [`Screen::feed`], `each` called at every frame end with the bytes fed up to its last byte, the frame and the
+    /// parser's whole state there (the replay's metamorphic check compares every cell, r6 B6).
+    pub fn feed_each(
+        &mut self,
+        bytes: &[u8],
+        each: &mut dyn FnMut(u64, &Frame, &vt100::Screen),
+    ) -> Vec<Frame> {
         let mut ended = Vec::new();
         let mut from = 0;
         for (at, &b) in bytes.iter().enumerate() {
@@ -210,11 +237,13 @@ impl Screen {
                 from = at + 1;
                 self.frames += 1;
                 let frame = self.snapshot(end);
+                each(self.fed + from as u64, &frame, self.parser.screen());
                 self.last = Some(frame.clone());
                 ended.push(frame);
             }
         }
         self.parser.process(&bytes[from..]);
+        self.fed += bytes.len() as u64;
         ended
     }
 
@@ -249,7 +278,12 @@ impl Screen {
                 }
             }
             // C0 controls inside a CSI are executed, the sequence goes on; the ground state holds text.
-            (Scan::Csi(_) | Scan::Ground, _) => {}
+            (Scan::Csi(_), _) => {}
+            (Scan::Ground, _) => {
+                if let Some(text) = self.text.as_mut().filter(|_| b >= 0x20) {
+                    text.push(b);
+                }
+            }
         }
         None
     }
@@ -773,5 +807,246 @@ mod tests {
             shown[0].state()
         );
         assert!(Predicate::Editor("ab".into()).holds(&s) && page.holds(&s));
+    }
+
+    /// A frame end as a person reads it off the bytes: (the bytes fed at it, its number, how it ended, the size, the
+    /// cursor, the clears before it, the rows that are not blank).
+    type Known<'a> = (
+        usize,
+        u64,
+        End,
+        &'a str,
+        (u16, u16),
+        u64,
+        &'a [(usize, &'a str)],
+    );
+
+    /// DC-T10S2B-OBS r6 A1.3 (a): known answers. The terminal bytes are written by hand, each frame end's state is read
+    /// off them by hand (VT100: CUP is 1-based, the state 0-based), never taken from the code under test; the same
+    /// table holds for the bytes fed whole and one by one.
+    #[test]
+    fn t10s2b_r6b_known_answer_frames() {
+        const TOP: &str = "1 HoH p 模式 build";
+        // One size: the first whole frame; a letter and a CUP with no `?25h` before it (no frame end); a hidden end; the
+        // status row erased, an SGR between `?25h` and the CUP; CAN aborts `CSI 2`, so the `J` is text, not a clear.
+        let first: [&[u8]; 5] = [
+            "\x1b[2J\x1b[1;1H1 HoH p 模式 build\x1b[23;1H> ab\x1b[24;1H 事件 7 · #7\x1b[?25h\x1b[23;5H".as_bytes(),
+            b"c\x1b[23;6H",
+            b"\x1b[?25l",
+            b"\x1b[24;1H\x1b[2K\x1b[?25h\x1b[31m\x1b[23;6H",
+            b"\x1b[2\x18J\x1b[?25h\x1b[H",
+        ];
+        // The new size after the TIOCSWINSZ: a clear and an empty draft; two frame ends in one read.
+        let second: [&[u8]; 2] = [
+            b"\x1b[2J\x1b[39;1H> \x1b[?25h\x1b[39;3H",
+            b"\x1b[39;3Hx\x1b[?25h\x1b[39;4H\x1b[39;4Hy\x1b[?25l",
+        ];
+        let at = |parts: &[&[u8]]| parts.iter().map(|p| p.len()).sum::<usize>();
+        let before = at(&first);
+        let known: [Known<'_>; 7] = [
+            (
+                at(&first[..1]),
+                1,
+                End::ShowCup,
+                "80x24",
+                (22, 4),
+                1,
+                &[(0, TOP), (22, "> ab"), (23, " 事件 7 · #7")],
+            ),
+            (
+                at(&first[..3]),
+                2,
+                End::Hide,
+                "80x24",
+                (22, 5),
+                1,
+                &[(0, TOP), (22, "> abc"), (23, " 事件 7 · #7")],
+            ),
+            (
+                at(&first[..4]),
+                3,
+                End::ShowCup,
+                "80x24",
+                (22, 5),
+                1,
+                &[(0, TOP), (22, "> abc")],
+            ),
+            (
+                before,
+                4,
+                End::ShowCup,
+                "80x24",
+                (0, 0),
+                1,
+                &[(0, TOP), (22, "> abcJ")],
+            ),
+            (
+                before + at(&second[..1]),
+                5,
+                End::ShowCup,
+                "180x40",
+                (38, 2),
+                2,
+                &[(38, ">")],
+            ),
+            // `CSI 39;3H` (7 bytes), `x`, `CSI ?25h` (6), `CSI 39;4H` (7).
+            (
+                before + at(&second[..1]) + 21,
+                6,
+                End::ShowCup,
+                "180x40",
+                (38, 3),
+                2,
+                &[(38, "> x")],
+            ),
+            (
+                before + at(&second),
+                7,
+                End::Hide,
+                "180x40",
+                (38, 4),
+                2,
+                &[(38, "> xy")],
+            ),
+        ];
+        let (small, large) = sizes();
+        for one_by_one in [false, true] {
+            let mut s = Screen::new(small).unwrap();
+            let mut got: Vec<(u64, Frame)> = Vec::new();
+            for (n, parts) in [&first[..], &second[..]].into_iter().enumerate() {
+                if n == 1 {
+                    s.resize(large).unwrap();
+                }
+                for part in parts {
+                    for piece in part.chunks(if one_by_one { 1 } else { part.len() }) {
+                        s.feed_each(piece, &mut |at, frame, _| got.push((at, frame.clone())));
+                    }
+                }
+            }
+            assert_eq!(got.len(), known.len(), "{got:?}");
+            for ((at, frame), want) in got.iter().zip(&known) {
+                let rows: Vec<(usize, &str)> = frame
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.is_empty())
+                    .map(|(n, r)| (n, r.as_str()))
+                    .collect();
+                let size = frame.size.name();
+                let have: Known<'_> = (
+                    usize::try_from(*at).unwrap(),
+                    frame.index,
+                    frame.end,
+                    &size,
+                    frame.cursor,
+                    frame.clears,
+                    &rows,
+                );
+                assert_eq!(&have, want, "one by one: {one_by_one}");
+            }
+        }
+    }
+
+    /// DC-T10S2B-OBS r6 A1.3 (a): known answers of the predicates over frames written by hand: which of them each holds
+    /// at, and the expected state its input's line records.
+    #[test]
+    fn t10s2b_r6b_known_answer_predicates() {
+        let frame =
+            |size: &str, cursor: (u16, u16), clears: u64, end: End, rows: &[(usize, &str)]| {
+                let size = Size::parse(size).unwrap();
+                let mut all = vec![String::new(); usize::from(size.rows)];
+                for (n, row) in rows {
+                    all[*n] = (*row).to_owned();
+                }
+                Frame {
+                    index: 1,
+                    size,
+                    rows: all,
+                    cursor,
+                    clears,
+                    end,
+                }
+            };
+        const BAR: (usize, &str) = (0, "1 HoH p 模式 build");
+        let frames = [
+            // 0: `ab`, the cursor on column 4 (the prompt's 2 and 2 letters).
+            frame(
+                "80x24",
+                (22, 4),
+                0,
+                End::ShowCup,
+                &[BAR, (1, "top"), (22, "> ab"), (23, " 事件 1 · #1")],
+            ),
+            // 1: the same row, the cursor one column on: `ab `.
+            frame(
+                "80x24",
+                (22, 5),
+                0,
+                End::ShowCup,
+                &[BAR, (1, "top"), (22, "> ab"), (23, " 事件 1 · #1")],
+            ),
+            // 2: frame 0 with a hidden cursor.
+            frame(
+                "80x24",
+                (22, 4),
+                0,
+                End::Hide,
+                &[BAR, (1, "top"), (22, "> ab"), (23, " 事件 1 · #1")],
+            ),
+            // 3: an empty draft of the larger size after its second clear.
+            frame(
+                "180x40",
+                (38, 2),
+                2,
+                End::ShowCup,
+                &[BAR, (38, ">"), (39, " 事件 2 · #2")],
+            ),
+            // 4: the same without the status line's text.
+            frame(
+                "180x40",
+                (38, 2),
+                2,
+                End::ShowCup,
+                &[BAR, (38, ">"), (39, " build")],
+            ),
+            // 5: the same without the top bar's.
+            frame(
+                "180x40",
+                (38, 2),
+                2,
+                End::ShowCup,
+                &[(0, "1 HoH p build"), (38, ">"), (39, " 事件 2 · #2")],
+            ),
+        ];
+        let large = |after_clear| Predicate::Frame {
+            size: Size::parse("180x40").unwrap(),
+            line: String::new(),
+            after_clear,
+        };
+        let top = |row, text: &str, line: &str| Predicate::TopRow {
+            row,
+            text: text.to_owned(),
+            line: line.to_owned(),
+        };
+        let known: [(Predicate, &[usize], &str); 11] = [
+            (Predicate::Editor("ab".into()), &[0], "> ab"),
+            (Predicate::Editor("ab ".into()), &[1], "> ab "),
+            (Predicate::Editor("a".into()), &[], "> a"),
+            (Predicate::Editor(String::new()), &[3, 4, 5], "> "),
+            (top(1, "top", "ab"), &[0], "row 1: top"),
+            (top(1, "to", "ab"), &[], "row 1: to"),
+            (top(2, "top", "ab"), &[], "row 2: top"),
+            (top(1, "top", "ab "), &[1], "row 1: top"),
+            (large(None), &[3], "frame 180x40"),
+            (large(Some(1)), &[3], "frame 180x40"),
+            (large(Some(2)), &[], "frame 180x40"),
+        ];
+        for (predicate, at, text) in known {
+            let holds: Vec<usize> = (0..frames.len())
+                .filter(|n| predicate.holds_at(&frames[*n]))
+                .collect();
+            assert_eq!(holds, at, "{predicate:?}");
+            assert_eq!(predicate.text(), text);
+        }
     }
 }

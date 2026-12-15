@@ -587,7 +587,7 @@ pub fn text_bytes(event: &Value) -> usize {
 }
 
 /// Every string of a parsed JSON value, object keys included (C1.3 decoder Json: what the parsers read).
-fn json_strings(value: &Value) -> Vec<&str> {
+pub fn json_strings(value: &Value) -> Vec<&str> {
     let mut out = Vec::new();
     let mut todo = vec![value];
     while let Some(v) = todo.pop() {

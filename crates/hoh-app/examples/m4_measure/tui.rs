@@ -5,7 +5,9 @@
 //! the outer terminal: its CLOCK_MONOTONIC ([`parts::mono_ns`]) is every line's clock, its own (pid, start_time) the
 //! timer, the TUI's (pid, start_time) the renderer.
 //!
-//! 1. Opens a PTY (master: RDWR|NOCTTY|CLOEXEC; the slave opened NOCTTY) at the first size, starts the counting proxy
+//! 1. Learns the measured host's token into memory (r6 B3: from `<project>/.hoh/host.json`, the file its client reads
+//!    it from; a short or unprintable one is refused), writes the plan it will read to `D/driver-plan.json` (B9), opens
+//!    a PTY (master: RDWR|NOCTTY|CLOEXEC; the slave opened NOCTTY) at the first size, starts the counting proxy
 //!    ([`crate::proxy`]) on the project's host socket and writes `D/ready.json`; waits for `D/release`.
 //! 2. Starts the TUI: `setsid --ctty --wait systemd-run --user --scope --unit=<tui unit> --slice=<slice> <envelope> --
 //!    taskset -c 0-3 <hoh> attach <run>`, the slave as its stdin, stdout and stderr. The driver is not a session leader,
@@ -32,14 +34,21 @@
 //!    failed check is OBSERVATION_INVALID and stops the driver. Which inputs are samples (seen, then confirmed by a
 //!    single-line draft's ok check), which are lost or retracted, is derived from the log, never stored.
 //! 5. Ends by hanging up (the master closed: the TUI's terminal is gone, a `hangup` line), waits for its child
-//!    (`tui_exit`), stops the proxy (SIGTERM, its starter's child; `proxy_exit`). On SIGTERM, SIGINT or SIGHUP, on a
-//!    failed required predicate, on an OBSERVATION_INVALID chain and on any error the same teardown runs, after a
-//!    `stop` line naming why, before the exit (143 on a signal, 1 on a failure); the last line is `exit` with that
-//!    status only.
+//!    (`tui_exit`), stops the proxy (SIGTERM, its starter's child; `proxy_exit`, at most 60 s: the proxy writes its
+//!    evidence out first). On SIGTERM, SIGINT or SIGHUP, on a failed required predicate, on an OBSERVATION_INVALID
+//!    chain and on any error the same teardown runs, after a `stop` line naming why (143 on a signal, 1 on a failure).
+//!    Then the write-out (r6 B8, [`crate::proxy_env::write_out_as`]: the buffers masked, the dry replay over them, the
+//!    files), and the last line, `exit`, with the process's status only.
 //!
-//! The log (DC-T10S2B-OBS r4 P1): `D/driver.jsonl`, one JSON object per line, append-only: `seq` contiguous from 0,
-//! `mono_ns` (CLOCK_MONOTONIC, non-decreasing: one thread writes it), `kind` and that kind's own fields, `of` the
-//! earlier line it belongs to. No line stores a duration, an end, a total, a count or a summary; the kinds and fields
+//! The replayed section (DC-T10S2B-OBS r6 A1.1 (b), B9): from the `release` line to the `hangup` line, the main thread
+//! ([`Section`]) and the PTY reader thread ([`reader`]) make every nondeterministic call through [`crate::tui_env::Env`],
+//! which records it; `m4_measure replay` ([`crate::tui_replay`]) runs the same code over the records. Nothing is
+//! written on the timed path (A1.4): the journal, the calls and the PTY-out bytes stay in one capped buffer until the
+//! write-out.
+//!
+//! The log (DC-T10S2B-OBS r4 P1): `D/driver.jsonl`, one JSON object per line, written at the write-out: `seq`
+//! contiguous from 0, `mono_ns` (CLOCK_MONOTONIC, non-decreasing: one thread writes it), `kind` and that kind's own
+//! fields, `of` the earlier line it belongs to. No line stores a duration, an end, a total, a count or a summary; the kinds and fields
 //! are listed in docs/m4-fixture-verification.md and declared in `tui_path.GRAMMAR['driver']`: begin (identity, boot
 //! id, time namespace), plan, proxy, release, phase, attach, child, out, frame, outcome, timeout, settle, check, tui,
 //! registered, input, hangup, tui_exit, proxy_exit, stop, exit (enter, restore, lock_held and lock_free are S3-A's).
@@ -58,16 +67,19 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
+use crate::proxy::json_strings;
+use crate::proxy_env::{self, Output, Store, holds, read_token};
+use crate::proxy_replay::digest;
 use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
+use crate::tui_env::{self, Chunk, Decoder, Env, Live, Master, Recv, Start};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -171,9 +183,25 @@ pub fn write_json(path: &Path, value: &Value) -> R {
     Ok(())
 }
 
+/// Why a file's wait ended without it: the signal flag, or a failure (its text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wait {
+    Signal,
+    Failed(String),
+}
+
+impl From<Wait> for Box<dyn std::error::Error + Send + Sync> {
+    fn from(wait: Wait) -> Self {
+        match wait {
+            Wait::Signal => Stop::Signal.into(),
+            Wait::Failed(why) => why.into(),
+        }
+    }
+}
+
 /// A JSON file's value once it parses, within `limit`; a raised `term` ends the wait.
-pub fn wait_file(path: &Path, limit: Duration, term: &AtomicBool) -> R<Value> {
-    let end = parts::mono_ns() + i64::try_from(limit.as_nanos())?;
+pub fn wait_json(path: &Path, limit: Duration, term: &AtomicBool) -> Result<Value, Wait> {
+    let end = parts::mono_ns().saturating_add(i64::try_from(limit.as_nanos()).unwrap_or(i64::MAX));
     loop {
         if let Ok(text) = std::fs::read_to_string(path)
             && let Ok(value) = serde_json::from_str(&text)
@@ -181,10 +209,13 @@ pub fn wait_file(path: &Path, limit: Duration, term: &AtomicBool) -> R<Value> {
             return Ok(value);
         }
         if term.load(Ordering::SeqCst) {
-            return Err(Stop::Signal.into());
+            return Err(Wait::Signal);
         }
         if parts::mono_ns() > end {
-            return Err(format!("{} did not appear within {limit:?}", path.display()).into());
+            return Err(Wait::Failed(format!(
+                "{} did not appear within {limit:?}",
+                path.display()
+            )));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -439,6 +470,40 @@ pub fn parse_plan(value: &Value) -> R<Vec<Phase>> {
         .collect()
 }
 
+/// The plan as a `--plan` file's value ([`parse_plan`] reads it back): the generated plan is written as one (B9).
+pub fn plan_value(phases: &[Phase]) -> Value {
+    let step = |s: &Step| {
+        let mut v = json!({"key": s.key.name()});
+        match &s.key {
+            Key::Char(c) => v["text"] = json!(c.to_string()),
+            Key::PageUp { row, top } | Key::PageDown { row, top } => {
+                v["row"] = json!(row);
+                v["top"] = json!(top);
+            }
+            _ => {}
+        }
+        if let Some(ms) = s.hold_ms {
+            v["hold_ms"] = json!(ms);
+        }
+        for (name, on) in [("double", s.double), ("require", s.require)] {
+            if on {
+                v[name] = json!(true);
+            }
+        }
+        v
+    };
+    phases
+        .iter()
+        .map(|p| {
+            let mut v = json!({"size": p.size.name(), "steps": p.steps.iter().map(step).collect::<Vec<_>>()});
+            if let Some(ms) = p.resize_hold_ms {
+                v["resize_hold_ms"] = json!(ms);
+            }
+            v
+        })
+        .collect()
+}
+
 /// The draft as the driver expects the editor to hold it: its lines; the editor row shows the last (the cursor's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft(Vec<String>);
@@ -486,19 +551,7 @@ impl Draft {
 
 // ---- the driver ----------------------------------------------------------------------------------------------------
 
-enum Chunk {
-    Bytes(i64, Vec<u8>),
-    End(i64),
-}
-
-struct Pty {
-    master: Option<Arc<OwnedFd>>,
-    slave: Option<OwnedFd>,
-    path: PathBuf,
-    rdev: u64,
-}
-
-fn winsize(size: Size) -> rustix::termios::Winsize {
+pub fn winsize(size: Size) -> rustix::termios::Winsize {
     rustix::termios::Winsize {
         ws_row: size.rows,
         ws_col: size.cols,
@@ -507,63 +560,47 @@ fn winsize(size: Size) -> rustix::termios::Winsize {
     }
 }
 
-impl Pty {
-    fn master(&self) -> R<Arc<OwnedFd>> {
-        self.master
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| "the master is closed".into())
-    }
-
-    fn open(size: Size) -> R<Pty> {
-        use rustix::pty::OpenptFlags;
-        let master =
-            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
-        rustix::pty::grantpt(&master)?;
-        rustix::pty::unlockpt(&master)?;
-        let path = PathBuf::from(
-            rustix::pty::ptsname(&master, Vec::new())?
-                .into_string()
-                .map_err(|_| "ptsname is not UTF-8")?,
-        );
-        let slave = rustix::fs::open(
-            &path,
-            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?;
-        let rdev = rustix::fs::fstat(&slave)?.st_rdev;
-        rustix::termios::tcsetwinsize(&master, winsize(size))?;
-        Ok(Pty {
-            master: Some(Arc::new(master)),
-            slave: Some(slave),
-            path,
-            rdev,
-        })
-    }
+/// Opens the PTY: its master, and its slave (the TUI's command takes it).
+fn open_pty(size: Size) -> R<(Master, OwnedFd)> {
+    use rustix::pty::OpenptFlags;
+    let master =
+        rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+    let path = PathBuf::from(
+        rustix::pty::ptsname(&master, Vec::new())?
+            .into_string()
+            .map_err(|_| "ptsname is not UTF-8")?,
+    );
+    let slave = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    let rdev = rustix::fs::fstat(&slave)?.st_rdev;
+    rustix::termios::tcsetwinsize(&master, winsize(size))?;
+    let master = Master {
+        fd: Arc::new(master),
+        path,
+        rdev,
+    };
+    Ok((master, slave))
 }
 
 /// Reads the master and stamps each chunk with its read time (a diagnostic: the visible time is taken after the parse).
-fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) {
+pub fn reader<E: Env>(env: &E) {
     let mut buf = vec![0u8; 1 << 16];
-    let tick = rustix::time::Timespec {
-        tv_sec: 0,
-        tv_nsec: 20_000_000,
-    };
-    while !stop.load(Ordering::SeqCst) {
-        let mut fds = [rustix::event::PollFd::new(
-            &*master,
-            rustix::event::PollFlags::IN,
-        )];
-        match rustix::event::poll(&mut fds, Some(&tick)) {
+    while !env.stop() {
+        match env.poll() {
             Ok(0) | Err(rustix::io::Errno::INTR) => continue,
             Ok(_) => {}
             Err(_) => break,
         }
-        match rustix::io::read(&*master, &mut buf) {
+        match env.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let at = parts::mono_ns();
-                if tx.send(Chunk::Bytes(at, buf[..n].to_vec())).is_err() {
+                let at = env.clock();
+                if !env.send(Chunk::Bytes(at, buf[..n].to_vec())) {
                     return;
                 }
             }
@@ -572,48 +609,27 @@ fn reader(master: Arc<OwnedFd>, stop: Arc<AtomicBool>, tx: mpsc::Sender<Chunk>) 
             Err(_) => break,
         }
     }
-    let _ = tx.send(Chunk::End(parts::mono_ns()));
+    env.send(Chunk::End(env.clock()));
 }
 
-/// The driver's log (DC-T10S2B-OBS r4 P1): one JSON object per line, appended and flushed, numbered (`seq` from 0
-/// without a gap) and stamped (`mono_ns`, CLOCK_MONOTONIC read when the line is written: after what it observes, and
-/// non-decreasing along the log; only the driver's own thread writes it).
-struct Journal {
-    file: std::fs::File,
-    seq: u64,
-}
-
-impl Journal {
-    fn open(path: &Path) -> R<Journal> {
-        Ok(Journal {
-            file: std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?,
-            seq: 0,
-        })
-    }
-
-    /// Append one observation of `kind` (its own `fields`) that belongs to line `of`: its (seq, mono_ns).
-    fn line(&mut self, kind: &str, of: Option<u64>, fields: Value) -> R<(u64, i64)> {
-        let seq = self.seq;
-        let at = parts::mono_ns();
-        let mut line = serde_json::Map::new();
-        line.insert("seq".into(), json!(seq));
-        line.insert("mono_ns".into(), json!(at));
-        line.insert("kind".into(), json!(kind));
-        if let Some(of) = of {
-            line.insert("of".into(), json!(of));
-        }
-        if let Value::Object(fields) = fields {
-            line.extend(fields);
-        }
-        let mut text = Value::Object(line).to_string();
-        text.push('\n');
-        self.seq += 1;
-        self.file.write_all(text.as_bytes())?;
-        Ok((seq, at))
-    }
+/// The TUI's identity as the driver sees it, for the orchestrator's readback: the child's pid and start time, its
+/// stat's session, tty_nr and tpgid against the slave's rdev, the master's foreground group: (start time, the value of
+/// tui.json).
+pub fn read_identity(pid: u32, unit: &str, pty: &Master) -> R<(u64, Value)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let fields = stat_fields(&stat)?;
+    let field = |n: usize| -> R<i64> { Ok(fields.get(n - 3).ok_or("stat field")?.parse()?) };
+    let foreground = rustix::termios::tcgetpgrp(&*pty.fd)?.as_raw_nonzero().get();
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+    let start = start_time(pid)?;
+    Ok((
+        start,
+        json!({
+            "pid": pid, "start_time": start, "exe": exe, "unit": unit,
+            "session": field(6)?, "pgrp": field(5)?, "tty_nr": field(7)?, "tpgid": field(8)?,
+            "master_foreground": foreground, "pty": {"path": pty.path, "rdev": pty.rdev},
+        }),
+    ))
 }
 
 /// One input's outcome (O1, r2 F1): `read` the read time of the chunk holding the first frame end at which the
@@ -671,212 +687,150 @@ struct Expect {
     predicate: Predicate,
 }
 
-struct Driver {
-    dir: PathBuf,
-    term: Arc<AtomicBool>,
-    timer: Value,
-    log: Journal,
-    pty: Option<Pty>,
+/// The driver's main thread from the release to the hangup (DC-T10S2B-OBS r6 A1.1 (b), B9: the replayed section), over
+/// its Env: `m4_measure tui` runs it over `tui_env::Live`, `m4_measure replay` runs the same code over
+/// `tui_env::Replay`. It makes no nondeterministic call of its own.
+pub struct Section<'e, E: Env> {
+    env: &'e E,
+    start: Start,
     screen: Screen,
-    rx: Option<mpsc::Receiver<Chunk>>,
-    reader_stop: Arc<AtomicBool>,
-    reader: Option<std::thread::JoinHandle<()>>,
     ended_at: Option<i64>,
     /// The PTY bytes parsed so far (the `out` lines' offset) and the stamp of the last parse.
     parsed: u64,
     last_parsed: i64,
-    tui: Option<Child>,
-    proxy: Option<Child>,
-    proxy_ready: Option<Value>,
     /// The seqs of the lines later lines name.
-    release_line: Option<u64>,
     attach_line: Option<u64>,
     attach_start: Option<i64>,
     child_line: Option<u64>,
-    proxy_line: Option<u64>,
+    child_pid: Option<u32>,
     phase_line: Option<u64>,
     /// The input whose outcome is pending: frames are its (else the current phase's).
     awaiting: Option<u64>,
     draft: Draft,
-    bound_ns: i64,
-    settle_ns: i64,
     expect: Option<Expect>,
-    /// Test builds only: the parse is delayed by this much (O1's proof).
-    #[cfg(test)]
-    parse_delay: Duration,
-    /// Test builds only: the input's write takes this much longer.
-    #[cfg(test)]
-    write_delay: Duration,
 }
 
-/// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
-/// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T]`.
-pub fn run(argv: &[String]) -> R<i32> {
-    let opts = Opts::parse(argv)?;
-    let term = Arc::new(AtomicBool::new(false));
-    for signal in [
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGHUP,
-    ] {
-        signal_hook::flag::register(signal, Arc::clone(&term))?;
+/// How the section ended: the run's exit code (0, 1, 143 on a signal), the `child` line the `tui_exit` line names,
+/// the PTY-out bytes parsed at the hangup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    pub code: i32,
+    pub child_line: Option<u64>,
+    pub parsed: u64,
+}
+
+/// Why a run stopped before its plan's end (the `stop` line's `why`) and its exit code.
+fn stopped(e: &(dyn std::error::Error + Send + Sync + 'static)) -> (String, i32) {
+    match e.downcast_ref::<Stop>() {
+        Some(Stop::Signal) => ("signal".to_owned(), 143),
+        Some(stop @ Stop::Required(_)) => (format!("predicate: {stop}"), 1),
+        Some(stop @ Stop::Invalid(_)) => (format!("observation_invalid: {stop}"), 1),
+        None => (format!("error: {e}"), 1),
     }
-    let dir = PathBuf::from(opts.get("dir")?);
-    let phases = match opts.opt("plan") {
-        Some(plan) => parse_plan(&serde_json::from_slice(&std::fs::read(plan)?)?)?,
-        None => {
-            let sizes = opts
-                .opt("sizes")
-                .unwrap_or("80x24,180x40")
-                .split(',')
-                .map(Size::parse)
-                .collect::<Result<Vec<_>, _>>()?;
-            default_plan(&sizes, opts.num_or("inputs", 20)?, opts.flag("submits"))
-        }
-    };
-    validate_plan(&phases)?;
-    let first = phases.first().ok_or("an empty plan")?.size;
-    let mut d = Driver::new(
-        dir,
-        first,
-        opts.num_or::<i64>("bound-ms", 2000)? * MS,
-        opts.num_or::<i64>("settle-ms", 300)? * MS,
-        term,
-    )?;
-    let body = d.body(&opts, &phases);
-    let code = match &body {
-        Ok(()) => 0,
-        Err(e) => {
-            let why = match e.downcast_ref::<Stop>() {
-                Some(Stop::Signal) => "signal".to_owned(),
-                Some(stop @ Stop::Required(_)) => format!("predicate: {stop}"),
-                Some(stop @ Stop::Invalid(_)) => format!("observation_invalid: {stop}"),
-                None => format!("error: {e}"),
-            };
-            d.log.line("stop", None, json!({"why": why}))?;
-            if matches!(e.downcast_ref::<Stop>(), Some(Stop::Signal)) {
-                143
-            } else {
-                1
-            }
-        }
-    };
-    d.finish()?;
-    d.log.line("exit", None, json!({"status": code}))?;
-    Ok(code)
 }
 
-impl Driver {
-    fn new(
-        dir: PathBuf,
-        first: Size,
-        bound_ns: i64,
-        settle_ns: i64,
-        term: Arc<AtomicBool>,
-    ) -> R<Driver> {
-        let timer = identity(std::process::id())?;
-        let mut log = Journal::open(&dir.join("driver.jsonl"))?;
-        let c = clock()?;
-        log.line(
-            "begin",
-            None,
-            json!({"pid": timer["pid"], "start_time": timer["start_time"], "boot_id": c["boot_id"],
-                   "time_ns": c["time_ns"]}),
-        )?;
-        log.line(
-            "plan",
-            Some(0),
-            json!({"bound_ns": bound_ns, "settle_ns": settle_ns}),
-        )?;
-        Ok(Driver {
-            dir,
-            term,
-            timer,
-            log,
-            pty: None,
-            screen: Screen::new(first)?,
-            rx: None,
-            reader_stop: Arc::new(AtomicBool::new(false)),
-            reader: None,
+impl<'e, E: Env> Section<'e, E> {
+    pub fn new(env: &'e E) -> R<Section<'e, E>> {
+        let start = env.start().ok_or("no starting state")?;
+        let mut screen = Screen::new(start.size)?;
+        if env.scanning() {
+            screen.keep_text();
+        }
+        Ok(Section {
+            env,
+            start,
+            screen,
             ended_at: None,
             parsed: 0,
-            last_parsed: parts::mono_ns(),
-            tui: None,
-            proxy: None,
-            proxy_ready: None,
-            release_line: None,
+            last_parsed: env.clock(),
             attach_line: None,
             attach_start: None,
             child_line: None,
-            proxy_line: None,
+            child_pid: None,
             phase_line: None,
             awaiting: None,
             draft: Draft::default(),
-            bound_ns,
-            settle_ns,
             expect: None,
-            #[cfg(test)]
-            parse_delay: Duration::ZERO,
-            #[cfg(test)]
-            write_delay: Duration::ZERO,
         })
     }
 
-    fn body(&mut self, opts: &Opts, phases: &[Phase]) -> R {
-        let first = phases[0].size;
-        let project = PathBuf::from(opts.get("project")?);
-        self.pty = Some(Pty::open(first)?);
-        self.start_proxy(&project)?;
-        let pty = self.pty.as_ref().ok_or("pty")?;
-        write_json(
-            &self.dir.join("ready.json"),
-            &json!({"driver": self.timer, "clock": clock()?, "pty": {"path": pty.path, "rdev": pty.rdev},
-                    "proxy": self.proxy_ready, "size": first.name()}),
-        )?;
-        wait_file(
-            &self.dir.join("release"),
-            Duration::from_secs(600),
-            &self.term,
-        )?;
-        self.release_line = Some(self.log.line("release", Some(0), json!({}))?.0);
-        self.phase(first)?;
-        self.start_tui(opts, &project)?;
-        self.first_screen(first, opts.num_or("first-screen-s", 60)?)?;
-        let published = self.publish_tui(opts)?;
-        let registered = wait_file(
-            &self.dir.join("tui-registered.json"),
-            Duration::from_secs(60),
-            &self.term,
-        )?;
+    /// The whole section: the plan, the `stop` line when it ended early, the hangup.
+    pub fn run(mut self) -> Ended {
+        let code = match self.body() {
+            Ok(()) => 0,
+            Err(e) => {
+                let (why, code) = stopped(&*e);
+                self.env.line("stop", None, json!({"why": why}));
+                code
+            }
+        };
+        self.hang_up();
+        Ended {
+            code,
+            child_line: self.child_line,
+            parsed: self.parsed,
+        }
+    }
+
+    fn body(&mut self) -> R {
+        let (release, _) = self.env.line("release", Some(0), json!({}));
+        // B9: every key and every predicate parameter comes from the plan file the starting state names.
+        let raw = self.env.read_plan()?;
+        if digest(&raw) != self.start.plan_sha256 || raw.len() as u64 != self.start.plan_len {
+            return Err("the plan file is not the one the release started from".into());
+        }
+        let phases = parse_plan(&serde_json::from_slice(&raw)?)?;
+        validate_plan(&phases)?;
+        let first = phases.first().ok_or("an empty plan")?.size;
+        if first != self.start.size {
+            return Err("the plan's first size is not the terminal's".into());
+        }
+        self.phase(first);
+        self.start_tui(release)?;
+        self.first_screen(first)?;
+        let published = self.publish_tui()?;
+        let registered = self.wait_file("tui-registered.json", 60 * SECOND)?;
         // The registration as the orchestrator wrote it (tui_path.registration, R-509): its object is the line.
-        self.log.line("registered", Some(published), registered)?;
-        self.plan(phases)
+        self.env.line("registered", Some(published), registered);
+        self.plan(&phases)
+    }
+
+    /// A file the orchestrator writes into D: its JSON value.
+    fn wait_file(&self, file: &str, limit_ns: i64) -> R<Value> {
+        let value = self.env.wait_file(file, limit_ns)?;
+        if self.env.scanning() {
+            // C1.3 decoder Json: every string of the file.
+            for s in json_strings(&value) {
+                self.env.decoded(Decoder::Json, 0, s.as_bytes());
+            }
+        }
+        Ok(value)
     }
 
     /// A size's phase begins (its `phase` line; frames with no input pending are its).
-    fn phase(&mut self, size: Size) -> R {
+    fn phase(&mut self, size: Size) {
         self.phase_line = Some(
-            self.log
-                .line("phase", Some(0), json!({"size": size.name()}))?
+            self.env
+                .line("phase", Some(0), json!({"size": size.name()}))
                 .0,
         );
-        Ok(())
     }
 
-    /// The first frame of the first size within `seconds` of the attach start, then a quiet screen (O4: only a full
+    /// The first frame of the first size within its limit of the attach start, then a quiet screen (O4: only a full
     /// quiet window gives a stable time; a cap or the TUI's end fails the attach).
-    fn first_screen(&mut self, first: Size, seconds: i64) -> R {
-        let (attach, start) = self.attach_line.zip(self.attach_start()).ok_or("attach")?;
+    fn first_screen(&mut self, first: Size) -> R {
+        let (attach, start) = self.attach_line.zip(self.attach_start).ok_or("attach")?;
         // The TUI's first draw resizes nothing: no clear to wait for (r2 F2).
         let frame = Predicate::Frame {
             size: first,
             line: String::new(),
             after_clear: None,
         };
-        match self.wait(&frame, start, start + seconds * SECOND)? {
+        let deadline = start.saturating_add(self.start.first_screen_ns);
+        match self.wait(&frame, start, deadline)? {
             Outcome::Seen { line, .. } => {
-                self.log
-                    .line("outcome", Some(line), json!({"status": "seen"}))?;
+                self.env
+                    .line("outcome", Some(line), json!({"status": "seen"}));
             }
             _ if self.ended_at.is_some() => {
                 return Err("the TUI ended before its first screen".into());
@@ -896,9 +850,6 @@ impl Driver {
         Ok(())
     }
 
-    fn attach_start(&self) -> Option<i64> {
-        self.attach_start
-    }
     fn plan(&mut self, phases: &[Phase]) -> R {
         for (n, phase) in phases.iter().enumerate() {
             let size = phase.size.name();
@@ -919,13 +870,583 @@ impl Driver {
 
     /// The end of a size: every chunk read applied, a quiet screen (its settle is the phase's), the chain's check.
     fn end_phase(&mut self, at: &str) -> R {
-        self.drain()?;
+        self.drain();
         let phase = self.phase_line.ok_or("phase")?;
         self.settled(phase, at)?;
         self.check_chain(at)
     }
 
-    fn start_proxy(&mut self, project: &Path) -> R {
+    /// The reader, the attach start (its line just before the spawn), the TUI's spawn and its `child` line.
+    fn start_tui(&mut self, release: u64) -> R {
+        self.env.start_reader()?;
+        let (attach, start) = self.env.line("attach", Some(release), json!({}));
+        self.attach_line = Some(attach);
+        self.attach_start = Some(start);
+        let pid = self.env.spawn_tui()?;
+        self.child_line = Some(self.env.line("child", Some(attach), json!({"pid": pid})).0);
+        self.child_pid = Some(pid);
+        Ok(())
+    }
+
+    /// The TUI's identity read back, its `tui` line, then D/tui.json for the orchestrator's readback.
+    fn publish_tui(&mut self) -> R<u64> {
+        let pid = self.child_pid.ok_or("tui")?;
+        let (unit, start) = self.env.tui_identity(pid)?;
+        let (line, _) = self.env.line(
+            "tui",
+            self.child_line,
+            json!({"unit": unit, "pid": pid, "start_time": start}),
+        );
+        self.env.publish()?;
+        Ok(line)
+    }
+
+    /// Apply one chunk to the screen; its `out` line is the parse's stamp (O1: written after the parser consumed the
+    /// chunk, by the code that ran the parse) with the chunk's read time; then a `frame` line per frame end it held,
+    /// in order (r2 F1), each the pending input's (else the phase's). The frames with their lines' seq and stamps.
+    fn feed(&mut self, read: i64, bytes: &[u8]) -> Vec<(Frame, u64, i64)> {
+        let frames = self.screen.feed(bytes);
+        self.parsed += bytes.len() as u64;
+        if self.env.scanning() {
+            self.decoded(&frames);
+        }
+        let (_, parsed) =
+            self.env
+                .line("out", None, json!({"read_ns": read, "offset": self.parsed}));
+        self.last_parsed = parsed;
+        let of = self.awaiting.or(self.phase_line);
+        let mut out = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let (seq, at) = self.env.line(
+                "frame",
+                of,
+                json!({"end": frame.end.name(), "size": frame.size.name(),
+                       "cursor": [frame.cursor.0, frame.cursor.1], "editor": frame.editor_row()}),
+            );
+            out.push((frame, seq, at));
+        }
+        out
+    }
+
+    /// What the screen decoded from the chunk just parsed, for the dry replay's scan: rows joined without a break, so
+    /// text the terminal wrapped is whole.
+    fn decoded(&mut self, frames: &[Frame]) {
+        let of = self.parsed;
+        // C1.3 decoder Text: the printable bytes outside the escape sequences.
+        let text = self.screen.text();
+        self.env.decoded(Decoder::Text, 0, &text);
+        // C1.3 decoder Rows: at every frame end, and after the chunk.
+        for rows in frames
+            .iter()
+            .map(|f| f.rows.concat())
+            .chain([self.screen.rows().concat()])
+        {
+            self.env.decoded(Decoder::Rows, of, rows.as_bytes());
+        }
+    }
+
+    /// Receive one chunk until `deadline`; None on the deadline or the reader's end; a raised term flag (checked every
+    /// 50 ms) stops.
+    fn next(&mut self, deadline: i64) -> R<Option<(i64, Vec<u8>)>> {
+        loop {
+            if self.env.term() {
+                return Err(Stop::Signal.into());
+            }
+            let now = self.env.clock();
+            if now >= deadline || self.ended_at.is_some() {
+                return Ok(None);
+            }
+            match self.env.recv(deadline.saturating_sub(now).min(50 * MS)) {
+                Recv::Chunk(Chunk::Bytes(at, bytes)) => return Ok(Some((at, bytes))),
+                Recv::Chunk(Chunk::End(at)) => self.ended_at = Some(at),
+                Recv::Nothing => {}
+                Recv::Disconnected => self.ended_at = Some(now),
+            }
+        }
+    }
+
+    /// Apply every chunk already read (the state before an input's start).
+    fn drain(&mut self) {
+        while let Some((at, bytes)) = self.next_ready() {
+            self.feed(at, &bytes);
+        }
+    }
+
+    fn next_ready(&mut self) -> Option<(i64, Vec<u8>)> {
+        match self.env.try_recv() {
+            Recv::Chunk(Chunk::Bytes(at, bytes)) => Some((at, bytes)),
+            Recv::Chunk(Chunk::End(at)) => {
+                self.ended_at = Some(at);
+                None
+            }
+            Recv::Nothing | Recv::Disconnected => None,
+        }
+    }
+
+    /// The first frame end at which `predicate` holds, until `deadline` (O1, O2, r2 F1: a predicate is evaluated at
+    /// frame ends only, each frame end of a chunk in order): seen when the chunk holding that frame end was read at
+    /// or after `start` and its frame line's stamp is within the deadline.
+    fn wait(&mut self, predicate: &Predicate, start: i64, deadline: i64) -> R<Outcome> {
+        while let Some((read, bytes)) = self.next(deadline)? {
+            let frames = self.feed(read, &bytes);
+            if let Some((_, line, visible)) = frames.into_iter().find(|f| predicate.holds_at(&f.0))
+            {
+                if read < start {
+                    return Ok(Outcome::Premature {
+                        read,
+                        visible,
+                        line,
+                    });
+                }
+                if visible > deadline {
+                    return Ok(Outcome::Late {
+                        read,
+                        visible,
+                        line,
+                    });
+                }
+                return Ok(Outcome::Seen {
+                    read,
+                    visible,
+                    line,
+                });
+            }
+        }
+        Ok(Outcome::Unseen)
+    }
+
+    /// Wait until no chunk arrived for the settle time, at most `limit` (O4).
+    fn settle(&mut self, limit: i64) -> R<Settled> {
+        let end = self.env.clock().saturating_add(limit);
+        loop {
+            let quiet_until = self.env.clock().saturating_add(self.start.settle_ns);
+            if quiet_until > end {
+                return Ok(Settled::Cap);
+            }
+            match self.next(quiet_until)? {
+                Some((read, bytes)) => {
+                    self.feed(read, &bytes);
+                }
+                None if self.ended_at.is_some() => return Ok(Settled::Eof),
+                None => {
+                    return Ok(Settled::Quiet {
+                        stable_mono_ns: self.last_parsed,
+                    });
+                }
+            }
+        }
+    }
+
+    /// A settle of the point `of` (the attach, an input, a phase), its outcome logged (R-311).
+    fn settle_logged(&mut self, of: u64) -> R<Settled> {
+        let settled = self.settle(5 * SECOND)?;
+        let outcome = match settled {
+            Settled::Quiet { .. } => "quiet",
+            Settled::Cap => "cap",
+            Settled::Eof => "eof",
+        };
+        self.env
+            .line("settle", Some(of), json!({"outcome": outcome}));
+        Ok(settled)
+    }
+
+    /// A quiet screen where the chain is checked; a cap, or the TUI's end, is OBSERVATION_INVALID: no quiet screen,
+    /// no check.
+    fn settled(&mut self, of: u64, at: &str) -> R {
+        match self.settle_logged(of)? {
+            Settled::Quiet { .. } => Ok(()),
+            Settled::Cap => {
+                Err(Stop::Invalid(format!("the screen did not settle within 5 s ({at})")).into())
+            }
+            Settled::Eof => {
+                Err(Stop::Invalid(format!("the TUI ended before the screen settled ({at})")).into())
+            }
+        }
+    }
+
+    /// O2: the screen shows the last expectation's state: its `check` line (ok or not; a single-line draft's ok check
+    /// confirms the samples seen since the last one, a failed one retracts them: the derivation reads both from the
+    /// log); a failed check is OBSERVATION_INVALID.
+    fn check_chain(&mut self, at: &str) -> R {
+        let Some(expect) = self.expect.clone() else {
+            return Ok(());
+        };
+        let ok = expect.predicate.holds(&self.screen);
+        self.env.line("check", Some(expect.line), json!({"ok": ok}));
+        if ok {
+            return Ok(());
+        }
+        Err(Stop::Invalid(format!(
+            "the screen left {} after {} ({at})",
+            expect.predicate.text(),
+            expect.id
+        ))
+        .into())
+    }
+
+    fn hold(&mut self, id: &str, k: &str, hold_ms: u64) -> R {
+        self.env.write_file(
+            &format!("hold-{k}.json"),
+            &json!({"id": id, "hold_ms": hold_ms}),
+        )?;
+        self.wait_file(&format!("hold-{k}.on"), 10 * SECOND)?;
+        Ok(())
+    }
+
+    fn unhold(&mut self, k: &str, hold_ms: u64) -> R {
+        let limit = i64::try_from(hold_ms)?
+            .saturating_mul(MS)
+            .saturating_add(10 * SECOND);
+        self.wait_file(&format!("hold-{k}.off"), limit)?;
+        Ok(())
+    }
+
+    /// The bytes to the PTY, whole.
+    fn write_input(&self, mut bytes: &[u8]) -> R {
+        while !bytes.is_empty() {
+            match self.env.write(bytes) {
+                Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The input's `input` line, just before its write (its start): the phase's, its key, the expected state, whether
+    /// the draft after it is one line. Frames are its until its outcome.
+    fn input_line(&mut self, key: &str, predicate: &Predicate, single_line: bool) -> (u64, i64) {
+        let (seq, start) = self.env.line(
+            "input",
+            self.phase_line,
+            json!({"key": key, "expected": predicate.text(), "single_line": single_line}),
+        );
+        self.awaiting = Some(seq);
+        (seq, start)
+    }
+
+    /// Wait for the input's predicate and log its outcome (`outcome` at the frame, or `timeout`).
+    fn outcome(&mut self, input: u64, start: i64, predicate: &Predicate) -> R<Outcome> {
+        let deadline = start.saturating_add(self.start.bound_ns);
+        let outcome = self.wait(predicate, start, deadline)?;
+        match outcome.status() {
+            Some((status, frame)) => {
+                self.env
+                    .line("outcome", Some(frame), json!({"status": status}));
+            }
+            None => {
+                self.env.line("timeout", Some(input), json!({}));
+            }
+        }
+        self.awaiting = None;
+        Ok(outcome)
+    }
+
+    /// After the outcome: a premature state is OBSERVATION_INVALID; an input not seen is never resent: a quiet
+    /// screen (the input's settle), then the chain is checked at once (a doubled key or a late redraw shows here).
+    fn after(&mut self, input: u64, id: &str, outcome: &Outcome, require: bool) -> R {
+        match outcome {
+            Outcome::Seen { .. } => Ok(()),
+            Outcome::Premature { .. } => Err(Stop::Invalid(format!(
+                "the expected state was on screen from bytes read before the input ({id})"
+            ))
+            .into()),
+            Outcome::Late { .. } | Outcome::Unseen => {
+                self.settled(input, id)?;
+                self.check_chain(id)?;
+                if require {
+                    return Err(Stop::Required(id.to_owned()).into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn key(&mut self, step: &Step, id: &str) -> R {
+        let k = id.replace('/', "-");
+        self.drain();
+        self.check_chain(id)?;
+        let mut expected = self.draft.clone();
+        expected.apply(&step.key);
+        let predicate = step.key.predicate(&expected);
+        if predicate.holds(&self.screen) {
+            return Err(Stop::Invalid(format!(
+                "the expected state is on screen before the input ({id})"
+            ))
+            .into());
+        }
+        if let Some(ms) = step.hold_ms {
+            self.hold(id, &k, ms)?;
+        }
+        let mut bytes = step.key.bytes();
+        if step.double {
+            bytes.extend(step.key.bytes());
+        }
+        let (input, start) = self.input_line(step.key.name(), &predicate, expected.single_line());
+        self.write_input(&bytes)?;
+        let outcome = self.outcome(input, start, &predicate)?;
+        self.draft = expected;
+        self.expect = Some(Expect {
+            line: input,
+            id: id.to_owned(),
+            predicate,
+        });
+        if let Some(ms) = step.hold_ms {
+            self.unhold(&k, ms)?;
+        }
+        self.after(input, id, &outcome, step.require)
+    }
+
+    fn resize(&mut self, phase: &Phase, id: &str) -> R {
+        let k = id.replace('/', "-");
+        self.drain();
+        self.check_chain(id)?;
+        // r2 F2: the new size's frame is seen only after a clear parsed after the TIOCSWINSZ (ratatui's
+        // clear_viewport); every clear parsed so far is before it.
+        let predicate = Predicate::Frame {
+            size: phase.size,
+            line: self.draft.line().to_owned(),
+            after_clear: Some(self.screen.clears()),
+        };
+        self.phase(phase.size);
+        if let Some(ms) = phase.resize_hold_ms {
+            self.hold(id, &k, ms)?;
+        }
+        let (input, start) = self.input_line("resize", &predicate, self.draft.single_line());
+        self.env.set_winsize(phase.size, self.parsed)?;
+        self.screen.resize(phase.size)?;
+        let outcome = self.outcome(input, start, &predicate)?;
+        self.expect = Some(Expect {
+            line: input,
+            id: id.to_owned(),
+            predicate,
+        });
+        if let Some(ms) = phase.resize_hold_ms {
+            self.unhold(&k, ms)?;
+        }
+        self.after(input, id, &outcome, false)
+    }
+
+    /// Hang up the TUI: the reader ends within its poll tick, then the master's last descriptor closes (the slave hangs
+    /// up), the `hangup` line: the section's last.
+    fn hang_up(&mut self) {
+        self.env.stop_reader();
+        self.env.join_reader();
+        let closed = self.env.close();
+        self.env
+            .line("hangup", Some(0), json!({"master_closed": closed}));
+    }
+}
+
+// ---- the process around the section: the lifecycle lines before the release and after the hangup -------------------
+
+/// The driver process: its store, its directory, its proxy.
+struct Driver {
+    dir: PathBuf,
+    store: Arc<Store>,
+    term: Arc<AtomicBool>,
+    timer: Value,
+    proxy: Option<Child>,
+    proxy_line: Option<u64>,
+    /// The PTY was opened (a failure before the release closed it again).
+    opened: bool,
+}
+
+/// A plan file that holds the token, as bytes, in a string, or typed on a draft line, is refused before measuring (B3:
+/// the plan file is an output).
+fn plan_holds(token: &[u8], raw: &[u8], value: &Value, phases: &[Phase]) -> bool {
+    let mut draft = Draft::default();
+    let typed = phases.iter().flat_map(|p| &p.steps).any(|step| {
+        draft.apply(&step.key);
+        holds(draft.line().as_bytes(), token)
+    });
+    typed
+        || holds(raw, token)
+        || json_strings(value)
+            .iter()
+            .any(|s| holds(s.as_bytes(), token))
+}
+
+/// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
+/// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--capture-cap BYTES]
+/// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+pub fn run(argv: &[String]) -> R<i32> {
+    let opts = Opts::parse(argv)?;
+    // B3: no core dump of the buffers; a panic names its place only.
+    rustix::process::setrlimit(
+        rustix::process::Resource::Core,
+        rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )?;
+    std::panic::set_hook(Box::new(|info| {
+        let at = info
+            .location()
+            .map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
+        eprintln!("m4_measure tui: panic at {at}");
+    }));
+    let term = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(signal, Arc::clone(&term))?;
+    }
+    let dir = PathBuf::from(opts.get("dir")?);
+    let project = PathBuf::from(opts.get("project")?);
+    // B3: the measured host's token, from the file its client reads it from; an unusable one is refused here.
+    let token = read_token(&project.join(".hoh/host.json"))?;
+    let cap: usize = opts.num_or("capture-cap", tui_env::CAP)?;
+    if cap > tui_env::CAP {
+        return Err(format!(
+            "--capture-cap {cap}: above the production cap {} (the test option only lowers it)",
+            tui_env::CAP
+        )
+        .into());
+    }
+    // B9: the plan is a file before the release, a generated one too; the section reads it back by its digest.
+    let plan = match opts.opt("plan") {
+        Some(plan) => std::fs::read(plan)?,
+        None => {
+            let sizes = opts
+                .opt("sizes")
+                .unwrap_or("80x24,180x40")
+                .split(',')
+                .map(Size::parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            let phases = default_plan(&sizes, opts.num_or("inputs", 20)?, opts.flag("submits"));
+            plan_value(&phases).to_string().into_bytes()
+        }
+    };
+    let value = serde_json::from_slice(&plan)?;
+    let phases = parse_plan(&value)?;
+    validate_plan(&phases)?;
+    if plan_holds(&token, &plan, &value, &phases) {
+        return Err("token_in_plan: the plan holds the host's token".into());
+    }
+    let start = Start {
+        plan_len: plan.len() as u64,
+        plan_sha256: digest(&plan),
+        bound_ns: opts.num_or::<i64>("bound-ms", 2000)?.saturating_mul(MS),
+        settle_ns: opts.num_or::<i64>("settle-ms", 300)?.saturating_mul(MS),
+        first_screen_ns: opts
+            .num_or::<i64>("first-screen-s", 60)?
+            .saturating_mul(SECOND),
+        size: phases.first().ok_or("an empty plan")?.size,
+    };
+    std::fs::write(dir.join(tui_env::PLAN), &plan)?;
+    let mut d = Driver {
+        store: Arc::new(Store::new(cap, opts.opt("capture-cap").is_some())),
+        term,
+        timer: identity(std::process::id())?,
+        proxy: None,
+        proxy_line: None,
+        opened: false,
+        dir,
+    };
+    let c = clock()?;
+    d.line(
+        "begin",
+        None,
+        json!({"pid": d.timer["pid"], "start_time": d.timer["start_time"], "boot_id": c["boot_id"],
+               "time_ns": c["time_ns"], "capture_cap": cap}),
+    );
+    d.line(
+        "plan",
+        Some(0),
+        json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns}),
+    );
+    let (code, child) = match d.prepare(&opts, &project, start) {
+        Ok(live) => {
+            let ended = Section::new(&live)?.run();
+            (
+                ended.code,
+                live.take_child().map(|child| (child, ended.child_line)),
+            )
+        }
+        Err(e) => {
+            let (why, code) = stopped(&*e);
+            d.line("stop", None, json!({"why": why}));
+            d.line("hangup", Some(0), json!({"master_closed": d.opened}));
+            (code, None)
+        }
+    };
+    d.tear_down(child);
+    // B8: the write-out after the TUI's and the proxy's ends; then the exit line, the last (proxy_env.rs, C5.2).
+    let journal = d.dir.join(tui_env::JOURNAL);
+    let output = Output {
+        producer: Some("driver"),
+        files: &[(tui_env::PTY, tui_env::PTY_NAME)],
+        calls: tui_env::CALLS,
+        report: None,
+        statuses: [code, if code == 0 { 1 } else { code }],
+        complete: true,
+        pause: opts.opt("pause-write-out").map(Path::new),
+        dry: &|calls, files, live, scan| {
+            crate::tui_replay::dry(calls, &files[0], &plan, live, scan)
+        },
+    };
+    let (out, exit) = proxy_env::append_line(&d.store, &journal, "exit", |line| {
+        let out = proxy_env::write_out_as(&output, &d.store, &token, &d.dir, &journal, line);
+        let exit = out.exit.clone();
+        (out, exit)
+    });
+    drop(token);
+    if out.status != code || !out.errors.is_empty() || !matches!(exit, Ok(true)) {
+        eprintln!(
+            "m4_measure tui: incomplete evidence: exit status {}, the run's {code}, write-out errors {:?}, exit line \
+             appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}), dry replay valid {}",
+            out.status,
+            out.errors,
+            exit.map_err(|e| e.kind()),
+            out.overflow,
+            out.reasons,
+            out.masked.elsewhere + out.masked.residual,
+            out.masked.decoded,
+            out.replay_valid,
+        );
+    }
+    Ok(out.status)
+}
+
+impl Driver {
+    /// A lifecycle line: outside the replayed section, sealed by its record's bytes (C5.1).
+    fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> u64 {
+        self.store.line(None, kind, of, fields).0
+    }
+
+    /// Up to the release: the PTY, the TUI's command on its slave, the proxy, `ready.json`, the wait for the release.
+    fn prepare(&mut self, opts: &Opts, project: &Path, start: Start) -> R<Live> {
+        let (master, slave) = open_pty(start.size)?;
+        self.opened = true;
+        let unit = opts.get("tui-unit")?.to_owned();
+        let command = tui_command(opts, project, &unit, slave)?;
+        let ready = self.start_proxy(project)?;
+        write_json(
+            &self.dir.join("ready.json"),
+            &json!({"driver": self.timer, "clock": clock()?, "pty": {"path": master.path, "rdev": master.rdev},
+                    "proxy": ready, "size": start.size.name()}),
+        )?;
+        wait_json(
+            &self.dir.join("release"),
+            Duration::from_secs(600),
+            &self.term,
+        )?;
+        Ok(Live::new(
+            Arc::clone(&self.store),
+            &self.dir,
+            start,
+            Arc::clone(&self.term),
+            master,
+            Some(command),
+            unit,
+        ))
+    }
+
+    /// The proxy started and ready: its ready file's object.
+    fn start_proxy(&mut self, project: &Path) -> R<Value> {
         let ready = self.dir.join("proxy-ready.json");
         let args: Vec<String> = [
             "--project",
@@ -956,17 +1477,12 @@ impl Driver {
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
             {
                 let process = &value["process"];
-                self.proxy_line = Some(
-                    self.log
-                        .line(
-                            "proxy",
-                            Some(0),
-                            json!({"pid": process["pid"], "start_time": process["start_time"]}),
-                        )?
-                        .0,
-                );
-                self.proxy_ready = Some(value);
-                return Ok(());
+                self.proxy_line = Some(self.line(
+                    "proxy",
+                    Some(0),
+                    json!({"pid": process["pid"], "start_time": process["start_time"]}),
+                ));
+                return Ok(value);
             }
             if let Some(proxy) = self.proxy.as_mut()
                 && let Some(status) = proxy.try_wait()?
@@ -983,434 +1499,11 @@ impl Driver {
         }
     }
 
-    /// The reader thread on the master: every chunk it reads goes to the driver in order.
-    fn start_reader(&mut self) -> R {
-        let (tx, rx) = mpsc::channel();
-        let master = self.pty.as_ref().ok_or("pty")?.master()?;
-        let stop = Arc::clone(&self.reader_stop);
-        self.reader = Some(std::thread::spawn(move || reader(master, stop, tx)));
-        self.rx = Some(rx);
-        Ok(())
-    }
-
-    fn start_tui(&mut self, opts: &Opts, project: &Path) -> R {
-        // The driver's own slave descriptor goes with the spawn (R-200): once the TUI ends, no slave is open and the
-        // master reads EIO at once.
-        let slave = self
-            .pty
-            .as_mut()
-            .ok_or("pty")?
-            .slave
-            .take()
-            .ok_or("slave")?;
-        let mut c = Command::new("setsid");
-        c.args([
-            "--ctty",
-            "--wait",
-            "systemd-run",
-            "--user",
-            "--scope",
-            "--quiet",
-        ]);
-        if opts.flag("no-expansion") {
-            c.arg("--expand-environment=no");
-        }
-        c.arg(format!("--unit={}", opts.get("tui-unit")?))
-            .arg(format!("--slice={}", opts.get("slice")?))
-            .args(ENVELOPE)
-            .args(["--", "taskset", "-c", "0-3"])
-            .arg(opts.get("hoh")?)
-            .arg("attach")
-            .arg(opts.get("run")?)
-            .current_dir(project)
-            .env_remove("COLUMNS")
-            .env_remove("LINES")
-            .env("TERM", "xterm-256color")
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave));
-        self.start_reader()?;
-        // The attach start: the line just before the spawn.
-        let (attach, start) = self.log.line("attach", self.release_line, json!({}))?;
-        self.attach_line = Some(attach);
-        self.attach_start = Some(start);
-        let child = c.spawn()?;
-        drop(c);
-        self.child_line = Some(
-            self.log
-                .line("child", Some(attach), json!({"pid": child.id()}))?
-                .0,
-        );
-        self.tui = Some(child);
-        Ok(())
-    }
-
-    /// The TUI's identity as the driver sees it, for the orchestrator's readback: the child's pid and start time,
-    /// its stat's session, tty_nr and tpgid against the slave's rdev, the master's foreground group. Its `tui` line.
-    fn publish_tui(&mut self, opts: &Opts) -> R<u64> {
-        let pid = self.tui.as_ref().ok_or("tui")?.id();
-        let pty = self.pty.as_ref().ok_or("pty")?;
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-        let fields = stat_fields(&stat)?;
-        let field = |n: usize| -> R<i64> { Ok(fields.get(n - 3).ok_or("stat field")?.parse()?) };
-        let foreground = rustix::termios::tcgetpgrp(&*pty.master()?)?
-            .as_raw_nonzero()
-            .get();
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))?;
-        let unit = format!("{}.scope", opts.get("tui-unit")?);
-        let start = start_time(pid)?;
-        let value = json!({
-            "pid": pid, "start_time": start, "exe": exe, "unit": unit,
-            "session": field(6)?, "pgrp": field(5)?, "tty_nr": field(7)?, "tpgid": field(8)?,
-            "master_foreground": foreground, "pty": {"path": pty.path, "rdev": pty.rdev},
-        });
-        let (line, _) = self.log.line(
-            "tui",
-            self.child_line,
-            json!({"unit": unit, "pid": pid, "start_time": start}),
-        )?;
-        write_json(&self.dir.join("tui.json"), &value)?;
-        Ok(line)
-    }
-
-    /// Apply one chunk to the screen; its `out` line is the parse's stamp (O1: written after the parser consumed the
-    /// chunk, by the code that ran the parse) with the chunk's read time; then a `frame` line per frame end it held,
-    /// in order (r2 F1), each the pending input's (else the phase's). The frames with their lines' seq and stamps.
-    fn feed(&mut self, read: i64, bytes: &[u8]) -> R<Vec<(Frame, u64, i64)>> {
-        #[cfg(test)]
-        if !self.parse_delay.is_zero() {
-            std::thread::sleep(self.parse_delay);
-        }
-        let frames = self.screen.feed(bytes);
-        self.parsed += bytes.len() as u64;
-        let (_, parsed) =
-            self.log
-                .line("out", None, json!({"read_ns": read, "offset": self.parsed}))?;
-        self.last_parsed = parsed;
-        let of = self.awaiting.or(self.phase_line);
-        let mut out = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let (seq, at) = self.log.line(
-                "frame",
-                of,
-                json!({"end": frame.end.name(), "size": frame.size.name(),
-                       "cursor": [frame.cursor.0, frame.cursor.1], "editor": frame.editor_row()}),
-            )?;
-            out.push((frame, seq, at));
-        }
-        Ok(out)
-    }
-
-    /// Receive one chunk until `deadline`; None on the deadline or the reader's end; a raised term flag (checked every
-    /// 50 ms) stops.
-    fn next(&mut self, deadline: i64) -> R<Option<(i64, Vec<u8>)>> {
-        loop {
-            if self.term.load(Ordering::SeqCst) {
-                return Err(Stop::Signal.into());
-            }
-            let now = parts::mono_ns();
-            if now >= deadline || self.ended_at.is_some() {
-                return Ok(None);
-            }
-            let wait = Duration::from_nanos(u64::try_from((deadline - now).min(50 * MS))?);
-            let rx = self.rx.as_ref().ok_or("reader")?;
-            match rx.recv_timeout(wait) {
-                Ok(Chunk::Bytes(at, bytes)) => return Ok(Some((at, bytes))),
-                Ok(Chunk::End(at)) => self.ended_at = Some(at),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => self.ended_at = Some(now),
-            }
-        }
-    }
-
-    /// Apply every chunk already read (the state before an input's start).
-    fn drain(&mut self) -> R {
-        while let Some((at, bytes)) = self.next_ready()? {
-            self.feed(at, &bytes)?;
-        }
-        Ok(())
-    }
-
-    fn next_ready(&mut self) -> R<Option<(i64, Vec<u8>)>> {
-        let rx = self.rx.as_ref().ok_or("reader")?;
-        match rx.try_recv() {
-            Ok(Chunk::Bytes(at, bytes)) => Ok(Some((at, bytes))),
-            Ok(Chunk::End(at)) => {
-                self.ended_at = Some(at);
-                Ok(None)
-            }
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// The first frame end at which `predicate` holds, until `deadline` (O1, O2, r2 F1: a predicate is evaluated at
-    /// frame ends only, each frame end of a chunk in order): seen when the chunk holding that frame end was read at
-    /// or after `start` and its frame line's stamp is within the deadline.
-    fn wait(&mut self, predicate: &Predicate, start: i64, deadline: i64) -> R<Outcome> {
-        while let Some((read, bytes)) = self.next(deadline)? {
-            let frames = self.feed(read, &bytes)?;
-            if let Some((_, line, visible)) = frames.into_iter().find(|f| predicate.holds_at(&f.0))
-            {
-                if read < start {
-                    return Ok(Outcome::Premature {
-                        read,
-                        visible,
-                        line,
-                    });
-                }
-                if visible > deadline {
-                    return Ok(Outcome::Late {
-                        read,
-                        visible,
-                        line,
-                    });
-                }
-                return Ok(Outcome::Seen {
-                    read,
-                    visible,
-                    line,
-                });
-            }
-        }
-        Ok(Outcome::Unseen)
-    }
-
-    /// Wait until no chunk arrived for the settle time, at most `limit` (O4).
-    fn settle(&mut self, limit: i64) -> R<Settled> {
-        let end = parts::mono_ns() + limit;
-        loop {
-            let quiet_until = parts::mono_ns() + self.settle_ns;
-            if quiet_until > end {
-                return Ok(Settled::Cap);
-            }
-            match self.next(quiet_until)? {
-                Some((read, bytes)) => {
-                    self.feed(read, &bytes)?;
-                }
-                None if self.ended_at.is_some() => return Ok(Settled::Eof),
-                None => {
-                    return Ok(Settled::Quiet {
-                        stable_mono_ns: self.last_parsed,
-                    });
-                }
-            }
-        }
-    }
-
-    /// A settle of the point `of` (the attach, an input, a phase), its outcome logged (R-311).
-    fn settle_logged(&mut self, of: u64) -> R<Settled> {
-        let settled = self.settle(5 * SECOND)?;
-        let outcome = match settled {
-            Settled::Quiet { .. } => "quiet",
-            Settled::Cap => "cap",
-            Settled::Eof => "eof",
-        };
-        self.log
-            .line("settle", Some(of), json!({"outcome": outcome}))?;
-        Ok(settled)
-    }
-
-    /// A quiet screen where the chain is checked; a cap, or the TUI's end, is OBSERVATION_INVALID: no quiet screen,
-    /// no check.
-    fn settled(&mut self, of: u64, at: &str) -> R {
-        match self.settle_logged(of)? {
-            Settled::Quiet { .. } => Ok(()),
-            Settled::Cap => {
-                Err(Stop::Invalid(format!("the screen did not settle within 5 s ({at})")).into())
-            }
-            Settled::Eof => {
-                Err(Stop::Invalid(format!("the TUI ended before the screen settled ({at})")).into())
-            }
-        }
-    }
-
-    /// O2: the screen shows the last expectation's state: its `check` line (ok or not; a single-line draft's ok check
-    /// confirms the samples seen since the last one, a failed one retracts them: the derivation reads both from the
-    /// log); a failed check is OBSERVATION_INVALID.
-    fn check_chain(&mut self, at: &str) -> R {
-        let Some(expect) = self.expect.clone() else {
-            return Ok(());
-        };
-        let ok = expect.predicate.holds(&self.screen);
-        self.log
-            .line("check", Some(expect.line), json!({"ok": ok}))?;
-        if ok {
-            return Ok(());
-        }
-        Err(Stop::Invalid(format!(
-            "the screen left {} after {} ({at})",
-            expect.predicate.text(),
-            expect.id
-        ))
-        .into())
-    }
-
-    fn hold(&mut self, id: &str, k: &str, hold_ms: u64) -> R {
-        write_json(
-            &self.dir.join(format!("hold-{k}.json")),
-            &json!({"id": id, "hold_ms": hold_ms}),
-        )?;
-        wait_file(
-            &self.dir.join(format!("hold-{k}.on")),
-            Duration::from_secs(10),
-            &self.term,
-        )?;
-        Ok(())
-    }
-
-    fn unhold(&mut self, k: &str, hold_ms: u64) -> R {
-        let limit = Duration::from_millis(hold_ms) + Duration::from_secs(10);
-        wait_file(&self.dir.join(format!("hold-{k}.off")), limit, &self.term)?;
-        Ok(())
-    }
-
-    fn write_input(&self, master: &OwnedFd, bytes: &[u8]) -> R {
-        #[cfg(test)]
-        if !self.write_delay.is_zero() {
-            std::thread::sleep(self.write_delay);
-        }
-        write_all(master, bytes)
-    }
-
-    /// The input's `input` line, just before its write (its start): the phase's, its key, the expected state, whether
-    /// the draft after it is one line. Frames are its until its outcome.
-    fn input_line(&mut self, key: &str, predicate: &Predicate, single_line: bool) -> R<(u64, i64)> {
-        let (seq, start) = self.log.line(
-            "input",
-            self.phase_line,
-            json!({"key": key, "expected": predicate.text(), "single_line": single_line}),
-        )?;
-        self.awaiting = Some(seq);
-        Ok((seq, start))
-    }
-
-    /// Wait for the input's predicate and log its outcome (`outcome` at the frame, or `timeout`).
-    fn outcome(&mut self, input: u64, start: i64, predicate: &Predicate) -> R<Outcome> {
-        let outcome = self.wait(predicate, start, start + self.bound_ns)?;
-        match outcome.status() {
-            Some((status, frame)) => {
-                self.log
-                    .line("outcome", Some(frame), json!({"status": status}))?;
-            }
-            None => {
-                self.log.line("timeout", Some(input), json!({}))?;
-            }
-        }
-        self.awaiting = None;
-        Ok(outcome)
-    }
-
-    /// After the outcome: a premature state is OBSERVATION_INVALID; an input not seen is never resent: a quiet
-    /// screen (the input's settle), then the chain is checked at once (a doubled key or a late redraw shows here).
-    fn after(&mut self, input: u64, id: &str, outcome: &Outcome, require: bool) -> R {
-        match outcome {
-            Outcome::Seen { .. } => Ok(()),
-            Outcome::Premature { .. } => Err(Stop::Invalid(format!(
-                "the expected state was on screen from bytes read before the input ({id})"
-            ))
-            .into()),
-            Outcome::Late { .. } | Outcome::Unseen => {
-                self.settled(input, id)?;
-                self.check_chain(id)?;
-                if require {
-                    return Err(Stop::Required(id.to_owned()).into());
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn key(&mut self, step: &Step, id: &str) -> R {
-        let k = id.replace('/', "-");
-        self.drain()?;
-        self.check_chain(id)?;
-        let mut expected = self.draft.clone();
-        expected.apply(&step.key);
-        let predicate = step.key.predicate(&expected);
-        if predicate.holds(&self.screen) {
-            return Err(Stop::Invalid(format!(
-                "the expected state is on screen before the input ({id})"
-            ))
-            .into());
-        }
-        if let Some(ms) = step.hold_ms {
-            self.hold(id, &k, ms)?;
-        }
-        let mut bytes = step.key.bytes();
-        if step.double {
-            bytes.extend(step.key.bytes());
-        }
-        let master = self.pty.as_ref().ok_or("pty")?.master()?;
-        let (input, start) =
-            self.input_line(step.key.name(), &predicate, expected.single_line())?;
-        self.write_input(&master, &bytes)?;
-        let outcome = self.outcome(input, start, &predicate)?;
-        self.draft = expected;
-        self.expect = Some(Expect {
-            line: input,
-            id: id.to_owned(),
-            predicate,
-        });
-        if let Some(ms) = step.hold_ms {
-            self.unhold(&k, ms)?;
-        }
-        self.after(input, id, &outcome, step.require)
-    }
-
-    fn resize(&mut self, phase: &Phase, id: &str) -> R {
-        let k = id.replace('/', "-");
-        self.drain()?;
-        self.check_chain(id)?;
-        // r2 F2: the new size's frame is seen only after a clear parsed after the TIOCSWINSZ (ratatui's
-        // clear_viewport); every clear parsed so far is before it.
-        let predicate = Predicate::Frame {
-            size: phase.size,
-            line: self.draft.line().to_owned(),
-            after_clear: Some(self.screen.clears()),
-        };
-        self.phase(phase.size)?;
-        if let Some(ms) = phase.resize_hold_ms {
-            self.hold(id, &k, ms)?;
-        }
-        let master = self.pty.as_ref().ok_or("pty")?.master()?;
-        let (input, start) = self.input_line("resize", &predicate, self.draft.single_line())?;
-        rustix::termios::tcsetwinsize(&*master, winsize(phase.size))?;
-        self.screen.resize(phase.size)?;
-        let outcome = self.outcome(input, start, &predicate)?;
-        self.expect = Some(Expect {
-            line: input,
-            id: id.to_owned(),
-            predicate,
-        });
-        if let Some(ms) = phase.resize_hold_ms {
-            self.unhold(&k, ms)?;
-        }
-        self.after(input, id, &outcome, false)
-    }
-
-    /// Hang up the TUI, wait for it, stop the proxy: on every path, each a line (`hangup`, `tui_exit`, `proxy_exit`).
-    fn finish(&mut self) -> R {
-        // The reader ends within its poll tick; then the master's last descriptor closes: the slave hangs up.
-        self.reader_stop.store(true, Ordering::SeqCst);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        self.rx = None;
-        let mut closed = false;
-        if let Some(pty) = self.pty.as_mut() {
-            // The last reference: dropping it closes the master.
-            closed = pty
-                .master
-                .take()
-                .map(Arc::try_unwrap)
-                .is_some_and(|m| m.is_ok());
-            pty.slave = None;
-        }
-        self.log
-            .line("hangup", Some(0), json!({"master_closed": closed}))?;
-        if let Some(mut tui) = self.tui.take() {
+    /// After the hangup: wait for the TUI, stop the proxy: on every path, each a line (`tui_exit`, `proxy_exit`).
+    fn tear_down(&mut self, child: Option<(Child, Option<u64>)>) {
+        if let Some((mut tui, line)) = child {
             let ended = end_child(&mut tui, 10);
-            self.log.line("tui_exit", self.child_line, ended)?;
+            self.line("tui_exit", line, ended);
         }
         if let Some(mut proxy) = self.proxy.take() {
             let pid = rustix::process::Pid::from_raw(i32::try_from(proxy.id()).unwrap_or(0));
@@ -1421,10 +1514,41 @@ impl Driver {
             }
             // B8: the proxy's masked write-out runs before its exit (A1.4: its time is in its capture's end record).
             let ended = end_child(&mut proxy, 60);
-            self.log.line("proxy_exit", self.proxy_line, ended)?;
+            self.line("proxy_exit", self.proxy_line, ended);
         }
-        Ok(())
     }
+}
+
+/// The TUI's command in its own scope, the slave its stdin, stdout and stderr (it holds the driver's only slave
+/// descriptors until the spawn, R-200: once the TUI ends, no slave is open and the master reads EIO at once).
+fn tui_command(opts: &Opts, project: &Path, unit: &str, slave: OwnedFd) -> R<Command> {
+    let mut c = Command::new("setsid");
+    c.args([
+        "--ctty",
+        "--wait",
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+    ]);
+    if opts.flag("no-expansion") {
+        c.arg("--expand-environment=no");
+    }
+    c.arg(format!("--unit={unit}"))
+        .arg(format!("--slice={}", opts.get("slice")?))
+        .args(ENVELOPE)
+        .args(["--", "taskset", "-c", "0-3"])
+        .arg(opts.get("hoh")?)
+        .arg("attach")
+        .arg(opts.get("run")?)
+        .current_dir(project)
+        .env_remove("COLUMNS")
+        .env_remove("LINES")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    Ok(c)
 }
 
 /// Wait for a child of the driver for `seconds`, then SIGKILL it (its pid is the driver's own child) and reap it: its
@@ -1448,21 +1572,12 @@ fn end_child(child: &mut Child, seconds: i64) -> Value {
     }
 }
 
-fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> R {
-    while !bytes.is_empty() {
-        match rustix::io::write(fd, bytes) {
-            Ok(n) => bytes = &bytes[n..],
-            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::screen::testing::{Tui, editor, ratatui_frame};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
 
     fn size(text: &str) -> Size {
         Size::parse(text).unwrap()
@@ -1490,14 +1605,94 @@ mod tests {
         }
     }
 
-    /// A driver on a real PTY (the slave raw, as the TUI sets it) whose screen shows the first frame. With
-    /// `own_reader` the driver's reader thread reads the master; else the test hands the driver its chunks and their
-    /// read times (`tx`) and reads the keys from the slave itself.
+    /// The channel the test hands the section its chunks on, numbered as the reader numbers them.
+    #[derive(Clone)]
+    struct Tx(mpsc::Sender<(u64, Chunk)>, Arc<AtomicU64>);
+
+    impl Tx {
+        fn new() -> (Tx, mpsc::Receiver<(u64, Chunk)>) {
+            let (tx, rx) = mpsc::channel();
+            (Tx(tx, Arc::default()), rx)
+        }
+        fn send(&self, chunk: Chunk) -> Result<(), mpsc::SendError<(u64, Chunk)>> {
+            self.0.send((self.1.fetch_add(1, Ordering::SeqCst), chunk))
+        }
+    }
+
+    fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> R {
+        while !bytes.is_empty() {
+            let n = rustix::io::write(fd, bytes)?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    /// The fake TUI's echo on the slave: the editor row drawn after each key (`first`: the first frame, drawn at once).
+    fn echo_on(slave: OwnedFd, at: Size, first: Option<Vec<u8>>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if first.is_some_and(|f| write_all(&slave, &f).is_err()) {
+                return;
+            }
+            let mut line = String::new();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = rustix::io::read(&slave, &mut buf) {
+                if n == 0 {
+                    return;
+                }
+                for &b in &buf[..n] {
+                    match b {
+                        0x7f => {
+                            line.pop();
+                        }
+                        b' '..=b'~' => line.push(char::from(b)),
+                        _ => {}
+                    }
+                }
+                if write_all(&slave, &editor(at, &line)).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// The section's start on a real PTY (the slave raw, as the TUI sets it), its store holding the driver's `begin`
+    /// line: the live Env (leaked: a test's process ends with it) and the slave.
+    fn live(dir: &Path, start: Start, command: Option<Command>) -> (&'static Live, OwnedFd) {
+        let (master, slave) = open_pty(start.size).unwrap();
+        raw(&slave);
+        let store = Arc::new(Store::new(tui_env::CAP, false));
+        store.line(None, "begin", None, identity(std::process::id()).unwrap());
+        let of = json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns});
+        store.line(None, "plan", Some(0), of);
+        let term = Arc::new(AtomicBool::new(false));
+        let command = command.map(|mut c| {
+            c.stdin(Stdio::from(slave.try_clone().unwrap()));
+            c
+        });
+        let live = Live::new(store, dir, start, term, master, command, "test".into());
+        (Box::leak(Box::new(live)), slave)
+    }
+
+    fn start_of(plan: &[u8], first: Size, bound_ms: i64) -> Start {
+        Start {
+            plan_len: plan.len() as u64,
+            plan_sha256: digest(plan),
+            bound_ns: bound_ms * MS,
+            settle_ns: 100 * MS,
+            first_screen_ns: 10 * SECOND,
+            size: first,
+        }
+    }
+
+    /// The section on a real PTY whose screen shows the first frame, its steps called one by one. With `own_reader` the
+    /// driver's reader thread reads the master; else the test hands the section its chunks and their read times (`tx`)
+    /// and reads the keys from the slave itself.
     struct H {
-        d: Driver,
+        d: Section<'static, Live>,
+        live: &'static Live,
         slave: Option<OwnedFd>,
-        tx: Option<mpsc::Sender<Chunk>>,
-        dir: tempfile::TempDir,
+        tx: Option<Tx>,
+        _dir: tempfile::TempDir,
     }
 
     impl H {
@@ -1507,29 +1702,18 @@ mod tests {
                 .tempdir()
                 .unwrap();
             let first = size(first);
-            let term = Arc::new(AtomicBool::new(false));
-            let mut d = Driver::new(
-                dir.path().to_path_buf(),
-                first,
-                bound_ms * MS,
-                100 * MS,
-                term,
-            )
-            .unwrap();
-            let mut pty = Pty::open(first).unwrap();
-            let slave = pty.slave.take().unwrap();
-            raw(&slave);
-            d.pty = Some(pty);
+            let (live, slave) = live(dir.path(), start_of(b"[]", first, bound_ms), None);
+            let mut d = Section::new(live).unwrap();
             let tx = if own_reader {
-                d.start_reader().unwrap();
+                live.start_reader().unwrap();
                 None
             } else {
-                let (tx, rx) = mpsc::channel();
-                d.rx = Some(rx);
+                let (tx, rx) = Tx::new();
+                live.receive_from(Some(rx));
                 Some(tx)
             };
             d.screen.feed(&ratatui_frame(first, ""));
-            d.phase(first).unwrap();
+            d.phase(first);
             d.expect = Some(Expect {
                 line: d.phase_line.unwrap(),
                 id: "first-screen".into(),
@@ -1541,21 +1725,22 @@ mod tests {
             });
             H {
                 d,
+                live,
                 slave: Some(slave),
                 tx,
-                dir,
+                _dir: dir,
             }
         }
 
-        /// The driver's log as written so far, read back as the test's view.
+        /// The driver's journal as written so far, read back as the test's view.
         fn view(&self) -> View {
-            View::read(&self.dir.path().join("driver.jsonl"))
+            View::of(&self.live.store().journal())
         }
 
         /// The fake TUI: each key it reads from the slave goes to `on_key` with the driver's channel.
         fn on_keys(
             &mut self,
-            mut on_key: impl FnMut(u8, &mpsc::Sender<Chunk>) + Send + 'static,
+            mut on_key: impl FnMut(u8, &Tx) + Send + 'static,
         ) -> std::thread::JoinHandle<()> {
             let slave = self.slave.take().unwrap();
             let tx = self.tx.clone().unwrap();
@@ -1574,45 +1759,21 @@ mod tests {
 
         /// The fake TUI on the slave with the driver's own reader: it draws the editor row after each key.
         fn echo(&mut self, at: Size) -> std::thread::JoinHandle<()> {
-            let slave = self.slave.take().unwrap();
-            std::thread::spawn(move || {
-                let mut line = String::new();
-                let mut buf = [0u8; 64];
-                while let Ok(n) = rustix::io::read(&slave, &mut buf) {
-                    if n == 0 {
-                        return;
-                    }
-                    for &b in &buf[..n] {
-                        match b {
-                            0x7f => {
-                                line.pop();
-                            }
-                            b' '..=b'~' => line.push(char::from(b)),
-                            _ => {}
-                        }
-                    }
-                    if write_all(&slave, &editor(at, &line)).is_err() {
-                        return;
-                    }
-                }
-            })
+            echo_on(self.slave.take().unwrap(), at, None)
         }
 
         /// Stop the driver's reader and close the master: the fake's slave reads end.
         fn close(mut self, fake: std::thread::JoinHandle<()>) {
-            self.d.reader_stop.store(true, Ordering::SeqCst);
-            if let Some(r) = self.d.reader.take() {
-                r.join().unwrap();
-            }
-            self.d.rx = None;
-            self.d.pty = None;
+            self.live.stop_reader();
+            self.live.join_reader();
+            assert!(self.live.close(), "the master's last descriptor is open");
             self.tx = None;
             fake.join().unwrap();
         }
     }
 
     /// The end of a size: a quiet screen, then the chain's final check (it confirms the pending samples).
-    fn end_size(d: &mut Driver) -> R {
+    fn end_size(d: &mut Section<'static, Live>) -> R {
         d.end_phase("end")
     }
 
@@ -1625,10 +1786,10 @@ mod tests {
     }
 
     impl View {
-        fn read(path: &Path) -> View {
+        fn of(journal: &[u8]) -> View {
             View {
-                lines: std::fs::read_to_string(path)
-                    .unwrap_or_default()
+                lines: std::str::from_utf8(journal)
+                    .unwrap()
                     .lines()
                     .map(|l| serde_json::from_str(l).unwrap())
                     .collect(),
@@ -1787,7 +1948,10 @@ mod tests {
         let small = size("80x24");
         let mut h = H::new("80x24", 2000, true);
         let fake = h.echo(small);
-        h.d.parse_delay = Duration::from_millis(120);
+        h.live
+            .line_delay
+            .borrow_mut()
+            .insert("out", Duration::from_millis(120));
         h.d.key(&char_step('q'), "80x24/1").unwrap();
         let returned = parts::mono_ns();
         end_size(&mut h.d).unwrap();
@@ -1809,7 +1973,7 @@ mod tests {
         assert!(visible <= returned, "{s}");
         assert_eq!(int(&s["latency_ns"]), visible - start);
         // R-114: the log's writer, the timer, read the start: its `begin` line is the driver.
-        assert_eq!(view.lines[0]["pid"], h.d.timer["pid"]);
+        assert_eq!(view.lines[0]["pid"], std::process::id());
         let input = &view.inputs()[0].0;
         assert!(
             view.frames()
@@ -1830,7 +1994,10 @@ mod tests {
         let small = size("80x24");
         let mut h = H::new("80x24", 100, true);
         let fake = h.echo(small);
-        h.d.parse_delay = Duration::from_millis(250);
+        h.live
+            .line_delay
+            .borrow_mut()
+            .insert("out", Duration::from_millis(250));
         h.d.key(&char_step('q'), "80x24/1").unwrap();
         end_size(&mut h.d).unwrap();
         let view = h.view();
@@ -1849,7 +2016,7 @@ mod tests {
         let small = size("80x24");
         let mut h = H::new("80x24", 2000, true);
         let fake = h.echo(small);
-        h.d.write_delay = Duration::from_millis(150);
+        h.live.write_delay.set(Duration::from_millis(150));
         h.d.key(&char_step('w'), "80x24/1").unwrap();
         end_size(&mut h.d).unwrap();
         let s = &h.view().samples("80x24")[0];
@@ -1870,8 +2037,7 @@ mod tests {
         let status = String::from_utf8_lossy(&frame).find(" build").unwrap();
         let cut = status + " build".len();
         let (done_tx, done_rx) = mpsc::channel();
-        let pty = h.d.pty.as_ref().unwrap();
-        let master = pty.master().unwrap();
+        let master = h.live.master();
         let tx = h.tx.clone().unwrap();
         let fake = std::thread::spawn(move || {
             // The resize reaches the fake as the master's new window size.
@@ -2078,8 +2244,8 @@ mod tests {
         assert_eq!(stable_mono_ns, h.d.last_parsed);
         assert!(stable_mono_ns <= parts::mono_ns() - 100 * MS);
         // The reader's end.
-        let (tx, rx) = mpsc::channel();
-        h.d.rx = Some(rx);
+        let (tx, rx) = Tx::new();
+        h.live.receive_from(Some(rx));
         tx.send(Chunk::End(parts::mono_ns())).unwrap();
         assert_eq!(h.d.settle(2 * SECOND).unwrap(), Settled::Eof);
         h.close(std::thread::spawn(|| {}));
@@ -2110,7 +2276,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        match h.d.first_screen(small, 10) {
+        match h.d.first_screen(small) {
             Err(e) => assert_eq!(e.to_string(), "the first screen did not settle within 5 s"),
             Ok(()) => panic!("a stable time was published: {:?}", h.view().lines),
         }
@@ -2127,7 +2293,7 @@ mod tests {
             settles[0]["outcome"], "cap",
             "no quiet settle, no stable time: {settles:?}"
         );
-        h.d.rx = None;
+        h.live.receive_from(None);
         stream.join().unwrap();
         h.close(std::thread::spawn(|| {}));
     }
@@ -2137,7 +2303,7 @@ mod tests {
     #[test]
     fn t10s2b_an_input_is_sent_when_its_write_succeeded() {
         let mut h = H::new("80x24", 2000, false);
-        let term = Arc::clone(&h.d.term);
+        let term = h.live.term_flag();
         let fake = h.on_keys(move |key, _| {
             if key == b'u' {
                 term.store(true, Ordering::SeqCst);
@@ -2419,7 +2585,7 @@ mod tests {
             ),
         ] {
             let mut h = H::new("80x24", 300, false);
-            let master = h.d.pty.as_ref().unwrap().master().unwrap();
+            let master = h.live.master();
             let tx = h.tx.clone().unwrap();
             let (reads_tx, reads_rx) = mpsc::channel();
             let fake = std::thread::spawn(move || {
@@ -2486,7 +2652,7 @@ mod tests {
         let small = size("80x24");
         let mut h = H::new("80x24", 1000, false);
         let before = parts::mono_ns();
-        let frames = h.d.feed(12_345, &editor(small, "z")).unwrap();
+        let frames = h.d.feed(12_345, &editor(small, "z"));
         let view = h.view();
         let out = view.kind("out");
         let last = out.last().unwrap();
@@ -2513,7 +2679,7 @@ mod tests {
         let mut h = H::new("80x24", 1000, false);
         let mut tui = Tui::new(small);
         h.d.screen = Screen::new(small).unwrap();
-        h.d.feed(1_000, &tui.draw("", "", 1, None)).unwrap();
+        h.d.feed(1_000, &tui.draw("", "", 1, None));
         let delta = tui.draw("", "q", 1, None);
         let cut = delta.iter().rposition(|&b| b == 0x1b).unwrap();
         assert_eq!(
@@ -2523,9 +2689,9 @@ mod tests {
             String::from_utf8_lossy(&delta)
         );
         h.d.awaiting = Some(99);
-        let first = h.d.feed(2_000, &delta[..cut]).unwrap();
+        let first = h.d.feed(2_000, &delta[..cut]);
         assert!(first.is_empty(), "{first:?}");
-        let frames = h.d.feed(3_000, &delta[cut..]).unwrap();
+        let frames = h.d.feed(3_000, &delta[cut..]);
         assert_eq!(frames.len(), 1, "{frames:?}");
         assert!(Predicate::Editor("q".into()).holds_at(&frames[0].0));
         let rows = h.view().frames();
@@ -2538,5 +2704,113 @@ mod tests {
             "no frame line at the visible instant: {rows:?}"
         );
         h.close(std::thread::spawn(|| {}));
+    }
+
+    /// A whole section over a scripted TUI on the slave (its child only holds the terminal: `setsid --ctty sleep`), then
+    /// the driver's write-out and its file replay: (the journal, the driver's part of the replay).
+    fn whole_run(plan: &Value, delays: &[(&'static str, u64)]) -> (View, Value) {
+        let small = size("80x24");
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2bw-")
+            .tempdir()
+            .unwrap();
+        let plan = plan.to_string().into_bytes();
+        std::fs::write(dir.path().join(tui_env::PLAN), &plan).unwrap();
+        std::fs::write(
+            dir.path().join("tui-registered.json"),
+            json!({"unit": "test.scope", "pid": 1, "start_time": 1}).to_string(),
+        )
+        .unwrap();
+        let mut command = Command::new("setsid");
+        command
+            .args(["--ctty", "--wait", "sleep", "60"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (live, slave) = live(dir.path(), start_of(&plan, small, 2000), Some(command));
+        for (kind, ms) in delays {
+            let delay = Duration::from_millis(*ms);
+            live.line_delay.borrow_mut().insert(kind, delay);
+        }
+        let fake = echo_on(slave, small, Some(ratatui_frame(small, "")));
+        let ended = Section::new(live).unwrap().run();
+        let mut child = live.take_child().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fake.join().unwrap();
+        let journal = dir.path().join(tui_env::JOURNAL);
+        let output = Output {
+            producer: Some("driver"),
+            files: &[(tui_env::PTY, tui_env::PTY_NAME)],
+            calls: tui_env::CALLS,
+            report: None,
+            statuses: [ended.code, 1],
+            complete: true,
+            pause: None,
+            dry: &|calls, files, live, scan| {
+                crate::tui_replay::dry(calls, &files[0], &plan, live, scan)
+            },
+        };
+        let store = live.store();
+        let token = b"synthetic-token-0123456789";
+        let (out, exit) = proxy_env::append_line(store, &journal, "exit", |line| {
+            let out = proxy_env::write_out_as(&output, store, token, dir.path(), &journal, line);
+            let exit = out.exit.clone();
+            (out, exit)
+        });
+        let report = crate::tui_replay::replay(dir.path(), Some(7));
+        assert_eq!(ended.code, 0, "{}", report["journal"]);
+        assert!(out.errors.is_empty() && matches!(exit, Ok(true)), "{out:?}");
+        (View::of(&std::fs::read(journal).unwrap()), report)
+    }
+
+    /// B1: an input's visible time is the stamp of its first satisfying `frame` line, not the `out` line's and not the
+    /// read time. With 60 ms between the two clock reads the replay's journal still equals the live one line for line,
+    /// and every hit's frame stamp is 60 ms after its chunk's `out` stamp.
+    #[test]
+    fn t10s2b_r6b_a_delay_between_the_out_and_frame_stamps_replays_and_is_in_the_sample() {
+        let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a"}, {"key": "backspace"}]}]);
+        let (view, report) = whole_run(&plan, &[("frame", 60)]);
+        assert_eq!(report["verdict"]["valid"], true, "{}", report["verdict"]);
+        assert_eq!(report["journal"], json!(view.lines));
+        let samples = view.samples("80x24");
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        for s in &samples {
+            let frame = view.line(&s["frame"]);
+            let out = &view.lines[usize::try_from(int(&frame["seq"])).unwrap() - 1];
+            assert_eq!(out["kind"], "out", "{s}");
+            assert_eq!(s["visible_mono_ns"], frame["mono_ns"], "{s}");
+            assert!(
+                int(&frame["mono_ns"]) - int(&out["mono_ns"]) >= 60 * MS,
+                "the frame line is stamped with the parse: {frame} {out}"
+            );
+            assert!(int(&s["latency_ns"]) >= 60 * MS, "{s}");
+        }
+    }
+
+    /// B9: the generated plan written as a plan file reads back as the same plan; a plan whose bytes, strings or typed
+    /// lines hold the token is refused, one that does not is not.
+    #[test]
+    fn t10s2b_r6b_a_plan_file_reads_back_and_holds_no_token() {
+        let plan = default_plan(&[size("80x24"), size("180x40")], 20, true);
+        assert_eq!(parse_plan(&plan_value(&plan)).unwrap(), plan);
+        let all = json!([{"size": "80x24", "resize_hold_ms": 5, "steps": [
+            {"key": "char", "text": "a", "hold_ms": 7, "double": true, "require": true},
+            {"key": "page_up", "row": 1, "top": "t"}, {"key": "page_down", "row": 2, "top": "u"},
+            {"key": "ctrl_j"}, {"key": "backspace"}, {"key": "enter"}]}]);
+        assert_eq!(plan_value(&parse_plan(&all).unwrap()), all);
+        let token = b"synthetic-token-0123456789";
+        let check =
+            |v: &Value| plan_holds(token, v.to_string().as_bytes(), v, &parse_plan(v).unwrap());
+        assert!(!check(&all));
+        let typed: Vec<Value> = std::str::from_utf8(token)
+            .unwrap()
+            .chars()
+            .map(|c| json!({"key": "char", "text": c.to_string()}))
+            .collect();
+        assert!(check(&json!([{"size": "80x24", "steps": typed}])));
+        let top = format!("row {}", std::str::from_utf8(token).unwrap());
+        assert!(check(
+            &json!([{"size": "80x24", "steps": [{"key": "page_up", "row": 1, "top": top}]}])
+        ));
     }
 }

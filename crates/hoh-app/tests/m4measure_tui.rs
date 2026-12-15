@@ -17,13 +17,13 @@
 //! - Proxy tests: the proxy in front of a scripted Unix-socket upstream at `<dir>/.hoh/host.sock`.
 //! - Lifetime: a SIGTERM to the driver and a failed required predicate each end with the TUI, its scope, the proxy and
 //!   the driver gone, the socket names restored, the ledger's every duty ended and no process left in the slice.
-//! - Evidence (DC-T10S2B-OBS r4): the driver and the proxy each write one log of primitive observations
-//!   (`D/driver.jsonl`, `D/proxy.jsonl`); every assertion on a run reads those lines or the model `tui_path.derive`
-//!   gives (the one derivation the measurement uses), and each valid run's logs carry the grammar's generated
-//!   corruptions (every one OBSERVATION_INVALID). r6 (A1.1, A1.4): the proxy writes its journal and its capture only
-//!   at its exit; each test replays the capture (`m4_measure replay`) and reads the proxy's facts from the replay's
-//!   journal (`tui_path.read_proxy`, which refuses a capture that does not replay); the barriers read the proxy's
-//!   process (its relay threads) or the peers' sockets, never the journal. With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
+//! - Evidence (DC-T10S2B-OBS r4): the driver and the proxy each keep one log of primitive observations; every assertion
+//!   on a run reads those lines or the model `tui_path.derive` gives (the one derivation the measurement uses), and each
+//!   valid run's logs carry the grammar's generated corruptions (every one OBSERVATION_INVALID). r6 (A1.1, A1.4): each
+//!   producer writes its journal and its capture only at its exit; each test replays the captures (`m4_measure replay`)
+//!   and reads the facts from the replay's journals (`tui_path.read_proxy`, `read_driver`, which refuse a capture that
+//!   does not replay); the barriers read processes (the proxy's relay threads), the hold files or the peers' sockets,
+//!   never a journal. With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
 //!   view are copied there (the real baselines' record).
 //!
 //! Like `m4_client_identity_read_before_release` they need a user manager to create the private manager's scope (CI
@@ -264,17 +264,22 @@ struct Run {
 }
 
 impl Run {
-    /// The driver's log, `D/driver.jsonl`.
-    fn driver(&self) -> Vec<Value> {
-        lines(&self.dir.join("driver.jsonl"))
-    }
-    /// The proxy's journal as its replay wrote it (`D/replay.json`, DC-T10S2B-OBS r6 A1.1), else none.
-    fn proxy(&self) -> Vec<Value> {
+    /// `D/replay.json` (DC-T10S2B-OBS r6 A1.1), else null.
+    fn replay(&self) -> Value {
         std::fs::read(self.dir.join("replay.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["journal"].as_array().cloned())
-            .unwrap_or_default()
+            .unwrap_or(Value::Null)
+    }
+    /// The driver's journal as its replay wrote it (A1.1 (b)), else none.
+    fn driver(&self) -> Vec<Value> {
+        let journal = self.replay()["driver"]["journal"].as_array().cloned();
+        journal.unwrap_or_default()
+    }
+    /// The proxy's journal as its replay wrote it, else none.
+    fn proxy(&self) -> Vec<Value> {
+        let journal = self.replay()["journal"].as_array().cloned();
+        journal.unwrap_or_default()
     }
     /// The run through `tui_path` (VIEW): the model, every converter's output, with `corrupt` the generated
     /// corruptions of both logs; recorded under `HOH_M4T10_RECORD` when it is set.
@@ -333,8 +338,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
 import tui_judge, tui_path
 d, corrupt = Path(sys.argv[2]), sys.argv[3] == '1'
-(proxy, refused), driver = tui_path.read_proxy(d), tui_path.read_jsonl(d / 'driver.jsonl')
-m = tui_path.derive(proxy, driver, proxy_problems=refused)
+(proxy, refused), (driver, more) = tui_path.read_proxy(d), tui_path.read_driver(d)
+m = tui_path.derive(proxy, driver, refused=refused + more)
 out = {'model': dataclasses.asdict(m), 'attach': tui_path.attach_window(m), 'cache': tui_path.cache_verdict(m),
        'commands': tui_path.command_facts(m), 'detach': tui_path.detach_sample(m),
        'input': tui_path.input_samples(m), 'input_verdict': tui_path.input_verdict(m)}
@@ -459,7 +464,7 @@ fn component(mode: &str, plan: &Value, extra: &[&str], action: &str) -> R<Run> {
         String::from_utf8_lossy(&output.stderr)
     );
     let dir = root.path().join("d");
-    // The proxy's capture replayed (A1.1): its journal for the view and the assertions (read_proxy, Run::proxy).
+    // The run's captures replayed (A1.1): the journals of the view and the assertions (read_proxy, read_driver).
     if dir.join("proxy-calls.jsonl").exists() {
         replay(&dir, &dir.join("proxy.jsonl"))?;
     }
@@ -527,7 +532,12 @@ fn assert_all_ended(run: &Run) {
 /// The teardown the driver logged: the master closed (the TUI hung up), the TUI reaped (not killed), the proxy stopped
 /// by its SIGTERM (exit 0) after exchanging the socket names back; the proxy's log ends before its reaped end.
 fn assert_driver_teardown(run: &Run) {
+    // r6 phase B: the run's own capture replays, its journal the live one (every run that reached its write-out).
+    let replay = run.replay();
+    let verdict = &replay["driver"]["verdict"];
+    assert_eq!(verdict["valid"], true, "{verdict}");
     let driver = run.driver();
+    assert_eq!(driver, lines(&run.dir.join("driver.jsonl")));
     assert_eq!(one(&driver, "hangup")["master_closed"], true, "{driver:?}");
     let tui = one(&driver, "tui_exit");
     assert!(of(&driver, tui)["pid"].is_u64(), "{tui}");
@@ -1086,7 +1096,8 @@ fn t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once() -> R {
     Ok(())
 }
 
-/// R-202: SIGKILL to the driver: no teardown of its own runs (its log has no hangup and no exit line); the kernel
+/// R-202: SIGKILL to the driver: no teardown of its own runs (r6 A1.4: its journal and its capture are written only
+/// after the teardown, so none exists and the replay and the consumer refuse the run); the kernel
 /// closes the master (the TUI hangs up) and PR_SET_PDEATHSIG stops the proxy, which exchanges the socket names back,
 /// logs its exit and ends; then nothing is left.
 #[test]
@@ -1096,13 +1107,14 @@ fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
     assert_eq!(run.out["driver_exit"], "137", "{}", run.out);
     assert!(run.out["sigkill"]["mono_ns"].is_i64(), "{}", run.out);
     assert!(run.out["tcoon_after_hangup"].is_string(), "{}", run.out);
-    let driver = run.driver();
-    assert_eq!(
-        ended(&driver),
-        (None, None),
-        "a SIGKILLed driver logged its end"
-    );
-    assert!(kind(&driver, "hangup").is_empty(), "{driver:?}");
+    assert!(run.driver().is_empty(), "{:?}", run.driver());
+    for name in ["driver.jsonl", "driver-calls.jsonl", "driver-pty.bin"] {
+        assert!(
+            !run.dir.join(name).exists(),
+            "a SIGKILLed driver wrote {name}"
+        );
+    }
+    assert_eq!(run.replay()["driver"]["verdict"]["valid"], false);
     let proxy = run.proxy();
     assert_eq!(one(&proxy, "swap_back")["restored"], true, "{proxy:?}");
     let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
@@ -2705,7 +2717,8 @@ def driver(proxy, k, enter, stable):
     t0 = p0['mono_ns']
     attach_at = min(accepts) - 1 if accepts else t0
     tui = {'unit': f'hoh-m4-tui-synth-{k}.scope', 'pid': 2_100_000 + k, 'start_time': 1 + k}
-    add('begin', t0, pid=2_000_000 + k, start_time=1 + k, boot_id=p0['boot_id'], time_ns=p0['time_ns'])
+    add('begin', t0, pid=2_000_000 + k, start_time=1 + k, boot_id=p0['boot_id'], time_ns=p0['time_ns'],
+        capture_cap=tui_path.DRIVER_CAPTURE_CAP)
     add('plan', t0, of=0, bound_ns=2000 * MS, settle_ns=300 * MS)
     proxy_line = add('proxy', t0, of=0, pid=p0['pid'], start_time=p0['start_time'])
     release = add('release', t0, of=0)
@@ -2737,7 +2750,7 @@ spec = json.loads(sys.argv[2])
 models, out = [], {'runs': []}
 for r in spec['runs']:
     proxy, refused = tui_path.read_proxy(Path(r['proxy']).parent)
-    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), proxy_problems=refused)
+    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), refused=refused)
     models.append(m)
     out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
                         'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})

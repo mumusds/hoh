@@ -387,16 +387,16 @@ S2-B 修复 4 的两次槽位会话共 10 次，全绿；修复 2 时 30 个测�
    写 `D/tui-registered.json`（`{unit, pid, start_time}`，整数），驱动把这个对象原样记为 `registered` 行，这才发第一个输入。
    写入者与每个读者用同一个投影（`tui_path.REGISTRATION`，R-509）。
 
-**两份观察日志（DC-T10S2B-OBS r4 P1）。** 代理与驱动各写一份只追加的 JSONL 日志（`D/proxy.jsonl`、`D/driver.jsonl`），每行
-一个原始观察：`seq` 从 0 连续，`mono_ns` 为 CLOCK_MONOTONIC 且不减（代理在同一把锁里取时并写行，驱动单线程写），`kind` 与该
+**两份观察日志（DC-T10S2B-OBS r4 P1）。** 代理与驱动各有一份 JSONL 日志（`D/proxy.jsonl`、`D/driver.jsonl`；r6 起都在各自退出
+前才写出，判定读的是重放写的同一份，见下文 r6 两节），每行一个原始观察：`seq` 从 0 连续，`mono_ns` 为 CLOCK_MONOTONIC 且不减（代理在同一把锁里取时并写行，驱动单线程写），`kind` 与该
 种类自己的字段，属于更早一行时有 `of`（那一行的 seq）。字节进度是累计偏移；任何行都不存时长、结束时刻、总数、计数或摘要；
 第一行是 `begin`（身份与时钟），最后一行是 `exit`（只有退出状态）。种类与字段在 `tui_path.GRAMMAR` 中声明（类型、范围或语法、
 可否为 null、`of` 可指的种类），以下即其全部：
 
 | 生产者 | 种类（字段） |
 | --- | --- |
-| 代理（24 种，29 个字段） | `begin`（pid、start_time、boot_id、time_ns）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、json、text_bytes，完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
-| 驱动（25 种，37 个字段） | `begin`（pid、start_time、boot_id、time_ns）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof）；`check`（ok）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
+| 代理（24 种，40 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、json、text_bytes，完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
+| 驱动（25 种，38 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof）；`check`（ok）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
 
 运行身份、登记的 TUI、锁窗口与 Enter/退出/恢复时刻都是驱动日志的行；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
 
@@ -464,7 +464,7 @@ crates/hoh-app/src/host/http.rs:1912-1922）。它从不记录头部的值（令
 自己的 socket，写 `exit`：转发线程未在停止期限内回收、连接 host 失败、上传未送达（已接受的字节没有全部写给 host，或不全属于
 完整的请求：例如还没有 CRLF 的请求行，r3 E3，R-406）或日志写入、flush 失败时以 1 退出（stderr 写出这些计数），否则 0。
 
-**推导（P2）与模型（P3）。** `tui_path.derive(proxy_raw, driver_raw)`（`read_jsonl` 读的两份日志，不能解码的行为 null）先由
+**推导（P2）与模型（P3）。** `tui_path.derive(proxy_raw, driver_raw)`（`read_proxy` 与 `read_driver` 从 `replay.json` 读的两份重放日志）先由
 `load` 只核对通用不变量：日志是非空列表，每行是对象，`kind` 已声明，键恰是 `seq`、`mono_ns`、`kind`、可有的 `of` 与该种类的
 字段，`seq` 等于行号，`mono_ns` 不减，`of` 指更早的、声明允许的种类的行，每个字段合其声明，`begin` 恰在第一行、`exit` 恰在
 最后一行。然后每份日志按整轮的日志顺序只走一遍（`_Proxy`、`_Driver`），把每行放进模型：
@@ -519,8 +519,9 @@ m4_measure`，与工作区同一特性集，只编译 example 本身），再以
 `tui_path` 读回与登记；计划步骤的 `hold_ms` 让编排在输入之前以 TCOOFF 挂起 slave 的输出、`hold_ms` 后 TCOON 并记下
 恢复时刻，所以输入的效果不可能早于该时刻到达 master。测试不提交（Run 的待答问题会把 Enter 当作回答）。每个断言都读两份日志的
 行或 `tui_path.derive` 的模型与转换函数的输出（VIEW、PVIEW、SYNTH 三段内嵌 python），从不读存储的摘要；有效的真实日志还要通过
-P5 的性质：语法生成的每个损坏都推导为 `OBSERVATION_INVALID`。设 `HOH_M4T10_RECORD`（目录）时，每次驱动运行的两份日志与视图
-复制到其下。
+P5 的性质：语法生成的每个损坏都推导为 `OBSERVATION_INVALID`。r6 阶段 B 起，每次运行先重放两半的捕获，两份日志都取自
+`replay.json`；`assert_driver_teardown` 断言每次写出了证据的驱动运行重放有效、重放日志等于 `driver.jsonl`。设
+`HOH_M4T10_RECORD`（目录）时，每次驱动运行的两份日志与视图复制到其下。
 
 | 测试 | 证明 |
 | --- | --- |
@@ -534,7 +535,7 @@ P5 的性质：语法生成的每个损坏都推导为 `OBSERVATION_INVALID`。�
 | `t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process` | `--first-screen-s 0`：驱动自己的期限先到，日志没有 `tui`、`registered`、`input` 行；同一收尾，退出 1；Q3-PAR：驱动结束之后 TUI scope 的 cgroup 立即没有进程 |
 | `t10s2b_driver_a_doubled_ctrl_j_is_retracted_at_the_next_input` | 真实 PTY 上按两次的 Ctrl+J：其后 Backspace 的核对（期望 `> ka`）失败，模型无效、没有样本（O2） |
 | `t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once` | `--hoh /bin/false`：`hangup` 距 `attach` 不到 10 s（第一帧期限 20 s），`tui_exit` 为 1（R-200） |
-| `t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process` | 向驱动发 SIGKILL：驱动日志没有 `stop`、`exit`、`hangup`，代理日志以 `exit` 0 结束、名字换回，模型无效，之后全部结束（R-202） |
+| `t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process` | 向驱动发 SIGKILL：驱动没有写出任何证据（日志、调用记录、捕获都不存在），重放的驱动一半无效，代理日志以 `exit` 0 结束、名字换回，模型无效，之后全部结束（R-202） |
 | `t10s2_proxy_a_page_is_in_flight_from_its_request_start_to_its_body_end` | 上游在响应头后 400 ms 才发正文：推导的结束 − 响应头 ≥ 300 ms，`ended_by: body`，不早于正文写出之前读的时刻（R-115）；query、range、items |
 | `t10s2_proxy_records_the_end_of_a_page_the_client_abandoned` | 客户端读到 1000 字节后关闭：等 `client_close` 行（屏障，R-115），结束即该行的时刻、`client_close`，正文字节 1000 |
 | `t10s2_proxy_passes_every_byte_unchanged` | 300 000 字节的分块响应与请求逐字节一致 |
@@ -606,9 +607,9 @@ Ratatui 新尺寸帧在光标移回编辑行之前的每个前缀都不通过）
 **r6 阶段 A：代理在调用边界上的记录与重放（DC-T10S2B-OBS r6，修订 1 A1.1–A1.10、修订 2 B1–B9，lead 决定 S2B-FINAL-A；修订 3
 C1–C3 为阶段 A 第 1 轮评审后的根因修正，取代 B3 的写出规则与 A1.1/B9 的日志比较；修订 4 C5 为第 2 轮评审（R-1300）后的根因修正：
 每条发布的行逐字节等于生产者封存的来源）。**
-r6 不再为代理建模：代理的每个数字都由代理自己的代码在记录下来的输入与时钟值上重新算出。本节只讲代理一半；驱动一半是阶段 B，
-`tui_path` 由 `replay.json` 重建模型、A1.7 的摘要绑定、转换函数、精简的 R4 与 B7 的扰动对照是阶段 C。下文 r5 的代理状态机表与其
-编码器、原子组、新字段已删去（R6：重放即代理控制流本身）；生成的“状态机”视图只剩驱动的表，直到阶段 B。
+r6 不再为代理建模：代理的每个数字都由代理自己的代码在记录下来的输入与时钟值上重新算出。本节只讲代理一半，驱动一半见下一节
+（阶段 B）；`tui_path` 由 `replay.json` 重建模型、A1.7 的摘要绑定、转换函数、精简的 R4 与 B7 的扰动对照是阶段 C。r5 的状态机表
+（`tui_machines.py`）及其编码器、原子组、新字段已全部删去（R6：重放即生产者控制流本身）。
 
 - 边界（A1.1、B9）：`Relay::run` 从连接到 `relay_end`（`relay`、`forwarded`、`Requests`、`Response`、`Dechunk`、JSON 页计数、
   `parts::SseParser`）对一个 `Env` trait 泛型，trait 与它的三个实现在自己的模块文件 `proxy_env.rs`。`Live` 做每个调用并记录，
@@ -713,7 +714,7 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   `tests/bundle/test_m4measure_proxy_structure.py`（A1.6、B9：在 persistence_scan 的词法器上，从 `Relay::run` 与 `connect` 出发
   按调用解析到达的每个函数里，所列调用种类只能是对接收者 `env` 的 Env 调用，或在带理由的 `file:fn:token` 白名单里；
   `proxy_env.rs` 中这些调用只在 `impl Env for Live` 里且每个方法都记录；HashMap、HashSet 按名禁止；agy 的 11 个代理变异与 3 个
-  Env 模块变异各是具名命中，4 个驱动变异属阶段 B）。修订 3（fix 1）：`m4measure_replay.rs` 加每个发现的复现：C2 的 Codex 探针
+  Env 模块变异各是具名命中，4 个驱动变异是 `test_m4measure_driver_structure.py` 的）。修订 3（fix 1）：`m4measure_replay.rs` 加每个发现的复现：C2 的 Codex 探针
   （已结束响应后多出的 body、partial 响应 stop 槽里的 body = `foreign_line`；重复 seq、换序 = `journal_seq`；CRLF、缺末尾换行
   = `journal_framing`；`unreplayed_line`、`missing_line`），C3 的上限选项与 101，C1 的八个令牌复现（两条流的拼接处、溢出后
   转发的头值、正文中形如头的行、百分号编码的查询值、JSON 转义的 command_id、被分块切开的 SSE id、长值内的短值、短的额外头值），
@@ -749,427 +750,81 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   拒绝留下的文件。干重放在 `exit` 封存之前运行，其 seed 取自不带 `exit` 的 calls，与文件模式重放的 seed 不同；文件模式的
   `replay.json` 覆盖代理写的那份。无效的重放仍发布核对过的行（C2 不变），从不发布未与封存来源逐字节相等的行。
 
-**r5 阶段 A（修订 2）：生产者的状态机（DC-T10S2B-OBS r5 M1/M2，设计第 1 轮 R-700..R-717，先评审规格再实现）。**
-`tui_machines.py` 把两个生产者写日志的状态机写成数据：代理一侧是 `proxy` 进程、每个 `accept` 一个 `connection` 及其三个正交区域
-（`upload`、`download`、`client`）、每个请求行一个 `request`、每个响应头一个 `response`；驱动一侧是 `run`、`attach`、每个阶段一个
-`phase`（第一个阶段由 `release` 之后的 `phase` 行打开为 `open`，后续阶段打开为 `awaiting_resize`）、每个输入一个 `input`。S3-A 的
-`enter`、`restore`、`lock_held`、`lock_free` 保留语法名与路由、没有任何行（Q9，“拒绝的种类”表），修订 1 的 `detach` 与 `lock` 两台
-机器删除。每一行是一个（机器，状态，种类）的允许转移：命名守卫全部成立才走，下一状态（“拒绝”即生产者能写这一行、证据却因此
-无效），命名效果，它打开的实例，以及在 `dcc327ed` 上写这一种类的生产者代码（写入点；合并的拒绝行同时列出其余写入点）和把它带到
-该状态的调用处（经由）。同一（机器，状态，种类）的几行以第一个守卫（选择子）区分。没有行的（状态，种类）默认拒绝；到生产者的
-终止行 `exit` 时，每个实例必须处在其机器允许的终止状态且终止守卫成立。守卫与效果在本阶段只是带一句契约的桩（调用即
-`NotImplementedError`）；阶段 B 的通用解释器按契约实现它们，替换 `_Proxy` 与 `_Driver` 的接受代码。跨日志守卫读代理日志的派生输出，
-所以代理的机器先走。模块不导入 `tui_path`、不做 I/O；下面的表由 `markdown()` 生成，`tests/bundle/test_m4measure_tui_machines.py`
-比较两者，并检查每行的机器、状态、种类、守卫、效果都已声明，每个语法种类都有路由和行（拒绝的种类有路由、无行、无写入点），
-每台机器有终止状态，每个引用指向写该种类的那一行，写入点就是生产者全部的写日志调用，每个新字段只声明一次、被某个守卫读到、
-并出现在其种类每个写入点的生产者改动里，每个物理上限引用决定它的代码。
+**r6 阶段 B：驱动在调用边界上的记录与重放（DC-T10S2B-OBS r6，修订 1 A1.1 (b)、A1.2–A1.4、A1.6、A1.9、A1.10，修订 2 B1–B3、B5 a、
+B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
+与代理同一套记录、重放、证明与写出代码（`proxy_env.rs` 的 `Store`、`Cursor`、`Scan`、`write_out_as`，`proxy_replay.rs` 的
+`read_calls`、`by_thread`、`compare`），驱动自己的部分是 `tui_env.rs`（Env）与 `tui_replay.rs`（重放、起始状态、蜕变检查）。
 
-修订 2 对设计第 1 轮各项的处理（括号内为表中的守卫与新字段）：
+- 边界（A1.1 b、B9）：从 `release` 行到 `hangup` 行，主线程（tui.rs 的 `Section::run`：计划文件、阶段、启动 TUI、第一屏、发布与
+  登记、`plan` 的每个输入与调整尺寸、安静、核对、出错路径的 `stop` 行、挂断）与 PTY 读线程（`reader`）只经 `Env` trait 做不确定
+  的调用。`Live` 做调用并记录，`Replay` 按种类与参数核对记录后返回记录的结果；Screen、Draft、Key、Predicate 是同一份代码。
+- 起始状态（B9，R-1004）：第一条记录 `start` 封存日志 seq（`j`）、计划文件的长度与 sha256、`bound_ns`、`settle_ns`、
+  `first_screen_ns`、首个尺寸、接收端与 PTY 两端的归属（接收端无、master 有、slave 有）。计划在放行之前总写成
+  `D/driver-plan.json`（默认计划也是），重放段只从这个文件读计划并核对摘要；每个谓词参数来自计划文件与重放的 Draft。重放核对
+  `j` 等于它之前的生命期行数、两个时限等于封存的 `plan` 行（`start_state`），计划文件是该摘要的文件（`plan_digest`）。
+- 记录（`driver-calls.jsonl`，每条有 `g`、`ns`、`k`；`c` 缺省 = 主线程在重放段外的生命期行，0 = 重放段的主线程，1 = 读线程）：
 
-- 读与解析同步（R-700）：一次读的字节在它的 `client_read` 行之后立即解析，连接的上一行是 `client_read` 或解析行（`in_feed`）；
-  请求行、头与命令正文各由补全它的那次读写出（`request_line_completed_by_read`、`head_completed_by_read`、
-  `command_completed_by_read`：`R_prev < at + 长度 <= R`，新字段 `request.line_bytes`、`request_head.head_bytes`）；下一请求行之前
-  上一请求的头与命令已解析（`previous_request_complete`）。
-- 物理上限（R-701，“上限”表）：一次客户端读不超过 READ_BUF，只在待写少于 PENDING_MAX 时读（`read_within_buffer`、
-  `read_with_room`），一次 body 增量不超过 WRITE_MAX（`body_increment_within_write`；代理改为每次写客户端至多 WRITE_MAX 字节，
-  proxy.rs:1073 的行为改动；修订 3 撤销此改动，见下），一块终端输出不超过 CHUNK_MAX，一块的帧数受 CSI_MIN 限制（`chunk_within_buffer`、
-  `frames_within_chunk`）；请求行、头、命令、事件与 JSON 事实按最短编码核对（`request_line_minimal`、`head_minimal`、
-  `command_minimal`、`event_minimal`、`event_json`，`json_facts_from_body` 把 items 与 watermark 合在一个最短对象里、按
-  `min(offset, KEEP_BODY)` 核对）。
-- 临时响应（R-702）：100..199（101 除外）的头被代理跳过、从不记录（`final_status`）。
-- 无体与 JSON 事实（R-703）：见上；无体响应的 `body_end` 紧跟其头且不带事实（`follows_its_head`、`no_json_facts`）。
-- SSE（R-704）：事件记录它在解码正文中的起止偏移和之前跳过的注释、空行字节（`event.start`、`end`、`skipped`），由其 body 增量
-  补全（`event_completed_by_increment`），与上一事件连续（`event_contiguous`），id 是规范十进制且递增（`event_id_advances`）；
-  正文结束与中断时的尾段（`body_end.tail`、`relay_end.tail`，`sse_tail_closes`、`cut_tail_closes`）使删去首个或末个事件都可见。
-- 中继结束（R-705）：`relay_end` 记录原因与仍排队的交换数（`relay_end.cause`、`pending`；`relay_end_cause_consistent`、
-  `pending_matches`）；客户端 EOF 之后把上传排空的那一轮必须写 `host_shut`（`no_shut_due`、`shut_obligation_met`）；两个方向都
-  关闭之后没有 `client_close`（`close_via_consistent`，`client_close.via` 区分 hangup、read_error、write_error）。
-- 关闭与上传（R-706）：HUP 关闭不等于客户端离开（离开是 HUP 加上传 EOF，或读写错误：`client_not_gone`）；HUP 之后读到的缓冲
-  请求、主机 FIN 之后的上传、主机 EOF 时结束的 close 分帧正文、命令正文读完之前的早到响应都接受（`end_as_framed`、
-  `close_end_adjacent`）；响应头记录实际分帧与长度（`response.framing`、`length`，`framing_consistent`），完整的 length 正文一定有
-  `body_end`（`open_only_if_unfinished`）。
-- S3-A 种类（R-707）：见上。
-- 草稿重放（R-708）：按草稿重放核对 expected 与 single_line（`input_replays_draft`），按键改变编辑行（`key_changes_line`）、编辑行
-  放得下（`line_fits_editor`）、Ctrl+J 后紧跟 Backspace（`ctrl_j_then_backspace`、`no_ctrl_j_open`），非末阶段以空草稿结束
-  （`draft_is_empty`）。
-- 首次命中（R-709）：outcome 只指向等待中第一个满足谓词的帧（`is_first_hit`），有命中就没有 timeout（`no_hit_seen`），命中之后
-  与截止之后都不再接收块（`no_hit_pending`、`wait_not_expired`）；seen、late、premature 由块的读时刻、帧的时刻与上界决定，删除
-  `outcome.status`。
-- 链检查（R-710）：check 的 `ok` 等于当前期望的谓词在最后一帧上的值（`check_agrees_with_last_frame`），按键的谓词在按键之前不
-  成立（`predicate_not_on_screen`）。
-- 整屏与翻页（R-711）：帧记录行数、清屏计数、首末行令牌与翻页谓词的目标行文本（`frame.rows`、`clears`、`top_ok`、`status_ok`、
-  `target`；`target_within_rows`），resize 记录按键之前的清屏基准（`input.after_clear`，`resize_baseline`），翻页键记录按键时的行文本
-  （`input.pre_text`）。
-- 身份与次序（R-712）：代理的 `begin` 在驱动的 `plan` 与 `proxy` 行之间（`proxy_begun_before`），驱动、TUI 子进程与代理的 pid 两两
-  不同（`pids_distinct`）。
-- 输出块与安静（R-713）：读时刻非递减（`reads_in_order`）；settle 记录自己的开始（`settle.start_ns`，`settle_start_in_place`），
-  安静窗口与 5 s 上限都按开始与最后一次进料核对（`quiet_after_last_feed`、`quiet_within_cap`）。
-- 收尾（R-714）：`hangup` 关闭了 master（`master_closed`），TUI 未被强杀（`not_killed`），信号有效（`signal_valid`）；正常挂断时
-  TUI 的 exit=129 接受。
-- 尺寸与计划（R-715）：尺寸不小于 80x12（`size_at_least_minimum`），只排除相邻的相同尺寸（`size_differs_from_previous`，A→B→A
-  接受），bound 与 settle 是整毫秒、首屏上限是整秒（`plan_in_whole_units`，新字段 `plan.first_screen_ns`，`visible_within_first_screen_bound`），
-  unit 以 `.scope` 结尾（`unit_is_scope`）。
+  | 线程 | 种类（参数与结果） |
+  | --- | --- |
+  | 主线程（0） | `start`（上述）；`clock`（读到的值即 `ns`）；`line`（jk、j：日志行）；`term`（信号标志 r）；`plan`（plan_len、plan_sha256、r）；`wait_file`（file、limit；r：ok 带文件的对象 v、signal、err）；`write_file`（file、v；r）；`reader_start`（r）；`spawn`（r、pid）；`tui`（pid；/proc 读回：unit、start_time）；`publish`（写 tui.json；r）；`recv`（pre、wait；r：chunk 或 end 带块号 i、timeout、disconnected）；`try_recv`（pre；r：同上，empty）；`write`（off：在 PTY 输入流中的偏移、len；r：n 带接受数、again、intr、err；B2：不存字节，重放由计划与代码重算）；`winsize`（size、at：此刻已解析的输出字节；r）；`stop_store`（pre）；`join`（r：ok、none、panic）；`close`（r：master 的最后一个描述符已关） |
+  | 读线程（1） | `stop`（pre、r）；`poll`（ev；r：就绪数或 err；rv：revents）；`read`（len；r：n 带 n、off，字节进捕获流；eof、again、intr、err）；`clock`（块的读时刻，或结束时刻）；`send`（pre、i、at、n 或 end；r） |
 
-新字段与生产者改动：“新字段”表列出阶段 B 给 11 个种类新增的 21 个字段（以及删除的 `outcome.status`），“生产者改动”表列出每个
-写入点（file:line）要加的字段和一处行为改动。阶段 A 不改生产者，阶段 B 实现它们；同一清单在
-`.hoh-dev/self-tests/m4t10/s2b-r5a2/producer-changes.md`。
+- 捕获（A1.4）：调用记录、PTY 输出字节与日志都只在内存里，硬上限 256 MiB；到上限记 `capture_overflow`（INVALID），运行照常；
+  计时路径上不写文件。只有测试可用 `--capture-cap` 降低上限（更高是启动时的用法错误），`begin` 行的 `capture_cap` 与 end 记录的
+  `cap`、`cap_option` 都记下它，`tui_path.read_driver` 三者一起核对。
+- 停止顺序（B8）：`hangup`、`tui_exit`、代理停止与 `proxy_exit`（上限 60 s）、证明与写出、`exit` 行、以同一状态退出。写出的
+  文件：`driver-pty.bin`、`driver.jsonl`（干重放发布的行，再追加 `exit` 行）、`driver-calls.jsonl`（最后写；end 记录封存捕获的长度
+  与 sha256、上限、令牌计数、`write_out_ns`、`exit` 行的确切字节）。
+- 令牌（B3、C1）：驱动在测量前从 `<project>/.hoh/host.json`（被测 host 的客户端读的同一文件，只拿路径）把令牌读进内存；不足
+  16 字节或含非可打印 ASCII 即 `token_invalid`，不测量；计划文件是输出，含令牌（原字节、JSON 字符串、或键入后的草稿行）即
+  `token_in_plan`，不测量。写第一个字节之前，以重放自己的代码（`tui_replay::dry`）在内存里重放遮蔽后的缓冲区，在每个输出缓冲区
+  与每个解码器产出的值里找令牌；任一命中即 INVALID，只写 `token-verdict.json`（`producer: driver`；已有的代理判定收进 `proxy`；
+  只有名字、计数、偏移、长度），不写捕获、调用记录与日志，退出非 0。RLIMIT_CORE 为 0，panic hook 只打印位置。
 
-符合性（R-716）：proxy.rs 有 30 个写入点，tui.rs 有 22 个（screen.rs 不写日志，只计算 tui.rs:1089 记录的帧事实）。写入点可能
-处在的 78 个（机器，状态）中 71 个有行，7 个在“无行”表里说明（只在 `connect_failed` 或驱动的 `stop` 之后才到达，那时证据已在
-更早的 seq 被拒绝；包括 tui.rs:765 在没有代理和 TUI 时从 `hung_up` 直接退出的失败路径），没有 MISSING，也没有引用未声明写入点
-的行；proxy.rs:664 的空命令只进入 `invalid`。生产者能写出、却被表拒绝的序列列在“生产者能写、表拒绝”表里，各附理由。修订 1 的
-`follows_begin`、`follows_release`、`follows_its_phase` 删除：所在状态里没有别的行，插入的任何行都先被别的守卫或缺行拒绝，它们
-不能单独拒绝任何轨迹。
+  | 驱动的解码器（`tui_env::Decoder`） | 产出的值 | 调用处 |
+  | --- | --- | --- |
+  | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:935（`Section::decoded`） |
+  | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:938（`Section::decoded`） |
+  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件） | tui.rs:802（`Section::wait_file`） |
+  | `Journal` | 重放发布的每行日志里每个 JSON 字符串 | tui_replay.rs:298（`replay_buffers`） |
 
-桌面检查（R-717，隔离）：`.hoh-dev/self-tests/m4t10/s2b-r5a2/walker.py` 只导入本表，按名字和一句契约实现每个守卫；修复 4 的真实
-日志按阶段 B 的字段加注（取与生产者一致的最宽松值，标为 ANNOTATED）。209 个用例：设计第 1 轮与 r5 的每个反例
-（R-600..R-609、R-700..R-717）、每个未被它们覆盖的守卫各一个负例（M7）、真实日志 dr1–dr5 与 ctrlj（dr4 与 ctrlj 是失败的检查，
-作为负例）、17 份代理日志和生产者可写的正例。每个负例在声明的 seq 被指名的守卫或缺行拒绝；去掉这些目标（守卫当作成立、拒绝行去掉或补一行、补终止
-状态）之后接受；多目标用例中每个目标单独去掉仍然拒绝。M7 的覆盖由此给出：59 条允许行都被接受轨迹走到，7 条拒绝行都在负例
-声明的 seq 命中，131 个守卫中 122 个是某个负例的目标，其余 9 个是互补的选择子（两支都被接受轨迹走到）。
-
-**r5 阶段 A（修订 3）：原子组、编码器与读关系（设计第 2 轮 T10S2B-R-750..R-761）。** 修订 3 不改解释器、不改生产者，只改
-`tui_machines.py`、它的一致性测试与本段。修订 2 中按形状逐条加的守卫由三类数据取代：
-
-- 原子组（S1，“原子组”与“多行写入路径”表）：生产者在两次回到 poll 或读循环之间写多行的每条调用路径都是一个组，成员有序（种类、
-  字段过滤、选择子，`when` 为 must、opt 或一个“到期”守卫：恰在它成立时写），带生产者行号。组的第一行之后，同一范围（连接或整个
-  日志）的下一行必须接续该组（更后的成员，或可重复成员本身），直到没有 must 成员、也没有到期成员欠着才能结束；循环组（中继的
-  一轮，proxy.rs:990-1137）结束后开下一轮。不接续也不开组的行，若是 `bound` 成员（只在组内写）或到期规则不成立的到期成员，即
-  拒绝。成员的 `terminal` 只指 `relay_end`：一次 break 结束这一轮，同一成员的其他种类（`host_eof`、`host_write`）不结束。12 个组：
-  `relay_round`（13 个成员，循环顶的三种 break、poll 错误、客户端读及其解析、HUP 关闭、一次客户端写及其解码出的转发行、主机读、
-  一次主机写、主机错误 break、到期的 `host_shut`、主机 EOF 时 close 分帧的 `body_end`、到期的 `client_shut`）、`length_end`、
-  `bodiless_end`、`close_end`、`connect_failed`、`proxy_end`、`driver_start`、`chunk`、`attach_end`、`settle_check`、`chain`、
-  `finish`。“多行写入路径”表列出 22 条路径，12 条有组，其余 10 条各引用把它的写分开的 poll、读或线程边界。R-750（定长正文补全之后
-  必须紧跟 `body_end`）、R-751（close 分帧结束后紧跟 `client_shut`）、R-752（循环出口与动作次序）、R-758（回收两个子进程之后不再
-  写检查）都由组得出；删除的守卫：`no_shut_due`、`shut_obligation_met`、`close_end_adjacent`、`all_accepted_written`、
-  `follows_its_head`、`no_hit_pending`、`outcome_follows_its_chunk`、`frame_follows_chunk`、`frames_within_chunk`、
-  `body_increment_within_write` 以及驱动的 `follows_*`。
-- 编码器（S2，“编码器”表）：每种产物一个纯函数给出最短字节数，所有尺寸守卫调用它（“守卫”表的“调用”列）：请求行
-  （`enc_request_line`，含 `+`、`&`、键中 `=`、`%XX` 与 CRLF 的转义）、请求头（`enc_request_head`，`Content-Length: n` 至少 17+位数、
-  `Range: bytes=a-b` 至少 15+位数）、命令 JSON（`enc_command`，字符串转义）、响应头、SSE 事件（空 id 是 3 字节的 `id` 行）、JSON 页
-  事实、帧结束（show_cup 至少 CSI ?25h 加 CUP，9 字节；hide 6 字节）与屏幕下限（`enc_screen_floor`：上一帧下限加本帧结束加每次
-  CSI 2J 4 字节，且不小于块起点加 1）。R-753 与 R-756 由此得出。阶段 B 的生成式交叉核对（每个编码器对照生产者自己的解析器或
-  写出器）列在“编码器”表与 `CROSS_CHECKS`。
-- R-754：无体响应的 `body_end` 的 items 与 watermark 为 null，tail 按 `sse_tail_closes`（SSE 为 0，其他为 null）。R-755：每个安静与
-  上限守卫的下界取 settle 开始、最后一个 `out`、最后一个 `frame` 中最晚者。R-757：帧与输入记录是一个一致快照
-  （`frame_snapshot_consistent`、`input_facts_by_key`）。
-- Q1–Q3（“新种类”“新字段”“生产者改动”表）：Q1 撤销 WRITE_MAX 的行为改动，代理在 proxy.rs:1073 记一行 `client_write`（`n` 为
-  `writable` 返回的字节数，`pending` 为写后的 `down.pending`），转发行 `response`、`body`、`stray` 带 `write`（所属写的 seq），同一次
-  写的增量和不超过 n（`write_covers_increments`）；Q2：`host_eof.pending` 与每次客户端写后的 `pending`（`eof_pending_consistent`、
-  `down_pending_accounts`）；Q3：输出读到早结束时驱动写自己的原因，`timeout` 只在截止时刻写（tui.rs:1108 的行为改动）。
-- R-761：“新字段”表的“读取者”列即 `READS`：每个（生产者，种类，字段）被哪些守卫、效果与组规则读到，测试核对它与声明一致。
-
-修订 3 的数目：11 台机器、49 个状态、67 行（60 允许、7 拒绝）、129 个守卫（15 个选择子）、47 个效果、14 个上限、12 个组
-（47 个成员）、22 条多写路径、8 个编码器、1 个新种类、27 个新字段、19 项生产者改动。符合性：52 个写入点加 1 个计划写入点
-（proxy.rs:1073 的 `client_write`），每个可能的（机器，状态）都有行或在“无行”表里，没有 MISSING，没有引用未声明写入点的行。
-
-桌面检查（修订 3，证据在 `.hoh-dev/self-tests/m4t10/s2b-r5a3/`）：`walker.py` 只导入本表，组按数据通用执行，尺寸守卫调用编码器，
-每次读字段按读者记录。评审的 97 个设计第 2 轮探针（`probes.tsv`）、首轮 83 个与历史 79 个输入（`round1.tsv`、`historical.tsv`）
-与评审的判决逐例一致：生产者不可写的都在所述行被拒绝，可写的都接受（Q1 之下单次写 65537、98304、131072 字节接受）。桌检用例
-包括修订 2 的 209 个（按修订 3 的编码器重新加注、补上 `client_write`，删去的守卫换成接替它的组成员或编码器守卫，R-760 的两个
-底座重建为重复的合法正偏移与“上一帧 clears=1、基准 0”）、97 个探针、手工的 Q1/Q2/R-752 单目标负例与变异搜索找到的单目标负例。
-每个用例的底座先通过 `tui_path` 的语法层（新字段按声明核对后投影掉，`client_write` 按新种类核对后去掉）；每个负例在所述行被
-拒绝，去掉全部目标后接受，多目标时每个目标单独去掉仍拒绝、单独保留也拒绝。没有单目标负例的守卫与组规则逐个给出保留单目标
-仍拒绝的用例或可核对的理由（`desk-check.md`）。
-
-<!-- tui_machines:begin -->
-<!-- generated from scripts/product/m4measure/tui_machines.py (AT dcc327ed); do not edit by hand -->
-
-| 机器 | 生产者 | 状态 | 初始 | 实例 | 终止时允许 | 终止守卫 | 说明 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `run` | driver | init, begun, planned, proxy_ready, released, first_phase, attached, hung_up, tui_reaped, proxy_reaped, exited | init | 每份日志一个 | exited | — | The driver process: begin, plan, the proxy ready, the release, the first phase and the attach, chunks while attached, then hangup, TUI reaped, proxy stopped and reaped, exit (tui.rs:727-766, 1392-1426); the replayed draft, the last frame and the awaited point are its variables. |
-| `attach` | driver | spawning, spawned, first_screen, stable, published, registered, checked | spawning | 每个打开行一个 | checked | — | The attach (its attach seq): the child, the first screen (the first frame where its predicate holds), its quiet settle, the TUI published and registered, then checked as the first expectation (tui.rs:868-895, 1050-1073). |
-| `phase` | driver | open, awaiting_resize, settled | open | 每个打开行一个 | settled | phase_close_checked | A size's phase (its phase seq): the first opens open, a later one awaits its resize first; its frames when no input awaits, its inputs, its quiet settle followed by the chain check (tui.rs:902-926). |
-| `input` | driver | awaiting, seen, late, timed_out, settled, checked | awaiting | 每个打开行一个 | checked | — | One input (its input seq): sent, its frames, its first hit (seen or late) or timeout, the settle a late or timed-out input owes, the check it owes (tui.rs:1288-1389). |
-
-| 生产者 | 种类 | `of` 路径 | 机器 | 实例 |
-| --- | --- | --- | --- | --- |
-| driver | `begin` | — | `run` | one |
-| driver | `plan` | begin | `run` | one |
-| driver | `proxy` | begin | `run` | one |
-| driver | `release` | begin | `run` | one |
-| driver | `phase` | begin | `run` | one |
-| driver | `attach` | release | `run` | one |
-| driver | `out` | — | `run` | one |
-| driver | `hangup` | begin | `run` | one |
-| driver | `tui_exit` | child → attach | `run` | one |
-| driver | `proxy_exit` | proxy | `run` | one |
-| driver | `stop` | — | `run` | one |
-| driver | `exit` | — | `run` | one |
-| driver | `child` | attach | `attach` | last |
-| driver | `tui` | child → attach | `attach` | last |
-| driver | `registered` | tui → child → attach | `attach` | last |
-| driver | `outcome` | frame → phase | `attach` | one |
-| driver | `settle` | attach | `attach` | last |
-| driver | `check` | attach | `attach` | last |
-| driver | `input` | phase | `phase` | last |
-| driver | `frame` | phase | `phase` | last |
-| driver | `settle` | phase | `phase` | last |
-| driver | `frame` | input | `input` | last |
-| driver | `outcome` | frame → input | `input` | last |
-| driver | `timeout` | input | `input` | last |
-| driver | `settle` | input | `input` | last |
-| driver | `check` | input | `input` | last |
-| driver | `enter` | phase | `run` | one |
-| driver | `restore` | child → attach | `run` | one |
-| driver | `lock_held` | begin | `run` | one |
-| driver | `lock_free` | lock_held | `run` | one |
-
-| 生产者 | 无行的种类（默认拒绝） | 说明 |
-| --- | --- | --- |
-| driver | `enter` | S3-A's detach Enter: no write point at the spec commit (Q9) |
-| driver | `restore` | S3-A's restore of the TUI's screen: no write point at the spec commit (Q9) |
-| driver | `lock_held` | S3-A's lock-window poller: no write point at the spec commit (Q9) |
-| driver | `lock_free` | S3-A's lock-window poller: no write point at the spec commit (Q9) |
-
-| # | 机器 | 状态 | 种类 | 守卫 | 下一状态 | 效果 | 打开 | 写入点 | 经由 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | `run` | init | `begin` | same_clock_as_proxy | begun | begin_run | — | tui.rs:780 | tui.rs:739 -> 770-785 |
-| 1 | `run` | begun | `plan` | plan_in_whole_units | planned | record_plan | — | tui.rs:786 | tui.rs:786-790 |
-| 2 | `run` | planned | `proxy` | proxy_named, proxy_begun_before | proxy_ready | record_proxy | — | tui.rs:961 | tui.rs:829 -> 928-969 |
-| 3 | `run` | proxy_ready | `release` | — | released | release | — | tui.rs:841 | tui.rs:835-841 |
-| 4 | `run` | released | `phase` | size_at_least_minimum | first_phase | open_first_phase | phase:open | tui.rs:860 | tui.rs:842 -> 857-865 |
-| 5 | `run` | first_phase | `attach` | no_connection_before_attach | attached | open_attach | attach:spawning | tui.rs:1034 | tui.rs:843 -> 996-1037 |
-| 6 | `run` | attached | `out` | read_not_after_parse, offset_advances, chunk_within_buffer, reads_in_order, read_after_attach, wait_not_expired | attached | record_chunk | — | tui.rs:1088 | tui.rs:1129 (drain), 1147 (wait), 1184 (settle) -> 1075-1086 |
-| 7 | `run` | attached | `phase` | previous_phase_closed, size_differs_from_previous, size_at_least_minimum, draft_is_empty | attached | open_later_phase | phase:awaiting_resize | tui.rs:860 | tui.rs:908 -> 1360-1371 -> 857-865 |
-| 8 | `run` | attached | `hangup` | follows_phase_close, master_closed | hung_up | hang_up | — | tui.rs:1410 | tui.rs:764 -> 1392-1410 |
-| 9 | `run` | hung_up | `tui_exit` | exit_xor_signal, signal_valid, not_killed | tui_reaped | record_tui_exit | — | tui.rs:1413 | tui.rs:1411-1414 |
-| 10 | `run` | tui_reaped | `proxy_exit` | proxy_exit_clean, proxy_log_within_run, proxy_stopped_after_tui_exit | proxy_reaped | record_proxy_exit | — | tui.rs:1424 | tui.rs:1415-1425 |
-| 11 | `run` | proxy_reaped | `exit` | exit_status_zero, pids_distinct | exited | exit_run | — | tui.rs:765 | tui.rs:764-766 |
-| 12 | `run` | * | `stop` | — | 拒绝 | refuse | — | tui.rs:756 | tui.rs:744-762 — the driver stopped before its plan's end (signal, a required input, an invalid chain, an error) |
-| 13 | `attach` | spawning | `child` | — | spawned | record_child | — | tui.rs:1041 | tui.rs:1038-1044 |
-| 14 | `attach` | spawned | `outcome` | hit_predicate_holds, is_first_hit, visible_within_first_screen_bound | first_screen | record_first_screen | — | tui.rs:879 | tui.rs:844 -> 868-880 |
-| 15 | `attach` | first_screen | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | stable | record_attach_settle | — | tui.rs:1209 | tui.rs:886 -> 1201-1210 |
-| 16 | `attach` | stable | `tui` | published_is_child, unit_is_scope | published | publish | — | tui.rs:1067 | tui.rs:845 -> 1050-1072 |
-| 17 | `attach` | published | `registered` | registered_is_published | registered | register | — | tui.rs:852 | tui.rs:846-852 |
-| 18 | `attach` | registered | `check` | check_ok, is_current_expectation, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1236 | tui.rs:1326 (first key), 925 (end of a first phase without inputs) -> 1226-1233 |
-| 19 | `attach` | checked | `check` | check_ok, is_current_expectation, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1236 | tui.rs:1363 (the resize after an input-less first phase) -> 1226-1233 |
-| 20 | `phase` | open | `frame` | frame_size_is_phase_size, cursor_within_size, frame_end_encodable, clears_non_decreasing, target_within_rows, frame_snapshot_consistent, is_current_phase, no_input_awaiting | open | record_frame | — | tui.rs:1093 | tui.rs:1129 (drain), 1147 (first screen), 1184 (settle) -> 1086-1097 |
-| 21 | `phase` | open | `input` | key_not_resize, is_current_phase, input_replays_draft, key_changes_line, line_fits_editor, ctrl_j_then_backspace, predicate_not_on_screen, input_facts_by_key | open | open_input | input:awaiting | tui.rs:1278 | tui.rs:912 -> 1323-1345 -> 1277-1285 |
-| 22 | `phase` | awaiting_resize | `input` | key_is_resize, expects_phase_frame, resize_baseline, input_facts_by_key | open | open_input | input:awaiting | tui.rs:1278 | tui.rs:908 -> 1360-1376 -> 1277-1285 |
-| 23 | `phase` | open | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap, is_current_phase, inputs_resolved, attach_registered, no_ctrl_j_open | settled | record_settle | — | tui.rs:1209 | tui.rs:915 -> 921-924 -> 1215-1217 -> 1201-1210 |
-| 24 | `phase` | settled | `frame` | frame_size_is_phase_size, cursor_within_size, frame_end_encodable, clears_non_decreasing, target_within_rows, frame_snapshot_consistent, is_current_phase, phase_close_checked | settled | record_frame | — | tui.rs:1093 | tui.rs:1362 (the next size's drain) -> 1123-1126 -> 1086-1097 |
-| 25 | `input` | awaiting | `frame` | frame_size_is_phase_size, cursor_within_size, frame_end_encodable, clears_non_decreasing, target_within_rows, frame_snapshot_consistent | awaiting | record_frame | — | tui.rs:1093 | tui.rs:1289 -> 1149-1151 -> 1090-1101 |
-| 26 | `input` | awaiting | `outcome` | read_before_start, hit_predicate_holds, is_first_hit | 拒绝 | refuse | — | tui.rs:1293 | tui.rs:1288-1294, then 1302-1306 — the expected state was on screen from bytes read before the input: the driver stops |
-| 27 | `input` | awaiting | `outcome` | visible_within_bound, read_at_or_after_start, hit_predicate_holds, is_first_hit | seen | record_hit | — | tui.rs:1293 | tui.rs:1347, 1379 -> 1288-1294 |
-| 28 | `input` | awaiting | `outcome` | visible_after_bound, read_at_or_after_start, hit_predicate_holds, is_first_hit | late | record_late | — | tui.rs:1293 | tui.rs:1347, 1379 -> 1288-1294 |
-| 29 | `input` | awaiting | `timeout` | timeout_after_bound, no_hit_seen | timed_out | record_timeout | — | tui.rs:1296 | tui.rs:1347, 1379 -> 1288-1297 |
-| 30 | `input` | late | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | settled | record_settle | — | tui.rs:1209 | tui.rs:1313 -> 1215-1217 -> 1201-1210 |
-| 31 | `input` | timed_out | `settle` | settle_quiet, settle_start_in_place, quiet_after_last_feed, quiet_within_cap | settled | record_settle | — | tui.rs:1209 | tui.rs:1313 -> 1215-1217 -> 1201-1210 |
-| 32 | `input` | settled | `check` | check_ok, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1236 | tui.rs:1314 -> 1230-1237 |
-| 33 | `input` | seen | `check` | check_ok, is_current_expectation, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1236 | tui.rs:1326 (next key), 1359 (next resize), 925 (end of its phase) -> 1226-1233 |
-| 34 | `input` | checked | `check` | check_ok, is_current_expectation, check_agrees_with_last_frame | checked | confirm_if_single_line | — | tui.rs:1236 | tui.rs:1326, 1363, 925 (the chain check after its own) -> 1226-1233 |
-
-| 原子组 | 生产者 | 范围 | 循环 | 成员（按序） | 调用路径 | 说明 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `driver_start` | driver | log |  | 0. begin (must; tui.rs:780)<br>1. plan (must, bound; tui.rs:786)<br>2. proxy (must, bound; tui.rs:961)<br>3. release (must, bound; tui.rs:841)<br>4. phase (must, bound; tui.rs:842 -> 860)<br>5. attach (must, bound; tui.rs:843 -> 1034)<br>6. child (must, bound; tui.rs:1041) | tui.rs:739-746 -> 770-791, 825-843 -> 928-969, 857-865, 996-1044 | Driver::new, the proxy started, the release, the first phase and the spawn: no chunk is read before the first screen's wait (the file waits at tui.rs:836-840, 954-969 poll files, not the reader). |
-| `chunk` | driver | log |  | 0. out (must; tui.rs:1088)<br>1. frame (opt, repeat, bound; tui.rs:1093)<br>2. outcome (hit_in_chunk, bound; tui.rs:1151-1175 -> 879, 1293) | tui.rs:1079-1102 -> 1149-1175 -> 876-880, 1288-1294 | One chunk applied: its out line, a frame line per frame end, then the outcome when a frame of it is the awaited point's first hit (wait returns there). |
-| `attach_end` | driver | log |  | 0. settle⟨settle_of_attach⟩ (must; tui.rs:886 -> 1209)<br>1. tui (must, bound; tui.rs:845 -> 1067)<br>2. registered (must, bound; tui.rs:852) | tui.rs:886-895 -> 845-852 -> 1050-1072 | The first screen's quiet settle, the TUI published, the registration read (tui.rs:846-851 polls a file). |
-| `settle_check` | driver | log |  | 0. settle⟨settle_not_of_attach⟩ (must; tui.rs:924, 1313 -> 1209)<br>1. check (must; tui.rs:925, 1314 -> 1236) | tui.rs:921-926, 1305-1315 -> 1201-1210, 1230-1237 | A phase's or a late or unseen input's quiet settle, then the chain check at once. |
-| `chain` | driver | log |  | 0. check (must; tui.rs:1326, 1363 -> 1236)<br>1. phase (opt, bound; tui.rs:1371 -> 860)<br>2. input (must, bound; tui.rs:1344, 1375 -> 1278) | tui.rs:1323-1345, 1360-1376 | A key's or a resize's chain check, the resize's phase, the input line (tui.rs:1247-1258 polls the hold files only). |
-| `finish` | driver | log |  | 0. stop (opt; tui.rs:756)<br>1. hangup (must; tui.rs:1410)<br>2. tui_exit (opt, bound; tui.rs:1413)<br>3. proxy_exit (opt, bound; tui.rs:1424)<br>4. exit (must, bound; tui.rs:765) | tui.rs:747-766 -> 1392-1426 | The end: the stop (on an error), the hangup, the TUI and the proxy reaped, the exit line; no other line between (R-758). |
-
-| 多行写入路径 | 写入点 | 原子组 | 分隔（轮询、读循环或线程） |
-| --- | --- | --- | --- |
-| driver: start to the spawn | tui.rs:780, 786, 961, 841, 860, 1034, 1041 | `driver_start` | — |
-| driver: the spawn and the first chunk | tui.rs:1041, 1088 | — | the first screen's read loop (tui.rs:1106-1114) |
-| driver: a chunk, its frames, its outcome | tui.rs:1088, 1093, 879, 1293 | `chunk` | — |
-| driver: an outcome and its settle | tui.rs:879, 1293, 1296, 1209 | — | the settle's read loop (tui.rs:1179-1197) |
-| driver: the attach's settle, the TUI published, registered | tui.rs:1209, 1067, 852 | `attach_end` | — |
-| driver: registered and the first chain check | tui.rs:852, 1236 | — | the drain's reads (tui.rs:1127-1130) |
-| driver: a settle and its check | tui.rs:1209, 1236 | `settle_check` | — |
-| driver: a chain check, the resize's phase, the input | tui.rs:1236, 860, 1278 | `chain` | — |
-| driver: an input and its first chunk | tui.rs:1278, 1088 | — | the wait's read loop (tui.rs:1149-1151) |
-| driver: a phase's closing check and the next size | tui.rs:1236, 1236 | — | the resize's drain (tui.rs:1360-1362 -> 1127-1130) |
-| driver: the last closing check, the end | tui.rs:1236, 1410 | — | follows_phase_close (the hangup's previous line is the closing check, tui.rs:902-917, 764); then the group finish |
-| driver: the stop or the hangup to the exit | tui.rs:756, 1410, 1413, 1424, 765 | `finish` | — |
-
-| 守卫 | 跨日志 | 调用的编码器 | 契约 |
-| --- | --- | --- | --- |
-| `exit_status_zero` |  |  | The exit line's status is 0: the producer found its evidence complete. |
-| `same_clock_as_proxy` | 是 |  | The driver's boot_id and time_ns equal the proxy log's begin. |
-| `plan_in_whole_units` |  |  | bound_ns and settle_ns are positive multiples of MS and first_screen_ns a positive multiple of SECOND (tui.rs:742-743, 844). |
-| `proxy_named` | 是 |  | The proxy line's (pid, start_time) equals the proxy log's begin identity. |
-| `proxy_begun_before` | 是 |  | The driver's plan line <= the proxy log's begin <= this line: the proxy is started after Driver::new (tui.rs:739-746, 829) and writes begin before its ready file (proxy.rs:246-261), which the driver reads before this line (tui.rs:954-969). |
-| `size_at_least_minimum` |  |  | The phase's size is at least MIN_COLS x MIN_ROWS (screen.rs:63-68). |
-| `no_connection_before_attach` | 是 |  | No proxy accept is stamped before this line. |
-| `read_not_after_parse` |  |  | The out line's read_ns is at most its mono_ns. |
-| `offset_advances` |  |  | The out line's offset is above the previous out line's (0 for the first). |
-| `chunk_within_buffer` |  |  | The out line's offset minus the previous out line's is at most CHUNK_MAX. |
-| `reads_in_order` |  |  | The out line's read_ns is at least the previous out line's: one reader stamps its reads in order and the channel keeps them (tui.rs:545-569). |
-| `read_after_attach` |  |  | The out line's read_ns is at least the attach line's stamp: nothing writes to the terminal before the TUI is spawned after it (tui.rs:1032-1037). |
-| `wait_not_expired` |  |  | When the first screen or an input is awaited (no outcome or timeout yet), the line before this out is stamped before that wait's deadline (attach + first_screen_ns; input + bound_ns): a chunk is received only by a call made before the deadline (tui.rs:1106-1114). |
-| `previous_phase_closed` |  |  | The current phase is `settled` and the line right after its settle is a check of the current expectation (end_phase, tui.rs:921-926). |
-| `size_differs_from_previous` |  |  | The phase's size differs from the previous phase's size: only a resize to the current size is refused (tui.rs:343-345). |
-| `draft_is_empty` |  |  | The replayed draft is the empty draft (one empty line): a size other than the last ends with an empty draft (tui.rs:380-382). |
-| `follows_phase_close` |  |  | The previous line is a check of the current expectation and the line before it is the current phase's quiet settle: the plan ended (tui.rs:902-917, 764). |
-| `master_closed` |  |  | The hangup's `master_closed` is true: the driver held the master's last reference (tui.rs:1398-1410). |
-| `exit_xor_signal` |  |  | Exactly one of `exit` and `signal` is non-null (Rust ExitStatus: code xor signal, tui.rs:1432-1446; R-604). |
-| `signal_valid` |  |  | A non-null `signal` is within 1..=64. |
-| `not_killed` |  |  | The TUI was not killed: it ended within its bound after the hangup (tui.rs:1432-1446). |
-| `proxy_exit_clean` |  |  | The proxy exited 0, no signal, not killed. |
-| `proxy_log_within_run` | 是 |  | The proxy log's exit line is stamped at or before this line. |
-| `proxy_stopped_after_tui_exit` | 是 |  | The proxy log's stop line is stamped at or after the run's tui_exit line: the driver signals the proxy after reaping the TUI (tui.rs:1413-1423; R-604). |
-| `pids_distinct` |  |  | The driver's, the TUI child's (its child line) and the proxy's pids are pairwise distinct: the three processes live at once (tui.rs:947-952, 1037, 1411-1424). |
-| `hit_predicate_holds` |  |  | The waiting point's predicate holds at the hit frame: the frame ended `show_cup`, and Editor(line): editor == ("> " + line) without trailing blanks and cursor == (rows - 2, min(2 + len(line), cols - 1)); TopRow(row, text, line): `target` == text and the editor condition for line; Frame(size, line, after_clear): (after_clear is null or clears > after_clear), size and rows are the size's, top_ok and status_ok, and the editor condition for line; the attach waits for Frame(first size, "", null), a resize for Frame(its size, the draft line, its after_clear), a page key for TopRow, another key for Editor (screen.rs:337-385, tui.rs:262-272, 868-876, 1364-1370; R-602). |
-| `is_first_hit` |  |  | No frame of the same wait before the hit frame satisfies the waiting point's predicate: the wait returns at the first frame end where it holds (tui.rs:1149-1153). |
-| `visible_within_first_screen_bound` |  |  | The hit frame is stamped at most first_screen_ns after the attach line (tui.rs:876-886: a late first screen stops the driver). |
-| `settle_quiet` |  |  | The settle's outcome is `quiet` (cap and eof stop the driver, tui.rs:1213-1226). |
-| `settle_start_in_place` |  |  | start_ns is at or after the last line before the settle that is neither an out nor a frame, and at most the settle's stamp; for the attach's or an input's settle every out after that line is stamped at or after start_ns (only a phase's settle follows a drain, tui.rs:921-924, 1179, 1305-1314). |
-| `quiet_after_last_feed` |  |  | With Q = max(start_ns, every out and frame line after that last other line stamped at or after start_ns), the settle is stamped at least settle_ns after Q: the next window opens after the feed wrote its frames (tui.rs:1180-1197; R-603, R-755). |
-| `quiet_within_cap` |  |  | Q + settle_ns <= start_ns + SETTLE_CAP_NS, Q as in quiet_after_last_feed: the last window opened within the cap (tui.rs:1180-1185; R-755). |
-| `published_is_child` |  |  | The tui line's pid is the child line's pid (R-503). |
-| `unit_is_scope` |  |  | The tui line's unit ends with `.scope` (tui.rs:1060). |
-| `registered_is_published` |  |  | The registered line's (unit, pid, start_time) equals the tui line's (R-509). |
-| `check_ok` |  |  | The check's `ok` is true (a failed check stops the driver: O2, tui.rs:1240-1246). |
-| `check_agrees_with_last_frame` |  |  | The check's `ok` equals the current expectation's predicate (see hit_predicate_holds) at the run's last frame line, false without a frame: the driver evaluates it at the screen's last frame end (tui.rs:1230-1235, screen.rs:337-341). |
-| `is_current_expectation` |  |  | The checked line is the current expectation: the run's last input, else the attach. |
-| `key_not_resize` |  |  | Selector: the input's key is not `resize`. |
-| `key_is_resize` |  |  | Selector: the input's key is `resize`. |
-| `is_current_phase` |  |  | The phase is the run's last phase line. |
-| `input_replays_draft` |  |  | expected and single_line are the replayed draft's after the key: char: "> " + line + one printable ASCII character; backspace: the line without its last character, else the previous line when the line is empty and the draft has more lines; ctrl_j: a new empty line; enter: the empty draft; page_up/page_down: `row <n>: <text>` with the draft unchanged; single_line is whether the draft then has one line (tui.rs:262-272, 452-479, 1323-1341). |
-| `key_changes_line` |  |  | A key other than a page key expects an editor line (`expected` without "> ") other than the replayed draft's line, and a page key's (row, text) differs from the phase's previous page key's (validate_plan, tui.rs:356-369). |
-| `line_fits_editor` |  |  | The expected editor line is at most cols - 3 characters (tui.rs:346, 357-360). |
-| `ctrl_j_then_backspace` |  |  | When the phase's previous input is a ctrl_j this key is backspace (tui.rs:370-375). |
-| `predicate_not_on_screen` |  |  | The key's predicate (Editor(expected line), or TopRow(row, text, the replayed draft line) evaluated with the input's `pre_text` as that frame's row) does not hold at the run's last frame line: the driver stops instead of sending (tui.rs:1327-1335). |
-| `input_facts_by_key` |  |  | One snapshot (R-757): `after_clear` is non-null exactly for a resize; `pre_text` is non-null exactly for a page key whose row is below the last frame's rows, has no trailing blank and at most cols characters, and agrees with that frame's facts of the same row: the editor row (rows - 2) equals its `editor`, a row its `target` names equals that `target`, row 0 holds the TOP tokens exactly when top_ok, the last row the STATUS tokens exactly when status_ok (tui.rs:1327-1335, screen.rs:257-264, 355-380). |
-| `expects_phase_frame` |  |  | The resize's expected is `frame <the phase's size>` and its single_line is true (the draft is empty at a resize; screen.rs:387-392). |
-| `resize_baseline` |  | enc_screen_floor | The resize's after_clear is at least the clears of the run's last frame line, and at most that plus the CSI_CLEAR sequences the bytes parsed after that frame's floor can hold (the count of every CSI 2J parsed before the TIOCSWINSZ, tui.rs:1364-1370; screen.rs:233). |
-| `frame_size_is_phase_size` |  |  | The frame's size is its owner's phase's size: the screen takes the new size before any frame of the resize (tui.rs:1376-1378). |
-| `cursor_within_size` |  |  | The cursor row is at most rows - 1 and its column at most cols - 1 at a show_cup end, cols at a hide end (a CUP clamps, vt100-0.18.1 grid.rs:177-185, 911-921; screen.rs:82-87). |
-| `frame_end_encodable` |  | enc_screen_floor, enc_frame_end | enc_screen_floor(the previous frame's floor, its clears, end, clears, the previous out line's offset) <= the chunk's offset: the frame ends of the stream so far need their CSI sequences and clears in the bytes parsed (screen.rs:178-247; R-756). |
-| `frame_snapshot_consistent` |  |  | One snapshot (R-757): rows equals the size's row count (screen.rs:257-264), `editor` and a non-null `target` have no trailing blank and at most cols characters, and a `target` naming the editor row (rows - 2) equals `editor`, row 0 holds the TOP tokens exactly when top_ok, the last row the STATUS tokens exactly when status_ok (screen.rs:130-134, 288-292, 355-380). |
-| `target_within_rows` |  |  | The frame's `target` is non-null exactly when a page predicate is in force (the awaited input's, else the current expectation's) and its row is below the frame's rows (screen.rs:362: `rows.get(row)`). |
-| `clears_non_decreasing` |  |  | The frame's clears is at least the run's previous frame's (screen.rs:233, 268-270). |
-| `no_input_awaiting` |  |  | No input of the run is `awaiting`: frames are the awaiting input's, else the phase's (tui.rs:1090-1092). |
-| `inputs_resolved` |  |  | Every input of the phase is `seen` or `checked`: no outcome pending and every late or timed-out input settled and checked (R-603). |
-| `attach_registered` |  |  | The attach is `registered` or `checked`. |
-| `no_ctrl_j_open` |  |  | The phase's last input is not a ctrl_j: its rejoining backspace belongs to the same phase (tui.rs:370-375). |
-| `phase_close_checked` |  |  | The line right after the phase's settle is a check of the expectation current then. |
-| `settle_of_attach` |  |  | Selector: the settle's `of` is the attach. |
-| `settle_not_of_attach` |  |  | Selector: the settle's `of` is an input or a phase. |
-| `hit_in_chunk` |  |  | The awaited first screen or input has its first hit at a frame of the current chunk: wait returns right after the chunk that held it (tui.rs:1149-1175). |
-| `read_before_start` |  |  | Selector: the hit chunk's read_ns is before the input line (premature, tui.rs:1154-1159). |
-| `read_at_or_after_start` |  |  | Selector: the hit chunk's read_ns is at or after the input line (the complement of read_before_start). |
-| `visible_within_bound` |  |  | Selector: the hit frame is stamped at most plan.bound_ns after the input line. |
-| `visible_after_bound` |  |  | Selector: the hit frame is stamped more than plan.bound_ns after the input line. |
-| `timeout_after_bound` |  |  | The timeout is stamped at least plan.bound_ns after the input line (wait returns at its deadline, tui.rs:1105-1114, 1149-1175). |
-| `no_hit_seen` |  |  | No frame of the input's wait satisfies its predicate: a hit is reported, never a timeout (tui.rs:1149-1175). |
-
-| 效果 | 契约 |
-| --- | --- |
-| `refuse` | OBSERVATION_INVALID naming the line's seq, machine, state, kind and the row's note. |
-| `begin_run` | Record the driver's identity and clock. |
-| `record_plan` | Record bound_ns, settle_ns and first_screen_ns. |
-| `record_proxy` | Record the proxy's identity as the driver started it. |
-| `release` | Record the release. |
-| `open_first_phase` | Open the first phase (its size) as the current phase; the draft is empty. |
-| `open_later_phase` | Open a later phase (its size) as the current phase; samples are keyed by the phase's seq, so a size measured again is another phase. |
-| `open_attach` | Open the attach (start = mono_ns, deadline = start + first_screen_ns, no first hit) as the current expectation and the awaited point; the run reads chunks from here. |
-| `record_child` | Record the spawned child's pid. |
-| `record_chunk` | Record the chunk (read_ns, offset, its bytes) as the last out line. |
-| `record_frame` | Record the frame (its facts, its index over the round, its chunk) as the run's last frame; when the first screen or an input is awaited without a first hit and its predicate holds at this frame, this frame is its first hit. |
-| `record_first_screen` | Record the first screen (the hit frame, its chunk's read); the attach is no longer awaited. |
-| `record_attach_settle` | Record the attach's stable time: the last out or frame line before the settle. |
-| `publish` | Record the published TUI (unit, pid, start_time). |
-| `register` | Record the registered TUI: the run's renderer. |
-| `open_input` | Open the input (start = mono_ns, deadline = start + bound_ns, key, expected, single_line, its predicate with the replayed draft line and after_clear, no first hit) as sent, the awaited point and the current expectation; the draft becomes the replayed draft; a page key becomes the phase's last page key. |
-| `record_hit` | Record the hit (frame, visible time, chunk read): the input is a pending sample of its phase. |
-| `record_late` | Record the late hit: the input is sent, not a sample. |
-| `record_timeout` | Record the timeout: the input is sent, not a sample. |
-| `record_settle` | Record the settle (start_ns, its quiet instant). |
-| `confirm_if_single_line` | When the checked line is the attach or a single_line input, every pending sample is confirmed (O2; a multi-line draft's check confirms nothing). |
-| `hang_up` | Record the hangup: no chunk is read after it. |
-| `record_tui_exit` | Record the TUI's exit instant. |
-| `record_proxy_exit` | Record the proxy's reaping. |
-| `exit_run` | Close the driver log; sent ids and confirmed samples are read from the instances. |
-
-| 编码器 | 产物 | 阶段 B 交叉检查 |
-| --- | --- | --- |
-| `enc_frame_end` | a frame end's CSI sequences (screen.rs:178-247) | screen.rs:204-247 Screen::feed：generated byte streams of Show, Hide, CUP, 2J and text, cut into chunks: every frame end lies at or after the floor enc_screen_floor computes from the frames before it |
-| `enc_screen_floor` | the screen stream's least offset at a frame end (screen.rs:204-247) | screen.rs:204-247 Screen::feed：the same streams: the shortest stream with a given sequence of ends and clears reaches each floor exactly |
-
-| 物理上界 | 值 | 依据 |
-| --- | --- | --- |
-| `CHUNK_MAX` | 65536 | tui.rs:547, 563-566: one master read fills at most `buf` (1 << 16) |
-| `SETTLE_CAP_NS` | 5000000000 | tui.rs:1217 (settle(5 * SECOND)), 1180-1185: a settle ends as a cap past 5 s |
-| `MIN_COLS` | 80 | screen.rs:44, 63-68: a size narrower than this is refused |
-| `MIN_ROWS` | 12 | screen.rs:45, 63-68: a size lower than this is refused |
-| `MS` | 1000000 | tui.rs:74, 742-743: bound and settle are whole milliseconds |
-| `SECOND` | 1000000000 | tui.rs:75, 844: the first screen's bound is whole seconds |
-| `PROMPT` | 2 | screen.rs:37: the editor row starts with "> " |
-| `CSI_SHOW` | 6 | screen.rs:179, 222-224: ESC [ ? 2 5 h, the shown cursor a show_cup end needs |
-| `CSI_HIDE` | 6 | screen.rs:180, 225-228: ESC [ ? 2 5 l, a hide end |
-| `CSI_CUP` | 3 | screen.rs:182, 229-232: ESC [ H at its shortest (digits and `;` only), the show_cup end |
-| `CSI_CLEAR` | 4 | screen.rs:181, 233: ESC [ 2 J, one clear counted |
-
-| 生产者 | 新种类 | `of` | 契约 |
-| --- | --- | --- | --- |
-
-| 生产者 | 种类 | 新字段 | 类型 | 契约 | 读取者 |
-| --- | --- | --- | --- | --- | --- |
-| driver | `plan` | `first_screen_ns` | int（1..） | The first screen's bound: first-screen-s * SECOND (tui.rs:844, Q4). | plan_in_whole_units, visible_within_first_screen_bound, open_attach |
-| driver | `input` | `pre_text` | str 或 null | For a page key the text of its row at the screen's last frame before the input (null without a frame, when the row is off that frame, or for another key; tui.rs:1330). | predicate_not_on_screen, input_facts_by_key, open_input |
-| driver | `input` | `after_clear` | int 或 null | For a resize the CSI 2J count at the TIOCSWINSZ (tui.rs:1369, Q7), else null. | resize_baseline, input_facts_by_key, open_input |
-| driver | `frame` | `rows` | int（1..） | The frame's row count (screen.rs:369, Q7). | hit_predicate_holds, is_first_hit, check_agrees_with_last_frame, predicate_not_on_screen, target_within_rows, frame_snapshot_consistent, input_facts_by_key, no_hit_seen, record_frame |
-| driver | `frame` | `clears` | int | The CSI 2J parsed through this frame end (screen.rs:233, Q7). | hit_predicate_holds, is_first_hit, check_agrees_with_last_frame, predicate_not_on_screen, clears_non_decreasing, resize_baseline, frame_end_encodable, no_hit_seen, record_frame |
-| driver | `frame` | `top_ok` | bool | Row 0 holds every TOP_TOKENS text (screen.rs:371-375, Q7). | hit_predicate_holds, is_first_hit, check_agrees_with_last_frame, predicate_not_on_screen, frame_snapshot_consistent, input_facts_by_key, no_hit_seen, record_frame |
-| driver | `frame` | `status_ok` | bool | The last row holds every STATUS_TOKENS text (screen.rs:376-379, Q7). | hit_predicate_holds, is_first_hit, check_agrees_with_last_frame, predicate_not_on_screen, frame_snapshot_consistent, input_facts_by_key, no_hit_seen, record_frame |
-| driver | `frame` | `target` | str 或 null | The text of the row a page predicate in force names (the awaited input's TopRow, else the current expectation's), null when the row is off the screen or no page predicate is in force (screen.rs:362, Q7). | hit_predicate_holds, is_first_hit, check_agrees_with_last_frame, target_within_rows, frame_snapshot_consistent, input_facts_by_key, no_hit_seen, record_frame |
-| driver | `settle` | `start_ns` | int | The settle's start (`end - limit` at tui.rs:1180, R-713). | settle_start_in_place, quiet_after_last_feed, quiet_within_cap |
-| driver | `outcome` | ~~`status`~~（删除） | — | R-611/Q4: derived from the hit chunk's read_ns, the hit frame's stamp and the bound; never written | — |
-
-| 生产者改动（阶段 B） | 种类 | 新增字段 | 改动 |
-| --- | --- | --- | --- |
-| tui.rs:786 | `plan` | first_screen_ns | Driver::new takes first-screen-s and logs first_screen_ns. |
-| tui.rs:1278 | `input` | pre_text, after_clear | input_line logs a page key's row text at the last frame and a resize's after_clear. |
-| tui.rs:1093 | `frame` | rows, clears, top_ok, status_ok, target | feed logs the frame's row count, clears, the TOP/STATUS token checks and the page predicate's row text (the awaited predicate kept on the Driver beside `awaiting`). |
-| tui.rs:879 | `outcome` | — | drop `status` (R-611). |
-| tui.rs:1293 | `outcome` | — | drop `status` (R-611). |
-| tui.rs:1209 | `settle` | start_ns | settle returns its start; settle_logged logs it. |
-| tui.rs:1112 | （行为） | — | behaviour (Q3): next() tells the reader's end (End, Disconnected, ended_at; also 1115-1117) from the deadline; outcome() (1284-1293) writes `timeout` only when the deadline passed and an early end stops the driver with its own cause (stop line), never a timeout before the bound. |
-
-| 写入点 | 种类 | 该处可能的（机器, 状态） → 行 | 上下文 |
-| --- | --- | --- | --- |
-| tui.rs:756 | `stop` | run:planned → #12, run:proxy_ready → #12, run:released → #12, run:first_phase → #12, run:attached → #12 | body returned an error: any state after plan |
-| tui.rs:765 | `exit` | run:proxy_reaped → #11, run:hung_up → NO_ROW | last line (also after a stop: refused there; hung_up: no child was started) |
-| tui.rs:780 | `begin` | run:init → #0 | Driver::new |
-| tui.rs:786 | `plan` | run:begun → #1 | Driver::new |
-| tui.rs:841 | `release` | run:proxy_ready → #3 | body, after D/release |
-| tui.rs:852 | `registered` | attach:published → #17 | body, after D/tui-registered.json |
-| tui.rs:860 | `phase` | run:released → #4, run:attached → #7 | the first size (842), a resize (1367) |
-| tui.rs:879 | `outcome` | attach:spawned → #14 | first_screen: a seen first screen only |
-| tui.rs:961 | `proxy` | run:planned → #2 | start_proxy after the ready file |
-| tui.rs:1034 | `attach` | run:first_phase → #5 | start_tui, before the spawn |
-| tui.rs:1041 | `child` | attach:spawning → #13 | start_tui, after the spawn |
-| tui.rs:1067 | `tui` | attach:stable → #16 | publish_tui |
-| tui.rs:1088 | `out` | run:attached → #6 | feed from drain, wait or settle |
-| tui.rs:1093 | `frame` | phase:open → #20, phase:settled → #24, input:awaiting → #25 | feed: of the awaiting input, else the current phase |
-| tui.rs:1209 | `settle` | attach:first_screen → #15, phase:open → #23, input:late → #30, input:timed_out → #31 | settle_logged: the attach (886), a phase end (924), a late or unseen input (1309) |
-| tui.rs:1236 | `check` | attach:registered → #18, attach:checked → #19, input:seen → #33, input:settled → #32, input:checked → #34 | check_chain: key (1322), resize (1359), end_phase (925), after (1310) |
-| tui.rs:1278 | `input` | phase:open → #21, phase:awaiting_resize → #22 | input_line: key, resize |
-| tui.rs:1293 | `outcome` | input:awaiting → #26 #27 #28 | outcome: seen, late or premature |
-| tui.rs:1296 | `timeout` | input:awaiting → #29 | outcome: unseen |
-| tui.rs:1410 | `hangup` | run:planned → NO_ROW, run:proxy_ready → NO_ROW, run:released → NO_ROW, run:first_phase → NO_ROW, run:attached → #8 | finish: on every path (after a stop: refused there) |
-| tui.rs:1413 | `tui_exit` | run:hung_up → #9 | finish, when the TUI was spawned |
-| tui.rs:1424 | `proxy_exit` | run:hung_up → NO_ROW, run:tui_reaped → #10 | finish, when the proxy was started (hung_up: no TUI spawned, after a stop only) |
-
-引用未声明写入点的行：无。
-
-| 写入点 | 无行的（机器, 状态） | 说明 |
-| --- | --- | --- |
-| tui.rs:1410 | run:planned | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
-| tui.rs:1410 | run:proxy_ready | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
-| tui.rs:1410 | run:released | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
-| tui.rs:1410 | run:first_phase | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed |
-| tui.rs:1424 | run:hung_up | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed (no TUI was spawned; when start_proxy failed after the spawn the line's `of` is null, tui.rs:947-961) |
-| tui.rs:765 | run:hung_up | only after a stop line, which refuses the run at its own seq: the teardown lines are never placed (no proxy and no TUI: the project or the PTY failed before them, tui.rs:827-828, 1411-1425) |
-
-| 写入点 | 拒绝的守卫 | 说明 |
-| --- | --- | --- |
-| tui.rs:1236 | check_ok | O2: a failed check stops the driver |
-| tui.rs:1209 | settle_quiet | a cap or eof settle stops the driver |
-| tui.rs:1296 | timeout_after_bound | at AT a timeout before the deadline when the TUI ended (tui.rs:1112): no normal measured run reaches it (the settle that follows ends in eof and stops the driver); phase B writes the early end as its own stop cause (PRODUCER_CHANGES tui.rs:1112, Q3) |
-| tui.rs:1424, tui.rs:765 | proxy_exit_clean, exit_status_zero | a non-zero exit is the producer's own statement that its evidence is incomplete |
-| tui.rs:1413 | not_killed, signal_valid, master_closed | a TUI killed after its bound or a master not closed: the run did not end by the normal hangup (Q5); the normal hangup's exit code (129 observed) is accepted |
-<!-- tui_machines:end -->
+- 日志（A1.1、B1）：实时与重放从同一批调用写出同一份日志。时刻是代码自己的戳：输入的可见时刻是第一个满足谓词的 `frame` 行的
+  `mono_ns`，`out.read_ns` 只作诊断，第一屏是它命中的 `frame`，稳定时刻是安静之前最后一次解析的戳。
+- 重放（`m4_measure replay --dir D`，`D/driver-plan.json` 存在时有驱动一半）：读线程的代码在它的记录与捕获上重跑，它发出的块就是
+  主线程接收的块；主线程的代码从起始状态重跑。种类或参数不符（写的偏移与长度、窗口尺寸与位置、接收的等待、文件名、时钟读的
+  位置）、缺记录、记录未被消费即 DIVERGENCE 并指出记录的 `g`。`replay.json` 的 `driver`（`m4_measure.driver_replay/1`）有
+  `verdict`（valid、problems、divergences、journal_equal、journal_problems）、`metamorphic`（seed、captured、consumed、resizes、
+  frames、differences）、`capture`（end 记录）与 `journal`；两半都有效才退出 0。
+- 日志的比较与发布（C2、C5）与代理相同：`journal_framing`、`journal_seq`，重放段的行逐字节等于重放在同一 seq 写的行（否则
+  `line_differs`、`unreplayed_line`、`missing_line`），段外的行只能是闭合的生命期种类 `tui_replay::MAIN_KINDS`（否则
+  `foreign_line`）：`begin`（tui.rs:1350）、`plan`（tui.rs:1356）、`proxy`（tui.rs:1480）、`tui_exit`（tui.rs:1506）、
+  `proxy_exit`（tui.rs:1517）、`exit`（tui.rs:1391），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1371）、`hangup`
+  （tui.rs:1372）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
+  取自封存来源的字节。退出状态只算一次：封存的、日志里的与进程的退出码相同（0、1、信号 143）。
+- 蜕变检查（A1.3 b、B6）：主线程消费的前缀（0 到挂断时已解析的字节，未消费的尾部除外）按每次调整尺寸的位置切段，按记录的分块、
+  每段整体、每块在种子给出的内部位置切开各解析一遍，比较有序的帧结束（偏移、尺寸、全部单元格与光标的摘要），从不比较日志行。
+- 检查：`driver_checks.primitive_problems`（A1.2：`g` 与日志 seq 连续，每个线程的时钟不减，读偏移从 0 连续、每次 n 为正且不超过请求
+  长度，捕获的长度与 sha256 等于 end 记录，写偏移按接受数连续，poll 的就绪数与 revents 相符，每次读恰有一次等长的发送、读时刻是
+  两者之间的那次时钟读；B5 a：第 k 块的接收不早于第 k 次发送开始，空或超时的接收不得在一次未接收的发送结束之后才开始；B5 b；
+  C3：带前时刻的记录 `previous_ns <= pre <= ns`）。`tui_path.read_driver` 读 `replay.json` 的驱动日志，从不读 `driver.jsonl`；重放
+  无效、不变量不成立或上限非生产值都令观测 OBSERVATION_INVALID；`read_run` 合并两半的拒绝原因。
+- 测试：`crates/hoh-app/tests/m4measure_driver.rs`（真实 PTY 上的脚本化 TUI，只作组件证据）：捕获重放到逐字节相等的日志；默认计划即
+  计划文件；一块两帧时取命中帧的戳（B1）；生命期与 `exit` 的具名编辑是 `unrecorded_line`；真实退出码即封存的状态；放行前终止的运行
+  只有封存的生命期行；通用扫掠（C5.5：两份真实日志的每一行、每个 JSON 字段各一次编辑，全部拒绝、不发布改过的值，自由字段的允许表
+  为空）；原始日志的分帧、次序、外来、缺失的行；变异表（字节、长度、偏移、时钟、接收结果、revents、记录丢弃/重复/移动、捕获截断、
+  计划编辑，各被具名检查拒绝，或输出等价并断言重放的全部输出逐字节相同）；令牌的五种输出形式与等待的文件里经 JSON 转义的令牌、短令牌、
+  计划含令牌、写出中被杀、溢出、降低的上限；最大场景的写出时间。example 的单元测试：`out` 与 `frame` 两次取戳之间的延迟（B1）、计划文件的往返、Screen 帧与
+  谓词的手写已知答案（A1.3 a：`t10s2b_r6b_known_answer_frames`、`t10s2b_r6b_known_answer_predicates`）。
+  `tests/bundle/test_m4measure_driver_checks.py`（不变量的每种违反、`read_driver` 的每种拒绝）、
+  `tests/bundle/test_m4measure_driver_structure.py`（A1.6：从 `Section::new`、`Section::run`、`reader` 到达的函数里没有 Env 之外的
+  所列调用，`tui_env.rs` 只在记录的 `Live` 方法里做这些调用；agy 的 4 个驱动变异与另外 11 个各是具名命中；生命期种类、解码器表的
+  行号与代码一致）。
+- R5（A1.9）对驱动的保证：转换函数读到的每个驱动数字都是驱动自己的代码在记录的输入与时钟值上的输出；受信并受测的是 Env 如实记录
+  （结构测试、真实捕获）与解析器（已知答案、蜕变检查）。重放段之外只有生命期行。
+- 量（组件测试，debug 构建，2026-12-15）：最大的测试场景（一次按键后 4000 帧）：约 1.5 万条记录、5600 行日志；
+  `driver-pty.bin` 约 0.74 MB、`driver-calls.jsonl` 约 1.23 MB、`driver.jsonl` 约 0.65 MB；end 记录的 `write_out_ns` 约 11 ms，它只到
+  end 记录生成为止（取出缓冲区、遮蔽、逐缓冲区的证明）；干重放与文件写出在 `proxy_exit` 到 `exit` 行之间，约 2.7 s，其中没有任何被测量。
+- 限度：粗粒度调用（启动 TUI、/proc 读回、等文件）只重放其记录的结果，不重新核对内核；PTY 输入的字节不捕获，重放只核对其偏移与
+  长度；封存之后改写捕获并同时改写摘要、而帧的文字与光标不变（例如只改颜色）在阶段 C 的 A1.7 摘要绑定之前查不出，它也不改变任何
+  输出；对分块不变又与每个已知答案一致的解析器错误查不出；令牌经本表之外的编码（例如 base64）出现不在范围内；结构测试是词法
+  绊线，不是证明。被 SIGKILL 的驱动不留证据。

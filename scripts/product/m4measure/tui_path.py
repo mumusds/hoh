@@ -24,7 +24,7 @@ Here:
   Cpus_allowed_list is within 0-3, its exe the measured hoh. Then the scope (unit) and the process are registered
   with the guardian and D/tui-registered.json lets the driver send its first input.
 - The evidence is two append-only logs of primitive observations (DC-T10S2B-OBS r4 P1): the proxy's journal and
-  the driver's D/driver.jsonl, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
+  the driver's, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
   kind's fields, `of` to the earlier line it belongs to), no stored duration, end, total, count or summary. GRAMMAR
   declares every kind; `load` checks only the generic invariants; `derive` places every line in ONE pass per log and
   compares the two logs on the shared clock and boot (P2), giving an immutable `Model` (P3) or OBSERVATION_INVALID
@@ -33,12 +33,13 @@ Here:
   (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
   (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
-- The proxy's facts come from the REPLAY journal (DC-T10S2B-OBS r6 A1.1): `read_proxy` reads D/replay.json, which
-  `m4_measure replay` wrote by re-running the proxy's relays over their recorded calls, and refuses it unless the
-  replay is valid (no divergence, the live journal equal to the replay's, the metamorphic check clean, no capture
-  overflow and no token outside its header), the write-out's primitive invariants hold (proxy_checks, A1.2 and B5 b)
-  and the capture cap is the production one; the derivation checks B4's relations (proxy_checks.relation_problems).
-  The driver's half and the model's full rebuild from replay.json with its digest binding (A1.7) are phases B and C.
+- Both producers' facts come from the REPLAY journals (DC-T10S2B-OBS r6 A1.1), never from a live log: `read_proxy` and
+  `read_driver` read D/replay.json, which `m4_measure replay` wrote by re-running the proxy's relays and the driver's
+  section over their recorded calls, and refuse it unless the replay is valid (no divergence, the live journal equal to
+  the replay's, the metamorphic check clean, no capture overflow, no token outside its header), the write-outs'
+  primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each capture cap is
+  the production one; the derivation checks B4's relations (proxy_checks.relation_problems). The model's full rebuild
+  from replay.json with its digest binding (A1.7) is phase C.
 """
 from __future__ import annotations
 
@@ -48,6 +49,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import driver_checks
 import judge
 import private
 import proxy_checks
@@ -177,24 +179,6 @@ def tui_readback(p, d: Path, hoh, until=None) -> dict:
 
 
 # -- the proxy's facts, as tui_judge reads them ----------------------------------------------------------------------
-def read_jsonl(path: Path) -> list:
-    """The lines of a JSON-lines file as written; a line that does not decode (UTF-8, then JSON) is None (the boundary
-    refuses it, R-407); a missing file is no line."""
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return []
-    out = []
-    for raw in data.split(b'\n'):
-        if not raw.strip():
-            continue
-        try:
-            out.append(json.loads(raw.decode('utf-8')))
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            out.append(None)
-    return out
-
-
 def classify(method: str, path: str) -> str:
     """A request's kind for tui_judge.cache_clause: descriptor pages (Event and Timeline pages), body pages (an
     artifact's bytes), the Run, the event stream, a command, else other."""
@@ -232,7 +216,7 @@ def _raw_host_int(raw: str):
 
 
 # -- the logs: one ordered log of primitive observations per producer (DC-T10S2B-OBS r4 P1) --------------------------
-# The proxy (`m4_measure proxy`, D/proxy.jsonl) and the driver (`m4_measure tui`, D/driver.jsonl) each append ONE log.
+# The proxy (`m4_measure proxy`, D/proxy.jsonl) and the driver (`m4_measure tui`, D/driver.jsonl) each write ONE log.
 # Every line is one observation at one instant: `seq` (0, 1, 2, ... without a gap), `mono_ns` (CLOCK_MONOTONIC, taken
 # inside the writer's lock when the line is written, so non-decreasing along the log), `kind`, the kind's own fields
 # and, where the line belongs to an earlier one, `of` (that line's seq). No line carries a value another line carries
@@ -284,6 +268,7 @@ FRAMINGS = ('length', 'chunked', 'close', 'none')
 RELAY_TOTALS = ('client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
                 'unfinished_request')
 CAPTURE_CAP = 1 << 30        # the proxy's production capture cap (proxy_env.rs CAP): a lower one is a test option
+DRIVER_CAPTURE_CAP = 256 << 20   # the driver's (tui_env.rs CAP)
 REQUEST = ('request',)
 RESPONSE = ('response',)
 GRAMMAR = {
@@ -321,7 +306,7 @@ GRAMMAR = {
         'exit': Kind((F('status', 'int', hi=255),)),
     },
     'driver': {
-        'begin': Kind(IDENTITY + CLOCK),                     # the driver: the outer timer, and its clock
+        'begin': Kind(IDENTITY + CLOCK + (F('capture_cap', 'int', lo=1),)),   # the driver: the outer timer, its cap
         'plan': Kind((F('bound_ns', 'int', lo=1, hi=I63), F('settle_ns', 'int', lo=1, hi=I63)), ('begin',)),
         'proxy': Kind(IDENTITY, ('begin',)),                 # the proxy the driver started, ready
         'release': Kind((), ('begin',)),                     # the orchestrator's release seen
@@ -1137,17 +1122,17 @@ class _Driver:
                     sent=tuple(sent), samples=tuple(samples), detach=detach)
 
 
-def derive(proxy_raw: list, driver_raw: list, proxy_problems=()) -> Model:
-    """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (as `read_jsonl` reads them) through
+def derive(proxy_raw: list, driver_raw: list, refused=()) -> Model:
+    """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (their replay journals) through
     `load`'s generic invariants, then ONE pass each that places every line, then the cross-log comparisons on the
     shared CLOCK_MONOTONIC and boot: both logs on one boot and time namespace (run.boot: every verdict); the proxy
     the driver started is the one that wrote the proxy log (run.proxy: every verdict); the proxy's lines within the
     driver's proxy-start and proxy-exit lines (run.window: every verdict); the getRun watermark read by a getRun
     request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID naming
-    the seq, and the model holds no fact. Never an exception. `proxy_problems`: those `read_proxy` found in the
-    replay and the write-out (each makes the model invalid)."""
-    if proxy_problems:
-        return Model(invalid=tuple(str(p)[:300] for p in proxy_problems)[:10])
+    the seq, and the model holds no fact. Never an exception. `refused`: the problems `read_proxy` and `read_driver`
+    found in the replay and the write-outs (each makes the model invalid)."""
+    if refused:
+        return Model(invalid=tuple(str(p)[:300] for p in refused)[:10])
     try:
         plines, problems = load(proxy_raw, 'proxy')
         dlines, more = load(driver_raw, 'driver')
@@ -1184,6 +1169,44 @@ def derive(proxy_raw: list, driver_raw: list, proxy_problems=()) -> Model:
         return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
 
 
+def _refusals(verdict: dict, metamorphic) -> list:
+    """Why a replay that is not valid is refused, in its own words."""
+    if verdict.get('valid') is True:
+        return []
+    problems = [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
+    if verdict.get('journal_equal') is not True:
+        problems.append('replay: the live journal is not the replay\'s')
+        problems += [f'replay: {p}' for p in (verdict.get('journal_problems') or [])[:5]]
+    if (metamorphic or {}).get('differences'):
+        problems.append('replay: the metamorphic check found a difference')
+    return problems or ['replay: not valid']
+
+
+def _cap_problems(journal: list, end, cap: int) -> list:
+    """Amendment 3 C3 (R-1206): the begin line's cap, the end record's cap and its cap_option together: a capture taken
+    under the test-only --capture-cap is never an observation, even at the production value."""
+    problems = []
+    begin = journal[0] if journal and isinstance(journal[0], dict) else {}
+    if begin.get('capture_cap') != cap:
+        problems.append(f'capture: the cap {str(begin.get("capture_cap"))[:20]} is a test option')
+    end = end if isinstance(end, dict) else {}
+    if end.get('cap') != cap or end.get('cap') != begin.get('capture_cap'):
+        problems.append(f'capture: the end record\'s cap {str(end.get("cap"))[:20]} is not the begin line\'s '
+                        f'production cap')
+    if end.get('cap_option') is not False:
+        problems.append(f'capture: cap_option {str(end.get("cap_option"))[:10]}: the cap was set by the test option')
+    return problems
+
+
+def _replay(d: Path) -> tuple:
+    """D/replay.json's object, or None with why it cannot be read."""
+    try:
+        replay = json.loads((Path(d) / 'replay.json').read_text())
+    except (OSError, ValueError) as exc:
+        return None, [f'replay.json: {type(exc).__name__}']
+    return (replay, []) if isinstance(replay, dict) else (None, ['replay.json: no verdict or journal'])
+
+
 def read_proxy(d: Path) -> tuple[list, list]:
     """The proxy's journal as the replay wrote it (D/replay.json, DC-T10S2B-OBS r6 A1.1) and the problems that make
     the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
@@ -1191,42 +1214,41 @@ def read_proxy(d: Path) -> tuple[list, list]:
     (proxy_checks.primitive_problems), a capture cap other than the production one in the begin line or the end
     record, a cap set by the test option (cap_option, Amendment 3 C3). (journal, problems)."""
     d = Path(d)
-    try:
-        replay = json.loads((d / 'replay.json').read_text())
-    except (OSError, ValueError) as exc:
-        return [], [f'replay.json: {type(exc).__name__}']
-    verdict = replay.get('verdict') if isinstance(replay, dict) else None
-    journal = replay.get('journal') if isinstance(replay, dict) else None
+    replay, problems = _replay(d)
+    if replay is None:
+        return [], problems
+    verdict, journal = replay.get('verdict'), replay.get('journal')
     if not isinstance(verdict, dict) or not isinstance(journal, list):
         return [], ['replay.json: no verdict or journal']
-    problems = []
-    if verdict.get('valid') is not True:
-        problems += [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
-        if verdict.get('journal_equal') is not True:
-            problems.append('replay: the live journal is not the replay\'s')
-            problems += [f'replay: {p}' for p in (verdict.get('journal_problems') or [])[:5]]
-        if (replay.get('metamorphic') or {}).get('differences'):
-            problems.append('replay: the metamorphic check found a difference')
-        problems = problems or ['replay: not valid']
+    problems = _refusals(verdict, replay.get('metamorphic'))
     problems += [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
-    begin = journal[0] if journal and isinstance(journal[0], dict) else {}
-    if begin.get('capture_cap') != CAPTURE_CAP:
-        problems.append(f'capture: the cap {str(begin.get("capture_cap"))[:20]} is a test option')
-    # Amendment 3 C3 (R-1206): the begin line, the end record's cap and its cap_option together: a capture taken
-    # under the test-only --capture-cap is never an observation, even at the production value.
-    end = replay.get('capture') if isinstance(replay.get('capture'), dict) else {}
-    if end.get('cap') != CAPTURE_CAP or end.get('cap') != begin.get('capture_cap'):
-        problems.append(f'capture: the end record\'s cap {str(end.get("cap"))[:20]} is not the begin line\'s '
-                        f'production cap')
-    if end.get('cap_option') is not False:
-        problems.append(f'capture: cap_option {str(end.get("cap_option"))[:10]}: the cap was set by the test option')
-    return journal, problems
+    return journal, problems + _cap_problems(journal, replay.get('capture'), CAPTURE_CAP)
+
+
+def read_driver(d: Path) -> tuple[list, list]:
+    """The driver's journal as the replay wrote it (D/replay.json's `driver`, DC-T10S2B-OBS r6 A1.1 (b)), never the live
+    D/driver.jsonl, and the problems that make the observation invalid: the same four sources as `read_proxy`, the
+    primitive invariants driver_checks.primitive_problems'. (journal, problems)."""
+    d = Path(d)
+    replay, problems = _replay(d)
+    if replay is None:
+        return [], problems
+    driver = replay.get('driver')
+    if not isinstance(driver, dict) or not isinstance(driver.get('verdict'), dict) or not isinstance(
+            driver.get('journal'), list):
+        return [], ['replay.json: no driver verdict or journal']
+    journal = driver['journal']
+    problems = [f'driver {p}' for p in _refusals(driver['verdict'], driver.get('metamorphic'))]
+    problems += [f'driver capture: {p}' for p in driver_checks.primitive_problems(d)]
+    return journal, problems + [f'driver {p}' for p in _cap_problems(journal, driver.get('capture'),
+                                                                      DRIVER_CAPTURE_CAP)]
 
 
 def read_run(d: Path) -> Model:
-    """A run's model from its directory: the proxy's replay journal (`read_proxy`) and D/driver.jsonl."""
-    journal, problems = read_proxy(d)
-    return derive(journal, read_jsonl(d / 'driver.jsonl'), proxy_problems=problems)
+    """A run's model from its directory: the proxy's and the driver's journals as the replay wrote them (`read_proxy`,
+    `read_driver`); a problem of either makes the model invalid."""
+    (proxy, refused), (driver, more) = read_proxy(d), read_driver(d)
+    return derive(proxy, driver, refused=refused + more)
 
 
 # -- the converters: each takes only the derived Model (P3) -----------------------------------------------------------

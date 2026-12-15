@@ -21,11 +21,11 @@
 //!   (a cross-check: scripts/product/m4measure/derive.py decides).
 //! - `m4_measure tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S ...`: the release TUI driver (M4-T10
 //!   S2-B, [`tui`]): the outer terminal of `hoh attach RUN` in its own literal scope, closed-loop input samples on the
-//!   driver's clock, the screen record.
+//!   driver's clock, the screen record; it records its section's calls ([`tui_env`]).
 //! - `m4_measure proxy --project P --log L --capture DIR --token-file T --ready F --parent PID`: the counting proxy on
 //!   the TUI's host socket ([`proxy`]), started by the TUI driver; it records its relays' calls ([`proxy_env`]).
-//! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays over its recorded calls
-//!   and writes `D/replay.json` ([`proxy_replay`]; DC-T10S2B-OBS r6 A1.1).
+//! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays and the driver's section
+//!   over their recorded calls and writes `D/replay.json` ([`proxy_replay`], [`tui_replay`]; DC-T10S2B-OBS r6 A1.1).
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
@@ -36,6 +36,8 @@ mod proxy_env;
 mod proxy_replay;
 mod screen;
 mod tui;
+mod tui_env;
+mod tui_replay;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
