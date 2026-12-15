@@ -7337,10 +7337,11 @@ fn test_010_03_an_old_echo_replayed_before_enter_does_not_accept_the_new_input()
 
 /// M4T02S4-402 (DC-M4T02S4b item 1). The host dies after the attach. Enter on `@developer
 /// kept-draft` resolves the target through getRun, which fails: the project directory is held
-/// by the test, so the client's second attempt (a host started again) cannot succeed within its
-/// 10 s. That host read error is a pre-acceptance failure of the worker path: the draft and the
-/// target stay verbatim, there is no user block, no history entry and no POST, and the reason
-/// is pinned. Before fix2 `discard_unsent` cleared the editor, wrote the history and drew `你：`.
+/// by the test before the host is killed, so the client's second attempt (a host started again)
+/// cannot succeed within its 10 s. That host read error is a pre-acceptance failure of the worker
+/// path: the draft and the target stay verbatim, there is no user block, no history entry and no
+/// POST, and the reason is pinned. Before fix2 `discard_unsent` cleared the editor, wrote the
+/// history and drew `你：`.
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() -> R {
@@ -7349,32 +7350,17 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
         .prefix("m4t02-s4-hosterr-")
         .tempdir()?;
     let mut a = s4_attached(dir.path(), &[])?;
-    // The host is gone. While the project directory is locked no client can start another.
-    a.host.child.kill()?;
-    a.host.child.wait()?;
-    // FLAKE-67, the ordering CI met, forced: the TUI's reader (its stream died with the host) looks for the host
-    // again 500 ms later, and its `ensure` takes the project to start one; the test's one non-blocking take comes
-    // after that and loses (Os code 11 WouldBlock).
-    let probe = std::fs::File::open(&a.project)?;
-    let taken = std::time::Instant::now() + WAIT;
-    loop {
-        match rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock)?;
-                if std::time::Instant::now() > taken {
-                    return Err("the client never took the project".into());
-                }
-            }
-            Err(rustix::io::Errno::WOULDBLOCK) => break,
-            Err(e) => return Err(e.into()),
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // While the project directory is locked no client can start another. The test takes it before the host is
+    // gone: once the TUI's reader saw its stream die (500 ms later) its own `ensure` takes the project to start a
+    // host, and a single non-blocking take after that loses the race (FLAKE-67: Os code 11 WouldBlock in CI).
     let project_lock = std::fs::File::open(&a.project)?;
     rustix::fs::flock(
         &project_lock,
         rustix::fs::FlockOperation::NonBlockingLockExclusive,
     )?;
+    // The host is gone.
+    a.host.child.kill()?;
+    a.host.child.wait()?;
     a.session.pty.send(b"@developer kept-draft")?;
     pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
         s4_recorded_draft(&a.draft)["draft"] == "@developer kept-draft"
