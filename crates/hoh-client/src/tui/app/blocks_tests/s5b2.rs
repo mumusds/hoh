@@ -15,6 +15,7 @@ use sha2::Digest as _;
 
 mod fix2;
 mod fix3;
+mod fix4;
 
 const MIB: usize = 1024 * 1024;
 /// The search marker: seven bytes, two of its characters multi-byte, never in the filler.
