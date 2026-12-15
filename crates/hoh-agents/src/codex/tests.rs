@@ -2533,3 +2533,40 @@ async fn gate_environment_removals_precede_attempt_values() -> Result<(), Box<dy
     assert!(refused.detail.contains("S2E environment observed"));
     Ok(())
 }
+
+// C10b New-interface, partner C10 and slice E's E3. Abandon during N's
+// own publication cannot take away its driver diagnostic or adapter.item.
+#[tokio::test]
+async fn test_011_05_reread_abandon_preserves_the_drivers_reduced_frame_and_item() {
+    use crate::adapter::{AttemptRef, Observer, Stop, Watch};
+    use hoh_core::kinds::ProducedEventKind;
+    let (publisher, _undrained) = crate::process::toolstream_c2a::v2();
+    let turn = Turn {
+        public: Some(publisher.clone()),
+        ..replay_turn()
+    };
+    let (stdin, _read) = tokio::net::unix::pipe::pipe().unwrap();
+    crate::process::toolstream_c2b::drive_abandoned(publisher, stdin, async |mut process| {
+        let attempt = AttemptRef {
+            attempt_id: "attempt".into(), session_id: "session".into(),
+            role: "developer".into(), agent_version: String::new(),
+        };
+        let (_sender, mut steers) = mpsc::channel(1);
+        let result = app_server::drive(
+            None, &attempt, &turn, &mut process,
+            Stop::Native(&tokio::sync::Notify::new()), &mut steers,
+            &mut Vec::new(), None, &mut Watch::new(None),
+            Observer::default(), app_server::judges(&turn),
+        ).await.unwrap();
+        let app_server::Drove::Ended(driven) = result else { panic!("unexpected degrade") };
+        assert_eq!(driven.recorded.iter().filter(|event| matches!(event,
+            Recorded::Event { key, kind: ProducedEventKind::AdapterDiagnostic, payload }
+            if key.starts_with("frame-reduced-") && payload["reason"] == "known item strings truncated"
+        )).count(), 1);
+        assert_eq!(driven.recorded.iter().filter(|event| matches!(event,
+            Recorded::Event { kind: ProducedEventKind::AdapterItem, payload, .. }
+            if payload["method"] == "item/completed" && payload["itemId"] == "X"
+                && payload["aggregatedOutput"]["truncated"] == true
+        )).count(), 1);
+    }).await;
+}

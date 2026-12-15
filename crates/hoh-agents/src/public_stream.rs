@@ -307,9 +307,7 @@ impl Normalizer {
     ) -> Self {
         let mut n = Self::reference_guarded(mode, keys, family.final_answer_hold.is_some());
         n.coalescing = coalescing;
-        // Only this family proposes a handoff. C2b moves the opt-in to
-        // Family::reduced_output_reread with the projection revision.
-        if mode == Mode::CodexAppServer && family.id == "codex-app-server-v2" {
+        if mode == Mode::CodexAppServer && family.reduced_output_reread {
             n.starts = Some(Starts::default());
         }
         n
@@ -1036,11 +1034,33 @@ impl Normalizer {
         offset: u64,
         now: Instant,
     ) -> (Vec<PublicPart>, Option<hold::Verdict>) {
-        let mut out = self.flush_due(now);
-        out.extend(segments(self.feed_frame(frame, offset, now)));
-        (out, self.verdict.take())
+        let (parts, verdict, _) = self.judge_with(frame, offset, now, None);
+        (parts, verdict)
     }
-    fn feed_frame(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<RedactedPart> {
+
+    pub(crate) fn judge_with(
+        &mut self,
+        frame: &Value,
+        offset: u64,
+        now: Instant,
+        grant: Option<reread::Granted>,
+    ) -> Judgment {
+        let mut out = self.flush_due(now);
+        let mut job = None;
+        out.extend(segments(
+            self.feed_frame(frame, offset, now, grant, &mut job),
+        ));
+        (out, self.verdict.take(), job)
+    }
+
+    fn feed_frame(
+        &mut self,
+        frame: &Value,
+        offset: u64,
+        now: Instant,
+        grant: Option<reread::Granted>,
+        job: &mut Option<reread::RereadJob>,
+    ) -> Vec<RedactedPart> {
         // DC-S2BP-ONE-VERDICT: a judged agentMessage completion has published nothing until a path below decides it.
         self.verdict = (self.judges()
             && frame["method"] == "item/completed"
@@ -1099,7 +1119,24 @@ impl Normalizer {
                 hold::Reuse::Mapped => {}
             }
         }
-        let out = self.feed_mapped(frame, offset, now);
+        // Reuse above always consumes the delivered marker. Only the guard
+        // and command mapping may see the empty string. A different finding
+        // must still diagnose the original, including its marker.
+        let out = if let Some(source) = grant {
+            let mut substituted = frame.clone();
+            substituted["params"]["item"]["aggregatedOutput"] = Value::String(String::new());
+            if self
+                .keys
+                .as_ref()
+                .is_some_and(|table| table.check(&substituted).is_empty())
+            {
+                self.feed_mapped(&substituted, offset, now, Some((source, job)))
+            } else {
+                self.feed_mapped(frame, offset, now, None)
+            }
+        } else {
+            self.feed_mapped(frame, offset, now, None)
+        };
         if self.hold {
             if frame["method"] == "item/completed"
                 && let Some(id) = frame["params"]["item"]["id"].as_str()
@@ -1134,7 +1171,13 @@ impl Normalizer {
         out
     }
     /// A frame of a mapping channel: the guard of its reviewed keys, then the mode's mapping.
-    fn feed_mapped(&mut self, frame: &Value, offset: u64, now: Instant) -> Vec<RedactedPart> {
+    fn feed_mapped(
+        &mut self,
+        frame: &Value,
+        offset: u64,
+        now: Instant,
+        reread: Option<JobSlot<'_>>,
+    ) -> Vec<RedactedPart> {
         if let Some(table) = self.keys.clone() {
             let findings = table.check(frame);
             if findings
@@ -1152,8 +1195,8 @@ impl Normalizer {
         let mut handled = false;
         let mut parts = match self.mode {
             Mode::Claude => self.claude(frame, offset, &mut handled),
-            Mode::CodexAppServer => self.codex(frame, offset, true, now, &mut handled),
-            Mode::CodexExec => self.codex(frame, offset, false, now, &mut handled),
+            Mode::CodexAppServer => self.codex(frame, offset, true, now, &mut handled, reread),
+            Mode::CodexExec => self.codex(frame, offset, false, now, &mut handled, None),
             Mode::Pi => self.pi(frame, offset, now, &mut handled),
         };
         let error = match self.mode {
@@ -1323,6 +1366,7 @@ impl Normalizer {
         app: bool,
         now: Instant,
         handled: &mut bool,
+        reread: Option<JobSlot<'_>>,
     ) -> Vec<RedactedPart> {
         let method = f[if app { "method" } else { "type" }]
             .as_str()
@@ -1502,7 +1546,15 @@ impl Normalizer {
                         p.activity = Some("tool_error".into());
                     }
                     *handled = true;
-                    out.push(p);
+                    if let Some((source, slot)) = reread {
+                        p.complete = false;
+                        *slot = Some(reread::RereadJob {
+                            source,
+                            template: p.public,
+                        });
+                    } else {
+                        out.push(p);
+                    }
                     if unavailable {
                         out.push(self.block_gap(&format!("tool/{id}"), offset, OUTPUT_UNAVAILABLE));
                     }
@@ -1960,8 +2012,11 @@ const SECRET_KEYWORDS: [&str; 10] = [
     "token=",
 ];
 fn line_contains_secret(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    SECRET_KEYWORDS.iter().any(|needle| low.contains(needle))
+    SECRET_KEYWORDS.iter().any(|k| {
+        line.as_bytes()
+            .windows(k.len())
+            .any(|w| w.eq_ignore_ascii_case(k.as_bytes()))
+    })
 }
 /// The one redaction function of both the batch and the streaming path (DC-M4T09b): a line with a secret keyword is
 /// replaced whole.
@@ -1973,9 +2028,15 @@ fn redact(text: &str) -> (String, Vec<Range<usize>>) {
 }
 /// Append at the current output byte offset, including when streaming joined several redacted units.
 fn redact_into(text: &str, clean: &mut String, markers: &mut Vec<Range<usize>>) {
+    redact_with(text, clean, &mut |range| markers.push(range));
+}
+
+fn redact_with(text: &str, clean: &mut String, on_marker: &mut dyn FnMut(Range<usize>)) {
     for line in text.split_inclusive('\n') {
         if line_contains_secret(line) {
-            push_marker(clean, markers);
+            let start = clean.len();
+            clean.push_str("[redacted]");
+            on_marker(start..clean.len());
             if line.ends_with('\n') {
                 clean.push('\n');
             }
@@ -1990,9 +2051,17 @@ fn push_marker(clean: &mut String, markers: &mut Vec<Range<usize>>) {
     markers.push(start..clean.len());
 }
 
+pub(crate) type Judgment = (
+    Vec<PublicPart>,
+    Option<hold::Verdict>,
+    Option<reread::RereadJob>,
+);
+type JobSlot<'a> = (reread::Granted, &'a mut Option<reread::RereadJob>);
+
 pub mod hold;
 #[cfg(test)]
 mod hold_tests;
+pub(crate) mod reread;
 #[cfg(test)]
 mod tests;
 

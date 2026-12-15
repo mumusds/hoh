@@ -18,6 +18,7 @@
 
 mod reduce;
 
+pub(crate) use reduce::Unit;
 pub use reduce::{Member, Provenance};
 
 use sha2::{Digest, Sha256};

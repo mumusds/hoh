@@ -591,7 +591,7 @@
  },
  "family": "codex-app-server-v2",
  "how": "Reviewed closed subgraph (ADR-043 decision 2): the root properties (envelope), the oneOf branch of each mapped method, every mapped ThreadItem variant and every definition they reference, transitively; description/title dropped only at schema-node level, property names kept. Written by an independent reader from the agent snapshot's codex 0.174.0 export (M4-T11 S2-b', CR-054); classification reviewed by hand per member (mapped = read by the App Server normaliser, the display decision by the final-answer hold's strict reader; reviewed_ignored = never projected, each new member's reason in docs/m4-native-public-streams.md, S2-b').",
- "mapping_revision": 1,
+ "mapping_revision": 2,
  "methods": [
   "error",
   "item/agentMessage/delta",

@@ -144,8 +144,7 @@ impl Default for Config {
     }
 }
 
-/// A positioned read of the stdout copy (BR-2). The reader does not use it yet.
-#[allow(dead_code)] // C1 opens the handle; C2 is the first caller of read_at/len.
+/// A positioned read of the stdout copy (BR-2).
 pub(crate) trait RawCopy: Send + Sync {
     /// Read at absolute `off` without moving any other offset. Short reads are `Ok(n)`.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
@@ -181,13 +180,11 @@ impl RawCopy for FileRawCopy {
     }
 }
 
-/// An in-memory copy for unit tests (BR-2). The re-read job is a later slice.
-#[cfg(test)]
+/// An in-memory copy for offline compat and the reader tests (BR-2).
 pub(crate) struct MemoryRawCopy {
     bytes: Arc<[u8]>,
 }
 
-#[cfg(test)]
 impl MemoryRawCopy {
     pub(crate) fn new(bytes: impl AsRef<[u8]>) -> Self {
         Self {
@@ -196,7 +193,6 @@ impl MemoryRawCopy {
     }
 }
 
-#[cfg(test)]
 impl RawCopy for MemoryRawCopy {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         let start = usize::try_from(off).unwrap_or(usize::MAX);
@@ -963,17 +959,19 @@ pub(crate) fn normalise(
     Vec<hoh_core::public_output::PublicPart>,
     Option<crate::public_stream::hold::Verdict>,
 ) {
-    normalise_parsed(
+    let (parts, verdict, _) = normalise_parsed(
         normalizer,
         mode,
         parse_frame(frame),
         matches!(frame, Frame::Reduced { .. }),
         offset,
         settled,
-    )
+        None,
+    );
+    (parts, verdict)
 }
 
-fn parse_frame(frame: &Frame) -> Result<serde_json::Value, &'static str> {
+pub(crate) fn parse_frame(frame: &Frame) -> Result<serde_json::Value, &'static str> {
     match frame {
         Frame::Line(bytes) | Frame::Reduced { line: bytes, .. } => {
             serde_json::from_slice(bytes).map_err(|_| "invalid_native_frame")
@@ -982,18 +980,16 @@ fn parse_frame(frame: &Frame) -> Result<serde_json::Value, &'static str> {
     }
 }
 
-fn normalise_parsed(
+pub(crate) fn normalise_parsed(
     normalizer: &mut crate::public_stream::Normalizer,
     mode: crate::public_stream::Mode,
     parsed: Result<serde_json::Value, &'static str>,
     reduced: bool,
     offset: u64,
     settled: &mut bool,
-) -> (
-    Vec<hoh_core::public_output::PublicPart>,
-    Option<crate::public_stream::hold::Verdict>,
-) {
-    let (mut parts, mut verdict) = match parsed {
+    grant: Option<reread::Granted>,
+) -> crate::public_stream::Judgment {
+    let (mut parts, mut verdict, job) = match parsed {
         Ok(value) => {
             // Settlement belongs to the current native turn, not the lifetime of this stdout stream.
             let started = match mode {
@@ -1012,16 +1008,20 @@ fn normalise_parsed(
                 || value["type"] == "turn.completed"
                 || value["method"] == "turn/completed"
                 || value["type"] == "agent_settled";
-            normalizer.judge_at(&value, offset, Instant::now())
+            normalizer.judge_with(&value, offset, Instant::now(), grant)
         }
         Err(why) => {
             let mut parts = normalizer.flush_text();
             parts.push(crate::public_stream::gap(mode, offset, why));
-            (parts, normalizer.unread(why))
+            (parts, normalizer.unread(why), None)
         }
     };
-    if reduced {
+    if reduced && job.is_none() {
         parts.extend(normalizer.flush_text());
+        // BR-14 applies to every family, even a reduction of an ignored field.
+        for part in &mut parts {
+            part.complete = false;
+        }
         parts.push(crate::public_stream::gap(
             mode,
             offset,
@@ -1031,22 +1031,22 @@ fn normalise_parsed(
             verdict = normalizer.unread("native_frame_reduced");
         }
     }
-    (parts, verdict)
+    (parts, verdict, job)
 }
 
 const VERDICT_WAIT: Duration = Duration::from_secs(30);
 
 /// Pipe provenance stays on the reader side as well as in the delivered frame.
-struct Candidate<'a> {
+pub(crate) struct Candidate<'a> {
     id: &'a str,
-    start_seq: u64,
+    pub(crate) start_seq: u64,
     member: crate::frame::Member,
     frame_start: u64,
 }
 
 /// The reader proposes only typed reductions of a single, verified member.
 /// Thread and turn routing belong exclusively to the driver (BR-4.9).
-fn candidate<'a>(
+pub(crate) fn candidate<'a>(
     normalizer: &crate::public_stream::Normalizer,
     frame: &Frame,
     value: &'a serde_json::Value,
@@ -1084,6 +1084,16 @@ fn candidate<'a>(
         member: member.clone(),
         frame_start: p.frame_start,
     })
+}
+
+impl Candidate<'_> {
+    pub(crate) fn granted(self, copy: Arc<dyn RawCopy + Send + Sync>) -> reread::Granted {
+        reread::Granted {
+            member: self.member,
+            frame_start: self.frame_start,
+            copy,
+        }
+    }
 }
 
 enum Answer {
@@ -1127,6 +1137,65 @@ async fn wait_for_grant(
     Answer::Refused
 }
 
+use crate::public_stream::reread;
+
+enum PublishState {
+    Abandoned,
+    Sent,
+    Closed,
+}
+
+/// Between positioned reads the stdout task yields. Once send has been
+/// polled its ticket owns loss accounting, even if abandon wins later.
+async fn publish_job(
+    sender: &crate::public_stream::Publisher,
+    job: reread::RereadJob,
+    abandon: &mut watch::Receiver<bool>,
+    report: &mut StreamReport,
+) -> PublishState {
+    report.reread_jobs += 1;
+    let mut job = job.begin();
+    let result = loop {
+        if *abandon.borrow() || abandon.has_changed().is_err() {
+            break PublishState::Abandoned;
+        }
+        match job.step() {
+            reread::Step::Continue(None) => (),
+            reread::Step::Break(()) => break PublishState::Sent,
+            reread::Step::Continue(Some(offer)) => {
+                let (part, receipt) = offer.split();
+                let mut started = false;
+                tokio::select! {
+                    biased;
+                    _ = abandoned(abandon) => {
+                        if started {
+                            receipt.finish(&mut job, false);
+                        }
+                        break PublishState::Abandoned;
+                    }
+                    sent = async {
+                        started = true;
+                        sender.send(part).await
+                    } => {
+                        if sent.is_err() {
+                            report.reread_unnamed_bytes += job.unnamed();
+                            break PublishState::Closed;
+                        }
+                        receipt.finish(&mut job, true);
+                    }
+                }
+            }
+        }
+        // A send may be ready immediately, including at a chunk boundary.
+        tokio::task::yield_now().await;
+    };
+    if matches!(result, PublishState::Abandoned) {
+        crate::public_stream::try_publish(sender, job.abandon());
+    }
+    report.reread_peak = report.reread_peak.max(job.peak);
+    result
+}
+
 async fn read_stdout<R: AsyncRead + Unpin>(
     mut reader: FrameReader<Tee<R>>,
     events: mpsc::Sender<Judged>,
@@ -1145,11 +1214,6 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     let loss = public.as_ref().map(crate::public_stream::Publisher::loss);
     let mut receive_offset = 0u64;
     let mut settled = false;
-    enum PublishState {
-        Abandoned,
-        Sent,
-        Closed,
-    }
     let publish_batch = async |sender: &crate::public_stream::Publisher,
                                parts: Vec<hoh_core::public_output::PublicPart>,
                                abandon: &mut watch::Receiver<bool>| {
@@ -1228,6 +1292,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         }
                         _ => None,
                     };
+                    let mut grant = None;
                     if let Some(proposal) = proposal {
                         let (ask, answer) = tokio::sync::oneshot::channel();
                         let routing = Routing {
@@ -1252,9 +1317,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         .await
                         {
                             Answer::Granted => {
-                                // C2b consumes these with the copy handle. In C2a the public
-                                // mapping of the delivered marker stays the same in both cases.
-                                let _source = (proposal.frame_start, proposal.member);
+                                grant = raw_copy.clone().map(|copy| proposal.granted(copy));
                             }
                             Answer::Refused => {}
                             Answer::Abandoned => was_abandoned = true,
@@ -1266,13 +1329,14 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                     {
                         report.normalized_frames += 1;
                     }
-                    let (parts, verdict) = normalise_parsed(
+                    let (parts, verdict, job) = normalise_parsed(
                         normalizer,
                         mode,
                         parsed,
                         reduced,
                         receive_offset,
                         &mut settled,
+                        grant,
                     );
                     if let Some((_, slot)) = &mut pending {
                         *slot = verdict;
@@ -1282,7 +1346,20 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         break;
                     }
                     if let Some(sender) = &public {
-                        match publish_batch(sender, parts, &mut abandon).await {
+                        let mut state = publish_batch(sender, parts, &mut abandon).await;
+                        if let Some(job) = job {
+                            match state {
+                                PublishState::Sent => {
+                                    state =
+                                        publish_job(sender, job, &mut abandon, &mut report).await
+                                }
+                                PublishState::Closed => {
+                                    report.reread_unnamed_bytes += job.source.member.length
+                                }
+                                PublishState::Abandoned => {}
+                            }
+                        }
+                        match state {
                             PublishState::Abandoned => {
                                 was_abandoned = true;
                                 break;
@@ -3215,4 +3292,4 @@ pub(crate) mod toolstream_c2a {
 }
 
 #[cfg(test)]
-mod toolstream_c2b;
+pub(crate) mod toolstream_c2b;

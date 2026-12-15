@@ -252,6 +252,11 @@ fn held_app_server_cases() -> Vec<String> {
                 "hold_restricted",
                 "hold_unfinished",
                 "hold_streamed_restricted",
+                "tool_output_reread",
+                "tool_output_reread_second_member",
+                "tool_output_reread_duplicate_key",
+                "tool_output_reread_refused",
+                "tool_output_reread_changed_copy",
             ]
             .iter()
             .map(|case| public::case_name(Transport::AppServer, "codex-app-server-v2", case)),

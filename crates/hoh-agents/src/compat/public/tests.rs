@@ -83,7 +83,12 @@ fn families_required(transport: Transport) -> Vec<(&'static str, Vec<&'static st
     if transport == Transport::AppServer {
         let extra = ["delta", "wait_absent", "schema_closed", "reviewed_keys"];
         let v1: Vec<&str> = COMMON.iter().chain(&extra).copied().collect();
-        let v2: Vec<&str> = v1.iter().chain(&HOLD_CASES).copied().collect();
+        let v2: Vec<&str> = v1
+            .iter()
+            .chain(&HOLD_CASES)
+            .chain(&REREAD_CASES)
+            .copied()
+            .collect();
         return vec![("codex-app-server-v1", v1), ("codex-app-server-v2", v2)];
     }
     let (family, extra): (&str, &[&str]) = match transport {
@@ -222,7 +227,7 @@ fn test_027_01_the_family_table_names_each_reviewed_family_and_its_required_case
             v2.normalizer_version.as_str(),
             v2.fixtures.len()
         ),
-        (1, "0.174.0", 0)
+        (2, "0.174.0", 0)
     );
 }
 
@@ -717,15 +722,31 @@ fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_f
                 )
             })
             .collect();
-        let mut listed: Vec<&str> = fixture.cases.keys().map(String::as_str).collect();
+        assert!(
+            fixture
+                .cases
+                .keys()
+                .all(|key| !fixture.stdout_cases.contains_key(key))
+        );
+        let mut listed: Vec<&str> = fixture
+            .cases
+            .keys()
+            .chain(fixture.stdout_cases.keys())
+            .map(String::as_str)
+            .collect();
         listed.sort();
         let mut want = fixture_cases.clone();
         want.sort();
         assert_eq!(listed, want, "{id}");
         for name in fixture_cases {
-            let case = &fixture.cases[name];
-            assert!(!case.expected.is_empty(), "{id} {name}: nothing expected");
-            let (truth, why) = run_case(family, case);
+            let (truth, why) = if let Some(case) = fixture.stdout_cases.get(name) {
+                assert!(!case.expected.is_empty(), "{id} {name}: nothing expected");
+                run_stdout_case(family, case)
+            } else {
+                let case = &fixture.cases[name];
+                assert!(!case.expected.is_empty(), "{id} {name}: nothing expected");
+                run_case(family, case)
+            };
             assert_eq!(truth, Truth::Yes, "{id} {name}: {why}");
         }
     }
@@ -733,6 +754,10 @@ fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_f
 
 #[test]
 fn test_027_01_a_public_case_fails_on_one_changed_field_or_frame() {
+    assert_frame_mutations();
+}
+
+fn assert_frame_mutations() {
     // Mutants that must turn a case red: each changes one expected field or one frame.
     let table = built();
     for (_, id, _) in every_family() {
@@ -749,31 +774,50 @@ fn test_027_01_a_public_case_fails_on_one_changed_field_or_frame() {
                 ("block_key", |p| p.block_key.push('x')),
                 ("redacted", |p| p.redacted = !p.redacted),
             ];
-            for (field, edit) in edits {
-                let mut mutant = case.clone();
-                edit(&mut mutant.expected[0]);
+            for index in 0..case.expected.len() {
+                for (field, edit) in edits {
+                    let mut mutant = case.clone();
+                    edit(&mut mutant.expected[index]);
+                    assert_eq!(
+                        run_case(family, &mutant).0,
+                        Truth::No,
+                        "{id} {name}: {field}"
+                    );
+                }
+                let mut missing = case.clone();
+                missing.expected.remove(index);
                 assert_eq!(
-                    run_case(family, &mutant).0,
+                    run_case(family, &missing).0,
                     Truth::No,
-                    "{id} {name}: {field}"
+                    "{id} {name}: a part missing"
                 );
             }
-            let mut missing = case.clone();
-            missing.expected.pop();
+            let mut positions = BTreeSet::new();
+            for (index, (offset, frame)) in case.frames.iter().enumerate() {
+                positions.insert(index);
+                let mut extra = case.clone();
+                extra.frames.push((1_000, frame.clone()));
+                extra
+                    .frames
+                    .push((1_001, json!({"type": "hoh_mutant", "method": "hoh/mutant"})));
+                assert_eq!(
+                    run_case(family, &extra).0,
+                    Truth::No,
+                    "{id} {name}: an extra frame"
+                );
+                let mut changed = case.clone();
+                changed.frames[index] =
+                    (*offset, json!({"type":"hoh_mutant","method":"hoh/mutant"}));
+                assert_eq!(
+                    run_case(family, &changed).0,
+                    Truth::No,
+                    "{id} {name}: frame {index}"
+                );
+            }
             assert_eq!(
-                run_case(family, &missing).0,
-                Truth::No,
-                "{id} {name}: a part missing"
-            );
-            let mut extra = case.clone();
-            extra.frames.push((1_000, case.frames[0].1.clone()));
-            extra
-                .frames
-                .push((1_001, json!({"type": "hoh_mutant", "method": "hoh/mutant"})));
-            assert_eq!(
-                run_case(family, &extra).0,
-                Truth::No,
-                "{id} {name}: an extra frame"
+                positions.len(),
+                case.frames.len(),
+                "{id} {name}: all positions"
             );
         }
     }
@@ -1683,7 +1727,9 @@ fn test_027_01_tool_output_reread_cases_are_exact() {
         .unwrap()
         .entry("stdout_cases")
         .or_insert(json!({}));
-    let _: PublicFixture = serde_json::from_value(raw).expect("stdout_cases is a fixture map");
+    let fixture: PublicFixture =
+        serde_json::from_value(raw).expect("stdout_cases is a fixture map");
+    assert_eq!(fixture.stdout_cases.len(), REREAD_CASES.len());
     let facts = SchemaFacts {
         hits: vec![id.to_owned()],
         closed: BTreeMap::from([(id.to_owned(), (Truth::Yes, "fixture".into()))]),
@@ -1712,4 +1758,164 @@ fn test_027_01_tool_output_reread_cases_are_exact() {
         summarize(&recorded(&group), Transport::AppServer).status,
         SuiteStatus::Pass
     );
+    use crate::compat::{Agent, admission::testing};
+    for version in ["codex-cli 0.174.0", "codex-cli 0.177.3"] {
+        let mut cases = testing::core_cases();
+        cases.extend(recorded(&group));
+        let probed = testing::probed(Agent::Codex, Transport::AppServer, version);
+        let admission = testing::admission(Agent::Codex, &probed, cases);
+        let auth = admission.grant(Transport::AppServer);
+        assert_eq!(auth.granted().unwrap().family_id, id, "{version}");
+    }
+    check_stdout_dispatch(family, &facts);
+}
+
+// C13 A-107 / R-502 New-interface additions, partner C13(a). Use the
+// group's real load and dispatch path even for the negative cases.
+fn check_stdout_dispatch(family: &Family, facts: &SchemaFacts) {
+    let bytes = resolve(&family.public_fixture).unwrap();
+    let raw: Value = serde_json::from_slice(bytes).unwrap();
+    let name = REREAD_CASES[0];
+    let inspect = |fixture: Value, want: Truth| {
+        let data = serde_json::to_vec(&fixture).unwrap();
+        let cases = family_cases(family, Some(facts), String::new(), Ok(&data));
+        let case = cases
+            .iter()
+            .find(|c| c.case == case_name(family.transport, &family.id, name))
+            .unwrap();
+        assert_eq!(case.findings[0].truth, want, "{:?}", case.findings);
+    };
+    for at in ["case", "part", "frame"] {
+        let mut bad = raw.clone();
+        match at {
+            "case" => bad["stdout_cases"][name]["unknown"] = json!(true),
+            "part" => bad["stdout_cases"][name]["expected"][0]["unknown"] = json!(true),
+            _ => bad["cases"]["message"]["expected"][0]["text_bytes"] = json!(10),
+        }
+        inspect(bad, Truth::Unknown);
+    }
+    let mut both = raw.clone();
+    both["cases"][name] = raw["cases"]["message"].clone();
+    assert!(load_fixture(family, &serde_json::to_vec(&both).unwrap()).is_err());
+    inspect(both, Truth::Unknown);
+    let mut neither = raw.clone();
+    neither["stdout_cases"]
+        .as_object_mut()
+        .unwrap()
+        .remove(name);
+    inspect(neither, Truth::Unknown);
+    let mut wrong = raw.clone();
+    wrong["stdout_cases"][name]["expected"][0]["fields"]["received_offset"] = json!(999);
+    inspect(wrong, Truth::No);
+
+    let mut bad_keys = load_fixture(family, bytes).unwrap();
+    bad_keys.stdout_cases.get_mut(name).unwrap().stdout[3] =
+        bad_keys.stdout_cases[name].stdout[3].replace(r#""command":"#, r#""unknown":1,"command":"#);
+    assert_eq!(
+        reviewed_keys_case(&family_keys(family).unwrap(), &bad_keys).0,
+        Truth::No
+    );
+
+    for other in &built().families {
+        let fixture = fixture_of(other);
+        if other.id != family.id {
+            assert!(!other.reduced_output_reread);
+            assert!(fixture.stdout_cases.is_empty());
+            let probe = SchemaFacts {
+                hits: vec![other.id.clone()],
+                closed: BTreeMap::from([(other.id.clone(), (Truth::Yes, "fixture".into()))]),
+                display: BTreeMap::from([(other.id.clone(), (Truth::Yes, "fixture".into()))]),
+            };
+            let cases = group_in(Ok(built()), other.transport, Some(&probe), "impl", "suite");
+            assert_eq!(cases.len(), other.cases.len());
+            assert_eq!(
+                summarize(&recorded(&cases), other.transport).status,
+                SuiteStatus::Pass,
+                "{}",
+                other.id
+            );
+        }
+        println!(
+            "{} {} required cases PASS (synthetic)",
+            other.id,
+            other.cases.len()
+        );
+    }
+}
+
+// C13m New-interface, partner C13(a). Mutating expected facts reuses only
+// the observations (never an expectation). Mutated inputs always rerun.
+#[test]
+fn test_027_01_stdout_case_mutants_all_fail() {
+    let family = built().family("codex-app-server-v2").unwrap();
+    let fixture = fixture_of(family);
+    type Edit = fn(&mut StdoutExpectedPart);
+    let edits: &[(&str, Edit)] = &[
+        ("native_stream", |p| p.fields.native_stream.push('x')),
+        ("native_item_id", |p| p.fields.native_item_id.push('x')),
+        ("part", |p| p.fields.part += 1),
+        ("received_offset", |p| p.fields.received_offset += 1),
+        ("block_key", |p| p.fields.block_key.push('x')),
+        ("stream", |p| p.fields.stream.push('x')),
+        ("first_offset", |p| p.fields.first_offset += 1),
+        ("kind", |p| p.fields.kind = PublicKind::Message),
+        ("speaker", |p| p.fields.speaker = Some("other".into())),
+        ("name", |p| p.fields.name = Some("other".into())),
+        ("text", |p| p.fields.text.push('x')),
+        ("activity", |p| p.fields.activity = Some("other".into())),
+        ("model", |p| p.fields.model = Some("other".into())),
+        ("usage", |p| p.fields.usage = Some(PublicUsage::default())),
+        ("redacted", |p| p.fields.redacted = !p.fields.redacted),
+        ("complete", |p| p.fields.complete = !p.fields.complete),
+        ("frame_kind", |p| p.fields.frame_kind = Some("other".into())),
+        ("count", |p| p.fields.count = Some(999)),
+        ("input_id", |p| p.fields.input_id = Some("other".into())),
+        ("text_bytes", |p| p.text_bytes = Some(u64::MAX)),
+        ("text_sha256", |p| p.text_sha256 = Some([0; 32])),
+        ("withheld_bytes", |p| p.withheld_bytes = Some(u64::MAX)),
+    ];
+    let mut mutated = BTreeSet::new();
+    for (name, case) in &fixture.stdout_cases {
+        let observations = stdout_parts(family, case).unwrap();
+        assert_eq!(compare_stdout(case, &observations).0, Truth::Yes, "{name}");
+        let mut count = 0;
+        for i in 0..case.expected.len() {
+            for (field, edit) in edits {
+                let mut wrong = case.clone();
+                edit(&mut wrong.expected[i]);
+                assert_eq!(
+                    compare_stdout(&wrong, &observations).0,
+                    Truth::No,
+                    "{name} {i} {field}"
+                );
+                count += 1;
+            }
+            let mut short = case.clone();
+            short.expected.remove(i);
+            assert_eq!(
+                compare_stdout(&short, &observations).0,
+                Truth::No,
+                "{name} drop {i}"
+            );
+            count += 1;
+        }
+        for i in 0..=case.stdout.len() {
+            let mut extra = case.clone();
+            extra.stdout.insert(i, r#"{"method":"hoh/mutant"}"#.into());
+            assert_eq!(
+                run_stdout_case(family, &extra).0,
+                Truth::No,
+                "{name} line {i}"
+            );
+            count += 1;
+        }
+        assert_eq!(
+            count,
+            (edits.len() + 1) * case.expected.len() + case.stdout.len() + 1
+        );
+        println!("{name}: {count} mutants rejected");
+        mutated.insert(name.as_str());
+    }
+    assert_eq!(mutated, BTreeSet::from(REREAD_CASES));
+    assert_frame_mutations();
 }

@@ -145,6 +145,8 @@ pub struct Family {
     pub agent: String,
     pub transport: Transport,
     pub mapping_revision: u32,
+    #[serde(default)]
+    pub reduced_output_reread: bool,
     pub active: bool,
     /// The version the reference normaliser runs as (one of the reference versions).
     pub normalizer_version: String,
@@ -532,21 +534,36 @@ pub fn group_in(
     let Some(family) = table.family(id) else {
         return unselected(detail);
     };
-    let fixture = resolve(&family.public_fixture)
-        .and_then(|bytes| {
-            serde_json::from_slice::<PublicFixture>(bytes)
-                .map_err(|e| format!("{}: {e}", family.public_fixture.path))
-        })
-        .and_then(|fixture| {
-            if fixture.family == family.id && fixture.synthetic {
-                Ok(fixture)
-            } else {
-                Err(format!(
-                    "{} is not the synthetic fixture of {}",
-                    family.public_fixture.path, family.id
-                ))
-            }
-        });
+    family_cases(family, facts, detail, resolve(&family.public_fixture))
+}
+
+fn load_fixture(family: &Family, bytes: &[u8]) -> Result<PublicFixture, String> {
+    let fixture: PublicFixture = serde_json::from_slice(bytes)
+        .map_err(|e| format!("{}: {e}", family.public_fixture.path))?;
+    if fixture.family != family.id || !fixture.synthetic {
+        return Err(format!(
+            "{} is not the synthetic fixture of {}",
+            family.public_fixture.path, family.id
+        ));
+    }
+    if fixture
+        .stdout_cases
+        .keys()
+        .any(|name| fixture.cases.contains_key(name))
+    {
+        return Err("a fixture name occurs in both cases and stdout_cases".into());
+    }
+    Ok(fixture)
+}
+
+fn family_cases(
+    family: &Family,
+    facts: Option<&SchemaFacts>,
+    detail: String,
+    bytes: Result<&[u8], String>,
+) -> Vec<CaseResult> {
+    let transport = family.transport;
+    let fixture = bytes.and_then(|bytes| load_fixture(family, bytes));
     let keys = family_keys(family);
     family
         .cases
@@ -578,6 +595,7 @@ pub fn group_in(
                 _ => match &fixture {
                     Ok(fixture) => match fixture.cases.get(case) {
                         Some(cased) => run_case(family, cased),
+                        None if fixture.stdout_cases.contains_key(case) => run_stdout_case(family, &fixture.stdout_cases[case]),
                         None => (
                             Truth::Unknown,
                             format!("the family's fixture has no case {case}"),
@@ -601,9 +619,186 @@ pub struct PublicFixture {
     /// The recordings whose shapes the frames follow, by path (their hashes are in the family table).
     pub derived_from: Vec<String>,
     pub cases: BTreeMap<String, FixtureCase>,
+    #[serde(default)]
+    stdout_cases: BTreeMap<String, StdoutCase>,
     /// The reviewed_keys case's probes: frames the table must accept and frames it must report.
     #[serde(default)]
     pub reviewed_keys: KeyProbes,
+}
+
+/// Raw JSON lines, expanded once before the real reader sees them. Grants
+/// bind completion receive offsets to start offsets (null means refusal).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdoutCase {
+    about: String,
+    stdout: Vec<String>,
+    fill: BTreeMap<String, (String, usize)>,
+    tamper: Option<usize>,
+    grants: BTreeMap<u64, Option<u64>>,
+    expected: Vec<StdoutExpectedPart>,
+}
+
+/// Keep the ordinary fixture's strict fields separate from byte counts and
+/// large-body digests. An omitted field retains its ordinary neutral value.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdoutExpectedPart {
+    fields: ExpectedPart,
+    // The full digest as 32 bytes. Embedded fixtures carry no long
+    // identifier strings or credential-shaped examples (ADR-030).
+    text_sha256: Option<[u8; 32]>,
+    text_bytes: Option<u64>,
+    withheld_bytes: Option<u64>,
+}
+
+impl StdoutCase {
+    fn filled(&self) -> Result<String, String> {
+        let mut raw = String::new();
+        for line in &self.stdout {
+            let mut rest = line.as_str();
+            while let Some((before, after)) = rest.split_once("{{") {
+                raw.push_str(before);
+                let (name, tail) = after.split_once("}}").ok_or("unfinished placeholder")?;
+                let (text, count) = self.fill.get(name).ok_or("missing fill")?;
+                raw.push_str(&text.repeat(*count));
+                rest = tail;
+            }
+            raw.push_str(rest);
+            raw.push('\n');
+        }
+        Ok(raw)
+    }
+}
+
+/// The input is a slice: FrameReader's only suspensions are its cooperative
+/// yields. Polling synchronously also works inside an existing Tokio runtime.
+fn stdout_parts(family: &Family, case: &StdoutCase) -> Result<Vec<PublicPart>, String> {
+    use crate::codex::app_server::{REDUCE, SKIP};
+    use crate::frame::{FRAME_LIMIT, FrameReader, READ_CHUNK};
+    use crate::process::{self, MemoryRawCopy};
+    use crate::public_stream::reread::Step;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    let raw = case.filled()?;
+    let mut bytes = raw.as_bytes().to_vec();
+    if let Some(at) = case.tamper {
+        *bytes.get_mut(at).ok_or("tamper outside raw copy")? ^= 1;
+    }
+    let copy = Arc::new(MemoryRawCopy::new(&bytes));
+    let mut reader = FrameReader::new(raw.as_bytes(), FRAME_LIMIT, READ_CHUNK)
+        .reducing(REDUCE)
+        .skipping(SKIP);
+    let mode = mode_of(family.transport);
+    let mut normalizer = Normalizer::for_family(mode, Arc::new(family_keys(family)?), family, true);
+    let mut grants = case.grants.clone();
+    let mut parts = Vec::new();
+    let mut settled = false;
+    let mut seq = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let frame = {
+            let mut next = std::pin::pin!(tokio::task::unconstrained(reader.next()));
+            // Two yields per raw chunk suffice for read + reduction. A
+            // refusal to finish is a fixture error, never a passing prefix.
+            (0..(4 * raw.len().div_ceil(READ_CHUNK) + 8))
+                .find_map(|_| match next.as_mut().poll(&mut cx) {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                })
+                .ok_or("in-memory frame stalled")?
+                .map_err(|e| e.to_string())?
+        };
+        let Some(frame) = frame else { break };
+        let parsed = process::parse_frame(&frame);
+        let proposal = parsed
+            .as_ref()
+            .ok()
+            .and_then(|v| process::candidate(&normalizer, &frame, v, seq));
+        let grant = match (proposal, grants.remove(&seq)) {
+            (None, None) | (Some(_), Some(None)) => None,
+            (Some(proposal), Some(Some(start))) if proposal.start_seq == start => {
+                Some(proposal.granted(copy.clone()))
+            }
+            _ => return Err(format!("unexpected proposal or answer at {seq}")),
+        };
+        let (batch, _, job) = process::normalise_parsed(
+            &mut normalizer,
+            mode,
+            parsed,
+            matches!(frame, crate::frame::Frame::Reduced { .. }),
+            seq,
+            &mut settled,
+            grant,
+        );
+        parts.extend(batch);
+        if let Some(job) = job {
+            let mut job = job.begin();
+            loop {
+                match job.step() {
+                    Step::Continue(None) => (),
+                    Step::Continue(Some(offer)) => parts.push(offer.sent(&mut job)),
+                    Step::Break(()) => break,
+                }
+            }
+        }
+        seq += 1;
+    }
+    if !grants.is_empty() {
+        return Err("unused driver answers".into());
+    }
+    parts.extend(normalizer.flush());
+    if !settled {
+        parts.push(crate::public_stream::gap(
+            mode,
+            seq,
+            "native_stream_unfinished",
+        ));
+    }
+    Ok(parts)
+}
+
+fn compare_stdout(case: &StdoutCase, parts: &[PublicPart]) -> (Truth, String) {
+    if parts.len() != case.expected.len() || parts.is_empty() {
+        return (
+            Truth::No,
+            format!(
+                "{}: {} parts, expected {}",
+                case.about,
+                parts.len(),
+                case.expected.len()
+            ),
+        );
+    }
+    for (index, (got, expected)) in parts.iter().zip(&case.expected).enumerate() {
+        let mut want = PublicPart::from(expected.fields.clone());
+        want.withheld_bytes = expected.withheld_bytes;
+        if let Some(hash) = expected.text_sha256 {
+            if !want.text.is_empty() || Sha256::digest(got.text.as_bytes())[..] != hash {
+                return (Truth::No, format!("{}: text digest at {index}", case.about));
+            }
+            want.text.clone_from(&got.text);
+        }
+        if expected
+            .text_bytes
+            .is_some_and(|n| n != got.text.len() as u64)
+            || *got != want
+        {
+            return (Truth::No, format!("{}: part {index} differs", case.about));
+        }
+    }
+    (
+        Truth::Yes,
+        format!("{} parts as expected: {}", parts.len(), case.about),
+    )
+}
+
+fn run_stdout_case(family: &Family, case: &StdoutCase) -> (Truth, String) {
+    match stdout_parts(family, case) {
+        Ok(parts) => compare_stdout(case, &parts),
+        Err(why) => (Truth::No, why),
+    }
 }
 
 /// One case of a public fixture.
@@ -701,10 +896,11 @@ impl From<ExpectedPart> for PublicPart {
 /// at its offset, then the stream's end (`flush`). Without readable reviewed keys there is no guarded core: why not.
 pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Result<Vec<PublicPart>, String> {
     let keys = family_keys(family)?;
-    let mut normaliser = Normalizer::reference_guarded(
+    let mut normaliser = Normalizer::for_family(
         mode_of(family.transport),
         std::sync::Arc::new(keys),
-        family.final_answer_hold.is_some(),
+        family,
+        false,
     );
     let mut parts = Vec::new();
     for (offset, frame) in frames {
@@ -758,6 +954,21 @@ pub fn run_case(family: &Family, case: &FixtureCase) -> (Truth, String) {
 /// and every `reject` probe is reported; with no probes on either side it cannot tell.
 pub fn reviewed_keys_case(table: &keys::Table, fixture: &PublicFixture) -> (Truth, String) {
     let mut problems = Vec::new();
+    for (name, case) in &fixture.stdout_cases {
+        let raw = match case.filled() {
+            Ok(raw) => raw,
+            Err(why) => {
+                problems.push(format!("{name}: {why}"));
+                continue;
+            }
+        };
+        for (offset, line) in raw.lines().enumerate() {
+            match serde_json::from_str(line) {
+                Ok(frame) if table.check(&frame).is_empty() => {}
+                _ => problems.push(format!("{name} stdout line {offset} outside the review")),
+            }
+        }
+    }
     for (name, case) in &fixture.cases {
         for (offset, frame) in &case.frames {
             let found = table.check(frame);
