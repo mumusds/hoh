@@ -238,7 +238,8 @@ impl App {
                 self.focus_visible = true;
             }
             Some(Layer::Status) => {
-                self.status_scroll = (self.status_scroll + 1) % self.status_facts().len().max(1)
+                let first = self.status_rows.take_first(self.status_scroll);
+                self.status_scroll = self.status_rows.next_from(first);
             }
             Some(Layer::Baseline) => {
                 self.baseline_scroll =

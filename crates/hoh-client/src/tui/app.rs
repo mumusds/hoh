@@ -6527,7 +6527,7 @@ impl App {
             KeyCode::Down | KeyCode::Up => {
                 let first = self.status_rows.take_first(self.status_scroll);
                 self.status_scroll = if key.code == KeyCode::Down {
-                    (first + 1).min(self.status_rows.last.get())
+                    self.status_rows.down_from(first)
                 } else {
                     first.saturating_sub(1)
                 };

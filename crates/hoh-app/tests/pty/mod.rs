@@ -1071,10 +1071,14 @@ pub fn scroll_step_checked(
     }
 }
 
-/// The most displayed rows the status reader follows with Down (T06S4-201 R-103): still the old cap
-/// of 45 presses, which stops short of the end of TEST-011-04's 8×40 page (53 displayed rows). It
-/// is now reported as an error naming the size instead of a silent stop.
-pub const STATUS_PAGE_MAX_ROWS: usize = 45;
+/// The most displayed rows the status reader follows with Down: one press per row and the press
+/// that finds the end (T06S4-201 R-103). The largest page the tests draw is TEST-011-04's 8×40 one:
+/// 40 columns is the narrowest width any caller uses (the others are 80 or wider, where facts wrap
+/// less) and its facts take 53 displayed rows there, measured on 4591b65f. The old cap of 45
+/// presses stopped 8 rows short of its end without saying so. 256 is nearly five times that page: a
+/// page that grows still reaches its end, and a page that never stops scrolling fails within 256
+/// presses, each one frame, instead of running on.
+pub const STATUS_PAGE_MAX_ROWS: usize = 256;
 
 /// Press Down until a press changes nothing: the end of the page. Returns the number of presses. A
 /// page still scrolling after `max_rows` presses is an error naming the size: the reader must not

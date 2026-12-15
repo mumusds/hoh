@@ -26,7 +26,8 @@ pub(super) fn rows(facts: &[String], width: usize) -> Vec<&str> {
 /// second resize cannot restore the old offset before the next arrow key.
 #[derive(Debug, Default)]
 pub(super) struct ScrollBounds {
-    pub(super) last: Cell<usize>,
+    /// The last displayed row of the latest layout; `None` until the page's first draw.
+    pub(super) last: Cell<Option<usize>>,
     clipped: Cell<Option<(usize, usize)>>,
 }
 
@@ -38,9 +39,28 @@ impl ScrollBounds {
             .map_or(request, |(_, first)| first)
     }
 
+    /// The last row a key may move to. A page not drawn yet has none: capping by the default
+    /// dropped a Down that arrived in the same read as the key opening the page (T06S4-201 R-101).
+    /// The next layout clamps the request instead.
+    pub(super) fn bound(&self) -> usize {
+        self.last.get().unwrap_or(usize::MAX)
+    }
+
+    /// One displayed row below `first`, no further than the last drawn row.
+    pub(super) fn down_from(&self, first: usize) -> usize {
+        (first + 1).min(self.bound())
+    }
+
+    /// Tab: as [`Self::down_from`], and the first row where that is no move, the last drawn row
+    /// (T06S4-201 R-100).
+    pub(super) fn next_from(&self, first: usize) -> usize {
+        let down = self.down_from(first);
+        if down == first { 0 } else { down }
+    }
+
     pub(super) fn layout(&self, request: usize, count: usize) -> usize {
-        self.last.set(count.saturating_sub(1));
-        let first = self.take_first(request).min(self.last.get());
+        self.last.set(Some(count.saturating_sub(1)));
+        let first = self.take_first(request).min(count.saturating_sub(1));
         self.clipped
             .set((first < request).then_some((request, first)));
         first
