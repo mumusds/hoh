@@ -2870,7 +2870,9 @@ class ProcessLifecycle(unittest.TestCase):
                 seen.append(pid)
                 return ReadStat()
 
-            real = Path
+            # The concrete class (PosixPath): Python 3.11 cannot subclass Path itself (no _flavour); 3.12+ can
+            # subclass either (LOW24 CI fix).
+            real = type(Path())
 
             class SeamPath(real):
                 def exists(self):
