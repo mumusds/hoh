@@ -1029,3 +1029,601 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
 async fn host_process_alive_without_public_facts_is_unknown() -> R {
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+mod ctxhist {
+    use super::*;
+    use hoh_agents::public_stream::Mode;
+    use hoh_core::lifecycle::AttemptState::{self, Prepared, Running, Settled, Starting};
+    use hoh_core::persistence::{AttemptFacts, AttemptMove, NewAttempt};
+
+    async fn setup(project: &std::path::Path, agent: &str) -> R<(Host, String)> {
+        let host = start_host(project).await?;
+        let run = start_run(&host, "ctxhist").await?;
+        let db = project.join(".hoh/state.db");
+        seed_sql(&db, &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-history','{}','{}',1);
+             UPDATE runs SET spec_id='spec-history' WHERE run_id='{run}';",
+             host.project_id, "e".repeat(64)
+        ))?;
+        prepare_role(&host, &run, "task-a", "a", "developer", agent, 1).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE role_bindings SET agent='{agent}', session_id='sess-a'
+             WHERE run_id='{run}' AND role='developer';"
+            ),
+        )?;
+        advance(&host, "a", Prepared, Starting).await?;
+        advance(&host, "a", Starting, Running).await?;
+        Ok((host, run))
+    }
+
+    async fn advance(host: &Host, id: &str, from: AttemptState, to: AttemptState) -> R {
+        let facts = match to {
+            Starting => AttemptFacts {
+                started_at: Some("2026-12-03T00:00:00Z".into()),
+                resolved_model: Some(format!("row-{id}")),
+                ..Default::default()
+            },
+            Running => AttemptFacts {
+                pid: Some(4201),
+                ..Default::default()
+            },
+            Settled => AttemptFacts {
+                ended_at: Some("2026-12-03T00:00:01Z".into()),
+                ..Default::default()
+            },
+            _ => return Err("unexpected transition".into()),
+        };
+        host.store()
+            .move_attempt(AttemptMove {
+                attempt_id: id.into(),
+                from,
+                to,
+                facts,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn start_b(host: &Host, run: &str, agent: &str) -> R {
+        host.store()
+            .debug_insert_unplanned_task(run, "task-b", "developer")
+            .await?;
+        host.store()
+            .create_attempt(NewAttempt {
+                attempt_id: "b".into(),
+                task_id: "task-b".into(),
+                session_id: Some("sess-a".into()),
+                role_epoch: 1,
+                host_epoch: 1,
+                config_revision: 1,
+                agent: Some(agent.into()),
+            })
+            .await?;
+        advance(host, "b", Prepared, Starting).await
+    }
+
+    fn result(id: &str, model: &str, used: u64, cost: f64) -> Value {
+        json!({"type":"result", "subtype":"success", "uuid":id,
+            "usage":{"input_tokens":used}, "total_cost_usd":cost,
+            "modelUsage":{(model):{"canonicalModel":model,"contextWindow":100}}})
+    }
+
+    // Claude reports occupancy on the main-loop assistant frame. The result
+    // carries accounting and the model's limit, and publishes that sample.
+    fn assistant(id: &str, model: &str, used: u64) -> Value {
+        json!({"type":"assistant","uuid":format!("msg-{id}"),"parent_tool_use_id":null,
+            "message":{"id":id,"model":model,"content":[{"type":"text","text":"work"}],
+                "usage":{"input_tokens":used,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}})
+    }
+
+    fn measurement(id: &str, model: &str, used: u64, cost: f64) -> Vec<Value> {
+        vec![assistant(id, model, used), result(id, model, used, cost)]
+    }
+
+    fn tool(id: &str) -> Value {
+        json!({"type":"assistant","uuid":id,"message":{"id":id,
+            "content":[{"type":"tool_use","id":id,"name":"Read","input":{}}]}})
+    }
+
+    // DC-CTXUSE H1. Exercise both writes used by Drain: direct submission while
+    // RUNNING and handover to the terminal transaction. No seeded events or flags.
+    #[tokio::test]
+    async fn end_drain_order_and_current_on_the_writer() -> R {
+        for (agent, mode, version, frame) in [
+            (
+                "claude",
+                Mode::Claude,
+                "2.1.318",
+                result("final-a", "old-model", 25, 1.25),
+            ),
+            (
+                "codex",
+                Mode::CodexAppServer,
+                "0.166.0",
+                json!({
+                    "method":"thread/tokenUsage/updated", "params":{"tokenUsage":{
+                        "total":{"inputTokens":25,"totalTokens":25},
+                        "last":{"totalTokens":25},"modelContextWindow":100}}
+                }),
+            ),
+        ] {
+            let dir = tmp_dir("ctxhist-drain")?;
+            let (host, run) = setup(dir.path(), agent).await?;
+            let mut producer = fixture_normalizer(mode, version)?;
+            let mut pending = Vec::new();
+            if agent == "claude" {
+                let mut start = assistant("pending-tool", "old-model", 25);
+                start["message"]["content"] = tool("pending-tool")["message"]["content"].take();
+                pending.extend(producer.feed(&start, 1));
+            }
+            pending.extend(producer.feed(&frame, 2));
+            let expected_count = if agent == "claude" { 2 } else { 1 };
+            assert_eq!(pending.len(), expected_count);
+            assert!(pending.iter().all(|part| part.is_end_fact()));
+            host.store().keep_unwritten_public("a", 1, pending);
+            assert_eq!(
+                host.store().debug_unwritten_public_count("a"),
+                expected_count
+            );
+            advance(&host, "a", Running, Settled).await?;
+            let snap = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+            let dev = binding(&snap, "developer")?;
+            eprintln!(
+                "{agent} at H={} after A, before B: context={} ui.last_activity.seq={}",
+                snap["watermark"], dev["context"], snap["projection"]["ui"]["last_activity"]["seq"]
+            );
+            assert_eq!(dev["context"], json!({"used":25,"limit":100,"percent":25}));
+            start_b(&host, &run, agent).await?;
+            advance(&host, "b", Starting, Running).await?;
+            let mut frames = Vec::new();
+            if agent == "claude" {
+                frames.push(assistant("sample-b", "old-model", 25));
+            }
+            frames.push(frame);
+            record_native(&host, "b", 1, mode, version, &frames).await?;
+            if agent == "claude" {
+                record_native(&host, "a", 1, mode, version, &[tool("late-tool")]).await?;
+            }
+            let mut observed = Vec::new();
+            for event in host.store().reader()?.events_after(0, 100)? {
+                let p = event.payload;
+                if !matches!(
+                    event.kind.as_str(),
+                    "attempt.moved" | "public.activity" | "public.tool_started"
+                ) {
+                    continue;
+                }
+                let row = json!([
+                    p["attempt_id"],
+                    event.kind,
+                    p["to"],
+                    p["current"],
+                    p["usage"]["input_tokens"]
+                ]);
+                eprintln!("{agent} seq={} {row}", event.seq);
+                observed.push(row);
+            }
+            let mut expected = vec![
+                json!(["a", "attempt.moved", "STARTING", null, null]),
+                json!(["a", "attempt.moved", "RUNNING", null, null]),
+            ];
+            if agent == "claude" {
+                expected.push(json!(["a", "public.tool_started", null, false, null]));
+            }
+            expected.extend([
+                json!(["a", "public.activity", null, false, 25]),
+                json!(["a", "attempt.moved", "SETTLED", null, null]),
+                json!(["b", "attempt.moved", "STARTING", null, null]),
+                json!(["b", "attempt.moved", "RUNNING", null, null]),
+                json!(["b", "public.activity", null, true, 25]),
+            ]);
+            if agent == "claude" {
+                expected.push(json!(["a", "public.tool_started", null, false, null]));
+            }
+            assert!(host.shutdown().await);
+            assert_eq!(observed, expected);
+        }
+        Ok(())
+    }
+
+    const B_TIME: &str = "2026-12-03T01:00:00Z";
+    const LATE: &str = "2026-12-03T02:00:00Z";
+
+    async fn write(host: &Host, id: &str, frames: &[Value], at: &str) -> R<i64> {
+        let seqs = record_native(host, id, 1, Mode::Claude, "2.1.318", frames).await?;
+        assert_eq!(seqs.len(), frames.len());
+        let seq = *seqs.last().ok_or("missing public fact")?;
+        restamp(host, seq, at).await?;
+        Ok(seq)
+    }
+
+    fn persisted(host: &Host, seq: i64, id: &str, kind: &str, current: bool) -> R<Value> {
+        let row = host
+            .store()
+            .reader()?
+            .events_after(seq - 1, 1)?
+            .pop()
+            .ok_or("event")?;
+        assert_eq!(row.seq, seq);
+        assert_eq!(row.kind, kind);
+        let p = row.payload;
+        assert_eq!(p["attempt_id"], id);
+        assert_eq!(p["session_id"], "sess-a");
+        assert_eq!(p["role"], "developer");
+        assert_eq!(p["role_epoch"], 1);
+        assert_eq!(p["current"], current);
+        eprintln!(
+            "SQL seq={seq} {id} {kind} current={current} at={} activity={} model={} usage={}",
+            row.created_at, p["activity"], p["model"], p["usage"]
+        );
+        Ok(p)
+    }
+
+    fn usage(p: &Value, used: u64, cost: f64, model: &str) {
+        assert_eq!(p["activity"], "usage");
+        assert_eq!(p["usage"]["input_tokens"], used);
+        assert_eq!(p["usage"]["context_used"], used);
+        assert_eq!(p["usage"]["context_limit"], 100);
+        assert_eq!(p["usage"]["cost_usd"], cost);
+        assert_eq!(p["model"], model);
+    }
+
+    async fn read(host: &Host, path: &str) -> R<Value> {
+        let reply = get(host, path).await?;
+        assert_eq!(reply.status, 200, "{path}");
+        reply.json()
+    }
+
+    // H2/H4: losing the late event entirely would also make the current row look right.
+    async fn history(host: &Host, run: &str, h: i64, seq: i64, kind: &str, p: &Value) -> R {
+        for route in [
+            "timeline?level=agent&role=developer&role_epoch=1",
+            "events?attempt_id=a",
+        ] {
+            let path = format!("/v1/runs/{run}/{route}&after_seq={}&watermark={h}", seq - 1);
+            let page = read(host, &path).await?;
+            let item = page["items"]
+                .as_array()
+                .ok_or("items")?
+                .iter()
+                .find(|v| v["seq"] == seq)
+                .ok_or("missing history")?;
+            assert_eq!(item["attempt_id"], "a");
+            assert_eq!(item["kind"], kind);
+            if route.starts_with("events") {
+                assert_eq!(&item["payload"], p);
+            } else {
+                assert_eq!(item["block_id"], p["block_id"]);
+            }
+            eprintln!("{route} H={h} retained A seq={seq} {kind}");
+        }
+        Ok(())
+    }
+
+    // Separate PTYs and real detach/attach. Wait for the header, never for an expected value:
+    // on red both clients must actually render the wrong measurement before the assertion.
+    fn focus(project: &std::path::Path, run: &str) -> pty::R<String> {
+        use pty::{Pty, exit_within, focus_role, screen_until, spawn_in};
+        const WAIT: Duration = Duration::from_secs(15);
+        let mut term = Pty::new(36, 180)?;
+        let mut child = spawn_in(
+            &term,
+            project,
+            &project.join("client"),
+            &["attach", run],
+            &[],
+        )?;
+        screen_until(&term, 36, 180, WAIT, |s| s.contains(run))?;
+        focus_role(&mut term, 36, 180, "developer")?;
+        let screen = screen_until(&term, 36, 180, WAIT, |s| {
+            s.contains("聚焦 developer")
+                && s.contains("最近活动 ")
+                && s.contains("上下文 ")
+                && s.contains("费用 ")
+        })?;
+        term.send(b"\x03")?;
+        screen_until(&term, 36, 180, WAIT, |s| s.contains("> 脱离"))?;
+        term.send(b"\r")?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(0));
+        Ok(screen)
+    }
+
+    struct Observation {
+        snapshot: Value,
+        screens: Vec<String>,
+    }
+
+    impl Observation {
+        async fn collect(host: &Host, project: &std::path::Path, run: &str) -> R<Self> {
+            let snapshot = read(host, &format!("/v1/runs/{run}")).await?;
+            let dev = binding(&snapshot, "developer")?;
+            eprintln!(
+                "HTTP H={} dev={dev} cost={} ui.last_activity={}",
+                snapshot["watermark"],
+                snapshot["projection"]["activity"]["cost"],
+                snapshot["projection"]["ui"]["last_activity"]
+            );
+            let mut screens = Vec::new();
+            for client in ["attach", "reconnect"] {
+                let screen = focus(project, run).map_err(|e| e.to_string())?;
+                for line in screen.lines().filter(|line| {
+                    ["模型 ", "活动 ", "上下文 ", "费用 "]
+                        .iter()
+                        .any(|field| line.contains(field))
+                }) {
+                    eprintln!("{client} {line}");
+                }
+                screens.push(screen);
+            }
+            Ok(Self { snapshot, screens })
+        }
+
+        fn check(&self, expected: Value, text: &[&str]) -> R {
+            let dev = binding(&self.snapshot, "developer")?;
+            let cost = &self.snapshot["projection"]["activity"]["cost"];
+            let find = |key: &str| -> R<Option<&Value>> {
+                Ok(cost[key]
+                    .as_array()
+                    .ok_or("cost array")?
+                    .iter()
+                    .find(|row| row["role"] == "developer" && row["role_epoch"] == 1))
+            };
+            let actual = json!([
+                dev["context"],
+                dev["context_unknown_reason"],
+                find("known")?.map(|v| &v["cost_usd"]),
+                find("missing")?.map(|v| &v["reason"]),
+                dev["resolved_model"],
+                dev["state"],
+                dev["reason"],
+                dev["last_activity_at"]
+            ]);
+            assert_eq!(actual, expected);
+            for screen in &self.screens {
+                for field in text {
+                    assert!(
+                        screen.lines().any(|line| line == *field),
+                        "missing {field} in Focus:\n{screen}"
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // AC-014-03/04: (a), (b), (e), (f), (g). In the full window even B's own final
+    // sample is current=false. Only the bounded attempts lookup can disambiguate it.
+    async fn after_b(late_tool: bool, full: bool) -> R {
+        let dir = tmp_dir("ctxhist-b")?;
+        let (host, run) = setup(dir.path(), "claude").await?;
+        advance(&host, "a", Running, Settled).await?;
+        start_b(&host, &run, "claude").await?;
+        advance(&host, "b", Starting, Running).await?;
+        let sample = measurement("sample-b", "model-b", 40, 0.2);
+        let (ui_seq, sample_seq) = if full {
+            let frames: Vec<_> = (0..256)
+                .map(|n| {
+                    json!({
+                        "type":"system", "subtype":"compact_boundary", "uuid":format!("cmp-{n}")
+                    })
+                })
+                .collect();
+            let seqs = record_native(&host, "b", 1, Mode::Claude, "2.1.318", &frames).await?;
+            assert_eq!(seqs.len(), 256);
+            let last = seqs[255];
+            let mut normalizer = fixture_normalizer(Mode::Claude, "2.1.318")?;
+            for part in normalizer.feed(&sample[0], 257) {
+                host.store()
+                    .record_public("b", 1, part)
+                    .await?
+                    .ok_or("assistant")?;
+            }
+            let before_drain = host.store().reader()?.events_after(last, 1)?;
+            assert_eq!(before_drain[0].kind, "public.message");
+            host.store()
+                .keep_unwritten_public("b", 1, normalizer.feed(&sample[1], 258));
+            advance(&host, "b", Running, Settled).await?;
+            let tail = host
+                .store()
+                .reader()?
+                .events_after(before_drain[0].seq, 4)?;
+            assert_eq!(tail[1].kind, "attempt.moved");
+            assert_eq!(tail[1].payload["to"], "SETTLED");
+            restamp(&host, tail[1].seq, B_TIME).await?;
+            (last, tail[0].seq)
+        } else {
+            let seq = write(&host, "b", &sample, B_TIME).await?;
+            (seq, seq)
+        };
+        usage(
+            &persisted(&host, sample_seq, "b", "public.activity", !full)?,
+            40,
+            0.2,
+            "model-b",
+        );
+        let (kind, frames) = if late_tool {
+            ("public.tool_started", vec![tool("late")])
+        } else {
+            ("public.activity", measurement("late", "old-model", 90, 1.7))
+        };
+        let seq = write(&host, "a", &frames, LATE).await?;
+        let p = persisted(&host, seq, "a", kind, false)?;
+        if !late_tool {
+            usage(&p, 90, 1.7, "old-model");
+        }
+        let obs = Observation::collect(&host, dir.path(), &run).await?;
+        let snap = &obs.snapshot;
+        history(
+            &host,
+            &run,
+            snap["watermark"].as_i64().ok_or("H")?,
+            seq,
+            kind,
+            &p,
+        )
+        .await?;
+        let last = &snap["projection"]["ui"]["last_activity"];
+        assert_eq!(last["seq"], ui_seq);
+        assert_eq!(last["attempt_id"], "b");
+        assert!(host.shutdown().await);
+        let (state, reason, label) = if full {
+            ("idle", None, "活动 空闲")
+        } else {
+            ("unknown", Some("process_alive"), "活动 进程存活；活动未知")
+        };
+        obs.check(
+            json!([
+                {"used":40,"limit":100,"percent":40}, null, 0.2, null, "model-b", state, reason, B_TIME
+            ]),
+            &[
+                "模型 model-b", label, "上下文 40% (40/100)", "费用 $0.20",
+                "最近活动 2026-12-03T01:00:00Z",
+            ],
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_usage() -> R {
+        after_b(false, false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_tool() -> R {
+        after_b(true, false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_window() -> R {
+        after_b(false, true).await
+    }
+
+    async fn sample_a(host: &Host) -> R<i64> {
+        let seq = write(
+            host,
+            "a",
+            &measurement("sample-a", "old-model", 25, 1.25),
+            B_TIME,
+        )
+        .await?;
+        usage(
+            &persisted(host, seq, "a", "public.activity", true)?,
+            25,
+            1.25,
+            "old-model",
+        );
+        Ok(seq)
+    }
+
+    // AC-014-01/04: (c). Both starts must forget A before B's first sample.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_attempt() -> R {
+        let dir = tmp_dir("ctxhist-start")?;
+        let (host, run) = setup(dir.path(), "claude").await?;
+        let seq = sample_a(&host).await?;
+        advance(&host, "a", Running, Settled).await?;
+        let settled = host
+            .store()
+            .reader()?
+            .events_after(seq, 1)?
+            .pop()
+            .ok_or("settled")?;
+        assert_eq!(settled.payload["to"], "SETTLED");
+        restamp(&host, settled.seq, B_TIME).await?;
+        start_b(&host, &run, "claude").await?;
+        let starting = Observation::collect(&host, dir.path(), &run).await?;
+        advance(&host, "b", Starting, Running).await?;
+        let running = Observation::collect(&host, dir.path(), &run).await?;
+        let h = running.snapshot["watermark"].as_i64().ok_or("H")?;
+        history(
+            &host,
+            &run,
+            h,
+            seq,
+            "public.activity",
+            &persisted(&host, seq, "a", "public.activity", true)?,
+        )
+        .await?;
+        assert!(host.shutdown().await);
+        for (obs, state, reason) in [
+            (starting, None, None),
+            (running, Some("unknown"), Some("process_alive")),
+        ] {
+            for screen in &obs.screens {
+                assert!(!screen.contains("上下文 0%") && !screen.contains("上下文 25%"));
+                assert!(!screen.contains("费用 $0") && !screen.contains("费用 $1.25"));
+            }
+            obs.check(
+                json!([
+                    null, "no_usage", null, "no_usage", "row-b", state, reason, B_TIME
+                ]),
+                &[
+                    "模型 row-b",
+                    "上下文 未知（developer/claude，未提供用量）",
+                    "费用 未知（developer/claude，未提供费用）",
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    // (d) As in host_role_activity_follows_committed_tool_and_compaction_facts,
+    // use the Codex start fixture and exercise Claude's standalone compact boundary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_compaction() -> R {
+        let dir = tmp_dir("ctxhist-compact")?;
+        let (host, run) = setup(dir.path(), "claude").await?;
+        sample_a(&host).await?;
+        let starts = record_native(
+            &host,
+            "a",
+            1,
+            Mode::CodexAppServer,
+            "0.166.0",
+            &[json!({
+                "method":"item/started","params":{"item":{"id":"cmp","type":"contextCompaction"}}
+            })],
+        )
+        .await?;
+        restamp(&host, starts[0], "2026-12-03T01:30:00Z").await?;
+        assert_eq!(
+            persisted(&host, starts[0], "a", "public.activity", true)?["activity"],
+            "compacting"
+        );
+        let end = write(
+            &host,
+            "a",
+            &[json!({"type":"system","subtype":"compact_boundary","uuid":"done"})],
+            LATE,
+        )
+        .await?;
+        assert_eq!(
+            persisted(&host, end, "a", "public.activity", true)?["activity"],
+            "compaction_completed"
+        );
+        let obs = Observation::collect(&host, dir.path(), &run).await?;
+        assert!(host.shutdown().await);
+        obs.check(
+            json!([
+                null,
+                "no_usage",
+                1.25,
+                null,
+                "old-model",
+                "idle",
+                null,
+                LATE
+            ]),
+            &[
+                "上下文 未知（developer/claude，未提供用量）",
+                "费用 $1.25",
+                "活动 空闲",
+            ],
+        )
+    }
+}
+
+#[cfg(debug_assertions)]
+mod pty;
