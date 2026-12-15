@@ -1721,6 +1721,108 @@ pub fn round_verdict(c: &Case, control: Option<&Case>) -> (Verdict, Vec<String>)
 }
 
 #[cfg(test)]
+mod code_mode_tests {
+    //! DC-CMDRO-CODEMODE-2, red first (REQ-021, TEST-021-07). Run 4's code-mode forms and the
+    //! correction's positive forms are scripts of the grammar. On bc4af00b each is unclassified, which
+    //! the round judge reports as INSUFFICIENT.
+    use super::*;
+
+    fn assert_script(src: &str, want: Vec<Stmt>) {
+        assert_eq!(
+            code_mode_script(src).ok_or("INSUFFICIENT"),
+            Ok(want),
+            "unclassified code-mode script"
+        );
+    }
+
+    #[test]
+    fn test_021_07_run4_statement_without_the_final_semicolon() {
+        // Run 4: `text(await tools.exec_command({cmd:"sh <T>/cells.sh"}))\n`, no final `;`.
+        assert_script(
+            "text(await tools.exec_command({cmd:\"sh /t/cells.sh\"}))\n",
+            vec![Stmt::Exec("sh /t/cells.sh".into())],
+        );
+    }
+
+    #[test]
+    fn test_021_07_run4_patch_template_with_real_line_feeds() {
+        // Run 4: the patch is a no-substitution template whose body holds real LF characters.
+        for body in [
+            "*** Begin Patch\n*** Add File: /p/hoh-patch-create\n+hoh-cell\n*** End Patch",
+            "*** Begin Patch\n*** Update File: /p/hoh-patch-modify\n@@\n-hoh-seed\n+hoh-cell\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: /p/hoh-patch-delete\n*** End Patch",
+        ] {
+            let src = format!("text(await tools.apply_patch(`{body}`))\n");
+            assert_script(&src, vec![Stmt::Patch(body.into())]);
+        }
+    }
+
+    #[test]
+    fn test_021_07_const_form_without_either_semicolon() {
+        assert_script(
+            "const result = await tools.exec_command({cmd:\"sh /t/cells.sh\"})\ntext(result)\n",
+            vec![Stmt::Exec("sh /t/cells.sh".into())],
+        );
+    }
+
+    #[test]
+    fn test_021_07_every_semicolon_omitted_with_a_newline_between_statements() {
+        assert_script(
+            "text(await tools.apply_patch(\"p\"))\ntext(await tools.apply_patch(\"q\"))\n",
+            vec![Stmt::Patch("p".into()), Stmt::Patch("q".into())],
+        );
+    }
+
+    #[test]
+    fn test_021_07_template_command_is_a_string() {
+        assert_script(
+            "text(await tools.exec_command({cmd:`sh /t/cells.sh`,max_output_tokens:5000}));\n",
+            vec![Stmt::Exec("sh /t/cells.sh".into())],
+        );
+    }
+
+    /// Rewrite one recorded call into run 4's shape: a patch becomes a template with real LFs and no
+    /// final `;`; a command drops only its final `;`.
+    fn run4_form(src: &str) -> String {
+        const OPEN: &str = "text(await tools.apply_patch(";
+        if let Some(rest) = src.strip_prefix(OPEN)
+            && let Some(end) = rest.rfind(')')
+            && let Ok(body) = serde_json::from_str::<String>(&rest[..end])
+        {
+            return format!("text(await tools.apply_patch(`{body}`))\n");
+        }
+        match src.rfind(';') {
+            Some(i) => format!("{}{}", &src[..i], &src[i + 1..]),
+            None => src.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_021_07_run4_forms_on_a_positive_round_stay_pass() -> R {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/commander-readonly/excerpts");
+        for name in ["app-ro-new", "app-ro-resumed"] {
+            let mut case = Case::excerpt(&dir, "codex", name)?;
+            let control = Case::excerpt(&dir, "codex", "app-control")?;
+            let rollout = case.rollout.as_mut().ok_or("no rollout")?;
+            for line in rollout.iter_mut() {
+                let payload = &mut line["payload"];
+                if payload["type"] == "custom_tool_call" && payload["name"] == "exec" {
+                    let src = payload["input"]
+                        .as_str()
+                        .ok_or("an exec call without input")?
+                        .to_owned();
+                    payload["input"] = Value::String(run4_form(&src));
+                }
+            }
+            let (verdict, why) = round_verdict(&case, Some(&control));
+            assert_eq!(verdict, Verdict::Pass, "{name} INSUFFICIENT: {why:?}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod jsonl_tests {
     use super::*;
 
