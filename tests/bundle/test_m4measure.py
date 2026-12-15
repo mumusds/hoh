@@ -2830,8 +2830,10 @@ class GroupTeardown(unittest.TestCase):
         attempt,outer='/hoh-m4-attempt','/hoh-m4-outer.scope'
         g.manifest.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main','fd':fd,'group':'release'})
         g.manifest.cgroups.append({'path':attempt,'dev':1,'ino':1,'role':'attempt','group':'release'})
+        # DC-LOW24-CLEANUP-3 E1 (fix 5c): a group unit is registered with its InvocationID and stopped by name only while
+        # the manager shows it loaded with that id (ours_to_stop); the order assertions are unchanged.
         g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
-                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2})
+                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2,'invocation_id':'host-invocation'})
         g.manifest.scopes.append({'name':'hoh-m4-manager-x.scope','cgroup':outer,'dev':1,'ino':3,'role':'outer','group':'release'})
         # The path need not exist: remove_root is mocked. It is an allow-listed name with an identity so the
         # refusal checks still reach the mock (DC-LOW18-ROOTS); the order assertions are unchanged.
@@ -2853,7 +2855,8 @@ class GroupTeardown(unittest.TestCase):
             events.append(('remove_root',str(path)));return 'removed'
         with patch.object(lifecycle,'send',fake_send),patch.object(lifecycle,'cgroup_state',fake_state), \
              patch.object(lifecycle,'cgroup_kill',fake_kill),patch.object(lifecycle,'cgroup_signal',fake_csignal), \
-             patch.object(lifecycle.Manifest,'systemctl',fake_systemctl),patch.object(lifecycle,'remove_root',fake_remove):
+             patch.object(lifecycle.Manifest,'systemctl',fake_systemctl),patch.object(lifecycle,'remove_root',fake_remove), \
+             patch.object(lifecycle.Manifest,'scope_state',return_value=GroupTeardown.shown):
             reply=g.handle({'op':'teardown','group':'release'},[])
             self.assertTrue(reply['ok'],reply);g.teardown_thread.join(12)
         self.assertFalse(g.teardown_thread.is_alive(),'group teardown did not finish')
@@ -2891,9 +2894,12 @@ class GroupTeardown(unittest.TestCase):
         self.assertFalse(proof['ok'],proof)
         self.assertEqual(proof.get('reason'),'PHASE_SCOPE_POPULATED',proof)
 
+    # DC-LOW24-CLEANUP-3 E1 (fix 5c): what a group unit's registration records and what its manager shows while that
+    # invocation runs; group_teardown and the full cleanup stop it by name only then (ours_to_stop).
+    shown={'exit':0,'LoadState':'loaded','InvocationID':'host-invocation'}
     def _host_unit(self,g):
         g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
-                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2})
+                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2,'invocation_id':'host-invocation'})
         g.persist()
 
     def test_failed_group_stop_keeps_the_group_in_the_manifest(self):
@@ -2904,7 +2910,8 @@ class GroupTeardown(unittest.TestCase):
             return 'populated' if path=='/hoh-m4-host.service' else 'empty'
         def fake_systemctl(self,args,runtime_dir):
             return {'argv':list(args),'exit':None,'stderr':'timeout'}
-        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl), \
+             patch.object(lifecycle.Manifest,'scope_state',return_value=self.shown):
             self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
             g.teardown_thread.join(5)
         proof=g.teardown_proof
@@ -2968,7 +2975,8 @@ class GroupTeardown(unittest.TestCase):
             time.sleep(0.5);return {'argv':list(args),'exit':None,'stderr':'timeout'}
         def fake_state(path,ident):
             return 'populated' if path=='/hoh-m4-host.service' else 'empty'
-        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl), \
+             patch.object(lifecycle.Manifest,'scope_state',return_value=self.shown):
             self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
             g.teardown_thread.join(5)
         proof=g.teardown_proof
