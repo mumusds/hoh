@@ -222,8 +222,10 @@ pub fn evidence_identity_view(resolved: &ResolvedEvidence) -> String {
         "current"
     };
     let diagnostic = ascii_visible(&resolved.item.diagnostic);
+    // Keep the evidence id and state together so a 12-line record leaves its event row
+    // visible for mouse input in the 32x120 list, even with a wrapped artifact id.
     let mut view = format!(
-        "candidate {}\nevidence {}\nstate {state} ({diagnostic})\n",
+        "candidate {}\nevidence {}  state {state} ({diagnostic})\n",
         ascii_visible(&resolved.item.candidate_id),
         ascii_visible(&resolved.item.evidence_id),
     );
