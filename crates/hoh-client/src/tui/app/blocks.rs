@@ -13,7 +13,7 @@
 //! not the block is the selected one (LOW7-R-107); only a 404 whose reason is `collected` on the selected block makes
 //! it unrecoverable (AC-012-04: a notice, then the nearest predecessor of its Run).
 
-use crate::artifact::{BodySegment, get_range};
+use crate::artifact::{ArtifactSearchPage, BodySegment, get_range};
 use crate::block_action::{
     ActionLayer, Anchor, BlockAction, BlockDescriptor, BlockEffect, BlockKind,
     MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, MAX_PAGE_BYTES, MAX_SEARCH_MATCHES, Notice,
@@ -37,6 +37,10 @@ pub(super) const EXPANDED_LINES: usize = 12;
 
 /// What a block says while one copy of it is outstanding and another is asked for (MEM-5).
 const COPY_IN_PROGRESS: &str = "复制进行中";
+
+/// The matches one page of the host's search asks for (M4-T05 S5b-2 fix 1): half of those kept, so a page never pushes
+/// out the match the search moves to nor the one before it.
+const SEARCH_PAGE_MATCHES: u32 = (MAX_SEARCH_MATCHES / 2) as u32;
 
 /// The line a copy ends with when its block changed (a newer version) before its file was written (DC-T05S5A-COPY
 /// C2): a new `y` copies the version shown now.
@@ -73,6 +77,22 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
         Err(ReaderError {
             kind: ReaderErrorKind::Transport,
             detail: "no artifacts route to probe a length".to_owned(),
+        })
+    }
+    /// One page of the host's search of `segment` for `query` (`GET /v1/artifacts/{artifact_id}/search`, at most
+    /// `limit` matches, from `cursor` on): offsets within the segment, increasing. A source without that route answers
+    /// it as a transport failure.
+    fn search(
+        &self,
+        segment: &BodySegment,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ArtifactSearchPage, ReaderError> {
+        let _ = (segment, query, limit, cursor);
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "no artifact search route".to_owned(),
         })
     }
     /// Materialize at most one page of a non-resident prefix.
@@ -121,6 +141,16 @@ impl SegmentFetch for HostFetch {
         AtHost(self.0.host()).range(segment, start, end)
     }
 
+    fn search(
+        &self,
+        segment: &BodySegment,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ArtifactSearchPage, ReaderError> {
+        AtHost(self.0.host()).search(segment, query, limit, cursor)
+    }
+
     fn replay(
         &self,
         run_id: Option<&str>,
@@ -156,6 +186,17 @@ impl SegmentFetch for AtHost {
     }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
         get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
+            .map_err(|failure| failure.reader())
+    }
+
+    fn search(
+        &self,
+        segment: &BodySegment,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<ArtifactSearchPage, ReaderError> {
+        crate::artifact::search_page(&self.0, &segment.artifact_id, query, limit, cursor)
             .map_err(|failure| failure.reader())
     }
 
@@ -451,6 +492,16 @@ pub(crate) struct BodyReader {
     fresh: Vec<RequestId>,
 }
 
+/// The answer of a read that runs on a worker: one that panics answers as a transport failure (S5AMEM-R-104).
+fn guarded<T>(read: impl FnOnce() -> Result<T, ReaderError>) -> Result<T, ReaderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "the block job panicked".to_owned(),
+        })
+    })
+}
+
 /// What one page job reads: its page of a body, the references it spans and its cached slices.
 #[derive(Debug)]
 struct PageJob {
@@ -600,16 +651,7 @@ impl BodyReader {
         self.queue.submit(
             self.generation,
             Box::new(move || {
-                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    read_page(fetch.as_ref(), &job)
-                }))
-                .unwrap_or_else(|_| {
-                    Err(ReaderError {
-                        kind: ReaderErrorKind::Transport,
-                        detail: "the block job panicked".to_owned(),
-                    })
-                });
-                let _ = tx.send(answer);
+                let _ = tx.send(guarded(|| read_page(fetch.as_ref(), &job)));
             }),
         );
         self.pending.insert(id, rx);
@@ -1150,9 +1192,6 @@ pub(crate) struct Blocks {
     drawn: std::cell::Cell<Option<(u64, Drawn)>>,
     /// The window of the selected block follows the search's current match until a page step moves it.
     follow_match: bool,
-    /// A line said in place in one block's rows (MEM-6: a search refused), until another is said or another block is
-    /// selected.
-    told: Option<(String, String)>,
     /// The latest notice and the block it names (FIX1-Q-NOTICE: the clamped block, or the block selected after an
     /// unrecoverable one): drawn under that block's first row until another block is selected.
     notice: Option<(String, String)>,
@@ -1167,8 +1206,12 @@ pub(crate) struct Blocks {
     bases: BTreeMap<String, (u64, u64)>,
     /// Where the anchor goes once the window asked for is read.
     seeks: BTreeMap<String, Seek>,
-    /// The search over a body above the bound: its pages are read in the two slots, one at a time.
+    /// The search over a body above the bound: its requests go out in the two slots, one at a time.
     scan: Option<Scan>,
+    /// The search request that is out. A search replaced meanwhile leaves it here: it holds its slot until it answers.
+    asked: Option<Asked>,
+    /// The searches over bodies above the bound started so far: each one's number.
+    searches: u64,
 }
 
 /// An anchor move into a window of a body above the bound: to the body byte `at`, then as `back` says.
@@ -1199,35 +1242,197 @@ enum Goal {
     Last,
 }
 
-/// The search over a body above the bound (M4-T05 S5b-2): the body is read page by page in offset order with the
-/// query's length less one byte carried across page and segment edges, so a match across any edge is found once. At
-/// most [`MAX_SEARCH_MATCHES`] matches are kept (the lowest leave first); `n`/`N` move to the next/previous match,
-/// reading on, or from the start again, as needed, and wrap at the ends.
+/// The search over a body above the bound (M4-T05 S5b-2, plan section 2.3): the body's stretches in offset order, a
+/// sealed segment searched by the host's route ([`SegmentFetch::search`]), a run of inline pieces read page by page
+/// with the query's length less one byte carried between its pages, and between two stretches that many bytes of the
+/// tail and the head read once. Each match is found in exactly one of them, in increasing order. At most
+/// [`MAX_SEARCH_MATCHES`] matches are kept (the lowest leave first); `n`/`N` move to the next/previous match, searching
+/// on, or from the start again, as needed, and wrap at the ends.
 #[derive(Debug)]
 struct Scan {
+    /// Its number ([`Blocks::searches`]): an answer asked by another search is dropped.
+    number: u64,
     block_id: String,
     seq: u64,
     query: String,
     known: BTreeSet<u64>,
-    /// The bytes `from..to` were read in one run; every match in them at or above `from` is in `known`.
+    /// Every match that starts in `from..to` is in `known`.
     from: u64,
     to: u64,
+    /// The bytes from `to` on that the last page of an inline run already gave (less than the query's length).
     carry: Vec<u8>,
+    /// The host's cursor in the segment that starts at this byte, while its search goes on.
+    cursor: Option<(u64, String)>,
     current: Option<u64>,
     goal: Goal,
-    /// A page is asked (in flight or waiting for a slot).
+    /// A request is wanted: it waits for a slot or is out.
     asked: bool,
     failed: Option<String>,
 }
 
+/// What a search over a body above the bound asks next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// Nothing: every match is known from `from` on.
+    End,
+    /// The body's bytes `offset..offset + len`, searched here behind the carried ones: every match that starts before
+    /// `upto` is known then, and the bytes from there on are carried into the next page with `carry`.
+    Page {
+        offset: u64,
+        len: u64,
+        upto: u64,
+        carry: bool,
+    },
+    /// The next page of the host's search of `segment`, whose own matches all start before `edge`.
+    Host { segment: BodySegment, edge: u64 },
+}
+
+/// The search request that is out: whose it is, what it asks, and the host's answer to come (a page's comes from the
+/// list, [`BlockList::take_scanned`]).
+#[derive(Debug)]
+struct Asked {
+    number: u64,
+    step: Step,
+    host: Option<Receiver<Result<ArtifactSearchPage, ReaderError>>>,
+}
+
 impl Scan {
-    /// Reads the body from its start again toward `goal` (the matches before the kept ones were dropped).
+    /// Searches the body from its start again toward `goal` (the matches before the kept ones were dropped).
     fn restart(&mut self, goal: Goal) {
         self.known.clear();
         self.from = 0;
         self.to = 0;
         self.carry.clear();
+        self.cursor = None;
         self.goal = goal;
+    }
+
+    /// What is asked next of the body `pieces` (its references by offset) of `len` bytes.
+    fn step(&self, pieces: &BTreeMap<u64, Piece>, len: u64) -> Result<Step, String> {
+        if self.to >= len {
+            return Ok(Step::End);
+        }
+        let gap = || format!("the body's pieces do not continue at offset {}", self.to);
+        let end_of = |piece: &Piece| piece.offset().saturating_add(piece.len());
+        let (_, first) = pieces
+            .range(..=self.to)
+            .next_back()
+            .filter(|(_, piece)| end_of(piece) > self.to)
+            .ok_or_else(gap)?;
+        let overlap = (self.query.len() as u64).saturating_sub(1);
+        // The stretch `to` is in: one segment, or the inline pieces that follow each other from there.
+        let (start, mut end) = (first.offset(), end_of(first));
+        if !matches!(first, Piece::Segment(_)) {
+            for (offset, piece) in pieces.range(start + 1..) {
+                if *offset != end || matches!(piece, Piece::Segment(_)) {
+                    break;
+                }
+                end = end_of(piece);
+            }
+        }
+        // A match that starts from here on goes over the stretch's end.
+        let edge = end.saturating_sub(overlap).max(start);
+        if self.to >= edge {
+            if end >= len {
+                return Ok(Step::End);
+            }
+            return Ok(Step::Page {
+                offset: self.to,
+                len: end.saturating_add(overlap).min(len) - self.to,
+                upto: end,
+                carry: false,
+            });
+        }
+        if let Piece::Segment(segment) = first {
+            return Ok(Step::Host {
+                segment: segment.clone(),
+                edge,
+            });
+        }
+        let offset = self.to + self.carry.len() as u64;
+        let read = end.min(offset + MAX_PAGE_BYTES as u64);
+        Ok(Step::Page {
+            offset,
+            len: read - offset,
+            upto: read - overlap.min(read - self.to),
+            carry: read < end,
+        })
+    }
+
+    /// Keeps one more match, higher than every one kept; the lowest leaves above the bound.
+    fn keep(&mut self, at: u64) {
+        self.known.insert(at);
+        while self.known.len() > MAX_SEARCH_MATCHES {
+            if let Some(lowest) = self.known.pop_first() {
+                self.from = lowest + 1;
+            }
+        }
+    }
+
+    /// Whether one more match would push out what the search needs next: the goal is met, as many matches as are kept
+    /// are known, and no more than half of them come before the one it is met by.
+    fn full(&self) -> bool {
+        if self.known.len() < MAX_SEARCH_MATCHES {
+            return false;
+        }
+        let met = match self.goal {
+            Goal::First => self.known.first().copied().filter(|_| self.from == 0),
+            Goal::After(at) => self.known.range(at + 1..).next().copied(),
+            Goal::Before(at) => self.known.get(&at).copied(),
+            Goal::Idle | Goal::Last => None,
+        };
+        met.is_some_and(|met| self.known.range(..met).count() <= MAX_SEARCH_MATCHES / 2)
+    }
+
+    /// A page answered: its matches, with the carried bytes before it, are kept. One it has no room for yet
+    /// ([`Scan::full`]) is where the search goes on from later.
+    fn take_page(&mut self, bytes: &[u8], upto: u64, carry: bool) {
+        let mut hay = std::mem::take(&mut self.carry);
+        hay.extend_from_slice(bytes);
+        let origin = self.to;
+        let query = self.query.clone();
+        let mut i = 0;
+        while let Some(p) = hay
+            .get(i..)
+            .and_then(|rest| memchr::memmem::find(rest, query.as_bytes()))
+        {
+            let at = origin + (i + p) as u64;
+            if self.full() {
+                self.to = at;
+                return;
+            }
+            self.keep(at);
+            i += p + 1;
+        }
+        self.to = upto;
+        if carry {
+            self.carry = hay.split_off((upto - origin) as usize);
+        }
+    }
+
+    /// The host answered one page of its search of the segment at `start`: its matches are kept at their place in the
+    /// body, and the search goes on with its cursor, or past the segment's last possible match (`edge`).
+    fn take_host(&mut self, start: u64, edge: u64, page: ArtifactSearchPage) -> Result<(), String> {
+        for found in &page.items {
+            let at = start.saturating_add(found.byte_offset);
+            if found.length != self.query.len() as u64 || at < self.to || at >= edge {
+                return Err(format!("search match at {at} is not one of its segment"));
+            }
+            self.keep(at);
+            self.to = at + 1;
+        }
+        let next = page
+            .next_cursor
+            .filter(|_| self.to < edge)
+            .map(|cursor| (start, cursor));
+        if next.is_some() && next == self.cursor {
+            return Err("search cursor did not advance".to_owned());
+        }
+        if next.is_none() {
+            self.to = edge;
+        }
+        self.cursor = next;
+        Ok(())
     }
 }
 
@@ -1238,7 +1443,7 @@ enum Wait {
     Load(String),
     Copy(String),
     Page(RequestId),
-    /// The next page of the search over a body above the bound.
+    /// The next request of the search over a body above the bound.
     Scan,
 }
 
@@ -1424,13 +1629,14 @@ impl Blocks {
             settled,
             drawn: std::cell::Cell::new(None),
             follow_match: false,
-            told: None,
             notice: None,
             reveal: None,
             unplaced: None,
             bases: BTreeMap::new(),
             seeks: BTreeMap::new(),
             scan: None,
+            asked: None,
+            searches: 0,
         }
     }
 
@@ -1539,9 +1745,6 @@ impl Blocks {
                 .is_some_and(|(pending, _)| *pending == id)
             {
                 self.pending_search = None;
-            }
-            if self.told.as_ref().is_some_and(|(told, _)| *told == id) {
-                self.told = None;
             }
             if self.notice.as_ref().is_some_and(|(named, _)| *named == id) {
                 self.notice = None;
@@ -2563,10 +2766,14 @@ impl Blocks {
         self.knows(&block_id).then_some(block_id)
     }
 
-    /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes) and copies out.
-    /// Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
+    /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes), copies and the
+    /// host's search out. Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
     fn in_flight_now(&self) -> usize {
-        self.list.reader().running() + self.resolving.len() + self.copy_jobs.len()
+        let searching = self.asked.as_ref().is_some_and(|a| a.host.is_some());
+        self.list.reader().running()
+            + self.resolving.len()
+            + self.copy_jobs.len()
+            + usize::from(searching)
     }
 
     /// The one wait list, served from its head (S5AMEM-R-105): each entry starts when it can (a free slot, room in the
@@ -2591,9 +2798,6 @@ impl Blocks {
     pub(crate) fn select(&mut self, block_id: &str) {
         if self.knows(block_id) {
             self.resolution_budget.remove(block_id);
-            if self.told.as_ref().is_some_and(|(told, _)| told != block_id) {
-                self.told = None;
-            }
             if self
                 .notice
                 .as_ref()
@@ -2901,7 +3105,7 @@ impl Blocks {
     }
 
     /// The full-text search of the selected block: run now when its body is loaded, else once it is. A body above the
-    /// cache bound is not searchable in S5a: the block says so in place, and nothing waits for it (MEM-6, Q7).
+    /// cache bound is searched without being loaded (M4-T05 S5b-2): the search runs to a result, in place (MEM-6).
     pub(crate) fn search_for(&mut self, query: &str) {
         self.layout_revision += 1;
         let Some(id) = self.anchored() else {
@@ -2911,11 +3115,12 @@ impl Blocks {
             return;
         }
         if self.big(&id) {
-            // M4-T05 S5b-2: the whole body is searched page by page, never loaded whole.
             self.pending_search = None;
             self.follow_match = false;
             let seq = self.facts.get(&id).map_or(0, |f| f.seq);
+            self.searches += 1;
             self.scan = Some(Scan {
+                number: self.searches,
                 block_id: id,
                 seq,
                 query: query.to_owned(),
@@ -2923,6 +3128,7 @@ impl Blocks {
                 from: 0,
                 to: 0,
                 carry: Vec::new(),
+                cursor: None,
                 current: None,
                 goal: Goal::First,
                 asked: false,
@@ -2959,6 +3165,7 @@ impl Blocks {
                 } else {
                     Goal::Before(current)
                 };
+                scan.failed = None;
                 self.advance_scan();
             }
             return;
@@ -2978,16 +3185,11 @@ impl Blocks {
         }
     }
 
-    /// Moves the search over a body above the bound toward its goal: from what is known, else by asking its next page.
+    /// Moves the search over a body above the bound toward its goal: from what is known, else by its next request.
     /// A match found is shown: in the window held when it is there, else in the window read around it.
     fn advance_scan(&mut self) {
         self.layout_revision += 1;
-        let Some(len) = self
-            .scan
-            .as_ref()
-            .and_then(|s| self.facts.get(&s.block_id).filter(|f| f.seq == s.seq))
-            .map(Fact::body_len)
-        else {
+        let Some(step) = self.scan_step() else {
             self.scan = None;
             return;
         };
@@ -2995,7 +3197,14 @@ impl Blocks {
             return;
         };
         let q = scan.query.len() as u64;
-        let ended = scan.to >= len;
+        let ended = match step {
+            Ok(step) => step == Step::End,
+            Err(why) => {
+                scan.failed = Some(why);
+                scan.goal = Goal::Idle;
+                return;
+            }
+        };
         // Some(Some(at)): the match to show; Some(None): no match at all; None: read on.
         let found: Option<Option<u64>> = match scan.goal {
             Goal::Idle => return,
@@ -3022,7 +3231,7 @@ impl Blocks {
             },
             Goal::Before(at) => {
                 let previous = scan.known.range(..at).next_back().copied();
-                if scan.to < at + q {
+                if scan.to <= at {
                     None
                 } else if previous.is_some() {
                     Some(previous)
@@ -3046,7 +3255,9 @@ impl Blocks {
             }
             None if !scan.asked => {
                 scan.asked = true;
-                self.waiting.push(Wait::Scan);
+                if !self.waiting.contains(&Wait::Scan) {
+                    self.waiting.push(Wait::Scan);
+                }
             }
             None => {}
         }
@@ -3072,83 +3283,152 @@ impl Blocks {
         self.serve();
     }
 
-    /// The search's next page leaves the wait list for a slot; false while both are taken.
+    /// What the search asks next of its block's body at its version; None when there is no search or that version is
+    /// gone.
+    fn scan_step(&self) -> Option<Result<Step, String>> {
+        let scan = self.scan.as_ref()?;
+        let fact = self
+            .facts
+            .get(&scan.block_id)
+            .filter(|f| f.seq == scan.seq)?;
+        Some(scan.step(&fact.pieces, fact.body_len()))
+    }
+
+    /// The search's next request leaves the wait list for a slot; false while both are taken or its last one is out.
     fn start_scan(&mut self) -> bool {
-        let Some((id, seq, to)) = self
+        if !self
             .scan
             .as_ref()
-            .filter(|s| s.asked && s.goal != Goal::Idle)
-            .map(|s| (s.block_id.clone(), s.seq, s.to))
-        else {
+            .is_some_and(|s| s.asked && s.goal != Goal::Idle)
+        {
             return true;
-        };
-        let Some(fact) = self.facts.get(&id).filter(|f| f.seq == seq) else {
-            self.scan = None;
-            return true;
-        };
-        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES
+        }
+        if self.asked.is_some()
+            || self.in_flight_now() >= MAX_IN_FLIGHT_PAGES
             || self.list.in_flight().len() >= MAX_IN_FLIGHT_PAGES
         {
             return false;
         }
-        let len = fact
-            .body_len()
-            .saturating_sub(to)
-            .min(MAX_PAGE_BYTES as u64);
-        let pieces = fact.pieces.values().cloned().collect();
-        self.list.reader_mut().bind(&id, seq, pieces);
-        let started = self
-            .list
-            .request_scan(&id, seq, to as usize, len as usize)
-            .is_ok();
-        self.after_list();
-        started
-    }
-
-    /// One search page answered: its matches (with the carried bytes before it) are kept, then the search moves on.
-    fn scanned(&mut self, page: crate::block_cache::Scanned) {
-        let Some(scan) = self
-            .scan
-            .as_mut()
-            .filter(|s| s.block_id == page.block_id && s.seq == page.seq)
-        else {
-            return;
+        let (Some(Ok(step)), Some(scan)) = (self.scan_step(), self.scan.as_ref()) else {
+            // Its version is gone since it was asked.
+            self.scan = None;
+            return true;
         };
-        scan.asked = false;
-        if page.offset as u64 != scan.to {
-            // A page of a search restarted since: the next one is asked again.
-            self.advance_scan();
-            return;
-        }
-        let bytes = match page.bytes {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                scan.failed = Some(crate::tui::fold::visible(&error.detail));
-                scan.goal = Goal::Idle;
-                return;
-            }
-        };
-        let q = scan.query.as_bytes().to_vec();
-        let mut hay = std::mem::take(&mut scan.carry);
-        let origin = scan.to - hay.len() as u64;
-        hay.extend_from_slice(&bytes);
-        let mut i = 0;
-        while let Some(p) = hay.get(i..).and_then(|h| h.iter().position(|b| *b == q[0])) {
-            let at = i + p;
-            if hay[at..].starts_with(&q) {
-                scan.known.insert(origin + at as u64);
-                while scan.known.len() > MAX_SEARCH_MATCHES {
-                    if let Some(lowest) = scan.known.pop_first() {
-                        scan.from = lowest + 1;
+        let (number, id, seq) = (scan.number, scan.block_id.clone(), scan.seq);
+        let host = match &step {
+            Step::Page { offset, len, .. } => {
+                let (offset, len) = (*offset as usize, *len as usize);
+                let pieces = self
+                    .facts
+                    .get(&id)
+                    .map(|f| f.pieces.values().cloned().collect())
+                    .unwrap_or_default();
+                self.list.reader_mut().bind(&id, seq, pieces);
+                let request = self.list.request_scan(&id, seq, offset, len);
+                self.after_list();
+                match request {
+                    Ok(_) => None,
+                    Err(Refusal::InFlightLimit) => return false,
+                    Err(_) => {
+                        self.scan = None;
+                        return true;
                     }
                 }
             }
-            i = at + 1;
+            Step::Host { segment, .. } => {
+                let cursor = scan
+                    .cursor
+                    .clone()
+                    .filter(|(start, _)| *start == segment.first_offset)
+                    .map(|(_, cursor)| cursor);
+                Some(self.search_host(segment.clone(), scan.query.clone(), cursor))
+            }
+            // Nothing is asked once everything is read ([`Blocks::advance_scan`]).
+            Step::End => return true,
+        };
+        self.asked = Some(Asked { number, step, host });
+        true
+    }
+
+    /// One page of the host's search of `segment`, as one job of the blocks' queue (a source that answers at once
+    /// answers here): its answer is taken by [`Blocks::poll`].
+    fn search_host(
+        &self,
+        segment: BodySegment,
+        query: String,
+        cursor: Option<String>,
+    ) -> Receiver<Result<ArtifactSearchPage, ReaderError>> {
+        let fetch = self.list.reader().fetch.clone();
+        let immediate = fetch.immediate();
+        let (tx, rx) = mpsc::channel();
+        let ask = move || {
+            let _ = tx.send(guarded(|| {
+                fetch.search(&segment, &query, SEARCH_PAGE_MATCHES, cursor.as_deref())
+            }));
+        };
+        if immediate {
+            ask();
+        } else {
+            self.queue.submit(self.generation, Box::new(ask));
         }
-        let keep = hay.len().min(q.len().saturating_sub(1));
-        scan.carry = hay[hay.len() - keep..].to_vec();
-        scan.to += bytes.len() as u64;
+        rx
+    }
+
+    /// The answer of the host's search that is out, once it came.
+    fn take_searched(&self) -> Option<Result<ArtifactSearchPage, ReaderError>> {
+        match self.asked.as_ref()?.host.as_ref()?.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(ReaderError {
+                kind: ReaderErrorKind::Transport,
+                detail: "the search ended without an answer".to_owned(),
+            })),
+        }
+    }
+
+    /// The search request that was out answered (`take` gives its answer to the search): the search moves on, or says
+    /// why it cannot. The answer to a search replaced meanwhile is dropped.
+    fn answered(&mut self, take: impl FnOnce(&mut Scan, Step) -> Result<(), String>) {
+        let Some(asked) = self.asked.take() else {
+            return;
+        };
+        let Some(scan) = self.scan.as_mut().filter(|s| s.number == asked.number) else {
+            return;
+        };
+        scan.asked = false;
+        if let Err(why) = take(scan, asked.step) {
+            scan.failed = Some(crate::tui::fold::visible(&why));
+            scan.goal = Goal::Idle;
+            return;
+        }
         self.advance_scan();
+    }
+
+    /// One page of the body answered (an inline run's, or the bytes around the edge of two stretches).
+    fn scanned(&mut self, page: crate::block_cache::Scanned) {
+        self.answered(|scan, step| {
+            let bytes = page.bytes.map_err(|error| error.detail)?;
+            match step {
+                Step::Page {
+                    len, upto, carry, ..
+                } if bytes.len() as u64 == len => {
+                    scan.take_page(&bytes, upto, carry);
+                    Ok(())
+                }
+                _ => Err(format!("a search page of {} bytes", bytes.len())),
+            }
+        });
+    }
+
+    /// One page of the host's search answered.
+    fn searched(&mut self, answer: Result<ArtifactSearchPage, ReaderError>) {
+        self.answered(|scan, step| {
+            let page = answer.map_err(|error| error.detail)?;
+            match step {
+                Step::Host { segment, edge } => scan.take_host(segment.first_offset, edge, page),
+                Step::End | Step::Page { .. } => Err("a search answer not asked for".to_owned()),
+            }
+        });
     }
 
     /// PageUp/PageDown inside the selected expanded or fullscreen block, by the window the last frame drew (rule 4):
@@ -3446,9 +3726,13 @@ impl Blocks {
         let events = self.list.poll();
         let scanned = self.list.take_scanned();
         self.after_list();
-        let changed = !events.is_empty() || !scanned.is_empty();
+        let searched = self.take_searched();
+        let changed = !events.is_empty() || !scanned.is_empty() || searched.is_some();
         for page in scanned {
             self.scanned(page);
+        }
+        if let Some(answer) = searched {
+            self.searched(answer);
         }
         if changed {
             self.layout_revision += 1;
@@ -3667,7 +3951,6 @@ impl Blocks {
         let error = self.error(block_id);
         let mut rows = Vec::new();
         if !self.is_expanded(block_id) {
-            rows.extend(self.told_line(block_id));
             if let Some(error) = &error {
                 let view = crate::block_ui::block_error_view(block_id, None, error);
                 let label = view
@@ -3695,14 +3978,6 @@ impl Blocks {
         rows
     }
 
-    /// The line said in place in `block_id`'s rows, if any (MEM-6).
-    fn told_line(&self, block_id: &str) -> Option<String> {
-        self.told
-            .as_ref()
-            .filter(|(told, _)| told == block_id)
-            .map(|(_, line)| format!("  {line}"))
-    }
-
     fn content(
         &self,
         block_id: &str,
@@ -3712,8 +3987,7 @@ impl Blocks {
         icons: IconSet,
     ) -> Vec<String> {
         let dot = Icon::Dot.glyph(icons);
-        let mut rows: Vec<String> = self.told_line(block_id).into_iter().collect();
-        rows.extend(fact.identity.iter().map(|l| format!("  {l}")));
+        let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
         if self.big(block_id) {
             // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger.
             let window = self

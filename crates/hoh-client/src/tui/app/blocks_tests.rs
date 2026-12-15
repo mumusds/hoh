@@ -82,6 +82,36 @@ impl SegmentFetch for Fake {
     }
 }
 
+/// What the host's search route answers for an object of `bytes` (CR-028 D7, `host/artifact_search.rs`): at most
+/// `limit` literal matches from the cursor on, overlapping ones too, and the cursor of the next page while one more
+/// match could follow (here the byte it starts from).
+fn search_object(
+    bytes: &[u8],
+    query: &str,
+    limit: u32,
+    cursor: Option<&str>,
+) -> crate::artifact::ArtifactSearchPage {
+    let from: usize = cursor.map_or(0, |c| c.parse().expect("the cursor given"));
+    let items: Vec<crate::artifact::ArtifactMatch> = (from..bytes.len())
+        .filter(|at| {
+            bytes[*at] == query.as_bytes()[0] && bytes[*at..].starts_with(query.as_bytes())
+        })
+        .take(limit as usize)
+        .map(|at| crate::artifact::ArtifactMatch {
+            byte_offset: at as u64,
+            length: query.len() as u64,
+            context: query.to_owned(),
+        })
+        .collect();
+    let next_cursor = items
+        .last()
+        .filter(|_| items.len() == limit as usize)
+        .map(|last| last.byte_offset as usize + 1)
+        .filter(|next| next + query.len() <= bytes.len())
+        .map(|next| next.to_string());
+    crate::artifact::ArtifactSearchPage { items, next_cursor }
+}
+
 fn failure(kind: ReaderErrorKind, detail: &str) -> ReaderError {
     ReaderError {
         kind,
