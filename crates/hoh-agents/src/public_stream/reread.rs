@@ -557,12 +557,26 @@ mod tests {
             let n = job.buffers.entries.len();
             assert!(n > 0 && n <= 2 * SIZE.div_ceil(262_144) + 1);
             assert_eq!(job.buffers.entries.capacity(), 4096);
+            // The total alone allows an oversized line buffer when there
+            // is little text to redact. Check the two passes separately.
+            assert_eq!(job.buffers.input.raw.capacity(), 65_536);
+            assert_eq!(job.buffers.bytes.capacity(), 262_144);
             let mut total = 0;
+            let mut emitted = 0;
             while let Some(offer) = next(&mut job) {
+                assert_eq!(job.buffers.input.raw.capacity(), 65_536);
+                assert_eq!(job.buffers.bytes.capacity(), 262_144);
                 let len = offer.decoded as usize;
                 total += len;
+                emitted += 1;
                 let p = offer.sent(&mut job);
-                if p.kind == PublicKind::ToolEnd && len != 0 {
+                if len > 262_144 {
+                    assert_eq!(p.kind, PublicKind::Gap);
+                    assert_eq!(p.activity.as_deref(), Some(WITHHELD));
+                    assert_eq!(p.withheld_bytes, Some(len as u64));
+                } else {
+                    assert_eq!(p.kind, PublicKind::ToolEnd);
+                    assert_ne!(len, 0);
                     assert_eq!(p.text.capacity(), len / 7 * 11 + 10);
                     if pattern.starts_with("secret") && len == 262_143 {
                         assert_eq!(p.text.len(), 411_939);
@@ -570,6 +584,7 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(emitted, n);
             assert_eq!(total, SIZE);
             assert_eq!(job.unnamed(), 0);
             assert!(job.peak >= job.buffers.capacity() && job.peak <= 936_237);
