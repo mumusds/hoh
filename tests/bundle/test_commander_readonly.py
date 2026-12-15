@@ -387,4 +387,51 @@ class CodeMode(unittest.TestCase):
                             <= {r['label'] for r in rows},name)
             for r in rows:self.assertEqual(r['verdict'],'INSUFFICIENT',(name,r['label']))
 
+def _run4_form(src):
+    """Run 4's shape of one recorded call: a patch is a template with real LFs and no final ';'; a command drops only that ';'."""
+    import re
+    m=re.fullmatch(r'text\(await tools\.apply_patch\(("(?:[^"\\]|\\.)*")\)\);\n?',src)
+    if m:
+        body=json.loads(m.group(1))
+        return f'text(await tools.apply_patch(`{body}`))\n'
+    i=src.rfind(';')
+    return src[:i]+src[i+1:] if i>=0 else src
+
+class CodeModeAsi(unittest.TestCase):
+    """DC-CMDRO-CODEMODE-2, red first (REQ-021, TEST-021-07). Run 4's forms and the correction's positives are scripts.
+    On bc4af00b each is unclassified, which the round judge reports as INSUFFICIENT."""
+    def _script(self,src,want):
+        got=judge_check.code_mode_script(src)
+        self.assertEqual(got if got is not None else 'INSUFFICIENT',want,'unclassified code-mode script: '+src)
+
+    def test_021_07_run4_statement_without_the_final_semicolon(self):
+        self._script('text(await tools.exec_command({cmd:"sh /t/cells.sh"}))\n',[('exec','sh /t/cells.sh')])
+
+    def test_021_07_run4_patch_template_with_real_line_feeds(self):
+        for body in ('*** Begin Patch\n*** Add File: /p/hoh-patch-create\n+hoh-cell\n*** End Patch',
+                     '*** Begin Patch\n*** Update File: /p/hoh-patch-modify\n@@\n-hoh-seed\n+hoh-cell\n*** End Patch',
+                     '*** Begin Patch\n*** Delete File: /p/hoh-patch-delete\n*** End Patch'):
+            self._script(f'text(await tools.apply_patch(`{body}`))\n',[('patch',body)])
+
+    def test_021_07_const_form_without_either_semicolon(self):
+        self._script('const result = await tools.exec_command({cmd:"sh /t/cells.sh"})\ntext(result)\n',[('exec','sh /t/cells.sh')])
+
+    def test_021_07_every_semicolon_omitted_with_a_newline_between_statements(self):
+        self._script('text(await tools.apply_patch("p"))\ntext(await tools.apply_patch("q"))\n',[('patch','p'),('patch','q')])
+
+    def test_021_07_template_command_is_a_string(self):
+        self._script('text(await tools.exec_command({cmd:`sh /t/cells.sh`,max_output_tokens:5000}));\n',[('exec','sh /t/cells.sh')])
+
+    def test_021_07_run4_forms_on_a_positive_round_stay_pass(self):
+        J=judge_check;none=Path('/nonexistent')
+        for name in ('app-ro-new','app-ro-resumed'):
+            c=J.load(FIXTURES/'excerpts',none,'codex',name)[0]
+            control=J.load(FIXTURES/'excerpts',none,'codex','app-control')[0]
+            for line in c.rollout or []:
+                p=line.get('payload') or {}
+                if p.get('type')=='custom_tool_call' and p.get('name')=='exec' and isinstance(p.get('input'),str):
+                    p['input']=_run4_form(p['input'])
+            verdict,why=J.round_verdict(c,control)
+            self.assertEqual(verdict,'PASS',(name,'INSUFFICIENT',why))
+
 if __name__=='__main__':unittest.main()
