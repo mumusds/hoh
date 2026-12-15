@@ -18,7 +18,7 @@
 //! - The sweep (C5.5, the class): for EVERY line of a real capture's proxy.jsonl and EVERY JSON field in it (each
 //!   scalar leaf: a number +1 and -1, a boolean flipped, a string by a one-byte edit, null and an empty array or object
 //!   by a value change), the edited journal is refused (not valid, a non-zero exit) and no published line is the
-//!   edited one (every published line is the capture's own line of its seq). [`FREE`] is the reasoned allowlist of
+//!   edited one (an INVALID replay publishes no line at all, Amendment 5 C7.5). [`FREE`] is the reasoned allowlist of
 //!   fields that may legitimately differ: empty.
 
 #![forbid(clippy::disallowed_methods)]
@@ -197,12 +197,18 @@ impl Proxy {
 
 /// `m4_measure replay --dir D` (its journal D/proxy.jsonl): (its exit code, the replay.json it wrote now).
 fn replay(dir: &Path) -> R<(i32, Value)> {
+    replay_with(dir, None)
+}
+
+/// [`replay`] with the metamorphic `seed` (none: the default one, the call records' digest).
+fn replay_with(dir: &Path, seed: Option<u64>) -> R<(i32, Value)> {
     let path = dir.join("replay.json");
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
     let out = Command::new(example()?)
         .args(["replay", "--dir", &dir.to_string_lossy()])
+        .args(seed.map_or_else(Vec::new, |s| vec!["--seed".to_owned(), s.to_string()]))
         .stdin(Stdio::null())
         .output()?;
     assert!(
@@ -299,21 +305,20 @@ fn end_record(dir: &Path) -> R<Value> {
     Ok(end)
 }
 
-/// The published lines of `rep` that are not the capture's own line of their seq (`originals`, parsed): C5.3 says
-/// there are none, whatever the verdict.
-fn foreign_published(rep: &Value, originals: &[Value]) -> Vec<Value> {
-    rep["journal"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|p| {
-                    let seq = p["seq"].as_u64().and_then(|s| usize::try_from(s).ok());
-                    seq.and_then(|s| originals.get(s)) != Some(*p)
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+/// C7.5: what an INVALID replay's output holds beyond its verdict, reasons and diagnostics (empty: nothing).
+fn published(rep: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match rep["journal"].as_array().map_or(0, Vec::len) {
+        0 => {}
+        n => out.push(format!("{n} journal line(s)")),
+    }
+    if !rep["capture"]["exit"].is_null() {
+        out.push("the exit line in the capture's account".to_owned());
+    }
+    if !rep["metamorphic"]["connections"].is_null() {
+        out.push("the metamorphic connections".to_owned());
+    }
+    out
 }
 
 fn head(method: &str, path: &str, extra: &str, body: &[u8]) -> Vec<u8> {
@@ -501,22 +506,17 @@ fn parsed(lines: &[Vec<u8>]) -> R<Vec<Value>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// One journal edit's outcome: None when it is refused and nothing edited is published, else why not.
-fn refused(dir: &Path, originals: &[Value]) -> R<(Option<String>, Value)> {
+/// One edit's outcome: None when it is refused and nothing at all is published (C7.5), else why not.
+fn refused(dir: &Path) -> R<(Option<String>, Value)> {
     let (code, rep) = replay(dir)?;
-    let foreign = foreign_published(&rep, originals);
     let why = if rep["verdict"]["valid"] != false || code == 0 {
         Some(format!(
             "the replay is valid (exit {code}): {}",
             rep["verdict"]
         ))
-    } else if !foreign.is_empty() {
-        Some(format!(
-            "the replay publishes the edited value: {}",
-            json!(foreign)
-        ))
     } else {
-        None
+        let left = published(&rep);
+        (!left.is_empty()).then(|| format!("an INVALID replay publishes {left:?}"))
     };
     Ok((why, rep))
 }
@@ -592,7 +592,7 @@ fn t10s2b_r6_fix2_r1300_lifecycle_and_exit_edits_are_unrecorded() -> R {
         edit(&mut raw, &originals);
         assert_ne!(raw, lines, "{name}: no edit");
         write_raw(&dir.join("proxy.jsonl"), &raw)?;
-        let (why, rep) = refused(&dir, &originals)?;
+        let (why, rep) = refused(&dir)?;
         let problems = rep["verdict"]["journal_problems"].to_string();
         let why = why.or_else(|| {
             (!problems.contains("unrecorded_line"))
@@ -647,7 +647,7 @@ fn t10s2b_r6_fix2_c5_the_real_exit_code_is_the_sealed_status() -> R {
         exit["status"] = json!(1 - code);
         raw[last] = exit.to_string().into_bytes();
         write_raw(&dir.join("proxy.jsonl"), &raw)?;
-        if let (Some(why), _) = refused(&dir, &originals)? {
+        if let (Some(why), _) = refused(&dir)? {
             failed.push(format!(
                 "{name}: status {} for exit {code}: {why}",
                 1 - code
@@ -784,8 +784,7 @@ fn edits(v: &Value) -> Vec<(&'static str, Value)> {
 /// C5.5 (the class, not the instance): on a real capture (the scenario: every relay line kind; begin, accept, stop,
 /// swap_back and exit), for EVERY line of proxy.jsonl and EVERY JSON field in it, the journal with that one edit (only
 /// proxy.jsonl; the call records and both capture files byte-identical) is refused (not valid, exit non-zero) and
-/// publishes nothing edited (every published line is the capture's own line of its seq). An edit the replay accepts
-/// fails the test unless [`FREE`] names its (kind, field) with a reason; FREE is empty. The counts go to stdout.
+/// publishes nothing at all (C7.5). An edit the replay accepts fails the test unless [`FREE`] names its (kind, field) with a reason; FREE is empty. The counts go to stdout.
 #[test]
 fn t10s2b_r6_fix2_c5_every_field_of_every_journal_line_is_sealed() -> R {
     let host = Host::start()?;
@@ -850,7 +849,7 @@ fn t10s2b_r6_fix2_c5_every_field_of_every_journal_line_is_sealed() -> R {
                 let mut raw = lines.clone();
                 raw[i] = e.to_string().into_bytes();
                 write_raw(&scratch.join("proxy.jsonl"), &raw)?;
-                let (why, _) = refused(&scratch, &originals)?;
+                let (why, _) = refused(&scratch)?;
                 if let Some(why) = why {
                     if let Some(f) = FREE.iter().find(|(k, p, _)| *k == kind && *p == name) {
                         free_used.insert((f.0, f.1));
@@ -883,5 +882,159 @@ fn t10s2b_r6_fix2_c5_every_field_of_every_journal_line_is_sealed() -> R {
         FREE.len(),
         "an allowlist entry is not needed"
     );
+    Ok(())
+}
+
+/// The leaves where two JSON values differ (a leaf of one that the other lacks too).
+fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
+    let map = |v: &Value| {
+        let mut found = Vec::new();
+        leaves(v, &mut Vec::new(), &mut found);
+        found
+            .into_iter()
+            .map(|(p, v)| (path_name(&p), v))
+            .collect::<std::collections::BTreeMap<String, Value>>()
+    };
+    let (a, b) = (map(a), map(b));
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+/// Amendment 5 C7.2, C7.6: the sealed records' fields whose edit the replay does not refuse: (record kind, field, the
+/// published fields that change with it, each with its reason); every other field of replay.json is equal under each of
+/// two metamorphic seeds.
+type Equivalent = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+const EQUIVALENT: &[Equivalent] = &[
+    (
+        "end",
+        "write_out_ns",
+        &[(
+            "capture.write_out_ns",
+            "the write-out's own duration, in no line: replay.json copies the end record",
+        )],
+    ),
+    (
+        "end",
+        "token.known",
+        &[(
+            "capture.token.known",
+            "how many distinct values were masked: the values are gone, so nothing sealed can recount them",
+        )],
+    ),
+    (
+        "end",
+        "token.header_values",
+        &[(
+            "capture.token.header_values",
+            "how many header values were masked, in no line: replay.json copies the end record",
+        )],
+    ),
+];
+/// What only the consumer refuses (tui_path.read_proxy): the test option's flag.
+const CONSUMER: &[(&str, &str)] = &[("end", "cap_option")];
+
+/// R-1502 (Amendment 5 C7.2) for the proxy's half: the sweep on the sealed side: for EVERY `line` and `end` record of a
+/// real capture's proxy-calls.jsonl and EVERY JSON field in it, one edit each (only proxy-calls.jsonl): refused with
+/// nothing published, or listed in [`EQUIVALENT`] and proved so field by field under two seeds, or in [`CONSUMER`] and
+/// refused there. The counts go to stdout.
+#[test]
+fn t10s2b_r6b_fix1_every_field_of_every_sealed_proxy_record_is_sealed() -> R {
+    const SEEDS: [u64; 2] = [4242, 77];
+    let host = Host::start()?;
+    let proxy = Proxy::start(&host)?;
+    scenario(&host)?;
+    let status = proxy.stop()?;
+    assert!(status.success(), "the proxy's exit: {status}");
+    let dir = host.project().join("sealed sweep");
+    copy_dir(&host.cap(), &dir)?;
+    let calls = dir.join("proxy-calls.jsonl");
+    let recs = parsed(&raw_lines(&calls)?)?;
+    let base: Vec<Value> = SEEDS
+        .iter()
+        .map(|seed| replay_with(&dir, Some(*seed)).map(|r| r.1))
+        .collect::<R<_>>()?;
+    let (mut total, mut fields, mut runs, mut refusals) = (0usize, 0usize, 0usize, 0usize);
+    let (mut equivalent, mut consumer) = (0usize, 0usize);
+    let mut accepted = Vec::new();
+    for (i, r) in recs.iter().enumerate() {
+        let kind = r["k"].as_str().unwrap_or("?").to_owned();
+        if !["line", "end"].contains(&kind.as_str()) {
+            continue;
+        }
+        total += 1;
+        let mut found = Vec::new();
+        leaves(r, &mut Vec::new(), &mut found);
+        for (path, leaf) in found {
+            fields += 1;
+            let name = path_name(&path);
+            for (label, to) in edits(&leaf) {
+                runs += 1;
+                let mut edited = recs.clone();
+                set(&mut edited[i], &path, to);
+                let text: Vec<Vec<u8>> =
+                    edited.iter().map(|r| r.to_string().into_bytes()).collect();
+                write_raw(&calls, &text)?;
+                let what = format!("record {i} {kind}.{name} {label}");
+                let mut apart = Vec::new();
+                for (seed, base) in SEEDS.iter().zip(&base) {
+                    let (code, rep) = replay_with(&dir, Some(*seed))?;
+                    let valid = code == 0 || rep["verdict"]["valid"] != false;
+                    if !valid {
+                        let left = published(&rep);
+                        if !left.is_empty() {
+                            accepted.push(format!("{what}: refused, published {left:?}"));
+                        } else if *seed == SEEDS[0] {
+                            refusals += 1;
+                        }
+                        break;
+                    }
+                    apart.push(changed(base, &rep));
+                }
+                let Some(first) = apart.first() else {
+                    continue;
+                };
+                let listed = EQUIVALENT
+                    .iter()
+                    .find(|(k, f, _)| *k == kind && *f == name)
+                    .map(|(_, _, may)| may.iter().map(|(f, _)| (*f).to_owned()).collect());
+                if listed.is_some_and(|may| apart.iter().all(|a| *a == may)) {
+                    equivalent += 1;
+                } else if CONSUMER.contains(&(kind.as_str(), name.as_str()))
+                    && !read_proxy(&dir)?.is_empty()
+                {
+                    consumer += 1;
+                } else {
+                    accepted.push(format!("{what}: the replay is valid, changed {first:?}"));
+                }
+            }
+        }
+    }
+    let valid = accepted.iter().filter(|a| a.contains("is valid")).count();
+    println!(
+        "sealed proxy sweep: {total} records, {fields} fields, {runs} edits: {refusals} refused, {equivalent} \
+         equivalent, {consumer} refused by the consumer, {} not sealed ({valid} of them leave the replay valid)",
+        accepted.len()
+    );
+    accepted.sort_by_key(|a| !a.contains("is valid"));
+    assert!(
+        accepted.is_empty(),
+        "{} of {runs} single-field edits of the sealed records are neither refused nor equivalent ({valid} leave the \
+         replay valid):\n{}",
+        accepted.len(),
+        accepted
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(equivalent > 0 && consumer == 1, "{equivalent} {consumer}");
     Ok(())
 }

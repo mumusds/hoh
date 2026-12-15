@@ -297,6 +297,13 @@ impl Driver {
 
     /// [`Driver::serve`], the registration's unit made of the published TUI.
     fn serve_as(&mut self, unit: impl Fn(&Value) -> Value) -> R {
+        self.register(
+            &|tui| json!({"unit": unit(tui), "pid": tui["pid"], "start_time": tui["start_time"]}),
+        )
+    }
+
+    /// [`Driver::serve`], the registration's whole object made of the published TUI.
+    fn register(&mut self, object: &dyn Fn(&Value) -> Value) -> R {
         if !self.wait_file("ready.json")? {
             return Ok(());
         }
@@ -306,11 +313,7 @@ impl Driver {
         }
         let tui: Value = serde_json::from_slice(&std::fs::read(self.d.join("tui.json"))?)?;
         let tmp = self.d.join("registered.tmp");
-        std::fs::write(
-            &tmp,
-            json!({"unit": unit(&tui), "pid": tui["pid"], "start_time": tui["start_time"]})
-                .to_string(),
-        )?;
+        std::fs::write(&tmp, object(&tui).to_string())?;
         std::fs::rename(tmp, self.d.join("tui-registered.json"))?;
         Ok(())
     }
@@ -519,28 +522,10 @@ fn index_of(lines: &[Value], kind: &str) -> usize {
         .unwrap_or_else(|| panic!("no {kind} line"))
 }
 
-/// The driver's published lines that are not the capture's own line of their seq (`originals`, parsed): C5.3 says
-/// there are none, whatever the verdict.
-fn foreign_published(rep: &Value, originals: &[Value]) -> Vec<Value> {
-    rep["driver"]["journal"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|p| {
-                    let seq = p["seq"].as_u64().and_then(|s| usize::try_from(s).ok());
-                    seq.and_then(|s| originals.get(s)) != Some(*p)
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// One journal edit's outcome: None when it is refused and nothing edited is published, else why not. A replay without
-/// a driver part refuses nothing: the consumer then reads the edited live journal.
-fn refused(dir: &Path, originals: &[Value]) -> R<(Option<String>, Value)> {
+/// One journal edit's outcome: None when it is refused and nothing at all is published (C7.5), else why not. A replay
+/// without a driver part refuses nothing: the consumer then reads the edited live journal.
+fn refused(dir: &Path) -> R<(Option<String>, Value)> {
     let (code, rep) = replay(dir)?;
-    let foreign = foreign_published(&rep, originals);
     let why = if !rep["driver"].is_object() {
         Some(format!(
             "the replay (exit {code}) does not cover the driver's journal: the edited line is the consumer's"
@@ -550,13 +535,9 @@ fn refused(dir: &Path, originals: &[Value]) -> R<(Option<String>, Value)> {
             "the replay is valid (exit {code}): {}",
             rep["driver"]["verdict"]
         ))
-    } else if !foreign.is_empty() {
-        Some(format!(
-            "the replay publishes the edited value: {}",
-            json!(foreign)
-        ))
     } else {
-        None
+        let left = published(&rep);
+        (!left.is_empty()).then(|| format!("an INVALID replay publishes {left:?}"))
     };
     Ok((why, rep))
 }
@@ -791,7 +772,7 @@ fn t10s2b_r6b_lifecycle_and_exit_edits_are_unrecorded() -> R {
         let mut raw = lines.clone();
         raw[at] = v.to_string().into_bytes();
         write_raw(&dir.join("driver.jsonl"), &raw)?;
-        let (why, rep) = refused(&dir, &originals)?;
+        let (why, rep) = refused(&dir)?;
         let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
         let why = why.or_else(|| {
             (!problems.contains("unrecorded_line"))
@@ -937,7 +918,7 @@ fn t10s2b_r6b_a_run_stopped_before_its_release_has_only_sealed_lifecycle_lines()
         let mut raw = lines.clone();
         raw[at] = v.to_string().into_bytes();
         write_raw(&dir.join("driver.jsonl"), &raw)?;
-        let (why, rep) = refused(&dir, &originals)?;
+        let (why, rep) = refused(&dir)?;
         assert_eq!(why, None, "{kind}");
         let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
         assert!(problems.contains("unrecorded_line"), "{kind}: {problems}");
@@ -1081,7 +1062,7 @@ fn t10s2b_r6b_every_field_of_every_driver_line_is_sealed() -> R {
                     let mut raw = lines.clone();
                     raw[i] = e.to_string().into_bytes();
                     write_raw(&scratch.join("driver.jsonl"), &raw)?;
-                    let (why, _) = refused(&scratch, &originals)?;
+                    let (why, _) = refused(&scratch)?;
                     if let Some(why) = why
                         && !FREE.iter().any(|(k, p, _)| *k == kind && *p == name)
                     {
@@ -1261,7 +1242,7 @@ fn t10s2b_r6b_the_raw_journal_is_compared_by_framing_order_and_kind() -> R {
     let mut failed = Vec::new();
     for (name, edit, want) in &rows {
         std::fs::write(dir.join("driver.jsonl"), edit())?;
-        let (why, rep) = refused(&dir, &originals)?;
+        let (why, rep) = refused(&dir)?;
         let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
         println!("{name}: {}", problems.chars().take(200).collect::<String>());
         if let Some(why) = why {
@@ -1324,16 +1305,26 @@ fn reseal_plan(dir: &Path) -> R {
     write_records(dir, &recs)
 }
 
-/// Every output of the driver's replay: the published journal, the verdict, the metamorphic result.
-fn outputs(rep: &Value) -> String {
-    let d = &rep["driver"];
-    json!([d["journal"], d["verdict"], d["metamorphic"]]).to_string()
-}
+/// The output-equivalent rows of the mutation table (C7.6, R-1506): (the row's name, the published fields that change,
+/// each with its reason). Every other field of replay.json is equal under each seed of [`SEEDS`], the capture's account
+/// too.
+type Row = (&'static str, &'static [(&'static str, &'static str)]);
+const EQUIVALENT_ROWS: [Row; 3] = [
+    // A background colour: no cell's text, no cursor, no frame end, so no line and no metamorphic digest differs.
+    ("a PTY colour byte, resealed", &[]),
+    // The last parse's initial value: the first chunk's `out` line replaces it before the first quiet screen.
+    (
+        "the first clock read (the last parse's initial value), order kept",
+        &[],
+    ),
+    // The first screen was seen before either limit; no line holds the limit.
+    ("the first screen's limit", &[]),
+];
 
 /// A1.9 (R-957), A1.10 for the driver's layer: each mutation class of the call records, the PTY capture and the plan
 /// file of a real run is refused by a named primitive invariant (`a12`), a replay divergence (`replay`), the journal
-/// comparison (`journal`), the metamorphic check or a starting-state problem (`problems`), or is output-equivalent
-/// with every replay output byte-identical to the unmutated one. The table goes to stdout.
+/// comparison (`journal`), the metamorphic check or a starting-state problem (`problems`), or is output-equivalent as
+/// [`EQUIVALENT_ROWS`] declares it, field by field, under two seeds (C7.6). The table goes to stdout.
 #[test]
 fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -> R {
     let s = complete()?;
@@ -1346,7 +1337,10 @@ fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -
         "{prim:?} {}",
         base["driver"]["verdict"]
     );
-    let base_out = outputs(&base);
+    let bases: Vec<Value> = SEEDS
+        .iter()
+        .map(|seed| replay_with(&cap, Some(*seed)).map(|r| r.1))
+        .collect::<R<_>>()?;
     let pty = std::fs::read(cap.join("driver-pty.bin"))?;
     let find = |pred: &dyn Fn(&Value) -> bool| -> usize {
         base_recs
@@ -1776,8 +1770,14 @@ fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -
         .filter(|(_, hit)| *hit)
         .map(|(n, _)| *n)
         .collect();
-        let equivalent = refused_by.is_empty() && outputs(&rep) == base_out;
+        let row = EQUIVALENT_ROWS.iter().find(|(n, _)| n == name);
+        let apart = match row {
+            Some((_, may)) => not_equivalent(&dir, &bases, may)?,
+            None => Some("not a declared row".to_owned()),
+        };
+        let equivalent = refused_by.is_empty() && apart.is_none();
         let row = json!({"class": class, "mutation": name, "refused_by": refused_by, "equivalent": equivalent,
+                         "apart": row.and(apart),
                          "a12": prim.first(), "divergence": v["divergences"].get(0), "problem": v["problems"].get(0),
                          "journal": v["journal_problems"].get(0), "replay_exit": code});
         if !(refused_by.contains(want) || (*want == "equivalent" && equivalent)) {
@@ -2083,7 +2083,9 @@ fn t10s2b_r6b_a_kill_during_the_write_out_leaves_no_readable_capture() -> R {
     );
     assert!(!read_driver(&d)?.is_empty());
     assert_no_token(&d)?;
-    let proxy = rep["journal"].as_array().cloned().unwrap_or_default();
+    // The replay is INVALID and publishes nothing (C7.5): the socket's name is read from the proxy's own log.
+    assert_eq!(published(&rep), Vec::<String>::new());
+    let proxy = parsed(&raw_lines(&d.join("proxy.jsonl"))?)?;
     assert_eq!(proxy[index_of(&proxy, "swap_back")]["restored"], true);
     Ok(())
 }
@@ -2131,5 +2133,494 @@ fn t10s2b_r6b_a_large_run_is_written_out_after_the_teardown() -> R {
         "{}",
         rep["driver"]["verdict"]
     );
+    Ok(())
+}
+
+// ---- fix 1 (round 1, Amendment 5 C7) -------------------------------------------------------------------------------
+
+/// Every journal line replay.json holds, of either half.
+fn published_lines(rep: &Value) -> usize {
+    [&rep["journal"], &rep["driver"]["journal"]]
+        .iter()
+        .map(|j| j.as_array().map_or(0, Vec::len))
+        .sum()
+}
+
+/// C7.5: what an INVALID replay's output holds beyond its verdict, reasons and diagnostics (empty: nothing).
+fn published(rep: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match published_lines(rep) {
+        0 => {}
+        n => out.push(format!("{n} journal line(s)")),
+    }
+    for (half, v) in [("proxy", rep), ("driver", &rep["driver"])] {
+        if !v["capture"]["exit"].is_null() {
+            out.push(format!("the {half}'s exit line in its capture"));
+        }
+        for fact in ["consumed", "resizes", "frames", "connections"] {
+            if !v["metamorphic"][fact].is_null() {
+                out.push(format!("the {half}'s metamorphic {fact}"));
+            }
+        }
+    }
+    out
+}
+
+/// `m4_measure replay --dir D` with the metamorphic `seed` (none: the default one).
+fn replay_with(dir: &Path, seed: Option<u64>) -> R<(i32, Value)> {
+    let path = dir.join("replay.json");
+    let _ = std::fs::remove_file(&path);
+    let mut c = Command::new(example()?);
+    c.args(["replay", "--dir", &dir.to_string_lossy()]);
+    if let Some(seed) = seed {
+        c.args(["--seed", &seed.to_string()]);
+    }
+    let out = c.stdin(Stdio::null()).output()?;
+    assert!(
+        path.exists(),
+        "replay wrote no replay.json (exit {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((
+        out.status.code().unwrap_or(-1),
+        serde_json::from_slice(&std::fs::read(path)?)?,
+    ))
+}
+
+/// R-1500 (C7.3, B1): the stable time is the settle's own value, the stamp of the last `out` line before the quiet
+/// window, sealed in the `settle` line and reproduced by the replay; the consumer takes it from there. On a real capture
+/// the first screen's `frame` line is stamped after its chunk's `out` line; a second getRun 1 ns after the `out` stamp
+/// lies between the two clocks: outside the attach, so `cache_clause` is PASS (with the `frame` stamp it would be
+/// ATTACH_READS: the control).
+#[test]
+fn t10s2b_r6b_fix1_the_stable_time_is_the_sealed_settle_value() -> R {
+    let s = complete()?;
+    let d = s.d();
+    let (code, rep) = replay(&d)?;
+    assert_eq!(code, 0, "{}", rep["driver"]["verdict"]);
+    let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for (at, settle) in live
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l["kind"] == "settle")
+    {
+        let last = |kind: &str| {
+            live[..at]
+                .iter()
+                .rev()
+                .find(|l| l["kind"] == kind)
+                .map(|l| int(&l["mono_ns"]))
+                .unwrap_or_default()
+        };
+        checked += 1;
+        assert!(
+            last("frame") > last("out") + 1,
+            "line {at}: one clock value"
+        );
+        if rep["driver"]["journal"][at]["stable_mono_ns"] != json!(last("out")) {
+            wrong.push(format!(
+                "settle line {at} publishes stable_mono_ns {}, the last out line's stamp is {}",
+                settle["stable_mono_ns"],
+                last("out")
+            ));
+        }
+    }
+    assert!(checked >= 3, "{checked} settle line(s)");
+    let got = python(
+        "import tui_judge\nm = tui_path.read_run(d)\nassert not m.invalid, m.invalid\n\
+         j = json.loads((d / 'replay.json').read_text())['driver']['journal']\n\
+         at = next(i for i, l in enumerate(j) if l['kind'] == 'settle')\n\
+         out, frame = [next(l['mono_ns'] for l in reversed(j[:at]) if l['kind'] == k) for k in ('out', 'frame')]\n\
+         def verdict(stable):\n\
+         \x20   runs = [dict(kind='run', start_mono_ns=t, end_mono_ns=t + 1, bytes=1) for t in (m.attach.start, out + 1)]\n\
+         \x20   page = dict(kind='body', range=[0, 0], bytes=1, start_mono_ns=frame + 2, end_mono_ns=frame + 3)\n\
+         \x20   attach = dict(start_mono_ns=m.attach.start, stable_mono_ns=stable, head_seq=1)\n\
+         \x20   return tui_judge.cache_clause(dict(requests=runs + [page], sse_frames=[], attach=attach))\n\
+         print(json.dumps(dict(out=out, frame=frame, stable=m.attach.stable, consumer=verdict(m.attach.stable),\n\
+         \x20                     control=verdict(frame))))",
+        &d,
+    )?;
+    assert!(got["control"].to_string().contains("ATTACH_READS"), "{got}");
+    if got["stable"] != got["out"] {
+        wrong.push(format!(
+            "the consumer's stable time is {} ns after the last out line's stamp (the frame line's is {} ns after)",
+            int(&got["stable"]) - int(&got["out"]),
+            int(&got["frame"]) - int(&got["out"])
+        ));
+    }
+    if !got["consumer"].to_string().contains("PASS") {
+        wrong.push(format!("cache_clause: {}", got["consumer"]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1501 (C7.1): a call-record stream ends at its first `end` record. Codex's case (the end record again with the exit
+/// line of status 7, the journal's exit line the same), the end record twice, and another record after it, each in the
+/// driver's and in the proxy's records: a DIVERGENCE `after_end`, the replay INVALID, nothing published.
+#[test]
+fn t10s2b_r6b_fix1_a_record_after_the_end_is_after_end() -> R {
+    let s = complete()?;
+    let cap = s.d();
+    let mut wrong = Vec::new();
+    for half in ["driver", "proxy"] {
+        for name in ["exit 7", "twice", "a line record"] {
+            let dir = s.path(&format!("{half} {name}"));
+            copy_dir(&cap, &dir)?;
+            let calls = dir.join(format!("{half}-calls.jsonl"));
+            let mut text = std::fs::read_to_string(&calls)?;
+            let last = text.lines().last().ok_or("no records")?.to_owned();
+            let first = text.lines().next().ok_or("no records")?.to_owned();
+            let mut end: Value = serde_json::from_str(&last)?;
+            let added = match name {
+                "exit 7" => {
+                    let mut exit: Value =
+                        serde_json::from_str(end["exit"].as_str().ok_or("no exit line")?)?;
+                    exit["status"] = json!(7);
+                    end["exit"] = json!(exit.to_string());
+                    let log = dir.join(format!("{half}.jsonl"));
+                    let mut raw = raw_lines(&log)?;
+                    *raw.last_mut().ok_or("an empty journal")? = exit.to_string().into_bytes();
+                    write_raw(&log, &raw)?;
+                    end.to_string()
+                }
+                "twice" => last,
+                _ => first,
+            };
+            text.push_str(&added);
+            text.push('\n');
+            std::fs::write(&calls, text)?;
+            let (code, rep) = replay(&dir)?;
+            let part = if half == "driver" {
+                &rep["driver"]
+            } else {
+                &rep
+            };
+            let verdict = &part["verdict"];
+            let status = part["journal"]
+                .as_array()
+                .and_then(|j| j.last())
+                .map(|l| l["status"].clone());
+            if code == 0 || verdict["valid"] != false {
+                wrong.push(format!(
+                    "{half}, {name}: the replay is valid (exit {code}), the published exit status {status:?}"
+                ));
+            } else if !verdict["divergences"].to_string().contains("after_end") {
+                wrong.push(format!("{half}, {name}: no after_end: {verdict}"));
+            } else if !published(&rep).is_empty() {
+                wrong.push(format!("{half}, {name}: published {:?}", published(&rep)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1502 (C7.2): the registration (a file of the orchestrator's) contributes exactly its closed list of fields (unit,
+/// pid, start_time) to the `registered` line. An object with a base key of the line (Codex's: `mono_ns` 30 ms earlier),
+/// another key, a missing one or one of another type is refused: the driver stops, writes no `registered` line, and
+/// names no value. No published line's clock is another than its sealed record's, and a 1 ns edit of that record is
+/// refused.
+#[test]
+fn t10s2b_r6b_fix1_a_registration_never_overrides_the_drivers_line() -> R {
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    type Change = fn(&mut Value);
+    let rows: [(&str, Change); 8] = [
+        ("mono_ns", |r| r["mono_ns"] = json!(mono_ns() - 30 * MS)),
+        ("seq", |r| r["seq"] = json!(1)),
+        ("kind", |r| r["kind"] = json!("registered")),
+        ("of", |r| r["of"] = json!(0)),
+        ("another key", |r| r["note"] = json!("x-value-0123")),
+        ("no pid", |r| {
+            r.as_object_mut().unwrap().remove("pid");
+        }),
+        ("a pid of text", |r| r["pid"] = json!("12")),
+        ("a negative start time", |r| r["start_time"] = json!(-1)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, change) in rows {
+        let s = Setup::new(TOKEN)?;
+        let mut driver = s.start("echo", Some(&plan), &[])?;
+        driver.register(&|tui| {
+            let mut r =
+                json!({"unit": tui["unit"], "pid": tui["pid"], "start_time": tui["start_time"]});
+            change(&mut r);
+            r
+        })?;
+        let code = driver.exit()?;
+        let d = s.d();
+        let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+        let recs = records(&d)?;
+        if let Some(line) = live.iter().find(|l| l["kind"] == "registered") {
+            let rec = recs
+                .iter()
+                .position(|r| r["jk"] == "registered")
+                .ok_or("no registered record")?;
+            let apart = int(&recs[rec]["ns"]) - line["mono_ns"].as_i64().unwrap_or(0);
+            let mut edited = recs.clone();
+            edited[rec]["ns"] = json!(int(&recs[rec]["ns"]) + 1);
+            write_records(&d, &edited)?;
+            let (rc, rep) = replay(&d)?;
+            wrong.push(format!(
+                "{name}: the registered line holds {line}: its clock {apart} ns before its sealed record's; with that \
+                 record 1 ns later the replay is valid: {} (exit {rc}); the driver's exit {code}",
+                rep["driver"]["verdict"]["valid"]
+            ));
+            continue;
+        }
+        let stop = live
+            .iter()
+            .find(|l| l["kind"] == "stop")
+            .map(|l| l["why"].to_string())
+            .unwrap_or_default();
+        if code == 0 || !stop.contains("registration") || stop.contains("x-value") {
+            wrong.push(format!("{name}: exit {code}, stop {stop}"));
+        }
+        let (rc, rep) = replay(&d)?;
+        if rc != 0 {
+            wrong.push(format!(
+                "{name}: the replay is not valid: {}",
+                rep["driver"]["verdict"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The leaves where two JSON values differ (a leaf of one that the other lacks too).
+fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
+    let map = |v: &Value| {
+        let mut found = Vec::new();
+        leaves(v, &mut Vec::new(), &mut found);
+        found
+            .into_iter()
+            .map(|(p, v)| (path_name(&p), v))
+            .collect::<std::collections::BTreeMap<String, Value>>()
+    };
+    let (a, b) = (map(a), map(b));
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+/// The metamorphic seeds an output-equivalent edit is compared under (C7.6: at least two).
+const SEEDS: [u64; 2] = [4242, 77];
+
+/// C7.6: the replay of `dir` is output-equivalent to `base` (one replay.json a seed of [`SEEDS`]) but for exactly the
+/// fields `may` names (each with its reason): the whole replay.json compared leaf by leaf, the capture's account too.
+/// None, or why it is not.
+fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<String>> {
+    for (seed, base) in SEEDS.into_iter().zip(base) {
+        let (code, rep) = replay_with(dir, Some(seed))?;
+        let got = changed(base, &rep);
+        let want: std::collections::BTreeSet<String> =
+            may.iter().map(|(f, _)| (*f).to_owned()).collect();
+        if code != 0 || got != want {
+            return Ok(Some(format!(
+                "seed {seed}: exit {code}, the changed fields {got:?}, declared {want:?}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// C7.2, C5.5 over the sealed side: the fields of the `line`, `start` and `end` records whose edit changes what the
+/// replay publishes, or nothing at all, without being refused: (record kind, field, the published fields that may
+/// change each with its reason).
+type Equivalent = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+const EQUIVALENT: &[Equivalent] = &[
+    // The record's own stamp is no argument or result of the section: no line, predicate or wait reads it.
+    ("start", "ns", &[]),
+    // The first screen's limit: the capture's first screen was seen before either value, and no line holds it.
+    ("start", "first_screen_ns", &[]),
+    (
+        "end",
+        "write_out_ns",
+        &[(
+            "driver.capture.write_out_ns",
+            "the write-out's own duration, in no line: replay.json copies the end record",
+        )],
+    ),
+];
+/// What only the consumer refuses (tui_path.read_driver), the edited field published in the capture's account.
+const CONSUMER: &[(&str, &str)] = &[("end", "cap_option")];
+
+/// R-1502 (C7.2): the sweep on the sealed side: for EVERY `line`, `start` and `end` record of the driver's call records
+/// of two real runs (a complete one, a failed one) and EVERY JSON field in it, one edit each (only
+/// driver-calls.jsonl): the replay refuses it and publishes nothing, or it is listed in [`EQUIVALENT`] and proved
+/// output-equivalent field by field, or in [`CONSUMER`] and refused there. The counts go to stdout.
+#[test]
+fn t10s2b_r6b_fix1_every_field_of_every_sealed_record_is_sealed() -> R {
+    let (mut total, mut fields, mut runs, mut refusals) = (0usize, 0usize, 0usize, 0usize);
+    let (mut equivalent, mut consumer) = (0usize, 0usize);
+    let mut accepted = Vec::new();
+    let mut used = std::collections::BTreeSet::new();
+    for s in [complete()?, failed()?] {
+        let dir = s.path("sealed sweep");
+        copy_dir(&s.d(), &dir)?;
+        let recs = records(&dir)?;
+        let base: Vec<Value> = SEEDS
+            .iter()
+            .map(|seed| replay_with(&dir, Some(*seed)).map(|r| r.1))
+            .collect::<R<_>>()?;
+        for (i, r) in recs.iter().enumerate() {
+            let kind = r["k"].as_str().unwrap_or("?").to_owned();
+            if !["line", "start", "end"].contains(&kind.as_str()) {
+                continue;
+            }
+            total += 1;
+            let mut found = Vec::new();
+            leaves(r, &mut Vec::new(), &mut found);
+            for (path, leaf) in found {
+                fields += 1;
+                let name = path_name(&path);
+                let listed = EQUIVALENT.iter().find(|(k, f, _)| *k == kind && *f == name);
+                for (label, to) in edits(&leaf) {
+                    runs += 1;
+                    let mut edited = recs.clone();
+                    set(&mut edited[i], &path, to);
+                    write_records(&dir, &edited)?;
+                    let what = format!("record {i} {kind}.{name} {label}");
+                    if let Some((k, f, may)) = listed {
+                        used.insert((*k, *f));
+                        match not_equivalent(&dir, &base, may)? {
+                            None => equivalent += 1,
+                            Some(why) => accepted.push(format!("{what}: {why}")),
+                        }
+                        continue;
+                    }
+                    let (code, rep) = replay(&dir)?;
+                    let valid = code == 0 || rep["driver"]["verdict"]["valid"] != false;
+                    if !valid && published(&rep).is_empty() {
+                        refusals += 1;
+                    } else if !valid {
+                        accepted.push(format!("{what}: refused, published {:?}", published(&rep)));
+                    } else if CONSUMER.contains(&(kind.as_str(), name.as_str()))
+                        && !read_driver(&dir)?.is_empty()
+                    {
+                        used.insert(("end", "cap_option"));
+                        consumer += 1;
+                    } else {
+                        let what = format!("{what}: the replay is valid (exit {code}), changed ");
+                        accepted.push(format!("{what}{:?}", changed(&base[0], &rep)));
+                    }
+                }
+            }
+        }
+    }
+    let valid = accepted.iter().filter(|a| a.contains("is valid")).count();
+    println!(
+        "sealed sweep: {total} records, {fields} fields, {runs} edits: {refusals} refused, {equivalent} equivalent, \
+         {consumer} refused by the consumer, {} not sealed ({valid} of them leave the replay valid)",
+        accepted.len()
+    );
+    accepted.sort_by_key(|a| !a.contains("is valid"));
+    assert!(
+        accepted.is_empty(),
+        "{} of {runs} single-field edits of the sealed records are neither refused nor equivalent ({valid} leave the \
+         replay valid):\n{}",
+        accepted.len(),
+        accepted
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(used.len(), EQUIVALENT.len() + CONSUMER.len(), "{used:?}");
+    Ok(())
+}
+
+/// R-1504 (C7.5): one driver artifact missing while another is there: INVALID `driver_incomplete` naming it, never a
+/// skipped driver replay; nothing published, the proxy's lines neither. Without any driver artifact the proxy's half is
+/// replayed alone.
+#[test]
+fn t10s2b_r6b_fix1_a_missing_driver_artifact_is_driver_incomplete() -> R {
+    let s = complete()?;
+    let cap = s.d();
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, keep: &[&str], missing: &[&str]| -> R {
+        let dir = s.path(&format!("without {name}"));
+        std::fs::create_dir_all(&dir)?;
+        for f in PROXY_FILES.iter().chain(keep) {
+            std::fs::copy(cap.join(f), dir.join(f))?;
+        }
+        let (code, rep) = replay(&dir)?;
+        let problems = rep["driver"]["verdict"]["problems"].to_string();
+        let named = missing
+            .iter()
+            .all(|m| problems.contains(&format!("driver_incomplete: {m}")));
+        if code == 0 || rep["driver"]["verdict"]["valid"] != false || !named {
+            wrong.push(format!(
+                "without {name}: exit {code}, the driver's verdict {}",
+                rep["driver"]["verdict"]
+            ));
+        } else if !published(&rep).is_empty() {
+            wrong.push(format!("without {name}: published {:?}", published(&rep)));
+        }
+        Ok(())
+    };
+    for name in FILES {
+        let keep: Vec<&str> = FILES.into_iter().filter(|f| *f != name).collect();
+        check(name, &keep, &[name])?;
+    }
+    check("all but ready.json", &["ready.json"], &FILES)?;
+    check("all but tui.json", &["tui.json"], &FILES)?;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let dir = s.path("the proxy alone");
+    std::fs::create_dir_all(&dir)?;
+    for f in PROXY_FILES {
+        std::fs::copy(cap.join(f), dir.join(f))?;
+    }
+    let (code, rep) = replay(&dir)?;
+    assert_eq!((code, &rep["driver"]), (0, &Value::Null), "{rep}");
+    Ok(())
+}
+
+/// R-1507 (C7.5): an INVALID replay's replay.json holds the verdict, its reasons and the diagnostics only: one edited
+/// line of either journal, and no other line of either half is published, no exit line in a capture's account, no
+/// metamorphic fact; the consumer reads no line of either half and says why.
+#[test]
+fn t10s2b_r6b_fix1_an_invalid_replay_publishes_nothing() -> R {
+    let s = complete()?;
+    let mut wrong = Vec::new();
+    for half in ["driver", "proxy"] {
+        let dir = s.path(half);
+        copy_dir(&s.d(), &dir)?;
+        let log = dir.join(format!("{half}.jsonl"));
+        let mut raw = raw_lines(&log)?;
+        let mut begin: Value = serde_json::from_slice(&raw[0])?;
+        begin["pid"] = json!(int(&begin["pid"]) + 1);
+        raw[0] = begin.to_string().into_bytes();
+        write_raw(&log, &raw)?;
+        let (code, rep) = replay(&dir)?;
+        assert_eq!(code, 1, "{half}");
+        if !published(&rep).is_empty() {
+            wrong.push(format!("{half} edited: published {:?}", published(&rep)));
+        }
+        let read = python(
+            "print(json.dumps([[len(j), p] for j, p in (tui_path.read_proxy(d), tui_path.read_driver(d))]))",
+            &dir,
+        )?;
+        for (i, name) in ["proxy", "driver"].iter().enumerate() {
+            if read[i][0] != 0 || read[i][1] == json!([]) {
+                wrong.push(format!(
+                    "{half} edited: the consumer reads {} line(s) of the {name}'s, problems {}",
+                    read[i][0], read[i][1]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
