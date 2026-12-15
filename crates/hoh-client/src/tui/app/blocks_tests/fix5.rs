@@ -266,7 +266,7 @@ fn s5a_fix5_r101_m8_stale_line_uses_ascii_dot_and_marker() {
         "public.tool_completed",
         json!({
             "block_id": "t_403", "name": "bash", "first_offset": 0,
-            "refs": [{"artifact_id": "a_403", "sha256": sha, "bytes": 100, "mime": "text/plain"}]
+            "refs": [{"artifact_id": "a_403", "sha256": sha, "bytes": 100, "mime": "text/plain", "text_kind": "text"}]
         }),
     );
     select_by_keys(&mut app, "t_403");
@@ -323,7 +323,7 @@ fn s5a_fix5_r101_m8_collapsed_error_row_uses_ascii_dot() {
         "public.tool_completed",
         json!({
             "block_id": "t_404", "name": "bash", "first_offset": 0,
-            "refs": [{"artifact_id": "a_404", "sha256": sha, "bytes": 100, "mime": "text/plain"}]
+            "refs": [{"artifact_id": "a_404", "sha256": sha, "bytes": 100, "mime": "text/plain", "text_kind": "text"}]
         }),
     );
     select_by_keys(&mut app, "t_404");

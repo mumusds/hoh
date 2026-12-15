@@ -175,7 +175,7 @@ fn s5b12_fix2_r100_a_nul_in_an_earlier_segment_of_a_focus_block_is_refused() {
     // The part before a Focus block's frontier, read through its Run's event page: declared text, yet it has a NUL.
     let part = json!({"seq": 4, "run_id": "R", "kind": "public.tool_started", "payload": {
         "block_id": "t1", "first_offset": 0, "refs": [{"artifact_id": "artifact-sha256-x", "sha256": "x",
-            "bytes": BINARY.len(), "mime": "text/plain; charset=utf-8"}]}});
+            "bytes": BINARY.len(), "mime": "text/plain; charset=utf-8", "text_kind": "text"}]}});
     let read = |end: u64| {
         crate::tui::app::blocks::earlier_with(
             &mut |_| Ok(json!({"watermark": 9, "items": [part.clone()]})),

@@ -14,6 +14,7 @@ use crate::tui::app::blocks::{Blocks, Room};
 use sha2::Digest as _;
 
 mod fix2;
+mod fix3;
 
 const MIB: usize = 1024 * 1024;
 /// The search marker: seven bytes, two of its characters multi-byte, never in the filler.
@@ -240,7 +241,7 @@ fn segmented(store: &Store, seq: i64, block: &str, body: &str) -> serde_json::Va
             let id = format!("{block}-seg{i:02}");
             store.object(&id, chunk);
             json!({"artifact_id": id, "sha256": sha_hex(chunk), "path": format!("objects/{id}"),
-                "bytes": chunk.len(), "mime": "text/plain; charset=utf-8", "kind": "public_segment",
+                "bytes": chunk.len(), "mime": "text/plain; charset=utf-8", "text_kind": "text", "kind": "public_segment",
                 "name": "public text"})
         })
         .collect();
@@ -634,7 +635,7 @@ fn r109_parts(store: &Store) -> Parts {
     let seg = |id: &str, text: &str| {
         store.object(id, text.as_bytes());
         json!([{"artifact_id": id, "sha256": sha_hex(text.as_bytes()), "path": format!("objects/{id}"),
-            "bytes": text.len(), "mime": "text/plain; charset=utf-8", "kind": "public_segment",
+            "bytes": text.len(), "mime": "text/plain; charset=utf-8", "text_kind": "text", "kind": "public_segment",
             "name": "public text"}])
     };
     let event = |seq: i64, kind: &str, payload: serde_json::Value| json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind, "payload": payload});
@@ -992,7 +993,7 @@ impl Counted {
                 ]))
                 .expect("registered");
             refs.push(json!({"artifact_id": id, "sha256": sha.to_string(), "path": path, "bytes": bytes.len(),
-                "mime": "text/plain; charset=utf-8", "kind": "public_segment", "name": "public text"}));
+                "mime": "text/plain; charset=utf-8", "text_kind": "text", "kind": "public_segment", "name": "public text"}));
             ids.push(id);
             from = end;
         }
@@ -1346,7 +1347,7 @@ fn s5b2_fix1_a_mixed_body_never_reads_its_segments_page_by_page() {
             let id = format!("mixed-seg{i}");
             store.object(&id, chunk);
             json!({"artifact_id": id, "sha256": sha_hex(chunk), "bytes": chunk.len(),
-                "mime": "text/plain; charset=utf-8"})
+                "mime": "text/plain; charset=utf-8", "text_kind": "text"})
         })
         .collect();
     for (seq, offset, part) in [

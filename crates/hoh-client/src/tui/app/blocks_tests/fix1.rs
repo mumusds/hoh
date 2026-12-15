@@ -335,7 +335,7 @@ fn s5a_fix1_rv_m06_a_deferred_search_runs_only_on_its_still_selected_block() {
         1,
         "public.message",
         json!({"block_id": "seg", "speaker": "assistant", "first_offset": 0,
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 7, "mime": "text/plain"}]}),
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 7, "mime": "text/plain", "text_kind": "text"}]}),
     );
     event(
         &mut app,
@@ -673,7 +673,7 @@ fn s5a_fix1_r101_a_mixed_body_above_4_mib_is_copied_piece_by_piece() {
         2,
         "public.message",
         json!({"block_id": "mixed", "speaker": "assistant", "first_offset": 7,
-            "refs": [{"artifact_id": "big", "sha256": "a".repeat(64), "bytes": 5 * 1024 * 1024, "mime": "text/plain"}]}),
+            "refs": [{"artifact_id": "big", "sha256": "a".repeat(64), "bytes": 5 * 1024 * 1024, "mime": "text/plain", "text_kind": "text"}]}),
     );
     select_by_keys(&mut app, "mixed");
     app.key(key(KeyCode::Enter));

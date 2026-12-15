@@ -565,6 +565,16 @@ impl<R: PageReader> BlockList<R> {
             .sum()
     }
 
+    /// The bytes the search pages in flight will bring (tests).
+    #[cfg(test)]
+    pub(crate) fn scan_page_bytes(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|r| self.scans.contains(&r.id))
+            .map(|r| r.len)
+            .sum()
+    }
+
     /// Every descriptor dropped since the last call (at the descriptor bound, for room, or marked
     /// unrecoverable), taken once: the caller drops what it keeps for them.
     pub fn take_dropped(&mut self) -> Vec<String> {
