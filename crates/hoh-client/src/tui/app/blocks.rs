@@ -1838,6 +1838,12 @@ impl Blocks {
             .map(|m| m.byte_offset as u64)
     }
 
+    /// The matches kept of the search over a body above the bound (tests).
+    #[cfg(test)]
+    pub(crate) fn matches_kept(&self) -> usize {
+        self.scan.as_ref().map_or(0, |scan| scan.known.len())
+    }
+
     /// Whether `block_id`'s body is above the 4 MiB bound and read as windows (M4-T05 S5b-2): a text body of known
     /// length, nothing to resolve first.
     fn big(&self, block_id: &str) -> bool {
