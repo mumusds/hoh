@@ -60,12 +60,13 @@ async fn codex_live_turn_and_cancel() -> R {
     // Not logged in: BLOCKED before any model call.
     let login = Command::new(&program).args(["login", "status"]).output()?;
     if !login.status.success() {
-        let said = String::from_utf8_lossy(&login.stdout).trim().to_owned();
+        // LIVEPII-R-106: login-status stdout can name an account. Keep the exit code only.
+        let code = login.status.code().unwrap_or(-1);
         write_verdict(
             &out,
             "codex",
             "BLOCKED",
-            &format!("BLOCKED_AUTH: codex login status: {said}"),
+            &format!("BLOCKED_AUTH: codex login status failed (exit {code})"),
             &[],
             &none,
         )?;
