@@ -2822,3 +2822,45 @@ async fn test_011_05_gap_lost_before_enqueue_breaks_the_entire_block() {
         (false, 1)
     );
 }
+
+// C21 Guard. Keep the pre-BR-6.6 allocating predicate as an independent oracle.
+#[test]
+fn test_011_05_keyword_test_is_equivalent_and_allocation_free() {
+    let mut texts = near_cap_texts();
+    texts.extend(PROPERTY_TEXTS.iter().map(|s| s.to_string()));
+    texts.push(format!(
+        "{}hunter2 private_key=K\n{}",
+        "x".repeat(3000),
+        "y".repeat(5000)
+    ));
+    for key in SECRET_KEYWORDS {
+        for mask in 0..1usize << key.len() {
+            let word: String = key
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if mask & (1 << i) == 0 {
+                        c
+                    } else {
+                        c.to_ascii_uppercase()
+                    }
+                })
+                .collect();
+            texts.push(format!("中文🦀{word}é\n-{word}-"));
+        }
+        for ascii in 0..=127u8 {
+            texts.push(format!("{}{}", ascii as char, &key[1..]));
+        }
+        texts.push(format!("é{}旅{}", &key[..2], &key[2..]));
+    }
+    for line in texts.iter().flat_map(|text| text.split_inclusive('\n')) {
+        let lower = line.to_ascii_lowercase();
+        let old = SECRET_KEYWORDS.iter().any(|needle| lower.contains(needle));
+        assert_eq!(
+            line_contains_secret(line),
+            old,
+            "line length {}",
+            line.len()
+        );
+    }
+}

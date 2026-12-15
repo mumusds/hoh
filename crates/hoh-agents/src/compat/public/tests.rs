@@ -1647,3 +1647,69 @@ fn test_011_05_s2bp_a_decision_member_is_left_to_its_strict_reader_by_the_guard(
         .remove("contentTokenCount");
     assert!(!v1.check(&old).is_empty());
 }
+
+const REREAD_CASES: [&str; 5] = [
+    "tool_output_reread",
+    "tool_output_reread_second_member",
+    "tool_output_reread_duplicate_key",
+    "tool_output_reread_refused",
+    "tool_output_reread_changed_copy",
+];
+
+// C14 Red: pin both the required set and its actual family declaration.
+#[test]
+fn test_027_01_families_required_pins_the_reread_cases() {
+    for (id, required) in families_required(Transport::AppServer) {
+        let family = built().family(id).unwrap();
+        for case in REREAD_CASES {
+            let v2 = id == "codex-app-server-v2";
+            assert_eq!(required.contains(&case), v2, "{id}: {case} required");
+            assert_eq!(
+                family.cases.iter().any(|s| s == case),
+                v2,
+                "{id}: {case} declared"
+            );
+        }
+    }
+}
+
+// C13(a) Red: even an empty stdout_cases map is rejected by the old schema.
+#[test]
+fn test_027_01_tool_output_reread_cases_are_exact() {
+    let id = "codex-app-server-v2";
+    let family = built().family(id).unwrap();
+    let mut raw: Value = serde_json::from_slice(resolve(&family.public_fixture).unwrap()).unwrap();
+    raw.as_object_mut()
+        .unwrap()
+        .entry("stdout_cases")
+        .or_insert(json!({}));
+    let _: PublicFixture = serde_json::from_value(raw).expect("stdout_cases is a fixture map");
+    let facts = SchemaFacts {
+        hits: vec![id.to_owned()],
+        closed: BTreeMap::from([(id.to_owned(), (Truth::Yes, "fixture".into()))]),
+        ..Default::default()
+    };
+    let group = group_in(
+        Ok(built()),
+        Transport::AppServer,
+        Some(&facts),
+        "impl",
+        "suite",
+    );
+    for name in REREAD_CASES {
+        let item = group
+            .iter()
+            .find(|c| c.case == case_name(Transport::AppServer, id, name))
+            .expect(name);
+        assert_eq!(
+            item.status,
+            SuiteStatus::Pass,
+            "{name}: {:?}",
+            item.findings
+        );
+    }
+    assert_eq!(
+        summarize(&recorded(&group), Transport::AppServer).status,
+        SuiteStatus::Pass
+    );
+}

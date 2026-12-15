@@ -3213,3 +3213,6 @@ pub(crate) mod toolstream_c2a {
         today(&got);
     }
 }
+
+#[cfg(test)]
+mod toolstream_c2b;
