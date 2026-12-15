@@ -2740,7 +2740,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 ## CTO 决定与剩余问题
 
-来源：[CTO 决策原件](/home/ai/dev/hoh/.hoh-dev/evidence/spec-drafts-cto-decisions.md)，标注日期 **2026-11-22**；draft4重新读取最新文件并原样留存到 `/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/cto-decisions.md`，其中追加的DC-1为本轮绑定输入。Q1–Q7 的推荐默认均为 **ADOPTED**，不是重新待决的提案；CTO采纳默认不等于本CR已经独立复审/正式批准。原文件同时记录所有者已批准 CR-031 C1，A5 与 REQ-057 已同步。
+来源：CTO 决策原件 (`/home/ai/dev/hoh/.hoh-dev/evidence/spec-drafts-cto-decisions.md`)，标注日期 **2026-11-22**；draft4重新读取最新文件并原样留存到 `/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/cto-decisions.md`，其中追加的DC-1为本轮绑定输入。Q1–Q7 的推荐默认均为 **ADOPTED**，不是重新待决的提案；CTO采纳默认不等于本CR已经独立复审/正式批准。原文件同时记录所有者已批准 CR-031 C1，A5 与 REQ-057 已同步。
 
 | ID | 2026-11-22 已采纳的默认 | 本稿落实与后续验证 |
 |---|---|---|
@@ -2836,7 +2836,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 r2 需要一次独立审查（非 Claude，因为作者是 Claude）。范围是 `eccf685e` 到 r2 末次提交的本文件 diff，加上它引用的契约与任务归属；重点是四条新 AC 的可判定性与 owner、M5 之外的五处契约改动、补-1 与补-2 是否应在本 CR 承接，以及与刷新清单或裁定文字不同的地方。通过条件沿用 docs/19：没有 critical/high，medium 都已处置。审查结论写入 `reports/reviews/`，不写进本文件。
 
-r2 新增待办（M5-T08 的 low 清理包）：本文件“来源”与“复现脚本”处有五个指向 `/home/ai/dev/…` 的 Markdown 链接，`validate_bundle.py` 在没有这些文件的机器（含 CI）上会报断链；M5-T01 落地前须改为行内代码，见应用清单。
+r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `/home/ai/dev/…` 的 Markdown 链接，`validate_bundle.py` 在没有这些文件的机器（含 CI）上会报断链；r2 已把它们改为行内代码，目标与文字不变。
 
 ## 批准后应用清单与不变内容
 
@@ -2864,7 +2864,7 @@ r2 新增待办（M5-T08 的 low 清理包）：本文件“来源”与“复�
 | docs/adr/ADR-045.md（r2） | M5-T03 加入 HoH 锁定插件目录这一根及其摘要来源 |
 | .hoh-dev/environment.json（r2） | M5-T08 增加 VM 镜像名/版本/sha256、虚拟化、浏览器与驱动条目；该文件不受锁，随候选冻结 |
 | 文档同步（r2，plan.md §5） | README 的基线与任务数、docs/04 的 crate 列表、docs/12 的 `hoh web` 说明在 main 上已同步，应用后按新计数再更新；docs/03 的验收归属段由“计划”改为实际 owner；docs/06 的选档段与 `config/hoh.example.toml` 的注释由 M5-T11 在行为交付时改 |
-| 本文件的绝对路径链接（r2） | 落地提交前把五处 `/home/ai/dev/…` 的 Markdown 链接改为行内代码，目标与文字不变 |
+| 本文件的绝对路径链接（r2） | 已在 r2 改为行内代码（五处，目标与文字不变）；落地时无需再改 |
 
 不新增需求、不改CONTRACT、不改release_class/release_targets、policy或任何required阈值；gate工具只按ADR-042的移交收紧（r2，补-1），不放宽。正式应用若涉及schema、SQL或枚举，要把源码映射列入影响闭包并运行完整`cargo test --workspace --locked`；本次不改这些文件，不把未运行的Rust/产品/live测试标PASS。
 
@@ -2899,7 +2899,7 @@ r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、sco
 
 副本没有应用DC-1的生产代码或execution.schema字段；这些由M5-T07实施。M4原文由 `git show prep/M4-T01-spec:docs/cr/CR-028-m4-detailed-spec.md`取得并保存为 `m4-cr028.md`，probe仅将其任务图覆盖到内存核对闭包，没有应用完整M4契约/产品实现。正式M4+M5合并仍须重验；M6/M7的批准也不等于实现或验收。
 
-复现脚本：[apply.py](/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/apply.py)、[probe.py](/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/probe.py)、[audit.py](/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/audit.py)、[run-command.py](/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/run-command.py)。apply要求登记的scratch根并拒绝真实工作树；probe的M4输入显式传入。下表E=`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4`，S=`/home/ai/dev/m5spec-2QXrW0`；同名JSON/log保存完整展开命令与原始输出。
+复现脚本：apply.py (`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/apply.py`)、probe.py (`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/probe.py`)、audit.py (`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/audit.py`)、run-command.py (`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4/run-command.py`)。apply要求登记的scratch根并拒绝真实工作树；probe的M4输入显式传入。下表E=`/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d4`，S=`/home/ai/dev/m5spec-2QXrW0`；同名JSON/log保存完整展开命令与原始输出。
 
 | 位置 / 实际命令 | 退出码 | 结果与记录 |
 |---|---:|---|
