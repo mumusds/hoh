@@ -85,9 +85,16 @@ pub struct BindingInput {
     pub role_epoch: i64,
     pub agent: Option<String>,
     pub session_id: Option<String>,
-    /// Actual model resolved by the newest attempt of this binding's session and epoch, if any.
-    /// Never populated from configured `role_bindings.model`.
-    pub resolved_model: Option<String>,
+    /// The latest attempt's model lookup at H, never configured `role_bindings.model`.
+    pub resolved_model: Option<AttemptModel>,
+}
+
+/// A row in the bounded session lookup identifies the attempt even if its model
+/// is unknown or its start has already left the event window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptModel {
+    pub attempt_id: String,
+    pub model: Option<String>,
 }
 
 /// One attempt of the run. `pid` is the committed process id, absent when the row has none.
@@ -257,10 +264,11 @@ pub fn project_with(
             .last_activity
             .clone()
             .unwrap_or_else(|| UNKNOWN_TIME.to_owned());
-        let context = scan.usage.as_ref().and_then(context_of);
+        let sample = scan.usage.as_ref().filter(|_| !scan.compacted);
+        let context = sample.and_then(context_of);
         let context_unknown_reason = if context.is_some() {
             None
-        } else if let Some(usage) = &scan.usage {
+        } else if let Some(usage) = sample {
             if usage.used.is_none() {
                 Some("missing_used".to_owned())
             } else {
@@ -271,25 +279,20 @@ pub fn project_with(
         } else {
             Some("no_usage".to_owned())
         };
-        let resolved_model = scan
-            .resolved_model
-            .clone()
-            .or_else(|| {
-                attempts.iter().rev().find_map(|attempt| {
+        // An in-flight row cannot override the latest attempt, even if that
+        // attempt has not reported its resolved model yet.
+        let resolved_model = scan.resolved_model.clone().or_else(|| {
+            let model = match &binding.resolved_model {
+                Some(latest) => latest.model.as_deref(),
+                None => attempts.iter().rev().find_map(|attempt| {
                     (attempt.role == binding.role && attempt.role_epoch == binding.role_epoch)
                         .then_some(attempt.resolved_model.as_deref())
                         .flatten()
                         .filter(|model| !model.is_empty())
-                        .map(str::to_owned)
-                })
-            })
-            .or_else(|| {
-                binding
-                    .resolved_model
-                    .as_deref()
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_owned)
-            });
+                }),
+            };
+            model.filter(|model| !model.is_empty()).map(str::to_owned)
+        });
         match scan.usage.as_ref().and_then(|usage| usage.cost) {
             Some(cost_usd) => known.push(KnownCost {
                 role: binding.role.clone(),
@@ -362,6 +365,8 @@ struct Scan {
     boundary: bool,
     analysis: Option<String>,
     usage: Option<UsageSnap>,
+    /// A completed compaction invalidates occupancy, never the accounting sample.
+    compacted: bool,
     usage_mismatched: bool,
     resolved_model: Option<String>,
     /// The newest service wait or queue fact not yet ended by a later fact of the binding.
@@ -384,6 +389,7 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
         boundary: false,
         analysis: None,
         usage: None,
+        compacted: false,
         usage_mismatched: false,
         resolved_model: None,
         waiting: None,
@@ -411,10 +417,22 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
 fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
     let kind = fact.kind.as_str();
     let payload = &fact.payload;
-    if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty())
-        && session_matches(payload, binding.session_id.as_deref())
-    {
-        scan.resolved_model = Some(model.to_owned());
+    // current describes the write, not the snapshot. The end transaction can already
+    // have left RUNNING when it publishes this attempt's own final sample. Without a
+    // bound attempt we cannot attribute such a drain to the current measurement.
+    if kind.starts_with("public.") {
+        let belongs = match &binding.resolved_model {
+            Some(latest) => payload["attempt_id"].as_str() == Some(latest.attempt_id.as_str()),
+            None => payload["current"] != false,
+        };
+        if !belongs {
+            return;
+        }
+        if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty())
+            && session_matches(payload, binding.session_id.as_deref())
+        {
+            scan.resolved_model = Some(model.to_owned());
+        }
     }
     let at = || Some(fact.created_at.clone());
     match kind {
@@ -451,6 +469,11 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
             Some("STARTING" | "RUNNING") => {
                 scan.tools.clear();
                 scan.compactions.clear();
+                scan.analysis = None;
+                scan.usage = None;
+                scan.usage_mismatched = false;
+                scan.compacted = false;
+                scan.resolved_model = None;
                 scan.waiting = None;
                 scan.closed = false;
                 scan.boundary = true;
@@ -468,6 +491,8 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
         _ if is_usage(kind, payload) => {
             if session_matches(payload, binding.session_id.as_deref()) {
                 scan.usage = Some(usage_snap(payload));
+                scan.compacted = false;
+                scan.usage_mismatched = false;
             } else {
                 scan.usage_mismatched = true;
             }
@@ -483,6 +508,7 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
                     scan.waiting = None;
                 }
                 Some("compaction_completed" | "compaction_end") => {
+                    scan.compacted = true;
                     close_compaction(&mut scan.compactions, block_id(payload).as_deref());
                     scan.closed = true;
                     scan.waiting = None;
@@ -1921,7 +1947,10 @@ mod tests {
         fn developer() -> BindingInput {
             BindingInput {
                 session_id: Some("same".into()),
-                resolved_model: Some("row-b".into()),
+                resolved_model: Some(AttemptModel {
+                    attempt_id: "b".into(),
+                    model: Some("row-b".into()),
+                }),
                 ..binding("developer", 1)
             }
         }

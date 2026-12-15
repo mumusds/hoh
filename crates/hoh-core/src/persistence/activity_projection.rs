@@ -16,7 +16,7 @@
 //! - [`ReadSql::ActivityInFlight`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
 //!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
 //! - [`ReadSql::ActivityLatestSessionModel`], once per binding: the newest attempt of its session,
-//!   bounded by LIMIT 1 on `attempts_session`; only the matching epoch supplies a model.
+//!   bounded by LIMIT 1 on `attempts_session`; only the matching epoch supplies an id and model.
 //! - [`ReadSql::ActivityLatestRoundWaited`] and [`ReadSql::ActivityLatestRunWaiting`], once each: the roles of the tasks the
 //!   Run's latest `schedule.round` waited (rounds.rs:380-420) and its latest `run.waiting` lists
 //!   (retry.rs:822-829), each the newest event of its kind by `events_run_kind`, LIMIT 1.
@@ -27,7 +27,7 @@ use super::query_sql::read_sql::ReadSql;
 use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::verification::activity_view::{
-    ActivityView, AttemptInput, BindingInput, FactInput, RoleMark, Wait, project_with,
+    ActivityView, AttemptInput, AttemptModel, BindingInput, FactInput, RoleMark, Wait, project_with,
 };
 use rusqlite::params;
 
@@ -50,7 +50,7 @@ pub(super) fn load(
     };
     let mut bindings = Vec::new();
     for member in team.members.iter().filter(|member| !member.removed) {
-        let resolved_model = latest_session_model(
+        let (latest_attempt_id, resolved_model) = latest_session_attempt(
             conn,
             member.session_id.as_deref().unwrap_or(""),
             member.role_epoch,
@@ -60,7 +60,10 @@ pub(super) fn load(
             role_epoch: member.role_epoch,
             agent: member.agent.clone(),
             session_id: member.session_id.clone(),
-            resolved_model,
+            resolved_model: latest_attempt_id.map(|attempt_id| AttemptModel {
+                attempt_id,
+                model: resolved_model,
+            }),
         });
     }
     let mut facts = Vec::new();
@@ -166,24 +169,30 @@ fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, Persis
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
 
-fn latest_session_model(
+// team::session_id is scoped to the run, role and epoch. Read identity alongside the
+// model at H, even for a terminal attempt or one whose start fell out of the window.
+fn latest_session_attempt(
     conn: &dyn Reads,
     session_id: &str,
     role_epoch: i64,
-) -> Result<Option<String>, PersistError> {
+) -> Result<(Option<String>, Option<String>), PersistError> {
     let mut statement = conn.statement(ReadSql::ActivityLatestSessionModel)?;
     let mut rows = statement
         .query_map(params![session_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(sqlite_error)?;
     if let Some(row) = rows.next() {
-        let (epoch, model) = row.map_err(sqlite_error)?;
+        let (epoch, model, id) = row.map_err(sqlite_error)?;
         if epoch == role_epoch {
-            return Ok(model);
+            return Ok((Some(id), model));
         }
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 fn latest_marks(
