@@ -31,6 +31,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod m4measure_sweep;
+use m4measure_sweep::{
+    Capture, Equivalent, Half, SEEDS, changed, edits, leaves, line_kinds, named, path_name,
+    path_of, published, rows, schema, set, shapes, sweep, write_out_bound,
+};
+
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MS: i64 = 1_000_000;
@@ -935,96 +941,6 @@ fn t10s2b_r6b_a_run_stopped_before_its_release_has_only_sealed_lifecycle_lines()
         assert!(problems.contains("unrecorded_line"), "{kind}: {problems}");
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-enum Step {
-    Key(String),
-    At(usize),
-}
-
-/// Every leaf of `v` (a scalar, or an empty array or object) with its path.
-fn leaves(v: &Value, path: &mut Vec<Step>, out: &mut Vec<(Vec<Step>, Value)>) {
-    match v {
-        Value::Object(m) if !m.is_empty() => {
-            for (k, x) in m {
-                path.push(Step::Key(k.clone()));
-                leaves(x, path, out);
-                path.pop();
-            }
-        }
-        Value::Array(a) if !a.is_empty() => {
-            for (i, x) in a.iter().enumerate() {
-                path.push(Step::At(i));
-                leaves(x, path, out);
-                path.pop();
-            }
-        }
-        _ => out.push((path.clone(), v.clone())),
-    }
-}
-
-fn path_name(path: &[Step]) -> String {
-    path.iter()
-        .map(|s| match s {
-            Step::Key(k) => k.clone(),
-            Step::At(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn set(v: &mut Value, path: &[Step], to: Value) {
-    let mut at = v;
-    for s in path {
-        at = match s {
-            Step::Key(k) => &mut at[k.as_str()],
-            Step::At(i) => &mut at[*i],
-        };
-    }
-    *at = to;
-}
-
-/// A one-byte edit of `s`: its last byte to another ASCII byte (an empty string gets one byte).
-fn one_byte(s: &str) -> String {
-    let mut b = s.as_bytes().to_vec();
-    match b.last().copied() {
-        None => "x".to_owned(),
-        Some(c) if c.is_ascii() => {
-            let last = b.len() - 1;
-            b[last] = match c {
-                b'z' => b'a',
-                b'Z' => b'A',
-                b'9' => b'0',
-                c if c.is_ascii_alphanumeric() => c + 1,
-                _ => b'x',
-            };
-            String::from_utf8(b).unwrap()
-        }
-        Some(_) => {
-            let mut t = s.to_owned();
-            t.pop();
-            t.push('x');
-            t
-        }
-    }
-}
-
-/// C5.5's edits of one leaf: (label, the new value).
-fn edits(v: &Value) -> Vec<(&'static str, Value)> {
-    match v {
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => vec![("+1", json!(i + 1)), ("-1", json!(i - 1))],
-            (None, Some(u), _) => vec![("+1", json!(u.wrapping_add(1))), ("-1", json!(u - 1))],
-            (_, _, Some(f)) => vec![("+1", json!(f + 1.0)), ("-1", json!(f - 1.0))],
-            _ => unreachable!("a JSON number"),
-        },
-        Value::Bool(b) => vec![("flipped", json!(!b))],
-        Value::String(s) => vec![("one byte", json!(one_byte(s)))],
-        Value::Null => vec![("null to 0", json!(0))],
-        Value::Array(_) => vec![("[] to [0]", json!([0]))],
-        Value::Object(_) => vec![("{} to {x: 0}", json!({"x": 0}))],
-    }
 }
 
 /// C5.5 (the class, not the instance): for EVERY line of driver.jsonl of two real runs (a complete one, a failed one:
@@ -2155,34 +2071,6 @@ fn t10s2b_r6b_a_large_run_is_written_out_after_the_teardown() -> R {
 
 // ---- fix 1 (round 1, Amendment 5 C7) -------------------------------------------------------------------------------
 
-/// Every journal line replay.json holds, of either half.
-fn published_lines(rep: &Value) -> usize {
-    [&rep["journal"], &rep["driver"]["journal"]]
-        .iter()
-        .map(|j| j.as_array().map_or(0, Vec::len))
-        .sum()
-}
-
-/// C7.5: what an INVALID replay's output holds beyond its verdict, reasons and diagnostics (empty: nothing).
-fn published(rep: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    match published_lines(rep) {
-        0 => {}
-        n => out.push(format!("{n} journal line(s)")),
-    }
-    for (half, v) in [("proxy", rep), ("driver", &rep["driver"])] {
-        if !v["capture"]["exit"].is_null() {
-            out.push(format!("the {half}'s exit line in its capture"));
-        }
-        for fact in ["consumed", "resizes", "frames", "connections"] {
-            if !v["metamorphic"][fact].is_null() {
-                out.push(format!("the {half}'s metamorphic {fact}"));
-            }
-        }
-    }
-    out
-}
-
 /// `m4_measure replay --dir D` with the metamorphic `seed` (none: the default one).
 fn replay_with(dir: &Path, seed: Option<u64>) -> R<(i32, Value)> {
     let path = dir.join("replay.json");
@@ -2408,27 +2296,6 @@ fn t10s2b_r6b_fix1_a_registration_never_overrides_the_drivers_line() -> R {
     Ok(())
 }
 
-/// The leaves where two JSON values differ (a leaf of one that the other lacks too).
-fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
-    let map = |v: &Value| {
-        let mut found = Vec::new();
-        leaves(v, &mut Vec::new(), &mut found);
-        found
-            .into_iter()
-            .map(|(p, v)| (path_name(&p), v))
-            .collect::<std::collections::BTreeMap<String, Value>>()
-    };
-    let (a, b) = (map(a), map(b));
-    a.keys()
-        .chain(b.keys())
-        .filter(|k| a.get(*k) != b.get(*k))
-        .cloned()
-        .collect()
-}
-
-/// The metamorphic seeds an output-equivalent edit is compared under (C7.6: at least two).
-const SEEDS: [u64; 2] = [4242, 77];
-
 /// C7.6: the replay of `dir` is output-equivalent to `base` (one replay.json a seed of [`SEEDS`]) but for exactly the
 /// fields `may` names (each with its reason): the whole replay.json compared leaf by leaf, the capture's account too.
 /// None, or why it is not.
@@ -2447,16 +2314,10 @@ fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<
     Ok(None)
 }
 
-/// C7.2, C5.5 over the sealed side: the fields of the `line`, `start` and `end` records whose edit changes what the
-/// replay publishes, or nothing at all, without being refused: (record kind, field, the published fields that may
-/// change each with its reason).
-type Equivalent = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
+/// C7.2, C9.4: the fields of the sealed records whose edit the replay does not refuse, each with the published fields
+/// that change with it and why. No field of the end record is refused by the consumer alone (R-1600).
 const EQUIVALENT: &[Equivalent] = &[
-    // The record's own stamp is no argument or result of the section: no line, predicate or wait reads it.
+    // The record's own stamp is no argument or result of the section: no line or wait reads it; its order is kept.
     ("start", "ns", &[]),
     // The first screen's limit: the capture's first screen was seen before either value, and no line holds it.
     ("start", "first_screen_ns", &[]),
@@ -2469,92 +2330,171 @@ const EQUIVALENT: &[Equivalent] = &[
         )],
     ),
 ];
-/// What only the consumer refuses (tui_path.read_driver), the edited field published in the capture's account.
-const CONSUMER: &[(&str, &str)] = &[("end", "cap_option")];
 
-/// R-1502 (C7.2): the sweep on the sealed side: for EVERY `line`, `start` and `end` record of the driver's call records
-/// of two real runs (a complete one, a failed one) and EVERY JSON field in it, one edit each (only
-/// driver-calls.jsonl): the replay refuses it and publishes nothing, or it is listed in [`EQUIVALENT`] and proved
-/// output-equivalent field by field, or in [`CONSUMER`] and refused there. The counts go to stdout.
+/// The driver's production cap (tui_env.rs CAP), given explicitly: the option used, its number the default's.
+const DEFAULT_CAP: &str = "268435456";
+
+/// An edge run (C9.4, R-1600): complete, with an explicit `--capture-cap` equal to the production cap.
+fn edge() -> R<Setup> {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let code = s.run("echo", Some(&plan), &["--capture-cap", DEFAULT_CAP])?;
+    assert_eq!(code, 0, "the driver's exit: {}", s.stderr());
+    Ok(s)
+}
+
+/// A run stopped before its release (SIGTERM: exit 143): only lifecycle lines, no section record, no PTY-out byte.
+fn unreleased() -> R<Setup> {
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&plan()), &[])?;
+    assert!(driver.wait_file("ready.json")?, "{}", s.stderr());
+    driver.signal(rustix::process::Signal::TERM)?;
+    let code = driver.exit()?;
+    assert_eq!(code, 143, "the driver's exit: {}", s.stderr());
+    Ok(s)
+}
+
+/// The driver's captures of the sweep and the schema test: an ordinary run, the edge run, the failure, the run without
+/// its release.
+fn captures() -> R<Vec<(&'static str, Setup)>> {
+    Ok(vec![
+        ("complete", complete()?),
+        ("edge", edge()?),
+        ("failed", failed()?),
+        ("unreleased", unreleased()?),
+    ])
+}
+
+fn capture(name: &'static str, s: &Setup) -> R<Capture> {
+    let dir = s.path("sweep of the sealed records");
+    copy_dir(&s.d(), &dir)?;
+    Ok(Capture {
+        name,
+        dir,
+        calls: "driver-calls.jsonl",
+        half: Half::Driver,
+    })
+}
+
+/// R-1502 (C7.2), R-1600, R-1603, R-1604 (C9.4): the sweep on the sealed side: every edit (by value of every `line`,
+/// `start` and `end` record; of the schema: a field deleted, of another type, an unknown one; of each bound) of the
+/// driver's call records of four real runs (a complete one, the edge run whose option names the production cap, a
+/// failed one, one stopped before its release), only driver-calls.jsonl: the replay refuses it and publishes nothing
+/// under every seed, or it is listed in [`EQUIVALENT`] and proved output-equivalent field by field under every seed.
+/// The counts go to stdout.
 #[test]
 fn t10s2b_r6b_fix1_every_field_of_every_sealed_record_is_sealed() -> R {
-    let (mut total, mut fields, mut runs, mut refusals) = (0usize, 0usize, 0usize, 0usize);
-    let (mut equivalent, mut consumer) = (0usize, 0usize);
-    let mut accepted = Vec::new();
-    let mut used = std::collections::BTreeSet::new();
-    for s in [complete()?, failed()?] {
-        let dir = s.path("sealed sweep");
-        copy_dir(&s.d(), &dir)?;
-        let recs = records(&dir)?;
-        let base: Vec<Value> = SEEDS
-            .iter()
-            .map(|seed| replay_with(&dir, Some(*seed)).map(|r| r.1))
-            .collect::<R<_>>()?;
-        for (i, r) in recs.iter().enumerate() {
-            let kind = r["k"].as_str().unwrap_or("?").to_owned();
-            if !["line", "start", "end"].contains(&kind.as_str()) {
-                continue;
-            }
-            total += 1;
-            let mut found = Vec::new();
-            leaves(r, &mut Vec::new(), &mut found);
-            for (path, leaf) in found {
-                fields += 1;
-                let name = path_name(&path);
-                let listed = EQUIVALENT.iter().find(|(k, f, _)| *k == kind && *f == name);
-                for (label, to) in edits(&leaf) {
-                    runs += 1;
-                    let mut edited = recs.clone();
-                    set(&mut edited[i], &path, to);
-                    write_records(&dir, &edited)?;
-                    let what = format!("record {i} {kind}.{name} {label}");
-                    if let Some((k, f, may)) = listed {
-                        used.insert((*k, *f));
-                        match not_equivalent(&dir, &base, may)? {
-                            None => equivalent += 1,
-                            Some(why) => accepted.push(format!("{what}: {why}")),
-                        }
-                        continue;
-                    }
-                    let (code, rep) = replay(&dir)?;
-                    let valid = code == 0 || rep["driver"]["verdict"]["valid"] != false;
-                    if !valid && published(&rep).is_empty() {
-                        refusals += 1;
-                    } else if !valid {
-                        accepted.push(format!("{what}: refused, published {:?}", published(&rep)));
-                    } else if CONSUMER.contains(&(kind.as_str(), name.as_str()))
-                        && !read_driver(&dir)?.is_empty()
-                    {
-                        used.insert(("end", "cap_option"));
-                        consumer += 1;
-                    } else {
-                        let what = format!("{what}: the replay is valid (exit {code}), changed ");
-                        accepted.push(format!("{what}{:?}", changed(&base[0], &rep)));
-                    }
-                }
-            }
-        }
+    let runs = captures()?;
+    let mut sealed = Vec::new();
+    for (name, s) in &runs {
+        // The driver knows the host token alone.
+        sealed.push((capture(name, s)?, 1));
     }
-    let valid = accepted.iter().filter(|a| a.contains("is valid")).count();
-    println!(
-        "sealed sweep: {total} records, {fields} fields, {runs} edits: {refusals} refused, {equivalent} equivalent, \
-         {consumer} refused by the consumer, {} not sealed ({valid} of them leave the replay valid)",
-        accepted.len()
-    );
-    accepted.sort_by_key(|a| !a.contains("is valid"));
-    assert!(
-        accepted.is_empty(),
-        "{} of {runs} single-field edits of the sealed records are neither refused nor equivalent ({valid} leave the \
-         replay valid):\n{}",
-        accepted.len(),
-        accepted
-            .iter()
-            .take(40)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    assert_eq!(used.len(), EQUIVALENT.len() + CONSUMER.len(), "{used:?}");
+    sweep(&sealed, EQUIVALENT, &example()?)
+}
+
+/// R-1600, R-1603 (C9.4): the round-2 report's edits of the driver's end record as named rows, each refused with nothing
+/// published under every seed: the option's flag true -> false on the edge run (the consumer's only refusal of that
+/// run); the write-out's duration -1, an object, deleted, past the exit line's stamp; the overflow deleted; a field
+/// added; the streams a number and absent.
+#[test]
+fn t10s2b_r6b_fix2_the_round_2_end_edits_are_refused() -> R {
+    let mut open = Vec::new();
+    for (name, s) in [("edge", edge()?), ("unreleased", unreleased()?)] {
+        let cap = capture(name, &s)?;
+        let recs = records(&cap.dir)?;
+        let (last, end) = (recs.len() - 1, &recs[recs.len() - 1]);
+        let with = |field: &str, to: Value| {
+            let mut e = end.clone();
+            set(&mut e, &path_of(field), to);
+            e
+        };
+        let without = |field: &str| {
+            let mut e = end.clone();
+            e.as_object_mut().unwrap().remove(field);
+            e
+        };
+        let mut rows = vec![
+            ("write_out_ns -1", with("write_out_ns", json!(-1))),
+            ("write_out_ns an object", with("write_out_ns", json!({}))),
+            ("write_out_ns deleted", without("write_out_ns")),
+            (
+                "write_out_ns past the exit line",
+                with("write_out_ns", json!(write_out_bound(&recs)? + 1)),
+            ),
+            ("conns a number", with("conns", json!(7))),
+            ("conns absent", without("conns")),
+            ("overflow deleted", without("overflow")),
+            ("a field added", with("note", json!(1))),
+        ];
+        if name == "edge" {
+            assert_eq!(end["cap_option"], json!(true), "the option was used");
+            replay(&s.d())?;
+            assert!(
+                read_driver(&s.d())?
+                    .iter()
+                    .any(|p| p.contains("cap_option")),
+                "the consumer refuses the edge run"
+            );
+            rows.push(("cap_option true -> false", with("cap_option", json!(false))));
+        }
+        let rows = rows
+            .into_iter()
+            .map(|(what, e)| (what.to_owned(), last, e))
+            .collect();
+        open.extend(named(&cap, rows, &example()?)?);
+    }
+    assert!(open.is_empty(), "{}", open.join("\n"));
+    Ok(())
+}
+
+/// The rows of the schema these runs do not reach, with who does: the unit tests of tui.rs drive the live Env there.
+const UNREACHED: &[&str] = &[
+    "section plan err",
+    "section wait_file err",
+    "section wait_file signal",
+    "section write_file err",
+    "section reader_start err",
+    "section spawn err",
+    "section tui err",
+    "section publish err",
+    "section recv disconnected",
+    "section try_recv disconnected",
+    "section recv end",
+    "section try_recv end",
+    "section write again",
+    "section write intr",
+    "section write err",
+    "section winsize err",
+    "reader poll err",
+    "reader read eof",
+    "reader read again",
+    "reader read intr",
+    "reader read err",
+    "reader send closed",
+    "reader send end closed",
+];
+
+/// C9.1: every record, the end record and every journal line the driver writes on each of its paths (a complete run, the
+/// option used, a failure, no release) has exactly the key set and the types of its row of the one schema
+/// (examples/m4_measure/schema.rs, printed by `m4_measure schema`); the rows no run here reaches are the listed ones.
+#[test]
+fn t10s2b_r6b_fix2_the_drivers_records_are_the_schemas() -> R {
+    let table = schema(&example()?)?;
+    let (mut wrong, mut reached) = (Vec::new(), std::collections::BTreeSet::new());
+    for (name, s) in captures()? {
+        let journal = parsed(&raw_lines(&s.d().join("driver.jsonl"))?)?;
+        let (apart, rows) = shapes(&table, Half::Driver, &records(&s.d())?, &journal);
+        wrong.extend(apart.into_iter().map(|why| format!("{name}: {why}")));
+        reached.extend(rows);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let missed: Vec<String> = rows(&table, Half::Driver)
+        .into_iter()
+        .filter(|r| !reached.contains(r) && !UNREACHED.contains(&r.as_str()))
+        .collect();
+    assert!(missed.is_empty(), "rows no run reaches: {missed:?}");
+    assert_eq!(line_kinds(&table, Half::Driver), 21);
     Ok(())
 }
 
