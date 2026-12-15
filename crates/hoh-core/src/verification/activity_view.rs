@@ -1913,4 +1913,232 @@ mod tests {
             "explicit context_used=null must report missing_used"
         );
     }
+
+    // DC-CTXUSE H1-H6. AC-014-01/03/04: a binding can reuse the very same session.
+    mod ctxhist {
+        use super::*;
+
+        fn developer() -> BindingInput {
+            BindingInput {
+                session_id: Some("same".into()),
+                resolved_model: Some("row-b".into()),
+                ..binding("developer", 1)
+            }
+        }
+
+        fn movement(seq: i64, id: &str, to: &str) -> FactInput {
+            fact(
+                seq,
+                "attempt.moved",
+                json!({"attempt_id":id, "to":to}),
+                "move",
+            )
+        }
+
+        fn sample(
+            seq: i64,
+            id: &str,
+            current: bool,
+            used: u64,
+            usd: f64,
+            model: &str,
+        ) -> FactInput {
+            fact(
+                seq,
+                "public.activity",
+                json!({
+                    "attempt_id":id, "session_id":"same", "current":current, "activity":"usage",
+                    "usage":{"input_tokens":used,"context_used":used,"context_limit":100,"cost_usd":usd}, "model":model
+                }),
+                if id == "a" { "time-a" } else { "time-b" },
+            )
+        }
+
+        fn check_b(view: &ActivityView) {
+            let b = row(view, "developer");
+            assert_eq!(
+                b.context,
+                Some(ContextUse {
+                    used: 40,
+                    limit: 100,
+                    percent: 40
+                }),
+                "{view:?}"
+            );
+            assert_eq!(view.cost.known.len(), 1);
+            assert_eq!(view.cost.known[0].cost_usd, 0.2);
+            assert_eq!(b.resolved_model.as_deref(), Some("model-b"));
+            assert_eq!(b.last_activity_at, "time-b");
+        }
+
+        #[test]
+        fn late_usage_cannot_replace_b() {
+            // Identity wins even if a previously current fact is replayed out of order.
+            for current in [false, true] {
+                let facts = [
+                    movement(1, "a", "SETTLED"),
+                    movement(2, "b", "RUNNING"),
+                    sample(4, "a", current, 90, 1.7, "old-model"),
+                    sample(3, "b", true, 40, 0.2, "model-b"),
+                ];
+                let view = project(&[developer()], &[attempt("RUNNING")], &facts);
+                check_b(&view);
+                assert_eq!(facts[2].payload["usage"]["input_tokens"], 90);
+            }
+        }
+
+        #[test]
+        fn late_tool_cannot_start_work_for_b() {
+            let facts = [
+                movement(1, "b", "RUNNING"),
+                sample(2, "b", true, 40, 0.2, "model-b"),
+                fact(
+                    3,
+                    "public.tool_started",
+                    json!({
+                        "attempt_id":"a","session_id":"same","current":false,"block_id":"late"
+                    }),
+                    "late",
+                ),
+            ];
+            let view = project(&[developer()], &[attempt("RUNNING")], &facts);
+            let b = row(&view, "developer");
+            assert_eq!(b.state.as_deref(), Some("unknown"), "{view:?}");
+            assert_eq!(b.reason.as_deref(), Some("process_alive"));
+            check_b(&view);
+        }
+
+        #[test]
+        fn new_attempt_has_no_sample() {
+            let facts = [
+                movement(1, "a", "RUNNING"),
+                sample(2, "a", true, 25, 1.25, "old-model"),
+                movement(3, "a", "SETTLED"),
+                movement(4, "b", "STARTING"),
+                movement(5, "b", "RUNNING"),
+            ];
+            for (state, prefix) in [("STARTING", &facts[..4]), ("RUNNING", &facts[..])] {
+                // Also cover a legacy binding with no session lookup.
+                for (dev, model) in [
+                    (developer(), Some("row-b")),
+                    (binding("developer", 1), None),
+                ] {
+                    let view = project(&[dev], &[attempt(state)], prefix);
+                    let b = row(&view, "developer");
+                    assert!(b.context.is_none(), "{state}: {view:?}");
+                    assert_eq!(b.context_unknown_reason.as_deref(), Some("no_usage"));
+                    assert!(view.cost.known.is_empty());
+                    assert_eq!(view.cost.missing[0].reason, "no_usage");
+                    assert_eq!(b.resolved_model.as_deref(), model);
+                }
+            }
+        }
+
+        #[test]
+        fn incomplete_measurements_keep_their_reasons() {
+            for (key, why) in [
+                ("context_used", "missing_used"),
+                ("context_limit", "missing_limit"),
+            ] {
+                let mut usage = sample(1, "b", true, 25, 1.25, "model-b");
+                usage.payload["usage"][key] = Value::Null;
+                let view = project(&[developer()], &[], &[usage]);
+                let b = row(&view, "developer");
+                assert!(b.context.is_none());
+                assert_eq!(b.context_unknown_reason.as_deref(), Some(why));
+            }
+        }
+
+        #[test]
+        fn completed_compaction_invalidates_only_context() {
+            for (start, end) in [
+                ("compacting", "compaction_completed"),
+                ("compaction_start", "compaction_end"),
+            ] {
+                let activity = |seq, what: &str| {
+                    fact(
+                        seq,
+                        "public.activity",
+                        json!({
+                            "attempt_id":"b","session_id":"same","current":true,"block_id":"cmp","activity":what
+                        }),
+                        "compact",
+                    )
+                };
+                let mut facts = vec![
+                    sample(1, "b", true, 25, 1.25, "model-b"),
+                    activity(2, start),
+                ];
+                let open = project(&[developer()], &[], &facts);
+                assert_eq!(
+                    row(&open, "developer")
+                        .context
+                        .as_ref()
+                        .map(|ctx| ctx.percent),
+                    Some(25)
+                );
+                facts.push(activity(3, end));
+                let view = project(&[developer()], &[], &facts);
+                let b = row(&view, "developer");
+                assert!(b.context.is_none(), "{end}: {view:?}");
+                assert_eq!(b.context_unknown_reason.as_deref(), Some("no_usage"));
+                assert_eq!(view.cost.known[0].cost_usd, 1.25);
+                assert_eq!(b.resolved_model.as_deref(), Some("model-b"));
+                facts.push(sample(4, "b", true, 40, 0.2, "model-b"));
+                check_b(&project(&[developer()], &[], &facts));
+            }
+        }
+
+        #[test]
+        fn full_window_keeps_only_own_final_sample() {
+            let mut facts: Vec<_> = (1..255)
+                .map(|seq| {
+                    fact(
+                        seq,
+                        "public.message",
+                        json!({"attempt_id":"b","speaker":"assistant","text":"work"}),
+                        "earlier",
+                    )
+                })
+                .collect();
+            facts.push(sample(255, "b", false, 40, 0.2, "model-b"));
+            facts.push(sample(256, "a", false, 90, 1.7, "old-model"));
+            assert_eq!(facts.len(), 256);
+            check_b(&project(&[developer()], &[], &facts));
+        }
+
+        #[test]
+        fn history_cannot_change_analysis_compaction_or_wait() {
+            let mut facts = vec![
+                sample(1, "b", true, 40, 0.2, "model-b"),
+                fact(
+                    2,
+                    "public.tool_started",
+                    json!({"attempt_id":"b","block_id":"tool"}),
+                    "time-b",
+                ),
+                fact(
+                    3,
+                    "public.message",
+                    json!({"attempt_id":"b","speaker":"assistant","text":"B"}),
+                    "time-b",
+                ),
+            ];
+            for (kind, mut payload) in [
+                ("public.message", json!({"speaker":"assistant","text":"A"})),
+                ("public.tool_completed", json!({"block_id":"tool"})),
+                ("public.activity", json!({"activity":"compaction_end"})),
+                ("public.activity", json!({"activity":"auto_retry_start"})),
+            ] {
+                payload["attempt_id"] = json!("a");
+                payload["current"] = json!(false);
+                facts.push(fact(facts.len() as i64 + 1, kind, payload, "late"));
+                let view = project(&[developer()], &[], &facts);
+                let b = row(&view, "developer");
+                assert_eq!(b.analysis.as_deref(), Some("B"), "{view:?}");
+                assert_eq!(b.state.as_deref(), Some("tool_running"));
+                check_b(&view);
+            }
+        }
+    }
 }
