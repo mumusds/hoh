@@ -244,6 +244,15 @@ impl Starts {
     }
 }
 
+/// Latest valid main-loop Claude `assistant` context-window sample (DC-CTXUSE C3).
+#[derive(Debug, Clone)]
+struct ClaudeContextSample {
+    seq: u64,
+    session_id: Option<String>,
+    model: Option<String>,
+    context_used: u64,
+}
+
 #[derive(Debug)]
 pub struct Normalizer {
     starts: Option<Starts>,
@@ -253,6 +262,9 @@ pub struct Normalizer {
     unsupported: Option<String>,
     streams: BTreeMap<String, TextStreamState>,
     pi_message: Option<String>,
+    claude_context: BTreeMap<Option<String>, ClaudeContextSample>,
+    claude_context_seq: u64,
+    claude_seen_messages: BTreeSet<String>,
     received: Option<u64>,
     native_seen: BTreeSet<String>,
     coalescing: bool,
@@ -375,6 +387,9 @@ impl Normalizer {
             starts: None,
             streams: BTreeMap::new(),
             pi_message: None,
+            claude_context: BTreeMap::new(),
+            claude_context_seq: 0,
+            claude_seen_messages: BTreeSet::new(),
             received: None,
             native_seen: BTreeSet::new(),
             coalescing: false,
@@ -1252,6 +1267,35 @@ impl Normalizer {
         let mut out = Vec::new();
         if matches!(kind, "assistant" | "user") {
             let m = &f["message"];
+            if kind == "assistant"
+                && f["parent_tool_use_id"].is_null()
+                && let Some(input) = m["usage"]["input_tokens"].as_u64()
+            {
+                let msg_id = m["id"].as_str();
+                let duplicate =
+                    msg_id.is_some_and(|mid| !self.claude_seen_messages.insert(mid.to_owned()));
+                if !duplicate {
+                    let cache_create = m["usage"]["cache_creation_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    let cache_read = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    let context_used = input
+                        .saturating_add(cache_create)
+                        .saturating_add(cache_read);
+                    let session_id = f["session_id"].as_str().map(str::to_owned);
+                    let model = m["model"].as_str().map(str::to_owned);
+                    self.claude_context_seq += 1;
+                    self.claude_context.insert(
+                        session_id.clone(),
+                        ClaudeContextSample {
+                            seq: self.claude_context_seq,
+                            session_id,
+                            model,
+                            context_used,
+                        },
+                    );
+                }
+            }
             if let Some(parts) = m["content"].as_array() {
                 for (i, c) in parts.iter().enumerate() {
                     let mut p = match (kind, c["type"].as_str().unwrap_or("")) {
@@ -1331,11 +1375,22 @@ impl Normalizer {
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("usage".into());
+            let result_sid = f["session_id"].as_str();
+            let sample = self
+                .claude_context
+                .values()
+                .filter(|s| match (result_sid, s.session_id.as_deref()) {
+                    (Some(r), Some(a)) => r == a,
+                    _ => true,
+                })
+                .max_by_key(|s| s.seq)
+                .cloned();
             p.usage = Some(usage(&f["usage"], false));
             if let Some(u) = p.usage.as_mut() {
                 u.cost_usd = f["total_cost_usd"]
                     .as_f64()
                     .filter(|n| n.is_finite() && *n >= 0.0);
+                u.context_used = sample.as_ref().map(|s| s.context_used);
             }
             if let Some(models) = f["modelUsage"].as_object()
                 && models.len() == 1
@@ -1343,7 +1398,14 @@ impl Normalizer {
             {
                 p.model = public_name(&values["canonicalModel"])
                     .or_else(|| public_name(&Value::String(model.clone())));
-                if let Some(u) = p.usage.as_mut() {
+                let sample_model = sample.as_ref().and_then(|s| s.model.as_deref());
+                let model_matches = match sample_model {
+                    None => true,
+                    Some(sm) => {
+                        sm == model.as_str() || values["canonicalModel"].as_str() == Some(sm)
+                    }
+                };
+                if model_matches && let Some(u) = p.usage.as_mut() {
                     u.context_limit = values["contextWindow"].as_u64();
                 }
             }
@@ -1351,6 +1413,8 @@ impl Normalizer {
             *handled = true;
             out.push(p);
         } else if kind == "system" && f["subtype"] == "compact_boundary" {
+            self.claude_context.clear();
+            self.claude_seen_messages.clear();
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("compaction_completed".into());
@@ -1671,6 +1735,7 @@ impl Normalizer {
             };
             let mut u = usage(v, app);
             if app {
+                u.context_used = params["tokenUsage"]["last"]["totalTokens"].as_u64();
                 u.context_limit = params["tokenUsage"]["modelContextWindow"].as_u64();
             }
             let id = format!("usage/{offset}");
@@ -1768,6 +1833,12 @@ impl Normalizer {
             p.part = out.len() as u64;
             p.model = model;
             p.activity = Some("usage".into());
+            let invalid_stop = matches!(m["stopReason"].as_str(), Some("aborted" | "error"));
+            let context_used = if invalid_stop {
+                None
+            } else {
+                m["usage"]["totalTokens"].as_u64().filter(|&n| n > 0)
+            };
             p.usage = Some(PublicUsage {
                 input_tokens: m["usage"]["input"].as_u64(),
                 output_tokens: m["usage"]["output"].as_u64(),
@@ -1775,6 +1846,7 @@ impl Normalizer {
                 cost_usd: m["usage"]["cost"]["total"]
                     .as_f64()
                     .filter(|v| v.is_finite() && *v >= 0.0),
+                context_used,
                 context_limit: None,
             });
             *handled = true;

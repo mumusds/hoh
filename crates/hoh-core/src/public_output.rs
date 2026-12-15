@@ -34,6 +34,8 @@ pub struct PublicUsage {
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub context_used: Option<u64>,
     pub context_limit: Option<u64>,
 }
 /// The activity of a held final answer's registration (CR-054 section 3.6, M4-T11 S2-b' fix 1): a `public.diagnostic`

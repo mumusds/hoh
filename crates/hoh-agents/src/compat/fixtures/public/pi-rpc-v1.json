@@ -131,6 +131,7 @@
       "output_tokens": 4,
       "total_tokens": 14,
       "cost_usd": 0.001,
+      "context_used": 14,
       "context_limit": null
      }
     }
@@ -295,6 +296,7 @@
       "output_tokens": 0,
       "total_tokens": 1,
       "cost_usd": 0.0,
+      "context_used": 1,
       "context_limit": null
      }
     },
@@ -351,6 +353,7 @@
       "output_tokens": 32,
       "total_tokens": 1350,
       "cost_usd": 0.0,
+      "context_used": 1350,
       "context_limit": null
      }
     }
@@ -466,7 +469,7 @@
      "count": 1,
      "block_key": "diagnostic/unreviewed_native_shape/tool_execution_end",
      "native_item_id": "diagnostic/unreviewed_native_shape/tool_execution_end/first",
-     "text": "公开流 unreviewed_native_shape：族 pi-rpc-v1 rev 2；原因：\ntool_execution_end/\"toolCallId\": required member missing"
+     "text": "公开流 unreviewed_native_shape：族 pi-rpc-v1 rev 3；原因：\ntool_execution_end/\"toolCallId\": required member missing"
     },
     {
      "native_stream": "pi",
@@ -742,6 +745,7 @@
       "output_tokens": 2,
       "total_tokens": 4,
       "cost_usd": 0.0,
+      "context_used": 4,
       "context_limit": null
      }
     }

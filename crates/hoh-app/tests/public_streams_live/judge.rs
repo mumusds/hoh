@@ -1590,7 +1590,7 @@ mod tests {
         held.native_stream = "pi".into();
         held.activity = Some("usage".to_owned());
         held.usage = Some(
-            json!({"input_tokens":2,"output_tokens":3,"total_tokens":null,"cost_usd":null,"context_limit":null}),
+            json!({"input_tokens":2,"output_tokens":3,"total_tokens":null,"cost_usd":null,"context_used":null,"context_limit":null}),
         );
         assert_eq!(
             raw_usage_holds("pi-rpc-v1", &mapped_raw, std::slice::from_ref(&held)),

@@ -39,7 +39,7 @@
 //! queue fact above, or a terminal `attempt.moved`. An unknown activity string such as
 //! `planning` moves that time but is not `idle`.
 //!
-//! Context percent is `input_tokens * 100 / context_limit` when both are present, the limit is
+//! Context percent is `context_used * 100 / context_limit` when both are present, the limit is
 //! positive, and the fact's role epoch matches the binding. A session id on both sides that
 //! differs is the same mismatch: context is null. Cost is `known_partial` when any binding has a
 //! `cost_usd` and any does not. Missing dollars are listed. There is no total.
@@ -165,7 +165,7 @@ pub struct RoleActivity {
     pub context_unknown_reason: Option<String>,
 }
 
-/// `used` is `input_tokens`, `limit` is `context_limit`, `percent` is integer `used * 100 / limit`.
+/// `used` is `context_used`, `limit` is `context_limit`, `percent` is integer `used * 100 / limit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextUse {
     pub used: u64,
@@ -598,7 +598,7 @@ fn close_compaction(open: &mut Vec<OpenBlock>, block_id: Option<&str>) {
 fn usage_snap(payload: &Value) -> UsageSnap {
     let usage = &payload["usage"];
     UsageSnap {
-        used: json_u64(&usage["input_tokens"]),
+        used: json_u64(&usage["context_used"]),
         limit: json_u64(&usage["context_limit"]),
         cost: json_f64(&usage["cost_usd"]),
     }
@@ -859,7 +859,7 @@ mod tests {
             &[fact(
                 1,
                 "public.activity",
-                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 25, "context_limit": 100, "cost_usd": 1.25}}),
+                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 25, "context_used": 25, "context_limit": 100, "cost_usd": 1.25}}),
                 "tu",
             )],
         );
@@ -888,7 +888,7 @@ mod tests {
             &[fact(
                 1,
                 "public.activity",
-                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 10}}),
+                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 10, "context_used": 10}}),
                 "tu",
             )],
         );
@@ -904,7 +904,7 @@ mod tests {
             &[fact(
                 1,
                 "public.activity",
-                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 25, "context_limit": 100, "cost_usd": 1.25}}),
+                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 25, "context_used": 25, "context_limit": 100, "cost_usd": 1.25}}),
                 "t1",
             )],
         );
@@ -928,7 +928,7 @@ mod tests {
             &[fact(
                 1,
                 "public.activity",
-                json!({"role": "developer", "role_epoch": 1, "session_id": "sess-b", "activity": "usage", "usage": {"input_tokens": 25, "context_limit": 100, "cost_usd": 1.25}}),
+                json!({"role": "developer", "role_epoch": 1, "session_id": "sess-b", "activity": "usage", "usage": {"input_tokens": 25, "context_used": 25, "context_limit": 100, "cost_usd": 1.25}}),
                 "tu",
             )],
         );
@@ -1488,7 +1488,7 @@ mod tests {
                     "session_id": "s-qa",
                     "activity": "usage",
                     "model": "resolved-Y",
-                    "usage": {"input_tokens": 10}
+                    "usage": {"input_tokens": 10, "context_used": 10}
                 }),
                 "tu",
             )],
@@ -1511,7 +1511,7 @@ mod tests {
                     "session_id": "s-other",
                     "activity": "usage",
                     "model": "other-model",
-                    "usage": {"input_tokens": 10, "context_limit": 100, "cost_usd": 0.5}
+                    "usage": {"input_tokens": 10, "context_used": 10, "context_limit": 100, "cost_usd": 0.5}
                 }),
                 "tu",
             )],

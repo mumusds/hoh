@@ -51,19 +51,21 @@ fn set(cases: Vec<SuiteCase>, name: &str, status: SuiteStatus) -> Vec<SuiteCase>
 fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification() {
     // Versions the old patch list never named, each verified as itself (its own identity, help, schema and this
     // build's suite set) with its transport's public group PASS: admitted for the transport's family.
-    for (agent, transport, version, family) in [
+    for (agent, transport, version, family, expected_rev) in [
         (
             Agent::Claude,
             Transport::StreamJson,
             "2.1.333 (Claude Code)",
             "claude-stream-json-v1",
+            3,
         ),
-        (Agent::Pi, Transport::Rpc, "1.6.1", "pi-rpc-v1"),
+        (Agent::Pi, Transport::Rpc, "1.6.1", "pi-rpc-v1", 3),
         (
             Agent::Codex,
             Transport::AppServer,
             "codex-cli 0.171.0",
             "codex-app-server-v1",
+            3,
         ),
         // exec of the moderation-capable 0.171.0 and 0.174.0 is withdrawn (M4-T11 S2-b3 fix 1: their suites record
         // display_decision_absent FAIL); the predicate admits a record whose every exec case PASSes, as 0.166.0's do.
@@ -72,6 +74,7 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
             Transport::Exec,
             "codex-cli 0.166.0",
             "codex-exec-v1",
+            2,
         ),
     ] {
         let probed = probed(agent, transport, version);
@@ -88,8 +91,11 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
         );
         let grant = admission.grant(transport);
         assert_eq!(grant.transport(), transport);
-        // Mapping revision 2 since M4-T11 S1-e (required members, the runtime guard, Pi details: T11S1E-110).
-        assert_eq!(grant.granted().map(|g| g.mapping_revision), Some(2));
+        // Mapping revision 3 for families adding context_used (DC-CTXUSE C4); codex-exec-v1 stays 2.
+        assert_eq!(
+            grant.granted().map(|g| g.mapping_revision),
+            Some(expected_rev)
+        );
     }
 }
 

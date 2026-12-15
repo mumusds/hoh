@@ -1357,15 +1357,21 @@ fn low19_fix1_the_envelope_is_exact_and_a_leaf_in_the_reason_clause_is_refused()
         unrecognised_parts(json!({"moderated": true, "display": {"mode": "S2C2_MODE",
         "version": 1, "secret": "S2C2_SECRET", "count": 7}}));
     assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+    let rev = hoh_agents::compat::public::reviewed_keys(V2)
+        .expect("v2 keys")
+        .mapping_revision;
+    let cur_rev = format!(" rev {rev}；");
+    let other_rev = format!(" rev {}；", rev.saturating_sub(1));
+    let non_canon_rev = format!(" rev 0{rev}；");
     let cases: [(&str, Edit); 10] = [
         ("a string leaf", &|t| in_reason(t, " S2C2_SECRET")),
         ("a number leaf", &|t| in_reason(t, " 7")),
         ("a boolean leaf", &|t| in_reason(t, " true")),
         ("another revision", &|t| {
-            t.replacen(" rev 2；", " rev 1；", 1)
+            t.replacen(cur_rev.as_str(), other_rev.as_str(), 1)
         }),
         ("a non-canonical revision", &|t| {
-            t.replacen(" rev 2；", " rev 02；", 1)
+            t.replacen(cur_rev.as_str(), non_canon_rev.as_str(), 1)
         }),
         ("another id", &|t| {
             t.replacen("；消息 ans；", "；消息 other；", 1)

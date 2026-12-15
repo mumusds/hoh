@@ -708,14 +708,31 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
         1,
         Mode::Claude,
         "2.1.318",
-        &[json!({
-            "type": "result",
-            "subtype": "success",
-            "uuid": "u-cost",
-            "usage": { "input_tokens": 25, "output_tokens": 1 },
-            "total_cost_usd": 1.25,
-            "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
-        })],
+        &[
+            json!({
+                "type": "assistant",
+                "uuid": "u-cost-a",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg-cost-1",
+                    "model": "claude-x",
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "usage": {
+                        "input_tokens": 25,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "uuid": "u-cost",
+                "usage": { "input_tokens": 25, "output_tokens": 1 },
+                "total_cost_usd": 1.25,
+                "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
+            }),
+        ],
     )
     .await?;
     record_native(
@@ -828,14 +845,31 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
         2,
         Mode::Claude,
         "2.1.318",
-        &[json!({
-            "type": "result",
-            "subtype": "success",
-            "uuid": "u-epoch2",
-            "usage": { "input_tokens": 50, "output_tokens": 1 },
-            "total_cost_usd": 0.2,
-            "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
-        })],
+        &[
+            json!({
+                "type": "assistant",
+                "uuid": "u-epoch2-a",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg-epoch2-1",
+                    "model": "claude-x",
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "uuid": "u-epoch2",
+                "usage": { "input_tokens": 50, "output_tokens": 1 },
+                "total_cost_usd": 0.2,
+                "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
+            }),
+        ],
     )
     .await?;
     let next = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
