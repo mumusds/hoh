@@ -1107,3 +1107,508 @@ fn t08anc_dc2_a_selection_inside_a_moved_window_does_not_move_it() {
     assert_eq!(events(&rows), before, "Esc and Up moved the window");
     assert_eq!(app.body_scroll, 0, "the Workspace would open scrolled up");
 }
+
+/// T08ANC-R-301, DC-T08ANC-2 D2a (ADR-041 decision 13): whatever event came before it, one draw measures the
+/// Timeline's rows once, reconciles once and lays rows out once; so does the next draw of the same state, which shows
+/// the same rows: what the reconcile step chose after the measure is already on its own frame.
+#[test]
+fn t08anc_r301_every_frame_measures_reconciles_and_lays_out_once() {
+    let mut failures = Vec::new();
+    let mut cells = 0;
+    for size in SIZES {
+        for state in STATES {
+            for step in STEPS {
+                let mut bench = Bench::new(state, size);
+                bench.step(step);
+                let mut shown: Option<Vec<String>> = None;
+                for draw_no in ["its frame", "the next draw"] {
+                    cells += 1;
+                    bench.app.timeline.frame_steps.set([0; 3]);
+                    let rows = draw(&bench.app, bench.size.0, bench.size.1);
+                    if shown.get_or_insert_with(|| rows.clone()) != &rows {
+                        failures.push(format!(
+                            "{}x{} {state:?}+{step:?}: the next draw differs:\n{}",
+                            size.0,
+                            size.1,
+                            rows.join("\n")
+                        ));
+                    }
+                    let steps = bench.app.timeline.frame_steps.get();
+                    if steps != [1, 1, 1] {
+                        failures.push(format!(
+                            "{}x{} {state:?}+{step:?}: {draw_no} did [measure, reconcile, lay out] {steps:?} times",
+                            size.0, size.1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 2 * SIZES.len() * STATES.len() * STEPS.len());
+    report(&failures, cells);
+}
+
+/// The same with a pinned hint under the list, which takes a row of its own from the body.
+#[test]
+fn t08anc_r301_a_frame_with_a_pinned_row_lays_the_list_out_once() {
+    for (width, height) in SIZES {
+        let (_dir, mut app) = load_page(page(1, 90, &[]));
+        app.input_hint = Some("a hint".to_owned());
+        for code in [KeyCode::Home, KeyCode::End, KeyCode::PageUp] {
+            press(&mut app, code);
+            app.timeline.frame_steps.set([0; 3]);
+            let rows = drawn(&app, width, height, &format!("{code:?}"));
+            assert!(rows.iter().any(|row| row.contains("a hint")), "the hint");
+            assert_eq!(
+                app.timeline.frame_steps.get(),
+                [1, 1, 1],
+                "T08ANC-R-301: {code:?} at {width}x{height}"
+            );
+        }
+    }
+}
+
+/// D2a measures a frame's rows before the reconcile step may move the `>`: the marker never changes how many rows an
+/// event takes, at any width.
+#[test]
+fn t08anc_r301_the_marker_never_changes_the_height_of_a_row() {
+    let samples = [
+        "word",
+        "",
+        "a summary of several words, each of them short",
+        "每个字占两格 每个字占两格",
+        "abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde",
+    ];
+    for sample in samples {
+        let (_dir, app) = load_page(page_with(1, 1, |_| sample.to_owned()));
+        let source = viewport::Descriptor::Timeline(1);
+        for width in 1..=60 {
+            assert_eq!(
+                wrap_text(&source.line(&app, true), width).len(),
+                wrap_text(&source.line(&app, false), width).len(),
+                "{sample:?} at width {width}"
+            );
+        }
+    }
+}
+
+/// A host whose Timeline holds the events `1..=last`, `per_page` to a page. Its pages reach the app through the
+/// product's reader ([`crate::timeline::load_timeline`]), so a fold's edges, their cursors and both directions are the
+/// real ones; the tests below only press keys.
+struct Desk {
+    _dir: tempfile::TempDir,
+    app: App,
+    peer: crate::tui::t10tx_tests::Peer,
+    size: (u16, u16),
+    last: u64,
+    per_page: u64,
+    summary: String,
+    what: String,
+}
+
+impl Desk {
+    /// The Timeline at `level`, loaded and drawn on its newest page.
+    fn open(size: (u16, u16), level: Level, summary: &str, last: u64, per_page: u64) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+        app.attach("R", "RUNNING");
+        app.enter_timeline();
+        let mut desk = Self {
+            _dir: dir,
+            app,
+            peer: crate::tui::t10tx_tests::Peer::new().expect("peer"),
+            size,
+            last,
+            per_page,
+            summary: summary.to_owned(),
+            what: format!("{}x{} {level:?}", size.0, size.1),
+        };
+        desk.settle();
+        if level == Level::Iteration {
+            desk.key(KeyCode::Char('i'));
+            desk.settle();
+        }
+        assert_eq!(desk.app.timeline.query.level, level);
+        desk.frame("open");
+        let id = format!("id-{last}");
+        assert_eq!(anchor_id(&desk.app).as_deref(), Some(id.as_str()));
+        desk
+    }
+
+    /// The page `path` asks for, its events in the order it asks for.
+    fn page(&self, path: &str) -> serde_json::Value {
+        let value = |name: &str| {
+            path.split(['?', '&'])
+                .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        };
+        let number = |name: &str| value(name).and_then(|n| n.parse::<u64>().ok());
+        let cursor = value("cursor").and_then(|c| c.strip_prefix("c-")?.parse::<u64>().ok());
+        let older = value("order") == Some("desc");
+        let (lo, hi) = if older {
+            let end = cursor
+                .or(number("before_seq"))
+                .map_or(self.last, |seq| seq - 1);
+            (end.saturating_sub(self.per_page - 1).max(1), end)
+        } else {
+            let start = cursor
+                .or(number("after_seq"))
+                .expect("an ascending read starts after an event")
+                + 1;
+            (start, (start + self.per_page - 1).min(self.last))
+        };
+        let mut items: Vec<_> = page_with(lo, hi, |_| self.summary.clone())
+            .blocks()
+            .cloned()
+            .collect();
+        let next = if older {
+            items.reverse();
+            (lo > 1).then(|| format!("c-{lo}"))
+        } else {
+            (hi < self.last).then(|| format!("c-{hi}"))
+        };
+        serde_json::to_value(hoh_core::persistence::TimelinePage {
+            items,
+            next_cursor: next,
+            watermark: i64::try_from(self.last).expect("a small seq"),
+        })
+        .expect("page json")
+    }
+
+    /// Answer the read the app waits for; the path it asked for. `None`: it waits for none.
+    fn answer(&mut self) -> Option<String> {
+        let query = self.app.take_pending_timeline_read()?;
+        let (host, asked) = (self.peer.conn.host(), query.clone());
+        let read = std::thread::spawn(move || {
+            crate::timeline::load_timeline(&host, &asked).map_err(|error| error.to_string())
+        });
+        let (mut socket, path) = self.peer.accept().expect("the read reaches the host");
+        crate::tui::t10tx_tests::reply(&mut socket, 200, self.page(&path)).expect("reply");
+        drop(socket);
+        let fold = read.join().expect("reader").expect("a page");
+        self.app.apply_timeline_read(&query, Ok(fold));
+        Some(path)
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            if self.answer().is_none() {
+                return;
+            }
+        }
+        panic!("{}: a Timeline read never settles", self.what);
+    }
+
+    #[track_caller]
+    fn frame(&self, what: &str) -> Vec<String> {
+        drawn(
+            &self.app,
+            self.size.0,
+            self.size.1,
+            &format!("{}: {what}", self.what),
+        )
+    }
+
+    /// One key and its frame.
+    #[track_caller]
+    fn key(&mut self, code: KeyCode) -> Vec<String> {
+        press(&mut self.app, code);
+        self.frame(&format!("{code:?}"))
+    }
+
+    /// The direction of the page seek that waits for the worker. The query keeps a seek it has read, so the read it
+    /// waits for decides.
+    fn seeks(&self) -> Option<bool> {
+        let state = &self.app.timeline;
+        state
+            .query
+            .seek
+            .as_ref()
+            .filter(|_| state.pending)
+            .map(|seek| seek.older)
+    }
+
+    /// Press `code`, a frame after each press, until a page seek is queued: how many presses, and its direction.
+    #[track_caller]
+    fn presses_to_seek(&mut self, code: KeyCode, most: usize) -> (usize, bool) {
+        for n in 1..=most {
+            self.key(code);
+            if let Some(older) = self.seeks() {
+                return (n, older);
+            }
+        }
+        panic!(
+            "T08ANC-R-300: {}: {most} presses of {code:?} asked for no neighbour page; anchor {:?}",
+            self.what,
+            anchor_id(&self.app)
+        );
+    }
+
+    /// The rows of the document the last frame's window showed.
+    fn window(&self) -> std::ops::Range<usize> {
+        let body = self.app.frame_body.borrow();
+        let end = body.doc_len - body.reveal.from_end;
+        end - body.reveal.room..end
+    }
+}
+
+/// T08ANC-R-300 (Codex, round 3), with real keys: Home, then PageUp until the older page is asked for, its arrival, and
+/// PageDown back to the page it came from.
+#[track_caller]
+fn home_then_page_up_reaches_the_older_page(size: (u16, u16), level: Level, summary: &str) {
+    let mut desk = Desk::open(size, level, summary, 100, 40);
+    desk.key(KeyCode::Home);
+    assert_eq!(anchor_id(&desk.app).as_deref(), Some("id-61"), "Home");
+    let (presses, older) = desk.presses_to_seek(KeyCode::PageUp, 8);
+    assert!(older, "{}: PageUp seeks older events", desk.what);
+    assert!(presses <= 2, "{}: {presses} presses of PageUp", desk.what);
+    let path = desk.answer().expect("the older page is read");
+    assert!(
+        path.contains("order=desc") && path.contains("cursor=c-61"),
+        "{}: the page before #61 with its cursor: {path}",
+        desk.what
+    );
+    // D3: the older page's newest event, before any frame.
+    assert_eq!(
+        anchor_id(&desk.app).as_deref(),
+        Some("id-60"),
+        "{}: the anchor when the older page arrived",
+        desk.what
+    );
+    let rows = desk.frame("the older page");
+    assert_marker_on(&rows, 60, "the older page's newest event");
+    assert_eq!(desk.frame("the next draw"), rows);
+    assert!(
+        events(&rows).iter().all(|seq| (21..=60).contains(seq)),
+        "{rows:?}"
+    );
+    let (presses, older) = desk.presses_to_seek(KeyCode::PageDown, 1);
+    assert!(presses == 1 && !older, "PageDown at the older page's tail");
+    let path = desk.answer().expect("the newer page is read");
+    assert!(
+        path.contains("order=asc") && path.contains("after_seq=60"),
+        "{}: the page after #60: {path}",
+        desk.what
+    );
+    assert_eq!(anchor_id(&desk.app).as_deref(), Some("id-61"));
+    let rows = desk.frame("the newer page again");
+    assert_marker_on(&rows, 61, "the newer page's oldest event");
+}
+
+/// 100 bytes without a space: an event takes four rows at 40 columns.
+fn wrapped() -> String {
+    "abcde".repeat(20)
+}
+
+#[test]
+fn t08anc_r300_home_then_page_up_reaches_the_older_page_at_40x8_iteration() {
+    home_then_page_up_reaches_the_older_page((40, 8), Level::Iteration, &wrapped());
+}
+
+#[test]
+fn t08anc_r300_home_then_page_up_reaches_the_older_page_at_40x5_project() {
+    home_then_page_up_reaches_the_older_page((40, 5), Level::Project, "word");
+}
+
+/// The two controls of round 3: at these sizes the topmost window shows the oldest event.
+#[test]
+fn t08anc_r300_control_80x32_iteration_and_40x8_project_reach_the_older_page() {
+    home_then_page_up_reaches_the_older_page((80, 32), Level::Iteration, &wrapped());
+    home_then_page_up_reaches_the_older_page((40, 8), Level::Project, &wrapped());
+}
+
+/// From the tail of the newest page to the first event of the history with PageUp alone, at every small size: each event
+/// is on some frame, the neighbour page is asked for at each top, and no press past a page's own rows is lost.
+#[test]
+fn t08anc_r300_page_up_alone_reads_the_whole_history_at_every_small_size() {
+    let mut failures = Vec::new();
+    for level in [Level::Project, Level::Iteration] {
+        for summary in ["word".to_owned(), wrapped()] {
+            for size in [(40, 4), (40, 5), (40, 6), (40, 8), (60, 11), (80, 12)] {
+                let mut desk = Desk::open(size, level, &summary, 24, 8);
+                let cell = format!("{} {}-byte summaries", desk.what, summary.len());
+                let mut seen: std::collections::BTreeSet<u64> =
+                    events(&desk.frame("the tail")).into_iter().collect();
+                for lo in [17, 9, 1] {
+                    let (doc, room) = {
+                        let body = desk.app.frame_body.borrow();
+                        (body.doc_len, body.reveal.room)
+                    };
+                    let mut presses = 0;
+                    while desk.seeks().is_none() && presses <= doc.div_ceil(room) {
+                        presses += 1;
+                        seen.extend(events(&desk.key(KeyCode::PageUp)));
+                    }
+                    let asked = desk.answer();
+                    if lo == 1 {
+                        assert_eq!(asked, None, "{cell}: nothing before #1");
+                    } else if asked.is_none_or(|path| !path.contains(&format!("cursor=c-{lo}"))) {
+                        failures.push(format!(
+                            "{cell}: {presses} presses in {doc} rows, {room} at a time, read nothing before #{lo}"
+                        ));
+                        break;
+                    } else {
+                        seen.extend(events(&desk.frame("the older page")));
+                    }
+                }
+                let missing: Vec<u64> = (1..=24).filter(|seq| !seen.contains(seq)).collect();
+                if !missing.is_empty() {
+                    failures.push(format!("{cell}: never on a frame: {missing:?}"));
+                }
+            }
+        }
+    }
+    report(&failures, 2 * 2 * 6);
+}
+
+/// What comes between two presses of PageUp, by name.
+type Happening = (&'static str, fn(&mut Desk));
+
+/// D7: the position a page reached is not lost to the frames and events between two presses of PageUp: another draw,
+/// a frame of one cell, a larger terminal, a reload, a detail and Esc.
+#[test]
+fn t08anc_r300_the_page_position_outlives_what_comes_between_two_pages() {
+    let between: [Happening; 6] = [
+        ("nothing", |_| {}),
+        ("a draw", |desk| {
+            desk.frame("again");
+        }),
+        ("one cell", |desk| {
+            draw(&desk.app, 1, 1);
+            desk.frame("restored");
+        }),
+        ("a larger terminal", |desk| {
+            drawn(&desk.app, 80, 32, "larger");
+            desk.frame("restored");
+        }),
+        ("a live reload", |desk| {
+            desk.app.timeline_changed();
+            assert!(desk.answer().is_some_and(|path| !path.contains("cursor=")));
+            desk.frame("reloaded");
+        }),
+        ("a detail", |desk| {
+            desk.key(KeyCode::Enter);
+            assert_eq!(detail_id(&desk.app).as_deref(), Some("id-61"));
+            desk.key(KeyCode::Esc);
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, event) in between {
+        let mut desk = Desk::open((40, 8), Level::Iteration, &wrapped(), 100, 40);
+        desk.key(KeyCode::Home);
+        desk.key(KeyCode::PageUp);
+        assert_eq!(desk.seeks(), None, "still on the way");
+        event(&mut desk);
+        assert_eq!(anchor_id(&desk.app).as_deref(), Some("id-61"), "{name}");
+        desk.key(KeyCode::PageUp);
+        if desk.seeks() != Some(true) {
+            failures.push(format!(
+                "{name}: T08ANC-R-300: the second PageUp asked for nothing"
+            ));
+        }
+    }
+    report(&failures, between.len());
+}
+
+/// D7: a selection and the follow view join the two positions again, so the next page starts where the window on screen
+/// ends: no row is skipped and none is shown twice.
+#[test]
+fn t08anc_r300_a_selection_or_a_follow_joins_the_two_positions_again() {
+    let joins: [Happening; 3] = [
+        ("Down", |desk| {
+            for _ in 0..3 {
+                desk.key(KeyCode::Down);
+            }
+        }),
+        ("a click", |desk| {
+            desk.key(KeyCode::PageDown);
+            let id = anchor_id(&desk.app).expect("an anchor");
+            desk.key(KeyCode::Home);
+            desk.key(KeyCode::PageUp);
+            desk.app.timeline_click(&id, false);
+            desk.frame("click");
+        }),
+        ("a follow", |desk| {
+            desk.key(KeyCode::Char('p'));
+            desk.settle();
+            desk.key(KeyCode::Char('i'));
+            desk.settle();
+            desk.frame("another view");
+        }),
+    ];
+    for (name, join) in joins {
+        let mut desk = Desk::open((40, 8), Level::Iteration, &wrapped(), 100, 40);
+        desk.key(KeyCode::Home);
+        let top = desk.window();
+        desk.key(KeyCode::PageUp);
+        assert_eq!(desk.window(), top, "{name}: the oldest event stays shown");
+        join(&mut desk);
+        let before = desk.window();
+        desk.key(KeyCode::PageUp);
+        assert_eq!(desk.seeks(), None, "{name}");
+        assert_eq!(
+            desk.window().end,
+            before.start,
+            "{name}: PageUp continues from the rows on screen"
+        );
+    }
+}
+
+/// D7 across a resize: the rows of another width are other rows, so the position goes with the window on screen. PageUp
+/// at 80x32, then 40x8: the next PageUp shows the rows just above.
+#[test]
+fn t08anc_r300_a_page_after_a_resize_continues_from_the_rows_on_screen() {
+    let mut desk = Desk::open((80, 32), Level::Iteration, &wrapped(), 100, 40);
+    desk.key(KeyCode::PageUp);
+    let anchor = anchor_id(&desk.app);
+    desk.size = (40, 8);
+    desk.frame("40x8");
+    assert_eq!(
+        anchor_id(&desk.app),
+        anchor,
+        "the resize keeps the selection"
+    );
+    for code in [KeyCode::PageUp, KeyCode::PageUp, KeyCode::PageDown] {
+        let before = desk.window();
+        desk.key(code);
+        let now = desk.window();
+        if code == KeyCode::PageUp {
+            assert_eq!(now.end, before.start, "{code:?}");
+        } else {
+            assert_eq!(now.start, before.end, "{code:?}");
+        }
+    }
+}
+
+/// D2a: the block a page's frame selects is named on that frame already, by the anchor line and the `>`, at both
+/// places the anchor line has.
+#[test]
+fn t08anc_r301_a_page_names_its_selection_on_its_own_frame() {
+    for level in [Level::Project, Level::Iteration] {
+        let mut desk = Desk::open((80, 32), level, "word", 40, 40);
+        let rows = desk.key(KeyCode::PageUp);
+        let id = anchor_id(&desk.app).expect("an anchor");
+        assert_ne!(id, "id-40", "{}: the page left the tail", desk.what);
+        assert!(
+            anchor_line_names(&rows, &id),
+            "{}: the anchor line does not name {id}\n{}",
+            desk.what,
+            rows.join("\n")
+        );
+        assert_eq!(desk.frame("the next draw"), rows, "{}", desk.what);
+    }
+}
+
+/// D7, two keys in one read of the terminal: PageDown and PageUp without a frame between them lead back to the window
+/// they started from, not to the position above it.
+#[test]
+fn t08anc_r300_a_page_down_and_up_before_a_frame_return_to_the_window() {
+    let mut desk = Desk::open((40, 8), Level::Iteration, &wrapped(), 100, 40);
+    desk.key(KeyCode::Home);
+    let top = desk.window();
+    desk.key(KeyCode::PageUp);
+    press(&mut desk.app, KeyCode::PageDown);
+    press(&mut desk.app, KeyCode::PageUp);
+    desk.frame("PageDown and PageUp");
+    assert_eq!(desk.window(), top);
+    assert_eq!(desk.presses_to_seek(KeyCode::PageUp, 2), (2, true));
+}

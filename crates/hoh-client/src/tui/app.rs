@@ -648,6 +648,10 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         }
         return laid;
     }
+    #[cfg(test)]
+    if main && app.timeline_active() {
+        app.note_frame_step(timeline_view::FrameStep::Measure);
+    }
     // Each row keeps the block it shows (M4-T07 S3c). Prefix and input rows are styled lines (S2);
     // an owned notice keeps its id on every row it wraps onto.
     let mut prefix = Vec::new();
@@ -843,6 +847,10 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     // use the remaining prefetch allowance below the viewport instead.
     let above = start.min(room);
     let overscan = [start - above..start, end..doc_len.min(end + room - above)];
+    #[cfg(test)]
+    if main && app.timeline_active() {
+        app.note_frame_step(timeline_view::FrameStep::LayOut);
+    }
     let mut base = 0;
     let mut paint = viewport::Paint::default();
     for (group, range) in viewport::bands(groups, shares, extra, room, body_height == 0) {
