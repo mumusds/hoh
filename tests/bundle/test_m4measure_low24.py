@@ -3426,3 +3426,510 @@ class Low24Fix5c(unittest.TestCase):
                 if named:
                     self.assertTrue(any(name in line and named in line for line in proof['problems']),
                                     proof['problems'])
+
+
+class Low24Fix6(unittest.TestCase):
+    """Review 6's findings on 83e23223 (agy LOW24-R-600..604, Pi LOW24-R-650 and R-654; R-655 is R-601), one named
+    test per item. DC-LOW24-CLEANUP-3 stays the rule: every object and every member inside its own boundary (E2), an
+    identity that could not be read is never GONE (E3), every fault named with its step and errno where the caller
+    reads the proof (D1, E4). The R-604 rows pin three clauses that held already; each is red under its mutant."""
+
+    inject = Low24Fix5Sweep.inject
+    check_fault = Low24Fix5Sweep.check_fault
+    child = Low24Fix5c.child
+    stat_fault = staticmethod(Low24Fix5c.stat_fault)
+
+    def setUp(self):
+        self.root = _root(self)
+
+    def raised(self):
+        return OSError(errno.EIO, 'unexpected'), subprocess.SubprocessError('unexpected')
+
+    @staticmethod
+    def pidfds():
+        """The pidfds this process holds."""
+        held = set()
+        for name in os.listdir('/proc/self/fd'):
+            with contextlib.suppress(OSError):
+                if 'pidfd' in os.readlink(f'/proc/self/fd/{name}'):
+                    held.add(int(name))
+        return held
+
+    _CLOSE = staticmethod(os.close)
+
+    def leaked(self, before):
+        """The pidfds held now and not in `before`, released here (through the real close) for the next test."""
+        left = self.pidfds() - before
+        for fd in left:
+            self._CLOSE(fd)
+        return left
+
+    def failing_close(self, *pids):
+        """os.close, reporting EINTR once for the pidfd of each of `pids`. Linux released it: never a retry."""
+        real, left = os.close, list(pids)
+
+        def close(fd):
+            pid = None
+            with contextlib.suppress(OSError):
+                lines = Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+                pid = next((int(line.split()[1]) for line in lines if line.startswith('Pid:')), None)
+            real(fd)
+            if pid in left:
+                left.remove(pid)
+                raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR))
+        self.addCleanup(lambda: self.assertEqual(left, [], 'a close fault never fired'))
+        return mock.patch.object(os, 'close', close)
+
+    # -- R-600 ------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def phase(case):
+        """The reap_pass phase a readiness poll belongs to, read from its callers (not a call count)."""
+        codes, frame = set(), sys._getframe(1)
+        while frame is not None:
+            codes.add(frame.f_code)
+            frame = frame.f_back
+        if prepare_wrap.Deadline.wait.__code__ in codes:
+            return 'settle'
+        if case.stops:
+            return 'readback'
+        return 'grace' if prepare_wrap.Tracked.all_ended.__code__ in codes else 'scan or SIGTERM'
+
+    def test_r600_a_poll_fault_of_the_grace_settle_and_readback_is_named_in_the_problems(self):
+        # 83e23223 dropped the list t.update() returns in these phases: the one-shot rows proved ok with a swallowed
+        # ENOMEM, the persistent ones failed as a timeout that named no fault.
+        for phase, visits, kill_grace in (('grace', 1, 0.05), ('grace', None, 0.05), ('settle', 1, 0),
+                                          ('settle', None, 0), ('readback', 1, 0), ('readback', None, 0)):
+            with self.subTest(phase=phase, visits=visits):
+                case = _CleanupSweep(self.root, 'reap_pass')
+                victim, fired = case.pids[0], []
+
+                def effect(step, subject, n):
+                    if step == 'unit stop' and phase == 'readback':
+                        case.groups[victim] = 'elsewhere'  # it never ends: the readback has to poll it again
+                    if (step, subject) == ('pidfd poll', victim) and self.phase(case) == phase \
+                            and (visits is None or len(fired) < visits):
+                        fired.append(n)
+                        return errno.ENOMEM
+
+                self.inject(case, effect)
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    try:
+                        proof = prepare_wrap.reap_pass(case.tracked, case.first, case.recorded, {}, kill_grace)
+                    finally:
+                        case.fault = False
+                        case.manifest.close()
+                        case.tracked.close()
+                self.assertTrue(fired, 'the poll fault never fired')
+                named = f' {phase}: member {victim} not checked: step=pidfd poll; errno=ENOMEM'
+                self.assertTrue(any(named in line for line in proof['problems']), (named, proof['problems']))
+                self.assertFalse(proof['ok'], proof)
+                rows = {row['pid']: row for row in proof['processes']}
+                if phase == 'readback':
+                    self.assertIsNone(rows[victim]['ended_mono'], 'a process that could not be polled counts as ended')
+                self.assertIsNotNone(rows[case.pids[1]]['ended_mono'], 'the other process was not polled')
+
+    # -- R-601 (Pi R-655) -------------------------------------------------------------------------------------------
+    def test_r601_one_root_that_cannot_be_removed_never_costs_the_others_their_removal(self):
+        # Cleanup step 7. 83e23223: an OSError of the resolves or of a close in remove_root's finally left
+        # Manifest.cleanup, so no proof was returned and the second root stayed.
+        real_resolve, real_close, real_fchmod = Path.resolve, os.close, os.fchmod
+        cells = {  # cell: (the step its line names, errno)
+            'resolve': ('root resolve', errno.EIO),
+            'root close': ('root close', errno.EINTR),
+            'parent close': ('root parent close', errno.EINTR),
+            'entry close': ('root entry close', errno.EINTR),          # the mount scan's descriptor
+            'emptied entry close': ('root entry close', errno.EINTR),  # the removal's, after the entry was emptied
+            'entry fchmod': ('root entry fchmod', errno.EACCES),
+            'boundary': ('unhandled OSError in cleanup', errno.EIO),
+        }
+        for cell, (step, code) in cells.items():
+            with self.subTest(cell=cell):
+                parent = (self.root / cell.replace(' ', '-')).resolve()
+                parent.mkdir()
+                m, roots = lifecycle.Manifest({}), []
+                for name in ('m4-release-first', 'm4-release-second'):
+                    root = parent / name
+                    (root / 'sub').mkdir(parents=True)
+                    (root / 'sub' / 'file').write_text('x')
+                    st = root.stat()
+                    m.roots.append({'path': str(root), 'dev': st.st_dev, 'ino': st.st_ino})
+                    roots.append(root)
+                first, second = roots
+                target = _identity({'root close': first, 'parent close': parent}.get(cell, first / 'sub').stat())
+                fired, passed = [], []
+
+                def fail(*_args):
+                    fired.append(cell)
+                    raise OSError(code, os.strerror(code), str(first))
+
+                def resolve(path, *args, **kw):
+                    if cell == 'resolve' and not fired and path == first:
+                        fail()
+                    return real_resolve(path, *args, **kw)
+
+                def close(fd):
+                    hit = False
+                    if cell.endswith('close') and not fired:
+                        with contextlib.suppress(OSError):
+                            hit = _identity(os.fstat(fd)) == target
+                    real_close(fd)
+                    if hit and cell == 'emptied entry close' and not passed:
+                        passed.append(fd)
+                        return
+                    if hit:
+                        fail()
+
+                def fchmod(fd, mode):
+                    if cell == 'entry fchmod' and not fired and _identity(os.fstat(fd)) == target:
+                        fail()
+                    return real_fchmod(fd, mode)
+
+                before = set(os.listdir('/proc/self/fd'))
+                real_remove = lifecycle.remove_root
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent))
+                    stack.enter_context(mock.patch.object(Path, 'resolve', resolve))
+                    stack.enter_context(mock.patch.object(os, 'close', close))
+                    stack.enter_context(mock.patch.object(os, 'fchmod', fchmod))
+                    if cell == 'boundary':  # above every named step: the boundary itself
+                        stack.enter_context(mock.patch.object(
+                            lifecycle, 'remove_root',
+                            lambda path, ident=None: fail() if path == first else real_remove(path, ident)))
+                    proof = m.cleanup(time.monotonic() + 10)
+                self.assertEqual(fired, [cell])
+                self.assertFalse(second.exists(), 'the other root was not removed')
+                rows = [(row['path'], row['result']) for row in proof['steps']['roots']]
+                self.assertEqual([path for path, _result in rows], [str(first), str(second)])
+                self.assertEqual(rows[1][1], 'removed')
+                self.assertNotIn(rows[0][1], ('removed', 'absent'))
+                self.assertFalse(proof['ok'], proof)
+                detail = f'step={step}; errno={errno.errorcode[code]}'
+                self.assertTrue(any(line.startswith(f'root {first}') and detail in line for line in proof['problems']),
+                                (detail, proof['problems']))
+                self.assertFalse(any(str(second) in line for line in proof['problems']), proof['problems'])
+                self.assertEqual(set(os.listdir('/proc/self/fd')), before, 'a descriptor stayed open')
+                with mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent):  # the next pass finishes the first
+                    again = m.cleanup(time.monotonic() + 10)
+                self.assertTrue(again['ok'], again)
+                self.assertFalse(first.exists())
+
+    # -- R-602 ------------------------------------------------------------------------------------------------------
+    def failing_member(self, case, key, exc):
+        """`lifecycle.<key>` (a caught primitive) raising `exc` for the first member: above its own catch, so only the
+        per-member boundary is left."""
+        real = getattr(lifecycle, key)
+
+        def call(fd, *args, **kw):
+            if case.fds.get(fd) == case.pids[0]:
+                raise exc
+            return real(fd, *args, **kw)
+        return mock.patch.object(lifecycle, key, call)
+
+    def test_r602_update_keeps_checking_the_other_members_and_leaves_no_stale_unreadable(self):
+        # 83e23223: the exception left Tracked.update and Tracked.scan; the second member was never polled and
+        # `unreadable` kept what an earlier scan had said.
+        for exc in self.raised():
+            with self.subTest(error=type(exc).__name__):
+                case = _CleanupSweep(self.root, 'scan')
+                case.tracked.unreadable = 'said by an earlier scan'
+                with self.failing_member(case, 'caught_ended', exc):
+                    proof = case.run()
+                first, second = case.pids
+                self.assertIn(second, case.polled, 'the other member was not checked')
+                self.assertFalse(proof['ok'], proof)
+                named = f'member {first} not checked: step=unhandled {type(exc).__name__} in update'
+                self.assertTrue(any(line.startswith(named) for line in proof['problems']), proof['problems'])
+                self.assertIn(named, case.tracked.unreadable)
+                self.assertNotIn('earlier scan', case.tracked.unreadable)
+                self.assertFalse(proof['ended'], 'a member that could not be checked looked ended')
+
+    def test_r602_signal_keeps_signalling_the_other_members(self):
+        # 83e23223: the exception left Tracked.signal, so the SIGTERM phase ended there: no SIGTERM to the second
+        # member through its pidfd, none to the cgroup.
+        for exc in self.raised():
+            with self.subTest(error=type(exc).__name__):
+                case = _CleanupSweep(self.root, 'reap_pass')
+                with self.failing_member(case, 'caught_send', exc):
+                    proof = case.run()
+                first, second = case.pids
+                signals = {row['pid']: row['signals'] for row in proof['processes']}
+                self.assertEqual((signals[first], signals[second]), ([], ['SIGTERM']))
+                self.assertIsInstance(proof['steps'].get('sigterm_cgroup'), dict, 'the cgroup got no SIGTERM')
+                self.assertFalse(proof['ok'], proof)
+                named = f'SIGTERM: member {first} not signalled: step=unhandled {type(exc).__name__} in signal'
+                self.assertTrue(any(named in line for line in proof['problems']), proof['problems'])
+
+    # -- R-603 ------------------------------------------------------------------------------------------------------
+    def test_r603_a_service_record_without_an_identity_is_unproven_by_name(self):
+        # 83e23223: no stop was sent, but the proof was ok with problems [] while a unit at that name was running.
+        name = 'low24-fix6.service'
+        directory = self.root / name
+        directory.mkdir()
+        for file, text in (('cgroup.events', 'populated 0\n'), ('cgroup.procs', ''), ('cgroup.kill', '')):
+            (directory / file).write_text(text)
+        dev, ino = _identity(directory.stat())
+        running = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                   'InvocationID': '', 'Environment': ''}
+        gone = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead',
+                'InvocationID': '', 'Environment': ''}
+        cells = {
+            'absent': ({}, running, True),
+            'empty': ({'invocation_id': '', 'mark': ''}, dict(running, InvocationID='theirs'), True),
+            # Controls: a recorded identity that is not the one shown, and nothing loaded at the name.
+            'another origin': ({'invocation_id': 'ours', 'mark': 'x1'}, dict(running, InvocationID='theirs'), False),
+            'not loaded': ({}, gone, False),
+        }
+        for cell, (record, shown, unproven) in cells.items():
+            with self.subTest(record=cell):
+                m = lifecycle.Manifest({})
+                m.scopes.append({'name': name, 'role': 'descendant', 'cgroup': '/' + name, 'dev': dev, 'ino': ino,
+                                 **record})
+                stops = []
+                with mock.patch.object(lifecycle, 'CGROUP_ROOT', self.root), \
+                        mock.patch.object(lifecycle, 'KILL_GRACE', 0), \
+                        mock.patch.object(m, 'scope_state', lambda *args, **kw: dict(shown)), \
+                        mock.patch.object(m, 'systemctl', lambda args, rt: stops.append(args) or {'exit': 0}):
+                    proof = m.cleanup(time.monotonic() + 5)
+                self.assertEqual(stops, [], 'a unit without a proven identity was stopped by name')
+                if unproven:
+                    self.assertFalse(proof['ok'], proof)
+                    self.assertTrue(any(name in line and 'step=recorded identity' in line
+                                        and 'missing InvocationID' in line for line in proof['problems']), proof)
+                else:
+                    self.assertTrue(proof['ok'], proof)
+
+    # -- R-604 (agy's mutants M1-M3; green on 83e23223) --------------------------------------------------------------
+    def test_r604_m1_group_teardown_never_stops_on_a_show_that_exited_1(self):
+        # Mutant M1 drops ours_to_stop's exit check: loaded and the recorded id shown, but `show` exited 1.
+        name = 'hoh-m4-host.service'
+        m = lifecycle.Manifest({})
+        m.units.append({'name': name, 'runtime_dir': '/run/user/test', 'role': 'host', 'group': 'release',
+                        'cgroup': '/' + name, 'dev': 1, 'ino': 2, 'invocation_id': 'ours'})
+        shown = {'exit': 1, 'LoadState': 'loaded', 'ActiveState': 'active', 'InvocationID': 'ours', 'error': 'refused'}
+        stops = []
+        with mock.patch.object(m, 'scope_state', lambda *args, **kw: dict(shown)), \
+                mock.patch.object(m, 'systemctl', lambda args, rt: stops.append(args) or {'exit': 0, 'stderr': ''}), \
+                mock.patch.object(lifecycle, 'cgroup_state', lambda *args: 'empty' if stops else 'populated'):
+            proof = m.group_teardown(time.monotonic() + 5)
+        self.assertEqual(stops, [], 'a failed show permitted a stop by name')
+        self.assertFalse(proof['ok'], proof)
+        row = proof['steps']['units'][0]
+        self.assertIn('not proven ours', row['result'])
+        self.assertEqual(row['show']['exit'], 1)
+
+    def test_r604_m2_reap_refuses_a_wrapper_it_could_not_check(self):
+        # Mutant M2 reads pidfd_for's OSError as a gone wrapper: the pass would then reap a running preparation.
+        child, start = self.child()
+        for step, code in (('process stat', errno.EIO), ('pidfd open', errno.EACCES)):
+            with self.subTest(step=step):
+                out = self.root / step.replace(' ', '-')
+                out.mkdir()
+                (out / 'wrapper.json').write_text(json.dumps({
+                    'exec_id': 'low24fix6', 'wrapper': {'pid': child.pid, 'start': start},
+                    'scope': {'name': 'hoh-m4-prepare-low24fix6.scope', 'cgroup': '/low24fix6.scope', 'dev': 1,
+                              'ino': 2, 'invocation_id': 'ours'}}))
+                fault = (self.stat_fault(child.pid, code) if step == 'process stat' else
+                         mock.patch.object(lifecycle.os, 'pidfd_open',
+                                           side_effect=PermissionError(code, os.strerror(code))))
+                said = []
+                with fault, mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                        mock.patch.object(prepare_wrap, 'reap_pass', return_value={
+                            'ok': True, 'problems': [], 'processes': []}) as reap_pass:
+                    rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+                reap_pass.assert_not_called()
+                body = json.loads((out / 'reap.json').read_text())
+                self.assertEqual((rc, body['ok'], body['recorded_gone']), (1, False, False), body)
+                detail = f'{child.pid} could not be checked: step={step}; errno={errno.errorcode[code]}'
+                self.assertIn(detail, body['problems'][0])
+                self.assertIn(detail, said[0])
+        self.assertIsNone(child.poll())
+
+    def test_r604_m3_reap_passs_stop_phase_stays_inside_the_boundary(self):
+        # Mutant M3 calls stop_unit outside `guarded`: an exception above caught_manager would leave the pass.
+        real = lifecycle.caught_manager
+        for exc in self.raised():
+            with self.subTest(error=type(exc).__name__):
+                case = _CleanupSweep(self.root, 'reap_pass')
+
+                def manager(step, call):
+                    if step == 'unit stop':
+                        raise exc
+                    return real(step, call)
+
+                with mock.patch.object(lifecycle, 'caught_manager', manager):
+                    proof = case.run()
+                self.assertFalse(proof['ok'], proof)
+                named = f' stop: pass step did not complete: step=unhandled {type(exc).__name__} in reap_pass'
+                self.assertTrue(any(named in line for line in proof['problems']), proof['problems'])
+                last = proof['steps']['order'][-1]
+                self.assertEqual((last['step'], last['issued']), ('stop', False))
+                self.assertEqual(proof['steps']['cgroup'], 'empty', 'the readback after the stop phase did not run')
+                self.assertEqual(case.killed, [case.first])
+
+    # -- R-650 ------------------------------------------------------------------------------------------------------
+    def held(self, n):
+        """A manifest holding the pidfds of `n` processes of this test's own."""
+        m, children = lifecycle.Manifest({}), [self.child() for _ in range(n)]
+        for child, start in children:
+            m.register({'kind': 'process', 'pid': child.pid, 'start': start, 'role': 'member', 'group': 'release'})
+        return m, [child for child, _start in children]
+
+    def test_r650_close_releases_every_row_and_returns_the_faults(self):
+        # 83e23223: the first failing os.close left Manifest.close, so the later rows kept their pidfds.
+        before = self.pidfds()
+        m, (first, second, third) = self.held(3)
+        self.assertEqual(len(self.pidfds() - before), 3)
+        faults, raised = None, None
+        with self.failing_close(first.pid, third.pid):
+            try:
+                faults = m.close()
+            except OSError as exc:
+                raised = exc
+            leaked = self.leaked(before)
+        self.assertEqual(leaked, set(), f'pidfds stayed open after {raised!r}')
+        self.assertIsNone(raised)
+        self.assertEqual([row['fd'] for row in m.processes], [None] * 3)
+        self.assertEqual([(fault.what, fault.step, fault.errno) for fault in faults],
+                         [(f'pidfd of {pid} not released', 'pidfd close', errno.EINTR)
+                          for pid in (first.pid, third.pid)])
+        self.assertEqual(m.close(), [])
+
+    def takeover(self, children):
+        import argparse
+        import wrapper
+        state = self.root / 'guardian'
+        state.mkdir(exist_ok=True)
+        (state / 'manifest.json').write_text(json.dumps({'manifest': {
+            'processes': [{'pid': child.pid, 'start': start, 'role': 'member'} for child, start in children],
+            'protected': [], 'protected_paths': {}}}))
+        run = wrapper.Run.__new__(wrapper.Run)
+        run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, children[0][0], self.root, None
+        run.rec = {'work_scope': {}, 'workload': {'start': children[0][1]}}
+        run.a = argparse.Namespace(barrier=None)
+        run.deadlines = {'proof_s': 10.0, 'cleanup_mono': 0.0}
+        run.say = lambda text: None
+        return run
+
+    def test_r650_the_takeovers_discarded_manifest_leaks_no_pidfd_and_records_the_fault(self):
+        # FIX5C-ADD-1's path: a pass that left a process unchecked drops its manifest. 83e23223: a close that failed
+        # there was swallowed and every later pidfd of that manifest leaked, once per failed pass.
+        children = [self.child() for _ in range(3)]
+        (unchecked, _), (first, _), (second, _) = children
+        before = self.pidfds()
+        run = self.takeover(children)
+        with self.stat_fault(unchecked.pid, times=1), self.failing_close(first.pid):
+            try:
+                result = run.own_cleanup('guardian_died')
+            finally:
+                leaked = self.leaked(before)
+        self.assertEqual(leaked, set(), f'pidfds of the discarded manifest stayed open ({second.pid})')
+        self.assertEqual((result['ok'], result['passes_failed']), (True, 1), result)
+        overdue = json.loads((self.root / 'wrapper-cleanup-overdue.jsonl').read_text().splitlines()[0])
+        named = f'pidfd of {first.pid} not released: step=pidfd close; errno=EINTR'
+        self.assertTrue(any(named in line for line in overdue['problems']), overdue)
+
+    def test_r650_a_close_that_fails_after_the_takeovers_proof_is_recorded_and_not_raised(self):
+        # 83e23223: the OSError left own_cleanup after the proof, before the wrapper released its locks and finished.
+        children = [self.child() for _ in range(2)]
+        before = self.pidfds()
+        run = self.takeover(children)
+        with self.failing_close(children[0][0].pid):
+            try:
+                result = run.own_cleanup('guardian_died')
+            finally:
+                leaked = self.leaked(before)
+        self.assertEqual(leaked, set())
+        self.assertTrue(result['ok'], result)
+        named = [f'pidfd of {children[0][0].pid} not released: step=pidfd close; errno=EINTR']
+        self.assertEqual([line[:len(named[0])] for line in result['not_released']], named)
+        self.assertEqual(json.loads((self.root / 'wrapper-cleanup.json').read_text())['not_released'],
+                         result['not_released'])
+
+    def test_r650_a_snapshot_that_does_not_close_still_fails_the_teardown_by_name(self):
+        # The teardown failed before too, as the close's bare exception; a close that returns its faults must not
+        # turn that into a proof.
+        import guardian
+        (self.root / 'state').mkdir()
+        g = guardian.Guardian(self.root / 'state', self.root / 'sock')
+        g.manifest, (first, second) = self.held(2)
+        self.addCleanup(g.manifest.close)
+        g.teardown_ack = {'teardown_started_mono': time.monotonic()}
+        snapshot = g.manifest.group_snapshot('release')
+        copies = {row['fd'] for row in snapshot.processes}
+        with self.failing_close(first.pid):
+            g.teardown_pass(snapshot, 'release', time.monotonic() + 20)
+        self.assertFalse(copies & self.pidfds(), 'the snapshot kept a pidfd')
+        proof = g.teardown_proof
+        self.assertIs(proof['ok'], False, proof)
+        self.assertTrue(any(f'pidfd of {first.pid} not released: step=pidfd close; errno=EINTR' in line
+                            for line in proof['problems']), proof['problems'])
+        self.assertEqual(len(g.manifest.processes), 2, 'a group without a proof was forgotten')
+        self.assertTrue(g.cleanup_gate.acquire(blocking=False), 'the cleanup gate leaked')
+        self.assertEqual((first.wait(10), second.wait(10)), (-signal.SIGKILL, -signal.SIGKILL))
+
+    # -- R-654 ------------------------------------------------------------------------------------------------------
+    MALFORMED = {'no name': b'garbage', 'short': b'1 (fixture) S 1 1', 'empty': b'',
+                 'not ascii': b'1 (fixture) S ' + b'1 ' * 18 + b'\xff\n'}
+
+    def malformed_stat(self, pid, body, good=0):
+        """/proc/<pid>/stat answering `body` after `good` readable answers."""
+        seen, outer = collections.Counter(), getattr(proc, 'open', open)
+
+        def opened(path, *args, **kw):
+            if str(path) == f'/proc/{pid}/stat':
+                seen[pid] += 1
+                if seen[pid] > good:
+                    return io.BytesIO(body)
+            return outer(path, *args, **kw)
+        return mock.patch.object(proc, 'open', opened, create=True)
+
+    def test_r654_a_stat_that_does_not_parse_is_unchecked_never_gone(self):
+        # 83e23223: an IndexError answered None, which every caller reads as a process that is gone; a ValueError
+        # escaped with the pidfd left open.
+        child, start = self.child()
+        for label, body in self.MALFORMED.items():
+            with self.subTest(stat=label), self.malformed_stat(child.pid, body):
+                before = self.pidfds()
+                with self.assertRaises(OSError) as caught:
+                    try:
+                        fd = lifecycle.pidfd_for(child.pid, start)
+                        self.assertIsNotNone(fd, 'a process whose stat did not parse was reported gone')
+                    finally:
+                        leaked = self.leaked(before)
+                self.assertEqual(leaked, set(), 'the pidfd stayed open')
+                fault = lifecycle.identity_fault(caught.exception, child.pid, start, 'probe')
+                self.assertEqual((fault.step, fault.errno), ('process stat', None))
+                self.assertIn('does not parse', fault.text)
+                # Its callers: the restore keeps it registered unchecked, a registration is refused by name.
+                m = lifecycle.Manifest.restore({}, {'processes': [{'pid': child.pid, 'start': start, 'role': 'm'}],
+                                                    'protected': [], 'protected_paths': {}})
+                self.assertIsNone(m.processes[0]['fd'])
+                self.assertEqual(json.loads(json.dumps(m.processes[0]))['unchecked']['step'], 'process stat')
+                with self.assertRaisesRegex(ValueError, f'process {child.pid} .*not checked: step=process stat'):
+                    lifecycle.Manifest({}).register({'kind': 'process', 'pid': child.pid, 'start': start})
+        self.assertIsNone(child.poll())
+
+    def test_r654_a_scanned_member_whose_stat_does_not_parse_is_a_fault(self):
+        # The scan reads a member's stat twice: for its start time (Tracked.add), then in pidfd_for after the open.
+        for good, read in ((0, 'add'), (1, 'pidfd_for')):
+            for label, body in self.MALFORMED.items():
+                with self.subTest(read=read, stat=label):
+                    case = _CleanupSweep(self.root, 'scan')
+                    first, second = case.pids
+                    with contextlib.ExitStack() as stack:
+                        case.instrument(stack)
+                        stack.enter_context(self.malformed_stat(first, body, good))
+                        try:
+                            faults = case.tracked.scan()
+                            ended = case.tracked.all_ended()
+                        finally:
+                            case.fault = False
+                            case.tracked.close()
+                            case.manifest.close()
+                    self.assertEqual([(fault.what, fault.step) for fault in faults],
+                                     [(f'member {first} not held', 'process stat')])
+                    self.assertIn('does not parse', case.tracked.unreadable)
+                    self.assertEqual(list(case.tracked.rows), [second])
+                    self.assertFalse(ended)
+                    self.assertFalse(case.fds, 'pidfd leaked')
