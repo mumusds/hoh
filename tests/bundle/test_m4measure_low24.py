@@ -9,6 +9,7 @@ import ast
 import collections
 import contextlib
 import errno
+import io
 import json
 import os
 import shutil
@@ -2309,7 +2310,7 @@ class Low24Fix4(Low24Support, unittest.TestCase):
 
         tracked = self._scan([mock.patch.object(proc, 'open', proc_open, create=True)])
         self.assertFalse(tracked.all_ended(), 'a member whose /proc read failed looked ended')
-        self.assertIn('errno=EACCES', tracked.unreadable or '', tracked.unreadable)
+        self.assertIn('step=process stat; errno=EACCES', tracked.unreadable or '', tracked.unreadable)
 
     _RAISING = frozenset({'cgroup_state', 'cgroup_kill', 'cgroup_signal', 'cgroup_id', 'cgroup_ino', 'same',
                           'read_cgroup_procs', 'walk_cgroup_procs'})
@@ -2349,3 +2350,835 @@ class Low24Fix4(Low24Support, unittest.TestCase):
             self.assertIsNotNone(function, f'{filename}: {owner}.{name} not found')
             offences += [f'{filename} {item}' for item in self._offences(function)]
         self.assertEqual(offences, [], offences)
+
+
+class _CleanupSweep:
+    """AC-064-01 / TEST-064-01 component faults, DC-LOW24-CLEANUP-3 E5.
+
+    Real directory/file descriptors, synthetic /proc and pidfds. No kernel signal or manager command.
+    Discover primitive sites from the stack during a healthy pass. Re-run from fresh state for each
+    (caller file:line, primitive, step, subject), failing that site on *every* visit for that subject.
+    The expected step comes from the operation and file, never from the production diagnostic.
+    """
+
+    host = 'host.service'
+    scopes = ('hoh-m4-prepare-first.scope', 'hoh-m4-prepare-second.scope')
+    pids = (5000001, 5000002)
+    outside = 5000003
+    gone = {'exit': 0, 'LoadState': 'not-found', 'InvocationID': '', 'ControlGroup': ''}
+
+    def __init__(self, root, entry, fault=None, code=None):
+        self.root, self.entry = root, entry
+        self.fault, self.code = fault, code
+        self.sites = collections.Counter()
+        self.sent, self.polled, self.ready = [], [], set()
+        self.shows, self.stops, self.killed = [], [], []
+        self.states = {}
+        self.groups = dict(zip(self.pids, self.scopes if entry == 'cleanup' else self.scopes[:1] * 2))
+        self.groups[self.outside] = 'elsewhere'
+        self.fds, self.files = {}, {}
+        self.next_fd = 10000000
+        self.manifest = lifecycle.Manifest({})
+        self.first = self.scopes[0]
+        self.recorded = 'ours'
+        for name in (self.host, *self.scopes):
+            directory = root / name
+            directory.mkdir(exist_ok=True)
+            members = [pid for pid, group in self.groups.items() if group == name]
+            if name == self.first and entry != 'cleanup':
+                members.append(self.outside)  # moved since the walk: close the unowned pidfd
+            (directory / 'cgroup.procs').write_text(''.join(f'{pid}\n' for pid in members))
+            (directory / 'cgroup.events').write_text('populated 1\n')
+            (directory / 'cgroup.kill').write_text('')
+            for path in (directory, *directory.iterdir()):
+                self.files[_identity(path.stat())] = (name, 'directory' if path == directory else path.name)
+            self.states[name] = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours', 'ControlGroup': '/' + name}
+            dev, ino = _identity(directory.stat())
+            if name == self.host:
+                self.manifest.units.append(dict(name=name, runtime_dir='private', role='host', group='release',
+                                                cgroup='/' + name, dev=dev, ino=ino, invocation_id='ours'))
+            else:
+                self.manifest.scopes.append(dict(name=name, role='work', cgroup='/' + name, dev=dev, ino=ino))
+            if name == self.first:
+                self.tracked = prepare_wrap.Tracked('/' + name, (dev, ino), None)
+        if entry == 'cleanup':
+            for pid in self.pids:
+                self.manifest.processes.append(dict(pid=pid, start='41', fd=self.pidfd(pid), role='member'))
+
+    def pidfd(self, pid):
+        self.next_fd += 1
+        self.fds[self.next_fd] = pid
+        return self.next_fd
+
+    def hit(self, op, step, subject):
+        if self.fault is False:
+            return
+        frame = sys._getframe(2)
+        # os.walk/fwalk delegate the scan to os.scandir; pathlib delegates the open to Path.open.
+        while frame.f_globals.get('__name__') not in ('lifecycle', 'prepare_wrap', 'proc'):
+            frame = frame.f_back
+        caller = f'{Path(frame.f_code.co_filename).name}:{frame.f_lineno}'
+        if frame.f_globals['__name__'] == 'proc':
+            while frame.f_globals['__name__'] == 'proc':
+                frame = frame.f_back
+            caller += f'<{Path(frame.f_code.co_filename).name}:{frame.f_lineno}'
+        site = (caller, op, step, subject)
+        self.sites[site] += 1
+        if site == self.fault:
+            raise OSError(self.code, os.strerror(self.code), str(subject))
+
+    def manager(self, argv, **kw):
+        verb, name = argv[2], argv[3]
+        if verb == 'show':
+            state = self.states[name].copy()
+            self.shows.append((name, state))
+            try:
+                self.hit('systemctl', 'unit show', name)
+            except (OSError, subprocess.SubprocessError):
+                state['exit'] = None
+                raise
+            stdout = ''.join(f'{key}={value}\n' for key, value in state.items() if key != 'exit')
+            return subprocess.CompletedProcess(argv, state['exit'], stdout, '')
+        assert verb == 'stop'
+        self.stops.append((name, self.shows[-1] if self.shows else None))
+        self.hit('systemctl', 'unit stop', name)
+        self.states[name] = self.gone.copy()
+        (self.root / name / 'cgroup.events').write_text('populated 0\n')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    def instrument(self, stack):
+        def patch(module, key, value):
+            stack.enter_context(mock.patch.object(module, key, value))
+
+        real_open, real_stat, real_fstat = os.open, os.stat, os.fstat
+        real_read, real_write, real_close = os.read, os.write, os.close
+        real_scan, text, path_open = os.scandir, Path.read_text, Path.open
+
+        def file(fd):
+            return self.files[_identity(real_fstat(fd))]
+
+        def opened(path, flags, *args, dir_fd=None, **kw):
+            if sys._getframe(1).f_globals.get('__name__') != 'os':
+                if dir_fd is not None:
+                    name, kind = file(dir_fd)[0], path
+                elif flags & os.O_DIRECTORY:
+                    name, kind = Path(path).name, 'directory'
+                else:  # a file opened by its path: named by its directory, like the descriptor-relative opens
+                    name, kind = Path(path).parent.name, Path(path).name
+                self.hit('os.open', kind + ' open', name)
+            return real_open(path, flags, *args, dir_fd=dir_fd, **kw)
+
+        def reading(fd, size):
+            name, kind = file(fd)
+            self.hit('os.read', kind + ' read', name)
+            return real_read(fd, size)
+
+        def writing(fd, data):
+            name, kind = file(fd)
+            assert kind == 'cgroup.kill' and data == b'1'
+            self.hit('os.write', 'kill write', name)
+            count = real_write(fd, data)
+            self.killed.append(name)
+            (self.root / name / 'cgroup.events').write_text('populated 0\n')
+            return count
+
+        def closing(fd):
+            # A Linux close that reports an error has already released the descriptor. Never retry it.
+            if fd in self.fds:
+                subject, kind = self.fds.pop(fd), 'pidfd'
+            else:
+                subject, kind = file(fd)
+                real_close(fd)
+            if sys._getframe(1).f_globals.get('__name__') != 'os':
+                self.hit('os.close', kind + ' close', subject)
+
+        def stat(path, *args, **kw):
+            if sys._getframe(1).f_globals.get('__name__') == 'lifecycle':
+                self.hit('os.stat', 'identity stat', Path(path).name)
+            return real_stat(path, *args, **kw)
+
+        def fstat(fd):
+            if sys._getframe(1).f_globals.get('__name__') != 'os':
+                self.hit('os.fstat', 'identity check', file(fd)[0])
+            return real_fstat(fd)
+
+        def scandir(path):
+            name = file(path)[0] if isinstance(path, int) else Path(path).name
+            self.hit('os.scandir', 'subtree walk', name)
+            return real_scan(path)
+
+        def member_open(path, *args, **kw):
+            if path.name == 'cgroup.procs':
+                self.hit('Path.open', 'cgroup.procs open', path.parent.name)
+            return path_open(path, *args, **kw)
+
+        def read_text(path, *args, **kw):
+            if path.name == 'cgroup':
+                pid = int(path.parent.name)
+                self.hit('/proc/cgroup', 'process cgroup', pid)
+                return f'0::/{self.groups[pid]}\n'
+            if path.name == 'cgroup.procs':
+                self.hit('Path.read_text', 'cgroup.procs read', path.parent.name)
+            return text(path, *args, **kw)
+
+        def proc_open(path, *args, **kw):
+            if Path(path).name != 'stat':
+                return open(path, *args, **kw)
+            pid = int(Path(path).parent.name)
+            assert pid in self.groups and Path(path).name == 'stat'
+            self.hit('/proc/stat', 'process stat', pid)
+            return io.BytesIO(b'1 (fixture) S ' + b'1 ' * 18 + b'41\n')
+
+        def pidfd_open(pid):
+            self.hit('os.pidfd_open', 'pidfd open', pid)
+            return self.pidfd(pid)
+
+        def poll(read, write, error, timeout):
+            pid = self.fds[read[0]]
+            self.polled.append(pid)
+            self.hit('select.select', 'pidfd poll', pid)
+            if self.groups[pid] in self.killed:
+                self.ready.add(pid)
+                return read, [], []
+            return [], [], []
+
+        def send(fd, sig):
+            pid = self.fds[fd]
+            self.hit('signal.pidfd_send_signal', 'signal', pid)
+            self.sent.append((pid, sig))
+
+        for key, fn in (('open', opened), ('read', reading), ('write', writing), ('close', closing),
+                        ('stat', stat), ('fstat', fstat), ('scandir', scandir), ('pidfd_open', pidfd_open)):
+            patch(os, key, fn)
+        patch(Path, 'open', member_open)
+        patch(Path, 'read_text', read_text)
+        stack.enter_context(mock.patch.object(proc, 'open', proc_open, create=True))
+        patch(lifecycle.select, 'select', poll)
+        patch(signal, 'pidfd_send_signal', send)
+        patch(lifecycle.owned, 'run', self.manager)
+        patch(lifecycle, 'CGROUP_ROOT', self.root)
+        patch(lifecycle, 'KILL_GRACE', 0)
+        patch(prepare_wrap, 'DRAIN_S', 0)
+        patch(prepare_wrap, 'SETTLE_S', 0.5)
+
+    def run(self, deadline=0.08):
+        """The entry point once. `deadline` bounds only the cleanup's waits: a fault row reads back after a short
+        drain, a row that must prove ok gets a bound it never reaches when everything settles at once."""
+        with contextlib.ExitStack() as stack:
+            self.instrument(stack)
+            try:
+                if self.entry == 'cleanup':
+                    return self.manifest.cleanup(time.monotonic() + deadline)
+                if self.entry == 'reap_pass':
+                    return prepare_wrap.reap_pass(self.tracked, self.first, self.recorded, {}, 0)
+                faults = self.tracked.scan()
+                return {'ok': not faults, 'problems': [f'{f.what}: {f.render()}' for f in faults],
+                        'processes': self.tracked.describe(), 'ended': self.tracked.all_ended()}
+            finally:
+                # These are caller-owned releases, outside the entry point and the injection window.
+                self.fault = False
+                self.manifest.close()
+                self.tracked.close()
+
+
+class Low24Fix5Sweep(unittest.TestCase):
+    """DC-LOW24-CLEANUP-3 E5: the call-site sweep of the three entry points (test_cleanup, test_reap_pass, test_scan:
+    every discovered site x EACCES/EIO/ENOMEM, EINTR for a close) and the named rows.
+
+    Codex's review5 boundaries.py cases are rows: n1_matched_events_error (= R-553) test_r553_*; n1_exec_error_*
+    test_r502_*; n1_successor_at_events_fault test_r501_*; n2_replaced_empty_ids, n2_replacement_different_id,
+    n2_failed_show_with_id, n2_no_confirmation_after_grace test_r500_*; n2_gone_after_match_then_denied test_r505_*;
+    n3_skipped_after_fault test_r509_*; member_permission, member_cgroup_unreadable, n4_process_recheck test_r504_*;
+    scan_procs_open test_r508_*; walk_before_member_fault test_r507_*; read_and_close_fault test_r506_*;
+    pidfd_poll_error test_r503_*; cancel_preserves_ledger test_cancel_preserves_ledger_control (its ledger claim is
+    the DC-3 backlog line). The four probes that read D2 strictly (n1_unconfirmed, n1_replaced,
+    n2_replaced_matching_id, n2_removed_matching_id: no stop without a descriptor confirmation) are inverted by E1:
+    the shown InvocationID alone decides a stop by name; a descriptor confirmation neither permits one nor is needed
+    (PrepareReap's removed-and-matching stop stays valid, DC-3 E1)."""
+
+    def setUp(self):
+        self.root = _root(self)
+
+    def check_actions(self, case, proof, subject=None):
+        for name, preceding in case.stops:
+            self.assertIsNotNone(preceding, f'{name} stopped without show')
+            shown, state = preceding
+            self.assertEqual((shown, state['exit'], state.get('LoadState')), (name, 0, 'loaded'))
+            expected = case.recorded if case.entry == 'reap_pass' else case.manifest.units[0]['invocation_id']
+            self.assertTrue(expected, 'no recorded InvocationID')
+            self.assertEqual(state.get('InvocationID'), expected)
+        if case.entry == 'cleanup':
+            scopes = proof['steps']['scopes']
+            self.assertEqual([row['name'] for row in scopes], list(case.scopes))
+            self.assertEqual(len(proof['steps']['units']), 1)
+            if subject != case.host:
+                self.assertEqual([s[0] for s in case.stops], [case.host])
+            for row in scopes:
+                self.assertIn('SIGTERM', row['actions'][0])
+                if row['name'] != subject:
+                    self.assertIn(row['name'], case.killed)
+                    self.assertEqual((self.root / row['name'] / 'cgroup.kill').read_text(), '1')
+                    self.assertEqual(row['result'], 'empty')
+            for row in proof['steps']['processes']:
+                if row['pid'] != subject:
+                    self.assertIn('SIGTERM', row['signals'])
+                    self.assertIn(row['pid'], case.polled)
+                if row['result'] == 'ended':
+                    self.assertIn(row['pid'], case.ready)
+        else:
+            if case.entry == 'reap_pass':
+                order = [s['step'] for s in proof['steps']['order']]
+                self.assertEqual((order[0], order[-1]), ('sigterm', 'stop'))
+                if subject != case.first:
+                    self.assertEqual(case.killed, [case.first])
+                    self.assertEqual([s[0] for s in case.stops], [case.first])
+            else:
+                self.assertFalse(proof['ended'])
+                if subject != case.first:
+                    for pid in case.pids:
+                        if pid != subject:
+                            self.assertIn(pid, case.polled)
+                            self.assertIn(pid, [row['pid'] for row in proof['processes']])
+            for row in proof['processes']:
+                if row['ended_mono'] is not None:
+                    self.assertIn(row['pid'], case.ready)
+        actions = ([row['actions'][0]['SIGTERM'] for row in proof['steps']['scopes']] if case.entry == 'cleanup'
+                   else [proof['steps']['sigterm_cgroup']] if case.entry == 'reap_pass' else [])
+        for counts in actions:
+            if isinstance(counts, dict):
+                self.assertEqual(counts['ended'], 0, counts)
+        self.assertFalse(case.fds, 'pidfd leaked')
+
+    def sweep(self, entry):
+        healthy = _CleanupSweep(self.root, entry)
+        proof = healthy.run(deadline=10)
+        self.assertTrue(proof['ok'], proof)
+        with self.subTest(control=entry):
+            self.check_actions(healthy, proof)
+        required = {'os.stat', 'os.scandir', '/proc/cgroup', 'select.select', 'os.pidfd_open', 'os.close'}
+        if entry != 'cleanup':
+            required.update({'/proc/stat', 'Path.open', 'Path.read_text'})
+        if entry != 'scan':
+            required.update({'os.open', 'os.read', 'os.fstat', 'os.write', 'signal.pidfd_send_signal', 'systemctl'})
+        self.assertLessEqual(required, {op for _, op, _, _ in healthy.sites})
+        for site in healthy.sites:
+            caller, op, step, subject = site
+            codes = [errno.EACCES, errno.EIO, errno.ENOMEM]
+            if op == 'os.close':
+                codes.append(errno.EINTR)
+            for code in codes:
+                with self.subTest(site=caller, primitive=op, step=step, subject=subject, error=errno.errorcode[code]):
+                    case = _CleanupSweep(self.root, entry, site, code)
+                    proof = case.run()
+                    self.assertGreater(case.sites[site], 0, 'injection missed')
+                    self.assertFalse(proof['ok'], proof)
+                    detail = f'step={step}; errno={errno.errorcode[code]}'
+                    self.assertTrue(any(detail in line for line in proof['problems']), (detail, proof['problems']))
+                    self.check_actions(case, proof, subject)
+
+    def test_cleanup(self):
+        self.sweep('cleanup')
+
+    def test_reap_pass(self):
+        self.sweep('reap_pass')
+
+    def test_scan(self):
+        self.sweep('scan')
+
+    def inject(self, case, effect):
+        original = case.hit
+        counts = collections.Counter()
+
+        def hit(op, step, subject):
+            if case.fault is False:
+                return
+            original(op, step, subject)
+            counts[step, subject] += 1
+            code = effect(step, subject, counts[step, subject])
+            if code:
+                raise OSError(code, os.strerror(code), str(subject))
+
+        case.hit = hit
+        return counts
+
+    def check_fault(self, proof, step, code):
+        self.assertFalse(proof['ok'], proof)
+        self.assertIn(f'step={step}; errno={errno.errorcode[code]}', str(proof['problems']))
+
+    def group(self, case):
+        proof = case.run()
+        self.assertEqual(case.killed, list(case.scopes))
+        self.assertEqual(len(proof['steps']['units']), 1)
+        return proof
+
+    def test_r553_n1_matched_events_error(self):
+        case = _CleanupSweep(self.root, 'cleanup')
+        self.inject(case, lambda step, name, n: errno.EIO if (step, name) == ('cgroup.events read', case.host) else None)
+        proof = self.group(case)
+        self.check_fault(proof, 'cgroup.events read', errno.EIO)
+        self.assertEqual([s[0] for s in case.stops], [case.host])
+        self.check_actions(case, proof, case.host)
+
+    def test_e1_n1_unconfirmed_read_does_not_decide_the_stop(self):
+        # DC-3 E1: a descriptor confirmation neither permits a stop nor is needed for one. The unit's own read is
+        # refused (no confirmation); the manager showing the recorded InvocationID loaded decides alone.
+        for shown in ('ours', 'theirs'):
+            with self.subTest(shown=shown):
+                case = _CleanupSweep(self.root, 'cleanup')
+                case.states[case.host]['InvocationID'] = shown
+                self.inject(case, lambda step, name, n: errno.EACCES
+                            if (step, name) == ('directory open', case.host) else None)
+                proof = self.group(case)
+                self.check_fault(proof, 'directory open', errno.EACCES)
+                self.assertEqual([s[0] for s in case.stops], [case.host] if shown == 'ours' else [])
+                self.check_actions(case, proof, case.host)
+
+    def test_e1_n1_replaced_cgroup_does_not_decide_the_stop(self):
+        # The same rule when the registered cgroup reads `replaced`: the InvocationID is the identity of the unit.
+        for shown in ('ours', 'theirs'):
+            with self.subTest(shown=shown):
+                case = _CleanupSweep(self.root, 'cleanup')
+                case.manifest.units[0]['ino'] += 1
+                case.states[case.host]['InvocationID'] = shown
+                proof = self.group(case)
+                self.assertEqual([s[0] for s in case.stops], [case.host] if shown == 'ours' else [])
+                self.assertEqual(proof['steps']['units'][0]['cgroup_result'], 'replaced')
+                self.check_actions(case, proof, case.host)
+
+    def test_r501_n1_successor_at_events_fault(self):
+        case = _CleanupSweep(self.root, 'cleanup')
+
+        def successor(step, name, n):
+            if (step, name, n) == ('cgroup.events read', case.host, 1):
+                target = self.root / name
+                target.rename(self.root / 'old')
+                target.mkdir()
+                case.files[_identity(target.stat())] = (name, 'directory')
+                case.states[name]['InvocationID'] = 'theirs'
+                return errno.EIO
+
+        self.inject(case, successor)
+        proof = self.group(case)
+        self.check_fault(proof, 'cgroup.events read', errno.EIO)
+        self.assertFalse(case.stops, 'the old descriptor cannot authorize stopping the successor')
+        self.assertEqual(proof['steps']['units'][0]['cgroup_result'], 'replaced')
+
+    def test_r501_group_requires_a_successful_loaded_show_and_a_recorded_id(self):
+        for record, state in (('ours', {'exit': 1}), ('ours', {'LoadState': 'masked'}),
+                              ('ours', {'InvocationID': ''}), (None, {'InvocationID': ''})):
+            with self.subTest(record=record, state=state):
+                case = _CleanupSweep(self.root, 'cleanup')
+                case.manifest.units[0]['invocation_id'] = record
+                case.states[case.host].update(state)
+                proof = self.group(case)
+                self.assertFalse(case.stops)
+                self.assertFalse(proof['ok'])
+                if not record:
+                    self.assertIn('missing InvocationID', str(proof['problems']))
+
+    def exec_failure(self, events):
+        case = _CleanupSweep(self.root, 'cleanup')
+        errors = {'unit stop': errno.EACCES}
+        if events:
+            errors['cgroup.events read'] = errno.EIO
+        self.inject(case, lambda step, name, n: errors.get(step) if name == case.host else None)
+        proof = self.group(case)
+        for step, code in errors.items():
+            self.check_fault(proof, step, code)
+
+    def test_r502_n1_exec_error_after_match(self):
+        self.exec_failure(True)
+
+    def test_r502_n1_exec_error_only(self):
+        self.exec_failure(False)
+
+    def test_r502_manager_timeouts_are_named(self):
+        for entry in ('cleanup', 'reap_pass'):
+            for verb in ('show', 'stop'):
+                with self.subTest(entry=entry, verb=verb):
+                    case = _CleanupSweep(self.root, entry)
+
+                    def timeout(step, subject, n):
+                        if step == 'unit ' + verb:
+                            raise subprocess.TimeoutExpired('systemctl', 1)
+
+                    self.inject(case, timeout)
+                    proof = case.run()
+                    self.assertFalse(proof['ok'])
+                    self.assertIn('step=unit ' + verb, str(proof['problems']))
+                    if entry == 'cleanup':
+                        self.assertEqual(case.killed, list(case.scopes))
+
+    def test_r500_n2_replaced_empty_ids(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        case.tracked.ident = (1, 2)
+        case.states[case.first]['InvocationID'] = ''
+        case.recorded = ''
+        proof = case.run()
+        self.assertFalse(case.stops)
+        self.assertFalse(proof['ok'])
+        self.assertIn('missing InvocationID', str(proof['problems']))
+
+    def test_r500_n2_replaced_matching_id(self):
+        # DC-3 E1 supersedes the review probe's reading of D2: the successful, loaded ID owns the name.
+        case = _CleanupSweep(self.root, 'reap_pass')
+        case.tracked.ident = (1, 2)
+        proof = case.run()
+        self.assertEqual(proof['steps']['cgroup'], 'replaced')
+        self.assertFalse(case.killed)
+        self.assertEqual([s[0] for s in case.stops], [case.first])
+
+    def test_r500_n2_removed_matching_id(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        self.inject(case, lambda step, name, n: errno.ENOENT if step in ('directory open', 'identity stat') else None)
+        proof = case.run()
+        self.assertEqual(proof['steps']['cgroup'], 'removed')
+        self.assertFalse(case.killed)
+        self.assertEqual([s[0] for s in case.stops], [case.first])
+
+    def test_r500_n2_replacement_different_id(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        case.tracked.ident = (1, 2)
+        case.states[case.first]['InvocationID'] = 'theirs'
+        self.assertTrue(case.run()['ok'])
+        self.assertFalse(case.stops)
+        self.assertFalse(case.killed)
+
+    def test_r500_n2_failed_show_with_id(self):
+        for exit_code, load in ((1, None), (1, 'loaded'), (0, 'masked'), (0, None)):
+            with self.subTest(exit=exit_code, load=load):
+                case = _CleanupSweep(self.root, 'reap_pass')
+                state = case.states[case.first]
+                state['exit'] = exit_code
+                if load is None:
+                    del state['LoadState']
+                else:
+                    state['LoadState'] = load
+                proof = case.run()
+                self.assertFalse(case.stops)
+                self.assertFalse(proof['ok'])
+                self.assertEqual(case.killed, [case.first])
+
+    def test_r500_n2_no_confirmation_after_grace(self):
+        # Enter through standalone --reap with a null id, exercising the conversion of the persisted record.
+        case = _CleanupSweep(self.root, 'reap_pass')
+        record = dict(scope=dict(name=case.first, cgroup='/' + case.first, dev=1, ino=2, invocation_id=None),
+                      wrapper=dict(pid=case.outside, start='other'))
+        (self.root / 'wrapper.json').write_text(json.dumps(record))
+        case.states[case.first]['InvocationID'] = ''
+        counts = self.inject(case, lambda step, name, n: errno.EACCES if step == 'directory open' and n <= 2 else None)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            stack.enter_context(mock.patch.object(prepare_wrap, 'real_env', return_value={}))
+            rc = prepare_wrap.reap(self.root, lambda msg: None, kill_grace=0.04)
+        proof = json.loads((self.root / 'reap.json').read_text())
+        self.assertEqual(rc, 1)
+        self.assertGreaterEqual(counts['directory open', case.first], 3)
+        self.assertEqual(proof['steps']['cgroup'], 'replaced')
+        self.assertFalse(case.stops)
+        self.assertIn('missing InvocationID', str(proof['problems']))
+
+    def test_r505_n2_gone_after_match_then_denied(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        (self.root / case.first / 'cgroup.procs').write_text('')
+
+        def after_match(step, subject, n):
+            if step == 'directory open' and n != 2:
+                return errno.EACCES
+            if step == 'cgroup.events open':
+                return errno.ENODEV
+
+        counts = self.inject(case, after_match)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            proof = prepare_wrap.reap_pass(case.tracked, case.first, 'ours', {}, 0.04)
+        self.check_fault(proof, 'directory open', errno.EACCES)
+        self.assertEqual(counts['cgroup.events open', case.first], 1)
+        self.assertEqual([s[0] for s in case.stops], [case.first])
+        self.assertFalse(case.killed)
+
+    def test_r505_removed_observations_keep_confirmation(self):
+        for action, step in (('state', 'cgroup.events read'), ('kill', 'kill write'), ('signal', 'subtree walk')):
+            with self.subTest(action=action):
+                case = _CleanupSweep(self.root, 'reap_pass')
+                self.inject(case, lambda op, name, n: errno.ENODEV if op == step else None)
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    fn = getattr(lifecycle, 'caught_cgroup_' + action)
+                    seen = fn('/' + case.first, case.tracked.ident, *([signal.SIGTERM] if action == 'signal' else []))
+                self.assertTrue(seen.confirmed, seen)
+                self.assertIsNone(seen.fault)
+                if action != 'signal':
+                    self.assertEqual(seen.outcome, 'removed')
+
+    def test_r509_n3_skipped_after_fault(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        self.inject(case, lambda step, subject, n: errno.EIO if step == 'identity stat' else None)
+        proof = case.run()
+        self.assertEqual(len(case.shows), 1)
+        self.assertEqual(len(case.stops), 1)
+        self.check_fault(proof, 'identity stat', errno.EIO)
+        text = ' '.join(proof['problems'])
+        self.assertIn('settle skipped', text)
+        self.assertIn('before the stop', text)
+        self.assertIn('post-stop state was not read', text)
+        self.assertNotIn('is still loaded', text)
+        self.assertNotIn('not settled within', text)
+
+    def test_r504_member_permission(self):
+        case = _CleanupSweep(self.root, 'cleanup')
+        self.inject(case, lambda step, pid, n: errno.EACCES if step == 'pidfd open' else None)
+        proof = self.group(case)
+        self.check_fault(proof, 'pidfd open', errno.EACCES)
+        for row in proof['steps']['scopes']:
+            action = row['actions'][0]['SIGTERM']
+            if isinstance(action, dict):
+                self.assertEqual(action['ended'], 0)
+
+    def test_r504_member_cgroup_unreadable(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        counts = self.inject(case, lambda step, pid, n: errno.EIO if step == 'process cgroup' else None)
+        proof = case.run()
+        self.check_fault(proof, 'process cgroup', errno.EIO)
+        self.assertGreaterEqual(counts['process cgroup', case.pids[0]], 2)
+        self.assertFalse(case.sent)
+        self.assertFalse(case.fds)
+
+    def test_r504_n4_process_recheck(self):
+        case = _CleanupSweep(self.root, 'scan')
+        self.inject(case, lambda step, pid, n: errno.EIO if step == 'process stat' and n == 2 else None)
+        proof = case.run()
+        self.assertFalse(proof['ended'], proof)
+        self.check_fault(proof, 'process stat', errno.EIO)
+        self.assertFalse(case.fds)
+
+    def test_r503_pidfd_poll_error(self):
+        for entry in ('scan', 'reap_pass', 'cleanup'):
+            with self.subTest(entry=entry):
+                case = _CleanupSweep(self.root, entry)
+                self.inject(case, lambda step, pid, n: errno.ENOMEM if step == 'pidfd poll' else None)
+                proof = case.run()
+                self.check_fault(proof, 'pidfd poll', errno.ENOMEM)
+                self.assertFalse(case.sent)
+                self.assertFalse(case.ready)
+                if entry == 'cleanup':
+                    self.assertEqual(case.killed, list(case.scopes))
+                    for row in proof['steps']['processes']:
+                        self.assertNotEqual(row['result'], 'ended')
+                else:
+                    self.assertTrue(all(row['ended_mono'] is None for row in proof['processes']))
+                    if entry == 'scan':
+                        self.assertFalse(proof['ended'])
+
+    def test_r506_read_and_close_fault(self):
+        case = _CleanupSweep(self.root, 'cleanup')
+        errors = {'cgroup.events read': errno.EIO, 'cgroup.events close': errno.EINTR}
+        self.inject(case, lambda step, name, n: errors.get(step) if name == case.first else None)
+        proof = self.group(case)
+        for step, code in errors.items():
+            self.check_fault(proof, step, code)
+        text = ' '.join(proof['problems'])
+        self.assertLess(text.index('errno=EIO'), text.index('errno=EINTR'))
+
+    def test_r507_walk_before_member_fault(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        child = self.root / case.first / 'child'
+        child.mkdir()
+        (child / 'cgroup.procs').write_text('')
+        case.files[_identity(child.stat())] = ('child', 'directory')
+        case.files[_identity((child / 'cgroup.procs').stat())] = ('child', 'cgroup.procs')
+        self.inject(case, lambda step, name, n: errno.EIO if (step, name) == ('cgroup.procs read', 'child')
+                    else errno.EACCES if (step, name) == ('process stat', case.pids[0]) else None)
+        proof = case.run()
+        lines = [line for line in proof['problems'] if ' scan:' in line]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('step=cgroup.procs read; errno=EIO', lines[0])
+        self.assertIn('step=process stat; errno=EACCES', lines[1])
+
+    def test_r508_scan_procs_open(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        path = self.root / case.first / 'cgroup.procs'
+        mode = path.stat().st_mode
+        path.chmod(0)
+        try:
+            proof = case.run()
+        finally:
+            path.chmod(mode)
+        self.assertTrue(any(' scan:' in line and 'step=cgroup.procs open; errno=EACCES' in line
+                            for line in proof['problems']), proof)
+
+    def test_r551_two_members_with_the_same_error(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        self.inject(case, lambda step, pid, n: errno.EMFILE if step == 'pidfd open' and pid in case.pids else None)
+        proof = case.run()
+        lines = [line for line in proof['problems'] if ' scan:' in line and 'step=pidfd open; errno=EMFILE' in line]
+        for pid in case.pids:
+            self.assertEqual(sum(str(pid) in line for line in lines), 1, lines)
+
+    def test_r552_process_stat_step_includes_the_subject(self):
+        for read in (1, 2):
+            with self.subTest(read=read):
+                case = _CleanupSweep(self.root, 'scan')
+                self.inject(case, lambda step, pid, n: errno.EACCES
+                            if (step, pid, n) == ('process stat', case.pids[0], read) else None)
+                proof = case.run()
+                self.check_fault(proof, 'process stat', errno.EACCES)
+                self.assertIn(str(case.pids[0]), case.tracked.unreadable)
+
+    def test_cancel_preserves_ledger_control(self):
+        # DC-3 backlog: the interrupted proof currently omits earlier faults. Pin the actual cancellation here;
+        # the reviewer's separate red reproducer retains the stronger (still open) ledger claim.
+        case = _CleanupSweep(self.root, 'cleanup')
+        cancel = mock.Mock()
+        fired = self.inject(case, lambda step, who, n: errno.EACCES if (step, who) == ('directory open', case.first)
+                            else None)
+        cancel.is_set.side_effect = lambda: bool(fired['directory open', case.first])
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            proof = case.manifest.cleanup(time.monotonic() + 1, cancel)
+            case.manifest.close()
+        self.assertFalse(proof['ok'])
+        self.assertIn('interrupted', str(proof['problems']))
+        self.assertFalse(case.killed)
+
+    def test_e2_cleanup_boundary_keeps_the_second_scope(self):
+        # Fail *above* the caught primitive. The per-object boundary must be independent of the step catches.
+        for exc in (OSError(errno.EIO, 'unexpected'), subprocess.SubprocessError('unexpected')):
+            with self.subTest(error=type(exc).__name__):
+                case = _CleanupSweep(self.root, 'cleanup')
+                real = lifecycle.caught_cgroup_signal
+
+                def fail_first(path, ident, sig):
+                    if path == '/' + case.first:
+                        raise exc
+                    return real(path, ident, sig)
+
+                with mock.patch.object(lifecycle, 'caught_cgroup_signal', fail_first):
+                    proof = self.group(case)
+                self.assertFalse(proof['ok'])
+                self.assertTrue(any(case.first in line and f'unhandled {type(exc).__name__} in cleanup' in line
+                                    for line in proof['problems']), proof)
+                if isinstance(exc, OSError):
+                    self.assertIn('errno=EIO', str(proof['problems']))
+
+    def test_e2_reap_pass_boundary_still_runs_forced_and_stop(self):
+        case = _CleanupSweep(self.root, 'reap_pass')
+        with mock.patch.object(lifecycle, 'caught_cgroup_signal', side_effect=subprocess.SubprocessError('unexpected')):
+            proof = case.run()
+        self.assertFalse(proof['ok'])
+        self.assertIn('unhandled SubprocessError in reap_pass', str(proof['problems']))
+        self.assertEqual(case.killed, [case.first])
+        self.assertEqual([s[0] for s in case.stops], [case.first])
+
+    def test_e2_scan_and_add_keep_the_next_member(self):
+        for function in ('scan', 'add'):
+            with self.subTest(function=function):
+                case = _CleanupSweep(self.root, 'scan')
+                target, key = (case.tracked, 'add') if function == 'scan' else (lifecycle, 'pidfd_for')
+                original = getattr(target, key)
+
+                def fail_first(pid, *args, **kw):
+                    if pid == case.pids[0]:
+                        raise subprocess.SubprocessError('unexpected')
+                    return original(pid, *args, **kw)
+
+                with mock.patch.object(target, key, fail_first):
+                    proof = case.run()
+                self.assertFalse(proof['ok'])
+                self.assertIn(f'unhandled SubprocessError in {function}', str(proof['problems']))
+                self.assertIn(str(case.pids[0]), str(proof['problems']))
+                self.assertIn(case.pids[1], case.polled)
+
+    def test_e2_direct_add_never_raises_or_proves_a_failed_registration_gone(self):
+        for exc in (OSError(errno.EIO, 'unexpected'), subprocess.SubprocessError('unexpected')):
+            with self.subTest(error=type(exc).__name__):
+                tracked = prepare_wrap.Tracked('/scope', (1, 2), None)
+                with mock.patch.object(lifecycle, 'pidfd_for', side_effect=exc):
+                    tracked.add(5000001, '41')
+                self.assertFalse(tracked.all_ended())
+                self.assertIn('5000001', tracked.unreadable)
+                self.assertIn('errno=EIO' if isinstance(exc, OSError) else 'unhandled SubprocessError in add',
+                              tracked.unreadable)
+
+    def test_e3_process_gone_is_specific_to_the_primitive(self):
+        for step in ('process stat', 'process cgroup', 'pidfd open', 'pidfd poll', 'signal'):
+            for code in (errno.ENOENT, errno.ESRCH, errno.ENODEV):
+                with self.subTest(step=step, error=errno.errorcode[code]):
+                    entry = 'scan' if step == 'process stat' else 'cleanup'
+                    case = _CleanupSweep(self.root, entry)
+                    # For cgroup_signal isolate the member from the registered process signal path.
+                    case.manifest.processes.clear()
+                    case.fds.clear()
+                    pid = case.pids[0]
+                    counts = self.inject(case, lambda op, subject, n: code if (op, subject) == (step, pid) else None)
+                    gone = (step in ('process stat', 'process cgroup') and code in (errno.ENOENT, errno.ESRCH)
+                            or step in ('pidfd open', 'signal') and code == errno.ESRCH)
+                    proof = case.run(deadline=10 if gone else 0.08)
+                    self.assertGreater(counts[step, pid], 0)
+                    if gone:
+                        self.assertTrue(proof['ok'], proof)
+                    else:
+                        self.check_fault(proof, step, code)
+                    if entry == 'cleanup':
+                        result = proof['steps']['scopes'][0]['actions'][0]['SIGTERM']
+                        if gone:
+                            self.assertEqual(result['ended'], 1)
+                        elif isinstance(result, dict):
+                            self.assertEqual(result['ended'], 0)
+                        self.assertNotIn(pid, [p for p, sig in case.sent])
+                    else:
+                        self.assertNotIn(pid, case.tracked.rows)
+
+    def test_e3_reused_pid_is_gone_and_releases_the_new_pidfd(self):
+        case = _CleanupSweep(self.root, 'scan')
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            case.tracked.add(case.pids[0], '40')
+            self.assertTrue(case.tracked.all_ended())
+            self.assertFalse(case.fds)
+
+    def test_e3_post_open_gone_or_fault_and_a_failed_release(self):
+        case = _CleanupSweep(self.root, 'scan')
+        pid = case.pids[0]
+
+        def failure(step, subject, count):
+            if subject == pid:
+                if step == 'process stat' and count == 2:
+                    return errno.EIO
+                if step == 'pidfd close':
+                    return errno.EINTR
+
+        self.inject(case, failure)
+        proof = case.run()
+        self.check_fault(proof, 'process stat', errno.EIO)
+        self.check_fault(proof, 'pidfd close', errno.EINTR)
+        self.assertFalse(case.fds)
+
+    def test_e1_service_show_or_stop_failure_does_not_skip_other_objects(self):
+        for where in ('show', 'stop'):
+            with self.subTest(where=where):
+                case = _CleanupSweep(self.root, 'cleanup')
+                name = 'one.service'
+                case.manifest.scopes.append(dict(name=name, role='descendant', cgroup='/' + case.first,
+                                                 dev=case.tracked.ident[0], ino=case.tracked.ident[1],
+                                                 invocation_id='ours'))
+
+                def show(unit, *args, **kw):
+                    if unit != name:
+                        return case.states[unit]
+                    if where == 'show':
+                        raise OSError(errno.EIO, 'manager unavailable')
+                    return dict(exit=0, LoadState='loaded', ActiveState='inactive', InvocationID='ours')
+
+                def stop(args, runtime_dir):
+                    if args[-1] == name:
+                        self.assertEqual(where, 'stop')
+                        raise OSError(errno.EIO, 'manager unavailable')
+                    return case.manager(['systemctl', '--user', *args])
+
+                with mock.patch.object(case.manifest, 'scope_state', show), \
+                        mock.patch.object(case.manifest, 'systemctl', stop), \
+                        mock.patch.object(lifecycle, 'SCOPE_STOP_S', 0):
+                    proof = self.group(case)
+                self.check_fault(proof, 'unit ' + where, errno.EIO)
+                self.assertTrue(any(name in line and 'errno=EIO' in line for line in proof['problems']))

@@ -2918,6 +2918,9 @@ class GroupTeardown(unittest.TestCase):
         import threading
         from unittest.mock import patch
         g=self.guardian();self._host_unit(g)
+        # DC-LOW24-CLEANUP-3 E1: the full cleanup must see the recorded invocation before the second stop.
+        g.manifest.units[0]['invocation_id']='host-invocation'
+        shown={'exit':0,'LoadState':'loaded','InvocationID':'host-invocation'}
         entered,release=threading.Event(),threading.Event();spans=[];calls={'n':0}
         def fake_systemctl(self,args,runtime_dir):
             calls['n']+=1;n=calls['n'];spans.append((n,'start',time.monotonic()))
@@ -2932,7 +2935,8 @@ class GroupTeardown(unittest.TestCase):
             return 'populated' if calls['n']<2 else 'empty'
         th=None
         try:
-            with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+            with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl), \
+                 patch.object(lifecycle.Manifest,'scope_state',return_value=shown):
                 self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
                 self.assertTrue(entered.wait(5),'the group stop did not reach systemctl')
                 th=threading.Thread(target=lambda:g.start_cleanup('runner_died'),daemon=True);th.start()
