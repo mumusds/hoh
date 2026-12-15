@@ -1,0 +1,2027 @@
+//! M4-T10 S2-B r6 phase B: the driver half end to end (DC-T10S2B-OBS r6 A1.1 (b), A1.2-A1.4, A1.9, A1.10, B1-B3, B5a,
+//! B6, B8, B9, Amendment 3 C1-C3, Amendment 4 C5). Component evidence with a scripted TUI, never gate evidence.
+//!
+//! Each test runs the plain `m4_measure` example (built once by the cargo running the test, as m4measure_sealed.rs
+//! does) in its `tui` role on a real PTY. No user manager is needed: the test's own directory, first on the driver's
+//! PATH, holds a `systemd-run` that execs the command after its `--`, and `--hoh` is a scripted TUI ([`TUI`], python)
+//! whose mode is the `attach` argument. The driver starts its own proxy on the test's listener at `.hoh/host.sock`;
+//! `.hoh/host.json` names a SYNTHETIC token. The test plays the orchestrator: it writes `release` and
+//! `tui-registered.json`. No test prints a token value.
+//!
+//! - A capture replays: `m4_measure replay` re-runs the driver's section over its calls, its journal equals the live
+//!   one, the consumer reads the replay's journal (`tui_path.read_driver`).
+//! - C5: the named lifecycle and exit edits, the exit status for an exit 0, 1 and 143, and the sweep: EVERY line of
+//!   two real journals (a complete run, a failed one) and EVERY JSON field in it, one edit each, only `driver.jsonl`
+//!   edited; every edit is refused and nothing edited is published. [`FREE`] is empty.
+//! - C2: the raw journal's framing, order, foreign, missing and unreplayed lines.
+//! - A1.9, A1.10: the mutation table over the call records, the PTY capture and the plan file.
+//! - B1: a hit on the second frame of one chunk; B2, B9: the plan file; B3, C1: the token in the PTY output in four
+//!   forms, a short host token, a kill during the write-out, an overflow; B8: the write-out's time on a large run.
+
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const MS: i64 = 1_000_000;
+/// The synthetic token of every test here (never a host's).
+const TOKEN: &str = "m4t10-synthetic-token-0123456789abcdef";
+/// The driver's write-out (the call records last) and the plan file it wrote before the release.
+const FILES: [&str; 4] = [
+    "driver-plan.json",
+    "driver-pty.bin",
+    "driver.jsonl",
+    "driver-calls.jsonl",
+];
+/// The proxy's write-out: `m4_measure replay` replays both halves.
+const PROXY_FILES: [&str; 4] = [
+    "proxy-calls.jsonl",
+    "proxy-c2h.bin",
+    "proxy-h2c.bin",
+    "proxy.jsonl",
+];
+
+/// C5.5's allowlist: (journal kind, field path, the reason it may differ from its sealed source). Expected EMPTY: every
+/// field of every line is compared byte for byte with the replay's own line (the section's), the `line` record's
+/// bytes (a lifecycle line's) or the end record's exit line (the exit line's).
+const FREE: &[(&str, &str, &str)] = &[];
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn mono_ns() -> i64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec * 1_000_000_000 + now.tv_nsec
+}
+
+/// The plain `m4_measure` example, built once by the cargo running this test (its path from cargo's artifact line).
+fn example() -> R<PathBuf> {
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let out = Command::new(cargo)
+                .args([
+                    "build",
+                    "--workspace",
+                    "--locked",
+                    "--offline",
+                    "--example",
+                    "m4_measure",
+                    "--message-format=json-render-diagnostics",
+                ])
+                .current_dir(repository())
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("cargo build --example m4_measure: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cargo build --example m4_measure: {}\n{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|m| {
+                    m["reason"] == "compiler-artifact" && m["target"]["name"] == "m4_measure"
+                })
+                .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+                .ok_or_else(|| "cargo reported no m4_measure executable".to_owned())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+/// The scripted TUI (`<hoh> attach <mode>`): the standard layout's top bar, transcript row, editor and status line,
+/// each frame ending with `CSI ?25h` and the cursor's CUP; a resize clears (`CSI 2J`) and redraws. Its modes: `echo`;
+/// `two` (one write holds a frame of the old line, then one of the new: B1); `deaf` (keys change nothing); `split`
+/// (each frame in three writes); `flood` (the key `f` draws FLOOD frames); `raw`, `styled`, `wrapped`, `erased`,
+/// `rows` (the key `t` draws the token of `.hoh/host.json`: as it is; an SGR before each character; the same across a
+/// row's end; erased before the frame ends; its second half first).
+const TUI: &str = r##"#!/usr/bin/env python3
+import fcntl, json, os, select, struct, sys, termios, time, tty
+mode = sys.argv[2]
+tty.setraw(0)
+def size():
+    return struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8))[:2]
+lines, events, top = [''], 1, 'start'
+def frame(line, clear=False, extra=''):
+    r, c = size()
+    return ((('\x1b[2J' if clear else '') + '\x1b[1;1H\x1b[44mlayout HoH p 模式 build\x1b[0m\x1b[2;1H\x1b[K' + top + extra
+            + f'\x1b[{r - 1};1H\x1b[K> {line}\x1b[{r};1H\x1b[K 事件 {events} #{events}\x1b[?25h\x1b[{r - 1};{3 + len(line)}H')
+            .encode())
+def put(data):
+    while data:
+        data = data[os.write(1, data):]
+def styled(text):
+    return ''.join(f'\x1b[3{1 + i % 7}m{ch}' for i, ch in enumerate(text)) + '\x1b[0m'
+def token(at):
+    tok = json.load(open('.hoh/host.json'))['token']
+    r, c = size()
+    half = len(tok) // 2
+    return {'raw': f'\x1b[5;1H{tok}', 'styled': f'\x1b[5;1H{styled(tok)}', 'wrapped': f'\x1b[5;{c - 9}H{styled(tok)}',
+            'erased': f'\x1b[5;1H{styled(tok)}\x1b[5;1H\x1b[K',
+            'rows': f'\x1b[5;{1 + half}H{styled(tok[half:])}\x1b[5;1H{styled(tok[:half])}'}[mode]
+put(frame(''))
+last = size()
+while True:
+    ready, _, _ = select.select([0], [], [], 0.01)
+    if size() != last:
+        last, events = size(), events + 1
+        put(frame(lines[-1], clear=True))
+        continue
+    if not ready:
+        continue
+    data = os.read(0, 64)
+    if not data:
+        break
+    if mode == 'deaf':
+        continue
+    old = lines[-1]
+    for key in data:
+        if key == 0x7f:
+            if lines[-1]: lines[-1] = lines[-1][:-1]
+            elif len(lines) > 1: lines.pop()
+        elif key == 0x0a: lines.append('')
+        elif key == 0x0d: lines = ['']
+        elif 0x20 <= key <= 0x7e: lines[-1] += chr(key)
+    events += 1
+    line = lines[-1]
+    if mode == 'two':
+        put(frame(old) + frame(line))
+    elif mode == 'split':
+        f = frame(line)
+        for part in (f[:20], f[20:-3], f[-3:]):
+            put(part)
+            time.sleep(0.005)
+    elif mode == 'flood' and data == b'f':
+        for n in range(FLOOD):
+            events += 1
+            put(frame(line, extra=f'\x1b[{4 + n % 12};1H' + f'{n:08d} ' * 8))
+    elif data == b't' and mode in ('raw', 'styled', 'wrapped', 'erased', 'rows'):
+        put(frame(line, extra=token(0)))
+    else:
+        put(frame(line))
+"##;
+
+/// The stand-in for `systemd-run`: the command after its `--`, in the same process (the driver's child).
+const SYSTEMD_RUN: &str =
+    "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n";
+
+/// A project with a listening host socket, the scripted TUI and the driver's directory.
+struct Setup {
+    root: tempfile::TempDir,
+    _host: UnixListener,
+}
+
+fn script(path: &Path, text: &str) -> R {
+    std::fs::write(path, text)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+impl Setup {
+    fn new(token: &str) -> R<Setup> {
+        let root = tempfile::Builder::new().prefix("m4t10s2b-d-").tempdir()?;
+        let p = root.path();
+        for dir in ["p/.hoh", "d", "bin"] {
+            std::fs::create_dir_all(p.join(dir))?;
+        }
+        std::fs::write(
+            p.join("p/.hoh/host.json"),
+            json!({ "token": token }).to_string(),
+        )?;
+        script(&p.join("bin/systemd-run"), SYSTEMD_RUN)?;
+        script(
+            &p.join("bin/tui"),
+            &TUI.replace("FLOOD", &FLOOD.to_string()),
+        )?;
+        let host = UnixListener::bind(p.join("p/.hoh/host.sock"))?;
+        Ok(Setup { root, _host: host })
+    }
+    fn d(&self) -> PathBuf {
+        self.root.path().join("d")
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// The driver in `mode` with the plan `plan` (none: its default one) and `extra` options, this test's own child.
+    fn start(&self, mode: &str, plan: Option<&Value>, extra: &[&str]) -> R<Driver> {
+        let mut c = Command::new(example()?);
+        c.arg("tui")
+            .args(["--dir", &self.d().to_string_lossy()])
+            .args(["--project", &self.path("p").to_string_lossy()])
+            .args(["--run", mode, "--tui-unit", "m4t10s2b-test", "--slice"])
+            .arg("m4t10s2b-test.slice")
+            .args(["--hoh", &self.path("bin/tui").to_string_lossy()])
+            .args(["--settle-ms", "120"]);
+        if let Some(plan) = plan {
+            std::fs::write(self.path("plan.json"), plan.to_string())?;
+            c.args(["--plan", &self.path("plan.json").to_string_lossy()]);
+        }
+        let child = c
+            .args(extra)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(self.path("driver.stderr"))?)
+            .spawn()?;
+        Ok(Driver { child, d: self.d() })
+    }
+
+    /// The driver's whole run in `mode`: its exit code.
+    fn run(&self, mode: &str, plan: Option<&Value>, extra: &[&str]) -> R<i32> {
+        let mut driver = self.start(mode, plan, extra)?;
+        driver.serve()?;
+        driver.exit()
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.path("driver.stderr")).unwrap_or_default()
+    }
+}
+
+/// The driver, this test's own child.
+struct Driver {
+    child: Child,
+    d: PathBuf,
+}
+
+impl Drop for Driver {
+    /// A test that failed midway leaves no driver behind (its proxy ends with it, its TUI with the terminal).
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Driver {
+    /// Wait until `name` exists in D, or the driver ended: whether it exists.
+    fn wait_file(&mut self, name: &str) -> R<bool> {
+        let end = mono_ns() + 60_000 * MS;
+        loop {
+            if self.d.join(name).exists() {
+                return Ok(true);
+            }
+            if self.child.try_wait()?.is_some() {
+                return Ok(self.d.join(name).exists());
+            }
+            assert!(mono_ns() < end, "{name} did not appear within 60 s");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    /// The orchestrator's part: the release once the driver is ready, the registration once its TUI is published.
+    fn serve(&mut self) -> R {
+        if !self.wait_file("ready.json")? {
+            return Ok(());
+        }
+        std::fs::write(self.d.join("release"), "{}")?;
+        if !self.wait_file("tui.json")? {
+            return Ok(());
+        }
+        let tui: Value = serde_json::from_slice(&std::fs::read(self.d.join("tui.json"))?)?;
+        let tmp = self.d.join("registered.tmp");
+        std::fs::write(
+            &tmp,
+            json!({"unit": tui["unit"], "pid": tui["pid"], "start_time": tui["start_time"]})
+                .to_string(),
+        )?;
+        std::fs::rename(tmp, self.d.join("tui-registered.json"))?;
+        Ok(())
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) -> R {
+        rustix::process::kill_process(rustix::process::Pid::from_child(&self.child), signal)?;
+        Ok(())
+    }
+
+    /// The driver's exit within 120 s: its code (128 + the signal when one ended it).
+    fn exit(mut self) -> R<i32> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let end = mono_ns() + 120_000 * MS;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+            }
+            assert!(mono_ns() < end, "the driver did not end within 120 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn key(name: &str) -> Value {
+    json!({ "key": name })
+}
+
+fn typed(text: &str) -> Value {
+    json!({"key": "char", "text": text})
+}
+
+/// A plan that writes every section line kind of a complete run: characters, Ctrl+J, Backspace, a resize, a held
+/// input (the hold files).
+fn plan() -> Value {
+    json!([
+        {"size": "80x24", "steps": [typed("a"), {"key": "char", "text": "b", "hold_ms": 20}, key("ctrl_j"),
+                                    key("backspace"), key("backspace"), key("backspace")]},
+        {"size": "180x40", "steps": [typed("c"), key("enter")]},
+    ])
+}
+
+/// The orchestrator's hold service for [`plan`]'s one hold (nothing is suspended: the files only).
+fn serve_hold(driver: &mut Driver) -> R {
+    let k = "80x24-2";
+    if driver.wait_file(&format!("hold-{k}.json"))? {
+        std::fs::write(driver.d.join(format!("hold-{k}.on")), "{}")?;
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            driver.d.join(format!("hold-{k}.off")),
+            json!({"released_mono_ns": mono_ns()}).to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// A complete run of [`plan`] in `echo`: exit 0.
+fn complete() -> R<Setup> {
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&plan()), &[])?;
+    driver.serve()?;
+    serve_hold(&mut driver)?;
+    let code = driver.exit()?;
+    assert_eq!(code, 0, "the driver's exit: {}", s.stderr());
+    Ok(s)
+}
+
+/// A run that fails: a key the TUI ignores (`timeout`, its settle, a failed check, `stop`): exit 1.
+fn failed() -> R<Setup> {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a")]}]);
+    let code = s.run("deaf", Some(&plan), &["--bound-ms", "200"])?;
+    assert_eq!(code, 1, "the driver's exit: {}", s.stderr());
+    Ok(s)
+}
+
+/// `m4_measure replay --dir D --seed 4242`: (its exit code, the replay.json it wrote now).
+fn replay(dir: &Path) -> R<(i32, Value)> {
+    let path = dir.join("replay.json");
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    let out = Command::new(example()?)
+        .args(["replay", "--dir", &dir.to_string_lossy(), "--seed", "4242"])
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        path.exists(),
+        "replay wrote no replay.json (exit {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((
+        out.status.code().unwrap_or(-1),
+        serde_json::from_slice(&std::fs::read(path)?)?,
+    ))
+}
+
+/// The driver's part of replay.json, or the failure naming why there is none.
+fn driver_part(rep: &Value) -> R<&Value> {
+    if rep["driver"].is_object() {
+        Ok(&rep["driver"])
+    } else {
+        Err("replay.json has no driver part: the replay does not re-run the driver".into())
+    }
+}
+
+/// A python expression over the write-out in `dir` (`d`), the measurement's modules imported: its JSON value.
+fn python(expr: &str, dir: &Path) -> R<Value> {
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import json, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')\n\
+             import tui_path\nd = Path(sys.argv[2])\n{expr}"
+        ))
+        .arg(repository())
+        .arg(dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// The consumer's `tui_path.read_driver` over the write-out in `dir`: its problems (empty: it reads the journal).
+fn read_driver(dir: &Path) -> R<Vec<String>> {
+    Ok(serde_json::from_value(python(
+        "print(json.dumps(tui_path.read_driver(d)[1]))",
+        dir,
+    )?)?)
+}
+
+/// The driver's primitive invariants (A1.2, B5a, C3) over the write-out in `dir`.
+fn primitive(dir: &Path) -> R<Vec<String>> {
+    Ok(serde_json::from_value(python(
+        "import driver_checks\nprint(json.dumps(driver_checks.primitive_problems(d)))",
+        dir,
+    )?)?)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> R {
+    std::fs::create_dir_all(to)?;
+    for name in FILES.iter().chain(&PROXY_FILES) {
+        std::fs::copy(from.join(name), to.join(name))
+            .map_err(|e| format!("the driver's run left no {name}: {}", e.kind()))?;
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The sealed inputs of the replay (everything but the live journal): name -> sha256.
+fn sealed(dir: &Path) -> R<Vec<(String, String)>> {
+    FILES
+        .iter()
+        .chain(&PROXY_FILES)
+        .filter(|n| **n != "driver.jsonl" && dir.join(n).exists())
+        .map(|n| Ok(((*n).to_owned(), sha256_hex(&std::fs::read(dir.join(n))?))))
+        .collect()
+}
+
+/// The live journal's lines, raw (split on `\n`, the final newline dropped).
+fn raw_lines(log: &Path) -> R<Vec<Vec<u8>>> {
+    let raw = std::fs::read(log)?;
+    let body = raw
+        .strip_suffix(b"\n")
+        .ok_or("the journal does not end with a newline")?;
+    Ok(body.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect())
+}
+
+fn write_raw(log: &Path, lines: &[Vec<u8>]) -> R {
+    let mut text = Vec::new();
+    for l in lines {
+        text.extend_from_slice(l);
+        text.push(b'\n');
+    }
+    std::fs::write(log, text)?;
+    Ok(())
+}
+
+fn parsed(lines: &[Vec<u8>]) -> R<Vec<Value>> {
+    Ok(lines
+        .iter()
+        .map(|l| serde_json::from_slice(l))
+        .collect::<Result<_, _>>()?)
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().unwrap_or_else(|| panic!("not an integer: {v}"))
+}
+
+/// The journal line of `kind` (the first): its index.
+fn index_of(lines: &[Value], kind: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} line"))
+}
+
+/// The driver's published lines that are not the capture's own line of their seq (`originals`, parsed): C5.3 says
+/// there are none, whatever the verdict.
+fn foreign_published(rep: &Value, originals: &[Value]) -> Vec<Value> {
+    rep["driver"]["journal"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| {
+                    let seq = p["seq"].as_u64().and_then(|s| usize::try_from(s).ok());
+                    seq.and_then(|s| originals.get(s)) != Some(*p)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One journal edit's outcome: None when it is refused and nothing edited is published, else why not. A replay without
+/// a driver part refuses nothing: the consumer then reads the edited live journal.
+fn refused(dir: &Path, originals: &[Value]) -> R<(Option<String>, Value)> {
+    let (code, rep) = replay(dir)?;
+    let foreign = foreign_published(&rep, originals);
+    let why = if !rep["driver"].is_object() {
+        Some(format!(
+            "the replay (exit {code}) does not cover the driver's journal: the edited line is the consumer's"
+        ))
+    } else if rep["driver"]["verdict"]["valid"] != false || code == 0 {
+        Some(format!(
+            "the replay is valid (exit {code}): {}",
+            rep["driver"]["verdict"]
+        ))
+    } else if !foreign.is_empty() {
+        Some(format!(
+            "the replay publishes the edited value: {}",
+            json!(foreign)
+        ))
+    } else {
+        None
+    };
+    Ok((why, rep))
+}
+
+/// No file under `dir` holds the token's bytes, raw, as a JSON string's characters or percent-encoded.
+fn assert_no_token(dir: &Path) -> R {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path)?;
+            assert!(
+                !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                "{} holds the token",
+                path.display()
+            );
+            let printed: Vec<u8> = ground(&bytes);
+            assert!(
+                !printed.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                "{} holds the token between escape sequences",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `bytes` without its CSI sequences (raw ESC `[` ... final byte, or the same escaped in a JSON string).
+fn ground(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let skip = if rest.starts_with(b"\x1b[") {
+            2
+        } else if rest.starts_with(b"\\u001b[") {
+            7
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        };
+        i += skip;
+        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+            i += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The flood mode's frame count (the largest scenario).
+const FLOOD: usize = 4000;
+
+// ---- a capture replays ---------------------------------------------------------------------------------------------
+
+/// A1.1 (b), A1.2, A1.4: a complete run: the write-out's files are there, the replay re-runs the driver's section over
+/// its calls, its journal is the live one line for line, the primitive invariants hold, the metamorphic check covers
+/// the stream with its resize, and the consumer reads the replay's journal.
+#[test]
+fn t10s2b_r6b_a_driver_capture_replays_to_its_live_journal() -> R {
+    for mode in ["echo", "split"] {
+        let s = Setup::new(TOKEN)?;
+        let mut driver = s.start(mode, Some(&plan()), &[])?;
+        driver.serve()?;
+        serve_hold(&mut driver)?;
+        assert_eq!(driver.exit()?, 0, "{mode}: {}", s.stderr());
+        let d = s.d();
+        for name in FILES {
+            assert!(d.join(name).exists(), "{mode}: the driver wrote no {name}");
+        }
+        let (code, rep) = replay(&d)?;
+        let part = driver_part(&rep)?;
+        assert_eq!(
+            part["verdict"]["valid"], true,
+            "{mode}: {}",
+            part["verdict"]
+        );
+        assert_eq!(code, 0, "{mode}: {}", rep["verdict"]);
+        let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+        assert_eq!(part["journal"], json!(live), "{mode}");
+        for kind in [
+            "release",
+            "attach",
+            "child",
+            "out",
+            "frame",
+            "outcome",
+            "settle",
+            "check",
+            "tui",
+            "registered",
+            "input",
+            "hangup",
+            "tui_exit",
+            "proxy_exit",
+            "exit",
+        ] {
+            index_of(&live, kind);
+        }
+        assert_eq!(primitive(&d)?, Vec::<String>::new(), "{mode}");
+        let m = &part["metamorphic"];
+        assert_eq!(m["differences"], json!([]), "{mode}: {m}");
+        assert_eq!(
+            m["resizes"].as_array().map(Vec::len),
+            Some(1),
+            "{mode}: {m}"
+        );
+        assert!(int(&m["frames"]) >= 10, "{mode}: {m}");
+        assert!(int(&m["consumed"]) > 0, "{mode}: {m}");
+        assert_eq!(read_driver(&d)?, Vec::<String>::new(), "{mode}");
+    }
+    Ok(())
+}
+
+/// B9 (R-1004): without `--plan` the generated plan is written as the plan file before the release, and the replay
+/// reads its keys from it: the capture replays, and a plan file changed afterwards is refused.
+#[test]
+fn t10s2b_r6b_a_default_plan_is_the_plan_file_and_bound_by_its_digest() -> R {
+    let s = Setup::new(TOKEN)?;
+    let code = s.run("echo", None, &["--sizes", "80x24", "--inputs", "8"])?;
+    assert_eq!(code, 0, "{}", s.stderr());
+    let d = s.d();
+    let path = d.join("driver-plan.json");
+    assert!(path.exists(), "the driver wrote no plan file");
+    let (code, rep) = replay(&d)?;
+    assert_eq!(
+        driver_part(&rep)?["verdict"]["valid"],
+        true,
+        "{}",
+        rep["driver"]["verdict"]
+    );
+    assert_eq!(code, 0);
+    let text = std::fs::read_to_string(&path)?;
+    let edited = text.replacen("\"m\"", "\"n\"", 1);
+    assert_ne!(text, edited, "no `m` step in the generated plan: {text}");
+    std::fs::write(&path, edited)?;
+    let (code, rep) = replay(&d)?;
+    let verdict = &driver_part(&rep)?["verdict"];
+    assert_eq!((code, &verdict["valid"]), (1, &json!(false)), "{verdict}");
+    assert!(verdict.to_string().contains("plan_digest"), "{verdict}");
+    Ok(())
+}
+
+/// B1: an input's visible time is the stamp of the first `frame` line that satisfies its predicate. One chunk holds two
+/// frames, the old line's and then the new line's: the replay's journal equals the live one, the outcome names the
+/// second frame line of that chunk, and the derived sample's visible time is that frame's stamp, its read time the
+/// chunk's.
+#[test]
+fn t10s2b_r6b_a_hit_on_the_second_frame_of_one_chunk_takes_that_frames_stamp() -> R {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let code = s.run("two", Some(&plan), &[])?;
+    assert_eq!(code, 0, "{}", s.stderr());
+    let d = s.d();
+    let (_, rep) = replay(&d)?;
+    let part = driver_part(&rep)?;
+    assert_eq!(part["verdict"]["valid"], true, "{}", part["verdict"]);
+    let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+    assert_eq!(part["journal"], json!(live));
+    let input = &live[index_of(&live, "input")];
+    let of = |v: &Value| &live[usize::try_from(int(&v["of"])).unwrap()];
+    let outcome = live
+        .iter()
+        .find(|l| l["kind"] == "outcome" && of(l)["of"] == input["seq"])
+        .ok_or("no outcome of the input")?;
+    let hit = of(outcome);
+    let at = usize::try_from(int(&hit["seq"]))?;
+    let (first, out) = (&live[at - 1], &live[at - 2]);
+    assert_eq!(
+        (&first["kind"], &first["editor"]),
+        (&json!("frame"), &json!(">")),
+        "{first}"
+    );
+    assert_eq!(
+        (&hit["editor"], &out["kind"]),
+        (&json!("> a"), &json!("out")),
+        "{hit} {out}"
+    );
+    let samples = python(
+        "m = tui_path.read_run(d)\nprint(json.dumps([list(m.invalid), tui_path.input_samples(m)['samples']]))",
+        &d,
+    )?;
+    assert_eq!(samples[0], json!([]), "{samples}");
+    let sample = &samples[1][0];
+    assert_eq!(sample["visible_mono_ns"], hit["mono_ns"], "{sample}");
+    assert_eq!(sample["read_mono_ns"], out["read_ns"], "{sample}");
+    assert!(int(&hit["mono_ns"]) > int(&first["mono_ns"]));
+    Ok(())
+}
+
+// ---- C5: every published line equals a sealed source ---------------------------------------------------------------
+
+/// C5.1, C5.2: only driver.jsonl edited: one field of each lifecycle line outside the replayed section (begin, plan,
+/// proxy, tui_exit, proxy_exit) and the exit line: each refused as `unrecorded_line`, never published, the consumer
+/// refusing, the sealed files unchanged.
+#[test]
+fn t10s2b_r6b_lifecycle_and_exit_edits_are_unrecorded() -> R {
+    let s = complete()?;
+    let d = s.d();
+    let lines = raw_lines(&d.join("driver.jsonl"))?;
+    let originals = parsed(&lines)?;
+    type Edit = fn(&mut Value);
+    let rows: [(&str, &str, Edit); 7] = [
+        ("begin_pid", "begin", |l| {
+            l["pid"] = json!(int(&l["pid"]) - 1)
+        }),
+        ("plan_bound", "plan", |l| {
+            l["bound_ns"] = json!(int(&l["bound_ns"]) + 1)
+        }),
+        ("proxy_start", "proxy", |l| {
+            l["start_time"] = json!(int(&l["start_time"]) + 1)
+        }),
+        ("tui_killed", "tui_exit", |l| l["killed"] = json!(true)),
+        ("proxy_exit_code", "proxy_exit", |l| l["exit"] = json!(7)),
+        ("exit_status_7", "exit", |l| l["status"] = json!(7)),
+        ("exit_status_1", "exit", |l| l["status"] = json!(1)),
+    ];
+    let (mut table, mut failed) = (Vec::new(), Vec::new());
+    for (name, kind, edit) in rows {
+        let dir = s.path(name);
+        std::fs::create_dir_all(&dir)?;
+        for f in FILES.iter().chain(&PROXY_FILES) {
+            if d.join(f).exists() {
+                std::fs::copy(d.join(f), dir.join(f))?;
+            }
+        }
+        let seal = sealed(&dir)?;
+        let at = index_of(&originals, kind);
+        let mut v = originals[at].clone();
+        edit(&mut v);
+        assert_ne!(v, originals[at], "{name}: no edit");
+        let mut raw = lines.clone();
+        raw[at] = v.to_string().into_bytes();
+        write_raw(&dir.join("driver.jsonl"), &raw)?;
+        let (why, rep) = refused(&dir, &originals)?;
+        let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
+        let why = why.or_else(|| {
+            (!problems.contains("unrecorded_line"))
+                .then(|| format!("refused, but not as unrecorded_line: {problems}"))
+        });
+        let why = match why {
+            Some(why) => Some(why),
+            None if read_driver(&dir)?.is_empty() => {
+                Some("the consumer reads the edited journal".to_owned())
+            }
+            None => None,
+        };
+        assert_eq!(sealed(&dir)?, seal, "{name}: a sealed file changed");
+        table.push(json!({"row": name, "refused": why.is_none(),
+                          "journal_problems": rep["driver"]["verdict"]["journal_problems"]}));
+        if let Some(why) = why {
+            failed.push(format!("{name}: {why}"));
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&table)?);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+/// C5.2: the exit status is computed once: the call records' end record holds the exit line's exact bytes, the
+/// journal's last line is that line, the published exit line is it and the real process exit code is its status, for a
+/// complete run (0), a failed one (1) and a signalled one (143).
+#[test]
+fn t10s2b_r6b_the_real_exit_code_is_the_sealed_status() -> R {
+    let signalled = || -> R<(Setup, i32)> {
+        let s = Setup::new(TOKEN)?;
+        let plan =
+            json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
+        let mut driver = s.start("echo", Some(&plan), &[])?;
+        driver.serve()?;
+        assert!(driver.wait_file("hold-80x24-1.json")?, "{}", s.stderr());
+        driver.signal(rustix::process::Signal::TERM)?;
+        let code = driver.exit()?;
+        Ok((s, code))
+    };
+    let (sig, code) = signalled()?;
+    assert_eq!(code, 143, "{}", sig.stderr());
+    let mut wrong = Vec::new();
+    for (name, s, code) in [
+        ("complete", complete()?, 0),
+        ("failed", failed()?, 1),
+        ("signal", sig, 143),
+    ] {
+        let d = s.d();
+        let lines = raw_lines(&d.join("driver.jsonl"))?;
+        let last = lines.last().ok_or("an empty journal")?;
+        let Ok(calls) = std::fs::read_to_string(d.join("driver-calls.jsonl")) else {
+            wrong.push(format!(
+                "{name}: no call records: the exit status is sealed nowhere"
+            ));
+            continue;
+        };
+        let end: Value = serde_json::from_str(calls.lines().last().ok_or("no call records")?)?;
+        if end["exit"].as_str().map(str::as_bytes) != Some(last.as_slice()) {
+            wrong.push(format!(
+                "{name}: the end record's exit line is not the journal's last line"
+            ));
+            continue;
+        }
+        let (rc, rep) = replay(&d)?;
+        let journal = rep["driver"]["journal"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let published = journal.last().cloned().unwrap_or(Value::Null);
+        if rc != 0 || published["kind"] != "exit" || published["status"] != json!(code) {
+            wrong.push(format!(
+                "{name}: exit code {code}, published {published} (replay exit {rc}: {})",
+                rep["driver"]["verdict"]
+            ));
+        }
+        let why = journal
+            .iter()
+            .find(|l| l["kind"] == "stop")
+            .map(|l| l["why"].clone());
+        match (name, why) {
+            ("complete", None) => {}
+            ("signal", Some(w)) if w == "signal" => {}
+            ("failed", Some(w))
+                if w.as_str()
+                    .is_some_and(|w| w.starts_with("observation_invalid")) => {}
+            (_, why) => wrong.push(format!("{name}: stop {why:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// C2.3, C5.1: a driver that never got its release (SIGTERM while it waits) has no replayed section: its `stop` and
+/// `hangup` are lifecycle lines of the closed list, each sealed by its record's bytes; its journal is published whole,
+/// and an edit of either line is `unrecorded_line`.
+#[test]
+fn t10s2b_r6b_a_run_stopped_before_its_release_has_only_sealed_lifecycle_lines() -> R {
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&plan()), &[])?;
+    assert!(driver.wait_file("ready.json")?, "{}", s.stderr());
+    driver.signal(rustix::process::Signal::TERM)?;
+    assert_eq!(driver.exit()?, 143, "{}", s.stderr());
+    let d = s.d();
+    let lines = raw_lines(&d.join("driver.jsonl"))?;
+    let originals = parsed(&lines)?;
+    let kinds: Vec<&str> = originals
+        .iter()
+        .filter_map(|l| l["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "begin",
+            "plan",
+            "proxy",
+            "stop",
+            "hangup",
+            "proxy_exit",
+            "exit"
+        ]
+    );
+    let (code, rep) = replay(&d)?;
+    let part = driver_part(&rep)?;
+    assert_eq!(
+        (code, &part["verdict"]["valid"]),
+        (0, &json!(true)),
+        "{}",
+        part["verdict"]
+    );
+    assert_eq!(part["journal"], json!(originals));
+    assert_eq!(primitive(&d)?, Vec::<String>::new());
+    for (kind, field, to) in [
+        ("stop", "why", json!("sign\u{0}al")),
+        ("hangup", "master_closed", json!(false)),
+    ] {
+        let dir = s.path(kind);
+        copy_dir(&d, &dir)?;
+        let at = index_of(&originals, kind);
+        let mut v = originals[at].clone();
+        assert_ne!(v[field], to);
+        v[field] = to;
+        let mut raw = lines.clone();
+        raw[at] = v.to_string().into_bytes();
+        write_raw(&dir.join("driver.jsonl"), &raw)?;
+        let (why, rep) = refused(&dir, &originals)?;
+        assert_eq!(why, None, "{kind}");
+        let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
+        assert!(problems.contains("unrecorded_line"), "{kind}: {problems}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Key(String),
+    At(usize),
+}
+
+/// Every leaf of `v` (a scalar, or an empty array or object) with its path.
+fn leaves(v: &Value, path: &mut Vec<Step>, out: &mut Vec<(Vec<Step>, Value)>) {
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            for (k, x) in m {
+                path.push(Step::Key(k.clone()));
+                leaves(x, path, out);
+                path.pop();
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            for (i, x) in a.iter().enumerate() {
+                path.push(Step::At(i));
+                leaves(x, path, out);
+                path.pop();
+            }
+        }
+        _ => out.push((path.clone(), v.clone())),
+    }
+}
+
+fn path_name(path: &[Step]) -> String {
+    path.iter()
+        .map(|s| match s {
+            Step::Key(k) => k.clone(),
+            Step::At(i) => i.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn set(v: &mut Value, path: &[Step], to: Value) {
+    let mut at = v;
+    for s in path {
+        at = match s {
+            Step::Key(k) => &mut at[k.as_str()],
+            Step::At(i) => &mut at[*i],
+        };
+    }
+    *at = to;
+}
+
+/// A one-byte edit of `s`: its last byte to another ASCII byte (an empty string gets one byte).
+fn one_byte(s: &str) -> String {
+    let mut b = s.as_bytes().to_vec();
+    match b.last().copied() {
+        None => "x".to_owned(),
+        Some(c) if c.is_ascii() => {
+            let last = b.len() - 1;
+            b[last] = match c {
+                b'z' => b'a',
+                b'Z' => b'A',
+                b'9' => b'0',
+                c if c.is_ascii_alphanumeric() => c + 1,
+                _ => b'x',
+            };
+            String::from_utf8(b).unwrap()
+        }
+        Some(_) => {
+            let mut t = s.to_owned();
+            t.pop();
+            t.push('x');
+            t
+        }
+    }
+}
+
+/// C5.5's edits of one leaf: (label, the new value).
+fn edits(v: &Value) -> Vec<(&'static str, Value)> {
+    match v {
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => vec![("+1", json!(i + 1)), ("-1", json!(i - 1))],
+            (None, Some(u), _) => vec![("+1", json!(u.wrapping_add(1))), ("-1", json!(u - 1))],
+            (_, _, Some(f)) => vec![("+1", json!(f + 1.0)), ("-1", json!(f - 1.0))],
+            _ => unreachable!("a JSON number"),
+        },
+        Value::Bool(b) => vec![("flipped", json!(!b))],
+        Value::String(s) => vec![("one byte", json!(one_byte(s)))],
+        Value::Null => vec![("null to 0", json!(0))],
+        Value::Array(_) => vec![("[] to [0]", json!([0]))],
+        Value::Object(_) => vec![("{} to {x: 0}", json!({"x": 0}))],
+    }
+}
+
+/// C5.5 (the class, not the instance): for EVERY line of driver.jsonl of two real runs (a complete one, a failed one:
+/// together every line kind the driver writes) and EVERY JSON field in it, the journal with that one edit (only
+/// driver.jsonl; every sealed file byte-identical) is refused (not valid, exit non-zero) and publishes nothing edited.
+/// An edit the replay accepts fails the test unless [`FREE`] names its (kind, field) with a reason; FREE is empty. The
+/// counts go to stdout.
+#[test]
+fn t10s2b_r6b_every_field_of_every_driver_line_is_sealed() -> R {
+    let (mut total, mut fields, mut runs) = (0usize, 0usize, 0usize);
+    let mut accepted = Vec::new();
+    let mut kinds = std::collections::BTreeSet::new();
+    for s in [complete()?, failed()?] {
+        let d = s.d();
+        let lines = raw_lines(&d.join("driver.jsonl"))?;
+        let originals = parsed(&lines)?;
+        total += originals.len();
+        for (i, (raw, v)) in lines.iter().zip(&originals).enumerate() {
+            assert_eq!(
+                v.to_string().as_bytes(),
+                raw.as_slice(),
+                "line {i}: its JSON does not re-serialize to its own bytes"
+            );
+            kinds.insert(v["kind"].as_str().unwrap_or("?").to_owned());
+        }
+        let scratch = s.path("sweep");
+        std::fs::create_dir_all(&scratch)?;
+        for f in FILES.iter().chain(&PROXY_FILES) {
+            if d.join(f).exists() {
+                std::fs::copy(d.join(f), scratch.join(f))?;
+            }
+        }
+        let seal = sealed(&scratch)?;
+        for (i, v) in originals.iter().enumerate() {
+            let kind = v["kind"].as_str().unwrap_or("?").to_owned();
+            let mut found = Vec::new();
+            leaves(v, &mut Vec::new(), &mut found);
+            for (path, leaf) in found {
+                fields += 1;
+                let name = path_name(&path);
+                for (label, to) in edits(&leaf) {
+                    runs += 1;
+                    let mut e = v.clone();
+                    set(&mut e, &path, to);
+                    assert_ne!(&e, v, "line {i} {kind}.{name} {label}: no edit");
+                    let mut raw = lines.clone();
+                    raw[i] = e.to_string().into_bytes();
+                    write_raw(&scratch.join("driver.jsonl"), &raw)?;
+                    let (why, _) = refused(&scratch, &originals)?;
+                    if let Some(why) = why
+                        && !FREE.iter().any(|(k, p, _)| *k == kind && *p == name)
+                    {
+                        accepted.push(format!(
+                            "line {i} {kind}.{name} {label}: {}",
+                            why.chars().take(160).collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(sealed(&scratch)?, seal, "a sealed file changed");
+    }
+    println!(
+        "sweep: {total} lines, {fields} fields, {runs} edits, {} accepted (FREE has {} entries)",
+        accepted.len(),
+        FREE.len()
+    );
+    assert!(
+        accepted.is_empty(),
+        "{} of {runs} single-field edits of driver.jsonl were not refused:\n{}",
+        accepted.len(),
+        accepted
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for kind in [
+        "begin",
+        "plan",
+        "proxy",
+        "release",
+        "phase",
+        "attach",
+        "child",
+        "out",
+        "frame",
+        "outcome",
+        "timeout",
+        "settle",
+        "check",
+        "tui",
+        "registered",
+        "input",
+        "hangup",
+        "tui_exit",
+        "proxy_exit",
+        "stop",
+        "exit",
+    ] {
+        assert!(kinds.contains(kind), "no {kind} line was swept: {kinds:?}");
+    }
+    Ok(())
+}
+
+// ---- C2: the raw journal -------------------------------------------------------------------------------------------
+
+/// Amendment 3 C2 for the driver's journal: raw lines split on `\n` only, every line ending with exactly `\n`; the seq
+/// values 0..n-1 in physical order; a line outside the section only of the closed lifecycle kinds at its record; a
+/// section line byte-equal to the replay's. Each edit (only driver.jsonl) refused by its named check.
+#[test]
+fn t10s2b_r6b_the_raw_journal_is_compared_by_framing_order_and_kind() -> R {
+    let s = complete()?;
+    let d = s.d();
+    let lines = raw_lines(&d.join("driver.jsonl"))?;
+    let originals = parsed(&lines)?;
+    let dir = s.path("c2");
+    copy_dir(&d, &dir)?;
+    type Edit = Box<dyn Fn() -> Vec<u8>>;
+    let join = |lines: &[Vec<u8>]| -> Vec<u8> {
+        lines
+            .iter()
+            .flat_map(|l| [l.as_slice(), b"\n"].concat())
+            .collect()
+    };
+    let with = |f: &dyn Fn(&mut Vec<Vec<u8>>)| -> Edit {
+        let mut l = lines.clone();
+        f(&mut l);
+        let text = join(&l);
+        Box::new(move || text.clone())
+    };
+    let (out, tui_exit, n) = (
+        index_of(&originals, "out"),
+        index_of(&originals, "tui_exit"),
+        lines.len(),
+    );
+    let renumbered = |l: &mut Vec<Vec<u8>>| {
+        for (i, line) in l.iter_mut().enumerate() {
+            let mut v: Value = serde_json::from_slice(line).unwrap();
+            v["seq"] = json!(i);
+            *line = v.to_string().into_bytes();
+        }
+    };
+    let whole = join(&lines);
+    let rows: Vec<(&str, Edit, &str)> = vec![
+        (
+            "no final newline",
+            {
+                let t = whole[..whole.len() - 1].to_vec();
+                Box::new(move || t.clone())
+            },
+            "journal_framing",
+        ),
+        (
+            "a CR before a newline",
+            with(&|l| l[out].push(b'\r')),
+            "journal_framing",
+        ),
+        (
+            "an empty line",
+            with(&|l| l.insert(out, Vec::new())),
+            "journal_framing",
+        ),
+        (
+            "two lines swapped",
+            with(&|l| l.swap(out, out + 1)),
+            "journal_seq",
+        ),
+        (
+            "a line twice",
+            with(&|l| {
+                let x = l[out].clone();
+                l.insert(out, x);
+            }),
+            "journal_seq",
+        ),
+        (
+            "a section line dropped, renumbered",
+            with(&|l| {
+                l.remove(out);
+                renumbered(l);
+            }),
+            "line_differs",
+        ),
+        (
+            "a section line added, renumbered",
+            with(&|l| {
+                let x = l[out].clone();
+                l.insert(out, x);
+                renumbered(l);
+            }),
+            "line_differs",
+        ),
+        (
+            "the journal cut after the hangup",
+            with(&|l| l.truncate(tui_exit)),
+            "missing_line",
+        ),
+        (
+            "a lifecycle line of another kind",
+            with(&|l| {
+                let mut v: Value = serde_json::from_slice(&l[tui_exit]).unwrap();
+                v["kind"] = json!("note");
+                l[tui_exit] = v.to_string().into_bytes();
+            }),
+            "foreign_line",
+        ),
+        (
+            "a line after the exit line",
+            with(&|l| {
+                l.push(
+                    json!({"seq": n, "mono_ns": 1, "kind": "check", "ok": true})
+                        .to_string()
+                        .into_bytes(),
+                );
+            }),
+            "foreign_line",
+        ),
+        (
+            "a space in a section line",
+            with(&|l| l[out].push(b' ')),
+            "line_differs",
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (name, edit, want) in &rows {
+        std::fs::write(dir.join("driver.jsonl"), edit())?;
+        let (why, rep) = refused(&dir, &originals)?;
+        let problems = rep["driver"]["verdict"]["journal_problems"].to_string();
+        println!("{name}: {}", problems.chars().take(200).collect::<String>());
+        if let Some(why) = why {
+            failed.push(format!("{name}: {why}"));
+        } else if !problems.contains(want) {
+            failed.push(format!("{name}: refused, but not as {want}: {problems}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+// ---- A1.9, A1.10: mutations of the captured layer ------------------------------------------------------------------
+
+fn records(dir: &Path) -> R<Vec<Value>> {
+    Ok(std::fs::read_to_string(dir.join("driver-calls.jsonl"))
+        .map_err(|e| format!("the driver sealed no call records: {}", e.kind()))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
+fn write_records(dir: &Path, recs: &[Value]) -> R {
+    let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(dir.join("driver-calls.jsonl"), text)?;
+    Ok(())
+}
+
+/// The global seq renumbered (and the end record's count), so the replay decides rather than the contiguity check.
+fn renumber(recs: &mut [Value]) {
+    let n = recs.len() - 1;
+    for (g, r) in recs.iter_mut().enumerate() {
+        if g < n {
+            r["g"] = json!(g);
+        } else {
+            r["records"] = json!(n);
+        }
+    }
+}
+
+/// The end record resealed to the mutated PTY capture (its length, digest and place).
+fn reseal_pty(dir: &Path) -> R {
+    let mut recs = records(dir)?;
+    let bytes = std::fs::read(dir.join("driver-pty.bin"))?;
+    let end = recs.last_mut().ok_or("no records")?;
+    end["pty"] = json!({"len": bytes.len(), "sha256": sha256_hex(&bytes)});
+    write_records(dir, &recs)
+}
+
+/// The plan's digest and length resealed in the start and plan records.
+fn reseal_plan(dir: &Path) -> R {
+    let mut recs = records(dir)?;
+    let bytes = std::fs::read(dir.join("driver-plan.json"))?;
+    for r in &mut recs {
+        if r["k"] == "start" || r["k"] == "plan" {
+            r["plan_len"] = json!(bytes.len());
+            r["plan_sha256"] = json!(sha256_hex(&bytes));
+        }
+    }
+    write_records(dir, &recs)
+}
+
+/// Every output of the driver's replay: the published journal, the verdict, the metamorphic result.
+fn outputs(rep: &Value) -> String {
+    let d = &rep["driver"];
+    json!([d["journal"], d["verdict"], d["metamorphic"]]).to_string()
+}
+
+/// A1.9 (R-957), A1.10 for the driver's layer: each mutation class of the call records, the PTY capture and the plan
+/// file of a real run is refused by a named primitive invariant (`a12`), a replay divergence (`replay`), the journal
+/// comparison (`journal`), the metamorphic check or a starting-state problem (`problems`), or is output-equivalent
+/// with every replay output byte-identical to the unmutated one. The table goes to stdout.
+#[test]
+fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -> R {
+    let s = complete()?;
+    let cap = s.d();
+    let base_recs = records(&cap)?;
+    let prim = primitive(&cap)?;
+    let (code, base) = replay(&cap)?;
+    assert!(
+        prim.is_empty() && code == 0,
+        "{prim:?} {}",
+        base["driver"]["verdict"]
+    );
+    let base_out = outputs(&base);
+    let pty = std::fs::read(cap.join("driver-pty.bin"))?;
+    let find = |pred: &dyn Fn(&Value) -> bool| -> usize {
+        base_recs
+            .iter()
+            .position(pred)
+            .unwrap_or_else(|| panic!("no such record"))
+    };
+    let is = |r: &Value, c: u64, k: &str| r["c"] == c && r["k"] == k;
+    let a_read = find(&|r| is(r, 1, "read") && r["r"] == "n" && int(&r["n"]) > 1);
+    let a_poll = find(&|r| is(r, 1, "poll") && r["r"] == 1);
+    let a_stop = find(&|r| is(r, 1, "stop") && r["r"] == false);
+    let reader_clock = find(&|r| is(r, 1, "clock"));
+    let a_send = find(&|r| is(r, 1, "send") && r["i"] == 1);
+    let a_recv = find(&|r| is(r, 0, "recv") && r["r"] == "chunk");
+    let a_timeout = find(&|r| is(r, 0, "recv") && r["r"] == "timeout");
+    let an_empty = find(&|r| is(r, 0, "try_recv") && r["r"] == "empty");
+    let main_clock = find(&|r| is(r, 0, "clock"));
+    let a_term = find(&|r| is(r, 0, "term"));
+    let a_write = find(&|r| is(r, 0, "write"));
+    let a_line = find(&|r| is(r, 0, "line") && r["jk"] == "input");
+    let winsize = find(&|r| is(r, 0, "winsize"));
+    let start = find(&|r| is(r, 0, "start"));
+    let spawn = find(&|r| is(r, 0, "spawn"));
+    let identity = find(&|r| is(r, 0, "tui"));
+    let registration = find(&|r| is(r, 0, "wait_file") && r["file"] == "tui-registered.json");
+    let store = find(&|r| is(r, 0, "stop_store"));
+    let join = find(&|r| is(r, 0, "join"));
+    let lifecycle = find(&|r| r["c"].is_null() && r["jk"] == "tui_exit");
+    let editor = pty
+        .windows(4)
+        .position(|w| w == b"> ab")
+        .ok_or("no `> ab` in the PTY capture")?;
+    let colour = pty
+        .windows(5)
+        .position(|w| w == b"\x1b[44m")
+        .ok_or("no colour in the PTY capture")?;
+    type Mutate = Box<dyn Fn(&Path) -> R>;
+    type Reshape = Box<dyn Fn(&mut Vec<Value>)>;
+    let edit = |i: usize, f: fn(&mut Value)| -> Mutate {
+        Box::new(move |dir: &Path| {
+            let mut recs = records(dir)?;
+            let was = recs[i].clone();
+            f(&mut recs[i]);
+            assert_ne!(recs[i], was, "no edit");
+            write_records(dir, &recs)
+        })
+    };
+    let shape = |f: Reshape, number: bool| -> Mutate {
+        Box::new(move |dir: &Path| {
+            let mut recs = records(dir)?;
+            f(&mut recs);
+            if number {
+                renumber(&mut recs);
+            }
+            write_records(dir, &recs)
+        })
+    };
+    let byte_at = |at: usize, to: u8, reseal: bool| -> Mutate {
+        Box::new(move |dir: &Path| {
+            let mut bytes = std::fs::read(dir.join("driver-pty.bin"))?;
+            assert_ne!(bytes[at], to);
+            bytes[at] = to;
+            std::fs::write(dir.join("driver-pty.bin"), bytes)?;
+            if reseal { reseal_pty(dir) } else { Ok(()) }
+        })
+    };
+    let cut = |reseal: bool| -> Mutate {
+        Box::new(move |dir: &Path| {
+            let bytes = std::fs::read(dir.join("driver-pty.bin"))?;
+            std::fs::write(dir.join("driver-pty.bin"), &bytes[..bytes.len() - 10])?;
+            if reseal { reseal_pty(dir) } else { Ok(()) }
+        })
+    };
+    let plan_edit = |reseal: bool| -> Mutate {
+        Box::new(move |dir: &Path| {
+            let text = std::fs::read_to_string(dir.join("driver-plan.json"))?;
+            let edited = text.replacen("\"b\"", "\"d\"", 1);
+            assert_ne!(text, edited, "no edit");
+            std::fs::write(dir.join("driver-plan.json"), edited)?;
+            if reseal { reseal_plan(dir) } else { Ok(()) }
+        })
+    };
+    let cases: Vec<(&str, &str, Mutate, &str)> = vec![
+        (
+            "byte",
+            "a PTY byte, digest kept",
+            byte_at(editor + 3, b'c', false),
+            "a12",
+        ),
+        (
+            "byte",
+            "a PTY byte of the editor row, resealed",
+            byte_at(editor + 3, b'c', true),
+            "journal",
+        ),
+        (
+            "byte",
+            "a PTY colour byte, resealed",
+            byte_at(colour + 3, b'5', true),
+            "equivalent",
+        ),
+        (
+            "length",
+            "a read's n",
+            edit(a_read, |r| r["n"] = json!(int(&r["n"]) - 1)),
+            "a12",
+        ),
+        (
+            "length",
+            "a send's length",
+            edit(a_send, |r| r["n"] = json!(int(&r["n"]) + 1)),
+            "replay",
+        ),
+        (
+            "length",
+            "a write's offered length",
+            edit(a_write, |r| r["len"] = json!(int(&r["len"]) + 1)),
+            "replay",
+        ),
+        (
+            "length",
+            "a write's accepted count",
+            edit(a_write, |r| r["n"] = json!(int(&r["n"]) - 1)),
+            "replay",
+        ),
+        (
+            "offset",
+            "a read's offset",
+            edit(a_read, |r| r["off"] = json!(int(&r["off"]) + 1)),
+            "a12",
+        ),
+        (
+            "offset",
+            "a write's offset",
+            edit(a_write, |r| r["off"] = json!(int(&r["off"]) + 1)),
+            "replay",
+        ),
+        (
+            "offset",
+            "the resize's offset",
+            edit(winsize, |r| r["at"] = json!(int(&r["at"]) + 1)),
+            "replay",
+        ),
+        (
+            "argument",
+            "the window size",
+            edit(winsize, |r| r["size"] = json!("180x41")),
+            "replay",
+        ),
+        (
+            "argument",
+            "a receive's timeout",
+            edit(a_recv, |r| r["wait"] = json!(int(&r["wait"]) - 1)),
+            "replay",
+        ),
+        (
+            "clock",
+            "a chunk's read time",
+            edit(reader_clock, |r| r["ns"] = json!(int(&r["ns"]) - 1)),
+            "replay",
+        ),
+        (
+            "clock",
+            "a line's stamp",
+            edit(a_line, |r| r["ns"] = json!(int(&r["ns"]) + 1)),
+            "journal",
+        ),
+        (
+            "clock",
+            "the first clock read (the last parse's initial value), order kept",
+            edit(main_clock, |r| r["ns"] = json!(int(&r["ns"]) - 1)),
+            "equivalent",
+        ),
+        (
+            "clock",
+            "a receive's pre-time after its own",
+            edit(a_recv, |r| r["pre"] = json!(int(&r["ns"]) + 1)),
+            "a12",
+        ),
+        (
+            "receive",
+            "a chunk becomes a timeout",
+            edit(a_recv, |r| {
+                r["r"] = json!("timeout");
+                r["i"] = Value::Null;
+            }),
+            "replay",
+        ),
+        (
+            "receive",
+            "a timeout becomes the end",
+            edit(a_timeout, |r| r["r"] = json!("end")),
+            "replay",
+        ),
+        (
+            "receive",
+            "an empty receive becomes disconnected",
+            edit(an_empty, |r| r["r"] = json!("disconnected")),
+            "a12",
+        ),
+        (
+            "receive",
+            "a chunk's index",
+            edit(a_recv, |r| r["i"] = json!(int(&r["i"]) + 1)),
+            "replay",
+        ),
+        (
+            "revents",
+            "a poll's revents",
+            edit(a_poll, |r| r["rv"] = json!(0)),
+            "a12",
+        ),
+        (
+            "flag",
+            "a stop load",
+            edit(a_stop, |r| r["r"] = json!(true)),
+            "a12",
+        ),
+        (
+            "flag",
+            "a signal load",
+            edit(a_term, |r| r["r"] = json!(true)),
+            "replay",
+        ),
+        (
+            "flag",
+            "the stop store's pre-time before its thread's clock",
+            edit(store, |r| r["pre"] = json!(1)),
+            "a12",
+        ),
+        (
+            "coarse",
+            "the spawned pid",
+            edit(spawn, |r| r["pid"] = json!(int(&r["pid"]) + 1)),
+            "replay",
+        ),
+        (
+            "coarse",
+            "the published start time",
+            edit(identity, |r| {
+                r["start_time"] = json!(int(&r["start_time"]) + 1)
+            }),
+            "journal",
+        ),
+        (
+            "coarse",
+            "the registration's object",
+            edit(registration, |r| {
+                r["v"]["pid"] = json!(int(&r["v"]["pid"]) + 1)
+            }),
+            "journal",
+        ),
+        (
+            "start",
+            "the bound",
+            edit(start, |r| r["bound_ns"] = json!(int(&r["bound_ns"]) + 1)),
+            "problems",
+        ),
+        (
+            "start",
+            "the log seq",
+            edit(start, |r| r["j"] = json!(int(&r["j"]) + 1)),
+            "problems",
+        ),
+        (
+            "start",
+            "the size",
+            edit(start, |r| r["size"] = json!("80x25")),
+            "replay",
+        ),
+        (
+            "start",
+            "the receiver's ownership",
+            edit(start, |r| r["rx"] = json!(true)),
+            "replay",
+        ),
+        (
+            "start",
+            "the first screen's limit",
+            edit(start, |r| {
+                r["first_screen_ns"] = json!(int(&r["first_screen_ns"]) + 1)
+            }),
+            "equivalent",
+        ),
+        (
+            "join",
+            "the reader panicked",
+            edit(join, |r| r["r"] = json!("panic")),
+            "replay",
+        ),
+        (
+            "sealed line",
+            "a lifecycle line's bytes",
+            edit(lifecycle, |r| {
+                let t = r["t"]
+                    .as_str()
+                    .unwrap()
+                    .replace("\"killed\":false", "\"killed\":true");
+                r["t"] = json!(t);
+            }),
+            "journal",
+        ),
+        (
+            "record",
+            "dropped",
+            shape(
+                Box::new(move |r| {
+                    r.remove(a_recv);
+                }),
+                false,
+            ),
+            "a12",
+        ),
+        (
+            "record",
+            "dropped, renumbered",
+            shape(
+                Box::new(move |r| {
+                    r.remove(a_recv);
+                }),
+                true,
+            ),
+            "replay",
+        ),
+        (
+            "record",
+            "duplicated",
+            shape(
+                Box::new(move |r| {
+                    let x = r[a_term].clone();
+                    r.insert(a_term, x);
+                }),
+                false,
+            ),
+            "a12",
+        ),
+        (
+            "record",
+            "duplicated, renumbered",
+            shape(
+                Box::new(move |r| {
+                    let x = r[a_term].clone();
+                    r.insert(a_term, x);
+                }),
+                true,
+            ),
+            "replay",
+        ),
+        (
+            "record",
+            "moved",
+            shape(
+                Box::new(move |r| {
+                    let x = r.remove(a_write);
+                    r.insert(a_write + 4, x);
+                }),
+                false,
+            ),
+            "a12",
+        ),
+        (
+            "record",
+            "moved, renumbered",
+            shape(
+                Box::new(move |r| {
+                    let x = r.remove(a_write);
+                    r.insert(a_write + 4, x);
+                }),
+                true,
+            ),
+            "replay",
+        ),
+        (
+            "record",
+            "the hangup's line record dropped, renumbered",
+            shape(
+                Box::new(|r| {
+                    let at = r.iter().position(|x| x["jk"] == "hangup").unwrap();
+                    r.remove(at);
+                }),
+                true,
+            ),
+            "replay",
+        ),
+        ("capture", "truncated", cut(false), "a12"),
+        ("capture", "truncated, resealed", cut(true), "a12"),
+        ("plan", "a key, digest kept", plan_edit(false), "problems"),
+        ("plan", "a key, resealed", plan_edit(true), "journal"),
+    ];
+    let (mut table, mut wrong) = (Vec::new(), Vec::new());
+    for (i, (class, name, mutate, want)) in cases.iter().enumerate() {
+        let dir = s.path(&format!("m{i}"));
+        copy_dir(&cap, &dir)?;
+        mutate(&dir)?;
+        let prim = primitive(&dir)?;
+        let (code, rep) = replay(&dir)?;
+        let v = &rep["driver"]["verdict"];
+        let some = |v: &Value| !v.as_array().is_none_or(Vec::is_empty);
+        let refused_by: Vec<&str> = [
+            ("a12", !prim.is_empty()),
+            ("replay", some(&v["divergences"])),
+            ("journal", v["journal_equal"] == false),
+            (
+                "metamorphic",
+                rep["driver"]["metamorphic"]["differences"] != json!([]),
+            ),
+            ("problems", some(&v["problems"])),
+        ]
+        .iter()
+        .filter(|(_, hit)| *hit)
+        .map(|(n, _)| *n)
+        .collect();
+        let equivalent = refused_by.is_empty() && outputs(&rep) == base_out;
+        let row = json!({"class": class, "mutation": name, "refused_by": refused_by, "equivalent": equivalent,
+                         "a12": prim.first(), "divergence": v["divergences"].get(0), "problem": v["problems"].get(0),
+                         "journal": v["journal_problems"].get(0), "replay_exit": code});
+        if !(refused_by.contains(want) || (*want == "equivalent" && equivalent)) {
+            wrong.push(format!("{class}/{name}: expected {want}, got {row}"));
+        } else if refused_by.is_empty() && !equivalent {
+            wrong.push(format!("{class}/{name}: accepted with another output"));
+        }
+        table.push(row);
+    }
+    println!("{}", serde_json::to_string_pretty(&table)?);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+// ---- B3, C1: the token; A1.4: the cap; B8: the write-out -----------------------------------------------------------
+
+/// The driver's outputs that hold content: none may exist after an INVALID token verdict.
+fn content(d: &Path) -> Vec<String> {
+    ["driver-pty.bin", "driver.jsonl", "driver-calls.jsonl"]
+        .iter()
+        .filter(|n| d.join(n).exists())
+        .map(|n| (*n).to_owned())
+        .collect()
+}
+
+/// B3 as C1 replaces it, for the driver: the host token in the PTY output, as it is, with an SGR before each
+/// character, across a row's end, erased before its frame ends, and drawn second half first: the driver exits 1 and
+/// writes token-verdict.json only (counts, reasons, offsets, lengths); no file in D holds the token, raw or between
+/// escape sequences.
+#[test]
+fn t10s2b_r6b_a_token_in_the_pty_output_writes_the_verdict_only() -> R {
+    let plan = json!([{"size": "80x24", "steps": [typed("t"), key("backspace")]}]);
+    let mut wrong = Vec::new();
+    for mode in ["raw", "styled", "wrapped", "erased", "rows"] {
+        let s = Setup::new(TOKEN)?;
+        let code = s.run(mode, Some(&plan), &[])?;
+        let d = s.d();
+        let left = content(&d);
+        if code != 1 || !left.is_empty() || !d.join("token-verdict.json").exists() {
+            wrong.push(format!("{mode}: exit {code}, content written: {left:?}"));
+            continue;
+        }
+        assert_no_token(&d)?;
+        let v: Value = serde_json::from_slice(&std::fs::read(d.join("token-verdict.json"))?)?;
+        assert_eq!(
+            (&v["valid"], &v["producer"]),
+            (&json!(false), &json!("driver")),
+            "{mode}: {v}"
+        );
+        let reason = if mode == "raw" {
+            "token_elsewhere"
+        } else {
+            "token_decoded"
+        };
+        assert!(
+            v["reasons"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!(reason))),
+            "{mode}: {v}"
+        );
+        assert!(
+            !s.stderr().contains(TOKEN),
+            "{mode}: the driver's stderr holds the token"
+        );
+        assert!(
+            !read_driver(&d)?.is_empty(),
+            "{mode}: the consumer reads it"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// B3: a host token of 15 bytes, or one with a byte outside printable ASCII, is refused by the driver itself before it
+/// measures: exit non-zero, no proxy started, no journal, no capture; the message names the reason, never the value.
+#[test]
+fn t10s2b_r6b_a_short_or_unprintable_host_token_is_refused_before_measuring() -> R {
+    for bad in ["short-token-15b", "unprintable-token-\u{7f}-0123456789"] {
+        let s = Setup::new(bad)?;
+        let code = s.run("echo", Some(&plan()), &[])?;
+        let d = s.d();
+        assert_ne!(code, 0);
+        let left: Vec<_> = [
+            "driver.jsonl",
+            "driver-calls.jsonl",
+            "driver-pty.bin",
+            "ready.json",
+            "proxy.stderr",
+        ]
+        .iter()
+        .filter(|n| d.join(n).exists())
+        .collect();
+        assert!(
+            left.is_empty(),
+            "the driver measured with an unusable token: {left:?}"
+        );
+        assert!(s.stderr().contains("token_invalid"), "{}", s.stderr());
+        assert!(!s.stderr().contains(bad), "the message holds the value");
+    }
+    Ok(())
+}
+
+/// B3: a plan that types the token is refused before measuring (the plan file is an output: its bytes, its strings and
+/// the lines its keys type hold no token).
+#[test]
+fn t10s2b_r6b_a_plan_that_types_the_token_is_refused() -> R {
+    let s = Setup::new(TOKEN)?;
+    let mut steps: Vec<Value> = TOKEN.chars().map(|c| typed(&c.to_string())).collect();
+    steps.push(key("enter"));
+    let code = s.run(
+        "echo",
+        Some(&json!([{"size": "80x24", "steps": steps}])),
+        &[],
+    )?;
+    let d = s.d();
+    assert_ne!(code, 0);
+    assert!(
+        content(&d).is_empty()
+            && !d.join("driver-plan.json").exists()
+            && !d.join("ready.json").exists(),
+        "the driver measured a plan that types the token"
+    );
+    assert!(s.stderr().contains("token_in_plan"), "{}", s.stderr());
+    Ok(())
+}
+
+/// A1.4: the capture's cap reached (a test's lower one): the run continues to its end, the observation is INVALID
+/// (`capture_overflow`) and no content is written; a cap above the production one is refused.
+#[test]
+fn t10s2b_r6b_an_overflowing_capture_is_invalid_and_writes_no_content() -> R {
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&plan()), &["--capture-cap", "6000"])?;
+    driver.serve()?;
+    serve_hold(&mut driver)?;
+    let code = driver.exit()?;
+    let d = s.d();
+    assert_eq!(code, 1, "{}", s.stderr());
+    assert!(content(&d).is_empty(), "{:?}", content(&d));
+    // The run reached its second size after the overflow (its resize's phase asked no hold; the TUI was published).
+    assert!(d.join("hold-80x24-2.json").exists());
+    let v: Value = serde_json::from_slice(&std::fs::read(d.join("token-verdict.json"))?)?;
+    assert_eq!(v["reasons"], json!(["capture_overflow"]), "{v}");
+    assert_eq!(
+        (&v["capture"]["cap"], &v["capture"]["cap_option"]),
+        (&json!(6000), &json!(true)),
+        "{v}"
+    );
+    assert_no_token(&d)?;
+    let s = Setup::new(TOKEN)?;
+    let above = (256usize << 20) + 1;
+    assert_ne!(
+        s.run(
+            "echo",
+            Some(&plan()),
+            &["--capture-cap", &above.to_string()]
+        )?,
+        0
+    );
+    assert!(s.stderr().contains("--capture-cap"), "{}", s.stderr());
+    assert!(!s.d().join("ready.json").exists());
+    Ok(())
+}
+
+/// A1.4, Amendment 3 C3: a capture taken under the test option replays, and the consumer refuses it: the option is
+/// recorded in the begin line and the end record.
+#[test]
+fn t10s2b_r6b_a_lower_cap_is_recorded_and_refused_by_the_consumer() -> R {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let code = s.run("echo", Some(&plan), &["--capture-cap", "50000000"])?;
+    assert_eq!(code, 0, "{}", s.stderr());
+    let (code, rep) = replay(&s.d())?;
+    let part = driver_part(&rep)?;
+    assert_eq!(
+        (code, &part["verdict"]["valid"]),
+        (0, &json!(true)),
+        "{}",
+        part["verdict"]
+    );
+    assert_eq!(part["journal"][0]["capture_cap"], 50_000_000);
+    assert_eq!(
+        (&part["capture"]["cap"], &part["capture"]["cap_option"]),
+        (&json!(50_000_000), &json!(true))
+    );
+    let problems = read_driver(&s.d())?;
+    assert!(problems.iter().any(|p| p.contains("cap")), "{problems:?}");
+    Ok(())
+}
+
+/// B8, B3: the driver killed during its write-out (after its first file): no call records and no journal, so the replay
+/// and the consumer refuse; no file holds the token; the proxy had stopped and restored the socket's name.
+#[test]
+fn t10s2b_r6b_a_kill_during_the_write_out_leaves_no_readable_capture() -> R {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let marker = s.d().join("write-out.marker");
+    let mut driver = s.start(
+        "echo",
+        Some(&plan),
+        &["--pause-write-out", &marker.to_string_lossy()],
+    )?;
+    driver.serve()?;
+    assert!(
+        driver.wait_file("write-out.marker")?,
+        "the driver ended without a write-out to pause: {}",
+        s.stderr()
+    );
+    driver.signal(rustix::process::Signal::KILL)?;
+    assert_eq!(driver.exit()?, 137);
+    let d = s.d();
+    assert!(d.join("driver-pty.bin").exists() && !d.join("driver-calls.jsonl").exists());
+    let (code, rep) = replay(&d)?;
+    assert_eq!(
+        (code, &driver_part(&rep)?["verdict"]["valid"]),
+        (1, &json!(false)),
+        "{}",
+        rep["driver"]
+    );
+    assert!(!read_driver(&d)?.is_empty());
+    assert_no_token(&d)?;
+    let proxy = rep["journal"].as_array().cloned().unwrap_or_default();
+    assert_eq!(proxy[index_of(&proxy, "swap_back")]["restored"], true);
+    Ok(())
+}
+
+/// B8: the stop order (hangup, tui_exit, proxy_exit, the write-out, the exit line) and the write-out's time on the
+/// largest run here: FLOOD frames after one key, between that key's write and the next key's; the volume and the time go
+/// to stdout. The capture replays.
+#[test]
+fn t10s2b_r6b_a_large_run_is_written_out_after_the_teardown() -> R {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("f"), key("backspace")]}]);
+    let code = s.run("flood", Some(&plan), &["--bound-ms", "60000"])?;
+    assert_eq!(code, 0, "{}", s.stderr());
+    let d = s.d();
+    let recs = records(&d)?;
+    let end = recs.last().ok_or("no end record")?;
+    let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+    let order: Vec<usize> = ["hangup", "tui_exit", "proxy_exit", "exit"]
+        .iter()
+        .map(|k| index_of(&live, k))
+        .collect();
+    let n = live.len();
+    assert_eq!(order, [n - 4, n - 3, n - 2, n - 1], "the stop order");
+    let gap = int(&live[n - 1]["mono_ns"]) - int(&live[n - 2]["mono_ns"]);
+    let size = |name: &str| {
+        std::fs::metadata(d.join(name))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    println!(
+        "write-out: {} records, {} lines, pty {} B, calls {} B, journal {} B; the end record's write_out_ns {}; \
+         proxy_exit to the exit line {gap} ns (the proof and the dry replay in it)",
+        end["records"],
+        n,
+        size("driver-pty.bin"),
+        size("driver-calls.jsonl"),
+        size("driver.jsonl"),
+        end["write_out_ns"]
+    );
+    assert!(live.iter().filter(|l| l["kind"] == "frame").count() >= FLOOD);
+    let (code, rep) = replay(&d)?;
+    assert_eq!(
+        (code, &driver_part(&rep)?["verdict"]["valid"]),
+        (0, &json!(true)),
+        "{}",
+        rep["driver"]["verdict"]
+    );
+    Ok(())
+}
