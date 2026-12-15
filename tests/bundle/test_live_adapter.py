@@ -1779,6 +1779,164 @@ class LoginStatusRules(unittest.TestCase):
                 blob+='\n'+path.read_text(encoding='utf-8',errors='replace')
             self.assertNotIn(secret,blob)
 
+    def test_live_pii_1_redacts_identity_and_records_both_digests(self):
+        # LIVE-PII-1 (T11S2D5-R-101): raw status stdout/stderr never reach disk; JSON strings outside
+        # the non-identifying allowlist (status, reason) and e-mail-like substrings in any text are
+        # replaced by the same number of '*' characters, key order is kept, conclusions stay equal
+        # to conclude() on the raw outputs, and the record stores both written and raw digests plus
+        # redacted=True.
+        claude_email='alice.probe@example.invalid'
+        claude_org='Example Synthetic Org Ltd'
+        codex_email='bob.probe@example.invalid'
+        pi_email='carol.probe@example.invalid'
+        pi_provider='synthetic-provider'
+        claude_raw=json.dumps({
+            'loggedIn':True,'authMethod':'claude.ai','email':claude_email,
+            'orgName':claude_org,'nested':{'status':claude_org},
+        })+'\n'
+        codex_raw=f'Logged in using ChatGPT ({codex_email})\n'
+        pi_raw=json.dumps({'status':'ready','provider':pi_provider,'account':pi_email})+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            home=d/'home';agent_dir=home/'.pi'/'agent';agent_dir.mkdir(parents=True)
+            (agent_dir/'settings.json').write_text(json.dumps({'defaultProvider':pi_provider}))
+            for agent,out_text in (('claude',claude_raw),('codex',codex_raw),('pi',pi_raw)):
+                p=snap/'bin'/agent
+                p.write_text(f'#!/bin/sh\nprintf %s {shlex.quote(out_text)}\n')
+                p.chmod(0o755)
+            env={'PATH':'/usr/bin:/bin','HOME':str(home)}
+            raw_by_agent={'claude':claude_raw.encode('utf-8'),'codex':codex_raw.encode('utf-8'),'pi':pi_raw.encode('utf-8')}
+            recs={a:self.m.record(a,snap,d/'out',env) for a in ('claude','codex','pi')}
+            for path in sorted((d/'out').rglob('*')):
+                if path.is_file():
+                    data=path.read_bytes()
+                    for secret in (claude_email,claude_org,codex_email,pi_email):
+                        self.assertNotIn(secret.encode('utf-8'),data,f'{path.name} leaked {secret!r}')
+            for agent in ('claude','codex','pi'):
+                want=self.m.conclude(agent,0,raw_by_agent[agent].decode('utf-8'),'')
+                self.assertEqual((recs[agent]['conclusion'],recs[agent]['rule']),want,agent)
+                written=json.loads((d/'out/login-status'/f'{agent}.json').read_text(encoding='utf-8'))
+                out_bytes=(d/'out/login-status'/f'{agent}.stdout').read_bytes()
+                err_bytes=(d/'out/login-status'/f'{agent}.stderr').read_bytes()
+                self.assertIs(written.get('redacted'),True,agent)
+                self.assertEqual(written['stdout_sha256'],hashlib.sha256(out_bytes).hexdigest(),agent)
+                self.assertEqual(written['stderr_sha256'],hashlib.sha256(err_bytes).hexdigest(),agent)
+                self.assertEqual(written.get('raw_stdout_sha256'),hashlib.sha256(raw_by_agent[agent]).hexdigest(),agent)
+                self.assertEqual(written.get('raw_stderr_sha256'),hashlib.sha256(b'').hexdigest(),agent)
+                self.assertNotEqual(written['stdout_sha256'],written['raw_stdout_sha256'],agent)
+            claude_written=json.loads((d/'out/login-status/claude.stdout').read_text(encoding='utf-8'))
+            self.assertEqual(list(claude_written.keys()),['loggedIn','authMethod','email','orgName','nested'])
+            self.assertIs(claude_written['loggedIn'],True)
+            self.assertEqual(claude_written['authMethod'],'*'*len('claude.ai'))
+            self.assertEqual(claude_written['email'],'*'*len(claude_email))
+            self.assertEqual(claude_written['orgName'],'*'*len(claude_org))
+            self.assertEqual(claude_written['nested']['status'],'*'*len(claude_org))
+            self.assertEqual((d/'out/login-status/codex.stdout').read_text(encoding='utf-8'),
+                             f'Logged in using ChatGPT ({"*"*len(codex_email)})\n')
+            pi_written=json.loads((d/'out/login-status/pi.stdout').read_text(encoding='utf-8'))
+            self.assertEqual(list(pi_written.keys()),['status','provider','account'])
+            self.assertEqual(pi_written['status'],'ready')
+            self.assertEqual(pi_written['provider'],'*'*len(pi_provider))
+            self.assertEqual(pi_written['account'],'*'*len(pi_email))
+
+    def test_live_pii_1_masks_stderr_emails_and_prefixed_json(self):
+        # LIVE-PII-1: e-mail-like substrings are masked on stderr for all three agents, in prefixed
+        # JSON outputs, and even inside an allowlisted key value with a newline escape; a not-run pi
+        # record still carries the R3 fields.
+        dave_err='dave.stderr@example.invalid'
+        eve_prefix='eve.prefix@example.invalid'
+        frank_err='frank.stderr@example.invalid'
+        grace_pi='grace.pi@example.invalid'
+        heidi_err='heidi.stderr@example.invalid'
+        ivan_reason='ivan.reason@example.invalid'
+        prefixed_org='Prefixed Synthetic Org'
+        cases={
+            'codex':(0,'Logged in using ChatGPT\n',f'notice: signed in as {dave_err}\n'),
+            'claude':(1,f'warn for {eve_prefix}\n'+json.dumps({'loggedIn':False,'orgName':prefixed_org})+'\n',
+                      f'err: {frank_err}\n'),
+            'pi':(1,json.dumps({'status':'not_ready','reason':'credentials_not_configured','email':grace_pi})+'\n',
+                  f'pi stderr: {heidi_err}\n'),
+        }
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            home=d/'home';agent_dir=home/'.pi'/'agent';agent_dir.mkdir(parents=True)
+            (agent_dir/'settings.json').write_text(json.dumps({'defaultProvider':'synthetic-provider'}))
+            for agent,(rc,out_t,err_t) in cases.items():
+                p=snap/'bin'/agent
+                p.write_text(f'#!/bin/sh\nprintf %s {shlex.quote(out_t)}\nprintf %s {shlex.quote(err_t)} >&2\nexit {rc}\n')
+                p.chmod(0o755)
+            env={'PATH':'/usr/bin:/bin','HOME':str(home)}
+            recs={a:self.m.record(a,snap,d/'out',env) for a in cases}
+            secrets=(dave_err,eve_prefix,frank_err,grace_pi,heidi_err,prefixed_org)
+            for path in sorted((d/'out').rglob('*')):
+                if path.is_file():
+                    data=path.read_bytes()
+                    for secret in secrets:
+                        self.assertNotIn(secret.encode('utf-8'),data,f'{path.name} leaked {secret!r}')
+            self.assertEqual((recs['codex']['conclusion'],recs['claude']['conclusion'],recs['pi']['conclusion']),
+                             ('LOGGED_IN','MISSING','MISSING'))
+            for agent,(_,out_t,err_t) in cases.items():
+                written=json.loads((d/'out/login-status'/f'{agent}.json').read_text(encoding='utf-8'))
+                err_bytes=(d/'out/login-status'/f'{agent}.stderr').read_bytes()
+                self.assertIs(written.get('redacted'),True,agent)
+                self.assertEqual(written['stderr_sha256'],hashlib.sha256(err_bytes).hexdigest(),agent)
+                self.assertEqual(written.get('raw_stderr_sha256'),hashlib.sha256(err_t.encode('utf-8')).hexdigest(),agent)
+                self.assertNotEqual(written['stderr_sha256'],written['raw_stderr_sha256'],agent)
+            self.assertEqual((d/'out/login-status/codex.stderr').read_text(encoding='utf-8'),
+                             f'notice: signed in as {"*"*len(dave_err)}\n')
+            self.assertEqual((d/'out/login-status/claude.stderr').read_text(encoding='utf-8'),
+                             f'err: {"*"*len(frank_err)}\n')
+            self.assertEqual((d/'out/login-status/pi.stderr').read_text(encoding='utf-8'),
+                             f'pi stderr: {"*"*len(heidi_err)}\n')
+            claude_out=(d/'out/login-status/claude.stdout').read_text(encoding='utf-8')
+            self.assertTrue(claude_out.startswith(f'warn for {"*"*len(eve_prefix)}\n'),claude_out)
+            self.assertEqual(json.loads(claude_out[claude_out.find('{'):]),
+                             {'loggedIn':False,'orgName':'*'*len(prefixed_org)})
+            self.assertEqual(json.loads((d/'out/login-status/pi.stdout').read_text(encoding='utf-8')),
+                             {'status':'not_ready','reason':'credentials_not_configured','email':'*'*len(grace_pi)})
+            # An e-mail inside an allowlisted key (even right after a newline escape) is still masked into valid JSON.
+            pi_bin=snap/'bin'/'pi'
+            reason_raw=json.dumps({'status':'not_ready','reason':f'line1\n{ivan_reason}'})+'\n'
+            pi_bin.write_text(f'#!/bin/sh\nprintf %s {shlex.quote(reason_raw)}\nexit 1\n')
+            pi_bin.chmod(0o755)
+            self.m.record('pi',snap,d/'out2',env)
+            out2_bytes=(d/'out2/login-status/pi.stdout').read_bytes()
+            self.assertNotIn(ivan_reason.encode('utf-8'),out2_bytes)
+            self.assertEqual(json.loads(out2_bytes.decode('utf-8')),
+                             {'status':'not_ready','reason':f'line1\n{"*"*len(ivan_reason)}'})
+            # Not-run pi record keeps the R3 fields cleanly.
+            not_run=self.m.record('pi',snap,d/'out3',{'PATH':'/usr/bin:/bin','HOME':str(d/'empty-home')})
+            self.assertEqual((not_run['ran'],not_run.get('redacted'),not_run.get('raw_stdout_sha256'),not_run.get('raw_stderr_sha256')),
+                             (False,True,None,None))
+
+    def test_live_pii_1_conclusion_comes_from_raw_not_redacted(self):
+        # LIVE-PII-1 (R1): conclusion and rule are computed from raw bytes in memory, never from the
+        # redacted copy. Codex printing JSON {"detail": "Not logged in", ...} redacts "Not logged in"
+        # to '*' * 13 (which would change codex's conclusion from MISSING to UNKNOWN), yet record()
+        # must still conclude MISSING.
+        raw_email='judy.raw@example.invalid'
+        raw_out=json.dumps({'detail':'Not logged in','email':raw_email})+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            codex=snap/'bin'/'codex'
+            codex.write_text(f'#!/bin/sh\nprintf %s {shlex.quote(raw_out)}\nexit 1\n')
+            codex.chmod(0o755)
+            env={'PATH':'/usr/bin:/bin','HOME':str(d/'home')}
+            rec=self.m.record('codex',snap,d/'out',env)
+            written_out=(d/'out/login-status/codex.stdout').read_bytes()
+            self.assertNotIn(raw_email.encode('utf-8'),written_out)
+            self.assertNotIn(b'Not logged in',written_out)
+            self.assertEqual(json.loads(written_out.decode('utf-8')),
+                             {'detail':'*'*len('Not logged in'),'email':'*'*len(raw_email)})
+            self.assertEqual(self.m.conclude('codex',1,written_out.decode('utf-8'),'')[:1],('UNKNOWN',),
+                             'redaction itself removes the phrase that codex concludes from')
+            self.assertEqual(rec['conclusion'],'MISSING')
+            self.assertEqual(rec['rule'],'codex: stdout or stderr contains "Not logged in"')
+            self.assertIs(rec.get('redacted'),True)
+            self.assertEqual(rec['stdout_sha256'],hashlib.sha256(written_out).hexdigest())
+            self.assertEqual(rec.get('raw_stdout_sha256'),hashlib.sha256(raw_out.encode('utf-8')).hexdigest())
+            self.assertNotEqual(rec['stdout_sha256'],rec['raw_stdout_sha256'])
+
 class LiveFaultsTable(unittest.TestCase):
     """scripts/product/live_faults.py and the driver's faults.rs give every cited recording the same label (decision 6)."""
     @classmethod
