@@ -32,6 +32,10 @@ pub(super) struct State {
     /// The list window a selection or a detail started from: rows above the tail, and the document length they were
     /// counted on. `None`: `body_scroll` places the list, as paging and the follow view set it.
     window: Option<(usize, usize)>,
+    /// How many rows the logical page position lies above the window the last list frame drew (DC-T08ANC-2 D7): a
+    /// page that ended above every block, whose frame moved the window down to the oldest one. Zero: the two are
+    /// one, as a selection and the follow view leave them.
+    page_above: Cell<usize>,
     /// S3BF1-Q2 (a): the anchor is the user's (Up/Down/Home/End, a click, a page's re-selection, a detail read).
     /// A load's is AUTO (`false`), and the next reload follows the tail.
     user_selection: Cell<bool>,
@@ -274,6 +278,7 @@ impl App {
             .apply(BlockAction::Select(id));
         self.timeline.user_selection.set(true);
         self.timeline.intent.set(Intent::Pin);
+        self.timeline.page_above.set(0);
     }
 
     /// S3BF1-Q2 (b) and (d): the newest block, AUTO, and the tail.
@@ -292,6 +297,7 @@ impl App {
     /// The list window ends `from_end` rows above the tail (clamped to the document's top).
     fn place_list(&mut self, from_end: usize) {
         self.timeline.window = None;
+        self.timeline.page_above.set(0);
         self.body_scroll = from_end;
         self.scroll_doc = 0;
     }
@@ -318,78 +324,105 @@ impl App {
         }
     }
 
-    /// The one step that agrees the list window with the anchor (DC-T08ANC-2 D2): `pane_lines` runs it for every
-    /// frame on the layout `laid` of that same frame, before any of it is drawn; `draw` lays the frame out again
-    /// with the window ending that many rows above the tail. Nothing else moves the window to the anchor or derives
-    /// the anchor from the window. A frame without body room, and one that shows a detail, decides nothing.
+    /// Where paging stands in the list (DC-T08ANC-2 D7): the window a page key asked for, which the frame may have
+    /// drawn lower to show the anchor. The next PageUp and its seek of an older page start here.
+    fn page_position(&self) -> (usize, usize) {
+        let (from_end, doc) = self.drawn_window();
+        (from_end.saturating_add(self.timeline.page_above.get()), doc)
+    }
+
+    /// The one step that agrees the list window with the anchor (DC-T08ANC-2 D2, D2a): `layout_body` runs it once for
+    /// every frame, on that frame's own measure (`reveal`: where each block sits in the `doc_len` rows and the window
+    /// asked for) and before any row is laid out. It returns how many rows above the tail the window ends, and the
+    /// window's row that carries `>` when no block starts in it (D4). Nothing else moves the window to the anchor or
+    /// derives the anchor from the window. A frame that shows a detail decides nothing; one without body room never
+    /// gets here.
     pub(super) fn reconcile_timeline(
         &self,
-        mut laid: Laid,
-        width: usize,
-        draw: impl Fn(usize) -> Laid,
-    ) -> Laid {
+        reveal: &Reveal,
+        doc_len: usize,
+        blocks: &mut [BodyBlock],
+    ) -> (usize, Option<usize>) {
         #[cfg(test)]
         self.note_frame_step(FrameStep::Reconcile);
         let state = &self.timeline;
+        let asked = reveal.from_end;
         let Some(oldest) = state.fold.blocks().next() else {
-            return laid;
+            return (asked, None);
         };
-        if laid.reveal.room == 0 || self.timeline_detail_open() {
-            return laid;
+        if self.timeline_detail_open() {
+            return (asked, None);
         }
+        let mut anchor = self.timeline_anchor();
+        let mut from_end = asked;
         let intent = state.intent.get();
-        let paged = matches!(intent, Intent::Paged { .. });
         if intent == Intent::Follow {
-            if laid.reveal.from_end > 0 {
-                laid = draw(0);
-            }
+            from_end = 0;
         } else {
-            let anchor = self.timeline_anchor();
-            let found = laid
-                .reveal
-                .marker(laid.doc_len, anchor.as_deref())
+            let paged = matches!(intent, Intent::Paged { .. });
+            let found = reveal
+                .marker(doc_len, asked, anchor.as_deref())
                 .map(|(id, ..)| id.to_owned());
             if found != anchor {
-                let (id, from_end) = match found {
-                    // S3BF1-Q2 (e): a page whose window left the anchor takes the newest block that starts in it, or
-                    // the one the whole window lies in.
-                    Some(id) if paged => (Some(id), laid.reveal.from_end),
-                    // The window moves: the block's last row goes on its last line, or, for a block taller than the
-                    // window, its first row on the first; near the document's top it stops there. A page above
-                    // every block takes the nearest one, the oldest.
-                    _ => {
-                        let id = if paged {
-                            Some(oldest.block_id.clone())
-                        } else {
-                            anchor
-                        };
-                        let reveal = &laid.reveal;
-                        let rows = id.as_deref().and_then(|id| reveal.owners.bounds(id));
-                        let from_end = rows.map_or(reveal.from_end, |(first, last)| {
-                            laid.doc_len
-                                .saturating_sub((last + 1).min(first + reveal.room))
-                        });
-                        (id, from_end)
-                    }
-                };
-                if paged && let Some(id) = id {
+                // S3BF1-Q2 (e): a page whose window left the anchor takes the newest block that starts in it, or the
+                // one the whole window lies in; a page above every block takes the nearest one, the oldest.
+                let shown = paged && found.is_some();
+                if paged {
+                    let id = found.unwrap_or_else(|| oldest.block_id.clone());
+                    anchor = Some(id.clone());
                     state.blocks.borrow_mut().apply(BlockAction::Select(id));
                     state.user_selection.set(true);
+                    self.name_anchor(blocks);
                 }
-                laid = draw(from_end);
+                // Otherwise the window moves: the block's last row goes on its last line, or, for a block taller than
+                // the window, its first row on the first; near the document's top it stops there.
+                if !shown
+                    && let Some((first, last)) =
+                        anchor.as_deref().and_then(|id| reveal.owners.bounds(id))
+                {
+                    from_end = doc_len
+                        .saturating_sub((last + 1).min(first + reveal.room))
+                        .min(doc_len.saturating_sub(reveal.room));
+                }
+            }
+            if paged {
+                state.page_above.set(asked.saturating_sub(from_end));
             }
             state.intent.set(Intent::Pin);
         }
         // D4: no block starts in a window inside one block, so that window's first block row carries its marker.
-        let anchor = self.timeline_anchor();
-        if let Some((id, at, false)) = laid.reveal.marker(laid.doc_len, anchor.as_deref())
-            && Some(id) == anchor.as_deref()
-            && let Some(line) = laid.lines.get_mut(at)
+        let inside = match reveal.marker(doc_len, from_end, anchor.as_deref()) {
+            Some((id, at, false)) if Some(id) == anchor.as_deref() => Some(at),
+            _ => None,
+        };
+        (from_end, inside)
+    }
+
+    /// Name the block the reconcile step just selected in the rows measured before it: the anchor line and the `>` of
+    /// the list. Neither changes how many rows it takes, so the frame's measure stays.
+    fn name_anchor(&self, blocks: &mut [BodyBlock]) {
+        let selection = self.timeline.blocks.borrow();
+        let Some(anchor) = selection.anchor() else {
+            return;
+        };
+        if let Some(line @ BodyBlock::Prefix(_)) =
+            blocks.get_mut(anchor_row(self.timeline.query.level))
         {
+            *line = anchor_line(anchor);
+        }
+        for block in blocks {
+            if let BodyBlock::Descriptor { id, marked, .. } = block {
+                *marked = id.as_deref() == Some(anchor.block_id.as_str());
+            }
+        }
+    }
+
+    /// D4: the marker on a row that starts no block; a row as wide as the list is cut for it, never widened.
+    pub(super) fn mark_inside(&self, laid: &mut Laid, at: usize, width: usize) {
+        if let Some(line) = laid.lines.get_mut(at) {
             let text = cut(&line.to_string(), width.saturating_sub(2), self.look.icons);
             *line = Line::from(format!("> {text}"));
         }
-        laid
     }
 
     /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back, pinned. When its
@@ -488,12 +521,18 @@ impl App {
     }
 
     fn scroll_timeline(&mut self, older: bool) {
-        // A list page starts from the window the last frame showed; detail paging keeps the stored offset and
-        // leaves the list's selection alone.
+        // PageUp starts from the logical position (D7). PageDown starts from the window on screen: from a position
+        // above every block it would show the oldest one again, a key without an effect. Detail paging keeps the
+        // stored offset and leaves the list's selection alone.
         let list = !self.timeline_detail_open();
         if list {
-            (self.body_scroll, self.scroll_doc) = self.drawn_window();
+            (self.body_scroll, self.scroll_doc) = if older {
+                self.page_position()
+            } else {
+                self.drawn_window()
+            };
             self.timeline.window = None;
+            self.timeline.page_above.set(0);
         }
         let (room, max) = {
             let frame = self.frame_body.borrow();
@@ -838,12 +877,9 @@ impl App {
             )))),
             Level::Project => {}
         }
+        debug_assert_eq!(blocks.len(), anchor_row(state.query.level));
         if let Some(anchor) = selection.anchor() {
-            blocks.push(BodyBlock::Prefix(Line::from(format!(
-                "锚 {}/{}",
-                super::super::fold::visible(&anchor.block_id),
-                anchor.grapheme_offset
-            ))));
+            blocks.push(anchor_line(anchor));
         }
         if let Some(id) = detail_of {
             self.timeline_detail_blocks(id, &mut blocks);
@@ -950,11 +986,30 @@ impl PartialEq<&BlockState> for Blocks<'_> {
     }
 }
 
+/// Where the anchor line sits in the Timeline's rows: under its title, its keys and, below Project, the Run and the
+/// Iteration or Agent.
+fn anchor_row(level: Level) -> usize {
+    if level == Level::Project { 2 } else { 4 }
+}
+
+fn anchor_line(anchor: &crate::block_action::Anchor) -> BodyBlock {
+    BodyBlock::Prefix(Line::from(format!(
+        "锚 {}/{}",
+        super::super::fold::visible(&anchor.block_id),
+        anchor.grapheme_offset
+    )))
+}
+
 impl Reveal {
-    /// The block that carries `>` in this frame's window over a document of `doc_len` rows, the window's row it is
-    /// on, and whether that is the block's first row ([`viewport::Owners::marker`]).
-    fn marker(&self, doc_len: usize, wanted: Option<&str>) -> Option<(&str, usize, bool)> {
-        let end = doc_len.saturating_sub(self.from_end);
+    /// The block that carries `>` in the window that ends `from_end` rows above the tail of a document of `doc_len`
+    /// rows, the window's row it is on, and whether that is the block's first row ([`viewport::Owners::marker`]).
+    fn marker(
+        &self,
+        doc_len: usize,
+        from_end: usize,
+        wanted: Option<&str>,
+    ) -> Option<(&str, usize, bool)> {
+        let end = doc_len.saturating_sub(from_end);
         let start = end.saturating_sub(self.room);
         let (id, row, first) = self.owners.marker(start..end, wanted)?;
         Some((id, row.saturating_sub(start), first))
