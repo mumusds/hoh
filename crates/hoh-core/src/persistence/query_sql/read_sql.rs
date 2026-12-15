@@ -559,7 +559,7 @@ impl ReadSql {
                 "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
             }
             ReadSql::ActivityLatestSessionModel => {
-                "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid"
+                "SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid"
             }
             ReadSql::IssueCandidateOrder => {
                 "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events \

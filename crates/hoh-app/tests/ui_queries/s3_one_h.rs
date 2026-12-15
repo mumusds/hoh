@@ -1132,7 +1132,7 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "ActivityLatestSessionModel",
-        "SELECT a.role_epoch, a.resolved_model FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
+        "SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
     ),
     (
         "IssueCandidateOrder",
