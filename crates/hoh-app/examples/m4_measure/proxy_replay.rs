@@ -34,7 +34,9 @@
 //! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
 //! calls file's sha256, so a rebuild gives the same file), the capture's account (the `end` record). Exit 0 when
 //! valid, 1 when INVALID: the file is written either way, but an INVALID one holds the verdict, the reasons and the
-//! diagnostics only (C7.5, [`withhold`]): no journal line and no fact of either half.
+//! diagnostics only (C7.5, [`withhold`]): no journal line and no fact of either half. A capture that cannot be replayed
+//! is INVALID the same way ([`refused`]): a file missing (`proxy_incomplete`, the driver's `driver_incomplete`), or the
+//! producer's own record that it could not seal its write-out (`write_out_invalid`).
 //!
 //! `m4_measure replay --c2h F --h2c F --out O [--c2h-chunks N,N..] [--h2c-chunks N,N..]` is the known-answer mode
 //! (A1.3 (a)): the semantic facts (as the metamorphic check compares them) of one connection's hand-written client
@@ -47,8 +49,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::proxy::{Counts, Exchange, Relay, Requests, Response};
-use crate::proxy_env::{C2H, CALLS, Facts, H2C, Replay, Scan};
+use crate::proxy_env::{C2H, CALLS, Facts, H2C, PROXY_INVALID, Replay, Scan};
 use crate::tui::{Opts, R, write_json};
+
+const SCHEMA: &str = "m4_measure.proxy_replay/1";
 
 pub fn run(argv: &[String]) -> R<i32> {
     let opts = Opts::parse(argv)?;
@@ -83,7 +87,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         Some(s) => Some(s.parse::<u64>().map_err(|e| format!("--seed: {e}"))?),
         None => None,
     };
-    let mut report = replay(&dir, &log, seed)?;
+    let mut report = replay(&dir, &log, seed);
     let mut valid = report["verdict"]["valid"] == true;
     // Phase B: a run the driver started holds the driver's write-out too (any file of the driver's names it as one,
     // C7.5): its replay is replay.json's `driver`.
@@ -271,10 +275,10 @@ pub fn digest(bytes: &[u8]) -> String {
 /// outside every relay is one of these or `foreign_line`.
 pub const MAIN_KINDS: [(&str, &str); 5] = [
     ("begin", "proxy.rs:259"),
-    ("accept", "proxy.rs:287"),
-    ("stop", "proxy.rs:303"),
-    ("swap_back", "proxy.rs:318"),
-    ("exit", "proxy.rs:336"),
+    ("accept", "proxy.rs:293"),
+    ("stop", "proxy.rs:309"),
+    ("swap_back", "proxy.rs:324"),
+    ("exit", "proxy.rs:342"),
 ];
 
 /// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp,
@@ -704,13 +708,59 @@ pub fn by_thread<'a>(
     (threads, lines)
 }
 
+/// One half's inputs (C7.5), in `paths`' order: the files' bytes, and why they cannot be replayed: the producer's own
+/// record of a write-out it could not seal (`failed`, `write_out_invalid`), a file that cannot be read
+/// (`<half>_incomplete`).
+pub fn inputs<const N: usize>(
+    dir: &Path,
+    half: &str,
+    failed: &str,
+    paths: [&Path; N],
+) -> ([Vec<u8>; N], Vec<String>) {
+    let mut problems = Vec::new();
+    if dir.join(failed).exists() {
+        problems.push(format!("write_out_invalid: {failed}"));
+    }
+    let bytes = paths.map(|path| {
+        std::fs::read(path).unwrap_or_else(|e| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            problems.push(format!("{half}_incomplete: {name}: {}", e.kind()));
+            Vec::new()
+        })
+    });
+    (bytes, problems)
+}
+
+/// The INVALID report of a half whose inputs cannot be replayed: its `problems`, nothing published.
+pub fn refused(schema: &str, seed: u64, problems: Vec<String>) -> Value {
+    let mut report = json!({
+        "schema": schema,
+        "verdict": {"valid": false, "problems": problems, "divergences": [], "journal_equal": false,
+                    "journal_problems": []},
+        "metamorphic": {"seed": seed, "differences": []},
+        "capture": Value::Null,
+    });
+    withhold(&mut report);
+    report
+}
+
 /// The replay of the write-out in `dir` against the live journal `log`: replay.json's value.
-pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
-    let calls = std::fs::read(dir.join(CALLS))?;
-    let c2h = std::fs::read(dir.join(C2H))?;
-    let h2c = std::fs::read(dir.join(H2C))?;
-    let live = std::fs::read(log)?;
-    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0)
+pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> Value {
+    let paths = [CALLS, C2H, H2C].map(|name| dir.join(name));
+    let ([calls, c2h, h2c, live], problems) = inputs(
+        dir,
+        "proxy",
+        PROXY_INVALID,
+        [&paths[0], &paths[1], &paths[2], log],
+    );
+    if !problems.is_empty() {
+        return refused(
+            SCHEMA,
+            seed.unwrap_or_else(|| default_seed(&calls)),
+            problems,
+        );
+    }
+    replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0
 }
 
 /// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
@@ -824,7 +874,7 @@ fn replay_buffers(
     let equal = compared.problems.is_empty();
     let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
     let mut report = json!({
-        "schema": "m4_measure.proxy_replay/1",
+        "schema": SCHEMA,
         "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
                     "journal_equal": equal,
                     "journal_problems": compared.problems.iter().take(20).collect::<Vec<_>>()},

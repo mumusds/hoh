@@ -59,8 +59,14 @@ ALLOWED = {
     'proxy_env.rs:Store::stop_store:mono_ns': 'the main thread\'s stop store\'s pre-time (B5 b), in its record',
     'proxy_env.rs:read_token:read_to_string': 'the token file read once before the relays start (B3), never replayed',
     'proxy_env.rs:write_out_as:write': 'the write-out\'s files after the relays joined (B8): not a replayed section',
-    'proxy_env.rs:write_out_as:read': 'the proxy\'s token verdict (names and counts), kept in the driver\'s INVALID one, '
-                                      'after the section (B8)',
+    'proxy_env.rs:write_verdict:read': 'the proxy\'s token verdict (names and counts), kept in the driver\'s INVALID one, '
+                                       'outside the section (B8)',
+    'proxy_env.rs:write_verdict:write': 'token-verdict.json, the only file of an INVALID token verdict (C1.4)',
+    'proxy_env.rs:Store::write_proved:write': 'a file before the write-out, proved in memory first (Amendment 5 C7.4); '
+                                              'the section reaches it through its Env, whose record holds the result',
+    'proxy_env.rs:Store::write_proved:rename': 'the same file moved to its name (whole or not there)',
+    'proxy_env.rs:unsealed:write': 'the record of a write-out that could not be sealed (Amendment 5 C7.5), after it',
+    'proxy_env.rs:unsealed:remove_file': 'the proxy\'s own replay.json taken back when its capture is not sealed (C7.5)',
     'proxy_env.rs:write_out_as:sleep': 'the test-only pause of the write-out (--pause-write-out), after the relays',
     'proxy_env.rs:write_out_as:mono_ns': 'the write-out\'s duration (A1.4, recorded in its end record)',
     'proxy_env.rs:append_line:mono_ns': 'the exit line\'s stamp, after the write-out (B8): not a replayed section',

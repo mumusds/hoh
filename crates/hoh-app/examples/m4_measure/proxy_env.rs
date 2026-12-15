@@ -31,7 +31,13 @@
 //! memory only. The exit line (Amendment 4 C5.2) is an output buffer too: its text for either status (one stamp) and
 //! the end record holding it are scanned with the rest before the first byte; the status is computed once, after the
 //! files before the call records were written, and the call records' end record holds the exit line of that status;
-//! [`append_line`] then appends that same line to the journal.
+//! [`append_line`] then appends that same line to the journal. When the call records or that line cannot be written the
+//! process still exits non-zero, with the failure in `<producer>-invalid.json` ([`unsealed`], Amendment 5 C7.5).
+//!
+//! The files a producer writes before its write-out (the driver's ready.json, tui.json, hold-*.json and plan file, the
+//! proxy's ready file; Amendment 5 C7.4) each go through [`Store::write_proved`]: built in memory, their bytes and
+//! decoded strings proved against the host token first. A hit writes no such file and ends in token-verdict.json only
+//! (`token_in_protocol_file`).
 //!
 //! Record lines (`proxy-calls.jsonl`, one JSON object per call; `c` the connection, absent on the main thread):
 //! `line` (jk: the journal kind, j: its seq; t: a main-thread line's exact bytes, Amendment 4 C5.1), `stop` (pre:
@@ -77,6 +83,9 @@ pub const REPLAY: &str = "replay.json";
 pub const CALLS: &str = "proxy-calls.jsonl";
 pub const C2H: &str = "proxy-c2h.bin";
 pub const H2C: &str = "proxy-h2c.bin";
+/// What [`unsealed`] writes for each producer (Amendment 5 C7.5); the replay refuses a directory that holds one.
+pub const PROXY_INVALID: &str = "proxy-invalid.json";
+pub const DRIVER_INVALID: &str = "driver-invalid.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -114,15 +123,15 @@ pub enum HeadEnd {
 /// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
 /// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
 /// names the same lines.
-/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:676,
-///   `Requests::feed`; `decode` proxy.rs:536, `target` proxy.rs:612).
-/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:590): a command body (proxy.rs:780,
-///   `Requests::command`), an SSE event's data (proxy.rs:991, `Response::body`), a JSON page (proxy.rs:1027,
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:689,
+///   `Requests::feed`; `decode` proxy.rs:549, `target` proxy.rs:625).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:603): a command body (proxy.rs:793,
+///   `Requests::command`), an SSE event's data (proxy.rs:1004, `Response::body`), a JSON page (proxy.rs:1040,
 ///   `Response::end`).
-/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:971, `Response::body`;
-///   `Dechunk::feed` proxy.rs:441).
-/// - `Sse`: an SSE event's id and data field values (proxy.rs:991, `Response::body`; parts.rs:222 `SseParser::feed`).
-/// - `Header`: the request's and the response's header values (proxy.rs:721, `Requests::feed`; proxy.rs:866,
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:984, `Response::body`;
+///   `Dechunk::feed` proxy.rs:454).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:1004, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:734, `Requests::feed`; proxy.rs:879,
 ///   `Response::feed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -306,6 +315,9 @@ struct Inner {
     known_overflow: bool,
     /// Each connection's request heads: (offset in its client stream, end).
     heads: BTreeMap<u64, Vec<(u64, HeadEnd)>>,
+    /// The host token the files before the write-out are proved against (C7.4), and the hits they had.
+    token: Vec<u8>,
+    protocol: Vec<Value>,
 }
 
 impl Inner {
@@ -347,11 +359,13 @@ fn rec_line(g: u64, conn: Option<u64>, ns: i64, kind: &str, body: &str) -> Strin
 }
 
 impl Store {
-    pub fn new(cap: usize, cap_option: bool) -> Store {
+    /// `token`: the host token [`Store::write_proved`] proves each file against.
+    pub fn new(cap: usize, cap_option: bool, token: &[u8]) -> Store {
         Store {
             inner: Mutex::new(Inner {
                 cap,
                 cap_option,
+                token: token.to_vec(),
                 ..Inner::default()
             }),
         }
@@ -453,6 +467,55 @@ impl Store {
             }
             inner.known.push((conn, value.to_vec()));
         }
+    }
+
+    /// A hit outside the capture's buffers (C7.4): `file` would hold the host token (at `offset` of its bytes, when one
+    /// place holds it). No value is kept.
+    pub fn protocol_hit(&self, reason: &str, file: &str, offset: Option<usize>) {
+        let mut inner = self.lock();
+        let length = inner.token.len();
+        inner
+            .protocol
+            .push(json!({"reason": reason, "in": file, "offset": offset, "length": length}));
+    }
+
+    /// A JSON file a producer writes before its write-out (C7.4): its exact `bytes`, built in memory, are proved first
+    /// ([`json_hit`]). A hit is kept for the verdict and nothing is written; the error names the file only. The file is
+    /// whole at its name or not there (a sibling, then a rename).
+    pub fn write_proved(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let file = file_name(path);
+        let (closed, token) = {
+            let inner = self.lock();
+            (inner.closed, inner.token.clone())
+        };
+        if closed {
+            return Err(format!("{file}: written after the write-out"));
+        }
+        if let Some(at) = json_hit(bytes, &token) {
+            self.protocol_hit("token_in_protocol_file", &file, Some(at));
+            return Err(format!(
+                "token_in_protocol_file: {file} would hold the host's token"
+            ));
+        }
+        let sibling = path.with_extension("tmp");
+        std::fs::write(&sibling, bytes)
+            .and_then(|()| std::fs::rename(&sibling, path))
+            .map_err(|e| format!("{file}: {}", e.kind()))
+    }
+
+    /// The producer ends before its write-out: token-verdict.json for the hits kept so far (none: no file).
+    pub fn refuse(&self, dir: &Path, producer: Option<&str>) -> Result<(), String> {
+        let inner = self.lock();
+        if inner.protocol.is_empty() {
+            return Ok(());
+        }
+        let masked = Masked {
+            known: 1,
+            protocol: inner.protocol.len() as u64,
+            ..Masked::default()
+        };
+        let reasons = protocol_reasons(&inner.protocol);
+        write_verdict(dir, producer, &reasons, &masked, &inner, &inner.protocol)
     }
 
     /// The main thread's stop store (B5b): the clock before it, the store, its record.
@@ -1199,6 +1262,33 @@ pub fn holds(buf: &[u8], needle: &[u8]) -> bool {
     !occurrences(buf, needle).is_empty()
 }
 
+/// A JSON text as the file that would hold it (C7.4), [`Store::write_proved`]'s bytes.
+pub fn pretty(value: &Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(value).unwrap_or_default()
+}
+
+/// Where a JSON text holds `token` (C7.4): its first occurrence in the bytes, else the first string literal that holds it
+/// once decoded. Each literal of the text is decoded (a value, a key, a repeated key a parsed object would drop).
+pub fn json_hit(text: &[u8], token: &[u8]) -> Option<usize> {
+    if let Some(at) = occurrences(text, token).first() {
+        return Some(*at);
+    }
+    let mut from = 0;
+    while let Some(open) = text[from..].iter().position(|&b| b == b'"') {
+        let open = from + open;
+        let mut end = open + 1;
+        while end < text.len() && text[end] != b'"' {
+            end += if text[end] == b'\\' { 2 } else { 1 };
+        }
+        from = (end + 1).min(text.len());
+        let decoded = serde_json::from_slice::<String>(&text[open..from]);
+        if decoded.is_ok_and(|s| holds(s.as_bytes(), token)) {
+            return Some(open);
+        }
+    }
+    None
+}
+
 /// The dry replay's scan of the producer decoders' values (Amendment 3 C1.3 (ii)): every value of K as a substring of
 /// each value a [`Decoder`] yields; a response's decoded body is one stream (each piece scanned behind the last
 /// `longest - 1` bytes of the pieces before it, a hit counted once).
@@ -1282,6 +1372,8 @@ pub struct Masked {
     pub invalid: u64,
     pub unparsed_heads: u64,
     pub residual: u64,
+    /// The files before the write-out that would have held the host token (C7.4).
+    pub protocol: u64,
     pub set_overflow: bool,
 }
 
@@ -1438,6 +1530,50 @@ fn prove(
     proof
 }
 
+/// The distinct reasons of the files before the write-out that would have held the token (C7.4).
+fn protocol_reasons(hits: &[Value]) -> Vec<&'static str> {
+    ["token_in_plan", "token_in_protocol_file"]
+        .into_iter()
+        .filter(|reason| hits.iter().any(|h| h["reason"] == *reason))
+        .collect()
+}
+
+/// C1.4: INVALID writes no capture, call record, journal or replay content: `dir`/token-verdict.json only (counts,
+/// reasons, places, lengths; never bytes). One verdict file in a run's directory: the driver's keeps an INVALID one of
+/// the proxy (counts and offsets) in it. Err: the file's name and the error's kind.
+fn write_verdict(
+    dir: &Path,
+    producer: Option<&str>,
+    reasons: &[&str],
+    masked: &Masked,
+    inner: &Inner,
+    hits: &[Value],
+) -> Result<(), String> {
+    let path = dir.join(TOKEN_VERDICT);
+    let mut verdict = json!({
+        "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
+        "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
+                   "decoded": masked.decoded, "invalid": masked.invalid,
+                   "unparsed_heads": masked.unparsed_heads, "residual": masked.residual,
+                   "protocol": masked.protocol},
+        "set_overflow": masked.set_overflow,
+        "capture": {"cap": inner.cap, "cap_option": inner.cap_option, "overflow": inner.overflow},
+        "hits": hits,
+    });
+    if let Some(producer) = producer {
+        verdict["producer"] = json!(producer);
+        verdict["proxy"] = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
+    )
+    .map_err(|e| format!("{TOKEN_VERDICT}: {}", e.kind()))
+}
+
 /// The write-out's account (its `end` record and token-verdict.json hold it).
 #[derive(Debug, Default)]
 pub struct WriteOut {
@@ -1456,6 +1592,12 @@ pub struct WriteOut {
     /// The exit line, its exact bytes, that the written end record holds (None: no end record holds an exit line, and
     /// none is appended).
     pub exit: Option<String>,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(String::new, |n| {
+        String::from_utf8_lossy(n.as_encoded_bytes()).into_owned()
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1564,8 +1706,10 @@ pub fn write_out_as(
     let (report, published) = (output.dry)(&calls, &files, &journal_buf, &scan);
     let (decoded, decoded_hits) = scan.found();
     masked.decoded = decoded;
+    masked.protocol = inner.protocol.len() as u64;
     let report_bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
-    let mut hits = proof.hits;
+    let mut hits = inner.protocol.clone();
+    hits.extend(proof.hits);
     hits.extend(decoded_hits);
     // C5.2, C5.4: the exit line of either status (one stamp) and the end record holding its exact bytes are output
     // buffers too, scanned before the first byte like the others.
@@ -1597,7 +1741,7 @@ pub fn write_out_as(
             }
         }
     }
-    let mut reasons = Vec::new();
+    let mut reasons = protocol_reasons(&inner.protocol);
     for (reason, bad) in [
         ("token_elsewhere", masked.elsewhere + masked.residual > 0),
         ("token_decoded", masked.decoded > 0),
@@ -1614,35 +1758,13 @@ pub fn write_out_as(
     let mut errors = Vec::new();
     let write = |errors: &mut Vec<String>, path: &Path, bytes: &[u8]| {
         if let Err(e) = std::fs::write(path, bytes) {
-            errors.push(format!("{}: {}", path.display(), e.kind()));
+            errors.push(format!("{}: {}", file_name(path), e.kind()));
             return false;
         }
         true
     };
     if !reasons.is_empty() {
-        // C1.4: INVALID writes no capture, call record, journal or replay content: the verdict only.
-        let mut verdict = json!({
-            "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
-            "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
-                       "decoded": masked.decoded, "invalid": masked.invalid,
-                       "unparsed_heads": masked.unparsed_heads, "residual": masked.residual},
-            "set_overflow": masked.set_overflow,
-            "capture": {"cap": inner.cap, "cap_option": inner.cap_option, "overflow": inner.overflow},
-            "hits": hits,
-        });
-        if let Some(producer) = output.producer {
-            // One verdict file in a run's directory: an INVALID one of the proxy (counts and offsets) is kept in it.
-            verdict["producer"] = json!(producer);
-            verdict["proxy"] = std::fs::read(dir.join(TOKEN_VERDICT))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or(Value::Null);
-        }
-        write(
-            &mut errors,
-            &dir.join(TOKEN_VERDICT),
-            &serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
-        );
+        errors.extend(write_verdict(dir, output.producer, &reasons, &masked, &inner, &hits).err());
         return WriteOut {
             masked,
             overflow: inner.overflow.is_some(),
@@ -1721,6 +1843,45 @@ pub fn append_line<T>(
     (sealed, append())
 }
 
+/// The process's exit status after the write-out (Amendment 5 C7.5, R-1505). The sealed status when its exit line is in
+/// both the call records' end record and the journal, or when a token verdict wrote no content (already non-zero).
+/// Otherwise the evidence is incomplete whatever status was decided: never 0; the failure (the files' names and the
+/// errors' kinds) is recorded where it can be, in `dir`/`name`, which the replay refuses; the dry replay's `report`
+/// (None: not written) is taken back, so no valid report of an unsealed capture stays.
+pub fn unsealed(
+    dir: &Path,
+    name: &str,
+    report: Option<&str>,
+    out: &WriteOut,
+    exit: &std::io::Result<bool>,
+    token: &[u8],
+) -> i32 {
+    if !out.reasons.is_empty() || (out.exit.is_some() && matches!(exit, Ok(true))) {
+        return out.status;
+    }
+    let status = if out.status == 0 { 1 } else { out.status };
+    let mut errors = out.errors.clone();
+    if let Err(e) = exit {
+        errors.push(format!("exit line: {}", e.kind()));
+    }
+    if let Some(report) = report
+        && let Err(e) = std::fs::remove_file(dir.join(report))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        errors.push(format!("{report}: not taken back: {}", e.kind()));
+    }
+    let record = json!({"schema": "m4_measure.write_out_invalid/1", "valid": false,
+                        "reason": "write_out_failed", "status": status, "errors": errors})
+    .to_string();
+    if holds(record.as_bytes(), token) {
+        return status;
+    }
+    if let Err(e) = std::fs::write(dir.join(name), record) {
+        eprintln!("m4_measure: {name}: {}", e.kind());
+    }
+    status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1781,9 +1942,43 @@ mod tests {
         assert!(proof.hits.iter().all(|h| h["reason"] == "token_elsewhere"));
     }
 
+    /// C7.4 (R-1503): a JSON text holds the token as bytes, or in a string literal once decoded: a value, a key, a
+    /// repeated key's dropped value; a literal after an escaped quote or backslash is still found, and the same text
+    /// without the token is not a hit. A proved write leaves no file on a hit.
+    #[test]
+    fn t10s2b_r6b_fix1_a_json_text_is_proved_by_its_bytes_and_its_decoded_literals() {
+        let text = std::str::from_utf8(TOKEN).unwrap();
+        let escaped = format!("\\u{:04x}{}", TOKEN[0], &text[1..]);
+        let rows = [
+            (format!(r#"{{"a":"{text}"}}"#), Some(6)),
+            (format!(r#"{{"a":"x-{escaped}-x"}}"#), Some(5)),
+            (format!(r#"{{"{escaped}":1}}"#), Some(1)),
+            (format!(r#"{{"a":"{escaped}","a":"z"}}"#), Some(5)),
+            (format!(r#"["\"","\\","{escaped}"]"#), Some(11)),
+            (
+                format!(r#"{{"a":"{}"}}"#, &escaped[..escaped.len() - 1]),
+                None,
+            ),
+            (r#"["\"","\\","#.to_owned(), None),
+        ];
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2b-p-")
+            .tempdir()
+            .unwrap();
+        for (i, (json, at)) in rows.iter().enumerate() {
+            assert_eq!(json_hit(json.as_bytes(), TOKEN), *at, "row {i}");
+            let store = Store::new(CAP, false, TOKEN);
+            let path = dir.path().join(format!("{i}.json"));
+            let wrote = store.write_proved(&path, json.as_bytes());
+            assert_eq!(wrote.is_ok(), at.is_none(), "row {i}: {wrote:?}");
+            assert_eq!(path.exists(), at.is_none(), "row {i}");
+            assert!(!wrote.err().unwrap_or_default().contains(text), "row {i}");
+        }
+    }
+
     #[test]
     fn t10s2b_r6_fix1_a_short_forwarded_value_is_invalid_and_k_is_bounded() {
-        let store = Store::new(CAP, false);
+        let store = Store::new(CAP, false, TOKEN);
         let mut values: Vec<Vec<u8>> = vec![b"short".to_vec()];
         values.extend((0..KNOWN_MAX).map(|i| format!("value-{i:04}-0123456789").into_bytes()));
         let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();

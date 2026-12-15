@@ -28,10 +28,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::proxy::json_strings;
-use crate::proxy_env::{BASE, Scan};
+use crate::proxy_env::{BASE, DRIVER_INVALID, Scan};
 use crate::proxy_replay::{
-    Calls, Lifecycle, Mix, Sealed, by_thread, compare, default_seed, digest, place, read_calls,
-    slice, split, withhold,
+    Calls, Lifecycle, Mix, Sealed, by_thread, compare, default_seed, digest, inputs, place,
+    read_calls, refused, slice, split, withhold,
 };
 use crate::screen::{Screen, Size};
 use crate::tui::{Section, reader};
@@ -44,49 +44,49 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1360"),
-    ("plan", "tui.rs:1366"),
-    ("proxy", "tui.rs:1490"),
-    ("stop", "tui.rs:1381"),
-    ("hangup", "tui.rs:1382"),
-    ("tui_exit", "tui.rs:1516"),
-    ("proxy_exit", "tui.rs:1527"),
-    ("exit", "tui.rs:1401"),
+    ("begin", "tui.rs:1370"),
+    ("plan", "tui.rs:1376"),
+    ("proxy", "tui.rs:1504"),
+    ("stop", "tui.rs:1391"),
+    ("hangup", "tui.rs:1392"),
+    ("tui_exit", "tui.rs:1530"),
+    ("proxy_exit", "tui.rs:1541"),
+    ("exit", "tui.rs:1411"),
 ];
 const SCHEMA: &str = "m4_measure.driver_replay/1";
 /// Of them, the kinds only a driver that never got its release writes itself.
 const UNRELEASED: [&str; 2] = ["stop", "hangup"];
 
 /// The files whose presence makes a directory a driver's run (C7.5): its replay's inputs and what it wrote before them.
-const ARTIFACTS: [&str; 6] = [PLAN, CALLS, PTY, JOURNAL, "ready.json", "tui.json"];
+const ARTIFACTS: [&str; 7] = [
+    PLAN,
+    CALLS,
+    PTY,
+    JOURNAL,
+    "ready.json",
+    "tui.json",
+    DRIVER_INVALID,
+];
 
 /// The replay of the driver's write-out in `dir`: replay.json's `driver`; None when `dir` holds no file of a driver's.
 /// One of the replay's inputs missing while another file of the driver's is there is INVALID `driver_incomplete`, never
-/// a skipped replay (C7.5).
+/// a skipped replay, and so is a write-out the driver recorded as not sealed (C7.5).
 pub fn replay(dir: &Path, seed: Option<u64>) -> Option<Value> {
     if !ARTIFACTS.iter().any(|name| dir.join(name).exists()) {
         return None;
     }
-    let mut missing = Vec::new();
-    let mut read = |name: &str| {
-        std::fs::read(dir.join(name)).unwrap_or_else(|e| {
-            missing.push(format!("driver_incomplete: {name}: {}", e.kind()));
-            Vec::new()
-        })
-    };
-    let (calls, pty, plan, live) = (read(CALLS), read(PTY), read(PLAN), read(JOURNAL));
-    if missing.is_empty() {
-        return Some(replay_buffers(&calls, &pty, &plan, &live, seed, None, true).0);
+    let paths = [CALLS, PTY, PLAN, JOURNAL].map(|name| dir.join(name));
+    let ([calls, pty, plan, live], problems) = inputs(
+        dir,
+        "driver",
+        DRIVER_INVALID,
+        paths.each_ref().map(|p| p.as_path()),
+    );
+    if !problems.is_empty() {
+        let seed = seed.unwrap_or_else(|| default_seed(&calls));
+        return Some(refused(SCHEMA, seed, problems));
     }
-    let mut report = json!({
-        "schema": SCHEMA,
-        "verdict": {"valid": false, "problems": missing, "divergences": [], "journal_equal": false,
-                    "journal_problems": []},
-        "metamorphic": {"seed": seed.unwrap_or_else(|| default_seed(&calls)), "differences": []},
-        "capture": Value::Null,
-    });
-    withhold(&mut report);
-    Some(report)
+    Some(replay_buffers(&calls, &pty, &plan, &live, seed, None, true).0)
 }
 
 /// The driver's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file is

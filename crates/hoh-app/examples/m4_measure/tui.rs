@@ -1327,14 +1327,21 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
     };
     let value = serde_json::from_slice(&plan)?;
+    let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some(), &token));
+    // C7.4: a refusal before anything is measured leaves its verdict, the only file.
+    let refuse = |why: &str| -> R<i32> {
+        store.protocol_hit("token_in_plan", tui_env::PLAN, None);
+        store.refuse(&dir, Some("driver"))?;
+        Err(format!("token_in_plan: {why}").into())
+    };
     // Before the parse: its refusals name the value they refuse.
     if plan_holds(&token, &plan, &value) {
-        return Err("token_in_plan: the plan holds the host's token".into());
+        return refuse("the plan holds the host's token");
     }
     let phases = parse_plan(&value)?;
     validate_plan(&phases)?;
     if plan_types(&token, &phases) {
-        return Err("token_in_plan: the plan types the host's token".into());
+        return refuse("the plan types the host's token");
     }
     let start = Start {
         plan_len: plan.len() as u64,
@@ -1346,9 +1353,12 @@ pub fn run(argv: &[String]) -> R<i32> {
             .saturating_mul(SECOND),
         size: phases.first().ok_or("an empty plan")?.size,
     };
-    std::fs::write(dir.join(tui_env::PLAN), &plan)?;
+    if let Err(e) = store.write_proved(&dir.join(tui_env::PLAN), &plan) {
+        store.refuse(&dir, Some("driver"))?;
+        return Err(e.into());
+    }
     let mut d = Driver {
-        store: Arc::new(Store::new(cap, opts.opt("capture-cap").is_some())),
+        store,
         term,
         timer: identity(std::process::id())?,
         proxy: None,
@@ -1403,22 +1413,25 @@ pub fn run(argv: &[String]) -> R<i32> {
         let exit = out.exit.clone();
         (out, exit)
     });
+    let status = proxy_env::unsealed(&d.dir, proxy_env::DRIVER_INVALID, None, &out, &exit, &token);
     drop(token);
-    if out.status != code || !out.errors.is_empty() || !matches!(exit, Ok(true)) {
+    if status != code || !out.errors.is_empty() || !matches!(exit, Ok(true)) {
         eprintln!(
             "m4_measure tui: incomplete evidence: exit status {}, the run's {code}, write-out errors {:?}, exit line \
-             appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}), dry replay valid {}",
-            out.status,
+             appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}, files {}), dry replay \
+             valid {}",
+            status,
             out.errors,
             exit.map_err(|e| e.kind()),
             out.overflow,
             out.reasons,
             out.masked.elsewhere + out.masked.residual,
             out.masked.decoded,
+            out.masked.protocol,
             out.replay_valid,
         );
     }
-    Ok(out.status)
+    Ok(status)
 }
 
 impl Driver {
@@ -1434,10 +1447,11 @@ impl Driver {
         let unit = opts.get("tui-unit")?.to_owned();
         let command = tui_command(opts, project, &unit, slave)?;
         let ready = self.start_proxy(project)?;
-        write_json(
+        self.store.write_proved(
             &self.dir.join("ready.json"),
-            &json!({"driver": self.timer, "clock": clock()?, "pty": {"path": master.path, "rdev": master.rdev},
-                    "proxy": ready, "size": start.size.name()}),
+            &proxy_env::pretty(&json!({
+                "driver": self.timer, "clock": clock()?, "pty": {"path": master.path, "rdev": master.rdev},
+                "proxy": ready, "size": start.size.name()})),
         )?;
         wait_json(
             &self.dir.join("release"),
@@ -1670,7 +1684,7 @@ mod tests {
     fn live(dir: &Path, start: Start, command: Option<Command>) -> (&'static Live, OwnedFd) {
         let (master, slave) = open_pty(start.size).unwrap();
         raw(&slave);
-        let store = Arc::new(Store::new(tui_env::CAP, false));
+        let store = Arc::new(Store::new(tui_env::CAP, false, &[]));
         let (mut begin, c) = (identity(std::process::id()).unwrap(), clock().unwrap());
         begin["boot_id"] = c["boot_id"].clone();
         begin["time_ns"] = c["time_ns"].clone();

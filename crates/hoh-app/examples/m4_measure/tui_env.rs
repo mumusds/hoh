@@ -39,10 +39,10 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
-use crate::proxy_env::{Cursor, Scan, Store, TICK, rec_g};
+use crate::proxy_env::{Cursor, Scan, Store, TICK, pretty, rec_g};
 use crate::proxy_replay::digest;
 use crate::screen::Size;
-use crate::tui::{Wait, read_identity, wait_json, winsize, write_json};
+use crate::tui::{Wait, read_identity, wait_json, winsize};
 
 /// The driver's capture cap (A1.4): calls, PTY-out bytes and journal together.
 pub const CAP: usize = 256 << 20;
@@ -93,10 +93,10 @@ pub const LINE_FIELDS: [(&str, &[&str], &str); 21] = [
     (
         "begin",
         &["pid", "start_time", "boot_id", "time_ns", "capture_cap"],
-        "tui.rs:1360",
+        "tui.rs:1370",
     ),
-    ("plan", &["bound_ns", "settle_ns"], "tui.rs:1366"),
-    ("proxy", &["pid", "start_time"], "tui.rs:1490"),
+    ("plan", &["bound_ns", "settle_ns"], "tui.rs:1376"),
+    ("proxy", &["pid", "start_time"], "tui.rs:1504"),
     ("release", &[], "tui.rs:776"),
     ("phase", &["size"], "tui.rs:815"),
     ("attach", &[], "tui.rs:884"),
@@ -112,9 +112,9 @@ pub const LINE_FIELDS: [(&str, &[&str], &str); 21] = [
     ("check", &["ok"], "tui.rs:1078"),
     ("stop", &["why"], "tui.rs:763"),
     ("hangup", &["master_closed"], "tui.rs:1239"),
-    ("tui_exit", &["exit", "signal", "killed"], "tui.rs:1516"),
-    ("proxy_exit", &["exit", "signal", "killed"], "tui.rs:1527"),
-    ("exit", &["status"], "tui.rs:1401"),
+    ("tui_exit", &["exit", "signal", "killed"], "tui.rs:1530"),
+    ("proxy_exit", &["exit", "signal", "killed"], "tui.rs:1541"),
+    ("exit", &["status"], "tui.rs:1411"),
 ];
 
 /// The `registered` line's fields from the registration file's object: exactly `unit` (a string), `pid` and
@@ -480,7 +480,9 @@ impl Env for Live {
     }
 
     fn write_file(&self, file: &str, value: &Value) -> Result<(), String> {
-        let r = write_json(&self.dir.join(file), value).map_err(|e| e.to_string());
+        let r = self
+            .store
+            .write_proved(&self.dir.join(file), &pretty(value));
         self.rec(
             "write_file",
             &format!(
@@ -562,7 +564,9 @@ impl Env for Live {
     fn publish(&self) -> Result<(), String> {
         let r = match self.identity.borrow().as_ref() {
             None => Err("no TUI identity".to_owned()),
-            Some(v) => write_json(&self.dir.join("tui.json"), v).map_err(|e| e.to_string()),
+            Some(v) => self
+                .store
+                .write_proved(&self.dir.join("tui.json"), &pretty(v)),
         };
         self.rec(
             "publish",
