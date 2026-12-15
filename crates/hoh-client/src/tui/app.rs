@@ -1602,6 +1602,20 @@ fn event_rows(
             tasks.push((id, text));
         }
     }
+    // One check execution's evidence row gives its test block on its own line under it (CR-060 decision 1,
+    // DC-T05-KINDS r4), as a plan's task rows do.
+    if let Some(id) = crate::block_kinds::test_block(kind, payload) {
+        let show = |v: &Value| super::fold::visible(&display_field(v.as_str().unwrap_or("无")));
+        tasks.push((
+            id,
+            format!(
+                "  测试 {} {dot} {} {dot} {}",
+                show(&payload["evidence_id"]),
+                show(&payload["check_id"]),
+                marked(&show(&payload["outcome"]))
+            ),
+        ));
+    }
     let pending = if kind == "run.mode_change_pending" {
         payload["to"]
             .as_str()

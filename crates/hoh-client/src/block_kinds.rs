@@ -3,21 +3,24 @@
 //! One pure function, [`classify`], is the only place the TUI decides that an event row is a block. Its rows are the
 //! lead's table: message = `public.message`; tool = `public.tool_started` / `public.tool_completed` (one block id);
 //! handoff = the kinds [`crate::focus::is_handoff_kind`] accepts; decision = `decision.*`; evidence =
-//! `evidence.recorded`; task = `task.*` and `plan.imported`. Every other kind is `None`: its row stays a notice with no
-//! block actions, never a guessed kind. `BlockKind::Diff` and `BlockKind::Test` have no producer chosen yet (design
-//! note DC-T05-KINDS); their rows are added here, beside the others, when it is.
+//! `evidence.recorded`; task = `task.*` and `plan.imported`; diff = `candidate.frozen` naming its candidate (CR-060
+//! decision 3, M4-T05 S5b-1). Every other kind is `None`: its row stays a notice with no block actions, never a guessed
+//! kind. A test block is the second block of one check execution's `evidence.recorded` (`kind` `check`, CR-060
+//! decision 1): [`test_block`], never guessed from a check id.
 
 use crate::block_action::BlockKind;
 use serde_json::Value;
 
 /// The block kind of a committed event of `kind` with `payload`, or `None` when the event is not a public block.
 ///
-/// `payload` is part of the signature because a row may need it (the diff and test rows of DC-T05-KINDS); none of the
-/// current rows reads it.
+/// The diff row reads `payload`: a `candidate.frozen` that names no candidate is no block.
 pub fn classify(kind: &str, payload: &Value) -> Option<BlockKind> {
-    let _ = payload;
     match kind {
         "public.message" => Some(BlockKind::Message),
+        "candidate.frozen" => payload["candidate_id"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(|_| BlockKind::Diff),
         "public.tool_started" | "public.tool_completed" => Some(BlockKind::Tool),
         "evidence.recorded" => Some(BlockKind::Evidence),
         "plan.imported" => Some(BlockKind::Task),
@@ -39,12 +42,17 @@ pub fn classify(kind: &str, payload: &Value) -> Option<BlockKind> {
 }
 
 /// The stable identity of the block an event of `kind` belongs to: the payload's `block_id` when it carries one, a
-/// task event's `entity:task:<task_id>`, else the host's event rule `event:<project_id>:<seq>:0`
-/// (`hoh_core::persistence::timeline`).
+/// task event's `entity:task:<task_id>`, a frozen candidate's `entity:diff:<candidate_id>` (CR-060 decision 3), else
+/// the host's event rule `event:<project_id>:<seq>:0` (`hoh_core::persistence::timeline`).
 pub fn block_identity(project_id: &str, seq: i64, kind: BlockKind, payload: &Value) -> String {
     let nonempty = |key: &str| payload[key].as_str().filter(|s| !s.is_empty());
     if let Some(block) = nonempty("block_id") {
         return block.to_owned();
+    }
+    if kind == BlockKind::Diff
+        && let Some(candidate) = nonempty("candidate_id")
+    {
+        return format!("entity:diff:{candidate}");
     }
     if kind == BlockKind::Task
         && let Some(task) = nonempty("task_id")
@@ -81,21 +89,35 @@ pub fn block_identities(
     vec![block_identity(project_id, seq, kind, payload)]
 }
 
-/// Every block an event of `kind` with `payload` gives, with its kind, in its payload's order (M4-T05 S5b-1).
+/// The test block of one check execution's evidence (CR-060 decision 1): `entity:test:<evidence_id>` for an
+/// `evidence.recorded` whose payload `kind` is exactly `check` and names its evidence. None for any other event: an
+/// attempt verdict, a historical event without the kind, a check id alone.
+pub fn test_block(kind: &str, payload: &Value) -> Option<String> {
+    (kind == "evidence.recorded" && payload["kind"] == "check")
+        .then(|| payload["evidence_id"].as_str())
+        .flatten()
+        .filter(|e| !e.is_empty())
+        .map(|e| format!("entity:test:{e}"))
+}
+
+/// Every block an event of `kind` with `payload` gives, with its kind, in its payload's order (M4-T05 S5b-1): its
+/// [`block_identities`], then a check execution's [`test_block`].
 pub fn blocks_of(
     project_id: &str,
     seq: i64,
     kind: &str,
     payload: &Value,
 ) -> Vec<(BlockKind, String)> {
-    classify(kind, payload)
+    let mut blocks: Vec<(BlockKind, String)> = classify(kind, payload)
         .map(|block_kind| {
             block_identities(project_id, seq, block_kind, payload)
                 .into_iter()
                 .map(|id| (block_kind, id))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    blocks.extend(test_block(kind, payload).map(|id| (BlockKind::Test, id)));
+    blocks
 }
 
 #[cfg(test)]

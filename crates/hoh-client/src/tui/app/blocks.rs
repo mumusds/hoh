@@ -1087,6 +1087,9 @@ struct Fact {
     identity: Vec<String>,
     /// Known only from a Focus timeline descriptor: the block's own event, once it comes, replaces it.
     provisional: bool,
+    /// The line shown instead of a body that was never recorded (a diff block's `diff_reason`, a historical
+    /// `candidate.frozen` without the field: CR-060 decision 3). Such a block reads nothing and copies nothing.
+    absent: Option<String>,
 }
 
 impl Fact {
@@ -1947,8 +1950,27 @@ impl Blocks {
     ) -> Option<String> {
         self.layout_revision += 1;
         let block_kind = crate::block_kinds::classify(kind, payload)?;
-        let seq_u = u64::try_from(seq).ok()?;
         let block_id = crate::block_kinds::block_identity(project_id, seq, block_kind, payload);
+        let primary = self.observe_one(route_run, own_run, seq, block_kind, block_id, payload);
+        // One check execution's evidence also gives its test block (CR-060 decision 1, DC-T05-KINDS r4).
+        if let Some(test) = crate::block_kinds::test_block(kind, payload) {
+            self.observe_one(route_run, own_run, seq, BlockKind::Test, test, payload);
+        }
+        primary
+    }
+
+    /// One block `block_id` of kind `block_kind` an event at `seq` with `payload` gives.
+    fn observe_one(
+        &mut self,
+        route_run: Option<&str>,
+        own_run: Option<&str>,
+        seq: i64,
+        block_kind: BlockKind,
+        block_id: String,
+        payload: &Value,
+    ) -> Option<String> {
+        self.layout_revision += 1;
+        let seq_u = u64::try_from(seq).ok()?;
         let run_id = route_run
             .filter(|r| !r.is_empty())
             .or_else(|| payload["run_id"].as_str())
@@ -1984,6 +2006,7 @@ impl Blocks {
                     need: None,
                     identity: Vec::new(),
                     provisional: false,
+                    absent: None,
                 }
             }
         };
@@ -2113,6 +2136,20 @@ impl Blocks {
                         })
                         .unwrap_or_default(),
                 });
+            }
+            BlockKind::Diff | BlockKind::Test => {
+                fact.pieces.clear();
+                fact.identity.clear();
+                reader.cached.remove(&block_id);
+                let (piece, identity, absent) = if block_kind == BlockKind::Diff {
+                    diff_body(payload)
+                } else {
+                    let (piece, identity) = test_body(payload);
+                    (piece, identity, None)
+                };
+                fact.pieces.extend(piece.map(|p| (0, p)));
+                fact.identity = identity;
+                fact.absent = absent;
             }
             BlockKind::Task if block_id.starts_with("entity:task:") => {
                 fact.pieces.clear();
@@ -2287,6 +2324,7 @@ impl Blocks {
                 need: Some(Need::Probe { refs }),
                 identity: Vec::new(),
                 provisional: true,
+                absent: None,
             },
         );
         self.checked();
@@ -2373,7 +2411,8 @@ impl Blocks {
         if fact.need.is_some() {
             return !self.resolves(block_id);
         }
-        !fact.binary()
+        fact.absent.is_none()
+            && !fact.binary()
             && matches!(
                 self.list.body_load(block_id),
                 Some(BodyLoad::Idle | BodyLoad::Failed(_))
@@ -2685,6 +2724,13 @@ impl Blocks {
         };
         if self.copies.contains_key(&id) {
             self.results.insert(id, vec![COPY_IN_PROGRESS.to_owned()]);
+            return;
+        }
+        if let Some(absent) = self.facts.get(&id).and_then(|f| f.absent.clone()) {
+            self.results.insert(
+                id,
+                vec!["status error".to_owned(), format!("复制被拒绝：{absent}")],
+            );
             return;
         }
         match self.act(BlockAction::Copy) {
@@ -3162,6 +3208,8 @@ impl Blocks {
             rows.push(format!("  未读取 {dot} Enter 展开（先探测长度）"));
         } else if self.resolves(block_id) || fact.need.is_some() {
             rows.push("  解析中（只读查询）".to_owned());
+        } else if let Some(absent) = &fact.absent {
+            rows.push(format!("  {absent}"));
         } else if fact.binary() {
             // The metadata and the download action are among the identity lines; no byte of it is shown.
         } else {
@@ -3277,6 +3325,124 @@ impl Blocks {
         );
         Some((id, rows))
     }
+}
+
+/// A payload string field for an identity line: control characters made visible, at most 120 characters.
+fn shown(value: &Value) -> String {
+    crate::tui::fold::visible(value.as_str().unwrap_or("无"))
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// The body of one registered artifact row (`ArtifactRow::json`) as one segment at offset 0. Text by its registered
+/// classification only (`text_kind`, CR-060): a row without it is a binary object, shown by its metadata and the
+/// download action. None without an identity or a length.
+fn artifact_piece(row: &Value, identity: &mut Vec<String>) -> Option<Piece> {
+    let (Some(id), Some(sha), Some(bytes)) = (
+        row["artifact_id"].as_str(),
+        row["sha256"].as_str(),
+        row["bytes"].as_u64(),
+    ) else {
+        return None;
+    };
+    let text = row["text_kind"].as_str().is_some_and(|k| !k.is_empty());
+    if !text {
+        let view = crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
+            artifact_id: id.to_owned(),
+            sha256: sha.to_owned(),
+            bytes,
+            media_type: row["mime"].as_str().unwrap_or_default().to_owned(),
+        });
+        identity.extend(view.lines().map(str::to_owned));
+    }
+    Some(Piece::Segment(BodySegment {
+        artifact_id: id.to_owned(),
+        sha256: sha.to_owned(),
+        first_offset: 0,
+        len: bytes,
+        text,
+    }))
+}
+
+/// A frozen candidate's diff block (CR-060 decision 3): its stored `candidate_diff` object is the body, with its base
+/// and stats; a diff that could not be stored (`diff` null) states its `diff_reason` instead of a body; a historical
+/// event without the fields says the diff was not recorded. The candidate is named (C1, never C2).
+fn diff_body(payload: &Value) -> (Option<Piece>, Vec<String>, Option<String>) {
+    let mut identity = vec![format!("candidate {}", shown(&payload["candidate_id"]))];
+    let stored = payload["artifacts"].as_array().and_then(|rows| {
+        rows.iter()
+            .find(|r| r["kind"] == "candidate_diff")
+            .or_else(|| rows.first())
+    });
+    if let Some(row) = stored {
+        let stats = &payload["diff_stats"];
+        let count = |key: &str| stats[key].as_u64().unwrap_or(0);
+        identity.push(format!(
+            "差异 基线 {}，文件 {}，+{} -{}",
+            shown(&payload["diff_base"]),
+            count("files_changed"),
+            count("insertions"),
+            count("deletions")
+        ));
+        let piece = artifact_piece(row, &mut identity);
+        return (piece, identity, None);
+    }
+    let absent = match payload.get("diff_reason") {
+        Some(reason) => format!("差异未生成：{}（diff 为 null）", shown(reason)),
+        None => "此候选未记录差异（CR-060 之前的事件）".to_owned(),
+    };
+    (None, identity, Some(absent))
+}
+
+/// One check execution's test block (CR-060 decision 1): its body is stdout.log, else stderr.log when stdout.log is 0
+/// bytes and stderr.log is not; one file, never the two concatenated. Its lines name that file, the evidence, its
+/// candidate and check, the observations (at most 20) and every reference (3 + N: execution.json, stdout.log,
+/// stderr.log and each declared artifact).
+fn test_body(payload: &Value) -> (Option<Piece>, Vec<String>) {
+    let rows: &[Value] = payload["artifacts"].as_array().map_or(&[], Vec::as_slice);
+    let of = |kind: &str| rows.iter().find(|r| r["kind"] == kind);
+    let bytes = |row: Option<&Value>| row.and_then(|r| r["bytes"].as_u64()).unwrap_or(0);
+    let (stdout, stderr) = (of("stdout"), of("stderr"));
+    let body = if bytes(stdout) == 0 && bytes(stderr) > 0 {
+        stderr
+    } else {
+        stdout
+    };
+    let mut identity = vec![match body {
+        Some(row) => format!("正文 {}（{} 字节）", shown(&row["name"]), bytes(Some(row))),
+        None => "正文 无 stdout.log 引用".to_owned(),
+    }];
+    identity.push(format!(
+        "evidence {}，candidate {}，check {}，{}",
+        shown(&payload["evidence_id"]),
+        shown(&payload["candidate_id"]),
+        shown(&payload["check_id"]),
+        shown(&payload["outcome"])
+    ));
+    for observation in payload["observations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(20)
+    {
+        identity.push(format!(
+            "观测 {} {}",
+            shown(&observation["test_id"]),
+            shown(&observation["status"])
+        ));
+    }
+    for row in rows {
+        identity.push(format!(
+            "引用 {} {} {} 字节 sha256 {}",
+            shown(&row["name"]),
+            shown(&row["kind"]),
+            bytes(Some(row)),
+            shown(&row["sha256"])
+        ));
+    }
+    let piece = body.and_then(|row| artifact_piece(row, &mut identity));
+    (piece, identity)
 }
 
 /// Runs one job against the host (off the draw thread): read-only GETs and a file under `.hoh/exports`.
