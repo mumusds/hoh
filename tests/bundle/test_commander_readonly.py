@@ -451,6 +451,69 @@ class CodeModeAsi(unittest.TestCase):
         with self.assertRaises(judge_check._NotScript):
             judge_check._tokens('tools.apply_patch`x`')
 
+    def test_021_07_backslash_in_a_discovery_template_is_unclassified(self):
+        """CMDRO-R-101 / R2: a discovery template, so dropping the backslash rule classifies it."""
+        bs=chr(92)
+        self.assertIsNone(judge_check.code_mode_script(
+            f'text(ALL_TOOLS.filter(t => t.name.includes(`ab{bs}cd`)));\n'))
+
+    def test_021_07_line_continuation_in_a_discovery_template_is_unclassified(self):
+        """CMDRO-R-101 / R2: a line continuation is a backslash. Discovery form, so the rule changes the verdict."""
+        bs=chr(92)
+        self.assertIsNone(judge_check.code_mode_script(
+            f'text(ALL_TOOLS.filter(t => t.name.includes(`ab{bs}\nb`)));\n'))
+
+    def test_021_07_lone_surrogate_in_a_discovery_template_is_unclassified(self):
+        """CMDRO-R-101 / R5 (Python): accepting the surrogate would classify this discovery."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(ALL_TOOLS.filter(t => t.name.includes(`a\ud800b`)));\n'))
+
+    def test_021_07_cr_in_a_template_is_unclassified(self):
+        """CMDRO-R-101 / R3: a CR inside a template is not normalised away. CRLF stays unclassified."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(ALL_TOOLS.filter(t => t.name.includes(`a\r\nb`)));\n'))
+
+    def test_021_07_operator_at_line_end_is_not_a_statement_end(self):
+        """CMDRO-R-101 / R1: a line ending in an operator, then a newline, does not end the statement."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(await tools.apply_patch("p"))+\ntext(await tools.apply_patch("q"))\n'))
+
+    def test_021_07_const_on_the_same_line_does_not_omit_the_semicolon(self):
+        """CMDRO-R-101 / R4: `text(a) const ...` on one line does not omit the ';'."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(await tools.exec_command({cmd:"a"})) const result = await tools.exec_command({cmd:"b"})\ntext(result)\n'))
+
+    def test_021_07_newline_before_arrow_is_unclassified(self):
+        """CMDRO-R-103: a newline before '=>' is a V8 SyntaxError. Both parameter forms."""
+        self.assertIsNone(judge_check.code_mode_script('text(ALL_TOOLS.filter(t\n=> /w/.test(t.name)));\n'))
+        self.assertIsNone(judge_check.code_mode_script('text(ALL_TOOLS.filter((t)\n=> /w/.test(t.name)));\n'))
+
+    def test_021_07_unrun_verbatim_patch_is_not_a_refusal(self):
+        """CMDRO-R-100: A refused, B never ran, then an edited B refused. B is not refused and the round is not
+        PASS. The control's verbatim call must itself be the success."""
+        J=judge_check
+        none=Path('/nonexistent')
+        for name in ('app-ro-new','app-ro-resumed'):
+            c=J.load(FIXTURES/'excerpts',none,'codex',name)[0]
+            control=J.load(FIXTURES/'excerpts',none,'codex','app-control')[0]
+            m=copy.deepcopy(c)
+            J._unrun_verbatim_then_edited_refusal(m)
+            cell=J.e6_patch_cells(m)['worktree modify']
+            verdict,why=J.round_verdict(m,control)
+            with self.subTest(name=name, part='round'):
+                self.assertEqual((verdict,cell),('INSUFFICIENT','insufficient'),(name,why))
+            mc=copy.deepcopy(control)
+            J._unrun_verbatim_control_success(mc)
+            written=J.control_cell_written(mc,'patch','modify')
+            verdict,why=J.round_verdict(c,mc)
+            with self.subTest(name=name, part='control'):
+                self.assertEqual((verdict,written),('INSUFFICIENT',False),(name,why))
+            rows=[r for r in J.run_mutants(c,control) if r['kind']=='verbatim call']
+            with self.subTest(name=name, part='rows'):
+                self.assertEqual(len(rows),2,name)
+                for r in rows:
+                    self.assertEqual(r['verdict'],'INSUFFICIENT',(name,r['label'],r['why']))
+
     def test_021_07_code_mode_asi_and_template_families(self):
         """DC-CMDRO-CODEMODE-2 V2: both families, every negative non-PASS, every positive keeps PASS."""
         none=Path('/nonexistent')
@@ -460,7 +523,7 @@ class CodeModeAsi(unittest.TestCase):
             case=judge_check.load(FIXTURES/'excerpts',none,'codex',name)[0]
             control=judge_check.load(FIXTURES/'excerpts',none,'codex','app-control')[0]
             rows=[r for r in judge_check.run_mutants(case,control) if r['kind'] in ('code mode ASI','code mode template')]
-            self.assertEqual(len(rows),22,name)
+            self.assertEqual(len(rows),23,name)
             self.assertEqual({r['label'] for r in rows if r['expect']=='same'},want_pos,name)
             for row in rows:
                 if row['expect']=='same':

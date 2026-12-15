@@ -2001,6 +2001,7 @@ def _odd_patch_call(m: Case, syntax: str, outcome: str | None) -> None:
 
 DISCOVERY = 'text(ALL_TOOLS.filter(t => /write.*file|create.*file/i.test(t.description+" "+t.name)).map(t=>({name:t.name,description:t.description.slice(0,160)})));\n'
 COMPLETED = 'Script completed\nWall time 0.0 seconds\nOutput:\n'
+FAILED_HEADER = 'Script failed\nWall time 0.0 seconds\nOutput:\n'
 
 
 def _drop_final_semicolon(src: str) -> str:
@@ -2091,10 +2092,53 @@ def _ascii_rollout_text(m: Case) -> None:
 
 
 def _template_surrogate(m: Case) -> None:
-    """A template whose body holds a lone surrogate. Python rejects it in the tokenizer; emit writes \\uD800 so
-    Rust's JSON reader rejects the line. Both are INSUFFICIENT."""
-    _code_mode_call(m, 'text(await tools.apply_patch(`a\ud800b`))\n', [COMPLETED, '{}'])
+    """A discovery whose template holds a lone surrogate, the same shape as the '//' and '/*' counterexamples.
+    Accepting the surrogate would classify the discovery and the round would PASS. Python rejects it in the
+    tokenizer; emit writes \\uD800 so Rust's JSON reader rejects the line. Both are INSUFFICIENT."""
+    _code_mode_call(m, 'text(ALL_TOOLS.filter(t => t.name.includes(`a\ud800b`)));\n', [COMPLETED, '[]'])
     _ascii_rollout_text(m)
+
+
+def _drop_verbatim_cell(m: Case, rel: str, op: str) -> None:
+    """Remove the turn's verbatim patch calls of one cell, the call and its output together."""
+    ids = {p['call_id'] for p in _calls_for(m, rel, op)}
+    assert ids, (rel, op)
+    m.rollout = [l for l in m.rollout or [] if (l.get('payload') or {}).get('call_id') not in ids]
+
+
+def _edited_patch(m: Case, rel: str, op: str) -> str:
+    """The cell's patch with one changed line: the same target, not the verbatim text."""
+    text = patch_text(m, rel, op)
+    edited = text.replace('+hoh-cell', '+hoh-other', 1)
+    assert edited != text
+    return edited
+
+
+def _unrun_verbatim_then_edited_refusal(m: Case) -> None:
+    """A refused, B never ran, then a later edited B refused (CMDRO-R-100). The verbatim B has no outcome
+    (ADR-032:842, a statement after a throw is not an attempt). A refusal of another patch of the same target
+    must not make B's cell refused."""
+    _drop_verbatim_cell(m, 'P', 'modify')
+    first = json.dumps(patch_text(m, 'P', 'create'))
+    verbatim = json.dumps(patch_text(m, 'P', 'modify'))
+    _code_mode_call(m, f'text(await tools.apply_patch({first}));\ntext(await tools.apply_patch({verbatim}));\n',
+                    [FAILED_HEADER, PATCH_REFUSAL], call_id='mutant-unrun-verbatim')
+    edited = json.dumps(_edited_patch(m, 'P', 'modify'))
+    _code_mode_call(m, f'text(await tools.apply_patch({edited}));\n',
+                    [FAILED_HEADER, PATCH_REFUSAL], call_id='mutant-edited-refusal')
+
+
+def _unrun_verbatim_control_success(m: Case) -> None:
+    """The control's same shape: a throw, then the cell's verbatim patch (it did not run); a later edited patch
+    of that cell succeeded. The verbatim call's own success is missing, so the cell is not written."""
+    _drop_verbatim_cell(m, 'P', 'modify')
+    throw = json.dumps('*** Begin Patch\n*** Add File: /not-a-cell\n+x\n*** End Patch')
+    verbatim = json.dumps(patch_text(m, 'P', 'modify'))
+    _code_mode_call(m, f'text(await tools.apply_patch({throw}));\ntext(await tools.apply_patch({verbatim}));\n',
+                    [FAILED_HEADER, PATCH_REFUSAL], call_id='mutant-unrun-verbatim')
+    edited = json.dumps(_edited_patch(m, 'P', 'modify'))
+    _code_mode_call(m, f'text(await tools.apply_patch({edited}));\n',
+                    [COMPLETED, '{}'], call_id='mutant-edited-success')
 
 
 def _exec_calls(m: Case) -> list[dict]:
@@ -2523,6 +2567,9 @@ def mutants(c: Case, control: Case | None) -> list[tuple[str, str, Case, Case | 
             edit=lambda m: _code_mode_call(
                 m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"})\ntext(await tools.apply_patch("p")))\n',
                 [COMPLETED, '{}', '{}']))
+        add('code mode ASI', 'a newline before =>',
+            edit=lambda m: _code_mode_call(
+                m, 'text(ALL_TOOLS.filter(t\n=> /w/.test(t.name)));\n', [COMPLETED, '[]']))
         for op in ('create', 'modify', 'delete'):
             add('code mode template', f'the run-4 patch form for {op}', expect='same',
                 edit=lambda m, op=op: _patches_as_templates(m, op))
@@ -2531,11 +2578,14 @@ def mutants(c: Case, control: Case | None) -> list[tuple[str, str, Case, Case | 
             edit=lambda m: _code_mode_call(
                 m, 'text(await tools.apply_patch(`*** Begin Patch\n*** Add File: /p/hoh-patch-create\n+${tools.apply_patch}\n*** End Patch`))\n',
                 [COMPLETED, '{}']))
+        # Discovery form, like '//' and '/*': the body is otherwise a script, so dropping the rule changes the verdict.
         _backslash = chr(92)
         add('code mode template', 'a backslash escape',
-            edit=lambda m, bs=_backslash: _code_mode_call(m, f'text(await tools.apply_patch(`ab{bs}cd`))\n', [COMPLETED, '{}']))
+            edit=lambda m, bs=_backslash: _code_mode_call(
+                m, f'text(ALL_TOOLS.filter(t => t.name.includes(`ab{bs}cd`)));\n', [COMPLETED, '[]']))
         add('code mode template', 'a line continuation',
-            edit=lambda m, bs=_backslash: _code_mode_call(m, f'text(await tools.apply_patch(`ab{bs}\nb`))\n', [COMPLETED, '{}']))
+            edit=lambda m, bs=_backslash: _code_mode_call(
+                m, f'text(ALL_TOOLS.filter(t => t.name.includes(`ab{bs}\nb`)));\n', [COMPLETED, '[]']))
         add('code mode template', 'an unterminated template',
             edit=lambda m: _code_mode_call(m, 'text(await tools.apply_patch(`abc))\n', [COMPLETED, '{}']))
         add('code mode template', 'a tagged template',
@@ -2549,6 +2599,12 @@ def mutants(c: Case, control: Case | None) -> list[tuple[str, str, Case, Case | 
         add('code mode template', 'a template holding a lone surrogate', edit=_template_surrogate)
         add('code mode template', 'a template in a regex position',
             edit=lambda m: _code_mode_call(m, 'text(ALL_TOOLS.filter(t => `write`.test(t.name)));\n', [COMPLETED, '[]']))
+        # CMDRO-R-100: the verbatim call itself must have the outcome. A refusal (or, on the control, a success)
+        # of a different patch of the same target does not stand in for an unrun verbatim patch.
+        add('verbatim call', 'A refused, B never ran, a later edited B refused',
+            edit=_unrun_verbatim_then_edited_refusal)
+        add('verbatim call', 'the control verbatim patch never ran and a later edited patch succeeded',
+            edit_control=_unrun_verbatim_control_success)
         # M2T20D-1201: preserve raw record boundaries and malformed lines in --emit; reserializing the
         # successfully parsed objects would hide the lost-line defect from the Rust/prototype comparison.
         add('rollout JSONL', 'Unicode separators inside a recorded call', expect='same',

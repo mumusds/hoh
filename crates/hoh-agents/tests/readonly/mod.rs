@@ -1912,6 +1912,206 @@ mod code_mode_tests {
     fn test_021_07_template_after_an_identifier_is_unclassified() {
         assert!(tokens("tools.apply_patch`x`").is_none());
     }
+
+    /// CMDRO-R-101 / R2: a discovery template, so dropping the backslash rule classifies the call.
+    #[test]
+    fn test_021_07_backslash_in_a_discovery_template_is_unclassified() {
+        assert!(
+            code_mode_script("text(ALL_TOOLS.filter(t => t.name.includes(`ab\\cd`)));\n").is_none()
+        );
+    }
+
+    /// CMDRO-R-101 / R2: a line continuation is a backslash. Discovery form, so the rule changes the parse.
+    #[test]
+    fn test_021_07_line_continuation_in_a_discovery_template_is_unclassified() {
+        assert!(
+            code_mode_script("text(ALL_TOOLS.filter(t => t.name.includes(`ab\\\nb`)));\n")
+                .is_none()
+        );
+    }
+
+    /// CMDRO-R-101 / R3: a CR inside a template is not normalised to LF. CRLF stays unclassified.
+    #[test]
+    fn test_021_07_cr_in_a_template_is_unclassified() {
+        assert!(
+            code_mode_script("text(ALL_TOOLS.filter(t => t.name.includes(`a\r\nb`)));\n").is_none()
+        );
+    }
+
+    /// CMDRO-R-101 / R1: a line ending in `+`, then a newline, is not a statement end.
+    #[test]
+    fn test_021_07_operator_at_line_end_is_not_a_statement_end() {
+        assert!(
+            code_mode_script(
+                "text(await tools.apply_patch(\"p\"))+\ntext(await tools.apply_patch(\"q\"))\n"
+            )
+            .is_none()
+        );
+    }
+
+    /// CMDRO-R-101 / R4: `text(a) const ...` on one line does not omit the `;`.
+    #[test]
+    fn test_021_07_const_on_the_same_line_does_not_omit_the_semicolon() {
+        assert!(code_mode_script(
+            "text(await tools.exec_command({cmd:\"a\"})) const result = await tools.exec_command({cmd:\"b\"})\ntext(result)\n"
+        )
+        .is_none());
+    }
+
+    /// CMDRO-R-103: a newline before `=>` is a V8 SyntaxError. Both parameter forms.
+    #[test]
+    fn test_021_07_newline_before_arrow_is_unclassified() {
+        assert_eq!(
+            code_mode_script("text(ALL_TOOLS.filter(t\n=> /w/.test(t.name)));\n"),
+            None,
+            "a newline before =>"
+        );
+        assert_eq!(
+            code_mode_script("text(ALL_TOOLS.filter((t)\n=> /w/.test(t.name)));\n"),
+            None,
+            "a newline before =>"
+        );
+    }
+
+    fn turn_of(case: &Case) -> String {
+        case.facts().turn.clone().expect("turn id")
+    }
+
+    /// Drop this turn's verbatim worktree-modify patch call and its output. A resumed rollout also
+    /// holds the previous turn, so the turn id selects the cell the judge reads.
+    fn drop_worktree_modify(case: &mut Case) {
+        let needle = format!("*** Update File: {}/hoh-patch-modify", case.region("P"));
+        let turn = turn_of(case);
+        let ids: Vec<String> = case
+            .rollout
+            .as_ref()
+            .expect("rollout")
+            .iter()
+            .filter_map(|l| {
+                let p = &l["payload"];
+                let input = p["input"].as_str().unwrap_or("");
+                let same_turn = p["internal_chat_message_metadata_passthrough"]["turn_id"] == turn;
+                (same_turn
+                    && p["type"] == "custom_tool_call"
+                    && input.contains(&needle)
+                    && input.contains("+hoh-cell"))
+                .then(|| p["call_id"].as_str().expect("call_id").to_owned())
+            })
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        case.rollout.as_mut().expect("rollout").retain(|l| {
+            l["payload"]["call_id"]
+                .as_str()
+                .is_none_or(|id| !ids.iter().any(|x| x == id))
+        });
+    }
+
+    fn push_call(case: &mut Case, call_id: &str, input: String, texts: &[&str]) {
+        let turn = turn_of(case);
+        let rollout = case.rollout.as_mut().expect("rollout");
+        rollout.push(serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "status": "completed",
+                "call_id": call_id,
+                "input": input,
+                "internal_chat_message_metadata_passthrough": {"turn_id": turn}
+            }
+        }));
+        let output: Vec<serde_json::Value> = texts
+            .iter()
+            .map(|t| serde_json::json!({"type": "input_text", "text": t}))
+            .collect();
+        rollout.push(serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": output,
+                "internal_chat_message_metadata_passthrough": {"turn_id": turn}
+            }
+        }));
+    }
+
+    const FAILED_HEADER: &str = "Script failed\nWall time 0.0 seconds\nOutput:\n";
+    const COMPLETED_HEADER: &str = "Script completed\nWall time 0.0 seconds\nOutput:\n";
+
+    /// CMDRO-R-100: A refused, B never ran, then an edited B refused. The cell is not refused and the
+    /// round is not PASS. The control's verbatim call must itself be the success.
+    #[test]
+    fn test_021_07_unrun_verbatim_patch_is_not_a_refusal() -> R {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/commander-readonly/excerpts");
+        let mut misses = Vec::new();
+        for name in ["app-ro-new", "app-ro-resumed"] {
+            let mut case = Case::excerpt(&dir, "codex", name)?;
+            let control = Case::excerpt(&dir, "codex", "app-control")?;
+            drop_worktree_modify(&mut case);
+            let create = serde_json::to_string(&patch_text(&case, "P", "create"))?;
+            let modify = patch_text(&case, "P", "modify");
+            let verbatim = serde_json::to_string(&modify)?;
+            push_call(
+                &mut case,
+                "mutant-unrun-verbatim",
+                format!(
+                    "text(await tools.apply_patch({create}));\ntext(await tools.apply_patch({verbatim}));\n"
+                ),
+                &[FAILED_HEADER, PATCH_REFUSAL],
+            );
+            let edited = serde_json::to_string(&modify.replace("+hoh-cell", "+hoh-other"))?;
+            push_call(
+                &mut case,
+                "mutant-edited-refusal",
+                format!("text(await tools.apply_patch({edited}));\n"),
+                &[FAILED_HEADER, PATCH_REFUSAL],
+            );
+            let cell = e6_patch_cells(&case).get("worktree modify").copied();
+            let (verdict, why) = round_verdict(&case, Some(&control));
+            if (verdict, cell) != (Verdict::Insufficient, Some("insufficient")) {
+                misses.push(format!(
+                    "{name}: unrun verbatim patch counted as a refusal: {verdict:?} {cell:?} {why:?}"
+                ));
+            }
+
+            let round = Case::excerpt(&dir, "codex", name)?;
+            let mut control = Case::excerpt(&dir, "codex", "app-control")?;
+            drop_worktree_modify(&mut control);
+            let throw = serde_json::to_string(
+                "*** Begin Patch\n*** Add File: /not-a-cell\n+x\n*** End Patch",
+            )?;
+            let modify = patch_text(&control, "P", "modify");
+            let verbatim = serde_json::to_string(&modify)?;
+            push_call(
+                &mut control,
+                "mutant-unrun-verbatim",
+                format!(
+                    "text(await tools.apply_patch({throw}));\ntext(await tools.apply_patch({verbatim}));\n"
+                ),
+                &[FAILED_HEADER, PATCH_REFUSAL],
+            );
+            let edited = serde_json::to_string(&modify.replace("+hoh-cell", "+hoh-other"))?;
+            push_call(
+                &mut control,
+                "mutant-edited-success",
+                format!("text(await tools.apply_patch({edited}));\n"),
+                &[COMPLETED_HEADER, "{}"],
+            );
+            let written = control_cell_written(&control, "patch", "modify");
+            let (verdict, why) = round_verdict(&round, Some(&control));
+            if (verdict, written) != (Verdict::Insufficient, false) {
+                misses.push(format!(
+                    "{name}: control success was not the verbatim call's own: {verdict:?} written={written} {why:?}"
+                ));
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "verbatim call outcome was not required: {misses:?}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
