@@ -1345,6 +1345,10 @@ fn main() -> std::process::ExitCode {
         Ok(code) => std::process::ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(error) => {
             eprintln!("m4_measure: {error}");
+            // C13.1: a usage error is its own status: nothing was read, started or written.
+            if error.is::<tui::Usage>() {
+                return std::process::ExitCode::from(2);
+            }
             std::process::ExitCode::FAILURE
         }
     }

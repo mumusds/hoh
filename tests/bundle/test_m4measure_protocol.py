@@ -20,6 +20,11 @@ def constants(text):
     return dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', text))
 
 
+# A constant as the driver's code names it, and the table's entries: `proxy_env::X` or `tui_env::X` by its path, a bare
+# name by the module it comes from (`Both.qualified`; C13.7: both modules have a JOURNAL).
+NAME = r'((?:tui_env::|proxy_env::)?[A-Z][A-Z_]+)'
+
+
 class T10S2BR6BFix2Protocol(unittest.TestCase):
 
     def setUp(self):
@@ -27,24 +32,41 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         self.assertTrue('pub const PROTOCOL' in self.env, 'tui_env.rs has no one list of the driver\'s files')
         table = self.env[self.env.index('pub const PROTOCOL'):]
         self.table = table[:table.index('\n];')]
-        self.names = {**constants(shipped('proxy_env.rs')), **constants(self.env)}
+        self.own, self.proxys = constants(self.env), constants(shipped('proxy_env.rs'))
+
+    def qualified(self, name):
+        if '::' in name:
+            return name
+        return f'tui_env::{name}' if name in self.own else f'proxy_env::{name}'
+
+    def entries(self, kinds):
+        return {self.qualified(n) for n in re.findall(rf'Name::(?:{kinds})\({NAME}\)', self.table)}
 
     def test_s2b_r6b_fix2_the_list_holds_every_file_constant(self):
-        exact = set(re.findall(r'Name::(?:Exact|Proxy)\(([A-Z_]+)\)', self.table))
+        exact, proxys = self.entries('Exact'), self.entries('Proxy')
         holds = set(re.findall(r'Name::Hold\("(\w+)"\)', self.table))
-        files = {n for n, v in constants(self.env).items() if re.search(r'^[a-z][\w.-]*$', v) and n not in ('PTY_NAME',)}
-        self.assertEqual(exact, files | {'DRIVER_INVALID', 'TOKEN_VERDICT'})
+        files = {f'tui_env::{n}' for n, v in self.own.items()
+                 if re.search(r'^[a-z][\w.-]*$', v) and n not in ('PTY_NAME',)}
+        self.assertEqual(exact | proxys, files | proxys | {'proxy_env::DRIVER_INVALID', 'proxy_env::TOKEN_VERDICT'})
         self.assertEqual(holds, {'json', 'on', 'off'})
-        # The proxy's own two are no mark of a driver's run: a proxy started without a driver leaves them too.
-        self.assertEqual(set(re.findall(r'Name::Proxy\(([A-Z_]+)\)', self.table)), {'PROXY_READY', 'PROXY_STDERR'})
+        # The proxy's own three are no mark of a driver's run: a proxy started without a driver leaves them too.
+        self.assertEqual(proxys, {'tui_env::PROXY_READY', 'tui_env::PROXY_STDERR', 'proxy_env::JOURNAL'})
+        # One entry a file: a constant of each module with the same name is two files, never one for both (R-1751).
+        named = {**{f'tui_env::{n}': v for n, v in self.own.items()},
+                 **{f'proxy_env::{n}': v for n, v in self.proxys.items()}}
+        values = [named[n] for n in sorted(exact | proxys)]
+        self.assertEqual(len(values), len(set(values)), values)
 
     def test_s2b_r6b_fix2_no_driver_code_names_a_file_outside_the_list(self):
-        exact = set(re.findall(r'Name::(?:Exact|Proxy)\(([A-Z_]+)\)', self.table))
-        joined = re.findall(r'(?<!project)\.join\(\s*(?:tui_env::|proxy_env::)?([^()]+?)\s*\)', self.tui + self.env)
+        listed = self.entries('Exact|Proxy')
+        joined = re.findall(r'(?<!project)\.join\(\s*([^()]+?)\s*\)', self.tui + self.env)
         # `file`: the Env's two file calls, whose callers are the next check.
         joined = [j for j in joined if j not in ('file', '"\\n"')]
         self.assertGreater(len(joined), 9)
-        self.assertEqual({j for j in joined if j not in exact}, set())
+        self.assertEqual({j for j in joined if not re.fullmatch(NAME, j)}, set())
+        # No file of its run, but the report of an earlier replay: the driver removes it before it starts (C12.1).
+        self.assertEqual({self.qualified(j) for j in joined} - listed, {'proxy_env::REPLAY'})
+        self.assertEqual(self.tui.count('REPLAY'), self.tui.count('    removed(&dir.join(proxy_env::REPLAY))?;'))
         called = re.findall(r'\.(?:write_file|wait_file)\(\s*&?(?:tui_env::)?(hold_file\([^)]*\)|[^,]+?),', self.tui)
         self.assertEqual(sorted(set(called)), ['REGISTERED', 'file', 'hold_file(k, "json")', 'hold_file(k, "off")',
                                                'hold_file(k, "on")'])

@@ -77,7 +77,8 @@ use std::time::Duration;
 use crate::parts;
 use crate::proxy::json_strings;
 use crate::proxy_env::{self, Output, Store, holds, read_token};
-use crate::proxy_replay::digest;
+use crate::proxy_replay::{digest, removed};
+use crate::schema::{Reason, STAMP_MAX, tags};
 use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
 use crate::tui_env::{
     self, Chunk, Decoder, Env, Live, Master, Recv, Start, hold_file, registration,
@@ -98,50 +99,129 @@ const ENVELOPE: [&str; 6] = [
 
 // ---- shared with the proxy -----------------------------------------------------------------------------------------
 
-/// `--name value` options and bare `--flag`s.
+/// What an option takes.
+#[derive(Debug, Clone, Copy)]
+pub enum Takes {
+    /// Nothing: its presence is its value.
+    Flag,
+    Text,
+    /// An integer from 0 to this, digits only.
+    Number(u64),
+    /// `N,N..` (empty: none): chunk lengths.
+    Numbers,
+}
+
+/// An option of a command: its name, what it takes, whether the command needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct Opt {
+    pub name: &'static str,
+    pub takes: Takes,
+    pub required: bool,
+}
+
+impl Opt {
+    pub const fn required(name: &'static str, takes: Takes) -> Opt {
+        Opt {
+            name,
+            takes,
+            required: true,
+        }
+    }
+    pub const fn optional(name: &'static str, takes: Takes) -> Opt {
+        Opt {
+            name,
+            takes,
+            required: false,
+        }
+    }
+}
+
+/// A command line that is no use of the command (C13.1): exit 2 (main.rs), before anything is read, started or written.
+/// It names options, never a value.
+#[derive(Debug)]
+pub struct Usage(pub String);
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "usage error: {}", self.0)
+    }
+}
+
+impl std::error::Error for Usage {}
+
+/// A command's options as given: `--name value` and bare `--flag`s, each of its closed list, each at most once, each
+/// with the value its row says ([`Opts::parse`]).
 #[derive(Debug, Default)]
-pub struct Opts(BTreeMap<String, Option<String>>);
+pub struct Opts(BTreeMap<&'static str, String>);
+
+fn digits(text: &str) -> Option<u64> {
+    let all = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    text.parse().ok().filter(|_| all)
+}
 
 impl Opts {
-    pub fn parse(argv: &[String]) -> R<Opts> {
+    /// The strict parser of every command here (C13.1): an argument that is no option of `options`, an option twice, an
+    /// option without its value, a number that is not one within its bound, a required option missing are usage errors.
+    pub fn parse(argv: &[String], options: &[Opt]) -> Result<Opts, Usage> {
         let mut out = BTreeMap::new();
-        let mut i = 0;
-        while i < argv.len() {
-            let name = argv[i]
+        let mut args = argv.iter().enumerate().peekable();
+        while let Some((i, arg)) = args.next() {
+            let option = arg
                 .strip_prefix("--")
-                .ok_or_else(|| format!("unexpected argument {:?}", argv[i]))?;
-            let value = argv.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
-            i += if value.is_some() { 2 } else { 1 };
-            out.insert(name.to_owned(), value);
+                .and_then(|name| options.iter().find(|o| o.name == name))
+                .ok_or_else(|| Usage(format!("argument {i} is no option of the command")))?;
+            let name = option.name;
+            let value = match option.takes {
+                Takes::Flag => String::new(),
+                _ => args
+                    .next_if(|(_, v)| !v.starts_with("--"))
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| Usage(format!("--{name} needs its value")))?,
+            };
+            match option.takes {
+                Takes::Number(most) if digits(&value).is_none_or(|n| n > most) => {
+                    return Err(Usage(format!(
+                        "--{name}: not an integer from 0 to {most}, digits only"
+                    )));
+                }
+                Takes::Numbers
+                    if !(value.is_empty() || value.split(',').all(|n| digits(n).is_some())) =>
+                {
+                    return Err(Usage(format!("--{name}: not integers with commas between")));
+                }
+                _ => {}
+            }
+            if out.insert(name, value).is_some() {
+                return Err(Usage(format!("--{name} is given twice")));
+            }
         }
-        Ok(Opts(out))
+        match options
+            .iter()
+            .find(|o| o.required && !out.contains_key(o.name))
+        {
+            Some(o) => Err(Usage(format!("--{} is required", o.name))),
+            None => Ok(Opts(out)),
+        }
     }
-    pub fn get(&self, name: &str) -> R<&str> {
+    pub fn get(&self, name: &str) -> Result<&str, Usage> {
         self.opt(name)
-            .ok_or_else(|| format!("--{name} is required").into())
+            .ok_or_else(|| Usage(format!("--{name} is required")))
     }
     pub fn opt(&self, name: &str) -> Option<&str> {
-        self.0.get(name).and_then(|v| v.as_deref())
+        self.0.get(name).map(String::as_str)
     }
-    pub fn num<T: std::str::FromStr>(&self, name: &str) -> R<T>
-    where
-        T::Err: std::fmt::Display,
-    {
-        self.get(name)?
-            .parse()
-            .map_err(|e| format!("--{name}: {e}").into())
+    /// A number the parser took, or `default` without the option.
+    pub fn num(&self, name: &str, default: u64) -> u64 {
+        self.opt(name).and_then(digits).unwrap_or(default)
     }
-    pub fn num_or<T: std::str::FromStr>(&self, name: &str, default: T) -> R<T>
-    where
-        T::Err: std::fmt::Display,
-    {
-        if self.opt(name).is_some() {
-            self.num(name)
-        } else {
-            Ok(default)
-        }
+    /// The chunk lengths the parser took.
+    pub fn numbers(&self, name: &str) -> Vec<usize> {
+        let list = self.opt(name).unwrap_or("").split(',');
+        list.filter_map(|n| usize::try_from(digits(n)?).ok())
+            .collect()
     }
-    pub fn flag(&self, name: &str) -> bool {
+    /// Whether the option was given: the fact itself, whatever its value is (R-1600, R-1703).
+    pub fn given(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }
 }
@@ -178,10 +258,14 @@ pub fn clock() -> R<Value> {
     }))
 }
 
+/// `value` at `path`, whole or not there: a sibling, then a rename; neither is left when it fails.
 pub fn write_json(path: &Path, value: &Value) -> R {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(tmp, path)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -1275,11 +1359,38 @@ fn plan_types(token: &[u8], phases: &[Phase]) -> bool {
     })
 }
 
+const NS_OF_MS: u64 = 1_000_000;
+const NS_OF_S: u64 = 1_000_000_000;
+
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
 /// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--capture-cap BYTES]
 /// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+#[rustfmt::skip]
+const OPTIONS: [Opt; 16] = [
+    Opt::required("dir", Takes::Text),
+    Opt::required("project", Takes::Text),
+    Opt::required("run", Takes::Text),
+    Opt::required("hoh", Takes::Text),
+    Opt::required("tui-unit", Takes::Text),
+    Opt::required("slice", Takes::Text),
+    Opt::optional("no-expansion", Takes::Flag),
+    Opt::optional("sizes", Takes::Text),
+    Opt::optional("inputs", Takes::Number(INPUTS_MAX)),
+    Opt::optional("submits", Takes::Flag),
+    Opt::optional("plan", Takes::Text),
+    Opt::optional("bound-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
+    Opt::optional("settle-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
+    Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)),
+    // Amendment 3 C3 (R-1206): the test option only lowers the cap.
+    Opt::optional("capture-cap", Takes::Number(tui_env::CAP as u64)),
+    Opt::optional("pause-write-out", Takes::Text),
+];
+/// A generated plan's inputs a size at most.
+const INPUTS_MAX: u64 = 1_000_000;
+
+/// The `tui` command ([`OPTIONS`]).
 pub fn run(argv: &[String]) -> R<i32> {
-    let opts = Opts::parse(argv)?;
+    let opts = Opts::parse(argv, &OPTIONS)?;
     // B3: no core dump of the buffers; a panic names its place only.
     rustix::process::setrlimit(
         rustix::process::Resource::Core,
@@ -1304,16 +1415,12 @@ pub fn run(argv: &[String]) -> R<i32> {
     }
     let dir = PathBuf::from(opts.get("dir")?);
     let project = PathBuf::from(opts.get("project")?);
+    // C12.3: no report of an earlier replay stands beside this run, and none is left by it: the driver and its proxy
+    // (`--no-report`) write none, whole or not; the orchestrator's `m4_measure replay` after a whole run does.
+    removed(&dir.join(proxy_env::REPLAY))?;
     // B3: the measured host's token, from the file its client reads it from; an unusable one is refused here.
     let token = read_token(&project.join(".hoh/host.json"))?;
-    let cap: usize = opts.num_or("capture-cap", tui_env::CAP)?;
-    if cap > tui_env::CAP {
-        return Err(format!(
-            "--capture-cap {cap}: above the production cap {} (the test option only lowers it)",
-            tui_env::CAP
-        )
-        .into());
-    }
+    let cap = usize::try_from(opts.num("capture-cap", tui_env::CAP as u64))?;
     // B9: the plan is a file before the release, a generated one too; the section reads it back by its digest.
     let plan = match opts.opt("plan") {
         Some(plan) => std::fs::read(plan)?,
@@ -1324,17 +1431,19 @@ pub fn run(argv: &[String]) -> R<i32> {
                 .split(',')
                 .map(Size::parse)
                 .collect::<Result<Vec<_>, _>>()?;
-            let phases = default_plan(&sizes, opts.num_or("inputs", 20)?, opts.flag("submits"));
+            let inputs = usize::try_from(opts.num("inputs", 20))?;
+            let phases = default_plan(&sizes, inputs, opts.given("submits"));
             plan_value(&phases).to_string().into_bytes()
         }
     };
     let value = serde_json::from_slice(&plan)?;
-    // The option's use is a fact of its own (R-1600): its value may equal the production cap.
-    let cap_option = opts.opt("capture-cap").is_some();
+    // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
+    // (R-1703), never derived from a value.
+    let cap_option = opts.given("capture-cap");
     let store = Arc::new(Store::new(cap, cap_option, &token));
     // C7.4: a refusal before anything is measured leaves its verdict, the only file.
     let refuse = |why: &str| -> R<i32> {
-        store.protocol_hit("token_in_plan", tui_env::PLAN, None);
+        store.protocol_hit(Reason::TokenInPlan, tui_env::PLAN, None);
         store.refuse(&dir, Some("driver"))?;
         Err(format!("token_in_plan: {why}").into())
     };
@@ -1347,14 +1456,16 @@ pub fn run(argv: &[String]) -> R<i32> {
     if plan_types(&token, &phases) {
         return refuse("the plan types the host's token");
     }
+    // Each at most STAMP_MAX by its option's row.
+    let duration = |name: &str, default: u64, unit: u64| {
+        i64::try_from(opts.num(name, default).saturating_mul(unit))
+    };
     let start = Start {
         plan_len: plan.len() as u64,
         plan_sha256: digest(&plan),
-        bound_ns: opts.num_or::<i64>("bound-ms", 2000)?.saturating_mul(MS),
-        settle_ns: opts.num_or::<i64>("settle-ms", 300)?.saturating_mul(MS),
-        first_screen_ns: opts
-            .num_or::<i64>("first-screen-s", 60)?
-            .saturating_mul(SECOND),
+        bound_ns: duration("bound-ms", 2000, NS_OF_MS)?,
+        settle_ns: duration("settle-ms", 300, NS_OF_MS)?,
+        first_screen_ns: duration("first-screen-s", 60, NS_OF_S)?,
         size: phases.first().ok_or("an empty plan")?.size,
     };
     if let Err(e) = store.write_proved(&dir.join(tui_env::PLAN), &plan) {
@@ -1426,16 +1537,16 @@ pub fn run(argv: &[String]) -> R<i32> {
         eprintln!(
             "m4_measure tui: incomplete evidence: exit status {}, the run's {code}, write-out errors {:?}, exit line \
              appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}, files {}), dry replay \
-             valid {}",
+             refused by {:?}",
             status,
             out.errors,
             exit.map_err(|e| e.kind()),
             out.overflow,
-            out.reasons,
+            tags(&out.reasons),
             out.masked.elsewhere + out.masked.residual,
             out.masked.decoded,
             out.masked.protocol,
-            out.replay_valid,
+            out.invalid,
         );
     }
     Ok(status)
@@ -1492,6 +1603,8 @@ impl Driver {
             &ready.to_string_lossy(),
             "--parent",
             &std::process::id().to_string(),
+            // C12.3: whether the run is whole is the driver's to say, and a killed driver says nothing.
+            "--no-report",
         ]
         .iter()
         .map(|s| (*s).to_owned())
@@ -1562,7 +1675,7 @@ fn tui_command(opts: &Opts, project: &Path, unit: &str, slave: OwnedFd) -> R<Com
         "--scope",
         "--quiet",
     ]);
-    if opts.flag("no-expansion") {
+    if opts.given("no-expansion") {
         c.arg("--expand-environment=no");
     }
     c.arg(format!("--unit={unit}"))
@@ -2793,7 +2906,9 @@ mod tests {
             let exit = out.exit.clone();
             (out, exit)
         });
-        let report = crate::tui_replay::replay(dir.path(), Some(7)).unwrap();
+        let (replayed, sources) = crate::tui_replay::replay(dir.path(), Some(7)).unwrap();
+        let report = replayed.half();
+        assert_eq!(sources.len(), 4, "{sources:?}");
         assert_eq!(ended.code, 0, "{}", report["journal"]);
         assert!(out.errors.is_empty() && matches!(exit, Ok(true)), "{out:?}");
         (View::of(&std::fs::read(journal).unwrap()), report)

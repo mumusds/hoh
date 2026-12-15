@@ -89,7 +89,9 @@ use std::time::Duration;
 
 use crate::parts::{self, SseParser};
 use crate::proxy_env::{self, Decoder, Env, HeadEnd, Live, Side, Store, TICK};
-use crate::tui::{Opts, R, clock, identity};
+use crate::proxy_replay::removed;
+use crate::schema::tags;
+use crate::tui::{Opt, Opts, R, Takes, clock, identity};
 
 /// The proxy's own socket beside the host's: as many bytes as `host.sock`.
 pub const SIDE: &str = "m4px.sock";
@@ -205,10 +207,25 @@ pub(crate) struct Counts {
     uploads_truncated: AtomicU64,
 }
 
-/// `proxy --project P --log L --capture DIR --token-file T --ready F --parent PID [--capture-cap BYTES]
-/// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+/// `proxy --project P --log L --capture DIR --token-file T --ready F --parent PID [--no-report] [--capture-cap BYTES]
+/// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output). `--no-report`: the
+/// driver's proxy, which writes no replay.json (C12.3).
+const OPTIONS: [Opt; 9] = [
+    Opt::required("project", Takes::Text),
+    Opt::required("log", Takes::Text),
+    Opt::required("capture", Takes::Text),
+    Opt::required("token-file", Takes::Text),
+    Opt::required("ready", Takes::Text),
+    Opt::required("parent", Takes::Number(i32::MAX as u64)),
+    Opt::optional("no-report", Takes::Flag),
+    // Amendment 3 C3 (R-1206): the test option only lowers the cap.
+    Opt::optional("capture-cap", Takes::Number(proxy_env::CAP as u64)),
+    Opt::optional("pause-write-out", Takes::Text),
+];
+
+/// The `proxy` command ([`OPTIONS`]).
 pub fn run(argv: &[String]) -> R<i32> {
-    let opts = Opts::parse(argv)?;
+    let opts = Opts::parse(argv, &OPTIONS)?;
     // B3: no core dump of the buffers; a panic names its place only.
     rustix::process::setrlimit(
         rustix::process::Resource::Core,
@@ -223,7 +240,7 @@ pub fn run(argv: &[String]) -> R<i32> {
             .map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
         eprintln!("m4_measure proxy: panic at {at}");
     }));
-    let parent: i32 = opts.num("parent")?;
+    let parent = i32::try_from(opts.num("parent", 0))?;
     // Ends with its starter: the signal is set first, then the starter is checked (it may have ended before).
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM))?;
     if rustix::process::getppid().map(|p| p.as_raw_nonzero().get()) != Some(parent) {
@@ -241,18 +258,14 @@ pub fn run(argv: &[String]) -> R<i32> {
     let journal = PathBuf::from(opts.get("log")?);
     let capture = PathBuf::from(opts.get("capture")?);
     let pause = opts.opt("pause-write-out").map(Path::new);
+    // C12.3: no report of an earlier replay stands beside this capture.
+    removed(&capture.join(proxy_env::REPLAY))?;
+    let report = (!opts.given("no-report")).then_some(proxy_env::REPLAY);
     let token = proxy_env::read_token(Path::new(opts.get("token-file")?))?;
-    let cap: usize = opts.num_or("capture-cap", proxy_env::CAP)?;
-    if cap > proxy_env::CAP {
-        // Amendment 3 C3 (R-1206): the test option only lowers the cap.
-        return Err(format!(
-            "--capture-cap {cap}: above the production cap {} (the test option only lowers it)",
-            proxy_env::CAP
-        )
-        .into());
-    }
-    // The option's use is a fact of its own (R-1600): its value may equal the production cap.
-    let cap_option = opts.opt("capture-cap").is_some();
+    let cap = usize::try_from(opts.num("capture-cap", proxy_env::CAP as u64))?;
+    // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
+    // (R-1703), never derived from a value.
+    let cap_option = opts.given("capture-cap");
     let store = Arc::new(Store::new(cap, cap_option, &token));
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
@@ -341,15 +354,16 @@ pub fn run(argv: &[String]) -> R<i32> {
     // failure to write the call records or to append the line comes after the status: `unsealed` makes the exit status
     // non-zero and records it in proxy-invalid.json, which the replay refuses (C7.5). A token verdict that is not clean
     // wrote no content and no exit line (C1.4): status 1.
+    let output = proxy_env::proxy_output(pause, complete, report);
     let (out, exit) = proxy_env::append_line(&store, &journal, "exit", |line| {
-        let out = proxy_env::write_out(&store, &token, &capture, &journal, pause, complete, line);
+        let out = proxy_env::write_out_as(&output, &store, &token, &capture, &journal, line);
         let exit = out.exit.clone();
         (out, exit)
     });
     let status = proxy_env::unsealed(
         &capture,
         proxy_env::PROXY_INVALID,
-        Some(proxy_env::REPLAY),
+        report,
         &out,
         &exit,
         &token,
@@ -362,21 +376,23 @@ pub fn run(argv: &[String]) -> R<i32> {
         "m4_measure proxy: incomplete evidence: exit status {status}, unjoined relays {unjoined}, failed connects \
          {connect_failed}, uploads not delivered {truncated}, write-out errors {:?}, exit line {}, capture overflow \
          {}, late calls {}, token verdict {:?} (occurrences elsewhere {}, decoded {}, unusable header values {}), dry \
-         replay valid {}, names {restored}",
+         replay refused by {:?}, names {restored}",
         out.errors,
         match &exit {
             Ok(true) => "ok".to_owned(),
+            Ok(false) if !out.invalid.is_empty() =>
+                "not written (the dry replay is INVALID)".to_owned(),
             Ok(false) if out.reasons.is_empty() => "not written (no call records)".to_owned(),
             Ok(false) => "not written (token-verdict.json only)".to_owned(),
             Err(e) => e.kind().to_string(),
         },
         out.overflow,
         out.late,
-        out.reasons,
+        tags(&out.reasons),
         out.masked.elsewhere + out.masked.residual,
         out.masked.decoded,
         out.masked.invalid,
-        out.replay_valid,
+        out.invalid,
     );
     Ok(status)
 }

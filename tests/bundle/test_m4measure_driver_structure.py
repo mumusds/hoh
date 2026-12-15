@@ -254,8 +254,10 @@ class T10S2BR6DriverStructure(unittest.TestCase):
         self.assertEqual(sorted(set(inside)), sorted({
             'release', 'phase', 'attach', 'child', 'tui', 'registered', 'input', 'out', 'frame', 'outcome', 'timeout',
             'settle', 'check', 'stop', 'hangup'}))
-        self.assertEqual(set(re.search(r'const UNRELEASED: \[&str; 2\] = \["(\w+)", "(\w+)"\]', replay).groups()),
-                         {k for k, _ in table} & set(inside))
+        # The kinds both write: a driver's that never got its release (their class differs then: schema.rs's one list).
+        schema = (DIR / 'schema.rs').read_text(encoding='utf-8')
+        unreleased = re.search(r'const UNRELEASED: \[\(&str, Class\); 2\] = \[\("(\w+)", D\), \("(\w+)", D\)\]', schema)
+        self.assertEqual(set(unreleased.groups()), {k for k, _ in table} & set(inside))
 
     def test_s2b_r6b_the_drivers_journal_has_one_writer(self):
         # r5's "the driver's journal has one writer" on r6's code: a line is written by the store's `line` alone, under

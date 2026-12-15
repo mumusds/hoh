@@ -291,12 +291,12 @@ fn same_output(base: &Run, run: &Run, [was, is]: &[String; 2]) -> bool {
     run.matches(is.as_str()).count() <= 1 && run.replace(is.as_str(), was) == base
 }
 
-/// C7.6, C9.4 (R-1604), C13.5: `runs` is one result a seed; `listed`: the edit is declared output-equivalent.
+/// C7.6, C9.4 (R-1604), C13.5: `runs` is one result a seed, each with an explicit verdict of the half judged and the seed
+/// it was asked for; `listed`: the edit is declared output-equivalent.
 pub fn judge(of: &Judge<'_>, runs: &[Run], listed: bool) -> Verdict {
-    let part = |rep: &Value| match of.half {
-        Half::Proxy => rep["verdict"]["valid"].clone(),
-        Half::Driver => rep["driver"]["verdict"]["valid"].clone(),
-    };
+    if of.base.len() != SEEDS.len() {
+        return Verdict::Open(format!("{} unedited results", of.base.len()));
+    }
     if runs.len() != of.base.len() {
         return Verdict::Open(format!(
             "a result for {} of {} seeds",
@@ -305,15 +305,22 @@ pub fn judge(of: &Judge<'_>, runs: &[Run], listed: bool) -> Verdict {
         ));
     }
     let (mut refusals, mut apart) = (0, BTreeSet::new());
-    for (run, base) in runs.iter().zip(of.base) {
+    for ((run, base), seed) in runs.iter().zip(of.base).zip(SEEDS) {
         let Run { code, rep, .. } = run;
         if rep.is_null() {
             return Verdict::Open(format!(
                 "the replay ended with exit {code} and no replay.json (a crash is no verdict)"
             ));
         }
-        let valid = part(rep) != json!(false);
-        if !valid && *code != 0 {
+        let part = match of.half {
+            Half::Proxy => rep,
+            Half::Driver => &rep["driver"],
+        };
+        let (valid, asked) = (&part["verdict"]["valid"], &part["metamorphic"]["seed"]);
+        if *asked != json!(seed) {
+            return Verdict::Open(format!("a result of seed {asked}, not {seed}"));
+        }
+        if *valid == json!(false) && *code != 0 {
             let left = undeclared(rep, of.table);
             if !left.is_empty() {
                 return Verdict::Open(format!(
@@ -323,13 +330,13 @@ pub fn judge(of: &Judge<'_>, runs: &[Run], listed: bool) -> Verdict {
                 ));
             }
             refusals += 1;
-        } else if valid && *code == 0 {
+        } else if *valid == json!(true) && *code == 0 {
             if !same_output(base, run, &of.digests) {
                 apart.extend(changed(&base.rep, rep));
                 apart.insert("its bytes".to_owned());
             }
         } else {
-            return Verdict::Open(format!("exit {code}, its verdict {}", part(rep)));
+            return Verdict::Open(format!("exit {code}, its verdict {valid}"));
         }
     }
     if refusals == runs.len() {
@@ -593,6 +600,11 @@ pub fn call_bounds(
             let more = r[got].as_u64().unwrap_or(0) | free.expect("an event not asked");
             out.push((got, "with an event not asked", json!(more), Some(false)));
             out.push((got, "past 16 bits", json!(1u64 << 16), Some(false)));
+            // A connected stream's hang-up is an end of file too: POLLIN with POLLHUP when it was asked (the proxy's).
+            if got != "rv" && ask & 1 != 0 {
+                let alone = (r[got].as_u64().unwrap_or(0) | 0x10) & !1;
+                out.push((got, "a hang-up without POLLIN", json!(alone), Some(false)));
+            }
         }
     }
     out
@@ -752,7 +764,7 @@ fn write_calls(path: &Path, lines: &[String], at: usize, rec: &Value) -> std::io
 }
 
 /// Each edit judged under every seed of [`SEEDS`], over copies of the capture's directory (its files only): the verdicts
-/// in the edits' order. The unedited capture is valid under each seed, with nothing withheld.
+/// in the edits' order. The unedited capture is valid under each seed.
 pub fn verdicts(cap: &Capture, edits: &[Edit], example: &Path) -> R<Vec<Verdict>> {
     const WORKERS: usize = 4;
     let text = std::fs::read_to_string(cap.dir.join(cap.calls))?;
