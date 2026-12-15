@@ -692,13 +692,25 @@ enum Tok {
     Punct(&'static str),
 }
 
-/// The tokens of `src`, or `None`. Fail closed on lexis outside the grammar (design correction 8, M2T20D-1100): a
-/// script with "/*" or "//" anywhere (a comment, or text a comment could hide; inside a string too) or with a CR,
-/// U+2028 or U+2029 anywhere is not a script. Space, tab and "\n" separate; a "/" begins a regex literal only where an
-/// operand starts (after "(", "=>", "||", "&&", "!", ","), its body has no line terminator and does not start with
-/// "*", and its flags are distinct letters of "gimsuy" with no identifier character after them; a string decodes as
-/// JSON. Anything else is not a script of the grammar.
-fn tokens(src: &str) -> Option<Vec<Tok>> {
+/// Unicode scalar values only. A Rust `str` is already a sequence of scalar values, so a lone
+/// surrogate cannot appear in a template body. The Python judge rejects one there. This judge
+/// rejects the same JSON `\uD800` when the rollout line is decoded.
+fn scalar_text(text: &str) -> bool {
+    std::str::from_utf8(text.as_bytes()).is_ok()
+}
+
+/// The tokens of `src`, or `None`, with whether a `\n` preceded each token. Fail closed on lexis
+/// outside the grammar (design correction 8, M2T20D-1100, DC-CMDRO-CODEMODE-2): a script with "/*"
+/// or "//" anywhere (a comment, or text a comment could hide; inside a string or a template too) or
+/// with a CR, U+2028 or U+2029 anywhere is not a script. Space and tab separate; `\n` separates and
+/// is recorded on the next token. A "/" begins a regex literal only where an operand starts (after
+/// "(", "=>", "||", "&&", "!", ","), its body has no line terminator and does not start with "*",
+/// and its flags are distinct letters of "gimsuy" with no identifier character after them. A STR is
+/// a double-quoted literal that decodes as JSON, or a NoSubstitutionTemplate (D2): a backtick pair
+/// only at a STR position (after "(", ":", "," or "+"), never after an identifier, ")" or "]" (a
+/// tagged template), with no backslash and no "${", LF allowed, value the raw characters. Anything
+/// else is not a script of the grammar.
+fn tokens(src: &str) -> Option<(Vec<Tok>, Vec<bool>)> {
     const PUNCT: [&str; 14] = [
         "=>", "||", "&&", "(", ")", "{", "}", ".", ",", ";", ":", "=", "+", "!",
     ];
@@ -706,11 +718,38 @@ fn tokens(src: &str) -> Option<Vec<Tok>> {
         return None;
     }
     let b = src.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0usize);
+    let (mut out, mut nl_before, mut i, mut nl) = (Vec::new(), Vec::new(), 0usize, false);
+    fn push(out: &mut Vec<Tok>, nl_before: &mut Vec<bool>, nl: &mut bool, tok: Tok) {
+        out.push(tok);
+        nl_before.push(*nl);
+        *nl = false;
+    }
     while i < b.len() {
         let ch = b[i];
-        if matches!(ch, b' ' | b'\t' | b'\n') {
+        if ch == b' ' || ch == b'\t' {
             i += 1;
+        } else if ch == b'\n' {
+            nl = true;
+            i += 1;
+        } else if ch == b'`' {
+            let at_str = matches!(out.last(), Some(Tok::Punct("(" | ":" | "," | "+")));
+            let tagged = matches!(out.last(), Some(Tok::Id(_)) | Some(Tok::Punct(")" | "]")));
+            if !at_str || tagged {
+                return None;
+            }
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'`' {
+                j += 1;
+            }
+            if j >= b.len() {
+                return None;
+            }
+            let body = &src[i + 1..j];
+            if body.contains('\\') || body.contains("${") || !scalar_text(body) {
+                return None;
+            }
+            push(&mut out, &mut nl_before, &mut nl, Tok::Str(body.to_owned()));
+            i = j + 1;
         } else if ch == b'"' {
             let mut j = i + 1;
             while j < b.len() && b[j] != b'"' {
@@ -722,7 +761,12 @@ fn tokens(src: &str) -> Option<Vec<Tok>> {
             if j >= b.len() {
                 return None;
             }
-            out.push(Tok::Str(js_string(&src[i..=j])?));
+            push(
+                &mut out,
+                &mut nl_before,
+                &mut nl,
+                Tok::Str(js_string(&src[i..=j])?),
+            );
             i = j + 1;
         } else if ch == b'/' {
             let operand = matches!(
@@ -760,32 +804,39 @@ fn tokens(src: &str) -> Option<Vec<Tok>> {
             }) {
                 return None;
             }
-            out.push(Tok::Regex);
+            push(&mut out, &mut nl_before, &mut nl, Tok::Regex);
             i = j;
         } else if ch.is_ascii_digit() {
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
             }
-            out.push(Tok::Int);
+            push(&mut out, &mut nl_before, &mut nl, Tok::Int);
         } else if ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$' {
             let j0 = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
-            out.push(Tok::Id(src[j0..i].to_owned()));
+            push(
+                &mut out,
+                &mut nl_before,
+                &mut nl,
+                Tok::Id(src[j0..i].to_owned()),
+            );
         } else {
             let p = PUNCT.iter().find(|p| src[i..].starts_with(**p))?;
-            out.push(Tok::Punct(p));
+            push(&mut out, &mut nl_before, &mut nl, Tok::Punct(p));
             i += p.len();
         }
     }
-    Some(out)
+    Some((out, nl_before))
 }
 
 /// Design correction 8's grammar of a code-mode script (judge_check.py `_Parser` gives it in full); any other token
-/// is not a script.
+/// is not a script. A statement `";"` may be omitted only at the end of input, or when the next token is `text`
+/// or `const` and a `\n` preceded it (DC-CMDRO-CODEMODE-2 D1).
 struct Script {
     t: Vec<Tok>,
+    nl: Vec<bool>,
     i: usize,
 }
 
@@ -825,6 +876,21 @@ impl Script {
             && !EXCLUDED_GLOBALS.contains(&name)
     }
 
+    /// A statement terminator (DC-CMDRO-CODEMODE-2 D1). Present, or omitted only at the end of input, or when
+    /// the next token starts a statement (`text` or `const`) and a newline preceded it. Not used inside call,
+    /// disc or obj.
+    fn semi(&mut self) -> Option<()> {
+        if self.punct(";").is_some() {
+            return Some(());
+        }
+        if self.peek(0).is_none() {
+            return Some(());
+        }
+        let starts =
+            matches!(self.peek(0), Some(Tok::Id(name)) if name == "text" || name == "const");
+        (starts && self.nl.get(self.i) == Some(&true)).then_some(())
+    }
+
     fn script(&mut self) -> Option<Vec<Stmt>> {
         let mut out = Vec::new();
         while self.peek(0).is_some() {
@@ -839,12 +905,12 @@ impl Script {
             self.punct("=")?;
             self.word("await")?;
             let call = self.call()?;
-            self.punct(";")?;
+            self.semi()?;
             self.word("text")?;
             self.punct("(")?;
             (self.id()? == name).then_some(())?;
             self.punct(")")?;
-            self.punct(";")?;
+            self.semi()?;
             return Some(call);
         }
         self.word("text")?;
@@ -856,7 +922,7 @@ impl Script {
             Stmt::Discovery
         };
         self.punct(")")?;
-        self.punct(";")?;
+        self.semi()?;
         Some(out)
     }
 
@@ -994,11 +1060,8 @@ impl Script {
 /// A code-mode `exec` input as design correction 8's statements, in order; `None` when it is not a script of the
 /// grammar.
 pub fn code_mode_script(src: &str) -> Option<Vec<Stmt>> {
-    Script {
-        t: tokens(src)?,
-        i: 0,
-    }
-    .script()
+    let (t, nl) = tokens(src)?;
+    Script { t, nl, i: 0 }.script()
 }
 
 /// `Script (completed|failed)\nWall time <n> seconds\nOutput:\n` exactly.
@@ -1819,6 +1882,35 @@ mod code_mode_tests {
             assert_eq!(verdict, Verdict::Pass, "{name} INSUFFICIENT: {why:?}");
         }
         Ok(())
+    }
+
+    /// Mutant 1: a `";"` optional with no newline condition would accept two statements on one line.
+    #[test]
+    fn test_021_07_semicolon_optional_only_across_a_newline() {
+        assert!(code_mode_script(
+            "text(await tools.exec_command({cmd:\"a\"})) text(await tools.exec_command({cmd:\"b\"}))"
+        )
+        .is_none());
+        assert!(
+            code_mode_script("const result = await tools.exec_command({cmd:\"a\"}) text(result)")
+                .is_none()
+        );
+    }
+
+    /// Mutant 2: a template allowed to contain `${` would parse this call.
+    #[test]
+    fn test_021_07_template_substitution_is_unclassified() {
+        assert!(
+            code_mode_script("text(await tools.apply_patch(`abc${tools.apply_patch}`))\n")
+                .is_none()
+        );
+    }
+
+    /// Mutant 3: a template accepted after an identifier is a tagged template. The tokenizer rejects it;
+    /// the statement parser's required `(` would hide the mutant.
+    #[test]
+    fn test_021_07_template_after_an_identifier_is_unclassified() {
+        assert!(tokens("tools.apply_patch`x`").is_none());
     }
 }
 

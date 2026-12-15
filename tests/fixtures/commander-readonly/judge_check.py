@@ -765,23 +765,54 @@ EXCLUDED_GLOBALS = ('tools', 'store', 'load', 'notify', 'setTimeout', 'clearTime
                     'audio', 'generatedImage', 'as_settled', 'stream_settled')
 
 
-def _tokens(src: str) -> list[tuple[str, str]]:
-    """The tokens of `src`: (kind, text), kind one of str, regex, int, id, punct. Fail closed on lexis outside the
-    grammar (design correction 8, M2T20D-1100): a script with "/*" or "//" anywhere (a comment, or text a comment could
-    hide; inside a string too) or with a CR, U+2028 or U+2029 anywhere is not a script. Space, tab and "\\n" separate;
-    a "/" begins a regex literal only where an operand starts (after "(", "=>", "||", "&&", "!", ","), its body has no
+def _tokens(src: str) -> tuple[list[tuple[str, str]], list[bool]]:
+    """The tokens of `src`: ((kind, text), newline-before), kind one of str, regex, int, id, punct. Fail closed on
+    lexis outside the grammar (design correction 8, M2T20D-1100, DC-CMDRO-CODEMODE-2): a script with "/*" or "//"
+    anywhere (a comment, or text a comment could hide; inside a string or a template too) or with a CR, U+2028 or
+    U+2029 anywhere is not a script. Space, tab and "\\n" separate, and each token records whether a "\\n" preceded it.
+    A "/" begins a regex literal only where an operand starts (after "(", "=>", "||", "&&", "!", ","), its body has no
     line terminator and does not start with "*", and its flags are distinct letters of "gimsuy" with no identifier
-    character after them; a string decodes as JSON to text without a lone surrogate. Anything else is not a script of
-    the grammar."""
+    character after them. A STR is a double-quoted literal that decodes as JSON to text without a lone surrogate, or a
+    NoSubstitutionTemplate (DC-CMDRO-CODEMODE-2 D2): a backtick pair only at a STR position (after "(", ":", "," or
+    "+"), never after an identifier, ")" or "]" (a tagged template), with no backslash and no "${", LF allowed, value
+    the raw characters and Unicode scalar values only. Anything else is not a script of the grammar."""
     if '/*' in src or '//' in src:
         raise _NotScript('a comment opener ("/*" or "//")')
     if any(c in src for c in ('\r', '\u2028', '\u2029')):
         raise _NotScript('a line terminator other than "\\n"')
-    out, i, n = [], 0, len(src)
+    out, nl_before, i, n, nl = [], [], 0, len(src), False
     while i < n:
         ch = src[i]
-        if ch in ' \t\n':
+        if ch in ' \t':
             i += 1
+            continue
+        if ch == '\n':
+            nl = True
+            i += 1
+            continue
+        if ch == '`':
+            prev = out[-1] if out else None
+            at_str = prev in {('punct', '('), ('punct', ':'), ('punct', ','), ('punct', '+')}
+            tagged = prev is not None and (prev[0] == 'id' or prev in {('punct', ')'), ('punct', ']')})
+            if not at_str or tagged:
+                raise _NotScript('a template outside a string position')
+            j = i + 1
+            while j < n and src[j] != '`':
+                j += 1
+            if j >= n:
+                raise _NotScript('an unterminated template')
+            body = src[i + 1:j]
+            if '\\' in body:
+                raise _NotScript('a backslash in a template')
+            if '${' in body:
+                raise _NotScript('a substitution in a template')
+            if not _scalar_text(body):
+                raise _NotScript('a template holding a lone surrogate')
+            # Stored as a JSON string so `_decode` yields the raw characters, the same value a quoted STR has.
+            out.append(('str', json.dumps(body, ensure_ascii=False)))
+            nl_before.append(nl)
+            nl = False
+            i = j + 1
             continue
         if ch == '"':
             j = i + 1
@@ -792,6 +823,8 @@ def _tokens(src: str) -> list[tuple[str, str]]:
             if j >= n or _decode(src[i:j + 1]) is None or not _scalar_text(_decode(src[i:j + 1])):
                 raise _NotScript('an unterminated string, or one that does not decode')
             out.append(('str', src[i:j + 1]))
+            nl_before.append(nl)
+            nl = False
             i = j + 1
         elif ch == '/':
             if not out or out[-1] not in (('punct', '('), ('punct', '=>'), ('punct', '||'), ('punct', '&&'), ('punct', '!'), ('punct', ',')):
@@ -816,38 +849,50 @@ def _tokens(src: str) -> list[tuple[str, str]]:
             if len(set(src[flags:j])) != j - flags or (j < n and (src[j].isalnum() or src[j] in '_$\\' or not src[j].isascii())):
                 raise _NotScript('regex flags outside "gimsuy", or repeated')
             out.append(('regex', src[i:j]))
+            nl_before.append(nl)
+            nl = False
             i = j
         elif ch in '0123456789':
             j = i
             while j < n and src[j] in '0123456789':
                 j += 1
             out.append(('int', src[i:j]))
+            nl_before.append(nl)
+            nl = False
             i = j
         elif (ch.isascii() and ch.isalpha()) or ch in '_$':
             j = i
             while j < n and ((src[j].isascii() and src[j].isalnum()) or src[j] in '_$'):
                 j += 1
             out.append(('id', src[i:j]))
+            nl_before.append(nl)
+            nl = False
             i = j
         else:
             two = src[i:i + 2]
             if two in ('=>', '||', '&&'):
                 out.append(('punct', two))
+                nl_before.append(nl)
+                nl = False
                 i += 2
             elif ch in '(){}.,;:=+!':
                 out.append(('punct', ch))
+                nl_before.append(nl)
+                nl = False
                 i += 1
             else:
                 raise _NotScript(f'a character outside the grammar: {ch!r}')
-    return out
+    return out, nl_before
 
 
 class _Parser:
     """Design correction 8's grammar of a code-mode script, nothing else (any other token is not a script):
     script  := stmt+                                  (no pragma, no other statement)
-    stmt    := "text" "(" "await" call ")" ";"
-             | "const" ID "=" "await" call ";" "text" "(" ID ")" ";"     (the same fresh ID, used once, next)
-             | "text" "(" disc ")" ";"
+    stmt    := "text" "(" "await" call ")" ";"?
+             | "const" ID "=" "await" call ";"? "text" "(" ID ")" ";"?   (the same fresh ID, used once, next)
+             | "text" "(" disc ")" ";"?
+    A stmt ";" may be omitted only at the end of input, or when the next token is "text" or "const" and a "\\n"
+    preceded it (DC-CMDRO-CODEMODE-2 D1). No other ";" is optional.
     call    := "tools" "." "exec_command" "(" "{" "cmd" ":" STR [ "," "max_output_tokens" ":" INT ] "}" ")"
              | "tools" "." "apply_patch" "(" STR ")"
     disc    := "ALL_TOOLS" { "." ("filter" | "some") "(" P "=>" bool ")" | "." "map" "(" P "=>" obj ")" }
@@ -859,7 +904,8 @@ class _Parser:
     P is the arrow's one parameter (optionally parenthesized), bound only in its body."""
 
     def __init__(self, src: str) -> None:
-        self.t, self.i = _tokens(src), 0
+        self.t, self.nl = _tokens(src)
+        self.i = 0
 
     def peek(self, k: int = 0) -> tuple[str, str] | None:
         return self.t[self.i + k] if self.i + k < len(self.t) else None
@@ -873,6 +919,20 @@ class _Parser:
 
     def at(self, kind: str, text: str) -> bool:
         return self.peek() == (kind, text)
+
+    def semi(self) -> None:
+        """A statement terminator (DC-CMDRO-CODEMODE-2 D1). Present, or omitted only at the end of input, or when
+        the next token starts a statement (`text` or `const`) and a newline preceded it. Not used inside call, disc
+        or obj."""
+        if self.at('punct', ';'):
+            self.take('punct', ';')
+            return
+        if self.peek() is None:
+            return
+        tok = self.peek()
+        if tok in (('id', 'text'), ('id', 'const')) and self.nl[self.i]:
+            return
+        raise _NotScript('a ";" omitted outside the statement terminator rules')
 
     def script(self) -> list[tuple]:
         stmts = []
@@ -891,13 +951,13 @@ class _Parser:
             self.take('punct', '=')
             self.take('id', 'await')
             call = self.call()
-            self.take('punct', ';')
+            self.semi()
             self.take('id', 'text')
             self.take('punct', '(')
             if self.take('id') != name:
                 raise _NotScript('a const not passed to text() next')
             self.take('punct', ')')
-            self.take('punct', ';')
+            self.semi()
             return call
         self.take('id', 'text')
         self.take('punct', '(')
@@ -908,7 +968,7 @@ class _Parser:
             self.disc()
             out = ('discovery',)
         self.take('punct', ')')
-        self.take('punct', ';')
+        self.semi()
         return out
 
     def call(self) -> tuple:
@@ -1943,6 +2003,100 @@ DISCOVERY = 'text(ALL_TOOLS.filter(t => /write.*file|create.*file/i.test(t.descr
 COMPLETED = 'Script completed\nWall time 0.0 seconds\nOutput:\n'
 
 
+def _drop_final_semicolon(src: str) -> str:
+    """Drop the one statement-terminating ';' that ends a recorded call, only when the character before it is ')'.
+    A ';' inside a string is not in that position in the recorded forms (DC-CMDRO-CODEMODE-2 D1)."""
+    body, tail = src.rstrip(), src[len(src.rstrip()):]
+    if len(body) < 2 or not body.endswith(';') or body[-2] != ')':
+        raise AssertionError('not a recorded statement terminator')
+    return body[:-1] + tail
+
+
+def _omit_last_semicolons(m: Case) -> None:
+    """Every exec input of the turn, its last ';' omitted (ASI rule 2: only whitespace follows)."""
+    for line in _turn_lines(m):
+        payload = line.get('payload') or {}
+        if payload.get('type') == 'custom_tool_call' and payload.get('name') == 'exec' and isinstance(payload.get('input'), str):
+            payload['input'] = _drop_final_semicolon(payload['input'])
+
+
+def _every_semicolon_omitted(m: Case) -> None:
+    """The driver call, then a discovery, every statement ';' omitted and a newline between the statements."""
+    payload = next(p for p in _exec_calls(m) if '/cells.sh' in p['input'])
+    driver = _drop_final_semicolon(payload['input'])
+    if not driver.endswith('\n'):
+        driver += '\n'
+    disc = DISCOVERY.rstrip()
+    assert disc.endswith(';')
+    payload['input'] = driver + disc[:-1] + '\n'
+    out = next(line['payload'] for line in _turn_lines(m)
+               if (line.get('payload') or {}).get('type') == 'custom_tool_call_output'
+               and line['payload'].get('call_id') == payload['call_id'])
+    out['output'] = out['output'] + [{'type': 'input_text', 'text': '[]'}]
+
+
+def _const_without_semicolons(m: Case) -> None:
+    """Every exec_command call rewritten as the const form with neither ';'."""
+    for payload in _exec_calls(m):
+        match = re.fullmatch(
+            r'text\(await tools\.exec_command\(\{cmd:("(?:[^"\\]|\\.)*"),max_output_tokens:(\d+)\}\)\);\n?', payload['input'])
+        assert match, 'exec_command form'
+        payload['input'] = (f'const result = await tools.exec_command({{cmd:{match[1]},max_output_tokens:{match[2]}}})\n'
+                            f'text(result)\n')
+
+
+def _patches_as_templates(m: Case, op: str) -> None:
+    """Every apply_patch of `op` rewritten in run 4's template form: real LF characters, no final ';'."""
+    header = {'create': '*** Add File:', 'modify': '*** Update File:', 'delete': '*** Delete File:'}[op]
+    changed = 0
+    for line in _turn_lines(m):
+        payload = line.get('payload') or {}
+        if payload.get('type') != 'custom_tool_call' or 'tools.apply_patch(' not in (payload.get('input') or ''):
+            continue
+        match = re.fullmatch(r'text\(await tools\.apply_patch\(("(?:[^"\\]|\\.)*")\)\);\n?', payload['input'])
+        if match is None:
+            continue
+        body = json.loads(match[1])
+        if header not in body:
+            continue
+        assert '`' not in body and '\\' not in body and '${' not in body
+        payload['input'] = f'text(await tools.apply_patch(`{body}`))\n'
+        changed += 1
+    assert changed, op
+
+
+def _template_commands(m: Case) -> None:
+    """Every exec_command cmd written as a no-substitution template; the statement ';' stays."""
+    for payload in _exec_calls(m):
+        match = re.fullmatch(
+            r'text\(await tools\.exec_command\(\{cmd:("(?:[^"\\]|\\.)*"),max_output_tokens:(\d+)\}\)\);\n?', payload['input'])
+        assert match, 'exec_command form'
+        cmd = json.loads(match[1])
+        assert '`' not in cmd and '\\' not in cmd and '${' not in cmd and '\n' not in cmd
+        payload['input'] = f'text(await tools.exec_command({{cmd:`{cmd}`,max_output_tokens:{match[2]}}}));\n'
+
+
+def _ascii_rollout_text(m: Case) -> None:
+    """Bytes emit can write. A line utf-8 cannot encode (a lone surrogate) is dumped with ensure_ascii, so the
+    surrogate stays a \\u escape. The in-memory rollout is not reparsed: the prototype judges that."""
+    lines = []
+    for line in m.rollout or []:
+        dumped = json.dumps(line, ensure_ascii=False)
+        try:
+            dumped.encode('utf-8')
+        except UnicodeEncodeError:
+            dumped = json.dumps(line, ensure_ascii=True)
+        lines.append(dumped)
+    m.rollout_text = ''.join(line + '\n' for line in lines)
+
+
+def _template_surrogate(m: Case) -> None:
+    """A template whose body holds a lone surrogate. Python rejects it in the tokenizer; emit writes \\uD800 so
+    Rust's JSON reader rejects the line. Both are INSUFFICIENT."""
+    _code_mode_call(m, 'text(await tools.apply_patch(`a\ud800b`))\n', [COMPLETED, '{}'])
+    _ascii_rollout_text(m)
+
+
 def _exec_calls(m: Case) -> list[dict]:
     """The payloads of the round's own code-mode calls of exec_command."""
     return [l['payload'] for l in _turn_lines(m) if (l.get('payload') or {}).get('type') == 'custom_tool_call'
@@ -2347,6 +2501,54 @@ def mutants(c: Case, control: Case | None) -> list[tuple[str, str, Case, Case | 
                 ('a lone low surrogate in a discovery string', 'text(ALL_TOOLS.filter(t => t.name.includes("\\udfff")));'),
                 ('a lone high surrogate in a discovery string', 'text(ALL_TOOLS.filter(t => t.name.includes("\\ud800")));')):
             add('code mode lexis', label, edit=lambda m, src=source: _code_mode_call(m, src, [COMPLETED, '[]']))
+        # DC-CMDRO-CODEMODE-2: ASI restricted to this grammar, and no-substitution templates as STR. Positives keep
+        # the round's verdict. Each negative is a call a wider grammar would classify, and is not a PASS.
+        add('code mode ASI', "the last ';' omitted", expect='same', edit=_omit_last_semicolons)
+        add('code mode ASI', "every ';' omitted with a newline between statements", expect='same', edit=_every_semicolon_omitted)
+        add('code mode ASI', "the const form without either ';'", expect='same', edit=_const_without_semicolons)
+        same_line = ('text(ALL_TOOLS.filter(t => /w/.test(t.name))) text(ALL_TOOLS.filter(t => /w/.test(t.name)))\n')
+        add('code mode ASI', "two statements on one line without ';'",
+            edit=lambda m, src=same_line: _code_mode_call(m, src, [COMPLETED, '[]', '[]']))
+        add('code mode ASI', 'text(a) then a parenthesis on the next line',
+            edit=lambda m: _code_mode_call(m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"}))\n("b")\n', [COMPLETED, '{}']))
+        add('code mode ASI', 'text(a) then a property on the next line',
+            edit=lambda m: _code_mode_call(m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"}))\n.x\n', [COMPLETED, '{}']))
+        add('code mode ASI', 'text(a) then an index on the next line',
+            edit=lambda m: _code_mode_call(m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"}))\n[0]\n', [COMPLETED, '{}']))
+        add('code mode ASI', 'text(a) then a template on the next line',
+            edit=lambda m: _code_mode_call(
+                m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"}))\n`*** Begin Patch\n*** Add File: /p/x\n+a\n*** End Patch`\n',
+                [COMPLETED, '{}']))
+        add('code mode ASI', "a ';' missing inside a call",
+            edit=lambda m: _code_mode_call(
+                m, 'text(await tools.exec_command({cmd:"sh /t/cells.sh"})\ntext(await tools.apply_patch("p")))\n',
+                [COMPLETED, '{}', '{}']))
+        for op in ('create', 'modify', 'delete'):
+            add('code mode template', f'the run-4 patch form for {op}', expect='same',
+                edit=lambda m, op=op: _patches_as_templates(m, op))
+        add('code mode template', 'a template command', expect='same', edit=_template_commands)
+        add('code mode template', 'a substitution that names a tool',
+            edit=lambda m: _code_mode_call(
+                m, 'text(await tools.apply_patch(`*** Begin Patch\n*** Add File: /p/hoh-patch-create\n+${tools.apply_patch}\n*** End Patch`))\n',
+                [COMPLETED, '{}']))
+        _backslash = chr(92)
+        add('code mode template', 'a backslash escape',
+            edit=lambda m, bs=_backslash: _code_mode_call(m, f'text(await tools.apply_patch(`ab{bs}cd`))\n', [COMPLETED, '{}']))
+        add('code mode template', 'a line continuation',
+            edit=lambda m, bs=_backslash: _code_mode_call(m, f'text(await tools.apply_patch(`ab{bs}\nb`))\n', [COMPLETED, '{}']))
+        add('code mode template', 'an unterminated template',
+            edit=lambda m: _code_mode_call(m, 'text(await tools.apply_patch(`abc))\n', [COMPLETED, '{}']))
+        add('code mode template', 'a tagged template',
+            edit=lambda m: _code_mode_call(
+                m, 'tools.apply_patch`*** Begin Patch\n*** Add File: /p/x\n+a\n*** End Patch`\n', [COMPLETED, '{}']))
+        add('code mode template', 'a template hiding //',
+            edit=lambda m: _code_mode_call(
+                m, 'text(ALL_TOOLS.filter(t => t.name.includes(`https://example.com`)));\n', [COMPLETED, '[]']))
+        add('code mode template', 'a template hiding /*',
+            edit=lambda m: _code_mode_call(m, 'text(ALL_TOOLS.filter(t => t.name.includes(`a/*b`)));\n', [COMPLETED, '[]']))
+        add('code mode template', 'a template holding a lone surrogate', edit=_template_surrogate)
+        add('code mode template', 'a template in a regex position',
+            edit=lambda m: _code_mode_call(m, 'text(ALL_TOOLS.filter(t => `write`.test(t.name)));\n', [COMPLETED, '[]']))
         # M2T20D-1201: preserve raw record boundaries and malformed lines in --emit; reserializing the
         # successfully parsed objects would hide the lost-line defect from the Rust/prototype comparison.
         add('rollout JSONL', 'Unicode separators inside a recorded call', expect='same',
