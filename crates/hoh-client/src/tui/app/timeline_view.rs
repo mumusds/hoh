@@ -4,20 +4,37 @@ use crate::block_action::{BlockAction, BlockBody, BlockDescriptor, BlockKind, Bl
 use crate::timeline::detail::{self, DetailQuery, DetailSources, Facts};
 use crate::timeline::{TimelineFold, TimelineQuery};
 use hoh_core::kinds::Layer as Level;
+use std::cell::{Cell, RefCell};
+
+/// What the next frame with body room does with the list window and the anchor (DC-T08ANC-2 D1). Events only
+/// set it; [`App::reconcile_timeline`] acts on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Intent {
+    /// The tail, the newest block selected. Only with an AUTO selection.
+    #[default]
+    Follow,
+    /// The anchor's marker row is inside the window.
+    Pin,
+    /// A page placed the window; the anchor is re-derived from it, then pinned. `derived`: a page read already put
+    /// the anchor into its fold (D3); otherwise a page key moved the window and only its frame can.
+    Paged { derived: bool },
+}
 
 #[derive(Debug, Default)]
 pub(super) struct State {
     query: TimelineQuery,
     fold: TimelineFold,
-    blocks: BlockState,
+    blocks: RefCell<BlockState>,
     pending: bool,
     reading: Option<TimelineQuery>,
     choose: bool,
-    /// The next layout keeps the selected block's first row inside the list window.
-    pin_window: bool,
-    /// S3BF1-Q2: Up/Down/Home/End, a click, or a page re-selection. A load's
-    /// selection is AUTO (`false`) and the next reload follows the tail.
-    user_selection: bool,
+    intent: Cell<Intent>,
+    /// The list window a selection or a detail started from: rows above the tail, and the document length they were
+    /// counted on. `None`: `body_scroll` places the list, as paging and the follow view set it.
+    window: Option<(usize, usize)>,
+    /// S3BF1-Q2 (a): the anchor is the user's (Up/Down/Home/End, a click, a page's re-selection, a detail read).
+    /// A load's is AUTO (`false`), and the next reload follows the tail.
+    user_selection: Cell<bool>,
     error: Option<String>,
     iterations: Vec<String>,
     attempts: Vec<String>,
@@ -76,6 +93,10 @@ impl App {
     }
 
     pub(super) fn timeline_attach(&mut self, run_id: &str) {
+        // Another Run is a new view, so the former one's detail closes here; no read closes one (DC-T08ANC-2 D5).
+        if self.timeline.query.run_id.as_deref() != Some(run_id) {
+            self.close_detail();
+        }
         self.timeline.query.seek = None;
         self.timeline.query.run_id = Some(run_id.to_owned());
         self.timeline.query.iteration_id = None;
@@ -105,21 +126,32 @@ impl App {
 
     /// Test builds: the Timeline's block selection, expansion and detail state (M4-T07 S3c).
     #[cfg(test)]
-    pub(super) fn timeline_block_state(&self) -> &BlockState {
-        &self.timeline.blocks
+    pub(super) fn timeline_block_state(&self) -> Blocks<'_> {
+        Blocks(self.timeline.blocks.borrow())
     }
 
-    /// Layout scrolls so the selected block's first row stays inside the list window.
+    /// Test builds: the list keeps the user's selection in its window, not the tail.
+    #[cfg(test)]
     pub(super) fn timeline_pins_window(&self) -> bool {
-        self.timeline.pin_window && self.timeline.blocks.fullscreen_block().is_none()
+        self.timeline.intent.get() == Intent::Pin && !self.timeline_detail_open()
+    }
+
+    fn timeline_detail_open(&self) -> bool {
+        self.timeline.blocks.borrow().fullscreen_block().is_some()
     }
 
     /// The selected Timeline block, when the list has one.
-    pub(super) fn timeline_selected_id(&self) -> Option<&str> {
+    fn timeline_anchor(&self) -> Option<String> {
+        let blocks = self.timeline.blocks.borrow();
+        blocks.anchor().map(|anchor| anchor.block_id.clone())
+    }
+
+    /// Whether the loaded page holds block `id`.
+    fn timeline_holds(&self, id: &str) -> bool {
         self.timeline
-            .blocks
-            .anchor()
-            .map(|anchor| anchor.block_id.as_str())
+            .fold
+            .blocks()
+            .any(|block| block.block_id == id)
     }
 
     /// Router gate (DC-T06S5-RO I1, I3), at the input entry: while the Timeline is the view its Body owns every input
@@ -146,7 +178,7 @@ impl App {
         ]
     }
     pub(super) fn timeline_descriptors(&self) -> usize {
-        self.timeline.blocks.descriptors().len()
+        self.timeline.blocks.borrow().descriptors().len()
     }
 
     pub fn timeline_changed(&mut self) {
@@ -174,12 +206,17 @@ impl App {
     }
 
     /// Open the anchored block's detail on T05's Fullscreen layer; its sources are read on
-    /// the worker. The Timeline query is untouched.
+    /// the worker. The Timeline query is untouched. Reading it makes the anchor the user's (DC-T08ANC-2 D5).
     fn open_detail(&mut self) {
-        self.timeline.blocks.apply(BlockAction::Fullscreen);
-        let Some(id) = self.timeline.blocks.fullscreen_block() else {
+        let window = self.drawn_window();
+        let blocks = self.timeline.blocks.get_mut();
+        blocks.apply(BlockAction::Fullscreen);
+        let Some(id) = blocks.fullscreen_block().map(str::to_owned) else {
             return;
         };
+        self.timeline.window = Some(window);
+        self.timeline.user_selection.set(true);
+        self.timeline.intent.set(Intent::Pin);
         self.timeline.detail_error = None;
         self.timeline.sources.clear();
         self.timeline.continuation = None;
@@ -198,84 +235,155 @@ impl App {
     /// click then opens that block's detail as Enter does (one read-only GET on the worker; no Request, no layer
     /// opened or closed). Inside a detail, or for a block the list no longer has, nothing happens.
     pub(super) fn timeline_click(&mut self, id: &str, double: bool) {
-        if self.timeline.blocks.fullscreen_block().is_some()
-            || !self
-                .timeline
-                .fold
-                .blocks()
-                .any(|block| block.block_id == id)
-        {
+        if self.timeline_detail_open() || !self.timeline_holds(id) {
             return;
         }
-        self.timeline
-            .blocks
-            .apply(BlockAction::Select(id.to_owned()));
-        self.timeline.pin_window = true;
-        self.timeline.user_selection = true;
+        self.select_by_user(id.to_owned());
         if double {
             self.open_detail();
         }
     }
 
-    /// The block's first row sits in the window `[start, end)`. `Owners::bounds` is
-    /// that row in document coordinates, the same row `owner_first_row` names.
-    fn first_row_in_window(owners: &viewport::Owners, id: &str, start: usize, end: usize) -> bool {
-        owners
-            .bounds(id)
-            .is_some_and(|(first, _)| first >= start && first < end)
-    }
-
-    /// After a list page, `>` stays on a first row the new window actually shows.
-    /// A selection whose first row is already inside is left alone, so its grapheme
-    /// offset survives. Otherwise the newest in-window event is selected (S3BF1-Q2 (e),
-    /// source USER). A window that sits inside one block taller than the screen has no
-    /// first row, and the selection is left where it was.
-    fn keep_timeline_selection_visible(&mut self) {
-        let (width, height) = {
-            let frame = self.frame_body.borrow();
-            (
-                usize::from(frame.main.width),
-                usize::from(frame.main.height),
-            )
-        };
-        if width == 0 || height == 0 {
-            return;
-        }
-        let laid = self.pane_lines(true, width, height);
-        let room = laid.reveal.room;
-        let end = laid.doc_len.saturating_sub(laid.reveal.from_end);
-        let start = end.saturating_sub(room);
-        // Same test as layout_body's pin: the block's first row (owner_first_row,
-        // where '>' is drawn) in document coordinates, inside [start, end).
-        // Owners::bounds is that row after viewport::bands places the dialogue.
-        let selected = self
-            .timeline
+    /// Up/Down/Home/End and a click: the user's selection, pinned into the window the last frame showed.
+    fn select_by_user(&mut self, id: String) {
+        self.timeline.window = Some(self.drawn_window());
+        self.timeline
             .blocks
-            .anchor()
-            .map(|anchor| anchor.block_id.clone());
-        if selected
-            .as_deref()
-            .is_some_and(|id| Self::first_row_in_window(&laid.reveal.owners, id, start, end))
-        {
-            return;
+            .get_mut()
+            .apply(BlockAction::Select(id));
+        self.timeline.user_selection.set(true);
+        self.timeline.intent.set(Intent::Pin);
+    }
+
+    /// S3BF1-Q2 (b) and (d): the newest block, AUTO, and the tail.
+    fn follow_newest(&mut self) {
+        if let Some(newest) = self.timeline.fold.blocks().last() {
+            self.timeline
+                .blocks
+                .get_mut()
+                .apply(BlockAction::Select(newest.block_id.clone()));
         }
-        let mut pick = None;
-        for block in self.timeline.fold.blocks() {
-            if Self::first_row_in_window(&laid.reveal.owners, &block.block_id, start, end) {
-                pick = Some(block.block_id.clone());
-            }
+        self.timeline.user_selection.set(false);
+        self.timeline.intent.set(Intent::Follow);
+        self.place_list(0);
+    }
+
+    /// The list window ends `from_end` rows above the tail (clamped to the document's top).
+    fn place_list(&mut self, from_end: usize) {
+        self.timeline.window = None;
+        self.body_scroll = from_end;
+        self.scroll_doc = 0;
+    }
+
+    /// The offset and document length `pane_lines` lays the Timeline out with: the list's window, or the detail's
+    /// own scroll.
+    pub(super) fn timeline_window(&self) -> (usize, usize) {
+        let own = (self.body_scroll, self.scroll_doc);
+        if self.timeline_detail_open() {
+            return own;
         }
-        if let Some(id) = pick {
-            self.timeline.blocks.apply(BlockAction::Select(id));
-            self.timeline.user_selection = true;
+        self.timeline.window.unwrap_or(own)
+    }
+
+    /// The list window the last frame showed, where the next event starts: the reconcile step may have moved it.
+    /// A page no frame has shown yet is the stored window; a frame without block rows (no body room, or a detail)
+    /// showed no list.
+    fn drawn_window(&self) -> (usize, usize) {
+        let frame = self.frame_body.borrow();
+        match self.timeline.intent.get() {
+            Intent::Follow => (0, 0),
+            Intent::Pin if !frame.hits.is_empty() => (frame.reveal.from_end, frame.doc_len),
+            Intent::Pin | Intent::Paged { .. } => self.timeline_window(),
         }
     }
 
-    /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back.
+    /// The one step that agrees the list window with the anchor (DC-T08ANC-2 D2): `pane_lines` runs it for every
+    /// frame on the layout `laid` of that same frame, before any of it is drawn; `draw` lays the frame out again
+    /// with the window ending that many rows above the tail. Nothing else moves the window to the anchor or derives
+    /// the anchor from the window. A frame without body room, and one that shows a detail, decides nothing.
+    pub(super) fn reconcile_timeline(
+        &self,
+        mut laid: Laid,
+        width: usize,
+        draw: impl Fn(usize) -> Laid,
+    ) -> Laid {
+        let state = &self.timeline;
+        let Some(oldest) = state.fold.blocks().next() else {
+            return laid;
+        };
+        if laid.reveal.room == 0 || self.timeline_detail_open() {
+            return laid;
+        }
+        let intent = state.intent.get();
+        let paged = matches!(intent, Intent::Paged { .. });
+        if intent == Intent::Follow {
+            if laid.reveal.from_end > 0 {
+                laid = draw(0);
+            }
+        } else {
+            let anchor = self.timeline_anchor();
+            let found = laid
+                .reveal
+                .marker(laid.doc_len, anchor.as_deref())
+                .map(|(id, ..)| id.to_owned());
+            if found != anchor {
+                let (id, from_end) = match found {
+                    // S3BF1-Q2 (e): a page whose window left the anchor takes the newest block that starts in it, or
+                    // the one the whole window lies in.
+                    Some(id) if paged => (Some(id), laid.reveal.from_end),
+                    // The window moves: the block's last row goes on its last line, or, for a block taller than the
+                    // window, its first row on the first; near the document's top it stops there. A page above
+                    // every block takes the nearest one, the oldest.
+                    _ => {
+                        let id = if paged {
+                            Some(oldest.block_id.clone())
+                        } else {
+                            anchor
+                        };
+                        let reveal = &laid.reveal;
+                        let rows = id.as_deref().and_then(|id| reveal.owners.bounds(id));
+                        let from_end = rows.map_or(reveal.from_end, |(first, last)| {
+                            laid.doc_len
+                                .saturating_sub((last + 1).min(first + reveal.room))
+                        });
+                        (id, from_end)
+                    }
+                };
+                if paged && let Some(id) = id {
+                    state.blocks.borrow_mut().apply(BlockAction::Select(id));
+                    state.user_selection.set(true);
+                }
+                laid = draw(from_end);
+            }
+            state.intent.set(Intent::Pin);
+        }
+        // D4: no block starts in a window inside one block, so that window's first block row carries its marker.
+        let anchor = self.timeline_anchor();
+        if let Some((id, at, false)) = laid.reveal.marker(laid.doc_len, anchor.as_deref())
+            && Some(id) == anchor.as_deref()
+            && let Some(line) = laid.lines.get_mut(at)
+        {
+            let text = cut(&line.to_string(), width.saturating_sub(2), self.look.icons);
+            *line = Line::from(format!("> {text}"));
+        }
+        laid
+    }
+
+    /// Leave the detail through T05's Return: the saved `(block_id, grapheme_offset)` comes back, pinned. When its
+    /// block left the fold meanwhile, the newest is followed (S3BF1-Q2 (d)).
     fn close_detail(&mut self) {
-        self.timeline.blocks.apply(BlockAction::Return);
+        if !self.timeline_detail_open() {
+            return;
+        }
+        self.timeline.blocks.get_mut().apply(BlockAction::Return);
         self.timeline.continuation = None;
         self.timeline.sources.clear();
+        if !self
+            .timeline_anchor()
+            .is_some_and(|id| self.timeline_holds(&id))
+        {
+            self.follow_newest();
+        }
     }
 
     pub fn take_pending_timeline_detail(&mut self) -> Option<DetailQuery> {
@@ -318,9 +426,10 @@ impl App {
     }
 
     fn detail_identity(&self) -> Option<(&str, &str)> {
-        let id = self.timeline.blocks.fullscreen_block()?;
+        let blocks = self.timeline.blocks.borrow();
+        let id = blocks.fullscreen_block()?;
         let b = self.timeline.fold.blocks().find(|b| b.block_id == id)?;
-        Some((id, b.run_id.as_deref()?))
+        Some((&b.block_id, b.run_id.as_deref()?))
     }
 
     pub(in crate::tui) fn detail_next(&mut self) -> Option<(String, String, detail::Frontier)> {
@@ -356,28 +465,30 @@ impl App {
     }
 
     fn scroll_timeline(&mut self, older: bool) {
-        // A pinned window can sit at the top while `body_scroll` is still the tail's 0.
-        // Page from the window the last frame painted, then put the selection in the new window.
-        // Detail paging keeps the stored offset and does not move the list selection.
-        if self.timeline.blocks.fullscreen_block().is_none() {
-            let frame = self.frame_body.borrow();
-            let from_end = frame.reveal.from_end;
-            let doc = frame.doc_len;
-            drop(frame);
-            self.body_scroll = from_end;
-            self.scroll_doc = doc;
-            self.timeline.pin_window = false;
+        // A list page starts from the window the last frame showed; detail paging keeps the stored offset and
+        // leaves the list's selection alone.
+        let list = !self.timeline_detail_open();
+        if list {
+            (self.body_scroll, self.scroll_doc) = self.drawn_window();
+            self.timeline.window = None;
         }
+        let (room, max) = {
+            let frame = self.frame_body.borrow();
+            (frame.reveal.room, frame.scroll_max)
+        };
         let at_edge = if older {
-            self.body_scroll >= self.frame_body.borrow().scroll_max
+            self.body_scroll >= max
         } else {
             self.body_scroll == 0
         };
-        self.scroll_body(older);
+        // A frame without body room has no page to move the list by.
+        if !list || room > 0 {
+            self.scroll_body(older);
+        }
+        if list && room > 0 {
+            self.timeline.intent.set(Intent::Paged { derived: false });
+        }
         if !at_edge {
-            if self.timeline.blocks.fullscreen_block().is_none() {
-                self.keep_timeline_selection_visible();
-            }
             return;
         }
         if let Some((id, run)) = self.detail_identity() {
@@ -468,25 +579,19 @@ impl App {
                 .count()
                 .saturating_sub(self.timeline.fold.blocks().count()),
         );
-        let obsolete = self
-            .timeline
-            .blocks
+        let blocks = self.timeline.blocks.get_mut();
+        let obsolete = blocks
             .descriptors()
             .iter()
-            .filter(|d| {
-                self.timeline
-                    .blocks
-                    .anchor()
-                    .is_none_or(|a| a.block_id != d.block_id)
-            })
+            .filter(|d| blocks.anchor().is_none_or(|a| a.block_id != d.block_id))
             .filter(|d| !fold.blocks().any(|b| b.block_id == d.block_id))
             .map(|d| d.block_id.clone())
             .collect::<Vec<_>>();
         for id in obsolete {
-            self.timeline.blocks.apply(BlockAction::EvictDescriptor(id));
+            blocks.apply(BlockAction::EvictDescriptor(id));
         }
         for block in fold.blocks() {
-            self.timeline.blocks.apply(BlockAction::UpsertBlock {
+            blocks.apply(BlockAction::UpsertBlock {
                 descriptor: BlockDescriptor {
                     block_id: block.block_id.clone(),
                     seq: block.seq as u64,
@@ -496,51 +601,10 @@ impl App {
                 body: BlockBody::Loaded(block.summary.clone()),
             });
         }
-        // S3BF1-Q2. AUTO (a load, or no selection) follows the newest row and does not
-        // pin. USER (Up/Down/Home/End, a click, a page re-selection) stays put and pins
-        // when that event is still loaded. A page seek moves the window, then keeps a
-        // first row inside it. choose (filter, level, run) still selects the newest:
-        // the ruling is silent for a filter after a USER selection, and the key
-        // traversal has to leave a Home pin.
-        let anchor_id = self
-            .timeline
-            .blocks
-            .anchor()
-            .map(|anchor| anchor.block_id.clone());
-        let kept_in_fold = anchor_id
-            .as_ref()
-            .is_some_and(|id| fold.blocks().any(|block| &block.block_id == id));
-        let page_seek = query.seek.is_some();
-        let follow = !page_seek
-            && (self.timeline.choose
-                || !self.timeline.user_selection
-                || anchor_id.is_none()
-                || !kept_in_fold);
-        if page_seek {
-            self.timeline.pin_window = false;
-        } else if follow {
-            if let Some(newest) = fold.blocks().last() {
-                self.timeline
-                    .blocks
-                    .apply(BlockAction::Select(newest.block_id.clone()));
-            }
-            self.timeline.user_selection = false;
-            self.timeline.pin_window = false;
-            self.body_scroll = 0;
-            self.scroll_doc = 0;
-        } else {
-            self.timeline.pin_window = true;
-        }
-        self.timeline.choose = false;
-        if let Some(edge) = &query.seek {
-            self.body_scroll = if edge.older { 0 } else { usize::MAX };
-            self.scroll_doc = 0;
-        }
         self.page_heights.get_mut().reset();
         self.timeline.fold = fold;
-        if page_seek {
-            self.keep_timeline_selection_visible();
-        }
+        let choose = std::mem::take(&mut self.timeline.choose);
+        self.anchor_in_new_fold(query.seek.as_ref().map(|edge| edge.older), choose);
         let behind = self
             .timeline
             .replay_watermark
@@ -551,6 +615,48 @@ impl App {
         self.timeline.stale = self.timeline.stale && (self.timeline.replaying || behind);
     }
 
+    /// The anchor is a block of the fold a read just put in place, before any frame (DC-T08ANC-2 D3); the next frame
+    /// settles the window. `page`: the read was a page seek, toward older rows when `true`. `choose`: a filter, level
+    /// or Run change, a new view that follows whatever the former selection was (S3BF1-Q2's clarification).
+    fn anchor_in_new_fold(&mut self, page: Option<bool>, choose: bool) {
+        // A detail is being read: only Esc gives up its block, its return point and the rows on screen (D5).
+        if self.timeline_detail_open() {
+            return;
+        }
+        // S3BF1-Q2 (c): the user's block, still loaded, stays. So does the window of a page key whose frame a reload
+        // came before: that frame derives the anchor.
+        let undrawn =
+            page.is_none() && self.timeline.intent.get() == Intent::Paged { derived: false };
+        let kept = !choose
+            && (undrawn || self.timeline.user_selection.get())
+            && self
+                .timeline_anchor()
+                .is_some_and(|id| self.timeline_holds(&id));
+        if kept {
+            if !undrawn {
+                self.timeline.intent.set(Intent::Pin);
+            }
+            return;
+        }
+        let Some(older) = page else {
+            self.follow_newest();
+            return;
+        };
+        // The block nearest the boundary the page crossed, and the window's end there.
+        let nearest = {
+            let mut blocks = self.timeline.fold.blocks();
+            let block = if older { blocks.last() } else { blocks.next() };
+            block.map(|block| block.block_id.clone())
+        };
+        if let Some(id) = nearest {
+            let blocks = self.timeline.blocks.get_mut();
+            blocks.apply(BlockAction::Select(id));
+        }
+        self.timeline.user_selection.set(true);
+        self.timeline.intent.set(Intent::Paged { derived: true });
+        self.place_list(if older { 0 } else { usize::MAX });
+    }
+
     pub(super) fn timeline_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl {
@@ -559,7 +665,7 @@ impl App {
             }
             return;
         }
-        if self.timeline.blocks.fullscreen_block().is_some() {
+        if self.timeline_detail_open() {
             match key.code {
                 KeyCode::Esc => self.close_detail(),
                 KeyCode::PageUp => self.scroll_timeline(true),
@@ -617,26 +723,27 @@ impl App {
                     .blocks()
                     .map(|b| b.block_id.clone())
                     .collect();
-                let anchor = self.timeline.blocks.anchor().map(|a| a.block_id.as_str());
+                let anchor = self.timeline_anchor();
                 let selected = match key.code {
                     KeyCode::Home => ids.first().cloned(),
                     KeyCode::End => ids.last().cloned(),
-                    _ => next(&ids, anchor, key.code == KeyCode::Down),
+                    _ => next(&ids, anchor.as_deref(), key.code == KeyCode::Down),
                 };
                 if let Some(id) = selected {
-                    self.timeline.blocks.apply(BlockAction::Select(id));
-                    self.timeline.pin_window = true;
-                    self.timeline.user_selection = true;
+                    self.select_by_user(id);
                 }
             }
             KeyCode::Char('h' | 'l') => {
-                self.timeline.blocks.apply(BlockAction::ScrollGraphemes(
-                    if key.code == KeyCode::Char('l') {
-                        1
-                    } else {
-                        -1
-                    },
-                ));
+                self.timeline
+                    .blocks
+                    .get_mut()
+                    .apply(BlockAction::ScrollGraphemes(
+                        if key.code == KeyCode::Char('l') {
+                            1
+                        } else {
+                            -1
+                        },
+                    ));
             }
             KeyCode::PageUp => self.scroll_timeline(true),
             KeyCode::PageDown => self.scroll_timeline(false),
@@ -663,6 +770,7 @@ impl App {
 
     pub(super) fn timeline_blocks(&self) -> Vec<BodyBlock> {
         let state = &self.timeline;
+        let selection = state.blocks.borrow();
         let level = match state.query.level {
             Level::Project => "Project",
             Level::Iteration => "Iteration",
@@ -671,7 +779,7 @@ impl App {
         // S2: Prefix is a line, and the chrome's dot is the icon set. Auto still draws `·`, which
         // is the character main's Timeline tests pin.
         let dot = self.look.icon(Icon::Dot);
-        let detail_of = state.blocks.fullscreen_block();
+        let detail_of = selection.fullscreen_block();
         let stale = if state.stale {
             format!(" {dot} stale")
         } else {
@@ -707,7 +815,7 @@ impl App {
             )))),
             Level::Project => {}
         }
-        if let Some(anchor) = state.blocks.anchor() {
+        if let Some(anchor) = selection.anchor() {
             blocks.push(BodyBlock::Prefix(Line::from(format!(
                 "锚 {}/{}",
                 super::super::fold::visible(&anchor.block_id),
@@ -736,8 +844,7 @@ impl App {
             for block in state.fold.blocks() {
                 blocks.push(BodyBlock::Descriptor {
                     source: viewport::Descriptor::Timeline(block.seq),
-                    marked: state
-                        .blocks
+                    marked: selection
                         .anchor()
                         .is_some_and(|a| a.block_id == block.block_id),
                     id: Some(block.block_id.clone()),
@@ -790,6 +897,44 @@ impl App {
         if let Some(error) = &state.detail_error {
             blocks.push(BodyBlock::Prefix(Line::from(visible(error))));
         }
+    }
+}
+
+/// The borrowed block state, compared with a kept copy as the state itself is.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Blocks<'a>(std::cell::Ref<'a, BlockState>);
+
+#[cfg(test)]
+impl PartialEq for Blocks<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for Blocks<'_> {
+    type Target = BlockState;
+    fn deref(&self) -> &BlockState {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<&BlockState> for Blocks<'_> {
+    fn eq(&self, other: &&BlockState) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl Reveal {
+    /// The block that carries `>` in this frame's window over a document of `doc_len` rows, the window's row it is
+    /// on, and whether that is the block's first row ([`viewport::Owners::marker`]).
+    fn marker(&self, doc_len: usize, wanted: Option<&str>) -> Option<(&str, usize, bool)> {
+        let end = doc_len.saturating_sub(self.from_end);
+        let start = end.saturating_sub(self.room);
+        let (id, row, first) = self.owners.marker(start..end, wanted)?;
+        Some((id, row.saturating_sub(start), first))
     }
 }
 

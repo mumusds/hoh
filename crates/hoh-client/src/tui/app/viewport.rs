@@ -237,6 +237,46 @@ impl Owners {
         found
     }
 
+    /// The block that carries `>` in the document rows `window`, and that row (DC-T08ANC-2 D4): `wanted` when its
+    /// first row is there, else the newest block whose first row is, else (`false`) the block the whole window lies
+    /// in, on the window's first row of it. `None`: the window shows no block.
+    pub(super) fn marker(
+        &self,
+        window: Range<usize>,
+        wanted: Option<&str>,
+    ) -> Option<(&str, usize, bool)> {
+        let mut newest = None;
+        let mut inside = None;
+        for (doc, from, slots) in &self.bands {
+            let mut at = 0;
+            for slot in slots.iter() {
+                let first = std::mem::replace(&mut at, slot.end);
+                let Some(id) = slot.owner.as_deref() else {
+                    continue;
+                };
+                // The slot's rows in this band, then those of them in the window.
+                let (lo, hi) = (first.max(*from), slot.end.min(from + doc.len()));
+                if lo >= hi {
+                    continue;
+                }
+                let start = doc.start + lo - from;
+                let row = start.max(window.start);
+                if row >= (start + hi - lo).min(window.end) {
+                    continue;
+                }
+                if lo == first && row == start {
+                    if wanted == Some(id) {
+                        return Some((id, row, true));
+                    }
+                    newest = Some((id, row, true));
+                } else if inside.is_none() {
+                    inside = Some((id, row, false));
+                }
+            }
+        }
+        newest.or(inside)
+    }
+
     /// Map event lines back into document coordinates, including wrapped
     /// rows, notices and expansions. Dialogue may straddle the input band.
     pub(super) fn events(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
@@ -401,17 +441,6 @@ impl Index {
         self.slots.last().map_or(0, |s| s.end)
     }
 
-    /// The first visual row of `id`, when this index owns that block.
-    pub(super) fn owner_first_row(&self, id: &str) -> Option<usize> {
-        let mut at = 0usize;
-        for slot in self.slots.iter() {
-            if slot.owner.as_deref() == Some(id) {
-                return Some(at);
-            }
-            at = slot.end;
-        }
-        None
-    }
     pub(super) fn tail(&self) -> impl Iterator<Item = usize> + '_ {
         self.slots
             .iter()

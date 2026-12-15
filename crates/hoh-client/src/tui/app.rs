@@ -824,38 +824,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     } else {
         doc_len.saturating_sub(scroll_doc)
     };
-    let mut from_end = doc_scroll.saturating_add(growth).min(max_from_end);
-    // A pinned Timeline selection stays inside the window after a reload or a resize.
-    // S3BF1-Q2 (f): visibility is this block's first row (notices.owner_first_row, the
-    // row '>' is drawn on), inside [start_now, end_now). keep_timeline_selection_visible
-    // uses that same window over the first row's document coordinate.
-    // The dialogue is not one contiguous document range: hidden rows sit before the
-    // visible prefix, and the visible tail sits after it (viewport::bands).
-    if app.timeline_pins_window()
-        && extra == 0
-        && question_shown.is_empty()
-        && room > 0
-        && let Some(id) = app.timeline_selected_id()
-        && let Some(row) = notices.owner_first_row(id)
-    {
-        let [prefix_rows, input_rows, dialogue_rows] = groups;
-        let (prefix_shown, input_shown, dialogue_shown) = shares;
-        let hidden_dialogue = dialogue_rows.saturating_sub(dialogue_shown);
-        let doc_row = if row < hidden_dialogue {
-            prefix_rows.saturating_sub(prefix_shown) + input_rows.saturating_sub(input_shown) + row
-        } else {
-            prefix_rows + input_rows + row
-        };
-        let end_now = doc_len.saturating_sub(from_end);
-        let start_now = end_now.saturating_sub(room);
-        // The row sits on the window's last line. A selection near the start then
-        // sticks to the top of the document, so the prefix stays on screen with it.
-        if doc_row < start_now || doc_row >= end_now {
-            from_end = doc_len
-                .saturating_sub(doc_row.saturating_add(1))
-                .min(max_from_end);
-        }
-    }
+    let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
     let end = doc_len.saturating_sub(from_end);
     let start = end.saturating_sub(room);
     let mut laid = Laid::empty(
@@ -6847,18 +6816,27 @@ impl App {
         self.pane.set(Some((with_focus, width, height)));
         #[cfg(test)]
         self.formatted.set([0, 0]);
-        layout_body(
-            self,
-            true,
-            self.frame_blocks(with_focus),
-            BodyWindow {
-                width,
-                height,
-                scroll_from_end: self.body_scroll,
-                scroll_doc: self.scroll_doc,
-                icons: self.look.icons,
-            },
-        )
+        let lay = |scroll_from_end, scroll_doc| {
+            layout_body(
+                self,
+                true,
+                self.frame_blocks(with_focus),
+                BodyWindow {
+                    width,
+                    height,
+                    scroll_from_end,
+                    scroll_doc,
+                    icons: self.look.icons,
+                },
+            )
+        };
+        if self.timeline_active() {
+            let (scroll, doc) = self.timeline_window();
+            return self.reconcile_timeline(lay(scroll, doc), width, |from_end| {
+                lay(from_end, usize::MAX)
+            });
+        }
+        lay(self.body_scroll, self.scroll_doc)
     }
 
     /// The body rectangle and its lines, once. Compact uses the full frame width. Standard splits
