@@ -27,6 +27,14 @@ pub struct EvidenceArtifact {
     pub path: String,
     pub bytes: u64,
     pub mime: String,
+    pub text_kind: Option<String>,
+}
+
+impl EvidenceArtifact {
+    /// The typed counterpart of the event reader's registered_text (CR-060, CR-063).
+    pub(crate) fn registered_text(&self) -> bool {
+        self.text_kind.as_deref() == Some("text")
+    }
 }
 
 /// One evidence record from `GET /v1/runs/{run_id}/evidence` (OpenAPI `listEvidence`).
@@ -206,7 +214,7 @@ pub fn block_ui_view<R: PageReader>(
     }
 }
 
-/// Render candidate identity and historical/stale status for a resolved evidence block.
+/// Name the candidate and its own object in either view, with the download action for non-text.
 pub fn evidence_identity_view(resolved: &ResolvedEvidence) -> String {
     let state = if resolved.historical {
         "historical"
@@ -214,11 +222,31 @@ pub fn evidence_identity_view(resolved: &ResolvedEvidence) -> String {
         "current"
     };
     let diagnostic = ascii_visible(&resolved.item.diagnostic);
-    format!(
+    let mut view = format!(
         "candidate {}\nevidence {}\nstate {state} ({diagnostic})\n",
         ascii_visible(&resolved.item.candidate_id),
         ascii_visible(&resolved.item.evidence_id),
-    )
+    );
+    if let Some(art) = &resolved.item.artifact {
+        if resolved.segment.text {
+            view.push_str(&format!(
+                "artifact {}\nsha256 {}\nbytes {}\n",
+                ascii_visible(&art.artifact_id),
+                ascii_visible(&art.sha256),
+                art.bytes
+            ));
+        } else {
+            view.push_str(&crate::artifact::binary_download_view(
+                &crate::artifact::BinaryDownload {
+                    artifact_id: art.artifact_id.clone(),
+                    sha256: art.sha256.clone(),
+                    bytes: art.bytes,
+                    media_type: art.mime.clone(),
+                },
+            ));
+        }
+    }
+    view
 }
 
 fn evidence_path(
@@ -307,6 +335,10 @@ fn parse_evidence_page(body: &[u8]) -> Result<EvidencePage, ArtifactFailure> {
                     path: req_str(art, "path")?,
                     bytes,
                     mime: req_str(art, "mime")?,
+                    text_kind: art
+                        .get("text_kind")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
                 })
             }
         };
