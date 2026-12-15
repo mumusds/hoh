@@ -51,6 +51,20 @@ pub(super) struct State {
     detail_error: Option<String>,
     #[cfg(debug_assertions)]
     reads_settled: u64,
+    /// Test builds: how often the Timeline's frames did each [`FrameStep`] (ADR-041 decision 13, T08ANC-R-301).
+    #[cfg(test)]
+    frame_steps: Cell<[usize; 3]>,
+}
+
+/// What one draw of the Timeline does, each exactly once and in this order (DC-T08ANC-2 D2a).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FrameStep {
+    /// Row heights, block starts and the owner index for the frame's size.
+    Measure,
+    Reconcile,
+    /// The rows of the window and their hit table.
+    LayOut,
 }
 
 /// Why the history search row does nothing here (T06S5-R-102).
@@ -134,6 +148,13 @@ impl App {
     #[cfg(test)]
     pub(super) fn timeline_pins_window(&self) -> bool {
         self.timeline.intent.get() == Intent::Pin && !self.timeline_detail_open()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_frame_step(&self, step: FrameStep) {
+        let mut steps = self.timeline.frame_steps.get();
+        steps[step as usize] += 1;
+        self.timeline.frame_steps.set(steps);
     }
 
     fn timeline_detail_open(&self) -> bool {
@@ -307,6 +328,8 @@ impl App {
         width: usize,
         draw: impl Fn(usize) -> Laid,
     ) -> Laid {
+        #[cfg(test)]
+        self.note_frame_step(FrameStep::Reconcile);
         let state = &self.timeline;
         let Some(oldest) = state.fold.blocks().next() else {
             return laid;
