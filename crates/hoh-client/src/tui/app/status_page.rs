@@ -50,9 +50,28 @@ impl ScrollBounds {
 #[cfg(test)]
 mod tests {
     use crate::tui::app::{Action, App, History, KeyCode};
-    use crate::tui::tests::{key, screen};
+    use crate::tui::tests::{ctrl, key, screen};
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
+
+    /// A RUNNING BUILD with a blocked reason and a budget cap: the page's facts wrap on a narrow page.
+    fn narrow_page_app(dir: &std::path::Path) -> App {
+        let mut app = App::new("status".into(), History::load(dir));
+        app.attach("R", "RUNNING");
+        app.projection(&serde_json::json!({
+            "state": "RUNNING", "revision": 1, "watermark": 7,
+            "projection": {
+                "mode": "BUILD", "blocked_reason": "abce\u{301}未完成",
+                "ui": {"task": {
+                    "task_id": "01234567-89ab-cdef-0123-456789abcdef-work", "phase": "implement"
+                }},
+                "status": {"budget": {"caps": [
+                    {"kind": "iterations", "used": 12345678, "limit": 98765432}
+                ]}}
+            }
+        }));
+        app
+    }
 
     // T06S4-201: one cover row, the editor, then the overflow row. Read the actual
     // screen one Down at a time, preserving spaces that belong to the fact.
@@ -120,5 +139,59 @@ mod tests {
             assert_eq!(screen(&app, 180, 3)[0].trim_end(), facts[facts.len() - 2]);
             app.key(key(KeyCode::Esc));
         }
+    }
+
+    // T06S4-201 fix 1 (R-100): Tab steps by displayed row with Down's bounds and wraps to the first
+    // row after the last one. It still stepped by fact count, which since the row-based position
+    // skipped the wrapped tail of a narrow page.
+    #[test]
+    fn status_tab_steps_display_rows_and_wraps_to_the_first_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = narrow_page_app(dir.path());
+        let facts = app.status_facts();
+        for width in [40u16, 20] {
+            app.apply_action(Action::Status);
+            let rows = super::rows(&facts, usize::from(width));
+            assert!(
+                rows.len() > facts.len(),
+                "{width} columns must wrap the facts"
+            );
+            // The top row before each Tab: every displayed row once, in order.
+            for (at, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    screen(&app, width, 3)[0].trim_end(),
+                    row.trim_end(),
+                    "Tab {at} at {width} columns"
+                );
+                app.key(key(KeyCode::Tab));
+            }
+            assert_eq!(
+                screen(&app, width, 3)[0].trim_end(),
+                rows[0].trim_end(),
+                "Tab on the last row wraps to row 0 at {width} columns"
+            );
+            app.key(key(KeyCode::Esc));
+        }
+    }
+
+    // T06S4-201 fix 1 (R-101): a Down read in the same batch as the Enter that opens the page is
+    // kept. Opening reset the row bound to 0, so until the first draw that Down was capped away.
+    #[test]
+    fn status_down_in_the_same_read_as_the_opening_enter_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = narrow_page_app(dir.path());
+        let facts = app.status_facts();
+        // Enter on 状态 in the palette, then Down: no draw between the two keys.
+        app.key(ctrl('p'));
+        for _ in 0..4 {
+            app.key(key(KeyCode::Down));
+        }
+        app.key(key(KeyCode::Enter));
+        app.key(key(KeyCode::Down));
+        assert_eq!(
+            screen(&app, 40, 8)[0].trim_end(),
+            super::rows(&facts, 40)[1].trim_end(),
+            "the first draw must show the second row"
+        );
     }
 }

@@ -1071,6 +1071,32 @@ pub fn scroll_step_checked(
     }
 }
 
+/// The most displayed rows the status reader follows with Down (T06S4-201 R-103): still the old cap
+/// of 45 presses, which stops short of the end of TEST-011-04's 8×40 page (53 displayed rows). It
+/// is now reported as an error naming the size instead of a silent stop.
+pub const STATUS_PAGE_MAX_ROWS: usize = 45;
+
+/// Press Down until a press changes nothing: the end of the page. Returns the number of presses. A
+/// page still scrolling after `max_rows` presses is an error naming the size: the reader must not
+/// stop short of the end without saying so, or the caller's negative assertions cover only part of
+/// the page (T06S4-201 R-103).
+fn press_down_to_the_end(
+    rows: u16,
+    cols: u16,
+    max_rows: usize,
+    mut press: impl FnMut() -> R<bool>,
+) -> R<usize> {
+    for pressed in 1..=max_rows {
+        if !press()? {
+            return Ok(pressed);
+        }
+    }
+    Err(format!(
+        "status page {rows}x{cols}: {max_rows} Down presses without reaching the end of the page"
+    )
+    .into())
+}
+
 /// Open Ctrl+P -> Status page (index 4), scroll through every line with frame synchronisation,
 /// collect all unique lines, then Esc and wait for the status page to close.
 pub fn read_status_page(pty: &mut Pty, rows: u16, cols: u16) -> R<String> {
@@ -1108,7 +1134,7 @@ pub fn read_status_page_checked(
         }
     };
     add(&screen);
-    for _ in 0..45 {
+    press_down_to_the_end(rows, cols, STATUS_PAGE_MAX_ROWS, || {
         let (next, changed) = scroll_step_checked(
             pty,
             rows,
@@ -1120,13 +1146,53 @@ pub fn read_status_page_checked(
         )?;
         screen = next;
         add(&screen);
-        if !changed {
-            break;
-        }
-    }
+        Ok(changed)
+    })?;
     let last_status = screen;
     pty.send(b"\x1b")?;
     screen_until_checked(pty, rows, cols, MENU_WAIT, check, |s| s != last_status)?;
     check()?;
     Ok(seen.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{R, STATUS_PAGE_MAX_ROWS, press_down_to_the_end};
+
+    /// A page of `rows` displayed rows read from its first: every press but the last changes the screen.
+    fn page(rows: usize) -> impl FnMut() -> R<bool> {
+        let mut pressed = 0;
+        move || {
+            pressed += 1;
+            Ok(pressed < rows)
+        }
+    }
+
+    /// T06S4-201 fix 1 (R-103): the reader follows the longest page the tests draw to its end.
+    /// TEST-011-04's page at 40 columns takes 53 displayed rows (measured on 4591b65f); the old cap
+    /// of 45 presses stopped 8 rows short of its end without saying so.
+    #[test]
+    fn status_reader_reaches_the_end_of_the_longest_page() -> R {
+        for rows in [53, STATUS_PAGE_MAX_ROWS] {
+            assert_eq!(
+                press_down_to_the_end(8, 40, STATUS_PAGE_MAX_ROWS, page(rows))?,
+                rows,
+                "a page of {rows} rows"
+            );
+        }
+        Ok(())
+    }
+
+    /// The bound is a guard, not a silent stop: a page still scrolling when it is hit is an error
+    /// that names the size.
+    #[test]
+    fn status_reader_names_the_size_when_the_bound_is_hit() {
+        let err = press_down_to_the_end(8, 40, 4, page(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("status page 8x40") && err.contains("4 Down presses"),
+            "{err}"
+        );
+    }
 }
