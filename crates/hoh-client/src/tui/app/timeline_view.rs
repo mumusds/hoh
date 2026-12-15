@@ -15,6 +15,9 @@ pub(super) struct State {
     choose: bool,
     /// The next layout keeps the selected block's first row inside the list window.
     pin_window: bool,
+    /// S3BF1-Q2: Up/Down/Home/End, a click, or a page re-selection. A load's
+    /// selection is AUTO (`false`) and the next reload follows the tail.
+    user_selection: bool,
     error: Option<String>,
     iterations: Vec<String>,
     attempts: Vec<String>,
@@ -208,13 +211,25 @@ impl App {
             .blocks
             .apply(BlockAction::Select(id.to_owned()));
         self.timeline.pin_window = true;
+        self.timeline.user_selection = true;
         if double {
             self.open_detail();
         }
     }
 
-    /// After a list page, the `>` row is one of the events the new window shows.
-    /// Leave an already visible selection alone so its grapheme offset survives.
+    /// The block's first row sits in the window `[start, end)`. `Owners::bounds` is
+    /// that row in document coordinates, the same row `owner_first_row` names.
+    fn first_row_in_window(owners: &viewport::Owners, id: &str, start: usize, end: usize) -> bool {
+        owners
+            .bounds(id)
+            .is_some_and(|(first, _)| first >= start && first < end)
+    }
+
+    /// After a list page, `>` stays on a first row the new window actually shows.
+    /// A selection whose first row is already inside is left alone, so its grapheme
+    /// offset survives. Otherwise the newest in-window event is selected (S3BF1-Q2 (e),
+    /// source USER). A window that sits inside one block taller than the screen has no
+    /// first row, and the selection is left where it was.
     fn keep_timeline_selection_visible(&mut self) {
         let (width, height) = {
             let frame = self.frame_body.borrow();
@@ -228,20 +243,31 @@ impl App {
         }
         let laid = self.pane_lines(true, width, height);
         let room = laid.reveal.room;
+        let end = laid.doc_len.saturating_sub(laid.reveal.from_end);
+        let start = end.saturating_sub(room);
+        // Same test as layout_body's pin: the block's first row (owner_first_row,
+        // where '>' is drawn) in document coordinates, inside [start, end).
+        // Owners::bounds is that row after viewport::bands places the dialogue.
         let selected = self
             .timeline
             .blocks
             .anchor()
             .map(|anchor| anchor.block_id.clone());
-        let mut last = None;
-        for owner in laid.owners.iter().take(room).flatten() {
-            if selected.as_ref().is_some_and(|id| id == owner) {
-                return;
-            }
-            last = Some(owner.clone());
+        if selected
+            .as_deref()
+            .is_some_and(|id| Self::first_row_in_window(&laid.reveal.owners, id, start, end))
+        {
+            return;
         }
-        if let Some(id) = last {
+        let mut pick = None;
+        for block in self.timeline.fold.blocks() {
+            if Self::first_row_in_window(&laid.reveal.owners, &block.block_id, start, end) {
+                pick = Some(block.block_id.clone());
+            }
+        }
+        if let Some(id) = pick {
             self.timeline.blocks.apply(BlockAction::Select(id));
+            self.timeline.user_selection = true;
         }
     }
 
@@ -470,25 +496,40 @@ impl App {
                 body: BlockBody::Loaded(block.summary.clone()),
             });
         }
-        // A load selects the newest loaded event (the follow view's last row). A reload
-        // that still contains an explicit selection keeps it and the next layout scrolls to it.
-        if self.timeline.choose || self.timeline.blocks.anchor().is_none() {
+        // S3BF1-Q2. AUTO (a load, or no selection) follows the newest row and does not
+        // pin. USER (Up/Down/Home/End, a click, a page re-selection) stays put and pins
+        // when that event is still loaded. A page seek moves the window, then keeps a
+        // first row inside it. choose (filter, level, run) still selects the newest:
+        // the ruling is silent for a filter after a USER selection, and the key
+        // traversal has to leave a Home pin.
+        let anchor_id = self
+            .timeline
+            .blocks
+            .anchor()
+            .map(|anchor| anchor.block_id.clone());
+        let kept_in_fold = anchor_id
+            .as_ref()
+            .is_some_and(|id| fold.blocks().any(|block| &block.block_id == id));
+        let page_seek = query.seek.is_some();
+        let follow = !page_seek
+            && (self.timeline.choose
+                || !self.timeline.user_selection
+                || anchor_id.is_none()
+                || !kept_in_fold);
+        if page_seek {
+            self.timeline.pin_window = false;
+        } else if follow {
             if let Some(newest) = fold.blocks().last() {
                 self.timeline
                     .blocks
                     .apply(BlockAction::Select(newest.block_id.clone()));
             }
+            self.timeline.user_selection = false;
             self.timeline.pin_window = false;
-            if query.seek.is_none() {
-                self.body_scroll = 0;
-                self.scroll_doc = 0;
-            }
+            self.body_scroll = 0;
+            self.scroll_doc = 0;
         } else {
-            // Kept only when this reload has no seek and the selected id is still loaded.
-            self.timeline.pin_window = query.seek.is_none()
-                && self.timeline.blocks.anchor().is_some_and(|anchor| {
-                    fold.blocks().any(|block| block.block_id == anchor.block_id)
-                });
+            self.timeline.pin_window = true;
         }
         self.timeline.choose = false;
         if let Some(edge) = &query.seek {
@@ -497,6 +538,9 @@ impl App {
         }
         self.page_heights.get_mut().reset();
         self.timeline.fold = fold;
+        if page_seek {
+            self.keep_timeline_selection_visible();
+        }
         let behind = self
             .timeline
             .replay_watermark
@@ -582,6 +626,7 @@ impl App {
                 if let Some(id) = selected {
                     self.timeline.blocks.apply(BlockAction::Select(id));
                     self.timeline.pin_window = true;
+                    self.timeline.user_selection = true;
                 }
             }
             KeyCode::Char('h' | 'l') => {
