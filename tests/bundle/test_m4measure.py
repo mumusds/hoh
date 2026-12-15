@@ -3513,6 +3513,78 @@ class C5FixRound2(unittest.TestCase):
         self.assertEqual(calls,[]);self.assertFalse(proof['ok'])
         self.assertEqual(proof['steps']['scopes'][0]['manager']['readback_result'],'unconfirmed')
         self.assertTrue(any('restart' in p for p in proof['problems']))
+    def test_flake48_r100_a_unit_collected_between_show_and_stop(self):
+        # FL48-R-100, the review's PROBE a. The show answered loaded. The unit was collected before `systemctl stop`,
+        # which exits 5 ("Unit ... not loaded"). A gone instance is stopped (`gone_before_stop`). A live instance
+        # stays a stop failure: it is never marked stopped.
+        from unittest.mock import patch
+        name='hoh-test-1-1.service'
+        loaded={'LoadState':'loaded','ActiveState':'deactivating','SubState':'stop-sigterm','InvocationID':'inv-a',
+                'Environment':'HOH_M4_ORIGIN=x1','MainPID':'0','ControlGroup':''}
+        def run(answers,populate=False):
+            m=self.service_manifest(self.fake_root())
+            if populate:(lifecycle.cgroup_dir(m.scopes[0]['cgroup'])/'cgroup.events').write_text('populated 1\nfrozen 0\n')
+            seen_n=[0];stops=[]
+            def show(unit,runtime_dir=None,props=lifecycle.PROPS,bound_s=None):
+                answer=answers[min(seen_n[0],len(answers)-1)];seen_n[0]+=1
+                return {'exit':0,**answer}
+            def systemctl(args,rt):
+                stops.append(list(args))
+                return {'argv':list(args),'exit':5,'stderr':f'Failed to stop {name}: Unit {name} not loaded.'}
+            with patch.object(m,'scope_state',side_effect=show),patch.object(m,'systemctl',side_effect=systemctl):
+                proof=m.cleanup(time.monotonic()+5)
+            return proof,proof['steps']['scopes'][0]['manager'],stops
+        with self.subTest(instance='gone'):
+            proof,manager,stops=run([loaded,self.collected])
+            self.assertEqual(stops,[['stop','--no-block',name]])
+            self.assertEqual(manager['stop']['exit'],5)
+            self.assertIn('not loaded',manager['stop']['stderr'])
+            self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+            self.assertEqual(manager['readback_result'],'stopped')
+            self.assertTrue(proof['ok'],proof['problems'])
+        with self.subTest(instance='still loaded'):
+            live=dict(loaded,ActiveState='active',SubState='running',MainPID='77',ControlGroup='/still')
+            _proof,manager,stops=run([loaded,live])
+            self.assertEqual(stops,[['stop','--no-block',name]])
+            self.assertEqual((manager['stopped'],manager['result']),(False,'stop_failed'))
+        with self.subTest(instance='populated cgroup'):
+            _proof,manager,_stops=run([loaded,self.collected],populate=True)
+            self.assertEqual((manager['stopped'],manager['result']),(False,'stop_failed'))
+    def test_flake48_r101_a_failed_cgroup_read_is_a_stop_problem(self):
+        # FL48-R-101, DC-LOW24-CLEANUP-2 D1. EMFILE, EIO and a close error of service_instance_gone's cgroup read are
+        # that object's stop fault. The proof is not ok, so the pass retries. The error is not dropped because a
+        # later step would record it.
+        import errno
+        from unittest.mock import patch
+        for where,code in (('open',errno.EMFILE),('open',errno.EIO),('close',errno.EIO)):
+            with self.subTest(where=where,code=errno.errorcode[code]):
+                m=self.service_manifest(self.fake_root())
+                real_open,real_close,left=os.open,os.close,[1]
+                events_fd=set()
+                def opener(path,flags,*a,**kw):
+                    if path=='cgroup.events':
+                        if where=='open' and left[0]:
+                            left[0]-=1;raise OSError(code,os.strerror(code))
+                        fd=real_open(path,flags,*a,**kw);events_fd.add(fd);return fd
+                    return real_open(path,flags,*a,**kw)
+                def closer(fd):
+                    real_close(fd)
+                    if where=='close' and fd in events_fd and left[0]:
+                        left[0]-=1;raise OSError(code,os.strerror(code))
+                    events_fd.discard(fd)
+                with patch.object(lifecycle.os,'open',opener),patch.object(lifecycle.os,'close',closer):
+                    proof,calls,_=self.run_service_cleanup(m,[self.collected])
+                self.assertEqual(left,[0],'the cgroup read was not reached')
+                self.assertEqual(calls,[])
+                self.assertFalse(proof['ok'],proof['problems'])
+                self.assertTrue(any(' stop:' in p and errno.errorcode[code] in p for p in proof['problems']),
+                                proof['problems'])
+                manager=proof['steps']['scopes'][0]['manager']
+                if where=='close':
+                    # The read completed empty. The close is its own fault and does not hide that observation (D2).
+                    self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+                else:
+                    self.assertEqual((manager['stopped'],manager['result']),(False,'not_loaded'))
     def test_c5fix_356_a_registered_service_is_stopped_through_its_manager_guarded_by_its_invocation(self):
         # C5FIX-356: a marked service the guardian registered is stopped through the manager before its processes are
         # signalled (a cgroup kill alone lets Restart= bring it back), guarded by the InvocationID of its first sight, and
