@@ -2591,10 +2591,10 @@ class Low24Fix5Sweep(unittest.TestCase):
     n3_skipped_after_fault test_r509_*; member_permission, member_cgroup_unreadable, n4_process_recheck test_r504_*;
     scan_procs_open test_r508_*; walk_before_member_fault test_r507_*; read_and_close_fault test_r506_*;
     pidfd_poll_error test_r503_*; cancel_preserves_ledger test_cancel_preserves_ledger_control (its ledger claim is
-    the DC-3 backlog line). The four probes that read D2 strictly (n1_unconfirmed, n1_replaced,
-    n2_replaced_matching_id, n2_removed_matching_id: no stop without a descriptor confirmation) are inverted by E1:
-    the shown InvocationID alone decides a stop by name; a descriptor confirmation neither permits one nor is needed
-    (PrepareReap's removed-and-matching stop stays valid, DC-3 E1)."""
+    the DC-3 backlog line). E1 is required for every stop by name and the DC-2 D2 descriptor condition stays beside
+    it (Low24Fix3._stopped and test_r404_reap_identity_check_is_named pin it): n1_unconfirmed and n1_replaced keep
+    the probes' no-stop (test_e1_n1_*), whatever the shown id; n2_replaced_matching_id and n2_removed_matching_id stop,
+    since their kill-decision read had no fault (PrepareReap's removed-and-matching stop stays valid, DC-3 E1)."""
 
     def setUp(self):
         self.root = _root(self)
@@ -2719,9 +2719,9 @@ class Low24Fix5Sweep(unittest.TestCase):
         self.assertEqual([s[0] for s in case.stops], [case.host])
         self.check_actions(case, proof, case.host)
 
-    def test_e1_n1_unconfirmed_read_does_not_decide_the_stop(self):
-        # DC-3 E1: a descriptor confirmation neither permits a stop nor is needed for one. The unit's own read is
-        # refused (no confirmation); the manager showing the recorded InvocationID loaded decides alone.
+    def test_e1_n1_unconfirmed_read_still_refuses_the_stop(self):
+        # DC-3 E1 is required for a stop, and the DC-2 descriptor condition stays beside it: the unit's own read is
+        # refused (no dev/inode match), so not even the recorded InvocationID shown loaded stops it by name.
         for shown in ('ours', 'theirs'):
             with self.subTest(shown=shown):
                 case = _CleanupSweep(self.root, 'cleanup')
@@ -2730,18 +2730,18 @@ class Low24Fix5Sweep(unittest.TestCase):
                             if (step, name) == ('directory open', case.host) else None)
                 proof = self.group(case)
                 self.check_fault(proof, 'directory open', errno.EACCES)
-                self.assertEqual([s[0] for s in case.stops], [case.host] if shown == 'ours' else [])
+                self.assertEqual(case.stops, [])
                 self.check_actions(case, proof, case.host)
 
-    def test_e1_n1_replaced_cgroup_does_not_decide_the_stop(self):
-        # The same rule when the registered cgroup reads `replaced`: the InvocationID is the identity of the unit.
+    def test_e1_n1_replaced_cgroup_still_refuses_the_stop(self):
+        # The same when the registered cgroup reads `replaced`: a new unit at the old name is never stopped by name.
         for shown in ('ours', 'theirs'):
             with self.subTest(shown=shown):
                 case = _CleanupSweep(self.root, 'cleanup')
                 case.manifest.units[0]['ino'] += 1
                 case.states[case.host]['InvocationID'] = shown
                 proof = self.group(case)
-                self.assertEqual([s[0] for s in case.stops], [case.host] if shown == 'ours' else [])
+                self.assertEqual(case.stops, [])
                 self.assertEqual(proof['steps']['units'][0]['cgroup_result'], 'replaced')
                 self.check_actions(case, proof, case.host)
 
@@ -2820,7 +2820,9 @@ class Low24Fix5Sweep(unittest.TestCase):
         self.assertIn('missing InvocationID', str(proof['problems']))
 
     def test_r500_n2_replaced_matching_id(self):
-        # DC-3 E1 supersedes the review probe's reading of D2: the successful, loaded ID owns the name.
+        # D2 (the kill-decision read completed without a fault) and E1 (the recorded id shown loaded): stop. The
+        # review probe asked for a descriptor confirmation too; PrepareReap's removed-and-matching stop (DC-3 E1)
+        # keeps this.
         case = _CleanupSweep(self.root, 'reap_pass')
         case.tracked.ident = (1, 2)
         proof = case.run()
@@ -3174,7 +3176,8 @@ class Low24Fix5Sweep(unittest.TestCase):
                     if args[-1] == name:
                         self.assertEqual(where, 'stop')
                         raise OSError(errno.EIO, 'manager unavailable')
-                    return case.manager(['systemctl', '--user', *args])
+                    answer = case.manager(['systemctl', '--user', *args])  # Manifest.systemctl answers a dict
+                    return {'argv': args, 'exit': answer.returncode, 'stderr': answer.stderr}
 
                 with mock.patch.object(case.manifest, 'scope_state', show), \
                         mock.patch.object(case.manifest, 'systemctl', stop), \
