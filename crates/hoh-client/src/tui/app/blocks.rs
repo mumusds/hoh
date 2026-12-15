@@ -3683,6 +3683,26 @@ impl Blocks {
         Ok(())
     }
 
+    /// DC-S5B12-LIFETIME L4 (tests): a search that waits for its body has that body's read or resolution out or in the
+    /// wait list, and one that looks for a match has its own request out or in the wait list.
+    #[cfg(test)]
+    pub(crate) fn search_check(&self) -> Result<(), String> {
+        if let Some((id, _)) = &self.pending_search
+            && !(self.waits(id)
+                || self.resolves(id)
+                || matches!(self.list.body_load(id), Some(BodyLoad::Loading { .. })))
+        {
+            return Err(format!("the search of {id} waits for a body nothing reads"));
+        }
+        if let Some(scan) = self.scan.as_ref().filter(|s| s.goal != Goal::Idle)
+            && !self.waiting.contains(&Wait::Scan)
+            && !self.asked.as_ref().is_some_and(|a| a.number == scan.number)
+        {
+            return Err(format!("the search of {} asks nothing", scan.block_id));
+        }
+        Ok(())
+    }
+
     /// C5 in debug builds: the copy records' invariant holds when a call into the blocks returns.
     fn checked(&self) {
         debug_assert_eq!(self.copy_check(), Ok(()), "DC-T05S5A-COPY C5");

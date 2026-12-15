@@ -72,16 +72,108 @@ fn seed_more(fixture: &Fixture) -> R<(i64, i64)> {
     }))
 }
 
+/// A second candidate whose patch and whose check's stdout.log are both longer than an open block's window (S5B12-R-110):
+/// a source of 200 new lines over the HEAD at A1's start (the diff's base), and the check `long`, which prints 200
+/// lines. The candidate and its evidence.
+fn seed_long(fixture: &Fixture) -> R<(String, String)> {
+    const LINES: usize = 200;
+    let plan_path = fixture.root().join("tests/check-plan.json");
+    let mut plan: Value = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
+    plan["checks"]["long"] = f13::check(&format!(
+        "i=1; while [ $i -le {LINES} ]; do echo \"stdout line $i\"; i=$((i + 1)); done; \
+         printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
+        f13::result_line("TEST-901-01", "PASS")
+    ));
+    std::fs::write(
+        &plan_path,
+        format!("{}\n", serde_json::to_string_pretty(&plan)?),
+    )?;
+    let (host, r1) = (fixture.host()?, fixture.r1()?);
+    let head = shared(fixture.project.git(&["rev-parse", "HEAD"]))?;
+    shared(fixture.runtime.block_on(f13::commit_event(
+        host,
+        "A1/workspace_start",
+        Some(&r1),
+        ProducedEventKind::AttemptWorkspaceStart,
+        json!({"attempt_id": "A1", "head": head.trim()}),
+    )))?;
+    let source: String = (1..=LINES)
+        .map(|i| format!("pub const LINE_{i}: usize = {i};\n"))
+        .collect();
+    std::fs::write(fixture.root().join("src/lib.rs"), source)?;
+    shared(fixture.project.commit_tree("long source"))?;
+    let candidate = shared(fixture.runtime.block_on(fixture.project.freeze(host, &r1)))?;
+    let (evidence, outcome, why) = shared(
+        fixture
+            .runtime
+            .block_on(fixture.project.check(host, &candidate, "long", "A-rev")),
+    )?;
+    assert_eq!(outcome, "PASS", "{why}");
+    Ok((candidate, evidence))
+}
+
+/// Each wheel notch scrolls the open body of the selected block `id` (S5B12-R-110): its place in the body and the
+/// lines on screen change with every notch, the same notches back return to the start, and nothing else moves (the
+/// selection, the layers, the draft with its cursor, the Workspace's own anchor).
+fn wheel_scrolls(tui: &mut Tui, name: &str, id: &str, needle: &str) -> R {
+    let end = Instant::now() + LOAD;
+    while tui.record()?["block_load"] != "loaded" {
+        if Instant::now() > end {
+            return Err(format!("{name}: its body did not load: {}", tui.screen()?).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tui.fence()?;
+    let start = tui.kept()?;
+    let mut seen = vec![(start.offset, tui.screen()?)];
+    for down in [true, true, false, false] {
+        let y = line_of(&tui.screen()?, needle).ok_or_else(|| format!("{name}: its row"))?;
+        tui.key(&wheel_at(8, y, down))?;
+        let now = tui.kept()?;
+        assert_eq!(now.block, *id, "{name}: the wheel keeps the block");
+        assert_eq!(
+            now.editor(),
+            start.editor(),
+            "{name}: the wheel edits nothing"
+        );
+        assert_eq!(
+            tui.layers()?,
+            ["expand"],
+            "{name}: the wheel runs no action"
+        );
+        let (offset, screen) = seen.last().ok_or("a place")?.clone();
+        let shown = tui.screen()?;
+        assert!(
+            if down {
+                now.offset > offset
+            } else {
+                now.offset < offset
+            },
+            "{name}: a notch (down={down}) leaves the body at {offset} -> {}:\n{shown}",
+            now.offset
+        );
+        assert_ne!(
+            shown, screen,
+            "{name}: a notch (down={down}) shows the same lines"
+        );
+        seen.push((now.offset, shown));
+    }
+    assert_eq!(seen[4].0, seen[0].0, "{name}: back at the start");
+    Ok(())
+}
+
 /// TEST-012-01's eight-kind matrix (S5b-1; plan mutant M-S5B1-4, a kind missing from the click or key routing): for a
 /// message, tool, diff, test, evidence, task, decision and handoff block in turn, Up/Down select it and Enter opens it
 /// (one layer, its own header) and Esc returns; from another block a click selects it and keeps it folded, a double
-/// click expands it exactly once, and the wheel over its row leaves its identity and its layers. The draft, its cursor
-/// and the Workspace's own anchor never change and nothing is posted (no tool or test is run).
+/// click expands it exactly once, and the wheel over its row leaves its identity and its layers. The diff and the test
+/// block have bodies longer than their window, and each wheel notch scrolls them ([`wheel_scrolls`]). The draft, its
+/// cursor and the Workspace's own anchor never change and nothing is posted (no tool or test is run).
 #[test]
 fn s5b1_eight_kinds_mouse_click_double_click_wheel_and_keys_in_pty() -> R {
     let fixture = Fixture::new("mouse = true\n")?;
     let (decision_seq, handoff_seq) = seed_more(&fixture)?;
-    let seeded = fixture.seeded()?;
+    // Last: the expansion of its check, the tallest one, has its own row and header on screen.
+    let (long_candidate, long_evidence) = seed_long(&fixture)?;
     let (message, message_seq) = fixture.block_of("public.message")?;
     let (tool, tool_seq) = fixture.block_of("public.tool_completed")?;
     let (evidence, evidence_seq) = fixture.block_of("evidence.recorded")?;
@@ -103,13 +195,13 @@ fn s5b1_eight_kinds_mouse_click_double_click_wheel_and_keys_in_pty() -> R {
         ("tool", tool, format!("#{tool_seq} public.tool_completed")),
         (
             "diff",
-            format!("entity:diff:{}", seeded.candidate),
+            format!("entity:diff:{long_candidate}"),
             format!("#{frozen_seq} candidate.frozen"),
         ),
         (
             "test",
-            format!("entity:test:{}", seeded.evidence),
-            format!("测试 {}", seeded.evidence),
+            format!("entity:test:{long_evidence}"),
+            format!("测试 {long_evidence}"),
         ),
         (
             "evidence",
@@ -173,6 +265,9 @@ fn s5b1_eight_kinds_mouse_click_double_click_wheel_and_keys_in_pty() -> R {
             ["expand"],
             "{name}: the wheel runs no action"
         );
+        if matches!(*name, "diff" | "test") {
+            wheel_scrolls(&mut tui, name, id, needle)?;
+        }
         tui.esc(0)?;
         assert_eq!(
             tui.kept()?.editor(),
