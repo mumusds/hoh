@@ -2011,6 +2011,13 @@ const SECRET_KEYWORDS: [&str; 10] = [
     "private_key",
     "token=",
 ];
+
+/// The shared line/part limit and redaction table for the live judge's drift test.
+#[doc(hidden)]
+pub const fn reread_constants() -> (usize, &'static [&'static str]) {
+    (reread::PART, &SECRET_KEYWORDS)
+}
+
 fn line_contains_secret(line: &str) -> bool {
     SECRET_KEYWORDS.iter().any(|k| {
         line.as_bytes()

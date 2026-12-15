@@ -436,6 +436,24 @@ async fn test_011_05_reread_refuses_a_changed_copy() {
     }
 }
 
+// C7(a). Both passes see the same altered byte, beyond the raw 4 KiB
+// prefix. Only the first pass's whole-member digest can detect it.
+#[tokio::test]
+async fn test_011_05_reread_refuses_a_copy_changed_after_the_prefix() {
+    let mut text = line(CAP).repeat(4);
+    let input = format!("{START}\n{}\n", done(&text));
+    text.replace_range(8192..8193, "b");
+    let copy = MemoryRawCopy::new(format!("{START}\n{}\n", done(&text)));
+    let got = read_copy(&input, v2(), Some(Arc::new(copy)), grant(1, 0)).await;
+    let parts = output(&got);
+    assert_eq!(parts.len(), 2, "pass one must reject the entire member");
+    assert_eq!(parts[0].kind, PublicKind::Gap);
+    assert_eq!(parts[0].activity.as_deref(), Some(MISMATCH));
+    assert_eq!(parts[0].withheld_bytes, Some(text.len() as u64));
+    assert_eq!(parts[1].kind, PublicKind::ToolEnd);
+    assert!(parts.iter().all(|p| p.text.is_empty() && !p.complete));
+}
+
 // C11a New-interface, partner E1.
 #[tokio::test]
 async fn test_011_05_reread_parts_keep_the_stream_order() {
@@ -673,6 +691,95 @@ async fn test_011_05_reread_stops_on_abandon_and_close() {
             );
         }
     }
+}
+
+// C10. The two starts fill the last slots. With the coalescing timer
+// paused, the completion itself flushes the pending commentary, so its
+// own batch blocks after the grant but before the first positioned read.
+async fn interrupted_batch(close: bool) -> (StreamReport, Vec<PublicPart>) {
+    let input = [
+        START,
+        MESSAGE,
+        &delta("before\n"),
+        &done(&line(CAP).repeat(4)),
+    ]
+    .join("\n")
+        + "\n";
+    let copy = Arc::new(MemoryRawCopy::new(&input));
+    let (publisher, receiver) = v2();
+    let filler = public_stream::gap(Mode::CodexAppServer, 0, "fixture");
+    public_stream::try_publish(&publisher, vec![filler; 62]);
+    let pressure = publisher.backpressure();
+    let loss = publisher.loss();
+    let (stop, abandon) = watch::channel(false);
+    let (events, mut driver) = mpsc::channel::<Judged>(4);
+    let interrupt = async {
+        for seq in 0..=3 {
+            let (_, _, routing) = driver.recv().await.unwrap();
+            assert_eq!(routing.seq, Some(seq));
+            if seq == 3 {
+                routing.ask.unwrap().send(grant(seq, 0)).unwrap();
+            }
+        }
+        blocked(pressure).await;
+        if close {
+            drop(receiver);
+            None
+        } else {
+            stop.send_replace(true);
+            Some(receiver)
+        }
+    };
+    let (report, queue) = tokio::time::timeout(Duration::from_secs(80), async {
+        tokio::join!(
+            read_stdout(reader(&input), events, abandon, Some(publisher), Some(copy)),
+            interrupt
+        )
+    })
+    .await
+    .expect("the interrupted batch must not wait for room");
+    drop(queue);
+    assert_eq!(report.reread_granted, 1);
+    assert_eq!(report.reread_jobs, 0);
+    assert_eq!(report.reread_peak, 0);
+    let facts = loss.unsettled_facts();
+    assert!(!facts.iter().any(|p| p.activity.as_deref() == Some(REDUCED)));
+    let tool = facts
+        .into_iter()
+        .filter(|p| p.block_key == "tool/X" && p.received_offset == 3)
+        .collect();
+    (report, tool)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_011_05_abandon_while_the_granted_frames_batch_waits_names_the_output() {
+    let (report, tool) = interrupted_batch(false).await;
+    assert!(!report.eof);
+    assert_eq!(report.public_gap, None);
+    assert_eq!(report.reread_unnamed_bytes, 0);
+    assert_eq!(tool.len(), 2, "missing unfinished gap and empty tool end");
+    assert_eq!((tool[0].kind, tool[0].part), (PublicKind::Gap, 1));
+    assert_eq!(
+        tool[0].activity.as_deref(),
+        Some("native_tool_output_unfinished")
+    );
+    assert_eq!(tool[0].withheld_bytes, Some((4 * CAP) as u64));
+    assert_eq!((tool[1].kind, tool[1].part), (PublicKind::ToolEnd, 2));
+    assert_eq!(tool[1].withheld_bytes, None);
+    for part in tool {
+        assert_eq!(part.native_item_id, "item/completed/X");
+        assert_eq!(part.stream, "output");
+        assert_eq!(part.first_offset, 0);
+        assert!(part.text.is_empty() && !part.complete);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_011_05_close_while_the_granted_frames_batch_waits_counts_the_output() {
+    let (report, tool) = interrupted_batch(true).await;
+    assert_eq!(report.public_gap, Some(3));
+    assert_eq!(report.reread_unnamed_bytes, (4 * CAP) as u64);
+    assert!(tool.is_empty());
 }
 
 // C10b. Supervised events and the real driver, without a child process.
