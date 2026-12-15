@@ -885,13 +885,38 @@ fn s5b12_fix3_r153_a_committed_event_takes_the_room_of_a_search() {
     });
 }
 
+#[test]
+fn s5b12_fix3_r153_a_body_of_the_whole_bound_loads_beside_an_ended_search() {
+    // What an ended search keeps never holds back a body that fits the bound alone: it goes on from the body's start.
+    let (x1, x2) = (MIB, 3 * MIB);
+    let (mut blocks, store) = opened(&[x1, x2]);
+    blocks.search_for(MARK);
+    within(&mut blocks, 0, "x1", |b| {
+        b.match_offset() == Some(x1 as u64) && b.slots() == 0
+    });
+    assert!(blocks.matches_kept() > 0);
+    let whole = segmented(&store, 2, "whole", &filler(MAX_CACHED_BODY_BYTES, 0));
+    add(&mut blocks, &store, &whole);
+    blocks.select("whole");
+    blocks.open();
+    within(&mut blocks, 0, "the whole bound", |b| {
+        b.loaded_body("whole").is_some()
+    });
+    blocks.select("big");
+    blocks.next_match(true);
+    within(&mut blocks, 0, "x2", |b| {
+        b.match_offset() == Some(x2 as u64) && b.slots() == 0
+    });
+}
+
 // ---- R-154: what a dropped block leaves ----
 
 #[cfg(debug_assertions)]
 #[test]
 fn s5b12_fix3_r154_a_dropped_block_leaves_no_base_seek_or_search() {
-    // The owner counts name the windows' bases, the pending seeks, the search and the reads' tickets.
-    let held = |blocks: &Blocks| blocks.owner_counts().get(21..).map(<[usize]>::to_vec);
+    // The owner counts' place for what is kept of a block's reads: its window's base, its pending seek, its read's
+    // ticket and its search.
+    let held = |blocks: &Blocks| blocks.owner_counts()[16];
     let event = |seq: i64, id: &str| {
         json!({"seq": seq, "project_id": "p", "run_id": "R", "kind": "public.message",
             "payload": {"block_id": id, "speaker": "assistant", "stream": "text", "first_offset": 0, "text": "ok",
@@ -913,11 +938,7 @@ fn s5b12_fix3_r154_a_dropped_block_leaves_no_base_seek_or_search() {
         blocks.search_for("NO_SUCH");
         blocks.jump(true);
         lives(&blocks, "a search and End are out");
-        assert_eq!(
-            held(&blocks),
-            Some(vec![1, 1, 1, 1]),
-            "one base, one seek, one search, one read"
-        );
+        assert_eq!(held(&blocks), 4, "one base, one seek, one search, one read");
         if collected {
             store.objects.lock().expect("store").clear();
             blocks.set_fetch(Arc::new(Reclaimed));
@@ -925,14 +946,19 @@ fn s5b12_fix3_r154_a_dropped_block_leaves_no_base_seek_or_search() {
             store.give(100);
             until(&mut blocks, "reclaimed", |b| !b.knows("big"));
         } else {
+            // The descriptor farthest from the selected block leaves at the bound: the selection follows the new ones.
             blocks.select("other");
             for seq in 3..=1_003 {
-                add(&mut blocks, &store, &event(seq, &format!("m{seq}")));
+                let id = format!("m{seq}");
+                add(&mut blocks, &store, &event(seq, &id));
+                if seq % 50 == 0 {
+                    blocks.select(&id);
+                }
             }
             assert!(!blocks.knows("big"), "dropped at the descriptor bound");
             store.give(100);
         }
-        assert_eq!(held(&blocks), Some(vec![0; 4]), "collected={collected}");
+        assert_eq!(held(&blocks), 0, "collected={collected}");
     }
 }
 

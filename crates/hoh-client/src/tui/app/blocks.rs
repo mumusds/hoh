@@ -42,6 +42,17 @@ const COPY_IN_PROGRESS: &str = "复制进行中";
 /// out the match the search moves to nor the one before it.
 const SEARCH_PAGE_MATCHES: u32 = (MAX_SEARCH_MATCHES / 2) as u32;
 
+/// The most bytes a search over a body above the bound keeps beside its page (DC-S5B12-LIFETIME L8): the matches'
+/// places (twice as many while their list grows) and the query's length less one carried between its pages.
+const SEARCH_KEPT_BYTES: usize =
+    2 * MAX_SEARCH_MATCHES * std::mem::size_of::<u64>() + MAX_SEARCH_QUERY_BYTES;
+
+/// What one page of the host's search takes: each match with its context (at most 256 bytes by the route's contract),
+/// and the cursor.
+const SEARCH_ANSWER_BYTES: usize = SEARCH_PAGE_MATCHES as usize
+    * (std::mem::size_of::<crate::artifact::ArtifactMatch>() + 256)
+    + 4096;
+
 /// The line a copy ends with when its block changed (a newer version) before its file was written (DC-T05S5A-COPY
 /// C2): a new `y` copies the version shown now.
 const COPY_CANCELLED: &str = "复制已取消：块已更新，请重新复制";
@@ -357,7 +368,7 @@ pub(crate) fn earlier_with(
                         .ok_or_else(|| bad("segment length overflow"))?;
                     let (a, b) = (at.max(lo), last.min(needed));
                     if a < b {
-                        if r["mime"].as_str().is_some_and(|m| !m.starts_with("text/")) {
+                        if !registered_text(r) {
                             return Err(ReaderError {
                                 kind: ReaderErrorKind::NotText,
                                 detail: id.to_owned(),
@@ -515,6 +526,8 @@ pub(crate) struct BodyReader {
     deferred: BTreeMap<RequestId, PageRequest>,
     /// Pages registered since the blocks last took them, oldest first.
     fresh: Vec<RequestId>,
+    /// The next pages of bodies being read that wait for their turn: registered with no slot (DC-S5B12-LIFETIME L7).
+    turns: BTreeSet<RequestId>,
 }
 
 /// The answer of a read that runs on a worker: one that panics answers as a transport failure (S5AMEM-R-104).
@@ -550,6 +563,7 @@ impl BodyReader {
             pending: BTreeMap::new(),
             deferred: BTreeMap::new(),
             fresh: Vec::new(),
+            turns: BTreeSet::new(),
         }
     }
 
@@ -588,17 +602,18 @@ impl BodyReader {
             .map_or(0, |(_, texts)| texts.values().map(String::len).sum())
     }
 
-    /// Page jobs handed to the queue and not yet answered: each takes one of the two slots.
-    fn running(&self) -> usize {
-        self.pending.len()
-    }
-
     /// The pages registered since the last call, oldest first: the blocks put them at the tail of their wait list.
     fn take_fresh(&mut self) -> Vec<RequestId> {
         std::mem::take(&mut self.fresh)
     }
 
-    /// Whether `id` is a registered page still waiting for a slot.
+    /// The pages registered since the last [`BodyReader::take_fresh`] are the next pages of bodies being read: each
+    /// gave its slot back with the page before it and waits for its turn (S5AMEM-R-105).
+    fn give_turns(&mut self) {
+        self.turns.extend(self.fresh.iter().copied());
+    }
+
+    /// Whether `id` is a registered page not handed to the queue yet.
     fn defers(&self, id: RequestId) -> bool {
         self.deferred.contains_key(&id)
     }
@@ -666,6 +681,7 @@ impl BodyReader {
             Ok(job) => job,
             Err(error) => {
                 self.ready.insert(id, Err(error));
+                self.turns.remove(&id);
                 return true;
             }
         };
@@ -680,6 +696,7 @@ impl BodyReader {
             }),
         );
         self.pending.insert(id, rx);
+        self.turns.remove(&id);
         true
     }
 
@@ -930,6 +947,7 @@ impl PageReader for BodyReader {
 
     fn poll(&mut self, id: RequestId) -> Option<Result<Vec<u8>, ReaderError>> {
         if let Some(answer) = self.ready.remove(&id) {
+            self.turns.remove(&id);
             return Some(answer);
         }
         let rx = self.pending.get(&id)?;
@@ -1161,6 +1179,9 @@ struct Fact {
     identity: Vec<String>,
     /// Known only from a Focus timeline descriptor: the block's own event, once it comes, replaces it.
     provisional: bool,
+    /// Every version of it so far came from a Focus descriptor, its body resolved or not: a newer descriptor is its
+    /// newer version (DC-S5B12-LIFETIME L10).
+    described: bool,
     /// The line shown instead of a body that was never recorded (a diff block's `diff_reason`, a historical
     /// `candidate.frozen` without the field: CR-060 decision 3). Such a block reads nothing and copies nothing.
     absent: Option<String>,
@@ -1179,6 +1200,7 @@ impl Fact {
             need: None,
             identity: Vec::new(),
             provisional: false,
+            described: false,
             absent: None,
             observed: (0, 0),
         }
@@ -1353,7 +1375,8 @@ struct Scan {
     ticket: Ticket,
     query: String,
     phase: Phase,
-    known: BTreeSet<u64>,
+    /// The matches known, in increasing order.
+    known: Vec<u64>,
     /// Every match that starts in `from..to` is in `known`.
     from: u64,
     to: u64,
@@ -1390,6 +1413,9 @@ struct Asked {
     ticket: Ticket,
     step: Step,
     host: Option<Receiver<Result<ArtifactSearchPage, ReaderError>>>,
+    /// Its bytes were given up for a committed event ([`Blocks::yield_bodies`]): its answer is dropped and the search
+    /// asks again.
+    given_up: bool,
 }
 
 impl Scan {
@@ -1398,7 +1424,7 @@ impl Scan {
             ticket,
             query: query.to_owned(),
             phase: Phase::AwaitingBody,
-            known: BTreeSet::new(),
+            known: Vec::new(),
             from: 0,
             to: 0,
             carry: Vec::new(),
@@ -1410,12 +1436,36 @@ impl Scan {
 
     /// Searches the body from its start again toward `goal` (the matches before the kept ones were dropped).
     fn restart(&mut self, goal: Goal) {
-        self.known.clear();
+        self.forget();
+        self.phase = Phase::Running(goal);
+    }
+
+    /// Keeps nothing it read: it goes on from the body's start, toward the same goal and from the same match.
+    fn forget(&mut self) {
+        self.known = Vec::new();
         self.from = 0;
         self.to = 0;
-        self.carry.clear();
+        self.carry = Vec::new();
         self.cursor = None;
-        self.phase = Phase::Running(goal);
+    }
+
+    /// The bytes it keeps of what it read (DC-S5B12-LIFETIME L8): the matches, the carried bytes and the cursor.
+    fn held(&self) -> usize {
+        self.known.capacity() * std::mem::size_of::<u64>()
+            + self.carry.capacity()
+            + self.cursor.as_ref().map_or(0, |(_, c)| c.capacity())
+    }
+
+    /// The first match kept after the byte `at`.
+    fn after(&self, at: u64) -> Option<u64> {
+        let next = self.known.partition_point(|known| *known <= at);
+        self.known.get(next).copied()
+    }
+
+    /// The last match kept before the byte `at`.
+    fn before(&self, at: u64) -> Option<u64> {
+        let next = self.known.partition_point(|known| *known < at);
+        next.checked_sub(1).map(|i| self.known[i])
     }
 
     /// What is asked next of the body `pieces` (its references by offset) of `len` bytes.
@@ -1472,11 +1522,9 @@ impl Scan {
 
     /// Keeps one more match, higher than every one kept; the lowest leaves above the bound.
     fn keep(&mut self, at: u64) {
-        self.known.insert(at);
-        while self.known.len() > MAX_SEARCH_MATCHES {
-            if let Some(lowest) = self.known.pop_first() {
-                self.from = lowest + 1;
-            }
+        self.known.push(at);
+        if self.known.len() > MAX_SEARCH_MATCHES {
+            self.from = self.known.remove(0) + 1;
         }
     }
 
@@ -1488,36 +1536,54 @@ impl Scan {
         }
         let met = match self.phase {
             Phase::Running(Goal::First) => self.known.first().copied().filter(|_| self.from == 0),
-            Phase::Running(Goal::After(at)) => self.known.range(at + 1..).next().copied(),
-            Phase::Running(Goal::Before(at)) => self.known.get(&at).copied(),
+            Phase::Running(Goal::After(at)) => self.after(at),
+            Phase::Running(Goal::Before(at)) => {
+                self.known.binary_search(&at).ok().map(|i| self.known[i])
+            }
             _ => None,
         };
-        met.is_some_and(|met| self.known.range(..met).count() <= MAX_SEARCH_MATCHES / 2)
+        met.is_some_and(|met| {
+            self.known.partition_point(|known| *known < met) <= MAX_SEARCH_MATCHES / 2
+        })
     }
 
     /// A page answered: its matches, with the carried bytes before it, are kept. One it has no room for yet
-    /// ([`Scan::full`]) is where the search goes on from later.
+    /// ([`Scan::full`]) is where the search goes on from later. The page is searched where it is: the bytes carried and
+    /// as many of its first ones as a match begun in them reaches are all that is put together (L8: no second page).
     fn take_page(&mut self, bytes: &[u8], upto: u64, carry: bool) {
-        let mut hay = std::mem::take(&mut self.carry);
-        hay.extend_from_slice(bytes);
-        let origin = self.to;
+        let carried = std::mem::take(&mut self.carry);
         let query = self.query.clone();
-        let mut i = 0;
-        while let Some(p) = hay
-            .get(i..)
-            .and_then(|rest| memchr::memmem::find(rest, query.as_bytes()))
-        {
-            let at = origin + (i + p) as u64;
-            if self.full() {
-                self.to = at;
-                return;
+        let reach = bytes.len().min(query.len().saturating_sub(1));
+        let edge = [carried.as_slice(), &bytes[..reach]].concat();
+        let origin = self.to;
+        let inner = origin + carried.len() as u64;
+        let finder = memchr::memmem::Finder::new(query.as_bytes());
+        // Those begun in the carried bytes, then the page's own; each may overlap the one before it.
+        for (hay, base, end) in [
+            (edge.as_slice(), origin, carried.len()),
+            (bytes, inner, bytes.len()),
+        ] {
+            let mut i = 0;
+            while let Some(p) = hay.get(i..).and_then(|rest| finder.find(rest)) {
+                if i + p >= end {
+                    break;
+                }
+                let at = base + (i + p) as u64;
+                if self.full() {
+                    self.to = at;
+                    return;
+                }
+                self.keep(at);
+                i += p + 1;
             }
-            self.keep(at);
-            i += p + 1;
         }
         self.to = upto;
         if carry {
-            self.carry = hay.split_off((upto - origin) as usize);
+            let from = (upto - origin) as usize;
+            self.carry = match from.checked_sub(carried.len()) {
+                Some(from) => bytes[from..].to_vec(),
+                None => [&carried[from..], bytes].concat(),
+            };
         }
     }
 
@@ -1571,6 +1637,21 @@ enum Wait {
     Page(RequestId),
     /// The next request of the search over a body above the bound.
     Scan,
+}
+
+/// The objects a Focus descriptor names: each artifact with its sha256.
+fn described_refs(descriptor: &hoh_core::persistence::BlockDescriptor) -> Vec<(String, String)> {
+    descriptor
+        .refs
+        .iter()
+        .filter(|r| r.ref_type == "artifact")
+        .filter_map(|r| Some((r.id.clone(), r.sha256.clone()?)))
+        .collect()
+}
+
+/// The most bytes a search keeps of what it read, and one answer of the host's search with `host` (L8).
+fn kept_bytes(host: bool) -> usize {
+    SEARCH_KEPT_BYTES + if host { SEARCH_ANSWER_BYTES } else { 0 }
 }
 
 /// What became of an attempt to load a body from its cached inline text.
@@ -1978,6 +2059,13 @@ impl Blocks {
             self.seeks.remove(&id);
             self.reads.remove(&id);
             self.views.remove(&id);
+            if self
+                .entered
+                .as_ref()
+                .is_some_and(|(shown, ..)| *shown == id)
+            {
+                self.entered = None;
+            }
             if self.scan.as_ref().is_some_and(|s| s.ticket.block_id == id) {
                 self.scan = None;
             }
@@ -1988,6 +2076,7 @@ impl Blocks {
             reader.bodies.remove(&id);
             reader.cached.remove(&id);
         }
+        self.charge();
     }
 
     /// The blocks whose bytes the list dropped (MEM-2): their cached text goes too, and a task row neither cached nor
@@ -2070,6 +2159,35 @@ impl Blocks {
             self.retain(&id);
         }
         self.restore_task(&id);
+        self.forget_search(self.list.body_bytes().saturating_sub(self.list.allowance()));
+    }
+
+    /// The bytes the search keeps, and those its answer may bring while a request of it is out: its part of the ledger
+    /// beside its pages (DC-S5B12-LIFETIME L8).
+    fn search_bytes(&self) -> usize {
+        match &self.asked {
+            Some(asked) if !asked.given_up => kept_bytes(asked.host.is_some()),
+            _ => self.scan.as_ref().map_or(0, Scan::held),
+        }
+    }
+
+    fn charge(&mut self) {
+        let kept = self.search_bytes();
+        self.list.set_search(kept);
+    }
+
+    /// What the search keeps leaves for `needed` bytes of a body when that is enough: it goes on from the body's start.
+    /// False when it is not, or while a request of it is out.
+    fn forget_search(&mut self, needed: usize) -> bool {
+        let Some(scan) = self.scan.as_mut().filter(|_| self.asked.is_none()) else {
+            return false;
+        };
+        if needed == 0 || scan.held() < needed {
+            return false;
+        }
+        scan.forget();
+        self.charge();
+        true
     }
 
     pub(super) fn set_external(&mut self, bytes: usize) {
@@ -2083,6 +2201,20 @@ impl Blocks {
     pub(super) fn yield_bodies(&mut self) {
         self.list.yield_bodies();
         self.after_list();
+        // Then what the search reserved and kept: it asks again once there is room (L8).
+        if self.list.body_bytes() > self.list.allowance() {
+            self.list.yield_scans();
+            if let Some(asked) = self.asked.as_mut() {
+                asked.given_up = true;
+            }
+            self.charge();
+        }
+        if self.list.body_bytes() > self.list.allowance() {
+            if let Some(scan) = self.scan.as_mut() {
+                scan.forget();
+            }
+            self.charge();
+        }
         // A search that waits for a body whose read was given up waits for its next one (L4).
         if let Some(id) = self.scan.as_ref().map(|s| s.ticket.block_id.clone())
             && self.awaits(&id)
@@ -2122,7 +2254,13 @@ impl Blocks {
             reader.deferred.len(),
             reader.fresh.len(),
             self.resolving.len(),
-            self.resolution_budget.len(),
+            // What is kept of a block's reads: a resolution's budget, a window's base, a pending seek, a read's ticket
+            // and the search.
+            self.resolution_budget.len()
+                + self.bases.len()
+                + self.seeks.len()
+                + self.reads.len()
+                + usize::from(self.scan.is_some()),
             self.results.len(),
             self.copy_jobs.len(),
             self.notes.len(),
@@ -2161,18 +2299,25 @@ impl Blocks {
                 })) => run_id.clone(),
                 _ => fact.run_id.clone(),
             };
-            fact.pieces.clear();
-            fact.pieces.insert(
-                0,
+            let (seq, frontier) = (
+                fact.seq,
                 Piece::Earlier {
                     run,
                     version: fact.seq,
                     end,
                 },
             );
+            fact.pieces.clear();
+            fact.pieces.insert(0, frontier.clone());
             let reader = self.list.reader_mut();
             reader.cached.remove(&id);
-            reader.bodies.remove(&id);
+            // A read of it that is out or waits for its turn goes on through the frontier (L7).
+            match reader.bodies.get_mut(&id) {
+                Some((bound, pieces)) if *bound == seq => *pieces = vec![frontier],
+                _ => {
+                    reader.bodies.remove(&id);
+                }
+            }
             self.retain(&id);
             return free;
         }
@@ -2265,11 +2410,18 @@ impl Blocks {
         Some((start as u64, text.to_owned()))
     }
 
-    /// Slots taken now (tests): pages asked of the list or running, resolutions and copies out.
+    /// Slots taken now (tests), counted apart from the admission's own number ([`Blocks::in_flight_now`]): every page
+    /// asked of the list, but the next page of a body loaded whole while it waits to be out again (it gave its slot
+    /// back, S5AMEM-R-105), resolutions, copies and the host's search.
     #[cfg(test)]
     pub(crate) fn slots(&self) -> usize {
-        let asked = self.list.in_flight().len() + self.resolving.len() + self.copy_jobs.len();
-        self.in_flight_now().max(asked)
+        let deferred = &self.list.reader().deferred;
+        let pages = self.list.in_flight().iter();
+        let taken = pages
+            .filter(|r| r.offset == 0 || self.big(&r.block_id) || !deferred.contains_key(&r.id))
+            .count();
+        let searching = self.asked.as_ref().is_some_and(|a| a.host.is_some());
+        taken + self.resolving.len() + self.copy_jobs.len() + usize::from(searching)
     }
 
     /// The byte offset of the current search match in its whole body.
@@ -2378,18 +2530,44 @@ impl Blocks {
             ticket: search.unwrap_or_else(|| self.ticket(block_id, Purpose::Window(base))),
             from,
         };
-        let same = self.base(block_id) == base;
-        self.bases.insert(block_id.to_owned(), (seq, base));
-        if self.window_matches(block_id) {
+        if let Some(start) = self.window_shows(block_id, &seek) {
+            // The window held shows it (L9): nothing is read, and a window asked for before is no longer wanted.
+            if !self.window_matches(block_id) {
+                self.bases.insert(block_id.to_owned(), (seq, start));
+            }
+            self.waiting
+                .retain(|w| !matches!(w, Wait::Load(id) if id == block_id));
             self.apply_seek(block_id, &seek);
             return;
         }
-        if !same && self.anchor().is_some_and(|a| a.block_id == block_id) {
-            // A window elsewhere: the anchor starts again at the new window's start (never clamped by its length).
-            self.act(BlockAction::SetGraphemeOffset(0));
-        }
+        // Until the window asked for starts to be read, the one held stays shown and the anchor with it.
+        self.bases.insert(block_id.to_owned(), (seq, base));
         self.seeks.insert(block_id.to_owned(), seek);
         self.load(block_id);
+    }
+
+    /// The first byte of the window of `block_id` held now when it shows what `seek` asks for: its byte (a search's
+    /// whole match), or for End the body's end with a screen above it. The screen above a window's start is in another.
+    fn window_shows(&self, block_id: &str, seek: &Seek) -> Option<u64> {
+        let (start, len) = self.list.window(block_id)?;
+        let (start, end) = (start as u64, (start + len) as u64);
+        let shown = match seek.back {
+            Back::None => {
+                let reach = match (seek.ticket.purpose, &self.scan) {
+                    (Purpose::Search(_), Some(scan)) => scan.query.len() as u64,
+                    _ => 1,
+                };
+                start <= seek.at && seek.at.saturating_add(reach) <= end
+            }
+            Back::Above => false,
+            Back::Ending => {
+                let text = self.list.state().loaded_body(block_id)?;
+                let (width, rows) = self.geometry();
+                end == seek.at
+                    && (start == 0 || row_window(text, width, usize::MAX, rows).0.len() >= rows)
+            }
+        };
+        shown.then_some(start)
     }
 
     /// The anchor of `block_id` at the body byte `seek.at` of its window held now (one screen back with `seek.back`).
@@ -2474,8 +2652,8 @@ impl Blocks {
     #[cfg(test)]
     pub(crate) fn real_bytes(&self) -> usize {
         let search = self.scan.as_ref().map_or(0, |scan| {
-            scan.carry.len()
-                + scan.known.len() * std::mem::size_of::<u64>()
+            scan.carry.capacity()
+                + scan.known.capacity() * std::mem::size_of::<u64>()
                 + scan.cursor.as_ref().map_or(0, |(_, cursor)| cursor.len())
         });
         self.held().bytes + self.list.scan_page_bytes() + search
@@ -2668,14 +2846,15 @@ impl Blocks {
             .filter(|r| !r.is_empty())
             .or_else(|| payload["run_id"].as_str())
             .map(str::to_owned);
-        if self
+        if let Some(fact) = self
             .facts
-            .get(&block_id)
-            .is_some_and(|f| f.seq >= seq_u && !f.provisional)
+            .get_mut(&block_id)
+            .filter(|f| f.seq > seq_u || (f.seq == seq_u && !f.provisional))
         {
+            // The version it has is this one or a newer one; its own event of it is here now: events go on from it.
+            fact.described &= fact.seq > seq_u;
             return Some(block_id);
         }
-        self.resolution_budget.remove(&block_id);
         // MEM-1 give-back: the loaded body of the version this one replaces gives its inline ranges back to the cache
         // before the newer version drops it, so the block opens again without a host read.
         self.give_back(&block_id);
@@ -2692,6 +2871,7 @@ impl Blocks {
             }
         };
         fact.seq = seq_u;
+        fact.described = false;
         if fact.run_id.is_none() {
             fact.run_id = run_id;
         }
@@ -2740,20 +2920,11 @@ impl Blocks {
                         ) else {
                             continue;
                         };
-                        let mime = r["mime"].as_str();
-                        let text = mime.is_none_or(|m| m.starts_with("text/"));
+                        let text = registered_text(r);
                         if !text {
-                            let view = crate::artifact::binary_download_view(
-                                &crate::artifact::BinaryDownload {
-                                    artifact_id: id.to_owned(),
-                                    sha256: sha.to_owned(),
-                                    bytes,
-                                    media_type: mime.unwrap_or_default().to_owned(),
-                                },
-                            );
-                            for line in view.lines() {
-                                if !fact.identity.iter().any(|l| l == line) {
-                                    fact.identity.push(line.to_owned());
+                            for line in download_lines(r, id, sha, bytes) {
+                                if !fact.identity.contains(&line) {
+                                    fact.identity.push(line);
                                 }
                             }
                         }
@@ -2905,7 +3076,6 @@ impl Blocks {
         );
         // The same version a Focus descriptor gave first: its length is known now (an unread body only).
         self.list.set_body_len(&block_id, seq_u, body_len);
-        self.unresolved.remove(&block_id);
         // The fact is kept while the list keeps the block (its descriptor leaves only at the descriptor bound), and its
         // cached bytes count in the list's ledger.
         if self.list.state().descriptor(&block_id).is_some() {
@@ -2914,27 +3084,34 @@ impl Blocks {
         } else {
             self.list.reader_mut().cached.remove(&block_id);
         }
+        self.advanced(&block_id, replaced);
+        Some(block_id)
+    }
+
+    /// `block_id` is at a version just taken, from its event or a Focus descriptor, in the place of `replaced` (None:
+    /// it is new here): the one path of a version's replacement (DC-S5B12-LIFETIME L10). What was said of the replaced
+    /// one's resolution is past; what was asked of it is retired (L1) and its copy ends in the block (C2).
+    fn advanced(&mut self, block_id: &str, replaced: Option<u64>) {
+        self.resolution_budget.remove(block_id);
+        self.unresolved.remove(block_id);
         match replaced {
             // The version a Focus descriptor named, its body known now: a search that waited for it goes on (L4).
-            Some(seq) if seq == seq_u => {
-                if self.awaits(&block_id) {
+            Some(seq) if self.version(block_id) == Some(seq) => {
+                if self.awaits(block_id) {
                     self.dispatch();
                 }
             }
-            // A newer version: what was asked of the older one is retired (L1).
-            Some(_) => self.leave(&block_id),
+            Some(_) => self.leave(block_id),
             None => {}
         }
         self.forget_dropped();
         self.trim();
-        // C2: the block's copy record is re-checked at this event (a newer version ends it in the block).
         let queued = self.waiting.len();
-        self.advance_copy(&block_id);
+        self.advance_copy(block_id);
         if self.waiting.len() > queued {
             self.serve();
         }
         self.checked();
-        Some(block_id)
     }
 
     /// MEM-1 give-back: before a newer version of a loaded block is taken, the loaded body's inline ranges go back to
@@ -3004,81 +3181,79 @@ impl Blocks {
         let block_id = descriptor.block_id.clone();
         if self.knows(&block_id) {
             // TOOLSTREAM-R-109 (a): a later descriptor of a block known only from descriptors is its newer version
-            // (its next part). Its resolution reads that version's event and everything before its part.
+            // (its next part, in artifacts or inline), whether the older one was resolved or not (L10). Its
+            // resolution reads that version's event and everything before its part.
             if let Ok(seq) = u64::try_from(descriptor.seq)
-                && self
+                && let Some(replaced) = self
                     .facts
                     .get(&block_id)
-                    .is_some_and(|f| f.provisional && f.seq < seq)
+                    .filter(|f| f.described && f.seq < seq)
+                    .map(|f| f.seq)
             {
-                let refs: Vec<(String, String)> = descriptor
-                    .refs
-                    .iter()
-                    .filter(|r| r.ref_type == "artifact")
-                    .filter_map(|r| Some((r.id.clone(), r.sha256.clone()?)))
-                    .collect();
-                if !refs.is_empty() {
-                    self.list.upsert(
-                        BlockDescriptor {
-                            block_id: block_id.clone(),
-                            kind,
-                            run_id: descriptor.run_id.clone(),
-                            seq,
-                        },
-                        0,
-                    );
-                    self.forget_dropped();
-                    if let Some(fact) = self.facts.get_mut(&block_id) {
-                        fact.seq = seq;
-                        fact.need = Some(Need::Probe { refs });
-                    }
-                    self.leave(&block_id);
-                    self.checked();
+                self.describe(descriptor, kind, seq);
+                // The older version's text, and its read unless the block is open, leave with it.
+                let reader = self.list.reader_mut();
+                reader.cached.remove(&block_id);
+                reader.bodies.remove(&block_id);
+                if !self.shown(&block_id) {
+                    self.waiting
+                        .retain(|w| !matches!(w, Wait::Load(id) if *id == block_id));
                 }
+                self.advanced(&block_id, Some(replaced));
             }
             return Some(block_id);
         }
         if !matches!(kind, BlockKind::Message | BlockKind::Tool) {
             return None;
         }
-        let refs: Vec<(String, String)> = descriptor
-            .refs
-            .iter()
-            .filter(|r| r.ref_type == "artifact")
-            .filter_map(|r| Some((r.id.clone(), r.sha256.clone()?)))
-            .collect();
         let seq = u64::try_from(descriptor.seq).ok()?;
-        if refs.is_empty() || block_id.is_empty() {
+        if block_id.is_empty() || described_refs(descriptor).is_empty() {
             return None;
         }
-        self.list.upsert(
-            BlockDescriptor {
-                block_id: block_id.clone(),
-                kind,
-                run_id: descriptor.run_id.clone(),
-                seq,
-            },
-            0,
-        );
+        self.describe(descriptor, kind, seq);
         self.forget_dropped();
-        self.list.state().descriptor(&block_id)?;
-        self.facts.insert(
-            block_id.clone(),
-            Fact {
-                need: Some(Need::Probe { refs }),
-                provisional: true,
-                ..Fact::new(kind, descriptor.run_id.clone(), seq)
-            },
-        );
         self.checked();
         self.knows(&block_id).then_some(block_id)
     }
 
-    /// Slots taken now: page jobs handed to the queue, resolutions (evidence, task, length probes), copies and the
-    /// host's search out. Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105).
+    /// The block of `descriptor` at its version `seq`, its body to be resolved once it is opened.
+    fn describe(
+        &mut self,
+        descriptor: &hoh_core::persistence::BlockDescriptor,
+        kind: BlockKind,
+        seq: u64,
+    ) {
+        let (block_id, run_id) = (descriptor.block_id.clone(), descriptor.run_id.clone());
+        self.list.upsert(
+            BlockDescriptor {
+                block_id: block_id.clone(),
+                kind,
+                run_id: run_id.clone(),
+                seq,
+            },
+            0,
+        );
+        if self.list.state().descriptor(&block_id).is_some() {
+            let fact = Fact {
+                need: Some(Need::Probe {
+                    refs: described_refs(descriptor),
+                }),
+                provisional: true,
+                described: true,
+                ..Fact::new(kind, run_id, seq)
+            };
+            self.facts.insert(block_id, fact);
+        }
+    }
+
+    /// Slots taken now, the one number every admission checks (DC-S5B12-LIFETIME L7): the pages asked of the list, the
+    /// search's among them, handed to the queue or not yet; resolutions (evidence, task, length probes), copies and the
+    /// host's search out. Together never more than two (DC-T05S5A-FIX1 rule 1; S5AMEM-R-105). The next page of a body
+    /// being read gave its slot back with the page before it: it waits for its turn behind older waiters and holds none.
     fn in_flight_now(&self) -> usize {
         let searching = self.asked.as_ref().is_some_and(|a| a.host.is_some());
-        self.list.reader().running()
+        let turns = self.list.reader().turns.len();
+        self.list.in_flight().len().saturating_sub(turns)
             + self.resolving.len()
             + self.copy_jobs.len()
             + usize::from(searching)
@@ -3284,34 +3459,55 @@ impl Blocks {
         };
         if matches!(request, BodyRequest::Started { .. }) {
             self.reads.insert(block_id.to_owned(), ticket);
+            if self.seeks.contains_key(block_id)
+                && self.anchor().is_some_and(|a| a.block_id == block_id)
+            {
+                // A window elsewhere: the anchor starts again at its start (never clamped by its length) until the
+                // move is applied.
+                self.act(BlockAction::SetGraphemeOffset(0));
+            }
+        } else if !big {
+            self.unbind(block_id, seq);
         }
         let started = match request {
             BodyRequest::Loaded { notices } => {
-                if !big {
-                    self.list.reader_mut().unbind(block_id, seq);
-                }
                 self.notices(&notices);
                 true
             }
             BodyRequest::Started { .. } | BodyRequest::Loading { .. } => true,
-            BodyRequest::Refused(Refusal::NoRoom { .. } | Refusal::InFlightLimit) => {
-                if !big {
-                    self.list.reader_mut().unbind(block_id, seq);
+            BodyRequest::Refused(Refusal::NoRoom { needed, available }) => {
+                if self.forget_search(needed - available) {
+                    return self.start_load(block_id);
                 }
                 false
             }
-            BodyRequest::Refused(_) => {
-                if !big {
-                    self.list.reader_mut().unbind(block_id, seq);
-                }
-                true
-            }
+            BodyRequest::Refused(Refusal::InFlightLimit) => false,
+            BodyRequest::Refused(_) => true,
         };
         self.after_list();
         started
     }
 
-    /// A waiting page leaves the wait list for a slot as one job; a page whose body is gone is answered at once.
+    /// A read of `block_id` at version `seq` ended: the reader keeps its references only while another read of that
+    /// version, a page out or waiting for its turn or a search that runs, still goes through them (L7).
+    fn unbind(&mut self, block_id: &str, seq: u64) {
+        let read = self
+            .list
+            .in_flight()
+            .iter()
+            .any(|r| r.block_id == block_id && r.seq == seq)
+            || self.scan.as_ref().is_some_and(|s| {
+                s.ticket.block_id == block_id
+                    && s.ticket.seq == seq
+                    && matches!(s.phase, Phase::Running(_))
+            });
+        if !read {
+            self.list.reader_mut().unbind(block_id, seq);
+        }
+    }
+
+    /// A waiting page leaves the wait list as one job, in the slot its request holds; the next page of a body being read
+    /// takes one first. A page whose body is gone is answered at once.
     fn start_page(&mut self, id: RequestId) -> bool {
         let reader = self.list.reader_mut();
         if !reader.defers(id) {
@@ -3320,7 +3516,7 @@ impl Blocks {
         if !reader.bound(id) {
             return reader.refuse(id);
         }
-        if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
+        if reader.turns.contains(&id) && self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
             return false;
         }
         self.list.reader_mut().submit(id)
@@ -3363,13 +3559,19 @@ impl Blocks {
             }
         }
         let id = block_id.to_owned();
-        let built = self.list.load_whole(block_id, seq, |reader: &BodyReader| {
+        let cached = |reader: &BodyReader| {
             reader
                 .cached
                 .get(&id)
                 .map(|(_, texts)| texts.values().map(String::as_str).collect())
                 .unwrap_or_default()
-        });
+        };
+        let mut built = self.list.load_whole(block_id, seq, cached);
+        if let Err(Refusal::NoRoom { needed, available }) = built
+            && self.forget_search(needed - available)
+        {
+            built = self.list.load_whole(block_id, seq, cached);
+        }
         match built {
             Ok(notices) => {
                 self.settled += 1;
@@ -3387,10 +3589,10 @@ impl Blocks {
     fn loaded(&mut self, block_id: &str, seq: u64, notices: &[Notice]) {
         // A body above the bound keeps its references bound: its next window and its search pages read them.
         let big = self.big(block_id);
-        let reader = self.list.reader_mut();
         if !big {
-            reader.unbind(block_id, seq);
+            self.unbind(block_id, seq);
         }
+        let reader = self.list.reader_mut();
         // A test block's cached text is its observation lines, no part of its body.
         let test = self
             .facts
@@ -3597,7 +3799,7 @@ impl Blocks {
         let Some(scan) = self.scan.as_mut() else {
             return;
         };
-        let q = scan.query.len() as u64;
+        let id = scan.ticket.block_id.clone();
         let Phase::Running(goal) = scan.phase else {
             return;
         };
@@ -3605,6 +3807,7 @@ impl Blocks {
             Ok(step) => step == Step::End,
             Err(why) => {
                 self.ended(Phase::Failed(format!("读取失败 {why}")));
+                self.show_again(&id);
                 return;
             }
         };
@@ -3619,7 +3822,7 @@ impl Blocks {
                 }
                 _ => None,
             },
-            Goal::After(at) => match scan.known.range(at + 1..).next().copied() {
+            Goal::After(at) => match scan.after(at) {
                 Some(next) => Some(Some(next)),
                 // Past the last match: the first, from the start again unless it is known.
                 None if ended => match scan.known.first().copied() {
@@ -3632,7 +3835,7 @@ impl Blocks {
                 None => None,
             },
             Goal::Before(at) => {
-                let previous = scan.known.range(..at).next_back().copied();
+                let previous = scan.before(at);
                 if scan.to <= at {
                     None
                 } else if previous.is_some() {
@@ -3664,20 +3867,22 @@ impl Blocks {
             None => {}
         }
         if let Some((ticket, at)) = show {
-            let id = ticket.block_id.clone();
-            let held = self.window_matches(&id)
-                && self
-                    .list
-                    .window(&id)
-                    .is_some_and(|(s, l)| s as u64 <= at && at + q <= (s + l) as u64);
-            let base = if held {
-                self.base(&id)
-            } else {
-                at.saturating_sub(MAX_PAGE_BYTES as u64 / 4)
-            };
+            let base = at.saturating_sub(MAX_PAGE_BYTES as u64 / 4);
             self.seek_window(&id, base, at, Back::None, Some(ticket));
+        } else if found.is_some() {
+            self.show_again(&id);
         }
         self.serve();
+    }
+
+    /// The window of the open block `block_id` that made room for its search (L8) is read again where it was.
+    fn show_again(&mut self, block_id: &str) {
+        if self.shown(block_id)
+            && self.big(block_id)
+            && self.list.body_load(block_id) == Some(BodyLoad::Idle)
+        {
+            self.load(block_id);
+        }
     }
 
     /// What the search asks next of its block's body at its version; None when there is no search or that version is
@@ -3691,7 +3896,9 @@ impl Blocks {
         Some(scan.step(&fact.pieces, fact.body_len()))
     }
 
-    /// The search's next request leaves the wait list for a slot; false while both are taken or its last one is out.
+    /// The search's next request leaves the wait list for a slot and for room in the ledger: its page or the host's
+    /// answer, and what the search keeps then (L8). False, and nothing changed, while there is neither or its last
+    /// request is out.
     fn start_scan(&mut self) -> bool {
         if !self
             .scan
@@ -3700,10 +3907,7 @@ impl Blocks {
         {
             return true;
         }
-        if self.asked.is_some()
-            || self.in_flight_now() >= MAX_IN_FLIGHT_PAGES
-            || self.list.in_flight().len() >= MAX_IN_FLIGHT_PAGES
-        {
+        if self.asked.is_some() || self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
             return false;
         }
         let (Some(Ok(step)), Some(scan)) = (self.scan_step(), self.scan.as_ref()) else {
@@ -3722,29 +3926,42 @@ impl Blocks {
                     .map(|f| f.pieces.values().cloned().collect())
                     .unwrap_or_default();
                 self.list.reader_mut().bind(&id, seq, pieces);
-                let request = self.list.request_scan(&id, seq, offset, len);
+                let request = self
+                    .list
+                    .request_scan(&id, seq, offset, len, kept_bytes(false));
                 self.after_list();
                 match request {
                     Ok(_) => None,
-                    Err(Refusal::InFlightLimit) => return false,
-                    Err(_) => {
+                    Err(Refusal::UnknownBlock) => {
                         self.scan = None;
                         return true;
                     }
+                    Err(_) => return false,
                 }
             }
             Step::Host { segment, .. } => {
+                let (segment, query) = (segment.clone(), scan.query.clone());
                 let cursor = scan
                     .cursor
                     .clone()
                     .filter(|(start, _)| *start == segment.first_offset)
                     .map(|(_, cursor)| cursor);
-                Some(self.search_host(segment.clone(), scan.query.clone(), cursor))
+                let room = self.list.hold_search(&id, kept_bytes(true));
+                self.after_list();
+                if room.is_err() {
+                    return false;
+                }
+                Some(self.search_host(segment, query, cursor))
             }
             // Nothing is asked once everything is read ([`Blocks::advance_scan`]).
             Step::End => return true,
         };
-        self.asked = Some(Asked { ticket, step, host });
+        self.asked = Some(Asked {
+            ticket,
+            step,
+            host,
+            given_up: false,
+        });
         true
     }
 
@@ -3790,18 +4007,26 @@ impl Blocks {
         let Some(asked) = self.asked.take() else {
             return;
         };
-        if !self.current(&asked.ticket) {
-            return;
-        }
-        let Some(scan) = self.scan.as_mut() else {
+        let current = self.current(&asked.ticket);
+        let Some(scan) = self.scan.as_mut().filter(|_| current) else {
+            self.charge();
             return;
         };
+        if asked.given_up {
+            // Its bytes were given up: it is asked again (L4).
+            self.waiting.push(Wait::Scan);
+            self.charge();
+            return;
+        }
         scan.asked = false;
-        match take(scan, asked.step) {
+        let taken = take(scan, asked.step);
+        self.charge();
+        match taken {
             Ok(()) => self.advance_scan(),
             Err(error) => {
                 if !self.lost(&asked.ticket.block_id, &error) {
                     self.ended(Phase::Failed(failed_line(&error)));
+                    self.show_again(&asked.ticket.block_id);
                 }
             }
         }
@@ -4121,8 +4346,10 @@ impl Blocks {
         Ok(())
     }
 
-    /// C5 and L4 in debug builds: both invariants hold when a call into the blocks returns.
-    fn checked(&self) {
+    /// The search's part of the ledger is what it holds now when a call into the blocks returns (L8); in debug builds
+    /// C5 and L4 hold then too.
+    fn checked(&mut self) {
+        self.charge();
         debug_assert_eq!(self.copy_check(), Ok(()), "DC-T05S5A-COPY C5");
         debug_assert_eq!(self.search_check(), Ok(()), "DC-S5B12-LIFETIME L4");
     }
@@ -4172,6 +4399,7 @@ impl Blocks {
         let events = self
             .list
             .poll_current(|r| stale.get(&r.block_id) != Some(&r.seq));
+        self.list.reader_mut().give_turns();
         let scanned = self.list.take_scanned();
         self.after_list();
         let searched = self.take_searched();
@@ -4203,7 +4431,7 @@ impl Blocks {
                 } => {
                     self.settled += 1;
                     self.reads.remove(&block_id);
-                    self.list.reader_mut().unbind(&block_id, seq);
+                    self.unbind(&block_id, seq);
                     // The search that waited for this body ends with it (L4).
                     let reader_error = match &error {
                         LoadError::Reader(error) => Some(error),
@@ -4226,7 +4454,7 @@ impl Blocks {
                         self.list.body_load(&block_id),
                         Some(BodyLoad::Loading { .. })
                     ) {
-                        self.list.reader_mut().unbind(&block_id, seq);
+                        self.unbind(&block_id, seq);
                         // A retired read whose block is open still: what it shows now is read (L2).
                         if stale.get(&block_id) == Some(&seq) {
                             self.reads.remove(&block_id);
@@ -4507,6 +4735,38 @@ impl Blocks {
         rows
     }
 
+    /// The rows of the loaded body of `block_id` from its place on, in `room`; none for a body not loaded.
+    fn body_rows(&self, block_id: &str, fact: &Fact, room: Room) -> Vec<String> {
+        let Some(body) = self.list.state().loaded_body(block_id) else {
+            return Vec::new();
+        };
+        let start = match (self.search(), self.anchor()) {
+            (Some(search), _) if self.follow_match && search.block_id() == block_id => {
+                search.current_match().map_or(0, |m| m.grapheme_offset)
+            }
+            (_, Some(anchor)) if anchor.block_id == block_id => anchor.grapheme_offset,
+            _ => 0,
+        };
+        let from = byte_offset_for_grapheme(body, start);
+        // Two cells of indent; the rest is the window's width.
+        let width = room.width.saturating_sub(2);
+        let (shown, taken) = window(body, from, width, room.rows.max(1));
+        if self.anchored().as_deref() == Some(block_id) {
+            let drawn = Drawn {
+                start,
+                width,
+                rows: shown.len(),
+                taken,
+            };
+            self.drawn.set(Some((fact.seq, drawn)));
+        }
+        let mut rows: Vec<String> = shown.into_iter().map(|l| format!("  {l}")).collect();
+        if body.is_empty() {
+            rows.push("  （正文为空）".to_owned());
+        }
+        rows
+    }
+
     fn content(
         &self,
         block_id: &str,
@@ -4554,6 +4814,15 @@ impl Blocks {
             );
             rows.extend(stale_line(error, icons));
         } else if self.waits(block_id) {
+            // Another window of a body above the bound waits: the one held is shown above the line, in the same rows
+            // together (L6, L9).
+            if self.big(block_id) && room.rows > 1 {
+                let rest = Room {
+                    rows: room.rows - 1,
+                    ..room
+                };
+                rows.extend(self.body_rows(block_id, fact, rest));
+            }
             rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
         } else if matches!(fact.need, Some(Need::Probe { .. })) && !self.resolves(block_id) {
             rows.push(format!("  未读取 {dot} Enter 展开（先探测长度）"));
@@ -4566,38 +4835,7 @@ impl Blocks {
         } else {
             let len = fact.body_len();
             match self.list.body_load(block_id) {
-                Some(BodyLoad::Loaded) => {
-                    if let Some(body) = self.list.state().loaded_body(block_id) {
-                        let start = match (self.search(), self.anchor()) {
-                            (Some(search), _)
-                                if self.follow_match && search.block_id() == block_id =>
-                            {
-                                search.current_match().map_or(0, |m| m.grapheme_offset)
-                            }
-                            (_, Some(anchor)) if anchor.block_id == block_id => {
-                                anchor.grapheme_offset
-                            }
-                            _ => 0,
-                        };
-                        let from = byte_offset_for_grapheme(body, start);
-                        // Two cells of indent; the rest is the window's width.
-                        let width = room.width.saturating_sub(2);
-                        let (shown, taken) = window(body, from, width, room.rows.max(1));
-                        if self.anchored().as_deref() == Some(block_id) {
-                            let drawn = Drawn {
-                                start,
-                                width,
-                                rows: shown.len(),
-                                taken,
-                            };
-                            self.drawn.set(Some((fact.seq, drawn)));
-                        }
-                        rows.extend(shown.into_iter().map(|l| format!("  {l}")));
-                        if body.is_empty() {
-                            rows.push("  （正文为空）".to_owned());
-                        }
-                    }
-                }
+                Some(BodyLoad::Loaded) => rows.extend(self.body_rows(block_id, fact, room)),
                 Some(BodyLoad::Loading { received, .. }) => {
                     rows.push(format!("  读取中 {received}/{len} 字节"));
                 }
@@ -4711,9 +4949,28 @@ fn shown(value: &Value) -> String {
         .collect()
 }
 
-/// The body of one registered artifact row (`ArtifactRow::json`) as one segment at offset 0. Text by its registered
-/// classification only (CR-060 decision 2): `text_kind` `text`, never its MIME type or name. Any other value, or a row
-/// without one, is shown by its metadata and the download action. None without an identity or a length.
+/// Whether the registered artifact `row` (`ArtifactRow::json`: a diff's, a test's or a public reference) is text: by
+/// its registered classification only (CR-060 decision 2), `text_kind` `text`, never its MIME type or name. Any other
+/// value, or a row without one, is shown by its metadata and the download action ([`download_lines`]).
+fn registered_text(row: &Value) -> bool {
+    row["text_kind"] == "text"
+}
+
+/// The metadata and the download action of the object `id` of `row`, shown instead of its bytes (AC-012-02).
+fn download_lines(row: &Value, id: &str, sha: &str, bytes: u64) -> Vec<String> {
+    crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
+        artifact_id: id.to_owned(),
+        sha256: sha.to_owned(),
+        bytes,
+        media_type: row["mime"].as_str().unwrap_or_default().to_owned(),
+    })
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// The body of one registered artifact row as one segment at offset 0, text by [`registered_text`]. None without an
+/// identity or a length.
 fn artifact_piece(row: &Value, identity: &mut Vec<String>) -> Option<Piece> {
     let (Some(id), Some(sha), Some(bytes)) = (
         row["artifact_id"].as_str(),
@@ -4722,15 +4979,9 @@ fn artifact_piece(row: &Value, identity: &mut Vec<String>) -> Option<Piece> {
     ) else {
         return None;
     };
-    let text = row["text_kind"] == "text";
+    let text = registered_text(row);
     if !text {
-        let view = crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
-            artifact_id: id.to_owned(),
-            sha256: sha.to_owned(),
-            bytes,
-            media_type: row["mime"].as_str().unwrap_or_default().to_owned(),
-        });
-        identity.extend(view.lines().map(str::to_owned));
+        identity.extend(download_lines(row, id, sha, bytes));
     }
     Some(Piece::Segment(BodySegment {
         artifact_id: id.to_owned(),
@@ -5312,13 +5563,17 @@ fn resolve_descriptor(
     if identity.as_deref() != Some(tag.block_id.as_str()) {
         return Err(mismatch("it is another block's"));
     }
-    let named: Vec<&str> = payload["refs"]
+    // Each ref by its object and its digest (L10).
+    let named: Vec<(&str, &str)> = payload["refs"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|r| r["artifact_id"].as_str())
+        .filter_map(|r| Some((r["artifact_id"].as_str()?, r["sha256"].as_str()?)))
         .collect();
-    if refs.iter().any(|(id, _)| !named.contains(&id.as_str())) {
+    if refs
+        .iter()
+        .any(|(id, sha)| !named.contains(&(id.as_str(), sha.as_str())))
+    {
         return Err(mismatch("its refs are not the descriptor's"));
     }
     let run = event["run_id"].as_str().map(str::to_owned);
@@ -5343,7 +5598,7 @@ fn resolve_descriptor(
         }));
         return Ok((pieces, Vec::new()));
     }
-    let mut offset = first;
+    let (mut offset, mut identity) = (first, Vec::new());
     for r in payload["refs"].as_array().into_iter().flatten() {
         let (Some(id), Some(sha)) = (r["artifact_id"].as_str(), r["sha256"].as_str()) else {
             return Err(mismatch("a ref without its object"));
@@ -5357,11 +5612,14 @@ fn resolve_descriptor(
             sha256: sha.to_owned(),
             first_offset: offset,
             len,
-            text: r["mime"].as_str().is_none_or(|m| m.starts_with("text/")),
+            text: registered_text(r),
         }));
+        if !registered_text(r) {
+            identity.extend(download_lines(r, id, sha, len));
+        }
         offset = offset.saturating_add(len);
     }
-    Ok((pieces, Vec::new()))
+    Ok((pieces, identity))
 }
 
 /// The row of `task_id` from `GET /v1/runs/{run_id}/tasks`, as its public JSON text.

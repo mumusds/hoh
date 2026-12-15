@@ -487,12 +487,16 @@ pub struct BlockList<R> {
     dropped: Vec<String>,
     /// Blocks whose retained bytes or loaded body were dropped since the last [`BlockList::take_released`].
     released: Vec<String>,
-    /// The search pages in flight ([`BlockList::request_scan`]) and those answered, not yet taken.
-    scans: BTreeSet<RequestId>,
+    /// The search pages in flight ([`BlockList::request_scan`]), each with the bytes reserved for it (None once they
+    /// were given up: its answer is dropped), and those answered, not yet taken.
+    scans: BTreeMap<RequestId, Option<usize>>,
     scanned: Vec<Scanned>,
+    /// The bytes the caller's search keeps or waits for besides its pages ([`BlockList::hold_search`]).
+    search: usize,
 }
 
-/// One answered search page of a body ([`BlockList::request_scan`]): its block, version and first byte.
+/// One answered search page of a body ([`BlockList::request_scan`]): its block, version and first byte. The bytes of a
+/// page given up meanwhile ([`BlockList::yield_scans`]) are dropped: an empty answer.
 #[derive(Debug)]
 pub struct Scanned {
     pub block_id: String,
@@ -518,8 +522,9 @@ impl<R: PageReader> BlockList<R> {
             next_request: 1,
             dropped: Vec::new(),
             released: Vec::new(),
-            scans: BTreeSet::new(),
+            scans: BTreeMap::new(),
             scanned: Vec::new(),
+            search: 0,
         }
     }
 
@@ -541,10 +546,14 @@ impl<R: PageReader> BlockList<R> {
     }
 
     /// The ledger: body bytes held or reserved (loaded bodies plus bodies being loaded) plus the
-    /// bytes retained besides them ([`BlockList::set_retained`]). At most
+    /// bytes retained besides them ([`BlockList::set_retained`]), and what a search holds (DC-S5B12-LIFETIME L8): its
+    /// pages, reserved or answered, and what the caller keeps of it ([`BlockList::hold_search`]). At most
     /// [`MAX_CACHED_BODY_BYTES`] once [`BlockList::trim`] ran and the anchor's retained bytes fit.
     pub fn body_bytes(&self) -> usize {
-        self.entries.values().map(Entry::held).sum()
+        let bodies: usize = self.entries.values().map(Entry::held).sum();
+        let pages: usize = self.scans.values().flatten().sum();
+        let answers = self.scanned.iter().filter_map(|s| s.bytes.as_ref().ok());
+        bodies + pages + answers.map(Vec::len).sum::<usize>() + self.search
     }
 
     /// Capacity already reserved by the transcript sharing this list's budget.
@@ -570,7 +579,7 @@ impl<R: PageReader> BlockList<R> {
     pub(crate) fn scan_page_bytes(&self) -> usize {
         self.in_flight
             .iter()
-            .filter(|r| self.scans.contains(&r.id))
+            .filter(|r| self.scans.get(&r.id).is_some_and(Option::is_some))
             .map(|r| r.len)
             .sum()
     }
@@ -682,7 +691,7 @@ impl<R: PageReader> BlockList<R> {
         if body_len > MAX_CACHED_BODY_BYTES {
             return Err(Refusal::BodyTooLarge { body_len });
         }
-        self.make_room(block_id, body_len.saturating_sub(retained), false)?;
+        self.make_room(block_id, body_len.saturating_sub(retained), 0)?;
         let text = text(&self.reader);
         let outcome = self.state.apply(BlockAction::LoadBody {
             block_id: block_id.to_owned(),
@@ -862,7 +871,8 @@ impl<R: PageReader> BlockList<R> {
         if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
             return BodyRequest::Refused(Refusal::InFlightLimit);
         }
-        let evicted = match self.make_room(block_id, body_len, true) {
+        let own = self.own_retained(block_id);
+        let evicted = match self.make_room(block_id, body_len, own) {
             Ok(evicted) => evicted,
             Err(refusal) => return BodyRequest::Refused(refusal),
         };
@@ -880,8 +890,9 @@ impl<R: PageReader> BlockList<R> {
 
     /// Starts reading one window of a body above [`MAX_CACHED_BODY_BYTES`] (M4-T05 S5b-2, lead ruling Q1): bytes
     /// `start..start + len` (at most one page, cut at the body's end) as one page request in the same two slots, room
-    /// made for it in the same ledger. The window held before is dropped first (its bytes leave the ledger; the
-    /// anchor stays). Once answered the window starts at the first character boundary from `start` and ends at the
+    /// made for it in the same ledger, the bytes of the window held before counted as its own. That window is dropped
+    /// when the request starts (the anchor stays); a refusal changes nothing (DC-S5B12-LIFETIME L9). Once answered the
+    /// window starts at the first character boundary from `start` and ends at the
     /// last one within it ([`BlockList::window`]); the state's body is the window's text.
     pub fn request_window(&mut self, block_id: &str, start: usize, len: usize) -> BodyRequest {
         let Some(entry) = self.entries.get(block_id) else {
@@ -899,18 +910,19 @@ impl<R: PageReader> BlockList<R> {
         if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
             return BodyRequest::Refused(Refusal::InFlightLimit);
         }
-        if matches!(entry.load, Load::Loaded) {
-            self.state
-                .apply(BlockAction::EvictBody(block_id.to_owned()));
-        }
-        if let Some(entry) = self.entries.get_mut(block_id) {
-            entry.load = Load::Idle;
-            entry.window = None;
-        }
-        let evicted = match self.make_room(block_id, len, true) {
+        let held = match (&entry.load, entry.window) {
+            (Load::Loaded, Some((_, held))) => held,
+            _ => 0,
+        };
+        let own = self.own_retained(block_id);
+        let evicted = match self.make_room(block_id, len.saturating_sub(held), own) {
             Ok(evicted) => evicted,
             Err(refusal) => return BodyRequest::Refused(refusal),
         };
+        if held > 0 {
+            self.state
+                .apply(BlockAction::EvictBody(block_id.to_owned()));
+        }
         let request = self.issue(block_id, seq, start, len);
         if let Some(entry) = self.entries.get_mut(block_id) {
             entry.window = Some((start, len));
@@ -946,13 +958,16 @@ impl<R: PageReader> BlockList<R> {
     }
 
     /// Asks for one search page of `block_id` at version `seq` (M4-T05 S5b-2): bytes `offset..offset + len` (at most
-    /// one page) in the same two slots. Nothing is kept of it but its answer, taken by [`BlockList::take_scanned`].
+    /// one page) in the same two slots, room made in the same ledger for it and for the `kept` bytes the caller's
+    /// search holds once it answered (DC-S5B12-LIFETIME L8): the bodies of other blocks leave first, the block's own
+    /// last. Nothing is kept of it but its answer, taken by [`BlockList::take_scanned`]. A refusal changes nothing.
     pub fn request_scan(
         &mut self,
         block_id: &str,
         seq: u64,
         offset: usize,
         len: usize,
+        kept: usize,
     ) -> Result<RequestId, Refusal> {
         if !self.entries.get(block_id).is_some_and(|e| e.seq == seq) {
             return Err(Refusal::UnknownBlock);
@@ -960,9 +975,47 @@ impl<R: PageReader> BlockList<R> {
         if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
             return Err(Refusal::InFlightLimit);
         }
-        let id = self.issue(block_id, seq, offset, len.min(MAX_PAGE_BYTES));
-        self.scans.insert(id);
+        let len = len.min(MAX_PAGE_BYTES);
+        self.room_for_search(block_id, len + kept)?;
+        self.search = kept;
+        let id = self.issue(block_id, seq, offset, len);
+        self.scans.insert(id, Some(len));
         Ok(id)
+    }
+
+    /// The caller's search of `block_id` keeps or waits for `kept` bytes besides its pages: room is made for them as
+    /// for a page ([`BlockList::request_scan`]), or nothing changes.
+    pub fn hold_search(&mut self, block_id: &str, kept: usize) -> Result<(), Refusal> {
+        self.room_for_search(block_id, kept)?;
+        self.search = kept;
+        Ok(())
+    }
+
+    /// What the caller's search keeps now, after it let go of some of it.
+    pub(crate) fn set_search(&mut self, kept: usize) {
+        self.search = kept;
+    }
+
+    /// Room for `needed` bytes of the search of `block_id`, what it keeps now among them.
+    fn room_for_search(&mut self, block_id: &str, needed: usize) -> Result<(), Refusal> {
+        let own = self
+            .entries
+            .get(block_id)
+            .filter(|e| !matches!(e.load, Load::Loading(_)))
+            .map_or(0, Entry::held);
+        self.make_room(block_id, needed.saturating_sub(self.search), own)
+            .map(|_| ())
+    }
+
+    /// Gives up the bytes of every search page that is out or answered: the last resort for a committed event, like
+    /// [`BlockList::yield_bodies`]. Each still answers, with nothing in it.
+    pub(crate) fn yield_scans(&mut self) {
+        for reserved in self.scans.values_mut() {
+            *reserved = None;
+        }
+        for scanned in &mut self.scanned {
+            scanned.bytes = Ok(Vec::new());
+        }
     }
 
     /// The search pages answered since the last call, taken once.
@@ -991,12 +1044,12 @@ impl<R: PageReader> BlockList<R> {
                 continue;
             };
             let request = self.in_flight.remove(i);
-            if self.scans.remove(&id) {
+            if let Some(reserved) = self.scans.remove(&id) {
                 self.scanned.push(Scanned {
                     block_id: request.block_id,
                     seq: request.seq,
                     offset: request.offset,
-                    bytes: answer,
+                    bytes: reserved.map_or_else(|| Ok(Vec::new()), |_| answer),
                 });
                 continue;
             }
@@ -1155,15 +1208,22 @@ impl<R: PageReader> BlockList<R> {
         }
     }
 
+    /// The bytes the anchor's own load may take back last: its retained ones (it reads them again).
+    fn own_retained(&self, block_id: &str) -> usize {
+        self.entries
+            .get(block_id)
+            .filter(|_| self.state.anchor().is_some_and(|a| a.block_id == block_id))
+            .map_or(0, |e| e.retained)
+    }
+
     /// Evicts the blocks before `block_id` in eviction order (their loaded bodies and retained
     /// bytes; never a body being loaded) until `needed` bytes fit, or evicts nothing and refuses.
-    /// With `own`, the anchor's own retained bytes are released last when the others free too
-    /// little (its load reads them again).
+    /// `own` bytes of `block_id` itself are released last when the others free too little.
     fn make_room(
         &mut self,
         block_id: &str,
         needed: usize,
-        own: bool,
+        own: usize,
     ) -> Result<Vec<String>, Refusal> {
         let free = self.allowance().saturating_sub(self.body_bytes());
         if needed <= free {
@@ -1188,16 +1248,11 @@ impl<R: PageReader> BlockList<R> {
             .filter(|(key, _, _)| *key < own_key)
             .collect();
         candidates.sort();
-        let own_retained = if own && own_key.0 == 2 {
-            self.entries.get(block_id).map_or(0, |e| e.retained)
-        } else {
-            0
-        };
         let reclaimable: usize = candidates.iter().map(|(_, _, len)| *len).sum();
-        if free + reclaimable + own_retained < needed {
+        if free + reclaimable + own < needed {
             return Err(Refusal::NoRoom {
                 needed,
-                available: free + reclaimable + own_retained,
+                available: free + reclaimable + own,
             });
         }
         let mut freed = free;
@@ -1278,7 +1333,7 @@ fn accept_window(
     request: &PageRequest,
     answer: Result<Vec<u8>, ReaderError>,
 ) -> Result<PageStep, LoadError> {
-    let page = answer.map_err(LoadError::Reader)?;
+    let mut page = answer.map_err(LoadError::Reader)?;
     let got = page.len();
     if got > request.len {
         return Err(LoadError::PageLongerThanRequested {
@@ -1292,39 +1347,28 @@ fn accept_window(
             requested: request.len,
         });
     }
-    let continuation = |b: &u8| b & 0xC0 == 0x80;
-    let head = if request.offset == 0 {
-        0
-    } else {
-        page.iter()
+    let offset = request.offset;
+    if offset > 0 {
+        let begun = page
+            .iter()
             .take(MAX_UTF8_CARRY_BYTES)
-            .take_while(|b| continuation(b))
-            .count()
-    };
-    let mut tail = page.len();
-    if request.offset + got < body_len {
-        // The last character's first byte within the last four bytes: cut before it when it is incomplete.
-        if let Some(lead) = (head..page.len())
-            .rev()
-            .take(MAX_UTF8_CARRY_BYTES + 1)
-            .find(|i| !continuation(&page[*i]))
-        {
-            let need = match page[lead] {
-                b if b < 0x80 => 1,
-                b if b >= 0xF0 => 4,
-                b if b >= 0xE0 => 3,
-                _ => 2,
-            };
-            if lead + need > page.len() {
-                tail = lead;
-            }
-        }
+            .take_while(|b| **b & 0xC0 == 0x80)
+            .count();
+        page.drain(..begun);
     }
-    let text = std::str::from_utf8(&page[head..tail]).map_err(|e| LoadError::InvalidUtf8 {
-        offset: request.offset + head + e.valid_up_to(),
+    let start = offset + (got - page.len());
+    if let Err(e) = std::str::from_utf8(&page)
+        && e.error_len().is_none()
+        && offset + got < body_len
+    {
+        // The last character goes on in the next window; bytes no character begins with or goes on by fail below.
+        page.truncate(e.valid_up_to());
+    }
+    let text = String::from_utf8(page).map_err(|e| LoadError::InvalidUtf8 {
+        offset: start + e.utf8_error().valid_up_to(),
     })?;
-    *window = (request.offset + head, text.len());
-    Ok(PageStep::Complete(text.to_owned()))
+    *window = (start, text.len());
+    Ok(PageStep::Complete(text))
 }
 
 fn utf8_load_error(error: Utf8PageError) -> LoadError {
