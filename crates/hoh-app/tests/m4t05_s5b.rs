@@ -732,3 +732,94 @@ fn s5bp_component_generator_matches_pinned_block_rs_digests() -> R {
     }
     Ok(())
 }
+
+// FLAKE-62 (REQ-012). Only seeding the attempt needs a debug build.
+#[cfg(debug_assertions)]
+mod controlled_flush {
+    use super::*;
+    use hoh_agents::compat::{
+        Agent, CompatManifest, SUITE_SET_SHA256, Transport, admission::Admission,
+    };
+    use hoh_agents::public_stream::Normalizer;
+    use hoh_core::persistence::Store;
+
+    /// Replay the host case's frames with a fixed clock, advancing it at most once.
+    /// Read back the committed messages in sequence order, including the final part.
+    async fn stored_message(world: &World, flush_after: Option<usize>) -> R<(String, Vec<Value>)> {
+        let entry = hoh_app::compat::register(&world.project(), Agent::Pi, &world.path())?.entry;
+        let manifest = CompatManifest::new([(Agent::Pi, entry.clone())].into());
+        let admission = Admission::of(Some(&manifest), Agent::Pi, &entry, &SUITE_SET_SHA256, None);
+        let grant = admission.grant(Transport::Rpc);
+        assert!(grant.granted().is_some(), "scripted Pi RPC not admitted");
+        let mut normalizer = Normalizer::admitted_coalescing(&grant);
+
+        let mut frames = Vec::new();
+        let sha = write_pi_rpc_block_frames(&mut frames, FIVE_MIB, 4096, "S5BP", "s5bp-msg")?;
+        let mut now = Instant::now();
+        let mut parts = Vec::new();
+        let mut deltas = 0;
+        let mut offset = 0;
+        for line in std::str::from_utf8(&frames)?.split_inclusive('\n') {
+            let frame: Value = serde_json::from_str(line)?;
+            parts.extend(normalizer.feed_at(&frame, offset, now));
+            offset += line.len() as u64;
+            if frame["type"] == "message_update" {
+                assert_eq!(
+                    frame["assistantMessageEvent"]["delta"]
+                        .as_str()
+                        .ok_or("missing text delta")?
+                        .len(),
+                    4096
+                );
+                deltas += 1;
+                if flush_after == Some(deltas) {
+                    now = normalizer
+                        .next_flush_deadline()
+                        .ok_or("missing text deadline")?;
+                    parts.extend(normalizer.flush_due(now));
+                    assert_eq!(normalizer.next_flush_deadline(), None);
+                }
+            }
+        }
+        assert_eq!(deltas, 1280);
+        parts.extend(normalizer.flush());
+
+        let mut options = hoh_app::host::HostConfig::new(&world.project()).store;
+        options.wal_probe = Some(world::probe());
+        let store = Store::open(&world.db(), options)?;
+        store.debug_seed_public_attempt(&world.db()).await?;
+        for part in parts {
+            store.record_public("a", 1, part).await?;
+        }
+        let messages = store
+            .reader()?
+            .events("r")?
+            .into_iter()
+            .filter_map(|(kind, payload)| (kind == "public.message").then_some(payload))
+            .collect();
+        Ok((sha, messages))
+    }
+
+    #[tokio::test]
+    async fn s5bp_early_flush_after_first_delta_reproduces_inline_only_failure() -> R {
+        let world = World::new()?;
+        let (_, messages) = stored_message(&world, Some(1)).await?;
+        let inline_parts = messages.iter().filter(|p| p["text"].is_string()).count();
+        let sizes: Vec<_> = messages
+            .iter()
+            .filter_map(|p| p["refs"][0]["bytes"].as_u64())
+            .collect();
+        let segment_parts = sizes.len();
+        eprintln!("flush_after=1 inline={inline_parts} segments={segment_parts} bytes={sizes:?}");
+        assert_eq!(inline_parts, 317);
+        assert_eq!(sizes, [20 << 10, 28 << 10]);
+
+        // The host's 4 KiB branch, applied to the legal output above.
+        if inline_parts == 0 || segment_parts != 0 {
+            return Err(format!(
+                "expected 4 KiB deltas to be stored as inline parts, got inline={inline_parts} segments={segment_parts}"
+            ).into());
+        }
+        Ok(())
+    }
+}
