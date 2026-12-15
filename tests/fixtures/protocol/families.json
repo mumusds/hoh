@@ -6,7 +6,7 @@
    "id": "claude-stream-json-v1",
    "agent": "claude",
    "transport": "stream-json",
-   "mapping_revision": 2,
+   "mapping_revision": 3,
    "active": true,
    "normalizer_version": "2.1.318",
    "reference_versions": [
@@ -163,7 +163,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "0cf9fa595266e9c6534f0dd51748f6b904ce21e3ec2e19bb6042aec3ca89dba4"
+    "sha256": "8a94630d36f2f6eb3d014dee210e75b0e25e4fd3a7c393431a6c6a44671178b0"
    },
    "public_derived_from": [
     {
@@ -185,7 +185,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "ec710c8b3a95a84c9c28c5c63ea0b4a1034193b6a9c13f924d207eb471a0c6af"
+    "sha256": "309cf67ed50c7d4023ce54afa73a914ee3af3ab896aa5ba5c1e34c1394e5fe02"
    },
    "selection": {
     "kind": "active"
@@ -221,7 +221,7 @@
    "id": "codex-app-server-v1",
    "agent": "codex",
    "transport": "app-server",
-   "mapping_revision": 2,
+   "mapping_revision": 3,
    "active": true,
    "normalizer_version": "0.166.0",
    "reference_versions": [
@@ -314,7 +314,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v1.json",
-    "sha256": "e704271422ba733fedf605edcf021617625253ad00e72cd19f0e0c82d87462e0"
+    "sha256": "c6158774b8fa87e19f902904afc52412caa05c5f6da1ad45a20fbed1adaeed97"
    },
    "public_derived_from": [
     {
@@ -332,11 +332,11 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
-    "sha256": "79b54258a06568aa89fcfe4071af49c4886b2907b7117d8ac8c5e684711f4aed"
+    "sha256": "9c3d545446fc2460cd440da5d7cdc7cc5da29aa73d79b4b41bb9da859f495af2"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
-    "sha256": "4b442bf4fe3bc15d53f0c6e7b5d6ea0c47c768c6c2fe988d0cdee12b1c0b50fb"
+    "sha256": "b08578b843c1470f5dcf4a1668cc1323273a6c4ee0eeedc3fa9adb911d860afa"
    },
    "selection": {
     "kind": "schema",
@@ -396,7 +396,7 @@
    "id": "codex-app-server-v2",
    "agent": "codex",
    "transport": "app-server",
-   "mapping_revision": 2,
+   "mapping_revision": 3,
    "reduced_output_reread": true,
    "active": true,
    "normalizer_version": "0.174.0",
@@ -479,7 +479,7 @@
    "fixtures": [],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v2.json",
-    "sha256": "6af260c57ee46dd9ec0c80a9d829fb8deb43d956c1fc4be6c353314fbb873554"
+    "sha256": "fd0b3e88059816bc94f0e08154b7c246bf60f6958edce1c21a68d9fc055b7127"
    },
    "public_derived_from": [
     {
@@ -493,11 +493,11 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
-    "sha256": "bfa8f3683fa4aeeaef96e34d58eea7afb9a2c194e3e96b926118ca939cf03516"
+    "sha256": "ee3c868214627512e38f5b459f04087a59e5f8888b0dd61033807688e92b76f1"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",
-    "sha256": "898fd0cad939fd1161bb961df222cac70dc0528b091a76269c3890504844ae81"
+    "sha256": "c3b9aac00b7e64cd154d6b707a2f9cacc8d09cdefd160b39a4a7bb306e1699fe"
    },
    "final_answer_hold": {
     "thread_item_type": "agentMessage",
@@ -783,7 +783,7 @@
    "id": "pi-rpc-v1",
    "agent": "pi",
    "transport": "rpc",
-   "mapping_revision": 2,
+   "mapping_revision": 3,
    "active": true,
    "normalizer_version": "1.6.0",
    "reference_versions": [
@@ -974,7 +974,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "9a4be9ae25558d9e49d0012bc8f8be78bdb86345c68f52444f5d76a9e9c2bb2f"
+    "sha256": "24171897f07d4f15f22565d637ae5ad97b1a75c3758fb2e674f2f7eb37ec5cf3"
    },
    "public_derived_from": [
     {
@@ -992,7 +992,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "c4061640825df8432a01e9d8bf20b667c84acced1412d08a8dffe6353598441f"
+    "sha256": "05a8dbcdbf07527cb602feee390c6c9dc75a17408283fda7811f37bb140dada7"
    },
    "selection": {
     "kind": "active"

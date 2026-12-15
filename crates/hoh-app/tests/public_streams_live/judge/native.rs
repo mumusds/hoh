@@ -278,7 +278,75 @@ fn tokens(v: &Value, camel: bool) -> Value {
     json!({"input_tokens": v[if camel {"inputTokens"} else {"input_tokens"}].as_u64(),
         "output_tokens": v[if camel {"outputTokens"} else {"output_tokens"}].as_u64(),
         "total_tokens": v[if camel {"totalTokens"} else {"total_tokens"}].as_u64(),
-        "cost_usd":null, "context_limit":null})
+        "cost_usd":null, "context_used":null, "context_limit":null})
+}
+
+#[derive(Clone)]
+struct ClaudeSample {
+    seq: u64,
+    session_id: Option<String>,
+    model: Option<String>,
+    used: u64,
+}
+
+/// Independent judge tracker for Claude main-loop context occupancy (DC-CTXUSE C3 / A4).
+#[derive(Clone, Default)]
+struct ClaudeContext {
+    samples: std::collections::BTreeMap<Option<String>, ClaudeSample>,
+    seq: u64,
+    seen_messages: BTreeSet<String>,
+}
+
+impl ClaudeContext {
+    fn observe_assistant(&mut self, v: &Value) {
+        if !v["parent_tool_use_id"].is_null() {
+            return;
+        }
+        let m = &v["message"];
+        let Some(input) = m["usage"]["input_tokens"].as_u64() else {
+            return;
+        };
+        if let Some(mid) = m["id"].as_str()
+            && !self.seen_messages.insert(mid.to_owned())
+        {
+            return;
+        }
+        let cache_create = m["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let cache_read = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        let used = input
+            .saturating_add(cache_create)
+            .saturating_add(cache_read);
+        let session_id = v["session_id"].as_str().map(str::to_owned);
+        let model = m["model"].as_str().map(str::to_owned);
+        self.seq += 1;
+        self.samples.insert(
+            session_id.clone(),
+            ClaudeSample {
+                seq: self.seq,
+                session_id,
+                model,
+                used,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.seen_messages.clear();
+    }
+
+    fn sample_for(&self, result_sid: Option<&str>) -> Option<(Option<&str>, u64)> {
+        self.samples
+            .values()
+            .filter(|s| match (result_sid, s.session_id.as_deref()) {
+                (Some(r), Some(a)) => r == a,
+                _ => true,
+            })
+            .max_by_key(|s| s.seq)
+            .map(|s| (s.model.as_deref(), s.used))
+    }
 }
 fn cost(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
@@ -332,6 +400,10 @@ impl Log {
     pub fn new(family: Family, raw: &[u8]) -> Self {
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
+        let mut claude_ctx = ClaudeContext::default();
+        let claude_keys = (family == Family::Claude)
+            .then(|| hoh_agents::compat::public::reviewed_keys("claude-stream-json-v1").ok())
+            .flatten();
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
         for (offset, read) in frames(family, raw) {
@@ -349,13 +421,23 @@ impl Log {
             };
             {
                 let previous_pi = pi_message.clone();
-                let mut mapped = frame(family, &v, offset, &mut pi_message);
+                let previous_claude = claude_ctx.clone();
+                let claude_ok = claude_keys.as_ref().is_none_or(|t| t.check(&v).is_empty());
+                let mut mapped = frame(
+                    family,
+                    &v,
+                    offset,
+                    &mut pi_message,
+                    &mut claude_ctx,
+                    claude_ok,
+                );
                 if mapped
                     .dedup_key
                     .as_ref()
                     .is_some_and(|key| !seen.insert(key.clone()))
                 {
                     pi_message = previous_pi;
+                    claude_ctx = previous_claude;
                     mapped.suppressed = true;
                     mapped.items.clear();
                     mapped.usage = None;
@@ -967,7 +1049,14 @@ fn base_id(id: &str) -> &str {
 
 /// The ONE closed table: (family, parsed native frame type) -> identity paths, text paths, native ends,
 /// usage values and mapped activity. Unknown rows yield only a diagnostic; no substring match on JSON bytes.
-fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>) -> Frame {
+fn frame(
+    family: Family,
+    v: &Value,
+    offset: u64,
+    pi_message: &mut Option<String>,
+    claude_ctx: &mut ClaudeContext,
+    claude_ok: bool,
+) -> Frame {
     let kind = tag(&v[if matches!(family, Family::Codex | Family::CodexHeld) {
         "method"
     } else {
@@ -1022,6 +1111,9 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         (Family::Claude, "assistant" | "user") => {
             let id = v["uuid"].as_str().unwrap_or(&receive);
             let m = &v["message"];
+            if kind == "assistant" && claude_ok {
+                claude_ctx.observe_assistant(v);
+            }
             if let Some(first) = m["content"]
                 .as_array()
                 .and_then(|cs| cs.first())
@@ -1087,10 +1179,21 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
             let id = v["uuid"].as_str().unwrap_or(&receive);
             let mut usage = tokens(&v["usage"], false);
             usage["cost_usd"] = json!(cost(&v["total_cost_usd"]));
+            let sample = claude_ctx.sample_for(v["session_id"].as_str());
+            usage["context_used"] = json!(sample.map(|(_, used)| used));
             if let Some(models) = v["modelUsage"].as_object().filter(|m| m.len() == 1)
-                && let Some(model) = models.values().next()
+                && let Some((model_key, model)) = models.iter().next()
             {
-                usage["context_limit"] = json!(model["contextWindow"].as_u64());
+                let sample_model = sample.and_then(|(m, _)| m);
+                let model_matches = match sample_model {
+                    None => true,
+                    Some(sm) => {
+                        sm == model_key.as_str() || model["canonicalModel"].as_str() == Some(sm)
+                    }
+                };
+                if model_matches {
+                    usage["context_limit"] = json!(model["contextWindow"].as_u64());
+                }
             }
             out.usage = Some(usage);
             out.activity = Some("usage".into());
@@ -1126,6 +1229,9 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                 out.native_kind = format!("system/{sub}");
             }
             if v["subtype"] == "compact_boundary" {
+                if claude_ok {
+                    claude_ctx.clear();
+                }
                 let id = v["uuid"].as_str().unwrap_or(&receive);
                 out.activity = Some("compaction_completed".into());
                 out.items.push(item(
@@ -1283,6 +1389,8 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                 app,
             );
             if app {
+                usage["context_used"] =
+                    json!(v["params"]["tokenUsage"]["last"]["totalTokens"].as_u64());
                 usage["context_limit"] =
                     json!(v["params"]["tokenUsage"]["modelContextWindow"].as_u64());
             }
@@ -1374,9 +1482,15 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
                         index as u64,
                     ));
                 }
+                let invalid_stop = matches!(m["stopReason"].as_str(), Some("aborted" | "error"));
+                let context_used = if invalid_stop {
+                    None
+                } else {
+                    m["usage"]["totalTokens"].as_u64().filter(|&n| n > 0)
+                };
                 out.usage = Some(
                     json!({"input_tokens":m["usage"]["input"].as_u64(), "output_tokens":m["usage"]["output"].as_u64(),
-                    "total_tokens":m["usage"]["totalTokens"].as_u64(), "cost_usd":cost(&m["usage"]["cost"]["total"]), "context_limit":null}),
+                    "total_tokens":m["usage"]["totalTokens"].as_u64(), "cost_usd":cost(&m["usage"]["cost"]["total"]), "context_used":context_used, "context_limit":null}),
                 );
                 out.activity = Some("usage".into());
                 // Product usage.part is the number of message parts this frame emitted (zero or more, coalescing dependent).

@@ -7,22 +7,22 @@
 
 | 模式与来源版本 | 原生通知 | 允许读取的 JSON 路径 | 公共含义 |
 | --- | --- | --- | --- |
-| Claude stream-json 2.1.317、2.1.318 | assistant | `/uuid`、`/message/id`、`/session_id`；`/message/content/*` 仅 `type=text` 的 `text`，或 `type=tool_use` 的 `id/name/input` | 助手正文、工具开始；input 逐字段筛选，非递归公开 |
+| Claude stream-json 2.1.317、2.1.318 | assistant | `/uuid`、`/message/id`、`/session_id`、`/parent_tool_use_id`；`/message/content/*` 仅 `type=text` 的 `text`，或 `type=tool_use` 的 `id/name/input`；主循环（`parent_tool_use_id == null`）的 `/message/usage/{input_tokens,cache_creation_input_tokens,cache_read_input_tokens}` | 助手正文、工具开始；input 逐字段筛选，非递归公开；按 `message.id` 去重追踪最近一次有效主循环调用的上下文已用量（不在 assistant 帧发布 usage） |
 | 同上 | user | `/uuid`、`/session_id`；`/message/content/*` 中 `type=tool_result` 的 `tool_use_id/content/is_error`，仅 text 内容 | 工具结束／公开结果；不公开内部提示词的 user 回显 |
-| 同上 | result | `/uuid`、`/usage/input_tokens`、`/usage/output_tokens`、`/total_cost_usd`；`/modelUsage/<model>/contextWindow`、`canonicalModel` | 结束时真实用量；结束之前未知 |
+| 同上 | result | `/uuid`、`/session_id`、`/usage/input_tokens`、`/usage/output_tokens`、`/total_cost_usd`；`/modelUsage/<model>/contextWindow`、`canonicalModel` | 结束时真实记账用量与 `context_used`（同会话最近一次有效主循环 `assistant` 的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，`compact_boundary` 清空）；单模型 `modelUsage` 与样本模型一致时给 `context_limit`，否则 `null`；结束之前未知 |
 | Claude stream-json 2.1.317、2.1.318，max-turns-error 录制 | result 且 is_error=true | `/errors/*` 仅字符串，经去敏 | 公开错误；用量仍单独保留 |
 | 同上；compat 合成夹具 | system / compact_boundary | `/uuid`、`/subtype` | 显式压缩活动；其它 system 字段不公开 |
 | Codex App Server 0.166.0 | item/started、item/completed | `/params/threadId`、`turnId`、`item/id`、`item/type`；`agentMessage` 的 `text`；`commandExecution` 的 `command/status/aggregatedOutput/exitCode` | 稳定消息、工具边界及结果 |
 | 同上，原生 ServerNotification schema | item/agentMessage/delta | `/params/threadId`、`turnId`、`itemId`、`delta` | 同块追加；通知没有 offset 时用持久接收序号，不能伪称 provider offset |
-| 同上，compat 合成夹具及 schema | thread/tokenUsage/updated | `/params/threadId`、`turnId`、`tokenUsage/total/inputTokens`、`outputTokens`、`totalTokens`、`modelContextWindow` | 显式用量；不读取 reasoning 内容 |
+| 同上，compat 合成夹具及 schema | thread/tokenUsage/updated | `/params/threadId`、`turnId`、`tokenUsage/total/{inputTokens,outputTokens,totalTokens}`、`tokenUsage/last/totalTokens`、`modelContextWindow` | 显式记账用量（`total/*`）与当前上下文已用量（`context_used = last/totalTokens`，`context_limit = modelContextWindow`）；不读取 reasoning 内容 |
 | 同上 | item/started、item/completed，item.type=contextCompaction | `/params/item/id`、`/params/threadId`、`turnId` | 显式压缩活动 |
 | Codex App Server 0.166.0，原生 ItemStarted/ItemCompleted schema | collabAgentToolCall、mcpToolCall、dynamicToolCall | `/params/item/id`、`type`、`tool`；`arguments` 仅 command/file_path/path；MCP `result/content/*/text` 仅 type=text；dynamic `contentItems/*/text` 仅 type=inputText | 工具开始/结束；collab 只记录 handoff 边界，不公开 prompt、agentsStates 或内部输出 |
 | 同上，ErrorNotification schema | error | `/params/error/message` 经去敏 | 明确错误诊断；不公开 additionalDetails |
 | Codex exec 0.166.0 | item.started、item.completed | `/item/id`、`type`；agent_message 的 `text`；command_execution 的 `command/aggregated_output/exit_code/status` | 消息、工具开始和结束；无 steer 或在线 context 能力 |
-| 同上 | turn.completed | `/usage/input_tokens`、`output_tokens` | 结束时用量；context limit 未提供时 null |
+| 同上 | turn.completed | `/usage/input_tokens`、`output_tokens` | 结束时累计记账用量；`context_used` 与 `context_limit` 均为 `null`（累计值不作上下文占用） |
 | Codex exec 0.166.0，exec-turn-failed 录制 | error、turn.failed | `/message` 或 `/error/message`，经去敏 | 公开错误诊断 |
 | Pi RPC 1.5.0、1.6.0 | message_update | `/assistantMessageEvent/type`、`contentIndex`、`delta`，仅 text_delta | 文本增量；thinking delta 不公开；消息编号来自接收顺序，不伪造原生 ID |
-| 同上 | message_start、message_end | `/message/role`、`responseId`；`/message/content/*/text` 仅 type=text；`/message/usage/input`、`output`、`totalTokens`、`cost/total`、`/message/model` | 助手消息及提供的最终用量；system/user 内部提示词不公开 |
+| 同上 | message_start、message_end | `/message/role`、`responseId`、`stopReason`；`/message/content/*/text` 仅 type=text；`/message/usage/input`、`output`、`totalTokens`、`cost/total`、`/message/model` | 助手消息及最终用量；`stopReason` 为 `aborted`/`error` 时 `context_used = null`（不沿用、不报 0），否则 `usage/totalTokens > 0` 为 `context_used`、其余 `null`；`context_limit = null`（`missing_limit`）；system/user 内部提示词不公开 |
 | 同上，compat 合成夹具 | tool_execution_start、tool_execution_end | `/toolCallId`、`toolName`、`args` 白名单；`/result/content/*/text` 仅 type=text、`/isError` | 工具开始与结束，公开结果 |
 | Pi RPC 1.5.0、1.6.0，rpc-invalid-model / rpc-abort 录制 | response(success=false)、message_end | `/error`、`/message/errorMessage`，仅字符串，经去敏 | 公开错误或中断原因 |
 | 同上，compat 合成夹具 | compaction_start、compaction_end | `/type` | 活动；沿既有 agent_settled 结束判定 |
@@ -808,3 +808,14 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
 `first_offset` 和丢失正文的字节数按去敏后的公开字节计。缺口的 `withheld_bytes` 按解码字节计，终止缺口只计扣除已发送正文所代表的原字节和已开始发送的扣留行之后的剩余量。发送中断的正文由队列票据计入未记录损失，其序号不复用，可能留下序号空缺。中断的缺口由票据作为结束事实保留。未发送过任何正文时补一个不完整的空结束部件，已关闭的通道除外。进程在完成帧后立即退出时，排空宽限期仍可能令长任务中止。
 
 五个合成 stdout 用例覆盖带去敏与超长行的获准输出、两个缩减成员、重复键、驱动拒绝和副本变化。它们使用真实帧读取器、同一规范化器和重读任务，驱动应答由 fixture 注入。预期包括握手诊断与刷新汇总，逐部件比较；现有逐帧用例仍用非合并模式。该组验证离线映射，真实驱动与持久化路径另测。
+
+## 上下文占用字段（`context_used`）与记账分离（T11S2D5-R-105，DC-CTXUSE）
+
+`PublicUsage` 独立携带 `context_used: Option<u64>`（`#[serde(default)]`，未知时显式序列化为 `null`），与累计记账字段 `input_tokens`、`output_tokens`、`total_tokens`、`cost_usd` 分离。`activity_view` 严格仅从 `usage.context_used` 与 `usage.context_limit` 计算上下文占比（不截断、不回退 `input_tokens`）；旧事件缺 `context_used` 键或为 `null` 时一律投影 `context = null`、原因 `missing_used`。
+
+各生产者规则如下：
+
+- **Codex App Server（`codex-app-server-v1`、`codex-app-server-v2`，`mapping_revision = 3`）**：`context_used = params.tokenUsage.last.totalTokens`，`context_limit = params.tokenUsage.modelContextWindow`；记账字段保持读取 `params.tokenUsage.total`。
+- **Codex Exec（`codex-exec-v1`，`mapping_revision = 2` 不变）**：`turn.completed.usage` 为累计记账值，`context_used = null`、`context_limit = null`。
+- **Claude stream-json（`claude-stream-json-v1`，`mapping_revision = 3`）**：仅追踪同会话主循环（`parent_tool_use_id == null`）`assistant` 帧的 `message.usage.input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，按 `message.id` 去重，忽略子代理帧，遇到 `system/compact_boundary` 清空；仍在 `result` 帧统一发布 `usage`（`result.session_id` 与样本 `assistant.session_id` 不同时弃用样本）；`result.modelUsage` 仅在单模型且其键或 `canonicalModel` 与样本 `assistant.message.model` 一致（或样本无模型字段）时提供 `context_limit`，多模型或模型不符时 `context_limit = null`。
+- **Pi RPC（`pi-rpc-v1`，`mapping_revision = 3`）**：`message_end`（`role == "assistant"`）当 `stopReason` 为 `"aborted"` 或 `"error"` 时该事件 `context_used = null`（不沿用、不报 0）；否则严格取 `usage.totalTokens`（仅当 `> 0`，缺失或为 0 则 `null`）；`context_limit` 保持 `null`（`missing_limit`）。

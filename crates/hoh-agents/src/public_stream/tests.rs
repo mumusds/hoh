@@ -2267,7 +2267,7 @@ fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names
             Mode::Claude,
             json!({"type":"assistant","uuid":"u","authorization":secret,"env":{"TOKEN":secret},"x_api_key":secret,
                 "message":{"id":"m","x_future":secret,"content":[{"type":"text","text":"visible"}]}}),
-            "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 2；原因：",
+            "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：",
             [
                 "assistant/\"authorization\": key outside the reviewed set",
                 "assistant/\"env\": key outside the reviewed set",
@@ -2334,7 +2334,7 @@ fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names
     assert_eq!(diagnostics.len(), 1, "{parts:?}");
     assert_eq!(
         diagnostics[0].text,
-        "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 2；原因：\nassistant/\"authorization\": key outside the reviewed set"
+        "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：\nassistant/\"authorization\": key outside the reviewed set"
     );
     assert!(!diagnostics[0].redacted);
 }
@@ -3429,5 +3429,301 @@ fn ctxuse_pi_cached_step_total_tokens_and_aborted_zero_is_none() {
     assert_eq!(
         aborted_row.context_unknown_reason.as_deref(),
         Some("missing_used")
+    );
+}
+
+/// T11S2D5-R-105 / C4 historical replay: recorded streams of every family replay to the new
+/// hand-derived `context_used` values while keeping accounting fields unchanged.
+#[test]
+fn ctxuse_historical_replay_of_recorded_streams_maps_context_used_per_family() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let replay = |mode: Mode, version: &str, rel: &str| -> Vec<PublicUsage> {
+        let mut n = admitted(mode, version);
+        let text = std::fs::read_to_string(format!("{root}/{rel}")).expect(rel);
+        let mut out = Vec::new();
+        for (i, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let frame: Value = serde_json::from_str(line).expect("json frame");
+            for p in n.feed(&frame, i as u64 + 1) {
+                if p.activity.as_deref() == Some("usage")
+                    && let Some(u) = p.usage
+                {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    };
+
+    // Claude 2.1.346 read-file-success: latest main-loop assistant = 2 + 135 + 25016 = 25153, limit = 1_000_000 (2%).
+    let claude = replay(
+        Mode::Claude,
+        "2.1.346",
+        "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
+    );
+    assert_eq!(claude.len(), 1);
+    assert_eq!(claude[0].input_tokens, Some(4));
+    assert_eq!(claude[0].context_used, Some(25_153));
+    assert_eq!(claude[0].context_limit, Some(1_000_000));
+
+    // Codex App Server 0.177.3: two updates: last.totalTokens = 14867, 14974 (while total.inputTokens = 14817, 29764).
+    let codex = replay(
+        Mode::CodexAppServer,
+        "0.177.3",
+        "tests/fixtures/protocol/codex/0.177.3/app-server-read-file-success/stdout.jsonl",
+    );
+    assert_eq!(codex.len(), 2);
+    assert_eq!(
+        (
+            codex[0].input_tokens,
+            codex[0].context_used,
+            codex[0].context_limit
+        ),
+        (Some(14_817), Some(14_867), Some(258_400))
+    );
+    assert_eq!(
+        (
+            codex[1].input_tokens,
+            codex[1].context_used,
+            codex[1].context_limit
+        ),
+        (Some(29_764), Some(14_974), Some(258_400))
+    );
+
+    // Pi 1.10.0: two assistant ends: totalTokens = 1529, 1693 (while uncached input = 1209, 1435), limit = None.
+    let pi = replay(
+        Mode::Pi,
+        "1.10.0",
+        "tests/fixtures/protocol/pi/1.10.0/rpc-read-file-success/stdout.jsonl",
+    );
+    assert_eq!(pi.len(), 2);
+    assert_eq!(
+        (pi[0].input_tokens, pi[0].context_used, pi[0].context_limit),
+        (Some(1_209), Some(1_529), None)
+    );
+    assert_eq!(
+        (pi[1].input_tokens, pi[1].context_used, pi[1].context_limit),
+        (Some(1_435), Some(1_693), None)
+    );
+
+    // Codex Exec 0.166.0: cumulative accounting only -> context_used None, context_limit None.
+    let exec = replay(
+        Mode::CodexExec,
+        "0.166.0",
+        "tests/fixtures/protocol/codex/0.166.0/exec/stdout.jsonl",
+    );
+    assert_eq!(exec.len(), 1);
+    assert_eq!(
+        (
+            exec[0].input_tokens,
+            exec[0].context_used,
+            exec[0].context_limit
+        ),
+        (Some(14_634), None, None)
+    );
+}
+
+/// T11S2D5-R-105 / C1, C3, Amendment 2 STOP-05 edge cases:
+/// - legacy PublicUsage JSON without `context_used` deserializes cleanly to `None`;
+/// - Claude session mismatch discards the sample;
+/// - Claude model mismatch nulls `context_limit`;
+/// - Pi `stopReason: "error"` and `totalTokens: 0` produce `context_used: None`.
+#[test]
+fn ctxuse_edge_cases_legacy_serde_claude_session_model_and_pi_error_zero() {
+    let legacy: PublicUsage = serde_json::from_value(json!({
+        "input_tokens": 397_490,
+        "output_tokens": 5_598,
+        "total_tokens": 403_088,
+        "cost_usd": null,
+        "context_limit": 258_400
+    }))
+    .expect("legacy PublicUsage must deserialize");
+    assert_eq!(legacy.input_tokens, Some(397_490));
+    assert_eq!(legacy.context_used, None);
+    assert_eq!(legacy.context_limit, Some(258_400));
+
+    // Claude session_id mismatch: assistant from sess-other must not feed result of sess-main.
+    let mut ns = admitted(Mode::Claude, "2.1.346");
+    ns.feed(
+        &json!({
+            "type": "assistant",
+            "uuid": "u-sid-a",
+            "session_id": "sess-other",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_sid_a",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "x"}],
+                "usage": {"input_tokens": 100, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 300}
+            }
+        }),
+        1,
+    );
+    let ps = ns.feed(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "uuid": "u-sid-r",
+            "session_id": "sess-main",
+            "is_error": false,
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+            "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5", "contextWindow": 1_000_000}}
+        }),
+        2,
+    );
+    let us = ps.iter().find_map(|p| p.usage.as_ref()).expect("usage");
+    assert_eq!(us.context_used, None, "session mismatch discards sample");
+
+    // Claude model mismatch: sample from claude-sonnet-4 vs single-model modelUsage claude-opus-5-5 -> limit None.
+    let mut nm = admitted(Mode::Claude, "2.1.346");
+    nm.feed(
+        &json!({
+            "type": "assistant",
+            "uuid": "u-mod-a",
+            "session_id": "sess-m",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_mod_a",
+                "model": "claude-sonnet-4",
+                "content": [{"type": "text", "text": "x"}],
+                "usage": {"input_tokens": 50, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 100}
+            }
+        }),
+        1,
+    );
+    let pm = nm.feed(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "uuid": "u-mod-r",
+            "session_id": "sess-m",
+            "is_error": false,
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+            "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5", "contextWindow": 1_000_000}}
+        }),
+        2,
+    );
+    let um = pm.iter().find_map(|p| p.usage.as_ref()).expect("usage");
+    assert_eq!(um.context_used, Some(200));
+    assert_eq!(
+        um.context_limit, None,
+        "model mismatch must null context_limit"
+    );
+
+    // Pi stopReason="error" even with positive totalTokens -> context_used None; stopReason="stop" with totalTokens=0 -> None.
+    let mut np = admitted(Mode::Pi, "1.10.0");
+    let pe = np.feed(
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "responseId": "resp-err",
+                "content": [],
+                "model": "glm-5.4",
+                "stopReason": "error",
+                "usage": {"input": 10, "output": 5, "totalTokens": 15, "cost": {"total": 0.0}}
+            }
+        }),
+        1,
+    );
+    assert_eq!(
+        pe.iter()
+            .find_map(|p| p.usage.as_ref())
+            .unwrap()
+            .context_used,
+        None,
+        "Pi stopReason=error must emit context_used None"
+    );
+    let pz = np.feed(
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "responseId": "resp-zero",
+                "content": [],
+                "model": "glm-5.4",
+                "stopReason": "stop",
+                "usage": {"input": 0, "output": 0, "totalTokens": 0, "cost": {"total": 0.0}}
+            }
+        }),
+        2,
+    );
+    assert_eq!(
+        pz.iter()
+            .find_map(|p| p.usage.as_ref())
+            .unwrap()
+            .context_used,
+        None,
+        "Pi totalTokens=0 must emit context_used None"
+    );
+}
+
+/// T11S2D5-R-105 / C3: a sub-agent assistant frame arriving *after* the last main-loop step
+/// (right before `result`) must never overwrite the main-loop `context_used` sample.
+#[test]
+fn ctxuse_claude_trailing_subagent_frame_does_not_overwrite_context_used() {
+    let mut n = admitted(Mode::Claude, "2.1.346");
+    let frames = [
+        json!({
+            "type": "assistant",
+            "uuid": "u-main-last",
+            "session_id": "sess-subtail",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_main_last",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "main"}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 1_337,
+                    "cache_read_input_tokens": 39_267,
+                    "output_tokens": 10
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "u-sub-tail",
+            "session_id": "sess-subtail",
+            "parent_tool_use_id": "toolu_sub_tail",
+            "message": {
+                "id": "msg_sub_tail",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "sub"}],
+                "usage": {
+                    "input_tokens": 500,
+                    "cache_creation_input_tokens": 100_000,
+                    "cache_read_input_tokens": 200_000,
+                    "output_tokens": 50
+                }
+            }
+        }),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "uuid": "u-subtail-res",
+            "session_id": "sess-subtail",
+            "is_error": false,
+            "usage": {"input_tokens": 10, "output_tokens": 60},
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "canonicalModel": "claude-opus-5-5",
+                    "contextWindow": 1_000_000
+                }
+            }
+        }),
+    ];
+    let mut parts = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        parts.extend(n.feed(frame, i as u64 + 1));
+    }
+    let u = parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("usage part");
+    assert_eq!(
+        u.context_used,
+        Some(40_606),
+        "trailing sub-agent frame must not overwrite main-loop context_used"
     );
 }

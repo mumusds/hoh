@@ -13304,6 +13304,7 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
         &["developer"],
         json!({
             "resolved_model": "claude-s4-01403",
+            "assistant_usage": {"input_tokens": 30, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
             "result_usage": {"input_tokens": 30, "output_tokens": 5},
             "result_context_limit": 100,
             "result_cost_usd": 0.42,

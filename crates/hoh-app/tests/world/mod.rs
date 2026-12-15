@@ -780,6 +780,20 @@ def claude():
             recorded[0].pop('model', None)
         else:
             recorded[0]['model'] = b['resolved_model']
+    def patch_assistant(frame):
+        if frame.get('type') != 'assistant' or not isinstance(frame.get('message'), dict):
+            return
+        if 'resolved_model' in b:
+            if b['resolved_model'] is None:
+                frame['message'].pop('model', None)
+            else:
+                frame['message']['model'] = b['resolved_model']
+        if 'assistant_usage' in b:
+            if b['assistant_usage'] is None:
+                frame['message'].pop('usage', None)
+            else:
+                frame['message']['usage'] = b['assistant_usage']
+
     out(recorded[0])
     # `assistant_first`: the recording's frames before its result go out before the turn works, so its public
     # assistant message is published while the attempt still runs.
@@ -787,6 +801,7 @@ def claude():
     if early:
         for frame in recorded[1:]:
             if frame.get('type') != 'result':
+                patch_assistant(frame)
                 out(frame)
     run_stream_steps(b.get('stream_steps'), out, ident.get('attempt_id'))
     final, failure = turn(prompt)
@@ -799,11 +814,7 @@ def claude():
     for frame in recorded[1:]:
         if early and frame.get('type') != 'result':
             continue
-        if frame.get('type') == 'assistant' and isinstance(frame.get('message'), dict) and 'resolved_model' in b:
-            if b['resolved_model'] is None:
-                frame['message'].pop('model', None)
-            else:
-                frame['message']['model'] = b['resolved_model']
+        patch_assistant(frame)
         if frame.get('type') == 'result':
             if final is not None:
                 frame['result'] = final

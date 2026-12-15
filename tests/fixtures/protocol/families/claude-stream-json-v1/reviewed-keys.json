@@ -1,7 +1,7 @@
 {
  "schema_version": "1.0",
  "family": "claude-stream-json-v1",
- "mapping_revision": 2,
+ "mapping_revision": 3,
  "frame_key": "claude",
  "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); claude 2.1.346 read-file-success (agent snapshot C'', M4-T11 S2-b4: the assistant envelope's wire_tool_inputs, a map from a tool_use id to that call's input recorded beside message.content's tool_use input, reviewed_ignored: never projected, its contents never read); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
  "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
@@ -29,12 +29,18 @@
    "tool_use_summary"],
  "frames": {
   "assistant": {
-   "mapped": {"type": "string", "uuid": "string", "message": "object"},
-   "reviewed_ignored": ["parent_tool_use_id", "request_id", "session_id", "timestamp", "wire_tool_inputs"],
+   "mapped": {"type": "string", "uuid": "string", "parent_tool_use_id": "string|null", "session_id": "string", "message": "object"},
+   "reviewed_ignored": ["request_id", "timestamp", "wire_tool_inputs"],
    "objects": {
     "message": {
-     "mapped": {"content": "array", "id": "string", "model": "string"},
-     "reviewed_ignored": ["container", "context_management", "diagnostics", "input_transformations", "role", "stop_details", "stop_reason", "stop_sequence", "type", "usage"],
+     "mapped": {"content": "array", "id": "string", "model": "string", "usage": "object"},
+     "reviewed_ignored": ["container", "context_management", "diagnostics", "input_transformations", "role", "stop_details", "stop_reason", "stop_sequence", "type"],
+     "objects": {
+      "usage": {
+       "mapped": {"input_tokens": "integer", "cache_creation_input_tokens": "integer", "cache_read_input_tokens": "integer"},
+       "reviewed_ignored": ["cache_creation", "fallback_credit", "inference_geo", "iterations", "output_tokens", "output_tokens_details", "server_tool_use", "service_tier", "speed"]
+      }
+     },
      "arrays": {
       "content": {"discriminator": "type", "unprojected": ["thinking"], "variants": {
        "text": {"mapped": {"type": "string", "text": "string"}, "required": ["text"]},
@@ -62,8 +68,8 @@
    }
   },
   "result/*": {
-   "mapped": {"type": "string", "subtype": "string", "uuid": "string", "is_error": "boolean", "errors": "array", "usage": "object", "total_cost_usd": "number", "modelUsage": "object"},
-   "reviewed_ignored": ["api_error_status", "credential_expires_at", "duration_api_ms", "duration_ms", "fast_mode_disabled_reason", "fast_mode_state", "first_content_frame_ms", "model_usage_since_last_result", "num_turns", "permission_denials", "queued_turn_count", "result", "result_index", "safety_stops", "session_id", "stop_reason", "subagent_stats", "terminal_reason", "time_to_request_ms", "ttft_ms", "ttft_stream_ms", "written_at"],
+   "mapped": {"type": "string", "subtype": "string", "uuid": "string", "session_id": "string", "is_error": "boolean", "errors": "array", "usage": "object", "total_cost_usd": "number", "modelUsage": "object"},
+   "reviewed_ignored": ["api_error_status", "credential_expires_at", "duration_api_ms", "duration_ms", "fast_mode_disabled_reason", "fast_mode_state", "first_content_frame_ms", "model_usage_since_last_result", "num_turns", "permission_denials", "queued_turn_count", "result", "result_index", "safety_stops", "stop_reason", "subagent_stats", "terminal_reason", "time_to_request_ms", "ttft_ms", "ttft_stream_ms", "written_at"],
    "objects": {
     "usage": {
      "mapped": {"input_tokens": "integer", "output_tokens": "integer", "total_tokens": "integer"},

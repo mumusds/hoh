@@ -227,7 +227,7 @@ fn test_027_01_the_family_table_names_each_reviewed_family_and_its_required_case
             v2.normalizer_version.as_str(),
             v2.fixtures.len()
         ),
-        (2, "0.174.0", 0)
+        (3, "0.174.0", 0)
     );
 }
 
@@ -380,7 +380,7 @@ fn test_027_01_s2b4_the_claude_accept_probes_cover_wire_tool_inputs() {
     let (truth, why) = reviewed_keys_case(&without, &fixture);
     assert_eq!(truth, Truth::No, "{why}");
     assert!(why.contains("accept probe"), "{why}");
-    assert_eq!(family.mapping_revision, 2);
+    assert_eq!(family.mapping_revision, 3);
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
     let (truth, why) = reviewed_keys_case(&without, &fixture);
     assert_eq!(truth, Truth::No, "{why}");
     assert!(why.contains("accept probe"), "{why}");
-    assert_eq!(family.mapping_revision, 2);
+    assert_eq!(family.mapping_revision, 3);
 }
 
 #[test]
@@ -1918,4 +1918,65 @@ fn test_027_01_stdout_case_mutants_all_fail() {
     }
     assert_eq!(mutated, BTreeSet::from(REREAD_CASES));
     assert_frame_mutations();
+}
+
+/// T11S2D5-R-105 / C4: reviewed-keys guard covers every newly mapped context_used key and
+/// rejects wrong types or unreviewed sibling keys inside the newly mapped objects.
+#[test]
+fn test_027_01_ctxuse_reviewed_keys_cover_newly_mapped_context_fields() {
+    let codex_v2 = keys_of("codex-app-server-v2");
+    let codex_bad_last = json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "t",
+            "turnId": "r",
+            "tokenUsage": {
+                "total": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+                "last": {"totalTokens": "not-an-integer"},
+                "modelContextWindow": 258400
+            }
+        }
+    });
+    assert!(
+        !codex_v2.check(&codex_bad_last).is_empty(),
+        "codex-app-server-v2 must reject non-integer tokenUsage.last.totalTokens"
+    );
+
+    let claude = keys_of("claude-stream-json-v1");
+    let claude_bad_usage = json!({
+        "type": "assistant",
+        "uuid": "u",
+        "session_id": "s",
+        "parent_tool_use_id": null,
+        "message": {
+            "id": "m",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 2, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 20, "x_unknown": 1}
+        }
+    });
+    assert!(
+        claude
+            .check(&claude_bad_usage)
+            .iter()
+            .any(|f| matches!(f, keys::Finding::Unreviewed { key, .. } if key == "x_unknown")),
+        "claude-stream-json-v1 must reject unreviewed key in assistant.message.usage"
+    );
+
+    let pi = keys_of("pi-rpc-v1");
+    let pi_bad_stop = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "responseId": "r",
+            "content": [],
+            "model": "glm-5.4",
+            "stopReason": 123,
+            "usage": {"input": 1, "output": 1, "totalTokens": 2, "cost": {"total": 0.0}}
+        }
+    });
+    assert!(
+        !pi.check(&pi_bad_stop).is_empty(),
+        "pi-rpc-v1 must reject non-string stopReason"
+    );
 }

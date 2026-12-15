@@ -187,6 +187,7 @@ fn activity_scenario(delay_other_handoff: bool) -> R {
         &["developer"],
         json!({
             "resolved_model": "claude-s4-dev",
+            "assistant_usage": {"input_tokens": 25, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
             "result_usage": {"input_tokens": 25, "output_tokens": 5},
             "result_context_limit": 100,
             "result_cost_usd": 1.25,
@@ -259,7 +260,7 @@ fn activity_scenario(delay_other_handoff: bool) -> R {
             "report": "PASS",
             "scope": ["AC-901-01"],
             "resolved_model": "pi-s4-qa",
-            "result_usage": {"input": 10},
+            "result_usage": {"input": 10, "totalTokens": 10},
             "result_cost_usd": null,
             "hold_gate": "qa-finish.gate",
             "stream_steps": [
@@ -292,6 +293,7 @@ fn activity_scenario(delay_other_handoff: bool) -> R {
             "resolved_model": "claude-s4-rev",
             "hold_gate": "reviewer-finish.gate",
             "stream_steps": [{"done": "reviewer-at-gate"}],
+            "assistant_usage": null,
             "result_usage": {"output_tokens": 5},
             "result_context_limit": 100,
             "result_cost_usd": null
