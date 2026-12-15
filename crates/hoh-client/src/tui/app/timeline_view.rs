@@ -13,6 +13,8 @@ pub(super) struct State {
     pending: bool,
     reading: Option<TimelineQuery>,
     choose: bool,
+    /// The next layout keeps the selected block's first row inside the list window.
+    pin_window: bool,
     error: Option<String>,
     iterations: Vec<String>,
     attempts: Vec<String>,
@@ -104,6 +106,19 @@ impl App {
         &self.timeline.blocks
     }
 
+    /// Layout scrolls so the selected block's first row stays inside the list window.
+    pub(super) fn timeline_pins_window(&self) -> bool {
+        self.timeline.pin_window && self.timeline.blocks.fullscreen_block().is_none()
+    }
+
+    /// The selected Timeline block, when the list has one.
+    pub(super) fn timeline_selected_id(&self) -> Option<&str> {
+        self.timeline
+            .blocks
+            .anchor()
+            .map(|anchor| anchor.block_id.as_str())
+    }
+
     /// Router gate (DC-T06S5-RO I1, I3), at the input entry: while the Timeline is the view its Body owns every input
     /// no Timeline overlay above it takes. An empty stack or a layer of the editor on top (one a stack-clearing or an
     /// asynchronous path left there) gets the Body put back on top, so the input reaches the Timeline, never the
@@ -192,8 +207,41 @@ impl App {
         self.timeline
             .blocks
             .apply(BlockAction::Select(id.to_owned()));
+        self.timeline.pin_window = true;
         if double {
             self.open_detail();
+        }
+    }
+
+    /// After a list page, the `>` row is one of the events the new window shows.
+    /// Leave an already visible selection alone so its grapheme offset survives.
+    fn keep_timeline_selection_visible(&mut self) {
+        let (width, height) = {
+            let frame = self.frame_body.borrow();
+            (
+                usize::from(frame.main.width),
+                usize::from(frame.main.height),
+            )
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let laid = self.pane_lines(true, width, height);
+        let room = laid.reveal.room;
+        let selected = self
+            .timeline
+            .blocks
+            .anchor()
+            .map(|anchor| anchor.block_id.clone());
+        let mut last = None;
+        for owner in laid.owners.iter().take(room).flatten() {
+            if selected.as_ref().is_some_and(|id| id == owner) {
+                return;
+            }
+            last = Some(owner.clone());
+        }
+        if let Some(id) = last {
+            self.timeline.blocks.apply(BlockAction::Select(id));
         }
     }
 
@@ -282,6 +330,18 @@ impl App {
     }
 
     fn scroll_timeline(&mut self, older: bool) {
+        // A pinned window can sit at the top while `body_scroll` is still the tail's 0.
+        // Page from the window the last frame painted, then put the selection in the new window.
+        // Detail paging keeps the stored offset and does not move the list selection.
+        if self.timeline.blocks.fullscreen_block().is_none() {
+            let frame = self.frame_body.borrow();
+            let from_end = frame.reveal.from_end;
+            let doc = frame.doc_len;
+            drop(frame);
+            self.body_scroll = from_end;
+            self.scroll_doc = doc;
+            self.timeline.pin_window = false;
+        }
         let at_edge = if older {
             self.body_scroll >= self.frame_body.borrow().scroll_max
         } else {
@@ -289,6 +349,9 @@ impl App {
         };
         self.scroll_body(older);
         if !at_edge {
+            if self.timeline.blocks.fullscreen_block().is_none() {
+                self.keep_timeline_selection_visible();
+            }
             return;
         }
         if let Some((id, run)) = self.detail_identity() {
@@ -407,12 +470,25 @@ impl App {
                 body: BlockBody::Loaded(block.summary.clone()),
             });
         }
-        if (self.timeline.choose || self.timeline.blocks.anchor().is_none())
-            && let Some(first) = fold.blocks().next()
-        {
-            self.timeline
-                .blocks
-                .apply(BlockAction::Select(first.block_id.clone()));
+        // A load selects the newest loaded event (the follow view's last row). A reload
+        // that still contains an explicit selection keeps it and the next layout scrolls to it.
+        if self.timeline.choose || self.timeline.blocks.anchor().is_none() {
+            if let Some(newest) = fold.blocks().last() {
+                self.timeline
+                    .blocks
+                    .apply(BlockAction::Select(newest.block_id.clone()));
+            }
+            self.timeline.pin_window = false;
+            if query.seek.is_none() {
+                self.body_scroll = 0;
+                self.scroll_doc = 0;
+            }
+        } else {
+            // Kept only when this reload has no seek and the selected id is still loaded.
+            self.timeline.pin_window = query.seek.is_none()
+                && self.timeline.blocks.anchor().is_some_and(|anchor| {
+                    fold.blocks().any(|block| block.block_id == anchor.block_id)
+                });
         }
         self.timeline.choose = false;
         if let Some(edge) = &query.seek {
@@ -505,6 +581,7 @@ impl App {
                 };
                 if let Some(id) = selected {
                     self.timeline.blocks.apply(BlockAction::Select(id));
+                    self.timeline.pin_window = true;
                 }
             }
             KeyCode::Char('h' | 'l') => {

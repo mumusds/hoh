@@ -400,6 +400,18 @@ impl Index {
     pub(super) fn len(&self) -> usize {
         self.slots.last().map_or(0, |s| s.end)
     }
+
+    /// The first visual row of `id`, when this index owns that block.
+    pub(super) fn owner_first_row(&self, id: &str) -> Option<usize> {
+        let mut at = 0usize;
+        for slot in self.slots.iter() {
+            if slot.owner.as_deref() == Some(id) {
+                return Some(at);
+            }
+            at = slot.end;
+        }
+        None
+    }
     pub(super) fn tail(&self) -> impl Iterator<Item = usize> + '_ {
         self.slots
             .iter()

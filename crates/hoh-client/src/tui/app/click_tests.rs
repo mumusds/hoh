@@ -122,7 +122,8 @@ fn block_id(k: usize) -> String {
 
 /// An attached Run with the Workspace draft `hi` (armed, or disarmed by an Esc) and one history entry, then the
 /// Timeline entered from the palette with one read of `words.len()` Project blocks: block K (from 1) has id `id-K`,
-/// seq K, kind `kindKx` and `words[K-1]` summary words `bKtJJ`. The first block is selected.
+/// seq K, kind `kindKx` and `words[K-1]` summary words `bKtJJ`. The newest block is selected
+/// (id-N for N blocks).
 fn timeline(dir: &std::path::Path, armed: bool, words: &[usize]) -> App {
     let mut history = History::load(dir);
     history.append("earlier entry").expect("history entry");
@@ -164,7 +165,8 @@ fn timeline(dir: &std::path::Path, armed: bool, words: &[usize]) -> App {
     app.apply_timeline_read(&query, Ok(fold));
     assert!(app.take_requests().is_empty(), "the setup posts nothing");
     assert_eq!(app.stack, vec![Layer::Body], "the Timeline's own stack");
-    assert_eq!(anchor(&app).as_deref(), Some("id-1"));
+    let newest = block_id(words.len());
+    assert_eq!(anchor(&app).as_deref(), Some(newest.as_str()));
     app.closed_sinks.borrow_mut().clear();
     app
 }
@@ -462,7 +464,7 @@ fn s3c_click_under_a_covering_layer_goes_to_the_layer() {
             at += ms(1000);
             double(&mut app, x, y, at);
         }
-        assert_eq!(anchor(&app).as_deref(), Some("id-1"), "{layer:?}");
+        assert_eq!(anchor(&app).as_deref(), Some("id-6"), "{layer:?}");
         assert_eq!(app.stack.last(), Some(&layer), "{layer:?} stays open");
         assert_eq!(gets(&mut app), 0, "{layer:?}");
         assert!(app.take_requests().is_empty(), "{layer:?}");
@@ -524,7 +526,7 @@ fn s3c_click_under_a_covering_layer_goes_to_the_layer() {
     }
     at += ms(1000);
     single(&mut covered, 0, 0, at);
-    assert_eq!(anchor(&covered).as_deref(), Some("id-1"), "compact top bar");
+    assert_eq!(anchor(&covered).as_deref(), Some("id-6"), "compact top bar");
     assert_eq!(covered.stack.last(), Some(&Layer::Palette));
     assert_eq!(gets(&mut covered), 0, "compact top bar");
     let _ = draw(&covered, 160, 32);
@@ -567,7 +569,7 @@ fn s3c_click_under_a_covering_layer_goes_to_the_layer() {
     single(&mut covered, side[0].0, side[0].1, at);
     assert_eq!(
         anchor(&covered).as_deref(),
-        Some("id-1"),
+        Some("id-6"),
         "split side column"
     );
     assert_eq!(covered.stack.last(), Some(&Layer::Palette));
@@ -582,6 +584,9 @@ fn s3c_single_click_selects_the_row_and_keeps_its_fold() {
     let mut clicks = timeline(dir.path(), true, &[3, 3, 40, 3, 3, 3]);
     let mut keys = timeline(dir.path(), true, &[3, 3, 40, 3, 3, 3]);
     let mut at = Instant::now();
+    // A load selects the newest block. Home starts the later Down counts at block 1.
+    assert_eq!(clicks.key(key(KeyCode::Home)), None);
+    assert_eq!(keys.key(key(KeyCode::Home)), None);
     for (k, codes) in [
         (3, vec![KeyCode::Down, KeyCode::Down]),
         (6, vec![KeyCode::End]),
