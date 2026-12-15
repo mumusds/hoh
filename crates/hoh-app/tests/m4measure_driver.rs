@@ -221,11 +221,22 @@ impl Setup {
 
     /// The driver in `mode` with the plan `plan` (none: its default one) and `extra` options, this test's own child.
     fn start(&self, mode: &str, plan: Option<&Value>, extra: &[&str]) -> R<Driver> {
+        self.start_unit(mode, plan, extra, "m4t10s2b-test")
+    }
+
+    /// [`Setup::start`] with the TUI's unit named `unit`.
+    fn start_unit(
+        &self,
+        mode: &str,
+        plan: Option<&Value>,
+        extra: &[&str],
+        unit: &str,
+    ) -> R<Driver> {
         let mut c = Command::new(example()?);
         c.arg("tui")
             .args(["--dir", &self.d().to_string_lossy()])
             .args(["--project", &self.path("p").to_string_lossy()])
-            .args(["--run", mode, "--tui-unit", "m4t10s2b-test", "--slice"])
+            .args(["--run", mode, "--tui-unit", unit, "--slice"])
             .arg("m4t10s2b-test.slice")
             .args(["--hoh", &self.path("bin/tui").to_string_lossy()])
             .args(["--settle-ms", "120"]);
@@ -2547,6 +2558,64 @@ fn t10s2b_r6b_fix1_every_field_of_every_sealed_record_is_sealed() -> R {
     Ok(())
 }
 
+/// R-1503 (C7.4): every file the driver writes before its write-out is proved in memory first: its exact bytes and every
+/// string in it against the host token. Each row's token is a value the file holds: ready.json's size as it is printed,
+/// tui.json's unit (Codex's case) as it is and one JSON escapes, a hold file's time as it is printed, the plan's own
+/// bytes. A hit: no such file, no content, token-verdict.json only, a non-zero exit, no value in any message.
+#[test]
+fn t10s2b_r6b_fix1_a_token_in_a_protocol_file_writes_no_such_file() -> R {
+    let held = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
+    let rows = [
+        ("ready.json", "  \"size\": \"80x24\"", "m4t10s2b-test"),
+        ("tui.json", "m4t10s2b-test.scope", "m4t10s2b-test"),
+        ("tui.json", "m4t10s2b-\"test.scope", "m4t10s2b-\"test"),
+        ("hold-80x24-1.json", "  \"hold_ms\": 5000", "m4t10s2b-test"),
+        ("driver-plan.json", "\"hold_ms\":5000,\"k", "m4t10s2b-test"),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (file, token, unit)) in rows.into_iter().enumerate() {
+        let s = Setup::new(token)?;
+        let mut driver = s.start_unit("echo", Some(&held), &[], unit)?;
+        driver.serve()?;
+        let d = s.d();
+        // A driver that wrote the file waits for the orchestrator's next step: the write is the finding.
+        if driver.wait_file(file)? {
+            wrong.push(format!(
+                "row {i}: {file} is on disk and holds the token (a value of the file itself)"
+            ));
+            driver.signal(rustix::process::Signal::TERM)?;
+            driver.exit()?;
+            continue;
+        }
+        let code = driver.exit()?;
+        let left = content(&d);
+        let verdict = std::fs::read(d.join("token-verdict.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or(Value::Null);
+        let named = verdict["hits"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|h| h["in"] == file));
+        if code == 0 || !left.is_empty() || verdict["valid"] != false || !named {
+            wrong.push(format!(
+                "row {i}: {file}: exit {code}, content written {left:?}, the verdict {verdict}"
+            ));
+        }
+        for entry in std::fs::read_dir(&d)? {
+            let path = entry?.path();
+            let bytes = std::fs::read(&path)?;
+            if bytes.windows(token.len()).any(|w| w == token.as_bytes()) {
+                wrong.push(format!("row {i}: {} holds the token", path.display()));
+            }
+        }
+        if s.stderr().contains(token) {
+            wrong.push(format!("row {i}: the driver's stderr holds the token"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// R-1504 (C7.5): one driver artifact missing while another is there: INVALID `driver_incomplete` naming it, never a
 /// skipped driver replay; nothing published, the proxy's lines neither. Without any driver artifact the proxy's half is
 /// replayed alone.
@@ -2590,6 +2659,106 @@ fn t10s2b_r6b_fix1_a_missing_driver_artifact_is_driver_incomplete() -> R {
     }
     let (code, rep) = replay(&dir)?;
     assert_eq!((code, &rep["driver"]), (0, &Value::Null), "{rep}");
+    Ok(())
+}
+
+/// R-1505 (C7.5): the call records (with their end record) or the exit line not written after the status was decided: the
+/// process exits non-zero, and the failure is recorded in D (`<producer>-invalid.json`), so the replay refuses: no
+/// valid replay.json is left, the proxy's own (written before its call records) included, and nothing is published. The
+/// failures: a directory at the call records' name (the driver's, the proxy's); the journal made read-only between the
+/// call records and the exit line (the call records' name is a FIFO the test reads last).
+#[test]
+fn t10s2b_r6b_fix1_a_failed_seal_or_exit_line_exits_non_zero() -> R {
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let mut wrong = Vec::new();
+    for (name, half) in [
+        ("the driver's call records", "driver"),
+        ("the driver's exit line", "driver"),
+        ("the proxy's call records", "proxy"),
+    ] {
+        let s = Setup::new(TOKEN)?;
+        let d = s.d();
+        let calls = d.join(format!("{half}-calls.jsonl"));
+        let fifo = name == "the driver's exit line";
+        if fifo {
+            let made = Command::new("mkfifo").arg(&calls).status()?;
+            assert!(made.success());
+        } else {
+            std::fs::create_dir(&calls)?;
+        }
+        let mut driver = s.start("echo", Some(&plan), &[])?;
+        driver.serve()?;
+        let mut sealed = String::new();
+        if fifo {
+            let journal = d.join("driver.jsonl");
+            assert!(driver.wait_file("driver.jsonl")?, "{}", s.stderr());
+            // The write of the call records waits for this test's reader: the journal is whole by then.
+            let end = mono_ns() + 10_000 * MS;
+            while !std::fs::read_to_string(&journal)?.contains("\"proxy_exit\"") {
+                assert!(mono_ns() < end, "no whole journal within 10 s");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444))?;
+            sealed = std::fs::read_to_string(&calls)?;
+            assert!(sealed.contains("\"k\":\"end\""), "no end record");
+        }
+        let code = driver.exit()?;
+        if fifo {
+            // The records this test read, as the file they were written for: the replay's input.
+            std::fs::remove_file(&calls)?;
+            std::fs::write(&calls, &sealed)?;
+        }
+        let failed = if half == "driver" {
+            code
+        } else {
+            let live = parsed(&raw_lines(&d.join("driver.jsonl"))?)?;
+            i32::try_from(int(&live[index_of(&live, "proxy_exit")]["exit"]))?
+        };
+        let path = d.join(format!("{half}-invalid.json"));
+        let recorded = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or(Value::Null);
+        if failed == 0 || recorded["valid"] != false || recorded["status"] != json!(failed) {
+            wrong.push(format!(
+                "{name}: the {half} exits {failed}, recorded {recorded}; {}",
+                s.stderr()
+            ));
+        }
+        let report = d.join("replay.json");
+        let left = |when: &str| -> R<Option<String>> {
+            let Ok(bytes) = std::fs::read(&report) else {
+                return Ok(None);
+            };
+            let rep: Value = serde_json::from_slice(&bytes)?;
+            let part = if half == "driver" {
+                &rep["driver"]
+            } else {
+                &rep
+            };
+            let lines = part["journal"].as_array().map_or(0, Vec::len);
+            Ok((part["verdict"]["valid"] == true || lines > 0).then(|| {
+                format!(
+                    "{name}: {when}: replay.json holds the {half}'s half valid with {lines} line(s)"
+                )
+            }))
+        };
+        wrong.extend(left("after the run")?);
+        let replayed = Command::new(example()?)
+            .args(["replay", "--dir", &d.to_string_lossy()])
+            .stdin(Stdio::null())
+            .output()?;
+        if replayed.status.success() || !report.exists() {
+            wrong.push(format!(
+                "{name}: the replay over it exits {:?}, replay.json written {}",
+                replayed.status.code(),
+                report.exists()
+            ));
+        }
+        wrong.extend(left("after the replay")?);
+        assert_no_token(&d)?;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
