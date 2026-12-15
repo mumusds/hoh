@@ -2635,4 +2635,181 @@ mod toolstream_c2a {
         );
         reader::proposes_without_scope().await;
     }
+
+    fn usage_total(usage: &Option<Value>) -> Option<f64> {
+        usage
+            .as_ref()
+            .and_then(|u| u.pointer("/total/totalTokens"))
+            .and_then(Value::as_f64)
+    }
+
+    /// `total` is the only recorded figure. The other counters are zeros so the object still has
+    /// the app-server shape; the assertion reads `total.totalTokens` only.
+    fn token_line(thread: &str, turn: &str, total: u64) -> Value {
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "tokenUsage": {
+                    "total": {"totalTokens": total, "inputTokens": 0, "cachedInputTokens": 0,
+                              "cacheWriteInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0},
+                    "last": {"totalTokens": 1, "inputTokens": 0, "cachedInputTokens": 0,
+                             "cacheWriteInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0},
+                    "modelContextWindow": 258400
+                }
+            }
+        })
+    }
+
+    fn drove_lines(resume: Option<&str>, lines: &[Value]) -> Result<Option<Value>, String> {
+        let mut turn = super::super::replay_turn();
+        turn.launch.resume = resume.map(str::to_owned);
+        let bytes = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        match drove(bytes.as_bytes(), &turn)? {
+            Drove::Ended(driven) => Ok(driven.usage),
+            Drove::Degrade(why) => Err(format!("degraded: {}", why.reason)),
+        }
+    }
+
+    fn handshake(thread: &str, turn: &str, before: Option<Value>, during: &[Value]) -> Vec<Value> {
+        let mut lines = vec![
+            json!({"id": 0, "result": {}}),
+            json!({"id": 1, "result": {"thread": {"id": thread}, "model": "gpt-6-astra"}}),
+        ];
+        if let Some(before) = before {
+            lines.push(before);
+        }
+        lines.push(json!({"id": 2, "result": {"turn": {"id": turn}}}));
+        lines.extend(during.iter().cloned());
+        lines.push(json!({
+            "method": "turn/completed",
+            "params": {"threadId": thread, "turn": {"id": turn, "status": "completed", "error": null}}
+        }));
+        lines
+    }
+
+    /// BNTK-R-101. Live pair live-20261117T101410Z try-1 (reviewer codex-resume-totals): the
+    /// thread total before this attempt's first new turn is 324744, and the attempt ends at
+    /// 713484. This attempt's own work is 713484 - 324744 = 388740. Two attempts of one task are
+    /// 324744 + 388740 = 713484. Today the second attempt stores the thread total, so the task
+    /// sums to 324744 + 713484 = 1038228 and a later task on the same thread counts 713484.
+    ///
+    /// The protocol fixture app-server-resume is the same shape with recorded frames: line 7 is
+    /// total 14642 on the previous turn, before turn/started; line 22 ends at 29314. This
+    /// attempt is 29314 - 14642 = 14672.
+    #[test]
+    fn a_resumed_codex_thread_counts_only_this_attempts_tokens() {
+        let thread = "thread-live";
+        let first = drove_lines(
+            None,
+            &handshake(
+                thread,
+                "turn-1",
+                None,
+                &[token_line(thread, "turn-1", 324744)],
+            ),
+        )
+        .expect("fresh turn");
+        let second = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-2",
+                Some(token_line(thread, "turn-1", 324744)),
+                &[token_line(thread, "turn-2", 713484)],
+            ),
+        )
+        .expect("resumed turn");
+        let first_total = usage_total(&first);
+        let second_total = usage_total(&second);
+        assert_eq!(
+            second_total,
+            Some(388_740.0),
+            "the second task on this thread counted {second_total:?}; its own work is 713484 - 324744 = 388740"
+        );
+        let summed = first_total.unwrap_or(0.0) + second_total.unwrap_or(0.0);
+        assert_eq!(
+            summed, 713_484.0,
+            "two attempts of one task counted {summed}; 324744 + 388740 = 713484, not 324744 + 713484 = 1038228"
+        );
+    }
+
+    /// The recorded app-server-resume stdout: line 7 is total 14642 on the previous turn, before
+    /// turn/started; line 22 ends at total 29314. This attempt is 29314 - 14642 = 14672.
+    #[test]
+    fn a_recorded_resumed_thread_counts_the_new_turns_delta() {
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/protocol/codex/0.166.0/app-server-resume/stdout.jsonl"
+        ));
+        let mut turn = super::super::replay_turn();
+        turn.launch.resume = Some("01a1a3ff-0661-7af2-b012-07f03f3c06dc".to_owned());
+        let usage = match drove(fixture.as_bytes(), &turn).expect("fixture judged") {
+            Drove::Ended(driven) => driven.usage,
+            Drove::Degrade(why) => panic!("fixture degraded: {}", why.reason),
+        };
+        assert_eq!(
+            usage_total(&usage),
+            Some(14_672.0),
+            "app-server-resume counted {:?}; 29314 - 14642 = 14672",
+            usage_total(&usage)
+        );
+    }
+
+    /// BNTK-R-102. No recording of the ContextWindowExceeded rewrite is in the fixtures or the
+    /// review evidence. Synthetic, from the path the review names (codex rust-v0.177.3:
+    /// protocol.rs `fill_to_context_window`, session/turn.rs `ContextWindowExceeded`,
+    /// session/mod.rs `set_total_tokens_full` then `send_token_count_event`): the thread total
+    /// climbs 300000 then 400000, then the notification rewrites it to the window 258400.
+    /// The attempt's consumption is the max, 400000, not the rewritten last value. Baseline is 0
+    /// (fresh thread). A cap must not hide the higher total.
+    #[test]
+    fn a_context_window_rewrite_keeps_the_largest_total() {
+        let thread = "thread-window";
+        let usage = drove_lines(
+            None,
+            &handshake(
+                thread,
+                "turn-w",
+                None,
+                &[
+                    token_line(thread, "turn-w", 300_000),
+                    token_line(thread, "turn-w", 400_000),
+                    token_line(thread, "turn-w", 258_400),
+                ],
+            ),
+        )
+        .expect("window turn");
+        assert_eq!(
+            usage_total(&usage),
+            Some(400_000.0),
+            "the rewritten last total counted {:?}; the largest total in the attempt is 400000",
+            usage_total(&usage)
+        );
+    }
+
+    /// T2. A resumed thread that never reports its earlier total is unknown, not the whole total
+    /// seen after the new turn starts.
+    #[test]
+    fn a_resumed_codex_thread_without_a_baseline_is_unknown() {
+        let thread = "thread-nobase";
+        let usage = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-n",
+                None,
+                &[token_line(thread, "turn-n", 713484)],
+            ),
+        )
+        .expect("resumed without a prior total");
+        assert!(
+            usage.is_none(),
+            "a resumed thread with no baseline stored the whole total {usage:?}"
+        );
+    }
 }

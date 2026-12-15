@@ -548,3 +548,215 @@ async fn s2_fix1_attempt_created_names_its_creation_session() -> R {
     assert_eq!(a2.session_id, None);
     Ok(())
 }
+
+fn settle(id: &str, usage: Value) -> AttemptMove {
+    AttemptMove {
+        attempt_id: id.to_owned(),
+        from: AttemptState::Running,
+        to: AttemptState::Settled,
+        facts: AttemptFacts {
+            ended_at: Some("2026-11-04T00:00:09Z".to_owned()),
+            usage: Some(usage),
+            ..AttemptFacts::default()
+        },
+    }
+}
+
+async fn running(store: &Store, id: &str, task: &str) -> R {
+    store
+        .create_attempt(NewAttempt {
+            attempt_id: id.to_owned(),
+            task_id: task.to_owned(),
+            session_id: Some("S1".to_owned()),
+            role_epoch: 1,
+            host_epoch: 1,
+            config_revision: 0,
+            agent: Some("claude".to_owned()),
+        })
+        .await?;
+    store
+        .move_attempt(AttemptMove {
+            attempt_id: id.to_owned(),
+            from: AttemptState::Prepared,
+            to: AttemptState::Starting,
+            facts: AttemptFacts {
+                started_at: Some("2026-11-04T00:00:01Z".to_owned()),
+                ..AttemptFacts::default()
+            },
+        })
+        .await?;
+    store
+        .move_attempt(AttemptMove {
+            attempt_id: id.to_owned(),
+            from: AttemptState::Starting,
+            to: AttemptState::Running,
+            facts: AttemptFacts {
+                pid: Some(7),
+                ..AttemptFacts::default()
+            },
+        })
+        .await?;
+    Ok(())
+}
+
+fn claude_tokens(usage: &Value) -> f64 {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|key| usage.get(*key).and_then(Value::as_f64).unwrap_or(0.0))
+    .sum()
+}
+
+/// T3 / T5 / BNTK-R-100 resume and R-105. Run 5 masked frames, session a262a7.
+/// A1 modelUsage is 2+20+12001+10023 = 22046, total_cost_usd 0.0829922 (a fresh attempt, so that
+/// is its consumption). A2 modelUsage is 6+40+34025+10070 = 44141 and total_cost_usd 0.088189,
+/// both including A1. This attempt is 44141-22046 = 22095 tokens and
+/// 0.088189-0.0829922 = 0.0051968 usd. A2 is a different task on the same native session: the
+/// baseline is not this task's own rows.
+#[tokio::test]
+async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    Connection::open(&path)?.execute(
+        "INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES ('T2', 'R', 's1', 'LEASED', 'developer', 2)",
+        [],
+    )?;
+    store.upsert_session(session(Some("a262a7"))).await?;
+    running(&store, "A1", "T1").await?;
+    store
+        .move_attempt(settle(
+            "A1",
+            json!({
+                "input_tokens": 22046,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "reported_cost_usd": 0.0829922
+            }),
+        ))
+        .await?;
+    running(&store, "A2", "T2").await?;
+    store
+        .move_attempt(settle(
+            "A2",
+            json!({
+                "hoh_attempt_account": {
+                    "kind": "claude",
+                    "cumulative_tokens": 44141,
+                    "cumulative_cost_usd": 0.088189,
+                    "native_session": "a262a7"
+                }
+            }),
+        ))
+        .await?;
+    let row = store.reader()?.attempt("A2")?.ok_or("no attempt")?;
+    let usage = row
+        .usage
+        .ok_or("resumed session cumulative was stored whole or dropped")?;
+    assert!(
+        usage.get("hoh_attempt_account").is_none(),
+        "the session cumulative marker was persisted: {usage}"
+    );
+    assert_eq!(
+        claude_tokens(&usage),
+        22095.0,
+        "44141 - 22046 = 22095; stored {usage}"
+    );
+    let cost = usage["reported_cost_usd"].as_f64().unwrap_or(-1.0);
+    let expected_cost = 0.088189 - 0.0829922;
+    assert!(
+        (cost - expected_cost).abs() < 1e-12,
+        "0.088189 - 0.0829922 = 0.0051968; stored {cost}"
+    );
+    Ok(())
+}
+
+/// T2. A resumed Codex exec thread reports no earlier total inside the process. The previous
+/// attempt on the same native thread persisted 324744 (the live pair's first total). This
+/// attempt's thread total is 713484, so its own work is 713484 - 324744 = 388740. The previous
+/// attempt is another task. No previous row: unknown, not the whole total.
+#[tokio::test]
+async fn a_resumed_exec_thread_stores_only_its_own_delta() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    Connection::open(&path)?.execute(
+        "INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES ('T2', 'R', 's1', 'LEASED', 'developer', 2)",
+        [],
+    )?;
+    store.upsert_session(session(Some("thread-live"))).await?;
+    running(&store, "A1", "T1").await?;
+    store
+        .move_attempt(settle("A1", json!({"total": {"totalTokens": 324744}})))
+        .await?;
+    running(&store, "A2", "T2").await?;
+    store
+        .move_attempt(settle(
+            "A2",
+            json!({
+                "hoh_attempt_account": {
+                    "kind": "codex-exec",
+                    "cumulative_tokens": 713484,
+                    "native_session": "thread-live"
+                }
+            }),
+        ))
+        .await?;
+    let row = store.reader()?.attempt("A2")?.ok_or("no attempt")?;
+    let usage = row
+        .usage
+        .ok_or("resumed thread total was stored whole or dropped")?;
+    let tokens = if let Some(total) = usage.pointer("/total/totalTokens").and_then(Value::as_f64) {
+        total
+    } else {
+        usage
+            .get("input_tokens")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            + usage
+                .get("output_tokens")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+    };
+    assert_eq!(
+        tokens, 388_740.0,
+        "713484 - 324744 = 388740; stored {usage}"
+    );
+    Ok(())
+}
+
+/// T2 / T3. A resumed account whose earlier total is not in the store is unknown. The marker
+/// must not be persisted, and the whole cumulative must not be counted.
+#[tokio::test]
+async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    store.upsert_session(session(Some("a262a7"))).await?;
+    running(&store, "A1", "T1").await?;
+    store
+        .move_attempt(settle(
+            "A1",
+            json!({
+                "hoh_attempt_account": {
+                    "kind": "claude",
+                    "cumulative_tokens": 44141,
+                    "cumulative_cost_usd": 0.088189,
+                    "native_session": "a262a7"
+                }
+            }),
+        ))
+        .await?;
+    let row = store.reader()?.attempt("A1")?.ok_or("no attempt")?;
+    assert!(
+        row.usage.is_none(),
+        "no baseline, but stored {:?}",
+        row.usage
+    );
+    Ok(())
+}
