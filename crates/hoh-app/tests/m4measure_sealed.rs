@@ -33,6 +33,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod m4measure_sweep;
+use m4measure_sweep::{
+    Capture, Equivalent, Half, KNOWN_MAX, bounds, edits, leaves, line_kinds, named, path_name,
+    path_of, published, rows, schema, set, shapes, sweep, write_out_bound,
+};
+
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MS: i64 = 1_000_000;
@@ -158,6 +164,11 @@ struct Proxy {
 
 impl Proxy {
     fn start(host: &Host) -> R<Proxy> {
+        Proxy::start_with(host, &[])
+    }
+
+    /// The proxy with `extra` options.
+    fn start_with(host: &Host, extra: &[&str]) -> R<Proxy> {
         let ready = host.project().join("proxy-ready.json");
         let mut child = Command::new(example()?)
             .arg("proxy")
@@ -170,6 +181,7 @@ impl Proxy {
             ])
             .args(["--ready", &ready.to_string_lossy()])
             .args(["--parent", &std::process::id().to_string()])
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(host.project().join("proxy.stderr"))?)
@@ -303,22 +315,6 @@ fn end_record(dir: &Path) -> R<Value> {
         "the last call record is not the end record"
     );
     Ok(end)
-}
-
-/// C7.5: what an INVALID replay's output holds beyond its verdict, reasons and diagnostics (empty: nothing).
-fn published(rep: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    match rep["journal"].as_array().map_or(0, Vec::len) {
-        0 => {}
-        n => out.push(format!("{n} journal line(s)")),
-    }
-    if !rep["capture"]["exit"].is_null() {
-        out.push("the exit line in the capture's account".to_owned());
-    }
-    if !rep["metamorphic"]["connections"].is_null() {
-        out.push("the metamorphic connections".to_owned());
-    }
-    out
 }
 
 fn head(method: &str, path: &str, extra: &str, body: &[u8]) -> Vec<u8> {
@@ -691,96 +687,6 @@ fn t10s2b_r6_fix2_c5_the_real_exit_code_is_the_sealed_status() -> R {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-enum Step {
-    Key(String),
-    At(usize),
-}
-
-/// Every leaf of `v` (a scalar, or an empty array or object) with its path.
-fn leaves(v: &Value, path: &mut Vec<Step>, out: &mut Vec<(Vec<Step>, Value)>) {
-    match v {
-        Value::Object(m) if !m.is_empty() => {
-            for (k, x) in m {
-                path.push(Step::Key(k.clone()));
-                leaves(x, path, out);
-                path.pop();
-            }
-        }
-        Value::Array(a) if !a.is_empty() => {
-            for (i, x) in a.iter().enumerate() {
-                path.push(Step::At(i));
-                leaves(x, path, out);
-                path.pop();
-            }
-        }
-        _ => out.push((path.clone(), v.clone())),
-    }
-}
-
-fn path_name(path: &[Step]) -> String {
-    path.iter()
-        .map(|s| match s {
-            Step::Key(k) => k.clone(),
-            Step::At(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn set(v: &mut Value, path: &[Step], to: Value) {
-    let mut at = v;
-    for s in path {
-        at = match s {
-            Step::Key(k) => &mut at[k.as_str()],
-            Step::At(i) => &mut at[*i],
-        };
-    }
-    *at = to;
-}
-
-/// A one-byte edit of `s`: its last byte to another ASCII byte (an empty string gets one byte).
-fn one_byte(s: &str) -> String {
-    let mut b = s.as_bytes().to_vec();
-    match b.last().copied() {
-        None => "x".to_owned(),
-        Some(c) if c.is_ascii() => {
-            let last = b.len() - 1;
-            b[last] = match c {
-                b'z' => b'a',
-                b'Z' => b'A',
-                b'9' => b'0',
-                c if c.is_ascii_alphanumeric() => c + 1,
-                _ => b'x',
-            };
-            String::from_utf8(b).unwrap()
-        }
-        Some(_) => {
-            let mut t = s.to_owned();
-            t.pop();
-            t.push('x');
-            t
-        }
-    }
-}
-
-/// C5.5's edits of one leaf: (label, the new value).
-fn edits(v: &Value) -> Vec<(&'static str, Value)> {
-    match v {
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => vec![("+1", json!(i + 1)), ("-1", json!(i - 1))],
-            (None, Some(u), _) => vec![("+1", json!(u.wrapping_add(1))), ("-1", json!(u - 1))],
-            (_, _, Some(f)) => vec![("+1", json!(f + 1.0)), ("-1", json!(f - 1.0))],
-            _ => unreachable!("a JSON number"),
-        },
-        Value::Bool(b) => vec![("flipped", json!(!b))],
-        Value::String(s) => vec![("one byte", json!(one_byte(s)))],
-        Value::Null => vec![("null to 0", json!(0))],
-        Value::Array(_) => vec![("[] to [0]", json!([0]))],
-        Value::Object(_) => vec![("{} to {x: 0}", json!({"x": 0}))],
-    }
-}
-
 /// C5.5 (the class, not the instance): on a real capture (the scenario: every relay line kind; begin, accept, stop,
 /// swap_back and exit), for EVERY line of proxy.jsonl and EVERY JSON field in it, the journal with that one edit (only
 /// proxy.jsonl; the call records and both capture files byte-identical) is refused (not valid, exit non-zero) and
@@ -885,32 +791,8 @@ fn t10s2b_r6_fix2_c5_every_field_of_every_journal_line_is_sealed() -> R {
     Ok(())
 }
 
-/// The leaves where two JSON values differ (a leaf of one that the other lacks too).
-fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
-    let map = |v: &Value| {
-        let mut found = Vec::new();
-        leaves(v, &mut Vec::new(), &mut found);
-        found
-            .into_iter()
-            .map(|(p, v)| (path_name(&p), v))
-            .collect::<std::collections::BTreeMap<String, Value>>()
-    };
-    let (a, b) = (map(a), map(b));
-    a.keys()
-        .chain(b.keys())
-        .filter(|k| a.get(*k) != b.get(*k))
-        .cloned()
-        .collect()
-}
-
-/// Amendment 5 C7.2, C7.6: the sealed records' fields whose edit the replay does not refuse: (record kind, field, the
-/// published fields that change with it, each with its reason); every other field of replay.json is equal under each of
-/// two metamorphic seeds.
-type Equivalent = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
+/// C7.2, C9.4: the end record's fields whose edit the replay does not refuse, each with the published fields that change
+/// with it and why. `token.header_values` is re-derived (R-1601) and no field is refused by the consumer alone (R-1600).
 const EQUIVALENT: &[Equivalent] = &[
     (
         "end",
@@ -925,116 +807,249 @@ const EQUIVALENT: &[Equivalent] = &[
         "token.known",
         &[(
             "capture.token.known",
-            "how many distinct values were masked: the values are gone, so nothing sealed can recount them",
-        )],
-    ),
-    (
-        "end",
-        "token.header_values",
-        &[(
-            "capture.token.header_values",
-            "how many header values were masked, in no line: replay.json copies the end record",
+            "how many distinct values were masked: the values are gone, so within its bounds nothing sealed can \
+             recount them",
         )],
     ),
 ];
-/// What only the consumer refuses (tui_path.read_proxy): the test option's flag.
-const CONSUMER: &[(&str, &str)] = &[("end", "cap_option")];
 
-/// R-1502 (Amendment 5 C7.2) for the proxy's half: the sweep on the sealed side: for EVERY `line` and `end` record of a
-/// real capture's proxy-calls.jsonl and EVERY JSON field in it, one edit each (only proxy-calls.jsonl): refused with
-/// nothing published, or listed in [`EQUIVALENT`] and proved so field by field under two seeds, or in [`CONSUMER`] and
-/// refused there. The counts go to stdout.
+/// The proxy's production cap (proxy_env.rs CAP), given explicitly: the option used, its number the default's.
+const DEFAULT_CAP: &str = "1073741824";
+
+/// The connections of [`values`] and the request heads of each, the header values of one head.
+const HEADS: usize = 3;
+const VALUES: usize = 30;
+
+/// One connection whose request heads carry the host's token and 63 other values of [`KNOWN_MAX`]'s 64, each of 16
+/// bytes or more, the host's again in every other line: the known set full, the header values more than it.
+fn values(host: &Host) -> R {
+    let (mut client, mut server) = host.pair()?;
+    let mut next = 0;
+    for h in 0..HEADS {
+        let mut get = format!("GET /v1/artifacts/a{h} HTTP/1.1\r\nHost: localhost\r\n");
+        for _ in 0..VALUES {
+            let value = if next < usize::try_from(KNOWN_MAX)? - 1 {
+                next += 1;
+                format!("m4t10-other-value-{next:04}")
+            } else {
+                TOKEN.to_owned()
+            };
+            get.push_str(&format!("X-HoH-Token: {value}\r\n"));
+        }
+        get.push_str("Content-Length: 0\r\n\r\n");
+        client.write_all(get.as_bytes())?;
+        assert_eq!(take(&mut server, get.len())?, get.as_bytes());
+        let wire =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n[1]";
+        server.write_all(wire)?;
+        assert_eq!(take(&mut client, wire.len())?, wire);
+    }
+    drop(client);
+    assert!(wait_hup(&server, 10), "the relay did not end");
+    Ok(())
+}
+
+/// A proxy run of `traffic` with `extra` options: its host (the capture in it), the proxy's exit code checked.
+fn captured(extra: &[&str], code: i32, traffic: fn(&Host) -> R) -> R<Host> {
+    let host = Host::start()?;
+    let proxy = Proxy::start_with(&host, extra)?;
+    traffic(&host)?;
+    let status = proxy.stop()?;
+    assert_eq!(status.code(), Some(code), "the proxy's exit: {status}");
+    Ok(host)
+}
+
+/// The proxy's captures of the sweep and the schema test, each with the largest known set its header values allow (the
+/// host's value and one a value of 16 bytes or more): an ordinary run, the edge run (an explicit `--capture-cap` equal
+/// to the production cap), the empty run (no connection), the failure (an upload cut in its request line: exit 1).
+fn captures() -> R<Vec<(&'static str, Host, u64)>> {
+    Ok(vec![
+        ("ordinary", captured(&[], 0, scenario)?, 7),
+        (
+            "edge",
+            captured(&["--capture-cap", DEFAULT_CAP], 0, one_exchange)?,
+            2,
+        ),
+        ("empty", captured(&[], 0, |_| Ok(()))?, 1),
+        ("failed", captured(&[], 1, cut_request_line)?, 1),
+    ])
+}
+
+fn capture(name: &'static str, host: &Host) -> R<Capture> {
+    let dir = host.project().join("sweep of the sealed records");
+    copy_dir(&host.cap(), &dir)?;
+    Ok(Capture {
+        name,
+        dir,
+        calls: "proxy-calls.jsonl",
+        half: Half::Proxy,
+    })
+}
+
+fn call_records(cap: &Capture) -> R<Vec<Value>> {
+    parsed(&raw_lines(&cap.dir.join(cap.calls))?)
+}
+
+/// R-1502 (Amendment 5 C7.2), R-1601, R-1603, R-1604 (C9.4) for the proxy's half: the sweep on the sealed side: every
+/// edit (by value of every `line` and `end` record; of the schema: a field deleted, of another type, an unknown one; of
+/// each bound) of the proxy's call records of four real runs (an ordinary one, the edge run whose option names the
+/// production cap, one without a connection, a failed one), only proxy-calls.jsonl: refused with nothing published
+/// under every seed, or listed in [`EQUIVALENT`] and proved so field by field under every seed. The counts go to
+/// stdout.
 #[test]
 fn t10s2b_r6b_fix1_every_field_of_every_sealed_proxy_record_is_sealed() -> R {
-    const SEEDS: [u64; 2] = [4242, 77];
-    let host = Host::start()?;
-    let proxy = Proxy::start(&host)?;
-    scenario(&host)?;
-    let status = proxy.stop()?;
-    assert!(status.success(), "the proxy's exit: {status}");
-    let dir = host.project().join("sealed sweep");
-    copy_dir(&host.cap(), &dir)?;
-    let calls = dir.join("proxy-calls.jsonl");
-    let recs = parsed(&raw_lines(&calls)?)?;
-    let base: Vec<Value> = SEEDS
-        .iter()
-        .map(|seed| replay_with(&dir, Some(*seed)).map(|r| r.1))
-        .collect::<R<_>>()?;
-    let (mut total, mut fields, mut runs, mut refusals) = (0usize, 0usize, 0usize, 0usize);
-    let (mut equivalent, mut consumer) = (0usize, 0usize);
-    let mut accepted = Vec::new();
-    for (i, r) in recs.iter().enumerate() {
-        let kind = r["k"].as_str().unwrap_or("?").to_owned();
-        if !["line", "end"].contains(&kind.as_str()) {
-            continue;
-        }
-        total += 1;
-        let mut found = Vec::new();
-        leaves(r, &mut Vec::new(), &mut found);
-        for (path, leaf) in found {
-            fields += 1;
-            let name = path_name(&path);
-            for (label, to) in edits(&leaf) {
-                runs += 1;
-                let mut edited = recs.clone();
-                set(&mut edited[i], &path, to);
-                let text: Vec<Vec<u8>> =
-                    edited.iter().map(|r| r.to_string().into_bytes()).collect();
-                write_raw(&calls, &text)?;
-                let what = format!("record {i} {kind}.{name} {label}");
-                let mut apart = Vec::new();
-                for (seed, base) in SEEDS.iter().zip(&base) {
-                    let (code, rep) = replay_with(&dir, Some(*seed))?;
-                    let valid = code == 0 || rep["verdict"]["valid"] != false;
-                    if !valid {
-                        let left = published(&rep);
-                        if !left.is_empty() {
-                            accepted.push(format!("{what}: refused, published {left:?}"));
-                        } else if *seed == SEEDS[0] {
-                            refusals += 1;
-                        }
-                        break;
-                    }
-                    apart.push(changed(base, &rep));
-                }
-                let Some(first) = apart.first() else {
-                    continue;
-                };
-                let listed = EQUIVALENT
-                    .iter()
-                    .find(|(k, f, _)| *k == kind && *f == name)
-                    .map(|(_, _, may)| may.iter().map(|(f, _)| (*f).to_owned()).collect());
-                if listed.is_some_and(|may| apart.iter().all(|a| *a == may)) {
-                    equivalent += 1;
-                } else if CONSUMER.contains(&(kind.as_str(), name.as_str()))
-                    && !read_proxy(&dir)?.is_empty()
-                {
-                    consumer += 1;
-                } else {
-                    accepted.push(format!("{what}: the replay is valid, changed {first:?}"));
-                }
+    let runs = captures()?;
+    let mut sealed = Vec::new();
+    for (name, host, known_max) in &runs {
+        sealed.push((capture(name, host)?, *known_max));
+    }
+    sweep(&sealed, EQUIVALENT, &example()?)
+}
+
+/// R-1600, R-1601, R-1603 (C9.4): the round-2 report's edits of the proxy's end record as named rows, each refused with
+/// nothing published under every seed: `known` 2 and `header_values` 1 without a connection, `known` 65 and
+/// `header_values` 0 of a capture that holds six, the option's flag true -> false on the edge run, the write-out's
+/// duration -1, an object, deleted, the streams a number and absent, the overflow deleted, a field added.
+#[test]
+fn t10s2b_r6b_fix2_the_round_2_proxy_end_edits_are_refused() -> R {
+    let mut open = Vec::new();
+    for (name, host, _) in captures()? {
+        let cap = capture(name, &host)?;
+        let recs = call_records(&cap)?;
+        let (last, end) = (recs.len() - 1, &recs[recs.len() - 1]);
+        let with = |field: &str, to: Value| {
+            let mut e = end.clone();
+            set(&mut e, &path_of(field), to);
+            e
+        };
+        let without = |field: &str| {
+            let mut e = end.clone();
+            e.as_object_mut().unwrap().remove(field);
+            e
+        };
+        let rows = match name {
+            "empty" => vec![
+                ("known 1 -> 2", with("token.known", json!(2))),
+                (
+                    "header_values 0 -> 1",
+                    with("token.header_values", json!(1)),
+                ),
+                ("write_out_ns -1", with("write_out_ns", json!(-1))),
+                ("write_out_ns an object", with("write_out_ns", json!({}))),
+                ("write_out_ns deleted", without("write_out_ns")),
+                (
+                    "write_out_ns past the exit line",
+                    with("write_out_ns", json!(write_out_bound(&recs)? + 1)),
+                ),
+                ("conns a number", with("conns", json!(7))),
+                ("conns absent", without("conns")),
+                ("overflow deleted", without("overflow")),
+                ("a field added", with("note", json!(1))),
+            ],
+            "ordinary" => {
+                assert_eq!(end["token"]["header_values"], json!(6));
+                vec![
+                    ("known 1 -> 65", with("token.known", json!(65))),
+                    (
+                        "header_values 6 -> 0",
+                        with("token.header_values", json!(0)),
+                    ),
+                ]
             }
+            "edge" => {
+                assert_eq!(end["cap_option"], json!(true), "the option was used");
+                assert!(
+                    read_proxy(&host.cap())?
+                        .iter()
+                        .any(|p| p.contains("cap_option")),
+                    "the consumer refuses the edge run"
+                );
+                vec![("cap_option true -> false", with("cap_option", json!(false)))]
+            }
+            _ => continue,
+        };
+        let rows = rows
+            .into_iter()
+            .map(|(what, e)| (what.to_owned(), last, e))
+            .collect();
+        open.extend(named(&cap, rows, &example()?)?);
+    }
+    assert!(open.is_empty(), "{}", open.join("\n"));
+    Ok(())
+}
+
+/// R-1601 (C9.2-V): the known set's own bound, where the header values allow more: a capture whose heads carry 64
+/// distinct values (the host's and 63 others) and 90 header values is valid with `known` 64 (the producer's bound
+/// itself); one more is refused, with the overflow's flag false or true.
+#[test]
+fn t10s2b_r6b_fix2_the_known_set_is_bounded_where_the_headers_allow_more() -> R {
+    let host = captured(&[], 0, values)?;
+    let cap = capture("values", &host)?;
+    let recs = call_records(&cap)?;
+    let (last, end) = (recs.len() - 1, &recs[recs.len() - 1]);
+    let headers = u64::try_from(HEADS * VALUES)?;
+    assert_eq!(
+        (&end["token"]["known"], &end["token"]["header_values"]),
+        (&json!(KNOWN_MAX), &json!(headers)),
+        "the capture's account"
+    );
+    let mut edited = Vec::new();
+    for overflow in [false, true] {
+        let mut e = end.clone();
+        e["token"]["known"] = json!(KNOWN_MAX + 1);
+        e["token"]["set_overflow"] = json!(overflow);
+        edited.push((format!("known 65, set_overflow {overflow}"), last, e));
+    }
+    // Every predicate's bound on this capture too (the sweep's captures hold no known set near the bound).
+    for (field, label, to, allowed) in bounds(&recs, 1 + headers)? {
+        if !allowed {
+            let mut e = end.clone();
+            set(&mut e, &path_of(field), to);
+            edited.push((format!("{field} {label}"), last, e));
         }
     }
-    let valid = accepted.iter().filter(|a| a.contains("is valid")).count();
-    println!(
-        "sealed proxy sweep: {total} records, {fields} fields, {runs} edits: {refusals} refused, {equivalent} \
-         equivalent, {consumer} refused by the consumer, {} not sealed ({valid} of them leave the replay valid)",
-        accepted.len()
-    );
-    accepted.sort_by_key(|a| !a.contains("is valid"));
-    assert!(
-        accepted.is_empty(),
-        "{} of {runs} single-field edits of the sealed records are neither refused nor equivalent ({valid} leave the \
-         replay valid):\n{}",
-        accepted.len(),
-        accepted
-            .iter()
-            .take(40)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    assert!(equivalent > 0 && consumer == 1, "{equivalent} {consumer}");
+    let open = named(&cap, edited, &example()?)?;
+    assert!(open.is_empty(), "{}", open.join("\n"));
+    Ok(())
+}
+
+/// The rows of the schema these runs do not reach, with who does: the unit tests of proxy_env.rs drive the live Env
+/// there.
+const UNREACHED: &[&str] = &[
+    "relay socket err",
+    "relay connect err",
+    "relay nonblock err",
+    "relay poll err",
+    "relay sleep",
+    "relay read intr",
+    "relay read again",
+    "relay read err",
+    "relay write again",
+    "relay write intr",
+    "relay write err",
+    "relay shutdown err",
+];
+
+/// C9.1: every record, the end record and every journal line the proxy writes on each of its paths (an ordinary run, the
+/// option used, no connection, a failure) has exactly the key set and the types of its row of the one schema
+/// (examples/m4_measure/schema.rs, printed by `m4_measure schema`); the rows no run here reaches are the listed ones.
+#[test]
+fn t10s2b_r6b_fix2_the_proxys_records_are_the_schemas() -> R {
+    let table = schema(&example()?)?;
+    let (mut wrong, mut reached) = (Vec::new(), std::collections::BTreeSet::new());
+    for (name, host, _) in captures()? {
+        let cap = capture(name, &host)?;
+        let journal = parsed(&raw_lines(&cap.dir.join("proxy.jsonl"))?)?;
+        let (apart, rows) = shapes(&table, Half::Proxy, &call_records(&cap)?, &journal);
+        wrong.extend(apart.into_iter().map(|why| format!("{name}: {why}")));
+        reached.extend(rows);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let missed: Vec<String> = rows(&table, Half::Proxy)
+        .into_iter()
+        .filter(|r| !reached.contains(r) && !UNREACHED.contains(&r.as_str()))
+        .collect();
+    assert!(missed.is_empty(), "rows no run reaches: {missed:?}");
+    assert_eq!(line_kinds(&table, Half::Proxy), 24);
     Ok(())
 }
