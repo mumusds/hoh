@@ -1824,4 +1824,69 @@ mod tests {
             "one fact of qa is not a full window: {view:?}"
         );
     }
+
+    /// T11S2D5-R-105 / C2: activity_view reads context occupancy strictly from `context_used`
+    /// with no fallback to `input_tokens`. Both an old payload lacking `context_used` and an
+    /// explicit `context_used: null` report `context: None` and `reason: "missing_used"`.
+    #[test]
+    fn ctxuse_activity_view_rejects_missing_or_null_context_used_without_input_fallback() {
+        let missing_key = project(
+            &[binding("reviewer", 1)],
+            &[],
+            &[fact(
+                1,
+                "public.activity",
+                json!({
+                    "role": "reviewer",
+                    "role_epoch": 1,
+                    "activity": "usage",
+                    "usage": {
+                        "input_tokens": 397_490,
+                        "context_limit": 258_400
+                    }
+                }),
+                "t1",
+            )],
+        );
+        let r_missing = row(&missing_key, "reviewer");
+        assert_eq!(
+            r_missing.context, None,
+            "old event without context_used must never fall back to input_tokens"
+        );
+        assert_eq!(
+            r_missing.context_unknown_reason.as_deref(),
+            Some("missing_used"),
+            "old event without context_used must report missing_used"
+        );
+
+        let explicit_null = project(
+            &[binding("reviewer", 1)],
+            &[],
+            &[fact(
+                1,
+                "public.activity",
+                json!({
+                    "role": "reviewer",
+                    "role_epoch": 1,
+                    "activity": "usage",
+                    "usage": {
+                        "input_tokens": 397_490,
+                        "context_used": null,
+                        "context_limit": 258_400
+                    }
+                }),
+                "t2",
+            )],
+        );
+        let r_null = row(&explicit_null, "reviewer");
+        assert_eq!(
+            r_null.context, None,
+            "explicit context_used=null must never fall back to input_tokens"
+        );
+        assert_eq!(
+            r_null.context_unknown_reason.as_deref(),
+            Some("missing_used"),
+            "explicit context_used=null must report missing_used"
+        );
+    }
 }
