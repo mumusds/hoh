@@ -668,23 +668,52 @@ fn s5a_fix2_mem4_copy_exports_every_part_at_run_time() {
 
 #[test]
 fn s5a_fix2_mem6_search_over_a_body_above_the_bound_answers_in_place() {
-    // MEM-6 (Q7): `/` over a body above 4 MiB says in the block that it is not searchable in S5a, instead of a
-    // pending search that never runs.
-    let host = Arc::new(Host::default());
-    let mut blocks = Blocks::new(host.clone());
-    let big = json!({"seq": 1, "project_id": "p", "run_id": "R", "kind": "public.message",
-        "payload": {"block_id": "big", "speaker": "assistant", "stream": "text", "first_offset": 0,
-            "refs": [{"artifact_id": "a1", "sha256": "a".repeat(64), "bytes": 5 * 1024 * 1024, "mime": "text/plain"}]}});
-    add(&mut blocks, &host, &big);
-    blocks.select("big");
-    blocks.open();
-    blocks.search_for("x");
-    let rows = blocks.rows("big", ROOM).join("\n");
-    assert!(
-        rows.contains("搜索不可用：正文超过 4 MiB 缓存上限（S5b）"),
-        "{rows}"
-    );
-    assert!(blocks.search().is_none());
+    // MEM-6 (Q7; S5b's behaviour since lead ruling S5B12-Q1): `/` over a body above 4 MiB runs to a result in the
+    // block (the first hit, no match, or the read's failure) within the bounds, and never leaves a pending search
+    // that never runs. S5a's placeholder said it was not searchable until S5b.
+    let len = 5 * 1024 * 1024;
+    let mut text = vec![b'a'; len];
+    text[3 * 1024 * 1024] = b'x';
+    for (artifact, query, result) in [
+        ("a1", "x", "字节 3145728"),
+        ("a1", "y", "无匹配"),
+        ("gone", "x", "读取失败"),
+    ] {
+        let host = Arc::new(Host::gated());
+        host.object("a1", text.clone());
+        let mut blocks = Blocks::new(host.clone());
+        let big = json!({"seq": 1, "project_id": "p", "run_id": "R", "kind": "public.message",
+            "payload": {"block_id": "big", "speaker": "assistant", "stream": "text", "first_offset": 0,
+                "refs": [{"artifact_id": artifact, "sha256": "a".repeat(64), "bytes": len, "mime": "text/plain"}]}});
+        add(&mut blocks, &host, &big);
+        blocks.select("big");
+        blocks.open();
+        blocks.search_for(query);
+        let bounded = |blocks: &Blocks| {
+            let held = blocks.held();
+            assert!(
+                held.ledger <= MAX_CACHED_BODY_BYTES && held.bytes <= MAX_CACHED_BODY_BYTES,
+                "{held:?}"
+            );
+            assert!(blocks.slots() <= 2, "{} in flight", blocks.slots());
+        };
+        bounded(&blocks);
+        let rows = blocks.rows("big", ROOM).join("\n");
+        assert!(rows.contains("查找中"), "the search runs: {rows}");
+        assert!(!rows.contains("搜索不可用"), "{rows}");
+        host.give(1_000);
+        settle(&mut blocks, &format!("{query} in {artifact}"), |b| {
+            bounded(b);
+            b.slots() == 0 && !b.rows("big", ROOM).join("\n").contains("查找中")
+        });
+        let rows = blocks.rows("big", ROOM);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(&format!("搜索 {query} ")) && r.contains(result)),
+            "{query} in {artifact}: {result}: {rows:?}"
+        );
+        assert!(blocks.search().is_none());
+    }
 }
 
 #[test]
