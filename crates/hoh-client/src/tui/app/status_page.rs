@@ -1,3 +1,52 @@
+use std::cell::Cell;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The status page is drawn only on frames at least two cells wide. Keep every
+/// grapheme, including spaces at a row boundary, in a slice of its original fact.
+pub(super) fn rows(facts: &[String], width: usize) -> Vec<&str> {
+    let mut rows = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let mut start = 0;
+        let mut used = 0;
+        for (at, grapheme) in fact.grapheme_indices(true) {
+            let cells = super::cells(grapheme);
+            if used > 0 && used + cells > width {
+                rows.push(&fact[start..at]);
+                start = at;
+                used = 0;
+            }
+            used += cells;
+        }
+        rows.push(&fact[start..]);
+    }
+    rows
+}
+
+/// Draw borrows App immutably. Remember a clipped request across redraws so a
+/// second resize cannot restore the old offset before the next arrow key.
+#[derive(Debug, Default)]
+pub(super) struct ScrollBounds {
+    pub(super) last: Cell<usize>,
+    clipped: Cell<Option<(usize, usize)>>,
+}
+
+impl ScrollBounds {
+    pub(super) fn take_first(&self, request: usize) -> usize {
+        self.clipped
+            .take()
+            .filter(|(old, _)| *old == request)
+            .map_or(request, |(_, first)| first)
+    }
+
+    pub(super) fn layout(&self, request: usize, count: usize) -> usize {
+        self.last.set(count.saturating_sub(1));
+        let first = self.take_first(request).min(self.last.get());
+        self.clipped
+            .set((first < request).then_some((request, first)));
+        first
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tui::app::{Action, App, History, KeyCode};
