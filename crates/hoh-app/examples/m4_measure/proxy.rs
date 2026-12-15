@@ -89,7 +89,7 @@ use std::time::Duration;
 
 use crate::parts::{self, SseParser};
 use crate::proxy_env::{self, Decoder, Env, HeadEnd, Live, Side, Store, TICK};
-use crate::tui::{Opts, R, clock, identity, write_json};
+use crate::tui::{Opts, R, clock, identity};
 
 /// The proxy's own socket beside the host's: as many bytes as `host.sock`.
 pub const SIDE: &str = "m4px.sock";
@@ -251,7 +251,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         )
         .into());
     }
-    let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some()));
+    let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some(), &token));
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
     let me = identity(std::process::id())?;
@@ -263,12 +263,18 @@ pub fn run(argv: &[String]) -> R<i32> {
         json!({"pid": me["pid"], "start_time": me["start_time"], "boot_id": clock["boot_id"],
                "time_ns": clock["time_ns"], "capture_cap": cap}),
     );
-    write_json(
+    // C7.4: proved before it is written; a hit ends the proxy here, its verdict the only file (the names exchanged
+    // back when `swap` drops).
+    if let Err(e) = store.write_proved(
         Path::new(opts.get("ready")?),
-        &json!({"process": me, "clock": clock, "started_mono_ns": parts::mono_ns(),
-                "socket": swap.host, "upstream": swap.side, "ours": [swap.ours.0, swap.ours.1],
-                "theirs": [swap.theirs.0, swap.theirs.1]}),
-    )?;
+        &proxy_env::pretty(&json!({
+            "process": me, "clock": clock, "started_mono_ns": parts::mono_ns(),
+            "socket": swap.host, "upstream": swap.side, "ours": [swap.ours.0, swap.ours.1],
+            "theirs": [swap.theirs.0, swap.theirs.1]})),
+    ) {
+        store.refuse(&capture, None)?;
+        return Err(e.into());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(Counts::default());
     let mut relays = Vec::new();
@@ -330,16 +336,23 @@ pub fn run(argv: &[String]) -> R<i32> {
     // the process's exit (tests/m4measure_sealed.rs compares the real exit code with the sealed and published status).
     // The line is stamped once, when the write-out first asks for it (after its dry replay, before its first byte: the
     // exit line of either status and the end record holding it are proved with the other output buffers, C5.4). A
-    // failure to write the call records or to append the line comes after the status: it is on stderr, and the replay
-    // refuses what it leaves (no end record or no exit line: `unrecorded_line`). A token verdict that is not clean
+    // failure to write the call records or to append the line comes after the status: `unsealed` makes the exit status
+    // non-zero and records it in proxy-invalid.json, which the replay refuses (C7.5). A token verdict that is not clean
     // wrote no content and no exit line (C1.4): status 1.
     let (out, exit) = proxy_env::append_line(&store, &journal, "exit", |line| {
         let out = proxy_env::write_out(&store, &token, &capture, &journal, pause, complete, line);
         let exit = out.exit.clone();
         (out, exit)
     });
+    let status = proxy_env::unsealed(
+        &capture,
+        proxy_env::PROXY_INVALID,
+        Some(proxy_env::REPLAY),
+        &out,
+        &exit,
+        &token,
+    );
     drop(token);
-    let status = out.status;
     if status == 0 && out.errors.is_empty() && matches!(exit, Ok(true)) {
         return Ok(0);
     }
