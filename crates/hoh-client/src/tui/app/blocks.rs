@@ -16,12 +16,12 @@
 use crate::artifact::{ArtifactSearchPage, BodySegment, get_range};
 use crate::block_action::{
     ActionLayer, Anchor, BlockAction, BlockDescriptor, BlockEffect, BlockKind,
-    MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, MAX_PAGE_BYTES, MAX_SEARCH_MATCHES, Notice,
-    byte_offset_for_grapheme,
+    MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, MAX_PAGE_BYTES, MAX_SEARCH_MATCHES,
+    MAX_SEARCH_QUERY_BYTES, Notice, byte_offset_for_grapheme,
 };
 use crate::block_cache::{
     BlockList, BodyLoad, BodyRequest, LoadError, LoadEvent, PageReader, PageRequest, ReaderError,
-    ReaderErrorKind, Refusal, RequestId,
+    ReaderErrorCategory, ReaderErrorKind, Refusal, RequestId,
 };
 use crate::client::HostInfo;
 use crate::tui::block_queue::BlockQueue;
@@ -45,6 +45,16 @@ const SEARCH_PAGE_MATCHES: u32 = (MAX_SEARCH_MATCHES / 2) as u32;
 /// The line a copy ends with when its block changed (a newer version) before its file was written (DC-T05S5A-COPY
 /// C2): a new `y` copies the version shown now.
 const COPY_CANCELLED: &str = "复制已取消：块已更新，请重新复制";
+
+/// What a search of an empty or too long query says, as the host's search route does (DC-S5B12-LIFETIME L5).
+const QUERY_BOUND: &str = "query must be 1 to 256 UTF-8 bytes";
+
+/// A field a historical event does not carry, until the evidence query names it (CR-060 decision 1).
+const UNKNOWN: &str = "未知（事件未记录）";
+
+/// The most text the observation lines of one test block take: part of the one 4 MiB body ledger, dropped with the
+/// block's other bytes and read again from its event (CR-060 decision 1; S5B12-R-101).
+const MAX_OBSERVED_BYTES: usize = 1024 * 1024;
 
 /// Where the bytes of a block's body come from again: the host's Range route and events replay in the product, a fake
 /// in the tests.
@@ -266,6 +276,21 @@ fn earlier_bytes(
     )
 }
 
+/// The `bytes` at body offset `at` read from the segment `artifact_id`, which is declared text: one that holds a NUL is
+/// not (CR-060 decision 2), and none of the page is shown.
+fn text_bytes(bytes: Vec<u8>, at: u64, artifact_id: &str) -> Result<Vec<u8>, ReaderError> {
+    match bytes.iter().position(|b| *b == 0) {
+        None => Ok(bytes),
+        Some(nul) => Err(ReaderError {
+            kind: ReaderErrorKind::NotText,
+            detail: format!(
+                "NUL byte at body offset {} of segment {artifact_id} registered as text; its bytes are not shown",
+                at + nul as u64
+            ),
+        }),
+    }
+}
+
 /// [`earlier_bytes`] over its two sources: `page(before)` is one Run Event page (CR-062 E: newest first, events
 /// before `before`, pinned at `version`), `range(object, sha256, first, last)` one artifact Range read. Bytes
 /// `[start, end)` of block `id` at `version`: each range from the newest part that covers it (a later part at the same
@@ -340,7 +365,7 @@ pub(crate) fn earlier_with(
                         }
                         let object = r["artifact_id"].as_str().ok_or_else(|| bad("no object"))?;
                         let sha = r["sha256"].as_str().ok_or_else(|| bad("no sha"))?;
-                        let data = range(object, sha, a - at, b - at - 1)?;
+                        let data = text_bytes(range(object, sha, a - at, b - at - 1)?, a, object)?;
                         if data.len() as u64 != b - a {
                             return Err(bad("short segment"));
                         }
@@ -859,7 +884,8 @@ fn read_page(fetch: &dyn SegmentFetch, job: &PageJob) -> Result<Vec<u8>, ReaderE
                 });
             }
             Piece::Segment(segment) => {
-                out.extend(fetch.range(segment, lo - first, hi - first - 1)?);
+                let bytes = fetch.range(segment, lo - first, hi - first - 1)?;
+                out.extend(text_bytes(bytes, lo, &segment.artifact_id)?);
             }
         }
         covered = hi;
@@ -939,6 +965,11 @@ pub(crate) enum Need {
     /// The lengths of a Focus block's artifact refs `(artifact_id, sha256)`, in body order: its timeline descriptor
     /// names no length, so each is probed with one Range request, the total from Content-Range (lead ruling Q3).
     Probe { refs: Vec<(String, String)> },
+    /// The candidate of a historical check's test block, whose event names none (CR-060 decision 1): read by evidence
+    /// id from the evidence query (`GET /v1/runs/{run_id}/evidence`), never guessed.
+    Binding { run_id: String, evidence_id: String },
+    /// The observation lines of a test block whose text left the ledger: from its own event, read again by seq.
+    Observed,
 }
 
 /// Whose a job and its answer are (DC-T05S5A-FIX1 rule 2): the block state's generation (a new Run attached or the
@@ -1133,9 +1164,26 @@ struct Fact {
     /// The line shown instead of a body that was never recorded (a diff block's `diff_reason`, a historical
     /// `candidate.frozen` without the field: CR-060 decision 3). Such a block reads nothing and copies nothing.
     absent: Option<String>,
+    /// How many observations a test block's event carries and how many bytes their lines take (at most
+    /// [`MAX_OBSERVED_BYTES`]). The lines are in the reader's cache, counted in the ledger.
+    observed: (usize, usize),
 }
 
 impl Fact {
+    fn new(kind: BlockKind, run_id: Option<String>, seq: u64) -> Self {
+        Self {
+            kind,
+            run_id,
+            seq,
+            pieces: BTreeMap::new(),
+            need: None,
+            identity: Vec::new(),
+            provisional: false,
+            absent: None,
+            observed: (0, 0),
+        }
+    }
+
     fn body_len(&self) -> u64 {
         self.pieces
             .values()
@@ -1164,15 +1212,13 @@ pub(crate) struct Blocks {
     /// A resolution that failed (evidence or task route), shown as the block's error view until a retry.
     unresolved: BTreeMap<String, LoadError>,
     /// The resolution jobs out, by block and the version each is for (a stale one may still be out beside the
-    /// current one).
-    resolving: BTreeSet<(String, u64)>,
+    /// current one), each with its ticket.
+    resolving: BTreeMap<(String, u64), Ticket>,
     /// A task row trimmed immediately after resolution waits at this byte count (S5AF3-R-100). Selection or
     /// an explicit retry clears it; released budget permits another attempt. A copy may still resolve its source.
     resolution_budget: BTreeMap<String, usize>,
     /// Result lines of the last copy of a block (receipt or refusal).
     results: BTreeMap<String, Vec<String>>,
-    /// A search asked before its block's body was loaded: run once it is.
-    pending_search: Option<(String, String)>,
     /// Each block's one outstanding copy (DC-T05S5A-COPY C1); the wait list holds only its place.
     copies: BTreeMap<String, CopyRecord>,
     /// Jobs already out own their slots by their full identity, even after an update ends their copy record (C2).
@@ -1206,19 +1252,58 @@ pub(crate) struct Blocks {
     bases: BTreeMap<String, (u64, u64)>,
     /// Where the anchor goes once the window asked for is read.
     seeks: BTreeMap<String, Seek>,
-    /// The search over a body above the bound: its requests go out in the two slots, one at a time.
+    /// The search the user asked last, whatever it became ([`Phase`]); one over a body that is loaded whole runs in the
+    /// block state instead ([`BlockAction::Search`]). The requests of one over a body above the bound go out in the two
+    /// slots, one at a time.
     scan: Option<Scan>,
     /// The search request that is out. A search replaced meanwhile leaves it here: it holds its slot until it answers.
     asked: Option<Asked>,
-    /// The searches over bodies above the bound started so far: each one's number.
+    /// The searches asked so far: each one's number.
     searches: u64,
+    /// The ticket of each block's body read (DC-S5B12-LIFETIME L1).
+    reads: BTreeMap<String, Ticket>,
+    /// The view each block is in: the number of the last time one was left ([`Blocks::leave`]).
+    views: BTreeMap<String, u64>,
+    /// The views left so far.
+    left: u64,
+    /// The block shown in fullscreen, its version and the window it was entered from: what Esc returns to.
+    entered: Option<(String, u64, u64)>,
+    /// The cells of a row and the rows of the selected block's body window as the last frame laid them out, its body
+    /// read or not (L6).
+    room: std::cell::Cell<Option<(usize, usize)>>,
+}
+
+/// Whose one read of a block is (DC-S5B12-LIFETIME L1): the block, the version and the view it was asked in, and what
+/// for. The read's answer gives its slot back first; unless its ticket is current then ([`Blocks::current`]), nothing
+/// else of it is used: no anchor move, no search step, no error (L2, L3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ticket {
+    block_id: String,
+    seq: u64,
+    view: u64,
+    purpose: Purpose,
+}
+
+/// What a read of a block is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The body shown: from this byte for a body above the bound, the whole body (0) otherwise.
+    Window(u64),
+    /// The search of this number: its requests, and the window around its match.
+    Search(u64),
+    /// The block's own resolution.
+    Resolve,
 }
 
 /// An anchor move into a window of a body above the bound: to the body byte `at`, then as `back` says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Seek {
     at: u64,
     back: Back,
+    /// Who asked for it. One that is no longer current is undone ([`Blocks::retire`]).
+    ticket: Ticket,
+    /// The window and the grapheme shown before it.
+    from: (u64, usize),
 }
 
 /// Where the view ends up around a seek's byte.
@@ -1232,10 +1317,24 @@ enum Back {
     Ending,
 }
 
+/// What became of a search (DC-S5B12-LIFETIME L4). One that waits or runs has a read that will answer it, out or in the
+/// wait list ([`Blocks::search_check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    /// Its block's body is not known yet: a resolution, or the read of a body that is loaded whole.
+    AwaitingBody,
+    Running(Goal),
+    /// Its match is [`Scan::current`], or there is none.
+    Done,
+    /// What the block says of it.
+    Failed(String),
+    /// The block has no text to search, and why.
+    Unsearchable(String),
+}
+
 /// What a search over a body above the bound is looking for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Goal {
-    Idle,
     First,
     After(u64),
     Before(u64),
@@ -1250,11 +1349,10 @@ enum Goal {
 /// on, or from the start again, as needed, and wrap at the ends.
 #[derive(Debug)]
 struct Scan {
-    /// Its number ([`Blocks::searches`]): an answer asked by another search is dropped.
-    number: u64,
-    block_id: String,
-    seq: u64,
+    /// Its block, version and view, with its number ([`Purpose::Search`]).
+    ticket: Ticket,
     query: String,
+    phase: Phase,
     known: BTreeSet<u64>,
     /// Every match that starts in `from..to` is in `known`.
     from: u64,
@@ -1264,10 +1362,8 @@ struct Scan {
     /// The host's cursor in the segment that starts at this byte, while its search goes on.
     cursor: Option<(u64, String)>,
     current: Option<u64>,
-    goal: Goal,
     /// A request is wanted: it waits for a slot or is out.
     asked: bool,
-    failed: Option<String>,
 }
 
 /// What a search over a body above the bound asks next.
@@ -1291,12 +1387,27 @@ enum Step {
 /// list, [`BlockList::take_scanned`]).
 #[derive(Debug)]
 struct Asked {
-    number: u64,
+    ticket: Ticket,
     step: Step,
     host: Option<Receiver<Result<ArtifactSearchPage, ReaderError>>>,
 }
 
 impl Scan {
+    fn new(ticket: Ticket, query: &str) -> Self {
+        Self {
+            ticket,
+            query: query.to_owned(),
+            phase: Phase::AwaitingBody,
+            known: BTreeSet::new(),
+            from: 0,
+            to: 0,
+            carry: Vec::new(),
+            cursor: None,
+            current: None,
+            asked: false,
+        }
+    }
+
     /// Searches the body from its start again toward `goal` (the matches before the kept ones were dropped).
     fn restart(&mut self, goal: Goal) {
         self.known.clear();
@@ -1304,7 +1415,7 @@ impl Scan {
         self.to = 0;
         self.carry.clear();
         self.cursor = None;
-        self.goal = goal;
+        self.phase = Phase::Running(goal);
     }
 
     /// What is asked next of the body `pieces` (its references by offset) of `len` bytes.
@@ -1375,11 +1486,11 @@ impl Scan {
         if self.known.len() < MAX_SEARCH_MATCHES {
             return false;
         }
-        let met = match self.goal {
-            Goal::First => self.known.first().copied().filter(|_| self.from == 0),
-            Goal::After(at) => self.known.range(at + 1..).next().copied(),
-            Goal::Before(at) => self.known.get(&at).copied(),
-            Goal::Idle | Goal::Last => None,
+        let met = match self.phase {
+            Phase::Running(Goal::First) => self.known.first().copied().filter(|_| self.from == 0),
+            Phase::Running(Goal::After(at)) => self.known.range(at + 1..).next().copied(),
+            Phase::Running(Goal::Before(at)) => self.known.get(&at).copied(),
+            _ => None,
         };
         met.is_some_and(|met| self.known.range(..met).count() <= MAX_SEARCH_MATCHES / 2)
     }
@@ -1412,11 +1523,18 @@ impl Scan {
 
     /// The host answered one page of its search of the segment at `start`: its matches are kept at their place in the
     /// body, and the search goes on with its cursor, or past the segment's last possible match (`edge`).
-    fn take_host(&mut self, start: u64, edge: u64, page: ArtifactSearchPage) -> Result<(), String> {
+    fn take_host(
+        &mut self,
+        start: u64,
+        edge: u64,
+        page: ArtifactSearchPage,
+    ) -> Result<(), ReaderError> {
         for found in &page.items {
             let at = start.saturating_add(found.byte_offset);
             if found.length != self.query.len() as u64 || at < self.to || at >= edge {
-                return Err(format!("search match at {at} is not one of its segment"));
+                return Err(unexpected(format!(
+                    "search match at {at} is not one of its segment"
+                )));
             }
             self.keep(at);
             self.to = at + 1;
@@ -1426,13 +1544,21 @@ impl Scan {
             .filter(|_| self.to < edge)
             .map(|cursor| (start, cursor));
         if next.is_some() && next == self.cursor {
-            return Err("search cursor did not advance".to_owned());
+            return Err(unexpected("search cursor did not advance".to_owned()));
         }
         if next.is_none() {
             self.to = edge;
         }
         self.cursor = next;
         Ok(())
+    }
+}
+
+/// An answer that is not what was asked.
+fn unexpected(detail: String) -> ReaderError {
+    ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail,
     }
 }
 
@@ -1614,10 +1740,9 @@ impl Blocks {
             list: BlockList::new(BodyReader::new(fetch, queue.clone(), generation)),
             facts: BTreeMap::new(),
             unresolved: BTreeMap::new(),
-            resolving: BTreeSet::new(),
+            resolving: BTreeMap::new(),
             resolution_budget: BTreeMap::new(),
             results: BTreeMap::new(),
-            pending_search: None,
             copies: BTreeMap::new(),
             copy_jobs: Vec::new(),
             waiting: Vec::new(),
@@ -1637,6 +1762,11 @@ impl Blocks {
             scan: None,
             asked: None,
             searches: 0,
+            reads: BTreeMap::new(),
+            views: BTreeMap::new(),
+            left: 0,
+            entered: None,
+            room: std::cell::Cell::new(None),
         }
     }
 
@@ -1704,7 +1834,112 @@ impl Blocks {
     fn resolves(&self, block_id: &str) -> bool {
         self.facts
             .get(block_id)
-            .is_some_and(|f| self.resolving.contains(&(block_id.to_owned(), f.seq)))
+            .is_some_and(|f| self.resolving.contains_key(&(block_id.to_owned(), f.seq)))
+    }
+
+    /// The view `block_id` is in.
+    fn view(&self, block_id: &str) -> u64 {
+        self.views.get(block_id).copied().unwrap_or(0)
+    }
+
+    /// The ticket of a read of `block_id` asked now (L1).
+    fn ticket(&self, block_id: &str, purpose: Purpose) -> Ticket {
+        Ticket {
+            block_id: block_id.to_owned(),
+            seq: self.facts.get(block_id).map_or(0, |f| f.seq),
+            view: self.view(block_id),
+            purpose,
+        }
+    }
+
+    /// The one rule of DC-S5B12-LIFETIME (L2): whether what `ticket` was taken for is still wanted. Its block is at
+    /// the ticket's version and in the ticket's view, and the window, the search or the resolution it names is the
+    /// block's present one.
+    fn current(&self, ticket: &Ticket) -> bool {
+        let id = ticket.block_id.as_str();
+        self.facts.get(id).is_some_and(|fact| {
+            fact.seq == ticket.seq
+                && self.view(id) == ticket.view
+                && match ticket.purpose {
+                    Purpose::Window(base) => self.base(id) == base,
+                    Purpose::Search(_) => self
+                        .scan
+                        .as_ref()
+                        .is_some_and(|s| s.ticket.purpose == ticket.purpose),
+                    Purpose::Resolve => fact.need.is_some(),
+                }
+        })
+    }
+
+    /// The view of `block_id` is left (Esc, a fold, a newer version, a filter: L1): what was asked in it is retired.
+    fn leave(&mut self, block_id: &str) {
+        self.left += 1;
+        self.views.insert(block_id.to_owned(), self.left);
+        self.retire(block_id);
+    }
+
+    /// Drops what `block_id` waits for under a ticket that is no longer current: an anchor move (the window and the
+    /// place it left are shown again) and a search that has not ended. A search that ended stays with its version, in
+    /// the block's view of now. The reads themselves keep their slots until they answer ([`Blocks::poll`]).
+    fn retire(&mut self, block_id: &str) {
+        let version = self.facts.get(block_id).map(|f| f.seq);
+        if let Some(seek) = self.seeks.get(block_id)
+            && !self.current(&seek.ticket)
+            && let Some(seek) = self.seeks.remove(block_id)
+            && version == Some(seek.ticket.seq)
+        {
+            let (base, grapheme) = seek.from;
+            self.bases
+                .insert(block_id.to_owned(), (seek.ticket.seq, base));
+            if self.anchor().is_some_and(|a| a.block_id == block_id) {
+                self.act(BlockAction::SetGraphemeOffset(grapheme));
+            }
+        }
+        if let Some(scan) = self.scan.as_ref().filter(|s| s.ticket.block_id == block_id)
+            && !self.current(&scan.ticket)
+        {
+            let ended = scan.phase == Phase::Done && version == Some(scan.ticket.seq);
+            let view = self.view(block_id);
+            match self.scan.as_mut() {
+                Some(scan) if ended => scan.ticket.view = view,
+                _ => self.scan = None,
+            }
+        }
+    }
+
+    /// Whether the search asked last waits for the body of `block_id`.
+    fn awaits(&self, block_id: &str) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|s| s.ticket.block_id == block_id && s.phase == Phase::AwaitingBody)
+    }
+
+    /// Whether what `block_id` needs is out or in the wait list: its resolution or its body.
+    fn reading(&self, block_id: &str) -> bool {
+        self.waits(block_id)
+            || self.resolves(block_id)
+            || matches!(
+                self.list.body_load(block_id),
+                Some(BodyLoad::Loading { .. })
+            )
+    }
+
+    /// Whether `block_id` is open: expanded or in fullscreen.
+    fn shown(&self, block_id: &str) -> bool {
+        self.is_expanded(block_id) || self.fullscreen() == Some(block_id)
+    }
+
+    /// Whether the observation lines of the test block `block_id` left the ledger.
+    fn unobserved(&self, block_id: &str) -> bool {
+        self.facts.get(block_id).is_some_and(|fact| {
+            fact.observed.0 > 0
+                && !self
+                    .list
+                    .reader()
+                    .cached
+                    .get(block_id)
+                    .is_some_and(|(seq, _)| *seq == fact.seq)
+        })
     }
 
     fn tag(&self, block_id: &str, fact: &Fact) -> Tag {
@@ -1739,12 +1974,12 @@ impl Blocks {
             self.copies.remove(&id);
             self.waiting
                 .retain(|w| !matches!(w, Wait::Load(x) | Wait::Copy(x) if *x == id));
-            if self
-                .pending_search
-                .as_ref()
-                .is_some_and(|(pending, _)| *pending == id)
-            {
-                self.pending_search = None;
+            self.bases.remove(&id);
+            self.seeks.remove(&id);
+            self.reads.remove(&id);
+            self.views.remove(&id);
+            if self.scan.as_ref().is_some_and(|s| s.ticket.block_id == id) {
+                self.scan = None;
             }
             if self.notice.as_ref().is_some_and(|(named, _)| *named == id) {
                 self.notice = None;
@@ -1848,6 +2083,13 @@ impl Blocks {
     pub(super) fn yield_bodies(&mut self) {
         self.list.yield_bodies();
         self.after_list();
+        // A search that waits for a body whose read was given up waits for its next one (L4).
+        if let Some(id) = self.scan.as_ref().map(|s| s.ticket.block_id.clone())
+            && self.awaits(&id)
+            && !self.reading(&id)
+        {
+            self.waiting.push(Wait::Load(id));
+        }
         self.layout_revision += 1;
     }
 
@@ -2054,15 +2296,14 @@ impl Blocks {
             f.need.is_none()
                 && f.absent.is_none()
                 && !f.binary()
-                && f.body_len() > MAX_CACHED_BODY_BYTES as u64
+                && f.body_len().saturating_add(f.observed.1 as u64) > MAX_CACHED_BODY_BYTES as u64
         })
     }
 
-    /// The window geometry of the last frame (a default block's before any).
+    /// The window geometry of the last frame (a default block's before any): the one a page step, Home/End or a match
+    /// is placed in when its answer is applied, not the one it was asked in (L6).
     fn geometry(&self) -> (usize, usize) {
-        self.drawn
-            .get()
-            .map_or((118, EXPANDED_LINES), |(_, d)| (d.width, d.rows.max(1)))
+        self.room.get().unwrap_or((118, EXPANDED_LINES))
     }
 
     /// Home/End in the selected open block: its first or its last page. A body above the bound reads the window
@@ -2085,7 +2326,7 @@ impl Blocks {
                 (0, 0)
             };
             let back = if last { Back::Ending } else { Back::None };
-            self.seek_window(&id, base, Seek { at, back });
+            self.seek_window(&id, base, at, back, None);
             return true;
         }
         let Some(body) = self.list.state().loaded_body(&id) else {
@@ -2106,31 +2347,53 @@ impl Blocks {
         true
     }
 
-    /// Shows `block_id`'s body above the bound from the window at byte `base`, its anchor at `seek` once read: at once
-    /// when that window is held, else the window is asked for (its place at the tail of the wait list).
-    fn seek_window(&mut self, block_id: &str, base: u64, seek: Seek) {
+    /// Shows `block_id`'s body above the bound from the window at byte `base`, its anchor at the body byte `at` (as
+    /// `back` says) once read: at once when that window is held, else the window is asked for (its place at the tail of
+    /// the wait list). `search` is the ticket of the search that asks, None for a key.
+    fn seek_window(
+        &mut self,
+        block_id: &str,
+        base: u64,
+        at: u64,
+        back: Back,
+        search: Option<Ticket>,
+    ) {
         let Some(seq) = self.facts.get(block_id).map(|f| f.seq) else {
             return;
         };
-        let same = self
-            .bases
-            .get(block_id)
-            .is_some_and(|(s, b)| *s == seq && *b == base);
-        if same && self.list.window(block_id).is_some() {
-            self.apply_seek(block_id, seek);
+        // What is shown now; while a move is pending, what was shown before it.
+        let from = self.seeks.remove(block_id).map_or_else(
+            || {
+                let grapheme = self
+                    .anchor()
+                    .filter(|a| a.block_id == block_id)
+                    .map_or(0, |a| a.grapheme_offset);
+                (self.base(block_id), grapheme)
+            },
+            |pending| pending.from,
+        );
+        let seek = Seek {
+            at,
+            back,
+            ticket: search.unwrap_or_else(|| self.ticket(block_id, Purpose::Window(base))),
+            from,
+        };
+        let same = self.base(block_id) == base;
+        self.bases.insert(block_id.to_owned(), (seq, base));
+        if self.window_matches(block_id) {
+            self.apply_seek(block_id, &seek);
             return;
         }
         if !same && self.anchor().is_some_and(|a| a.block_id == block_id) {
             // A window elsewhere: the anchor starts again at the new window's start (never clamped by its length).
             self.act(BlockAction::SetGraphemeOffset(0));
         }
-        self.bases.insert(block_id.to_owned(), (seq, base));
         self.seeks.insert(block_id.to_owned(), seek);
         self.load(block_id);
     }
 
     /// The anchor of `block_id` at the body byte `seek.at` of its window held now (one screen back with `seek.back`).
-    fn apply_seek(&mut self, block_id: &str, seek: Seek) {
+    fn apply_seek(&mut self, block_id: &str, seek: &Seek) {
         let Some((start, _)) = self.list.window(block_id) else {
             return;
         };
@@ -2311,6 +2574,17 @@ impl Blocks {
     #[cfg(test)]
     pub(crate) fn set_filter(&mut self, filter: crate::block_action::BlockFilter) {
         let _ = self.act(BlockAction::SetFilter(filter));
+        // Another list: what was asked in the old one is retired (L1).
+        let asked: BTreeSet<String> = self
+            .reads
+            .keys()
+            .chain(self.seeks.keys())
+            .chain(self.scan.as_ref().map(|s| &s.ticket.block_id))
+            .cloned()
+            .collect();
+        for id in asked {
+            self.leave(&id);
+        }
     }
 
     fn act(&mut self, action: BlockAction) -> Option<BlockEffect> {
@@ -2393,6 +2667,7 @@ impl Blocks {
         // MEM-1 give-back: the loaded body of the version this one replaces gives its inline ranges back to the cache
         // before the newer version drops it, so the block opens again without a host read.
         self.give_back(&block_id);
+        let replaced = self.facts.get(&block_id).map(|f| f.seq);
         // A fact from a Focus descriptor is replaced whole: the event carries the lengths the descriptor did not.
         let mut fact = match self.facts.remove(&block_id) {
             Some(fact) if !fact.provisional => fact,
@@ -2401,16 +2676,7 @@ impl Blocks {
                     self.waiting
                         .retain(|w| !matches!(w, Wait::Load(id) if *id == block_id));
                 }
-                Fact {
-                    kind: block_kind,
-                    run_id: run_id.clone(),
-                    seq: seq_u,
-                    pieces: BTreeMap::new(),
-                    need: None,
-                    identity: Vec::new(),
-                    provisional: false,
-                    absent: None,
-                }
+                Fact::new(block_kind, run_id.clone(), seq_u)
             }
         };
         fact.seq = seq_u;
@@ -2524,6 +2790,14 @@ impl Blocks {
                 fact.pieces.clear();
                 fact.identity.clear();
                 reader.cached.remove(&block_id);
+                // A historical event without its candidate or kind says so until the evidence query names them
+                // (CR-060 decision 1), and after a query that failed.
+                for key in ["candidate_id", "kind"] {
+                    if payload[key].as_str().is_none_or(str::is_empty) {
+                        let name = key.strip_suffix("_id").unwrap_or(key);
+                        fact.identity.push(format!("{name} {UNKNOWN}"));
+                    }
+                }
                 fact.need = Some(Need::Evidence {
                     run_id: fact.run_id.clone().unwrap_or_default(),
                     evidence_id: payload["evidence_id"]
@@ -2548,6 +2822,21 @@ impl Blocks {
                     diff_body(payload)
                 } else {
                     let (piece, identity) = test_body(payload);
+                    let (count, lines) = observation_lines(payload);
+                    fact.observed = (count, lines.len());
+                    if count > 0 {
+                        reader.cache(&block_id, seq_u, 0, lines);
+                    }
+                    fact.need = payload["candidate_id"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                        .then(|| Need::Binding {
+                            run_id: fact.run_id.clone().unwrap_or_default(),
+                            evidence_id: payload["evidence_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        });
                     (piece, identity, None)
                 };
                 fact.pieces.extend(piece.map(|p| (0, p)));
@@ -2589,7 +2878,7 @@ impl Blocks {
         if let Some(entry) = reader.cached.get_mut(&block_id) {
             entry.0 = seq_u;
         }
-        if body_len > MAX_CACHED_BODY_BYTES as u64 {
+        if body_len > MAX_CACHED_BODY_BYTES as u64 && block_kind != BlockKind::Test {
             reader.cached.remove(&block_id);
         }
         let body_len = usize::try_from(body_len).unwrap_or(usize::MAX);
@@ -2612,6 +2901,17 @@ impl Blocks {
             self.retain(&block_id);
         } else {
             self.list.reader_mut().cached.remove(&block_id);
+        }
+        match replaced {
+            // The version a Focus descriptor named, its body known now: a search that waited for it goes on (L4).
+            Some(seq) if seq == seq_u => {
+                if self.awaits(&block_id) {
+                    self.dispatch();
+                }
+            }
+            // A newer version: what was asked of the older one is retired (L1).
+            Some(_) => self.leave(&block_id),
+            None => {}
         }
         self.forget_dropped();
         self.trim();
@@ -2720,6 +3020,7 @@ impl Blocks {
                         fact.seq = seq;
                         fact.need = Some(Need::Probe { refs });
                     }
+                    self.leave(&block_id);
                     self.checked();
                 }
             }
@@ -2752,14 +3053,9 @@ impl Blocks {
         self.facts.insert(
             block_id.clone(),
             Fact {
-                kind,
-                run_id: descriptor.run_id.clone(),
-                seq,
-                pieces: BTreeMap::new(),
                 need: Some(Need::Probe { refs }),
-                identity: Vec::new(),
                 provisional: true,
-                absent: None,
+                ..Fact::new(kind, descriptor.run_id.clone(), seq)
             },
         );
         self.checked();
@@ -2819,8 +3115,28 @@ impl Blocks {
             self.act(BlockAction::Expand);
         }
         self.resolution_budget.remove(&id);
+        if self.error(&id).is_some()
+            && self.scan.as_ref().is_some_and(|s| {
+                s.ticket.block_id == id
+                    && matches!(s.phase, Phase::Failed(_) | Phase::Unsearchable(_))
+            })
+        {
+            // The read that ended the search is asked again: what it said of the search is past.
+            self.scan = None;
+        }
+        self.observe_again(&id);
         self.load(&id);
         self.checked();
+    }
+
+    /// The observation lines of an opened test block that left the ledger are read again from its event (CR-060
+    /// decision 1: every observation is reachable). Asked by the user's own open only, never by a trim.
+    fn observe_again(&mut self, block_id: &str) {
+        if self.unobserved(block_id)
+            && let Some(fact) = self.facts.get_mut(block_id).filter(|f| f.need.is_none())
+        {
+            fact.need = Some(Need::Observed);
+        }
     }
 
     /// Read the selected block again after a failure or a budget wait; nothing for an untouched healthy block.
@@ -2925,7 +3241,9 @@ impl Blocks {
             let tag = self.tag(block_id, fact);
             self.resolution_budget.remove(block_id);
             self.unresolved.remove(block_id);
-            self.resolving.insert((block_id.to_owned(), fact.seq));
+            let ticket = self.ticket(block_id, Purpose::Resolve);
+            self.resolving
+                .insert((block_id.to_owned(), tag.seq), ticket);
             self.jobs.push(Job::Resolve { tag, need });
             return true;
         }
@@ -2945,12 +3263,16 @@ impl Blocks {
         self.list.reader_mut().bind(block_id, seq, pieces);
         // A body above the bound keeps its references bound: its search pages read them too.
         let big = self.big(block_id);
+        let ticket = self.ticket(block_id, Purpose::Window(self.base(block_id)));
         let request = if big {
             let base = usize::try_from(self.base(block_id)).unwrap_or(usize::MAX);
             self.list.request_window(block_id, base, MAX_PAGE_BYTES)
         } else {
             self.list.request_body(block_id)
         };
+        if matches!(request, BodyRequest::Started { .. }) {
+            self.reads.insert(block_id.to_owned(), ticket);
+        }
         let started = match request {
             BodyRequest::Loaded { notices } => {
                 if !big {
@@ -2993,12 +3315,13 @@ impl Blocks {
     }
 
     /// The body of `block_id` from its cached inline text, in this call (MEM-1: no page, no slot, one settled read for
-    /// the debug record): the list makes room for it and the loaded body takes the cached text over.
+    /// the debug record): the list makes room for it and the loaded body takes the cached text over. A test block's
+    /// cached text is its observation lines, never its body.
     fn load_whole(&mut self, block_id: &str) -> Whole {
         let Some(fact) = self
             .facts
             .get(block_id)
-            .filter(|f| f.need.is_none() && !f.binary())
+            .filter(|f| f.need.is_none() && !f.binary() && f.kind != BlockKind::Test)
         else {
             return Whole::NotCached;
         };
@@ -3056,97 +3379,166 @@ impl Blocks {
         if !big {
             reader.unbind(block_id, seq);
         }
-        if reader
-            .cached
+        // A test block's cached text is its observation lines, no part of its body.
+        let test = self
+            .facts
             .get(block_id)
-            .is_some_and(|(cached, _)| *cached == seq)
+            .is_some_and(|f| f.kind == BlockKind::Test);
+        if !test
+            && reader
+                .cached
+                .get(block_id)
+                .is_some_and(|(cached, _)| *cached == seq)
         {
             reader.cached.remove(block_id);
         }
-        self.list.set_retained(block_id, seq, 0);
+        self.retain(block_id);
         self.notices(notices);
         if big && !self.window_matches(block_id) {
             // A window asked for elsewhere since this one was: that one is read next.
             self.load(block_id);
         } else if big && let Some(seek) = self.seeks.remove(block_id) {
-            self.apply_seek(block_id, seek);
+            self.apply_seek(block_id, &seek);
         }
-        if let Some((id, query)) = self.pending_search.take() {
-            if id == block_id && self.anchored().as_deref() == Some(id.as_str()) {
-                self.act(BlockAction::Search(query));
-            } else if id != block_id {
-                self.pending_search = Some((id, query));
-            }
+        if self.awaits(block_id) {
+            self.dispatch();
         }
     }
 
     pub(crate) fn fold(&mut self) {
-        if self.anchored().is_some() {
+        if let Some(id) = self.anchored() {
+            self.leave(&id);
             self.act(BlockAction::Collapse);
         }
+        self.checked();
     }
 
     pub(crate) fn full(&mut self) {
         let Some(id) = self.anchored() else {
             return;
         };
+        if self.fullscreen().is_none() {
+            let seq = self.facts.get(&id).map_or(0, |f| f.seq);
+            self.entered = Some((id.clone(), seq, self.base(&id)));
+        }
         self.act(BlockAction::Fullscreen);
+        self.observe_again(&id);
         self.load(&id);
         self.checked();
     }
 
     /// Esc: leave exactly one block action layer. False when there was none.
     pub(crate) fn back(&mut self) -> bool {
-        if self.layers().is_empty() {
+        let Some(layer) = self.layers().last().copied() else {
             return false;
+        };
+        let Some(id) = self.anchored() else {
+            self.act(BlockAction::Return);
+            return true;
+        };
+        if layer == ActionLayer::Search {
+            // The search over a loaded body, and what was said of one asked since.
+            self.scan = None;
+            self.act(BlockAction::Return);
+            self.checked();
+            return true;
+        }
+        self.leave(&id);
+        let version = self.facts.get(&id).map(|f| f.seq);
+        if layer == ActionLayer::Fullscreen
+            && let Some((block_id, seq, base)) = self.entered.take()
+            && block_id == id
+            && version == Some(seq)
+            && base != self.base(&id)
+        {
+            // The place Esc returns to is one of the window fullscreen was entered from: the window it ends on leaves
+            // first, so its length clamps nothing.
+            self.list.release_window(&id);
+            self.after_list();
+            self.bases.insert(id.clone(), (seq, base));
         }
         self.act(BlockAction::Return);
+        if self.shown(&id) && self.big(&id) {
+            self.load(&id);
+        }
+        self.checked();
         true
     }
 
-    /// The full-text search of the selected block: run now when its body is loaded, else once it is. A body above the
-    /// cache bound is searched without being loaded (M4-T05 S5b-2): the search runs to a result, in place (MEM-6).
+    /// The full-text search of the selected block (DC-S5B12-LIFETIME L4): a new one, whatever the last one waits for.
+    /// Its query is 1 to 256 bytes, as the host's search route takes it, whatever the body is read from (L5). It runs
+    /// now when its body is known, else once it is ([`Blocks::dispatch`]).
     pub(crate) fn search_for(&mut self, query: &str) {
         self.layout_revision += 1;
         let Some(id) = self.anchored() else {
             return;
         };
-        if query.is_empty() {
-            return;
-        }
-        if self.big(&id) {
-            self.pending_search = None;
-            self.follow_match = false;
-            let seq = self.facts.get(&id).map_or(0, |f| f.seq);
-            self.searches += 1;
-            self.scan = Some(Scan {
-                number: self.searches,
-                block_id: id,
-                seq,
-                query: query.to_owned(),
-                known: BTreeSet::new(),
-                from: 0,
-                to: 0,
-                carry: Vec::new(),
-                cursor: None,
-                current: None,
-                goal: Goal::First,
-                asked: false,
-                failed: None,
-            });
-            self.advance_scan();
-            self.checked();
-            return;
-        }
-        self.scan = None;
-        self.follow_match = true;
-        if self.list.state().loaded_body(&id).is_some() {
-            self.act(BlockAction::Search(query.to_owned()));
+        self.searches += 1;
+        let ticket = self.ticket(&id, Purpose::Search(self.searches));
+        // The query drawn of one that is too long is its start.
+        let cut = !(1..=MAX_SEARCH_QUERY_BYTES).contains(&query.len());
+        let drawn: String = if cut {
+            query.chars().take(40).collect()
         } else {
-            self.pending_search = Some((id.clone(), query.to_owned()));
-            self.load(&id);
+            query.to_owned()
+        };
+        // The window the last search asked for is no longer wanted.
+        if let Some(last) = self.scan.replace(Scan::new(ticket, &drawn)) {
+            self.retire(&last.ticket.block_id);
+        }
+        if cut {
+            self.ended(Phase::Failed(format!("查询无效 {QUERY_BOUND}")));
+        } else {
+            self.dispatch();
         }
         self.checked();
+    }
+
+    /// The search asked last ends as `phase`.
+    fn ended(&mut self, phase: Phase) {
+        self.layout_revision += 1;
+        if let Some(scan) = self.scan.as_mut() {
+            scan.phase = phase;
+            scan.asked = false;
+        }
+    }
+
+    /// The search that waits for its body goes on by what the body is now (L4): its resolution or its read is asked
+    /// for and it waits on; a body above the bound is searched in place (MEM-6), a loaded one in the block state; a
+    /// block without text ends it at once, and says why. One whose block is no longer selected is dropped.
+    fn dispatch(&mut self) {
+        let Some(id) = self.scan.as_ref().map(|s| s.ticket.block_id.clone()) else {
+            return;
+        };
+        if !self.awaits(&id) {
+            return;
+        }
+        let Some(fact) = self
+            .facts
+            .get(&id)
+            .filter(|_| self.anchored().as_deref() == Some(id.as_str()))
+        else {
+            self.scan = None;
+            return;
+        };
+        if let Some(absent) = fact.absent.clone() {
+            self.ended(Phase::Unsearchable(absent));
+        } else if fact.need.is_none() && fact.binary() {
+            self.ended(Phase::Unsearchable("正文不是文本".to_owned()));
+        } else if self.big(&id) {
+            self.follow_match = false;
+            if let Some(scan) = self.scan.as_mut() {
+                scan.phase = Phase::Running(Goal::First);
+            }
+            self.advance_scan();
+        } else if fact.need.is_none() && self.list.state().loaded_body(&id).is_some() {
+            self.follow_match = true;
+            if let Some(scan) = self.scan.take() {
+                self.act(BlockAction::Search(scan.query));
+            }
+        } else {
+            self.load(&id);
+        }
     }
 
     pub(crate) fn next_match(&mut self, forward: bool) {
@@ -3154,20 +3546,17 @@ impl Blocks {
         let Some(anchored) = self.anchored() else {
             return;
         };
-        if let Some(scan) = self
-            .scan
-            .as_mut()
-            .filter(|s| s.block_id == anchored && s.goal == Goal::Idle)
-        {
-            if let Some(current) = scan.current {
-                scan.goal = if forward {
+        if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket.block_id == anchored) {
+            let ended = matches!(scan.phase, Phase::Done | Phase::Failed(_));
+            if let Some(current) = scan.current.filter(|_| ended) {
+                scan.phase = Phase::Running(if forward {
                     Goal::After(current)
                 } else {
                     Goal::Before(current)
-                };
-                scan.failed = None;
+                });
                 self.advance_scan();
             }
+            self.checked();
             return;
         }
         let action = if forward {
@@ -3197,17 +3586,18 @@ impl Blocks {
             return;
         };
         let q = scan.query.len() as u64;
+        let Phase::Running(goal) = scan.phase else {
+            return;
+        };
         let ended = match step {
             Ok(step) => step == Step::End,
             Err(why) => {
-                scan.failed = Some(why);
-                scan.goal = Goal::Idle;
+                self.ended(Phase::Failed(format!("读取失败 {why}")));
                 return;
             }
         };
         // Some(Some(at)): the match to show; Some(None): no match at all; None: read on.
-        let found: Option<Option<u64>> = match scan.goal {
-            Goal::Idle => return,
+        let found: Option<Option<u64>> = match goal {
             Goal::First => match scan.known.first().copied() {
                 Some(first) if scan.from == 0 => Some(Some(first)),
                 _ if ended && scan.from == 0 => Some(None),
@@ -3237,7 +3627,7 @@ impl Blocks {
                     Some(previous)
                 } else if scan.from == 0 {
                     // Before the first match: the last one.
-                    scan.goal = Goal::Last;
+                    scan.phase = Phase::Running(Goal::Last);
                     ended.then(|| scan.known.last().copied())
                 } else {
                     scan.restart(Goal::Before(at));
@@ -3250,8 +3640,8 @@ impl Blocks {
         match found {
             Some(at) => {
                 scan.current = at;
-                scan.goal = Goal::Idle;
-                show = at.map(|at| (scan.block_id.clone(), at));
+                scan.phase = Phase::Done;
+                show = at.map(|at| (scan.ticket.clone(), at));
             }
             None if !scan.asked => {
                 scan.asked = true;
@@ -3261,24 +3651,19 @@ impl Blocks {
             }
             None => {}
         }
-        if let Some((id, at)) = show {
-            let held = self
-                .list
-                .window(&id)
-                .is_some_and(|(s, l)| s as u64 <= at && at + q <= (s + l) as u64);
+        if let Some((ticket, at)) = show {
+            let id = ticket.block_id.clone();
+            let held = self.window_matches(&id)
+                && self
+                    .list
+                    .window(&id)
+                    .is_some_and(|(s, l)| s as u64 <= at && at + q <= (s + l) as u64);
             let base = if held {
                 self.base(&id)
             } else {
                 at.saturating_sub(MAX_PAGE_BYTES as u64 / 4)
             };
-            self.seek_window(
-                &id,
-                base,
-                Seek {
-                    at,
-                    back: Back::None,
-                },
-            );
+            self.seek_window(&id, base, at, Back::None, Some(ticket));
         }
         self.serve();
     }
@@ -3289,8 +3674,8 @@ impl Blocks {
         let scan = self.scan.as_ref()?;
         let fact = self
             .facts
-            .get(&scan.block_id)
-            .filter(|f| f.seq == scan.seq)?;
+            .get(&scan.ticket.block_id)
+            .filter(|f| f.seq == scan.ticket.seq)?;
         Some(scan.step(&fact.pieces, fact.body_len()))
     }
 
@@ -3299,7 +3684,7 @@ impl Blocks {
         if !self
             .scan
             .as_ref()
-            .is_some_and(|s| s.asked && s.goal != Goal::Idle)
+            .is_some_and(|s| s.asked && matches!(s.phase, Phase::Running(_)))
         {
             return true;
         }
@@ -3314,7 +3699,8 @@ impl Blocks {
             self.scan = None;
             return true;
         };
-        let (number, id, seq) = (scan.number, scan.block_id.clone(), scan.seq);
+        let ticket = scan.ticket.clone();
+        let (id, seq) = (ticket.block_id.clone(), ticket.seq);
         let host = match &step {
             Step::Page { offset, len, .. } => {
                 let (offset, len) = (*offset as usize, *len as usize);
@@ -3346,7 +3732,7 @@ impl Blocks {
             // Nothing is asked once everything is read ([`Blocks::advance_scan`]).
             Step::End => return true,
         };
-        self.asked = Some(Asked { number, step, host });
+        self.asked = Some(Asked { ticket, step, host });
         true
     }
 
@@ -3386,28 +3772,50 @@ impl Blocks {
         }
     }
 
-    /// The search request that was out answered (`take` gives its answer to the search): the search moves on, or says
-    /// why it cannot. The answer to a search replaced meanwhile is dropped.
-    fn answered(&mut self, take: impl FnOnce(&mut Scan, Step) -> Result<(), String>) {
+    /// The search request that was out answered (`take` gives its answer to the search): its slot is free; unless its
+    /// ticket is still current that is all (L2). The search moves on, or says why it cannot (L3).
+    fn answered(&mut self, take: impl FnOnce(&mut Scan, Step) -> Result<(), ReaderError>) {
         let Some(asked) = self.asked.take() else {
             return;
         };
-        let Some(scan) = self.scan.as_mut().filter(|s| s.number == asked.number) else {
+        if !self.current(&asked.ticket) {
+            return;
+        }
+        let Some(scan) = self.scan.as_mut() else {
             return;
         };
         scan.asked = false;
-        if let Err(why) = take(scan, asked.step) {
-            scan.failed = Some(crate::tui::fold::visible(&why));
-            scan.goal = Goal::Idle;
-            return;
+        match take(scan, asked.step) {
+            Ok(()) => self.advance_scan(),
+            Err(error) => {
+                if !self.lost(&asked.ticket.block_id, &error) {
+                    self.ended(Phase::Failed(failed_line(&error)));
+                }
+            }
         }
-        self.advance_scan();
+    }
+
+    /// A read of the present window or search of `block_id` failed with `error` (L3): when its object was reclaimed and
+    /// it is the selected block, the block is unrecoverable (lead ruling Q9) and true is returned; any other failure
+    /// stays in its own block with retry and return (LOW7-R-107).
+    fn lost(&mut self, block_id: &str, error: &ReaderError) -> bool {
+        if error.category() != ReaderErrorCategory::Collected
+            || self.anchor().is_none_or(|a| a.block_id != block_id)
+        {
+            return false;
+        }
+        self.act(BlockAction::MarkUnrecoverable(block_id.to_owned()));
+        self.facts.remove(block_id);
+        self.results.remove(block_id);
+        self.list.reader_mut().cached.remove(block_id);
+        self.forget_dropped();
+        true
     }
 
     /// One page of the body answered (an inline run's, or the bytes around the edge of two stretches).
     fn scanned(&mut self, page: crate::block_cache::Scanned) {
         self.answered(|scan, step| {
-            let bytes = page.bytes.map_err(|error| error.detail)?;
+            let bytes = page.bytes?;
             match step {
                 Step::Page {
                     len, upto, carry, ..
@@ -3415,7 +3823,10 @@ impl Blocks {
                     scan.take_page(&bytes, upto, carry);
                     Ok(())
                 }
-                _ => Err(format!("a search page of {} bytes", bytes.len())),
+                _ => Err(unexpected(format!(
+                    "a search page of {} bytes",
+                    bytes.len()
+                ))),
             }
         });
     }
@@ -3423,10 +3834,12 @@ impl Blocks {
     /// One page of the host's search answered.
     fn searched(&mut self, answer: Result<ArtifactSearchPage, ReaderError>) {
         self.answered(|scan, step| {
-            let page = answer.map_err(|error| error.detail)?;
+            let page = answer?;
             match step {
                 Step::Host { segment, edge } => scan.take_host(segment.first_offset, edge, page),
-                Step::End | Step::Page { .. } => Err("a search answer not asked for".to_owned()),
+                Step::End | Step::Page { .. } => {
+                    Err(unexpected("a search answer not asked for".to_owned()))
+                }
             }
         });
     }
@@ -3466,28 +3879,14 @@ impl Blocks {
             {
                 // The frame reached the window's end: the next window starts where it ends.
                 self.follow_match = false;
-                self.seek_window(
-                    &id,
-                    start + len,
-                    Seek {
-                        at: start + len,
-                        back: Back::None,
-                    },
-                );
+                self.seek_window(&id, start + len, start + len, Back::None, None);
                 return true;
             }
             if !forward && drawn.start == 0 && start > 0 {
                 // PageUp at the window's start: the window before, one screen above this one's first row.
                 self.follow_match = false;
                 let base = start.saturating_sub(MAX_PAGE_BYTES as u64 / 2);
-                self.seek_window(
-                    &id,
-                    base,
-                    Seek {
-                        at: start,
-                        back: Back::Above,
-                    },
-                );
+                self.seek_window(&id, base, start, Back::Above, None);
                 return true;
             }
         }
@@ -3642,7 +4041,7 @@ impl Blocks {
                             record.seq
                         ));
                     }
-                    if !(self.waits(id) || self.resolving.contains(&(id.clone(), record.seq))) {
+                    if !(self.waits(id) || self.resolving.contains_key(&(id.clone(), record.seq))) {
                         return Err(format!(
                             "the copy of {id} waits for a resolution neither queued nor out"
                         ));
@@ -3683,29 +4082,37 @@ impl Blocks {
         Ok(())
     }
 
-    /// DC-S5B12-LIFETIME L4 (tests): a search that waits for its body has that body's read or resolution out or in the
-    /// wait list, and one that looks for a match has its own request out or in the wait list.
-    #[cfg(test)]
+    /// DC-S5B12-LIFETIME L4: a search that waits for its body has that body's read or resolution out or in the wait
+    /// list, one that runs has its own request out or in the wait list, and the ticket of either is current.
     pub(crate) fn search_check(&self) -> Result<(), String> {
-        if let Some((id, _)) = &self.pending_search
-            && !(self.waits(id)
-                || self.resolves(id)
-                || matches!(self.list.body_load(id), Some(BodyLoad::Loading { .. })))
-        {
-            return Err(format!("the search of {id} waits for a body nothing reads"));
+        let Some(scan) = &self.scan else {
+            return Ok(());
+        };
+        let id = &scan.ticket.block_id;
+        let answered_by = match scan.phase {
+            Phase::AwaitingBody => self.reading(id),
+            Phase::Running(_) => {
+                self.waiting.contains(&Wait::Scan)
+                    || self.asked.as_ref().is_some_and(|a| a.ticket == scan.ticket)
+            }
+            Phase::Done | Phase::Failed(_) | Phase::Unsearchable(_) => return Ok(()),
+        };
+        if !answered_by {
+            return Err(format!(
+                "the search of {id} ({:?}) waits for nothing",
+                scan.phase
+            ));
         }
-        if let Some(scan) = self.scan.as_ref().filter(|s| s.goal != Goal::Idle)
-            && !self.waiting.contains(&Wait::Scan)
-            && !self.asked.as_ref().is_some_and(|a| a.number == scan.number)
-        {
-            return Err(format!("the search of {} asks nothing", scan.block_id));
+        if !self.current(&scan.ticket) {
+            return Err(format!("the search of {id} waits in a view that was left"));
         }
         Ok(())
     }
 
-    /// C5 in debug builds: the copy records' invariant holds when a call into the blocks returns.
+    /// C5 and L4 in debug builds: both invariants hold when a call into the blocks returns.
     fn checked(&self) {
         debug_assert_eq!(self.copy_check(), Ok(()), "DC-T05S5A-COPY C5");
+        debug_assert_eq!(self.search_check(), Ok(()), "DC-S5B12-LIFETIME L4");
     }
 
     /// A waiting copy leaves the wait list for a slot (C2: re-checked at its version first): its job carries the
@@ -3743,7 +4150,16 @@ impl Blocks {
 
     /// Answers of the reader: bodies loaded or failed. True when something changed.
     pub(crate) fn poll(&mut self) -> bool {
-        let events = self.list.poll();
+        // L2: the answer of a body read whose ticket is no longer current frees its slot and nothing else.
+        let stale: BTreeMap<String, u64> = self
+            .reads
+            .iter()
+            .filter(|(_, ticket)| !self.current(ticket))
+            .map(|(id, ticket)| (id.clone(), ticket.seq))
+            .collect();
+        let events = self
+            .list
+            .poll_current(|r| stale.get(&r.block_id) != Some(&r.seq));
         let scanned = self.list.take_scanned();
         self.after_list();
         let searched = self.take_searched();
@@ -3765,6 +4181,7 @@ impl Blocks {
                     notices,
                 } => {
                     self.settled += 1;
+                    self.reads.remove(&block_id);
                     self.loaded(&block_id, seq, &notices);
                 }
                 LoadEvent::Failed {
@@ -3773,18 +4190,19 @@ impl Blocks {
                     error,
                 } => {
                     self.settled += 1;
+                    self.reads.remove(&block_id);
                     self.list.reader_mut().unbind(&block_id, seq);
-                    // Only a reclaimed object of the selected block is unrecoverable (lead ruling Q9); any other
-                    // failure stays in its own block with retry and return (LOW7-R-107).
-                    if let LoadError::Reader(err) = &error
-                        && err.kind == ReaderErrorKind::NotFound
-                        && err.detail.contains("(collected)")
-                        && self.anchor().is_some_and(|a| a.block_id == block_id)
+                    // The search that waited for this body ends with it (L4).
+                    let reader_error = match &error {
+                        LoadError::Reader(error) => Some(error),
+                        _ => None,
+                    };
+                    if !reader_error.is_some_and(|error| self.lost(&block_id, error))
+                        && self.awaits(&block_id)
                     {
-                        self.act(BlockAction::MarkUnrecoverable(block_id.clone()));
-                        self.facts.remove(&block_id);
-                        self.results.remove(&block_id);
-                        self.list.reader_mut().cached.remove(&block_id);
+                        self.ended(Phase::Failed(
+                            reader_error.map_or_else(|| format!("读取失败 {error:?}"), failed_line),
+                        ));
                     }
                     // A failed load moves the block's copy record in the same step (C5).
                     self.advance_copy(&block_id);
@@ -3797,6 +4215,16 @@ impl Blocks {
                         Some(BodyLoad::Loading { .. })
                     ) {
                         self.list.reader_mut().unbind(&block_id, seq);
+                        // A retired read whose block is open still: what it shows now is read (L2).
+                        if stale.get(&block_id) == Some(&seq) {
+                            self.reads.remove(&block_id);
+                            let version = self.facts.get(&block_id).map(|f| f.seq);
+                            if version == Some(seq)
+                                && (self.shown(&block_id) || self.awaits(&block_id))
+                            {
+                                self.load(&block_id);
+                            }
+                        }
                     }
                     self.advance_copy(&block_id);
                 }
@@ -3822,7 +4250,14 @@ impl Blocks {
                 tag: Tag { block_id, seq, .. },
                 result,
             } => {
-                self.resolving.remove(&(block_id.clone(), seq));
+                let ticket = self.resolving.remove(&(block_id.clone(), seq));
+                // Its slot is free. What it resolves belongs to the block's version and is kept whichever view asked;
+                // its failure is shown only in the view that asked it, or to the copy that waits for it (L2, L3).
+                let wanted = ticket.is_some_and(|ticket| self.current(&ticket))
+                    || self
+                        .copies
+                        .get(&block_id)
+                        .is_some_and(|r| r.seq == seq && matches!(r.state, CopyState::Resolving));
                 // A result for a version since replaced, or for a block its own event gave meanwhile, is dropped; the
                 // block's copy record moves in the same step (C5).
                 let Some(fact) = self
@@ -3836,6 +4271,33 @@ impl Blocks {
                     return;
                 };
                 match result {
+                    // A test block's own: its candidate, or its observation lines. Its body stays what it is.
+                    Ok((_, lines)) if fact.kind == BlockKind::Test => {
+                        match fact.need.take() {
+                            Some(Need::Observed) => {
+                                let reader = self.list.reader_mut();
+                                reader.cached.remove(&block_id);
+                                reader.cache(&block_id, seq, 0, lines.join("\n"));
+                                self.retain(&block_id);
+                            }
+                            _ => {
+                                let candidate =
+                                    lines.iter().find_map(|l| l.strip_prefix("candidate "));
+                                for line in &mut fact.identity {
+                                    *line = line.replace(
+                                        &format!("candidate {UNKNOWN}"),
+                                        &format!("candidate {}", candidate.unwrap_or(UNKNOWN)),
+                                    );
+                                }
+                            }
+                        }
+                        self.advance_copy(&block_id);
+                        self.forget_dropped();
+                        self.trim();
+                        if self.shown(&block_id) {
+                            self.load(&block_id);
+                        }
+                    }
                     Ok((pieces, identity)) => {
                         let need = fact.need.take();
                         fact.provisional = false;
@@ -3898,21 +4360,30 @@ impl Blocks {
                                 .insert(block_id.clone(), self.list.body_bytes());
                         }
                         // Its follow-up load goes to the tail of the wait list (S5AMEM-R-105).
-                        if self.is_expanded(&block_id)
-                            || self.fullscreen() == Some(block_id.as_str())
-                            || self
-                                .pending_search
-                                .as_ref()
-                                .is_some_and(|(id, _)| *id == block_id)
-                        {
+                        if self.shown(&block_id) {
                             self.load(&block_id);
                         }
                     }
-                    Err(error) => {
+                    Err(error) if wanted => {
                         // The copy ends; the block's error view says why (Enter retries the read).
                         self.end_copy(&block_id, false);
-                        self.unresolved.insert(block_id, LoadError::Reader(error));
+                        if self.awaits(&block_id) {
+                            let why = crate::tui::fold::visible(&error.detail);
+                            self.ended(Phase::Unsearchable(why));
+                        }
+                        self.unresolved
+                            .insert(block_id.clone(), LoadError::Reader(error));
                     }
+                    Err(_) => {
+                        // Asked in a view that was left: the view of now asks again.
+                        if self.shown(&block_id) {
+                            self.load(&block_id);
+                        }
+                    }
+                }
+                // The search that waited for the resolution goes on by what the body is (L4).
+                if self.awaits(&block_id) {
+                    self.dispatch();
                 }
                 self.serve();
             }
@@ -3994,7 +4465,33 @@ impl Blocks {
             fact.kind.as_str(),
             crate::tui::fold::visible(block_id)
         ));
-        rows.extend(self.content(block_id, fact, error.as_ref(), room, icons));
+        rows.extend(self.content(block_id, fact, error.as_ref(), room, usize::MAX, icons));
+        rows
+    }
+
+    /// The observation lines of a test block (CR-060 decision 1), at most `most` of them.
+    fn observed_rows(&self, block_id: &str, fact: &Fact, most: usize, dot: &str) -> Vec<String> {
+        let (count, _) = fact.observed;
+        if count == 0 {
+            return Vec::new();
+        }
+        if self.unobserved(block_id) {
+            return vec![format!("  观测 {count} 条已让出内存 {dot} Enter 重新读取")];
+        }
+        let lines = self.list.reader().cached.get(block_id);
+        let mut rows: Vec<String> = lines
+            .into_iter()
+            .flat_map(|(_, texts)| texts.values())
+            .flat_map(|text| text.lines())
+            .take(most)
+            .map(|line| format!("  {line}"))
+            .collect();
+        if rows.len() < count && rows.len() == most {
+            rows.push(format!(
+                "  观测 其余 {} 条在展开视图中 {dot} Esc 返回",
+                count - most
+            ));
+        }
         rows
     }
 
@@ -4004,18 +4501,29 @@ impl Blocks {
         fact: &Fact,
         error: Option<&LoadError>,
         room: Room,
+        observed: usize,
         icons: IconSet,
     ) -> Vec<String> {
         let dot = Icon::Dot.glyph(icons);
+        if self.anchored().as_deref() == Some(block_id) {
+            // L6: the geometry a late answer is placed in, the body read or not.
+            self.room
+                .set(Some((room.width.saturating_sub(2), room.rows.max(1))));
+        }
         let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
+        rows.extend(self.observed_rows(block_id, fact, observed, dot));
         if self.big(block_id) {
-            // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger.
-            let window = self
-                .list
-                .window(block_id)
-                .map_or(String::new(), |(start, shown)| {
-                    format!("：窗口 字节 {start}..{}", start + shown)
-                });
+            // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger. The window
+            // asked for is named before it is read too: the line takes the same rows then (L6).
+            let (start, len) = self.list.window(block_id).map_or_else(
+                || {
+                    let base = self.base(block_id);
+                    let rest = fact.body_len().saturating_sub(base);
+                    (base, rest.min(MAX_PAGE_BYTES as u64))
+                },
+                |(start, len)| (start as u64, len as u64),
+            );
+            let window = format!("：窗口 字节 {start}..{}", start + len);
             rows.push(format!(
                 "  正文 {} 字节，超过 4 MiB 缓存上限，按窗口读取（每页至多 256 KiB）{window} {dot} PageUp/PageDown 翻页 {dot} Home/End 首尾",
                 fact.body_len()
@@ -4025,7 +4533,8 @@ impl Blocks {
             let candidate = fact
                 .identity
                 .iter()
-                .find_map(|l| l.strip_prefix("candidate "));
+                .find_map(|l| l.strip_prefix("candidate "))
+                .filter(|candidate| *candidate != UNKNOWN);
             rows.extend(
                 crate::block_ui::block_error_view(block_id, candidate, error)
                     .lines()
@@ -4086,20 +4595,26 @@ impl Blocks {
                 _ => rows.push(format!("  未读取 {dot} Enter 展开")),
             }
         }
-        if let Some(scan) = self.scan.as_ref().filter(|s| s.block_id == block_id) {
+        let scan = self.scan.as_ref().filter(|s| s.ticket.block_id == block_id);
+        if let Some(scan) = scan {
             let query = crate::tui::fold::visible(&scan.query);
-            rows.push(match (&scan.failed, scan.current, scan.goal) {
-                (Some(error), _, _) => format!("  搜索 {query} {dot} 读取失败 {error}"),
-                (None, _, goal) if goal != Goal::Idle => {
+            rows.push(match (&scan.phase, scan.current) {
+                (Phase::AwaitingBody | Phase::Running(_), _) => {
                     format!("  搜索 {query} {dot} 查找中（只读）")
                 }
-                (None, Some(at), _) => {
+                (Phase::Failed(why), _) => format!("  搜索 {query} {dot} {why}"),
+                (Phase::Unsearchable(why), _) => format!("  搜索 {query} {dot} 无法搜索：{why}"),
+                (Phase::Done, Some(at)) => {
                     format!("  搜索 {query} {dot} 字节 {at} {dot} n 下一处 {dot} N 上一处")
                 }
-                (None, None, _) => format!("  搜索 {query} {dot} 无匹配"),
+                (Phase::Done, None) => format!("  搜索 {query} {dot} 无匹配"),
             });
         }
-        if let Some(search) = self.search().filter(|s| s.block_id() == block_id) {
+        // The last search asked is the one named: one in the block state is past when another was asked since.
+        if let Some(search) = self
+            .search()
+            .filter(|s| s.block_id() == block_id && scan.is_none())
+        {
             rows.push(match search.current_match() {
                 Some(m) => format!(
                     "  搜索 {} {dot} 字节 {} {dot} n 下一处 {dot} N 上一处",
@@ -4146,7 +4661,10 @@ impl Blocks {
         }
         // Lay the rest out once with one body row, then give the body every row the others leave.
         let error = self.error(&id);
-        let probe = self.content(&id, fact, error.as_ref(), Room { rows: 1, ..room }, icons);
+        // A test block's observations leave the body its place: a third of the rows, the rest in the expanded block.
+        let observed = (room.rows / 3).max(1);
+        let one = Room { rows: 1, ..room };
+        let probe = self.content(&id, fact, error.as_ref(), one, observed, icons);
         let others = probe
             .iter()
             .map(|line| cut(line).len())
@@ -4163,6 +4681,7 @@ impl Blocks {
                     rows: body_rows,
                     ..room
                 },
+                observed,
                 icons,
             )
             .iter()
@@ -4181,8 +4700,8 @@ fn shown(value: &Value) -> String {
 }
 
 /// The body of one registered artifact row (`ArtifactRow::json`) as one segment at offset 0. Text by its registered
-/// classification only (`text_kind`, CR-060): a row without it is a binary object, shown by its metadata and the
-/// download action. None without an identity or a length.
+/// classification only (CR-060 decision 2): `text_kind` `text`, never its MIME type or name. Any other value, or a row
+/// without one, is shown by its metadata and the download action. None without an identity or a length.
 fn artifact_piece(row: &Value, identity: &mut Vec<String>) -> Option<Piece> {
     let (Some(id), Some(sha), Some(bytes)) = (
         row["artifact_id"].as_str(),
@@ -4191,7 +4710,7 @@ fn artifact_piece(row: &Value, identity: &mut Vec<String>) -> Option<Piece> {
     ) else {
         return None;
     };
-    let text = row["text_kind"].as_str().is_some_and(|k| !k.is_empty());
+    let text = row["text_kind"] == "text";
     if !text {
         let view = crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
             artifact_id: id.to_owned(),
@@ -4242,8 +4761,9 @@ fn diff_body(payload: &Value) -> (Option<Piece>, Vec<String>, Option<String>) {
 
 /// One check execution's test block (CR-060 decision 1): its body is stdout.log, else stderr.log when stdout.log is 0
 /// bytes and stderr.log is not; one file, never the two concatenated. Its lines name that file, the evidence, its
-/// candidate and check, the observations (at most 20) and every reference (3 + N: execution.json, stdout.log,
-/// stderr.log and each declared artifact).
+/// candidate (unknown in a historical event without one, until [`Need::Binding`] names it) and check, and every
+/// reference (3 + N: execution.json, stdout.log, stderr.log and each declared artifact). Its observations are
+/// [`observation_lines`].
 fn test_body(payload: &Value) -> (Option<Piece>, Vec<String>) {
     let rows: &[Value] = payload["artifacts"].as_array().map_or(&[], Vec::as_slice);
     let of = |kind: &str| rows.iter().find(|r| r["kind"] == kind);
@@ -4258,25 +4778,14 @@ fn test_body(payload: &Value) -> (Option<Piece>, Vec<String>) {
         Some(row) => format!("正文 {}（{} 字节）", shown(&row["name"]), bytes(Some(row))),
         None => "正文 无 stdout.log 引用".to_owned(),
     }];
+    let candidate = payload["candidate_id"].as_str().filter(|c| !c.is_empty());
     identity.push(format!(
         "evidence {}，candidate {}，check {}，{}",
         shown(&payload["evidence_id"]),
-        shown(&payload["candidate_id"]),
+        candidate.map_or_else(|| UNKNOWN.to_owned(), |c| shown(&Value::from(c))),
         shown(&payload["check_id"]),
         shown(&payload["outcome"])
     ));
-    for observation in payload["observations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(20)
-    {
-        identity.push(format!(
-            "观测 {} {}",
-            shown(&observation["test_id"]),
-            shown(&observation["status"])
-        ));
-    }
     for row in rows {
         identity.push(format!(
             "引用 {} {} {} 字节 sha256 {}",
@@ -4288,6 +4797,121 @@ fn test_body(payload: &Value) -> (Option<Piece>, Vec<String>) {
     }
     let piece = body.and_then(|row| artifact_piece(row, &mut identity));
     (piece, identity)
+}
+
+/// The observation lines of a check's `payload` (CR-060 decision 1): how many observations it carries, and one line for
+/// each, the failing ones first, its TEST id whole. Their text is bounded by [`MAX_OBSERVED_BYTES`]; what is over it is
+/// counted in the last line.
+fn observation_lines(payload: &Value) -> (usize, String) {
+    let all = crate::block_kinds::observations(payload);
+    let mut text = String::new();
+    for (i, (test, status)) in all.iter().enumerate() {
+        let line = format!(
+            "观测 {} {}",
+            crate::tui::fold::visible(test),
+            crate::tui::fold::visible(status)
+        );
+        if text.len() + line.len() > MAX_OBSERVED_BYTES {
+            text.push_str(&format!(
+                "\n观测 另有 {} 条未列出（文本上限 1 MiB）",
+                all.len() - i
+            ));
+            break;
+        }
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+    (all.len(), text)
+}
+
+/// The cells [`test_summary`] takes at most in a folded test row.
+const TEST_SUMMARY_CELLS: usize = 72;
+
+/// What a check's folded test row says of its observations (CR-060 decision 1), after `dot`:
+/// `· FAIL 1 PASS 20 · TEST-777-21 TEST-777-01 +19`. The count of each status and the TEST ids, the failing ones first,
+/// as many as [`TEST_SUMMARY_CELLS`] hold (one at least, cut when it is longer), then how many are not named. Empty
+/// without observations.
+pub(super) fn test_summary(payload: &Value, dot: &str) -> String {
+    const STATUSES: usize = 4;
+    let all = crate::block_kinds::observations(payload);
+    if all.is_empty() {
+        return String::new();
+    }
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (_, status) in &all {
+        match counts.iter_mut().find(|(s, _)| s == status) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((status, 1)),
+        }
+    }
+    // Of more statuses than that the first two and the last are named, the others counted together.
+    if counts.len() > STATUSES {
+        let last = counts.len() - 1;
+        let others = counts.drain(STATUSES - 2..last).map(|(_, n)| n).sum();
+        counts.insert(STATUSES - 2, ("其余", others));
+    }
+    let counted: Vec<String> = counts
+        .iter()
+        .map(|(status, n)| format!("{} {n}", cut(status, 8)))
+        .collect();
+    let mut out = format!(" {dot} {} {dot}", counted.join(" "));
+    let rest = format!(" +{}", all.len());
+    let mut room = TEST_SUMMARY_CELLS.saturating_sub(width(&out) + width(&rest));
+    let mut named = 0;
+    for (test, _) in &all {
+        let name = cut(test, room.saturating_sub(1));
+        let whole = named == 0 || test.chars().count() <= name.chars().count();
+        if room < 2 || !whole {
+            break;
+        }
+        out.push(' ');
+        out.push_str(&name);
+        room = room.saturating_sub(width(&name) + 1);
+        named += 1;
+    }
+    if named < all.len() {
+        out.push_str(&format!(" +{}", all.len() - named));
+    }
+    out
+}
+
+/// The cells `text` takes.
+fn width(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    text.graphemes(true).map(crate::tui::editor::cells).sum()
+}
+
+/// `text`, its control characters visible, whole when it fits `cells`, else its start and `…`.
+fn cut(text: &str, cells: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    // More characters than cells never fit: the rest is not looked at.
+    let head: String = text.chars().take(cells + 1).collect();
+    let shown = crate::tui::fold::visible(&head);
+    if width(&shown) <= cells {
+        return shown;
+    }
+    let (mut out, mut taken) = (String::new(), 0);
+    for g in shown.graphemes(true) {
+        let w = crate::tui::editor::cells(g);
+        if taken + w + 1 > cells {
+            break;
+        }
+        out.push_str(g);
+        taken += w;
+    }
+    out.push('…');
+    out
+}
+
+/// What a search line says of a read that failed (L3): the failure, and whether asking again can help.
+fn failed_line(error: &ReaderError) -> String {
+    let why = crate::tui::fold::visible(&error.detail);
+    match error.category() {
+        ReaderErrorCategory::Transient => format!("读取失败 {why}，可重新搜索"),
+        _ => format!("读取失败 {why}"),
+    }
 }
 
 /// Runs one job against the host (off the draw thread): read-only GETs and a file under `.hoh/exports`.
@@ -4306,8 +4930,14 @@ pub(crate) fn run_job(
                     sha256s,
                 } => resolve_evidence(host, &run_id, &evidence_id, &sha256s),
                 Need::Task { run_id, task_id } => resolve_task(host, &run_id, &task_id),
-                Need::Probe { .. } => resolve_with(&AtHost(host.clone()), &tag, &need)
-                    .unwrap_or_else(|| unreachable!("a probe resolves through its source")),
+                Need::Binding {
+                    run_id,
+                    evidence_id,
+                } => resolve_binding(host, &run_id, &evidence_id),
+                Need::Probe { .. } | Need::Observed => {
+                    resolve_with(&AtHost(host.clone()), &tag, &need)
+                        .unwrap_or_else(|| unreachable!("it resolves through its source"))
+                }
             },
             tag,
         },
@@ -4493,67 +5123,22 @@ fn copy_pieces(
     Ok(())
 }
 
-/// The evidence record of `evidence_id`, bound to its own candidate (never a same-named file of another one) and to
-/// one of the artifacts its event named; its single segment and its identity lines (candidate, evidence, state).
-fn resolve_evidence(
+/// The row of `evidence_id` in the evidence query of `run_id` (`GET /v1/runs/{run_id}/evidence`, `listEvidence`).
+fn evidence_item(
     host: &HostInfo,
     run_id: &str,
     evidence_id: &str,
-    sha256s: &[String],
-) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
+) -> Result<crate::block_ui::EvidenceItem, ReaderError> {
     let mut cursor: Option<String> = None;
     for _ in 0..1_000 {
         let page = crate::block_ui::list_evidence(host, run_id, None, None, 100, cursor.as_deref())
             .map_err(|f| f.reader())?;
-        if let Some(item) = page.items.iter().find(|i| i.evidence_id == evidence_id) {
-            let Some(art) = item.artifact.clone() else {
-                return Err(ReaderError {
-                    kind: ReaderErrorKind::NotFound,
-                    detail: format!("evidence {evidence_id} has no bound artifact"),
-                });
-            };
-            if !sha256s.is_empty() && !sha256s.contains(&art.sha256) {
-                return Err(ReaderError {
-                    kind: ReaderErrorKind::BindingMismatch,
-                    detail: format!(
-                        "evidence {evidence_id} names {} ({}), not an artifact of its event",
-                        art.artifact_id, art.sha256
-                    ),
-                });
-            }
-            let text = art.mime.starts_with("text/") || art.mime.contains("json");
-            let resolved = crate::block_ui::resolve_evidence_for_candidate(
-                host,
-                &crate::block_ui::EvidenceRef {
-                    run_id: run_id.to_owned(),
-                    evidence_id: evidence_id.to_owned(),
-                    candidate_id: item.candidate_id.clone(),
-                    name: art.path.clone(),
-                    artifact_id: art.artifact_id.clone(),
-                    sha256: art.sha256.clone(),
-                    text,
-                },
-            )
-            .map_err(|f| f.reader())?;
-            let mut identity: Vec<String> = crate::block_ui::evidence_identity_view(&resolved)
-                .lines()
-                .map(str::to_owned)
-                .collect();
-            if !text {
-                // Registered as binary (the product's evidence record object is): its metadata and the download
-                // action, never its bytes (AC-012-02).
-                identity.extend(
-                    crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
-                        artifact_id: art.artifact_id.clone(),
-                        sha256: art.sha256.clone(),
-                        bytes: art.bytes,
-                        media_type: art.mime.clone(),
-                    })
-                    .lines()
-                    .map(str::to_owned),
-                );
-            }
-            return Ok((vec![Piece::Segment(resolved.segment)], identity));
+        if let Some(item) = page
+            .items
+            .into_iter()
+            .find(|i| i.evidence_id == evidence_id)
+        {
+            return Ok(item);
         }
         match page.next_cursor {
             Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
@@ -4565,10 +5150,89 @@ fn resolve_evidence(
             }
         }
     }
-    Err(ReaderError {
-        kind: ReaderErrorKind::UnexpectedResponse,
-        detail: "evidence cursor did not end".to_owned(),
-    })
+    Err(unexpected("evidence cursor did not end".to_owned()))
+}
+
+/// The candidate of a historical check's evidence, from the evidence query (CR-060 decision 1). A row of another kind is
+/// not that check: an error, never a guess.
+fn resolve_binding(host: &HostInfo, run_id: &str, evidence_id: &str) -> Resolution {
+    let item = evidence_item(host, run_id, evidence_id)?;
+    if item.kind != "check" {
+        return Err(ReaderError {
+            kind: ReaderErrorKind::BindingMismatch,
+            detail: format!(
+                "evidence {evidence_id} is of kind {}, its event is a check's",
+                item.kind
+            ),
+        });
+    }
+    let candidate = crate::tui::fold::visible(&item.candidate_id);
+    Ok((Vec::new(), vec![format!("candidate {candidate}")]))
+}
+
+/// The evidence record of `evidence_id`, bound to its own candidate (never a same-named file of another one) and to
+/// one of the artifacts its event named; its single segment and its identity lines (candidate, evidence, state, kind).
+fn resolve_evidence(
+    host: &HostInfo,
+    run_id: &str,
+    evidence_id: &str,
+    sha256s: &[String],
+) -> Resolution {
+    let item = evidence_item(host, run_id, evidence_id)?;
+    let Some(art) = item.artifact.clone() else {
+        return Err(ReaderError {
+            kind: ReaderErrorKind::NotFound,
+            detail: format!("evidence {evidence_id} has no bound artifact"),
+        });
+    };
+    if !sha256s.is_empty() && !sha256s.contains(&art.sha256) {
+        return Err(ReaderError {
+            kind: ReaderErrorKind::BindingMismatch,
+            detail: format!(
+                "evidence {evidence_id} names {} ({}), not an artifact of its event",
+                art.artifact_id, art.sha256
+            ),
+        });
+    }
+    let text = art.mime.starts_with("text/") || art.mime.contains("json");
+    let resolved = crate::block_ui::resolve_evidence_for_candidate(
+        host,
+        &crate::block_ui::EvidenceRef {
+            run_id: run_id.to_owned(),
+            evidence_id: evidence_id.to_owned(),
+            candidate_id: item.candidate_id.clone(),
+            name: art.path.clone(),
+            artifact_id: art.artifact_id.clone(),
+            sha256: art.sha256.clone(),
+            text,
+        },
+    )
+    .map_err(|f| f.reader())?;
+    let mut identity: Vec<String> = crate::block_ui::evidence_identity_view(&resolved)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    identity.push(format!(
+        "kind {}，check {}，{}",
+        crate::tui::fold::visible(&item.kind),
+        crate::tui::fold::visible(&item.check_id),
+        crate::tui::fold::visible(&item.outcome)
+    ));
+    if !text {
+        // Registered as binary (the product's evidence record object is): its metadata and the download action, never
+        // its bytes (AC-012-02).
+        identity.extend(
+            crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
+                artifact_id: art.artifact_id.clone(),
+                sha256: art.sha256.clone(),
+                bytes: art.bytes,
+                media_type: art.mime.clone(),
+            })
+            .lines()
+            .map(str::to_owned),
+        );
+    }
+    Ok((vec![Piece::Segment(resolved.segment)], identity))
 }
 
 /// A resolution `need` of block `tag` read through `fetch` (the job's host; a test's scripted source): None for a need
@@ -4576,8 +5240,30 @@ fn resolve_evidence(
 pub(crate) fn resolve_with(fetch: &dyn SegmentFetch, tag: &Tag, need: &Need) -> Option<Resolution> {
     match need {
         Need::Probe { refs } => Some(resolve_descriptor(fetch, tag, refs)),
-        Need::Evidence { .. } | Need::Task { .. } => None,
+        Need::Observed => Some(resolve_observed(fetch, tag)),
+        Need::Evidence { .. } | Need::Task { .. } | Need::Binding { .. } => None,
     }
+}
+
+/// The observation lines of the test block `tag` from its own event, read again by its seq.
+fn resolve_observed(fetch: &dyn SegmentFetch, tag: &Tag) -> Resolution {
+    let mut lines = None;
+    fetch.replay(tag.run_id.as_deref(), &[tag.seq], &mut |event| {
+        let kind = event["kind"].as_str().unwrap_or_default();
+        let payload = &event["payload"];
+        if crate::block_kinds::test_block(kind, payload).as_deref() == Some(tag.block_id.as_str()) {
+            lines = Some(observation_lines(payload).1);
+        }
+        Ok(())
+    })?;
+    let lines = lines.ok_or_else(|| ReaderError {
+        kind: ReaderErrorKind::BindingMismatch,
+        detail: format!(
+            "event {} read for {} is not its check",
+            tag.seq, tag.block_id
+        ),
+    })?;
+    Ok((Vec::new(), vec![lines]))
 }
 
 /// TOOLSTREAM-R-109 (a): a Focus block known only from its timeline descriptors is its descriptor version's event read
