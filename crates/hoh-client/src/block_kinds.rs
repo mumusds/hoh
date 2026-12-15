@@ -100,6 +100,26 @@ pub fn test_block(kind: &str, payload: &Value) -> Option<String> {
         .map(|e| format!("entity:test:{e}"))
 }
 
+/// The observations of one check execution's evidence `payload` as `(TEST id, status)` (CR-060 decision 1): the failing
+/// ones first, the passing ones last, each group in the payload's order.
+pub fn observations(payload: &Value) -> Vec<(&str, &str)> {
+    let mut all: Vec<(&str, &str)> = payload["observations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            let field = |key: &str| o[key].as_str().unwrap_or("无");
+            (field("test_id"), field("status"))
+        })
+        .collect();
+    all.sort_by_key(|(_, status)| match *status {
+        "FAIL" => 0,
+        "PASS" => 2,
+        _ => 1,
+    });
+    all
+}
+
 /// Every block an event of `kind` with `payload` gives, with its kind, in its payload's order (M4-T05 S5b-1): its
 /// [`block_identities`], then a check execution's [`test_block`].
 pub fn blocks_of(

@@ -145,6 +145,40 @@ pub struct ReaderError {
     pub detail: String,
 }
 
+/// What a failed read means for what asked it (M4-T05 S5b, DC-S5B12-LIFETIME L3): the one place that reads a
+/// [`ReaderError`] for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderErrorCategory {
+    /// The object was reclaimed (404 with reason `collected`): it never comes back (lead ruling Q9).
+    Collected,
+    /// 403: the connection is stale.
+    Forbidden,
+    /// The same read asked again can succeed: no answer, a busy or unreadable store, an object not there now.
+    Transient,
+    /// The read is refused whatever is tried: the object is not what was asked.
+    Invalid,
+}
+
+impl ReaderError {
+    pub fn category(&self) -> ReaderErrorCategory {
+        use ReaderErrorKind as Kind;
+        match self.kind {
+            Kind::NotFound if self.detail.contains("(collected)") => ReaderErrorCategory::Collected,
+            Kind::Forbidden => ReaderErrorCategory::Forbidden,
+            Kind::NotFound
+            | Kind::Unreadable
+            | Kind::DbBusy
+            | Kind::DbFull
+            | Kind::UnexpectedResponse
+            | Kind::Timeout
+            | Kind::Transport => ReaderErrorCategory::Transient,
+            Kind::Invalid | Kind::RangeInvalid | Kind::NotText | Kind::BindingMismatch => {
+                ReaderErrorCategory::Invalid
+            }
+        }
+    }
+}
+
 /// Non-blocking source of body pages: the fake in the tests and the real artifact reader (S3)
 /// over the artifact Range route.
 ///
@@ -928,6 +962,16 @@ impl<R: PageReader> BlockList<R> {
 
     /// Collects every answered page request without blocking; see the module docs.
     pub fn poll(&mut self) -> Vec<LoadEvent> {
+        self.poll_current(|_| true)
+    }
+
+    /// [`BlockList::poll`], where the answer of a body page that is not `current` (the caller no longer wants it) ends
+    /// its load with nothing kept: its slot and its reservation are free, the body is idle (neither loaded nor failed),
+    /// the state is untouched, and the event is [`LoadEvent::Discarded`].
+    pub(crate) fn poll_current(
+        &mut self,
+        current: impl Fn(&PageRequest) -> bool,
+    ) -> Vec<LoadEvent> {
         let mut events = Vec::new();
         let mut i = 0;
         while i < self.in_flight.len() {
@@ -947,6 +991,13 @@ impl<R: PageReader> BlockList<R> {
                 continue;
             }
             let next_id = self.next_request;
+            if !current(&request)
+                && let Some(entry) = self.entries.get_mut(&request.block_id)
+                && matches!(&entry.load, Load::Loading(assembly) if assembly.request == id)
+            {
+                entry.load = Load::Idle;
+                entry.window = None;
+            }
             let step = match self.entries.get_mut(&request.block_id) {
                 Some(Entry {
                     seq,

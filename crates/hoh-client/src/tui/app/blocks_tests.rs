@@ -343,6 +343,13 @@ fn answer_jobs(app: &mut App, copied: &mut Vec<(String, String)>) -> usize {
                     "{}: a Workspace block names its length and is never probed",
                     tag.block_id
                 ),
+                Job::Resolve {
+                    tag,
+                    need: Need::Binding { .. } | Need::Observed,
+                } => panic!(
+                    "{}: its event names its candidate and its observations are held",
+                    tag.block_id
+                ),
                 Job::Copy { tag, source } => {
                     // The job names references only (DC-T05S5A-MEM MEM-4): inline text is read back from the test's
                     // own events, a segment is named by its artifact id.

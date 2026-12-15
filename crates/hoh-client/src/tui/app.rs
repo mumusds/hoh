@@ -1603,16 +1603,17 @@ fn event_rows(
         }
     }
     // One check execution's evidence row gives its test block on its own line under it (CR-060 decision 1,
-    // DC-T05-KINDS r4), as a plan's task rows do.
+    // DC-T05-KINDS r4), as a plan's task rows do, with the counts and TEST ids of its observations (S5B12-R-101).
     if let Some(id) = crate::block_kinds::test_block(kind, payload) {
         let show = |v: &Value| super::fold::visible(&display_field(v.as_str().unwrap_or("无")));
         tasks.push((
             id,
             format!(
-                "  测试 {} {dot} {} {dot} {}",
+                "  测试 {} {dot} {} {dot} {}{}",
                 show(&payload["evidence_id"]),
                 show(&payload["check_id"]),
-                marked(&show(&payload["outcome"]))
+                marked(&show(&payload["outcome"])),
+                blocks::test_summary(payload, dot)
             ),
         ));
     }
