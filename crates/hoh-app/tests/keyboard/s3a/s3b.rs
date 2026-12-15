@@ -1209,7 +1209,8 @@ const TIMELINE_KEYS: &[(&[u8], &str, bool)] = &[
 ];
 
 /// Anchor ids are `event:<project>:<seq>:0` followed by `/<grapheme offset>`.
-/// The selected row can be outside the visible window, even after a load.
+/// A load selects the newest event inside the window. Home can move the anchor
+/// to #1 above that tail; End brings it back.
 fn timeline_anchor(body: &str) -> R<(&str, u64, u64)> {
     let (id, offset) = body
         .lines()
@@ -1263,7 +1264,13 @@ fn timeline_effect(
     let (id, seq, offset) = timeline_anchor(after)?;
     let old = visible_events(before);
     let new = visible_events(after);
-    let header = |body: &str, level: &str| body.starts_with(&format!("Timeline {level} - #"));
+    // Home leaves event #1 on screen, and that row is above the header in the
+    // document, so the header is no longer body line 0. The level is still the
+    // header line.
+    let header = |body: &str, level: &str| {
+        let prefix = format!("Timeline {level} - #");
+        body.lines().any(|line| line.starts_with(&prefix))
+    };
     let run = |body: &str, id: &str| {
         body.lines()
             .any(|line| line.strip_prefix("Run ") == Some(id))
@@ -1366,6 +1373,10 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
         &[],
     )?;
     let mut minimum = 1;
+    // A load selects the newest event. Home puts the anchor on #1 so End's
+    // record still starts there. Not a traversal record.
+    walk.key(b"\x1b[H")?;
+    let _ = timeline_frame(&mut walk.client, "Home (setup)", minimum)?;
     for &(bytes, name, changes) in TIMELINE_KEYS {
         // Refresh/reselection completes a read even when the settled body stays the same.
         let reads = matches!(name, "Enter" | "i" | "]" | "[" | "a" | "r" | "p" | "R");

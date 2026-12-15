@@ -76,7 +76,7 @@ pub(crate) fn s3c_click_selects_a_timeline_row_and_a_double_click_opens_its_deta
         c.send(b"\x1b[B")?;
     }
     c.send(b"\r")?;
-    // The first block is selected on entry; it may sit above a long list's follow view.
+    // A load selects the newest loaded event, and that row is in the follow view.
     let list = c.screen_until("the Timeline lists three rows", |s| {
         s.contains("Timeline Project") && list_rows(s).len() >= 3
     })?;
