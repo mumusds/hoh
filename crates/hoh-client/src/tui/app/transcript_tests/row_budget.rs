@@ -23,6 +23,8 @@ impl Case {
                 json!({"attempt_id":"a","holders":[{"pid":17}]})
             }
             "tasks.task_id" | "tasks.title" | "tasks.state" => json!({"tasks":[{"task_id":"T"}]}),
+            // M4-T05 S5b-1: one check execution's evidence gives its test row (CR-060 decision 1).
+            "evidence_id" | "check_id" | "outcome" => json!({"kind":"check","evidence_id":"E"}),
             "from" => json!({"to":"ok"}),
             "assistant.role" => json!({"speaker":"assistant", "text":"hi"}),
             "user.text" => json!({"speaker":"user"}),
@@ -72,6 +74,7 @@ fn cases() -> Vec<Case> {
                 "public.activity" => add(&["activity", "role"]),
                 "attempt.tracking" => add(&["tracking.attempt_id", "tracking.reason"]),
                 "input.applied" => add(&["answer"]),
+                "evidence.recorded" => add(&["evidence_id", "check_id", "outcome"]),
                 "input.rejected" => add(&["reason"]),
                 "run.mode_change_pending" => add(&["to"]),
                 _ => {}

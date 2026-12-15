@@ -748,13 +748,25 @@ fn event_row(line: &str) -> bool {
     numbered(t) || (t.starts_with("助手 ") && t.contains(" · #"))
 }
 
-/// The rows of a block's expansion on `screen`: after its header, up to the next event row (at most one pane).
+/// The rows of a block's expansion on `screen`: after its header, up to the next event row or test row (at most one
+/// pane).
 fn expansion<'a>(screen: &'a str, header: &str) -> Vec<&'a str> {
     let mut lines = screen.lines().skip_while(|l| !l.contains(header));
     if lines.next().is_none() {
         return Vec::new();
     }
-    lines.take_while(|l| !event_row(l)).take(20).collect()
+    lines
+        .take_while(|l| !event_row(l) && !test_row(l))
+        .take(20)
+        .collect()
+}
+
+/// Whether `line` is a check's test block row under its evidence row (`测试 <evidence> · <check> · <outcome>`, M4-T05
+/// S5b-1, DC-T05-KINDS r4): another block's row, never part of the evidence block's expansion.
+fn test_row(line: &str) -> bool {
+    line.trim_start()
+        .trim_start_matches("> ")
+        .starts_with("测试 ")
 }
 
 /// No OSC (`ESC ]`, C1 0x9D) or DCS (`ESC P`, C1 0x90) anywhere in what the client wrote.
