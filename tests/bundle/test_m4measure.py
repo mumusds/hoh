@@ -3455,6 +3455,64 @@ class C5FixRound2(unittest.TestCase):
         with patch.object(m,'scope_state',side_effect=show),patch.object(m,'systemctl',side_effect=systemctl):
             proof=m.cleanup(time.monotonic()+5)
         return proof,calls,asked
+    # FLAKE-48/54 (AC-064-01 cleanup component). A collected transient service has no main process or control group.
+    # Drafted by the previous session (Codex attempt 3d0b32f3) and reviewed here. The retry case and the readback
+    # case are kept. The no-proof case no longer expects a new proof failure: a not-loaded unit that is not proven
+    # gone stays stopped False / not_loaded, which is the fault the row carries today, while an emptied cgroup and a
+    # not-found readback still let the pass prove (the flake fails the caller's stopped check with cleanup ok).
+    collected={'LoadState':'not-found','ActiveState':'inactive','SubState':'dead','InvocationID':'',
+               'ControlGroup':'','MainPID':'0'}
+    def test_flake48_a_retry_after_the_manager_collected_the_stopped_service(self):
+        root=self.fake_root();m=self.service_manifest(root);s=m.scopes[0]
+        running={'LoadState':'loaded','ActiveState':'active','SubState':'running','InvocationID':'inv-a'}
+        # The stop succeeded, but a readback fault costs the first pass its proof. Retry the very same manifest.
+        first,calls,_=self.run_service_cleanup(m,[running,{'exit':None,'error':'timeout'},self.collected])
+        self.assertEqual(calls,[['stop','--no-block',s['name']]])
+        self.assertEqual(first['steps']['scopes'][0]['manager']['result'],'stop_queued')
+        self.assertFalse(first['ok']);self.assertTrue(any('unit show' in p for p in first['problems']))
+        directory=lifecycle.cgroup_dir(s['cgroup'])
+        for state in ('empty','removed'):
+            with self.subTest(cgroup=state):
+                if state=='removed':directory.rename(directory.with_name('retired'))
+                proof,calls,asked=self.run_service_cleanup(m,[self.collected])
+                self.assertEqual(calls,[]);self.assertTrue(proof['ok'],proof['problems'])
+                row=proof['steps']['scopes'][0];manager=row['manager']
+                self.assertEqual(row['result'],state);self.assertEqual(manager['readback_result'],'stopped')
+                self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+                self.assertNotIn('stop',manager)
+                self.assertTrue({'ControlGroup','MainPID'}<=set(asked[0][1].split(',')))
+    def test_flake48_not_found_without_process_proof_is_not_stopped(self):
+        from unittest.mock import patch
+        root=self.fake_root();m=self.service_manifest(root)
+        events=lifecycle.cgroup_dir(m.scopes[0]['cgroup'])/'cgroup.events'
+        def drain(*args):
+            # Even a later successful drain cannot prove the instance was gone before the signal.
+            events.chmod(0o600);events.write_text('populated 0\n')
+            return {'signalled':0,'ended':0,'skipped':0}
+        for case,answer in [('populated',self.collected),('unreadable',self.collected),
+                            ('main pid',dict(self.collected,MainPID='42')),
+                            ('unknown pid',{k:v for k,v in self.collected.items() if k!='MainPID'}),
+                            ('control group',dict(self.collected,ControlGroup='/still-there')),
+                            ('invocation',dict(self.collected,InvocationID='inv-a'))]:
+            with self.subTest(case=case),patch.object(lifecycle,'cgroup_signal',side_effect=drain):
+                if case=='populated':events.write_text('populated 1\n')
+                if case=='unreadable':events.chmod(0)
+                proof,calls,_=self.run_service_cleanup(m,[answer,self.collected])
+                row=proof['steps']['scopes'][0];manager=row['manager']
+                self.assertEqual(calls,[]);self.assertEqual(row['result'],'empty')
+                self.assertFalse(manager['stopped']);self.assertEqual(manager['result'],'not_loaded')
+                self.assertNotIn('stop',manager)
+                self.assertTrue(proof['ok'],proof['problems'])
+                self.assertFalse(any(' stop:' in p for p in proof['problems']),proof['problems'])
+    def test_flake48_collected_service_still_needs_a_readback_without_restart(self):
+        from unittest.mock import patch
+        m=self.service_manifest(self.fake_root())
+        restarting={'LoadState':'loaded','ActiveState':'activating','SubState':'auto-restart','InvocationID':'inv-a'}
+        with patch.object(lifecycle,'SCOPE_STOP_S',0.05):
+            proof,calls,_=self.run_service_cleanup(m,[self.collected,restarting])
+        self.assertEqual(calls,[]);self.assertFalse(proof['ok'])
+        self.assertEqual(proof['steps']['scopes'][0]['manager']['readback_result'],'unconfirmed')
+        self.assertTrue(any('restart' in p for p in proof['problems']))
     def test_c5fix_356_a_registered_service_is_stopped_through_its_manager_guarded_by_its_invocation(self):
         # C5FIX-356: a marked service the guardian registered is stopped through the manager before its processes are
         # signalled (a cgroup kill alone lets Restart= bring it back), guarded by the InvocationID of its first sight, and
