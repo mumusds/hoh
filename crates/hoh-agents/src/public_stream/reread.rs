@@ -324,6 +324,18 @@ pub(crate) struct Job {
 }
 
 impl RereadJob {
+    /// The frame's own batch was abandoned before this job could begin.
+    /// No ordinal or byte has been consumed. Keep both end facts without
+    /// allocating either pass's buffers.
+    pub(crate) fn abandon_unstarted(self) -> Vec<PublicPart> {
+        let mut end = self.template;
+        let mut unfinished = end.clone();
+        gap(&mut unfinished, UNFINISHED, self.source.member.length);
+        unfinished.part = 1;
+        end.part = 2;
+        vec![unfinished, end]
+    }
+
     pub(crate) fn begin(self) -> Job {
         let buffers = Buffers {
             input: Input::new(&self.source.member),
