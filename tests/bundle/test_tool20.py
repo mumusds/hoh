@@ -1,5 +1,6 @@
 """P1 (TEST-012-01 fixture, synthetic on recorded frames). No TUI measurement."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import string
@@ -84,6 +85,26 @@ class Tool20(unittest.TestCase):
             fill = alphabet[i % 26:]
             suffix = fill[:52] + b"\n" if pos < 20_971_456 else fill[:29] + marker
             self.assertEqual(body[pos:pos + 64], b"%010d " % i + suffix, i)
+
+
+    def test_importable_producer_binds_the_seed_and_rejects_bad_input(self):
+        spec = importlib.util.spec_from_file_location("tool20", PRODUCER)
+        producer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(producer)
+        with tempfile.NamedTemporaryFile(prefix="tool20-", suffix=".jsonl") as out:
+            path = Path(out.name)
+            with self.assertRaisesRegex(ValueError, "hexadecimal"):
+                producer.produce(path, "not-hex")
+            first = producer.produce(path, "a0")
+            self.assertEqual(first, producer.produce(path, "A0"))
+            other = producer.produce(path, "b1")
+            self.assertNotEqual(first["marker"], other["marker"])
+            self.assertNotEqual(first["body_sha256"], other["body_sha256"])
+            lines = path.read_bytes().splitlines(keepends=True)
+        # Escaped and literal spellings of the same key must not produce a grant.
+        lines[25] = lines[25].replace(b'"turnId":', br'"turn\u0049d":1,"turnId":')
+        with self.assertRaisesRegex(ValueError, "duplicate decoded key"):
+            producer._verify(lines, other["marker"])
 
 
 if __name__ == "__main__":

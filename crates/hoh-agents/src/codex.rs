@@ -882,6 +882,17 @@ pub fn transport(turn: &Turn) -> crate::compat::Transport {
 /// Server whose initialize is refused as unknown or not answered ends the turn FAILED (CAPABILITY_UNSUPPORTED), the
 /// reason in [`Facts::degraded`]: no second process is started within the attempt.
 pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<Held, Refused> {
+    start_with_app_server_stdout(attempt, turn, gate, |_, _| {})
+}
+
+/// As [`start`], also lending the host the App Server's final stdout report
+/// before it is projected into adapter facts. Exec never proposes a re-read.
+pub fn start_with_app_server_stdout(
+    attempt: &AttemptRef,
+    turn: &Turn,
+    gate: &GateCommand,
+    stdout: impl FnOnce(&str, &crate::process::StreamReport) + Send + 'static,
+) -> Result<Held, Refused> {
     let blocked = |detail: String| Refused {
         code: "BLOCKED_CAPABILITY".to_owned(),
         detail,
@@ -963,6 +974,14 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
                 judged,
             )
             .await;
+            let exit = match &drove {
+                Ok(app_server::Drove::Ended(d)) => d.report.as_ref(),
+                Ok(app_server::Drove::Degrade(d)) => d.report.as_ref(),
+                Err(_) => None,
+            };
+            if let Some(exit) = exit {
+                stdout(&attempt.attempt_id, &exit.stdout);
+            }
             return app_server_facts(drove, &attempt.attempt_id, &gate, raw_log_path, &observer);
         }
         let mut input = gate.go();

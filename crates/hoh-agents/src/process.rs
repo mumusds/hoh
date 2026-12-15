@@ -297,6 +297,8 @@ pub struct StreamReport {
     pub reread_starts_refused: u64,
     /// Re-read job accounting (BR-6.9). Zero until the job runs.
     pub reread_jobs: u64,
+    /// Total wall time inside publish_job, including time waiting for the public queue.
+    pub reread_elapsed: Duration,
     pub reread_peak: usize,
     pub reread_unnamed_bytes: u64,
 }
@@ -1153,6 +1155,7 @@ async fn publish_job(
     abandon: &mut watch::Receiver<bool>,
     report: &mut StreamReport,
 ) -> PublishState {
+    let started = Instant::now();
     report.reread_jobs += 1;
     let mut job = job.begin();
     let result = loop {
@@ -1193,6 +1196,7 @@ async fn publish_job(
         crate::public_stream::try_publish(sender, job.abandon());
     }
     report.reread_peak = report.reread_peak.max(job.peak);
+    report.reread_elapsed += started.elapsed();
     result
 }
 

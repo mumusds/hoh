@@ -7,6 +7,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The host redirects stderr into StderrLog after readiness. No severity
+/// filter: mark this line explicitly. The id is bounded by the protocol,
+/// and the reader admits only its fixed set of 15 refusal keys. JSON
+/// escapes control characters even in a derived attempt id.
+pub(super) fn reread(attempt: &str, report: &hoh_agents::process::StreamReport) {
+    if report.reread_granted == 0 && report.reread_refused == 0 {
+        return;
+    }
+    let counters = serde_json::json!({
+        "attempt_id": attempt.chars().take(hoh_core::ids::MAX_ID).collect::<String>(),
+        "granted": report.reread_granted,
+        "refused": report.reread_refused,
+        "by_reason": report.reread_refused_by_reason,
+        "timeouts": report.reread_timeouts,
+        "starts_refused": report.reread_starts_refused,
+        "jobs": report.reread_jobs,
+        "peak": report.reread_peak,
+    });
+    eprintln!("DEBUG tool_reread {counters}");
+}
+
 #[derive(Debug)]
 pub struct RotatingLog {
     file: File,
