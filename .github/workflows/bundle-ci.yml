@@ -146,6 +146,12 @@ jobs:
       # LC_ALL is its own line: the cargo invocation itself must stay a top-level `cargo test`.
       # The formal tui_matrix target needs --features tui-acceptance and is not this smoke.
       # --no-fail-fast here and in the other multi-target runs: every test binary runs after one failed (PREPRNFF-R-100).
+      # The m4measure tests build the m4_measure example with `cargo build --workspace --locked --offline` (the
+      # integration check's feature set); that needs the other members' dev-dependencies (proptest's chacha20),
+      # which this shard's `cargo test --workspace --exclude ...` never downloads: PR #284's first runs failed on
+      # chacha20 in every m4measure test. The same step as product-client's.
+      - name: fetch every package of Cargo.lock for all targets
+        run: cargo fetch --locked
       - name: workspace tests (hoh-app and any future member)
         timeout-minutes: 80
         run: |
