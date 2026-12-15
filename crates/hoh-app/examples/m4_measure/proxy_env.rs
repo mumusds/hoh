@@ -1814,6 +1814,27 @@ mod tests {
         assert_eq!(hits[1]["in"], "query");
     }
 
+    /// R-1502 (Amendment 5 C7.2): a journal line's base keys are the store's own: no field of its kind's object is one,
+    /// whatever the object holds.
+    #[test]
+    fn t10s2b_r6b_fix1_no_field_overrides_a_base_key() {
+        let fields = json!({"seq": 9, "mono_ns": 9, "kind": "other", "of": 9, "pid": 5});
+        let line: Value =
+            serde_json::from_str(&journal_line(3, 70, "registered", Some(2), fields.clone()))
+                .unwrap();
+        assert_eq!(
+            line,
+            json!({"seq": 3, "mono_ns": 70, "kind": "registered", "of": 2, "pid": 5})
+        );
+        // A line of no earlier line has no `of` whatever its object holds.
+        let line: Value =
+            serde_json::from_str(&journal_line(3, 70, "registered", None, fields)).unwrap();
+        assert_eq!(
+            line,
+            json!({"seq": 3, "mono_ns": 70, "kind": "registered", "pid": 5})
+        );
+    }
+
     #[test]
     fn t10s2b_r6_a_short_or_unprintable_token_is_refused() {
         assert!(!token_ok(b"short"));

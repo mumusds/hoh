@@ -2794,6 +2794,34 @@ mod tests {
         }
     }
 
+    /// R-1500 (Amendment 5 C7.3, B1): the stable time is `Settled::Quiet`'s value, the last `out` stamp before the quiet
+    /// window, in the `settle` line, live and replayed. With 60 ms between the first screen's `out` and `frame` stamps
+    /// the two clocks are apart: each settle line's value is the `out` stamp, 60 ms before the `frame` line's.
+    #[test]
+    fn t10s2b_r6b_fix1_the_settle_line_carries_the_last_out_stamp() {
+        let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a"}, {"key": "backspace"}]}]);
+        let (view, report) = whole_run(&plan, &[("frame", 60)]);
+        assert_eq!(report["verdict"]["valid"], true, "{}", report["verdict"]);
+        let settles = view.kind("settle");
+        assert_eq!(settles.len(), 2, "{settles:?}");
+        for settle in settles {
+            let before = &view.lines[..usize::try_from(int(&settle["seq"])).unwrap()];
+            let last = |kind: &str| {
+                let line = before.iter().rev().find(|l| l["kind"] == kind).unwrap();
+                int(&line["mono_ns"])
+            };
+            let (out, frame) = (last("out"), last("frame"));
+            assert!(frame - out >= 60 * MS, "the two clocks are not apart");
+            let at = usize::try_from(int(&settle["seq"])).unwrap();
+            let replayed = &report["journal"][at]["stable_mono_ns"];
+            assert_eq!(
+                (&settle["stable_mono_ns"], replayed),
+                (&json!(out), &json!(out)),
+                "the settle line's stable time is not the last out stamp {out} (the frame line's is {frame})"
+            );
+        }
+    }
+
     /// B1: the deadline is the visible time's, the first satisfying `frame` line's stamp: with the chunk read and its
     /// `out` line stamped within the 100 ms bound and the `frame` line 250 ms later, the input is late, not seen.
     #[test]
