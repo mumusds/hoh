@@ -74,7 +74,7 @@ pub(in super::super) fn consumed(
 fn tokens(usage: &Value) -> Option<f64> {
     // Native adapter usage shapes: Codex app-server/exec, Pi, Claude.
     usage
-        .pointer("/last/totalTokens")
+        .pointer("/total/totalTokens")
         .or_else(|| usage.get("totalTokens"))
         .and_then(Value::as_f64)
         .or_else(|| {
