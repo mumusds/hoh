@@ -826,6 +826,9 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     };
     let mut from_end = doc_scroll.saturating_add(growth).min(max_from_end);
     // A pinned Timeline selection stays inside the window after a reload or a resize.
+    // S3BF1-Q2 (f): visibility is this block's first row (notices.owner_first_row, the
+    // row '>' is drawn on), inside [start_now, end_now). keep_timeline_selection_visible
+    // uses that same window over the first row's document coordinate.
     // The dialogue is not one contiguous document range: hidden rows sit before the
     // visible prefix, and the visible tail sits after it (viewport::bands).
     if app.timeline_pins_window()
