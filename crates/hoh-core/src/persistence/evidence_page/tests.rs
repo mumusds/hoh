@@ -1698,3 +1698,57 @@ fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
     assert!(page.items[2].artifact.is_none(), "art-missing has no row");
     Ok(())
 }
+
+/// CR-063: one page mixes classifications, a legacy object and a broken reference. Check the wire
+/// shape as well: an explicit null classification is different from omitting the field.
+#[test]
+fn test_012_02_evidence_items_carry_the_registered_text_kind() -> R {
+    let (conn, _, _) = seed_evidence_scale(0, "no_match_test_id")?;
+    let text = "a".repeat(64);
+    let binary = "b".repeat(64);
+    conn.execute_batch(&format!(
+        "INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES
+            ('octets','{text}','payload',23,'application/octet-stream'),
+            ('plain','{binary}','notes',23,'text/plain');
+         INSERT INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES
+            ('{binary}',23,'binary','now'), ('{text}',23,'text','now');"
+    ))?;
+    // Only this fixture's last row has a dangling artifact id.
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    for id in ["octets", "plain", "art-1", "missing"] {
+        conn.execute(
+            "INSERT INTO evidence VALUES(?1,'c1','a1',?1,'unit','check','FAIL','product','now')",
+            [id],
+        )?;
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+             VALUES('p',?1,'r1','evidence.recorded',?2,'now')",
+            params![
+                child_id(id, "evidence"),
+                json!({"evidence_id":id}).to_string()
+            ],
+        )?;
+    }
+    index_fixture_events(&conn)?;
+    let page =
+        serde_json::to_value(query(&conn, "r1", None, None, 4, None).expect("evidence page"))?;
+    let items = page["items"].as_array().ok_or("items")?;
+    assert_eq!(items.len(), 4);
+    for (id, sha, expected) in [
+        ("octets", text, json!("text")),
+        ("plain", binary, json!("binary")),
+        ("art-1", "c".repeat(64), Value::Null),
+    ] {
+        let item = items.iter().find(|i| i["evidence_id"] == id).ok_or(id)?;
+        let artifact = &item["artifact"];
+        assert_eq!(artifact["artifact_id"], id);
+        assert_eq!(artifact["sha256"], sha);
+        assert_eq!(artifact.get("text_kind"), Some(&expected), "{id}");
+    }
+    let broken = items
+        .iter()
+        .find(|i| i["evidence_id"] == "missing")
+        .ok_or("missing row")?;
+    assert_eq!(broken.get("artifact"), Some(&Value::Null));
+    Ok(())
+}

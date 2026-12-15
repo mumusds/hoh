@@ -995,12 +995,21 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.key(b"\r")?;
     tui.settle(since, Some("loaded"))?;
     tui.same(&busy_kept, "after the rebuild")?;
-    tui.screen_until("the evidence after the rebuild", |s| {
-        let rows = expansion(s, &busy_header).join("\n");
-        rows.contains("candidate ")
-            && rows.contains("action download")
-            && !rows.contains("status error")
-    })?;
+    let seeded = fixture.seeded()?;
+    let items = fixture.evidence()?;
+    let record = record_object(&items, &seeded.evidence)?;
+    let rows = expansion(&tui.screen()?, &busy_header).join("\n");
+    assert!(
+        rows.contains(&format!("candidate {}", seeded.candidate)),
+        "{rows}"
+    );
+    assert!(
+        rows.contains(&format!("evidence {}", seeded.evidence)),
+        "{rows}"
+    );
+    assert!(rows.contains("state current"), "{rows}");
+    assert!(!rows.contains("status error"), "{rows}");
+    assert!(shows_record(&rows, record)?, "after the rebuild:\n{rows}");
 
     assert_eq!(
         fixture.host()?.commands_posted(),
@@ -1012,9 +1021,136 @@ fn test_012_03_error_views_open_retry_return() -> R {
     Ok(())
 }
 
+fn record_object<'a>(items: &'a [Value], evidence: &str) -> R<&'a Value> {
+    let item = items
+        .iter()
+        .find(|i| i["evidence_id"] == evidence)
+        .ok_or("evidence item")?;
+    Ok(&item["artifact"])
+}
+
+/// CR-060 decisions 1 and 2: execution.json is registered text despite its octet-stream MIME.
+fn shows_record(rows: &str, record: &Value) -> R<bool> {
+    let id = record["artifact_id"].as_str().ok_or("record id")?;
+    let sha = record["sha256"].as_str().ok_or("record sha256")?;
+    let bytes = record["bytes"].as_u64().ok_or("record bytes")?;
+    // The full artifact id wraps over multiple rows in a 120-column terminal.
+    assert!(
+        rows.split_whitespace()
+            .collect::<String>()
+            .contains(&format!("artifact{id}")),
+        "{rows}"
+    );
+    assert!(rows.contains(&format!("sha256 {sha}")), "{rows}");
+    assert!(rows.contains(&format!("bytes {bytes}")), "{rows}");
+    Ok(rows.contains(r#""schema_version": "1.1""#) && !rows.contains("action download"))
+}
+
+/// Bind a binary record object through the fixture's Store, including the real evidence event
+/// and metadata. The MIME deliberately disagrees. No acceptance rows are produced by this fixture.
+#[test]
+fn test_012_02_evidence_bound_binary_object_shows_metadata_and_zero_marker_bytes() -> R {
+    use hoh_core::persistence::{ArtifactRow, Recording, RecordingSource, TextKind};
+    use hoh_core::verification::{Outcome, Record, Status};
+
+    const B: &[u8] = b"B\0\xff\x1b]52;c;TWnr1234\x07";
+    const SHA: &str = "9de8f34f0a904a22c7fad212445c25d4e88d51f8b883c7c63400664e8b7ad658";
+    let fixture = Fixture::new("mouse = false\n")?;
+    let items = fixture.evidence()?;
+    let original = record_object(&items, &fixture.seeded()?.evidence)?;
+    let path = fixture.object(original["sha256"].as_str().ok_or("original record")?);
+    let mut record: Record = serde_json::from_slice(&std::fs::read(path)?)?;
+    record.record_id = "binary-B".into();
+    record.check_id = "binary-fixture".into();
+    record.exit_code = 1;
+    let sha256 = hoh_core::objects::put(&fixture.root(), B)?;
+    assert_eq!(sha256.to_string(), SHA);
+    fixture
+        .runtime
+        .block_on(fixture.host()?.store().record_evidence(Recording {
+            record,
+            record_object: ArtifactRow {
+                path: hoh_core::objects::relative_path(SHA),
+                sha256,
+                bytes: 19,
+                mime: "text/plain".into(),
+                kind: "execution".into(),
+                name: "execution.json".into(),
+                text_kind: Some(TextKind::Binary),
+            },
+            objects: vec![],
+            outcome: Outcome {
+                status: Status::Fail,
+                reason: None,
+            },
+            reasons: vec![],
+            tree_before: Value::Null,
+            tree_after: Value::Null,
+            clock: Value::Null,
+            observations: vec![],
+            rows: vec![],
+            integrity: vec![],
+            source: RecordingSource::Run,
+        }))?;
+    let (block, _) = fixture.block_of("evidence.recorded")?;
+    let proxy = Proxy::forward(&fixture.root(), "", String::new())?;
+    let mut tui = fixture.open("binary")?;
+    tui.draft_and_list()?;
+    tui.select(&block)?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, None)?;
+    let header = format!("展开 evidence {block}");
+    let screen = tui.screen_until("the binary evidence view", |s| {
+        expansion(s, &header)
+            .iter()
+            .any(|line| line.contains("action download") || line.contains("status error"))
+    })?;
+    let rows = expansion(&screen, &header).join("\n");
+    let output = tui.pty.output();
+    no_osc_or_dcs(&output);
+    for marker in [b"\x1b]52;c;TWnr1234\x07".as_slice(), b"TWnr1234"] {
+        assert_eq!(
+            output
+                .windows(marker.len())
+                .filter(|w| *w == marker)
+                .count(),
+            0
+        );
+    }
+    assert_eq!(tui.detach()?, Some(0));
+    let log = proxy.log();
+    assert!(
+        log.iter()
+            .any(|r| matches!(r, Seen::Request {line, ..} if line.contains("/evidence?")))
+    );
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r, Seen::Request {line, ..} if line.contains("/v1/artifacts/"))),
+        "binary evidence requested object bytes: {log:?}\n{rows}"
+    );
+    assert!(
+        rows.split_whitespace()
+            .collect::<String>()
+            .contains(&format!("artifact{SHA}:.hoh/objects/sha256/9d/{SHA}")),
+        "{rows}"
+    );
+    for line in [
+        "evidence binary-B",
+        &format!("sha256 {SHA}"),
+        "bytes 19",
+        "media text/plain",
+        "action download",
+    ] {
+        assert!(rows.contains(line), "missing {line}:\n{rows}");
+    }
+    assert!(!rows.contains("status error"), "{rows}");
+    Ok(())
+}
+
 /// AC-012-03: C1's evidence and C2's name the same files; opening C1's block shows C1's candidate and evidence
-/// identity, historical, and C1's own object (its sha256; the record object is registered as binary, so its metadata
-/// and the download action, never its bytes); C2's block shows C2, current, and C2's object.
+/// identity, historical, and C1's own object (its sha256 and record text); C2's block shows C2, current, and C2's
+/// object.
 #[test]
 fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     let fixture = Fixture::new("mouse = false\n")?;
@@ -1025,16 +1161,10 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     let (c2_block, _) = fixture.block_of("evidence.recorded")?;
     assert_ne!(c1_block, c2_block);
     let items = fixture.evidence()?;
-    let artifact = |evidence: &str| -> R<String> {
-        Ok(items
-            .iter()
-            .find(|i| i["evidence_id"] == evidence)
-            .ok_or("evidence item")?["artifact"]["sha256"]
-            .as_str()
-            .ok_or("artifact sha256")?
-            .to_owned())
-    };
-    let (a1, a2) = (artifact(&e1)?, artifact(&e2)?);
+    let object1 = record_object(&items, &e1)?;
+    let object2 = record_object(&items, &e2)?;
+    let a1 = object1["sha256"].as_str().ok_or("C1 sha256")?.to_owned();
+    let a2 = object2["sha256"].as_str().ok_or("C2 sha256")?.to_owned();
     assert_ne!(a1, a2);
     // The two evidence events name the same files (one check, the same record layout); only the objects differ.
     let names = |evidence: &str| -> R<Vec<String>> {
@@ -1059,13 +1189,11 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     tui.draft_and_list()?;
     tui.select(&c1_block)?;
     let kept = tui.kept()?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
     let header = format!("展开 evidence {c1_block}");
-    let shown = tui.screen_until("C1's identity", |s| {
-        expansion(s, &header)
-            .iter()
-            .any(|l| l.contains("action download"))
-    })?;
+    let shown = tui.screen()?;
     tui.same(&kept, "after opening C1")?;
     let rows = expansion(&shown, &header).join("\n");
     assert!(rows.contains(&format!("candidate {c1}")), "{rows}");
@@ -1082,18 +1210,24 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     // C2's own block is C2, current.
     tui.esc(0)?;
     tui.select(&c2_block)?;
+    let since = tui.settled()?;
     tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
     let header2 = format!("展开 evidence {c2_block}");
-    let shown2 = tui.screen_until("C2's identity", |s| {
-        expansion(s, &header2)
-            .iter()
-            .any(|l| l.contains("action download"))
-    })?;
+    let shown2 = tui.screen()?;
     let rows2 = expansion(&shown2, &header2).join("\n");
     assert!(rows2.contains(&format!("candidate {c2}")), "{rows2}");
     assert!(rows2.contains(&format!("evidence {e2}")), "{rows2}");
     assert!(rows2.contains("state current"), "{rows2}");
     assert!(rows2.contains(&format!("sha256 {a2}")), "{rows2}");
+    assert_eq!(
+        (
+            shows_record(&rows, object1)?,
+            shows_record(&rows2, object2)?
+        ),
+        (true, true),
+        "both execution records must be text:\nC1:\n{rows}\nC2:\n{rows2}"
+    );
     assert_eq!(tui.kept()?.editor(), kept.editor());
     no_osc_or_dcs(&tui.pty.output());
     assert_eq!(tui.detach()?, Some(0));
@@ -1419,12 +1553,17 @@ struct Proxy {
 
 impl Proxy {
     fn start(root: &Path, old: &str) -> R<Proxy> {
+        let new = host_token(root)?;
+        assert_ne!(new, old, "the restarted host has a token of its own");
+        Self::forward(root, old, new)
+    }
+
+    /// A request counter alone needs no host credentials.
+    fn forward(root: &Path, old: &str, new: String) -> R<Proxy> {
         use std::sync::atomic::Ordering;
         let socket = root.join(".hoh/host.sock");
         let upstream = root.join(".hoh/host-restarted.sock");
         std::fs::rename(&socket, &upstream)?;
-        let new = host_token(root)?;
-        assert_ne!(new, old, "the restarted host has a token of its own");
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));

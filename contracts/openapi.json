@@ -563,7 +563,7 @@
             "description": "DB_BUSY or DB_FULL, with no partial success."
           }
         },
-        "description": "CR-028: read-only candidate→TEST→ArtifactRef chain, with historical spec/candidate identity and broken/orphan/stale diagnostics. Never manufactures evidence or acceptance. Limit/cursor preserve the existing Page contract."
+        "description": "CR-028: read-only candidate→TEST→ArtifactRef chain, with historical spec/candidate identity and broken/orphan/stale diagnostics. Never manufactures evidence or acceptance. Limit/cursor preserve the existing Page contract. Optional items[].artifact.text_kind gives the bound object's registered classification (\"text\", \"binary\" or null if unclassified), with only \"text\" permitting a text read and any other or missing value selecting metadata and the download action."
       }
     },
     "/v1/runs/{run_id}/team": {

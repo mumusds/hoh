@@ -1,7 +1,7 @@
 //! M4-T05 S5b fix 2: CR-060's text classification, test summary and historical binding (review findings S5B12-R-100,
 //! R-101, R-102). Payloads are the producer's own rows (`ArtifactRow::json`); the evidence query is the client's own
 //! `GET /v1/runs/{run_id}/evidence` (`listEvidence`) against a scripted host socket (fixture, no product host). No TEST
-//! id in the names (NAMES ruling).
+//! id in the original fix 2 names (NAMES ruling). CR-063 also exercises TEST-012-02 through this socket.
 use super::*;
 use crate::block_action::MAX_CACHED_BODY_BYTES;
 use crate::tui::app::blocks::{Blocks, run_job};
@@ -454,6 +454,13 @@ fn answer(mut stream: UnixStream, items: Option<&serde_json::Value>, log: &Mutex
     let head = String::from_utf8_lossy(&head).into_owned();
     let path = head.split_whitespace().nth(1).unwrap_or_default();
     log.lock().expect("log").push(path.to_owned());
+    if path == "/v1/artifacts/record" {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 206 Partial Content\r\nETag: \"{RECORD_SHA}\"\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\nRECORD"
+        );
+        return;
+    }
     // The route's own `candidate_id` filter.
     let asked = path
         .split(['?', '&'])
@@ -671,4 +678,86 @@ fn s5b12_fix2_r102_a_failed_evidence_query_leaves_the_binding_explicitly_unknown
         blocks.open();
         assert_eq!(run_at(&mut blocks, &host), 1, "{what}: retried");
     }
+}
+
+const RECORD_SHA: &str = "1092e2e43a486c0a247743940abb3210d77c912476ac72e4c854ae4f13383125";
+
+/// Run the production Range reader synchronously so the socket log is complete at the assertion.
+#[derive(Debug)]
+struct EvidenceRange(crate::client::HostInfo);
+
+impl SegmentFetch for EvidenceRange {
+    fn immediate(&self) -> bool {
+        true
+    }
+
+    fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
+        crate::artifact::get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
+            .map_err(|failure| failure.reader())
+    }
+}
+
+#[test]
+fn test_012_02_evidence_ref_text_by_registered_kind_not_mime() {
+    // One failure must not hide a different misclassification in another row.
+    let mut failures = Vec::new();
+    for (case, kind, mime, text) in [
+        (
+            "octets",
+            Some(json!("text")),
+            "application/octet-stream",
+            true,
+        ),
+        ("binary", Some(json!("binary")), "text/plain", false),
+        ("missing", None, "text/plain", false),
+        ("identity", Some(json!("text")), "text/plain", true),
+        ("null", Some(json!(null)), "application/json", false),
+        ("unknown", Some(json!("other")), "text/plain", false),
+    ] {
+        let mut entry = item("E1", "C1", "check");
+        entry["artifact"] = json!({"artifact_id":"record","sha256":RECORD_SHA,
+            "path":"execution.json","bytes":6,"mime":mime});
+        if let Some(kind) = kind {
+            entry["artifact"]["text_kind"] = kind;
+        }
+        let host = EvidenceHost::start(Some(json!([entry])));
+        let mut blocks = Blocks::new(Arc::new(EvidenceRange(host.info())));
+        blocks.observe(
+            "p",
+            Some("R"),
+            5,
+            "evidence.recorded",
+            &json!({"evidence_id":"E1","artifacts":[{"artifact_id":"record","sha256":RECORD_SHA}]}),
+        );
+        let id = "event:p:5:0";
+        blocks.select(id);
+        blocks.open();
+        assert_eq!(run_at(&mut blocks, &host), 1);
+        blocks.poll();
+        let log = host.asked.lock().expect("request log");
+        assert!(log.iter().any(|p| p.starts_with("/v1/runs/R/evidence?")));
+        let reads: Vec<_> = log
+            .iter()
+            .filter(|p| p.starts_with("/v1/artifacts/"))
+            .map(String::as_str)
+            .collect();
+        let rows = blocks.rows(id, room());
+        let has = |line: &str| rows.iter().filter(|r| r.trim() == line).count() == 1;
+        let identity =
+            has("artifact record") && has(&format!("sha256 {RECORD_SHA}")) && has("bytes 6");
+        let body = blocks.loaded_body(id);
+        let view = if text {
+            reads == ["/v1/artifacts/record"] && body == Some("RECORD") && !has("action download")
+        } else {
+            reads.is_empty()
+                && body.is_none()
+                && has(&format!("media {mime}"))
+                && has("action download")
+                && !rows.iter().any(|r| r.contains("RECORD"))
+        };
+        if !identity || !view {
+            failures.push(format!("{case}: expected text={text}, identity={identity}, reads={reads:?}, body={body:?}, rows={rows:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
