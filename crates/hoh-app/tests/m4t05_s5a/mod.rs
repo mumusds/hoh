@@ -998,7 +998,7 @@ fn test_012_03_error_views_open_retry_return() -> R {
     let seeded = fixture.seeded()?;
     let items = fixture.evidence()?;
     let record = record_object(&items, &seeded.evidence)?;
-    let rows = expansion(&tui.screen()?, &busy_header).join("\n");
+    let rows = record_rows(&mut tui, &busy_kept, record, &seeded.evidence)?;
     assert!(
         rows.contains(&format!("candidate {}", seeded.candidate)),
         "{rows}"
@@ -1009,7 +1009,6 @@ fn test_012_03_error_views_open_retry_return() -> R {
     );
     assert!(rows.contains("state current"), "{rows}");
     assert!(!rows.contains("status error"), "{rows}");
-    assert!(shows_record(&rows, record)?, "after the rebuild:\n{rows}");
 
     assert_eq!(
         fixture.host()?.commands_posted(),
@@ -1029,11 +1028,27 @@ fn record_object<'a>(items: &'a [Value], evidence: &str) -> R<&'a Value> {
     Ok(&item["artifact"])
 }
 
-/// CR-060 decisions 1 and 2: execution.json is registered text despite its octet-stream MIME.
-fn shows_record(rows: &str, record: &Value) -> R<bool> {
-    let id = record["artifact_id"].as_str().ok_or("record id")?;
+/// The 12 body rows can push the start of the identity above the 32x120 list viewport. Check the
+/// bound record in the list, then read its entire identity and JSON together in the same block.
+fn record_rows(tui: &mut Tui, kept: &Kept, record: &Value, evidence: &str) -> R<String> {
+    const JSON: &str = r#""schema_version": "1.1""#;
+    let record_id = format!(r#""record_id": "{evidence}""#);
+    let id = record["artifact_id"].as_str().ok_or("artifact id")?;
     let sha = record["sha256"].as_str().ok_or("record sha256")?;
     let bytes = record["bytes"].as_u64().ok_or("record bytes")?;
+    let list = tui.screen()?;
+    assert!(list.contains(&format!("sha256 {sha}")), "missing {sha}");
+    assert!(
+        list.contains(JSON) && list.contains(&record_id),
+        "expected execution.json for {evidence}, download view: {}",
+        list.contains("action download")
+    );
+    assert!(!list.contains("status error"));
+    tui.key(b"f")?;
+    tui.same(kept, "in the full-screen evidence record")?;
+    let header = format!("全屏 evidence {}", kept.block);
+    let shown = tui.screen_until("the full-screen evidence record", |s| s.contains(&header))?;
+    let rows = expansion(&shown, &header).join("\n");
     // The full artifact id wraps over multiple rows in a 120-column terminal.
     assert!(
         rows.split_whitespace()
@@ -1043,7 +1058,12 @@ fn shows_record(rows: &str, record: &Value) -> R<bool> {
     );
     assert!(rows.contains(&format!("sha256 {sha}")), "{rows}");
     assert!(rows.contains(&format!("bytes {bytes}")), "{rows}");
-    Ok(rows.contains(r#""schema_version": "1.1""#) && !rows.contains("action download"))
+    assert!(rows.contains(JSON), "{rows}");
+    assert!(rows.contains(&record_id), "{rows}");
+    assert!(!rows.contains("action download"), "{rows}");
+    tui.esc(1)?;
+    tui.same(kept, "after returning to the evidence expansion")?;
+    Ok(rows)
 }
 
 /// Bind a binary record object through the fixture's Store, including the real evidence event
@@ -1192,10 +1212,8 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     let since = tui.settled()?;
     tui.key(b"\r")?;
     tui.settle(since, Some("loaded"))?;
-    let header = format!("展开 evidence {c1_block}");
-    let shown = tui.screen()?;
     tui.same(&kept, "after opening C1")?;
-    let rows = expansion(&shown, &header).join("\n");
+    let rows = record_rows(&mut tui, &kept, object1, &e1)?;
     assert!(rows.contains(&format!("candidate {c1}")), "{rows}");
     assert!(rows.contains(&format!("evidence {e1}")), "{rows}");
     assert!(rows.contains("state historical"), "{rows}");
@@ -1210,24 +1228,16 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     // C2's own block is C2, current.
     tui.esc(0)?;
     tui.select(&c2_block)?;
+    let kept2 = tui.kept()?;
     let since = tui.settled()?;
     tui.key(b"\r")?;
     tui.settle(since, Some("loaded"))?;
-    let header2 = format!("展开 evidence {c2_block}");
-    let shown2 = tui.screen()?;
-    let rows2 = expansion(&shown2, &header2).join("\n");
+    tui.same(&kept2, "after opening C2")?;
+    let rows2 = record_rows(&mut tui, &kept2, object2, &e2)?;
     assert!(rows2.contains(&format!("candidate {c2}")), "{rows2}");
     assert!(rows2.contains(&format!("evidence {e2}")), "{rows2}");
     assert!(rows2.contains("state current"), "{rows2}");
     assert!(rows2.contains(&format!("sha256 {a2}")), "{rows2}");
-    assert_eq!(
-        (
-            shows_record(&rows, object1)?,
-            shows_record(&rows2, object2)?
-        ),
-        (true, true),
-        "both execution records must be text:\nC1:\n{rows}\nC2:\n{rows2}"
-    );
     assert_eq!(tui.kept()?.editor(), kept.editor());
     no_osc_or_dcs(&tui.pty.output());
     assert_eq!(tui.detach()?, Some(0));
