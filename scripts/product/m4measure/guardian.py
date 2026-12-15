@@ -177,7 +177,13 @@ class Guardian:
                     os.close(f)
                 return {'ok': False, 'error': f'the {name} descriptor is not the held lock {want}'}
         runner = msg['runner']
-        self.runner_fd = lifecycle.pidfd_for(int(runner['pid']), str(runner['start']))
+        try:
+            self.runner_fd = lifecycle.pidfd_for(int(runner['pid']), str(runner['start']))
+        except OSError as exc:  # DC-LOW24-CLEANUP-3 E3 (fix 5c): a runner that could not be checked is not a gone one
+            for f in fds:
+                os.close(f)
+            fault = lifecycle.identity_fault(exc, runner['pid'], runner['start'], 'hello')
+            return {'ok': False, 'error': f'the runner could not be checked: {fault.what}: {fault.render()}'}
         if self.runner_fd is None:
             for f in fds:
                 os.close(f)

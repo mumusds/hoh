@@ -450,6 +450,7 @@ def measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declar
             raise client.GuardianError(reply.get('error'))
         rec['guardian']['identity'] = reply['guardian']
         write_json(path, rec)  # the handoff
+        run = Run(a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, reply['guardian'], say)
     except (client.GuardianError, OSError, subprocess.SubprocessError) as exc:
         # Before the workload: nothing was started or registered, so this wrapper's copies may go. A guardian that did
         # take the descriptors keeps its own until its runner (this process) is gone and its empty manifest is proven.
@@ -458,7 +459,7 @@ def measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declar
         rec['cpu_isolation']['at_end'] = observe_cpus(a.cpus)
         rec['released'] = held.close()
         return finish(1, result='FAIL', reason='GUARDIAN', detail=str(exc))
-    return Run(a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, reply['guardian'], say).run(argv, finish)
+    return run.run(argv, finish)
 
 
 class Run:
@@ -468,7 +469,11 @@ class Run:
         self.out, self.sock, self.state, self.deadlines, self.real_env, self.say = out, sock, state, deadlines, real_env, say
         self.guardian = guardian
         self.scope_max_s = int(a.scope_max_s or SCOPE_MAX_S)
-        self.guardian_fd = lifecycle.pidfd_for(int(guardian['pid']), str(guardian['start']))
+        try:
+            self.guardian_fd = lifecycle.pidfd_for(int(guardian['pid']), str(guardian['start']))
+        except OSError as exc:  # DC-LOW24-CLEANUP-3 E3 (fix 5c): fail closed, named; the workload never starts
+            fault = lifecycle.identity_fault(exc, guardian['pid'], guardian['start'], 'the guardian check')
+            raise client.GuardianError(f'the guardian could not be checked: {fault.what}: {fault.render()}') from exc
         self.stop = {'signal': None, 'at': None, 'killed': False}
         self.child = None
         self.child_fd = None
@@ -686,7 +691,10 @@ class Run:
             m.scopes.append({'name': work['unit'], 'cgroup': work['cgroup'], 'dev': work['dev'], 'ino': work['ino'],
                              'role': 'work', 'phase': None})
         if self.rec['workload'].get('start') and not any(p['pid'] == self.child.pid for p in m.processes):
-            m.register({'kind': 'process', 'pid': self.child.pid, 'start': self.rec['workload']['start'], 'role': 'workload'})
+            # DC-LOW24-CLEANUP-3 E3 (fix 5c): a child whose identity read fails stays registered UNCHECKED (no pidfd,
+            # never counted ended, its fault in its ledger); the other objects still get their cleanup.
+            m.processes.append(lifecycle.reheld({'pid': self.child.pid, 'start': self.rec['workload']['start'],
+                                                 'role': 'workload'}, 'restored_manifest'))
         return m
 
     def own_cleanup(self, reason: str) -> dict:
@@ -710,6 +718,14 @@ class Run:
                 result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
             if result['ok']:
                 break
+            if m is not None and any(p.get('unchecked') for p in getattr(m, 'processes', ())):
+                # E3 (fix 5c): an unchecked process is checked again by the next pass's restore, as a restore that
+                # raised was: the passes go on from a fresh manifest until each process is held or gone.
+                try:
+                    m.close()
+                except OSError:  # Linux releases a descriptor whatever close returns; the next restore opens anew
+                    pass
+                m = None
             if failed is None:
                 failed = result
                 self.record(write_json, 'wrapper-cleanup-failed.json', dict(result, trigger=trigger))

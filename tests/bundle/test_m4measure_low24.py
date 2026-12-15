@@ -3247,10 +3247,10 @@ class Low24Fix5c(unittest.TestCase):
         self.assertFalse(proof['ok'], proof)
         self.named(next((line for line in proof['problems'] if line.startswith(f'process {victim} ')), ''), victim,
                    '41', 'process stat', errno.EIO)
-        results = {row['pid']: row['result'] for row in proof['steps']['processes']}
-        self.assertEqual(results[victim], 'unchecked')
-        self.assertNotIn(victim, [pid for pid, _sig in case.sent])
-        self.assertNotIn(victim, case.polled)
+        # Its row has no pidfd, so it is never signalled as a registered process and never counted ended. As a member
+        # of its registered scope it still gets that scope's SIGTERM and cgroup.kill (cgroup_signal, unchanged).
+        results = {row['pid']: row for row in proof['steps']['processes']}
+        self.assertEqual((results[victim]['result'], results[victim]['signals']), ('unchecked', []))
         # Every other object still gets its phase: the other process its SIGTERM, both scopes their cgroup.kill,
         # the group unit its stop through ours_to_stop.
         Low24Fix5Sweep.check_actions(self, case, proof, victim)
@@ -3319,7 +3319,8 @@ class Low24Fix5c(unittest.TestCase):
                 self.assertFalse(reply['ok'], reply)
                 self.named(reply['error'], child.pid, start, step, code)
                 self.assertEqual(g.manifest.processes, [])
-                logged = [json.loads(line) for line in (directory / 'state' / 'guardian.jsonl').read_text().splitlines()]
+                lines = (directory / 'state' / 'guardian.jsonl').read_text().splitlines()
+                logged = [json.loads(line) for line in lines]
                 self.assertEqual([(line['event'], line['ok']) for line in logged], [('register', False)])
 
     def test_fix5c_c_the_guardian_refuses_a_runner_it_cannot_check(self):
@@ -3371,7 +3372,8 @@ class Low24Fix5c(unittest.TestCase):
                 mock.patch.object(wrapper, 'start_guardian', return_value={'unit': 'hoh-m4-guardian-fix5c.service'}), \
                 mock.patch.object(wrapper.client, 'request',
                                   return_value={'ok': True, 'guardian': {'pid': child.pid, 'start': start}}), \
-                mock.patch.object(wrapper, 'abandon_guardian', side_effect=lambda *args: abandoned.append(args) or {}), \
+                mock.patch.object(wrapper, 'abandon_guardian',
+                                  side_effect=lambda *args: abandoned.append(args) or {}), \
                 mock.patch.object(wrapper, 'observe_cpus', return_value={}), \
                 mock.patch.object(wrapper.lifecycle, 'Scoped', side_effect=AssertionError('the workload started')), \
                 self.stat_fault(child.pid):
@@ -3422,4 +3424,5 @@ class Low24Fix5c(unittest.TestCase):
                 self.assertFalse(proof['ok'], proof)
                 self.assertIn('not proven ours', row['result'])
                 if named:
-                    self.assertTrue(any(name in line and named in line for line in proof['problems']), proof['problems'])
+                    self.assertTrue(any(name in line and named in line for line in proof['problems']),
+                                    proof['problems'])

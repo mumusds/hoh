@@ -41,8 +41,10 @@ sight because every process in a scope descended from the runner, or a service c
 A pid or a PGID alone is never signalled (no kill, no killpg): a process whose start time did not match at registration
 gets no pidfd and no signal. A process is counted ended only when it is GONE (ESRCH at pidfd_open or at the signal, a
 pidfd that reports its end, ENOENT or ESRCH at its /proc reads, another start time at its pid); any other error of
-those reads is a fault, never an end (DC-LOW24-CLEANUP-3 E3). Each registered object's work in each phase runs inside
-its own fault boundary, so a failure of one object never costs another its phase (E2). Should the wrapper and the
+those reads is a fault, never an end (DC-LOW24-CLEANUP-3 E3): a registration is then refused, and a process the
+wrapper's takeover restores stays registered unchecked (no pidfd, never signalled, never counted ended, its fault in
+its ledger). Each registered object's work in each phase runs inside its own fault boundary, so a failure of one
+object never costs another its phase (E2). Should the wrapper and the
 guardian both die, the work scope's own RuntimeMaxSec and its user manager end the workload (the lock files are then
 free, the workload bounded by its scope).
 """
@@ -156,6 +158,26 @@ def pidfd_for(pid: int, start: str) -> int | None:
         release(fd, 'pidfd close', what)
         return None
     return fd
+
+
+def identity_fault(exc: OSError, pid, start, function: str) -> 'Fault':
+    """What pidfd_for's OSError `exc` says about the process `pid` started at `start` (DC-LOW24-CLEANUP-3 E3, fix 5c):
+    never that it is gone, only that `function` could not check it, at the step pidfd_for named (`pidfd open`,
+    `process stat`, `pidfd close`) with its errno."""
+    return unhandled(exc, function, f'process {pid} (start {start}) not checked')
+
+
+def reheld(row: dict, function: str) -> dict:
+    """A registered process row held again by its pid and start time (Manifest.restore, the wrapper's takeover; E3,
+    fix 5c): `fd` its pidfd, or None when it is gone. A process whose identity read failed stays registered UNCHECKED:
+    no pidfd (it is never signalled), `unchecked` the fault naming the step and errno, which the cleanup enters in that
+    process's ledger and never counts as an end. A row is checked anew each time (an old `unchecked` is dropped)."""
+    row = {k: v for k, v in row.items() if k != 'unchecked'}
+    pid, start = int(row['pid']), str(row['start'])
+    try:
+        return {**row, 'fd': pidfd_for(pid, start)}
+    except OSError as exc:
+        return {**row, 'fd': None, 'unchecked': identity_fault(exc, pid, start, function)._asdict()}
 
 
 def ended(pidfd: int) -> bool:
@@ -1016,7 +1038,11 @@ class Manifest:
         kind = item.get('kind')
         if kind == 'process':
             pid, start = int(item['pid']), str(item['start'])
-            fd = pidfd_for(pid, start)
+            try:
+                fd = pidfd_for(pid, start)
+            except OSError as exc:  # E3 (fix 5c): a process that could not be checked is refused, never held as gone
+                fault = identity_fault(exc, pid, start, 'register')
+                raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
             rec = {'pid': pid, 'start': start, 'role': item.get('role', ''), 'fd': fd, 'alive_at_registration': fd is not None}
             self.processes.append(rec)
         elif kind == 'cgroup':
@@ -1140,13 +1166,15 @@ class Manifest:
     @staticmethod
     def restore(real_env: dict, described: dict) -> 'Manifest':
         """A manifest rebuilt from a persisted describe() (the wrapper's own cleanup after its guardian died): every
-        process is reopened by pid and start time, so one that ended in between gets no pidfd."""
+        process is reopened by pid and start time, so one that ended in between gets no pidfd, and one whose identity
+        read failed stays registered UNCHECKED (`reheld`): one unreadable process never costs the others their restore
+        or their cleanup."""
         # A key that is absent (a manifest persisted before protected_paths) is legacy and fail-closed. A present
         # empty mapping means the paths are known. Manifest.__init__ cannot tell those apart from a missing argument.
         m = Manifest(real_env, described.get('protected', []), described.get('protected_paths'))
         m.legacy_manifest = 'protected_paths' not in described
         for p in described.get('processes', []):
-            m.processes.append({**p, 'fd': pidfd_for(int(p['pid']), str(p['start']))})
+            m.processes.append(reheld(p, 'restore'))
         m.cgroups = [dict(c) for c in described.get('cgroups', [])]
         m.units = [dict(u) for u in described.get('units', [])]
         m.scopes = [dict(s) for s in described.get('scopes', [])]
@@ -1324,6 +1352,11 @@ class Manifest:
                 ledger, 'stop', lambda s=s, ledger=ledger: self.stop_service(s, ledger)) or \
                 {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'stopped': False, 'result': 'unreadable'}
         procs = [{'row': p, 'signals': [], 'ledger': Ledger()} for p in self.processes]
+        for t in procs:
+            # E3 (fix 5c): a process the restore could not check (`reheld`) has no pidfd, so it is never signalled, and
+            # it is never counted ended: its fault fails the proof.
+            if t['row'].get('unchecked'):
+                t['ledger'].add('restore', Fault(**t['row']['unchecked']))
 
         def proc_what(t, done: str) -> str:
             return f'process {t["row"]["pid"]} not {done}'
@@ -1404,7 +1437,8 @@ class Manifest:
             return c['ledger'].note(phase, caught_cgroup_state(c['path'], c['id']))
 
         def proc_ended(t, phase: str) -> bool:
-            """E3: True only when the pidfd reports the end; a poll that fails is a fault and not an end."""
+            """E3: True only when the pidfd reports the end; a poll that fails is a fault and not an end. A process
+            without a pidfd is not waited for: gone, or unchecked (its ledger fails the proof; its readback says so)."""
             fd = t['row'].get('fd')
             if fd is None:
                 return True
@@ -1465,7 +1499,8 @@ class Manifest:
                 r = t['row']
                 status = True if r.get('fd') is None else guarded(t['ledger'], 'readback', lambda t=t: t['ledger'].note(
                     'readback', caught_ended(t['row']['fd'], proc_what(t, 'checked'))).outcome)
-                result = ('not_held' if r.get('fd') is None else 'ended' if status is True
+                result = ('unchecked' if r.get('unchecked') else 'not_held' if r.get('fd') is None
+                          else 'ended' if status is True
                           else 'alive' if status is False else 'unreadable')
                 row = {'pid': r['pid'], 'start': r['start'], 'role': r.get('role', ''), 'signals': t['signals'],
                        'result': result}
@@ -1581,7 +1616,9 @@ class Manifest:
         scope through the real manager and verify -> remove drop-ins, the slice and roots.
         cgroup.kill is the product-cancel action and the fallback after the outer scope's manager
         stop. It is not applied to a unit whose stop left the cgroup populated: that stop is
-        unproven, the group stays registered, and the later full cleanup finishes it.
+        unproven, the group stays registered, and the later full cleanup finishes it. A unit with
+        a recorded identity is stopped by name only while `ours_to_stop` holds (DC-LOW24-CLEANUP-3
+        E1, fix 5c); a show that did not complete or a record without its InvocationID fails the proof.
         """
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
@@ -1599,9 +1636,27 @@ class Manifest:
         def stop_unit(u):
             ident = (u['dev'], u['ino']) if u.get('cgroup') and u.get('ino') is not None else None
             state = cgroup_state(u['cgroup'], ident) if ident else None
-            stopped = {'exit': 0, 'result': state} if state in ('removed', 'replaced') \
-                else self.systemctl(['stop', u['name']], u['runtime_dir'])
+            shown = None
+            if state in ('removed', 'replaced'):
+                stopped = {'exit': 0, 'result': state}
+            elif u.get('cgroup'):
+                # DC-LOW24-CLEANUP-3 E1 (fix 5c): a unit with a recorded identity is stopped by name only while
+                # `ours_to_stop` holds for its record and the manager's answer. A refusal is named in its step; a show
+                # that did not complete or a record without an InvocationID fails the proof.
+                answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
+                shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
+                if ours_to_stop(u, answer):
+                    stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
+                else:
+                    stopped = {'exit': None, 'result': 'not stopped: not proven ours'}
+                    why = fault or identity_unrecorded(u, answer)
+                    if why is not None:
+                        problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
+            else:  # a unit registered without an identity, of the measurement's private manager: by name, unchanged
+                stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
             step = {'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(), **stopped}
+            if shown is not None:
+                step['show'] = shown
             if ident:
                 after = cgroup_state(u['cgroup'], ident)
                 step['cgroup_result'] = after
