@@ -1252,19 +1252,22 @@ struct Driver {
     opened: bool,
 }
 
-/// A plan file that holds the token, as bytes, in a string, or typed on a draft line, is refused before measuring (B3:
-/// the plan file is an output).
-fn plan_holds(token: &[u8], raw: &[u8], value: &Value, phases: &[Phase]) -> bool {
-    let mut draft = Draft::default();
-    let typed = phases.iter().flat_map(|p| &p.steps).any(|step| {
-        draft.apply(&step.key);
-        holds(draft.line().as_bytes(), token)
-    });
-    typed
-        || holds(raw, token)
+/// A plan file that holds the token, as bytes or in a string, is refused before measuring (B3: the plan file is an
+/// output), and so is one whose keys type it ([`plan_types`]).
+fn plan_holds(token: &[u8], raw: &[u8], value: &Value) -> bool {
+    holds(raw, token)
         || json_strings(value)
             .iter()
             .any(|s| holds(s.as_bytes(), token))
+}
+
+/// Whether a line the plan's keys type holds the token.
+fn plan_types(token: &[u8], phases: &[Phase]) -> bool {
+    let mut draft = Draft::default();
+    phases.iter().flat_map(|p| &p.steps).any(|step| {
+        draft.apply(&step.key);
+        holds(draft.line().as_bytes(), token)
+    })
 }
 
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
@@ -1321,10 +1324,14 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
     };
     let value = serde_json::from_slice(&plan)?;
+    // Before the parse: its refusals name the value they refuse.
+    if plan_holds(&token, &plan, &value) {
+        return Err("token_in_plan: the plan holds the host's token".into());
+    }
     let phases = parse_plan(&value)?;
     validate_plan(&phases)?;
-    if plan_holds(&token, &plan, &value, &phases) {
-        return Err("token_in_plan: the plan holds the host's token".into());
+    if plan_types(&token, &phases) {
+        return Err("token_in_plan: the plan types the host's token".into());
     }
     let start = Start {
         plan_len: plan.len() as u64,
@@ -2799,8 +2806,10 @@ mod tests {
             {"key": "ctrl_j"}, {"key": "backspace"}, {"key": "enter"}]}]);
         assert_eq!(plan_value(&parse_plan(&all).unwrap()), all);
         let token = b"synthetic-token-0123456789";
-        let check =
-            |v: &Value| plan_holds(token, v.to_string().as_bytes(), v, &parse_plan(v).unwrap());
+        let check = |v: &Value| {
+            plan_holds(token, v.to_string().as_bytes(), v)
+                || plan_types(token, &parse_plan(v).unwrap())
+        };
         assert!(!check(&all));
         let typed: Vec<Value> = std::str::from_utf8(token)
             .unwrap()

@@ -43,14 +43,14 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1350"),
-    ("plan", "tui.rs:1356"),
-    ("proxy", "tui.rs:1480"),
-    ("stop", "tui.rs:1371"),
-    ("hangup", "tui.rs:1372"),
-    ("tui_exit", "tui.rs:1506"),
-    ("proxy_exit", "tui.rs:1517"),
-    ("exit", "tui.rs:1391"),
+    ("begin", "tui.rs:1357"),
+    ("plan", "tui.rs:1363"),
+    ("proxy", "tui.rs:1487"),
+    ("stop", "tui.rs:1378"),
+    ("hangup", "tui.rs:1379"),
+    ("tui_exit", "tui.rs:1513"),
+    ("proxy_exit", "tui.rs:1524"),
+    ("exit", "tui.rs:1398"),
 ];
 /// Of them, the kinds only a driver that never got its release writes itself.
 const UNRELEASED: [&str; 2] = ["stop", "hangup"];
