@@ -1983,7 +1983,11 @@ impl Blocks {
             let view = self.view(block_id);
             match self.scan.as_mut() {
                 Some(scan) if ended => scan.ticket.view = view,
-                _ => self.scan = None,
+                _ => {
+                    // The bytes it held are out of the ledger before the caller asks for room (L8).
+                    self.scan = None;
+                    self.charge();
+                }
             }
         }
     }
@@ -3309,7 +3313,9 @@ impl Blocks {
             })
         {
             // The read that ended the search is asked again: what it said of the search is past.
+            // Those bytes are out of the ledger before the retry asks for room (L8).
             self.scan = None;
+            self.charge();
         }
         self.observe_again(&id);
         self.load(&id);
@@ -3700,6 +3706,8 @@ impl Blocks {
         if let Some(last) = self.scan.replace(Scan::new(ticket, &drawn)) {
             self.retire(&last.ticket.block_id);
         }
+        // What the replaced scan held is out of the ledger before this search asks for room (L8).
+        self.charge();
         if cut {
             self.ended(Phase::Failed(format!("查询无效 {QUERY_BOUND}")));
         } else {
