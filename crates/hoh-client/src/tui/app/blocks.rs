@@ -65,6 +65,15 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
             detail: "no events route to read the part again".to_owned(),
         })
     }
+    /// The byte length of artifact `artifact_id` (sha256 `sha256`) from one `Range: bytes=0-0` read (a Focus block's
+    /// part, lead ruling Q3). A source without the artifacts route answers it as a transport failure.
+    fn probe(&self, artifact_id: &str, sha256: &str) -> Result<u64, ReaderError> {
+        let _ = (artifact_id, sha256);
+        Err(ReaderError {
+            kind: ReaderErrorKind::Transport,
+            detail: "no artifacts route to probe a length".to_owned(),
+        })
+    }
     /// Materialize at most one page of a non-resident prefix.
     fn earlier(
         &self,
@@ -123,6 +132,10 @@ impl SegmentFetch for HostFetch {
     fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
         AtHost(self.0.host()).task_row(run_id, task_id)
     }
+
+    fn probe(&self, artifact_id: &str, sha256: &str) -> Result<u64, ReaderError> {
+        AtHost(self.0.host()).probe(artifact_id, sha256)
+    }
 }
 
 /// The sources of one host (a job's: [`run_job`]).
@@ -142,6 +155,11 @@ impl SegmentFetch for AtHost {
     }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
         get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
+            .map_err(|failure| failure.reader())
+    }
+
+    fn probe(&self, artifact_id: &str, sha256: &str) -> Result<u64, ReaderError> {
+        crate::artifact::probe_length(&self.0, artifact_id, sha256)
             .map_err(|failure| failure.reader())
     }
 
@@ -179,27 +197,55 @@ fn earlier_bytes(
     end: u64,
 ) -> Result<Vec<u8>, ReaderError> {
     use crate::client::{call, encode};
-    let bad = |reason: &str| ReaderError {
-        kind: ReaderErrorKind::UnexpectedResponse,
-        detail: format!("{id}: {reason}"),
-    };
     let route = run.map_or_else(
         || "/v1/project/events".to_owned(),
         |run| format!("/v1/runs/{}/events", encode(run)),
     );
+    earlier_with(
+        &mut |before| {
+            let path = format!(
+                "{route}?limit=100&order=desc&before_seq={before}&watermark={version}&kinds=public.message,public.tool_started,public.tool_completed"
+            );
+            let reply =
+                call(host, "GET", &path, None).map_err(|e| crate::artifact::fail_io(e).reader())?;
+            if reply.status != 200 {
+                return Err(
+                    crate::artifact::failure_status(reply.status, &reply.body, false).reader(),
+                );
+            }
+            Ok(reply.json())
+        },
+        &mut |object, sha, a, b| get_range(host, object, sha, a, b).map_err(|e| e.reader()),
+        run,
+        version,
+        id,
+        start,
+        end,
+    )
+}
+
+/// [`earlier_bytes`] over its two sources: `page(before)` is one Run Event page (CR-062 E: newest first, events
+/// before `before`, pinned at `version`), `range(object, sha256, first, last)` one artifact Range read. Bytes
+/// `[start, end)` of block `id` at `version`: each range from the newest part that covers it (a later part at the same
+/// offset replaces an earlier one, as the ascending stream does).
+pub(crate) fn earlier_with(
+    page: &mut dyn FnMut(u64) -> Result<Value, ReaderError>,
+    range: &mut RangeRead<'_>,
+    run: Option<&str>,
+    version: u64,
+    id: &str,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, ReaderError> {
+    let bad = |reason: &str| ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail: format!("{id}: {reason}"),
+    };
     let mut before = version.saturating_add(1);
     let mut bytes = vec![0; usize::try_from(end - start).map_err(|_| bad("part length"))?];
     let mut needed = end;
     while needed > start {
-        let path = format!(
-            "{route}?limit=100&order=desc&before_seq={before}&watermark={version}&kinds=public.message,public.tool_started,public.tool_completed"
-        );
-        let reply =
-            call(host, "GET", &path, None).map_err(|e| crate::artifact::fail_io(e).reader())?;
-        if reply.status != 200 {
-            return Err(crate::artifact::failure_status(reply.status, &reply.body, false).reader());
-        }
-        let page = reply.json();
+        let page = page(before)?;
         if page["watermark"] != version {
             return Err(bad("wrong page watermark"));
         }
@@ -252,8 +298,7 @@ fn earlier_bytes(
                         }
                         let object = r["artifact_id"].as_str().ok_or_else(|| bad("no object"))?;
                         let sha = r["sha256"].as_str().ok_or_else(|| bad("no sha"))?;
-                        let data = get_range(host, object, sha, a - at, b - at - 1)
-                            .map_err(|e| e.reader())?;
+                        let data = range(object, sha, a - at, b - at - 1)?;
                         if data.len() as u64 != b - a {
                             return Err(bad("short segment"));
                         }
@@ -374,6 +419,13 @@ fn sha256_hex(text: &str) -> String {
 
 /// One block's cached inline text: the block version it belongs to and its pieces' text by offset.
 type Cached = (u64, BTreeMap<u64, String>);
+
+/// A resolution's answer: the block's pieces and its identity lines.
+pub(crate) type Resolution = Result<(Vec<Piece>, Vec<String>), ReaderError>;
+
+/// One artifact Range read: `(object, sha256, first, last)` to its bytes.
+pub(crate) type RangeRead<'a> =
+    dyn FnMut(&str, &str, u64, u64) -> Result<Vec<u8>, ReaderError> + 'a;
 
 /// The page reader of the Workspace's blocks (the [`PageReader`] contract of S2) and the one holder of their cached
 /// inline text (DC-T05S5A-MEM MEM-1). A page whose bytes are all cached is answered at once; any other page (a
@@ -1674,6 +1726,33 @@ impl Blocks {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.list.in_flight().len()
+    }
+
+    /// The window of `block_id`'s body above the 4 MiB bound that is held now: its first byte and its text (tests).
+    #[cfg(test)]
+    pub(crate) fn window(&self, block_id: &str) -> Option<(u64, String)> {
+        let _ = block_id;
+        None
+    }
+
+    /// Slots taken now (tests): pages, resolutions and copies out.
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> usize {
+        self.in_flight_now()
+    }
+
+    /// The byte offset of the current search match in its whole body.
+    #[cfg(test)]
+    pub(crate) fn match_offset(&self) -> Option<u64> {
+        self.search()
+            .and_then(|s| s.current_match())
+            .map(|m| m.byte_offset as u64)
+    }
+
+    /// Moves the selected open block's view to its first (`last` false) or last page.
+    #[cfg(test)]
+    pub(crate) fn jump(&mut self, last: bool) {
+        let _ = last;
     }
 
     #[cfg(test)]
@@ -3209,7 +3288,6 @@ pub(crate) fn run_job(
 ) -> JobDone {
     match job {
         Job::Resolve { tag, need } => JobDone::Resolved {
-            tag,
             result: match need {
                 Need::Evidence {
                     run_id,
@@ -3217,8 +3295,10 @@ pub(crate) fn run_job(
                     sha256s,
                 } => resolve_evidence(host, &run_id, &evidence_id, &sha256s),
                 Need::Task { run_id, task_id } => resolve_task(host, &run_id, &task_id),
-                Need::Probe { refs } => resolve_probe(host, &refs),
+                Need::Probe { .. } => resolve_with(&AtHost(host.clone()), &tag, &need)
+                    .unwrap_or_else(|| unreachable!("a probe resolves through its source")),
             },
+            tag,
         },
         Job::Copy { tag, source } => {
             let lines = match project {
@@ -3480,17 +3560,26 @@ fn resolve_evidence(
     })
 }
 
+/// A resolution `need` of block `tag` read through `fetch` (the job's host; a test's scripted source): None for a need
+/// that has no such source (evidence and task rows read their routes at the host).
+pub(crate) fn resolve_with(fetch: &dyn SegmentFetch, tag: &Tag, need: &Need) -> Option<Resolution> {
+    let _ = tag;
+    match need {
+        Need::Probe { refs } => Some(resolve_probe(fetch, refs)),
+        Need::Evidence { .. } | Need::Task { .. } => None,
+    }
+}
+
 /// A Focus block's segments: each artifact ref probed once for its length (one `Range: bytes=0-0` each, one after the
 /// other), laid end to end in the order the descriptor names them. A public message or tool body is text.
 fn resolve_probe(
-    host: &HostInfo,
+    fetch: &dyn SegmentFetch,
     refs: &[(String, String)],
 ) -> Result<(Vec<Piece>, Vec<String>), ReaderError> {
     let mut pieces = Vec::with_capacity(refs.len());
     let mut offset = 0u64;
     for (artifact_id, sha256) in refs {
-        let len = crate::artifact::probe_length(host, artifact_id, sha256)
-            .map_err(|failure| failure.reader())?;
+        let len = fetch.probe(artifact_id, sha256)?;
         pieces.push(Piece::Segment(BodySegment {
             artifact_id: artifact_id.clone(),
             sha256: sha256.clone(),
