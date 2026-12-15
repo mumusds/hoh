@@ -13,6 +13,8 @@ use crate::block_action::{
 use crate::tui::app::blocks::{Blocks, Room};
 use sha2::Digest as _;
 
+mod fix2;
+
 const MIB: usize = 1024 * 1024;
 /// The search marker: seven bytes, two of its characters multi-byte, never in the filler.
 const MARK: &str = "X标记";

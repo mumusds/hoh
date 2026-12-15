@@ -4,6 +4,8 @@
 use super::*;
 use crate::tui::app::blocks::{EXPANDED_LINES, Room};
 
+mod fix2;
+
 /// A check's stdout.log: an `X` first and last, Chinese between them.
 const OUT: &str = "X 测试输出 stdout\n第二行 X\n";
 /// A check's stderr.log.
