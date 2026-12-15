@@ -396,7 +396,7 @@ S2-B 修复 4 的两次槽位会话共 10 次，全绿；修复 2 时 30 个测�
 | 生产者 | 种类（字段） |
 | --- | --- |
 | 代理（24 种，40 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、json、text_bytes，完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
-| 驱动（25 种，38 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof）；`check`（ok）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
+| 驱动（25 种，39 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
 
 运行身份、登记的 TUI、锁窗口与 Enter/退出/恢复时刻都是驱动日志的行；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
 
@@ -435,8 +435,10 @@ crossterm 0.29.0 的 `Show` 为 `CSI ?25h`、`Hide` 为 `CSI ?25l`、`MoveTo` �
 撤回自上次确认以来看到的全部输入，推导因而 `OBSERVATION_INVALID`，并指出该 `check` 行的 seq（期望行在其输入行的 `expected`：提示加草稿的当前行，不去尾部空白，光标由尺寸与该行决定；
 首次看到与撤回时的帧是日志里的 `frame` 行，R-306）。编辑行只显示光标所在行（app.rs:6654-6662 一个编辑行，editor.rs:123-142
 显示到 `\n` 为止），按两次的 Ctrl+J 多出的空行看不到，所以计划规则要求每个 Ctrl+J 之后紧跟把它并回的 Backspace，多出的那一行在
-Backspace 之后的核对中被发现。安静（settle，O4）的结果是 `settle` 行（quiet、cap、eof，R-311）；附着的安静时刻是附着
-`settle` 之前最后一个 `out` 或 `frame` 行（稳定时刻不早于第一帧）；第一帧之后、输入之后或尺寸末尾的 cap 与 eof 都使驱动以
+Backspace 之后的核对中被发现。安静（settle，O4）的结果是 `settle` 行（quiet、cap、eof，R-311）；稳定时刻（B1、修订 5 C7.3，
+R-1500）是 quiet 的 `settle` 行自己的 `stable_mono_ns`：安静窗口之前最后一个 `out` 行的戳（最后一块解析完的时刻），由驱动写下、
+由重放算出同一个值，推导只从这个字段取附着的稳定时刻。第一屏所在块的 `frame` 行在同一块的 `out` 行之后取戳，所以稳定时刻可以
+比第一屏的可见时刻早几十微秒；两次取戳之间开始的请求不在附着窗口内。第一帧之后、输入之后或尺寸末尾的 cap 与 eof 都使驱动以
 `observation_invalid` 停止，从不与有效的观察并存。上限内未看到的输入（`timeout`）从不重发：驱动等屏幕安静，随即核对链条，
 不符即停止。输入 ID 为 `<size>/<k>`（推导按阶段内的输入行计数），第二个尺寸的第一个输入是调整尺寸。
 
@@ -707,7 +709,10 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   JSON 页计数：字符串里的括号、嵌套数组、负 watermark、非数组 items、非对象与非 JSON 正文）；B3 的七个测试（跨读切开的头、小写
   头名、连接结束时的 Partial 头、正文里的令牌 = `token_elsewhere`、短令牌拒绝、写出中被杀、溢出），每个都断言写出的文件里没有
   合成令牌的字节；捕获变异（字节、长度、偏移、时钟值、revents、停止标志结果、记录丢弃/重复/移动、截断，各自被具名不变量、
-  重放分歧或日志不等拒绝，或输出等价且断言 `replay.json` 的 journal、verdict、metamorphic 逐字节相同））；
+  重放分歧或日志不等拒绝，或按 `EQUIVALENT_ROWS` 声明的输出等价：两个种子下逐字段比较整个 `replay.json`，`capture` 也在内，
+  只许声明并带理由的字段不同，修订 5 C7.6，R-1506））；`crates/hoh-app/tests/m4measure_sealed.rs`（每个发布的行来自封存的来源；
+  两个扫掠：`proxy.jsonl` 每一行的每个字段，以及记录流里每条 `line`、`start`、`end` 记录的每个字段各一次编辑，后者的允许表
+  只有上文 end 记录的四个字段）；
   `crates/hoh-app/tests/m4measure_tui.rs` 的代理测试与驱动组件测试都先重放捕获再从 `replay.json` 取代理事实（每个真实捕获都必须
   重放有效），屏障读代理进程的 relay 线程数或对端套接字，不读日志；`tests/bundle/test_m4measure_proxy_checks.py`（A1.2 与 B5 b
   的每种违反、B4 关系与 Codex 的两个反例：正文被截到 1 字节破 (i)，40 字节只写出 37 字节破 (ii)）；
@@ -784,24 +789,38 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
   | 驱动的解码器（`tui_env::Decoder`） | 产出的值 | 调用处 |
   | --- | --- | --- |
-  | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:935（`Section::decoded`） |
-  | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:938（`Section::decoded`） |
-  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件） | tui.rs:802（`Section::wait_file`） |
-  | `Journal` | 重放发布的每行日志里每个 JSON 字符串 | tui_replay.rs:298（`replay_buffers`） |
+  | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:937（`Section::decoded`） |
+  | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:940（`Section::decoded`） |
+  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件） | tui.rs:804（`Section::wait_file`） |
+  | `Journal` | 重放发布的每行日志里每个 JSON 字符串 | tui_replay.rs:349（`replay_buffers`） |
 
 - 日志（A1.1、B1）：实时与重放从同一批调用写出同一份日志。时刻是代码自己的戳：输入的可见时刻是第一个满足谓词的 `frame` 行的
-  `mono_ns`，`out.read_ns` 只作诊断，第一屏是它命中的 `frame`，稳定时刻是安静之前最后一次解析的戳。
-- 重放（`m4_measure replay --dir D`，`D/driver-plan.json` 存在时有驱动一半）：读线程的代码在它的记录与捕获上重跑，它发出的块就是
+  `mono_ns`，`out.read_ns` 只作诊断，第一屏是它命中的 `frame`，稳定时刻是安静之前最后一次解析的戳，写在 `settle` 行的
+  `stable_mono_ns`（C7.3）。行只由驱动自己的值产生，从不合并别处的对象（C7.2，R-1502）：每种行可带的字段是闭合表
+  `tui_env::LINE_FIELDS`（每种带写它的 tui.rs 行号），不含基本键（seq、mono_ns、kind、of）；重放发布的行字段须恰好是其种类的
+  （否则 `line_fields`）。编排者写的 `tui-registered.json` 只贡献 `registered` 行的 unit、pid、start_time 三个字段
+  （`tui_env::registration`）：对象多一个键、少一个键或类型不符，驱动就写 `stop` 并以 1 退出，不写 `registered` 行。
+- 重放（`m4_measure replay --dir D`，D 里有驱动的任何一个文件时就有驱动一半：`driver-plan.json`、`driver-calls.jsonl`、
+  `driver-pty.bin`、`driver.jsonl`、`ready.json`、`tui.json`；有其一而缺前四个中的任何一个即 INVALID `driver_incomplete`，
+  从不跳过驱动的重放，C7.5，R-1504）：读线程的代码在它的记录与捕获上重跑，它发出的块就是
   主线程接收的块；主线程的代码从起始状态重跑。种类或参数不符（写的偏移与长度、窗口尺寸与位置、接收的等待、文件名、时钟读的
   位置）、缺记录、记录未被消费即 DIVERGENCE 并指出记录的 `g`。`replay.json` 的 `driver`（`m4_measure.driver_replay/1`）有
   `verdict`（valid、problems、divergences、journal_equal、journal_problems）、`metamorphic`（seed、captured、consumed、resizes、
-  frames、differences）、`capture`（end 记录）与 `journal`；两半都有效才退出 0。
+  frames、differences）、`capture`（end 记录）与 `journal`；两半都有效才退出 0。任一半无效时 `replay.json` 只有判定、原因与诊断
+  （C7.5，R-1507）：两半的 `journal` 都为空并记 `withheld`，`capture` 不含 `exit` 行，`metamorphic` 只留 seed 与 differences；
+  `tui_path.read_proxy` 与 `read_driver` 因而不给出任何一行。核对过的行仍写进 `driver.jsonl`、`proxy.jsonl`：它们是重放的输入，
+  不是发布的结果。
 - 日志的比较与发布（C2、C5）与代理相同：`journal_framing`、`journal_seq`，重放段的行逐字节等于重放在同一 seq 写的行（否则
   `line_differs`、`unreplayed_line`、`missing_line`），段外的行只能是闭合的生命期种类 `tui_replay::MAIN_KINDS`（否则
-  `foreign_line`）：`begin`（tui.rs:1357）、`plan`（tui.rs:1363）、`proxy`（tui.rs:1487）、`tui_exit`（tui.rs:1513）、
-  `proxy_exit`（tui.rs:1524）、`exit`（tui.rs:1398），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1378）、`hangup`
-  （tui.rs:1379）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
+  `foreign_line`）：`begin`（tui.rs:1360）、`plan`（tui.rs:1366）、`proxy`（tui.rs:1490）、`tui_exit`（tui.rs:1516）、
+  `proxy_exit`（tui.rs:1527）、`exit`（tui.rs:1401），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1381）、`hangup`
+  （tui.rs:1382）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
   取自封存来源的字节。退出状态只算一次：封存的、日志里的与进程的退出码相同（0、1、信号 143）。
+- 记录流与 end 记录的封闭（修订 5 C7.1、C7.2，两半共用 `proxy_replay::read_calls`）：记录流在第一条 `end` 记录处结束，其后的任何
+  记录（第二条 `end` 也是）是 DIVERGENCE `after_end`（R-1501）；`g` 按物理次序为 0..n-1，end 记录的 `records`、`lines`、`cap`
+  （等于 `begin` 行的 `capture_cap`）、令牌计数、每条流的位置、每个捕获文件的长度与 sha256 等于记录与文件本身，否则
+  `sealed_record`。end 记录里重放不拒绝的只有：`write_out_ns` 与代理的 `token.known`、`token.header_values`（只是计数，不进任何
+  行），以及 `cap_option`（由消费端拒绝）。
 - 蜕变检查（A1.3 b、B6）：主线程消费的前缀（0 到挂断时已解析的字节，未消费的尾部除外）按每次调整尺寸的位置切段，按记录的分块、
   每段整体、每块在种子给出的内部位置切开各解析一遍，比较有序的帧结束（偏移、尺寸、全部单元格与光标的摘要），从不比较日志行。
 - 检查：`driver_checks.primitive_problems`（A1.2：`g` 与日志 seq 连续，每个线程的时钟不减，读偏移从 0 连续、每次 n 为正且不超过请求
@@ -811,13 +830,18 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   无效、不变量不成立或上限非生产值都令观测 OBSERVATION_INVALID；`read_run` 合并两半的拒绝原因。
 - 测试：`crates/hoh-app/tests/m4measure_driver.rs`（真实 PTY 上的脚本化 TUI，只作组件证据）：捕获重放到逐字节相等的日志；默认计划即
   计划文件；一块两帧时取命中帧的戳（B1）；生命期与 `exit` 的具名编辑是 `unrecorded_line`；真实退出码即封存的状态；放行前终止的运行
-  只有封存的生命期行；通用扫掠（C5.5：两份真实日志的每一行、每个 JSON 字段各一次编辑，全部拒绝、不发布改过的值，自由字段的允许表
-  为空）；原始日志的分帧、次序、外来、缺失的行；变异表（字节、长度、偏移、时钟、接收结果、revents、记录丢弃/重复/移动、捕获截断、
-  计划编辑，各被具名检查拒绝，或输出等价并断言重放的全部输出逐字节相同）；令牌的五种输出形式与等待的文件里经 JSON 转义的令牌、短令牌、
+  只有封存的生命期行；通用扫掠（C5.5：两份真实日志的每一行、每个 JSON 字段各一次编辑，全部拒绝、不发布任何一行，自由字段的允许表
+  为空；C7.2：同两次运行的每条 `line`、`start`、`end` 记录的每个字段各编辑，允许表 `EQUIVALENT` 逐项带理由）；`end` 之后的记录
+  （R-1501）、登记文件里与基本键同名的字段（R-1502）、settle 行的稳定时刻（R-1500）、缺失的驱动文件（R-1504）、INVALID 重放不发布
+  任何内容（R-1507）；原始日志的分帧、次序、外来、缺失的行；变异表（字节、长度、偏移、时钟、接收结果、revents、记录丢弃/重复/
+  移动、捕获截断、计划编辑，各被具名检查拒绝，或按 `EQUIVALENT_ROWS` 声明的输出等价：两个种子下逐字段比较整个 `replay.json`，
+  `capture` 也在内，C7.6）；令牌的五种输出形式与等待的文件里经 JSON 转义的令牌、短令牌、
   计划含令牌（也在格式不合的计划里）、core 转储关闭、写出中被杀、溢出、降低的上限；最大场景的写出时间。
   example 的单元测试：`out` 与 `frame` 两次取戳之间的延迟（B1）、期限按 `frame` 的戳判定（B1）、计划文件的往返、Screen 帧与
   谓词的手写已知答案（A1.3 a：`t10s2b_r6b_known_answer_frames`、`t10s2b_r6b_known_answer_predicates`）。
   `tests/bundle/test_m4measure_driver_checks.py`（不变量的每种违反、`read_driver` 的每种拒绝）、
+  `tests/bundle/test_m4measure_driver_sealed.py`（消费端：稳定时刻只取 settle 行的 `stable_mono_ns`，它须等于最后一条 `out` 的戳，
+  Codex 的边界例；`LINE_FIELDS` 与代码的行一致；带 `withheld` 的报告不给出任何一行）、
   `tests/bundle/test_m4measure_driver_structure.py`（A1.6：从 `Section::new`、`Section::run`、`reader` 到达的函数里没有 Env 之外的
   所列调用，`tui_env.rs` 只在记录的 `Live` 方法里做这些调用；agy 的 4 个驱动变异与另外 11 个各是具名命中；生命期种类、解码器表的
   行号与代码一致）。

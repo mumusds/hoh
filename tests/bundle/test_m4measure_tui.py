@@ -1714,7 +1714,13 @@ class DriverLog(Log):
 
     def chunk(self, at):
         self.offset += 100
-        return self.add('out', at, read_ns=at - MS, offset=self.offset)
+        seq = self.add('out', at, read_ns=at - MS, offset=self.offset)
+        self.parsed_at = self.lines[-1]['mono_ns']
+        return seq
+
+    def settle(self, at, of):
+        """A quiet settle with its stable time: the last chunk's parse (C7.3)."""
+        return self.add('settle', at, of=of, outcome='quiet', stable_mono_ns=self.parsed_at)
 
     def frame(self, of, editor, end='show_cup'):
         rows = int(self.size.split('x')[1])
@@ -1726,7 +1732,7 @@ class DriverLog(Log):
         self.chunk(first)
         f = self.frame(self.phase_line, '>')
         self.add('outcome', of=f, status='seen')
-        self.add('settle', stable, of=self.attach_line, outcome='quiet')
+        self.settle(stable, self.attach_line)
         t = self.add('tui', of=self.child, **self.tui)
         self.add('registered', of=t, **(registered or self.tui))
         self.add('check', of=self.attach_line, ok=True)
@@ -1737,19 +1743,19 @@ class DriverLog(Log):
             self.add('timeout', at + self.bound, of=i)
             self.chunk(at + self.bound + 10 * MS)
             self.frame(self.phase_line, editor)
-            self.add('settle', at + self.bound + 400 * MS, of=i, outcome='quiet')
+            self.settle(at + self.bound + 400 * MS, i)
         else:
             self.chunk(at + latency)
             f = self.frame(i, editor)
             self.add('outcome', of=f, status=status)
             if status == 'late':
-                self.add('settle', at + latency + 400 * MS, of=i, outcome='quiet')
+                self.settle(at + latency + 400 * MS, i)
         if check:
             self.add('check', of=i, ok=True)
         return i
 
     def end_phase(self, at):
-        self.add('settle', at, of=self.phase_line, outcome='quiet')
+        self.settle(at, self.phase_line)
 
     def detach(self, enter, took=400 * MS):
         self.add('lock_held', enter - 50 * MS, of=0)
@@ -1889,7 +1895,7 @@ PINNED_GRAMMAR = {
                'input': (['key', 'expected', 'single_line'], ('phase',)), 'out': (['read_ns', 'offset'], ()),
                'frame': (['end', 'size', 'cursor', 'editor'], ('input', 'phase')),
                'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
-               'settle': (['outcome'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
+               'settle': (['outcome', 'stable_mono_ns'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
                'enter': ([], ('phase',)), 'restore': ([], ('child',)), 'lock_held': ([], ('begin',)),
                'lock_free': ([], ('lock_held',)), 'hangup': (['master_closed'], ('begin',)),
                'tui_exit': (['exit', 'signal', 'killed'], ('child',)),

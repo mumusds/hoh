@@ -232,17 +232,24 @@ impl<T: Env + ?Sized> Env for &T {
     }
 }
 
-/// A journal line as live and replay both write it: seq, mono_ns, kind, of, the kind's fields (one JSON object).
+/// A journal line's base keys: the store's own (its seq, its stamp, the line's kind, the earlier line it names).
+pub const BASE: [&str; 4] = ["seq", "mono_ns", "kind", "of"];
+
+/// A journal line as live and replay both write it: seq, mono_ns, kind, of, the kind's fields (one JSON object). A base
+/// key is never a field's (Amendment 5 C7.2): the fields of each kind are the code's closed list, without one
+/// (tui_env.rs `LINE_FIELDS`; tests/m4measure_driver.rs compares it with real journals), and an object that held one
+/// could not change the line's own.
 pub fn journal_line(seq: u64, mono_ns: i64, kind: &str, of: Option<u64>, fields: Value) -> String {
-    let mut line = serde_json::Map::new();
+    let mut line = match fields {
+        Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
+    };
+    line.retain(|name, _| !BASE.contains(&name.as_str()));
     line.insert("seq".into(), json!(seq));
     line.insert("mono_ns".into(), json!(mono_ns));
     line.insert("kind".into(), json!(kind));
     if let Some(of) = of {
         line.insert("of".into(), json!(of));
-    }
-    if let Value::Object(fields) = fields {
-        line.extend(fields);
     }
     Value::Object(line).to_string()
 }

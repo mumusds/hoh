@@ -1311,7 +1311,13 @@ fn reseal_plan(dir: &Path) -> R {
 type Row = (&'static str, &'static [(&'static str, &'static str)]);
 const EQUIVALENT_ROWS: [Row; 3] = [
     // A background colour: no cell's text, no cursor, no frame end, so no line and no metamorphic digest differs.
-    ("a PTY colour byte, resealed", &[]),
+    (
+        "a PTY colour byte, resealed",
+        &[(
+            "driver.capture.pty.sha256",
+            "the resealed capture's own digest, the mutation itself: replay.json copies the end record",
+        )],
+    ),
     // The last parse's initial value: the first chunk's `out` line replaces it before the first quiet screen.
     (
         "the first clock read (the last parse's initial value), order kept",

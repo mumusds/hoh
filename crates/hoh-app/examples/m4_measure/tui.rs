@@ -79,7 +79,7 @@ use crate::proxy::json_strings;
 use crate::proxy_env::{self, Output, Store, holds, read_token};
 use crate::proxy_replay::digest;
 use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
-use crate::tui_env::{self, Chunk, Decoder, Env, Live, Master, Recv, Start};
+use crate::tui_env::{self, Chunk, Decoder, Env, Live, Master, Recv, Start, registration};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -789,8 +789,10 @@ impl<'e, E: Env> Section<'e, E> {
         self.start_tui(release)?;
         self.first_screen(first)?;
         let published = self.publish_tui()?;
-        let registered = self.wait_file("tui-registered.json", 60 * SECOND)?;
-        // The registration as the orchestrator wrote it (tui_path.registration, R-509): its object is the line.
+        // The registration as the orchestrator wrote it (tui_path.registration, R-509): its three fields, nothing else.
+        let object = self.wait_file("tui-registered.json", 60 * SECOND)?;
+        let registered = registration(&object)
+            .ok_or("the registration is not exactly a unit, a pid and a start time")?;
         self.env.line("registered", Some(published), registered);
         self.plan(&phases)
     }
@@ -1037,16 +1039,17 @@ impl<'e, E: Env> Section<'e, E> {
         }
     }
 
-    /// A settle of the point `of` (the attach, an input, a phase), its outcome logged (R-311).
+    /// A settle of the point `of` (the attach, an input, a phase), its outcome logged (R-311), and a quiet screen's
+    /// stable time (B1, C7.3: the stamp of the last `out` line before the quiet window; else null).
     fn settle_logged(&mut self, of: u64) -> R<Settled> {
         let settled = self.settle(5 * SECOND)?;
-        let outcome = match settled {
-            Settled::Quiet { .. } => "quiet",
-            Settled::Cap => "cap",
-            Settled::Eof => "eof",
+        let (outcome, stable) = match settled {
+            Settled::Quiet { stable_mono_ns } => ("quiet", Some(stable_mono_ns)),
+            Settled::Cap => ("cap", None),
+            Settled::Eof => ("eof", None),
         };
-        self.env
-            .line("settle", Some(of), json!({"outcome": outcome}));
+        let fields = json!({"outcome": outcome, "stable_mono_ns": stable});
+        self.env.line("settle", Some(of), fields);
         Ok(settled)
     }
 
@@ -1668,7 +1671,11 @@ mod tests {
         let (master, slave) = open_pty(start.size).unwrap();
         raw(&slave);
         let store = Arc::new(Store::new(tui_env::CAP, false));
-        store.line(None, "begin", None, identity(std::process::id()).unwrap());
+        let (mut begin, c) = (identity(std::process::id()).unwrap(), clock().unwrap());
+        begin["boot_id"] = c["boot_id"].clone();
+        begin["time_ns"] = c["time_ns"].clone();
+        begin["capture_cap"] = json!(tui_env::CAP);
+        store.line(None, "begin", None, begin);
         let of = json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns});
         store.line(None, "plan", Some(0), of);
         let term = Arc::new(AtomicBool::new(false));
@@ -2764,7 +2771,7 @@ mod tests {
             let exit = out.exit.clone();
             (out, exit)
         });
-        let report = crate::tui_replay::replay(dir.path(), Some(7));
+        let report = crate::tui_replay::replay(dir.path(), Some(7)).unwrap();
         assert_eq!(ended.code, 0, "{}", report["journal"]);
         assert!(out.errors.is_empty() && matches!(exit, Ok(true)), "{out:?}");
         (View::of(&std::fs::read(journal).unwrap()), report)

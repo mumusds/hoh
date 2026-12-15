@@ -15,7 +15,8 @@
 //! The live journal is compared as the proxy's is (proxy_replay.rs `compare`): `journal_framing`, `journal_seq`, then
 //! each line of the section equal to the replay's (`line_differs`, `unreplayed_line`), each line outside it one of
 //! [`MAIN_KINDS`] (`foreign_line`) and equal to the bytes its record carries (`unrecorded_line`), the exit line the end
-//! record's, every line present (`missing_line`). Only verified lines are published.
+//! record's, every line present (`missing_line`). Only verified lines are published, and none by an INVALID replay
+//! (Amendment 5 C7.5); a file of the driver's missing while another is there is `driver_incomplete`.
 //!
 //! The metamorphic check (B6): the PTY-out prefix the main thread consumed (0 to what it had parsed at the hangup; the
 //! unconsumed tail is outside it), cut at each resize's offset, is parsed in the recorded chunks, each segment between
@@ -27,15 +28,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::proxy::json_strings;
-use crate::proxy_env::Scan;
+use crate::proxy_env::{BASE, Scan};
 use crate::proxy_replay::{
-    Calls, Lifecycle, Mix, by_thread, compare, default_seed, digest, place, read_calls, slice,
-    split,
+    Calls, Lifecycle, Mix, Sealed, by_thread, compare, default_seed, digest, place, read_calls,
+    slice, split, withhold,
 };
 use crate::screen::{Screen, Size};
 use crate::tui::{Section, reader};
 use crate::tui_env::{
-    CALLS, Chunk, Decoder, Event, JOURNAL, MAIN, PLAN, PTY, PTY_NAME, READER, Replay,
+    CALLS, Chunk, Decoder, Event, JOURNAL, LINE_FIELDS, MAIN, PLAN, PTY, PTY_NAME, READER, Replay,
 };
 
 /// The driver's journal kinds outside its replayed section (Amendment 3 C2.3): a closed list, each with the line of
@@ -43,36 +44,49 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1357"),
-    ("plan", "tui.rs:1363"),
-    ("proxy", "tui.rs:1487"),
-    ("stop", "tui.rs:1378"),
-    ("hangup", "tui.rs:1379"),
-    ("tui_exit", "tui.rs:1513"),
-    ("proxy_exit", "tui.rs:1524"),
-    ("exit", "tui.rs:1398"),
+    ("begin", "tui.rs:1360"),
+    ("plan", "tui.rs:1366"),
+    ("proxy", "tui.rs:1490"),
+    ("stop", "tui.rs:1381"),
+    ("hangup", "tui.rs:1382"),
+    ("tui_exit", "tui.rs:1516"),
+    ("proxy_exit", "tui.rs:1527"),
+    ("exit", "tui.rs:1401"),
 ];
+const SCHEMA: &str = "m4_measure.driver_replay/1";
 /// Of them, the kinds only a driver that never got its release writes itself.
 const UNRELEASED: [&str; 2] = ["stop", "hangup"];
 
-/// The replay of the driver's write-out in `dir`: replay.json's `driver`. A file that cannot be read is a problem.
-pub fn replay(dir: &Path, seed: Option<u64>) -> Value {
+/// The files whose presence makes a directory a driver's run (C7.5): its replay's inputs and what it wrote before them.
+const ARTIFACTS: [&str; 6] = [PLAN, CALLS, PTY, JOURNAL, "ready.json", "tui.json"];
+
+/// The replay of the driver's write-out in `dir`: replay.json's `driver`; None when `dir` holds no file of a driver's.
+/// One of the replay's inputs missing while another file of the driver's is there is INVALID `driver_incomplete`, never
+/// a skipped replay (C7.5).
+pub fn replay(dir: &Path, seed: Option<u64>) -> Option<Value> {
+    if !ARTIFACTS.iter().any(|name| dir.join(name).exists()) {
+        return None;
+    }
     let mut missing = Vec::new();
     let mut read = |name: &str| {
         std::fs::read(dir.join(name)).unwrap_or_else(|e| {
-            missing.push(format!("{name}: {}", e.kind()));
+            missing.push(format!("driver_incomplete: {name}: {}", e.kind()));
             Vec::new()
         })
     };
     let (calls, pty, plan, live) = (read(CALLS), read(PTY), read(PLAN), read(JOURNAL));
-    let (mut report, _) = replay_buffers(&calls, &pty, &plan, &live, seed, None, true);
-    if !missing.is_empty() {
-        if let Some(problems) = report["verdict"]["problems"].as_array_mut() {
-            problems.extend(missing.into_iter().map(Value::from));
-        }
-        report["verdict"]["valid"] = json!(false);
+    if missing.is_empty() {
+        return Some(replay_buffers(&calls, &pty, &plan, &live, seed, None, true).0);
     }
-    report
+    let mut report = json!({
+        "schema": SCHEMA,
+        "verdict": {"valid": false, "problems": missing, "divergences": [], "journal_equal": false,
+                    "journal_problems": []},
+        "metamorphic": {"seed": seed.unwrap_or_else(|| default_seed(&calls)), "differences": []},
+        "capture": Value::Null,
+    });
+    withhold(&mut report);
+    Some(report)
 }
 
 /// The driver's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file is
@@ -116,6 +130,36 @@ fn start_state(recs: &[Value], plan: &[u8]) -> Vec<String> {
         ));
     }
     out
+}
+
+/// The journal lines whose fields beside the base keys are not exactly their kind's ([`LINE_FIELDS`], C7.2).
+fn foreign_fields(journal: &[Value]) -> Vec<String> {
+    let fields = |line: &Value| -> Vec<String> {
+        let names = line.as_object().into_iter().flat_map(|m| m.keys());
+        names
+            .filter(|name| !BASE.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    };
+    journal
+        .iter()
+        .filter(|line| {
+            let kind = LINE_FIELDS
+                .iter()
+                .find(|(kind, _, _)| line["kind"] == *kind);
+            let mut want: Vec<&str> = kind.map_or_else(Vec::new, |(_, names, _)| names.to_vec());
+            want.sort_unstable();
+            let mut got = fields(line);
+            got.sort_unstable();
+            kind.is_none() || got != want
+        })
+        .map(|line| {
+            format!(
+                "line_fields: seq {} (kind {}): its fields are not its kind's closed list",
+                line["seq"], line["kind"]
+            )
+        })
+        .collect()
 }
 
 /// A stretch of the PTY-out stream between two resizes: the resize before it, its bytes as pieces.
@@ -224,7 +268,15 @@ pub fn replay_buffers(
         recs,
         end,
         mut problems,
-    } = read_calls(calls);
+        mut divergences,
+    } = read_calls(
+        calls,
+        &Sealed {
+            files: &[(PTY_NAME, pty_file)],
+            digests: scan.is_none(),
+            headers: false,
+        },
+    );
     let seed = seed.unwrap_or_else(|| default_seed(calls));
     let recorded = end["lines"].as_u64().unwrap_or(0);
     let (threads, lines) = by_thread(&recs, recorded, &mut problems);
@@ -241,7 +293,6 @@ pub fn replay_buffers(
         &[]
     });
     let mut replayed: BTreeMap<u64, String> = BTreeMap::new();
-    let mut divergences = Vec::new();
     let mut ended = |thread: &str, divergence: Option<String>, left: &[String]| {
         if let Some(d) = divergence {
             divergences.push(format!("{thread}: DIVERGENCE: {d}"));
@@ -303,11 +354,12 @@ pub fn replay_buffers(
             }
         }
     }
+    problems.extend(foreign_fields(&compared.journal));
     let equal = compared.problems.is_empty();
     let clean = meta["differences"].as_array().is_some_and(Vec::is_empty);
     let valid = problems.is_empty() && divergences.is_empty() && equal && clean;
-    let report = json!({
-        "schema": "m4_measure.driver_replay/1",
+    let mut report = json!({
+        "schema": SCHEMA,
         "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
                     "journal_equal": equal,
                     "journal_problems": compared.problems.iter().take(20).collect::<Vec<_>>()},
@@ -315,5 +367,36 @@ pub fn replay_buffers(
         "capture": end,
         "journal": compared.journal,
     });
+    if !valid {
+        withhold(&mut report);
+    }
     (report, compared.published)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-1502 (Amendment 5 C7.2): a published line carries exactly its kind's closed list beside the base keys, and no
+    /// list names a base key.
+    #[test]
+    fn t10s2b_r6b_fix1_a_line_carries_exactly_its_kinds_fields() {
+        let line = |fields: Value| {
+            let text = crate::proxy_env::journal_line(3, 7, "registered", Some(2), fields);
+            foreign_fields(&[serde_json::from_str(&text).unwrap()])
+        };
+        let registered = json!({"unit": "u.scope", "pid": 5, "start_time": 6});
+        assert_eq!(line(registered.clone()), Vec::<String>::new());
+        let mut more = registered.clone();
+        more["note"] = json!(1);
+        assert_eq!(line(more).len(), 1);
+        assert_eq!(line(json!({"unit": "u.scope", "pid": 5})).len(), 1);
+        assert_eq!(
+            foreign_fields(&[json!({"seq": 0, "kind": "other"})]).len(),
+            1
+        );
+        for (kind, names, _) in LINE_FIELDS {
+            assert!(!names.iter().any(|n| BASE.contains(n)), "{kind}: {names:?}");
+        }
+    }
 }

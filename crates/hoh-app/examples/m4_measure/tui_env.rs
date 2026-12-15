@@ -60,13 +60,13 @@ pub const READER: u64 = 1;
 /// The driver's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for the
 /// host token. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md names the
 /// same lines.
-/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:935,
+/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:937,
 ///   `Section::decoded`; `Screen::text`).
-/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:938,
+/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:940,
 ///   `Section::decoded`).
-/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:802,
+/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:804,
 ///   `Section::wait_file`).
-/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:298, `replay_buffers`).
+/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:349, `replay_buffers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Text,
@@ -84,6 +84,48 @@ impl Decoder {
             Decoder::Journal => "journal strings",
         }
     }
+}
+
+/// The fields each line of the driver's journal may carry beside the base keys (Amendment 5 C7.2), by kind: a closed
+/// list, each with the line of tui.rs that writes the kind (the first of two). A line is produced from the driver code's
+/// own values; of a file another process wrote only the registration's three fields are one ([`registration`]).
+pub const LINE_FIELDS: [(&str, &[&str], &str); 21] = [
+    (
+        "begin",
+        &["pid", "start_time", "boot_id", "time_ns", "capture_cap"],
+        "tui.rs:1360",
+    ),
+    ("plan", &["bound_ns", "settle_ns"], "tui.rs:1366"),
+    ("proxy", &["pid", "start_time"], "tui.rs:1490"),
+    ("release", &[], "tui.rs:776"),
+    ("phase", &["size"], "tui.rs:815"),
+    ("attach", &[], "tui.rs:884"),
+    ("child", &["pid"], "tui.rs:888"),
+    ("tui", &["unit", "pid", "start_time"], "tui.rs:897"),
+    ("registered", &["unit", "pid", "start_time"], "tui.rs:796"),
+    ("input", &["key", "expected", "single_line"], "tui.rs:1122"),
+    ("out", &["read_ns", "offset"], "tui.rs:916"),
+    ("frame", &["end", "size", "cursor", "editor"], "tui.rs:922"),
+    ("outcome", &["status"], "tui.rs:834"),
+    ("timeout", &[], "tui.rs:1141"),
+    ("settle", &["outcome", "stable_mono_ns"], "tui.rs:1052"),
+    ("check", &["ok"], "tui.rs:1078"),
+    ("stop", &["why"], "tui.rs:763"),
+    ("hangup", &["master_closed"], "tui.rs:1239"),
+    ("tui_exit", &["exit", "signal", "killed"], "tui.rs:1516"),
+    ("proxy_exit", &["exit", "signal", "killed"], "tui.rs:1527"),
+    ("exit", &["status"], "tui.rs:1401"),
+];
+
+/// The `registered` line's fields from the registration file's object: exactly `unit` (a string), `pid` and
+/// `start_time` (integers from 0); any other object (another key, a base key, a missing one, another type) gives none.
+pub fn registration(object: &Value) -> Option<Value> {
+    let map = object.as_object().filter(|m| m.len() == 3)?;
+    Some(json!({
+        "unit": map.get("unit")?.as_str()?,
+        "pid": map.get("pid")?.as_u64()?,
+        "start_time": map.get("start_time")?.as_u64()?,
+    }))
 }
 
 /// What the reader hands the main thread: a chunk with its read time, or the end with its time.

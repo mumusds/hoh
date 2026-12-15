@@ -261,7 +261,8 @@ def F(name, kind, **kw) -> Field:
 IDENTITY = (F('pid', 'int', lo=1, hi=2 ** 31 - 1), F('start_time', 'int'))
 CLOCK = (F('boot_id', 'str', grammar=BOOT_ID), F('time_ns', 'str', grammar=TIME_NS))
 # The TUI's registration (R-509): tui_readback writes D/tui-registered.json through `registration`, the driver logs
-# the file's object as its `registered` line, and the derivation reads that line by this one declaration.
+# exactly these fields of it as its `registered` line (tui_env.rs `registration`: an object with another one is
+# refused, C7.2), and the derivation reads that line by this one declaration.
 REGISTRATION = (F('unit', 'str'), *IDENTITY)
 CONN = ('accept',)
 FRAMINGS = ('length', 'chunked', 'close', 'none')
@@ -321,7 +322,8 @@ GRAMMAR = {
                        F('cursor', 'cell'), F('editor', 'str')), ('input', 'phase')),  # a frame end of the last chunk
         'outcome': Kind((F('status', 'enum', values=('seen', 'late', 'premature')),), ('frame',)),
         'timeout': Kind((), ('input',)),
-        'settle': Kind((F('outcome', 'enum', values=('quiet', 'cap', 'eof')),), ('attach', 'input', 'phase')),
+        'settle': Kind((F('outcome', 'enum', values=('quiet', 'cap', 'eof')),   # quiet: the last out line's stamp
+                        F('stable_mono_ns', 'int', nullable=True, hi=I63)), ('attach', 'input', 'phase')),
         'check': Kind((F('ok', 'bool'),), ('attach', 'input')),   # the screen against that expectation
         'enter': Kind((), ('phase',)),                       # the detach's Enter (S3-A)
         'restore': Kind((), ('child',)),                     # the TUI's leave of the alternate screen parsed (S3-A)
@@ -561,8 +563,9 @@ class Sample:
 
 @dataclass(frozen=True)
 class Attach:
-    """The Q6 attach window: the attach start, the first screen, its chunk's read, the stable time (the last out or
-    frame line before the attach's quiet settle), the spawned child's pid and the getRun watermark read in the window."""
+    """The Q6 attach window: the attach start, the first screen, its chunk's read, the stable time (B1: the attach
+    settle line's own value, the last chunk's parse before the quiet window; the first screen's frame line is stamped
+    after that chunk's parse), the spawned child's pid and the getRun watermark read in the window."""
     start: int
     first_screen: int
     first_screen_read: int
@@ -886,7 +889,6 @@ class _Driver:
         self.phases = []             # [(phase line, [input lines])]
         self.frames = {}             # frame seq -> (index over the round, its chunk's out line)
         self.last_out = None
-        self.last_stamp = None       # the last out or frame line: the screen's last parsed change
         self.awaiting = None         # the input line whose outcome is pending
         self.expect = None           # the expectation checked next: the attach or the last input with an outcome
         self.outcomes = {}           # input seq -> (status, frame line)
@@ -974,7 +976,7 @@ class _Driver:
     def on_out(self, line):
         if line['read_ns'] > line.mono_ns or (self.last_out is not None and line['offset'] <= self.last_out['offset']):
             self.bad(line, 'read after its parse, or no bytes after the previous chunk')
-        self.last_out = self.last_stamp = line
+        self.last_out = line
 
     def on_frame(self, line):
         previous = self.lines[line.seq - 1]
@@ -986,7 +988,6 @@ class _Driver:
         if line['size'] != self.phases[-1][0]['size'] and (self.awaiting is None or self.awaiting['key'] != 'resize'):
             self.bad(line, 'a frame of another size')
         self.frames[line.seq] = (len(self.frames) + 1, self.last_out)
-        self.last_stamp = line
 
     def on_outcome(self, line):
         frame = self.lines[line.of]
@@ -1036,7 +1037,12 @@ class _Driver:
             self.bad(line, f'the screen did not settle ({line["outcome"]})')
         if self.last_out is None:
             self.bad(line, 'a quiet screen before any chunk')
-        self.settles[line.of] = (line, self.last_stamp)
+        # B1, C7.3: a quiet settle carries its stable time, the last out line's stamp: the only source of one.
+        if line['stable_mono_ns'] is None:
+            self.bad(line, 'a quiet settle without its stable time')
+        if line['stable_mono_ns'] != self.last_out.mono_ns:
+            self.bad(line, 'a stable time that is not the last out line\'s stamp')
+        self.settles[line.of] = line
 
     def on_check(self, line):
         if self.expect is None or line.of != self.expect.seq:
@@ -1090,7 +1096,7 @@ class _Driver:
         attach = self.one['attach']
         first = self.one['first_screen']
         frame = self.lines[first.of]
-        settle, stable = self.settles[attach.seq]
+        stable = self.settles[attach.seq]['stable_mono_ns']
         sent, samples = [], []
         confirmed = {i.seq for i in self.confirmed}
         for phase, inputs in self.phases:
@@ -1117,7 +1123,7 @@ class _Driver:
         return dict(driver=(o['begin']['pid'], o['begin']['start_time']),
                     boot=(o['begin']['boot_id'], o['begin']['time_ns']), tui=(tui['pid'], tui['start_time']),
                     proxy=(o['proxy']['pid'], o['proxy']['start_time']),
-                    attach=(attach.mono_ns, frame.mono_ns, self.frames[frame.seq][1]['read_ns'], stable.mono_ns,
+                    attach=(attach.mono_ns, frame.mono_ns, self.frames[frame.seq][1]['read_ns'], stable,
                             o['child']['pid']),
                     sent=tuple(sent), samples=tuple(samples), detach=detach)
 
@@ -1169,10 +1175,12 @@ def derive(proxy_raw: list, driver_raw: list, refused=()) -> Model:
         return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
 
 
-def _refusals(verdict: dict, metamorphic) -> list:
-    """Why a replay that is not valid is refused, in its own words."""
+def _refusals(part: dict) -> list:
+    """Why one half of a replay (its verdict, its metamorphic result) that publishes nothing is refused, in its own
+    words: it is not valid, or the other half is not and its lines are withheld (C7.5)."""
+    verdict, metamorphic = part['verdict'], part.get('metamorphic')
     if verdict.get('valid') is True:
-        return []
+        return ['replay: withheld: the other half of the run is not valid'] if part.get('withheld') else []
     problems = [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
     if verdict.get('journal_equal') is not True:
         problems.append('replay: the live journal is not the replay\'s')
@@ -1212,7 +1220,8 @@ def read_proxy(d: Path) -> tuple[list, list]:
     the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
     metamorphic difference, a capture overflow, a token outside its header), the write-out's primitive invariants
     (proxy_checks.primitive_problems), a capture cap other than the production one in the begin line or the end
-    record, a cap set by the test option (cap_option, Amendment 3 C3). (journal, problems)."""
+    record, a cap set by the test option (cap_option, Amendment 3 C3). An INVALID replay gives no line (C7.5).
+    (journal, problems)."""
     d = Path(d)
     replay, problems = _replay(d)
     if replay is None:
@@ -1220,8 +1229,10 @@ def read_proxy(d: Path) -> tuple[list, list]:
     verdict, journal = replay.get('verdict'), replay.get('journal')
     if not isinstance(verdict, dict) or not isinstance(journal, list):
         return [], ['replay.json: no verdict or journal']
-    problems = _refusals(verdict, replay.get('metamorphic'))
-    problems += [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
+    refused = _refusals(replay)
+    problems = refused + [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
+    if refused:
+        return [], problems
     return journal, problems + _cap_problems(journal, replay.get('capture'), CAPTURE_CAP)
 
 
@@ -1238,8 +1249,10 @@ def read_driver(d: Path) -> tuple[list, list]:
             driver.get('journal'), list):
         return [], ['replay.json: no driver verdict or journal']
     journal = driver['journal']
-    problems = [f'driver {p}' for p in _refusals(driver['verdict'], driver.get('metamorphic'))]
-    problems += [f'driver capture: {p}' for p in driver_checks.primitive_problems(d)]
+    refused = [f'driver {p}' for p in _refusals(driver)]
+    problems = refused + [f'driver capture: {p}' for p in driver_checks.primitive_problems(d)]
+    if refused:
+        return [], problems
     return journal, problems + [f'driver {p}' for p in _cap_problems(journal, driver.get('capture'),
                                                                       DRIVER_CAPTURE_CAP)]
 
