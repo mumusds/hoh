@@ -174,6 +174,11 @@ impl Conn {
                 let mut booting = seed.is_some() || h0 <= 0;
                 let generation = connection.generation();
                 let mut up = false;
+                // Whether the connection's host was found again since a read failed. After a failure (a 503 on the
+                // stream, a page without an answer) the host is looked for again first, never asked against the one
+                // that did not answer: its socket path may be the next host's, which answers this token 403 and
+                // would end the reader while the run goes on (REQ-005 behaviour 3, ADR-021 decision 10).
+                let mut found = true;
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
                 // Debug builds: the seq dropped once, held again when it is redelivered.
@@ -183,6 +188,18 @@ impl Conn {
                     if connection.generation() != generation {
                         let _ = send.send(Got::Down);
                         return;
+                    }
+                    if !found {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        found = connection.find_again().is_ok();
+                        // Another request was answered 403 meanwhile: this reader ends as one whose own read did.
+                        if connection.refused().is_some() {
+                            return;
+                        }
+                        continue;
                     }
                     if booting {
                         if run_id.is_empty() {
@@ -212,17 +229,23 @@ impl Conn {
                             send.1.applied.store(h0, Ordering::Release);
                         } else {
                             crate::debug_hold::at("tx-snapshot");
-                            let Some(h) = feed::bootstrap(
+                            h0 = match feed::bootstrap(
                                 &connection,
                                 &run_id,
                                 seed.take(),
                                 &send,
                                 &stop,
                                 generation,
-                            ) else {
-                                return;
+                            ) {
+                                feed::Boot::At(h) => h,
+                                feed::Boot::Ended => return,
+                                // The window is read once more once the host is found again (the stream is not
+                                // opened before it): `booting` stays, `found` is looked at first.
+                                feed::Boot::Unanswered => {
+                                    found = false;
+                                    continue;
+                                }
                             };
-                            h0 = h;
                             crate::debug_hold::at("tx-tail");
                         }
                         booting = false;
@@ -262,6 +285,8 @@ impl Conn {
                             }
                             return;
                         }
+                        // Said, then the host is looked for again before the stream opens (never against the one
+                        // that answered: it is stopping, and the next host may hold its socket path).
                         Err(error) if error.status == 503 => {
                             if send
                                 .send(Got::Unavailable(format_stream_open(&error)))
@@ -269,19 +294,17 @@ impl Conn {
                             {
                                 return;
                             }
-                            std::thread::sleep(Duration::from_millis(500));
+                            found = false;
                             continue;
                         }
+                        // A failure before the stream has been up is the existing retry, not stale: the host is
+                        // looked for again before the stream opens.
                         Err(_) => {
-                            // A failure before the stream has been up is the existing retry, not stale.
                             if up {
                                 up = false;
                                 let _ = send.send(Got::Down);
                             }
-                            std::thread::sleep(Duration::from_millis(500));
-                            if !stop.load(Ordering::Acquire) {
-                                let _ = connection.find_again();
-                            }
+                            found = false;
                             continue;
                         }
                     };
