@@ -27,7 +27,7 @@ r2 是 r1 之上的增量，不改 r1 已采纳的决定（Q1–Q7、DC-1），�
 | 10 | 子例 `test_056_02_interrupted_check` | AC-056-02 | REQ-041-01 的 30 s 指到对账**开始** |
 | 11 | 所有者确认项三行 | CTO 决定：所有者确认项 | docs/08 第 2 点 |
 | 12 | “严重回归”的判定 | REQ-044 决定 | ADR-027；AC-042-05；T06 先于 T02，不能依赖 T02 |
-| 13 | REQ-055 的补充：五条 AC 各加子句、十六个子例（其中三个由 fix1、六个由 fix2 增加）、两条行为 | REQ-055；共同约定 10、11 | docs/24 2.9、2.13–2.16、2.20、6.5、6.7、6.9、6.11、6.12、6.14 |
+| 13 | REQ-055 的补充：五条 AC 各加子句、十七个子例（其中三个由 fix1、六个由 fix2、一个由 fix3 增加）、两条行为 | REQ-055；共同约定 10、11 | docs/24 2.9、2.13–2.16、2.20、6.5、6.7、6.9、6.11、6.12、6.14 |
 | 14 | 应用清单补行 | 批准后应用清单 | CR-045/057/058/059、CR-060、CR-042、docs/19 |
 | 15 | AC-057-02 引用 REQ-005 行为第 3 条，加子例 `_attach_window` | REQ-057 | CR-062 |
 | 16 | M6-T03 复用 M5-T08 的 VM 设施 | M6-T03、M5-T08 | CR-028 D10；CR-031 的 A5-3 |
@@ -57,8 +57,10 @@ r2 是 r1 之上的增量，不改 r1 已采纳的决定（Q1–Q7、DC-1），�
 | R-153（medium） | 交互与 -p 各两种冲突（改档、只改其它键）逐行核对本 Run 的选择与来源、`templates.instantiated`、实际文档集、磁盘与重开；`_concurrent_change` 扩为四行并断言总行数 | AC-029-04、REQ-029 失败模式；TEST-029-04；M5-T11 | `persistence/drafting.rs:341–354`（选择取自启动快照，可与磁盘不一致） |
 | R-155（medium） | 结果行中的判定工件引用放在最前并断言不被截断；工件列入对应 AC 的 `raw_evidence`；收取与发布时都复核路径与 sha256；`_live_closure_identity` 增加截断与汇总后篡改反例，新增子例 `test_056_01_identity_artifact` | 共同约定 9；REQ-048 行为；AC-056-01；TEST-048-01、TEST-056-01；M5-T03、M5-T07；应用清单 ADR-045 行 | `adapter_live.py:700–702`；`release_gate.py:107–118、224–234` |
 | R-156（low） | 受锁门禁的改动逐文件列出并写明交付任务；三个文件的补丁在实施时以新的已批准 CR 重锁；应用清单补 `tools/run_check.py` 一行 | 批准后应用清单与其后的汇总表；ADR-027 修订载体；M5-T02、M5-T07 | `tools/baseline.py:20–31`；`contracts/baseline-lock.json` 的 files |
+| R-200（high） | 结果写不进去（`evidence_unwritable`）的执行在同一候选上永不解除：腾出空间不结束阻塞，同一候选上这项检查的 PASS 不满足门禁，换 V 也一样；出口只有新的冻结候选，或由已封存且摘要相符的工件恢复原结果；候选按现有的 `evidence_unrecoverable` 处置；命令结束前驱动就被杀的执行以结束标记分开，仍按 AC-056-02 重跑；`tools/run_check.py` 也写启动事实，`traceability.py` 才认得出它丢失的结果；新增子例 `_evidence_unwritable_rerun`，`_evidence_unwritable` 与 `test_056_02_seal_deferred` 补断言 | 共同约定 11；ADR-027、ADR-028 修订载体；AC-055-01、AC-056-02、REQ-055 失败模式与决定；TEST-055-01、TEST-056-02；M5-T02、M5-T07；应用清单与受锁门禁汇总表 | ADR-028:219、222、250（永久失败第一次即判定；重新冻结要求新提交）；`closing.rs:2002–2101`；`candidates.rs:162`；`traceability.py` `find`:236（只认 `execution.json`）；`tools/run_check.py:86` |
+| R-201（low） | 阈值越界、不等于生效阈值或无从核对时，只拒绝该记录（`RECORD_INVALID`），候选保持原状态，不引用 ADR-027 规则 1；拒绝不抹掉记录里明确的 FAIL 行；`_low_space_threshold` 补候选状态与重跑断言，加一行含 FAIL 行的对照 | 共同约定 11；`disk_space` 的 schema 补丁段；ADR-027 修订载体；AC-055-01、REQ-055 决定；TEST-055-01；M5-T02 | ADR-027:39（规则 1 的效果是否决）、`:156`（决定 5：否决使候选置 INVALID） |
 
-R-100..R-110 是 r2 独立增量审查第 1 轮（Codex，2026-12-15，FAIL：1 critical、4 high、5 medium、1 low）的发现 CR030R2-R-100..110，逐条在 main 上核实后由 fix1 修正。R-150..R-156 是第 2 轮（Codex，2026-12-15，只审 fix1 的 diff，FAIL：3 high、3 medium、1 low）的发现，由 fix2 修正；其中 R-150、R-151、R-154 与 R-100 同属“低空间窗口的可靠性”一类，先由主会话写出设计修正 DC-LOWSPACE，再按它修改。前面各行与正文在同一处冲突时，以最后一次修正的文字为准。
+R-100..R-110 是 r2 独立增量审查第 1 轮（Codex，2026-12-15，FAIL：1 critical、4 high、5 medium、1 low）的发现 CR030R2-R-100..110，逐条在 main 上核实后由 fix1 修正。R-150..R-156 是第 2 轮（Codex，2026-12-15，只审 fix1 的 diff，FAIL：3 high、3 medium、1 low）的发现，由 fix2 修正；其中 R-150、R-151、R-154 与 R-100 同属“低空间窗口的可靠性”一类，先由主会话写出设计修正 DC-LOWSPACE，再按它修改。R-200、R-201 是第 3 轮（Grok，2026-12-15，只审 fix2 的 diff，FAIL：1 high、1 low）的发现，由 fix3 按主会话的裁定修正。前面各行与正文在同一处冲突时，以最后一次修正的文字为准。
 
 与刷新清单或裁定文字不同的地方：
 
@@ -217,18 +219,22 @@ CR-028 来源分支 HEAD：`dde5109f43a2081b5d5e5c507b91a14b12c62143`；所读�
      | (d) 没有 TEST 行的 required 检查（如 build），窗口内退出 0；随后正常 PASS | 不适用 | 先 UNKNOWN，后 PASS | 不登记 `check-fail` 项 | 先缺项，后满足 |
      | (e) 窗口内本来是合规 DEGRADED；随后正常的合规 DEGRADED | 先无结论，后 DEGRADED | 先 UNKNOWN，后 DEGRADED | 先未定，后通过；不登记失败项 | 先缺项，后按 policy 满足 |
 
-     (d) 的检查在窗口内以非零退出且原因为空时，仍是有结论的 FAIL（ADR-027 outcome 第 7 条），随后的 PASS 使它成为 FLAKY。
+     (d) 的检查在窗口内以非零退出且原因为空时，仍是有结论的 FAIL（ADR-027 outcome 第 7 条），随后的 PASS 使它成为 FLAKY。结果写不进去的执行（`evidence_unwritable`）不在这五种之内：它在四层都是阻断，随后的 PASS 补不上（见下一条第 5 项）。
    - **收取义务先于对象写入（fix2，R-151）。** 现在的驱动先把 stdout、stderr、工件与执行记录存为对象（`crates/hoh-app/src/verify/check.rs:1015–1063`），之后才写待收取记录与 `execution.json`（`:1079–1082`）。新对象要通过保留空间预检（CR-028 §5），所以低空间持续到封存时，写对象先失败，这次执行连同它的 FAIL 到不了任何读取者。改为：
      1. 命令结束、后核对与最后一次采样之后，驱动**先写待收取记录** `.hoh/pending/<record_id>.json`：执行身份、检查、候选、scope、含 `disk_space` 的完整执行记录，以及各原始产物的路径和命令结束时的 sha256。它是有界元数据，最大 256 KiB，不经保留空间预检；预检对新对象的要求不变。完整性差异清单放不下时只留前若干项与总数；计划自身（argv、工件名）就会超限的检查，启动命令前即拒绝。
      2. 之后任何一次对象写入因预检或 ENOSPC 被拒，驱动停止封存，原始产物留在原处，把待收取记录标为 `seal_deferred`。标记本身写不进去不改变义务：凡是没有证据行的待收取记录，都按未了结的收取处理。
      3. 义务未了结期间：它属于 inc(C) 时，该候选的增量轮次等待，不关闭；它属于任何 scope 时，以该候选发布的 V 都不能提交，因为它可能是全局否决；同一候选上不启动这项检查的重跑（现有的“先对账、后运行”规则本来就挡住该候选的全部检查，ADR-027 决定 8，不放宽）。
      4. 空间允许后，对账以**原身份**补收：record_id、scope、起止时间和 `disk_space` 都是原值，按 record_id 幂等，只入库一次。判定仍按原来的 `disk_space`：FAIL 行仍是 FAIL，窗口内本来的 PASS 是 LOW_SPACE。原始产物的 sha256 与待收取记录不符时按完整性规则判 INVALID，不当作空间问题。因空间不足而失败的补收只是继续等待，不计入 ADR-028 决定 11 的“至少 3 次且持续 10 分钟”，候选不因它置 STALE。
-     5. 连待收取记录也写不进去时，这次检查以非零结束，原因为 `evidence_unwritable`；该候选的验收为 BLOCKED，直到操作者腾出空间。缺少的记录从不读成“还没有运行”：有启动事实（见下条），却既没有待收取记录也没有证据行的执行，就是结果缺失的执行，宿主重启后由对账认出；可用空间仍通不过预检时同样为 BLOCKED，通过后可以重跑，原执行作为“结果缺失”留在历史里。命令执行中宿主被杀的执行（AC-056-02）也这样认出。不新增 Run 的 BlockedReason（CR-028 §5）。
-     6. `tools/run_check.py` 没有对象库，也没有待收取阶段，`execution.json` 是它唯一的收尾写入；写不进去时同样以非零退出并报 `evidence_unwritable`。
-   - **阈值绑定到这次执行（fix2，R-154）。** `disk_space.min_free_bytes` 须同时满足两条：在合法区间 16777216–1073741824 之内（REQ-018 的决定，`contracts/requirements.json:1284`；`crates/hoh-core/src/config.rs:1421–1425`），并且等于这次执行的生效阈值。生效阈值对产品驱动是启动命令时宿主生效的项目配置值，对 `tools/run_check.py` 是固定缺省值 33554432。产品驱动在启动命令前把该值与 record_id、候选、检查、scope 写成一份**启动事实**，放在命令写得到的记录目录之外，随执行记录长期保留；写不进去就不启动命令。之后改配置或重启宿主都不改变它。读取者核对区间，并按 `runner.tool` 用启动事实或固定值核对相等；越界、不符、带 `disk_space` 的产品记录缺启动事实，都按规则 1 判为 `RECORD_INVALID`，不当作窗口内或窗口外的结果。例如两值都为 0，或实际生效 32 MiB 而记成 16 MiB，都被拒绝。
+     5. 连待收取记录也写不进去时，这次检查以非零结束，原因为 `evidence_unwritable`：结果已经产生却没有留下来，而它可能是 FAIL。所以该候选的验收为 BLOCKED，并且**在同一候选上永不解除**（fix3，R-200）：腾出空间不结束它；同一候选上这项检查的 PASS 与合规 DEGRADED 都不满足门禁，不论先后，也不论 scope 或 V。两个读取者（产品与 `traceability.py`）都把这项检查报为 BLOCKED，优先于 PASS 与 DEGRADED，明确的 FAIL 与 INVALID 仍先于它；增量轮次不能以通过关闭，以该候选发布的 V 都不能提交；已是 ACCEPTED 的候选状态不变，与普通发布失败相同（共同约定 7）。出口只有两个：
+        - 冻结新的候选，在它上面重新执行这项检查；
+        - 恢复原结果：原始产物已经封存，各自的 sha256 在命令结束时已持久记下，对账逐一核对相符后以原身份收取，判定规则同第 4 项。留在原处而没有持久摘要的文件不能用来恢复。
+
+        缺少的记录从不读成“还没有运行”。启动事实（见下条）预留一个定长的结束标记：驱动观察到命令结束后，先原地改写它（不需要新空间），再做后核对与写待收取记录。标记为已结束、却既没有待收取记录也没有证据行的执行，就是结果缺失的执行（收尾仍在进行、记录锁未释放的除外）；标记读不出时同样处理。宿主重启后由对账认出它，它的启动事实不清除，两个读取者都据此判定。标记仍为运行中，说明驱动在命令结束前就被杀：这种执行没有得到过结果，不属于这一类，仍可在同一候选上重跑（发布检查按 AC-056-02 在同一 V 下）。不新增 Run 的 BlockedReason（CR-028 §5）。
+     6. `tools/run_check.py` 没有对象库，也没有待收取阶段，`execution.json` 是它唯一的收尾写入；写不进去时同样以非零退出并报 `evidence_unwritable`，第 5 项对它同样成立。`traceability.py` 现在只认得有 `execution.json` 的目录（`find`:236），所以 `tools/run_check.py` 在启动命令前也写启动事实（含结束标记），放在自己的证据目录里、`artifacts/` 之外；写不进去就不启动命令（fix3，R-200）。
+   - **阈值绑定到这次执行（fix2，R-154）。** `disk_space.min_free_bytes` 须同时满足两条：在合法区间 16777216–1073741824 之内（REQ-018 的决定，`contracts/requirements.json:1284`；`crates/hoh-core/src/config.rs:1421–1425`），并且等于这次执行的生效阈值。生效阈值对产品驱动是启动命令时宿主生效的项目配置值，对 `tools/run_check.py` 是固定缺省值 33554432。产品驱动在启动命令前把该值与 record_id、候选、检查、scope 写成一份**启动事实**，放在命令写得到的记录目录之外，随执行记录长期保留；写不进去就不启动命令。之后改配置或重启宿主都不改变它。读取者核对区间，并按 `runner.tool` 用启动事实或固定值核对相等；越界、不符、带 `disk_space` 的产品记录缺启动事实，读取者都**拒绝这条记录**，原因为 `RECORD_INVALID`：它不当作窗口内或窗口外的结果，也不满足任何检查。例如两值都为 0，或实际生效 32 MiB 而记成 16 MiB，都被拒绝。拒绝只及于这条记录，不是对候选的否决：候选保持原状态，同一候选上阈值正确的重跑可以补上（fix3，R-201）。拒绝也不减轻失败：记录里明确的 FAIL 行仍按第一条处理。
    - **一条窗口记录，所有读取者共用。** 驱动在命令启动前、运行中周期性地、命令结束后写待收取记录之前各采样一次，把阈值与最低值写入 `execution.json` 的可选对象 `disk_space`（`min_free_bytes`、`lowest_available_bytes`；采样失败时后者为 null）。它随执行记录的 sha256 绑定，封存后不改写。读者一律用 `lowest_available_bytes < min_free_bytes` 判定窗口，不另存布尔值，也不从日志或事件推断；`evidence.recorded` 载荷里的同名对象只由它复制，供界面显示。增量读取者是产品的 `verification.rs` 与 `traceability.py`，发布读取者是同一组函数加发布投影与 `tools/release_gate.py`，它们读的都是这个字段。r2 原先只把窗口写进事件载荷，而两个 Python 读取者不读事件库，看不到它。
    - **缺观测。** 最低值为 null 时按处在窗口内处理。本规则落地前的旧记录没有整个字段，原结论不变。落地后的两个驱动（产品检查驱动与 `tools/run_check.py`，后者没有项目配置，取缺省阈值）总是写它，所以 `rel(C,V)` 的成员与 HoH 自身的发布执行记录缺该字段时不能满足门禁。
-   - **分工。** M5-T02 交付字段、启动事实、两个驱动的采样、收取义务与对账、共用无结论集合的新成员和两个增量读取者的判定，并修订 ADR-027、ADR-028、ADR-029；M5-T07 交付发布投影、`release_gate.py` 的拒绝，以及 V 提交前对未了结义务的核对。
+   - **分工。** M5-T02 交付字段、启动事实、两个驱动的采样、收取义务与对账、共用无结论集合的新成员和两个增量读取者的判定，并修订 ADR-027、ADR-028、ADR-029；M5-T07 交付发布投影、`release_gate.py` 的拒绝，以及 V 提交前对未了结义务与结果缺失的执行的核对。
 12. **检查时长与独占测量（r2）。** 给既有检查增加场景的任务，合入前先实测整个检查的耗时，再决定位置；时限与余量不变（integration 的工作阶段 3000 s、余量 600 s，CR-042 后的五阶段为 debug_integration、release_build、fixture_verify、backfill、measure）。正式 integration 经 `python3 scripts/product/m4measure exclusive` 运行（docs/19），没有包装时 release 测量不产生结论。
 
 Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声称已实施）：`scripts/product/traceability.py` 的 `find()` 目前扫描 `.hoh-dev/` 与 `.hoh/evidence/`，`members(world)` 没有 scope 参数；`scripts/product/independent.py::judgement()` 直接复用它。`crates/hoh-app/src/verify/check.rs` 按 `<candidate>/<check>/<record>` 建目录，其 `record_id_reused`、`overlaps` 和 `pending()` 也按固定深度扫描；新 release 层级必须一并接入，不能只改输出路径。`crates/hoh-core/src/persistence/evidence.rs` 用生产者 Task 的 `round_of_task` 分流，非轮次会即时写 `acceptance_results`，随后同事务处理 INVALID、`evidence.recorded`、`integrity_violation` 和 `issues::settle_all`；`reports.rs::intake_in` 目前要求生产者属于验证轮次。T07 须把持久发布义务接入驱动、执行记录、生产者核对、报告收取和 reconcile；产品成员扫描与两个 Python 读取者共同实现 `members(scope)`。record_id 唯一性、目录不重叠、引用保护和 `verify/freeze.rs` 路径守卫覆盖所有 scope，不能因判定只读一个 scope 丢掉全局完整性校验。
@@ -249,15 +255,15 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 `contracts/execution.schema.json` 现在要求 `started`，并规定 started=false 时 exit_code=127、timed_out=false、没有 artifacts、时长 ≤5 s（CR-038）。`evidence_scope` 补丁据此改为：在 `properties` 增加可选字符串，`pattern` 为 `^(incremental|release:[A-Za-z0-9][A-Za-z0-9._-]{0,159})$(?!\n)`（末段挡住 Python 的 `$` 会放过的结尾换行），不进 `required`，不改 `allOf`。未启动的发布记录同样带该字段。V 要作目录名，因此不含 `/`；HoH 的派生 id 可能含 `/`，T07 须另生成路径安全的 V；读者把字段与所选 scope 逐字比较，不做前缀或去空白匹配。r2 在临时目录用 jsonschema 验证了补丁的正反例（见验证方式），没有改真实 schema。
 
-共同约定 11 的 `disk_space` 是同一 schema 的另一个可选字段，由 M5-T02 先行交付：对象，`additionalProperties=false`，必含 `min_free_bytes`（16777216–1073741824 的整数，两端都含；fix2，R-154）与 `lowest_available_bytes`（非负整数或 null）；同样不进 `required`，不改 `allOf`，旧记录不重写。schema 只挡住越界值，是否等于生效阈值由读取者按共同约定 11 核对。`execution.json` 现在是封闭对象，`artifacts` 又必须等于计划声明的集合（`release_gate.py`、`traceability.py` 的 `ARTIFACTS_DIFFER_FROM_PLAN`），所以窗口只能是受锁 schema 里的字段，不能写成旁置文件或额外工件。
+共同约定 11 的 `disk_space` 是同一 schema 的另一个可选字段，由 M5-T02 先行交付：对象，`additionalProperties=false`，必含 `min_free_bytes`（16777216–1073741824 的整数，两端都含；fix2，R-154）与 `lowest_available_bytes`（非负整数或 null）；同样不进 `required`，不改 `allOf`，旧记录不重写。schema 只挡住越界值，是否等于生效阈值由读取者按共同约定 11 核对；两种不合格都只拒绝该记录，只因阈值越界而不合 schema 的记录也不否决候选（fix3，R-201）。`execution.json` 现在是封闭对象，`artifacts` 又必须等于计划声明的集合（`release_gate.py`、`traceability.py` 的 `ARTIFACTS_DIFFER_FROM_PLAN`），所以窗口只能是受锁 schema 里的字段，不能写成旁置文件或额外工件。
 
-**ADR-027 修订载体（正式应用时同步，代码由 M5-T07 交付）。** 决定10把“本候选全部成员”明确为所选 scope 的全部成员，并规定 scope、成员清单/hash 与本次 traceability 自测行的绑定；决定11的 QA/Review 上下文使用同一 `members(scope)`，发布上下文只引用 `rel(C,V)`。关联更正决定6的环境变量与决定8的执行记录/目录：`contracts/execution.schema.json` 新增可选字符串 `evidence_scope`，只接受 `incremental` 或 `release:<非空V>`，缺省 incremental；V 必须匹配已持久绑定的发布义务。Rust Record 的序列化/解码、驱动及读者同步，旧记录字节不重写。决定5的全局 INVALID 与原逐 TEST 规则保持不变；原则一的 outcome 函数只增加一项：本来会成为 PASS 或合规 DEGRADED 的记录若处在低空间窗口，则为 FAIL（原因 LOW_SPACE、无结论），排在否决、超时与 FAIL 行之后（共同约定 11，由 M5-T02 随同一修订交付）。决定 8 的恢复协议（`docs/adr/ADR-027.md:165`）由 M5-T02 一并修订：待收取记录移到对象写入之前，增加启动事实、`seal_deferred` 与 `evidence_unwritable`；该处末尾的残余（写出待入库事实之前崩溃，对账不处理）改为认作结果缺失的执行。受锁 schema 的 `evidence_scope` 补丁随 T07 的生产支持一起审查，以新的已批准 CR 重锁（R-156），并运行完整 Rust 回归；本稿的隔离应用只验证九需求/场景/任务片段。M7-T02 继续承担交付真实性与将 traceability/independent-* 的冻结 argv 切换为 v1；scope 选择不改变 argv，不以该移交推迟 T07 的成员实现。
+**ADR-027 修订载体（正式应用时同步，代码由 M5-T07 交付）。** 决定10把“本候选全部成员”明确为所选 scope 的全部成员，并规定 scope、成员清单/hash 与本次 traceability 自测行的绑定；决定11的 QA/Review 上下文使用同一 `members(scope)`，发布上下文只引用 `rel(C,V)`。关联更正决定6的环境变量与决定8的执行记录/目录：`contracts/execution.schema.json` 新增可选字符串 `evidence_scope`，只接受 `incremental` 或 `release:<非空V>`，缺省 incremental；V 必须匹配已持久绑定的发布义务。Rust Record 的序列化/解码、驱动及读者同步，旧记录字节不重写。决定5的全局 INVALID 与原逐 TEST 规则保持不变；原则一的 outcome 函数只增加一项：本来会成为 PASS 或合规 DEGRADED 的记录若处在低空间窗口，则为 FAIL（原因 LOW_SPACE、无结论），排在否决、超时与 FAIL 行之后（共同约定 11，由 M5-T02 随同一修订交付）。决定 8 的恢复协议（`docs/adr/ADR-027.md:165`）由 M5-T02 一并修订：待收取记录移到对象写入之前，增加启动事实、`seal_deferred` 与 `evidence_unwritable`；该处末尾的残余（写出待入库事实之前崩溃，对账不处理）改为认作结果缺失的执行，该处“同一候选上重跑可以补上”不再适用于它（fix3，R-200）。阈值核对是规则表之外的一项，效果只是拒绝该记录，既不否决候选，也不使整份报告不满足（fix3，R-201）。受锁 schema 的 `evidence_scope` 补丁随 T07 的生产支持一起审查，以新的已批准 CR 重锁（R-156），并运行完整 Rust 回归；本稿的隔离应用只验证九需求/场景/任务片段。M7-T02 继续承担交付真实性与将 traceability/independent-* 的冻结 argv 切换为 v1；scope 选择不改变 argv，不以该移交推迟 T07 的成员实现。
 
 **ADR-028、ADR-029 修订载体（fix2，DC-LOWSPACE；由 M5-T02 与上面的 ADR-027 修订同时交付）。**
 
 - ADR-028 决定 11 的“确定性检查”维度（`docs/adr/ADR-028.md:234`）与 ADR-029 决定 4（`docs/adr/ADR-029.md:108`）各自逐字列出五个无结论原因。两处改为引用同一个集合 `acceptance::INCONCLUSIVE`，并写明它含 `LOW_SPACE`；检查级与历史聚合的其余规则不变，明确的 FAIL 行和 INVALID 仍先于它。
 - ADR-028 决定 11 的补记与决定 16 的启动对账（`:133`、`:219`、`:286`）把每次失败归为永久或暂时；暂时失败至少 3 次且持续 10 分钟，就把 VERIFYING 的候选置 STALE（`evidence_unrecoverable`）。照此规则，低空间超过 10 分钟收取义务就会被放弃。改为第三类：空间不足的补收失败只登记，不计次数，不置 STALE，启动时也不为它写 `integrity_violation`；空间恢复后照常补收。
-- ADR-028 决定 11 关闭轮次的前提“没有待恢复的检查记录”（`:222`）增加一项：也没有结果缺失而空间尚未恢复的执行（`evidence_unwritable`）。
+- 同一决定的补记再增加一项（fix3，R-200）：结果缺失的执行（`evidence_unwritable`）是**永久**失败，第一次即判定，与空间是否恢复无关。原结果不能按共同约定 11 恢复时，沿用现有处置（`:219`）：VERIFYING 的候选置 STALE，其它状态不变，都写 `candidate.stale{evidence_unrecoverable}` 与 `integrity_violation`。之后轮次以 superseded 关闭，源 Task 按出口表（`:250`）重新冻结，内容未变时也须有新的提交；同一候选上的重跑不清除这个事实。关闭轮次的前提“没有待恢复的检查记录”（`:222`）相应增加：也没有尚未判定的结果缺失执行。
 
 **“M5-T02”的对应（r2）。** CR-018、CR-020 与 ADR-027/028/029 写于拆分之前，把发布门禁与 flaky 处置都记给“M5-T02”。本 CR 中前者（REQ-056）是 M5-T07，后者（REQ-055）是 M5-T02；那些历史文字不改写，按此对应阅读。
 
@@ -650,7 +656,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "id": "AC-055-01",
       "given": "B上功能a已验证；C修复b却使a回归；同一候选同一TEST有FAIL后PASS，并有一组超时无结论后PASS的对照；另有三次检查在可用空间低于 observability.min_free_bytes 的窗口内完成：一次退出 0 且全为 PASS，一次工件齐全、未超时并有明确 FAIL 行，一次声称成功却缺声明工件（INVALID）；又有两次在同样的窗口内：没有 TEST 行的 required 检查退出 0，可降级检查本来得到合规 DEGRADED；再有一次低空间持续到封存阶段、对象写不进去，一次连待收取记录也写不进去",
       "when": "按影响闭包选择测试，运行失败与重试，再查询候选投影与issue；封存被拒后重启宿主，再恢复空间",
-      "then": "回归打开可定位a/原基线/新候选的regression Issue；全部attempt与stdout/stderr保留；FAIL→PASS为FLAKY且不满足strict；无结论超时不产生验收行，随后完整PASS时投影为PASS而非FLAKY（ADR-027/029），不错误混同有结论失败；运行顺序不改变历史聚合；低空间窗口只取消满足门禁的资格，不减轻失败：窗口内的 PASS 标明低空间、不写 PASS 验收行、不满足门禁，空间恢复后重跑通过才满足；窗口内的 FAIL 照常写 FAIL 行并打开 regression Issue，同候选随后的正常 PASS 聚合为 FLAKY；窗口内的 INVALID 照常否决候选，重跑不能解除；LOW_SPACE 属于各层共用的同一个无结论集合：没有 FAIL 行的窗口内记录随后正常通过时，逐 TEST、检查级与轮次关闭都不把它当作失败，不成为 FLAKY，不登记返工 Issue，没有 TEST 行的检查与合规 DEGRADED 同样如此；封存被拒时，先已写下的待收取记录成为 seal_deferred，未了结前轮次等待、候选不能被接受、同一检查不重跑，空间恢复后以原身份收取恰一次，FAIL 仍是 FAIL，原始产物被改则为 INVALID；待收取记录也写不进去时，检查以非零结束并报 evidence_unwritable，该候选的验收为 BLOCKED，缺少的记录不读成没有运行；记录的阈值越出合法区间，或不等于该次执行的生效阈值，即为无效记录",
+      "then": "回归打开可定位a/原基线/新候选的regression Issue；全部attempt与stdout/stderr保留；FAIL→PASS为FLAKY且不满足strict；无结论超时不产生验收行，随后完整PASS时投影为PASS而非FLAKY（ADR-027/029），不错误混同有结论失败；运行顺序不改变历史聚合；低空间窗口只取消满足门禁的资格，不减轻失败：窗口内的 PASS 标明低空间、不写 PASS 验收行、不满足门禁，空间恢复后重跑通过才满足；窗口内的 FAIL 照常写 FAIL 行并打开 regression Issue，同候选随后的正常 PASS 聚合为 FLAKY；窗口内的 INVALID 照常否决候选，重跑不能解除；LOW_SPACE 属于各层共用的同一个无结论集合：没有 FAIL 行的窗口内记录随后正常通过时，逐 TEST、检查级与轮次关闭都不把它当作失败，不成为 FLAKY，不登记返工 Issue，没有 TEST 行的检查与合规 DEGRADED 同样如此；封存被拒时，先已写下的待收取记录成为 seal_deferred，未了结前轮次等待、候选不能被接受、同一检查不重跑，空间恢复后以原身份收取恰一次，FAIL 仍是 FAIL，原始产物被改则为 INVALID；待收取记录也写不进去时，检查以非零结束并报 evidence_unwritable，该候选的验收为 BLOCKED，缺少的记录不读成没有运行；腾出空间后仍为 BLOCKED，同一候选上这项检查随后的 PASS 不满足门禁，只有在新的冻结候选上重新执行，或由已封存且摘要相符的工件恢复原结果，才能满足；记录的阈值越出合法区间，或不等于该次执行的生效阈值，即为无效记录：只拒绝该记录，候选保持原状态",
       "test_id": "TEST-055-01"
     },
     {
@@ -694,7 +700,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "同候选相反结论保留并诊断，不能多数票改写事实。",
     "不能复现或缺环境是UNKNOWN/NOT_RUN/阻塞，不因为审查上限而通过；flaky的旧历史不可删除。",
     "低空间窗口内的 PASS、宿主前提不成立的子例、没有时间线的“复现”：都不产生 PASS 或处置依据，保留原始记录并说明原因；低空间不减轻同一窗口内的 FAIL 与 INVALID（r2）。",
-    "封存因空间不足被拒时保留收取义务并等待空间；连待收取记录也写不进去时以 evidence_unwritable 阻塞。两种都不读成没有运行，也不因等待的次数或时长放弃记录（fix2）。"
+    "封存因空间不足被拒时保留收取义务并等待空间，不因等待的次数或时长放弃记录（fix2）。连待收取记录也写不进去时以 evidence_unwritable 阻塞该候选，腾出空间或在同一候选上重跑都不解除；出口是新的冻结候选，或由已封存且摘要相符的工件恢复原结果（fix3）。两种情形都不读成没有运行。"
   ],
   "doc_refs": [
     "docs/07-algorithms.md",
@@ -709,7 +715,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "Q3 默认由 CTO 于2026-11-22采纳：事件/ArtifactRef持久化 series/family，Commander确认分类、Runtime执行计数；设计和实现系列分开，设计修正不重置轮数；与自动验证轮次的映射见共同约定4。",
     "本稿不改变REQ-021/040已有AC，把其监督触发器作为此需求的依赖。",
     "低空间阈值沿用 observability.min_free_bytes（缺省 32 MiB，REQ-064/CR-028），不另设数值；窗口写入 execution.json 的可选对象 disk_space，因为 traceability.py 与 release_gate.py 只读执行记录、不读事件库；增量与发布读取者用同一字段和同一比较式，失败与否决先于窗口判定，见共同约定 11（r2，fix1）。",
-    "设计修正 DC-LOWSPACE（fix2）：LOW_SPACE 进入各层共用的无结论集合；待收取记录先于对象写入，至多 256 KiB，不经保留空间预检；阈值须在合法区间内并等于该次执行的生效阈值。CR-028 对新对象写入的预检不变。"
+    "设计修正 DC-LOWSPACE（fix2）：LOW_SPACE 进入各层共用的无结论集合；待收取记录先于对象写入，至多 256 KiB，不经保留空间预检；阈值须在合法区间内并等于该次执行的生效阈值。CR-028 对新对象写入的预检不变。结果写不进去的执行在同一候选上永不解除；阈值不合格只拒绝该记录，不否决候选（fix3，R-200、R-201）。"
   ]
 }
 ```
@@ -742,7 +748,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "id": "AC-056-02",
       "given": "同Run的两个开发Task已在不同增量候选接受，最终C为ACCEPTED但inc(C)仅覆盖最后增量；V在创建时绑定C及发布义务，rel(C,V)与inc(C)互斥；正反例使用各自完整性有效的隔离夹具",
       "when": "Runtime触发发布验证；分别只有增量成员或具备本V全量发布成员时经真实traceability脚本判定；核对发布QA/Review上下文与投影；重复请求/重启、普通PASS/FAIL、完整性INVALID、换身份/取消及新V重验；另在执行 required 发布检查期间 kill host；再使一项 required 发布检查的封存因空间不足被拒",
-      "then": "每次执行由持久生产者选HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv逐字不变；members(scope)只读同scope。只有inc(C)时发布traceability不满足且非零，本V发布成员齐全且规则满足时退出0；发布QA/Review上下文只引用rel(C,V)，发布投影与traceability判定输入成员清单及hash一致，traceability在其他required发布记录入库后运行。不开verification.round_opened；普通发布PASS/FAIL不改inc(C)成员、逐TEST结论、增量acceptance_results或源Task，FAIL只失败V并登记Issue，C保持ACCEPTED。任意scope的INVALID仍在record_evidence同事务全局否决C并写integrity_violation/唤醒Commander，发布行不写增量验收表。重启按V/record_id去重；V不可改绑/改名，重跑建新V保留旧scope，不移动或拼接成员、不清既有否决/Issue；过期/取消不推进，INVALID需新提交新候选与完整Candidate Gate，齐全合法前Run不COMPLETED；执行中 kill host 时，从 kill 到 reconcile 开始≤30 s（REQ-041-01），被中断的执行不计 PASS、在同一 V 下重跑；同 V 已入库的其它记录只在绑定仍与 V 相同时沿用，不重复入库；候选有封存被拒而未了结的记录时 V 不能提交，空间恢复后以原身份与原 scope 收取恰一次（共同约定 11）",
+      "then": "每次执行由持久生产者选HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv逐字不变；members(scope)只读同scope。只有inc(C)时发布traceability不满足且非零，本V发布成员齐全且规则满足时退出0；发布QA/Review上下文只引用rel(C,V)，发布投影与traceability判定输入成员清单及hash一致，traceability在其他required发布记录入库后运行。不开verification.round_opened；普通发布PASS/FAIL不改inc(C)成员、逐TEST结论、增量acceptance_results或源Task，FAIL只失败V并登记Issue，C保持ACCEPTED。任意scope的INVALID仍在record_evidence同事务全局否决C并写integrity_violation/唤醒Commander，发布行不写增量验收表。重启按V/record_id去重；V不可改绑/改名，重跑建新V保留旧scope，不移动或拼接成员、不清既有否决/Issue；过期/取消不推进，INVALID需新提交新候选与完整Candidate Gate，齐全合法前Run不COMPLETED；执行中 kill host 时，从 kill 到 reconcile 开始≤30 s（REQ-041-01），被中断的执行不计 PASS、在同一 V 下重跑；同 V 已入库的其它记录只在绑定仍与 V 相同时沿用，不重复入库；候选有封存被拒而未了结的记录时 V 不能提交，空间恢复后以原身份与原 scope 收取恰一次；有检查报 evidence_unwritable 的候选，任何 V 都不能提交（共同约定 11）",
       "test_id": "TEST-056-02"
     },
     {
@@ -1603,10 +1609,11 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "必需子例 test_055_01_low_space_invalid：低空间窗口内的检查退出0却缺一个声明工件；恢复空间后在同一候选重跑通过",
       "必需子例 test_055_01_low_space_no_test_rows：没有TEST行的required检查（build）在低空间窗口内退出0，恢复空间后在同一候选重跑通过；对照组在窗口内以1退出，再重跑通过",
       "必需子例 test_055_01_low_space_degraded：可降级检查在低空间窗口内本来得到合规DEGRADED，恢复空间后在同一候选重跑得到合规DEGRADED",
-      "必需子例 test_055_01_low_space_threshold：五条退出0、全为PASS的记录：两个值都为0；阈值1073741825；产品驱动生效32 MiB而记成16 MiB；tools/run_check.py的记录写16 MiB；产品驱动生效16 MiB并如实记录，命令结束后改配置并重启host",
+      "必需子例 test_055_01_low_space_threshold：六条记录，前五条退出0、全为PASS：两个值都为0；阈值1073741825；产品驱动生效32 MiB而记成16 MiB；tools/run_check.py的记录写16 MiB；产品驱动生效16 MiB并如实记录，命令结束后改配置并重启host；第六条同第三条，但以1退出并有明确FAIL行。再在前四条与第六条各自的候选上以正确阈值重跑通过",
       "必需子例 test_055_01_seal_deferred：检查写出明确FAIL行后，可用空间一直低于阈值直到封存，对象写入被拒；重启host，保持低空间超过10分钟（注入时钟）并反复补收；恢复空间，收取后重跑通过；再以本来会PASS的检查重复一遍",
       "必需子例 test_055_01_seal_deferred_tampered：seal_deferred之后、空间恢复之前改写一个原始产物，恢复空间后收取，再重跑通过",
-      "必需子例 test_055_01_evidence_unwritable：在真实写满的文件系统上结束一次检查，使待收取记录也写不进去；重启host，再腾出空间并重跑"
+      "必需子例 test_055_01_evidence_unwritable：在真实写满的文件系统上结束一次检查，使待收取记录也写不进去；重启host，再腾出空间",
+      "必需子例 test_055_01_evidence_unwritable_rerun：产品驱动与tools/run_check.py各一组：检查报evidence_unwritable，腾出空间后直接经各自的驱动在同一候选上重跑同一检查并PASS，再冻结新的候选并在其上PASS；对照组在命令结束前kill host，重启后在同一候选上重跑并PASS"
     ],
     "pass_criteria": [
       "test_055_01_regression_issue：按影响闭包运行并开含a/B/C引用的regression Issue，原始attempt/stdout/stderr均留存",
@@ -1617,10 +1624,11 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "test_055_01_low_space_invalid：outcome为INVALID，同一事务否决候选并写integrity_violation；重跑的PASS不解除否决，候选仍不能被接受；逐TEST与检查级都为INVALID",
       "test_055_01_low_space_no_test_rows：前者outcome为FAIL（LOW_SPACE），检查级先UNKNOWN后PASS，轮次关闭不登记check-fail项，不开返工Issue；对照组的FAIL原因为空，是有结论的失败，重跑后为FLAKY",
       "test_055_01_low_space_degraded：窗口内的记录为LOW_SPACE无结论，不写DEGRADED行；检查级先UNKNOWN后DEGRADED，轮次关闭先未定后通过且不登记失败项；两次记录都保留",
-      "test_055_01_low_space_threshold：前四条都被产品读取者与traceability.py判RECORD_INVALID，不算窗口外的PASS；第五条有效，改配置与重启后仍按启动事实的16 MiB判定；断言总行数为5",
+      "test_055_01_low_space_threshold：前四条都被产品读取者与traceability.py以RECORD_INVALID拒绝，不算窗口外的PASS；只拒绝该记录，候选保持原状态且没有integrity_violation，重跑的PASS满足门禁；第五条有效，改配置与重启后仍按启动事实的16 MiB判定；第六条同样被拒绝，但它的FAIL行留在历史里，重跑后为FLAKY；断言总行数为6",
       "test_055_01_seal_deferred：对象写入被拒时待收取记录已在磁盘上，不超过256 KiB，含身份、scope、disk_space与各产物sha256，标为seal_deferred，原始产物仍在；重启前后轮次都不关闭、候选不能被接受、同一检查的重跑不启动，反复补收失败后候选仍不是STALE；恢复空间后恰有一条证据，record_id、起止时间与disk_space等于原值；FAIL一组重跑后为FLAKY，另一组先LOW_SPACE后PASS；把待收取记录移回对象写入之后的变体使断言变红",
       "test_055_01_seal_deferred_tampered：收取时判INVALID，同一事务否决候选并写integrity_violation；重跑的PASS不解除否决",
-      "test_055_01_evidence_unwritable：检查以非零结束，原因为evidence_unwritable；重启前后该候选的验收都为BLOCKED，各处都不显示为没有运行，同一检查不重跑；腾出空间后可以重跑，原执行仍列为结果缺失；tools/run_check.py写不进execution.json时以非零退出并报同一原因；缺真实ENOSPC设施为FAIL",
+      "test_055_01_evidence_unwritable：检查以非零结束，原因为evidence_unwritable；重启前后与腾出空间之后，该候选的验收都为BLOCKED，各处都不显示为没有运行，原执行一直列为结果缺失；候选由VERIFYING置STALE（evidence_unrecoverable），Runtime不在它上面再安排验证；留在原处而没有持久摘要的产物不被收取；tools/run_check.py写不进execution.json时以非零退出并报同一原因；缺真实ENOSPC设施为FAIL",
+      "test_055_01_evidence_unwritable_rerun：同一候选上重跑的PASS不满足门禁：产品组由产品读取者与traceability.py各自判定，run_check组由traceability.py判定，该检查都仍为BLOCKED，候选不能被接受；新候选上的PASS满足门禁，两个读取者一致；对照组的重跑PASS满足门禁；把阻塞改为腾出空间即结束的变体，与把结果缺失当作没有运行的变体，都使断言变红",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
     "observables": [
@@ -1836,7 +1844,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "必需子例 test_056_02_stale_cancel：分别换spec、换candidate及取消后送旧V结果",
       "必需子例 test_056_02_reverify_repair：无结论后同C建V2重验；FAIL/INVALID后尝试换id洗白，再修复新提交新候选",
       "必需子例 test_056_02_interrupted_check：在V的一项required发布检查执行期间kill -9 host并重启，直到V完成",
-      "必需子例 test_056_02_seal_deferred：V的一项required发布检查在低空间下封存被拒，重启host并请求提交V，再恢复空间直到V完成；另一组把未了结的记录放在同一候选的inc(C)"
+      "必需子例 test_056_02_seal_deferred：V的一项required发布检查在低空间下封存被拒，重启host并请求提交V，再恢复空间直到V完成；另一组把未了结的记录放在同一候选的inc(C)；第三组使该检查报evidence_unwritable，腾出空间后在同一V与同一候选的新V下各重跑并PASS，再改用新候选"
     ],
     "pass_criteria": [
       "test_056_02_accepted_scope：覆盖profile全required，独立QA/Review，无verification.round_opened，源Task/C及增量验收投影不变",
@@ -1850,7 +1858,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "test_056_02_stale_cancel：旧义务仅历史/取消不推进，Run不COMPLETED，记录保留且不改绑到新身份",
       "test_056_02_reverify_repair：每次重跑新建V，rel(C,V1)保留且与rel(C,V2)互斥，V2判定不并入V1成员；旧FAIL/verdict不改写、未解决Issue不因新id清除；INVALID仍全局否决；返工新候选须完整Candidate Gate及自己的全量发布证据",
       "test_056_02_interrupted_check：kill到reconcile开始≤30 s；被中断的执行没有PASS行，原因可查；重跑的记录仍属同一V，其它记录每条恰一份且绑定等于V，少了重跑则V不完成",
-      "test_056_02_seal_deferred：义务未了结时两组的V都不能提交，traceability与该检查的重跑都不启动；恢复后该记录以原record_id与原scope入库恰一次，窗口内本来的PASS仍是缺项，补上正常重跑后V才能完成；去掉提交前核对的变体使断言变红",
+      "test_056_02_seal_deferred：义务未了结时两组的V都不能提交，traceability与该检查的重跑都不启动；恢复后该记录以原record_id与原scope入库恰一次，窗口内本来的PASS仍是缺项，补上正常重跑后V才能完成；第三组的两个V都不能提交，C保持ACCEPTED，新候选完整通过Candidate Gate后它自己的V才能完成；去掉提交前核对的变体使断言变红",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
     "observables": [
@@ -2398,7 +2406,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "AC-055-04",
       "AC-055-05"
     ],
-    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-020：flaky处置要求新候选，解除汇合级flaky产生新栅栏编号（ADR-029 J9），保留全部历史；承接CR-026 M3A-01：两轮同类复发设计修正、四轮上限及一次最终复核、low清理包；互补审查编号/冲突按证据；候选只读与精确资源清理；矩阵与影响闭包。 review series与ADR-028验证轮次分别持久化，Runtime核对+只读Commander决定不替代每个修复候选的QA/独立Review/Candidate Gate。矩阵四格为显式fixture执行器测试聚合，另交付已锁定Python3.12/3.14多解释器路径夹具，记录版本/缺格非PASS；真实双OS矩阵由M5-T08交付。新增内容后先重测全integration成本，沿用CR-028 D4的3000s工作/600s余量及3600s总限，装不下交CTO重规划，不降门槛。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：低空间窗口九个子例（只取消PASS资格、FAIL仍进历史、INVALID不解除、没有TEST行、合规DEGRADED、阈值绑定、封存被拒与产物被改、结果写不进去），以及宿主前提清单、整表报告、被杀检查不留进程、断言放宽、设计修正须带守卫、复现时间线与检查的统一运行入口，共十六个新增子例；检查只从check.rs的一个入口启动（现在内部用Process::spawn_with_stdin，它只重置SIGINT/SIGQUIT，检查按PlainInheritUnchanged继承环境），本任务把外层HOH变量剥离与其余处置加在同一入口并以守卫固定；按共同约定11在execution.schema加可选disk_space，同步Rust Record、产品检查驱动、tools/run_check.py的采样，以及verification.rs与traceability.py两处outcome的LOW_SPACE，并修订ADR-027；按DC-LOWSPACE把LOW_SPACE加入acceptance::INCONCLUSIVE，修订ADR-028与ADR-029，使逐TEST、检查级、轮次关闭与汇合用同一个集合；检查驱动先写待收取记录（至多256 KiB）再写对象，交付启动事实、seal_deferred、evidence_unwritable与原身份补收，空间不足的补收失败不使候选置STALE；读取者核对阈值的合法区间与生效值；execution.schema.json与tools/run_check.py受锁，其补丁在实施时以新的已批准CR重锁；发信号前按宿主/proc视图核对pid与启动时间并拒绝pid≤1；使用tmux/sshd的检查在驱动中声明它们的结束方式；矩阵与表的规模写进各驱动的必需子例清单并断言总数，不改check-plan的字段。"
+    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-020：flaky处置要求新候选，解除汇合级flaky产生新栅栏编号（ADR-029 J9），保留全部历史；承接CR-026 M3A-01：两轮同类复发设计修正、四轮上限及一次最终复核、low清理包；互补审查编号/冲突按证据；候选只读与精确资源清理；矩阵与影响闭包。 review series与ADR-028验证轮次分别持久化，Runtime核对+只读Commander决定不替代每个修复候选的QA/独立Review/Candidate Gate。矩阵四格为显式fixture执行器测试聚合，另交付已锁定Python3.12/3.14多解释器路径夹具，记录版本/缺格非PASS；真实双OS矩阵由M5-T08交付。新增内容后先重测全integration成本，沿用CR-028 D4的3000s工作/600s余量及3600s总限，装不下交CTO重规划，不降门槛。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：低空间窗口十个子例（只取消PASS资格、FAIL仍进历史、INVALID不解除、没有TEST行、合规DEGRADED、阈值绑定、封存被拒与产物被改、结果写不进去及其后的同候选重跑），以及宿主前提清单、整表报告、被杀检查不留进程、断言放宽、设计修正须带守卫、复现时间线与检查的统一运行入口，共十七个新增子例；检查只从check.rs的一个入口启动（现在内部用Process::spawn_with_stdin，它只重置SIGINT/SIGQUIT，检查按PlainInheritUnchanged继承环境），本任务把外层HOH变量剥离与其余处置加在同一入口并以守卫固定；按共同约定11在execution.schema加可选disk_space，同步Rust Record、产品检查驱动、tools/run_check.py的采样，以及verification.rs与traceability.py两处outcome的LOW_SPACE，并修订ADR-027；按DC-LOWSPACE把LOW_SPACE加入acceptance::INCONCLUSIVE，修订ADR-028与ADR-029，使逐TEST、检查级、轮次关闭与汇合用同一个集合；检查驱动先写待收取记录（至多256 KiB）再写对象，交付启动事实、seal_deferred、evidence_unwritable与原身份补收，空间不足的补收失败不使候选置STALE；evidence_unwritable在同一候选上永不解除，按永久恢复失败以evidence_unrecoverable处置，启动事实以结束标记区分它与命令结束前被杀的执行，tools/run_check.py也写启动事实，产品与traceability.py都据启动事实把该检查报为BLOCKED；读取者核对阈值的合法区间与生效值，不合格只拒绝该记录，不否决候选；execution.schema.json与tools/run_check.py受锁，其补丁在实施时以新的已批准CR重锁；发信号前按宿主/proc视图核对pid与启动时间并拒绝pid≤1；使用tmux/sshd的检查在驱动中声明它们的结束方式；矩阵与表的规模写进各驱动的必需子例清单并断言总数，不改check-plan的字段。"
   },
   {
     "id": "M5-T03",
@@ -2515,7 +2523,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "AC-056-04",
       "AC-056-05"
     ],
-    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-018：Runtime触发最终候选全范围验证，不开增量轮次，可对ACCEPTED候选运行，普通发布结果不迁移候选/源Task状态（完整性INVALID仍即时否决候选），使多Task Run完成具备真实全量证据。承接CR-020：发布投影传profile，规则16仅核outcome PASS产生的PASS行，RowFact.live_agents来自live-sessions；全Run OPEN/REOPENED critical/high含取消Task，按ADR-029决定10送达/absent条目规则、同事务issues::settle_all；验收失败Issue按新行求解；待确认集与open_issues在导出读快照直接求状态函数；出口仅重验/返工/取消且阻断保持，豁免需所有者。落实DC-1/共同约定7：inc(C)与每个rel(C,V)互斥，V创建时绑定C/义务且不可改绑/改名；驱动按持久生产者设置HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv不变。修订ADR-027决定10/11及关联决定6/8；同步受锁execution.schema、Rust Record、traceability.py、independent.py与产品成员扫描的members(scope)，覆盖目录创建/查重/不重叠/pending/reconcile/冻结守卫/引用保护；扁平索引pending_candidates返回带scope的候选，pending按证据路径识别release层级，两者分别改、分别断言。发布QA/Review只读本V成员，其他required发布检查入库后才运行traceability；发布投影与traceability判定输入成员清单相同，verdict记录清单及hash。record_evidence和reports收取按持久release身份分路，发布行不写增量acceptance_results；普通FAIL只失败V且C仍ACCEPTED，任意scope的INVALID仍同事务全局否决C；重跑新V留旧scope，不移动/拼接成员、不洗白Issue/否决。AC-056-02真实脚本正反对照：仅增量成员发布traceability非零，本V成员齐全退出0；QA/Review上下文、成员投影相等、FAIL不改增量、INVALID全局否决及两次重启/重复收取/取消/旧身份均有断言。schema/源码映射及新迁移经审查，受锁文件以新的已批准CR重锁，并完整cargo test --workspace --locked；自测非验收。M7-T02仍负责交付真实性及v1 argv切换，不承接或推迟本任务的scope实现。全量正对照上测试记忆claim不能替观察。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：以bc4af00b之后的main重做接线核对（见共同约定7之后的r2段）；execution.schema的evidence_scope补丁保留CR-038的started约束；只有CR-060的check类执行可成为发布成员；被中断的发布检查按AC-056-02重跑；改动ADR-044 §0所列可信基文件时用两名互补审查者；新增kind、白名单或静态守卫按CR-045/057/058/059登记；发布投影与release_gate.py按共同约定11拒绝低空间窗口内的PASS、缺disk_space以及阈值越界或不符的发布记录，FAIL与INVALID的优先级不变；V提交前核对该候选全部scope没有未了结的收取义务；release_gate.py与traceability.py按REQ-056决定的五项条件核对ADR-042的包装器记录，负例含清理证明与身份都正确而最终退出非零或SKIPPED的一组；发布投影把plugin-live结果行引用的每份身份判定工件列入对应AC的raw_evidence，漏列即拒绝。AC-056-06不属本任务，但判定函数须按commit而非tree绑定，供M6直接使用。"
+    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-018：Runtime触发最终候选全范围验证，不开增量轮次，可对ACCEPTED候选运行，普通发布结果不迁移候选/源Task状态（完整性INVALID仍即时否决候选），使多Task Run完成具备真实全量证据。承接CR-020：发布投影传profile，规则16仅核outcome PASS产生的PASS行，RowFact.live_agents来自live-sessions；全Run OPEN/REOPENED critical/high含取消Task，按ADR-029决定10送达/absent条目规则、同事务issues::settle_all；验收失败Issue按新行求解；待确认集与open_issues在导出读快照直接求状态函数；出口仅重验/返工/取消且阻断保持，豁免需所有者。落实DC-1/共同约定7：inc(C)与每个rel(C,V)互斥，V创建时绑定C/义务且不可改绑/改名；驱动按持久生产者设置HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv不变。修订ADR-027决定10/11及关联决定6/8；同步受锁execution.schema、Rust Record、traceability.py、independent.py与产品成员扫描的members(scope)，覆盖目录创建/查重/不重叠/pending/reconcile/冻结守卫/引用保护；扁平索引pending_candidates返回带scope的候选，pending按证据路径识别release层级，两者分别改、分别断言。发布QA/Review只读本V成员，其他required发布检查入库后才运行traceability；发布投影与traceability判定输入成员清单相同，verdict记录清单及hash。record_evidence和reports收取按持久release身份分路，发布行不写增量acceptance_results；普通FAIL只失败V且C仍ACCEPTED，任意scope的INVALID仍同事务全局否决C；重跑新V留旧scope，不移动/拼接成员、不洗白Issue/否决。AC-056-02真实脚本正反对照：仅增量成员发布traceability非零，本V成员齐全退出0；QA/Review上下文、成员投影相等、FAIL不改增量、INVALID全局否决及两次重启/重复收取/取消/旧身份均有断言。schema/源码映射及新迁移经审查，受锁文件以新的已批准CR重锁，并完整cargo test --workspace --locked；自测非验收。M7-T02仍负责交付真实性及v1 argv切换，不承接或推迟本任务的scope实现。全量正对照上测试记忆claim不能替观察。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：以bc4af00b之后的main重做接线核对（见共同约定7之后的r2段）；execution.schema的evidence_scope补丁保留CR-038的started约束；只有CR-060的check类执行可成为发布成员；被中断的发布检查按AC-056-02重跑；改动ADR-044 §0所列可信基文件时用两名互补审查者；新增kind、白名单或静态守卫按CR-045/057/058/059登记；发布投影与release_gate.py按共同约定11拒绝低空间窗口内的PASS、缺disk_space以及阈值越界或不符的发布记录，FAIL与INVALID的优先级不变；V提交前核对该候选全部scope没有未了结的收取义务，也没有evidence_unwritable的执行；release_gate.py与traceability.py按REQ-056决定的五项条件核对ADR-042的包装器记录，负例含清理证明与身份都正确而最终退出非零或SKIPPED的一组；发布投影把plugin-live结果行引用的每份身份判定工件列入对应AC的raw_evidence，漏列即拒绝。AC-056-06不属本任务，但判定函数须按commit而非tree绑定，供M6直接使用。"
   },
   {
     "id": "M5-T08",
@@ -2950,6 +2958,8 @@ r2 需要一次独立审查（非 Claude，因为作者是 Claude）。范围是
 
 第 2 轮（Codex，2026-12-15，审 `65d5541e` 到 `8653d14a` 的 fix1 diff）为 FAIL：3 high、3 medium、1 low。R-150、R-151 与第 1 轮的 R-100 同属一类（低空间窗口的可靠性），连续两轮出现，所以先由主会话写出设计修正 DC-LOWSPACE，再由 fix2 逐条处置，见修订表的 R-150..R-156 行。第 3 轮由新的非 Claude 会话只审 fix2 的 diff、它触及的调用链与回归；第 4 轮为上限（docs/19）。
 
+第 3 轮（Grok，2026-12-15，审 `8653d14a` 到 `a22b4265` 的 fix2 diff）为 FAIL：1 high、1 low，R-150、R-152..R-156 判为已闭合。fix3 按主会话的裁定处置 R-200、R-201，见修订表的这两行。第 4 轮由新的非 Claude 会话只审 fix3 的 diff、它触及的调用链与回归。
+
 r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `/home/ai/dev/…` 的 Markdown 链接，`validate_bundle.py` 在没有这些文件的机器（含 CI）上会报断链；r2 已把它们改为行内代码，目标与文字不变。
 
 ## 批准后应用清单与不变内容
@@ -2963,13 +2973,13 @@ r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `
 | contracts/baseline-lock.json | 只有正式批准/应用或隔离机械实验才relock；真实工作树本次不变 |
 | docs/24-dev-lessons-to-product.md | 正式应用时为吸收条目追加CR-030与AC引用，不删除原经验；本稿不编辑它。r2：36条新条目按吸收表写明载体（AC、CR-031/CR-032或教训CR的编号） |
 | docs/adr/ADR-027.md | 正式应用同步决定10/11的scope/members(scope)、发布QA/Review上下文与同清单/hash投影；关联决定6/8的环境变量/执行字段/目录，决定5全局INVALID不改；原则一的outcome函数增加低空间一项（LOW_SPACE），决定8的恢复协议改为先写待收取记录，两项由M5-T02修订；其余代码由M5-T07交付 |
-| docs/adr/ADR-028.md、docs/adr/ADR-029.md（fix2） | M5-T02按上文的修订载体修改：无结论集合引用acceptance::INCONCLUSIVE并含LOW_SPACE；空间不足的补收失败不计次数、不置STALE；关闭轮次的前提增加evidence_unwritable。同步crates/hoh-core/src/verification/acceptance.rs与persistence/closing.rs的测试 |
+| docs/adr/ADR-028.md、docs/adr/ADR-029.md（fix2） | M5-T02按上文的修订载体修改：无结论集合引用acceptance::INCONCLUSIVE并含LOW_SPACE；空间不足的补收失败不计次数、不置STALE；evidence_unwritable按永久失败判定并以evidence_unrecoverable处置，未判定前轮次不关闭（fix3，R-200）。同步crates/hoh-core/src/verification/acceptance.rs与persistence/closing.rs的测试 |
 | contracts/execution.schema.json与Rust Record | M5-T02先增加可选disk_space（共同约定11，阈值限定在合法区间），同步两个驱动与verification.rs、traceability.py；M5-T07随生产支持增加可选evidence_scope（incremental或release:<V>，缺省incremental），旧记录不重写；两个受锁补丁各以新的已批准CR重锁（fix2，R-156），完整Rust契约回归；不在本次文档副本应用器内提前落schema |
 | scripts/product/traceability.py、scripts/product/independent.py与产品member-scan | M5-T07实现members(scope)，增量与发布读取互斥；发布上下文引用本V，traceability排在其他required发布记录之后，投影/verdict绑定同成员清单/hash；M7-T02仍负责v1 argv及交付真实性，不推迟T07实现 |
 | crates/hoh-app/src/verify/check.rs、verify/freeze.rs与hoh-core持久收取/投影 | M5-T02先调整封存次序并交付启动事实、seal_deferred、evidence_unwritable与补收（共同约定11，fix2）；M5-T07从持久生产者选HOH_EVIDENCE_SCOPE并写execution；release目录层级接入创建/全scope查重与不重叠/pending/reconcile/引用保护/守卫，其中扁平待收取索引pending_candidates与按证据路径收取的pending分别处理（R-105）；record_evidence与reports按义务分路，增量行不变、全局INVALID同事务、V历史不可迁移；必要新迁移另审 |
 | 实现任务后续ADR/docs/06/07/14/15/用户指南 | 按已采纳Q决定同步已实现行为与执行过的命令；契约/SQL需要变化时先提交细化补丁与新编号迁移，不暗改旧migration |
 | config/plugins.json与tests/check-plan.json | 本次应用片段均不改。M5-T03可执行driver交付时才替换plugin-live占位argv，保持mode/live、timeout/artifacts；版本锁变动须精确来源、完整性与兼容证据 |
-| tools/run_check.py（r2；fix2 补列） | M5-T02 增加 `disk_space` 的采样与写入，阈值固定为 33554432；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出。该文件受锁，以新的已批准 CR 重锁 |
+| tools/run_check.py（r2；fix2 补列） | M5-T02 增加 `disk_space` 的采样与写入，阈值固定为 33554432；启动命令前写启动事实（fix3，R-200）；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出。该文件受锁，以新的已批准 CR 重锁 |
 | 教训 CR（r2，新文件） | M5-T01 落地时按编号登记表取号提出；逐条给出已完成需求的 AC、场景与 owner 任务，所有者批准后另行 relock；未批准前吸收表的这些行仍为未落地 |
 | CR-031、CR-032 的刷新（r2） | M6-T01：AC-056-06 随 REQ-065，AC-057-05 归可用 web-e2e 的任务，VM 设施复用 M5-T08，吸收表中的 CR-031 行；M7-T01：吸收表中的 CR-032 行，M7-T04 在同一候选上覆盖 REQ-057 的两部分 |
 | tools/release_gate.py、scripts/product/traceability.py 的包装器记录（r2，补-1） | M5-T07 按 ADR-042 移交事项实现：只对 HoH 自身的正式 integration 读取 wrapper.json，按 REQ-056 决定的五项条件接受；最终退出非零、清理未证明、锁未释放、缺失、exec_id 不符、摘要不符为 FAIL，SKIPPED 不计满足；release_gate.py 受锁，其补丁（连同共同约定 11 的拒绝）随 T07 审查，以新的已批准 CR 重锁；阈值与 policy 不变。记录的定位方式与封存后的绑定记录写入 ADR-042 的修订 |
@@ -2990,7 +3000,7 @@ r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `
 |---|---|---|
 | `contracts/execution.schema.json` | 可选字段 `disk_space`（共同约定 11） | M5-T02 |
 | `contracts/execution.schema.json` | 可选字段 `evidence_scope`（共同约定 7） | M5-T07 |
-| `tools/run_check.py` | 采样并写 `disk_space`，阈值固定为 33554432；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出 | M5-T02 |
+| `tools/run_check.py` | 采样并写 `disk_space`，阈值固定为 33554432；启动命令前写启动事实（fix3，R-200）；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出 | M5-T02 |
 | `tools/release_gate.py` | 按共同约定 11 拒绝低空间窗口内的 PASS、缺 `disk_space`、阈值越界或不符的发布记录 | M5-T07 |
 | `tools/release_gate.py` | 按 REQ-056 决定的五项条件核对 ADR-042 的包装器记录（补-1） | M5-T07 |
 
@@ -3000,17 +3010,17 @@ r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `
 
 ### r2 的验证（2026-12-15）
 
-r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、scope 实现、真实 Agent 与插件、全新 VM、浏览器和 Rust 回归均为 **NOT_RUN**；CR 为 DRAFT r2，增量审查第 1、2 轮均为 FAIL，fix2 的复核与 CTO 批准都还没有进行。下表是 fix2 定稿后重跑的结果。工作树里只改了本文件。
+r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、scope 实现、真实 Agent 与插件、全新 VM、浏览器和 Rust 回归均为 **NOT_RUN**；CR 为 DRAFT r2，增量审查第 1、2、3 轮均为 FAIL，fix3 的复核与 CTO 批准都还没有进行。下表是 fix3 定稿后重跑的结果。工作树里只改了本文件。
 
-应用与核对在本任务登记的临时目录中进行：从 `eccf685e` 克隆一份副本，放入本文件，只在副本里应用 14 个 JSON 片段（九个需求对象、42 个场景、11 个 M5 任务、REQ-029 追加片段、TEST-029-04、四个其它任务），再生成视图并 relock。副本中的 APPROVED 是机械实验占位，不是批准；副本与它的锁不带回。脚本与原始输出留在工作树的 `.hoh-dev/self-tests/m5t01/cr030r2/`（fix1、fix2 的在其下 `fix1/`、`fix2/`，不提交）。
+应用与核对在本任务登记的临时目录中进行：从 `eccf685e` 克隆一份副本，放入本文件，只在副本里应用 14 个 JSON 片段（九个需求对象、42 个场景、11 个 M5 任务、REQ-029 追加片段、TEST-029-04、四个其它任务），再生成视图并 relock。副本中的 APPROVED 是机械实验占位，不是批准；副本与它的锁不带回。脚本与原始输出留在工作树的 `.hoh-dev/self-tests/m5t01/cr030r2/`（fix1、fix2、fix3 的在其下 `fix1/`、`fix2/`、`fix3/`，不提交）。
 
 | 命令 | 退出码 | 结果 |
 |---|---:|---|
 | 副本：`apply_r2.py`、`tools/gen_spec_views.py`、`tools/baseline.py relock --cr docs/cr/CR-030-m5-detailed-spec.md` | 0 | 副本 revision 44，31 个受锁文件 |
 | 副本：`tools/validate_bundle.py` | 0 | BUNDLE_ONLY PASS：70 项需求、60 项 detailed、280 条 AC、80 个任务，product_accepted=false |
-| 副本：`probe_r2.py` | 0 | 43 行闭包表与任务、场景的 owner/check 一致，能力提供者都是祖先或本任务；216 个具名子例与通过标准逐一对应；其余需求、场景、任务与 policy、check-plan、protocol、execution.schema、openapi 未变 |
+| 副本：`probe_r2.py` | 0 | 43 行闭包表与任务、场景的 owner/check 一致，能力提供者都是祖先或本任务；217 个具名子例与通过标准逐一对应；其余需求、场景、任务与 policy、check-plan、protocol、execution.schema、openapi 未变 |
 | 副本：`python3 -m unittest`，模块 test_bundle、test_traceability、test_trace_export、test_gate、test_independent | 0 | 分别为 56、77、9、110、15 项，OK（共跳过 2 项，跳过不计 PASS） |
-| 副本：`bash scripts/check.sh --bundle`（应用后的整套自检） | — | r2 定稿（`65d5541e`）时退出 0，1886 项 OK（跳过 3 项）；fix1、fix2 的结果写在各自的交付报告里 |
+| 副本：`bash scripts/check.sh --bundle`（应用后的整套自检） | — | r2 定稿（`65d5541e`）时退出 0，1886 项 OK（跳过 3 项）；fix1、fix2、fix3 的结果写在各自的交付报告里 |
 | 临时目录：`scope_patch.py`（jsonschema） | 0 | `evidence_scope` 补丁 12 个正反例符合预期；未打补丁的 schema 拒绝该字段 |
 | 临时目录：`disk_space_patch.py`（jsonschema） | 0 | `disk_space` 补丁 18 个正反例符合预期，含阈值区间两端与越界值；`lowest_available_bytes < min_free_bytes` 的窗口判定 6 例、阈值绑定 7 例一致；未打补丁的 schema 拒绝该字段 |
 
