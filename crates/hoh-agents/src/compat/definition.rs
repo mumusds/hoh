@@ -178,6 +178,10 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../public_stream/hold_tests.rs") as &[u8],
     ),
     (
+        "crates/hoh-agents/src/process/toolstream_c2b.rs",
+        include_bytes!("../process/toolstream_c2b.rs") as &[u8],
+    ),
+    (
         "crates/hoh-agents/src/public_stream/tests.rs",
         include_bytes!("../public_stream/tests.rs") as &[u8],
     ),
