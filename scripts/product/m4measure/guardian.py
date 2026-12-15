@@ -274,6 +274,7 @@ class Guardian:
 
     def teardown_pass(self, snapshot, group, deadline):
         held = self.cleanup_gate.acquire(blocking=False)
+        released = []
         try:
             if not held:
                 proof = {'ok': False, 'problems': ['concurrent cleanup'], 'steps': {}}
@@ -284,10 +285,13 @@ class Guardian:
                     proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
         finally:
             try:
-                snapshot.close()
+                released = snapshot.close()
             finally:  # the full cleanup waits for this gate: it is given back whatever close() does (M4T03R1-005)
                 if held:
                     self.cleanup_gate.release()
+        if released:  # R-650: a pidfd whose close failed fails the teardown, as when close() raised, now by name
+            proof.update(ok=False, problems=[*proof.get('problems', []),
+                                             *(f'{fault.what}: {fault.render()}' for fault in released)])
         with self.state_lock:
             if self.teardown_cancel.is_set():
                 proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
@@ -759,7 +763,8 @@ class Guardian:
                     self.sock_path.unlink()
                 except FileNotFoundError:
                     pass
-                self.manifest.close()
+                for fault in self.manifest.close():  # after the proof: recorded, nothing depends on it (R-650)
+                    self.log('pidfd_not_released', error=f'{fault.what}: {fault.render()}')
                 if self.watch is not None:
                     self.watch.close()
                 return 0

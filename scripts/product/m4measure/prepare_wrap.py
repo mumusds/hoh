@@ -205,8 +205,8 @@ class Tracked:
             if not start:
                 try:
                     start = start_time(pid)
-                except IndexError:
-                    return
+                except (IndexError, ValueError) as exc:  # read but not parsed: unchecked, not gone (R-654)
+                    raise lifecycle.stat_unparsed(pid, exc) from exc
                 except OSError as exc:
                     if lifecycle.proc_gone(exc):
                         return
@@ -262,8 +262,9 @@ class Tracked:
         A removed cgroup (ENOENT, ENODEV) or another inode at the path was empty for us. A path identity stat that
         fails (`identity stat`) is a fault and the subtree is not walked; a walk or read error is entered when the walk
         returns it, before the members it produced are held (E4, R-507); a member that could not be held (its /proc
-        read, its pidfd) is a fault too, and so is a readiness poll that fails. The faults are stored on `unreadable`,
-        which is not an empty subtree: `all_ended` is then false, so a reap cannot prove the scope empty."""
+        read, its pidfd) is a fault too, and so is a readiness poll that fails (`update`, each member inside its own
+        boundary). The faults are stored on `unreadable`, anew by every scan, which is not an empty subtree: `all_ended`
+        is then false, so a reap cannot prove the scope empty."""
         faults: list = []
         try:
             seen = lifecycle.caught_cgroup_id(self.cgroup)
@@ -285,26 +286,42 @@ class Tracked:
         return faults
 
     def update(self) -> list:
-        """Each held process's end from its pidfd (E3): the faults of the polls that failed (that process not ended)."""
+        """Each held process's end from its pidfd (E3): the faults of the polls that failed (that process not ended).
+        Never raises for a member: each is inside its own boundary (E2, R-602), and the others are still checked."""
         faults = []
         for row in self.rows.values():
             if row['ended_mono'] is None:
-                seen = lifecycle.caught_ended(row['fd'], f'member {row["pid"]} not checked')
+                what = f'member {row["pid"]} not checked'
+                try:
+                    seen = lifecycle.caught_ended(row['fd'], what)
+                except lifecycle.BOUNDARY as exc:
+                    faults.append(lifecycle.unhandled(exc, 'update', what))
+                    continue
                 if seen.fault is not None:
                     faults.append(seen.fault)
                 elif seen.outcome:
                     row['ended_mono'] = time.monotonic()
         return faults
 
-    def all_ended(self) -> bool:
+    def all_ended(self, note=None) -> bool:
+        """Whether every held process ended and the last scan had no fault. Each poll that failed is handed to `note`
+        (D1: the caller's ledger, R-600); it is never an end."""
         failed = self.update()
+        for fault in failed if note is not None else ():
+            note(fault)
         return not failed and self.unreadable is None and all(r['ended_mono'] is not None for r in self.rows.values())
 
     def signal(self, sig) -> list:
-        """`sig` through each held pidfd (E3): the faults of the members that were neither signalled nor ended."""
+        """`sig` through each held pidfd (E3): the faults of the members that were neither signalled nor ended. Each
+        member is inside its own boundary (E2, R-602): the others still get the signal."""
         faults = []
         for row in self.rows.values():
-            seen = lifecycle.caught_send(row['fd'], sig, f'member {row["pid"]} not signalled')
+            what = f'member {row["pid"]} not signalled'
+            try:
+                seen = lifecycle.caught_send(row['fd'], sig, what)
+            except lifecycle.BOUNDARY as exc:
+                faults.append(lifecycle.unhandled(exc, 'signal', what))
+                continue
             if seen.outcome == 'signalled':
                 row['signals'].append(signal.Signals(sig).name)
             faults += seen.faults
@@ -360,6 +377,10 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         for fault in t.scan():
             ledger.add(phase, fault)
 
+    def ended(phase: str) -> bool:
+        """Whether every held process ended; a poll that failed is a fault of `phase` (D1, R-600), never an end."""
+        return t.all_ended(lambda fault: ledger.add(phase, fault))
+
     def read(phase: str):
         return note(phase, lifecycle.caught_cgroup_state(t.cgroup, t.ident))
 
@@ -384,7 +405,7 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     guarded('SIGTERM', term)
     order.append(sigterm)
     end = Deadline.after(kill_grace)
-    while not end.reached() and not guarded('grace', lambda: t.all_ended() and not unsettled(read('grace'))):
+    while not end.reached() and not guarded('grace', lambda: ended('grace') and not unsettled(read('grace'))):
         guarded('grace', lambda: scan('grace'))
         end.sleep(0.02)
     decision = guarded('forced', lambda: read('forced'))
@@ -433,9 +454,9 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     last: dict = {}
 
     def settled() -> bool:
-        t.update()
+        ended('settle')
         last['state'] = shown('settle')
-        return t.all_ended() and not unsettled(read('settle')) and not_ours(last['state'], invocation)
+        return ended('settle') and not unsettled(read('settle')) and not_ours(last['state'], invocation)
     # DC-R23d item 6 (M4T03R23-704): judged by the wait primitive, so a state read settled only after SETTLE_S is no
     # settled state; what is still running is listed from the last read below. M4T03R23-800: every settle that is not
     # ok is a problem (a late success and an expired wait alike); the readback below adds diagnostics, never clears it.
@@ -458,7 +479,7 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
             else:
                 problems.append(f'{unit}: not settled within its {SETTLE_S} s bound: unproven')
     state = last.get('state', state)
-    if not guarded('readback', t.all_ended):
+    if not guarded('readback', lambda: ended('readback')):
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
     final = guarded('readback', lambda: read('readback'))
     outcome = final.outcome if final is not None else 'unreadable'

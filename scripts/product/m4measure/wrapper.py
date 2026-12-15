@@ -720,11 +720,9 @@ class Run:
                 break
             if m is not None and any(p.get('unchecked') for p in getattr(m, 'processes', ())):
                 # E3 (fix 5c): an unchecked process is checked again by the next pass's restore, as a restore that
-                # raised was: the passes go on from a fresh manifest until each process is held or gone.
-                try:
-                    m.close()
-                except OSError:  # Linux releases a descriptor whatever close returns; the next restore opens anew
-                    pass
+                # raised was: the passes go on from a fresh manifest until each process is held or gone. Every pidfd of
+                # this one is released; a close that failed is in this pass's record (R-650).
+                result['problems'].extend(f'{fault.what}: {fault.render()}' for fault in m.close())
                 m = None
             if failed is None:
                 failed = result
@@ -737,8 +735,10 @@ class Run:
                 self.say(f'cleanup still unproven after {passes} pass(es), {round(reported - trigger["mono"])} s: both '
                          f'locks stay held; {result["problems"][:3]} (records: {self.out})')
             time.sleep(0.5)
+        manifest, released = m.describe(), m.close()
         result.update(trigger=trigger, finished=now(), proof_s=round(time.monotonic() - trigger['mono'], 3),
-                      manifest=m.describe(), passes_failed=passes - 1)
+                      manifest=manifest, passes_failed=passes - 1)
+        if released:  # after the proof: recorded, nothing depends on it (R-650)
+            result['not_released'] = [f'{fault.what}: {fault.render()}' for fault in released]
         write_json(self.out / 'wrapper-cleanup.json', result)
-        m.close()
         return result

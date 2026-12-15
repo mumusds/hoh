@@ -128,13 +128,20 @@ def caught_manager(step: str, call) -> tuple[dict, Fault | None]:
     return result, None
 
 
+def stat_unparsed(pid: int, exc: Exception) -> OSError:
+    """The OSError, without an errno, at the step `process stat`, for a /proc/<pid>/stat that was read but does not
+    parse (`exc`: the IndexError or ValueError of start_time; LOW24-R-654). It names no process, so it proves neither
+    an end nor another start time: the process is unchecked (E3), as after a read that failed."""
+    return at_step(OSError(f'/proc/{pid}/stat does not parse: {type(exc).__name__}: {exc}'), 'process stat')
+
+
 def pidfd_for(pid: int, start: str) -> int | None:
     """A pidfd of `pid` if it is still the process started at `start` (opened first, identity checked after).
 
     Three-valued (DC-LOW24-CLEANUP-3 E3): None only when the process is gone (ESRCH at pidfd_open; ENOENT or ESRCH
-    at its /proc stat) or the pid names another process (another start time, or a stat without that field); the
-    pidfd it opened is released. Any other OSError is raised with its step, `pidfd open` or `process stat` (the pidfd
-    released first), so a process that could not be checked is never a gone one."""
+    at its /proc stat) or the pid names another process (another start time); the pidfd it opened is released. Any
+    other OSError is raised with its step, `pidfd open` or `process stat` (the pidfd released first), and so is a stat
+    that does not parse (`stat_unparsed`): a process that could not be checked is never a gone one."""
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
@@ -144,9 +151,10 @@ def pidfd_for(pid: int, start: str) -> int | None:
     what = f'pidfd of {pid} not released'
     try:
         now = start_time(pid)
-    except IndexError:
+    except (IndexError, ValueError) as exc:
+        unparsed = stat_unparsed(pid, exc)  # named before the release, as below
         release(fd, 'pidfd close', what)
-        return None
+        raise unparsed from exc
     except OSError as exc:
         if proc_gone(exc):
             release(fd, 'pidfd close', what)
@@ -1253,7 +1261,8 @@ class Manifest:
     def stop_service(self, s: dict, ledger: 'Ledger | None' = None) -> dict:
         """Cleanup step 0 for one registered service: `systemctl --user stop --no-block` while the manager's unit at its
         name is that service (`ours_to_stop`); the stop job ends a pending Restart= and runs beside the signals of the
-        later steps. A manager call that did not complete is the service's fault in `ledger` (E2)."""
+        later steps. A manager call that did not complete is the service's fault in `ledger` (E2), and so is a record
+        with neither an InvocationID nor a mark while a unit is loaded at its name (`identity_unrecorded`, E1)."""
         ledger = Ledger() if ledger is None else ledger
         state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
         ledger.add('stop', fault)
@@ -1264,7 +1273,9 @@ class Manifest:
         elif state.get('LoadState') != 'loaded':
             row['result'] = 'not_loaded'
         elif not ours_to_stop(s, state):
-            row['result'] = 'another_unit'
+            unrecorded = identity_unrecorded(s, state)
+            ledger.add('stop', unrecorded)
+            row['result'] = 'another_unit' if unrecorded is None else 'not stopped: not proven ours'
         else:
             row['stop'], fault = caught_manager('unit stop', lambda: self.systemctl(
                 ['stop', '--no-block', s['name']], self.real_env.get('XDG_RUNTIME_DIR', '')))
@@ -1600,10 +1611,21 @@ class Manifest:
             for r in self.roots:
                 if interrupted():
                     return aborted()
-                removed = self.remove_registered_root(r)
-                steps['roots'].append({'path': r['path'], 'result': removed})
-                if removed not in ('removed', 'absent'):
+                ledger = Ledger()
+
+                def remove(r=r) -> str:
+                    with recording():
+                        try:
+                            return self.remove_registered_root(r)
+                        except OSError as exc:
+                            close_failed(exc)  # names the close that failed; the boundary below enters it
+                            raise
+                removed = guarded(ledger, 'remove', remove, 'root not removed')
+                steps['roots'].append({'path': r['path'],
+                                       'result': removed or 'error: the step did not complete'})
+                if removed is not None and removed not in ('removed', 'absent'):
                     problems.append(f'root {r["path"]}: {removed}')
+                problems.extend(ledger.lines(f'root {r["path"]}'))
         else:
             steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
         return {'ok': not problems, 'problems': problems, 'steps': steps,
@@ -1812,11 +1834,15 @@ class Manifest:
 
     def remove_registered_root(self, row) -> str:
         """remove_root for one manifest row (DC-LOW18-ROOTS). A legacy manifest, a missing identity, a protected path
-        or a path outside the scratch allow-list keeps the directory and is not a successful removal."""
+        or a path outside the scratch allow-list keeps the directory and is not a successful removal. An OSError of
+        the resolves (`root resolve`) or of a root's or its parent's close is raised (cleanup bounds it, R-601)."""
         path = row['path'] if isinstance(row, dict) else str(row)
         if getattr(self, 'legacy_manifest', False):
             return 'not_proven: legacy manifest has no protected_paths'
-        refusal = self.root_refusal(path)
+        try:
+            refusal = self.root_refusal(path)
+        except OSError as exc:
+            raise at_step(exc, 'root resolve')
         if refusal:
             return f'refused: {refusal}'
         if not isinstance(row, dict) or row.get('dev') is None or row.get('ino') is None:
@@ -1828,11 +1854,20 @@ class Manifest:
         return state.get('exit') == 0 and state.get('LoadState') == 'not-found' and not state.get('ControlGroup') \
             and not state.get('InvocationID')
 
-    def close(self):
+    def close(self) -> list[Fault]:
+        """Release every registered pidfd, each close in its own boundary (LOW24-R-650): never raises. Linux releases a
+        descriptor whatever its close returns, so a failed one is not retried, its row holds nothing any more and the
+        later rows are still released. The faults (`pidfd close`) are returned in order, for the caller's record."""
+        faults = []
         for row in self.processes:
-            if row.get('fd') is not None:
-                os.close(row['fd'])
-                row['fd'] = None
+            fd, row['fd'] = row.get('fd'), None
+            if fd is None:
+                continue
+            try:
+                os.close(fd)
+            except OSError as exc:
+                faults.append(Fault(f'pidfd of {row["pid"]} not released', 'pidfd close', exc.errno, str(exc)))
+        return faults
 
 
 class _Refused(str):
@@ -1926,7 +1961,9 @@ def _one_mount(fd: int, dev: int) -> bool:
                 if not _one_mount(child, dev):
                     failed = True
             finally:
+                closing('root entry close')
                 os.close(child)
+                closed()
                 if changed:
                     try:
                         os.chmod(name, old, dir_fd=fd, follow_symlinks=False)
@@ -1954,11 +1991,19 @@ def _rm_fd(fd: int) -> None:
             try:
                 os.fchmod(child, 0o700)
             except OSError as exc:
-                raise _Unproven(f'could not restore write permission: {exc}') from exc
+                at_step(exc, 'root entry fchmod')
+                raise _Unproven(f'could not restore write permission: {_rendered(exc)}') from exc
             _rm_fd(child)
         finally:
+            closing('root entry close')
             os.close(child)
+            closed()
         os.rmdir(name, dir_fd=fd)
+
+
+def _rendered(exc: OSError) -> str:
+    """`step=<step>; errno=<NAME>: <message>` of an OSError, the parts that are known (Fault.render)."""
+    return observed(exc, None, '').fault.render()
 
 
 def remove_root(path: Path, identity=None) -> str:
@@ -1966,7 +2011,9 @@ def remove_root(path: Path, identity=None) -> str:
 
     The root is opened O_DIRECTORY|O_NOFOLLOW and fstat'd. Contents are removed through that descriptor, never by
     walking the path again. The directory itself is removed only after its parent's descriptor still names the same
-    inode. A missing identity, a mismatch, or another mount inside the tree keeps the root."""
+    inode. A missing identity, a mismatch, or another mount inside the tree keeps the root. A failed close of an
+    entry is an `error:` result; one of the root's or its parent's descriptor is raised. In a caught call each names
+    its step (`root entry close`, `root close`, `root parent close`; `closing`)."""
     if identity is None:
         return 'not_proven: root has no identity'
     try:
@@ -1997,9 +2044,12 @@ def remove_root(path: Path, identity=None) -> str:
     except _Unproven as exc:
         return f'not_proven: {exc}'
     except OSError as exc:
-        return f'error: {exc}'
+        close_failed(exc)
+        return f'error: {_rendered(exc)}'
     finally:
+        closing('root close')
         os.close(fd)
+        closed()
     parent = path.parent
     try:
         pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -2017,5 +2067,7 @@ def remove_root(path: Path, identity=None) -> str:
     except OSError as exc:
         return f'error: {exc}'
     finally:
+        closing('root parent close')
         os.close(pfd)
+        closed()
 
