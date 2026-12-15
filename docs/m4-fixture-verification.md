@@ -777,7 +777,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   与 sha256、上限、令牌计数、`write_out_ns`、`exit` 行的确切字节）。
 - 令牌（B3、C1）：驱动在测量前从 `<project>/.hoh/host.json`（被测 host 的客户端读的同一文件，只拿路径）把令牌读进内存；不足
   16 字节或含非可打印 ASCII 即 `token_invalid`，不测量；计划文件是输出，含令牌（原字节、JSON 字符串、或键入后的草稿行）即
-  `token_in_plan`，不测量。写第一个字节之前，以重放自己的代码（`tui_replay::dry`）在内存里重放遮蔽后的缓冲区，在每个输出缓冲区
+  `token_in_plan`，不测量；字节与字符串在解析计划之前查，因为解析的拒绝信息会写出它拒绝的值。
+  写第一个字节之前，以重放自己的代码（`tui_replay::dry`）在内存里重放遮蔽后的缓冲区，在每个输出缓冲区
   与每个解码器产出的值里找令牌；任一命中即 INVALID，只写 `token-verdict.json`（`producer: driver`；已有的代理判定收进 `proxy`；
   只有名字、计数、偏移、长度），不写捕获、调用记录与日志，退出非 0。RLIMIT_CORE 为 0，panic hook 只打印位置。
 
@@ -797,9 +798,9 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   frames、differences）、`capture`（end 记录）与 `journal`；两半都有效才退出 0。
 - 日志的比较与发布（C2、C5）与代理相同：`journal_framing`、`journal_seq`，重放段的行逐字节等于重放在同一 seq 写的行（否则
   `line_differs`、`unreplayed_line`、`missing_line`），段外的行只能是闭合的生命期种类 `tui_replay::MAIN_KINDS`（否则
-  `foreign_line`）：`begin`（tui.rs:1350）、`plan`（tui.rs:1356）、`proxy`（tui.rs:1480）、`tui_exit`（tui.rs:1506）、
-  `proxy_exit`（tui.rs:1517）、`exit`（tui.rs:1391），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1371）、`hangup`
-  （tui.rs:1372）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
+  `foreign_line`）：`begin`（tui.rs:1357）、`plan`（tui.rs:1363）、`proxy`（tui.rs:1487）、`tui_exit`（tui.rs:1513）、
+  `proxy_exit`（tui.rs:1524）、`exit`（tui.rs:1398），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1378）、`hangup`
+  （tui.rs:1379）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
   取自封存来源的字节。退出状态只算一次：封存的、日志里的与进程的退出码相同（0、1、信号 143）。
 - 蜕变检查（A1.3 b、B6）：主线程消费的前缀（0 到挂断时已解析的字节，未消费的尾部除外）按每次调整尺寸的位置切段，按记录的分块、
   每段整体、每块在种子给出的内部位置切开各解析一遍，比较有序的帧结束（偏移、尺寸、全部单元格与光标的摘要），从不比较日志行。
@@ -813,7 +814,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   只有封存的生命期行；通用扫掠（C5.5：两份真实日志的每一行、每个 JSON 字段各一次编辑，全部拒绝、不发布改过的值，自由字段的允许表
   为空）；原始日志的分帧、次序、外来、缺失的行；变异表（字节、长度、偏移、时钟、接收结果、revents、记录丢弃/重复/移动、捕获截断、
   计划编辑，各被具名检查拒绝，或输出等价并断言重放的全部输出逐字节相同）；令牌的五种输出形式与等待的文件里经 JSON 转义的令牌、短令牌、
-  计划含令牌、写出中被杀、溢出、降低的上限；最大场景的写出时间。example 的单元测试：`out` 与 `frame` 两次取戳之间的延迟（B1）、计划文件的往返、Screen 帧与
+  计划含令牌（也在格式不合的计划里）、core 转储关闭、写出中被杀、溢出、降低的上限；最大场景的写出时间。
+  example 的单元测试：`out` 与 `frame` 两次取戳之间的延迟（B1）、计划文件的往返、Screen 帧与
   谓词的手写已知答案（A1.3 a：`t10s2b_r6b_known_answer_frames`、`t10s2b_r6b_known_answer_predicates`）。
   `tests/bundle/test_m4measure_driver_checks.py`（不变量的每种违反、`read_driver` 的每种拒绝）、
   `tests/bundle/test_m4measure_driver_structure.py`（A1.6：从 `Section::new`、`Section::run`、`reader` 到达的函数里没有 Env 之外的
@@ -826,5 +828,6 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   end 记录生成为止（取出缓冲区、遮蔽、逐缓冲区的证明）；干重放与文件写出在 `proxy_exit` 到 `exit` 行之间，约 2.7 s，其中没有任何被测量。
 - 限度：粗粒度调用（启动 TUI、/proc 读回、等文件）只重放其记录的结果，不重新核对内核；PTY 输入的字节不捕获，重放只核对其偏移与
   长度；封存之后改写捕获并同时改写摘要、而帧的文字与光标不变（例如只改颜色）在阶段 C 的 A1.7 摘要绑定之前查不出，它也不改变任何
-  输出；对分块不变又与每个已知答案一致的解析器错误查不出；令牌经本表之外的编码（例如 base64）出现不在范围内；结构测试是词法
-  绊线，不是证明。被 SIGKILL 的驱动不留证据。
+  输出；对分块不变又与每个已知答案一致的解析器错误查不出；令牌经本表之外的编码（例如 base64）出现不在范围内；测量前与测量中
+  写的 `ready.json`、`tui.json`、`hold-*.json` 只有进程、PTY 与计划步骤的事实，不经令牌证明；结构测试是词法绊线，不是证明。
+  被 SIGKILL 的驱动不留证据。
