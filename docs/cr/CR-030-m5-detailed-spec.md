@@ -2472,7 +2472,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 ### r2：M5 之外的契约改动
 
-以下与上面的 M5 片段在同一次应用中落地。REQ-029 是追加片段：`append` 中各数组的元素依次追加到现有对象的同名数组末尾，已有内容逐字不变；场景并入 acceptance-scenarios.json；四个任务对象整体替换同 id 的任务。M3-T08 只补出它已经交付的六条 AC 的显式清单（REQ-029 有了第二个 owner 任务，归属规则要求写明），不改变它的完成状态。M6-T02/T03 现在都写出显式清单；CR-031 应用时会重排 M6 任务（它的草案把 REQ-065 交给 M6-T06，REQ-058/061 与 REQ-059/060 分给两个任务），M6-T01 须在那时保持 AC-056-06 与 REQ-065 同任务、AC-057-05 归一个能用 web-e2e 与 M5-T08 设施的 M6 任务，并守住每任务 ≤2 项需求、≤8 条 AC。
+以下与上面的 M5 片段在同一次应用中落地。REQ-029 是追加片段：`append` 中各数组的元素依次追加到现有对象的同名数组末尾，已有内容逐字不变；场景并入 acceptance-scenarios.json；四个任务对象整体替换同 id 的任务。M3-T08 只补出它已经交付的六条 AC 的显式清单（REQ-029 有了第二个 owner 任务，归属规则要求写明），不改变它的完成状态。M6-T02/T03 现在都写出显式清单；CR-031 应用时会重排 M6 任务（它的草案把 REQ-065 交给 M6-T06，REQ-058/061 与 REQ-059/060 分给两个任务），M6-T01 须在那时保持 AC-056-06 与 REQ-065 同任务、AC-057-05 归一个能用 web-e2e 与 M5-T08 设施的 M6 任务，并守住每任务 ≤2 项需求、≤8 条 AC。 AC-029-04 使没有写明档的交互起草多出一个问题：M5-T11 须让既有的起草测试在配置中写明档或作答，不改动它们的断言。
 
 ```json
 {
@@ -2754,6 +2754,28 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 上述Q1–Q7继续生效；本轮新增绑定输入是CTO的DC-1（来源与摘要见审查记录），不是作者自行选择第3轮建议中的跨V并集方案。本稿不将设计修正或作者处置记作CR批准。本轮没有新增必须改变 CONTRACT 架构或缩减范围才能裁决的问题。**条件性的 CTO 重规划点**：T02/T07新增 integration 与 T08 的 deployment 先测全阶段成本（包含既有M4义务），保持冻结超时和既有余量；推荐默认是优化/复用或经独立审查增加 required 检查以分担工作并保持原AC全部满足，不延长原timeout、不去掉子例、不给未测项PASS。无法在这些边界内兑现时提交测量与阻塞问题，由CTO裁决；如需更改CONTRACT或降低门槛则必须升级所有者，本稿不批准这种变更。插件锁/新schema若与已采纳默认不兼容，同样先以证据说明差异再细化，不静默套用。
 
+### r2 的裁定（Q-A..Q-G，CTO 2026-12-15）
+
+| ID | 裁定 | 本稿落实 |
+|---|---|---|
+| Q-A | M6/M7 的教训由 CR-031/CR-032 吸收；只有改变 M5 任务自身行为的进入本 CR；已完成 M2–M4 需求的教训在 M5-T01 落地时另提教训 CR，由所有者批准；没有一条被丢弃 | docs/24 逐项吸收的 r2 两张表；M5-T01 |
+| Q-B | HoH 自身 Web 在全新 VM 上的真实浏览器流程为 AC-057-05，归 M6 的 Web 任务；Q1 的目标项目部分留在 M5；M7-T04 覆盖两部分 | REQ-057；M6-T02、M6-T04；M5-T04 写 NOT_RUN 与 owner |
+| Q-C | 合并发布为 REQ-056 的第六条 AC，与 REQ-065 同任务 | AC-056-06；M6-T03；超过五条的理由写在 REQ-056 决定 |
+| Q-D | 选档准则由本 CR 给默认值，所有者可在批准时改定阈值 | REQ-029 追加片段；M5-T11 |
+| Q-E | 保留 M5-T02/M5-T07 的拆分，M5-T01 逐项写明 CR-018/020 的载体 | M5-T01.done_when；“M5-T02”的对应 |
+| Q-F | 沿用 `deployment` 检查；`deployment-vm` 只是重规划选项 | 不改，见上文“条件性的 CTO 重规划点” |
+| Q-G | AC-050-02 留在 plugin-live | 不改 |
+
+### 所有者确认项（docs/08 第 2 点）
+
+下列各项已按较严的读法写入，不阻塞 r2 的审查；所有者在 M5-T01 批准时确认或改定；未改定前以本稿为准。
+
+| 项 | 本稿的读法 | 可选的其它读法 |
+|---|---|---|
+| REQ-057“目标为CLI/Web或服务” | 同时指 HoH 自身的部署（AC-057-05，M6）和 HoH 验证的目标项目（AC-057-01..04，M5） | 只指其中之一，会少一组验收 |
+| REQ-057 的系统矩阵 | Ubuntu 24.04 与 26.04 各在全新 VM 上实跑，不以一个代替另一个 | 只跑一个版本，不符合 CONTRACT 的首发支持范围 |
+| REQ-029 的选档准则 | 改动面、跨模块、公开接口或数据模型三项；取较高档；不能判定时为 full | 所有者给出别的阈值，例如按改动文件数 |
+
 ## 审查记录
 
 第1轮：Claude Reviewer（解析模型 `claude-opus-5-5`），原生 session **`c648c29b-040f-47a5-895e-543094af09fd`**，attempt **`349314cc-8dfa-4912-bb5b-128f663e6387`**；来自原生 attempt 记录的 session_ids，不用桥 attempt_id冒充session。受审输入为draft1（commit `6c0fc5b67aeec72579f1cc2a5cf1070e9e17ee47`，源基线 `8d9ae599d30982fd431b950dec229786cdc15379`）；报告结论 **FAIL**（0 critical、2 high、8 medium、8 low）。启动记录 `/home/ai/dev/hoh/.hoh-dev/evidence/m5spec-review-claude-r1.out` 指向 `/home/ai/dev/hoh/.hoh-dev/attempts/349314cc-8dfa-4912-bb5b-128f663e6387/attempt.json` 及 `stdout.jsonl` 的最终 `hoh-report`；原记录、已核对stdout_sha256的原生会话、提取报告与CTO决定留存在主仓库 `/home/ai/dev/hoh/.hoh-dev/evidence/m5-spec-d2/`。NATIVE_TURN_COMPLETED仅代表报告交付，不能当设计PASS。
@@ -2810,26 +2832,64 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 **第4轮为上限。** 下一步由主会话在全新独立会话只审 `f0c2ff12` 到本稿提交的修复diff、调用链与回归，风险范围为发布成员选择/记录/读取/投影/全局否决；本委派不启动live会话。无critical/high即按docs/19收敛，第4轮medium由开发者先红后绿修复、主会话核对，不再开一轮；范围外medium/low进入待办。若第4轮仍有critical/high，先根因设计修正，再一个全新会话做最后第5轮，只核这些项；仍有即报告所有者阻塞。设计修正不重置轮数。CR状态仍为DRAFT。
 
+### r2 增量审查
+
+r2 需要一次独立审查（非 Claude，因为作者是 Claude）。范围是 `eccf685e` 到 r2 末次提交的本文件 diff，加上它引用的契约与任务归属；重点是四条新 AC 的可判定性与 owner、M5 之外的五处契约改动、补-1 与补-2 是否应在本 CR 承接，以及与刷新清单或裁定文字不同的地方。通过条件沿用 docs/19：没有 critical/high，medium 都已处置。审查结论写入 `reports/reviews/`，不写进本文件。
+
+r2 新增待办（M5-T08 的 low 清理包）：本文件“来源”与“复现脚本”处有五个指向 `/home/ai/dev/…` 的 Markdown 链接，`validate_bundle.py` 在没有这些文件的机器（含 CI）上会报断链；M5-T01 落地前须改为行内代码，见应用清单。
+
 ## 批准后应用清单与不变内容
 
 | 文件/范围 | 拟改动与实施责任 |
 |---|---|
-| contracts/requirements.json | 只替换上述九对象，39条AC；旧九AC保留原范围/标识 |
-| contracts/acceptance-scenarios.json | 只替换对应39个场景，check_id均在原计划 |
-| contracts/development-tasks.json | 只替换M5四项为十项（1 spec、8 implement、1 verify）；CR-018/020承接文字完整进入T02/T07；M6/M7保持原依赖 |
+| contracts/requirements.json | 替换上述九对象（r2：42条AC），并按追加片段给REQ-029加一条；旧九AC与REQ-029原三条保留原范围/标识 |
+| contracts/acceptance-scenarios.json | 替换九项需求的对应场景并加入新场景，共42个（r2），另加TEST-029-04；check_id均在原计划 |
+| contracts/development-tasks.json | 替换M5四项为十一项（1 spec、9 implement、1 verify；r2）；CR-018/020承接文字完整进入T02/T07；r2另替换M3-T08、M6-T02、M6-T03、M6-T04四个对象，它们与其它M6/M7任务的依赖都不变 |
 | docs/02-functional-spec.md、docs/18-traceability.md | gen_spec_views生成，不手写另一套权威 |
 | contracts/baseline-lock.json | 只有正式批准/应用或隔离机械实验才relock；真实工作树本次不变 |
-| docs/24-dev-lessons-to-product.md | 正式应用时为吸收条目追加CR-030与AC引用，不删除原经验；本稿不编辑它 |
+| docs/24-dev-lessons-to-product.md | 正式应用时为吸收条目追加CR-030与AC引用，不删除原经验；本稿不编辑它。r2：36条新条目按吸收表写明载体（AC、CR-031/CR-032或教训CR的编号） |
 | docs/adr/ADR-027.md | 正式应用同步决定10/11的scope/members(scope)、发布QA/Review上下文与同清单/hash投影；关联决定6/8的环境变量/执行字段/目录，决定5全局INVALID不改；代码由M5-T07交付 |
 | contracts/execution.schema.json与Rust Record | M5-T07随生产支持增加可选evidence_scope（incremental或release:<V>，缺省incremental），旧记录不重写；受锁补丁审查/relock，完整Rust契约回归；不在本次文档副本应用器内提前落schema |
 | scripts/product/traceability.py、scripts/product/independent.py与产品member-scan | M5-T07实现members(scope)，增量与发布读取互斥；发布上下文引用本V，traceability排在其他required发布记录之后，投影/verdict绑定同成员清单/hash；M7-T02仍负责v1 argv及交付真实性，不推迟T07实现 |
 | crates/hoh-app/src/verify/check.rs、verify/freeze.rs与hoh-core持久收取/投影 | M5-T07从持久生产者选HOH_EVIDENCE_SCOPE并写execution；release目录层级接入创建/全scope查重与不重叠/pending/reconcile/引用保护/守卫；record_evidence与reports按义务分路，增量行不变、全局INVALID同事务、V历史不可迁移；必要新迁移另审 |
 | 实现任务后续ADR/docs/06/07/14/15/用户指南 | 按已采纳Q决定同步已实现行为与执行过的命令；契约/SQL需要变化时先提交细化补丁与新编号迁移，不暗改旧migration |
 | config/plugins.json与tests/check-plan.json | 本次应用片段均不改。M5-T03可执行driver交付时才替换plugin-live占位argv，保持mode/live、timeout/artifacts；版本锁变动须精确来源、完整性与兼容证据 |
+| 教训 CR（r2，新文件） | M5-T01 落地时按编号登记表取号提出；逐条给出已完成需求的 AC、场景与 owner 任务，所有者批准后另行 relock；未批准前吸收表的这些行仍为未落地 |
+| CR-031、CR-032 的刷新（r2） | M6-T01：AC-056-06 随 REQ-065，AC-057-05 归可用 web-e2e 的任务，VM 设施复用 M5-T08，吸收表中的 CR-031 行；M7-T01：吸收表中的 CR-032 行，M7-T04 在同一候选上覆盖 REQ-057 的两部分 |
+| tools/release_gate.py、scripts/product/traceability.py 的包装器记录（r2，补-1） | M5-T07 按 ADR-042 移交事项实现：只对 HoH 自身的正式 integration 读取 wrapper.json，按 exec_id 与 sha256 绑定，失败、缺失、身份不符为 FAIL；release_gate.py 受锁，随 T07 审查并 relock；阈值与 policy 不变。记录的定位方式写入 ADR-042 的修订 |
+| 静态守卫与登记表（r2） | 新的事件 kind 进入 `crate::kinds` 登记；触及持久层文件、嵌入 Markdown 或 feature 时更新 `scripts/product/persistence-whitelist.json` 并说明理由（CR-045、CR-057、CR-058、CR-059）；守卫只按其规则扩展，不为通过而放宽 |
+| 发布记录的来源（r2） | 测试块与发布成员只来自 check 类执行（CR-060）；`evidence.recorded` 的 kind、candidate_id 与 `candidate.frozen` 的 artifacts 继续作引用保护的根 |
+| 正式测量（r2） | T02/T07 等给 integration 加场景后，用 `python3 scripts/product/m4measure exclusive --out … -- python3 tools/run_check.py …` 实测；结果与 CR-042 的 3000 s 工作预算、600 s 余量对照 |
+| 审查者数量（r2） | 改动 ADR-044 §0 所列文件（`persistence/read_handle.rs`、`query_sql*`、`Reader::run_projection`、`get_run_port.rs` 等）的切片用两名互补审查者，编号段不相交（docs/19） |
+| docs/adr/ADR-045.md（r2） | M5-T03 加入 HoH 锁定插件目录这一根及其摘要来源 |
+| .hoh-dev/environment.json（r2） | M5-T08 增加 VM 镜像名/版本/sha256、虚拟化、浏览器与驱动条目；该文件不受锁，随候选冻结 |
+| 文档同步（r2，plan.md §5） | README 的基线与任务数、docs/04 的 crate 列表、docs/12 的 `hoh web` 说明在 main 上已同步，应用后按新计数再更新；docs/03 的验收归属段由“计划”改为实际 owner；docs/06 的选档段与 `config/hoh.example.toml` 的注释由 M5-T11 在行为交付时改 |
+| 本文件的绝对路径链接（r2） | 落地提交前把五处 `/home/ai/dev/…` 的 Markdown 链接改为行内代码，目标与文字不变 |
 
-不新增需求、不改CONTRACT、不改release_class/release_targets、policy、gate工具或任何required阈值。正式应用若涉及schema、SQL或枚举，要把源码映射列入影响闭包并运行完整`cargo test --workspace --locked`；本次不改这些文件，不把未运行的Rust/产品/live测试标PASS。
+不新增需求、不改CONTRACT、不改release_class/release_targets、policy或任何required阈值；gate工具只按ADR-042的移交收紧（r2，补-1），不放宽。正式应用若涉及schema、SQL或枚举，要把源码映射列入影响闭包并运行完整`cargo test --workspace --locked`；本次不改这些文件，不把未运行的Rust/产品/live测试标PASS。
 
 ## 验证方式
+
+### r2 的验证（2026-12-15）
+
+r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、scope 实现、真实 Agent 与插件、全新 VM、浏览器和 Rust 回归均为 **NOT_RUN**；CR 为 DRAFT r2，独立增量审查与 CTO 批准都还没有进行。工作树里只改了本文件。
+
+应用与核对在本任务登记的临时目录中进行：从 `eccf685e` 克隆一份副本，放入本文件，只在副本里应用 14 个 JSON 片段（九个需求对象、42 个场景、11 个 M5 任务、REQ-029 追加片段、TEST-029-04、四个其它任务），再生成视图并 relock。副本中的 APPROVED 是机械实验占位，不是批准；副本与它的锁不带回。脚本与原始输出留在工作树的 `.hoh-dev/self-tests/m5t01/cr030r2/`（不提交）。
+
+| 命令 | 退出码 | 结果 |
+|---|---:|---|
+| 副本：`apply_r2.py`、`tools/gen_spec_views.py`、`tools/baseline.py relock --cr docs/cr/CR-030-m5-detailed-spec.md` | 0 | 副本 revision 44，31 个受锁文件 |
+| 副本：`tools/validate_bundle.py` | 0 | BUNDLE_ONLY PASS：70 项需求、60 项 detailed、280 条 AC、80 个任务，product_accepted=false |
+| 副本：`probe_r2.py` | 0 | 43 行闭包表与任务、场景的 owner/check 一致，能力提供者都是祖先或本任务；197 个具名子例与通过标准逐一对应；其余需求、场景、任务与 policy、check-plan、protocol、execution.schema、openapi 未变 |
+| 副本：`python3 -m unittest`，模块 test_bundle、test_traceability、test_trace_export、test_gate、test_independent | 0 | 分别为 56、77、9、110、15 项，OK（共跳过 2 项，跳过不计 PASS） |
+| 副本：`bash scripts/check.sh --bundle`（应用后的整套自检） | 0 | 1886 项，OK（跳过 3 项）；bundle-applied.log |
+| 临时目录：`scope_patch.py`（jsonschema） | 0 | `evidence_scope` 补丁 12 个正反例符合预期；未打补丁的 schema 拒绝该字段 |
+
+每次提交前的整套 bundle 自检结果与日志路径写在交付报告里，不写进本文件，以免提交后再改动。正式应用时须在当时的 main 上重新核对并完整运行 bundle 与 `cargo test --workspace --locked`。
+
+### r1 第 4 稿的验证（历史）
+
+以下是 r1 的记录，其中的工作树、revision 与计数（39 条 AC、244 AC、71 tasks）只对当时的输入成立，不代表 r2。
 
 本次为**文档机械自测，非验收**。拟议39条产品AC、scope实现、live Agent、插件、双OS/浏览器、soak与Rust产品回归均 **NOT_RUN**。第3轮设计FAIL是修订输入；第4轮尚未启动，CR保持DRAFT。真实工作树仅改本CR，不更改产品源码、锁定契约、检查计划、任务板或全局PROGRESS；不push。
 
