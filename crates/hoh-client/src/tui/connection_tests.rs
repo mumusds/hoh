@@ -1020,3 +1020,665 @@ fn t10tx_bootstrap_rediscovers_an_unanswered_host_at_the_same_h() -> R {
     }
     Ok(())
 }
+
+/// How the host of an [`Again`] stub answers: the first host's life around its stop (ADR-016 decision 12), and the
+/// host started again on the same socket path with a token of its own (FLAKE-69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    /// The first host serves run R (as `Serve`): its stream opens with `: upto 5` and is held.
+    First,
+    /// The first host is stopping: every request, the health check too, is answered 503 GONE.
+    Stopping,
+    /// The first host stops while a window is read: the event pages are answered, its inputs page 503 GONE (the
+    /// last answer it gives), and every request after that is closed without an answer.
+    StopsMidst,
+    /// A connection is taken and its request read, then closed without an answer.
+    NoAnswer,
+    /// The host started again: its token serves run R (its stream opens with `: upto 5`, then `run.resumed`); the
+    /// first host's token is answered 403.
+    Second,
+}
+
+/// A host of the test's own on one socket path whose life the test changes while a reader is attached. It knows
+/// both tokens (the first host's and the next one's) and is the host its [`Again::life`] names. Every request is
+/// written down as `METHOD path first|second|none` by the token it carried, and `no-answer` when it was closed
+/// without one; the streams it serves stay open until [`Again::end_streams`] or the stub is dropped.
+struct Again {
+    socket: PathBuf,
+    token: String,
+    next: String,
+    life: Arc<Mutex<Life>>,
+    seen: Arc<Mutex<Vec<String>>>,
+    held: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    /// The project whose `host.json` the next host takes over as soon as the first answered 503.
+    takes_over: Arc<Mutex<Option<PathBuf>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Again {
+    fn start(socket: PathBuf, token: &str, next: &str, life: Life) -> R<Again> {
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let life = Arc::new(Mutex::new(life));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let takes_over = Arc::new(Mutex::new(None::<PathBuf>));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (life_in, stopped_in, seen_in, held_in, takes_over_in, stop_in) = (
+            life.clone(),
+            stopped.clone(),
+            seen.clone(),
+            held.clone(),
+            takes_over.clone(),
+            stop.clone(),
+        );
+        let (own, next_in, socket_in) = (token.to_owned(), next.to_owned(), socket.clone());
+        let thread = std::thread::spawn(move || {
+            while !stop_in.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Some((line, token)) = read_request(&mut stream) else {
+                            continue;
+                        };
+                        let whose = match token.as_str() {
+                            t if t == own => "first",
+                            t if t == next_in => "second",
+                            _ => "none",
+                        };
+                        let life = *life_in
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let gone = life == Life::StopsMidst && stopped_in.load(Ordering::SeqCst);
+                        if life == Life::NoAnswer || gone {
+                            seen_in
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(format!("{line} {whose} no-answer"));
+                            continue;
+                        }
+                        seen_in
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(format!("{line} {whose}"));
+                        let (bytes, stream_open, stopping) =
+                            answer_again(&line, life, whose == "first", whose == "second");
+                        let _ = stream.write_all(&bytes);
+                        if stream_open {
+                            held_in
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(stream);
+                        }
+                        if stopping {
+                            stopped_in.store(true, Ordering::SeqCst);
+                            // The host started again takes the socket path at once: `host.json` names it from now on.
+                            if let Some(project) = takes_over_in
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                            {
+                                *life_in
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Life::Second;
+                                let _ = std::fs::write(
+                                    project.join(".hoh/host.json"),
+                                    json!({"pid": std::process::id(), "socket": socket_in, "token": next_in})
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Again {
+            socket,
+            token: token.to_owned(),
+            next: next.to_owned(),
+            life,
+            seen,
+            held,
+            takes_over,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// The host the stub is now: the next one once its life is `Second`.
+    fn host(&self) -> HostInfo {
+        HostInfo {
+            pid: std::process::id(),
+            socket: self.socket.clone(),
+            token: if self.life() == Life::Second {
+                self.next.clone()
+            } else {
+                self.token.clone()
+            },
+        }
+    }
+
+    /// `project/.hoh/host.json` names the host the stub is now.
+    fn announce(&self, project: &Path) -> R {
+        let host = self.host();
+        std::fs::write(
+            project.join(".hoh/host.json"),
+            json!({"pid": host.pid, "socket": host.socket, "token": host.token}).to_string(),
+        )?;
+        Ok(())
+    }
+
+    fn life(&self) -> Life {
+        *self
+            .life
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_life(&self, life: Life) {
+        *self
+            .life
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = life;
+    }
+
+    /// From the first 503 on, the next host serves the same socket path: `host.json` of `project` names it.
+    fn takes_over_after_503(&self, project: &Path) {
+        *self
+            .takes_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(project.to_path_buf());
+    }
+
+    /// Ends every stream the stub serves (the host's stop ends them).
+    fn end_streams(&self) {
+        std::mem::take(
+            &mut *self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The host is gone for good: its socket path is free for the next host.
+    fn finish(&mut self) -> R {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        std::fs::remove_file(&self.socket)?;
+        Ok(())
+    }
+}
+
+impl Drop for Again {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// What the host answers a request: the bytes, whether the stream stays open, and whether this was the 503 of the
+/// first host stopping.
+fn answer_again(line: &str, life: Life, first: bool, second: bool) -> (Vec<u8>, bool, bool) {
+    let json_reply = |status: &str, body: Value| {
+        let body = body.to_string();
+        (
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+            false,
+            false,
+        )
+    };
+    let refused = || {
+        json_reply(
+            "403 Forbidden",
+            json!({"code": "FORBIDDEN", "message": "missing or wrong X-HoH-Token", "retryable": false, "current_revision": null}),
+        )
+    };
+    // The stopping host's answer (ADR-016 decision 12).
+    let gone = || {
+        json_reply(
+            "503 Service Unavailable",
+            json!({"code": "GONE", "message": "the host is stopping; retry with the next host", "retryable": true, "current_revision": null}),
+        )
+    };
+    let stream = |frames: &[&str]| {
+        let mut head = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        for frame in frames {
+            head.push_str(&format!("{:x}\r\n{frame}\r\n", frame.len()));
+        }
+        (head.into_bytes(), true, false)
+    };
+    let inputs = line.starts_with("GET /v1/runs/R/inputs?");
+    match life {
+        Life::Stopping => (gone().0, false, true),
+        Life::StopsMidst if inputs => (gone().0, false, true),
+        Life::Second if !second => refused(),
+        Life::First | Life::StopsMidst if !first => refused(),
+        _ if inputs => json_reply(
+            "200 OK",
+            json!({"items": [], "next_cursor": null, "watermark": 5}),
+        ),
+        _ if line.starts_with("GET /v1/events") && life == Life::Second => stream(&[
+            ": upto 5\n\n",
+            "id: 6\ndata: {\"seq\":6,\"project_id\":\"p\",\"run_id\":\"R\",\"kind\":\"run.resumed\",\"payload\":{}}\n\n",
+        ]),
+        _ if line.starts_with("GET /v1/events") => stream(&[": upto 5\n\n"]),
+        _ => {
+            let (bytes, stream_open) = answer(line, Mode::Serve);
+            (bytes, stream_open, false)
+        }
+    }
+}
+
+/// The lock on the project directory a client that starts a host holds (`ensure`): the test's, so that a client's
+/// own start waits its 10 s and finds no host.
+fn start_lock(project: &Path) -> R<std::fs::File> {
+    let directory = std::fs::File::open(project)?;
+    rustix::fs::flock(
+        &directory,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    Ok(directory)
+}
+
+/// The run R as the host names it, with a page of input states the window reads after its events.
+fn run_with_inputs() -> Value {
+    let mut run = run_r();
+    run["projection"]["ui"] =
+        json!({"input_states": [{"run_id": "R", "watermark": 5, "limit": 100}]});
+    run
+}
+
+/// The link's next event, its bytes given back to the reader; `None` once the reader ended or after `wait`.
+fn next(link: &Link, wait: Duration) -> Option<Got> {
+    let got = link.events.recv_timeout(wait).ok()?;
+    link.budget.release(&got);
+    Some(got)
+}
+
+fn kind(got: &Got) -> &'static str {
+    match got {
+        Got::Window(_) => "window",
+        Got::Unavailable(_) => "unavailable",
+        Got::Expired(_) => "expired",
+        Got::Event(_) => "event",
+        Got::Unreadable(_) => "unreadable",
+        Got::Up => "up",
+        Got::Caught(_) => "caught",
+        Got::Down => "down",
+        Got::Conflict(_) => "conflict",
+    }
+}
+
+/// The link's next events, as [`kind`] names them in turn; why not, when the reader ended first or said else.
+fn expect(link: &Link, wait: Duration, kinds: &[&str]) -> Result<Vec<Got>, String> {
+    let mut got = Vec::new();
+    for wanted in kinds {
+        let Some(event) = next(link, wait) else {
+            return Err(format!(
+                "the reader ended before {wanted} ({} arrived)",
+                got.iter().map(kind).collect::<Vec<_>>().join(" ")
+            ));
+        };
+        if kind(&event) != *wanted {
+            return Err(format!(
+                "{} instead of {wanted} (after {})",
+                kind(&event),
+                got.iter().map(kind).collect::<Vec<_>>().join(" ")
+            ));
+        }
+        got.push(event);
+    }
+    Ok(got)
+}
+
+fn unavailable(got: &[Got]) -> String {
+    got.iter()
+        .find_map(|g| match g {
+            Got::Unavailable(why) => Some(why.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// FLAKE-69 (REQ-005 behaviour 3, ADR-016 decision 12): the host stopping answers the stream 503 GONE, and the next
+/// host takes its socket path with a token of its own. The stream opens again against the host found again, never
+/// against the one that did not answer: asked with the first host's token, the next host answers 403, which marked
+/// the connection stale and ended the reader. The run's next event arrives from the new host.
+#[test]
+fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::First,
+    )?;
+    again.announce(&project)?;
+    again.takes_over_after_503(&project);
+    let conn = Conn::new(&project, again.host());
+    let link = conn.resume("R", false, 5);
+    expect(&link, Duration::from_secs(5), &["up", "caught"])?;
+    // The host stops: its streams end, it answers 503 GONE, and the next host takes its socket path at once.
+    again.set_life(Life::Stopping);
+    again.end_streams();
+    let got = expect(&link, Duration::from_secs(5), &["down", "unavailable"])?;
+    assert_eq!(
+        unavailable(&got),
+        "SSE 503 GONE the host is stopping; retry with the next host"
+    );
+    // The stream opens again against the host found again: the run's next event comes from it.
+    let got = expect(&link, Duration::from_secs(5), &["up", "caught", "event"])
+        .map_err(|why| format!("{why}: the 503 was followed by the first host's token on the next host's socket (403, stale)"))?;
+    let Got::Event(event) = &got[2] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = again.seen();
+    // The last request that carried the first host's token is the reopen the stopping host answered 503.
+    let stopped = seen
+        .iter()
+        .rposition(|line| line.ends_with(" first"))
+        .ok_or_else(|| format!("the reopen was not asked of the stopping host: {seen:?}"))?;
+    assert!(
+        seen[stopped].starts_with("GET /v1/events?run_id=R&after=5"),
+        "the first host's last request was its 503: {seen:?}"
+    );
+    assert_eq!(
+        seen[stopped + 1..],
+        vec![
+            "GET /healthz second".to_owned(),
+            "GET /v1/events?run_id=R&after=5 second".to_owned()
+        ],
+        "after the 503 the host is found again, and only the host found again is asked"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    Ok(())
+}
+
+/// FLAKE-69, the ordering CI met (`run.resumed` not drawn within 20 s; the screen kept 暂不可用：GONE the host is
+/// stopping): the reader reads its window while the host stops. The window's inputs page is answered 503 GONE (said
+/// once), the host is gone after that, no `host.json` is left and the project lock is another client's (a host is
+/// starting under it): the client's `ensure` waits its 10 s and finds no host. Before the fix the reader ended after
+/// that one failed rediscovery. It looks for the host again and reads its window once the host started again is
+/// found; the run's next event arrives from it.
+#[test]
+fn flake69_a_window_read_whose_host_was_not_found_again_is_read_once_more() -> R {
+    let (dir, project) = project()?;
+    let mut first = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::StopsMidst,
+    )?;
+    // The host's files go with it, and the project is another client's for the whole rediscovery.
+    let project_lock = start_lock(&project)?;
+    let conn = Conn::new(&project, first.host());
+    let link = conn.bootstrap(&run_with_inputs(), false);
+    let got = expect(&link, Duration::from_secs(5), &["unavailable"])?;
+    assert_eq!(
+        unavailable(&got),
+        "GONE the host is stopping; retry with the next host",
+        "the stopping host's answer to the window, as CI showed it"
+    );
+    until("the next page of the window got no answer", || {
+        first.seen().iter().any(|line| line.ends_with(" no-answer"))
+    })?;
+    // The host started again takes the socket path while the reader's rediscovery still waits for the project.
+    first.finish()?;
+    let second = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Second,
+    )?;
+    second.announce(&project)?;
+    let got = expect(&link, Duration::from_secs(15), &["window", "up", "caught", "event"])
+        .map_err(|why| {
+            format!("{why}: one failed rediscovery ended the reader (its ensure waited 10 s for the project)")
+        })?;
+    let Got::Window(window) = &got[0] else {
+        return Err("not a window".into());
+    };
+    assert_eq!(
+        window.snapshot["watermark"], 5,
+        "the window is read again from the host started again"
+    );
+    let Got::Event(event) = &got[3] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = second.seen();
+    assert!(
+        seen.iter().all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|line| line.starts_with("GET /v1/runs/R ")),
+        "the window is read again from a fresh snapshot: {seen:?}"
+    );
+    assert!(conn.refused().is_none());
+    assert_eq!(
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.ends_with(" no-answer"))
+            .count(),
+        1,
+        "one rediscovery, then the host found again: {:?}",
+        first.seen()
+    );
+    drop(project_lock);
+    Ok(())
+}
+
+/// FLAKE-69, the window's own read: the reader starts from no snapshot (its H is 0) and the host closes its getRun
+/// without an answer; the project is another client's and cannot be opened, so the host is not found again at once
+/// (two of the reader's 500 ms turns). Before the fix that one unanswered page ended the reader. The host started
+/// again is found, the window is read from its fresh snapshot and the run's next event arrives from it.
+#[test]
+fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_again() -> R {
+    let (dir, project) = project()?;
+    let mut first = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::First,
+    )?;
+    first.announce(&project)?;
+    let conn = Conn::new(&project, first.host());
+    // The host closes without an answer, and the project is another client's and cannot even be opened.
+    let project_lock = start_lock(&project)?;
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    std::fs::set_permissions(&project, closed)?;
+    first.set_life(Life::NoAnswer);
+    // H is 0: the window is read from a snapshot, asked for first.
+    let link = conn.resume("R", false, 0);
+    until("the getRun got no answer", || {
+        first.seen().iter().any(|line| line.ends_with(" no-answer"))
+    })?;
+    // The host started again serves the same socket path but is not found yet: the rediscovery finds nothing, once
+    // more than once (two of the reader's 500 ms turns).
+    first.finish()?;
+    let second = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Second,
+    )?;
+    std::thread::sleep(Duration::from_millis(1500));
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    // Only now is the host started again found.
+    second.announce(&project)?;
+    let got = expect(
+        &link,
+        Duration::from_secs(15),
+        &["unavailable", "window", "up", "caught", "event"],
+    )
+    .map_err(|why| format!("{why}: the unanswered snapshot ended the reader"))?;
+    assert_eq!(unavailable(&got), "getRun unavailable");
+    let Got::Window(window) = &got[1] else {
+        return Err("not a window".into());
+    };
+    assert_eq!(
+        window.snapshot["watermark"], 5,
+        "the window is read again from the host started again"
+    );
+    let Got::Event(event) = &got[4] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = second.seen();
+    assert!(
+        seen.iter().all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen.len() >= 3
+            && seen[0] == "GET /healthz second"
+            && seen[1] == "GET /v1/runs/R second"
+            && seen
+                .last()
+                .is_some_and(|line| line.starts_with("GET /v1/events?run_id=R&after=5")),
+        "the host is looked for again, then the snapshot and the stream are asked of the host found again: {seen:?}"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    assert_eq!(
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.ends_with(" no-answer"))
+            .count(),
+        1,
+        "one unanswered snapshot, then the host found again: {:?}",
+        first.seen()
+    );
+    drop(project_lock);
+    Ok(())
+}
+
+/// FLAKE-69, the stream's own failure: the stream died and the connection that follows is closed without an answer;
+/// the host cannot be found again (the project is another client's and cannot be opened), while the host started
+/// again already serves the same socket path with a token of its own. Before the fix the reader opened the stream
+/// again with the first host's token against it (403: stale, the reader ended). It looks for the host again first,
+/// and the run's next event arrives from the new host.
+#[test]
+fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let mut first = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::First,
+    )?;
+    let conn = Conn::new(&project, first.host());
+    let link = conn.resume("R", false, 5);
+    expect(&link, Duration::from_secs(5), &["up", "caught"])?;
+    // The host is gone for good: the project is another client's and cannot even be opened (so the client's
+    // rediscovery finds nothing at once, root or not), and the connection that follows the stream's end is closed
+    // without an answer.
+    let project_lock = start_lock(&project)?;
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    std::fs::set_permissions(&project, closed)?;
+    first.set_life(Life::NoAnswer);
+    first.end_streams();
+    expect(&link, Duration::from_secs(5), &["down"])?;
+    until("the reopen got no answer", || {
+        first.seen().iter().any(|line| line.ends_with(" no-answer"))
+    })?;
+    // The host started again takes the socket path at once but is not found yet (no `host.json` names it): the
+    // reader's rediscovery finds nothing, once more than once (two of its 500 ms turns).
+    first.finish()?;
+    let second = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Second,
+    )?;
+    std::thread::sleep(Duration::from_millis(1500));
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    // Only now is the host started again found.
+    second.announce(&project)?;
+    let got =
+        expect(&link, Duration::from_secs(15), &["up", "caught", "event"]).map_err(|why| {
+            format!(
+                "{why}: the reopen went to the next host with the first host's token (403, stale)"
+            )
+        })?;
+    let Got::Event(event) = &got[2] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    assert_eq!(
+        second.seen(),
+        vec![
+            "GET /healthz second".to_owned(),
+            "GET /v1/events?run_id=R&after=5 second".to_owned()
+        ],
+        "the host is looked for again, then only the host found again is asked"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    assert_eq!(
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.ends_with(" no-answer"))
+            .count(),
+        1,
+        "one failed rediscovery, then the host found again: {:?}",
+        first.seen()
+    );
+    drop(project_lock);
+    Ok(())
+}

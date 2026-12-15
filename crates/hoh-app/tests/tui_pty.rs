@@ -1744,6 +1744,118 @@ fn an_attached_tui_goes_on_with_its_run_through_a_host_started_again() -> R {
     Ok(())
 }
 
+/// FLAKE-69 (REQ-005 behaviour 3; M2T06R-04), the ordering CI met, forced: `run.resumed` was not drawn within 20 s
+/// and the screen kept 暂不可用：GONE …. The TUI's reader is held before it reads its window; then its host stops,
+/// nothing answers the window, and the project is another client's (a host is starting under it), so the reader's one
+/// rediscovery waits the client's 10 s and finds no host; another host starts meanwhile (another token), not found
+/// until its `host.json` is there. Before the fix the reader ended after that one failed rediscovery (the screen kept
+/// the reason; `run.resumed` never came). The TUI goes on with its run: once the new host is found the run's next
+/// event is drawn, received from it, and its pause is accepted there.
+#[cfg(debug_assertions)]
+#[test]
+fn an_attached_tui_whose_host_stops_while_its_window_is_read_goes_on_with_its_run() -> R {
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let config = || {
+        let mut config = hoh_app::host::HostConfig::new(&project);
+        config.port = 0;
+        config.store.wal_probe = Some(hoh_core::persistence::selftest::ProbeCommand {
+            program: env!("CARGO_BIN_EXE_hoh").into(),
+            args: vec![hoh_core::persistence::selftest::PROBE_ARG.into()],
+            env: Vec::new(),
+            answer_timeout: WAIT,
+        });
+        config
+    };
+    let first = runtime.block_on(hoh_app::host::Host::start(config()))?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, resume_state, created_at) VALUES \
+           ('R', :p, 'PAUSED', 'AUTO', 1, 'CREATED', '2026-11-07T00:00:00Z');",
+    )?;
+    // The reader is held before it reads its window (debug builds only); the TUI is attached meanwhile.
+    let hold = home.join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("tx-snapshot"), b"1")?;
+    let reached = hold.join("tx-snapshot.reached");
+    let hold_s = hold.display().to_string();
+    let pty = Pty::new(30, 100)?;
+    let baseline = pty.stty()?;
+    let child = spawn_in(
+        &pty,
+        &project,
+        &home,
+        &["attach", "R"],
+        &[("HOH_DEBUG_HOLD_DIR", &hold_s)],
+    )?;
+    let mut s = Session {
+        child,
+        pty,
+        baseline,
+    };
+    let end = std::time::Instant::now() + WAIT;
+    while !reached.exists() {
+        if std::time::Instant::now() > end {
+            return Err("the reader never reached its window".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The first host stops; nothing answers yet, and the project is this test's as long as a client starting a host
+    // would hold it.
+    runtime.block_on(first.shutdown());
+    let project_lock = std::fs::File::open(&project)?;
+    rustix::fs::flock(
+        &project_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    // The reader reads its window: no answer, and its one rediscovery waits the client's 10 s and finds no host.
+    std::fs::remove_file(hold.join("tx-snapshot"))?;
+    // Another host starts meanwhile (another token), not found yet: no `host.json` names it.
+    let second = runtime.block_on(start_when_free(config()))?;
+    let announced = project.join(".hoh/host.json");
+    let named = std::fs::read_to_string(&announced)?;
+    std::fs::remove_file(&announced)?;
+    pty::screen_until(&s.pty, 30, 100, Duration::from_secs(15), |shown| {
+        shown.contains("暂不可用") && shown.contains("did not become ready")
+    })?;
+    // The new host is found from now on.
+    std::fs::write(&announced, &named)?;
+    drop(project_lock);
+    let resumed = post_command(
+        &project,
+        r#"{"schema_version":"1.0","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"k-resume","kind":"ResumeRun","run_id":"R","expected_revision":1,"payload":{"reason":"test"}}"#,
+    )?;
+    assert!(resumed.contains(" 202 "), "{resumed}");
+    pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |shown| {
+        shown.contains("run.resumed")
+    })?;
+    // Ctrl+C, the second choice (暂停), Enter: sent to the new host.
+    let from = s.pty.output().len();
+    s.pty.send(b"\x03")?;
+    s.pty.wait_for("暂停", from, WAIT)?;
+    s.pty.send(b"\x1b[B")?;
+    std::thread::sleep(Duration::from_millis(100));
+    s.pty.send(b"\r")?;
+    s.pty
+        .wait_for("PauseRun 已受理", from, Duration::from_secs(20))?;
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM commands WHERE kind = 'PauseRun'",
+        )?,
+        "1"
+    );
+    assert_eq!(s.detach()?, Some(0));
+    runtime.block_on(second.shutdown());
+    Ok(())
+}
+
 /// TEST-001-01's runs, their ids as a host gives them (UUIDs): A PAUSED at revision 7, B COMPLETED; neither has a
 /// specification or a Commander binding, so nothing wakes for them.
 const RUN_A: &str = "a1f04c7e-2b9d-4e63-8c5a-7d2e9b13f046";
