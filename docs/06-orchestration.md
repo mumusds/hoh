@@ -8,6 +8,8 @@ Commander决定目标/优先级/研究/重新规划；Runtime校验合法性、�
 
 Discover→choose Lite/Standard/Full→resolve current decisions→write PRD/AC/design→independent spec review→readiness→task DAG。Plan中真人选择必须真实发生；非交互按已授权假设处理且记录，不假扮用户。完整产品方向未知则BLOCKED。已采纳的本HoH规格不应被AI重新采访一遍。
 
+当前的 Lite/Standard/Full 选择方式：项目配置 `[project] document_profile`（lite、standard、full；未写时取缺省值 full，REQ-029，M3 已实现）。Plan 中由 Discover 按明示标准提议、用户确认（非交互时用已授权假设）并写入配置与记录的选择步骤，计划由 M5-T01 的细化 CR 增加为可判定 AC，归 M5 的实现任务。
+
 ## 工程循环
 
 选择一个coherent increment→fresh plan引用spec/candidate→Developer baseline→TDD/实现/自测→candidate提交和hash→QA/Review barrier→记录Issue/验收→Commander必要决策→修复或下一增量。稳定阶段允许只修复；不机械每轮加功能。QA和Review即使一方失败，仍收集另一方可用证据；取消高成本剩余检查可配置，但未运行不能算通过。

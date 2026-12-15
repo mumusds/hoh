@@ -8,11 +8,14 @@
 
 | 项 | 状态 |
 |---|---|
-| 基线 | HOH-BASELINE-1.1 revision 5（CR-001、CR-002、CR-003、CR-004） |
-| 已完成 | M0：环境、Cargo workspace、检查计划骨架、三种 Agent 的真实协议样例，3 轮独立审查 |
-| 开工前修正 | CR-003：任务图按 AC 显式归属（58 个任务）、门禁改为逐测试证据、M2 规格缺口补齐、细化 CR 预授权、测试基础设施 |
-| 下一步 | M1-T01（领域类型与 HCP 协议类型），按 `python3 tools/taskboard.py next` 推进 |
-| 产品验收 | 未开始；产品检查中尚未实现的项以 NOT_IMPLEMENTED 失败，这是预期行为 |
+| 基线 | HOH-BASELINE-1.1 revision 43（已批准的 CR 见 `contracts/baseline-lock.json` 与 [docs/cr/](docs/cr/)） |
+| 任务 | 73 个任务中 53 个已验收（`python3 tools/taskboard.py list`） |
+| 已验收 | M0–M3 全部任务；v0.1 中间版本（V01-T01、V01-T02，INTERIM_RELEASED）；M4 中 4 项：M4-T01、M4-T02、M4-T03、M4-T09 |
+| 进行中 | M4 其余任务：部分切片已合入 main，但任务尚未验收 |
+| 下一步 | M4 主线，最后由 M4-T04（同一冻结候选上的独立 QA 与审查）验收里程碑；然后 M5–M7 |
+| 产品验收 | v1 未完成；只有 `release_gate.py --profile v1` 通过才算完成 |
+
+三个层级分开计算：切片已合入 main ≠ 任务已验收（冻结候选上按检查计划运行并留有 done 记录）≠ 里程碑已验收（该里程碑的 verify 任务通过）。
 
 实时进度以 `.hoh-dev/PROGRESS.md` 与 `python3 tools/taskboard.py list` 为准；中断后用 [RESUME_PROMPT.md](RESUME_PROMPT.md) 续做。
 
@@ -65,7 +68,7 @@ Rust模块化单体；Codex Commander + Claude CTO/Developer + Pi QA/Research；
 
 ## 机器可读交付
 
-`contracts/`含70项需求（M1/M2 的27项已细化为 detailed，其余为 outline，在各自里程碑开始前细化）、166条验收与同数测试场景（每条指定产出证据的检查）、58个任务（每个任务列出负责的 AC 与落地的检查）、12个JSON Schema（含检查计划、live会话、soak时间线、原生attempt、逐测试结果、兼容清单）、OpenAPI和可执行SQL；`resources/`含6个角色Prompt、13个原创工程Skill、16个文档模板；`tools/`与`scripts/`负责环境、自测、单次Agent调用、任务台账、候选冻结、按检查计划执行、证据门禁、基线/CR与生成视图。它们是开发辅助，不是Rust产品的替代实现。
+`contracts/`含70项需求（M1–M4 的51项已细化为 detailed，M5–M7 的19项为 outline，在各自里程碑开始前细化）、246条验收与同数测试场景（每条指定产出证据的检查）、73个任务（每个任务列出负责的 AC 与落地的检查）、12个JSON Schema（含检查计划、live会话、soak时间线、原生attempt、逐测试结果、兼容清单）、OpenAPI和可执行SQL；`resources/`含6个角色Prompt、13个原创工程Skill、16个文档模板；`tools/`与`scripts/`负责环境、自测、单次Agent调用、任务台账、候选冻结、按检查计划执行、证据门禁、基线/CR与生成视图。它们是开发辅助，不是Rust产品的替代实现。
 
 ## 检查启动包
 
