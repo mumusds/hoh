@@ -604,8 +604,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         scroll_doc,
         icons,
     } = window;
-    #[cfg(not(any(debug_assertions, test)))]
-    let _ = main;
     if width == 0 || height == 0 {
         return Laid::empty(0, 1, 0);
     }
@@ -829,8 +827,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         doc_len.saturating_sub(scroll_doc)
     };
     let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
-    let end = doc_len.saturating_sub(from_end);
-    let start = end.saturating_sub(room);
     let mut laid = Laid::empty(
         max_from_end.saturating_add(question_overflow),
         room.max(1),
@@ -843,6 +839,27 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         before_dialogue: prefix.len() - shares.0 + inputs - shares.1,
         ..Default::default()
     };
+    let bands = viewport::bands(groups, shares, extra, room, body_height == 0);
+    let mut base = 0;
+    for (group, range) in &bands {
+        let index = match group {
+            viewport::Source::Prefix => Some(&prefix_index),
+            viewport::Source::Dialogue => Some(notices),
+            viewport::Source::Input | viewport::Source::Exchange => None,
+        };
+        if let Some(index) = index.filter(|_| !range.is_empty()) {
+            laid.reveal.owners.add(base, range.clone(), index);
+        }
+        base += range.len();
+    }
+    // The measure is complete. The Timeline settles its window and anchor on it here, so each frame lays out the rows
+    // of one window, once (decision 13, DC-T08ANC-2 D2a).
+    let mut inside = None;
+    if main && app.timeline_active() {
+        (laid.reveal.from_end, inside) = app.reconcile_timeline(&laid.reveal, doc_len, &mut blocks);
+    }
+    let end = doc_len.saturating_sub(laid.reveal.from_end);
+    let start = end.saturating_sub(room);
     // Prefer the previous page when following the tail. Near the beginning
     // use the remaining prefetch allowance below the viewport instead.
     let above = start.min(room);
@@ -853,7 +870,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     }
     let mut base = 0;
     let mut paint = viewport::Paint::default();
-    for (group, range) in viewport::bands(groups, shares, extra, room, body_height == 0) {
+    for (group, range) in bands {
         use viewport::Source;
         if range.is_empty() {
             continue;
@@ -865,7 +882,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         let visible = intersect(start..end);
         match group {
             Source::Prefix => {
-                laid.reveal.owners.add(base, range.clone(), &prefix_index);
                 for &i in &prefix[visible] {
                     match &blocks[i] {
                         BodyBlock::Prefix(line) => laid.push(
@@ -899,7 +915,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 }
             }
             Source::Dialogue => {
-                laid.reveal.owners.add(base, range.clone(), notices);
                 notices.render(app, &blocks, width, visible, &mut paint, &mut laid);
                 paint.preview = true;
                 for view in &overscan {
@@ -916,6 +931,9 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             }
         }
         base += range.len();
+    }
+    if let Some(at) = inside {
+        app.mark_inside(&mut laid, at, width);
     }
     for line in question_shown {
         laid.push(line, None);
@@ -6824,27 +6842,23 @@ impl App {
         self.pane.set(Some((with_focus, width, height)));
         #[cfg(test)]
         self.formatted.set([0, 0]);
-        let lay = |scroll_from_end, scroll_doc| {
-            layout_body(
-                self,
-                true,
-                self.frame_blocks(with_focus),
-                BodyWindow {
-                    width,
-                    height,
-                    scroll_from_end,
-                    scroll_doc,
-                    icons: self.look.icons,
-                },
-            )
+        let (scroll_from_end, scroll_doc) = if self.timeline_active() {
+            self.timeline_window()
+        } else {
+            (self.body_scroll, self.scroll_doc)
         };
-        if self.timeline_active() {
-            let (scroll, doc) = self.timeline_window();
-            return self.reconcile_timeline(lay(scroll, doc), width, |from_end| {
-                lay(from_end, usize::MAX)
-            });
-        }
-        lay(self.body_scroll, self.scroll_doc)
+        layout_body(
+            self,
+            true,
+            self.frame_blocks(with_focus),
+            BodyWindow {
+                width,
+                height,
+                scroll_from_end,
+                scroll_doc,
+                icons: self.look.icons,
+            },
+        )
     }
 
     /// The body rectangle and its lines, once. Compact uses the full frame width. Standard splits
