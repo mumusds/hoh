@@ -411,16 +411,39 @@ fn tail(get: &Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Fa
     })
 }
 
+/// How reading the window ended ([`bootstrap`]): at the H its window was installed at; or why none was.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Boot {
+    At(i64),
+    /// Stopped, the connection changed, a 403, or the link closed: the reader ends.
+    Ended,
+    /// A page got no answer and the host was not found again: the host is looked for again before the window is read
+    /// once more, as a stream that got no answer is (REQ-005 behaviour 3, ADR-021 decision 10).
+    Unanswered,
+}
+
 /// Start from the snapshot even on the first reconnect. A rebuild is visible and
 /// retried at that same H. Only generation expiry or rebase replaces the snapshot.
 pub(super) fn bootstrap(
+    connection: &Connection,
+    run: &str,
+    snapshot: Option<Value>,
+    send: &Sender,
+    stop: &AtomicBool,
+    generation: u64,
+) -> Boot {
+    read_window(connection, run, snapshot, send, stop, generation).unwrap_or(Boot::Ended)
+}
+
+/// [`bootstrap`]'s read; `None` once the link closed under it.
+fn read_window(
     connection: &Connection,
     run: &str,
     mut snapshot: Option<Value>,
     send: &Sender,
     stop: &AtomicBool,
     generation: u64,
-) -> Option<i64> {
+) -> Option<Boot> {
     // A dead socket during E/T/I has the same one rediscovery as a shell GET.
     // Keep its exact query and H. A reply (including 403) is never a lost socket.
     let current = || !stop.load(Ordering::Acquire) && connection.generation() == generation;
@@ -440,10 +463,16 @@ pub(super) fn bootstrap(
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     continue;
                 }
+                // A getRun that got no answer is looked for again before it is read once more; any other answer ends.
+                Err(_) if current() && connection.refused().is_none() => {
+                    send.send(Got::Unavailable("getRun unavailable".to_owned()))
+                        .ok()?;
+                    return Some(Boot::Unanswered);
+                }
                 _ => {
                     send.send(Got::Unavailable("getRun unavailable".to_owned()))
                         .ok()?;
-                    return None;
+                    return Some(Boot::Ended);
                 }
             }
         }
@@ -452,7 +481,7 @@ pub(super) fn bootstrap(
         if h < 0 || value["run_id"] != run || !value["watermark"].is_i64() {
             send.send(Got::Unavailable("invalid getRun".to_owned()))
                 .ok()?;
-            return None;
+            return Some(Boot::Ended);
         }
         match tail(&get, run, value, h) {
             // A 403 itself advances the generation. Report this refusal on
@@ -460,9 +489,9 @@ pub(super) fn bootstrap(
             Err(e) if e.status == Some(403) => {
                 send.send(Got::Unavailable(format!("{} {}", e.code, e.message)))
                     .ok()?;
-                return None;
+                return Some(Boot::Ended);
             }
-            _ if !current() => return None,
+            _ if !current() => return Some(Boot::Ended),
             Ok(mut window) if h > 0 => {
                 let mut trace = super::received_trace();
                 for event in &window.events {
@@ -475,14 +504,14 @@ pub(super) fn bootstrap(
                 window.snapshot = snapshot.take()?;
 
                 send.send(Got::Window(Box::new(window))).ok()?;
-                return Some(h);
+                return Some(Boot::At(h));
             }
             Ok(_) => {
                 // A fixture can have a Run without a positive project seq. There is no
                 // valid SSE cursor yet. Wait for a real watermark before resnapshotting.
                 loop {
                     if !current() || connection.refused().is_some() {
-                        return None;
+                        return Some(Boot::Ended);
                     }
                     if let Ok(page) = get("/v1/project/events?order=desc&limit=1")
                         && page.status == 200
@@ -505,11 +534,17 @@ pub(super) fn bootstrap(
                     notified = true;
                 }
                 if e.status != Some(503) {
-                    return None;
+                    // No answer and no host found again: the caller looks for the host before reading once more
+                    // (the reason was said). A stale or changed connection, or a stop, ends the reader.
+                    return Some(if current() && connection.refused().is_none() {
+                        Boot::Unanswered
+                    } else {
+                        Boot::Ended
+                    });
                 }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    None
+    Some(Boot::Ended)
 }
