@@ -2794,6 +2794,38 @@ mod tests {
         }
     }
 
+    /// B1: the deadline is the visible time's, the first satisfying `frame` line's stamp: with the chunk read and its
+    /// `out` line stamped within the 100 ms bound and the `frame` line 250 ms later, the input is late, not seen.
+    #[test]
+    fn t10s2b_r6b_the_deadline_is_checked_against_the_frame_stamp() {
+        let small = size("80x24");
+        let mut h = H::new("80x24", 100, true);
+        let fake = h.echo(small);
+        h.live
+            .line_delay
+            .borrow_mut()
+            .insert("frame", Duration::from_millis(250));
+        h.d.key(&char_step('q'), "80x24/1").unwrap();
+        end_size(&mut h.d).unwrap();
+        let view = h.view();
+        let input = view.kind("input")[0].clone();
+        let outcome = view.kind("outcome")[0].clone();
+        let frame = view.line(&outcome["of"]).clone();
+        let out = &view.lines[usize::try_from(int(&frame["seq"])).unwrap() - 1];
+        assert_eq!(
+            (&out["kind"], &frame["kind"]),
+            (&json!("out"), &json!("frame"))
+        );
+        let bound = int(&input["mono_ns"]) + 100 * MS;
+        assert!(
+            int(&out["mono_ns"]) <= bound && int(&frame["mono_ns"]) > bound,
+            "the stamps do not straddle the deadline: {input} {out} {frame}"
+        );
+        assert_eq!(outcome["status"], "late", "{outcome}");
+        assert!(view.samples("80x24").is_empty());
+        h.close(fake);
+    }
+
     /// B9: the generated plan written as a plan file reads back as the same plan; a plan whose bytes, strings or typed
     /// lines hold the token is refused, one that does not is not.
     #[test]
