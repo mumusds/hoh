@@ -762,3 +762,140 @@ fn the_replay_of_a_recorded_read_only_turn_settles_with_its_decision_block() {
             .is_some_and(|f| f.starts_with(crate::observed::NOT_OBSERVED))
     );
 }
+
+fn frames(values: &[Value]) -> Vec<u8> {
+    values
+        .iter()
+        .map(|frame| format!("{frame}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Sum of the Claude usage fields `tokens()` counts. The expected constants below are derived in
+/// the comments, not by calling this on the adapter's output before the assertion.
+fn claude_fields(usage: &Value) -> f64 {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|key| usage.get(*key).and_then(Value::as_f64).unwrap_or(0.0))
+    .sum()
+}
+
+/// BNTK-R-100. Recorded process b554e323 (claude -p, two results, sub-agent). The adapter keeps
+/// the last `result.usage`. Hand sum of that object:
+/// 4 + 1560 + 5228 + 600930 = 607722.
+/// The invocation's cumulative is the last result's modelUsage total, recorded as 153407819.
+/// The per-model split was not in the evidence; the four fields below are the field-wise sum of
+/// the two recorded result.usage objects, which equals that total:
+/// input 764+4 = 768, output 265719+1560 = 267279,
+/// cache_creation 587366+5228 = 592594, cache_read 151946248+600930 = 152547178,
+/// 768 + 267279 + 592594 + 152547178 = 153407819.
+#[test]
+fn a_multi_result_process_counts_the_invocation_not_the_last_turn() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m"}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "one",
+               "session_id": "s", "total_cost_usd": 1.0,
+               "usage": {"input_tokens": 764, "output_tokens": 265719,
+                         "cache_creation_input_tokens": 587366,
+                         "cache_read_input_tokens": 151946248}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "two",
+        "session_id": "s", "total_cost_usd": 1.1,
+        "usage": {"input_tokens": 4, "output_tokens": 1560,
+                  "cache_creation_input_tokens": 5228,
+                  "cache_read_input_tokens": 600930},
+        "modelUsage": {"claude": {
+            "inputTokens": 768, "outputTokens": 267279,
+            "cacheCreationInputTokens": 592594, "cacheReadInputTokens": 152547178
+        }}}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    let kept = driven.usage.expect("usage");
+    assert_eq!(
+        claude_fields(&kept),
+        153_407_819.0,
+        "kept the last turn {kept}; the invocation cumulative is 153407819"
+    );
+}
+
+/// BNTK-R-100. One result whose modelUsage exceeds result.usage (recorded process c7581c02:
+/// result.usage total 44020937, modelUsage total 76651944). The per-field split was not recorded;
+/// each total is placed in the input field so the four-field sum equals the recorded total.
+#[test]
+fn a_single_result_with_a_subagent_counts_model_usage() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m"}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok",
+        "session_id": "s", "total_cost_usd": 1.0,
+        "usage": {"input_tokens": 44020937, "output_tokens": 0,
+                  "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+        "modelUsage": {"claude": {
+            "inputTokens": 76651944, "outputTokens": 0,
+            "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0
+        }}}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    let kept = driven.usage.expect("usage");
+    assert_eq!(
+        claude_fields(&kept),
+        76_651_944.0,
+        "kept result.usage {kept}; modelUsage of this invocation is 76651944"
+    );
+}
+
+/// BNTK-R-100. A last result that is an error with all-zero usage must not replace an earlier
+/// cumulative, and must not count as 0. The earlier cumulative is the first result.usage of the
+/// recorded two-result process (the zero-result processes' earlier field splits were not in the
+/// evidence). Hand sum: 764 + 265719 + 587366 + 151946248 = 152800097.
+/// The zero object is the shape claude-zero-result.txt records (kept 0, modelUsage models 0).
+#[test]
+fn a_zero_usage_error_keeps_the_earlier_cumulative() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m"}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "one",
+        "session_id": "s", "total_cost_usd": 1.0,
+        "usage": {"input_tokens": 764, "output_tokens": 265719,
+                  "cache_creation_input_tokens": 587366,
+                  "cache_read_input_tokens": 151946248},
+        "modelUsage": {"claude": {
+            "inputTokens": 764, "outputTokens": 265719,
+            "cacheCreationInputTokens": 587366, "cacheReadInputTokens": 151946248
+        }}}),
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+               "session_id": "s", "total_cost_usd": 0,
+               "usage": {"input_tokens": 0, "output_tokens": 0,
+                         "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+               "modelUsage": {}}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    let kept = driven.usage.expect("usage");
+    assert_eq!(
+        claude_fields(&kept),
+        152_800_097.0,
+        "a zero-usage last result counted {kept}; the earlier cumulative is 152800097"
+    );
+}
+
+/// BNTK-R-100 / T3. A result with no cumulative usage at all is unknown, not zero. Counting 0
+/// admits the next attempt (ADR-037).
+#[test]
+fn a_result_with_no_cumulative_usage_stays_unknown() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m"}),
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+               "session_id": "s", "total_cost_usd": 0,
+               "usage": {"input_tokens": 0, "output_tokens": 0,
+                         "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+               "modelUsage": {}}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    assert!(
+        driven.usage.is_none(),
+        "an all-zero result counted as usage {:?}; no cumulative usage is unknown",
+        driven.usage
+    );
+}

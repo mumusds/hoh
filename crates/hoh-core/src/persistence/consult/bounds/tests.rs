@@ -128,6 +128,8 @@ async fn task_token_bound_counts_each_attempts_cumulative_usage() -> R {
             stop: Some("consult_tokens"),
         },
         UsageShape {
+            // T4 / BNTK-R-104. Production stores no Pi usage (pi.rs). A single message's top-level
+            // totalTokens is not an attempt's cumulative consumption, so the bound stays unknown.
             name: "pi",
             usage: Some(json!({
                 "input": 10,
@@ -138,8 +140,17 @@ async fn task_token_bound_counts_each_attempts_cumulative_usage() -> R {
                 "cost": {"total": 0.1}
             })),
             limit: 200.0,
-            counted: Some(100.0),
-            stop: None,
+            counted: None,
+            stop: Some("consult_tokens_usage_unknown"),
+        },
+        UsageShape {
+            // BNTK-R-103. `/last/totalTokens` is one response. With no attempt-cumulative field the
+            // shape stays unknown (a fallback to last would count 40 and admit the next attempt).
+            name: "codex-last-only",
+            usage: Some(json!({"last": {"totalTokens": 40}})),
+            limit: 100.0,
+            counted: None,
+            stop: Some("consult_tokens_usage_unknown"),
         },
         UsageShape {
             name: "unknown",
@@ -224,4 +235,69 @@ fn judge(shape: &UsageShape) -> R<(Option<f64>, Option<String>)> {
         .task_stop("T")
         .map(|denied| denied.to_string());
     Ok((counted, stop))
+}
+
+/// BNTK-R-103. Two finished attempts of one task add. Dropping either one admits a task that is
+/// already over its token limit.
+///
+/// The stored objects are each attempt's own consumption (the values the adapters persist after
+/// DC-TOKACCT), not a resumed thread's raw running total. Hand sum: 324744 + 388740 = 713484,
+/// the live pair's true task total (reviewer: counted 1038228 when the second row still held the
+/// thread total 713484). 713484 is over the limit 700000, so the next attempt stops.
+#[tokio::test]
+async fn two_finished_attempts_sum_their_own_consumption() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    drop(store);
+    let mut conn = Connection::open(&path)?;
+    conn.execute_batch(
+        "INSERT INTO projects(project_id, repo_path, created_at) VALUES ('p', '/unused', 'now');
+         INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s', 'p', printf('%064d', 1), 1);
+         INSERT INTO runs(run_id, project_id, spec_id, state, mode, created_at)
+           VALUES ('R', 'p', 's', 'RUNNING', 'AUTO', 'now');
+         INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq)
+           VALUES ('T', 'R', 's', 'READY', 'developer', 1);",
+    )?;
+    for (id, total) in [("A1", 324744_i64), ("A2", 388740_i64)] {
+        let usage = json!({"total": {"totalTokens": total}});
+        conn.execute(
+            "INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision, started_at, ended_at, usage_json)
+             VALUES (?1, 'T', 'SETTLED', 1, 1, 0, '2026-11-22T00:00:00Z', '2026-11-22T00:00:01Z', ?2)",
+            params![id, usage.to_string()],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO budgets(scope_kind, scope_id, kind, limit_value) VALUES ('task', 'T', 'tokens', 700000)",
+        [],
+    )?;
+    let payload = json!({
+        "task_id": "T",
+        "deadline": "2099-01-01T00:00:00Z",
+        "reserved_budget": {"tokens": 700000.0}
+    });
+    conn.execute(
+        "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at)
+         VALUES ('p', 'consult', 'R', 'task.consult', ?1, 'now')",
+        params![payload.to_string()],
+    )?;
+    let now = crate::time::parse_rfc3339("2026-11-22T00:00:00Z").ok_or("wall")?;
+    let tx = conn.transaction()?;
+    let counted = super::consumed(&tx, "T", "tokens", 0.0, now)?;
+    let stop = crate::persistence::budget_view::load(&tx, "R", now, now)?
+        .task_stop("T")
+        .map(|denied| denied.to_string());
+    assert_eq!(
+        counted,
+        Some(713484.0),
+        "324744 + 388740 = 713484; dropping one attempt would count 388740 or 324744"
+    );
+    assert_eq!(stop.as_deref(), Some("consult_tokens"));
+    Ok(())
 }
