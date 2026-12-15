@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The judge's own copies of BR-6.2's line and part caps and of the product's line rule (public_stream.rs
-/// `SECRET_KEYWORDS`, `push_marker`), from which it computes a block's expected parts (BR-12.4 item 5). Slice C2b
-/// exposes the product's constants; D7 then pins these to them.
+/// `SECRET_KEYWORDS`, `push_marker`), from which it computes a block's expected parts (BR-12.4 item 5).
+/// D7 checks these independent copies against the product.
 const LINE_CAP: usize = 262_144;
 const PART_CAP: usize = 262_144;
 const KEYWORDS: [&str; 10] = [
@@ -678,6 +678,15 @@ mod tests {
     /// The test's own expectation of a full part (BR-6.2's P = L = 262,144 decoded bytes): 4,096 lines of 64 bytes.
     const PART: usize = 4096 * LINE;
     const FILES: [(&str, &str); 2] = [(FILE, MARK1), (FILE, MARK2)];
+
+    // D7. The product uses a single decoded byte limit for both lines and parts.
+    #[test]
+    fn judge_reread_constants_match_the_product() {
+        let (cap, keywords) = hoh_agents::public_stream::reread_constants();
+        assert_eq!(super::LINE_CAP, cap);
+        assert_eq!(super::PART_CAP, cap);
+        assert_eq!(super::KEYWORDS, keywords);
+    }
 
     fn block(id: &str) -> String {
         persisted_block(ATTEMPT, STREAM, &format!("tool/{id}"))

@@ -6,7 +6,7 @@ use crate::process::RawCopy;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-const PART: usize = 262_144; // also the decoded line limit, LF included
+pub(super) const PART: usize = 262_144; // also the decoded line limit, LF included
 const PLAN_CAP: usize = 4096;
 const MISMATCH: &str = "native_tool_output_mismatch";
 const UNFINISHED: &str = "native_tool_output_unfinished";
