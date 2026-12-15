@@ -8566,6 +8566,212 @@
     },
     {
      "expect": "same",
+     "kind": "code mode ASI",
+     "label": "the last ';' omitted",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode ASI",
+     "label": "every ';' omitted with a newline between statements",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode ASI",
+     "label": "the const form without either ';'",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "two statements on one line without ';'",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a parenthesis on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a property on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then an index on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a template on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "a ';' missing inside a call",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for create",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for modify",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for delete",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "a template command",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a substitution that names a tool",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a backslash escape",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a line continuation",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "an unterminated template",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a tagged template",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template hiding //",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template hiding /*",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template holding a lone surrogate",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template in a regex position",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "same",
      "kind": "rollout JSONL",
      "label": "Unicode separators inside a recorded call",
      "ok": true,
@@ -14738,6 +14944,212 @@
      "expect": "non-PASS",
      "kind": "code mode lexis",
      "label": "a lone high surrogate in a discovery string",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "same",
+     "kind": "code mode ASI",
+     "label": "the last ';' omitted",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode ASI",
+     "label": "every ';' omitted with a newline between statements",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode ASI",
+     "label": "the const form without either ';'",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "two statements on one line without ';'",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a parenthesis on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a property on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then an index on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "text(a) then a template on the next line",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "a ';' missing inside a call",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for create",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for modify",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "the run-4 patch form for delete",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "same",
+     "kind": "code mode template",
+     "label": "a template command",
+     "ok": true,
+     "verdict": "PASS",
+     "why": []
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a substitution that names a tool",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a backslash escape",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a line continuation",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "an unterminated template",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a tagged template",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template hiding //",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template hiding /*",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template holding a lone surrogate",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "code mode template",
+     "label": "a template in a regex position",
      "ok": true,
      "verdict": "INSUFFICIENT",
      "why": [

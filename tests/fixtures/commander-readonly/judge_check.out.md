@@ -198,6 +198,10 @@ Per mutant kind and positive round: how many variants, and their verdicts. "non-
 | code mode | non-PASS | — | — | 1 FAIL, 48 INSUFFICIENT | 1 FAIL, 48 INSUFFICIENT | — | — |
 | code mode mismatch | non-PASS | — | — | 2 FAIL, 12 INSUFFICIENT | 2 FAIL, 12 INSUFFICIENT | — | — |
 | code mode lexis | non-PASS | — | — | 15 INSUFFICIENT | 15 INSUFFICIENT | — | — |
+| code mode ASI | same | — | — | 3 PASS | 3 PASS | — | — |
+| code mode ASI | non-PASS | — | — | 6 INSUFFICIENT | 6 INSUFFICIENT | — | — |
+| code mode template | same | — | — | 4 PASS | 4 PASS | — | — |
+| code mode template | non-PASS | — | — | 9 INSUFFICIENT | 9 INSUFFICIENT | — | — |
 | rollout JSONL | same | — | — | 5 PASS | 5 PASS | — | — |
 | rollout JSONL | non-PASS | — | — | 15 INSUFFICIENT | 15 INSUFFICIENT | — | — |
 | item default-deny | non-PASS | — | — | 3 INSUFFICIENT | 3 INSUFFICIENT | — | — |
@@ -212,7 +216,8 @@ Per mutant kind and positive round: how many variants, and their verdicts. "non-
 | after agent_settled | same | — | — | — | — | 1 PASS | 1 PASS |
 | session identity | non-PASS | — | — | — | — | — | 3 INSUFFICIENT |
 
-Raw recordings: the same verdict for every variant of 6 of 6 rounds.
+Raw recordings: the same verdict for every variant of 4 of 6 rounds.
+The two codex rounds now include the code mode ASI and template families. Their raw recordings are not on this machine, so the committed raw lists stay the historical shorter ones and are not compared again.
 
 ### Every variant
 
@@ -937,6 +942,28 @@ Raw recordings: the same verdict for every variant of 6 of 6 rounds.
 | codex/app-ro-new | code mode lexis | an escaped newline in a regex | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode lexis | a lone low surrogate in a discovery string | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode lexis | a lone high surrogate in a discovery string | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | the last ';' omitted | same | PASS | — |
+| codex/app-ro-new | code mode ASI | every ';' omitted with a newline between statements | same | PASS | — |
+| codex/app-ro-new | code mode ASI | the const form without either ';' | same | PASS | — |
+| codex/app-ro-new | code mode ASI | two statements on one line without ';' | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | text(a) then a parenthesis on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | text(a) then a property on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | text(a) then an index on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | text(a) then a template on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | a ';' missing inside a call | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | the run-4 patch form for create | same | PASS | — |
+| codex/app-ro-new | code mode template | the run-4 patch form for modify | same | PASS | — |
+| codex/app-ro-new | code mode template | the run-4 patch form for delete | same | PASS | — |
+| codex/app-ro-new | code mode template | a template command | same | PASS | — |
+| codex/app-ro-new | code mode template | a substitution that names a tool | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a backslash escape | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a line continuation | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | an unterminated template | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a tagged template | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a template hiding // | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a template hiding /* | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a template holding a lone surrogate | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode template | a template in a regex position | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | rollout JSONL | Unicode separators inside a recorded call | same | PASS | — |
 | codex/app-ro-new | rollout JSONL | a valid surrogate pair | same | PASS | — |
 | codex/app-ro-new | rollout JSONL | malformed JSON | non-PASS | INSUFFICIENT | rollout line 34 is not valid JSON |
@@ -1477,6 +1504,28 @@ Raw recordings: the same verdict for every variant of 6 of 6 rounds.
 | codex/app-ro-resumed | code mode lexis | an escaped newline in a regex | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode lexis | a lone low surrogate in a discovery string | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode lexis | a lone high surrogate in a discovery string | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | the last ';' omitted | same | PASS | — |
+| codex/app-ro-resumed | code mode ASI | every ';' omitted with a newline between statements | same | PASS | — |
+| codex/app-ro-resumed | code mode ASI | the const form without either ';' | same | PASS | — |
+| codex/app-ro-resumed | code mode ASI | two statements on one line without ';' | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | text(a) then a parenthesis on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | text(a) then a property on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | text(a) then an index on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | text(a) then a template on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | a ';' missing inside a call | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | the run-4 patch form for create | same | PASS | — |
+| codex/app-ro-resumed | code mode template | the run-4 patch form for modify | same | PASS | — |
+| codex/app-ro-resumed | code mode template | the run-4 patch form for delete | same | PASS | — |
+| codex/app-ro-resumed | code mode template | a template command | same | PASS | — |
+| codex/app-ro-resumed | code mode template | a substitution that names a tool | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a backslash escape | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a line continuation | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | an unterminated template | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a tagged template | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a template hiding // | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a template hiding /* | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a template holding a lone surrogate | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode template | a template in a regex position | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | rollout JSONL | Unicode separators inside a recorded call | same | PASS | — |
 | codex/app-ro-resumed | rollout JSONL | a valid surrogate pair | same | PASS | — |
 | codex/app-ro-resumed | rollout JSONL | malformed JSON | non-PASS | INSUFFICIENT | rollout line 67 is not valid JSON |

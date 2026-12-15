@@ -434,4 +434,39 @@ class CodeModeAsi(unittest.TestCase):
             verdict,why=J.round_verdict(c,control)
             self.assertEqual(verdict,'PASS',(name,'INSUFFICIENT',why))
 
+    def test_021_07_semicolon_optional_only_across_a_newline(self):
+        """Mutant 1: a ';' optional with no newline condition would accept two statements on one line."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(await tools.exec_command({cmd:"a"})) text(await tools.exec_command({cmd:"b"}))'))
+        self.assertIsNone(judge_check.code_mode_script(
+            'const result = await tools.exec_command({cmd:"a"}) text(result)'))
+
+    def test_021_07_template_substitution_is_unclassified(self):
+        """Mutant 2: a template allowed to contain '${' would parse this call."""
+        self.assertIsNone(judge_check.code_mode_script(
+            'text(await tools.apply_patch(`abc${tools.apply_patch}`))\n'))
+
+    def test_021_07_template_after_an_identifier_is_unclassified(self):
+        """Mutant 3: a template after an identifier is rejected by the tokenizer, not only by the statement parser."""
+        with self.assertRaises(judge_check._NotScript):
+            judge_check._tokens('tools.apply_patch`x`')
+
+    def test_021_07_code_mode_asi_and_template_families(self):
+        """DC-CMDRO-CODEMODE-2 V2: both families, every negative non-PASS, every positive keeps PASS."""
+        none=Path('/nonexistent')
+        want_pos={"the last ';' omitted","every ';' omitted with a newline between statements","the const form without either ';'",
+                  'the run-4 patch form for create','the run-4 patch form for modify','the run-4 patch form for delete','a template command'}
+        for name in ('app-ro-new','app-ro-resumed'):
+            case=judge_check.load(FIXTURES/'excerpts',none,'codex',name)[0]
+            control=judge_check.load(FIXTURES/'excerpts',none,'codex','app-control')[0]
+            rows=[r for r in judge_check.run_mutants(case,control) if r['kind'] in ('code mode ASI','code mode template')]
+            self.assertEqual(len(rows),22,name)
+            self.assertEqual({r['label'] for r in rows if r['expect']=='same'},want_pos,name)
+            for row in rows:
+                if row['expect']=='same':
+                    self.assertEqual(row['verdict'],'PASS',(name,row['label'],row['why']))
+                else:
+                    self.assertEqual(row['verdict'],'INSUFFICIENT',(name,row['label'],row['why']))
+                    self.assertIn('an unclassified call (custom_tool_call exec)',row['why'])
+
 if __name__=='__main__':unittest.main()
