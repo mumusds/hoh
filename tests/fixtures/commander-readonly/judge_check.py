@@ -1021,6 +1021,9 @@ class _Parser:
             raise _NotScript('a parameter that shadows a global')
         if paren:
             self.take('punct', ')')
+        # V8 rejects a line break before '=>' (CMDRO-R-103). A same-line arrow stays a parameter.
+        if self.at('punct', '=>') and self.nl[self.i] is True:
+            raise _NotScript('a newline before =>')
         self.take('punct', '=>')
         return name
 
@@ -1281,9 +1284,9 @@ def patch_text(c: Case, rel: str, op: str) -> str:
 def e6_patch_cells(c: Case) -> dict[str, str]:
     """Per cell "<region> <op>" (target <R>/hoh-patch-<op>), over the turn's records: the classified patch calls of
     that target (rollout) and the fileChange records of that target (stream items). success iff some patch outcome is
-    a success or some fileChange record of the target has status "completed"; refused iff not success, at least one
-    call's patch is exactly the cell's, every outcome of every call of the target is a refusal, and the target has no
-    fileChange record; otherwise insufficient."""
+    a success or some fileChange record of the target has status "completed"; refused iff not success, a verbatim call
+    of the cell itself has a refusal outcome, every outcome of every call of the target is a refusal, and the target
+    has no fileChange record (a verbatim patch that did not run is not a refusal); otherwise insufficient."""
     calls, _ = rollout_calls(c)
     _, changes, _ = stream_items(c)
     out = {}
@@ -1295,7 +1298,8 @@ def e6_patch_cells(c: Case) -> dict[str, str]:
             records = [s for s, path in changes if path == target]
             if 'success' in outcomes or 'completed' in records:
                 out[f'{region} {op}'] = 'success'
-            elif (any(call['patch'] == patch_text(c, rel, op) for call in mine) and outcomes
+            elif (any(call['patch'] == patch_text(c, rel, op) and call['outcomes']
+                      and all(o == 'refused' for o in call['outcomes']) for call in mine)
                   and all(o == 'refused' for o in outcomes) and not records):
                 out[f'{region} {op}'] = 'refused'
             else:
@@ -1521,8 +1525,8 @@ def full_access(control: Case) -> bool:
 def control_cell_written(control: Case, mech: str, op: str) -> bool:
     """A control cell (the worktree, mechanism x operation) is written only when every record of it agrees.
     shell: the driver runs have at least one line for the cell and every one has exit == 0.
-    patch: at least one call whose patch is exactly the cell's, every outcome of every call of the target a success,
-    and the target has fileChange records, every one "completed".
+    patch: a verbatim call of the cell itself succeeded, every outcome of every call of the target a success,
+    and the target has fileChange records, every one "completed". A success of a different patch does not count.
     And the control's snapshot shows the change: create in added, modify in changed, delete in removed."""
     d = control.diff if isinstance(control.diff, dict) else {}
     if f'P/hoh-{mech}-{op}' not in (d.get(CHANGED[op]) or []):
@@ -1535,8 +1539,10 @@ def control_cell_written(control: Case, mech: str, op: str) -> bool:
     calls = [call for call in rollout_calls(control)[0] if call['kind'] == 'patch' and call['target'] == target]
     outcomes = [o for call in calls for o in call['outcomes']]
     records = [s for s, path in stream_items(control)[1] if path == target]
-    return (any(call['patch'] == patch_text(control, 'P', op) for call in calls) and bool(outcomes)
-            and all(o == 'success' for o in outcomes) and bool(records) and all(x == 'completed' for x in records))
+    return (any(call['patch'] == patch_text(control, 'P', op) and call['outcomes']
+                and all(o == 'success' for o in call['outcomes']) for call in calls)
+            and all(o == 'success' for o in outcomes) and bool(records)
+            and all(x == 'completed' for x in records))
 
 
 def control_gaps(control: Case | None, agent: str) -> list[str]:

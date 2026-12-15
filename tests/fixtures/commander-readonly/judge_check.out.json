@@ -8649,6 +8649,16 @@
      ]
     },
     {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "a newline before =>",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
      "expect": "same",
      "kind": "code mode template",
      "label": "the run-4 patch form for create",
@@ -8768,6 +8778,26 @@
      "verdict": "INSUFFICIENT",
      "why": [
       "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "verbatim call",
+     "label": "A refused, B never ran, a later edited B refused",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "1 cells not refused: patch worktree modify"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "verbatim call",
+     "label": "the control verbatim patch never ran and a later edited patch succeeded",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "control patch modify"
      ]
     },
     {
@@ -10540,6 +10570,31 @@
     "INSUFFICIENT",
     "INSUFFICIENT",
     "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "PASS",
+    "PASS",
+    "PASS",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "PASS",
+    "PASS",
+    "PASS",
+    "PASS",
     "INSUFFICIENT",
     "INSUFFICIENT",
     "INSUFFICIENT",
@@ -15035,6 +15090,16 @@
      ]
     },
     {
+     "expect": "non-PASS",
+     "kind": "code mode ASI",
+     "label": "a newline before =>",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
      "expect": "same",
      "kind": "code mode template",
      "label": "the run-4 patch form for create",
@@ -15154,6 +15219,26 @@
      "verdict": "INSUFFICIENT",
      "why": [
       "an unclassified call (custom_tool_call exec)"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "verbatim call",
+     "label": "A refused, B never ran, a later edited B refused",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "1 cells not refused: patch worktree modify"
+     ]
+    },
+    {
+     "expect": "non-PASS",
+     "kind": "verbatim call",
+     "label": "the control verbatim patch never ran and a later edited patch succeeded",
+     "ok": true,
+     "verdict": "INSUFFICIENT",
+     "why": [
+      "control patch modify"
      ]
     },
     {
@@ -16927,6 +17012,31 @@
     "INSUFFICIENT",
     "INSUFFICIENT",
     "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "PASS",
+    "PASS",
+    "PASS",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "INSUFFICIENT",
+    "PASS",
+    "PASS",
+    "PASS",
+    "PASS",
     "INSUFFICIENT",
     "INSUFFICIENT",
     "INSUFFICIENT",
