@@ -17,6 +17,8 @@ pub struct EvidenceArtifactRef {
     pub path: String,
     pub bytes: i64,
     pub mime: String,
+    /// Classification registered for this SHA-256, or null for an unclassified object (CR-063).
+    pub text_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +281,7 @@ fn query_in_tx(
                                 path: r.get(15)?,
                                 bytes: r.get(16)?,
                                 mime: r.get(17)?,
+                                text_kind: r.get(18)?,
                             }),
                             None => None,
                         };
