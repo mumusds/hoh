@@ -16,8 +16,8 @@
 //! - C2: the raw journal's framing, order, foreign, missing and unreplayed lines.
 //! - A1.9, A1.10: the mutation table over the call records, the PTY capture and the plan file.
 //! - B1: a hit on the second frame of one chunk; B2, B9: the plan file; B3, C1: the token in the PTY output in five
-//!   forms and JSON-escaped in an awaited file, a short host token, a kill during the write-out, an overflow; B8: the
-//!   write-out's time on a large run.
+//!   forms and JSON-escaped in an awaited file, a short host token, a plan that holds it, core dumps off, a kill during
+//!   the write-out, an overflow; B8: the write-out's time on a large run.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -1935,6 +1935,57 @@ fn t10s2b_r6b_a_plan_that_types_the_token_is_refused() -> R {
         "the driver measured a plan that types the token"
     );
     assert!(s.stderr().contains("token_in_plan"), "{}", s.stderr());
+    Ok(())
+}
+
+/// B3: a plan refused for its form whose unusable value is the token (a key, a size, a key spelled with a JSON escape)
+/// is refused for the token: the refusal's message, the driver's only output then, never holds the value.
+#[test]
+fn t10s2b_r6b_a_malformed_plan_never_puts_the_token_in_the_refusal() -> R {
+    let escaped = format!("\\u{:04x}{}", TOKEN.as_bytes()[0], &TOKEN[1..]);
+    let step = |key: &str| format!(r#"[{{"size":"80x24","steps":[{{"key":"{key}"}}]}}]"#);
+    let mut printed = Vec::new();
+    for (name, plan) in [
+        ("key", step(TOKEN)),
+        ("escaped key", step(&escaped)),
+        ("size", format!(r#"[{{"size":"{TOKEN}","steps":[]}}]"#)),
+    ] {
+        let s = Setup::new(TOKEN)?;
+        std::fs::write(s.path("raw-plan.json"), plan)?;
+        let raw = s.path("raw-plan.json");
+        let code = s.run("echo", None, &["--plan", &raw.to_string_lossy()])?;
+        let (d, stderr) = (s.d(), s.stderr());
+        assert_ne!(code, 0, "{name}");
+        assert!(content(&d).is_empty() && !d.join("driver-plan.json").exists());
+        if stderr.contains(TOKEN) {
+            printed.push(name);
+        } else {
+            assert!(stderr.contains("token_in_plan"), "{name}: {stderr}");
+        }
+    }
+    assert!(
+        printed.is_empty(),
+        "the refusal prints the token: {printed:?}"
+    );
+    Ok(())
+}
+
+/// B3: the driver runs with core dumps off (RLIMIT_CORE 0, soft and hard), so an abnormal exit writes no buffer.
+#[test]
+fn t10s2b_r6b_the_driver_runs_with_core_dumps_off() -> R {
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&plan()), &[])?;
+    assert!(driver.wait_file("ready.json")?, "{}", s.stderr());
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", driver.child.id()))?;
+    let core: Vec<&str> = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .ok_or("no core limit in /proc/<pid>/limits")?
+        .split_whitespace()
+        .collect();
+    driver.signal(rustix::process::Signal::TERM)?;
+    assert_eq!(driver.exit()?, 143);
+    assert_eq!(core.get(4..6), Some(&["0", "0"][..]), "{core:?}");
     Ok(())
 }
 
