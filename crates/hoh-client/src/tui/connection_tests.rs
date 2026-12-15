@@ -1282,6 +1282,11 @@ fn answer_again(line: &str, life: Life, first: bool, second: bool) -> (Vec<u8>, 
             "200 OK",
             json!({"items": [], "next_cursor": null, "watermark": 5}),
         ),
+        // The project-level reader's page (no run): as a host whose project is at H 5 answers it.
+        _ if line.starts_with("GET /v1/project/events?") => json_reply(
+            "200 OK",
+            json!({"items": [], "next_cursor": null, "watermark": 5}),
+        ),
         _ if line.starts_with("GET /v1/events") && life == Life::Second => stream(&[
             ": upto 5\n\n",
             "id: 6\ndata: {\"seq\":6,\"project_id\":\"p\",\"run_id\":\"R\",\"kind\":\"run.resumed\",\"payload\":{}}\n\n",
@@ -1427,21 +1432,25 @@ fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
 }
 
 /// FLAKE-69, the ordering CI met (`run.resumed` not drawn within 20 s; the screen kept 暂不可用：GONE the host is
-/// stopping): the reader reads its window while the host stops. The window's inputs page is answered 503 GONE (said
-/// once), the host is gone after that, no `host.json` is left and the project lock is another client's (a host is
-/// starting under it): the client's `ensure` waits its 10 s and finds no host. Before the fix the reader ended after
-/// that one failed rediscovery. It looks for the host again and reads its window once the host started again is
-/// found; the run's next event arrives from it.
+/// stopping), as DC-FLAKE69-HOST H2 orders it (FL69-R-106): the reader reads its window while the host stops. The
+/// window's inputs page is answered 503 GONE (said once); from then on the stopping host's health check is closed
+/// without an answer, its `host.json` stays behind naming it and the project lock is another client's (a host is
+/// starting under it): the client's `ensure` waits its 10 s. The stopping host receives nothing after its 503
+/// (before the fix the window was read once more from a fresh snapshot 200 ms later, with its token). The reader
+/// looks for the host again and, once the host started again is found, reads the same page of it (the query and the
+/// watermark kept, no fresh snapshot, no page read twice); the run's next event arrives from it.
 #[test]
 fn flake69_a_window_read_whose_host_was_not_found_again_is_read_once_more() -> R {
     let (dir, project) = project()?;
-    let mut first = Again::start(
+    let first = Again::start(
         dir.path().join("host.sock"),
         "t-first",
         "t-second",
         Life::StopsMidst,
     )?;
-    // The host's files go with it, and the project is another client's for the whole rediscovery.
+    // The stopping host's `host.json` stays behind naming it, and the project is another client's for the whole
+    // rediscovery.
+    first.announce(&project)?;
     let project_lock = start_lock(&project)?;
     let conn = Conn::new(&project, first.host());
     let link = conn.bootstrap(&run_with_inputs(), false);
@@ -1451,28 +1460,56 @@ fn flake69_a_window_read_whose_host_was_not_found_again_is_read_once_more() -> R
         "GONE the host is stopping; retry with the next host",
         "the stopping host's answer to the window, as CI showed it"
     );
-    until("the next page of the window got no answer", || {
-        first.seen().iter().any(|line| line.ends_with(" no-answer"))
-    })?;
-    // The host started again takes the socket path while the reader's rediscovery still waits for the project.
-    first.finish()?;
+    // The look for the host again probes the stopping host's health check (closed without an answer), then the
+    // client's `ensure` waits its 10 s for the project. Within that wait the host started again is published, on a
+    // socket path of its own.
+    until(
+        "the look for the host again probed the stopping host",
+        || {
+            first
+                .seen()
+                .iter()
+                .any(|line| line.as_str() == "GET /healthz first no-answer")
+        },
+    )?;
     let second = Again::start(
-        dir.path().join("host.sock"),
+        dir.path().join("next.sock"),
         "t-first",
         "t-second",
         Life::Second,
     )?;
     second.announce(&project)?;
-    let got = expect(&link, Duration::from_secs(15), &["window", "up", "caught", "event"])
-        .map_err(|why| {
-            format!("{why}: one failed rediscovery ended the reader (its ensure waited 10 s for the project)")
+    let got = expect(
+        &link,
+        Duration::from_secs(15),
+        &["window", "up", "caught", "event"],
+    )
+    .map_err(|why| format!("{why}: the look for the host again ended the reader"))?;
+    let first_seen = first.seen();
+    let gone = first_seen
+        .iter()
+        .position(|line| line.starts_with("GET /v1/runs/R/inputs?"))
+        .ok_or_else(|| {
+            format!("the inputs page was not asked of the stopping host: {first_seen:?}")
         })?;
+    assert!(
+        first_seen[..=gone]
+            .iter()
+            .all(|line| line.ends_with(" first")),
+        "only the first host was asked before its 503: {first_seen:?}"
+    );
+    assert_eq!(
+        first_seen[gone + 1..],
+        vec!["GET /healthz first no-answer".to_owned()],
+        "after its 503 the stopping host is asked nothing but the one health check of the look for the host again: \
+         its token is not sent again (R-100): {first_seen:?}"
+    );
     let Got::Window(window) = &got[0] else {
         return Err("not a window".into());
     };
     assert_eq!(
         window.snapshot["watermark"], 5,
-        "the window is read again from the host started again"
+        "the snapshot is kept: the window is read again at the same H"
     );
     let Got::Event(event) = &got[3] else {
         return Err("not an event".into());
@@ -1486,29 +1523,33 @@ fn flake69_a_window_read_whose_host_was_not_found_again_is_read_once_more() -> R
         seen.iter().all(|line| line.ends_with(" second")),
         "the first host's token reached the next host: {seen:?}"
     );
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("GET /healthz second"),
+        "the host is looked for again first, then only the host found again is asked: {seen:?}"
+    );
     assert!(
-        seen.iter().any(|line| line.starts_with("GET /v1/runs/R ")),
-        "the window is read again from a fresh snapshot: {seen:?}"
+        seen.iter()
+            .any(|line| line.starts_with("GET /v1/runs/R/inputs?limit=100&watermark=5 second")),
+        "the page that was answered 503 is read again from the host started again, with its exact query: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|line| !line.starts_with("GET /v1/runs/R ")
+            && !line.starts_with("GET /v1/runs/R/events?")),
+        "the snapshot is kept and no page is read twice: the query and the watermark survive the rediscovery: {seen:?}"
     );
     assert!(conn.refused().is_none());
-    assert_eq!(
-        first
-            .seen()
-            .iter()
-            .filter(|line| line.ends_with(" no-answer"))
-            .count(),
-        1,
-        "one rediscovery, then the host found again: {:?}",
-        first.seen()
-    );
     drop(project_lock);
     Ok(())
 }
 
 /// FLAKE-69, the window's own read: the reader starts from no snapshot (its H is 0) and the host closes its getRun
-/// without an answer; the project is another client's and cannot be opened, so the host is not found again at once
-/// (two of the reader's 500 ms turns). Before the fix that one unanswered page ended the reader. The host started
-/// again is found, the window is read from its fresh snapshot and the run's next event arrives from it.
+/// without an answer (said once: `getRun unavailable`); the project is another client's and cannot be opened for
+/// the lock a client starting a host takes, so the host is not found again at once. Before the fix that one
+/// unanswered page ended the reader. The host started again is found, the window is read from its fresh snapshot and
+/// the run's next event arrives from it. The host started again is published only after two of the reader's looks for
+/// the host again were seen to fail, each as its probe of the health check of the host `host.json` names
+/// (FL69-R-150: no fixed sleep stands in for the reader's turns).
 #[test]
 fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_again() -> R {
     let (dir, project) = project()?;
@@ -1520,18 +1561,33 @@ fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_
     )?;
     first.announce(&project)?;
     let conn = Conn::new(&project, first.host());
-    // The host closes without an answer, and the project is another client's and cannot even be opened.
+    // The host closes without an answer. The project is another client's: it can be traversed (`host.json` is read,
+    // so each look for the host again probes the health check of the host it names and sees it fail) but not opened
+    // for the lock a client starting a host takes.
     let project_lock = start_lock(&project)?;
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
-    std::fs::set_permissions(&project, closed)?;
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o111),
+    )?;
     first.set_life(Life::NoAnswer);
     // H is 0: the window is read from a snapshot, asked for first.
     let link = conn.resume("R", false, 0);
     until("the getRun got no answer", || {
-        first.seen().iter().any(|line| line.ends_with(" no-answer"))
+        first
+            .seen()
+            .iter()
+            .any(|line| line.starts_with("GET /v1/runs/R ") && line.ends_with(" no-answer"))
     })?;
-    // The host started again serves the same socket path but is not found yet: the rediscovery finds nothing, once
-    // more than once (two of the reader's 500 ms turns).
+    // The host started again serves the same socket path but is not found yet (no `host.json` names it): the
+    // reader's looks for the host again find nothing. The second failed look is waited for, not a sleep.
+    until("the second look for the host again failed", || {
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.starts_with("GET /healthz") && line.ends_with(" no-answer"))
+            .count()
+            >= 2
+    })?;
     first.finish()?;
     let second = Again::start(
         dir.path().join("host.sock"),
@@ -1539,7 +1595,6 @@ fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_
         "t-second",
         Life::Second,
     )?;
-    std::thread::sleep(Duration::from_millis(1500));
     std::fs::set_permissions(
         &project,
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -1589,7 +1644,7 @@ fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_
         first
             .seen()
             .iter()
-            .filter(|line| line.ends_with(" no-answer"))
+            .filter(|line| line.starts_with("GET /v1/runs/R ") && line.ends_with(" no-answer"))
             .count(),
         1,
         "one unanswered snapshot, then the host found again: {:?}",
@@ -1599,11 +1654,15 @@ fn flake69_a_window_whose_snapshot_got_no_answer_is_read_once_the_host_is_found_
     Ok(())
 }
 
-/// FLAKE-69, the stream's own failure: the stream died and the connection that follows is closed without an answer;
-/// the host cannot be found again (the project is another client's and cannot be opened), while the host started
-/// again already serves the same socket path with a token of its own. Before the fix the reader opened the stream
-/// again with the first host's token against it (403: stale, the reader ended). It looks for the host again first,
-/// and the run's next event arrives from the new host.
+/// FLAKE-69, the stream's own failure: the stream died and the connection that follows would be closed without an
+/// answer; the host cannot be found again (the project is another client's: traversable, so each look for the host
+/// again probes the health check of the host `host.json` names and sees it fail, but not openable for the lock a
+/// client starting a host takes), while the host started again already serves the same socket path with a token of
+/// its own. Before the fix the reader opened the stream again at once with the first host's token (against the host
+/// that did not answer; against the host started again it is 403: stale, the reader ended). It looks for the host
+/// again first (R-101: the stream is never opened again against the host that did not answer), and the run's next
+/// event arrives from the new host. The host started again is published only after two of the reader's looks for the
+/// host again were seen to fail (FL69-R-150: no fixed sleep stands in for the reader's turns).
 #[test]
 fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R {
     let (dir, project) = project()?;
@@ -1613,23 +1672,37 @@ fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R
         "t-second",
         Life::First,
     )?;
+    first.announce(&project)?;
     let conn = Conn::new(&project, first.host());
     let link = conn.resume("R", false, 5);
     expect(&link, Duration::from_secs(5), &["up", "caught"])?;
-    // The host is gone for good: the project is another client's and cannot even be opened (so the client's
-    // rediscovery finds nothing at once, root or not), and the connection that follows the stream's end is closed
-    // without an answer.
+    // The host is gone for good: the project is another client's (traversable, so each look for the host again
+    // probes the health check of the host `host.json` names and sees it fail, but not openable for the lock a client
+    // starting a host takes), and the connection that follows the stream's end is closed without an answer.
     let project_lock = start_lock(&project)?;
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
-    std::fs::set_permissions(&project, closed)?;
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o111),
+    )?;
     first.set_life(Life::NoAnswer);
     first.end_streams();
     expect(&link, Duration::from_secs(5), &["down"])?;
-    until("the reopen got no answer", || {
-        first.seen().iter().any(|line| line.ends_with(" no-answer"))
+    until("the second look for the host again failed", || {
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.starts_with("GET /healthz") && line.ends_with(" no-answer"))
+            .count()
+            >= 2
+    })
+    .map_err(|why| {
+        format!(
+            "{why}: the reopen went to a host with the first host's token (refused={:?}); the first host saw {:?}",
+            conn.refused(),
+            first.seen()
+        )
     })?;
-    // The host started again takes the socket path at once but is not found yet (no `host.json` names it): the
-    // reader's rediscovery finds nothing, once more than once (two of its 500 ms turns).
+    // The host started again takes the socket path at once but is not found yet (no `host.json` names it).
     first.finish()?;
     let second = Again::start(
         dir.path().join("host.sock"),
@@ -1637,7 +1710,6 @@ fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R
         "t-second",
         Life::Second,
     )?;
-    std::thread::sleep(Duration::from_millis(1500));
     std::fs::set_permissions(
         &project,
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -1673,12 +1745,682 @@ fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R
         first
             .seen()
             .iter()
-            .filter(|line| line.ends_with(" no-answer"))
+            .filter(|line| line.starts_with("GET /v1/events") && line.ends_with(" no-answer"))
             .count(),
-        1,
-        "one failed rediscovery, then the host found again: {:?}",
+        0,
+        "the stream is not opened again against the host that did not answer: only after the host was found again \
+         (R-101); the first host saw {:?}",
         first.seen()
     );
     drop(project_lock);
+    Ok(())
+}
+
+/// A host of the test's own whose health check answers 200 and whose every other request `answer` decides: the
+/// bytes written, or `None` to close the connection without an answer. Every request is counted.
+struct Healthy {
+    socket: PathBuf,
+    asked: Arc<AtomicUsize>,
+    health: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Healthy {
+    fn start(
+        socket: PathBuf,
+        answer: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static,
+    ) -> R<Healthy> {
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let (asked, health, stop) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (asked_in, health_in, stop_in) = (asked.clone(), health.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            while !stop_in.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Some((line, _token)) = read_request(&mut stream) else {
+                            continue;
+                        };
+                        if line == "GET /healthz" {
+                            health_in.fetch_add(1, Ordering::SeqCst);
+                            let _ =
+                                stream.write_all(&reply_bytes("200 OK", &json!({"status": "ok"})));
+                        } else {
+                            asked_in.fetch_add(1, Ordering::SeqCst);
+                            if let Some(bytes) = answer(&line) {
+                                let _ = stream.write_all(&bytes);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Healthy {
+            socket,
+            asked,
+            health,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn host(&self) -> HostInfo {
+        HostInfo {
+            pid: std::process::id(),
+            socket: self.socket.clone(),
+            token: "t".to_owned(),
+        }
+    }
+
+    /// `project/.hoh/host.json` names the host.
+    fn announce(&self, project: &Path) -> R {
+        let host = self.host();
+        std::fs::write(
+            project.join(".hoh/host.json"),
+            json!({"pid": host.pid, "socket": host.socket, "token": host.token}).to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// (requests other than the health check, health checks) asked so far.
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.asked.load(Ordering::SeqCst),
+            self.health.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl Drop for Healthy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// An answer with its JSON body, as the host writes it.
+fn reply_bytes(status: &str, body: &Value) -> Vec<u8> {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The link's events for `wait`, each given back to the reader: how many were notices, and whether the reader
+/// ended (its channel closed) within the wait.
+fn collect(link: &Link, wait: Duration) -> (usize, bool) {
+    let (mut said, mut ended) = (0, false);
+    let end = Instant::now() + wait;
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && !left.is_zero()
+    {
+        match link.events.recv_timeout(left) {
+            Ok(got) => {
+                link.budget.release(&got);
+                said += usize::from(matches!(got, Got::Unavailable(_)));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ended = true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
+    (said, ended)
+}
+
+/// FL69-R-100 (DC-FLAKE69-HOST H2, H6; REQ-005 behaviour 3): the window's inputs page is answered 503 GONE by the
+/// host stopping while the next host takes the socket path at once, with a token of its own. The reader's next
+/// request is made only after the host was found again: the stopping host receives nothing after its 503 (before
+/// the fix the page was asked of it again 200 ms later, with its token, which the next host on that path answered
+/// 403: the reader ended, the ordering CI met). The page is read again from the next host with its exact query (the
+/// snapshot and its watermark kept, no page read twice), and the run's next event arrives from it.
+#[test]
+fn flake69_r100_a_window_page_answered_503_is_read_again_from_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::StopsMidst,
+    )?;
+    again.announce(&project)?;
+    again.takes_over_after_503(&project);
+    let conn = Conn::new(&project, again.host());
+    let link = conn.bootstrap(&run_with_inputs(), false);
+    let got = expect(
+        &link,
+        Duration::from_secs(5),
+        &["unavailable", "window", "up", "caught", "event"],
+    )
+    .map_err(|why| {
+        format!(
+            "{why}: the page was asked again with the stopping host's token, which the next host on its path \
+             answered 403 (refused={:?}); the hosts saw {:?}",
+            conn.refused(),
+            again.seen()
+        )
+    })?;
+    assert_eq!(
+        unavailable(&got),
+        "GONE the host is stopping; retry with the next host",
+        "the stopping host's answer to the window, as CI showed it"
+    );
+    let Got::Window(window) = &got[1] else {
+        return Err("not a window".into());
+    };
+    assert_eq!(
+        window.snapshot["watermark"], 5,
+        "the snapshot is kept: the window is read again at the same H"
+    );
+    assert!(
+        window.inputs.is_some(),
+        "the inputs page is part of the window read again"
+    );
+    let Got::Event(event) = &got[4] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = again.seen();
+    let gone = seen
+        .iter()
+        .position(|line| line.starts_with("GET /v1/runs/R/inputs?"))
+        .ok_or_else(|| format!("the inputs page was not asked: {seen:?}"))?;
+    assert!(
+        seen[..=gone].iter().all(|line| line.ends_with(" first")),
+        "only the first host was asked before its 503: {seen:?}"
+    );
+    assert_eq!(
+        seen.get(gone + 1).map(String::as_str),
+        Some("GET /healthz second"),
+        "after the 503 the host is looked for again, never asked with the old token: {seen:?}"
+    );
+    assert!(
+        seen[gone + 1..]
+            .iter()
+            .all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen[gone + 1..]
+            .iter()
+            .any(|line| line.starts_with("GET /v1/runs/R/inputs?limit=100&watermark=5 second")),
+        "the page is read again from the host found again with its exact query: {seen:?}"
+    );
+    assert!(
+        seen[gone + 1..]
+            .iter()
+            .all(|line| !line.starts_with("GET /v1/runs/R ")
+                && !line.starts_with("GET /v1/runs/R/events?")),
+        "no fresh snapshot and no page read twice: the query and the watermark are kept: {seen:?}"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    Ok(())
+}
+
+/// FL69-R-100 (H2, H6), the window's own snapshot: the reader starts from no snapshot (its H is 0) and the host
+/// stopping answers its getRun 503 GONE while the next host takes the socket path at once, with a token of its own.
+/// Said once (the host's words), the snapshot is read again from the host found again and the run's next event
+/// arrives from it. Before the fix the reader slept 200 ms and asked the same path with the old token (403: the
+/// reader ended).
+#[test]
+fn flake69_r100_a_snapshot_answered_503_is_read_again_from_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Stopping,
+    )?;
+    again.announce(&project)?;
+    again.takes_over_after_503(&project);
+    let conn = Conn::new(&project, again.host());
+    let link = conn.resume("R", false, 0);
+    let got = expect(
+        &link,
+        Duration::from_secs(5),
+        &["unavailable", "window", "up", "caught", "event"],
+    )
+    .map_err(|why| {
+        format!(
+            "{why}: the snapshot was asked again with the stopping host's token, which the next host on its path \
+             answered 403 (refused={:?}); the hosts saw {:?}",
+            conn.refused(),
+            again.seen()
+        )
+    })?;
+    assert_eq!(
+        unavailable(&got),
+        "GONE the host is stopping; retry with the next host",
+        "the stopping host's answer, the host's words"
+    );
+    let Got::Window(window) = &got[1] else {
+        return Err("not a window".into());
+    };
+    assert_eq!(
+        window.snapshot["watermark"], 5,
+        "the window is read from the snapshot the next host gave"
+    );
+    let Got::Event(event) = &got[4] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = again.seen();
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("GET /v1/runs/R first"),
+        "the snapshot was asked of the host before its 503: {seen:?}"
+    );
+    assert_eq!(
+        seen.get(1).map(String::as_str),
+        Some("GET /healthz second"),
+        "after the 503 the host is looked for again, never asked with the old token: {seen:?}"
+    );
+    assert!(
+        seen[1..].iter().all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen[1..].iter().any(|line| line == "GET /v1/runs/R second"),
+        "the snapshot is read again from the host found again: {seen:?}"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    Ok(())
+}
+
+/// FL69-R-101 (H2, H6): the open stream ends when the next host already serves the socket path (the reader was
+/// scheduled late). The stream is opened again only after the host was found again: the old host's token is never
+/// sent on the next host's socket (before the fix a closed stream kept `found`, and the reopen with the old token
+/// was answered 403: stale, the reader ended). The run's next event arrives from the next host.
+#[test]
+fn flake69_r101_a_stream_that_closed_opens_against_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::First,
+    )?;
+    again.announce(&project)?;
+    let conn = Conn::new(&project, again.host());
+    let link = conn.resume("R", false, 5);
+    expect(&link, Duration::from_secs(5), &["up", "caught"])?;
+    // The next host serves the socket path from now on (`host.json` names it, its token is its own), then the
+    // first host's streams end.
+    again.set_life(Life::Second);
+    again.announce(&project)?;
+    again.end_streams();
+    expect(&link, Duration::from_secs(5), &["down"])?;
+    let got = expect(&link, Duration::from_secs(8), &["up", "caught", "event"])
+        .map_err(|why| {
+            format!(
+                "{why}: the stream was opened again with the old token before the host was found again (refused={:?}); \
+                 the hosts saw {:?}",
+                conn.refused(),
+                again.seen()
+            )
+        })?;
+    let Got::Event(event) = &got[2] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = again.seen();
+    let closed = seen
+        .iter()
+        .position(|line| line.starts_with("GET /v1/events?run_id=R&after=5 first"))
+        .ok_or_else(|| format!("the stream was not opened: {seen:?}"))?;
+    assert_eq!(
+        seen.get(closed + 1).map(String::as_str),
+        Some("GET /healthz second"),
+        "after the stream closed the host is looked for again, never asked with the old token: {seen:?}"
+    );
+    assert!(
+        seen[closed + 1..]
+            .iter()
+            .all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen[closed + 1..]
+            .iter()
+            .any(|line| line == "GET /v1/events?run_id=R&after=5 second"),
+        "the stream is opened again against the host found again: {seen:?}"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    Ok(())
+}
+
+/// FL69-R-102 (H2, H6), the project-level reader (no run): its page is answered 503 GONE by the host stopping while
+/// the next host takes the socket path at once, with a token of its own. Said once (the host's words), the page is
+/// read again from the host found again and the stream opens against it. Before the fix the page was asked again
+/// 200 ms later with the old token, which the next host answered 403: the reader ended.
+#[test]
+fn flake69_r102_a_project_page_answered_503_is_read_again_from_the_host_found_again() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Stopping,
+    )?;
+    again.announce(&project)?;
+    again.takes_over_after_503(&project);
+    let conn = Conn::new(&project, again.host());
+    let link = conn.resume("", true, 0);
+    let got = expect(
+        &link,
+        Duration::from_secs(5),
+        &["unavailable", "up", "caught", "event"],
+    )
+    .map_err(|why| {
+        format!(
+            "{why}: the page was asked again with the stopping host's token, which the next host on its path \
+             answered 403 (refused={:?}); the hosts saw {:?}",
+            conn.refused(),
+            again.seen()
+        )
+    })?;
+    assert_eq!(
+        unavailable(&got),
+        "GONE the host is stopping; retry with the next host",
+        "the stopping host's answer, the host's words"
+    );
+    let Got::Event(event) = &got[3] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    let seen = again.seen();
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("GET /v1/project/events?order=desc&limit=1 first"),
+        "the page was asked of the host before its 503: {seen:?}"
+    );
+    assert_eq!(
+        seen.get(1).map(String::as_str),
+        Some("GET /healthz second"),
+        "after the 503 the host is looked for again, never asked with the old token: {seen:?}"
+    );
+    assert!(
+        seen[1..].iter().all(|line| line.ends_with(" second")),
+        "the first host's token reached the next host: {seen:?}"
+    );
+    assert!(
+        seen[1..]
+            .iter()
+            .any(|line| line == "GET /v1/project/events?order=desc&limit=1 second"),
+        "the page is read again from the host found again: {seen:?}"
+    );
+    assert!(
+        seen[1..]
+            .iter()
+            .any(|line| line == "GET /v1/events?after=5 second"),
+        "the stream opens against the host found again: {seen:?}"
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    Ok(())
+}
+
+/// FL69-R-102 (H2, H6), the project-level reader's page without an answer while no host is found again at once:
+/// the host `host.json` names closes its health check too, and the project is another client's (traversable, so
+/// each look for the host again probes that health check and sees it fail, but not openable for the lock a client
+/// starting a host takes). The reader is said once why it cannot go on and keeps looking for the host until the one
+/// started again is found; its publication is waited for after two failed looks (FL69-R-150: no fixed sleep).
+/// Before the fix one failed look ended the reader.
+#[test]
+fn flake69_r102_a_project_page_without_answer_is_read_once_the_host_is_found_again() -> R {
+    let (dir, project) = project()?;
+    let mut first = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::First,
+    )?;
+    first.announce(&project)?;
+    let conn = Conn::new(&project, first.host());
+    let project_lock = start_lock(&project)?;
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o111),
+    )?;
+    first.set_life(Life::NoAnswer);
+    let link = conn.resume("", true, 0);
+    until("the page got no answer", || {
+        first
+            .seen()
+            .iter()
+            .any(|line| line.starts_with("GET /v1/project/events?") && line.ends_with(" no-answer"))
+    })?;
+    until(
+        "the second look for the host again failed",
+        || {
+            first
+                .seen()
+                .iter()
+                .filter(|line| line.as_str() == "GET /healthz first no-answer")
+                .count()
+                >= 2
+        },
+    )
+    .map_err(|why| {
+        format!(
+            "{why}: one failed look for the host again ended the reader (refused={:?}); the first host saw {:?}",
+            conn.refused(),
+            first.seen()
+        )
+    })?;
+    // The host started again serves the same socket path but is not found yet (no `host.json` names it).
+    first.finish()?;
+    let second = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Second,
+    )?;
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    // Only now is the host started again found.
+    second.announce(&project)?;
+    let got = expect(
+        &link,
+        Duration::from_secs(15),
+        &["unavailable", "up", "caught", "event"],
+    )
+    .map_err(|why| format!("{why}: the unanswered page ended the reader"))?;
+    assert_eq!(
+        unavailable(&got),
+        format!(
+            "GONE: cannot open {}: Permission denied (os error 13)",
+            project.display()
+        ),
+        "said once: why the host was not found again"
+    );
+    let Got::Event(event) = &got[3] else {
+        return Err("not an event".into());
+    };
+    assert_eq!(
+        (event["seq"].as_i64(), event["kind"].as_str()),
+        (Some(6), Some("run.resumed"))
+    );
+    assert_eq!(
+        second.seen(),
+        vec![
+            "GET /healthz second".to_owned(),
+            "GET /v1/project/events?order=desc&limit=1 second".to_owned(),
+            "GET /v1/events?after=5 second".to_owned()
+        ],
+        "the host is looked for again, then only the host found again is asked"
+    );
+    assert_eq!(
+        first
+            .seen()
+            .iter()
+            .filter(|line| line.starts_with("GET /v1/project/events?"))
+            .count(),
+        1,
+        "one unanswered page, then the host found again: {:?}",
+        first.seen()
+    );
+    assert!(
+        conn.refused().is_none(),
+        "no token of the first host reached the next host"
+    );
+    drop(project_lock);
+    Ok(())
+}
+
+/// FL69-R-104 (DC-FLAKE69-HOST H1 `Answered`, H4): a host that answers, but with what the window cannot use (500,
+/// 404, or a 200 whose body is not the Event page asked for). The reader is said once and ends, as on f2fad213.
+/// Before the fix every such page was taken for one without an answer (`Unanswered`): said again and read again
+/// every 500 ms without end (37 requests and 13 lines in 6 s).
+#[test]
+fn flake69_r104_a_page_answered_with_what_the_window_cannot_use_is_said_once_and_ends_the_reader()
+-> R {
+    for (status, body) in [
+        (
+            "500 Internal Server Error",
+            json!({"code": "ERROR", "message": "boom"}),
+        ),
+        (
+            "404 Not Found",
+            json!({"code": "ERROR", "message": "no such page"}),
+        ),
+        // A 200 whose body is not the Event page asked for: its watermark is not the one the query named.
+        (
+            "200 OK",
+            json!({"code": "ERROR", "message": "no", "items": [], "watermark": 4, "next_cursor": null}),
+        ),
+    ] {
+        let (dir, project) = project()?;
+        let reply = reply_bytes(status, &body);
+        let healthy = Healthy::start(dir.path().join("host.sock"), move |line: &str| {
+            Some(if line.starts_with("GET /v1/runs/R/events?") {
+                reply.clone()
+            } else {
+                reply_bytes("200 OK", &json!({"items": [], "next_cursor": null}))
+            })
+        })?;
+        healthy.announce(&project)?;
+        let conn = Conn::new(&project, healthy.host());
+        let link = conn.bootstrap(&run_with_inputs(), false);
+        let (said, ended) = collect(&link, Duration::from_secs(4));
+        let (asked, health) = healthy.counts();
+        drop(link);
+        println!(
+            "R-104 {status}: asked {asked} times (the health check {health}), said {said}, ended {ended}"
+        );
+        assert!(
+            ended,
+            "{status}: the reader did not end within 4 s (asked {asked} times, said {said})"
+        );
+        assert_eq!(said, 1, "{status}: the reader is said once, not {said}");
+        assert!(
+            asked <= 2,
+            "{status}: the page is not read again without end (asked {asked} times)"
+        );
+    }
+    Ok(())
+}
+
+/// FL69-R-105 (DC-FLAKE69-HOST H3, H4): while a host whose health check answers never answers the snapshot, the
+/// reader pauses 500 ms before every look for the host again and is said once: in 5 s it asks getRun at most 11
+/// times and makes at most 21 requests in all (two per turn of 500 ms: the health check and the page). Before the
+/// fix a page without an answer was read twice per turn (the second time from the host found again) and said per
+/// turn: 26 times in 6 s.
+#[test]
+fn flake69_r105_a_reader_whose_snapshot_gets_no_answer_asks_at_most_twice_a_turn() -> R {
+    let (dir, project) = project()?;
+    let healthy = Healthy::start(dir.path().join("host.sock"), |_| None)?;
+    healthy.announce(&project)?;
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.resume("R", false, 0);
+    let (said, ended) = collect(&link, Duration::from_secs(5));
+    let (asked, health) = healthy.counts();
+    drop(link);
+    println!(
+        "R-105: in 5 s getRun asked {asked} times, the health check {health} times; said {said}, ended {ended}"
+    );
+    assert!(!ended, "the reader keeps looking for the host again");
+    assert!(said <= 1, "one notice per outage (H4), not {said}");
+    assert!(
+        asked <= 11,
+        "at most one snapshot per turn of 500 ms: {asked} in 5 s"
+    );
+    assert!(
+        asked + health <= 21,
+        "at most two requests per turn of 500 ms: {} in 5 s",
+        asked + health
+    );
+    Ok(())
+}
+
+/// FL69-R-105 (H3), the stop check after the pause: a link dropped while its reader pauses before it looks for the
+/// host again ends the reader there; nothing is asked of any host after the drop. Before the fix the snapshot was
+/// read again from the host found again before the notice, so the look for the host again was already made.
+#[test]
+fn flake69_r105_a_link_dropped_while_its_reader_pauses_before_it_looks_again_asks_nothing_more() -> R
+{
+    let (dir, project) = project()?;
+    let healthy = Healthy::start(dir.path().join("host.sock"), |_| None)?;
+    healthy.announce(&project)?;
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.resume("R", false, 0);
+    let got = link
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the reader said nothing")?;
+    link.budget.release(&got);
+    assert_eq!(kind(&got), "unavailable", "the first event is the notice");
+    let Got::Unavailable(why) = &got else {
+        return Err("not a notice".into());
+    };
+    assert_eq!(why.as_str(), "getRun unavailable");
+    // The reader pauses 500 ms before it looks for the host again: the link is dropped within that pause.
+    drop(link);
+    std::thread::sleep(Duration::from_millis(1500));
+    let (asked, health) = healthy.counts();
+    assert_eq!(
+        (asked, health),
+        (1, 0),
+        "after the drop the reader looked for the host again (its health check was asked {health} time(s)) or \
+         read the snapshot again ({asked} times)"
+    );
     Ok(())
 }
