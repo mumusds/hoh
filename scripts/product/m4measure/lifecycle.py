@@ -21,7 +21,9 @@ sight because every process in a scope descended from the runner, or a service c
    steps 3 and the standalone reap). A unit that is already not loaded is not stopped by name: it counts as stopped
    (`gone_before_stop`) only when the show is the collected-unit shape `not_loaded` already uses and MainPID is 0,
    and the cgroup the record holds is empty or absent; any other not-loaded read stays `not_loaded` and not stopped
-   (FLAKE-48/54). The later readback still requires that no new instance appears within the window;
+   (FLAKE-48/54). A stop that exits non-zero is shown once more and decided the same way: a gone instance is
+   stopped, and a live instance stays a stop failure. The later readback returns on the manager's first answer that
+   the unit is stopped with no pending restart;
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
    cgroup gets SIGTERM through a pidfd opened for it and confirmed in that cgroup after the open;
@@ -1252,7 +1254,8 @@ class Manifest:
     def service_view(state: dict, mark: str | None) -> dict:
         """What a record keeps of the manager's answer about a service: never its environment, only whether it holds
         the mark."""
-        return {**{k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID', 'error')},
+        return {**{k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID',
+                                              'ControlGroup', 'MainPID', 'error')},
                 'marked': marked(state.get('Environment'), mark)}
 
     @staticmethod
@@ -1262,39 +1265,58 @@ class Manifest:
         is `ours_to_stop` (DC-LOW24-CLEANUP-3 E1)."""
         return ours_to_stop(s, state)
 
-    def service_instance_gone(self, record: dict, state: dict) -> bool:
+    def service_instance_gone(self, record: dict, state: dict) -> tuple[bool, 'Observation | None']:
         """Whether a not-loaded service's recorded instance has no process left (FLAKE-48/54).
 
         The show must be the collected-unit shape `not_loaded` already decides (exit 0, LoadState not-found, no
         ControlGroup, no InvocationID) and must report MainPID 0. The record, written at the guardian's first sight,
         holds that instance's cgroup path and (dev, ino); the object must be empty or absent (`empty`, `removed`, or
         `replaced`, the registered inode gone). A main pid, a control group, an invocation, a populated or unreadable
-        cgroup, or a record with no cgroup identity is not proof. This read is not entered in the ledger: the pass's
-        later cgroup step still records that object as it does today."""
+        cgroup, or a record with no cgroup identity is not proof. The cgroup observation is returned so the caller
+        enters its faults in that object's stop stage: nothing is dropped because a later step may read the cgroup
+        again (DC-LOW24-CLEANUP-2 D1). Returns (gone, observation) or (False, None) when no read was made."""
         if not self.not_loaded(state) or state.get('MainPID') != '0':
-            return False
+            return False, None
         if record.get('cgroup') is None or record.get('dev') is None or record.get('ino') is None:
-            return False
+            return False, None
         seen = caught_cgroup_state(record['cgroup'], (record['dev'], record['ino']))
-        return seen.fault is None and seen.outcome in ('empty', 'removed', 'replaced')
+        gone = seen.fault is None and seen.outcome in ('empty', 'removed', 'replaced')
+        return gone, seen
 
     def stop_service(self, s: dict, ledger: 'Ledger | None' = None) -> dict:
         """Cleanup step 0 for one registered service: `systemctl --user stop --no-block` while the manager's unit at its
         name is that service (`ours_to_stop`); the stop job ends a pending Restart= and runs beside the signals of the
         later steps. A unit that is not loaded at this read is not stopped by name. It is recorded stopped
         (`gone_before_stop`) only when `service_instance_gone` holds; otherwise the row stays `not_loaded` and not
-        stopped, and the later readback still requires no new instance within the window. A manager call that did not
-        complete is the service's fault in `ledger` (E2), and so is a record with neither an InvocationID nor a mark
-        while a unit is loaded at its name (`identity_unrecorded`, E1)."""
+        stopped. A `systemctl stop` that exits non-zero is shown once more and decided the same way: a gone instance
+        is `gone_before_stop`, and a live instance stays a stop failure (`stop_failed`). The later readback returns on
+        the manager's first answer that the unit is stopped with no pending restart. A cgroup read made for that
+        decision enters its faults in this object's stop stage (D1): nothing is dropped because a later step may read
+        the cgroup again. A manager call that did not complete is the service's fault in `ledger` (E2), and so is a
+        record with neither an InvocationID nor a mark while a unit is loaded at its name (`identity_unrecorded`, E1)."""
         ledger = Ledger() if ledger is None else ledger
         state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
         ledger.add('stop', fault)
         row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(state, s.get('mark')),
                'stopped': False}
+
+        def remember(decided: dict, seen: 'Observation | None') -> None:
+            """The ControlGroup, MainPID and cgroup read this decision used (FL48-R-104)."""
+            row['seen']['ControlGroup'] = decided.get('ControlGroup')
+            row['seen']['MainPID'] = decided.get('MainPID')
+            row['cgroup_read'] = None if seen is None else seen.outcome
+
+        def enter(seen: 'Observation | None') -> None:
+            """FL48-R-101: this read's faults are the stop stage's. A later read does not stand in for them."""
+            ledger.note('stop', seen)
+
         if state.get('exit') != 0:
             row['result'] = 'unreadable'
         elif state.get('LoadState') != 'loaded':
-            if self.service_instance_gone(s, state):
+            gone, seen = self.service_instance_gone(s, state)
+            enter(seen)
+            remember(state, seen)
+            if gone:
                 row['stopped'] = True
                 row['result'] = 'gone_before_stop'
             else:
@@ -1307,8 +1329,22 @@ class Manifest:
             row['stop'], fault = caught_manager('unit stop', lambda: self.systemctl(
                 ['stop', '--no-block', s['name']], self.real_env.get('XDG_RUNTIME_DIR', '')))
             ledger.add('stop', fault)
-            row['stopped'] = row['stop'].get('exit') == 0
+            exited = row['stop'].get('exit')
+            row['stopped'] = exited == 0
             row['result'] = 'stop_queued' if row['stopped'] else 'stop_failed'
+            # FL48-R-100: the unit can be collected between the show above and this stop (exit 5, not loaded).
+            # Show once more. A gone instance is stopped; a live instance stays a stop failure.
+            if fault is None and type(exited) is int and exited != 0:
+                again, again_fault = caught_manager('unit show', lambda: self.scope_state(
+                    s['name'], props=SERVICE_PROPS))
+                ledger.add('stop', again_fault)
+                if again_fault is None:
+                    gone, seen = self.service_instance_gone(s, again)
+                    enter(seen)
+                    remember(again, seen)
+                    if gone:
+                        row['stopped'] = True
+                        row['result'] = 'gone_before_stop'
         return row
 
     def service_stopped(self, s: dict, ledger: 'Ledger | None' = None) -> tuple[bool, dict]:

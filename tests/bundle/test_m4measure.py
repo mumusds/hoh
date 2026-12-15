@@ -3502,8 +3502,15 @@ class C5FixRound2(unittest.TestCase):
                 self.assertEqual(calls,[]);self.assertEqual(row['result'],'empty')
                 self.assertFalse(manager['stopped']);self.assertEqual(manager['result'],'not_loaded')
                 self.assertNotIn('stop',manager)
-                self.assertTrue(proof['ok'],proof['problems'])
-                self.assertFalse(any(' stop:' in p for p in proof['problems']),proof['problems'])
+                if case=='unreadable':
+                    # FL48-R-101, DC-LOW24-CLEANUP-2 D1. This cell used to require a silent pass (proof ok, no stop
+                    # problem). That pinned dropping the cgroup read's error because the later drain reads the cgroup
+                    # again. D1 forbids that drop: the error is this object's stop fault and the proof is not ok.
+                    self.assertFalse(proof['ok'])
+                    self.assertTrue(any(' stop:' in p and 'EACCES' in p for p in proof['problems']),proof['problems'])
+                else:
+                    self.assertTrue(proof['ok'],proof['problems'])
+                    self.assertFalse(any(' stop:' in p for p in proof['problems']),proof['problems'])
     def test_flake48_collected_service_still_needs_a_readback_without_restart(self):
         from unittest.mock import patch
         m=self.service_manifest(self.fake_root())
@@ -3585,6 +3592,92 @@ class C5FixRound2(unittest.TestCase):
                     self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
                 else:
                     self.assertEqual((manager['stopped'],manager['result']),(False,'not_loaded'))
+    def test_flake48_r102_the_readback_text_is_the_first_stopped_answer(self):
+        # FL48-R-102: the readback returns on the manager's first answer that the unit is stopped with no pending
+        # restart. It does not claim the window stays free of a new instance.
+        for doc in (lifecycle.__doc__, lifecycle.Manifest.stop_service.__doc__):
+            self.assertIn("manager's first answer", doc)
+            self.assertNotIn('no new instance', doc)
+    def test_flake48_r103_a_replaced_cgroup_is_gone_before_stop(self):
+        # FL48-R-103: the replaced branch. The registered inode is gone and another cgroup sits at the path.
+        root=self.fake_root();m=self.service_manifest(root);s=m.scopes[0]
+        directory=lifecycle.cgroup_dir(s['cgroup'])
+        directory.rename(directory.with_name('retired'))
+        self.scope_dir(root,s['cgroup'])
+        proof,calls,_=self.run_service_cleanup(m,[self.collected])
+        row=proof['steps']['scopes'][0];manager=row['manager']
+        self.assertEqual(calls,[])
+        self.assertEqual(row['result'],'replaced')
+        self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+        self.assertTrue(proof['ok'],proof['problems'])
+    def test_flake48_r103_a_missing_cgroup_identity_is_not_gone(self):
+        # FL48-R-103: without a cgroup path, dev or ino the instance is not gone, and no cgroup read is made.
+        m=self.service_manifest(self.fake_root())
+        state={'exit':0,**self.collected}
+        for drop in (('cgroup','dev','ino'),('dev','ino'),('ino',)):
+            with self.subTest(drop=drop):
+                rec=dict(m.scopes[0])
+                for key in drop:rec[key]=None
+                gone,seen=m.service_instance_gone(rec,state)
+                self.assertFalse(gone)
+                self.assertIsNone(seen)
+    def test_flake48_r104_the_row_records_the_facts_the_decision_used(self):
+        # FL48-R-104: ControlGroup, MainPID and the cgroup read are on the row. ADR-042 decision 10 lists the same
+        # read properties.
+        from unittest.mock import patch
+        proof,calls,_=self.run_service_cleanup(self.service_manifest(self.fake_root()),[self.collected])
+        manager=proof['steps']['scopes'][0]['manager']
+        self.assertEqual(calls,[])
+        self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+        self.assertEqual(manager['seen']['ControlGroup'],'')
+        self.assertEqual(manager['seen']['MainPID'],'0')
+        self.assertEqual(manager['cgroup_read'],'empty')
+        name='hoh-test-1-1.service'
+        first={'LoadState':'loaded','ActiveState':'deactivating','SubState':'stop-sigterm','InvocationID':'inv-a',
+               'Environment':'HOH_M4_ORIGIN=x1','MainPID':'9','ControlGroup':'/running'}
+        m=self.service_manifest(self.fake_root());stops=[]
+        def show(unit,runtime_dir=None,props=lifecycle.PROPS,bound_s=None):
+            show.n+=1
+            return {'exit':0,**(first if show.n==1 else self.collected)}
+        show.n=0
+        def systemctl(args,rt):
+            stops.append(list(args))
+            return {'argv':list(args),'exit':5,'stderr':f'Failed to stop {name}: Unit {name} not loaded.'}
+        with patch.object(m,'scope_state',side_effect=show),patch.object(m,'systemctl',side_effect=systemctl):
+            proof=m.cleanup(time.monotonic()+5)
+        manager=proof['steps']['scopes'][0]['manager']
+        self.assertEqual(stops,[['stop','--no-block',name]])
+        self.assertEqual((manager['stopped'],manager['result']),(True,'gone_before_stop'))
+        self.assertEqual(manager['seen']['ControlGroup'],'')
+        self.assertEqual(manager['seen']['MainPID'],'0')
+        self.assertEqual(manager['cgroup_read'],'empty')
+        self.assertTrue(proof['ok'],proof['problems'])
+        adr=(ROOT/'docs/adr/ADR-042.md').read_text()
+        block=adr[adr.index('10. **登记的 service'):adr.index('11. **状态目录')]
+        self.assertIn('ControlGroup',block);self.assertIn('MainPID',block)
+    def test_flake48_r105_a_retry_prints_passes_failed_and_the_first_problems(self):
+        # FL48-R-105: output only. When a retry happened the guardian prints passes_failed and the first pass's
+        # problems. This does not change the assertions of the existing retry record.
+        import guardian,io
+        from contextlib import redirect_stdout
+        d=tmpdir(self);g=guardian.Guardian(d,d/'g.sock')
+        g.hello={'deadlines':{'proof_s':0.2,'cleanup_mono':time.monotonic()+60},'declared_cgroups':[]}
+        passes=[]
+        class M:
+            scopes=[];cgroups=[];units=[]
+            def cleanup(self,deadline):
+                passes.append(1)
+                if len(passes)==1:return {'ok':False,'problems':['still populated'],'steps':{}}
+                return {'ok':True,'problems':[],'steps':{}}
+            def describe(self):return {}
+        g.manifest=M();g.sample_start=time.monotonic()
+        buf=io.StringIO()
+        with redirect_stdout(buf):g.start_cleanup('normal')
+        text=buf.getvalue()
+        self.assertIn('passes_failed=True',text)
+        self.assertIn('still populated',text)
+        self.assertIn("first_pass_problems=['still populated']",text)
+        self.assertTrue(g.proof['ok']);self.assertEqual(len(passes),2)
     def test_c5fix_356_a_registered_service_is_stopped_through_its_manager_guarded_by_its_invocation(self):
         # C5FIX-356: a marked service the guardian registered is stopped through the manager before its processes are
         # signalled (a cgroup kill alone lets Restart= bring it back), guarded by the InvocationID of its first sight, and
