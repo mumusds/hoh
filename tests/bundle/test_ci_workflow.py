@@ -39,7 +39,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '3f873aad4c2d1541d85447457ddda8e4ba87d38fdf8683f7c08e8faaa29525bd'
+WORKFLOW_SHA256 = '78f16c5a5ef4fa421208f1382b2e64188fd7ddde39644b0e35cfdf1525a93578'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
