@@ -38,6 +38,7 @@ use crate::screen::{Screen, Size};
 use crate::tui::{Section, reader};
 use crate::tui_env::{
     CALLS, CAP, Chunk, Decoder, Event, JOURNAL, MAIN, PLAN, PTY, PTY_NAME, READER, Replay,
+    protocol_file,
 };
 
 /// The driver's journal kinds outside its replayed section (Amendment 3 C2.3): a closed list, each with the line of
@@ -45,35 +46,30 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1372"),
-    ("plan", "tui.rs:1378"),
-    ("proxy", "tui.rs:1506"),
-    ("stop", "tui.rs:1393"),
-    ("hangup", "tui.rs:1394"),
-    ("tui_exit", "tui.rs:1532"),
-    ("proxy_exit", "tui.rs:1543"),
-    ("exit", "tui.rs:1413"),
+    ("begin", "tui.rs:1374"),
+    ("plan", "tui.rs:1380"),
+    ("proxy", "tui.rs:1511"),
+    ("stop", "tui.rs:1395"),
+    ("hangup", "tui.rs:1396"),
+    ("tui_exit", "tui.rs:1537"),
+    ("proxy_exit", "tui.rs:1548"),
+    ("exit", "tui.rs:1418"),
 ];
 const SCHEMA: &str = "m4_measure.driver_replay/1";
 /// Of them, the kinds only a driver that never got its release writes itself.
 const UNRELEASED: [&str; 2] = ["stop", "hangup"];
 
-/// The files whose presence makes a directory a driver's run (C7.5): its replay's inputs and what it wrote before them.
-const ARTIFACTS: [&str; 7] = [
-    PLAN,
-    CALLS,
-    PTY,
-    JOURNAL,
-    "ready.json",
-    "tui.json",
-    DRIVER_INVALID,
-];
-
-/// The replay of the driver's write-out in `dir`: replay.json's `driver`; None when `dir` holds no file of a driver's.
-/// One of the replay's inputs missing while another file of the driver's is there is INVALID `driver_incomplete`, never
-/// a skipped replay, and so is a write-out the driver recorded as not sealed (C7.5).
+/// The replay of the driver's write-out in `dir`: replay.json's `driver`; None when `dir` holds no file of a driver's (the
+/// driver's own list of them: tui_env.rs `PROTOCOL`, C9.3). One of the replay's inputs missing while any other file of
+/// the driver's is there is INVALID `driver_incomplete`, never a skipped replay, and so is a write-out the driver recorded
+/// as not sealed (C7.5).
 pub fn replay(dir: &Path, seed: Option<u64>) -> Option<Value> {
-    if !ARTIFACTS.iter().any(|name| dir.join(name).exists()) {
+    let driver = std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| protocol_file(&e.file_name().to_string_lossy()))
+    });
+    if !driver {
         return None;
     }
     let paths = [CALLS, PTY, PLAN, JOURNAL].map(|name| dir.join(name));

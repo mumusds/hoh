@@ -111,7 +111,7 @@ pub const BASE: [Field; 3] = [
         "ns",
         U64,
         V,
-        "not before the record before it, all stamped under one lock [proxy_env.rs:398 `let ns = parts::mono_ns();`]; \
+        "not before the record before it, all stamped under one lock [proxy_env.rs:400 `let ns = parts::mono_ns();`]; \
          a line's is its journal line's mono_ns",
     ),
     f("k", Str, R, "the call the replayed code makes there"),
@@ -131,7 +131,7 @@ const PRE: Field = f(
     U64,
     V,
     "the consumer's C3 check: its thread's previous clock value <= pre <= its own ns \
-     [proxy_env.rs:523 `let pre = parts::mono_ns();`]",
+     [proxy_env.rs:537 `let pre = parts::mono_ns();`]",
 );
 /// A call's result: the replay runs the producer's code on it, and every later record and line must be that run's.
 const RESULT: &str =
@@ -261,7 +261,7 @@ pub const RECORDS: &[Record] = &[
                 U64,
                 V,
                 "the first screen's deadline: the section re-run under it sees its first frame, or not, where the \
-                 records say [tui.rs:831 `let deadline = start.saturating_add(self.start.first_screen_ns);`]",
+                 records say [tui.rs:833 `let deadline = start.saturating_add(self.start.first_screen_ns);`]",
             ),
             f("size", Str, R, "the plan file's first size"),
             f("rx", Bool, R, "the section starts without a receiver"),
@@ -382,7 +382,7 @@ pub const RECORDS: &[Record] = &[
                 U64,
                 V,
                 "the consumer's check: not empty exactly when a descriptor is ready \
-                 [tui_env.rs:644 `revents = fds[0].revents().bits();`]",
+                 [tui_env.rs:723 `revents = fds[0].revents().bits();`]",
             ),
         ],
         &[&[COUNT], &[ERR, E]],
@@ -420,8 +420,8 @@ const TOKEN: &[Field] = &[
         U64,
         V,
         "1 <= known <= KNOWN_MAX, known <= 1 + the forwarded header values of 16 bytes or more [proxy_env.rs:78 `pub const KNOWN_MAX: usize = 64;`]: the host value \
-         [proxy_env.rs:1527 `proof.known.push(token.to_vec());`] and at most one new value a header value that can be \
-         one [proxy.rs:730 `.filter(|v| !v.is_empty())`], [proxy_env.rs:1532 `if !token_ok(value) {`]",
+         [proxy_env.rs:1541 `proof.known.push(token.to_vec());`] and at most one new value a header value that can be \
+         one [proxy.rs:730 `.filter(|v| !v.is_empty())`], [proxy_env.rs:1546 `if !token_ok(value) {`]",
     ),
     f(
         "header_values",
@@ -429,33 +429,33 @@ const TOKEN: &[Field] = &[
         R,
         "the X-HoH-Token lines of the request heads the re-run relays forward, over the masked stream (the mask keeps \
          the name and the length): the write-out's own count \
-         [proxy_env.rs:1556 `proof.masked.header_values += 1;`]",
+         [proxy_env.rs:1570 `proof.masked.header_values += 1;`]",
     ),
     f(
         "elsewhere",
         U64,
         V,
-        "0: any other writes no content [proxy_env.rs:1807 `(\"token_elsewhere\", masked.elsewhere + masked.residual > 0),`]",
+        "0: any other writes no content [proxy_env.rs:1824 `(\"token_elsewhere\", masked.elsewhere + masked.residual > 0),`]",
     ),
     f(
         "invalid",
         U64,
         V,
-        "0: any other writes no content [proxy_env.rs:1809 `(\"token_invalid\", masked.invalid > 0),`]",
+        "0: any other writes no content [proxy_env.rs:1826 `(\"token_invalid\", masked.invalid > 0),`]",
     ),
     f(
         "unparsed_heads",
         U64,
         R,
         "the re-run relays' unparsed heads that hold the header's name, 0: any other writes no content \
-         [proxy_env.rs:1812 `(\"token_in_unparsed_head\", masked.unparsed_heads > 0),`]",
+         [proxy_env.rs:1829 `(\"token_in_unparsed_head\", masked.unparsed_heads > 0),`]",
     ),
     f(
         "set_overflow",
         Bool,
         V,
-        "known > KNOWN_MAX [proxy_env.rs:1539 `proof.masked.set_overflow = inner.known_overflow || proof.known.len() > KNOWN_MAX;`], \
-         false: an overflow writes no content [proxy_env.rs:1810 `(\"token_set_overflow\", masked.set_overflow),`]",
+        "known > KNOWN_MAX [proxy_env.rs:1553 `proof.masked.set_overflow = inner.known_overflow || proof.known.len() > KNOWN_MAX;`], \
+         false: an overflow writes no content [proxy_env.rs:1827 `(\"token_set_overflow\", masked.set_overflow),`]",
     ),
 ];
 const STREAM: Field = f(
@@ -473,21 +473,21 @@ const END_CAP: Field = f(
     U64,
     D,
     "the begin line's capture_cap; the production cap unless the option was used, never above it \
-     [proxy.rs:246 `if cap > proxy_env::CAP {`], [tui.rs:1308 `if cap > tui_env::CAP {`]",
+     [proxy.rs:246 `if cap > proxy_env::CAP {`], [tui.rs:1310 `if cap > tui_env::CAP {`]",
 );
 const END_OPTION: Field = f("cap_option", Bool, D, "the begin line's cap_option");
 const END_OVERFLOW: Field = f(
     "overflow",
     OrNull(&U64),
     V,
-    "null: an overflow writes no content [proxy_env.rs:1811 `(\"capture_overflow\", inner.overflow.is_some()),`]",
+    "null: an overflow writes no content [proxy_env.rs:1828 `(\"capture_overflow\", inner.overflow.is_some()),`]",
 );
 const END_WRITE_OUT: Field = f(
     "write_out_ns",
     U64,
     V,
     "a duration that began after the last record and ended before the exit line's stamp: at most the one's mono_ns \
-     less the other's ns [proxy_env.rs:1757 `\"write_out_ns\": parts::mono_ns() - started,`]",
+     less the other's ns [proxy_env.rs:1774 `\"write_out_ns\": parts::mono_ns() - started,`]",
 );
 /// The exit line's exact bytes (C5.2): in the sealed record only, the dry replay runs before it.
 const END_EXIT: Field = f("exit", Str, D, "the live journal's last line");
@@ -609,28 +609,28 @@ pub const LINES: &[Line] = &[
     line(Half::Proxy, "client_shut", "proxy.rs:1297", R, Of::Yes, &[]),
     line(Half::Proxy, "relay_end", "proxy.rs:1105", R, Of::Yes, &[("client_read", U64), ("host_written", U64), ("host_read", U64), ("client_written", U64), ("unfinished_response", U64), ("unfinished_request", U64)]),
     // The driver's main thread outside its section.
-    line(Half::Driver, "begin", "tui.rs:1372", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture_cap", U64), ("cap_option", Bool)]),
-    line(Half::Driver, "plan", "tui.rs:1378", D, Of::Yes, &[("bound_ns", U64), ("settle_ns", U64)]),
-    line(Half::Driver, "proxy", "tui.rs:1506", D, Of::Yes, &[("pid", U64), ("start_time", U64)]),
-    line(Half::Driver, "tui_exit", "tui.rs:1532", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
-    line(Half::Driver, "proxy_exit", "tui.rs:1543", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
-    line(Half::Driver, "exit", "tui.rs:1413", D, Of::No, &[("status", U64)]),
+    line(Half::Driver, "begin", "tui.rs:1374", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture_cap", U64), ("cap_option", Bool)]),
+    line(Half::Driver, "plan", "tui.rs:1380", D, Of::Yes, &[("bound_ns", U64), ("settle_ns", U64)]),
+    line(Half::Driver, "proxy", "tui.rs:1511", D, Of::Yes, &[("pid", U64), ("start_time", U64)]),
+    line(Half::Driver, "tui_exit", "tui.rs:1537", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
+    line(Half::Driver, "proxy_exit", "tui.rs:1548", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
+    line(Half::Driver, "exit", "tui.rs:1418", D, Of::No, &[("status", U64)]),
     // The section's (stop and hangup a driver's that never got its release too, then class D).
-    line(Half::Driver, "release", "tui.rs:776", R, Of::Yes, &[]),
-    line(Half::Driver, "phase", "tui.rs:815", R, Of::Yes, &[("size", Str)]),
-    line(Half::Driver, "attach", "tui.rs:884", R, Of::Yes, &[]),
-    line(Half::Driver, "child", "tui.rs:888", R, Of::Yes, &[("pid", U64)]),
-    line(Half::Driver, "tui", "tui.rs:897", R, Of::Yes, &[("unit", Str), ("pid", U64), ("start_time", U64)]),
-    line(Half::Driver, "registered", "tui.rs:796", R, Of::Yes, &[("unit", Str), ("pid", U64), ("start_time", U64)]),
-    line(Half::Driver, "input", "tui.rs:1122", R, Of::Yes, &[("key", Str), ("expected", Str), ("single_line", Bool)]),
-    line(Half::Driver, "out", "tui.rs:916", R, Of::No, &[("read_ns", U64), ("offset", U64)]),
-    line(Half::Driver, "frame", "tui.rs:922", R, Of::Yes, &[("end", Str), ("size", Str), ("cursor", Pair), ("editor", Str)]),
-    line(Half::Driver, "outcome", "tui.rs:834", R, Of::Yes, &[("status", Str)]),
-    line(Half::Driver, "timeout", "tui.rs:1141", R, Of::Yes, &[]),
-    line(Half::Driver, "settle", "tui.rs:1052", R, Of::Yes, &[("outcome", Str), ("stable_mono_ns", OrNull(&U64))]),
-    line(Half::Driver, "check", "tui.rs:1078", R, Of::Yes, &[("ok", Bool)]),
-    line(Half::Driver, "stop", "tui.rs:763", R, Of::No, &[("why", Str)]),
-    line(Half::Driver, "hangup", "tui.rs:1239", R, Of::Yes, &[("master_closed", Bool)]),
+    line(Half::Driver, "release", "tui.rs:778", R, Of::Yes, &[]),
+    line(Half::Driver, "phase", "tui.rs:817", R, Of::Yes, &[("size", Str)]),
+    line(Half::Driver, "attach", "tui.rs:886", R, Of::Yes, &[]),
+    line(Half::Driver, "child", "tui.rs:890", R, Of::Yes, &[("pid", U64)]),
+    line(Half::Driver, "tui", "tui.rs:899", R, Of::Yes, &[("unit", Str), ("pid", U64), ("start_time", U64)]),
+    line(Half::Driver, "registered", "tui.rs:798", R, Of::Yes, &[("unit", Str), ("pid", U64), ("start_time", U64)]),
+    line(Half::Driver, "input", "tui.rs:1124", R, Of::Yes, &[("key", Str), ("expected", Str), ("single_line", Bool)]),
+    line(Half::Driver, "out", "tui.rs:918", R, Of::No, &[("read_ns", U64), ("offset", U64)]),
+    line(Half::Driver, "frame", "tui.rs:924", R, Of::Yes, &[("end", Str), ("size", Str), ("cursor", Pair), ("editor", Str)]),
+    line(Half::Driver, "outcome", "tui.rs:836", R, Of::Yes, &[("status", Str)]),
+    line(Half::Driver, "timeout", "tui.rs:1143", R, Of::Yes, &[]),
+    line(Half::Driver, "settle", "tui.rs:1054", R, Of::Yes, &[("outcome", Str), ("stable_mono_ns", OrNull(&U64))]),
+    line(Half::Driver, "check", "tui.rs:1080", R, Of::Yes, &[("ok", Bool)]),
+    line(Half::Driver, "stop", "tui.rs:765", R, Of::No, &[("why", Str)]),
+    line(Half::Driver, "hangup", "tui.rs:1241", R, Of::Yes, &[("master_closed", Bool)]),
 ];
 
 /// `v` is of type `ty`: else what is wrong, the field's name in front (`at`).

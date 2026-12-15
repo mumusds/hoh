@@ -30,14 +30,16 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         self.names = {**constants(shipped('proxy_env.rs')), **constants(self.env)}
 
     def test_s2b_r6b_fix2_the_list_holds_every_file_constant(self):
-        exact = set(re.findall(r'Name::Exact\(([A-Z_]+)\)', self.table))
+        exact = set(re.findall(r'Name::(?:Exact|Proxy)\(([A-Z_]+)\)', self.table))
         holds = set(re.findall(r'Name::Hold\("(\w+)"\)', self.table))
         files = {n for n, v in constants(self.env).items() if re.search(r'^[a-z][\w.-]*$', v) and n not in ('PTY_NAME',)}
         self.assertEqual(exact, files | {'DRIVER_INVALID', 'TOKEN_VERDICT'})
         self.assertEqual(holds, {'json', 'on', 'off'})
+        # The proxy's own two are no mark of a driver's run: a proxy started without a driver leaves them too.
+        self.assertEqual(set(re.findall(r'Name::Proxy\(([A-Z_]+)\)', self.table)), {'PROXY_READY', 'PROXY_STDERR'})
 
     def test_s2b_r6b_fix2_no_driver_code_names_a_file_outside_the_list(self):
-        exact = set(re.findall(r'Name::Exact\(([A-Z_]+)\)', self.table))
+        exact = set(re.findall(r'Name::(?:Exact|Proxy)\(([A-Z_]+)\)', self.table))
         joined = re.findall(r'(?<!project)\.join\(\s*(?:tui_env::|proxy_env::)?([^()]+?)\s*\)', self.tui + self.env)
         # `file`: the Env's two file calls, whose callers are the next check.
         joined = [j for j in joined if j not in ('file', '"\\n"')]

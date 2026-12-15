@@ -142,7 +142,7 @@ class T10S2BR6BFix1ProtocolFiles(unittest.TestCase):
         self.assertEqual(len(re.findall(r'(?<!fn )\bwrite_json\(', tui + env + proxy)), 0)
         self.assertEqual(len(re.findall(r'\bstd::fs::write\(', tui)), 1, 'write_json\'s own write only')
         self.assertEqual(sorted(re.findall(r'write_proved\(\s*&?(?:self\.|d\.)?dir\.join\(([^)]+)\)', tui + env)),
-                         sorted(['"ready.json"', '"tui.json"', 'file', 'tui_env::PLAN']))
+                         sorted(['tui_env::READY', 'TUI', 'file', 'tui_env::PLAN']))
         self.assertEqual(len(re.findall(r'write_proved\(', proxy)), 1, 'the proxy\'s ready file')
 
 

@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use crate::proxy::{Counts, Exchange, Relay, Requests, Response};
 use crate::proxy_env::{
-    C2H, CALLS, CAP, Facts, H2C, Headers, KNOWN_MAX, PROXY_INVALID, Replay, Scan,
+    C2H, CALLS, CAP, Facts, H2C, Headers, JOURNAL, KNOWN_MAX, PROXY_INVALID, REPLAY, Replay, Scan,
 };
 use crate::schema::{self, Half};
 use crate::tui::{Opts, R, write_json};
@@ -84,10 +84,10 @@ pub fn run(argv: &[String]) -> R<i32> {
     let dir = PathBuf::from(opts.get("dir")?);
     let log = opts
         .opt("log")
-        .map_or_else(|| dir.join("proxy.jsonl"), PathBuf::from);
+        .map_or_else(|| dir.join(JOURNAL), PathBuf::from);
     let out = opts
         .opt("out")
-        .map_or_else(|| dir.join("replay.json"), PathBuf::from);
+        .map_or_else(|| dir.join(REPLAY), PathBuf::from);
     let seed = match opts.opt("seed") {
         Some(s) => Some(s.parse::<u64>().map_err(|e| format!("--seed: {e}"))?),
         None => None,
@@ -755,7 +755,8 @@ pub fn token_account(token: &Value, headers: Headers) -> Option<String> {
         .all(|n| token[n] == json!(0));
     let recounted = token["header_values"] == json!(headers.values) && headers.unparsed == 0;
     let possible = (1..=max).contains(&known) && known <= 1 + headers.usable;
-    (!(zero && recounted && possible && token["set_overflow"] == json!(known > max))).then(|| {
+    // known <= KNOWN_MAX: the producer's overflow flag is false.
+    (!(zero && recounted && possible && token["set_overflow"] == json!(false))).then(|| {
         format!(
             "sealed_record: the end record's token account {token}, the masked streams' {headers:?}"
         )
