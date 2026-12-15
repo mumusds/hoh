@@ -632,6 +632,33 @@ fn t10s2b_r6_b3_a_short_token_is_refused() -> R {
     Ok(())
 }
 
+/// R-1503's class for the proxy (Amendment 5 C7.4): its ready file is proved in memory before it is written. The token is
+/// the end of the socket's path as that file prints it: no ready file, no content, token-verdict.json only, a non-zero
+/// exit, the names exchanged back, no value in the message.
+#[test]
+fn t10s2b_r6b_fix1_a_token_in_the_ready_file_writes_no_such_file() -> R {
+    let token = "/.hoh/host.sock\"";
+    let host = Host::start(token)?;
+    let got = Proxy::start(&host, &[]);
+    let Err(e) = got else {
+        let (status, _, _) = got?.stop()?;
+        panic!("the ready file that holds the token was written (exit {status})");
+    };
+    assert!(e.to_string().contains("ended before it was ready"), "{e}");
+    assert!(!host.project().join("proxy-ready.json").exists());
+    let verdict = assert_only_the_verdict(&host, "token_in_protocol_file")?;
+    assert_eq!(verdict["hits"][0]["in"], "proxy-ready.json", "{verdict}");
+    let stderr = std::fs::read_to_string(host.project().join("proxy.stderr"))?;
+    assert!(stderr.contains("token_in_protocol_file"), "{stderr}");
+    assert!(!stderr.contains(token), "the value was printed");
+    let (client, server) = {
+        let client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
+        (client, host.accept()?)
+    };
+    drop((client, server));
+    Ok(())
+}
+
 /// B3: the proxy runs with core dumps off (RLIMIT_CORE 0, soft and hard), so an abnormal exit writes no buffer.
 #[test]
 fn t10s2b_r6_b3_the_proxy_runs_with_core_dumps_off() -> R {

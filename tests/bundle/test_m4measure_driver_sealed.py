@@ -5,6 +5,7 @@
 - C7.2 (R-1502): the fields each driver line may carry are a closed list in tui_env.rs (LINE_FIELDS), none a base key,
   equal to tui_path's GRAMMAR; the registration's are REGISTRATION's.
 - C7.5 (R-1507): the consumer reads no line of a replay that is not valid, and none of a withheld one.
+- C7.4 (R-1503): each file the driver writes before its write-out goes through one proved writer.
 """
 import copy, json, re, sys, unittest
 from pathlib import Path
@@ -126,6 +127,22 @@ class T10S2BR6BFix1Withheld(unittest.TestCase):
         journal, problems = self.read(replay_json(withheld=True, journal=[]))
         self.assertEqual(journal, [])
         self.assertIn('withheld', ' '.join(problems))
+
+
+class T10S2BR6BFix1ProtocolFiles(unittest.TestCase):
+    """R-1503: one proved writer for every file the driver writes before its write-out."""
+
+    def test_s2b_r6b_fix1_each_protocol_file_has_the_proved_writer(self):
+        tui = (EXAMPLE / 'tui.rs').read_text(encoding='utf-8')
+        tui = tui[:tui.index('#[cfg(test)]\nmod tests')]
+        env = (EXAMPLE / 'tui_env.rs').read_text(encoding='utf-8')
+        proxy = (EXAMPLE / 'proxy.rs').read_text(encoding='utf-8')
+        # `write_json` (no proof) is called by no driver code; the driver's own files go through `write_proved`.
+        self.assertEqual(len(re.findall(r'(?<!fn )\bwrite_json\(', tui + env + proxy)), 0)
+        self.assertEqual(len(re.findall(r'\bstd::fs::write\(', tui)), 1, 'write_json\'s own write only')
+        self.assertEqual(sorted(re.findall(r'write_proved\(\s*&?(?:self\.|d\.)?dir\.join\(([^)]+)\)', tui + env)),
+                         sorted(['"ready.json"', '"tui.json"', 'file', 'tui_env::PLAN']))
+        self.assertEqual(len(re.findall(r'write_proved\(', proxy)), 1, 'the proxy\'s ready file')
 
 
 if __name__ == '__main__':
