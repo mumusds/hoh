@@ -5465,7 +5465,7 @@ fn resolve_evidence(
             ),
         });
     }
-    let text = art.mime.starts_with("text/") || art.mime.contains("json");
+    let text = art.registered_text();
     let resolved = crate::block_ui::resolve_evidence_for_candidate(
         host,
         &crate::block_ui::EvidenceRef {
@@ -5489,20 +5489,6 @@ fn resolve_evidence(
         crate::tui::fold::visible(&item.check_id),
         crate::tui::fold::visible(&item.outcome)
     ));
-    if !text {
-        // Registered as binary (the product's evidence record object is): its metadata and the download action, never
-        // its bytes (AC-012-02).
-        identity.extend(
-            crate::artifact::binary_download_view(&crate::artifact::BinaryDownload {
-                artifact_id: art.artifact_id.clone(),
-                sha256: art.sha256.clone(),
-                bytes: art.bytes,
-                media_type: art.mime.clone(),
-            })
-            .lines()
-            .map(str::to_owned),
-        );
-    }
     Ok((vec![Piece::Segment(resolved.segment)], identity))
 }
 

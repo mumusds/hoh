@@ -500,7 +500,7 @@ fn item(evidence: &str, candidate: &str, kind: &str) -> serde_json::Value {
         "check_id": "unit", "kind": kind, "outcome": "PASS", "mode": "product",
         "created_at": "2026-12-01T00:00:00Z", "diagnostic": "current",
         "artifact": {"artifact_id": record["artifact_id"], "sha256": record["sha256"], "path": "execution.json",
-            "bytes": record["bytes"], "mime": record["mime"]}})
+            "bytes": record["bytes"], "mime": record["mime"], "text_kind": record["text_kind"]}})
 }
 
 /// Answers `blocks`' jobs through the product's own job runner at `host`; how many there were.
