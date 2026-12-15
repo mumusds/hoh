@@ -18,7 +18,10 @@ sight because every process in a scope descended from the runner, or a service c
    requires (DC-LOW24-CLEANUP-3 E1): the `show` exited 0, the unit is loaded, and the record's InvocationID is
    non-empty and the one shown (or, a service only, the mark). Nothing else permits such a stop: not a descriptor
    confirmation, not the absence of a fault, not an empty id (the descriptor conditions of DC-2 D2 stay beside it,
-   steps 3 and the standalone reap);
+   steps 3 and the standalone reap). A unit that is already not loaded is not stopped by name: it counts as stopped
+   (`gone_before_stop`) only when the show is the collected-unit shape `not_loaded` already uses and MainPID is 0,
+   and the cgroup the record holds is empty or absent; any other not-loaded read stays `not_loaded` and not stopped
+   (FLAKE-48/54). The later readback still requires that no new instance appears within the window;
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
    cgroup gets SIGTERM through a pidfd opened for it and confirmed in that cgroup after the open;
@@ -67,7 +70,8 @@ SYSTEMCTL_S = 15      # one systemctl call of a cleanup, clamped to the cleanup'
 SCOPED_S = 10.0       # a gated child reaching its transient scope's cgroup
 ABORT_S = 10.0        # an aborted gate's systemd-run ending
 PROPS = 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'  # what scope_state asks the manager
-SERVICE_PROPS = 'LoadState,ActiveState,SubState,InvocationID,Environment'  # a registered service's stop and readback
+# ControlGroup and MainPID are the manager's half of the gone-before-stop evidence (FLAKE-48/54).
+SERVICE_PROPS = 'LoadState,ActiveState,SubState,InvocationID,Environment,ControlGroup,MainPID'
 RESTARTING = ('auto-restart', 'auto-restart-queued')  # the SubStates of a service waiting to be started again
 MARK = 'HOH_M4_ORIGIN'  # the measurement's mark in a transient service's unit environment (decision 4b)
 
@@ -1258,11 +1262,30 @@ class Manifest:
         is `ours_to_stop` (DC-LOW24-CLEANUP-3 E1)."""
         return ours_to_stop(s, state)
 
+    def service_instance_gone(self, record: dict, state: dict) -> bool:
+        """Whether a not-loaded service's recorded instance has no process left (FLAKE-48/54).
+
+        The show must be the collected-unit shape `not_loaded` already decides (exit 0, LoadState not-found, no
+        ControlGroup, no InvocationID) and must report MainPID 0. The record, written at the guardian's first sight,
+        holds that instance's cgroup path and (dev, ino); the object must be empty or absent (`empty`, `removed`, or
+        `replaced`, the registered inode gone). A main pid, a control group, an invocation, a populated or unreadable
+        cgroup, or a record with no cgroup identity is not proof. This read is not entered in the ledger: the pass's
+        later cgroup step still records that object as it does today."""
+        if not self.not_loaded(state) or state.get('MainPID') != '0':
+            return False
+        if record.get('cgroup') is None or record.get('dev') is None or record.get('ino') is None:
+            return False
+        seen = caught_cgroup_state(record['cgroup'], (record['dev'], record['ino']))
+        return seen.fault is None and seen.outcome in ('empty', 'removed', 'replaced')
+
     def stop_service(self, s: dict, ledger: 'Ledger | None' = None) -> dict:
         """Cleanup step 0 for one registered service: `systemctl --user stop --no-block` while the manager's unit at its
         name is that service (`ours_to_stop`); the stop job ends a pending Restart= and runs beside the signals of the
-        later steps. A manager call that did not complete is the service's fault in `ledger` (E2), and so is a record
-        with neither an InvocationID nor a mark while a unit is loaded at its name (`identity_unrecorded`, E1)."""
+        later steps. A unit that is not loaded at this read is not stopped by name. It is recorded stopped
+        (`gone_before_stop`) only when `service_instance_gone` holds; otherwise the row stays `not_loaded` and not
+        stopped, and the later readback still requires no new instance within the window. A manager call that did not
+        complete is the service's fault in `ledger` (E2), and so is a record with neither an InvocationID nor a mark
+        while a unit is loaded at its name (`identity_unrecorded`, E1)."""
         ledger = Ledger() if ledger is None else ledger
         state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
         ledger.add('stop', fault)
@@ -1271,7 +1294,11 @@ class Manifest:
         if state.get('exit') != 0:
             row['result'] = 'unreadable'
         elif state.get('LoadState') != 'loaded':
-            row['result'] = 'not_loaded'
+            if self.service_instance_gone(s, state):
+                row['stopped'] = True
+                row['result'] = 'gone_before_stop'
+            else:
+                row['result'] = 'not_loaded'
         elif not ours_to_stop(s, state):
             unrecorded = identity_unrecorded(s, state)
             ledger.add('stop', unrecorded)
@@ -1356,6 +1383,8 @@ class Manifest:
             return row['ledger'] if row is not None else named.setdefault(s['name'], Ledger())
 
         # Step 0 (C5FIX-356): the registered services are stopped through their manager before any signal reaches them.
+        # A unit already not loaded is recorded from the show and the cgroup this record holds, never from which pass
+        # happens to read it (FLAKE-48/54).
         services = {}
         for s in self.services():
             ledger = ledger_of(s)
