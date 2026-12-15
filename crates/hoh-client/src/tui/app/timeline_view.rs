@@ -988,4 +988,304 @@ mod tests {
             assert_marker_on(&rows, 1, &format!("resize {width}x{height} keeps event 1"));
         }
     }
+
+    /// Blocks `lo..=hi` with one shared summary. Ids are `id-{seq}`.
+    fn fold_span(lo: u64, hi: u64, summary: &str) -> TimelineFold {
+        let items: Vec<serde_json::Value> = (lo..=hi)
+            .map(|k| {
+                serde_json::json!({
+                    "block_id": format!("id-{k}"),
+                    "seq": k,
+                    "kind": "note",
+                    "run_id": "R",
+                    "iteration_id": null,
+                    "role": null,
+                    "attempt_id": null,
+                    "session_id": null,
+                    "spec_id": null,
+                    "candidate_id": null,
+                    "role_epoch": null,
+                    "summary": summary,
+                    "refs": []
+                })
+            })
+            .collect();
+        let page: hoh_core::persistence::TimelinePage = serde_json::from_value(serde_json::json!({
+            "watermark": hi,
+            "next_cursor": null,
+            "items": items
+        }))
+        .expect("timeline page");
+        TimelineFold::from_snapshot(&[page]).expect("fold")
+    }
+
+    fn deliver(app: &mut App, page: TimelineFold) {
+        let query = app
+            .take_pending_timeline_read()
+            .expect("a Timeline read is waiting");
+        app.apply_timeline_read(&query, Ok(page));
+    }
+
+    fn anchor_line_names(rows: &[String], id: &str) -> bool {
+        let needle = format!("锚 {id}/");
+        rows.iter().any(|row| row.contains(&needle))
+    }
+
+    /// T08ANC-R-100. A load is AUTO: live events keep the window on the new tail with '>'
+    /// on the newest, and the window is not pinned. After Up/Down/Home/End, the selection
+    /// is USER: later events keep it and leave it visible.
+    #[test]
+    fn t08anc_r100_live_follow_stays_on_the_tail_until_the_user_selects() {
+        let (_dir, mut app) = load(40);
+        let opened = draw(&app, 100, 16);
+        assert_marker_on(&opened, 40, "open follows the tail");
+        assert!(
+            !app.timeline_pins_window(),
+            "open with no user selection must follow, not pin"
+        );
+        app.timeline_changed();
+        deliver(&mut app, fold(60));
+        let followed = draw(&app, 100, 16);
+        let shown = events(&followed);
+        assert_eq!(
+            shown.last(),
+            Some(&60),
+            "T08ANC-R-100: 20 new events left the window on {shown:?}, want the new tail\n{}",
+            followed.join("\n")
+        );
+        assert!(
+            shown.first().is_some_and(|seq| *seq > 40),
+            "T08ANC-R-100: the window stayed on the old tail {shown:?}\n{}",
+            followed.join("\n")
+        );
+        assert_marker_on(&followed, 60, "live follow puts '>' on the newest");
+        assert!(
+            !app.timeline_pins_window(),
+            "T08ANC-R-100: an AUTO reload pinned the selection; the follow view must not pin"
+        );
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            anchor_id(&app).as_deref(),
+            Some("id-59"),
+            "Up selects the previous event"
+        );
+        app.timeline_changed();
+        deliver(&mut app, fold(80));
+        let kept = draw(&app, 100, 16);
+        assert_eq!(
+            anchor_id(&app).as_deref(),
+            Some("id-59"),
+            "a USER selection survives the live reload"
+        );
+        assert_marker_on(&kept, 59, "the kept USER selection stays visible");
+        assert!(
+            app.timeline_pins_window(),
+            "a USER selection that is still loaded pins the window"
+        );
+    }
+
+    /// T08ANC-R-101. PageUp then PageDown over wrapped rows. One block is taller than a
+    /// page, then one short newest event. The tail shows the short event (so a load still
+    /// has one '>'). PageUp lands inside the tall block; PageDown shows that block's
+    /// continuation above its first row. Exactly one '>' afterwards, at 40x8 and at the
+    /// s3a fixture size 80x32.
+    #[test]
+    fn t08anc_r101_page_up_then_page_down_over_wrapped_rows_keeps_one_marker() {
+        // Wider than two pages at 80x32 (body is under 30 rows) and at 40x8 (body is 5).
+        let tall = "word ".repeat(1600);
+        let items: Vec<serde_json::Value> = (1..=8u64)
+            .map(|k| {
+                let summary = if k == 7 { tall.as_str() } else { "word" };
+                serde_json::json!({
+                    "block_id": format!("id-{k}"),
+                    "seq": k,
+                    "kind": "note",
+                    "run_id": "R",
+                    "iteration_id": null,
+                    "role": null,
+                    "attempt_id": null,
+                    "session_id": null,
+                    "spec_id": null,
+                    "candidate_id": null,
+                    "role_epoch": null,
+                    "summary": summary,
+                    "refs": []
+                })
+            })
+            .collect();
+        let page: hoh_core::persistence::TimelinePage = serde_json::from_value(serde_json::json!({
+            "watermark": 8u64,
+            "next_cursor": null,
+            "items": items
+        }))
+        .expect("timeline page");
+        let fold = TimelineFold::from_snapshot(&[page]).expect("fold");
+        let mut failures = Vec::new();
+        for (width, height) in [(40u16, 8u16), (80, 32)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut app =
+                App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+            app.attach("R", "RUNNING");
+            app.enter_timeline();
+            let query = app.take_pending_timeline_read().expect("entry read");
+            app.apply_timeline_read(&query, Ok(fold.clone()));
+            let opened = draw(&app, width, height);
+            assert_marker_on(
+                &opened,
+                8,
+                &format!("wrapped load at {width}x{height} still marks the short newest"),
+            );
+            press(&mut app, KeyCode::PageUp);
+            press(&mut app, KeyCode::PageDown);
+            let rows = draw(&app, width, height);
+            let marked = markers(&rows);
+            if marked.len() != 1 {
+                failures.push(format!(
+                    "T08ANC-R-101: PageUp then PageDown at {width}x{height} shows '>' rows {marked:?}, visible {:?}\n{}",
+                    events(&rows),
+                    rows.join("\n")
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// T08ANC-R-102. Home selects an event, R reloads a fold that no longer holds it:
+    /// the newest loaded event is selected and the anchor line names it.
+    #[test]
+    fn t08anc_r102_a_dropped_selection_and_an_older_page_seek_name_the_event_in_the_window() {
+        let (_dir, mut app) = load(40);
+        // The loaded fold is 1..=40. Home makes a USER selection of id-1.
+        press(&mut app, KeyCode::Home);
+        let _ = draw(&app, 100, 16);
+        assert_eq!(anchor_id(&app).as_deref(), Some("id-1"));
+        press(&mut app, KeyCode::Char('R'));
+        deliver(&mut app, fold_span(21, 60, "word"));
+        let dropped = draw(&app, 100, 16);
+        assert_eq!(
+            anchor_id(&app).as_deref(),
+            Some("id-60"),
+            "T08ANC-R-102: a reload that dropped id-1 left anchor {:?}, visible {:?}\n{}",
+            anchor_id(&app),
+            events(&dropped),
+            dropped.join("\n")
+        );
+        assert_marker_on(
+            &dropped,
+            60,
+            "the dropped selection is replaced by the newest",
+        );
+        assert!(
+            anchor_line_names(&dropped, "id-60"),
+            "T08ANC-R-102: the anchor line does not name id-60\n{}",
+            dropped.join("\n")
+        );
+    }
+
+    /// T08ANC-R-102. An older-page seek (`choose` false) selects the newest event whose
+    /// first row is inside the window, and the anchor line names that event.
+    #[test]
+    fn t08anc_r102_an_older_page_seek_selects_the_in_window_newest() {
+        let (_dir, mut app) = load(0);
+        // Replace the empty entry with the newest page 61..=100, as a tail load.
+        app.timeline_changed();
+        deliver(&mut app, fold_span(61, 100, "word"));
+        let tail = draw(&app, 100, 16);
+        assert_marker_on(&tail, 100, "the newer page loads on its newest event");
+        // The gesture PageUp uses at the top of a page that still has older rows:
+        // scroll_timeline stores this seek and waits for the read. from_snapshot does
+        // not carry edges (load_timeline does), so the test queues that same seek.
+        let cursor = hoh_core::persistence::TimelinePage {
+            items: Vec::new(),
+            next_cursor: Some("c-older".to_owned()),
+            watermark: 100,
+        };
+        let seek = crate::focus::Edges::from_page(&cursor, None)
+            .get(true)
+            .expect("older cursor");
+        assert!(seek.older, "the queued read seeks older rows");
+        app.timeline.query.seek = Some(seek);
+        app.timeline.pending = true;
+        app.timeline.choose = false;
+        deliver(&mut app, fold_span(21, 60, "word"));
+        let older = draw(&app, 100, 16);
+        let shown = events(&older);
+        let marked = markers(&older);
+        assert_eq!(
+            marked.len(),
+            1,
+            "T08ANC-R-102: older page has '>' rows {marked:?}, visible {shown:?}, anchor {:?}\n{}",
+            anchor_id(&app),
+            older.join("\n")
+        );
+        let selected = marked[0];
+        assert_eq!(
+            shown.last(),
+            Some(&selected),
+            "T08ANC-R-102: the in-window newest is {shown:?}, '>' is on {selected}"
+        );
+        let selected_id = format!("id-{selected}");
+        assert_eq!(anchor_id(&app).as_deref(), Some(selected_id.as_str()));
+        assert!(
+            anchor_line_names(&older, &selected_id),
+            "T08ANC-R-102: the anchor line does not name {selected_id}\n{}",
+            older.join("\n")
+        );
+        assert_ne!(
+            anchor_id(&app).as_deref(),
+            Some("id-100"),
+            "the seek kept the event that left the page"
+        );
+    }
+
+    /// T08ANC-R-103. Home pins the window. PageDown and PageUp each move it and leave
+    /// exactly one '>'. The same holds after R, which keeps the pinned selection.
+    #[test]
+    fn t08anc_r103_paging_from_a_pinned_window_moves_and_keeps_one_marker() {
+        let (_dir, mut app) = load(40);
+        let page_from = |app: &mut App, older: bool, before: &[u64], what: &str| -> Vec<u64> {
+            press(
+                app,
+                if older {
+                    KeyCode::PageUp
+                } else {
+                    KeyCode::PageDown
+                },
+            );
+            let rows = draw(app, 100, 16);
+            let shown = events(&rows);
+            let marked = markers(&rows);
+            assert_eq!(
+                marked.len(),
+                1,
+                "{what}: '>' rows {marked:?}, visible {shown:?}\n{}",
+                rows.join("\n")
+            );
+            if older {
+                assert!(
+                    shown.first() < before.first(),
+                    "{what}: PageUp did not move the window {before:?} -> {shown:?}"
+                );
+            } else {
+                assert!(
+                    shown.first() > before.first(),
+                    "{what}: PageDown did not move the window {before:?} -> {shown:?}"
+                );
+            }
+            shown
+        };
+        press(&mut app, KeyCode::Home);
+        let home = events(&draw(&app, 100, 16));
+        assert_marker_on(&draw(&app, 100, 16), 1, "Home");
+        let down = page_from(&mut app, false, &home, "PageDown from Home");
+        let _up = page_from(&mut app, true, &down, "PageUp from that page");
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char('R'));
+        deliver(&mut app, fold(40));
+        let pinned = draw(&app, 100, 16);
+        assert_marker_on(&pinned, 1, "R keeps the Home selection");
+        let after_r = events(&pinned);
+        let down = page_from(&mut app, false, &after_r, "PageDown after R");
+        let _up = page_from(&mut app, true, &down, "PageUp after R");
+    }
 }
