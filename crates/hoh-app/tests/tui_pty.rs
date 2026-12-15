@@ -13546,6 +13546,11 @@ fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off() ->
 }
 
 #[test]
+fn s3bf1_d001_timeline_tail_shows_the_newest_event_selected() -> R {
+    keyboard::s3a::s3b::s3bf1_d001_timeline_tail_shows_the_newest_event_selected()
+}
+
+#[test]
 fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
     keyboard::s3a::s3b::test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
 }

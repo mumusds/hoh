@@ -694,3 +694,221 @@ impl App {
         self.timeline.facts.count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::TimelineFold;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
+
+    const EPOCH: u64 = 1_800_000_000;
+    const BLOCKS: usize = 40;
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert_eq!(app.key(KeyEvent::new(code, KeyModifiers::NONE)), None);
+    }
+
+    fn draw(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| app.draw_at(frame, EPOCH))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < width {
+                    let symbol = buffer[(x, y)].symbol();
+                    row.push_str(symbol);
+                    x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn event_seq(row: &str) -> Option<u64> {
+        let row = row.trim_end();
+        let rest = row
+            .strip_prefix("> #")
+            .or_else(|| row.strip_prefix("  #"))?;
+        rest.split_whitespace().next()?.parse().ok()
+    }
+
+    fn events(rows: &[String]) -> Vec<u64> {
+        rows.iter().filter_map(|row| event_seq(row)).collect()
+    }
+
+    fn markers(rows: &[String]) -> Vec<u64> {
+        rows.iter()
+            .filter_map(|row| {
+                let rest = row.trim_end().strip_prefix("> #")?;
+                rest.split_whitespace().next()?.parse().ok()
+            })
+            .collect()
+    }
+
+    fn anchor_id(app: &App) -> Option<String> {
+        app.timeline_block_state()
+            .anchor()
+            .map(|anchor| anchor.block_id.clone())
+    }
+
+    /// `n` one-row Project blocks, ids `id-1`..`id-n`, seq 1..n.
+    fn fold(n: usize) -> TimelineFold {
+        let items: Vec<serde_json::Value> = (1..=n)
+            .map(|k| {
+                serde_json::json!({
+                    "block_id": format!("id-{k}"),
+                    "seq": k,
+                    "kind": "note",
+                    "run_id": "R",
+                    "iteration_id": null,
+                    "role": null,
+                    "attempt_id": null,
+                    "session_id": null,
+                    "spec_id": null,
+                    "candidate_id": null,
+                    "role_epoch": null,
+                    "summary": "word",
+                    "refs": []
+                })
+            })
+            .collect();
+        let page: hoh_core::persistence::TimelinePage = serde_json::from_value(serde_json::json!({
+            "watermark": n,
+            "next_cursor": null,
+            "items": items
+        }))
+        .expect("timeline page");
+        TimelineFold::from_snapshot(&[page]).expect("fold")
+    }
+
+    fn load(n: usize) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+        app.attach("R", "RUNNING");
+        app.enter_timeline();
+        let query = app
+            .take_pending_timeline_read()
+            .expect("the Timeline reads on entry");
+        app.apply_timeline_read(&query, Ok(fold(n)));
+        (dir, app)
+    }
+
+    fn assert_marker_on(rows: &[String], seq: u64, what: &str) {
+        let shown = events(rows);
+        let marked = markers(rows);
+        assert_eq!(
+            marked,
+            vec![seq],
+            "{what}: want exactly one '>' row on #{seq}, visible {shown:?}, markers {marked:?}"
+        );
+        assert!(
+            shown.contains(&seq),
+            "{what}: #{seq} is not inside the window {shown:?}"
+        );
+    }
+
+    /// S3BF1-D-001: after every load, reload, resize and page, the selected Timeline row
+    /// is inside the list window, so exactly one `>` marker is on screen. A load selects
+    /// the newest loaded event. A reload that keeps an explicit selection scrolls to it.
+    #[test]
+    fn s3bf1_d001_the_selected_timeline_row_stays_inside_the_window() {
+        let (_dir, mut app) = load(BLOCKS);
+        let newest = u64::try_from(BLOCKS).expect("block count");
+        let newest_id = format!("id-{BLOCKS}");
+        let loaded = draw(&app, 100, 16);
+        let shown = events(&loaded);
+        let marked = markers(&loaded);
+        let anchor = anchor_id(&app);
+        assert!(
+            shown.first().is_some_and(|seq| *seq > 1),
+            "S3BF1-D-001 setup: 100x16 must show the tail past event 1; visible {shown:?} anchor {anchor:?}"
+        );
+        assert!(
+            marked.as_slice() == [newest]
+                && marked.len() == 1
+                && shown.last() == Some(&newest)
+                && anchor.as_deref() == Some(newest_id.as_str()),
+            "S3BF1-D-001: a tail-first load shows {shown:?} with '>' rows {marked:?} and anchor {anchor:?}; the selection must be the newest event #{newest} inside the window"
+        );
+        for (width, height) in [(100, 24), (120, 20), (79, 18)] {
+            let rows = draw(&app, width, height);
+            let visible = events(&rows);
+            assert!(
+                visible.first().is_some_and(|seq| *seq > 1),
+                "resize {width}x{height} left the tail: {visible:?}"
+            );
+            assert_marker_on(&rows, newest, &format!("resize {width}x{height}"));
+            assert_eq!(anchor_id(&app).as_deref(), Some(newest_id.as_str()));
+        }
+        let before = events(&draw(&app, 100, 16));
+        press(&mut app, KeyCode::PageUp);
+        let older = draw(&app, 100, 16);
+        let older_events = events(&older);
+        assert!(
+            matches!(
+                (
+                    before.first(),
+                    before.last(),
+                    older_events.first(),
+                    older_events.last()
+                ),
+                (Some(a), Some(b), Some(c), Some(d)) if c < a && d < b
+            ),
+            "PageUp did not move the window toward older events: {before:?} -> {older_events:?}"
+        );
+        assert_marker_on(
+            &older,
+            *older_events.last().expect("page"),
+            "PageUp keeps one '>' on the last visible event",
+        );
+        press(&mut app, KeyCode::PageDown);
+        let newer = draw(&app, 100, 16);
+        let newer_events = events(&newer);
+        assert!(
+            matches!(
+                (
+                    older_events.first(),
+                    older_events.last(),
+                    newer_events.first(),
+                    newer_events.last()
+                ),
+                (Some(a), Some(b), Some(c), Some(d)) if c > a && d > b
+            ),
+            "PageDown did not move the window toward newer events: {older_events:?} -> {newer_events:?}"
+        );
+        assert_marker_on(
+            &newer,
+            *newer_events.last().expect("page"),
+            "PageDown keeps one '>' on the last visible event",
+        );
+        press(&mut app, KeyCode::Home);
+        let at_home = draw(&app, 100, 16);
+        assert_eq!(
+            anchor_id(&app).as_deref(),
+            Some("id-1"),
+            "Home selects event 1"
+        );
+        assert_marker_on(&at_home, 1, "Home scrolls the window to event 1");
+        press(&mut app, KeyCode::Char('R'));
+        let query = app.take_pending_timeline_read().expect("R queues a reload");
+        app.apply_timeline_read(&query, Ok(fold(BLOCKS)));
+        let reloaded = draw(&app, 100, 16);
+        assert_eq!(
+            anchor_id(&app).as_deref(),
+            Some("id-1"),
+            "a reload keeps the explicit selection"
+        );
+        assert_marker_on(&reloaded, 1, "the reload scrolls to the kept selection");
+        for (width, height) in [(100, 24), (79, 18)] {
+            let rows = draw(&app, width, height);
+            assert_eq!(anchor_id(&app).as_deref(), Some("id-1"));
+            assert_marker_on(&rows, 1, &format!("resize {width}x{height} keeps event 1"));
+        }
+    }
+}
