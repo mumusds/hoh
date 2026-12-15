@@ -2604,6 +2604,148 @@ fn t10s2b_r6b_fix1_a_missing_driver_artifact_is_driver_incomplete() -> R {
     Ok(())
 }
 
+/// The driver's files, one of each name of the one list (tui_env.rs `PROTOCOL`, C9.3): what it writes, what it waits for,
+/// the sibling a write that was killed leaves.
+const PROTOCOL: [&str; 21] = [
+    "driver-plan.json",
+    "ready.json",
+    "tui.json",
+    "hold-80x24-2.json",
+    "hold-180x40-1.json",
+    "driver-pty.bin",
+    "driver.jsonl",
+    "driver-calls.jsonl",
+    "driver-invalid.json",
+    "token-verdict.json",
+    "proxy.stdout",
+    "release",
+    "tui-registered.json",
+    "hold-80x24-2.on",
+    "hold-80x24-2.off",
+    "driver-plan.tmp",
+    "ready.tmp",
+    "tui.tmp",
+    "hold-80x24-2.tmp",
+    "hold-1x1-10.json",
+    "hold-200x50-300.tmp",
+];
+
+/// R-1602 (C9.3): one file of the driver's alone beside a complete, valid capture of the proxy's makes the directory a
+/// driver's run: INVALID `driver_incomplete` naming each missing file, exit 1, nothing of either half published, a hold
+/// file included. A file of no name of the list leaves the proxy's half alone, and so do the proxy's own two, which a proxy
+/// started without the driver has beside its capture too (m4measure_tui.rs starts it so): its ready file, its stderr.
+#[test]
+fn t10s2b_r6b_fix2_each_protocol_file_alone_makes_a_driver_run() -> R {
+    let s = complete()?;
+    let cap = s.d();
+    let mut wrong = Vec::new();
+    let with = |name: &str| -> R<(i32, Value)> {
+        let dir = s.path(&format!("beside {name}"));
+        std::fs::create_dir_all(&dir)?;
+        for f in PROXY_FILES {
+            std::fs::copy(cap.join(f), dir.join(f))?;
+        }
+        std::fs::write(dir.join(name), "{}")?;
+        replay(&dir)
+    };
+    for name in PROTOCOL {
+        let (code, rep) = with(name)?;
+        let verdict = &rep["driver"]["verdict"];
+        let problems = verdict["problems"].to_string();
+        let missing = FILES
+            .iter()
+            .filter(|f| **f != name)
+            .all(|f| problems.contains(&format!("driver_incomplete: {f}")));
+        let named = name == "driver-invalid.json" || missing;
+        if code != 1 || verdict["valid"] != json!(false) || !named || !published(&rep).is_empty() {
+            let lines = rep["journal"].as_array().map_or(0, Vec::len);
+            wrong.push(format!(
+                "{name} alone: exit {code}, the driver's verdict {verdict}, {lines} proxy line(s) published"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for name in [
+        "proxy-ready.json",
+        "proxy-ready.tmp",
+        "proxy.stderr",
+        "notes.txt",
+        "hold.json",
+        "hold-80x24.json",
+        "hold-80x-1.json",
+        "hold-80x24-.json",
+        "hold-80x24-2.txt",
+        "hold-80x24-two.json",
+        "other.tmp",
+        "replay.tmp",
+    ] {
+        let (code, rep) = with(name)?;
+        assert_eq!((code, &rep["driver"]), (0, &Value::Null), "{name}: {rep}");
+    }
+    Ok(())
+}
+
+/// R-1605 (C9.5): the proxy refuses its ready file (it would hold the host's token): the run is INVALID as a whole with
+/// no content: the driver, whose write-out comes after the proxy's end, writes token-verdict.json only (its own, naming
+/// the proxy's file, the proxy's verdict kept in it), no journal, call records or PTY capture; it exits non-zero, no value
+/// in any message; the replay is INVALID and publishes nothing. The tokens: the end of the host's socket path as the file
+/// quotes it (the round-2 report's), and a key of the file.
+#[test]
+fn t10s2b_r6b_fix2_a_refused_proxy_ready_file_leaves_only_the_verdict() -> R {
+    let mut wrong = Vec::new();
+    for token in ["/.hoh/host.sock\"", "\"started_mono_ns\""] {
+        let s = Setup::new(token)?;
+        let code = s.run("echo", Some(&plan()), &[])?;
+        let d = s.d();
+        let mut left: Vec<String> = std::fs::read_dir(&d)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        left.sort();
+        // The plan file was written, proved, before the proxy was started; the proxy's two streams are its messages.
+        let allowed = [
+            "driver-plan.json",
+            "proxy.stderr",
+            "proxy.stdout",
+            "token-verdict.json",
+        ];
+        if left != allowed {
+            wrong.push(format!("{token:?}: the files left {left:?}"));
+        }
+        let verdict: Value = std::fs::read(d.join("token-verdict.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        let hit = |v: &Value| {
+            v["hits"].as_array().is_some_and(|h| {
+                h.iter().any(|h| {
+                    h["in"] == "proxy-ready.json" && h["reason"] == "token_in_protocol_file"
+                })
+            })
+        };
+        let driver = verdict["producer"] == "driver" && verdict["valid"] == json!(false);
+        if !driver || !hit(&verdict) || !hit(&verdict["proxy"]) {
+            wrong.push(format!("{token:?}: the verdict {verdict}"));
+        }
+        if code == 0 {
+            wrong.push(format!("{token:?}: exit 0"));
+        }
+        let (rc, rep) = replay(&d)?;
+        if rc != 1
+            || rep["verdict"]["valid"] != json!(false)
+            || rep["driver"]["verdict"]["valid"] != json!(false)
+            || !published(&rep).is_empty()
+        {
+            wrong.push(format!("{token:?}: the replay's exit {rc}: {rep}"));
+        }
+        let texts = [s.stderr(), std::fs::read_to_string(d.join("proxy.stderr"))?];
+        if texts.iter().any(|t| t.contains(token)) {
+            wrong.push(format!("{token:?}: a message holds the token"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// R-1505 (C7.5): the call records (with their end record) or the exit line not written after the status was decided: the
 /// process exits non-zero, and the failure is recorded in D (`<producer>-invalid.json`), so the replay refuses: no
 /// valid replay.json is left, the proxy's own (written before its call records) included, and nothing is published. The
