@@ -636,7 +636,7 @@ fn s5a_fix3_m01_a_discarded_old_page_keeps_the_new_versions_binding() {
     let mut blocks = Blocks::new(host.clone());
     let body = |id: &str| {
         json!({"block_id": "b", "first_offset": 0,
-            "refs": [{"artifact_id": id, "sha256": "a".repeat(64), "bytes": 600 * 1024, "mime": "text/plain"}]})
+            "refs": [{"artifact_id": id, "sha256": "a".repeat(64), "bytes": 600 * 1024, "mime": "text/plain", "text_kind": "text"}]})
     };
     blocks.observe("p", Some("R"), 1, "public.message", &body("old"));
     blocks.select("b");
@@ -733,7 +733,7 @@ fn s5a_fix3_m04_a_copy_checks_identity_offset_length_and_hash_and_leaves_no_file
             &host,
             &json!({"seq": 2, "project_id": "p", "run_id": "R", "kind": "public.message",
                 "payload": {"block_id": "b", "first_offset": 5,
-                    "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 6, "mime": "text/plain"}]}}),
+                    "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 6, "mime": "text/plain", "text_kind": "text"}]}}),
         );
         add(&mut blocks, &host, &part(3, Some("R"), "b", 11, "last"));
         blocks.select("b");

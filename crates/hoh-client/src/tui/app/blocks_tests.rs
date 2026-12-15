@@ -1008,8 +1008,8 @@ fn s5a_a_body_above_4_mib_names_the_bound_and_copy_still_streams() {
         "public.tool_completed",
         json!({"block_id": "blk-big", "name": "bash", "stream": "text", "first_offset": 0,
         "refs": [
-            {"artifact_id": "a1", "sha256": "s1", "path": "p1", "bytes": 1048576, "mime": "text/plain; charset=utf-8", "kind": "public_segment", "name": "public text"},
-            {"artifact_id": "a2", "sha256": "s2", "path": "p2", "bytes": big - 1048576, "mime": "text/plain; charset=utf-8", "kind": "public_segment", "name": "public text"}
+            {"artifact_id": "a1", "sha256": "s1", "path": "p1", "bytes": 1048576, "mime": "text/plain; charset=utf-8", "text_kind": "text", "kind": "public_segment", "name": "public text"},
+            {"artifact_id": "a2", "sha256": "s2", "path": "p2", "bytes": big - 1048576, "mime": "text/plain; charset=utf-8", "text_kind": "text", "kind": "public_segment", "name": "public text"}
         ]}),
     );
     select_by_keys(&mut app, "blk-big");
@@ -1511,7 +1511,7 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
             seq,
             "public.message",
             json!({"block_id": format!("blk-{id}"), "attempt_id": "A1", "first_offset": 0,
-                "refs": [{"artifact_id": id, "sha256": format!("s-{id}"), "bytes": 5, "mime": "text/plain"}]}),
+                "refs": [{"artifact_id": id, "sha256": format!("s-{id}"), "bytes": 5, "mime": "text/plain", "text_kind": "text"}]}),
         );
     }
     let artifact =
@@ -1613,7 +1613,7 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
         41,
         "public.tool_completed",
         json!({"block_id": "far-2", "attempt_id": "A1", "first_offset": 0,
-            "refs": [{"artifact_id": "far-z", "sha256": format!("{:0>64}", 5), "bytes": 2, "mime": "text/plain"}]}),
+            "refs": [{"artifact_id": "far-z", "sha256": format!("{:0>64}", 5), "bytes": 2, "mime": "text/plain", "text_kind": "text"}]}),
     );
     select_by_keys(&mut app, "far-2");
     app.key(key(KeyCode::Enter));

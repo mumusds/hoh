@@ -2469,6 +2469,18 @@ impl Blocks {
         }
     }
 
+    /// What the blocks hold or wait for, counted apart from the ledger (tests, DC-S5B12-LIFETIME L8): the texts loaded
+    /// and cached, the loads' reservations, the search pages that are out and what the search keeps.
+    #[cfg(test)]
+    pub(crate) fn real_bytes(&self) -> usize {
+        let search = self.scan.as_ref().map_or(0, |scan| {
+            scan.carry.len()
+                + scan.known.len() * std::mem::size_of::<u64>()
+                + scan.cursor.as_ref().map_or(0, |(_, cursor)| cursor.len())
+        });
+        self.held().bytes + self.list.scan_page_bytes() + search
+    }
+
     /// The number of outstanding copies (tests).
     #[cfg(test)]
     pub(crate) fn copy_records(&self) -> usize {

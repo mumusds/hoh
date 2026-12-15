@@ -284,7 +284,7 @@ fn s5a_fix2_mem1_the_ledger_equals_every_held_byte() {
     add(&mut blocks, &host, &part(1, Some("R"), "mixed", 0, &head));
     let refs = json!({"seq": 2, "project_id": "p", "run_id": "R", "kind": "public.message",
         "payload": {"block_id": "mixed", "speaker": "assistant", "stream": "text", "first_offset": PART,
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 300 * 1024, "mime": "text/plain"}]}});
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 300 * 1024, "mime": "text/plain", "text_kind": "text"}]}});
     add(&mut blocks, &host, &refs);
     let check = |blocks: &Blocks, state: &str| {
         let held = blocks.held();
@@ -434,7 +434,7 @@ fn s5a_fix2_mem2_the_selected_block_gives_back_its_highest_parts_while_a_load_pi
     host.object("seg", vec![b's'; big]);
     let refs = json!({"seq": 1, "project_id": "p", "run_id": "R", "kind": "public.message",
         "payload": {"block_id": "big", "speaker": "assistant", "stream": "text", "first_offset": 0,
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": big, "mime": "text/plain"}]}});
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": big, "mime": "text/plain", "text_kind": "text"}]}});
     add(&mut blocks, &host, &refs);
     blocks.select("big");
     blocks.open();
@@ -610,7 +610,7 @@ fn s5a_fix2_mem4_a_copy_job_carries_no_body_bytes() {
     }
     let refs = json!({"seq": 65, "project_id": "p", "run_id": "R", "kind": "public.message",
         "payload": {"block_id": "mixed", "speaker": "assistant", "stream": "text", "first_offset": 64 * PART,
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 1024, "mime": "text/plain"}]}});
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 1024, "mime": "text/plain", "text_kind": "text"}]}});
     add(&mut blocks, &host, &refs);
     blocks.select("mixed");
     blocks.copy();
@@ -639,7 +639,7 @@ fn s5a_fix2_mem4_copy_exports_every_part_at_run_time() {
     add(&mut blocks, &host, &part(1, Some("R"), "mixed", 0, first));
     let refs = json!({"seq": 2, "project_id": "p", "run_id": "R", "kind": "public.message",
         "payload": {"block_id": "mixed", "speaker": "assistant", "stream": "text", "first_offset": first.len(),
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": seg.len(), "mime": "text/plain"}]}});
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": seg.len(), "mime": "text/plain", "text_kind": "text"}]}});
     add(&mut blocks, &host, &refs);
     add(
         &mut blocks,
@@ -703,7 +703,7 @@ fn s5a_fix2_mem6_search_over_a_body_above_the_bound_answers_in_place() {
         let mut blocks = Blocks::new(host.clone());
         let big = json!({"seq": 1, "project_id": "p", "run_id": "R", "kind": "public.message",
             "payload": {"block_id": "big", "speaker": "assistant", "stream": "text", "first_offset": 0,
-                "refs": [{"artifact_id": artifact, "sha256": "a".repeat(64), "bytes": len, "mime": "text/plain"}]}});
+                "refs": [{"artifact_id": artifact, "sha256": "a".repeat(64), "bytes": len, "mime": "text/plain", "text_kind": "text"}]}});
         add(&mut blocks, &host, &big);
         blocks.select("big");
         blocks.open();
@@ -828,7 +828,7 @@ fn s5a_fix2_r102_m08_a_finished_load_keeps_no_binding_and_no_byte_outside_the_le
     add(&mut blocks, &host, &part(1, Some("R"), "m", 0, "head"));
     let refs = json!({"seq": 2, "project_id": "p", "run_id": "R", "kind": "public.message",
         "payload": {"block_id": "m", "speaker": "assistant", "stream": "text", "first_offset": 4,
-            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 3, "mime": "text/plain"}]}});
+            "refs": [{"artifact_id": "seg", "sha256": "a".repeat(64), "bytes": 3, "mime": "text/plain", "text_kind": "text"}]}});
     add(&mut blocks, &host, &refs);
     blocks.select("m");
     blocks.open();
@@ -1003,7 +1003,7 @@ fn s5a_fix2_r106_a_load_refused_for_room_waits_and_is_retried() {
             &host,
             &json!({"seq": seq, "project_id": "p", "run_id": "R", "kind": "public.message",
                 "payload": {"block_id": id, "speaker": "assistant", "stream": "text", "first_offset": 0,
-                    "refs": [{"artifact_id": id, "sha256": "a".repeat(64), "bytes": bytes, "mime": "text/plain"}]}}),
+                    "refs": [{"artifact_id": id, "sha256": "a".repeat(64), "bytes": bytes, "mime": "text/plain", "text_kind": "text"}]}}),
         );
     }
     blocks.select("big1");
