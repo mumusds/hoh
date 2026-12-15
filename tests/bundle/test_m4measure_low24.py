@@ -3185,3 +3185,241 @@ class Low24Fix5Sweep(unittest.TestCase):
                     proof = self.group(case)
                 self.check_fault(proof, 'unit ' + where, errno.EIO)
                 self.assertTrue(any(name in line and 'errno=EIO' in line for line in proof['problems']))
+
+
+class _Halt(BaseException):
+    """Ends a takeover loop that a test bounds (own_cleanup catches Exception only)."""
+
+
+class Low24Fix5c(unittest.TestCase):
+    """Fix 5c (lead ruling on fix 5b, DC-LOW24-CLEANUP-3 E1/E3). pidfd_for is three-valued and raises its step
+    (`pidfd open`, `process stat`); its callers outside DC-3's bodies keep an unchecked process unchecked: (a) the
+    restore and the wrapper's takeover keep it registered without a pidfd, never counted ended, its fault in its
+    ledger, every other object still cleaned up; (b) a process registration is refused by name; (c) the guardian's
+    runner handshake and (d) the wrapper's guardian check fail closed with a named error. (2) group_teardown stops a
+    unit with a recorded identity only through ours_to_stop."""
+
+    def setUp(self):
+        self.root = _root(self)
+
+    def child(self):
+        """A process of this test's own: any signal a faulty cleanup sent would reach only it."""
+        child = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        return child, proc.start_time(child.pid)
+
+    @staticmethod
+    def stat_fault(pid, code=errno.EIO, times=None):
+        """pidfd_for's `process stat` step failing with `code` for `pid` (every read, or the first `times`)."""
+        real, seen = lifecycle.start_time, collections.Counter()
+
+        def start_time(p):
+            if p == pid:
+                seen[p] += 1
+                if times is None or seen[p] <= times:
+                    raise OSError(code, os.strerror(code), f'/proc/{p}/stat')
+            return real(p)
+        return mock.patch.object(lifecycle, 'start_time', start_time)
+
+    def named(self, text, pid, start, step, code):
+        for part in (f'process {pid}', f'start {start}', f'step={step}; errno={errno.errorcode[code]}'):
+            self.assertIn(part, text)
+
+    def test_fix5c_a_restore_keeps_an_unchecked_process_and_cleans_up_every_other_object(self):
+        case = _CleanupSweep(self.root, 'cleanup')
+        victim, other = case.pids
+        described = case.manifest.describe()
+        for row in case.manifest.processes:  # the restore opens its own pidfds
+            case.fds.pop(row['fd'])
+        Low24Fix5Sweep.inject(self, case, lambda step, subject, n: errno.EIO if (step, subject) == ('process stat',
+                                                                                                   victim) else None)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            case.manifest = lifecycle.Manifest.restore({}, described)
+        rows = {row['pid']: row for row in case.manifest.processes}
+        self.assertEqual(sorted(rows), sorted(case.pids))
+        self.assertIsNone(rows[victim]['fd'])
+        self.assertEqual((rows[victim]['unchecked']['step'], rows[victim]['unchecked']['errno']),
+                         ('process stat', errno.EIO))
+        self.assertIsNotNone(rows[other]['fd'])
+        proof = case.run()
+        self.assertFalse(proof['ok'], proof)
+        self.named(next((line for line in proof['problems'] if line.startswith(f'process {victim} ')), ''), victim,
+                   '41', 'process stat', errno.EIO)
+        results = {row['pid']: row['result'] for row in proof['steps']['processes']}
+        self.assertEqual(results[victim], 'unchecked')
+        self.assertNotIn(victim, [pid for pid, _sig in case.sent])
+        self.assertNotIn(victim, case.polled)
+        # Every other object still gets its phase: the other process its SIGTERM, both scopes their cgroup.kill,
+        # the group unit its stop through ours_to_stop.
+        Low24Fix5Sweep.check_actions(self, case, proof, victim)
+
+    def test_fix5c_a_the_takeover_keeps_its_child_unchecked_and_checks_it_again(self):
+        import argparse
+        import wrapper
+        child, start = self.child()
+        state = self.root / 'guardian'
+        state.mkdir()
+        (state / 'manifest.json').write_text(json.dumps({'manifest': {'processes': [], 'protected': [],
+                                                                      'protected_paths': {}}}))
+        run = wrapper.Run.__new__(wrapper.Run)
+        run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, child, self.root, None
+        run.rec = {'work_scope': {}, 'workload': {'start': start}}
+        run.a = argparse.Namespace(barrier=None)
+        run.deadlines = {'proof_s': 2.0, 'cleanup_mono': 0.0}
+        said = []
+        run.say = said.append
+        with self.stat_fault(child.pid):
+            m = run.restored_manifest()
+        self.addCleanup(m.close)
+        row = m.processes[0]
+        self.assertEqual((row['pid'], row['fd'], row['unchecked']['step']), (child.pid, None, 'process stat'))
+        with self.stat_fault(child.pid):
+            proof = m.cleanup(time.monotonic() + 0.5)
+        self.assertFalse(proof['ok'], proof)
+        self.assertEqual(proof['steps']['processes'][0]['result'], 'unchecked')
+        self.named(proof['problems'][0], child.pid, start, 'process stat', errno.EIO)
+        self.assertIsNone(child.poll())
+        # The takeover checks an unchecked child again at its next pass: a fault that cleared ends in a proof.
+        overdue = []
+        record = run.record
+
+        def bounded(write, name, data):
+            if name == 'wrapper-cleanup-overdue.jsonl':
+                overdue.append(data)
+                if len(overdue) > 2:
+                    raise _Halt(f'the takeover never checked its child again: {data}')
+            record(write, name, data)
+        run.record = bounded
+        with self.stat_fault(child.pid, times=1):
+            result = run.own_cleanup('guardian_died')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['passes_failed'], 1)
+        self.named(str(overdue[0]['problems']), child.pid, start, 'process stat', errno.EIO)
+        self.assertEqual(child.wait(10), -signal.SIGTERM)
+
+    def test_fix5c_b_a_process_registration_that_cannot_be_checked_is_refused_by_name(self):
+        import guardian
+        child, start = self.child()
+        for step, code in (('process stat', errno.EIO), ('pidfd open', errno.EACCES)):
+            with self.subTest(step=step):
+                directory = self.root / step.replace(' ', '-')
+                (directory / 'state').mkdir(parents=True)
+                g = guardian.Guardian(directory / 'state', directory / 'sock')
+                g.hello = {'exec_id': 'fix5c'}
+                g.manifest = lifecycle.Manifest({})
+                self.addCleanup(g.manifest.close)
+                fault = (self.stat_fault(child.pid, code) if step == 'process stat' else
+                         mock.patch.object(lifecycle.os, 'pidfd_open',
+                                           side_effect=PermissionError(code, os.strerror(code))))
+                item = {'kind': 'process', 'pid': child.pid, 'start': start, 'role': 'workload'}
+                with fault:
+                    reply = g.handle({'op': 'register', 'item': item}, [])
+                self.assertFalse(reply['ok'], reply)
+                self.named(reply['error'], child.pid, start, step, code)
+                self.assertEqual(g.manifest.processes, [])
+                logged = [json.loads(line) for line in (directory / 'state' / 'guardian.jsonl').read_text().splitlines()]
+                self.assertEqual([(line['event'], line['ok']) for line in logged], [('register', False)])
+
+    def test_fix5c_c_the_guardian_refuses_a_runner_it_cannot_check(self):
+        import guardian
+        child, start = self.child()
+        (self.root / 'state').mkdir()
+        g = guardian.Guardian(self.root / 'state', self.root / 'sock')
+        fds, held = [], {}
+        for name in ('slot', 'measure'):
+            path = self.root / name
+            path.write_text('')
+            fds.append(os.open(path, os.O_RDONLY))
+            st = os.fstat(fds[-1])
+            held[name] = {'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino}
+        msg = {'op': 'hello', 'exec_id': 'fix5c', 'runner': {'pid': child.pid, 'start': start}, 'locks': held,
+               'deadlines': {}, 'real_env': {}}
+        try:
+            with mock.patch.object(guardian, 'holds_lock', return_value=True), self.stat_fault(child.pid):
+                reply = g.handle(msg, list(fds))
+        finally:
+            still = []
+            for fd in fds:
+                with contextlib.suppress(OSError):
+                    os.fstat(fd)
+                    still.append(fd)
+                    os.close(fd)
+        self.assertFalse(reply['ok'], reply)
+        self.assertNotIn('gone', reply['error'])
+        self.assertIn('runner', reply['error'])
+        self.named(reply['error'], child.pid, start, 'process stat', errno.EIO)
+        self.assertEqual(still, [], 'a refused hello keeps the lock descriptors')
+        self.assertEqual((g.hello, g.runner_fd, g.lock_fds), (None, None, []))
+
+    def test_fix5c_d_the_wrapper_refuses_to_start_with_a_guardian_it_cannot_check(self):
+        import argparse
+        import types
+        import wrapper
+        child, start = self.child()
+        out = self.root / 'out'
+        out.mkdir()
+        said, abandoned = [], []
+        a = argparse.Namespace(work_s=None, cleanup_s=None, proof_s=None, barrier=None, cpus=[0], scope_max_s=None)
+        rec = {'wrapper': {'start': '1'}, 'cpu_isolation': {}}
+        held = types.SimpleNamespace(records=[], slot_fd=-1, measure_fd=-1, close=lambda: 'released')
+
+        def finish(code, **kw):
+            return code, kw
+        with mock.patch.object(wrapper, 'real_manager_env', return_value={'XDG_RUNTIME_DIR': str(self.root)}), \
+                mock.patch.object(wrapper, 'start_guardian', return_value={'unit': 'hoh-m4-guardian-fix5c.service'}), \
+                mock.patch.object(wrapper.client, 'request',
+                                  return_value={'ok': True, 'guardian': {'pid': child.pid, 'start': start}}), \
+                mock.patch.object(wrapper, 'abandon_guardian', side_effect=lambda *args: abandoned.append(args) or {}), \
+                mock.patch.object(wrapper, 'observe_cpus', return_value={}), \
+                mock.patch.object(wrapper.lifecycle, 'Scoped', side_effect=AssertionError('the workload started')), \
+                self.stat_fault(child.pid):
+            code, kw = wrapper.measured(a, ['true'], said.append, rec, types.SimpleNamespace(gate=False), held, 'fix5c',
+                                        out, time.monotonic(), 30, [], out / 'wrapper.json', finish)
+        self.assertEqual((code, kw.get('result'), kw.get('reason')), (1, 'FAIL', 'GUARDIAN'), (kw, said))
+        self.assertIn('guardian', kw['detail'])
+        self.named(kw['detail'], child.pid, start, 'process stat', errno.EIO)
+        self.assertEqual((len(abandoned), rec['released']), (1, 'released'))
+
+    def test_fix5c_2_group_teardown_stops_a_group_unit_only_through_ours_to_stop(self):
+        name = 'hoh-m4-host.service'
+        loaded = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours'}
+        cases = {
+            'ours': ({'invocation_id': 'ours'}, loaded, None),
+            'successor': ({'invocation_id': 'ours'}, dict(loaded, InvocationID='successor'), None),
+            'not loaded': ({'invocation_id': 'ours'}, {'exit': 0, 'LoadState': 'not-found', 'InvocationID': ''}, None),
+            'failed show': ({'invocation_id': 'ours'}, {'exit': None, 'error': 'timeout'}, 'step=unit show'),
+            'no recorded id': ({}, dict(loaded, InvocationID=''), 'missing InvocationID'),
+            'empty ids': ({'invocation_id': ''}, dict(loaded, InvocationID=''), 'missing InvocationID'),
+        }
+        for label, (record, shown, named) in cases.items():
+            with self.subTest(case=label):
+                m = lifecycle.Manifest({})
+                m.units.append({'name': name, 'runtime_dir': '/run/user/test', 'role': 'host', 'group': 'release',
+                                'cgroup': '/' + name, 'dev': 1, 'ino': 2, **record})
+                calls = []
+
+                def show(unit, runtime_dir=None, *args, **kw):
+                    calls.append(('show', unit))
+                    return dict(shown)
+
+                def stop(args, runtime_dir):
+                    calls.append(('stop', args[-1]))
+                    return {'argv': args, 'exit': 0, 'stderr': ''}
+
+                def state(path, ident):
+                    return 'empty' if ('stop', name) in calls else 'populated'
+                with mock.patch.object(m, 'scope_state', show), mock.patch.object(m, 'systemctl', stop), \
+                        mock.patch.object(lifecycle, 'cgroup_state', state):
+                    proof = m.group_teardown(time.monotonic() + 5)
+                row = proof['steps']['units'][0]
+                if label == 'ours':
+                    self.assertEqual(calls, [('show', name), ('stop', name)])
+                    self.assertTrue(proof['ok'], proof)
+                    continue
+                self.assertEqual([c for c in calls if c[0] == 'stop'], [], proof)
+                self.assertFalse(proof['ok'], proof)
+                self.assertIn('not proven ours', row['result'])
+                if named:
+                    self.assertTrue(any(name in line and named in line for line in proof['problems']), proof['problems'])
