@@ -80,6 +80,8 @@ pub const KNOWN_LEN_MAX: usize = 8 * 1024;
 /// The file an INVALID token verdict writes instead of any content (C1.4).
 pub const TOKEN_VERDICT: &str = "token-verdict.json";
 pub const REPLAY: &str = "replay.json";
+/// The proxy's live journal where the driver has it (`--log`), and the replay's default.
+pub const JOURNAL: &str = "proxy.jsonl";
 pub const CALLS: &str = "proxy-calls.jsonl";
 pub const C2H: &str = "proxy-c2h.bin";
 pub const H2C: &str = "proxy-h2c.bin";
@@ -501,6 +503,18 @@ impl Store {
         std::fs::write(&sibling, bytes)
             .and_then(|()| std::fs::rename(&sibling, path))
             .map_err(|e| format!("{file}: {}", e.kind()))
+    }
+
+    /// The proxy's refusal of a file before its write-out (C9.5, R-1605), taken over by the driver once the proxy ended:
+    /// the hits of `verdict` (the proxy's token verdict, empty without one) that are such a file's. The run is INVALID as a
+    /// whole: this producer's write-out then writes its verdict only, the proxy's kept in it.
+    pub fn adopt_refusal(&self, verdict: &[u8]) {
+        let verdict: Value = serde_json::from_slice(verdict).unwrap_or(Value::Null);
+        let hits = verdict["hits"].as_array().map_or(&[][..], Vec::as_slice);
+        let files = hits
+            .iter()
+            .filter(|h| PROTOCOL_REASONS.iter().any(|r| h["reason"] == *r));
+        self.lock().protocol.extend(files.cloned());
     }
 
     /// The producer ends before its write-out: token-verdict.json for the hits kept so far (none: no file).
@@ -1590,9 +1604,12 @@ fn prove(
     proof
 }
 
+/// Why a file before the write-out would have held the token (C7.4).
+const PROTOCOL_REASONS: [&str; 2] = ["token_in_plan", "token_in_protocol_file"];
+
 /// The distinct reasons of the files before the write-out that would have held the token (C7.4).
 fn protocol_reasons(hits: &[Value]) -> Vec<&'static str> {
-    ["token_in_plan", "token_in_protocol_file"]
+    PROTOCOL_REASONS
         .into_iter()
         .filter(|reason| hits.iter().any(|h| h["reason"] == *reason))
         .collect()

@@ -39,7 +39,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
-use crate::proxy_env::{Cursor, Scan, Store, TICK, pretty, rec_g};
+use crate::proxy_env::{Cursor, DRIVER_INVALID, Scan, Store, TICK, TOKEN_VERDICT, pretty, rec_g};
 use crate::proxy_replay::digest;
 use crate::screen::Size;
 use crate::tui::{Wait, read_identity, wait_json, winsize};
@@ -53,6 +53,87 @@ pub const PTY: &str = "driver-pty.bin";
 pub const PTY_NAME: &str = "pty";
 /// The plan the section reads, written before the release (a given plan's bytes, or the generated one's).
 pub const PLAN: &str = "driver-plan.json";
+/// The driver is ready (the PTY, the proxy); the TUI's identity; what the driver waits for: the orchestrator's release
+/// and registration.
+pub const READY: &str = "ready.json";
+pub const TUI: &str = "tui.json";
+pub const RELEASE: &str = "release";
+pub const REGISTERED: &str = "tui-registered.json";
+/// What the driver has its proxy write in D: its ready file, its journal, its two streams.
+pub const PROXY_READY: &str = "proxy-ready.json";
+pub const PROXY_STDOUT: &str = "proxy.stdout";
+pub const PROXY_STDERR: &str = "proxy.stderr";
+
+/// A name of [`PROTOCOL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Name {
+    Exact(&'static str),
+    /// `hold-<cols>x<rows>-<n>.<this>` ([`hold_file`]): a held input's file, the orchestrator's answers to it.
+    Hold(&'static str),
+    /// The proxy's own file at the name the driver gives it: a proxy started without a driver has one beside its capture
+    /// too, so it does not make a directory a driver's.
+    Proxy(&'static str),
+}
+
+/// The driver's files in D (Amendment 6 C9.3, R-1602): ONE closed list of every name its code writes, has its proxy write
+/// for it or waits for, used by each of those sites (tests/bundle/test_m4measure_protocol.py) and by the replay, which
+/// takes a directory with any of them but the proxy's own two for a driver's run ([`protocol_file`]).
+pub const PROTOCOL: &[Name] = &[
+    // The replay's inputs.
+    Name::Exact(PLAN),
+    Name::Exact(PTY),
+    Name::Exact(JOURNAL),
+    Name::Exact(CALLS),
+    // The protocol with the orchestrator.
+    Name::Exact(READY),
+    Name::Exact(RELEASE),
+    Name::Exact(TUI),
+    Name::Exact(REGISTERED),
+    Name::Hold("json"),
+    Name::Hold("on"),
+    Name::Hold("off"),
+    // Its proxy's, at the names it gives it.
+    Name::Exact(PROXY_STDOUT),
+    Name::Proxy(PROXY_READY),
+    Name::Proxy(PROXY_STDERR),
+    // Its verdicts.
+    Name::Exact(TOKEN_VERDICT),
+    Name::Exact(DRIVER_INVALID),
+];
+
+/// The hold file of the held input `k` (`<cols>x<rows>-<n>`) with the extension `ext` of [`Name::Hold`].
+pub fn hold_file(k: &str, ext: &str) -> String {
+    format!("hold-{k}.{ext}")
+}
+
+/// Whether `name` makes a directory a driver's run: one of the driver's files ([`PROTOCOL`], not the proxy's own), or the
+/// sibling a proved write leaves when it is killed before its rename (`Store::write_proved`: `<stem>.tmp`).
+pub fn protocol_file(name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hold = |k: &str| {
+        k.rsplit_once('-').is_some_and(|(size, n)| {
+            number(n)
+                && size
+                    .split_once('x')
+                    .is_some_and(|(cols, rows)| number(cols) && number(rows))
+        })
+    };
+    let listed = |name: &str| {
+        PROTOCOL.iter().any(|known| match known {
+            Name::Exact(n) => *n == name,
+            Name::Hold(ext) => name
+                .strip_prefix("hold-")
+                .and_then(|rest| rest.strip_suffix(ext)?.strip_suffix('.'))
+                .is_some_and(hold),
+            Name::Proxy(_) => false,
+        })
+    };
+    listed(name)
+        || name
+            .strip_suffix(".tmp")
+            .is_some_and(|stem| listed(&format!("{stem}.json")))
+}
+
 /// The section's threads (the records' `c`).
 pub const MAIN: u64 = 0;
 pub const READER: u64 = 1;
@@ -60,13 +141,13 @@ pub const READER: u64 = 1;
 /// The driver's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for the
 /// host token. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md names the
 /// same lines.
-/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:937,
+/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:939,
 ///   `Section::decoded`; `Screen::text`).
-/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:940,
+/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:942,
 ///   `Section::decoded`).
-/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:804,
+/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:806,
 ///   `Section::wait_file`).
-/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:322, `replay_buffers`).
+/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:318, `replay_buffers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Text,
@@ -534,9 +615,7 @@ impl Env for Live {
     fn publish(&self) -> Result<(), String> {
         let r = match self.identity.borrow().as_ref() {
             None => Err("no TUI identity".to_owned()),
-            Some(v) => self
-                .store
-                .write_proved(&self.dir.join("tui.json"), &pretty(v)),
+            Some(v) => self.store.write_proved(&self.dir.join(TUI), &pretty(v)),
         };
         self.rec(
             "publish",
@@ -1141,6 +1220,45 @@ mod tests {
     use crate::proxy_env::{Output, journal_line, write_out_as};
     use crate::schema::{Half, end_problems, record_problem};
     use std::collections::BTreeSet;
+
+    /// R-1602 (C9.3): the names of the driver's files, a hold file's exact pattern, the killed write's sibling; no other.
+    #[test]
+    fn t10s2b_r6b_fix2_a_protocol_file_is_a_listed_name() {
+        for name in [
+            PLAN,
+            READY,
+            TUI,
+            RELEASE,
+            "ready.tmp",
+            "driver-plan.tmp",
+            "hold-80x24-1.tmp",
+        ] {
+            assert!(protocol_file(name), "{name}");
+        }
+        for ext in ["json", "on", "off"] {
+            assert!(protocol_file(&hold_file("180x40-12", ext)), "{ext}");
+        }
+        for name in [
+            "",
+            "replay.json",
+            "proxy.jsonl",
+            PROXY_READY,
+            "proxy-ready.tmp",
+            PROXY_STDERR,
+            "release.json",
+            "hold-.json",
+            "hold-80x24.json",
+            "hold-80x24-.json",
+            "hold-x24-1.json",
+            "hold-80x24-1json",
+            "hold-80x24-1.txt",
+            "a-hold-80x24-1.json",
+            "other.tmp",
+            ".tmp",
+        ] {
+            assert!(!protocol_file(name), "{name}");
+        }
+    }
 
     /// C9.1: the records of the live Env's failures, which no whole run of the component tests reaches (no plan file, a
     /// wait that ends by its limit or by the signal, a file that cannot be written, no command, no identity, a channel

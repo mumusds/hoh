@@ -79,7 +79,9 @@ use crate::proxy::json_strings;
 use crate::proxy_env::{self, Output, Store, holds, read_token};
 use crate::proxy_replay::digest;
 use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
-use crate::tui_env::{self, Chunk, Decoder, Env, Live, Master, Recv, Start, registration};
+use crate::tui_env::{
+    self, Chunk, Decoder, Env, Live, Master, Recv, Start, hold_file, registration,
+};
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -790,7 +792,7 @@ impl<'e, E: Env> Section<'e, E> {
         self.first_screen(first)?;
         let published = self.publish_tui()?;
         // The registration as the orchestrator wrote it (tui_path.registration, R-509): its three fields, nothing else.
-        let object = self.wait_file("tui-registered.json", 60 * SECOND)?;
+        let object = self.wait_file(tui_env::REGISTERED, 60 * SECOND)?;
         let registered = registration(&object)
             .ok_or("the registration is not exactly a unit, a pid and a start time")?;
         self.env.line("registered", Some(published), registered);
@@ -1089,10 +1091,10 @@ impl<'e, E: Env> Section<'e, E> {
 
     fn hold(&mut self, id: &str, k: &str, hold_ms: u64) -> R {
         self.env.write_file(
-            &format!("hold-{k}.json"),
+            &hold_file(k, "json"),
             &json!({"id": id, "hold_ms": hold_ms}),
         )?;
-        self.wait_file(&format!("hold-{k}.on"), 10 * SECOND)?;
+        self.wait_file(&hold_file(k, "on"), 10 * SECOND)?;
         Ok(())
     }
 
@@ -1100,7 +1102,7 @@ impl<'e, E: Env> Section<'e, E> {
         let limit = i64::try_from(hold_ms)?
             .saturating_mul(MS)
             .saturating_add(10 * SECOND);
-        self.wait_file(&format!("hold-{k}.off"), limit)?;
+        self.wait_file(&hold_file(k, "off"), limit)?;
         Ok(())
     }
 
@@ -1396,6 +1398,9 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
     };
     d.tear_down(child);
+    // C9.5 (R-1605): the proxy has ended; a file it refused for the token leaves no content of the driver's either.
+    let refused = std::fs::read(d.dir.join(proxy_env::TOKEN_VERDICT)).unwrap_or_default();
+    d.store.adopt_refusal(&refused);
     // B8: the write-out after the TUI's and the proxy's ends; then the exit line, the last (proxy_env.rs, C5.2).
     let journal = d.dir.join(tui_env::JOURNAL);
     let output = Output {
@@ -1450,13 +1455,13 @@ impl Driver {
         let command = tui_command(opts, project, &unit, slave)?;
         let ready = self.start_proxy(project)?;
         self.store.write_proved(
-            &self.dir.join("ready.json"),
+            &self.dir.join(tui_env::READY),
             &proxy_env::pretty(&json!({
                 "driver": self.timer, "clock": clock()?, "pty": {"path": master.path, "rdev": master.rdev},
                 "proxy": ready, "size": start.size.name()})),
         )?;
         wait_json(
-            &self.dir.join("release"),
+            &self.dir.join(tui_env::RELEASE),
             Duration::from_secs(600),
             &self.term,
         )?;
@@ -1473,12 +1478,12 @@ impl Driver {
 
     /// The proxy started and ready: its ready file's object.
     fn start_proxy(&mut self, project: &Path) -> R<Value> {
-        let ready = self.dir.join("proxy-ready.json");
+        let ready = self.dir.join(tui_env::PROXY_READY);
         let args: Vec<String> = [
             "--project",
             &project.to_string_lossy(),
             "--log",
-            &self.dir.join("proxy.jsonl").to_string_lossy(),
+            &self.dir.join(proxy_env::JOURNAL).to_string_lossy(),
             "--capture",
             &self.dir.to_string_lossy(),
             "--token-file",
@@ -1493,8 +1498,8 @@ impl Driver {
         .collect();
         let child = relaunch("proxy", &args)?
             .stdin(Stdio::null())
-            .stdout(std::fs::File::create(self.dir.join("proxy.stdout"))?)
-            .stderr(std::fs::File::create(self.dir.join("proxy.stderr"))?)
+            .stdout(std::fs::File::create(self.dir.join(tui_env::PROXY_STDOUT))?)
+            .stderr(std::fs::File::create(self.dir.join(tui_env::PROXY_STDERR))?)
             .spawn()?;
         self.proxy = Some(child);
         let end = parts::mono_ns() + 30 * SECOND;
