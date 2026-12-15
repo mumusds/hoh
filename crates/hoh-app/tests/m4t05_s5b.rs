@@ -1,10 +1,11 @@
 //! M4-T05 S5b-P component tests (REQ-012, REQ-064):
 //! Uses a self-contained in-test Pi RPC frame generator (mirrored byte-for-byte with
 //! `examples/m4_measure/block.rs`, verified by pinned frame digests) as the scripted `pi` agent of a debug host Run
-//! for ~5 MiB message blocks (above the 4 MiB body bound) with small deltas (<= 16 KiB, inline parts)
-//! and large deltas (> 16 KiB, public_segments), proving from PUBLIC HTTP reads only
+//! for ~5 MiB message blocks (above the 4 MiB body bound) with small and large deltas. The host cases prove
+//! from PUBLIC HTTP reads only
 //! (`GET /v1/runs/{run}`, `GET /v1/runs/{run}/events`, `GET /v1/artifacts/{id}` with `Range`)
 //! that the reassembled body is byte-identical (`sha256`) with all markers at their exact offsets.
+//! Controlled-clock cases pin both inline and mixed storage for the same small deltas.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -355,6 +356,7 @@ for line in sys.stdin:
 }
 
 struct Reassembled {
+    block_events: Vec<Value>,
     watermark: i64,
     body: Vec<u8>,
     inline_parts: usize,
@@ -508,6 +510,7 @@ async fn reassemble_public_message(port: u16, token: &str, run_id: &str) -> R<Re
     }
 
     Ok(Reassembled {
+        block_events,
         watermark,
         body,
         inline_parts,
@@ -660,12 +663,13 @@ async fn run_five_mib_case(delta_bytes: usize, expect_segments: bool) -> R {
                 )
                 .into());
             }
-        } else if reassembled.inline_parts == 0 || reassembled.segment_parts != 0 {
-            return Err(format!(
-                "expected 4 KiB deltas to be stored as inline parts, got inline={} segments={}",
-                reassembled.inline_parts, reassembled.segment_parts
-            )
-            .into());
+        } else {
+            let (inline_parts, segments) = small_delta_shape(
+                reassembled.block_events.iter().map(|event| &event["payload"]),
+            )?;
+            if inline_parts != reassembled.inline_parts || segments.len() != reassembled.segment_parts {
+                return Err("stored and reassembled part counts differ".into());
+            }
         }
 
         // R-114: record both shape counts on success.
@@ -731,6 +735,45 @@ fn s5bp_component_generator_matches_pinned_block_rs_digests() -> R {
         );
     }
     Ok(())
+}
+
+/// CR-028 §2.2 applies to published UTF-8 bytes. A timer flush can shift the
+/// cuts of the held line tail even when every input delta is exactly 4 KiB.
+fn small_delta_shape<'a>(payloads: impl Iterator<Item = &'a Value>) -> R<(usize, Vec<u64>)> {
+    const INLINE_LIMIT: u64 = 16 << 10;
+    let mut inline_parts = 0;
+    let mut inline_bytes = 0;
+    let mut segments = Vec::new();
+    for payload in payloads {
+        match (payload.get("text"), payload.get("refs")) {
+            (Some(Value::String(text)), None) => {
+                let len = text.len() as u64;
+                if len > INLINE_LIMIT {
+                    return Err(format!("oversized inline part: {len} bytes").into());
+                }
+                inline_parts += usize::from(len != 0);
+                inline_bytes += len;
+            }
+            (None, Some(Value::Array(refs))) if !refs.is_empty() => {
+                for segment in refs {
+                    let len = segment["bytes"].as_u64().ok_or("missing segment length")?;
+                    if len <= INLINE_LIMIT {
+                        return Err(format!("undersized segment: {len} bytes").into());
+                    }
+                    segments.push(len);
+                }
+            }
+            _ => return Err("expected exactly one of text or nonempty refs".into()),
+        }
+    }
+    let segment_bytes: u64 = segments.iter().sum();
+    if inline_bytes + segment_bytes != FIVE_MIB as u64 {
+        return Err(format!(
+            "stored byte count mismatch: inline={inline_bytes} segments={segment_bytes}"
+        )
+        .into());
+    }
+    Ok((inline_parts, segments))
 }
 
 // FLAKE-62 (REQ-012). Only seeding the attempt needs a debug build.
@@ -800,26 +843,92 @@ mod controlled_flush {
         Ok((sha, messages))
     }
 
+    async fn checked_shape(flush_after: Option<usize>) -> R<(usize, Vec<u64>)> {
+        let world = World::new()?;
+        let (expected_sha, messages) = stored_message(&world, flush_after).await?;
+        let (inline_parts, sizes) = small_delta_shape(messages.iter())?;
+        let mut body = Vec::with_capacity(FIVE_MIB);
+        let mut complete_count = 0;
+        for p in &messages {
+            assert_eq!(p["block_id"], messages[0]["block_id"]);
+            assert_eq!(
+                p["first_offset"].as_u64(),
+                Some(body.len() as u64),
+                "noncontiguous part"
+            );
+            if p["complete"].as_bool().ok_or("missing complete flag")? {
+                complete_count += 1;
+            }
+            if let Some(text) = p["text"].as_str() {
+                body.extend_from_slice(text.as_bytes());
+            } else {
+                for segment in p["refs"].as_array().ok_or("missing refs")? {
+                    let sha = segment["sha256"].as_str().ok_or("missing segment sha256")?;
+                    let bytes = hoh_core::objects::get(&world.project(), sha)?;
+                    assert_eq!(segment["bytes"].as_u64(), Some(bytes.len() as u64));
+                    body.extend_from_slice(&bytes);
+                }
+            }
+        }
+        assert_eq!(complete_count, 1, "expected one complete event");
+        assert_eq!(
+            messages.len(),
+            inline_parts + sizes.len(),
+            "one body per event"
+        );
+        assert_eq!(
+            messages.last().ok_or("no public message")?["complete"],
+            true
+        );
+        assert_eq!(body.len(), FIVE_MIB);
+        assert_eq!(sha256_hex(&body), expected_sha);
+        let text = std::str::from_utf8(&body)?;
+        for (marker, offset) in [
+            ("S5BP-FIRST", 0),
+            ("S5BP-MIDDLE", FIVE_MIB / 2),
+            ("S5BP-LAST", FIVE_MIB - "S5BP-LAST".len()),
+        ] {
+            let mut hits = text.match_indices(marker);
+            assert_eq!(hits.next(), Some((offset, marker)));
+            assert_eq!(hits.next(), None, "duplicate marker {marker}");
+        }
+        eprintln!(
+            "flush_after={flush_after:?} inline={inline_parts} segments={} bytes={sizes:?} events={} complete={complete_count} sha256={expected_sha}",
+            sizes.len(),
+            messages.len()
+        );
+        Ok((inline_parts, sizes))
+    }
+
     #[tokio::test]
     async fn s5bp_early_flush_after_first_delta_reproduces_inline_only_failure() -> R {
-        let world = World::new()?;
-        let (_, messages) = stored_message(&world, Some(1)).await?;
-        let inline_parts = messages.iter().filter(|p| p["text"].is_string()).count();
-        let sizes: Vec<_> = messages
-            .iter()
-            .filter_map(|p| p["refs"][0]["bytes"].as_u64())
-            .collect();
-        let segment_parts = sizes.len();
-        eprintln!("flush_after=1 inline={inline_parts} segments={segment_parts} bytes={sizes:?}");
+        let (inline_parts, sizes) = checked_shape(Some(1)).await?;
         assert_eq!(inline_parts, 317);
         assert_eq!(sizes, [20 << 10, 28 << 10]);
+        let old_host_would_pass = inline_parts > 0 && sizes.is_empty();
+        assert!(
+            !old_host_would_pass,
+            "FLAKE-62 requires the old check to reject this shape"
+        );
+        Ok(())
+    }
 
-        // The host's 4 KiB branch, applied to the legal output above.
-        if inline_parts == 0 || segment_parts != 0 {
-            return Err(format!(
-                "expected 4 KiB deltas to be stored as inline parts, got inline={inline_parts} segments={segment_parts}"
-            ).into());
-        }
+    #[tokio::test]
+    async fn s5bp_no_early_flush_stores_320_inline_parts() -> R {
+        assert_eq!(checked_shape(None).await?, (320, vec![]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn s5bp_early_flush_after_second_or_third_delta_pins_segment_sizes() -> R {
+        assert_eq!(
+            checked_shape(Some(2)).await?,
+            (317, vec![24 << 10, 24 << 10])
+        );
+        assert_eq!(
+            checked_shape(Some(3)).await?,
+            (317, vec![28 << 10, 20 << 10])
+        );
         Ok(())
     }
 }
