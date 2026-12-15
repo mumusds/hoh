@@ -312,9 +312,10 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   `native_tool_output_unavailable` gap；不据此推断成功、失败或输出路径。`bashExecution` 消息没有受审变体，只得诊断。
 - App Server `commandExecution` 完成时没有 `aggregatedOutput`（缺失或 null；受审快照中它可选、可空）：工具结束仍发布，
   但 `complete=false`，并在该工具块记 `native_tool_output_unavailable` gap，不用空串补成完整结果（T11S1E-100）。
-- 读取器归约的超限帧（TEST-027-06）：已映射字符串被替换为截断对象时属于类型不符，工具结束不发布、记 gap，不用空串或前缀
-  补完整；进程层的 `native_frame_reduced` gap 不变。Claude `keep_alive` 与 `stream_event` 只计入聚合诊断，不产生活动、
-  用量或完成。缺用量时各项保持 null。
+- 读取器归约的超限帧（TEST-027-06）中，`codex-app-server-v2` 的 `commandExecution.aggregatedOutput`
+  获准重读且通过规范化检查时，按 [M4-T05 C2b 工具输出重读](#m4-t05-c2b-工具输出重读) 发布，不另记 `native_frame_reduced`。
+  其他已映射字符串被替换为截断对象时仍属类型不符，工具结束不发布、记 gap，保留进程层的 `native_frame_reduced`，
+  不用空串或前缀补完整。Claude `keep_alive` 与 `stream_event` 只计入聚合诊断，不产生活动、用量或完成。缺用量时各项保持 null。
 - 重复正文不同 id 各成一块；同一接收 offset 或同一原生身份的重放在守卫之前即被丢弃，不会重复诊断或 gap。
 
 受审键集新增 `required` 成员，四族表与 `families.json` 的摘要随之更新。四族的 `mapping_revision` 由 1 升为 2
@@ -800,6 +801,7 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
 | 全部校验通过，无超长行 | 只有最后一个正文部件可完整，写入前仍须满足同块已提交前缀覆盖 |
 | 有超长行 | 每行一个 `native_tool_output_line_withheld` 缺口，后续短行继续发布，所有部件不完整 |
 | 短读、I/O 错误、两遍任一校验失败或计划越界 | 从第一个未核实的部件起停止发布，记 `native_tool_output_mismatch` |
+| 发布本帧待合并部件时放弃，重读任务尚未启动 | 非阻塞提交覆盖整个成员的 `native_tool_output_unfinished`（序号 1）和不完整的空结束部件（序号 2） |
 | 重读期间放弃 | 非阻塞提交 `native_tool_output_unfinished` 及必要的空结束部件，再走读取器的放弃路径 |
 | 公开通道关闭 | 立即停止，`public_gap` 记 N，`reread_unnamed_bytes` 记没有公开事实覆盖的解码字节上界 |
 

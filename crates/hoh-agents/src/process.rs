@@ -1356,7 +1356,10 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                                 PublishState::Closed => {
                                     report.reread_unnamed_bytes += job.source.member.length
                                 }
-                                PublishState::Abandoned => {}
+                                PublishState::Abandoned => crate::public_stream::try_publish(
+                                    sender,
+                                    job.abandon_unstarted(),
+                                ),
                             }
                         }
                         match state {
