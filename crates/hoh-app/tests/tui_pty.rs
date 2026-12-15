@@ -13551,6 +13551,12 @@ fn s3bf1_d001_timeline_tail_shows_the_newest_event_selected() -> R {
 }
 
 #[test]
+fn t08anc_r200_r201_a_detail_outlives_live_events_and_a_page_outlives_a_resize() -> R {
+    keyboard::s3a::s3b::t08anc_r200_r201_a_detail_outlives_live_events_and_a_page_outlives_a_resize(
+    )
+}
+
+#[test]
 fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
     keyboard::s3a::s3b::test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
 }

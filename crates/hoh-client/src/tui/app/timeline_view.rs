@@ -819,6 +819,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    mod anchor;
     use super::*;
     use crate::timeline::TimelineFold;
     use ratatui::Terminal;

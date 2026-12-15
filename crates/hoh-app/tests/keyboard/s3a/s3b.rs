@@ -1484,6 +1484,105 @@ pub(crate) fn s3bf1_d001_timeline_tail_shows_the_newest_event_selected() -> R {
     result.and(closed).and(stream)
 }
 
+/// The last applied event of the Timeline's header line, on the list and inside a detail.
+fn timeline_header(body: &str) -> Option<u64> {
+    body.lines().find_map(|line| {
+        let rest = line.strip_prefix("Timeline Project - #")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+/// The `>` rows of the list: the event each one starts, `None` for a row that starts no event.
+fn marked_rows(body: &str) -> Vec<Option<u64>> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix('>'))
+        .map(|rest| {
+            let number = rest.strip_prefix(" #")?;
+            number.split_whitespace().next()?.parse().ok()
+        })
+        .collect()
+}
+
+/// DC-T08ANC-2 in a real terminal (T08ANC-R-200, R-201). Enter opens the detail of the event the load
+/// selected; a live event arrives and it stays open; Esc returns to that event. PageUp then selects the
+/// page's newest event, and that event keeps the one `>` at 40x8 and back at 80x32.
+pub(crate) fn t08anc_r200_r201_a_detail_outlives_live_events_and_a_page_outlives_a_resize() -> R {
+    const SMALL: (u16, u16) = (8, 40);
+    let fixture = Fixture::s3a()?;
+    let mut client = open_attached(&fixture, "t08anc-r200")?;
+    let result = (|| -> R {
+        let (row, label) = registry_row("timeline")?;
+        let start = TimelineLoad::read(&client)?.settled;
+        palette_run(&mut client, S3A_COLS, row, label)?;
+        let (settled, screen) = timeline_frame(&mut client, "open", start + 1)?;
+        let body = timeline_observable(&screen);
+        let (_, newest, _) = timeline_anchor(&body)?;
+        if marked_rows(&body) != [Some(newest)] || timeline_header(&body) != Some(newest) {
+            return Err(format!("setup: the load selects its newest event:\n{body}").into());
+        }
+        client.send(b"\r")?;
+        let (settled, screen) = timeline_frame(&mut client, "Enter", settled + 1)?;
+        let title = format!("详情 #{newest} ");
+        if !screen.contains(&title) || !screen.contains(DETAIL_HINT) {
+            return Err(format!("setup: Enter opens the detail of #{newest}:\n{screen}").into());
+        }
+        // A third Run's run.created is an event of the Project level; an input's is not.
+        fixture.start_run("t08anc-live", "t08anc live event")?;
+        let live = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+            timeline_header(&timeline_observable(screen)).is_some_and(|seq| seq > newest)
+        })?;
+        if !live.contains(&title) || !live.contains(DETAIL_HINT) {
+            return Err(format!(
+                "T08ANC-R-200: a live event closed the detail of #{newest} before Esc:\n{live}"
+            )
+            .into());
+        }
+        client.escaped()?;
+        let (_, screen) = timeline_frame(&mut client, "Esc (detail)", settled + 1)?;
+        let body = timeline_observable(&screen);
+        if marked_rows(&body) != [Some(newest)] || !body.contains(LIST_HINT) {
+            return Err(format!("Esc did not return to #{newest}:\n{body}").into());
+        }
+        // `send` ends on a frame drawn after the key. A page may leave the header line, which `timeline_frame` wants.
+        client.send(b"\x1b[5~")?;
+        let body = timeline_observable(&shown(&client)?);
+        let [Some(paged)] = marked_rows(&body)[..] else {
+            return Err(format!("PageUp: not one '>' event row:\n{body}").into());
+        };
+        if paged >= newest {
+            return Err(format!("PageUp stayed on #{paged}:\n{body}").into());
+        }
+        let (rows, cols) = SMALL;
+        client.pty.resize(rows, cols)?;
+        client.fence()?;
+        let screen = pty::snapshot(&client.pty.output(), rows, cols)?;
+        // The compact frame: one top row, the body, the editor row and the status row.
+        let body = screen
+            .lines()
+            .skip(1)
+            .take(usize::from(rows) - 3)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if marked_rows(&body) != [Some(paged)] {
+            return Err(format!(
+                "T08ANC-R-201: PageUp selected #{paged}; at {cols}x{rows} the '>' rows are {:?}:\n{screen}",
+                marked_rows(&body)
+            )
+            .into());
+        }
+        client.pty.resize(S3A_ROWS, S3A_COLS)?;
+        client.fence()?;
+        let body = timeline_observable(&shown(&client)?);
+        if marked_rows(&body) != [Some(paged)] {
+            return Err(format!("the resize back left #{paged}:\n{body}").into());
+        }
+        Ok(())
+    })();
+    let closed = client.close();
+    let stream = stream_ok(&client);
+    result.and(closed).and(stream)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes)
