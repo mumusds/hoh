@@ -864,6 +864,17 @@ pub async fn exchange(
     path: &str,
     body: Option<&Value>,
 ) -> R<(u16, Value)> {
+    let (status, body) = exchange_text(host, method, path, body).await?;
+    Ok((status, serde_json::from_str(&body)?))
+}
+
+/// The same TCP exchange, including UTF-8 artifact bodies that are not JSON.
+pub async fn exchange_text(
+    host: &Host,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> R<(u16, String)> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let body = body.map(Value::to_string).unwrap_or_default();
     let mut request = format!(
@@ -886,7 +897,7 @@ pub async fn exchange(
     let text = String::from_utf8(raw)?;
     let (head, body) = text.split_once("\r\n\r\n").ok_or("no response head")?;
     let status: u16 = head.split(' ').nth(1).ok_or("no status")?.parse()?;
-    Ok((status, serde_json::from_str(body)?))
+    Ok((status, body.to_owned()))
 }
 
 /// The approved specification s1 (revision 1) of the project whose `project_id` the rows `from` give, with its CURRENT
@@ -1024,4 +1035,13 @@ pub fn world_174(tasks: &[&str]) -> R<World> {
     world.script("codex", &body)?;
     world.bind_installed()?;
     Ok(world)
+}
+
+/// Install raw JSONL in a world_174 task. The fake uses insertion order when it
+/// remaps response ids. In particular, do not round-trip through a sorted Value.
+pub fn raw_turn_174(world: &World, task: &str, frames: &[u8]) -> R {
+    let dir = world.bin().join("codex.d");
+    std::fs::write(dir.join(format!("{task}.jsonl")), frames)?;
+    std::fs::write(dir.join(format!("{task}.opt")), "")?;
+    Ok(())
 }
