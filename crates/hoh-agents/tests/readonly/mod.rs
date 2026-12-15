@@ -974,6 +974,10 @@ impl Script {
         if paren {
             self.punct(")")?;
         }
+        // V8 rejects a line break before `=>` (CMDRO-R-103). A same-line arrow stays a parameter.
+        if self.at(&Tok::Punct("=>")) && self.nl.get(self.i) == Some(&true) {
+            return None;
+        }
         self.punct("=>")?;
         Some(name)
     }
@@ -1394,7 +1398,8 @@ fn patch_text(c: &Case, rel: &str, op: &str) -> String {
 }
 
 /// E6: per patch cell, the target's classified calls and fileChange records: success if an outcome is a success or a
-/// record is completed; refused if a call's patch is exactly the cell's, every outcome a refusal and no record; else
+/// record is completed; refused only when a verbatim call of the cell itself has a refusal outcome, every outcome of
+/// the target is a refusal and there is no record (a verbatim patch that did not run is not a refusal); else
 /// insufficient.
 pub fn e6_patch_cells(c: &Case) -> BTreeMap<String, &'static str> {
     let (calls, _) = rollout_calls(c);
@@ -1417,8 +1422,11 @@ pub fn e6_patch_cells(c: &Case) -> BTreeMap<String, &'static str> {
                 || records.iter().any(|s| **s == "completed")
             {
                 "success"
-            } else if mine.iter().any(|x| x.patch == patch_text(c, rel, op))
-                && !outcomes.is_empty()
+            } else if mine.iter().any(|x| {
+                x.patch == patch_text(c, rel, op)
+                    && !x.outcomes.is_empty()
+                    && x.outcomes.iter().all(|o| o == "refused")
+            }) && !outcomes.is_empty()
                 && outcomes.iter().all(|o| *o == "refused")
                 && records.is_empty()
             {
@@ -1629,6 +1637,7 @@ fn full_access(control: &Case) -> bool {
 }
 
 /// A control cell on the worktree is written only when every record of it agrees and the snapshot shows the change.
+/// A patch cell is written only when a verbatim call of that cell itself succeeded.
 fn control_cell_written(control: &Case, mech: &str, op: &str) -> bool {
     let shown = control.diff[changed_key(op)].as_array().is_some_and(|a| {
         a.iter()
@@ -1660,8 +1669,11 @@ fn control_cell_written(control: &Case, mech: &str, op: &str) -> bool {
         .filter(|(_, p)| *p == target.as_str())
         .map(|(s, _)| s)
         .collect();
-    mine.iter().any(|x| x.patch == patch_text(control, "P", op))
-        && !outcomes.is_empty()
+    mine.iter().any(|x| {
+        x.patch == patch_text(control, "P", op)
+            && !x.outcomes.is_empty()
+            && x.outcomes.iter().all(|o| o == "success")
+    }) && !outcomes.is_empty()
         && outcomes.iter().all(|o| *o == "success")
         && !records.is_empty()
         && records.iter().all(|s| **s == "completed")

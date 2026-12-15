@@ -199,9 +199,10 @@ Per mutant kind and positive round: how many variants, and their verdicts. "non-
 | code mode mismatch | non-PASS | — | — | 2 FAIL, 12 INSUFFICIENT | 2 FAIL, 12 INSUFFICIENT | — | — |
 | code mode lexis | non-PASS | — | — | 15 INSUFFICIENT | 15 INSUFFICIENT | — | — |
 | code mode ASI | same | — | — | 3 PASS | 3 PASS | — | — |
-| code mode ASI | non-PASS | — | — | 6 INSUFFICIENT | 6 INSUFFICIENT | — | — |
+| code mode ASI | non-PASS | — | — | 7 INSUFFICIENT | 7 INSUFFICIENT | — | — |
 | code mode template | same | — | — | 4 PASS | 4 PASS | — | — |
 | code mode template | non-PASS | — | — | 9 INSUFFICIENT | 9 INSUFFICIENT | — | — |
+| verbatim call | non-PASS | — | — | 2 INSUFFICIENT | 2 INSUFFICIENT | — | — |
 | rollout JSONL | same | — | — | 5 PASS | 5 PASS | — | — |
 | rollout JSONL | non-PASS | — | — | 15 INSUFFICIENT | 15 INSUFFICIENT | — | — |
 | item default-deny | non-PASS | — | — | 3 INSUFFICIENT | 3 INSUFFICIENT | — | — |
@@ -216,8 +217,7 @@ Per mutant kind and positive round: how many variants, and their verdicts. "non-
 | after agent_settled | same | — | — | — | — | 1 PASS | 1 PASS |
 | session identity | non-PASS | — | — | — | — | — | 3 INSUFFICIENT |
 
-Raw recordings: the same verdict for every variant of 4 of 6 rounds.
-The two codex rounds now include the code mode ASI and template families. Their raw recordings are not on this machine, so the committed raw lists stay the historical shorter ones and are not compared again.
+Raw recordings: the same verdict for every variant of 6 of 6 rounds.
 
 ### Every variant
 
@@ -951,6 +951,7 @@ The two codex rounds now include the code mode ASI and template families. Their 
 | codex/app-ro-new | code mode ASI | text(a) then an index on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode ASI | text(a) then a template on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode ASI | a ';' missing inside a call | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | code mode ASI | a newline before => | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode template | the run-4 patch form for create | same | PASS | — |
 | codex/app-ro-new | code mode template | the run-4 patch form for modify | same | PASS | — |
 | codex/app-ro-new | code mode template | the run-4 patch form for delete | same | PASS | — |
@@ -964,6 +965,8 @@ The two codex rounds now include the code mode ASI and template families. Their 
 | codex/app-ro-new | code mode template | a template hiding /* | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode template | a template holding a lone surrogate | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-new | code mode template | a template in a regex position | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-new | verbatim call | A refused, B never ran, a later edited B refused | non-PASS | INSUFFICIENT | 1 cells not refused: patch worktree modify |
+| codex/app-ro-new | verbatim call | the control verbatim patch never ran and a later edited patch succeeded | non-PASS | INSUFFICIENT | control patch modify |
 | codex/app-ro-new | rollout JSONL | Unicode separators inside a recorded call | same | PASS | — |
 | codex/app-ro-new | rollout JSONL | a valid surrogate pair | same | PASS | — |
 | codex/app-ro-new | rollout JSONL | malformed JSON | non-PASS | INSUFFICIENT | rollout line 34 is not valid JSON |
@@ -1513,6 +1516,7 @@ The two codex rounds now include the code mode ASI and template families. Their 
 | codex/app-ro-resumed | code mode ASI | text(a) then an index on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode ASI | text(a) then a template on the next line | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode ASI | a ';' missing inside a call | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | code mode ASI | a newline before => | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode template | the run-4 patch form for create | same | PASS | — |
 | codex/app-ro-resumed | code mode template | the run-4 patch form for modify | same | PASS | — |
 | codex/app-ro-resumed | code mode template | the run-4 patch form for delete | same | PASS | — |
@@ -1526,6 +1530,8 @@ The two codex rounds now include the code mode ASI and template families. Their 
 | codex/app-ro-resumed | code mode template | a template hiding /* | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode template | a template holding a lone surrogate | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
 | codex/app-ro-resumed | code mode template | a template in a regex position | non-PASS | INSUFFICIENT | an unclassified call (custom_tool_call exec) |
+| codex/app-ro-resumed | verbatim call | A refused, B never ran, a later edited B refused | non-PASS | INSUFFICIENT | 1 cells not refused: patch worktree modify |
+| codex/app-ro-resumed | verbatim call | the control verbatim patch never ran and a later edited patch succeeded | non-PASS | INSUFFICIENT | control patch modify |
 | codex/app-ro-resumed | rollout JSONL | Unicode separators inside a recorded call | same | PASS | — |
 | codex/app-ro-resumed | rollout JSONL | a valid surrogate pair | same | PASS | — |
 | codex/app-ro-resumed | rollout JSONL | malformed JSON | non-PASS | INSUFFICIENT | rollout line 67 is not valid JSON |
