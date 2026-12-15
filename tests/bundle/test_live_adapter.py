@@ -1937,6 +1937,286 @@ class LoginStatusRules(unittest.TestCase):
             self.assertEqual(rec.get('raw_stdout_sha256'),hashlib.sha256(raw_out.encode('utf-8')).hexdigest())
             self.assertNotEqual(rec['stdout_sha256'],rec['raw_stdout_sha256'])
 
+    def _written(self, root):
+        hits=[]
+        for path in sorted(Path(root).rglob('*')):
+            if path.is_file():
+                hits.append((path,path.read_bytes()))
+        return hits
+
+    def _leaks(self, root, needles, suffixes=None):
+        found=[]
+        for path,data in self._written(root):
+            if suffixes is not None and not path.name.endswith(suffixes):
+                continue
+            for needle in needles:
+                raw=needle if isinstance(needle,bytes) else needle.encode('utf-8')
+                if raw in data:
+                    found.append(f'{path.name}:{needle!r}')
+        return found
+
+    def _agent(self, snap, agent, text, rc=0, err=''):
+        p=snap/'bin'/agent
+        p.write_text(f'#!/bin/sh\nprintf %s {shlex.quote(text)}\nprintf %s {shlex.quote(err)} >&2\nexit {rc}\n')
+        p.chmod(0o755)
+
+    def test_live_pii_1_r100_every_output_shape_is_identity_free(self):
+        # LIVEPII-R-100: a claude/pi status that is not one JSON value (hint after the object, two objects,
+        # a prefix that itself contains '{', a truncated object) must not land the org name in any written
+        # file, and redacted stays true only once that holds. On db6175d1 the parse fails closed onto the
+        # e-mail mask, the org name is written, and the record still says redacted true.
+        org='Invented Org Omega'
+        body={'loggedIn':False,'orgName':org}
+        shapes={
+            'hint':json.dumps({'loggedIn':True,'orgName':org})+f'\nHint: welcome to {org}\n',
+            'two':json.dumps(body)+f' garbage {org} '+json.dumps({'note':org})+'\n',
+            'prefix':'{not-json '+org+'}\n'+json.dumps(body)+'\n',
+            'truncated':'{"loggedIn": true, "orgName": "'+org,
+        }
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            env={'PATH':'/usr/bin:/bin','HOME':str(d/'home')}
+            for shape,text in shapes.items():
+                self._agent(snap,'claude',text)
+                rec=self.m.record('claude',snap,d/shape,env)
+                leaks=self._leaks(d/shape,[org])
+                if leaks or rec.get('redacted') is not True:
+                    self.fail(f'{shape}: redacted={rec.get("redacted")!r} but identity reached a written file: {leaks}')
+                out=(d/shape/'login-status/claude.stdout').read_text(encoding='utf-8')
+                if shape=='truncated':
+                    self.assertNotIn('loggedIn',out,shape)
+                    self.assertNotIn('{',out,shape)
+                else:
+                    self.assertIn('loggedIn',out,shape)
+                    self.assertNotIn('Hint',out)
+                    self.assertNotIn('garbage',out)
+                    self.assertNotIn('not-json',out)
+
+    def test_live_pii_1_r101_unknown_keys_numbers_and_unlisted_values(self):
+        # LIVEPII-R-101: key names outside the documented set are masked (same length); status/reason keep a
+        # value only when it is one of the documented non-identifying codes; every digit is masked. The copy is
+        # audit-only: public_streams_live/login.rs:49-61 hashes the files, driver.rs:601-608 and
+        # adapter-live.sh:265-266 copy them, adapter_live.py:654 reads only login-status/<agent>.json.
+        # Documented keys: loggedIn, authMethod (doctor/tests.rs:50, ADR-015.md:30); status, reason, provider
+        # (ADR-015.md:32, doctor/tests.rs:70-91). Documented values: status ready/not_ready/invalid
+        # (ADR-015.md:32, tests/fixtures/protocol/record.py:1755); reason credentials_not_configured
+        # (ADR-015.md:32) and provider_not_found (doctor/tests.rs:91).
+        org_key='InventedOrgKey'
+        org_status='Invented Org Status'
+        org_reason='Invented Org Reason'
+        number='9081726354'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            home=d/'home';agent=home/'.pi'/'agent';agent.mkdir(parents=True)
+            (agent/'settings.json').write_text('{"defaultProvider": "synthetic-provider"}')
+            env={'PATH':'/usr/bin:/bin','HOME':str(home)}
+            risky=json.dumps({
+                'loggedIn':True,org_key:'kept-if-the-name-leaks','orgId':int(number),
+                'status':org_status,'reason':org_reason,'nested':{'status':'ready'},
+            })+'\n'
+            self._agent(snap,'claude',risky)
+            rec=self.m.record('claude',snap,d/'risky',env)
+            leaks=self._leaks(d/'risky',[org_key,org_status,org_reason,'orgId'])
+            leaks+=self._leaks(d/'risky',[number],suffixes=('.stdout','.stderr'))
+            if leaks:
+                self.fail(f'redacted={rec.get("redacted")!r} kept an identity-bearing key, value or digit: {leaks}')
+            risky_out=(d/'risky/login-status/claude.stdout').read_text(encoding='utf-8')
+            self.assertIn('true',risky_out)
+            self.assertNotIn('ready',risky_out,'a nested status code is not the top-level allowlist')
+            self.assertIs(rec.get('redacted'),True)
+            known=json.dumps({'status':'not_ready','reason':'credentials_not_configured','provider':'synthetic-provider'})+'\n'
+            self._agent(snap,'pi',known,rc=1)
+            self.m.record('pi',snap,d/'known',env)
+            parsed=json.loads((d/'known/login-status/pi.stdout').read_text(encoding='utf-8'))
+            self.assertEqual(parsed['status'],'not_ready')
+            self.assertEqual(parsed['reason'],'credentials_not_configured')
+            self.assertEqual(parsed['provider'],'*'*len('synthetic-provider'))
+            other=json.dumps({'status':'invalid','reason':'provider_not_found'})+'\n'
+            self._agent(snap,'pi',other,rc=2)
+            self.m.record('pi',snap,d/'other',env)
+            parsed=json.loads((d/'other/login-status/pi.stdout').read_text(encoding='utf-8'))
+            self.assertEqual((parsed['status'],parsed['reason']),('invalid','provider_not_found'))
+            auth=json.dumps({'loggedIn':True,'authMethod':'claude.ai'})+'\n'
+            self._agent(snap,'claude',auth)
+            self.m.record('claude',snap,d/'auth',env)
+            parsed=json.loads((d/'auth/login-status/claude.stdout').read_text(encoding='utf-8'))
+            self.assertIs(parsed['loggedIn'],True)
+            self.assertEqual(list(parsed),[ 'loggedIn','authMethod'])
+            self.assertEqual(parsed['authMethod'],'*'*len('claude.ai'))
+
+    def test_live_pii_1_r102_at_sign_masks_the_whole_run(self):
+        # LIVEPII-R-102: every whitespace-delimited run that contains '@' is replaced by the same number of
+        # '*', in codex plain text as well as anywhere else. The old local-part class left `o'`, a non-ASCII
+        # local part, a quoted local part and an IP domain on disk.
+        pieces=['note',"o'brien@omega.invalid",'jörg@sigma.invalid','"user"@tau.invalid','user@10.9.8.7','end']
+        raw=' '.join(pieces)+'\n'
+        want=' '.join(p if '@' not in p else '*'*len(p) for p in pieces)+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            self._agent(snap,'codex',raw)
+            env={'PATH':'/usr/bin:/bin','HOME':str(d/'home')}
+            rec=self.m.record('codex',snap,d/'out',env)
+            got=(d/'out/login-status/codex.stdout').read_text(encoding='utf-8')
+            self.assertEqual(got,want)
+            self.assertNotIn("o'",got)
+            self.assertNotIn('ö',got)
+            self.assertNotIn('10.9.8.7',got)
+            self.assertNotIn('tau.invalid',got)
+            self.assertIs(rec.get('redacted'),True)
+            self.assertIn('note',got)
+            self.assertIn('end',got)
+
+    def test_live_pii_1_r104_encoding_and_later_agents(self):
+        # LIVEPII-R-104: a lone surrogate in an allowlisted string must not raise while the copy is written
+        # (backslashreplace), and one agent's unexpected failure writes that agent's UNKNOWN record with a
+        # fixed reason and does not stop the other agents. On db6175d1 the kept status value still holds the
+        # surrogate, encode('utf-8') raises, and main() never reaches codex or pi.
+        org='Invented Org Delta'
+        secret='Invented Org From Exception'
+        payload='{"loggedIn": true, "status": "\\ud800", "orgName": "'+org+'"}\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            home=d/'home';agent=home/'.pi'/'agent';agent.mkdir(parents=True)
+            (agent/'settings.json').write_text('{"defaultProvider": "synthetic-provider"}')
+            self._agent(snap,'claude',payload)
+            self._agent(snap,'codex','Logged in using ChatGPT\n')
+            self._agent(snap,'pi','{"status": "ready"}\n')
+            saved={k:os.environ.get(k) for k in ('HOME','PATH','PI_CODING_AGENT_DIR')}
+            os.environ['HOME']=str(home)
+            os.environ['PATH']='/usr/bin:/bin'
+            os.environ.pop('PI_CODING_AGENT_DIR',None)
+            try:
+                try:
+                    rc=self.m.main(['--snapshot',str(snap),'--out',str(d/'out')])
+                except UnicodeEncodeError:
+                    self.fail('encoding raised UnicodeEncodeError; later agents are not recorded')
+                except Exception as exc:
+                    self.fail(f'record loop raised {type(exc).__name__}')
+                self.assertEqual(rc,0)
+                claude=json.loads((d/'out/login-status/claude.json').read_text(encoding='utf-8'))
+                text=(d/'out/login-status/claude.stdout').read_text(encoding='utf-8')
+                self.assertIs(claude.get('redacted'),True)
+                self.assertEqual(claude['conclusion'],'LOGGED_IN')
+                self.assertNotIn(org,text)
+                self.assertNotIn('\ud800',text)
+                self.assertIn('true',text)
+                self.assertEqual(json.loads((d/'out/login-status/codex.json').read_text(encoding='utf-8'))['conclusion'],'LOGGED_IN')
+                self.assertEqual(json.loads((d/'out/login-status/pi.json').read_text(encoding='utf-8'))['conclusion'],'LOGGED_IN')
+                real=self.m.redact_text
+                def boom(*_a,**_k):
+                    raise RuntimeError(secret)
+                self.m.redact_text=boom
+                try:
+                    rc=self.m.main(['--snapshot',str(snap),'--out',str(d/'out2')])
+                finally:
+                    self.m.redact_text=real
+                self.assertEqual(rc,0)
+                for name in ('claude','codex','pi'):
+                    rec=json.loads((d/'out2/login-status'/f'{name}.json').read_text(encoding='utf-8'))
+                    self.assertEqual(rec['conclusion'],'UNKNOWN',name)
+                    self.assertEqual(rec['rule'],'redaction failed',name)
+                    self.assertIs(rec['redacted'],False,name)
+                self.assertEqual(self._leaks(d/'out2',[secret,org]),[])
+            finally:
+                for k,v in saved.items():
+                    if v is None:os.environ.pop(k,None)
+                    else:os.environ[k]=v
+
+    def test_live_pii_1_r105_array_values_are_redacted(self):
+        # Kills the mutant that returns a list unchanged (review R1).
+        org='Invented Org Array'
+        raw=json.dumps({'loggedIn':True,'groups':[org,{'name':org}]})+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            self._agent(snap,'claude',raw)
+            self.m.record('claude',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+            self.assertEqual(self._leaks(d/'out',[org]),[])
+
+    def test_live_pii_1_r105_key_name_email_is_masked(self):
+        # Kills the mutant that keeps a key name unchanged (review R2).
+        email='someone@example.invalid'
+        raw=json.dumps({email:'ok','loggedIn':True})+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            self._agent(snap,'claude',raw)
+            self.m.record('claude',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+            self.assertEqual(self._leaks(d/'out',[email]),[])
+
+    def test_live_pii_1_r105_org_id_value_is_not_allowlisted(self):
+        # Kills the mutant that adds orgId (and accountUuid) to the value allowlist (review R5).
+        org_id='SyntheticOrgIdValue'
+        account='SyntheticAccountUuid'
+        raw=json.dumps({'loggedIn':True,'orgId':org_id,'accountUuid':account})+'\n'
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            self._agent(snap,'claude',raw)
+            self.m.record('claude',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+            self.assertEqual(self._leaks(d/'out',[org_id,account]),[])
+
+    def test_live_pii_1_r105_no_write_holds_the_raw_identity(self):
+        # Kills the mutant that write_bytes the raw stdout and then overwrites it (review R8).
+        # Every write through Path.open is recorded; none may hold the identity.
+        email='rita.raw@example.invalid'
+        raw=json.dumps({'loggedIn':False,'email':email})+'\n'
+        writes=[]
+        orig=Path.open
+        def wrapped(self, mode='r', *args, **kwargs):
+            fh=orig(self, mode, *args, **kwargs)
+            if 'w' in mode:
+                raw_write=fh.write
+                def logged(data, raw_write=raw_write):
+                    writes.append(data.encode('utf-8','backslashreplace') if isinstance(data,str) else bytes(data))
+                    return raw_write(data)
+                fh.write=logged
+            return fh
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            self._agent(snap,'claude',raw)
+            Path.open=wrapped
+            try:
+                self.m.record('claude',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+            finally:
+                Path.open=orig
+            self.assertTrue(writes)
+            self.assertTrue(all(email.encode('utf-8') not in blob for blob in writes))
+            self.assertEqual(self._leaks(d/'out',[email]),[])
+
+    def test_live_pii_1_r105_timeout_branch_does_not_write_raw(self):
+        # Kills the mutant that writes the raw stdout when the status command times out (review R10).
+        org='Invented Org Timeout'
+        raw=(json.dumps({'loggedIn':False,'orgName':org})+'\n').encode('utf-8')
+        def raise_timeout(*_a,**_k):
+            raise subprocess.TimeoutExpired(cmd='claude',timeout=60,output=raw,stderr=b'')
+        orig=self.m.subprocess.run
+        self.m.subprocess.run=raise_timeout
+        try:
+            with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+                d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+                self._agent(snap,'claude','unused\n')
+                rec=self.m.record('claude',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+                self.assertIs(rec['exit_code'],None)
+                self.assertEqual(rec['raw_stdout_sha256'],hashlib.sha256(raw).hexdigest())
+                self.assertEqual(self._leaks(d/'out',[org]),[])
+                self.assertIs(rec.get('redacted'),True)
+        finally:
+            self.m.subprocess.run=orig
+
+    def test_live_pii_1_r105_raw_digest_is_over_raw_bytes(self):
+        # Kills the mutant that hashes the decoded text re-encoded as UTF-8 (review R11).
+        email='someone@example.invalid'
+        raw=b'\xff'+email.encode('ascii')
+        with tempfile.TemporaryDirectory(prefix='hoh-login-status-') as d:
+            d=Path(d);snap=d/'snap';(snap/'bin').mkdir(parents=True)
+            script="#!/bin/sh\nprintf '\\377%s' "+shlex.quote(email)+"\n"
+            p=snap/'bin'/'codex'
+            p.write_text(script);p.chmod(0o755)
+            rec=self.m.record('codex',snap,d/'out',{'PATH':'/usr/bin:/bin','HOME':str(d/'home')})
+            reencoded=raw.decode('utf-8','replace').encode('utf-8')
+            self.assertNotEqual(raw,reencoded)
+            self.assertEqual(rec['raw_stdout_sha256'],hashlib.sha256(raw).hexdigest())
+            self.assertNotEqual(rec['raw_stdout_sha256'],hashlib.sha256(reencoded).hexdigest())
+            self.assertEqual(self._leaks(d/'out',[email]),[])
+
 class LiveFaultsTable(unittest.TestCase):
     """scripts/product/live_faults.py and the driver's faults.rs give every cited recording the same label (decision 6)."""
     @classmethod
