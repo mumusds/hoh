@@ -14,12 +14,21 @@ sight because every process in a scope descended from the runner, or a service c
    the stop job cancels any pending Restart=, which a signal or a cgroup kill alone would trigger (C5FIX-356). It is
    stopped only while the manager answers the InvocationID of its first sight, or, for an invocation of it that sight
    did not see (it restarted), the measurement's mark in the unit environment; a unit of another origin at the name is
-   never stopped;
+   never stopped. This is `ours_to_stop`, the one predicate every stop by name of an object with a recorded identity
+   requires (DC-LOW24-CLEANUP-3 E1): the `show` exited 0, the unit is loaded, and the record's InvocationID is
+   non-empty and the one shown (or, a service only, the mark). Nothing else permits such a stop: not a descriptor
+   confirmation, not the absence of a fault, not an empty id (the descriptor conditions of DC-2 D2 stay beside it,
+   steps 3 and the standalone reap);
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
    cgroup gets SIGTERM through a pidfd opened for it and confirmed in that cgroup after the open;
-3. registered private-manager units are stopped (that manager may be dead already: recorded, not fatal);
-4. a scope registered before it had a cgroup (only its name is known) is asked to stop by that name;
+3. registered private-manager units are stopped (that manager may be dead already: recorded, not fatal): a group unit,
+   registered with its cgroup and InvocationID, only when `ours_to_stop` holds for its record (a record without an
+   InvocationID is never stopped by name: unproven, its ledger names the missing identity) and its cgroup read did not
+   refuse it (unreadable without the dev/inode match, removed, replaced: DC-2, unchanged); a unit registered without
+   an identity is stopped by name, unchanged (the manager is the measurement's own private one);
+4. a scope registered before it had a cgroup (only its name is known, a name that carries this measurement's exec id)
+   is asked to stop by that name, unchanged (it has no recorded identity to check);
 5. after KILL_GRACE what is still alive gets SIGKILL: each registered process through its pidfd, each registered cgroup
    still populated through cgroup.kill (the cgroup opened and its inode checked first, the file written beneath it);
 6. the proof: every pidfd reports its process ended; every registered cgroup is gone, empty (populated=0), or a cgroup of
@@ -30,14 +39,18 @@ sight because every process in a scope descended from the runner, or a service c
 7. only after that proof the registered test root is removed.
 
 A pid or a PGID alone is never signalled (no kill, no killpg): a process whose start time did not match at registration
-gets no pidfd and no signal. Should the wrapper and the guardian both die, the work scope's own RuntimeMaxSec and its
-user manager end the workload (the lock files are then free, the workload bounded by its scope).
+gets no pidfd and no signal. A process is counted ended only when it is GONE (ESRCH at pidfd_open or at the signal, a
+pidfd that reports its end, ENOENT or ESRCH at its /proc reads, another start time at its pid); any other error of
+those reads is a fault, never an end (DC-LOW24-CLEANUP-3 E3). Each registered object's work in each phase runs inside
+its own fault boundary, so a failure of one object never costs another its phase (E2). Should the wrapper and the
+guardian both die, the work scope's own RuntimeMaxSec and its user manager end the workload (the lock files are then
+free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import errno, math, os, select, shlex, signal, stat, subprocess, time
-from pathlib import Path
+import contextlib, errno, itertools, math, os, select, shlex, signal, stat, subprocess, threading, time
+from pathlib import Path, PosixPath
 from typing import NamedTuple
-from proc import Gated, alive_as, cgroup_of, start_time
+from proc import Gated, cgroup_of, process_cgroup, start_time
 from fixture import disk
 
 import deadline
@@ -69,20 +82,94 @@ def marked(environment: str | None, exec_id: str | None) -> bool:
     return any(w.startswith(MARK + '=') and exec_id in w.split('=', 1)[1].split() for w in words)
 
 
+def ours_to_stop(record: dict, state: dict) -> bool:
+    """DC-LOW24-CLEANUP-3 E1, the one predicate every stop by name of an object with a recorded identity requires (the
+    standalone reap's scope, Manifest.cleanup's group units, a registered service): the manager's `show` exited 0 and
+    answers the unit loaded, and either the record's InvocationID is non-empty and the one shown, or (a service the
+    guardian proved by its mark) the measurement's mark is in the unit's Environment. Nothing else permits a stop: not
+    a descriptor confirmation, not the absence of a fault, not an empty id. Where DC-2 D2 also asks a descriptor
+    condition (the standalone reap, a group unit's own read), that condition stays beside it."""
+    if state.get('exit') != 0 or state.get('LoadState') != 'loaded':
+        return False
+    recorded = record.get('invocation_id')
+    if recorded and state.get('InvocationID') == recorded:
+        return True
+    return marked(state.get('Environment'), record.get('mark'))
+
+
+def identity_unrecorded(record: dict, state: dict) -> Fault | None:
+    """E1: a loaded unit at the name of a record that holds no InvocationID (and no mark) is never stopped by name;
+    the object is unproven, with this fault naming the missing identity."""
+    if state.get('exit') != 0 or state.get('LoadState') != 'loaded' or record.get('invocation_id') \
+            or record.get('mark'):
+        return None
+    return Fault('not stopped by name', 'recorded identity', None,
+                 'missing InvocationID in the record: a loaded unit at its name is never stopped by name')
+
+
+def caught_manager(step: str, call) -> tuple[dict, Fault | None]:
+    """One manager call (`systemctl --user show` or `stop`, made by the zero-argument `call`) for cleanup and reap
+    (DC-LOW24-CLEANUP-3 E2), the fault `step` (`unit show`, `unit stop`) when it did not complete: an exec failure
+    (OSError), a timeout or another SubprocessError, or an answer without an exit status (the helper's own timeout or
+    exec failure). Never raises. A call that ran and exited non-zero is an answer, not a fault."""
+    try:
+        result = call()
+    except OSError as exc:
+        fault = Fault(f'{step} failed', step, exc.errno, str(exc))
+        return {'exit': None, 'error': fault.render()}, fault
+    except subprocess.SubprocessError as exc:
+        fault = Fault(f'{step} failed', step, None, f'{type(exc).__name__}: {exc}')
+        return {'exit': None, 'error': fault.render()}, fault
+    if isinstance(result, dict) and result.get('exit') is None:
+        text = result.get('error') or result.get('stderr') or 'no exit status'
+        return result, Fault(f'{step} failed', step, result.get('errno'), str(text))
+    return result, None
+
+
 def pidfd_for(pid: int, start: str) -> int | None:
-    """A pidfd of `pid` if it is still the process started at `start` (opened first, identity checked after)."""
+    """A pidfd of `pid` if it is still the process started at `start` (opened first, identity checked after).
+
+    Three-valued (DC-LOW24-CLEANUP-3 E3): None only when the process is gone (ESRCH at pidfd_open; ENOENT or ESRCH
+    at its /proc stat) or the pid names another process (another start time, or a stat without that field); the
+    pidfd it opened is released. Any other OSError is raised with its step, `pidfd open` or `process stat` (the pidfd
+    released first), so a process that could not be checked is never a gone one."""
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
         return None
-    if not alive_as(pid, start):
-        os.close(fd)
+    except OSError as exc:
+        raise at_step(exc, 'pidfd open')
+    what = f'pidfd of {pid} not released'
+    try:
+        now = start_time(pid)
+    except IndexError:
+        release(fd, 'pidfd close', what)
+        return None
+    except OSError as exc:
+        if proc_gone(exc):
+            release(fd, 'pidfd close', what)
+            return None
+        at_step(exc, 'process stat')  # named before the release, so its fault comes first (E4)
+        release(fd, 'pidfd close', what)
+        raise
+    if now != start:
+        release(fd, 'pidfd close', what)
         return None
     return fd
 
 
 def ended(pidfd: int) -> bool:
     return bool(select.select([pidfd], [], [], 0)[0])
+
+
+def caught_ended(pidfd: int, what: str = 'process not checked') -> 'Observation':
+    """ended() for cleanup and reap (DC-LOW24-CLEANUP-3 E3): never raises. The outcome is True or False; a readiness
+    poll that fails is the fault `pidfd poll` and the outcome None: neither ended nor known to run."""
+    try:
+        return Observation(ended(pidfd), None, False)
+    except OSError as exc:
+        fault = Fault(what, 'pidfd poll', exc.errno, str(exc))
+        return Observation(None, fault, False, (fault,))
 
 
 def cgroup_path(path: str) -> str:
@@ -156,11 +243,14 @@ class Fault(NamedTuple):
 
 class Observation(NamedTuple):
     """What one caught primitive call saw (D2): its outcome, its fault or None, and whether the registered dev/inode
-    matched under that call's own open descriptor. It is about that call only; nothing of it is kept for a later
-    decision."""
+    matched under that call's own open descriptor, whatever the outcome (a `removed` read after the match keeps it,
+    R-505). `faults` is every fault of the call in the order they happened (E4): `fault` (the one that decided the
+    outcome) among them, and a release or a member that failed beside a readable outcome. It is about that call
+    only; nothing of it is kept for a later decision."""
     outcome: object
     fault: Fault | None
     confirmed: bool
+    faults: tuple = ()
 
     def recorded(self):
         """The action record of the call: its outcome, or `error: <step, errno, message>`."""
@@ -172,12 +262,137 @@ class _At(NamedTuple):
     confirmed: bool
 
 
+_SEQ = itertools.count(1)  # the order faults happened in, across one caught call (E4)
+
+
 def at_step(exc: OSError, step: str, confirmed: bool = False) -> OSError:
     """Where a raising primitive failed: its step, and whether the registered dev/inode had matched under its own
     descriptor by then. It travels on the OSError the primitive raises (type and errno unchanged); `observed`, in
-    the caught form of that same call, turns it into the call's Observation. Callers never read it."""
+    the caught form of that same call, turns it into the call's Observation. Callers never read it. The first
+    naming also fixes when it happened, so a release in a later `finally` is entered after it (E4)."""
     exc.cgroup_at = _At(step, confirmed)
+    if getattr(exc, 'cgroup_seq', None) is None:
+        exc.cgroup_seq = next(_SEQ)
     return exc
+
+
+class FaultRecord:
+    """The faults of one caught call, in the order they happened (DC-LOW24-CLEANUP-3 E4): a release that failed or
+    a member that could not be signalled is entered when it happens; the OSError the call raised is entered by its
+    caught form, at the time `at_step` named it. `confirmed` is set when the registered dev/inode matched under the
+    call's own descriptor, whatever the call returned after that."""
+
+    def __init__(self):
+        self.items: list[tuple[int, Fault]] = []
+        self.confirmed = False
+        self.closing: list[str] = []  # the closes begun and not finished (`closing`, `closed`)
+
+    def enter(self, fault: Fault, exc: BaseException | None = None) -> None:
+        seq = getattr(exc, 'cgroup_seq', None) if exc is not None else None
+        self.items.append((seq or next(_SEQ), fault))
+
+    def ordered(self) -> tuple:
+        return tuple(fault for _seq, fault in sorted(self.items, key=lambda item: item[0]))
+
+    def observation(self, exc: OSError | None, outcome, what: str, confirmed: bool = False) -> 'Observation':
+        """The call's Observation: `exc` (what the call raised, or None) entered with its step, then every fault in
+        order; confirmed when the primitive said so or the match happened before the end."""
+        fault = None
+        if exc is not None:
+            seen = observed(exc, outcome, what)
+            fault, confirmed = seen.fault, seen.confirmed
+            self.enter(fault, exc)
+        return Observation(outcome, fault, confirmed or self.confirmed, self.ordered())
+
+
+_RECORDS = threading.local()
+
+
+@contextlib.contextmanager
+def recording():
+    """A fault record for one caught call (or one registration) on this thread; the outer one comes back after."""
+    outer = getattr(_RECORDS, 'current', None)
+    _RECORDS.current = record = FaultRecord()
+    try:
+        yield record
+    finally:
+        _RECORDS.current = outer
+
+
+def _recorder() -> FaultRecord | None:
+    return getattr(_RECORDS, 'current', None)
+
+
+def _matched() -> None:
+    """The registered dev/inode matched under the call's own descriptor (the caught form's `confirmed`, R-505)."""
+    record = _recorder()
+    if record is not None:
+        record.confirmed = True
+
+
+def release(fd: int, step: str, what: str = 'release failed') -> None:
+    """os.close of a descriptor a primitive opened (DC-LOW24-CLEANUP-3 E4). Linux releases the descriptor whatever
+    close returns, so it is never retried. In a caught call the failure is its own fault (`<file> close`), entered
+    when it happens: it never replaces the fault, step or confirmation of the read before it. Elsewhere it is raised
+    with that step, as an os.close would."""
+    try:
+        os.close(fd)
+    except OSError as exc:
+        record = _recorder()
+        if record is None:
+            raise at_step(exc, step)
+        record.enter(Fault(what, step, exc.errno, str(exc)))
+
+
+def closing(step: str) -> None:
+    """The statement before the top-level os.close of a held descriptor in its finally (the m4measure guard's form):
+    in a caught call the close about to run is the step `step` until `closed()` follows it (E4)."""
+    record = _recorder()
+    if record is not None:
+        record.closing.append(step)
+
+
+def closed() -> None:
+    """The statement after that os.close: it did not fail."""
+    record = _recorder()
+    if record is not None:
+        record.closing.pop()
+
+
+def close_failed(exc: BaseException, what: str = 'release failed') -> bool:
+    """Whether `exc`, leaving a block whose finally released a held descriptor, is that release's failure in a caught
+    call: an OSError no primitive step named while a close is begun and not finished. It is then tagged with the
+    close's step and entered as its own fault, after any fault of the block's body (E4, R-506). Linux releases the
+    descriptor whatever close returns, so it is never retried."""
+    record = _recorder()
+    if record is None or not record.closing or not isinstance(exc, OSError) or getattr(exc, 'cgroup_at', None):
+        return False
+    step = record.closing.pop()
+    at_step(exc, step)
+    record.enter(Fault(what, step, exc.errno, str(exc)), exc)
+    return True
+
+
+def _after_close(exc: BaseException, done: bool, what: str = 'release failed') -> None:
+    """The except around a held descriptor's block. A release that failed in a caught call is its own fault
+    (`close_failed`): the block's result then stands when its body completed, or the body's own exception, which the
+    failed close interrupted, goes on. Anything else is raised as it came."""
+    if not close_failed(exc, what):
+        raise exc
+    if not done:
+        raise exc.__context__
+
+
+BOUNDARY = (OSError, subprocess.SubprocessError)
+
+
+def unhandled(exc: BaseException, function: str, what: str) -> Fault:
+    """What the per-object fault boundary of `function` enters for an exception that left one object's phase
+    (DC-LOW24-CLEANUP-3 E2): the step a primitive named on it, else `unhandled <type> in <function>`, and its errno."""
+    at = getattr(exc, 'cgroup_at', None)
+    if at is not None and at.step:
+        return Fault(what, at.step, getattr(exc, 'errno', None), str(exc))
+    return Fault(what, f'unhandled {type(exc).__name__} in {function}', getattr(exc, 'errno', None), str(exc))
 
 
 def observed(exc: OSError, outcome, what: str) -> Observation:
@@ -188,25 +403,34 @@ def observed(exc: OSError, outcome, what: str) -> Observation:
 
 class _Failed(str):
     """The `error: step=...; errno=...: ...` text of cgroup_kill, which never raises (C1). Like `at_step` on a raised
-    OSError it carries that call's Observation, for caught_cgroup_kill only."""
+    OSError it carries that call's Observation and its OSError, for caught_cgroup_kill only."""
     observation: Observation
+    exc: OSError
 
 
 class Ledger:
     """One registered object's append-only fault ledger (DC-LOW24-CLEANUP-2 D1). Each caught primitive failure is
-    added where it happened, with its phase, in order; only a repeat of the same (phase, step, errno) is left out,
-    the first kept. Nothing is overwritten, and nothing is left out because a later read may report it. A ledger
-    with any entry fails the proof."""
+    added where it happened, with its phase, in order; only a repeat of the same (phase, step, errno, subject) is
+    left out, the first kept (DC-LOW24-CLEANUP-3 E4). Nothing is overwritten, and nothing is left out because a
+    later read may report it. A ledger with any entry fails the proof."""
 
     def __init__(self):
         self.entries: list[tuple[str, Fault]] = []
 
     def add(self, phase: str, fault: Fault | None) -> None:
+        """The dedup key is (phase, step, errno, subject): two members with one errno are two entries (E4, R-551)."""
         if fault is None:
             return
-        if any((p, f.step, f.errno) == (phase, fault.step, fault.errno) for p, f in self.entries):
+        if any((p, f.step, f.errno, f.what) == (phase, fault.step, fault.errno, fault.what) for p, f in self.entries):
             return
         self.entries.append((phase, fault))
+
+    def note(self, phase: str, seen: Observation | None) -> Observation | None:
+        """Every fault of one caught call, in the order it happened (E4)."""
+        if seen is not None:
+            for fault in seen.faults or ((seen.fault,) if seen.fault is not None else ()):
+                self.add(phase, fault)
+        return seen
 
     def lines(self, label: str) -> list[str]:
         """One problem line per entry, in order, each naming its phase, step and errno."""
@@ -237,56 +461,92 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
 
     PROCS_GONE (ENOENT, ENODEV) at any step is removed: cgroupfs returns ENODEV from the open of a dead node as well as
     from a read after the cgroup went away. Any other OSError is raised with its step (`at_step`): `directory open` and
-    `identity check` before the dev/inode matched, `cgroup.events open` and `cgroup.events read` after it."""
+    `identity check` before the dev/inode matched, `cgroup.events open` and `cgroup.events read` after it. A release
+    that fails in a caught call is its own fault (`directory close`, `cgroup.events close`) and the state read stands
+    (E4)."""
+    done, state = False, None
     try:
-        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as exc:
+            if procs_gone(exc):
+                return 'removed'
+            raise at_step(exc, 'directory open', False)
+        try:
+            state = _state_beneath(dfd, ident)
+            done = True
+        finally:
+            closing('directory close')
+            os.close(dfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+    return state
+
+
+def _state_beneath(dfd: int, ident: tuple[int, int]) -> str:
+    """cgroup_state beneath the directory descriptor `dfd`: its dev/inode checked, then cgroup.events read."""
+    try:
+        matched = same(dfd, ident)
     except OSError as exc:
         if procs_gone(exc):
             return 'removed'
-        raise at_step(exc, 'directory open', False)
+        raise at_step(exc, 'identity check', False)
+    if not matched:
+        return 'replaced'
+    _matched()
+    text = _read_beneath(dfd, 'cgroup.events', 4096)
+    if text is None:
+        return 'removed'
+    pop = next((line.split()[1] for line in text.splitlines() if line.startswith('populated ')), '0')
+    return 'populated' if pop == '1' else 'empty'
+
+
+def _read_beneath(dfd: int, name: str, size: int) -> str | None:
+    """`name` (cgroup.events, cgroup.procs) read once beneath a directory descriptor whose dev/inode matched; None when
+    PROCS_GONE at its open or its read (cgroupfs: the cgroup was removed after the open, FLK-19). Any other OSError is
+    raised with its step (`<name> open`, `<name> read`). A release that fails in a caught call is its own fault
+    (`<name> close`) and the text read stands (E4)."""
+    done, text = False, None
     try:
         try:
-            matched = same(dfd, ident)
+            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
         except OSError as exc:
             if procs_gone(exc):
-                return 'removed'
-            raise at_step(exc, 'identity check', False)
-        if not matched:
-            return 'replaced'
+                return None
+            raise at_step(exc, f'{name} open', True)
         try:
-            fd = os.open('cgroup.events', os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
-        except OSError as exc:
-            if procs_gone(exc):
-                return 'removed'
-            raise at_step(exc, 'cgroup.events open', True)
-        try:
-            text = os.read(fd, 4096).decode()
-        except OSError as exc:
-            if procs_gone(exc):  # cgroupfs: the cgroup was removed after the open (FLK-19)
-                return 'removed'
-            raise at_step(exc, 'cgroup.events read', True)
+            try:
+                text = os.read(fd, size).decode()
+            except OSError as exc:
+                if not procs_gone(exc):
+                    raise at_step(exc, f'{name} read', True)
+            done = True
         finally:
+            closing(f'{name} close')
             os.close(fd)
-        pop = next((line.split()[1] for line in text.splitlines() if line.startswith('populated ')), '0')
-        return 'populated' if pop == '1' else 'empty'
-    finally:
-        os.close(dfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+    return text
 
 
 def caught_cgroup_state(path: str, ident: tuple[int, int]) -> Observation:
     """cgroup_state for cleanup and reap (D2, D3): never raises. A non-GONE OSError is the outcome 'unreadable' with
-    the fault its step named; `confirmed` is whether this call matched the dev/inode under its own descriptor."""
-    try:
-        outcome = cgroup_state(path, ident)
-    except OSError as exc:
-        return observed(exc, 'unreadable', 'cgroup state unreadable')
-    return Observation(outcome, None, outcome in ('populated', 'empty'))
+    the fault its step named; `confirmed` is whether this call matched the dev/inode under its own descriptor,
+    whatever its outcome (R-505); a release that failed is its own fault after the read's (E4, R-506)."""
+    with recording() as record:
+        try:
+            outcome = cgroup_state(path, ident)
+        except OSError as exc:
+            return record.observation(exc, 'unreadable', 'cgroup state unreadable')
+        return record.observation(None, outcome, 'cgroup state unreadable', outcome in ('populated', 'empty'))
 
 
 def _kill_failed(exc: OSError, step: str, confirmed: bool) -> str:
     seen = observed(at_step(exc, step, confirmed), 'error', 'cgroup.kill failed')
     text = _Failed(seen.recorded())
-    text.observation = seen
+    text.observation, text.exc = seen, exc
     return text
 
 
@@ -294,22 +554,42 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
     """cgroup.kill of the registered cgroup only: written beneath a descriptor of the directory whose inode matched.
 
     PROCS_GONE (ENOENT, ENODEV) at any step is `removed`. Any other OSError is `error: step=...; errno=...: ...`,
-    never raised: a directory that cannot be opened is not `removed` and is not ours to kill (DC-LOW24-CLEANUP C1)."""
-    try:
-        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError as exc:
-        if procs_gone(exc):
-            return 'removed'
-        return _kill_failed(exc, 'directory open', False)
+    never raised: a directory that cannot be opened is not `removed` and is not ours to kill (DC-LOW24-CLEANUP C1). A
+    release that fails in a caught call is its own fault (`directory close`, `cgroup.kill close`) and the result
+    stands (E4); elsewhere it is raised, as os.close would."""
+    done, result = False, None
     try:
         try:
-            matched = same(dfd, ident)
+            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
             if procs_gone(exc):
                 return 'removed'
-            return _kill_failed(exc, 'identity check', False)
-        if not matched:
-            return 'replaced'
+            return _kill_failed(exc, 'directory open', False)
+        try:
+            result = _kill_beneath(dfd, ident)
+            done = True
+        finally:
+            closing('directory close')
+            os.close(dfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+    return result
+
+
+def _kill_beneath(dfd: int, ident: tuple[int, int]) -> str:
+    """cgroup_kill beneath the directory descriptor `dfd`: its dev/inode checked, then cgroup.kill written."""
+    try:
+        matched = same(dfd, ident)
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        return _kill_failed(exc, 'identity check', False)
+    if not matched:
+        return 'replaced'
+    _matched()
+    done, result = False, None
+    try:
         try:
             fd = os.open('cgroup.kill', os.O_WRONLY | os.O_CLOEXEC, dir_fd=dfd)
         except OSError as exc:
@@ -319,29 +599,34 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
         try:
             try:
                 os.write(fd, b'1')
+                result = 'killed'
             except OSError as exc:
-                if procs_gone(exc):
-                    return 'removed'
-                return _kill_failed(exc, 'kill write', True)
-            return 'killed'
+                result = 'removed' if procs_gone(exc) else _kill_failed(exc, 'kill write', True)
+            done = True
         finally:
+            closing('cgroup.kill close')
             os.close(fd)
-    finally:
-        os.close(dfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+    return result
 
 
 def caught_cgroup_kill(path: str, ident: tuple[int, int]) -> Observation:
-    """cgroup_kill for cleanup and reap: never raises. 'killed' is confirmed (written beneath the matched inode)."""
-    try:
-        result = cgroup_kill(path, ident)
-    except OSError as exc:  # a replaced primitive that raises
-        return observed(exc, 'error', 'cgroup.kill failed')
-    seen = getattr(result, 'observation', None)
-    if seen is not None:
-        return seen
-    if isinstance(result, str) and result.startswith('error:'):  # a replaced primitive's error text: no step
-        return Observation('error', Fault('cgroup.kill failed', '', None, result[len('error:'):].strip()), False)
-    return Observation(result, None, result == 'killed')
+    """cgroup_kill for cleanup and reap: never raises. 'killed' is confirmed (written beneath the matched inode), and
+    so is a `removed` after the match (R-505); a release that failed is its own fault (E4)."""
+    with recording() as record:
+        try:
+            result = cgroup_kill(path, ident)
+        except OSError as exc:  # a replaced primitive that raises
+            return record.observation(exc, 'error', 'cgroup.kill failed')
+        if getattr(result, 'exc', None) is not None:
+            return record.observation(result.exc, 'error', 'cgroup.kill failed')
+        if isinstance(result, str) and result.startswith('error:'):  # a replaced primitive's error text: no step
+            fault = Fault('cgroup.kill failed', '', None, result[len('error:'):].strip())
+            record.enter(fault)
+            return Observation('error', fault, False, record.ordered())
+        return record.observation(None, result, 'cgroup.kill failed', result == 'killed')
 
 
 # ENOENT: the path was already gone at open. ENODEV: cgroupfs returns this from os.read of a cgroup.procs whose
@@ -371,15 +656,31 @@ def _procs_walk_error(exc: OSError) -> None:
         raise at_step(exc, 'subtree walk', False)
 
 
+class _ProcsFile(PosixPath):
+    """A cgroup.procs path whose open names its own step (DC-LOW24-CLEANUP-3 E4, R-508): read_text opens through
+    `open`, so an open that fails is `cgroup.procs open` and a read that fails is `cgroup.procs read`."""
+
+    def open(self, *args, **kwargs):
+        try:
+            return super().open(*args, **kwargs)
+        except OSError as exc:
+            if not procs_gone(exc):
+                at_step(exc, 'cgroup.procs open', False)
+            raise
+
+
 def read_cgroup_procs(path: Path) -> list[int]:
     """The pids in one cgroup.procs. ENOENT or ENODEV means that cgroup was removed and was empty.
-    Any other OSError is raised (`cgroup.procs read`): an unreadable member list is not an empty one."""
+    Any other OSError is raised with its step (`cgroup.procs open` or `cgroup.procs read`): an unreadable member list
+    is not an empty one."""
     try:
-        text = Path(path).read_text()
+        text = _ProcsFile(path).read_text()
     except OSError as exc:
         if procs_gone(exc):
             return []
-        raise at_step(exc, 'cgroup.procs read', False)
+        if getattr(exc, 'cgroup_at', None) is None:
+            at_step(exc, 'cgroup.procs read', False)
+        raise
     return [int(x) for x in text.split()]
 
 
@@ -415,6 +716,80 @@ def caught_walk_cgroup_procs(top: Path) -> Observation:
     return Observation(pids, None, False)
 
 
+def _member_failed(exc: OSError, step: str, what: str) -> None:
+    """One member of cgroup_signal that could not be checked or signalled (DC-LOW24-CLEANUP-3 E3): it is neither
+    signalled nor counted ended. In a caught call it is that member's own fault, entered in the call's record when it
+    happens, and the walk goes on with the next member; elsewhere it is raised with its step, as before."""
+    at = getattr(exc, 'cgroup_at', None)
+    at_step(exc, at.step if at is not None and at.step else step, True)
+    record = _recorder()
+    if record is None:
+        raise exc
+    record.enter(Fault(what, exc.cgroup_at.step, exc.errno, str(exc)), exc)
+
+
+def _signal_member(pid: int, path: str, prefix: str, ident, sig, out: dict) -> None:
+    """`sig` to one member of cgroup_signal through a pidfd opened for it and confirmed in the subtree after the open.
+    GONE is ESRCH at pidfd_open or at the signal (or a pidfd that reports its end) and ENOENT or ESRCH at its
+    /proc/<pid>/cgroup: counted ended. A member now outside the subtree is skipped. Any other error (EACCES at
+    pidfd_open included) is that member's fault: `pidfd open`, `process cgroup`, `identity stat`, `pidfd poll`,
+    `signal`, `pidfd close` (E3)."""
+    what = f'member {pid} not signalled'
+    done = False
+    try:
+        try:
+            pfd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            out['ended'] += 1
+            return
+        except OSError as exc:
+            _member_failed(exc, 'pidfd open', what)
+            return
+        try:
+            _signal_held(pfd, pid, path, prefix, ident, sig, out, what)
+            done = True
+        finally:
+            closing('pidfd close')
+            os.close(pfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done, what)
+
+
+def _signal_held(pfd: int, pid: int, path: str, prefix: str, ident, sig, out: dict, what: str) -> None:
+    """_signal_member once its pidfd is held: the member's cgroup read after the open, then the signal."""
+    try:
+        cg = process_cgroup(pid)
+    except OSError as exc:
+        _member_failed(exc, 'process cgroup', what)
+        return
+    if cg is None:
+        out['ended'] += 1
+        return
+    inside = cg == path or cg.startswith(prefix)
+    if inside:
+        try:
+            inside = cgroup_id(path) == tuple(ident)
+        except OSError as exc:
+            if not procs_gone(exc):
+                _member_failed(exc, 'identity stat', what)
+                return
+            inside = False
+    if not inside:
+        out['skipped'] += 1
+        return
+    try:
+        result = send(pfd, sig)
+    except OSError as exc:
+        _member_failed(exc, 'signal', what)
+        return
+    if result == 'denied':
+        refused = getattr(result, 'exc', None) or PermissionError(errno.EPERM, 'pidfd_send_signal refused')
+        _member_failed(refused, 'signal', what)
+        return
+    out['signalled' if result == 'signalled' else 'ended' if result == 'ended' else 'skipped'] += 1
+
+
 def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     """`sig` to every process of the registered cgroup's subtree, each through a pidfd opened for it and confirmed in
     that subtree after the open (never a bare pid); the directory is walked beneath a descriptor whose inode matched.
@@ -422,89 +797,72 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     PROCS_GONE (ENOENT or ENODEV) at the directory open, the identity check or the walk's root is `removed`; a
     cgroup.procs that is gone at open or at read was removed and was empty: that cgroup is skipped. Any other OSError
     is raised with its step (`at_step`), including a child directory the walk cannot open (`subtree walk`). An
-    unreadable member list is not treated as no processes (FLAKE-64)."""
-    out = {'signalled': 0, 'ended': 0, 'skipped': 0}
-    try:
-        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError as exc:
-        if procs_gone(exc):
-            return 'removed'
-        raise at_step(exc, 'directory open', False)
+    unreadable member list is not treated as no processes (FLAKE-64). A member is counted ended only when GONE; in a
+    caught call a member that failed is its own fault and the walk goes on (`_signal_member`, E3); so is a release
+    that failed (`directory close`, `cgroup.procs close`, `pidfd close`, E4)."""
+    done, result = False, None
     try:
         try:
-            matched = same(dfd, ident)
+            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
             if procs_gone(exc):
                 return 'removed'
-            raise at_step(exc, 'identity check', False)
-        if not matched:
-            return 'replaced'
-        path = cgroup_path(path)
-        prefix = path.rstrip('/') + '/'
-        walk = os.fwalk('.', dir_fd=dfd, onerror=_procs_walk_error)
+            raise at_step(exc, 'directory open', False)
         try:
-            while True:
-                try:
-                    _dirpath, _dirs, _files, sub = next(walk)
-                except StopIteration:
-                    break
-                except OSError as exc:
-                    if procs_gone(exc):  # the walk's root: the cgroup went away after the identity check
-                        return 'removed'
-                    raise at_step(exc, 'subtree walk', True)
-                try:
-                    fd = os.open('cgroup.procs', os.O_RDONLY | os.O_CLOEXEC, dir_fd=sub)
-                except OSError as exc:
-                    if procs_gone(exc):
-                        continue
-                    raise at_step(exc, 'cgroup.procs open', True)
-                try:
-                    try:
-                        raw = os.read(fd, 1 << 20)
-                    except OSError as exc:
-                        if procs_gone(exc):
-                            continue
-                        raise at_step(exc, 'cgroup.procs read', True)
-                finally:
-                    os.close(fd)
-                for pid in (int(x) for x in raw.split()):
-                    try:
-                        pfd = os.pidfd_open(pid)
-                    except (ProcessLookupError, PermissionError):
-                        out['ended'] += 1
-                        continue
-                    except OSError as exc:
-                        raise at_step(exc, 'pidfd open', True)
-                    try:
-                        cg = cgroup_of(pid)
-                        inside = cg == path or cg.startswith(prefix)
-                        try:
-                            inside = inside and cgroup_id(path) == tuple(ident)
-                        except OSError as exc:
-                            if not procs_gone(exc):
-                                raise at_step(exc, 'identity stat', True)
-                            inside = False
-                        if inside:
-                            out[{'signalled': 'signalled', 'ended': 'ended'}.get(send(pfd, sig), 'skipped')] += 1
-                        else:
-                            out['skipped'] += 1
-                    finally:
-                        os.close(pfd)
+            result = _signal_beneath(dfd, path, ident, sig)
+            done = True
         finally:
-            walk.close()
-        return out
+            closing('directory close')
+            os.close(dfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+    return result
+
+
+def _signal_beneath(dfd: int, path: str, ident: tuple[int, int], sig) -> dict | str:
+    """cgroup_signal beneath the directory descriptor `dfd`: its dev/inode checked, then the subtree walked."""
+    out = {'signalled': 0, 'ended': 0, 'skipped': 0}
+    try:
+        matched = same(dfd, ident)
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        raise at_step(exc, 'identity check', False)
+    if not matched:
+        return 'replaced'
+    _matched()
+    path = cgroup_path(path)
+    prefix = path.rstrip('/') + '/'
+    walk = os.fwalk('.', dir_fd=dfd, onerror=_procs_walk_error)
+    try:
+        while True:
+            try:
+                _dirpath, _dirs, _files, sub = next(walk)
+            except StopIteration:
+                break
+            except OSError as exc:
+                if procs_gone(exc):  # the walk's root: the cgroup went away after the identity check
+                    return 'removed'
+                raise at_step(exc, 'subtree walk', True)
+            raw = _read_beneath(sub, 'cgroup.procs', 1 << 20)
+            for pid in (int(x) for x in (raw or '').split()):
+                _signal_member(pid, path, prefix, ident, sig, out)
     finally:
-        os.close(dfd)
+        walk.close()
+    return out
 
 
 def caught_cgroup_signal(path: str, ident: tuple[int, int], sig) -> Observation:
     """cgroup_signal for cleanup and reap: never raises. A non-GONE OSError is the outcome 'error' with the fault its
-    step named; a member list read beneath the matched inode (a dict) is confirmed."""
-    try:
-        outcome = cgroup_signal(path, ident, sig)
-    except OSError as exc:
-        return observed(exc, 'error', 'cgroup.procs unreadable')
-    return Observation(outcome, None, isinstance(outcome, dict))
+    step named; a member list read beneath the matched inode (a dict) is confirmed, and so is a `removed` after the
+    match (R-505). A member that failed and a release that failed are faults of the call, in order (E3, E4)."""
+    with recording() as record:
+        try:
+            outcome = cgroup_signal(path, ident, sig)
+        except OSError as exc:
+            return record.observation(exc, 'error', 'cgroup.procs unreadable')
+        return record.observation(None, outcome, 'cgroup.procs unreadable', isinstance(outcome, dict))
 
 
 WORK_END_ENV = 'HOH_M4_WORK_SCOPE_END'
@@ -860,36 +1218,40 @@ class Manifest:
     @staticmethod
     def service_ours(s: dict, state: dict) -> bool:
         """Whether the loaded unit at the registered service's name is that service: the InvocationID of its first
-        sight, or (an invocation the sight did not see: it restarted) the measurement's mark in its environment."""
-        if state.get('exit') != 0 or state.get('LoadState') != 'loaded':
-            return False
-        if s.get('invocation_id') and state.get('InvocationID') == s['invocation_id']:
-            return True
-        return marked(state.get('Environment'), s.get('mark'))
+        sight, or (an invocation the sight did not see: it restarted) the measurement's mark in its environment. This
+        is `ours_to_stop` (DC-LOW24-CLEANUP-3 E1)."""
+        return ours_to_stop(s, state)
 
-    def stop_service(self, s: dict) -> dict:
+    def stop_service(self, s: dict, ledger: 'Ledger | None' = None) -> dict:
         """Cleanup step 0 for one registered service: `systemctl --user stop --no-block` while the manager's unit at its
-        name is that service (`service_ours`); the stop job ends a pending Restart= and runs beside the signals of the
-        later steps."""
-        state = self.scope_state(s['name'], props=SERVICE_PROPS)
+        name is that service (`ours_to_stop`); the stop job ends a pending Restart= and runs beside the signals of the
+        later steps. A manager call that did not complete is the service's fault in `ledger` (E2)."""
+        ledger = Ledger() if ledger is None else ledger
+        state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
+        ledger.add('stop', fault)
         row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(state, s.get('mark')),
                'stopped': False}
         if state.get('exit') != 0:
             row['result'] = 'unreadable'
         elif state.get('LoadState') != 'loaded':
             row['result'] = 'not_loaded'
-        elif not self.service_ours(s, state):
+        elif not ours_to_stop(s, state):
             row['result'] = 'another_unit'
         else:
-            row['stop'] = self.systemctl(['stop', '--no-block', s['name']], self.real_env.get('XDG_RUNTIME_DIR', ''))
+            row['stop'], fault = caught_manager('unit stop', lambda: self.systemctl(
+                ['stop', '--no-block', s['name']], self.real_env.get('XDG_RUNTIME_DIR', '')))
+            ledger.add('stop', fault)
             row['stopped'] = row['stop'].get('exit') == 0
             row['result'] = 'stop_queued' if row['stopped'] else 'stop_failed'
         return row
 
-    def service_stopped(self, s: dict) -> tuple[bool, dict]:
+    def service_stopped(self, s: dict, ledger: 'Ledger | None' = None) -> tuple[bool, dict]:
         """Whether the manager answers the registered service stopped for good: not loaded, inactive or failed with no
-        restart pending, or the unit at its name of another origin; and what it answered."""
-        state = self.scope_state(s['name'], props=SERVICE_PROPS)
+        restart pending, or the unit at its name of another origin; and what it answered. A show that did not complete
+        is the service's fault in `ledger` (E2)."""
+        state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
+        if ledger is not None:
+            ledger.add('readback', fault)
         done = state.get('exit') == 0 and (
             state.get('LoadState') == 'not-found'
             or (state.get('ActiveState') in ('inactive', 'failed') and state.get('SubState') not in RESTARTING)
@@ -905,7 +1267,16 @@ class Manifest:
         return rows
 
     def cleanup(self, deadline: float, cancel=None) -> dict:
-        """Run the cleanup in the order above; the proof says ok only if every registered object is accounted for."""
+        """Run the cleanup in the order above; the proof says ok only if every registered object is accounted for.
+
+        DC-LOW24-CLEANUP-3 E2: each registered object's work in each phase runs inside its own fault boundary
+        (`guarded`): an OSError or SubprocessError no caught primitive caught is that object's fault (`unhandled <type>
+        in cleanup`), and the cleanup goes on with the next object. An object whose phase hit the boundary is never
+        counted ended, removed or stopped: its ledger fails the proof. E1: a group unit is stopped by name only when
+        `ours_to_stop` holds for its record and the manager's answer, and its own read did not refuse it (DC-2: an
+        unreadable state without the dev/inode match, a removed or a replaced cgroup is never stopped by name); a
+        unit without a recorded identity, of the measurement's private manager, and a scope registered by name only
+        are stopped by name as before."""
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
         bound = Deadline(deadline)
@@ -916,72 +1287,136 @@ class Manifest:
                     'elapsed_s': time.monotonic()-t0}
         steps: dict = {'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
+
+        def guarded(ledger: Ledger, phase: str, work, what: str = 'step did not complete'):
+            """E2: one object's phase; an exception that left it is that object's fault, never the cleanup's end."""
+            try:
+                return work()
+            except BOUNDARY as exc:
+                ledger.add(phase, unhandled(exc, 'cleanup', what))
+                return None
+
+        def managed(ledger: Ledger, phase: str, step: str, call) -> dict:
+            """A manager call as a caught primitive (E2): its fault to `ledger`, its answer to the caller."""
+            answer, fault = caught_manager(step, call)
+            ledger.add(phase, fault)
+            return answer
+
+        # DC-LOW24-CLEANUP-2 D1: one append-only fault ledger per registered object, written where each caught
+        # primitive failed. It fails the proof; it never decides an action (D2).
+        cgs = self.held_cgroups()
+        for c in cgs:
+            c['ledger'] = Ledger()
+            first_step = 'cgroup.kill' if c['kind'] == 'cgroup' else 'SIGTERM'
+            c['actions'] = [{first_step: 'error: the step did not complete'}]
+        named: dict[str, Ledger] = {}  # the objects without a registered cgroup row: name-only scopes and services
+
+        def ledger_of(s: dict) -> Ledger:
+            row = next((c for c in cgs if c['kind'] == 'scope' and (c['name'], *c['id']) == (s['name'], s.get('dev'),
+                                                                                         s.get('ino'))), None)
+            return row['ledger'] if row is not None else named.setdefault(s['name'], Ledger())
+
         # Step 0 (C5FIX-356): the registered services are stopped through their manager before any signal reaches them.
-        services = {(s['name'], s.get('dev'), s.get('ino')): self.stop_service(s) for s in self.services()}
-        procs = [{'row': p, 'signals': []} for p in self.processes]
+        services = {}
+        for s in self.services():
+            ledger = ledger_of(s)
+            services[(s['name'], s.get('dev'), s.get('ino'))] = guarded(
+                ledger, 'stop', lambda s=s, ledger=ledger: self.stop_service(s, ledger)) or \
+                {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'stopped': False, 'result': 'unreadable'}
+        procs = [{'row': p, 'signals': [], 'ledger': Ledger()} for p in self.processes]
+
+        def proc_what(t, done: str) -> str:
+            return f'process {t["row"]["pid"]} not {done}'
+
         for t in procs:
             if interrupted():
                 return aborted()
-            if send(t['row'].get('fd'), signal.SIGTERM) == 'signalled':
-                t['signals'].append('SIGTERM')
-        cgs = self.held_cgroups()
-        # DC-LOW24-CLEANUP-2 D1: one append-only fault ledger per registered object, written where each caught
-        # primitive failed. It fails the proof; it never decides an action (D2).
-        for c in cgs:
-            c['ledger'] = Ledger()
+
+            def term(t=t):
+                seen = t['ledger'].note('SIGTERM', caught_send(t['row'].get('fd'), signal.SIGTERM,
+                                                               proc_what(t, 'signalled')))
+                if seen.outcome == 'signalled':
+                    t['signals'].append('SIGTERM')
+            guarded(t['ledger'], 'SIGTERM', term)
         for c in cgs:
             if interrupted():
                 return aborted()
             # A registered cgroup is killed at once; a scope's processes get SIGTERM first (the work scope holds the
             # workload, which ends its own children), cgroup.kill after the grace. A failed step is recorded and the
             # proof fails; cleanup still walks the other cgroups.
-            if c['kind'] == 'cgroup':
-                seen = caught_cgroup_kill(c['path'], c['id'])
-                c['actions'] = [{'cgroup.kill': seen.recorded()}]
-                c['ledger'].add('kill', seen.fault)
-            else:
-                seen = caught_cgroup_signal(c['path'], c['id'], signal.SIGTERM)
-                c['actions'] = [{'SIGTERM': seen.recorded()}]
-                c['ledger'].add('SIGTERM', seen.fault)
+
+            def first(c=c):
+                if c['kind'] == 'cgroup':
+                    seen = c['ledger'].note('kill', caught_cgroup_kill(c['path'], c['id']))
+                    c['actions'][0] = {'cgroup.kill': seen.recorded()}
+                else:
+                    seen = c['ledger'].note('SIGTERM', caught_cgroup_signal(c['path'], c['id'], signal.SIGTERM))
+                    c['actions'][0] = {'SIGTERM': seen.recorded()}
+            guarded(c['ledger'], 'kill' if c['kind'] == 'cgroup' else 'SIGTERM', first)
         unit_ledgers = [Ledger() for _u in self.units]
         for u, ledger in zip(self.units, unit_ledgers):
             if interrupted():
                 return aborted()
-            state = None
-            if u.get('cgroup'):
-                seen = caught_cgroup_state(u['cgroup'], (u['dev'], u['ino']))
-                ledger.add('stop', seen.fault)
-                if seen.fault is not None and not seen.confirmed:
-                    # Not ours to stop: this read did not match the registered dev/inode under its own descriptor.
-                    steps['units'].append({'name': u['name'], 'role': u['role'],
-                                           'stopped_mono': time.monotonic(), 'exit': None,
-                                           'result': f'unreadable: {seen.fault.render()}'})
-                    continue
-                state = seen.outcome
-            if state in ('removed', 'replaced'):
-                stopped = {'exit': 0, 'result': state}  # never stop a new unit at the old name
-            else:
-                stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
-            steps['units'].append({'name': u['name'], 'role': u['role'], 'stopped_mono': time.monotonic(), **stopped})
+            row = {'name': u['name'], 'role': u['role'], 'stopped_mono': time.monotonic(), 'exit': None,
+                   'result': 'error: the stop step did not complete'}
+            steps['units'].append(row)
+
+            def stop_unit(u=u, ledger=ledger, row=row):
+                if u.get('cgroup'):
+                    seen = ledger.note('stop', caught_cgroup_state(u['cgroup'], (u['dev'], u['ino'])))
+                    row['cgroup_before'] = seen.recorded()
+                    state = managed(ledger, 'stop', 'unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
+                    row['show'] = {k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID',
+                                                             'error')}
+                    ledger.add('stop', identity_unrecorded(u, state))
+                    # E1 is required; the DC-2 descriptor condition stays beside it. Unreadable without a match of
+                    # the registered dev/inode under this read's own descriptor: not ours to stop.
+                    if seen.fault is not None and not seen.confirmed:
+                        row.update(stopped_mono=time.monotonic(), exit=None,
+                                   result=f'unreadable: {seen.fault.render()}')
+                        return
+                    if seen.outcome in ('removed', 'replaced'):  # never stop a new unit at the old name
+                        row.update(stopped_mono=time.monotonic(), exit=0, result=seen.outcome)
+                        return
+                    if not ours_to_stop(u, state):
+                        row.update(stopped_mono=time.monotonic(), exit=None, result='not stopped: not proven ours')
+                        return
+                # A unit without a recorded identity belongs to the measurement's own private manager: by name.
+                stopped = managed(ledger, 'stop', 'unit stop',
+                                  lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
+                row.update(stopped_mono=time.monotonic(), **stopped)
+            guarded(ledger, 'stop', stop_unit)
 
         # A scope registered before it had a cgroup has only its name: the manager is asked to stop it by that name.
         rt = self.real_env.get('XDG_RUNTIME_DIR', '')
-        stops = {s['name']: self.systemctl(['stop', '--no-block', s['name']], rt) for s in self.scopes
-                 if not (s.get('cgroup') and s.get('ino') is not None)}
+        stops = {}
+        for s in self.scopes:
+            if s.get('cgroup') and s.get('ino') is not None:
+                continue
+            ledger = ledger_of(s)
+            stops[s['name']] = guarded(ledger, 'stop', lambda s=s, ledger=ledger: managed(
+                ledger, 'stop', 'unit stop', lambda: self.systemctl(['stop', '--no-block', s['name']], rt)))
 
         forced: set[int] = set()
 
         def read(c, phase: str) -> Observation:
-            """One state read of `c` for `phase`: its fault goes to c's ledger, its observation to the caller."""
-            seen = caught_cgroup_state(c['path'], c['id'])
-            c['ledger'].add(phase, seen.fault)
-            return seen
+            """One state read of `c` for `phase`: its faults go to c's ledger, its observation to the caller."""
+            return c['ledger'].note(phase, caught_cgroup_state(c['path'], c['id']))
+
+        def proc_ended(t, phase: str) -> bool:
+            """E3: True only when the pidfd reports the end; a poll that fails is a fault and not an end."""
+            fd = t['row'].get('fd')
+            if fd is None:
+                return True
+            return t['ledger'].note(phase, caught_ended(fd, proc_what(t, 'checked'))).outcome is True
 
         def settled(phase: str) -> bool:
-            if not all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs):
-                return False
+            for t in procs:
+                if not guarded(t['ledger'], phase, lambda t=t: proc_ended(t, phase)):
+                    return False
             for c in cgs:
-                state = read(c, phase).outcome
+                seen = guarded(c['ledger'], phase, lambda c=c: read(c, phase))
+                state = seen.outcome if seen is not None else 'unreadable'
                 if state == 'populated':
                     return False
                 # A hard unread is not empty, but once the forced phase has decided on it, it must not spin the
@@ -995,35 +1430,51 @@ class Manifest:
         if interrupted():
             return aborted()
         for t in procs:
-            if t['row'].get('fd') is not None and not ended(t['row']['fd']):
-                if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
-                    t['signals'].append('SIGKILL')
+            if t['row'].get('fd') is None:
+                continue
+
+            def kill(t=t):
+                fd = t['row']['fd']
+                if t['ledger'].note('SIGKILL', caught_ended(fd, proc_what(t, 'checked'))).outcome is False:
+                    sent = t['ledger'].note('SIGKILL', caught_send(fd, signal.SIGKILL, proc_what(t, 'signalled')))
+                    if sent.outcome == 'signalled':
+                        t['signals'].append('SIGKILL')
+            guarded(t['ledger'], 'SIGKILL', kill)
         for c in cgs:
             # D2: the read made for this decision decides, never an earlier fault. Populated, or unreadable after the
             # registered dev/inode matched under this read's own descriptor: cgroup.kill (which checks the identity
             # again before its write). Unreadable without that match: not ours to kill, unproven.
-            decision = read(c, 'forced')
-            if decision.outcome == 'populated' or (decision.outcome == 'unreadable' and decision.confirmed):
-                seen = caught_cgroup_kill(c['path'], c['id'])
-                c['actions'].append({'cgroup.kill': seen.recorded()})
-                c['ledger'].add('forced kill', seen.fault)
-                if seen.fault is not None:
+
+            def force(c=c):
+                decision = read(c, 'forced')
+                if decision.outcome == 'populated' or (decision.outcome == 'unreadable' and decision.confirmed):
+                    seen = c['ledger'].note('forced kill', caught_cgroup_kill(c['path'], c['id']))
+                    c['actions'].append({'cgroup.kill': seen.recorded()})
+                    if seen.fault is not None:
+                        forced.add(id(c))
+                if decision.outcome == 'unreadable':
                     forced.add(id(c))
-            if decision.outcome == 'unreadable':
-                forced.add(id(c))
+                return True
+            if guarded(c['ledger'], 'forced', force) is None:
+                forced.add(id(c))  # its state is unknown to this pass: the drain does not wait for it
         while not settled('drain') and not bound.expired() and not interrupted():
             bound.sleep(0.05)
         def readbacks() -> list:
             """Every registered object read back after the stops; the problems found."""
             for t in procs:
                 r = t['row']
-                done = r.get('fd') is None or ended(r['fd'])
+                status = True if r.get('fd') is None else guarded(t['ledger'], 'readback', lambda t=t: t['ledger'].note(
+                    'readback', caught_ended(t['row']['fd'], proc_what(t, 'checked'))).outcome)
+                result = ('not_held' if r.get('fd') is None else 'ended' if status is True
+                          else 'alive' if status is False else 'unreadable')
                 row = {'pid': r['pid'], 'start': r['start'], 'role': r.get('role', ''), 'signals': t['signals'],
-                       'result': 'ended' if r.get('fd') is not None and done else ('alive' if not done else 'not_held')}
+                       'result': result}
                 steps['processes'].append(row)
-                if not done:
+                if result == 'alive':
                     problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
-            faults: list[str] = []
+            # D1: each process's ledger entries, in order (an unreadable pidfd is never an ended process).
+            faults: list[str] = [line for t in procs for line in t['ledger'].lines(
+                f'process {t["row"]["pid"]} ({t["row"].get("role", "")})')]
             for c in cgs:
                 manager = services.get((c['name'], *c['id'])) if c['kind'] == 'scope' else None
                 if manager is not None:
@@ -1031,8 +1482,11 @@ class Manifest:
                     s = next(x for x in self.services() if (x['name'], x.get('dev'), x.get('ino')) == (c['name'], *c['id']))
                     last: dict = {}
 
-                    def stopped(s=s, last=last):
-                        done, last['view'] = self.service_stopped(s)
+                    def stopped(s=s, last=last, ledger=c['ledger']):
+                        answer = guarded(ledger, 'readback', lambda: self.service_stopped(s, ledger))
+                        if answer is None:
+                            return False
+                        done, last['view'] = answer
                         return done
                     got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(stopped, 0.1)
                     manager['readback'] = last.get('view')
@@ -1040,7 +1494,8 @@ class Manifest:
                     if not got.ok:
                         problems.append(f'service {c["name"]}: the manager does not answer it stopped with no restart '
                                         f'pending within the cleanup ({manager["readback_result"]}): {last.get("view")}')
-                state = read(c, 'readback').outcome
+                seen = guarded(c['ledger'], 'readback', lambda c=c: read(c, 'readback'))
+                state = seen.outcome if seen is not None else 'unreadable'
                 row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
                        'result': state}
                 if manager is not None:
@@ -1062,9 +1517,10 @@ class Manifest:
                 # Registered before systemd-run made it: no cgroup of ours to look at. Only the manager answering that no
                 # such unit is loaded (it never started, or it stopped and its cgroup went with it) proves it empty.
                 last: dict = {}
+                ledger = ledger_of(s)
 
-                def unloaded(name=s['name']):
-                    last['state'] = self.scope_state(name)
+                def unloaded(name=s['name'], ledger=ledger):
+                    last['state'] = managed(ledger, 'readback', 'unit show', lambda: self.scope_state(name))
                     return self.not_loaded(last['state'])
                 # DC-R23c item 3 (M4T03R23-403): a readback that completed after the bound is not proven unloaded.
                 got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(unloaded, 0.1)
@@ -1081,13 +1537,15 @@ class Manifest:
                     problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
                                     f'confirm that no such unit is loaded: {state}')
                 steps['scopes'].append(row)
+            problems.extend(line for name, ledger in named.items() for line in ledger.lines(f'scope {name}'))
             for u, step, ledger in zip(self.units, steps['units'], unit_ledgers):
                 if u.get('group'):
                     cg = u.get('cgroup')
                     if cg:
-                        seen = caught_cgroup_state(cg, (u['dev'], u['ino']))
-                        ledger.add('readback', seen.fault)
-                        state = seen.outcome if seen.fault is None else f'unreadable: {seen.fault.render()}'
+                        seen = guarded(ledger, 'readback', lambda cg=cg, u=u, ledger=ledger: ledger.note(
+                            'readback', caught_cgroup_state(cg, (u['dev'], u['ino']))))
+                        state = ('unreadable: the read did not complete' if seen is None
+                                 else seen.outcome if seen.fault is None else f'unreadable: {seen.fault.render()}')
                     else:
                         state = 'unknown'
                     step['cgroup_result'] = state
@@ -1322,19 +1780,50 @@ class Manifest:
                 row['fd'] = None
 
 
+class _Refused(str):
+    """send's 'denied', carrying the PermissionError of pidfd_send_signal (caught_send names its errno)."""
+    exc: OSError | None = None
+
+
 def send(fd: int | None, sig) -> str:
-    """Signal one process through its pidfd: the identity the pidfd was opened for, or nobody."""
+    """Signal one process through its pidfd: the identity the pidfd was opened for, or nobody. A failed readiness
+    poll is raised at the step `pidfd poll`, any other failed signal at `signal` (type and errno unchanged)."""
     if fd is None:
         return 'not_held'
-    if ended(fd):
+    try:
+        done = ended(fd)
+    except OSError as exc:
+        raise at_step(exc, 'pidfd poll')
+    if done:
         return 'ended'
     try:
         signal.pidfd_send_signal(fd, sig)
         return 'signalled'
     except ProcessLookupError:
         return 'ended'
-    except PermissionError:
-        return 'denied'
+    except PermissionError as exc:
+        refused = _Refused('denied')
+        refused.exc = exc
+        return refused
+    except OSError as exc:
+        raise at_step(exc, 'signal')
+
+
+def caught_send(fd: int | None, sig, what: str = 'process not signalled') -> Observation:
+    """send for cleanup and reap (DC-LOW24-CLEANUP-3 E3): never raises. 'ended' only when the pidfd reports the end
+    or the signal finds no process (ESRCH); a failed poll is the fault `pidfd poll`, a refused or failed signal the
+    fault `signal`: the process is then neither signalled nor counted ended."""
+    try:
+        result = send(fd, sig)
+    except OSError as exc:
+        at = getattr(exc, 'cgroup_at', None)
+        fault = Fault(what, at.step if at is not None else '', exc.errno, str(exc))
+        return Observation('error', fault, False, (fault,))
+    if result == 'denied':
+        exc = getattr(result, 'exc', None)
+        fault = Fault(what, 'signal', getattr(exc, 'errno', None), str(exc) if exc is not None else 'denied')
+        return Observation('denied', fault, False, (fault,))
+    return Observation(result, None, False)
 
 
 def _list_dirfd(fd: int) -> list[str]:

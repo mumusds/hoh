@@ -1,6 +1,6 @@
 """Kernel identities read from /proc and small file helpers shared by the M4 measurement tools (CR-028 §5.1)."""
 from __future__ import annotations
-import datetime, hashlib, json, os, subprocess, sys, threading, time
+import datetime, errno, hashlib, json, os, subprocess, sys, threading, time
 from pathlib import Path
 
 
@@ -85,6 +85,22 @@ def cgroup_of(pid: int) -> str:
                 return line[3:]
     except OSError:
         pass
+    return ''
+
+
+def process_cgroup(pid: int) -> str | None:
+    """The cgroup of `pid` (its `0::` line of /proc/<pid>/cgroup, '' without one), or None when the process is gone
+    (ENOENT, ESRCH). Any other OSError is raised: unlike cgroup_of, a read that failed is never '' (DC-LOW24-CLEANUP-3
+    E3, the cleanup paths' form)."""
+    try:
+        text = Path(f'/proc/{pid}/cgroup').read_text()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise
+    for line in text.splitlines():
+        if line.startswith('0::'):
+            return line[3:]
     return ''
 
 
