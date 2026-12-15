@@ -1612,3 +1612,41 @@ fn t08anc_r300_a_page_down_and_up_before_a_frame_return_to_the_window() {
     assert_eq!(desk.window(), top);
     assert_eq!(desk.presses_to_seek(KeyCode::PageUp, 2), (2, true));
 }
+
+/// DC-T08ANC-2 D7 (AC-016-03): returning from detail keeps the list pinned. After a shrink inside
+/// the oldest block, PageUp must read the rows immediately above the new window.
+#[test]
+fn t08anc_r400_page_up_after_detail_and_shrink_skips_no_rows() {
+    let summary = ('A'..='L')
+        .map(|c| c.to_string().repeat(40))
+        .collect::<String>()
+        + &"M".repeat(20);
+    let mut desk = Desk::open((40, 8), Level::Iteration, &summary, 100, 40);
+    desk.key(KeyCode::Home);
+    desk.key(KeyCode::PageUp);
+    assert_eq!(desk.seeks(), None);
+    desk.key(KeyCode::Enter);
+    assert_eq!(detail_id(&desk.app).as_deref(), Some("id-61"));
+    desk.key(KeyCode::Esc);
+    assert_eq!(detail_id(&desk.app), None);
+    assert_eq!(desk.window(), 5..10);
+
+    desk.size = (41, 5);
+    desk.frame("shrink inside #61");
+    let before = desk.window();
+    assert_eq!(before, 8..10);
+    assert_eq!(desk.seeks(), None);
+    desk.key(KeyCode::PageUp);
+    let first = desk.window();
+    assert_eq!(desk.seeks(), None, "still inside #61");
+    desk.key(KeyCode::PageUp);
+    let second = desk.window();
+    assert_eq!(desk.seeks(), None, "still on the page starting at #61");
+    assert_eq!(
+        first.end, before.start,
+        "PageUp skipped a row after resize: {before:?} -> {first:?} -> {second:?}"
+    );
+    assert_eq!(first, 6..8);
+    assert_eq!(second.end, first.start, "PageUp must keep moving");
+    assert_eq!(second, 4..6);
+}
