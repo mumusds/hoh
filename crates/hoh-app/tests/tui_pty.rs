@@ -7352,6 +7352,24 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
     // The host is gone. While the project directory is locked no client can start another.
     a.host.child.kill()?;
     a.host.child.wait()?;
+    // FLAKE-67, the ordering CI met, forced: the TUI's reader (its stream died with the host) looks for the host
+    // again 500 ms later, and its `ensure` takes the project to start one; the test's one non-blocking take comes
+    // after that and loses (Os code 11 WouldBlock).
+    let probe = std::fs::File::open(&a.project)?;
+    let taken = std::time::Instant::now() + WAIT;
+    loop {
+        match rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock)?;
+                if std::time::Instant::now() > taken {
+                    return Err("the client never took the project".into());
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => break,
+            Err(e) => return Err(e.into()),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let project_lock = std::fs::File::open(&a.project)?;
     rustix::fs::flock(
         &project_lock,
