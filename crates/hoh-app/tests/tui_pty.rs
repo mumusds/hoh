@@ -4092,10 +4092,15 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             status_text.contains(&format!("phase {expected_phase}")),
             "40x8 status page missing phase {expected_phase}:\n{status_text}"
         );
-        let expected_task_40: String = format!("task {expected_task}").chars().take(40).collect();
-        assert!(
-            status_text.contains(&expected_task_40),
-            "40x8 status page missing {expected_task_40}:\n{status_text}"
+        let task_fact = format!("task {expected_task}");
+        let task_rows = status_text
+            .lines()
+            .skip_while(|line| !line.starts_with("task "))
+            .take(task_fact.len().div_ceil(40))
+            .collect::<String>();
+        assert_eq!(
+            task_rows, task_fact,
+            "40x8 status page must show the complete task:\n{status_text}"
         );
         assert!(
             status_text.contains("requirements 1/2 accepted"),
