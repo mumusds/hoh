@@ -1426,6 +1426,53 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     walk.finish(Part::Timeline)
 }
 
+/// S3BF1-D-001, the audit's long project: the Timeline follow view shows the tail, and
+/// exactly one `>` row is on screen, on the newest loaded event. A load that selects
+/// event #1 while the window shows the tail leaves no `>` row.
+pub(crate) fn s3bf1_d001_timeline_tail_shows_the_newest_event_selected() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut client = open_attached(&fixture, "s3bf1-d001")?;
+    let result = (|| -> R {
+        client.send("甲".as_bytes())?;
+        client.escaped()?;
+        let (row, label) = registry_row("timeline")?;
+        let start = TimelineLoad::read(&client)?.settled;
+        palette_run(&mut client, S3A_COLS, row, label)?;
+        let (_settled, screen) = timeline_frame(&mut client, "s3bf1-d001", start + 1)?;
+        let body = timeline_observable(&screen);
+        let shown = visible_events(&body);
+        let marked: Vec<u64> = body
+            .lines()
+            .filter_map(|line| {
+                let number = line.trim_end().strip_prefix("> #")?;
+                number.split_whitespace().next()?.parse().ok()
+            })
+            .collect();
+        let header = body.lines().find_map(|line| {
+            let rest = line.trim_end().rsplit_once('#')?.1;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        });
+        let (_id, anchor_seq, _offset) = timeline_anchor(&body)?;
+        let tail = shown.first().is_some_and(|seq| *seq > 1);
+        let newest = shown.last().copied();
+        if !tail
+            || marked.len() != 1
+            || marked.first().copied() != newest
+            || marked.first().copied() != header
+            || marked.first().copied() != Some(anchor_seq)
+        {
+            return Err(format!(
+                "S3BF1-D-001: visible {shown:?}, '>' rows {marked:?}; want the tail (first event > 1) and exactly one '>' on the newest loaded event (header {header:?}, last visible {newest:?}, anchor {anchor_seq})\n{body}"
+            )
+            .into());
+        }
+        Ok(())
+    })();
+    let closed = client.close();
+    let stream = stream_ok(&client);
+    result.and(closed).and(stream)
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes)
