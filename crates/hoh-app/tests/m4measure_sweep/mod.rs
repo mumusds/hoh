@@ -186,6 +186,14 @@ pub fn judge(half: Half, runs: &[(i32, Value)], base: &[Value], may: Option<May>
         Half::Proxy => rep["verdict"]["valid"].clone(),
         Half::Driver => rep["driver"]["verdict"]["valid"].clone(),
     };
+    if runs.len() != base.len() {
+        return Verdict::Open(format!(
+            "a result for {} of {} seeds",
+            runs.len(),
+            base.len()
+        ));
+    }
+    let mut refusals = 0;
     let mut apart = Vec::new();
     for ((code, rep), base) in runs.iter().zip(base) {
         if rep.is_null() {
@@ -193,24 +201,31 @@ pub fn judge(half: Half, runs: &[(i32, Value)], base: &[Value], may: Option<May>
                 "the replay ended with exit {code} and no replay.json (a crash is no verdict)"
             ));
         }
-        if *code != 0 && part(rep) == json!(false) {
+        let valid = part(rep) != json!(false);
+        if !valid && *code != 0 {
             let left = published(rep);
             if !left.is_empty() {
                 return Verdict::Open(format!("refused, published {left:?}"));
             }
-            break;
+            refusals += 1;
+        } else if valid && *code == 0 {
+            apart.push(changed(base, rep));
+        } else {
+            return Verdict::Open(format!("exit {code}, its verdict {}", part(rep)));
         }
-        apart.push(changed(base, rep));
     }
-    let Some(first) = apart.first() else {
+    if refusals == runs.len() {
         return Verdict::Refused;
-    };
+    }
+    if refusals > 0 {
+        return Verdict::Open(format!("refused under {refusals} of {} seeds", runs.len()));
+    }
     let want: Option<BTreeSet<String>> =
         may.map(|may| may.iter().map(|(f, _)| (*f).to_owned()).collect());
     if want.is_some_and(|want| apart.iter().all(|a| *a == want)) {
         return Verdict::Equivalent;
     }
-    Verdict::Open(format!("the replay is valid, changed {first:?}"))
+    Verdict::Open(format!("the replay is valid, changed {:?}", apart.first()))
 }
 
 /// One edit: the record at `at` replaced.

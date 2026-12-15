@@ -1607,6 +1607,7 @@ class ProxyLog(Log):
         a response's framing, a body end's wire and decoded bytes, a relay end's totals (so B4's relations hold)."""
         if kind == 'begin':
             fields.setdefault('capture_cap', tui_path.CAPTURE_CAP)
+            fields.setdefault('cap_option', False)
         elif kind == 'response':
             fields.setdefault('framing', 'chunked')
             fields.setdefault('declared_len', None)
@@ -1702,7 +1703,7 @@ class DriverLog(Log):
         self.tui = tui or {'unit': 'hoh-m4-tui-x1-1', 'pid': 500 + k, 'start_time': 77 + k}
         self.bound, self.offset = bound, 0
         self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS,
-                 capture_cap=tui_path.DRIVER_CAPTURE_CAP)
+                 capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False)
         self.add('plan', of=0, bound_ns=bound, settle_ns=300 * MS)
         self.proxy = self.add('proxy', 1050 * MS, of=0, pid=proxy[0], start_time=proxy[1])
         self.release = self.add('release', 1100 * MS, of=0)
@@ -1870,7 +1871,8 @@ def is_invalid(test, m, *words):
 
 
 PINNED_GRAMMAR = {
-    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap'], ()), 'accept': ([], ()),
+    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option'], ()),
+              'accept': ([], ()),
               'connect': ([], ('accept',)), 'connect_failed': (['why'], ('accept',)),
               'client_read': (['offset'], ('accept',)), 'host_write': (['offset'], ('accept',)),
               'request': (['method', 'path', 'query', 'query_repeated'], ('accept',)),
@@ -1887,7 +1889,7 @@ PINNED_GRAMMAR = {
               'relay_end': (['client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
                              'unfinished_request'], ('accept',)), 'stop': ([], ()),
               'swap_back': (['restored'], ()), 'exit': (['status'], ())},
-    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap'], ()),
+    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option'], ()),
                'plan': (['bound_ns', 'settle_ns'], ('begin',)), 'proxy': (['pid', 'start_time'], ('begin',)),
                'release': ([], ('begin',)), 'phase': (['size'], ('begin',)), 'attach': ([], ('release',)),
                'child': (['pid'], ('attach',)), 'tui': (['unit', 'pid', 'start_time'], ('child',)),

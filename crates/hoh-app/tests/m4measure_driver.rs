@@ -2448,7 +2448,8 @@ fn t10s2b_r6b_fix2_the_round_2_end_edits_are_refused() -> R {
     Ok(())
 }
 
-/// The rows of the schema these runs do not reach, with who does: the unit tests of tui.rs drive the live Env there.
+/// The rows of the schema these runs do not reach, or only by the timing of a chunk (`try_recv` of one): the unit test of
+/// tui_env.rs drives the live Env there.
 const UNREACHED: &[&str] = &[
     "section plan err",
     "section wait_file err",
@@ -2459,6 +2460,7 @@ const UNREACHED: &[&str] = &[
     "section tui err",
     "section publish err",
     "section recv disconnected",
+    "section try_recv chunk",
     "section try_recv disconnected",
     "section recv end",
     "section try_recv end",

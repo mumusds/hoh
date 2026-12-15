@@ -26,6 +26,7 @@
 //!   the TUI's host socket ([`proxy`]), started by the TUI driver; it records its relays' calls ([`proxy_env`]).
 //! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays and the driver's section
 //!   over their recorded calls and writes `D/replay.json` ([`proxy_replay`], [`tui_replay`]; DC-T10S2B-OBS r6 A1.1).
+//! - `m4_measure schema`: prints the one closed table of what both producers seal ([`schema`], Amendment 6 C9.1).
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
@@ -34,6 +35,7 @@ mod parts;
 mod proxy;
 mod proxy_env;
 mod proxy_replay;
+mod schema;
 mod screen;
 mod tui;
 mod tui_env;
@@ -1330,8 +1332,12 @@ fn main() -> std::process::ExitCode {
         Some("tui") => tui::run(&args[1..]),
         Some("proxy") => proxy::run(&args[1..]),
         Some("replay") => proxy_replay::run(&args[1..]),
+        Some("schema") if args.len() == 1 => {
+            println!("{:#}", schema::table());
+            Ok(0)
+        }
         _ => Err(
-            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ... | replay ...".into(),
+            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ... | replay ... | schema".into(),
         ),
     };
     match done {
