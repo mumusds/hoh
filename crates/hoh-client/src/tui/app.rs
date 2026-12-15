@@ -10,6 +10,7 @@
 mod bindings;
 pub(crate) mod blocks;
 mod click;
+mod status_page;
 mod timeline_view;
 pub(super) mod transcript;
 #[cfg(test)]
@@ -2057,9 +2058,10 @@ pub struct App {
     team_at: usize,
     /// Selected row while Ctrl+P is open.
     palette: Option<usize>,
-    /// The status page (AC-011-04). Scroll is the first visible fact.
+    /// The status page (AC-011-04). Scroll requests a displayed row.
     status_page: bool,
     status_scroll: usize,
+    status_rows: status_page::ScrollBounds,
     /// Block identity pinned on the first Ctrl+N, frozen from the newest folded seq
     /// whose identity is already resolved. A snapshot watermark that is not folded
     /// is not a pin. Later events do not rewrite it.
@@ -2245,6 +2247,7 @@ impl App {
             palette: None,
             status_page: false,
             status_scroll: 0,
+            status_rows: Default::default(),
             anchor_identity: None,
             anchor_pinned: false,
             anchor_offset: 0,
@@ -6145,6 +6148,7 @@ impl App {
             Action::Status => {
                 self.status_page = true;
                 self.status_scroll = 0;
+                self.status_rows = Default::default();
                 self.push_layer(Layer::Status);
                 // The exports' usage is counted again off the draw; the page shows the last count meanwhile.
                 self.usage_wanted = true;
@@ -6520,11 +6524,14 @@ impl App {
                 self.status_page = false;
                 self.pop_layer(Layer::Status);
             }
-            KeyCode::Down => {
-                let last = self.status_facts().len().saturating_sub(1);
-                self.status_scroll = (self.status_scroll + 1).min(last);
+            KeyCode::Down | KeyCode::Up => {
+                let first = self.status_rows.take_first(self.status_scroll);
+                self.status_scroll = if key.code == KeyCode::Down {
+                    (first + 1).min(self.status_rows.last.get())
+                } else {
+                    first.saturating_sub(1)
+                };
             }
-            KeyCode::Up => self.status_scroll = self.status_scroll.saturating_sub(1),
             KeyCode::Char('c') if ctrl => {
                 self.status_page = false;
                 self.pop_layer(Layer::Status);
@@ -7477,9 +7484,6 @@ impl App {
                 Layer::Status => {
                     if self.status_page {
                         self.draw_status_page(frame, body);
-                        // The compact cover stops above the editor, so a fact that does not fit
-                        // continues on the status row. The editor row stays clear (M4A-205).
-                        self.draw_status_overflow(frame, body);
                     }
                     self.status_page
                 }
@@ -7549,22 +7553,28 @@ impl App {
         self.frame_body.borrow_mut().covered_by = covered_by;
     }
 
-    /// Facts that did not fit in `covered`, drawn on the status row when that row is outside it.
-    fn draw_status_overflow(&self, frame: &mut Frame, covered: Rect) {
+    /// Continue on the status row without covering the compact editor (M4A-205).
+    fn draw_status_overflow(
+        &self,
+        frame: &mut Frame,
+        covered: Rect,
+        overflow: &[&str],
+        wrapped: bool,
+    ) {
         let status = self.frame_body.borrow().status;
-        if status.height == 0 || status.y < covered.bottom() {
+        if overflow.is_empty() || status.height == 0 || status.y < covered.bottom() {
             return;
         }
-        let facts = self.status_facts();
-        let first = self.status_scroll.min(facts.len().saturating_sub(1));
-        let lines: Vec<Line> = facts
+        let lines: Vec<Line> = overflow
             .iter()
-            .skip(first.saturating_add(usize::from(covered.height)))
             .take(usize::from(status.height))
-            .map(|line| Line::from(line.clone()))
+            .copied()
+            .map(Line::from)
             .collect();
-        if lines.is_empty() {
-            return;
+        // A short continuation must not pick up the tail of the underlying hint.
+        // Keep the existing status row presentation on pages that need no wrapping.
+        if wrapped {
+            frame.render_widget(Clear, status);
         }
         frame.render_widget(Paragraph::new(lines), status);
     }
@@ -7786,15 +7796,14 @@ impl App {
 
     fn draw_status_page(&self, frame: &mut Frame, area: Rect) {
         let facts = self.status_facts();
-        let first = self.status_scroll.min(facts.len().saturating_sub(1));
-        let lines: Vec<Line> = facts
-            .iter()
-            .skip(first)
-            .take(usize::from(area.height))
-            .map(|line| Line::from(line.clone()))
-            .collect();
+        let rows = status_page::rows(&facts, usize::from(area.width));
+        let first = self.status_rows.layout(self.status_scroll, rows.len());
+        let visible = &rows[first..];
+        let (page, overflow) = visible.split_at(visible.len().min(usize::from(area.height)));
+        let lines: Vec<Line> = page.iter().copied().map(Line::from).collect();
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines), area);
+        self.draw_status_overflow(frame, area, overflow, rows.len() > facts.len());
         frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
     }
 
@@ -8156,6 +8165,3 @@ mod click_tests;
 
 #[cfg(test)]
 mod blocks_tests;
-
-#[cfg(test)]
-mod status_page;
