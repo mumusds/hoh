@@ -255,3 +255,484 @@ async fn test_011_05_repeated_start_and_plain_marker_string_keep_their_meaning()
     refused(got, &[2]);
     marker_text().await;
 }
+
+const CAP: usize = 262_144;
+const MISMATCH: &str = "native_tool_output_mismatch";
+const WITHHELD: &str = "native_tool_output_line_withheld";
+
+fn line(n: usize) -> String {
+    "a".repeat(n - 1) + "\n"
+}
+
+fn output(got: &Read) -> Vec<&PublicPart> {
+    assert_eq!(got.report.reread_jobs, 1);
+    assert!(!got.has(REDUCED));
+    let parts: Vec<_> = got
+        .parts
+        .iter()
+        .filter(|p| p.block_key == "tool/X" && p.kind != PublicKind::ToolStart)
+        .collect();
+    let mut offset = 0;
+    for (i, p) in parts.iter().enumerate() {
+        assert_eq!(p.native_stream, "codex-app-server");
+        assert_eq!(p.native_item_id, "item/completed/X");
+        assert_eq!(p.stream, "output");
+        assert_eq!(p.part, i as u64 + 1);
+        assert_eq!(p.received_offset, got.asks[0]);
+        assert_eq!(p.first_offset, offset);
+        offset += p.text.len() as u64;
+    }
+    parts
+}
+
+// C5 New-interface, partner E1 (also C9's publication path). An escape
+// inside the first raw prefix distinguishes the pipe hash from a text hash.
+#[tokio::test]
+async fn test_011_05_reread_publishes_a_large_output_whole_in_line_parts() {
+    let mut text = line(64).repeat(81_920);
+    text.replace_range(..5, "BEGIN");
+    text.replace_range(64..127, &format!("{:<63}", "Authorization: Bearer S5"));
+    text.push_str(&format!("{:->40}", "END"));
+    assert_eq!(text.len(), 5_242_920);
+    let got = read(
+        &[
+            r#"{"id":1,"result":{"thread":{"id":"T"}}}"#,
+            r#"{"id":2,"result":{"turn":{"id":"U"}}}"#,
+            r#"{"method":"turn/started","params":{"threadId":"T","turn":{"id":"U"}}}"#,
+            START,
+            &done(&text),
+        ],
+        v2(),
+        true,
+        grant(4, 3),
+    )
+    .await;
+    assert_eq!(got.asks, [4]);
+    assert_eq!(
+        got.parts
+            .iter()
+            .filter(|p| p.kind == PublicKind::ToolStart && p.text == "ls")
+            .count(),
+        1
+    );
+    let parts = output(&got);
+    assert_eq!(parts.len(), 21);
+    let mut expected = text.clone();
+    expected.replace_range(64..127, "[redacted]");
+    let mut joined = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        assert_eq!(p.kind, PublicKind::ToolEnd);
+        assert_eq!(p.name.as_deref(), Some("command"));
+        assert_eq!(p.complete, i == 20);
+        assert_eq!(p.redacted, i == 0);
+        assert!(!p.text.contains("S5"));
+        assert_eq!(
+            p.text.len(),
+            match i {
+                0 => CAP - 53,
+                20 => 40,
+                _ => CAP,
+            }
+        );
+        assert_eq!(p.text.ends_with('\n'), i != 20);
+        joined.push_str(&p.text);
+    }
+    assert!(joined == expected);
+    assert!((1..=936_237).contains(&got.report.reread_peak));
+}
+
+// C6 New-interface, partner E3. LF belongs to the decoded line. The two
+// gaps advance the ordinal but not the public byte offset.
+#[tokio::test]
+async fn test_011_05_reread_withholds_each_overlong_line_with_its_exact_count() {
+    let text = format!(
+        "one\n{}two\n{}{}",
+        line(307_201),
+        line(CAP),
+        "z".repeat(716_800)
+    );
+    let got = read(&[START, &done(&text)], v2(), true, grant(1, 0)).await;
+    let parts = output(&got);
+    assert_eq!(parts.len(), 5);
+    assert!(parts.iter().all(|p| !p.complete));
+    assert_eq!(parts[0].text, "one\n");
+    assert_eq!(parts[2].text, "two\n");
+    assert!(parts[3].text == line(CAP));
+    for (i, len) in [(1, 307_201), (4, 716_800)] {
+        assert_eq!(parts[i].kind, PublicKind::Gap);
+        assert_eq!(parts[i].activity.as_deref(), Some(WITHHELD));
+        assert_eq!(parts[i].withheld_bytes, Some(len));
+        assert!(parts[i].text.is_empty());
+    }
+}
+
+// Alter one byte when its position is read on the specified pass.
+struct Changed {
+    bytes: MemoryRawCopy,
+    at: u64,
+    pass: usize,
+    visits: std::sync::atomic::AtomicUsize,
+}
+
+impl RawCopy for Changed {
+    fn len(&self) -> io::Result<u64> {
+        self.bytes.len()
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.bytes.read_at(off, buf)?;
+        if (off..off + n as u64).contains(&self.at)
+            && self
+                .visits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1
+                == self.pass
+        {
+            buf[(self.at - off) as usize] ^= 1;
+        }
+        Ok(n)
+    }
+}
+
+fn changed(input: &str, at: usize, pass: usize) -> Arc<dyn RawCopy + Send + Sync> {
+    Arc::new(Changed {
+        bytes: MemoryRawCopy::new(input),
+        at: (input.find(r#""aggregatedOutput":""#).unwrap() + r#""aggregatedOutput":""#.len() + at)
+            as u64,
+        pass,
+        visits: Default::default(),
+    })
+}
+
+// C7 New-interface, partner E3. The fourth entry is withheld.
+#[tokio::test]
+async fn test_011_05_reread_refuses_a_changed_copy() {
+    let text = line(CAP).repeat(3) + &line(CAP + 3) + "last";
+    let input = format!("{START}\n{}\n", done(&text));
+    for (before, copy) in [
+        (0, changed(&input, 1, 1)),
+        (2, changed(&input, 2 * (CAP + 1) + 10, 2)),
+        (0, Arc::new(MemoryRawCopy::new(&input[..100]))),
+        (3, changed(&input, 3 * (CAP + 1) + 50, 2)),
+    ] {
+        let got = read_copy(&input, v2(), Some(copy), grant(1, 0)).await;
+        let parts = output(&got);
+        assert!(parts.iter().all(|p| !p.complete));
+        assert_eq!(parts.len(), before + 1 + usize::from(before == 0));
+        assert!(
+            parts[..before]
+                .iter()
+                .all(|p| p.kind == PublicKind::ToolEnd && p.text == line(CAP))
+        );
+        assert_eq!(parts[before].kind, PublicKind::Gap);
+        assert_eq!(parts[before].activity.as_deref(), Some(MISMATCH));
+        assert_eq!(
+            parts[before].withheld_bytes,
+            Some((text.len() - before * CAP) as u64)
+        );
+        if before == 0 {
+            assert_eq!(parts[1].kind, PublicKind::ToolEnd);
+            assert!(parts[1].text.is_empty());
+        }
+    }
+}
+
+// C11a New-interface, partner E1.
+#[tokio::test]
+async fn test_011_05_reread_parts_keep_the_stream_order() {
+    let big = done(&line(1024).repeat(1025));
+    let got = read(
+        &[START, MESSAGE, &delta("before\n"), &big, &delta("after\n")],
+        v2(),
+        true,
+        grant(3, 0),
+    )
+    .await;
+    let parts = output(&got);
+    assert_eq!(parts.len(), 5);
+    let before = got.parts.iter().position(|p| p.text == "before\n").unwrap();
+    let after = got.parts.iter().position(|p| p.text == "after\n").unwrap();
+    assert_eq!(after - before, parts.len() + 1);
+    assert!(
+        got.parts[before + 1..after]
+            .iter()
+            .all(|p| p.kind == PublicKind::ToolEnd)
+    );
+    assert!(
+        got.parts
+            .windows(2)
+            .all(|w| w[0].received_offset <= w[1].received_offset)
+    );
+}
+
+// C17 New-interface (R301-1, -2, -5), partner E1. R301-3 and -4 run separately as Guards.
+#[tokio::test]
+async fn test_011_05_reread_replays_follow_the_delivered_digest() {
+    let big = done(&line(CAP).repeat(4));
+    let other = big.replacen("aaaa", "bbbb", 1);
+    for (second, tamper, reuse) in [
+        (&big, false, false),
+        (&other, false, true),
+        (&big, true, false),
+    ] {
+        let input = format!("{START}\n{big}\n{second}\n");
+        let copy: Arc<dyn RawCopy + Send + Sync> = if tamper {
+            changed(&input, 3, 1)
+        } else {
+            Arc::new(MemoryRawCopy::new(&input))
+        };
+        let got = read_copy(&input, v2(), Some(copy), grant(1, 0)).await;
+        assert_eq!(got.asks, [1]);
+        assert_eq!(got.report.reread_jobs, 1);
+        assert_eq!(got.has(MISMATCH), tamper);
+        assert_eq!(got.has(public_stream::hold::ID_REUSED), reuse);
+        let replay: Vec<_> = got
+            .parts
+            .iter()
+            .filter(|p| p.received_offset == 2)
+            .collect();
+        assert!(
+            replay
+                .iter()
+                .any(|p| p.activity.as_deref() == Some(REDUCED))
+        );
+        if !reuse {
+            assert_eq!(replay.len(), 1);
+        }
+        assert!(!got.has(SHAPE));
+    }
+}
+
+// C19 New-interface, partner C9 (non-acceptance) and E1.
+#[tokio::test]
+async fn test_011_05_a_granted_frame_with_a_guard_finding_takes_todays_reject() {
+    let bad = done(&"unsafe".repeat(180_000)).replace(r#""command":"#, r#""future":42,"command":"#);
+    let got = read(&[START, &bad], v2(), true, grant(1, 0)).await;
+    let old = read(&[START, &bad], v2(), false, grant(1, 0)).await;
+    assert_eq!(got.report.reread_granted, 1);
+    assert_eq!(got.report.reread_jobs, 0);
+    assert!(got.has(SHAPE) && got.has(REDUCED));
+    assert_eq!(got.parts, old.parts);
+    assert!(got.parts.iter().all(|p| !p.text.contains("unsafe")));
+}
+
+struct StopOnRead {
+    bytes: MemoryRawCopy,
+    stop: watch::Sender<bool>,
+}
+impl RawCopy for StopOnRead {
+    fn len(&self) -> io::Result<u64> {
+        self.bytes.len()
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.stop.send_replace(true);
+        self.bytes.read_at(off, buf)
+    }
+}
+
+fn reader(input: &str) -> FrameReader<Tee<&[u8]>> {
+    FrameReader::new(
+        Tee {
+            inner: input.as_bytes(),
+            copy: None,
+        },
+        FRAME_LIMIT,
+        READ_CHUNK,
+    )
+    .reducing(REDUCE)
+    .skipping(SKIP)
+}
+
+async fn blocked(pressure: public_stream::Backpressure) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !pressure.snapshot().1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("send is backpressured");
+}
+
+// Exactly 256 KiB of raw bytes per line, including the escaped LF.
+// Even an immediately ready send on a read boundary must yield before
+// the next positioned read.
+async fn check_read_boundaries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(MemoryRawCopy, AtomicUsize);
+    impl RawCopy for Count {
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read_at(off, buf)
+        }
+    }
+    let input = format!("{START}\n{}\n", done(&line(CAP - 1).repeat(4)));
+    let copy = Arc::new(Count(MemoryRawCopy::new(&input), AtomicUsize::new(0)));
+    let mut future = std::pin::pin!(read_copy(&input, v2(), Some(copy.clone()), grant(1, 0)));
+    let result = std::future::poll_fn(|cx| {
+        let before = copy.1.load(Ordering::Relaxed);
+        let result = future.as_mut().poll(cx);
+        assert!(
+            copy.1.load(Ordering::Relaxed) - before <= 1,
+            "multiple positioned reads in a poll"
+        );
+        result
+    })
+    .await;
+    assert_eq!(output(&result).len(), 4);
+    assert_eq!(copy.1.load(Ordering::Relaxed), 2 * 4 * CAP / READ_CHUNK);
+}
+
+// C10(a-c) New-interface, partner E3.
+#[tokio::test]
+async fn test_011_05_reread_stops_on_abandon_and_close() {
+    check_read_boundaries().await;
+    let text = line(CAP).repeat(5);
+    let input = format!("{START}\n{}\n", done(&text));
+    for how in ["planning", "sending", "closed"] {
+        let (stop, abandon) = watch::channel(false);
+        let (publisher, receiver) = v2();
+        let pressure = publisher.backpressure();
+        let loss = publisher.loss();
+        let (events, mut driver) = mpsc::channel::<Judged>(4);
+        let bytes = MemoryRawCopy::new(&input);
+        let copy: Arc<dyn RawCopy + Send + Sync> = if how == "planning" {
+            Arc::new(StopOnRead {
+                bytes,
+                stop: stop.clone(),
+            })
+        } else {
+            Arc::new(bytes)
+        };
+        let interrupt = async {
+            let mut queue = Some(receiver);
+            driver.recv().await.unwrap();
+            let (_, _, routing) = driver.recv().await.unwrap();
+            routing.ask.unwrap().send(grant(1, 0)).unwrap();
+            if how != "planning" {
+                // The undrained start uses two bytes, so body four blocks.
+                blocked(pressure).await;
+                if how == "closed" {
+                    // Account for the delivered prefix before closing with
+                    // the fourth body suspended, without yielding to send.
+                    let mut drained = queue.take().unwrap();
+                    for _ in 0..4 {
+                        drained.try_recv().unwrap();
+                        drained.loss.settled();
+                    }
+                } else {
+                    stop.send_replace(true);
+                }
+            }
+            queue
+        };
+        let (report, queue) = tokio::time::timeout(Duration::from_secs(80), async {
+            tokio::join!(
+                read_stdout(reader(&input), events, abandon, Some(publisher), Some(copy)),
+                interrupt
+            )
+        })
+        .await
+        .expect("bounded job");
+        assert_eq!(report.reread_jobs, 1);
+        let Some(mut queue) = queue else {
+            assert_eq!(report.public_gap, Some(1));
+            assert_eq!(report.reread_unnamed_bytes, (2 * CAP) as u64);
+            assert_eq!(loss.summary().unrecorded, 1);
+            assert_eq!(loss.summary().bytes, CAP as u64);
+            assert!(loss.unsettled_facts().iter().all(|p| p.part < 5));
+            continue;
+        };
+        let mut parts = Vec::new();
+        while let Some(item) = queue.try_recv() {
+            queue.loss.settled();
+            if item.part.block_key == "tool/X" && item.part.part > 0 {
+                parts.push(item.part);
+            }
+        }
+        assert!(!report.eof);
+        assert_eq!(report.public_gap, None);
+        let planning = how == "planning";
+        let sent = if planning { 0 } else { 3 };
+        assert_eq!(parts.len(), sent + 1 + usize::from(planning));
+        assert_eq!(
+            parts[sent].activity.as_deref(),
+            Some("native_tool_output_unfinished")
+        );
+        assert_eq!(parts[sent].part, if planning { 1 } else { 5 });
+        assert_eq!(parts[sent].withheld_bytes, Some(((5 - sent) * CAP) as u64));
+        assert!(parts.iter().all(|p| !p.complete));
+        if planning {
+            assert_eq!(parts[1].kind, PublicKind::ToolEnd);
+            assert!(parts[1].text.is_empty());
+        } else {
+            assert_eq!(
+                (loss.summary().unrecorded, loss.summary().bytes),
+                (1, CAP as u64)
+            );
+        }
+    }
+}
+
+// C10b. Supervised events and the real driver, without a child process.
+// The grant is valid but the guard rejects a different key. Block the
+// first of frame N's own parts to make the abandon point deterministic.
+pub(crate) async fn drive_abandoned(
+    publisher: Publisher,
+    stdin: pipe::Sender,
+    drive: impl AsyncFnOnce(Process),
+) {
+    let bad = done(&"x".repeat(LARGE)).replace(r#""command":"#, r#""future":0,"command":"#);
+    let input = [
+        r#"{"id":0,"result":{}}"#,
+        r#"{"id":1,"result":{"thread":{"id":"T"}}}"#,
+        r#"{"id":2,"result":{"turn":{"id":"U"}}}"#,
+        START,
+        &bad,
+    ]
+    .join("\n")
+        + "\n";
+    // One diagnostic for the response class, and the command start.
+    let filler = public_stream::gap(Mode::CodexAppServer, 0, "fixture");
+    public_stream::try_publish(&publisher, vec![filler; 62]);
+    let pressure = publisher.backpressure();
+    let (events, rx) = mpsc::channel::<Judged>(4);
+    let (stop, abandon) = watch::channel(false);
+    let (slot, _) = watch::channel(None);
+    let (leader, _) = mpsc::unbounded_channel();
+    let process = Process {
+        pid: 0,
+        stdin: Some(stdin),
+        events: Events::Supervised(rx),
+        control: Control {
+            slot: Arc::new(slot),
+            leader,
+        },
+    };
+    let read = async {
+        let copy = Arc::new(MemoryRawCopy::new(&input));
+        let report = read_stdout(
+            reader(&input),
+            events.clone(),
+            abandon,
+            Some(publisher),
+            Some(copy),
+        )
+        .await;
+        let mut exit = crate::adapter::replayed_exit();
+        assert_eq!(report.reread_granted, 1);
+        assert!(!report.eof);
+        exit.stdout = report;
+        send_exit(events, exit).await;
+    };
+    let interrupt = async {
+        blocked(pressure).await;
+        stop.send_replace(true);
+    };
+    tokio::time::timeout(Duration::from_secs(75), async {
+        tokio::join!(drive(process), read, interrupt)
+    })
+    .await
+    .expect("bounded driver");
+}

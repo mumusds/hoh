@@ -2846,12 +2846,12 @@ fn test_011_05_keyword_test_is_equivalent_and_allocation_free() {
                     }
                 })
                 .collect();
-            texts.push(format!("中文🦀{word}é\n-{word}-"));
+            texts.push(format!("中文\u{1F980}{word}é\n-{word}-"));
         }
         for ascii in 0..=127u8 {
             texts.push(format!("{}{}", ascii as char, &key[1..]));
         }
-        texts.push(format!("é{}旅{}", &key[..2], &key[2..]));
+        texts.push(format!("é{}\u{65C5}{}", &key[..2], &key[2..]));
     }
     for line in texts.iter().flat_map(|text| text.split_inclusive('\n')) {
         let lower = line.to_ascii_lowercase();
@@ -2862,5 +2862,44 @@ fn test_011_05_keyword_test_is_equivalent_and_allocation_free() {
             "line length {}",
             line.len()
         );
+    }
+}
+
+// C22 New-interface, partner C14. For v2, use the same fixture grant as
+// the reader; all other families use their transport's first family.
+#[test]
+fn test_027_01_compat_and_runtime_share_one_normaliser_constructor() {
+    use crate::compat::{admission::testing, public};
+    for family in &public::table().unwrap().families {
+        let mode = public::mode_of(family.transport);
+        let publisher = if family.id == "codex-app-server-v2" {
+            crate::process::toolstream_c2a::v2().0
+        } else {
+            channel(mode, &testing::admitted(family.transport)).0
+        };
+        assert_eq!(
+            publisher.authorization().granted().unwrap().family_id,
+            family.id
+        );
+        let keys = public::reviewed_keys(&family.id).unwrap();
+        let runtime = Normalizer::admitted(publisher.authorization());
+        let offline = Normalizer::for_family(mode, keys.clone(), family, false);
+        assert_eq!(
+            family.reduced_output_reread,
+            family.id == "codex-app-server-v2"
+        );
+        for n in [&runtime, &offline] {
+            assert_eq!(n.hold, family.final_answer_hold.is_some());
+            assert_eq!(n.rereads(), family.reduced_output_reread);
+            assert!(Arc::ptr_eq(n.keys.as_ref().unwrap(), &keys));
+        }
+        if mode == Mode::CodexAppServer {
+            let mut changed = family.clone();
+            changed.reduced_output_reread = !family.reduced_output_reread;
+            assert_eq!(
+                Normalizer::for_family(mode, keys, &changed, true).rereads(),
+                changed.reduced_output_reread
+            );
+        }
     }
 }

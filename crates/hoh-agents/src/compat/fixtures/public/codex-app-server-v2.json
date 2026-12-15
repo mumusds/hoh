@@ -640,7 +640,7 @@
      "count": 1,
      "block_key": "diagnostic/unreviewed_native_shape/item/completed/commandExecution",
      "native_item_id": "diagnostic/unreviewed_native_shape/item/completed/commandExecution/first",
-     "text": "公开流 unreviewed_native_shape：族 codex-app-server-v2 rev 1；原因：\nitem/completed/params/item/\"id\": required member missing"
+     "text": "公开流 unreviewed_native_shape：族 codex-app-server-v2 rev 2；原因：\nitem/completed/params/item/\"id\": required member missing"
     },
     {
      "native_stream": "codex-app-server",
@@ -1503,7 +1503,7 @@
      "kind": "diagnostic",
      "activity": "final_answer_display_unrecognised",
      "complete": true,
-     "text": "公开流 final_answer_display_unrecognised：族 codex-app-server-v2 rev 1；消息 r1；原因：moderation/display/mode: an unreviewed mode；按 block 处理，原文不公开（CR-054）"
+     "text": "公开流 final_answer_display_unrecognised：族 codex-app-server-v2 rev 2；消息 r1；原因：moderation/display/mode: an unreviewed mode；按 block 处理，原文不公开（CR-054）"
     },
     {
      "native_stream": "codex-app-server",
@@ -1532,7 +1532,7 @@
      "kind": "diagnostic",
      "activity": "final_answer_display_unrecognised",
      "complete": true,
-     "text": "公开流 final_answer_display_unrecognised：族 codex-app-server-v2 rev 1；消息 r2；原因：moderation: moderated without a display instruction；按 block 处理，原文不公开（CR-054）"
+     "text": "公开流 final_answer_display_unrecognised：族 codex-app-server-v2 rev 2；消息 r2；原因：moderation: moderated without a display instruction；按 block 处理，原文不公开（CR-054）"
     }
    ]
   },
@@ -1965,5 +1965,619 @@
     "emittedAtMs": 1
    }
   ]
+ },
+ "stdout_cases": {
+  "tool_output_reread": {
+   "about": "Granted. Three 250 KiB lines, a whole redacted line, a withheld 300 KiB line with LF, and an unterminated tail.",
+   "stdout": [
+    "{\"id\":1,\"result\":{\"thread\":{\"id\":\"T\"}}}",
+    "{\"id\":2,\"result\":{\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"{{line}}\\nsynthetic secret line\\n{{line}}\\n{{long}}\\n{{line}}\\nend\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\"}}}"
+   ],
+   "fill": {
+    "line": [
+     "a",
+     255999
+    ],
+    "long": [
+     "b",
+     307200
+    ]
+   },
+   "tamper": null,
+   "grants": {
+    "4": 3
+   },
+   "expected": [
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/first",
+      "received_offset": 0,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first",
+      "received_offset": 2,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/started",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/started/X",
+      "received_offset": 3,
+      "block_key": "tool/X",
+      "kind": "tool_start",
+      "name": "command",
+      "stream": "input",
+      "text": "ls"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "tool_end",
+      "part": 1,
+      "first_offset": 0,
+      "stream": "output",
+      "name": "command",
+      "redacted": true
+     },
+     "text_bytes": 256011,
+     "text_sha256": [158, 107, 171, 79, 31, 242, 185, 149, 254, 23, 116, 197, 205, 2, 216, 117, 205, 246, 211, 53, 131, 185, 252, 7, 246, 27, 237, 176, 40, 132, 24, 178]
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "tool_end",
+      "part": 2,
+      "first_offset": 256011,
+      "stream": "output",
+      "name": "command"
+     },
+     "text_bytes": 256000,
+     "text_sha256": [47, 200, 169, 22, 251, 226, 175, 149, 249, 235, 19, 127, 52, 80, 220, 163, 92, 147, 62, 174, 1, 33, 236, 115, 188, 147, 250, 77, 103, 187, 87, 90]
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "gap",
+      "part": 3,
+      "first_offset": 512011,
+      "stream": "output",
+      "name": "command",
+      "activity": "native_tool_output_line_withheld"
+     },
+     "withheld_bytes": 307201
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "tool_end",
+      "part": 4,
+      "first_offset": 512011,
+      "stream": "output",
+      "name": "command"
+     },
+     "text_bytes": 256003,
+     "text_sha256": [239, 83, 39, 184, 228, 147, 94, 21, 233, 140, 94, 74, 254, 244, 113, 191, 104, 29, 132, 137, 48, 47, 151, 238, 92, 218, 17, 25, 86, 32, 18, 224]
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first",
+      "received_offset": 5,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/completed",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/summary/2",
+      "received_offset": 1,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 2,
+      "complete": true
+     }
+    }
+   ]
+  },
+  "tool_output_reread_second_member": {
+   "about": "Two truncated members. The guard sees both markers.",
+   "stdout": [
+    "{\"id\":1,\"result\":{\"thread\":{\"id\":\"T\"}}}",
+    "{\"id\":2,\"result\":{\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"{{command}}\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"{{large}}\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\"}}}"
+   ],
+   "fill": {
+    "command": [
+     "c",
+     5120
+    ],
+    "large": [
+     "z",
+     1048576
+    ]
+   },
+   "tamper": null,
+   "grants": {},
+   "expected": [
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/first",
+      "received_offset": 0,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first",
+      "received_offset": 2,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/started",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/started/X",
+      "received_offset": 3,
+      "block_key": "tool/X",
+      "kind": "tool_start",
+      "name": "command",
+      "stream": "input",
+      "text": "ls"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/unreviewed_native_shape/item/completed/commandExecution/first",
+      "received_offset": 4,
+      "block_key": "diagnostic/unreviewed_native_shape/item/completed/commandExecution",
+      "kind": "diagnostic",
+      "activity": "unreviewed_native_shape",
+      "frame_kind": "item/completed/commandExecution",
+      "count": 1,
+      "text": "公开流 unreviewed_native_shape：族 codex-app-server-v2 rev 2；原因：\nitem/completed/params/item/\"aggregatedOutput\": object, reviewed string|null\nitem/completed/params/item/\"command\": object, reviewed string"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/unreviewed_native_shape/tool/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "gap",
+      "activity": "unreviewed_native_shape"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/native_frame_reduced",
+      "received_offset": 4,
+      "block_key": "gap/4",
+      "kind": "gap",
+      "activity": "native_frame_reduced"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first",
+      "received_offset": 5,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/completed",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/summary/2",
+      "received_offset": 1,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 2,
+      "complete": true
+     }
+    }
+   ]
+  },
+  "tool_output_reread_duplicate_key": {
+   "about": "A short first occurrence and a truncated duplicate output. No proposal.",
+   "stdout": [
+    "{\"id\":1,\"result\":{\"thread\":{\"id\":\"T\"}}}",
+    "{\"id\":2,\"result\":{\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"short\",\"aggregatedOutput\":\"{{large}}\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\"}}}"
+   ],
+   "fill": {
+    "large": [
+     "z",
+     1048576
+    ]
+   },
+   "tamper": null,
+   "grants": {},
+   "expected": [
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/first",
+      "received_offset": 0,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first",
+      "received_offset": 2,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/started",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/started/X",
+      "received_offset": 3,
+      "block_key": "tool/X",
+      "kind": "tool_start",
+      "name": "command",
+      "stream": "input",
+      "text": "ls"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/unreviewed_native_shape/item/completed/commandExecution/first",
+      "received_offset": 4,
+      "block_key": "diagnostic/unreviewed_native_shape/item/completed/commandExecution",
+      "kind": "diagnostic",
+      "activity": "unreviewed_native_shape",
+      "frame_kind": "item/completed/commandExecution",
+      "count": 1,
+      "text": "公开流 unreviewed_native_shape：族 codex-app-server-v2 rev 2；原因：\nitem/completed/params/item/\"aggregatedOutput\": object, reviewed string|null"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/unreviewed_native_shape/tool/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "gap",
+      "activity": "unreviewed_native_shape"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/native_frame_reduced",
+      "received_offset": 4,
+      "block_key": "gap/4",
+      "kind": "gap",
+      "activity": "native_frame_reduced"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first",
+      "received_offset": 5,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/completed",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/summary/2",
+      "received_offset": 1,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 2,
+      "complete": true
+     }
+    }
+   ]
+  },
+  "tool_output_reread_refused": {
+   "about": "The driver refuses a candidate. The guard sees the marker.",
+   "stdout": [
+    "{\"id\":1,\"result\":{\"thread\":{\"id\":\"T\"}}}",
+    "{\"id\":2,\"result\":{\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"{{large}}\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\"}}}"
+   ],
+   "fill": {
+    "large": [
+     "z",
+     1048576
+    ]
+   },
+   "tamper": null,
+   "grants": {
+    "4": null
+   },
+   "expected": [
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/first",
+      "received_offset": 0,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first",
+      "received_offset": 2,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/started",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/started/X",
+      "received_offset": 3,
+      "block_key": "tool/X",
+      "kind": "tool_start",
+      "name": "command",
+      "stream": "input",
+      "text": "ls"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/unreviewed_native_shape/item/completed/commandExecution/first",
+      "received_offset": 4,
+      "block_key": "diagnostic/unreviewed_native_shape/item/completed/commandExecution",
+      "kind": "diagnostic",
+      "activity": "unreviewed_native_shape",
+      "frame_kind": "item/completed/commandExecution",
+      "count": 1,
+      "text": "公开流 unreviewed_native_shape：族 codex-app-server-v2 rev 2；原因：\nitem/completed/params/item/\"aggregatedOutput\": object, reviewed string|null"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/unreviewed_native_shape/tool/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "gap",
+      "activity": "unreviewed_native_shape"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "gap/4/native_frame_reduced",
+      "received_offset": 4,
+      "block_key": "gap/4",
+      "kind": "gap",
+      "activity": "native_frame_reduced"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first",
+      "received_offset": 5,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/completed",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/summary/2",
+      "received_offset": 1,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 2,
+      "complete": true
+     }
+    }
+   ]
+  },
+  "tool_output_reread_changed_copy": {
+   "about": "Granted, then the first raw member byte is changed in the copy.",
+   "stdout": [
+    "{\"id\":1,\"result\":{\"thread\":{\"id\":\"T\"}}}",
+    "{\"id\":2,\"result\":{\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\"}}}",
+    "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"X\",\"command\":\"ls\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"{{large}}\"},\"threadId\":\"T\",\"turnId\":\"U\"}}",
+    "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\"}}}"
+   ],
+   "fill": {
+    "large": [
+     "z",
+     1048576
+    ]
+   },
+   "tamper": 421,
+   "grants": {
+    "4": 3
+   },
+   "expected": [
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/first",
+      "received_offset": 0,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first",
+      "received_offset": 2,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/started",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/started/X",
+      "received_offset": 3,
+      "block_key": "tool/X",
+      "kind": "tool_start",
+      "name": "command",
+      "stream": "input",
+      "text": "ls"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "gap",
+      "part": 1,
+      "first_offset": 0,
+      "stream": "output",
+      "name": "command",
+      "activity": "native_tool_output_mismatch"
+     },
+     "withheld_bytes": 1048576
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "item/completed/X",
+      "received_offset": 4,
+      "block_key": "tool/X",
+      "kind": "tool_end",
+      "part": 2,
+      "first_offset": 0,
+      "stream": "output",
+      "name": "command"
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first",
+      "received_offset": 5,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "turn/completed",
+      "count": 1
+     }
+    },
+    {
+     "fields": {
+      "native_stream": "codex-app-server",
+      "native_item_id": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response/summary/2",
+      "received_offset": 1,
+      "block_key": "diagnostic/private_or_unmapped_native_frame/jsonrpc_response",
+      "kind": "diagnostic",
+      "activity": "private_or_unmapped_native_frame",
+      "frame_kind": "jsonrpc_response",
+      "count": 2,
+      "complete": true
+     }
+    }
+   ]
+  }
  }
 }

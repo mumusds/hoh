@@ -396,7 +396,8 @@
    "id": "codex-app-server-v2",
    "agent": "codex",
    "transport": "app-server",
-   "mapping_revision": 1,
+   "mapping_revision": 2,
+   "reduced_output_reread": true,
    "active": true,
    "normalizer_version": "0.174.0",
    "reference_versions": [
@@ -478,7 +479,7 @@
    "fixtures": [],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v2.json",
-    "sha256": "8d055d0eaedde4f294d547279a8f46b9091e316e4909d81ac4288e4335f84b80"
+    "sha256": "6af260c57ee46dd9ec0c80a9d829fb8deb43d956c1fc4be6c353314fbb873554"
    },
    "public_derived_from": [
     {
@@ -492,11 +493,11 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/reviewed-keys.json",
-    "sha256": "f04288aefb134713317881b4509d014c9ff462b4e1b7ef17023153b7de21a1be"
+    "sha256": "bfa8f3683fa4aeeaef96e34d58eea7afb9a2c194e3e96b926118ca939cf03516"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v2/schema-snapshot.json",
-    "sha256": "fa862aa1fe53e03c3c36eb587c1dc4f338e90a4aa84908a1e52a0ae0069d10ec"
+    "sha256": "898fd0cad939fd1161bb961df222cac70dc0528b091a76269c3890504844ae81"
    },
    "final_answer_hold": {
     "thread_item_type": "agentMessage",
@@ -560,7 +561,12 @@
     "hold_block",
     "hold_restricted",
     "hold_unfinished",
-    "hold_streamed_restricted"
+    "hold_streamed_restricted",
+    "tool_output_reread",
+    "tool_output_reread_second_member",
+    "tool_output_reread_duplicate_key",
+    "tool_output_reread_refused",
+    "tool_output_reread_changed_copy"
    ]
   },
   {
