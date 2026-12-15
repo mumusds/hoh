@@ -33,8 +33,9 @@ use std::time::Duration;
 
 mod m4measure_sweep;
 use m4measure_sweep::{
-    Capture, Equivalent, Half, SEEDS, changed, edits, leaves, line_kinds, named, path_name,
-    path_of, published, rows, schema, set, shapes, sweep, write_out_bound,
+    Capture, Equivalent, Half, SEEDS, changed, classes, edits, leaves, line_kinds, named,
+    path_name, path_of, published, rows, schema, set, shapes, sweep, undeclared, v_fields,
+    write_out_bound,
 };
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -2302,7 +2303,10 @@ fn t10s2b_r6b_fix1_a_registration_never_overrides_the_drivers_line() -> R {
 fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<String>> {
     for (seed, base) in SEEDS.into_iter().zip(base) {
         let (code, rep) = replay_with(dir, Some(seed))?;
-        let got = changed(base, &rep);
+        // The edited file's own digest is another (C12.2: the report names the bytes it was made from).
+        let digest = |f: &String| f.starts_with("sources.") && f.ends_with(".sha256");
+        let mut got = changed(base, &rep);
+        got.retain(|f| !digest(f));
         let want: std::collections::BTreeSet<String> =
             may.iter().map(|(f, _)| (*f).to_owned()).collect();
         if code != 0 || got != want {
@@ -2314,20 +2318,30 @@ fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<
     Ok(None)
 }
 
-/// C7.2, C9.4: the fields of the sealed records whose edit the replay does not refuse, each with the published fields
-/// that change with it and why. No field of the end record is refused by the consumer alone (R-1600).
+/// C7.2, C9.4, C12.4: the fields of the sealed records whose edit the replay does not refuse, each with why; nothing it
+/// publishes changes with them. No field of the end record is refused by the consumer alone (R-1600).
 const EQUIVALENT: &[Equivalent] = &[
     // The record's own stamp is no argument or result of the section: no line or wait reads it; its order is kept.
-    ("start", "ns", &[]),
-    // The first screen's limit: the capture's first screen was seen before either value, and no line holds it.
-    ("start", "first_screen_ns", &[]),
+    ("start", "ns", "its own stamp: no line or wait reads it"),
+    (
+        "start",
+        "first_screen_ns",
+        "the first screen's limit: the capture's first screen was seen before either value, and no line holds it",
+    ),
+    (
+        "*",
+        "ns",
+        "the call's own stamp between its neighbours': a line or a wait it decides is the replay's",
+    ),
+    (
+        "*",
+        "pre",
+        "the clock before the call, between its thread's record before and its own stamp: in no line",
+    ),
     (
         "end",
         "write_out_ns",
-        &[(
-            "driver.capture.write_out_ns",
-            "the write-out's own duration, in no line: replay.json copies the end record",
-        )],
+        "the write-out's own duration, in no line: bounded by the sealed stamps beside it, and not published",
     ),
 ];
 
@@ -2881,5 +2895,490 @@ fn t10s2b_r6b_fix1_an_invalid_replay_publishes_nothing() -> R {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+// ---- fix 3 (round 3, Amendment 7 C11-C13) --------------------------------------------------------------------------
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> R<Vec<String>> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
+    out.sort();
+    Ok(out)
+}
+
+/// `m4_measure replay --dir D` as a user runs it, whatever replay.json is there: (its exit code, the replay.json left).
+fn replay_over(dir: &Path) -> R<(i32, Option<Value>)> {
+    let out = Command::new(example()?)
+        .args(["replay", "--dir", &dir.to_string_lossy()])
+        .stdin(Stdio::null())
+        .output()?;
+    let rep = std::fs::read(dir.join("replay.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    Ok((out.status.code().unwrap_or(-1), rep))
+}
+
+/// What the consumer takes: (the proxy's lines, its problems, the driver's lines, its problems, the problems of the
+/// whole run's model).
+type Consumed = (usize, Vec<String>, usize, Vec<String>, Vec<String>);
+
+/// What the consumer (`tui_path`) takes from `dir`.
+fn consumer(dir: &Path) -> R<Consumed> {
+    Ok(serde_json::from_value(python(
+        "p, d2 = tui_path.read_proxy(d), tui_path.read_driver(d)\n\
+         print(json.dumps([len(p[0]), p[1], len(d2[0]), d2[1], list(tui_path.read_run(d).invalid)]))",
+        dir,
+    )?)?)
+}
+
+/// R-1700 (C11): the round-3 report's edits: an undeclared field of a sealed record that holds the journal (its lines as
+/// objects, one as text), in the driver's end record, in its token account, in another record: the replay is INVALID and
+/// its replay.json holds the DIAGNOSTICS schema only, under every seed: no journal line, no string of a sealed record.
+#[test]
+fn t10s2b_r6b_fix3_r1700_an_undeclared_field_never_reaches_the_output() -> R {
+    let s = complete()?;
+    let cap = capture("complete", &s)?;
+    let table = schema(&example()?)?;
+    let recs = records(&cap.dir)?;
+    let journal = parsed(&raw_lines(&cap.dir.join("driver.jsonl"))?)?;
+    let text = std::fs::read_to_string(cap.dir.join("driver.jsonl"))?;
+    let last = recs.len() - 1;
+    let rows: [(&str, usize, &[&str], Value); 4] = [
+        ("end.journal", last, &["journal"], json!(journal)),
+        ("end.anything", last, &["anything"], json!(text)),
+        (
+            "end.token.journal",
+            last,
+            &["token", "journal"],
+            json!(journal),
+        ),
+        ("record 1's journal", 1, &["journal"], json!(journal)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, at, path, to) in rows {
+        let mut edited = recs.clone();
+        let mut v = &mut edited[at];
+        for k in path {
+            v = &mut v[*k];
+        }
+        *v = to;
+        write_records(&cap.dir, &edited)?;
+        for seed in SEEDS {
+            let (code, rep) = replay_with(&cap.dir, Some(seed))?;
+            let held = undeclared(&rep, &table);
+            if code == 0 || rep["driver"]["verdict"]["valid"] != json!(false) || !held.is_empty() {
+                let kept = rep["driver"]["capture"]["journal"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                wrong.push(format!(
+                    "{name}, seed {seed}: exit {code}, {kept} line(s) in capture.journal, {held:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The driver's options on its real command that are usage errors (C13.1): a bare single-value option, a repeated one,
+/// both, a duration or a count that is no integer from 0, an option it does not have.
+const USAGE: [&[&str]; 14] = [
+    &["--bound-ms", "-1"],
+    &["--bound-ms", "1.5"],
+    &["--bound-ms", "9223372036854775807"],
+    &["--bound-ms"],
+    &["--settle-ms", "120"],
+    &["--first-screen-s", "-1"],
+    &["--first-screen-s", "x"],
+    &["--inputs", "-1"],
+    &["--capture-cap"],
+    &["--capture-cap", "50000000", "--capture-cap"],
+    &["--capture-cap", "50000000", "--capture-cap", "50000000"],
+    &["--capture-cap", "--bound-ms", "200"],
+    &["--capture-cap", "-1"],
+    &["--no-such-option", "1"],
+];
+
+/// R-1701, R-1703 (C11.3, C13.1): the driver's real command with each of [`USAGE`]'s options (the first is R-1701's; `--settle-ms 120`
+/// is the second one of the command): a usage error: exit 2, its directory left empty: no journal, no run.
+#[test]
+fn t10s2b_r6b_fix3_r1701_r1703_a_usage_error_measures_nothing() -> R {
+    let plan = json!([{"size": "80x24", "steps": [typed("a")]}]);
+    let mut wrong = Vec::new();
+    for extra in USAGE {
+        let s = Setup::new(TOKEN)?;
+        let code = s.run("echo", Some(&plan), extra)?;
+        let left = names(&s.d())?;
+        if code != 2 || !left.is_empty() {
+            let journal = std::fs::read_to_string(s.d().join("driver.jsonl")).unwrap_or_default();
+            let begin: Value = journal
+                .lines()
+                .next()
+                .and_then(|l| serde_json::from_str(l).ok())
+                .unwrap_or(Value::Null);
+            wrong.push(format!(
+                "{extra:?}: exit {code}, {} file(s), {} line(s) in driver.jsonl, the begin line's cap {} and \
+                 cap_option {}",
+                left.len(),
+                journal.lines().count(),
+                begin["capture_cap"],
+                begin["cap_option"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A file of the sealed sources changed after the replay: (its name, how).
+type Change = (&'static str, fn(&Path) -> R);
+
+/// The bytes of `path` with its last JSON line's `field` one more.
+fn one_more(path: &Path, field: &str) -> R {
+    let text = std::fs::read_to_string(path)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let last = lines.last_mut().ok_or("an empty file")?;
+    let mut v: Value = serde_json::from_str(last)?;
+    v[field] = json!(int(&v[field]) + 1);
+    *last = v.to_string();
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// The last byte of `path` changed.
+fn last_byte(path: &Path) -> R {
+    let mut bytes = std::fs::read(path)?;
+    let last = bytes.last_mut().ok_or("an empty file")?;
+    *last ^= 1;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// R-1650, R-1702 (C12.2): a valid replay.json names each sealed file it was made from with its digest, and every consumer
+/// refuses the directory once one of them is another, is gone, or is there without being named. Each sealed file of both
+/// halves changed, then removed, after a valid replay of the whole run; and the driver's files put beside the proxy's
+/// capture after a replay of that alone.
+#[test]
+fn t10s2b_r6b_fix3_r1650_a_report_binds_to_the_sealed_files_of_the_directory() -> R {
+    let s = complete()?;
+    let changes: [Change; 8] = [
+        ("driver-calls.jsonl", |p| one_more(p, "write_out_ns")),
+        ("driver-pty.bin", last_byte),
+        ("driver-plan.json", last_byte),
+        ("driver.jsonl", |p| one_more(p, "mono_ns")),
+        ("proxy-calls.jsonl", |p| one_more(p, "write_out_ns")),
+        ("proxy-c2h.bin", |p| {
+            Ok(std::fs::write(p, b"GET / HTTP/1.1\r\n")?)
+        }),
+        ("proxy-h2c.bin", |p| {
+            Ok(std::fs::write(p, b"HTTP/1.1 200 OK\r\n")?)
+        }),
+        ("proxy.jsonl", |p| one_more(p, "mono_ns")),
+    ];
+    let mut wrong = Vec::new();
+    let mut judge = |name: String, dir: &Path, both: bool| -> R {
+        let (proxy, of_proxy, driver, of_driver, run) = consumer(dir)?;
+        let bound = |problems: &[String]| problems.iter().any(|p| p.contains("sources"));
+        let refused = proxy == 0 && bound(&of_proxy) && (!both || driver == 0 && bound(&of_driver));
+        if !refused || !bound(&run) {
+            wrong.push(format!(
+                "{name}: the consumer takes {proxy} proxy line(s) ({of_proxy:?}) and {driver} driver line(s) \
+                 ({of_driver:?}); the run's model: {run:?}"
+            ));
+        }
+        Ok(())
+    };
+    let dir = s.path("bound");
+    copy_dir(&s.d(), &dir)?;
+    let (code, _) = replay(&dir)?;
+    let (proxy, of_proxy, driver, of_driver, _) = consumer(&dir)?;
+    assert_eq!(
+        (code, of_proxy, of_driver),
+        (0, vec![], vec![]),
+        "the control"
+    );
+    assert!(proxy > 0 && driver > 0, "the control: {proxy} {driver}");
+    let report = std::fs::read(dir.join("replay.json"))?;
+    for (name, change) in changes {
+        copy_dir(&s.d(), &dir)?;
+        change(&dir.join(name))?;
+        judge(format!("{name} changed"), &dir, true)?;
+        std::fs::remove_file(dir.join(name))?;
+        judge(format!("{name} removed"), &dir, true)?;
+        assert_eq!(
+            std::fs::read(dir.join("replay.json"))?,
+            report,
+            "the same report"
+        );
+    }
+    // A report of the proxy's capture alone, the driver's files there since.
+    let dir = s.path("unlisted");
+    std::fs::create_dir_all(&dir)?;
+    for f in PROXY_FILES {
+        std::fs::copy(s.d().join(f), dir.join(f))?;
+    }
+    assert_eq!(replay(&dir)?.0, 0, "the proxy's capture alone");
+    for f in FILES {
+        std::fs::copy(s.d().join(f), dir.join(f))?;
+    }
+    judge("the driver's files not listed".to_owned(), &dir, false)?;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The refusal artifacts (C12.3): a directory that holds one is refused by every consumer.
+const REFUSALS: [&str; 3] = [
+    "token-verdict.json",
+    "driver-invalid.json",
+    "proxy-invalid.json",
+];
+
+/// R-1750 (C12.3), the reverse direction: the driver refuses (ready.json, tui.json or a hold file would hold the token) or
+/// cannot seal its call records (driver-invalid.json) while its proxy ended well; or it is killed and its proxy writes
+/// out alone. The directory then holds no replay.json, and the consumer refuses it. And a run whose replay is valid, one
+/// refusal marker put beside it: refused by the consumers and by the replay.
+#[test]
+fn t10s2b_r6b_fix3_r1750_a_run_that_is_not_whole_leaves_no_report() -> R {
+    let held = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
+    let short = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, s: &Setup, marker: Option<&str>| -> R {
+        let d = s.d();
+        if d.join("replay.json").exists() {
+            wrong.push(format!("{name}: the run left a replay.json"));
+        }
+        let (proxy, problems, driver, _, run) = consumer(&d)?;
+        if proxy + driver > 0 || problems.is_empty() || run.is_empty() {
+            wrong.push(format!(
+                "{name}: read_proxy takes {proxy} line(s), its problems {problems:?}"
+            ));
+        }
+        if let Some(marker) = marker {
+            if !d.join(marker).exists() {
+                wrong.push(format!("{name}: no {marker}"));
+            }
+            if !problems.iter().any(|p| p.contains(marker)) {
+                wrong.push(format!(
+                    "{name}: read_proxy does not name {marker}: {problems:?}"
+                ));
+            }
+        }
+        Ok(())
+    };
+    for (file, token) in [
+        ("ready.json", "  \"size\": \"80x24\""),
+        ("tui.json", "m4t10s2b-test.scope"),
+        ("hold-80x24-1.json", "  \"hold_ms\": 5000"),
+    ] {
+        let s = Setup::new(token)?;
+        let code = s.run("echo", Some(&held), &[])?;
+        assert_ne!(code, 0, "{file}");
+        check(file, &s, Some("token-verdict.json"))?;
+    }
+    let s = Setup::new(TOKEN)?;
+    std::fs::create_dir(s.d().join("driver-calls.jsonl"))?;
+    let code = s.run("echo", Some(&short), &[])?;
+    assert_ne!(code, 0, "driver-calls.jsonl is a directory");
+    check("driver-invalid.json", &s, Some("driver-invalid.json"))?;
+    // SIGKILL: the driver cannot remove anything; its proxy ends with it and writes out.
+    let s = Setup::new(TOKEN)?;
+    let mut driver = s.start("echo", Some(&short), &[])?;
+    assert!(driver.wait_file("ready.json")?, "{}", s.stderr());
+    driver.signal(rustix::process::Signal::KILL)?;
+    assert_eq!(driver.exit()?, 137);
+    let end = mono_ns() + 20_000 * MS;
+    let whole = |s: &Setup| {
+        std::fs::read_to_string(s.d().join("proxy.jsonl")).is_ok_and(|t| t.contains("\"exit\""))
+    };
+    while !whole(&s) {
+        assert!(mono_ns() < end, "the proxy wrote no exit line within 20 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    check("the driver killed", &s, None)?;
+    // A valid replay beside each marker.
+    let s = complete()?;
+    for marker in REFUSALS {
+        let dir = s.path(&format!("beside {marker}"));
+        copy_dir(&s.d(), &dir)?;
+        assert_eq!(replay(&dir)?.0, 0, "the control");
+        std::fs::write(dir.join(marker), "{}")?;
+        let (proxy, of_proxy, driver, of_driver, run) = consumer(&dir)?;
+        let named = |p: &[String]| p.iter().any(|p| p.contains(marker));
+        if proxy + driver > 0 || ![&of_proxy, &of_driver, &run].iter().all(|p| named(p)) {
+            wrong.push(format!(
+                "{marker} beside a valid report: {proxy} proxy line(s) {of_proxy:?}, {driver} driver line(s) \
+                 {of_driver:?}, the run {run:?}"
+            ));
+        }
+        let (code, rep) = replay(&dir)?;
+        let halves = [&rep["verdict"]["valid"], &rep["driver"]["verdict"]["valid"]];
+        if code != 1 || halves != [&json!(false), &json!(false)] {
+            wrong.push(format!(
+                "{marker}: the replay over it exits {code}, {halves:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The call records' text with the record at `at` beginning with `first` (a key it holds again later), in `dir`.
+fn repeat_key(dir: &Path, calls: &str, at: usize, first: &str) -> R {
+    let path = dir.join(calls);
+    let text = std::fs::read_to_string(&path)?;
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == at {
+                format!("{{{first},{}", &l[1..])
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// R-1702 (C12.1), R-1705 (C13.3), R-1709 (C13.2) for the driver: in a directory that holds a valid report first: each
+/// edit of its call records ends the replay with exit 1 (never a panic) and an INVALID report that names
+/// `sealed_record`: a write's and a read's count 2^64 - 1; a poll of one descriptor with two ready, with an event the
+/// reader did not ask; a repeated key in a call record, in the end record, in a journal line and its record alike.
+#[test]
+fn t10s2b_r6b_fix3_r1702_r1705_r1709_the_drivers_bounds_are_sealed_records() -> R {
+    let s = complete()?;
+    let cap = capture("complete", &s)?;
+    let recs = records(&cap.dir)?;
+    let seen = |k: &str, r: &Value| {
+        recs.iter()
+            .position(|x| x["k"] == k && (r.is_null() || x["r"] == *r))
+            .ok_or(format!("no {k} record"))
+    };
+    let ready = json!(1);
+    let (write, read, poll) = (
+        seen("write", &json!("n"))?,
+        seen("read", &json!("n"))?,
+        seen("poll", &ready)?,
+    );
+    let number = |at: usize, field: &'static str, to: u64| {
+        let mut edited = recs.clone();
+        edited[at][field] = json!(to);
+        move |dir: &Path| write_records(dir, &edited)
+    };
+    let events = recs[poll]["rv"].as_u64().ok_or("rv")?;
+    let last = recs.len() - 1;
+    let begin = recs
+        .iter()
+        .position(|r| r["jk"] == "begin")
+        .ok_or("begin")?;
+    type Make<'a> = Box<dyn Fn(&Path) -> R + 'a>;
+    let rows: Vec<(&str, Make<'_>)> = vec![
+        ("write.n 2^64 - 1", Box::new(number(write, "n", u64::MAX))),
+        ("read.n 2^64 - 1", Box::new(number(read, "n", u64::MAX))),
+        ("poll.r 2 of 1", Box::new(number(poll, "r", 2))),
+        (
+            "poll.rv with POLLOUT",
+            Box::new(number(poll, "rv", events | 4)),
+        ),
+        (
+            "a call record's k twice",
+            Box::new(|d| repeat_key(d, "driver-calls.jsonl", read, "\"k\":\"write\"")),
+        ),
+        (
+            "the end record's cap_option twice",
+            Box::new(move |d| repeat_key(d, "driver-calls.jsonl", last, "\"cap_option\":true")),
+        ),
+        (
+            "the begin line's pid twice",
+            Box::new(|d| {
+                let mut edited = recs.clone();
+                let text = recs[begin]["t"].as_str().ok_or("t")?;
+                let twice = format!("{{\"pid\":1,{}", &text[1..]);
+                edited[begin]["t"] = json!(twice);
+                write_records(d, &edited)?;
+                let log = d.join("driver.jsonl");
+                let mut raw = raw_lines(&log)?;
+                raw[0] = twice.into_bytes();
+                write_raw(&log, &raw)
+            }),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, make) in rows {
+        let dir = s.path("over a report");
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&s.d(), &dir)?;
+        assert_eq!(replay(&dir)?.0, 0, "the control");
+        make(&dir)?;
+        let (code, rep) = replay_over(&dir)?;
+        let rep = rep.unwrap_or(Value::Null);
+        let verdict = &rep["driver"]["verdict"];
+        let named = verdict.to_string().contains("sealed_record");
+        if code != 1 || verdict["valid"] != json!(false) || !named {
+            let (proxy, _, driver, problems, _) = consumer(&dir)?;
+            wrong.push(format!(
+                "{name}: the replay ends with exit {code}, the report there: valid {}, sealed_record {named}; the \
+                 consumer takes {proxy} proxy and {driver} driver line(s), {problems:?}",
+                verdict["valid"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1704 (C12.4): the capture's account of a valid report holds no class V field of the end record: what the replay
+/// only holds within bounds is not published.
+#[test]
+fn t10s2b_r6b_fix3_r1704_a_validated_field_is_not_published() -> R {
+    let s = complete()?;
+    let (code, rep) = replay(&s.d())?;
+    assert_eq!(code, 0, "{}", rep["driver"]["verdict"]);
+    let table = schema(&example()?)?;
+    let mut held = v_fields(&table, Half::Driver, &rep["driver"]["capture"]);
+    held.extend(v_fields(&table, Half::Proxy, &rep["capture"]));
+    assert_eq!(held, Vec::<String>::new(), "published class V fields");
+    assert_eq!(rep["driver"]["capture"]["cap_option"], json!(false));
+    Ok(())
+}
+
+/// R-1708 (C13.6): the class of a journal line is the table's for the run it is in: a line of class D is a lifecycle line
+/// (its record of the main thread carries its bytes), one of class R the section's; `stop` and `hangup` are D in a run
+/// without a release, as the table says.
+#[test]
+fn t10s2b_r6b_fix3_r1708_the_lines_classes_are_the_tables_in_every_run() -> R {
+    let table = schema(&example()?)?;
+    let mut wrong = Vec::new();
+    for (name, s) in captures()? {
+        let apart = classes(&table, Half::Driver, &records(&s.d())?);
+        wrong.extend(apart.into_iter().map(|why| format!("{name}: {why}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1751 (C13.7): the sibling a killed write of an extension-less file of the list leaves (`release.tmp`) makes the
+/// directory a driver's run as every other sibling does.
+#[test]
+fn t10s2b_r6b_fix3_r1751_the_releases_sibling_makes_a_driver_run() -> R {
+    let s = complete()?;
+    let dir = s.path("beside release.tmp");
+    std::fs::create_dir_all(&dir)?;
+    for f in PROXY_FILES {
+        std::fs::copy(s.d().join(f), dir.join(f))?;
+    }
+    std::fs::write(dir.join("release.tmp"), "{}")?;
+    let (code, rep) = replay(&dir)?;
+    let lines = rep["journal"].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        (code, &rep["driver"]["verdict"]["valid"], lines),
+        (1, &json!(false), 0),
+        "release.tmp alone beside a complete proxy capture"
+    );
     Ok(())
 }

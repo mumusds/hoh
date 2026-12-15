@@ -2252,4 +2252,239 @@ mod tests {
         assert!(!token_ok(b"0123456789abcde\x01"));
         assert!(token_ok(TOKEN));
     }
+
+    /// The store of a producer that measured nothing: the proxy's lifecycle without a connection, the driver's stopped
+    /// before its release.
+    fn lifecycle(half: crate::schema::Half) -> Store {
+        use crate::schema::Half;
+        let cap = if half == Half::Proxy {
+            CAP
+        } else {
+            crate::tui_env::CAP
+        };
+        let store = Store::new(cap, false, TOKEN);
+        let begin = json!({"pid": 1, "start_time": 1, "boot_id": "b", "time_ns": "1", "capture_cap": cap,
+                           "cap_option": false});
+        store.line(None, "begin", None, begin);
+        if half == Half::Proxy {
+            store.line(None, "stop", None, json!({}));
+            store.stop_store(&AtomicBool::new(false));
+            store.line(None, "swap_back", None, json!({"restored": true}));
+        } else {
+            store.line(
+                None,
+                "plan",
+                Some(0),
+                json!({"bound_ns": 1, "settle_ns": 1}),
+            );
+            store.line(None, "stop", None, json!({"why": "SIGTERM"}));
+            store.line(None, "hangup", Some(0), json!({"master_closed": true}));
+        }
+        store
+    }
+
+    /// The end of a producer's run over `store` in a directory of its own, with its own dry replay (proxy.rs, tui.rs
+    /// `run`): (its exit status, the directory).
+    fn ended(half: crate::schema::Half, store: &Store) -> (i32, tempfile::TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2b-e-")
+            .tempdir()
+            .unwrap();
+        let d = dir.path();
+        let proxy = half == crate::schema::Half::Proxy;
+        let journal = d.join(if proxy {
+            JOURNAL
+        } else {
+            crate::tui_env::JOURNAL
+        });
+        let (out, exit) = append_line(store, &journal, "exit", |line| {
+            let out = if proxy {
+                write_out(store, TOKEN, d, &journal, None, true, line)
+            } else {
+                let output = Output {
+                    producer: Some("driver"),
+                    files: &[(crate::tui_env::PTY, crate::tui_env::PTY_NAME)],
+                    calls: crate::tui_env::CALLS,
+                    report: None,
+                    statuses: [0, 1],
+                    complete: true,
+                    pause: None,
+                    dry: &|calls, files, live, scan| {
+                        crate::tui_replay::dry(calls, &files[0], b"[]", live, scan)
+                    },
+                };
+                write_out_as(&output, store, TOKEN, d, &journal, line)
+            };
+            let exit = out.exit.clone();
+            (out, exit)
+        });
+        let (name, report) = if proxy {
+            (PROXY_INVALID, Some(REPLAY))
+        } else {
+            (DRIVER_INVALID, None)
+        };
+        (unsealed(d, name, report, &out, &exit, TOKEN), dir)
+    }
+
+    fn files_of(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| file_name(&e.unwrap().path()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// R-1701 (C11.1, C11.2): a producer whose dry replay is INVALID writes its INVALID artifact only, `<producer>-invalid.json`:
+    /// no journal, no capture, no call record, no report; the artifact holds no string of the records (the store's own
+    /// undeclared record is the failure). Both producers, each with its own dry replay; without that record each run is
+    /// whole.
+    #[test]
+    fn t10s2b_r6b_fix3_r1701_an_invalid_dry_replay_writes_its_diagnostics_only() {
+        use crate::schema::Half;
+        let mut wrong = Vec::new();
+        for (half, invalid, whole) in [
+            (
+                Half::Proxy,
+                PROXY_INVALID,
+                &[CALLS, C2H, H2C, JOURNAL, REPLAY][..],
+            ),
+            (
+                Half::Driver,
+                DRIVER_INVALID,
+                &[
+                    crate::tui_env::CALLS,
+                    crate::tui_env::PTY,
+                    crate::tui_env::JOURNAL,
+                ],
+            ),
+        ] {
+            let (status, dir) = ended(half, &lifecycle(half));
+            let mut want: Vec<&str> = whole.to_vec();
+            want.sort_unstable();
+            assert_eq!(
+                (status, files_of(dir.path())),
+                (0, want.iter().map(|w| (*w).to_owned()).collect()),
+                "{half:?}: the control"
+            );
+            let store = lifecycle(half);
+            store.record(Some(0), "note", ",\"v\":\"t10s2b-a-sealed-string\"");
+            let (status, dir) = ended(half, &store);
+            let left = files_of(dir.path());
+            if status == 0 || left != [invalid] {
+                let journal = whole
+                    .iter()
+                    .find(|n| n.ends_with(JOURNAL) || n.ends_with(crate::tui_env::JOURNAL));
+                let lines = std::fs::read_to_string(dir.path().join(journal.unwrap()))
+                    .unwrap_or_default()
+                    .lines()
+                    .count();
+                wrong.push(format!(
+                    "{half:?}: exit {status}, the files {left:?}, {lines} line(s) in the journal"
+                ));
+                continue;
+            }
+            let text = std::fs::read_to_string(dir.path().join(invalid)).unwrap();
+            let artifact: Value = serde_json::from_str(&text).unwrap();
+            let named = text.contains("sealed_record") && text.contains("dry_replay_invalid");
+            if artifact["valid"] != json!(false)
+                || artifact["status"] != json!(status)
+                || !named
+                || text.contains("t10s2b-a-sealed-string")
+                || text.contains("mono_ns")
+            {
+                wrong.push(format!("{half:?}: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What a producer's dry replay is given: the calls with their end record, the capture files, the live journal.
+    type Given = (Vec<u8>, [Vec<u8>; 2], Vec<u8>);
+
+    fn given(half: crate::schema::Half, store: &Store) -> Given {
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2b-g-")
+            .tempdir()
+            .unwrap();
+        let seen = RefCell::new(None);
+        let names: &[(&str, &str)] = if half == crate::schema::Half::Proxy {
+            &[(C2H, "c2h"), (H2C, "h2c")]
+        } else {
+            &[(crate::tui_env::PTY, crate::tui_env::PTY_NAME)]
+        };
+        let output = Output {
+            producer: None,
+            files: names,
+            calls: CALLS,
+            report: None,
+            statuses: [0, 1],
+            complete: true,
+            pause: None,
+            dry: &|calls, files, live, scan| {
+                *seen.borrow_mut() = Some((calls.to_vec(), files.clone(), live.to_vec()));
+                replayed(half, calls, files, live, scan)
+            },
+        };
+        let line = |fields: Value| journal_line(9, 9, "exit", None, fields);
+        write_out_as(
+            &output,
+            store,
+            TOKEN,
+            dir.path(),
+            &dir.path().join("journal"),
+            &line,
+        );
+        seen.into_inner().unwrap()
+    }
+
+    /// The half's own dry replay.
+    fn replayed(
+        half: crate::schema::Half,
+        calls: &[u8],
+        files: &[Vec<u8>; 2],
+        live: &[u8],
+        scan: &Scan,
+    ) -> (Value, Vec<u8>) {
+        if half == crate::schema::Half::Proxy {
+            crate::proxy_replay::dry(calls, &files[0], &files[1], live, scan)
+        } else {
+            crate::tui_replay::dry(calls, &files[0], b"[]", live, scan)
+        }
+    }
+
+    fn is_valid(r: &(Value, Vec<u8>)) -> bool {
+        r.0["verdict"]["valid"] == json!(true)
+    }
+
+    /// R-1706 (C13.4): the digests of the capture files are re-derived wherever the bytes are there: the dry replay of both
+    /// producers refuses an end record whose digest of a stream is another, as the file replay does.
+    #[test]
+    fn t10s2b_r6b_fix3_r1706_the_dry_replay_checks_the_digests() {
+        use crate::schema::Half;
+        let mut wrong = Vec::new();
+        for (half, streams) in [(Half::Proxy, &["c2h", "h2c"][..]), (Half::Driver, &["pty"])] {
+            let (calls, files, live) = given(half, &lifecycle(half));
+            let scan = || Scan::new(vec![TOKEN.to_vec()]);
+            assert!(
+                is_valid(&replayed(half, &calls, &files, &live, &scan())),
+                "{half:?}: the control"
+            );
+            for stream in streams {
+                let text = std::str::from_utf8(&calls).unwrap();
+                let mut lines: Vec<Value> = text
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                lines.last_mut().unwrap()[*stream]["sha256"] = json!(sha256_hex(b"another"));
+                let edited: String = lines.iter().map(|l| format!("{l}\n")).collect();
+                if is_valid(&replayed(half, edited.as_bytes(), &files, &live, &scan())) {
+                    wrong.push(format!(
+                        "{half:?}: {stream}.sha256 of other bytes: the dry replay is valid"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

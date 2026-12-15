@@ -1232,6 +1232,7 @@ mod tests {
             "ready.tmp",
             "driver-plan.tmp",
             "hold-80x24-1.tmp",
+            "release.tmp",
         ] {
             assert!(protocol_file(name), "{name}");
         }

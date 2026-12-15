@@ -35,8 +35,9 @@ use std::time::Duration;
 
 mod m4measure_sweep;
 use m4measure_sweep::{
-    Capture, Equivalent, Half, KNOWN_MAX, bounds, edits, leaves, line_kinds, named, path_name,
-    path_of, published, rows, schema, set, shapes, sweep, write_out_bound,
+    Capture, Equivalent, Half, KNOWN_MAX, SEEDS, bounds, classes, edits, leaves, line_kinds, named,
+    path_name, path_of, published, rows, schema, set, shapes, sweep, undeclared, v_fields,
+    write_out_bound,
 };
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -791,27 +792,26 @@ fn t10s2b_r6_fix2_c5_every_field_of_every_journal_line_is_sealed() -> R {
     Ok(())
 }
 
-/// C7.2, C9.4: the end record's fields whose edit the replay does not refuse, each with the published fields that change
-/// with it and why. `token.header_values` is re-derived (R-1601) and no field is refused by the consumer alone (R-1600).
+/// C7.2, C9.4, C12.4: the sealed fields whose edit the replay does not refuse, each with why; nothing it publishes changes
+/// with them. `token.header_values` is re-derived (R-1601) and no field is refused by the consumer alone (R-1600).
 const EQUIVALENT: &[Equivalent] = &[
+    ("*", "ns", STAMP),
+    ("*", "pre", STAMP),
     (
         "end",
         "write_out_ns",
-        &[(
-            "capture.write_out_ns",
-            "the write-out's own duration, in no line: replay.json copies the end record",
-        )],
+        "the write-out's own duration, in no line: bounded by the sealed stamps beside it, and not published",
     ),
     (
         "end",
         "token.known",
-        &[(
-            "capture.token.known",
-            "how many distinct values were masked: the values are gone, so within its bounds nothing sealed can \
-             recount them",
-        )],
+        "how many distinct values were masked: the values are gone, so within its bounds nothing sealed can recount \
+         them; not published",
     ),
 ];
+/// The stamps of a call (C9.2-V): no argument or result of the replayed code; their order is kept.
+const STAMP: &str =
+    "the call's own stamp between its neighbours': in no line, and the relay's code reads no clock";
 
 /// The proxy's production cap (proxy_env.rs CAP), given explicitly: the option used, its number the default's.
 const DEFAULT_CAP: &str = "1073741824";
@@ -1051,5 +1051,363 @@ fn t10s2b_r6b_fix2_the_proxys_records_are_the_schemas() -> R {
         .collect();
     assert!(missed.is_empty(), "rows no run reaches: {missed:?}");
     assert_eq!(line_kinds(&table, Half::Proxy), 24);
+    Ok(())
+}
+
+// ---- fix 3 (round 3, Amendment 7 C11-C13) --------------------------------------------------------------------------
+
+/// The call records of `recs` written to `dir`.
+fn write_records(dir: &Path, recs: &[Value]) -> R {
+    let lines: Vec<Vec<u8>> = recs.iter().map(|r| r.to_string().into_bytes()).collect();
+    write_raw(&dir.join("proxy-calls.jsonl"), &lines)
+}
+
+/// `m4_measure replay --dir D` with `args` as a user runs it, whatever replay.json is there: (its exit code, the
+/// replay.json left: None when there is none or it is no JSON file).
+fn replay_over(dir: &Path, args: &[&str]) -> R<(i32, Option<Value>)> {
+    let out = Command::new(example()?)
+        .args(["replay", "--dir", &dir.to_string_lossy()])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    let rep = std::fs::read(dir.join("replay.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    Ok((out.status.code().unwrap_or(-1), rep))
+}
+
+/// The journal lines `tui_path.read_proxy` takes from `dir`.
+fn lines_read(dir: &Path) -> R<usize> {
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')\n\
+             import tui_path\nprint(len(tui_path.read_proxy(Path(sys.argv[2]))[0]))",
+        )
+        .arg(repository())
+        .arg(dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(String::from_utf8(out.stdout)?.trim().parse()?)
+}
+
+/// R-1700 (C11) for the proxy's half: an undeclared field of a sealed record that holds the journal: the INVALID
+/// replay.json holds the DIAGNOSTICS schema only, under every seed.
+#[test]
+fn t10s2b_r6b_fix3_r1700_an_undeclared_field_never_reaches_the_proxys_output() -> R {
+    let host = captured(&[], 0, scenario)?;
+    let cap = capture("ordinary", &host)?;
+    let table = schema(&example()?)?;
+    let recs = call_records(&cap)?;
+    let journal = parsed(&raw_lines(&cap.dir.join("proxy.jsonl"))?)?;
+    let text = std::fs::read_to_string(cap.dir.join("proxy.jsonl"))?;
+    let last = recs.len() - 1;
+    let rows: [(&str, usize, &[&str], Value); 4] = [
+        ("end.journal", last, &["journal"], json!(journal)),
+        ("end.anything", last, &["anything"], json!(text)),
+        (
+            "end.token.journal",
+            last,
+            &["token", "journal"],
+            json!(journal),
+        ),
+        ("record 1's journal", 1, &["journal"], json!(journal)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, at, path, to) in rows {
+        let mut edited = recs.clone();
+        let mut v = &mut edited[at];
+        for k in path {
+            v = &mut v[*k];
+        }
+        *v = to;
+        write_records(&cap.dir, &edited)?;
+        for seed in SEEDS {
+            let (code, rep) = replay_with(&cap.dir, Some(seed))?;
+            let held = undeclared(&rep, &table);
+            if code == 0 || rep["verdict"]["valid"] != json!(false) || !held.is_empty() {
+                let kept = rep["capture"]["journal"].as_array().map_or(0, Vec::len);
+                wrong.push(format!(
+                    "{name}, seed {seed}: exit {code}, {kept} line(s) in capture.journal, {held:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The call records' text with the record at `at` beginning with `first` (a key it holds again later), in `dir`.
+fn repeat_key(dir: &Path, at: usize, first: &str) -> R {
+    let path = dir.join("proxy-calls.jsonl");
+    let mut lines = raw_lines(&path)?;
+    let rest = lines[at].split_off(1);
+    lines[at] = [b"{", first.as_bytes(), b",", &rest].concat();
+    write_raw(&path, &lines)
+}
+
+/// R-1702 (C12.1), R-1705 (C13.3), R-1709 (C13.2) for the proxy: in a directory that holds a valid report first: each
+/// edit of its call records ends the replay with exit 1 (never a panic) and an INVALID report that names
+/// `sealed_record`: a write's and a read's count 2^64 - 1 (the round-3 report's); a poll with three ready of its two
+/// descriptors, with an event the relay did not ask, with more than 16 bits; a repeated key in a call record and in the
+/// end record.
+#[test]
+fn t10s2b_r6b_fix3_r1702_r1705_r1709_the_proxys_bounds_are_sealed_records() -> R {
+    let host = captured(&[], 0, scenario)?;
+    let cap = capture("ordinary", &host)?;
+    let recs = call_records(&cap)?;
+    let seen = |what: &str, is: &dyn Fn(&Value) -> bool| {
+        recs.iter().position(is).ok_or(format!("no {what}"))
+    };
+    let write = seen("write", &|r| r["k"] == "write" && r["r"] == "n")?;
+    let read = seen("read", &|r| r["k"] == "read" && r["r"] == "n")?;
+    let poll = seen("poll of both sides with an event", &|r| {
+        r["k"] == "poll" && r["ec"].is_u64() && r["eh"].is_u64() && r["rc"].as_u64() > Some(0)
+    })?;
+    let number = |at: usize, field: &'static str, to: u64| {
+        let mut edited = recs.clone();
+        edited[at][field] = json!(to);
+        move |dir: &Path| write_records(dir, &edited)
+    };
+    let events = recs[poll]["rc"].as_u64().ok_or("rc")?;
+    let free = [4u64, 2, 64]
+        .into_iter()
+        .find(|b| recs[poll]["ec"].as_u64().is_some_and(|ec| ec & b == 0))
+        .ok_or("an event not asked")?;
+    let last = recs.len() - 1;
+    type Make<'a> = Box<dyn Fn(&Path) -> R + 'a>;
+    let rows: Vec<(&str, Make<'_>)> = vec![
+        ("write.n 2^64 - 1", Box::new(number(write, "n", u64::MAX))),
+        ("read.n 2^64 - 1", Box::new(number(read, "n", u64::MAX))),
+        ("poll.r 3 of 2", Box::new(number(poll, "r", 3))),
+        (
+            "poll.rc with an event not asked",
+            Box::new(number(poll, "rc", events | free)),
+        ),
+        (
+            "poll.rc past 16 bits",
+            Box::new(number(poll, "rc", events | 1 << 16)),
+        ),
+        (
+            "a call record's k twice",
+            Box::new(|d| repeat_key(d, read, "\"k\":\"write\"")),
+        ),
+        (
+            "the end record's cap_option twice",
+            Box::new(move |d| repeat_key(d, last, "\"cap_option\":true")),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, make) in rows {
+        let dir = host.project().join("over a report");
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&host.cap(), &dir)?;
+        assert_eq!(replay(&dir)?.0, 0, "the control");
+        make(&dir)?;
+        let (code, rep) = replay_over(&dir, &[])?;
+        let rep = rep.unwrap_or(Value::Null);
+        let named = rep["verdict"].to_string().contains("sealed_record");
+        if code != 1 || rep["verdict"]["valid"] != json!(false) || !named {
+            wrong.push(format!(
+                "{name}: the replay ends with exit {code}, the report there: valid {}, sealed_record {named}; the \
+                 consumer takes {} line(s), its problems {:?}",
+                rep["verdict"]["valid"],
+                lines_read(&dir)?,
+                read_proxy(&dir)?
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// C12.1: the replay's first action after its options is to remove the report it will write, the new one is renamed into
+/// place last: a replay that cannot write its report (a directory at its temporary name) exits non-zero and leaves
+/// none, the valid one that was there included; a target it cannot remove (a directory) is a non-zero exit; a usage
+/// error touches nothing.
+#[test]
+fn t10s2b_r6b_fix3_r1702_the_replay_removes_its_report_first() -> R {
+    let host = captured(&[], 0, one_exchange)?;
+    let cap = host.cap();
+    let mut wrong = Vec::new();
+    let report = cap.join("replay.json");
+    assert_eq!(replay_over(&cap, &[])?.0, 0, "the control");
+    std::fs::create_dir(cap.join("replay.tmp"))?;
+    let (code, rep) = replay_over(&cap, &[])?;
+    if code == 0 || report.exists() {
+        wrong.push(format!(
+            "no room for the report: exit {code}, the earlier report there: {}, valid {:?}",
+            report.exists(),
+            rep.map(|r| r["verdict"]["valid"].clone())
+        ));
+    }
+    std::fs::remove_dir(cap.join("replay.tmp"))?;
+    let _ = std::fs::remove_file(&report);
+    std::fs::create_dir(&report)?;
+    let (code, _) = replay_over(&cap, &[])?;
+    if code == 0 || !report.is_dir() {
+        wrong.push(format!("a directory at the report's name: exit {code}"));
+    }
+    std::fs::remove_dir(&report)?;
+    assert_eq!(replay_over(&cap, &[])?.0, 0, "the control again");
+    let valid = std::fs::read(&report)?;
+    for args in [
+        &["--seed"][..],
+        &["--seed", "-1"],
+        &["--seed", "1", "--seed", "2"],
+    ] {
+        let (code, _) = replay_over(&cap, args)?;
+        if code != 2 || std::fs::read(&report).ok().as_deref() != Some(&valid[..]) {
+            wrong.push(format!("{args:?}: exit {code}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1702 (C12.2) for a capture of the proxy's alone, and for the report its own write-out left: each of its four sealed
+/// files changed after it: the consumer refuses by `sources`.
+#[test]
+fn t10s2b_r6b_fix3_r1702_the_proxys_report_binds_to_its_files() -> R {
+    let host = captured(&[], 0, one_exchange)?;
+    let mut wrong = Vec::new();
+    for by in ["the replay", "the proxy"] {
+        if by == "the replay" {
+            assert_eq!(replay_over(&host.cap(), &[])?.0, 0, "the control");
+        }
+        for name in [
+            "proxy-calls.jsonl",
+            "proxy-c2h.bin",
+            "proxy-h2c.bin",
+            "proxy.jsonl",
+        ] {
+            let dir = host.project().join(format!("{by} {name}"));
+            copy_dir(&host.cap(), &dir)?;
+            std::fs::copy(host.cap().join("replay.json"), dir.join("replay.json"))?;
+            let control = (lines_read(&dir)?, read_proxy(&dir)?);
+            let mut bytes = std::fs::read(dir.join(name))?;
+            // A change every reader of the file takes: a trailing space of a JSON line, a last byte.
+            if name.ends_with(".jsonl") {
+                bytes.pop();
+                bytes.extend_from_slice(b" \n");
+            } else {
+                *bytes.last_mut().ok_or("an empty file")? ^= 1;
+            }
+            std::fs::write(dir.join(name), bytes)?;
+            let (lines, problems) = (lines_read(&dir)?, read_proxy(&dir)?);
+            if control.0 == 0 || !control.1.is_empty() {
+                wrong.push(format!("{by}: {name}: the control {control:?}"));
+            }
+            if lines > 0 || !problems.iter().any(|p| p.contains("sources")) {
+                wrong.push(format!(
+                    "{by}'s report, {name} changed since: the consumer takes {lines} line(s), {problems:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The proxy's real command with `extra` options: what is not a usage error's end within 5 s: exit 2, its capture
+/// directory empty. One that runs is stopped (this test's own child).
+fn usage_error(extra: &[&str]) -> R<Option<String>> {
+    let host = Host::start()?;
+    let mut child = Command::new(example()?)
+        .arg("proxy")
+        .args(["--project", &host.project().to_string_lossy()])
+        .args(["--log", &host.cap().join("proxy.jsonl").to_string_lossy()])
+        .args(["--capture", &host.cap().to_string_lossy()])
+        .args([
+            "--token-file",
+            &host.project().join(".hoh/host.json").to_string_lossy(),
+        ])
+        .args([
+            "--ready",
+            &host.project().join("proxy-ready.json").to_string_lossy(),
+        ])
+        .args(["--parent", &std::process::id().to_string()])
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let end = mono_ns() + 5_000 * MS;
+    let mut status = child.try_wait()?;
+    while status.is_none() && mono_ns() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        status = child.try_wait()?;
+    }
+    let ran = status.is_none();
+    if ran {
+        Proxy { child }.stop()?;
+    }
+    let left: Vec<_> = std::fs::read_dir(host.cap())?.collect::<Result<_, _>>()?;
+    let begin: Value = raw_lines(&host.cap().join("proxy.jsonl"))
+        .ok()
+        .and_then(|l| serde_json::from_slice(l.first()?).ok())
+        .unwrap_or(Value::Null);
+    let code = status.and_then(|s| s.code());
+    Ok((code != Some(2) || !left.is_empty()).then(|| {
+        format!(
+            "{extra:?}: exit {code:?} (it ran: {ran}), {} file(s), the begin line's cap {} and cap_option {}",
+            left.len(),
+            begin["capture_cap"],
+            begin["cap_option"]
+        )
+    }))
+}
+
+/// R-1703 (C13.1): the proxy's real command with a bare single-value option, a repeated one, both, a count that is no
+/// integer from 0, an option it does not have: a usage error: exit 2, no proxy runs, its capture directory stays empty.
+#[test]
+fn t10s2b_r6b_fix3_r1703_the_proxys_options_are_strict() -> R {
+    let mut wrong = Vec::new();
+    for extra in [
+        &["--capture-cap"][..],
+        &["--capture-cap", "50000000", "--capture-cap"],
+        &["--capture-cap", "50000000", "--capture-cap", "50000000"],
+        &["--capture-cap", "-1"],
+        &["--capture-cap", "1.5"],
+        &["--capture-cap", "1073741825"],
+        &["--pause-write-out"],
+        &["--parent", "1"],
+        &["--no-such-option"],
+        &["a-word"],
+    ] {
+        wrong.extend(usage_error(extra)?);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R-1704 (C12.4): the capture's account of a valid report holds no class V field of the proxy's end record, the report
+/// the proxy writes itself included.
+#[test]
+fn t10s2b_r6b_fix3_r1704_a_validated_field_of_the_proxys_is_not_published() -> R {
+    let host = captured(&[], 0, one_exchange)?;
+    let table = schema(&example()?)?;
+    let own: Value = serde_json::from_slice(&std::fs::read(host.cap().join("replay.json"))?)?;
+    let (code, rep) = replay(&host.cap())?;
+    assert_eq!(code, 0, "{}", rep["verdict"]);
+    for (by, rep) in [("the proxy", own), ("the replay", rep)] {
+        let held = v_fields(&table, Half::Proxy, &rep["capture"]);
+        assert_eq!(held, Vec::<String>::new(), "{by}: published class V fields");
+        assert_eq!(rep["capture"]["cap_option"], json!(false), "{by}");
+    }
+    Ok(())
+}
+
+/// R-1708 (C13.6) for the proxy's lines: each line's class is the table's.
+#[test]
+fn t10s2b_r6b_fix3_r1708_the_proxys_lines_classes_are_the_tables() -> R {
+    let table = schema(&example()?)?;
+    let mut wrong = Vec::new();
+    for (name, host, _) in captures()? {
+        let apart = classes(&table, Half::Proxy, &call_records(&capture(name, &host)?)?);
+        wrong.extend(apart.into_iter().map(|why| format!("{name}: {why}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }

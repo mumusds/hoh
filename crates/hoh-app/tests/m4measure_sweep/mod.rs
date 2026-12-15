@@ -6,10 +6,12 @@
 //!   object filled). By schema: for every object the schema names (a record; the end record's token, streams and files)
 //!   each field deleted, each field given a value of every other JSON type, one unknown field added; of the other record
 //!   kinds one record a shape (kind, thread, key set, result). By bound: each predicate of a class V field of the end
-//!   record one past each of its bounds, and on it.
+//!   record one past each of its bounds, and on it; of each call kind's shape every number +1, -1, 0 and 2^64 - 1 and
+//!   each producer's bound itself and one past it ([`call_bounds`], Amendment 7 C13.3).
 //! - The judge ([`judge`]): an edit is refused (not valid, a non-zero exit, nothing published) or output-equivalent
 //!   (valid, the whole replay.json equal to the unedited one but for exactly the declared fields) under EVERY seed;
-//!   a result missing for a seed, or two seeds that disagree, is neither.
+//!   a result missing for a seed, or two seeds that disagree, is neither. An INVALID result is scanned whole
+//!   ([`undeclared`], Amendment 7 C11.3): no key and no word outside the producer's DIAGNOSTICS schema, no journal line.
 //! - The schema is the producer's own table (examples/m4_measure/schema.rs) as `m4_measure schema` prints it: [`shapes`]
 //!   holds every record and every line of a capture to it, by this module's own reading of it, and says which of its
 //!   rows the capture reached.
@@ -166,8 +168,101 @@ pub fn published(rep: &Value) -> Vec<String> {
     out
 }
 
-/// The published fields that may change with an output-equivalent edit, each with its reason.
-pub type May = &'static [(&'static str, &'static str)];
+/// The number a hold file's name may hold at most in a diagnostic (`hold-<cols>x<rows>-<n>`).
+fn hold_name(name: &str) -> bool {
+    let number = |s: &str| s.len() <= 6 && s.parse::<u32>().is_ok_and(|n| n.to_string() == s);
+    let Some((stem, ext)) = name.strip_prefix("hold-").and_then(|n| n.split_once('.')) else {
+        return false;
+    };
+    let Some((size, n)) = stem.split_once('-') else {
+        return false;
+    };
+    ["json", "on", "off"].contains(&ext)
+        && number(n)
+        && size
+            .split_once('x')
+            .is_some_and(|(c, r)| number(c) && number(r))
+}
+
+/// `v` is of the DIAGNOSTICS type `ty` (its scalars only; an object's keys are [`walk`]'s).
+fn diagnostic(v: &Value, ty: &Value) -> bool {
+    if let Some(words) = ty["words"].as_array() {
+        let hold = ty["hold"] == json!(true);
+        return v
+            .as_str()
+            .is_some_and(|s| words.iter().any(|w| w == s) || (hold && hold_name(s)));
+    }
+    if let Some(most) = ty["count"].as_u64() {
+        return v.as_u64().is_some_and(|n| n <= most);
+    }
+    if !ty["or_null"].is_null() {
+        return v.is_null() || diagnostic(v, &ty["or_null"]);
+    }
+    if !ty["list"].is_null() {
+        return v
+            .as_array()
+            .is_some_and(|a| a.iter().all(|x| diagnostic(x, &ty["list"])));
+    }
+    match ty.as_str() {
+        Some("false") => *v == json!(false),
+        Some("flag") => v.is_boolean(),
+        Some("object") => v.is_object(),
+        _ => false,
+    }
+}
+
+fn walk(v: &Value, at: &str, keys: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(map) => {
+            if map.contains_key("mono_ns") {
+                out.insert(format!("a journal line at {at}"));
+                return;
+            }
+            for (k, x) in map {
+                let here = format!("{at}.{k}");
+                if keys.is_object() && keys[k.as_str()].is_null() {
+                    out.insert(format!("{here}: no key of the DIAGNOSTICS schema"));
+                } else if keys.is_object() && !diagnostic(x, &keys[k.as_str()]) {
+                    out.insert(format!("{here}: not of its DIAGNOSTICS type"));
+                }
+                walk(x, &here, keys, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                walk(x, at, keys, out);
+            }
+        }
+        Value::String(s) if s.contains("mono_ns") => {
+            out.insert(format!("a journal line's text at {at}"));
+        }
+        _ => {}
+    }
+}
+
+/// C11.3: what an INVALID artifact (replay.json, `<producer>-invalid.json`, token-verdict.json) holds that the
+/// producer's closed DIAGNOSTICS schema (`table`: what `m4_measure schema` prints) does not name (empty: nothing), of
+/// the whole object, recursively: a journal line (as an object or as text), a key outside the schema, a value that is
+/// not one of its key's closed words or within its key's bound: so no string of a sealed record.
+pub fn undeclared(artifact: &Value, table: &Value) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    walk(artifact, "", &table["diagnostics"], &mut out);
+    if !table["diagnostics"].is_object() {
+        out.insert("the producer has no closed DIAGNOSTICS schema".to_owned());
+    }
+    let mut out: Vec<String> = out.into_iter().collect();
+    // The journal lines first: what the finding is about.
+    out.sort_by_key(|o| !o.starts_with("a journal line"));
+    out
+}
+
+/// One replay's outcome: its exit code and the replay.json it wrote (no bytes, Null: it wrote none).
+#[derive(Debug, Clone, Default)]
+pub struct Run {
+    pub code: i32,
+    pub raw: Vec<u8>,
+    pub rep: Value,
+}
 
 /// An edited capture's outcome over every seed.
 #[derive(Debug, PartialEq, Eq)]
@@ -178,24 +273,40 @@ pub enum Verdict {
     Open(String),
 }
 
-/// C7.6, C9.4 (R-1604): `runs` is one (exit code, replay.json) a seed of `base` (the unedited capture's replay.json of
-/// the same seeds); `half`: whose verdict decides; `may`: the edit is declared output-equivalent with these fields
-/// changing.
-pub fn judge(half: Half, runs: &[(i32, Value)], base: &[Value], may: Option<May>) -> Verdict {
-    let part = |rep: &Value| match half {
+/// What an edit's results are judged against: the half whose verdict decides, the unedited capture's result of each seed
+/// of [`SEEDS`], the producer's printed table, the digest of the calls file as it was and as it was edited.
+#[derive(Debug)]
+pub struct Judge<'a> {
+    pub half: Half,
+    pub base: &'a [Run],
+    pub table: &'a Value,
+    pub digests: [String; 2],
+}
+
+/// C12.4: the whole output of `run` is `base`'s byte for byte, but for the one thing that must differ: the digest of the
+/// edited file in `sources` (C12.2 binds the report to the bytes read).
+fn same_output(base: &Run, run: &Run, [was, is]: &[String; 2]) -> bool {
+    let text = |run: &Run| String::from_utf8_lossy(&run.raw).into_owned();
+    let (base, run) = (text(base), text(run));
+    run.matches(is.as_str()).count() <= 1 && run.replace(is.as_str(), was) == base
+}
+
+/// C7.6, C9.4 (R-1604), C13.5: `runs` is one result a seed; `listed`: the edit is declared output-equivalent.
+pub fn judge(of: &Judge<'_>, runs: &[Run], listed: bool) -> Verdict {
+    let part = |rep: &Value| match of.half {
         Half::Proxy => rep["verdict"]["valid"].clone(),
         Half::Driver => rep["driver"]["verdict"]["valid"].clone(),
     };
-    if runs.len() != base.len() {
+    if runs.len() != of.base.len() {
         return Verdict::Open(format!(
             "a result for {} of {} seeds",
             runs.len(),
-            base.len()
+            of.base.len()
         ));
     }
-    let mut refusals = 0;
-    let mut apart = Vec::new();
-    for ((code, rep), base) in runs.iter().zip(base) {
+    let (mut refusals, mut apart) = (0, BTreeSet::new());
+    for (run, base) in runs.iter().zip(of.base) {
+        let Run { code, rep, .. } = run;
         if rep.is_null() {
             return Verdict::Open(format!(
                 "the replay ended with exit {code} and no replay.json (a crash is no verdict)"
@@ -203,13 +314,20 @@ pub fn judge(half: Half, runs: &[(i32, Value)], base: &[Value], may: Option<May>
         }
         let valid = part(rep) != json!(false);
         if !valid && *code != 0 {
-            let left = published(rep);
+            let left = undeclared(rep, of.table);
             if !left.is_empty() {
-                return Verdict::Open(format!("refused, published {left:?}"));
+                return Verdict::Open(format!(
+                    "refused, its output holds {} thing(s) outside the DIAGNOSTICS schema: {:?}",
+                    left.len(),
+                    left.iter().take(3).collect::<Vec<_>>()
+                ));
             }
             refusals += 1;
         } else if valid && *code == 0 {
-            apart.push(changed(base, rep));
+            if !same_output(base, run, &of.digests) {
+                apart.extend(changed(&base.rep, rep));
+                apart.insert("its bytes".to_owned());
+            }
         } else {
             return Verdict::Open(format!("exit {code}, its verdict {}", part(rep)));
         }
@@ -220,12 +338,10 @@ pub fn judge(half: Half, runs: &[(i32, Value)], base: &[Value], may: Option<May>
     if refusals > 0 {
         return Verdict::Open(format!("refused under {refusals} of {} seeds", runs.len()));
     }
-    let want: Option<BTreeSet<String>> =
-        may.map(|may| may.iter().map(|(f, _)| (*f).to_owned()).collect());
-    if want.is_some_and(|want| apart.iter().all(|a| *a == want)) {
+    if listed && apart.is_empty() {
         return Verdict::Equivalent;
     }
-    Verdict::Open(format!("the replay is valid, changed {:?}", apart.first()))
+    Verdict::Open(format!("the replay is valid, changed {apart:?}"))
 }
 
 /// One edit: the record at `at` replaced.
@@ -235,7 +351,6 @@ pub struct Edit {
     pub at: usize,
     pub rec: Value,
     pub class: Class,
-    pub may: Option<May>,
     /// The row of the equivalence list it belongs to.
     pub listed: Option<(&'static str, &'static str)>,
 }
@@ -247,8 +362,9 @@ pub enum Class {
     Bound,
 }
 
-/// A declared output-equivalent field: (record kind, field, the published fields that change with it).
-pub type Equivalent = (&'static str, &'static str, May);
+/// A declared output-equivalent field (C12.4: nothing published changes with it): (record kind, or `*` for every call
+/// kind; field; why the replay cannot tell the two values apart).
+pub type Equivalent = (&'static str, &'static str, &'static str);
 
 /// A value of every JSON type `v` is not of.
 fn other_types(v: &Value) -> Vec<(&'static str, Value)> {
@@ -378,6 +494,110 @@ pub fn bounds(recs: &[Value], known_max: u64) -> R<Vec<(&'static str, &'static s
     ])
 }
 
+/// The events a poll reports without being asked (POLLERR, POLLHUP, POLLNVAL).
+const UNASKED: u64 = 0x8 | 0x10 | 0x20;
+
+/// C13.3 (R-1705, R-1707): the edits of the numbers of the call record at `i`: every number +1, -1, to 0 and to
+/// 2^64 - 1 (what the replay makes of them is the judge's: None); and each predicate of a class V field on its bound
+/// (Some(true)) and one past it (Some(false): refused): the record's stamp between the records beside it and its own
+/// `pre`, `pre` between its thread's record before and its own stamp, an errno within the kernel's range, a count
+/// within the buffer, a poll's ready count within its descriptors and its events within the asked ones.
+pub fn call_bounds(
+    recs: &[Value],
+    i: usize,
+) -> Vec<(&'static str, &'static str, Value, Option<bool>)> {
+    const NAMES: [&str; 20] = [
+        "g",
+        "ns",
+        "pre",
+        "n",
+        "off",
+        "len",
+        "e",
+        "r",
+        "ec",
+        "eh",
+        "rc",
+        "rh",
+        "ev",
+        "rv",
+        "req",
+        "wait",
+        "i",
+        "at",
+        "pid",
+        "start_time",
+    ];
+    let r = &recs[i];
+    let mut out = Vec::new();
+    for name in NAMES {
+        let Some(n) = r[name].as_u64() else {
+            continue;
+        };
+        out.push((name, "+1", json!(n.wrapping_add(1)), None));
+        let less = n.checked_sub(1).map_or(json!(-1), |m| json!(m));
+        out.push((name, "-1", less, None));
+        out.push((name, "to 0", json!(0), None));
+        out.push((name, "to 2^64 - 1", json!(u64::MAX), None));
+    }
+    let same = |x: &&Value| x["c"] == r["c"];
+    let ns = |x: &Value| x["ns"].as_u64();
+    let calls = &recs[..recs.len() - 1];
+    if let Some(own) = ns(r) {
+        let before = i.checked_sub(1).and_then(|p| ns(&recs[p])).unwrap_or(0);
+        let low = before.max(r["pre"].as_u64().unwrap_or(0));
+        out.push(("ns", "to its lowest", json!(low), Some(true)));
+        if low > 0 {
+            out.push(("ns", "below its lowest", json!(low - 1), Some(false)));
+        }
+        let after = calls.get(i + 1).and_then(ns);
+        let next = calls[i + 1..]
+            .iter()
+            .find(same)
+            .and_then(|x| x["pre"].as_u64());
+        if let Some(high) = after.into_iter().chain(next).min() {
+            out.push(("ns", "to its highest", json!(high), Some(true)));
+            out.push(("ns", "past its highest", json!(high + 1), Some(false)));
+        }
+        if r["pre"].is_u64() {
+            let low = calls[..i].iter().rfind(same).and_then(ns).unwrap_or(0);
+            out.push(("pre", "to its lowest", json!(low), Some(true)));
+            if low > 0 {
+                out.push(("pre", "below its lowest", json!(low - 1), Some(false)));
+            }
+            out.push(("pre", "to its highest", json!(own), Some(true)));
+            out.push(("pre", "past its highest", json!(own + 1), Some(false)));
+        }
+    }
+    if r["e"].is_i64() {
+        for (label, to) in [("to 4096", 4096), ("to -2", -2)] {
+            out.push(("e", label, json!(to), Some(false)));
+        }
+    }
+    if let (true, Some(len), true) = (r["r"] == "n", r["len"].as_u64(), r["k"] != "send") {
+        out.push(("n", "past its buffer", json!(len + 1), Some(false)));
+    }
+    if r["k"] == "poll" {
+        let asked: Vec<(&'static str, u64)> = [("ec", "rc"), ("eh", "rh"), ("ev", "rv")]
+            .into_iter()
+            .filter_map(|(ask, got)| Some((got, r[ask].as_u64()?)))
+            .collect();
+        let polled = u64::try_from(asked.len()).expect("a count");
+        if r["r"].is_u64() {
+            out.push(("r", "past its descriptors", json!(polled + 1), Some(false)));
+        }
+        for (got, ask) in asked {
+            let free = (0..16)
+                .map(|b| 1u64 << b)
+                .find(|b| (ask | UNASKED) & b == 0);
+            let more = r[got].as_u64().unwrap_or(0) | free.expect("an event not asked");
+            out.push((got, "with an event not asked", json!(more), Some(false)));
+            out.push((got, "past 16 bits", json!(1u64 << 16), Some(false)));
+        }
+    }
+    out
+}
+
 /// The path of a dotted field name of the end record.
 pub fn path_of(name: &str) -> Vec<Step> {
     name.split('.')
@@ -395,7 +615,7 @@ pub fn all_edits(
         equivalent
             .iter()
             .find(|(k, f, _)| *k == kind && *f == name)
-            .map(|(k, f, may)| (*may, (*k, *f)))
+            .map(|(k, f, _)| (*k, *f))
     };
     let mut out = Vec::new();
     let mut shapes = BTreeSet::new();
@@ -426,8 +646,7 @@ pub fn all_edits(
                         at: i,
                         rec,
                         class: Class::Value,
-                        may: row.map(|r| r.0),
-                        listed: row.map(|r| r.1),
+                        listed: row,
                     });
                 }
             }
@@ -438,9 +657,27 @@ pub fn all_edits(
                 at: i,
                 rec,
                 class: Class::Schema,
-                may: None,
                 listed: None,
             });
+        }
+        if kind != "end" && (!whole || shapes.insert(format!("{} {kind} of the bounds", r["c"]))) {
+            for (field, label, to, allowed) in call_bounds(recs, i) {
+                let mut rec = r.clone();
+                rec[field] = to;
+                if rec == *r {
+                    continue;
+                }
+                let row = listed(kind, field)
+                    .or_else(|| listed("*", field))
+                    .filter(|_| allowed != Some(false));
+                out.push(Edit {
+                    what: format!("record {i} {kind}.{field} {label}"),
+                    at: i,
+                    rec,
+                    class: Class::Bound,
+                    listed: row,
+                });
+            }
         }
     }
     let last = recs.len() - 1;
@@ -456,8 +693,7 @@ pub fn all_edits(
             at: last,
             rec,
             class: Class::Bound,
-            may: row.map(|r| r.0),
-            listed: row.map(|r| r.1),
+            listed: row,
         });
     }
     Ok((out, [records, fields]))
@@ -472,8 +708,8 @@ pub struct Capture {
     pub half: Half,
 }
 
-/// `example replay --dir DIR --seed SEED`: its exit code and the replay.json it wrote (Null: it wrote none).
-pub fn replay(example: &Path, dir: &Path, seed: u64) -> R<(i32, Value)> {
+/// `example replay --dir DIR --seed SEED`: its exit code and the replay.json it wrote.
+pub fn replay(example: &Path, dir: &Path, seed: u64) -> R<Run> {
     let path = dir.join("replay.json");
     let _ = std::fs::remove_file(&path);
     let out = Command::new(example)
@@ -481,10 +717,25 @@ pub fn replay(example: &Path, dir: &Path, seed: u64) -> R<(i32, Value)> {
         .args(["--seed", &seed.to_string()])
         .stdin(Stdio::null())
         .output()?;
-    let rep = std::fs::read(&path)
-        .ok()
-        .map_or(Ok(Value::Null), |b| serde_json::from_slice(&b))?;
-    Ok((out.status.code().unwrap_or(-1), rep))
+    let raw = std::fs::read(&path).unwrap_or_default();
+    let rep = if raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&raw)?
+    };
+    Ok(Run {
+        code: out.status.code().unwrap_or(-1),
+        raw,
+        rep,
+    })
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn write_calls(path: &Path, lines: &[String], at: usize, rec: &Value) -> std::io::Result<()> {
@@ -506,26 +757,37 @@ pub fn verdicts(cap: &Capture, edits: &[Edit], example: &Path) -> R<Vec<Verdict>
     const WORKERS: usize = 4;
     let text = std::fs::read_to_string(cap.dir.join(cap.calls))?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    // (C9.1's schema is asked of the producer by its own tests; without one every INVALID result is refused here.)
+    let table = schema(example).unwrap_or_default();
     let mut base = Vec::new();
     for seed in SEEDS {
-        let (code, rep) = replay(example, &cap.dir, seed)?;
+        let run = replay(example, &cap.dir, seed)?;
+        let rep = &run.rep;
         assert_eq!(
-            (code, &rep["verdict"]["valid"]),
+            (run.code, &rep["verdict"]["valid"]),
             (0, &json!(true)),
             "{}: the control: {} {}",
             cap.name,
             rep["verdict"],
             rep["driver"]["verdict"]
         );
-        base.push(rep);
+        base.push(run);
     }
+    let was = sha256_hex(text.as_bytes());
     let one = |dir: &Path, edit: &Edit| -> R<Verdict> {
-        write_calls(&dir.join(cap.calls), &lines, edit.at, &edit.rec)?;
+        let calls = dir.join(cap.calls);
+        write_calls(&calls, &lines, edit.at, &edit.rec)?;
+        let of = Judge {
+            half: cap.half,
+            base: &base,
+            table: &table,
+            digests: [was.clone(), sha256_hex(&std::fs::read(calls)?)],
+        };
         let mut runs = Vec::new();
         for seed in SEEDS {
             runs.push(replay(example, dir, seed)?);
         }
-        Ok(judge(cap.half, &runs, &base, edit.may))
+        Ok(judge(&of, &runs, edit.listed.is_some()))
     };
     let mut dirs = Vec::new();
     for w in 0..WORKERS {
@@ -629,7 +891,6 @@ pub fn named(cap: &Capture, rows: Vec<(String, usize, Value)>, example: &Path) -
             at,
             rec,
             class: Class::Value,
-            may: None,
             listed: None,
         })
         .collect();
@@ -797,6 +1058,51 @@ pub fn shapes(
     (wrong.into_iter().collect(), reached)
 }
 
+/// R-1708 (C13.6): the class of each journal line of a capture against the table's: a class D line's record carries the
+/// line's bytes (`t`), a class R line's does not; the table's `unreleased` is the class in a run without a `start`
+/// record. What is not so.
+pub fn classes(table: &Value, half: Half, recs: &[Value]) -> Vec<String> {
+    let released = half == Half::Proxy || recs.iter().any(|r| r["k"] == "start");
+    let rows = table["lines"].as_array().into_iter().flatten();
+    let rows: Vec<&Value> = rows.filter(|l| l["half"] == half_name(half)).collect();
+    recs.iter()
+        .filter(|r| r["k"] == "line")
+        .filter_map(|r| {
+            let row = rows.iter().find(|l| l["kind"] == r["jk"])?;
+            let class = if released || row["unreleased"].is_null() {
+                &row["class"]
+            } else {
+                &row["unreleased"]
+            };
+            let sealed = if r["t"].is_string() { "D" } else { "R" };
+            (class != sealed).then(|| {
+                format!(
+                    "a {} line: class {class} of the table, sealed as {sealed}",
+                    r["jk"]
+                )
+            })
+        })
+        .collect()
+}
+
+/// C12.4: the class V fields of the half's end record that `capture` (what a valid replay publishes of it) holds.
+pub fn v_fields(table: &Value, half: Half, capture: &Value) -> Vec<String> {
+    fn held(fields: &Value, v: &Value, within: &str, out: &mut Vec<String>) {
+        for f in fields.as_array().into_iter().flatten() {
+            let name = f["name"].as_str().unwrap_or("?");
+            let x = &v[name];
+            if f["type"]["obj"].is_array() {
+                held(&f["type"]["obj"], x, &format!("{within}{name}."), out);
+            } else if f["class"] == "V" && v.as_object().is_some_and(|m| m.contains_key(name)) {
+                out.push(format!("{within}{name}"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    held(&table["end"][half_name(half)], capture, "", &mut out);
+    out
+}
+
 fn rows_of<'a>(table: &'a Value, half: &'a str) -> impl Iterator<Item = &'a Value> {
     table["records"]
         .as_array()
@@ -821,38 +1127,123 @@ pub fn line_kinds(table: &Value, half: Half) -> usize {
     lines.filter(|l| l["half"] == half_name(half)).count()
 }
 
-/// R-1604 (C9.4): an equivalence needs a result of every seed. An edit valid (with only its declared field changed) under
-/// the first seed and refused under the second is not equivalent, nor is one refused under the first and valid under the
-/// second, nor one without the second seed's result; both refused is refused, both valid is equivalent.
+/// A result of `seed` as the replay writes it: `valid`, `known` something its output holds.
+#[cfg(test)]
+fn result(seed: u64, valid: bool, known: u64) -> Run {
+    let rep = if valid {
+        json!({"verdict": {"valid": true}, "metamorphic": {"seed": seed}, "journal": [{"seq": 0}],
+               "capture": {"records": known}})
+    } else {
+        json!({"verdict": {"valid": false}, "metamorphic": {"seed": seed}})
+    };
+    Run {
+        code: i32::from(!valid),
+        raw: rep.to_string().into_bytes(),
+        rep,
+    }
+}
+
+/// The DIAGNOSTICS schema of [`result`]'s refusals.
+#[cfg(test)]
+fn table() -> Value {
+    json!({"diagnostics": {"verdict": "object", "valid": "false", "metamorphic": "object",
+                           "seed": {"count": u64::MAX}}})
+}
+
+#[cfg(test)]
+fn judged(half: Half, base: &[Run], runs: &[Run]) -> Verdict {
+    let of = Judge {
+        half,
+        base,
+        table: &table(),
+        digests: ["was".to_owned(), "is".to_owned()],
+    };
+    judge(&of, runs, true)
+}
+
+/// R-1604 (C9.4): an equivalence needs a result of every seed. An edit valid (with the unedited output) under the first
+/// seed and refused under the second is not equivalent, nor is one refused under the first and valid under the second,
+/// nor one without the second seed's result; both refused is refused, both valid is equivalent; C12.4: valid with any
+/// other output is neither.
 #[test]
 fn t10s2b_r6b_fix2_a_seed_that_refuses_is_no_equivalence() {
-    const MAY: May = &[("capture.token.known", "a test's")];
-    let valid = |known: u64| json!({"verdict": {"valid": true}, "journal": [{"seq": 0}], "capture": {"token": {"known": known}}});
-    let refused =
-        json!({"verdict": {"valid": false, "problems": ["x"]}, "journal": [], "withheld": true});
-    let base = [valid(1), valid(1)];
-    let judged = |runs: &[(i32, Value)]| judge(Half::Proxy, runs, &base, Some(MAY));
-    let (yes, no) = ((0, valid(2)), (1, refused));
-    assert_eq!(
-        judged(&[yes.clone(), yes.clone()]),
-        Verdict::Equivalent,
-        "valid under both seeds"
-    );
-    assert_eq!(
-        judged(&[no.clone(), no.clone()]),
-        Verdict::Refused,
-        "refused under both seeds"
-    );
+    let [a, b] = SEEDS;
+    let base = [result(a, true, 1), result(b, true, 1)];
+    let judged = |runs: &[Run]| judged(Half::Proxy, &base, runs);
+    let yes = |seed| result(seed, true, 1);
+    let no = |seed| result(seed, false, 1);
+    assert_eq!(judged(&[yes(a), yes(b)]), Verdict::Equivalent, "both valid");
+    assert_eq!(judged(&[no(a), no(b)]), Verdict::Refused, "both refused");
     let mut wrong = Vec::new();
     for (name, runs) in [
-        ("the second seed refuses", vec![yes.clone(), no.clone()]),
-        ("the first seed refuses", vec![no, yes.clone()]),
-        ("the second seed has no result", vec![yes]),
+        ("the second seed refuses", vec![yes(a), no(b)]),
+        ("the first seed refuses", vec![no(a), yes(b)]),
+        ("the second seed has no result", vec![yes(a)]),
+        ("another output", vec![yes(a), result(b, true, 2)]),
     ] {
         let verdict = judged(&runs);
         if !matches!(verdict, Verdict::Open(_)) {
             wrong.push(format!("{name}: {verdict:?}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R-1707 (C13.5): a result without an explicit verdict of the half judged and of the seed asked for is neither valid nor
+/// refused, whatever its exit code says.
+#[test]
+fn t10s2b_r6b_fix3_the_judge_takes_an_explicit_verdict_of_the_seed_only() {
+    let [a, b] = SEEDS;
+    let with = |run: Run, f: &dyn Fn(&mut Value)| {
+        let mut rep = run.rep;
+        f(&mut rep);
+        Run {
+            code: run.code,
+            raw: rep.to_string().into_bytes(),
+            rep,
+        }
+    };
+    let both = |half: Half, f: &dyn Fn(&mut Value)| {
+        let runs = [with(result(a, true, 1), f), with(result(b, true, 1), f)];
+        // The unedited results are the same: nothing else tells the edit apart.
+        judged(half, &runs.clone(), &runs)
+    };
+    let base = [result(a, true, 1), result(b, true, 1)];
+    let rows = [
+        (
+            "no verdict",
+            both(Half::Proxy, &|r| r["verdict"] = json!({})),
+        ),
+        (
+            "a verdict of another type",
+            both(Half::Proxy, &|r| r["verdict"]["valid"] = json!("yes")),
+        ),
+        (
+            "a null verdict",
+            both(Half::Proxy, &|r| r["verdict"]["valid"] = json!(null)),
+        ),
+        ("no driver half", both(Half::Driver, &|_| {})),
+        (
+            "the first seed's result twice",
+            judged(
+                Half::Proxy,
+                &[result(a, true, 1), result(a, true, 1)],
+                &[result(a, true, 1), result(a, true, 1)],
+            ),
+        ),
+        (
+            "a refusal of another seed",
+            judged(
+                Half::Proxy,
+                &base,
+                &[result(a, false, 1), result(a, false, 1)],
+            ),
+        ),
+    ];
+    let wrong: Vec<String> = rows
+        .iter()
+        .filter(|(_, v)| !matches!(v, Verdict::Open(_)))
+        .map(|(name, v)| format!("{name}: {v:?}"))
+        .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
