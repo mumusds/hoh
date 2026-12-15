@@ -1701,7 +1701,8 @@ class DriverLog(Log):
         super().__init__()
         self.tui = tui or {'unit': 'hoh-m4-tui-x1-1', 'pid': 500 + k, 'start_time': 77 + k}
         self.bound, self.offset = bound, 0
-        self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS)
+        self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS,
+                 capture_cap=tui_path.DRIVER_CAPTURE_CAP)
         self.add('plan', of=0, bound_ns=bound, settle_ns=300 * MS)
         self.proxy = self.add('proxy', 1050 * MS, of=0, pid=proxy[0], start_time=proxy[1])
         self.release = self.add('release', 1100 * MS, of=0)
@@ -1880,7 +1881,7 @@ PINNED_GRAMMAR = {
               'relay_end': (['client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
                              'unfinished_request'], ('accept',)), 'stop': ([], ()),
               'swap_back': (['restored'], ()), 'exit': (['status'], ())},
-    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns'], ()),
+    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap'], ()),
                'plan': (['bound_ns', 'settle_ns'], ('begin',)), 'proxy': (['pid', 'start_time'], ('begin',)),
                'release': ([], ('begin',)), 'phase': (['size'], ('begin',)), 'attach': ([], ('release',)),
                'child': (['pid'], ('attach',)), 'tui': (['unit', 'pid', 'start_time'], ('child',)),
@@ -1948,7 +1949,7 @@ class T10S2BFix4Logs(unittest.TestCase):
             'a field outside its declaration': edit(proxy, 'response', status=99),
             'exit not last': proxy + [dict(proxy[-1], seq=len(proxy))],
             'begin not first': renumber([proxy[1], proxy[0]] + proxy[2:]),
-            'a line not JSON (read_jsonl gives None)': proxy[:3] + [None] + proxy[4:],
+            'a line that is null': proxy[:3] + [None] + proxy[4:],
         }
         for name, raw in cases.items():
             with self.subTest(case=name):

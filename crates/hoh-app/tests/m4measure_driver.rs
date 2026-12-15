@@ -15,8 +15,9 @@
 //!   edited; every edit is refused and nothing edited is published. [`FREE`] is empty.
 //! - C2: the raw journal's framing, order, foreign, missing and unreplayed lines.
 //! - A1.9, A1.10: the mutation table over the call records, the PTY capture and the plan file.
-//! - B1: a hit on the second frame of one chunk; B2, B9: the plan file; B3, C1: the token in the PTY output in four
-//!   forms, a short host token, a kill during the write-out, an overflow; B8: the write-out's time on a large run.
+//! - B1: a hit on the second frame of one chunk; B2, B9: the plan file; B3, C1: the token in the PTY output in five
+//!   forms and JSON-escaped in an awaited file, a short host token, a kill during the write-out, an overflow; B8: the
+//!   write-out's time on a large run.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -291,6 +292,11 @@ impl Driver {
 
     /// The orchestrator's part: the release once the driver is ready, the registration once its TUI is published.
     fn serve(&mut self) -> R {
+        self.serve_as(|tui| tui["unit"].clone())
+    }
+
+    /// [`Driver::serve`], the registration's unit made of the published TUI.
+    fn serve_as(&mut self, unit: impl Fn(&Value) -> Value) -> R {
         if !self.wait_file("ready.json")? {
             return Ok(());
         }
@@ -302,7 +308,7 @@ impl Driver {
         let tmp = self.d.join("registered.tmp");
         std::fs::write(
             &tmp,
-            json!({"unit": tui["unit"], "pid": tui["pid"], "start_time": tui["start_time"]})
+            json!({"unit": unit(&tui), "pid": tui["pid"], "start_time": tui["start_time"]})
                 .to_string(),
         )?;
         std::fs::rename(tmp, self.d.join("tui-registered.json"))?;
@@ -1644,6 +1650,23 @@ fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -
             "journal",
         ),
         (
+            "sealed line",
+            "a stop line written outside the section after the release, its record's bytes and the journal agreeing",
+            Box::new(move |dir: &Path| {
+                let stop = |t: &str| t.replace("\"kind\":\"tui_exit\"", "\"kind\":\"stop\"");
+                let mut recs = records(dir)?;
+                let t = stop(recs[lifecycle]["t"].as_str().ok_or("no line bytes")?);
+                recs[lifecycle]["jk"] = json!("stop");
+                recs[lifecycle]["t"] = json!(t);
+                write_records(dir, &recs)?;
+                let live = std::fs::read_to_string(dir.join("driver.jsonl"))?;
+                assert_ne!(stop(&live), live, "no edit");
+                std::fs::write(dir.join("driver.jsonl"), stop(&live))?;
+                Ok(())
+            }),
+            "journal",
+        ),
+        (
             "record",
             "dropped",
             shape(
@@ -1825,6 +1848,40 @@ fn t10s2b_r6b_a_token_in_the_pty_output_writes_the_verdict_only() -> R {
         );
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// C1.3: a host token that JSON escapes (a quote, a backslash), in a file the section waited for and logs: no output
+/// buffer holds its bytes as they are; the decoders of the awaited files' strings and of the journal lines' find it.
+#[test]
+fn t10s2b_r6b_a_token_json_escapes_in_an_awaited_file_is_found_decoded() -> R {
+    const QUOTED: &str = "m4t10-synthetic\"quoted\\token-0123";
+    let s = Setup::new(QUOTED)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let mut driver = s.start("echo", Some(&plan), &[])?;
+    driver.serve_as(|_| json!(QUOTED))?;
+    let code = driver.exit()?;
+    let d = s.d();
+    let left = content(&d);
+    assert!(
+        code == 1 && left.is_empty(),
+        "exit {code}, content written: {left:?}"
+    );
+    let verdict = std::fs::read_to_string(d.join("token-verdict.json"))?;
+    assert!(
+        !verdict.contains("quoted"),
+        "the verdict holds the token's bytes"
+    );
+    let v: Value = serde_json::from_str(&verdict)?;
+    assert_eq!(v["reasons"], json!(["token_decoded"]), "{v}");
+    let decoders: Vec<&str> = v["hits"]
+        .as_array()
+        .map(|h| h.iter().filter_map(|h| h["in"].as_str()).collect())
+        .unwrap_or_default();
+    for decoder in ["json", "journal strings"] {
+        assert!(decoders.contains(&decoder), "{decoder}: {v}");
+    }
+    assert!(!read_driver(&d)?.is_empty());
     Ok(())
 }
 

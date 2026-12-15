@@ -80,21 +80,25 @@ pub fn run(argv: &[String]) -> R<i32> {
         Some(s) => Some(s.parse::<u64>().map_err(|e| format!("--seed: {e}"))?),
         None => None,
     };
-    let report = replay(&dir, &log, seed)?;
+    let mut report = replay(&dir, &log, seed)?;
+    let mut valid = report["verdict"]["valid"] == true;
+    // Phase B: a run the driver started holds the driver's write-out too (its plan file, written before the release,
+    // names it as one): its replay is replay.json's `driver`.
+    if dir.join(crate::tui_env::PLAN).exists() {
+        let driver = crate::tui_replay::replay(&dir, seed);
+        valid &= driver["verdict"]["valid"] == true;
+        report["driver"] = driver;
+    }
     write_json(&out, &report)?;
-    Ok(if report["verdict"]["valid"] == true {
-        0
-    } else {
-        1
-    })
+    Ok(if valid { 0 } else { 1 })
 }
 
 /// splitmix64: the seeded interior split offsets.
 #[derive(Debug)]
-struct Mix(u64);
+pub struct Mix(pub u64);
 
 impl Mix {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -103,7 +107,7 @@ impl Mix {
     }
 }
 
-fn place(v: &Value) -> (usize, usize) {
+pub fn place(v: &Value) -> (usize, usize) {
     let n = |i: usize| {
         v.get(i)
             .and_then(Value::as_u64)
@@ -113,7 +117,7 @@ fn place(v: &Value) -> (usize, usize) {
     (n(0), n(1))
 }
 
-fn slice(file: &[u8], (base, len): (usize, usize)) -> Option<&[u8]> {
+pub fn slice(file: &[u8], (base, len): (usize, usize)) -> Option<&[u8]> {
     file.get(base..base.checked_add(len)?)
 }
 
@@ -140,7 +144,7 @@ fn cut<'a>(stream: &'a [u8], lens: &[usize]) -> Vec<&'a [u8]> {
     out
 }
 
-fn split<'a>(pieces: &[&'a [u8]], mix: &mut Mix) -> Vec<&'a [u8]> {
+pub fn split<'a>(pieces: &[&'a [u8]], mix: &mut Mix) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
     for p in pieces {
         if p.len() >= 2 {
@@ -246,7 +250,7 @@ pub(crate) fn facts(c2h: &[&[u8]], written: &[&[u8]]) -> Value {
            "unfinished_request": unfinished_request})
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -267,20 +271,31 @@ pub const MAIN_KINDS: [(&str, &str); 5] = [
 /// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp,
 /// and a main-thread line's exact bytes (Amendment 4 C5.1).
 #[derive(Debug)]
-struct LineRec {
-    conn: Option<u64>,
-    kind: String,
-    ns: Option<i64>,
-    text: Option<String>,
+pub struct LineRec {
+    pub conn: Option<u64>,
+    pub kind: String,
+    pub ns: Option<i64>,
+    pub text: Option<String>,
+}
+
+/// The lines a journal may hold outside its replayed sections, for [`compare`]: the proxy's [`MAIN_KINDS`] (no line
+/// with an `of`), the driver's `tui_replay::MAIN_KINDS`.
+#[derive(Debug, Clone, Copy)]
+pub struct Lifecycle<'a> {
+    pub kinds: &'a [(&'a str, &'a str)],
+    /// A lifecycle line may name an earlier line (`of`; its bytes are its record's either way).
+    pub of: bool,
+    /// What the `c` of a section's records names.
+    pub thread: &'a str,
 }
 
 /// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (raw, each with its
 /// `\n`, and parsed) and the problems, each named by its kind.
 #[derive(Debug, Default)]
-struct Compared {
-    published: Vec<u8>,
-    journal: Vec<Value>,
-    problems: Vec<String>,
+pub struct Compared {
+    pub published: Vec<u8>,
+    pub journal: Vec<Value>,
+    pub problems: Vec<String>,
 }
 
 /// C2.1-C2.4, C5: the live journal split on `\n` only, every line ending with exactly `\n` (`journal_framing`); its
@@ -293,8 +308,9 @@ struct Compared {
 /// equal byte for byte to the end record's (C5.2, else `unrecorded_line`, also when the end record holds none or the
 /// journal has no exit line); a replay line or a line record the live journal lacks is `missing_line`. Only verified
 /// lines are published, each from its sealed source's bytes, in the live order (C5.3).
-fn compare(
+pub fn compare(
     live: &[u8],
+    lifecycle: Lifecycle<'_>,
     recs: &BTreeMap<u64, LineRec>,
     recorded: u64,
     replayed: &BTreeMap<u64, String>,
@@ -339,7 +355,7 @@ fn compare(
         }
         parsed.push(v.unwrap_or(Value::Null));
     }
-    let main = |k: &str| MAIN_KINDS.iter().any(|(m, _)| *m == k && *m != "exit");
+    let main = |k: &str| lifecycle.kinds.iter().any(|(m, _)| *m == k && *m != "exit");
     let mut exit_seen = false;
     for (i, (line, v)) in raw.iter().zip(parsed).enumerate() {
         let seq = i as u64;
@@ -350,10 +366,12 @@ fn compare(
                 Some(LineRec { conn: Some(c), .. }) => match replayed.get(&seq) {
                     Some(text) if text.as_bytes() == *line => Ok(text),
                     Some(_) => Err(format!(
-                        "line_differs: seq {seq} (kind {kind:?}, connection {c}): the live line is not the replay's"
+                        "line_differs: seq {seq} (kind {kind:?}, {} {c}): the live line is not the replay's",
+                        lifecycle.thread
                     )),
                     None => Err(format!(
-                        "unreplayed_line: seq {seq} (kind {kind:?}, connection {c}): the replay wrote no such line"
+                        "unreplayed_line: seq {seq} (kind {kind:?}, {} {c}): the replay wrote no such line",
+                        lifecycle.thread
                     )),
                 },
                 Some(LineRec {
@@ -364,7 +382,7 @@ fn compare(
                 }) => {
                     if !(kind == rk
                         && main(kind)
-                        && v.get("of").is_none()
+                        && (lifecycle.of || v.get("of").is_none())
                         && v.get("mono_ns").and_then(Value::as_i64) == *ns)
                     {
                         Err(format!(
@@ -462,35 +480,16 @@ fn relation_iv(journal: &[Value]) -> Vec<String> {
     out
 }
 
-/// The replay of the write-out in `dir` against the live journal `log`: replay.json's value.
-pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
-    let calls = std::fs::read(dir.join(CALLS))?;
-    let c2h = std::fs::read(dir.join(C2H))?;
-    let h2c = std::fs::read(dir.join(H2C))?;
-    let live = std::fs::read(log)?;
-    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0)
+/// A write-out's call records: the records in their order, the end record (Null when there is none) and what is wrong
+/// with them: not JSON, a record after the end, a capture overflow, the end record's token counts.
+#[derive(Debug, Default)]
+pub struct Calls {
+    pub recs: Vec<Value>,
+    pub end: Value,
+    pub problems: Vec<String>,
 }
 
-/// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
-/// is written, the decoders' values scanned by `scan`: (replay.json's value, the journal it publishes: the verified
-/// lines, raw). The journal is due no exit line yet (C5.2: it is sealed after this replay).
-pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> (Value, Vec<u8>) {
-    replay_buffers(calls, c2h, h2c, live, None, Some(scan), false)
-}
-
-/// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
-/// journal), in memory: the file mode's and the dry replay's one code; `exit_due`: the journal ends with the exit line
-/// the end record holds (the file mode). (replay.json's value, the published journal.)
-fn replay_buffers(
-    calls: &[u8],
-    c2h_file: &[u8],
-    h2c_file: &[u8],
-    live: &[u8],
-    seed: Option<u64>,
-    scan: Option<&Scan>,
-    exit_due: bool,
-) -> (Value, Vec<u8>) {
-    let files = [c2h_file, h2c_file];
+pub fn read_calls(calls: &[u8]) -> Calls {
     let mut problems: Vec<String> = Vec::new();
     let mut recs = Vec::new();
     let mut end = None;
@@ -535,20 +534,29 @@ fn replay_buffers(
             end["token"]["set_overflow"]
         ));
     }
-    let seed = seed.unwrap_or_else(|| {
-        let d = Sha256::digest(calls);
-        u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
-    });
-    let mut index: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
-    for c in end["conns"].as_array().map_or(&[][..], Vec::as_slice) {
-        if let Some(conn) = c["c"].as_u64() {
-            index.insert(conn, [place(&c["c2h"]), place(&c["h2c"])]);
-        }
+    Calls {
+        recs,
+        end,
+        problems,
     }
+}
+
+/// The metamorphic seed when none is given: the first 8 bytes of the call records' sha256 (a rebuild gives the same).
+pub fn default_seed(calls: &[u8]) -> u64 {
+    let d = Sha256::digest(calls);
+    u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Each section thread's records (its `c`), and each journal line's record by its seq (within the `recorded` lines, one
+/// record a line; else a problem).
+pub fn by_thread<'a>(
+    recs: &'a [Value],
+    recorded: u64,
+    problems: &mut Vec<String>,
+) -> (BTreeMap<u64, Vec<&'a Value>>, BTreeMap<u64, LineRec>) {
     let mut threads: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
     let mut lines: BTreeMap<u64, LineRec> = BTreeMap::new();
-    let recorded = end["lines"].as_u64().unwrap_or(0);
-    for r in &recs {
+    for r in recs {
         let conn = r["c"].as_u64();
         if let Some(c) = conn {
             threads.entry(c).or_default().push(r);
@@ -575,6 +583,52 @@ fn replay_buffers(
             }
         }
     }
+    (threads, lines)
+}
+
+/// The replay of the write-out in `dir` against the live journal `log`: replay.json's value.
+pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
+    let calls = std::fs::read(dir.join(CALLS))?;
+    let c2h = std::fs::read(dir.join(C2H))?;
+    let h2c = std::fs::read(dir.join(H2C))?;
+    let live = std::fs::read(log)?;
+    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0)
+}
+
+/// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
+/// is written, the decoders' values scanned by `scan`: (replay.json's value, the journal it publishes: the verified
+/// lines, raw). The journal is due no exit line yet (C5.2: it is sealed after this replay).
+pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> (Value, Vec<u8>) {
+    replay_buffers(calls, c2h, h2c, live, None, Some(scan), false)
+}
+
+/// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
+/// journal), in memory: the file mode's and the dry replay's one code; `exit_due`: the journal ends with the exit line
+/// the end record holds (the file mode). (replay.json's value, the published journal.)
+fn replay_buffers(
+    calls: &[u8],
+    c2h_file: &[u8],
+    h2c_file: &[u8],
+    live: &[u8],
+    seed: Option<u64>,
+    scan: Option<&Scan>,
+    exit_due: bool,
+) -> (Value, Vec<u8>) {
+    let files = [c2h_file, h2c_file];
+    let Calls {
+        recs,
+        end,
+        mut problems,
+    } = read_calls(calls);
+    let seed = seed.unwrap_or_else(|| default_seed(calls));
+    let mut index: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
+    for c in end["conns"].as_array().map_or(&[][..], Vec::as_slice) {
+        if let Some(conn) = c["c"].as_u64() {
+            index.insert(conn, [place(&c["c2h"]), place(&c["h2c"])]);
+        }
+    }
+    let recorded = end["lines"].as_u64().unwrap_or(0);
+    let (threads, lines) = by_thread(&recs, recorded, &mut problems);
     let mut replayed: BTreeMap<u64, String> = BTreeMap::new();
     let mut divergences = Vec::new();
     let mut mix = Mix(seed);
@@ -631,6 +685,11 @@ fn replay_buffers(
     // C2: the live journal compared as raw bytes; only verified lines are published.
     let compared = compare(
         live,
+        Lifecycle {
+            kinds: &MAIN_KINDS,
+            of: false,
+            thread: "connection",
+        },
         &lines,
         recorded,
         &replayed,

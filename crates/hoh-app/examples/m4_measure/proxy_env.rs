@@ -370,7 +370,7 @@ impl Store {
 
     /// A read record whose bytes go to the connection's stream `dir` (0: client to host, 1: host to client), `off`
     /// the stream's length before them.
-    fn record_read(&self, conn: u64, dir: usize, body: &str, bytes: &[u8]) {
+    pub fn record_read(&self, conn: u64, dir: usize, body: &str, bytes: &[u8]) {
         let mut inner = self.lock();
         let g = inner.g;
         inner.g += 1;
@@ -415,6 +415,17 @@ impl Store {
         );
         inner.keep(g, &rec, Some(&text), None);
         (j, ns)
+    }
+
+    /// The seq of the next journal line (B9: the driver's recorded starting state).
+    pub fn next_line(&self) -> u64 {
+        self.lock().j
+    }
+
+    /// The journal so far (the driver's unit tests read it before a write-out).
+    #[cfg(test)]
+    pub fn journal(&self) -> Vec<u8> {
+        self.lock().journal.clone()
     }
 
     /// A request head a relay forwarded (C1.1): its place and its X-HoH-Token values, added to K.
@@ -693,47 +704,43 @@ impl Env for Live {
 
 // ---- the replay Env -----------------------------------------------------------------------------------------------
 
+/// One thread's records, consumed in order by a replay Env (the proxy's [`Replay`], the driver's `tui_env::Replay`):
+/// each call's kind and arguments matched against the code's, the first mismatch kept as the divergence, the journal
+/// lines written so far.
+#[derive(Debug)]
+pub struct Cursor<'a> {
+    recs: Vec<&'a Value>,
+    at: Cell<usize>,
+    lines: RefCell<Vec<(u64, String)>>,
+    divergence: RefCell<Option<String>>,
+}
+
 /// One connection's recorded calls, returned in order after their kind and arguments matched the code's call.
 #[derive(Debug)]
 pub struct Replay<'a> {
     conn: u64,
     scan: Option<&'a Scan>,
-    recs: Vec<&'a Value>,
-    at: Cell<usize>,
+    calls: Cursor<'a>,
     streams: [&'a [u8]; 2],
     read_at: Cell<[usize; 2]>,
     totals: Cell<Totals>,
-    lines: RefCell<Vec<(u64, String)>>,
-    divergence: RefCell<Option<String>>,
 }
 
-fn rec_g(r: &Value) -> String {
+pub fn rec_g(r: &Value) -> String {
     r.get("g").map_or_else(|| "?".to_owned(), Value::to_string)
 }
 
-impl<'a> Replay<'a> {
-    /// Connection `conn`'s replay over its records and streams; `scan`: the dry replay's decoder scan (C1.3).
-    pub fn new(
-        conn: u64,
-        recs: Vec<&'a Value>,
-        c2h: &'a [u8],
-        h2c: &'a [u8],
-        scan: Option<&'a Scan>,
-    ) -> Replay<'a> {
-        Replay {
-            conn,
-            scan,
+impl<'a> Cursor<'a> {
+    pub fn new(recs: Vec<&'a Value>) -> Cursor<'a> {
+        Cursor {
             recs,
             at: Cell::new(0),
-            streams: [c2h, h2c],
-            read_at: Cell::new([0, 0]),
-            totals: Cell::new(Totals::default()),
             lines: RefCell::new(Vec::new()),
             divergence: RefCell::new(None),
         }
     }
 
-    fn diverge(&self, why: String) {
+    pub fn diverge(&self, why: String) {
         let mut d = self.divergence.borrow_mut();
         if d.is_none() {
             *d = Some(why);
@@ -741,7 +748,7 @@ impl<'a> Replay<'a> {
     }
 
     /// The next record when it is of `kind`; else the divergence (then every later call ends the section).
-    fn take(&self, kind: &str) -> Option<&'a Value> {
+    pub fn take(&self, kind: &str) -> Option<&'a Value> {
         if self.divergence.borrow().is_some() {
             return None;
         }
@@ -769,7 +776,7 @@ impl<'a> Replay<'a> {
     }
 
     /// The record's argument `name` equals the code's.
-    fn arg(&self, r: &Value, name: &str, code: &Value) -> bool {
+    pub fn arg(&self, r: &Value, name: &str, code: &Value) -> bool {
         let got = r.get(name).unwrap_or(&Value::Null);
         if got == code {
             return true;
@@ -782,7 +789,7 @@ impl<'a> Replay<'a> {
         false
     }
 
-    fn errno(r: &Value) -> i32 {
+    pub fn errno(r: &Value) -> i32 {
         r.get("e")
             .and_then(Value::as_i64)
             .and_then(|e| i32::try_from(e).ok())
@@ -793,19 +800,19 @@ impl<'a> Replay<'a> {
         if r.get("r").and_then(Value::as_str) == Some("ok") {
             Ok(())
         } else {
-            Err(std::io::Error::from_raw_os_error(Replay::errno(r)))
+            Err(std::io::Error::from_raw_os_error(Cursor::errno(r)))
         }
     }
 
-    fn errno_unit(r: &Value) -> rustix::io::Result<()> {
+    pub fn errno_unit(r: &Value) -> rustix::io::Result<()> {
         if r.get("r").and_then(Value::as_str) == Some("ok") {
             Ok(())
         } else {
-            Err(rustix::io::Errno::from_raw_os_error(Replay::errno(r)))
+            Err(rustix::io::Errno::from_raw_os_error(Cursor::errno(r)))
         }
     }
 
-    fn n(&self, r: &Value) -> Option<usize> {
+    pub fn n(&self, r: &Value) -> Option<usize> {
         let n = r
             .get("n")
             .and_then(Value::as_u64)
@@ -814,6 +821,25 @@ impl<'a> Replay<'a> {
             self.diverge(format!("record g={}: no count", rec_g(r)));
         }
         n
+    }
+
+    /// A journal line of the code: its record's (seq, stamp), the line built from the code's own kind and fields.
+    pub fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> Option<(u64, i64)> {
+        let r = self.take("line")?;
+        if !self.arg(r, "jk", &json!(kind)) {
+            return None;
+        }
+        let (Some(j), Some(ns)) = (
+            r.get("j").and_then(Value::as_u64),
+            r.get("ns").and_then(Value::as_i64),
+        ) else {
+            self.diverge(format!("record g={}: a line without its stamp", rec_g(r)));
+            return None;
+        };
+        self.lines
+            .borrow_mut()
+            .push((j, journal_line(j, ns, kind, of, fields)));
+        Some((j, ns))
     }
 
     /// (the journal lines the replay wrote as (seq, line), the divergence, the records not consumed).
@@ -827,51 +853,63 @@ impl<'a> Replay<'a> {
     }
 }
 
+impl<'a> Replay<'a> {
+    /// Connection `conn`'s replay over its records and streams; `scan`: the dry replay's decoder scan (C1.3).
+    pub fn new(
+        conn: u64,
+        recs: Vec<&'a Value>,
+        c2h: &'a [u8],
+        h2c: &'a [u8],
+        scan: Option<&'a Scan>,
+    ) -> Replay<'a> {
+        Replay {
+            conn,
+            scan,
+            calls: Cursor::new(recs),
+            streams: [c2h, h2c],
+            read_at: Cell::new([0, 0]),
+            totals: Cell::new(Totals::default()),
+        }
+    }
+
+    /// [`Cursor::finish`].
+    pub fn finish(self) -> (Vec<(u64, String)>, Option<String>, Vec<String>) {
+        self.calls.finish()
+    }
+}
+
 impl Env for Replay<'_> {
     fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> u64 {
-        let Some(r) = self.take("line") else {
-            return 0;
-        };
-        if !self.arg(r, "jk", &json!(kind)) {
-            return 0;
-        }
-        let (Some(j), Some(ns)) = (
-            r.get("j").and_then(Value::as_u64),
-            r.get("ns").and_then(Value::as_i64),
-        ) else {
-            self.diverge(format!("record g={}: a line without its stamp", rec_g(r)));
-            return 0;
-        };
-        self.lines
-            .borrow_mut()
-            .push((j, journal_line(j, ns, kind, of, fields)));
-        j
+        self.calls.line(kind, of, fields).map_or(0, |(j, _)| j)
     }
 
     fn stop(&self) -> bool {
-        self.take("stop")
+        self.calls
+            .take("stop")
             .is_none_or(|r| r.get("r") == Some(&Value::Bool(true)))
     }
 
     fn socket(&self) -> rustix::io::Result<()> {
-        self.take("socket")
-            .map_or(Err(rustix::io::Errno::IO), Replay::errno_unit)
+        self.calls
+            .take("socket")
+            .map_or(Err(rustix::io::Errno::IO), Cursor::errno_unit)
     }
 
     fn connect(&self) -> rustix::io::Result<()> {
-        self.take("connect")
-            .map_or(Err(rustix::io::Errno::IO), Replay::errno_unit)
+        self.calls
+            .take("connect")
+            .map_or(Err(rustix::io::Errno::IO), Cursor::errno_unit)
     }
 
     fn sleep(&self, ns: u64) {
-        if let Some(r) = self.take("sleep") {
-            self.arg(r, "req", &json!(ns));
+        if let Some(r) = self.calls.take("sleep") {
+            self.calls.arg(r, "req", &json!(ns));
         }
     }
 
     fn set_nonblocking(&self, side: Side) -> std::io::Result<()> {
-        match self.take("nonblock") {
-            Some(r) if self.arg(r, "s", &json!(side.tag())) => Replay::unit(r),
+        match self.calls.take("nonblock") {
+            Some(r) if self.calls.arg(r, "s", &json!(side.tag())) => Cursor::unit(r),
             _ => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
         }
     }
@@ -882,14 +920,14 @@ impl Env for Replay<'_> {
         host: Option<PollFlags>,
     ) -> rustix::io::Result<(usize, PollFlags, PollFlags)> {
         let ask = |f: Option<PollFlags>| f.map_or(Value::Null, |f| json!(f.bits()));
-        let Some(r) = self.take("poll") else {
+        let Some(r) = self.calls.take("poll") else {
             return Err(rustix::io::Errno::IO);
         };
-        if !self.arg(r, "ec", &ask(client)) || !self.arg(r, "eh", &ask(host)) {
+        if !self.calls.arg(r, "ec", &ask(client)) || !self.calls.arg(r, "eh", &ask(host)) {
             return Err(rustix::io::Errno::IO);
         }
         if r.get("e").is_some() {
-            return Err(rustix::io::Errno::from_raw_os_error(Replay::errno(r)));
+            return Err(rustix::io::Errno::from_raw_os_error(Cursor::errno(r)));
         }
         let bits = |name: &str| {
             PollFlags::from_bits_retain(
@@ -904,7 +942,8 @@ impl Env for Replay<'_> {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
         else {
-            self.diverge(format!("record g={}: a poll without its count", rec_g(r)));
+            self.calls
+                .diverge(format!("record g={}: a poll without its count", rec_g(r)));
             return Err(rustix::io::Errno::IO);
         };
         Ok((n, bits("rc"), bits("rh")))
@@ -912,10 +951,12 @@ impl Env for Replay<'_> {
 
     fn read(&self, side: Side, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
         let broken = || Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        let Some(r) = self.take("read") else {
+        let Some(r) = self.calls.take("read") else {
             return broken();
         };
-        if !self.arg(r, "s", &json!(side.tag())) || !self.arg(r, "len", &json!(buf.len())) {
+        if !self.calls.arg(r, "s", &json!(side.tag()))
+            || !self.calls.arg(r, "len", &json!(buf.len()))
+        {
             return broken();
         }
         match r.get("r").and_then(Value::as_str) {
@@ -924,14 +965,14 @@ impl Env for Replay<'_> {
             Some("n") => {
                 let dir = usize::from(side == Side::Host);
                 let mut at = self.read_at.get();
-                let Some(n) = self.n(r) else {
+                let Some(n) = self.calls.n(r) else {
                     return broken();
                 };
-                if !self.arg(r, "off", &json!(at[dir])) {
+                if !self.calls.arg(r, "off", &json!(at[dir])) {
                     return broken();
                 }
                 let Some(bytes) = self.streams[dir].get(at[dir]..at[dir] + n) else {
-                    self.diverge(format!(
+                    self.calls.diverge(format!(
                         "record g={}: {n} byte(s) at {} beyond the capture ({} bytes)",
                         rec_g(r),
                         at[dir],
@@ -940,7 +981,8 @@ impl Env for Replay<'_> {
                     return broken();
                 };
                 if n == 0 || n > buf.len() {
-                    self.diverge(format!("record g={}: a read of {n} byte(s)", rec_g(r)));
+                    self.calls
+                        .diverge(format!("record g={}: a read of {n} byte(s)", rec_g(r)));
                     return broken();
                 }
                 buf[..n].copy_from_slice(bytes);
@@ -954,7 +996,7 @@ impl Env for Replay<'_> {
                 self.totals.set(t);
                 Ok(Some(n))
             }
-            _ => Err(std::io::Error::from_raw_os_error(Replay::errno(r))),
+            _ => Err(std::io::Error::from_raw_os_error(Cursor::errno(r))),
         }
     }
 
@@ -965,22 +1007,22 @@ impl Env for Replay<'_> {
             Side::Client => t.client_written,
             Side::Host => t.host_written,
         };
-        let Some(r) = self.take("write") else {
+        let Some(r) = self.calls.take("write") else {
             return broken();
         };
-        if !self.arg(r, "s", &json!(side.tag()))
-            || !self.arg(r, "off", &json!(off))
-            || !self.arg(r, "len", &json!(bytes.len()))
+        if !self.calls.arg(r, "s", &json!(side.tag()))
+            || !self.calls.arg(r, "off", &json!(off))
+            || !self.calls.arg(r, "len", &json!(bytes.len()))
         {
             return broken();
         }
         match r.get("r").and_then(Value::as_str) {
             Some("n") => {
-                let Some(n) = self.n(r) else {
+                let Some(n) = self.calls.n(r) else {
                     return broken();
                 };
                 if n > bytes.len() {
-                    self.diverge(format!(
+                    self.calls.diverge(format!(
                         "record g={}: {n} byte(s) accepted of {} offered",
                         rec_g(r),
                         bytes.len()
@@ -995,13 +1037,13 @@ impl Env for Replay<'_> {
                 Ok(n)
             }
             Some("again" | "intr") => Ok(0),
-            _ => Err(std::io::Error::from_raw_os_error(Replay::errno(r))),
+            _ => Err(std::io::Error::from_raw_os_error(Cursor::errno(r))),
         }
     }
 
     fn shutdown(&self, side: Side) -> std::io::Result<()> {
-        match self.take("shutdown") {
-            Some(r) if self.arg(r, "s", &json!(side.tag())) => Replay::unit(r),
+        match self.calls.take("shutdown") {
+            Some(r) if self.calls.arg(r, "s", &json!(side.tag())) => Cursor::unit(r),
             _ => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
         }
     }
@@ -1145,6 +1187,11 @@ fn occurrences(buf: &[u8], needle: &[u8]) -> Vec<usize> {
     out
 }
 
+/// `buf` holds `needle`.
+pub fn holds(buf: &[u8], needle: &[u8]) -> bool {
+    !occurrences(buf, needle).is_empty()
+}
+
 /// The dry replay's scan of the producer decoders' values (Amendment 3 C1.3 (ii)): every value of K as a substring of
 /// each value a [`Decoder`] yields; a response's decoded body is one stream (each piece scanned behind the last
 /// `longest - 1` bytes of the pieces before it, a hit counted once).
@@ -1165,11 +1212,17 @@ impl Scan {
     }
 
     pub fn feed(&self, conn: u64, decoder: Decoder, of: u64, value: &[u8]) {
+        self.feed_as(conn, decoder.tag(), decoder == Decoder::Body, of, value);
+    }
+
+    /// One value of the decoder `tag` (the driver's decoders too, tui_env.rs); `stream`: the values of one `of` are one
+    /// stream, scanned across their joins.
+    pub fn feed_as(&self, conn: u64, tag: &str, stream: bool, of: u64, value: &[u8]) {
         let longest = self.known.iter().map(Vec::len).max().unwrap_or(0);
         if longest == 0 {
             return;
         }
-        if decoder == Decoder::Body {
+        if stream {
             let mut tails = self.tails.borrow_mut();
             let tail = tails.entry(of).or_default();
             let carried = tail.len();
@@ -1177,7 +1230,7 @@ impl Scan {
             for k in &self.known {
                 for at in occurrences(tail, k) {
                     if at + k.len() > carried {
-                        self.hit(conn, decoder, of, k.len());
+                        self.hit(conn, tag, of, k.len());
                     }
                 }
             }
@@ -1190,17 +1243,17 @@ impl Scan {
         }
         for k in &self.known {
             for _ in occurrences(value, k) {
-                self.hit(conn, decoder, of, k.len());
+                self.hit(conn, tag, of, k.len());
             }
         }
     }
 
-    fn hit(&self, conn: u64, decoder: Decoder, of: u64, length: usize) {
+    fn hit(&self, conn: u64, tag: &str, of: u64, length: usize) {
         self.count.set(self.count.get() + 1);
         let mut hits = self.hits.borrow_mut();
         if hits.len() < KNOWN_MAX {
             hits.push(
-                json!({"reason": "token_decoded", "in": decoder.tag(), "c": conn, "of": of,
+                json!({"reason": "token_decoded", "in": tag, "c": conn, "of": of,
                              "length": length}),
             );
         }
@@ -1225,8 +1278,40 @@ pub struct Masked {
     pub set_overflow: bool,
 }
 
-/// The output buffers the proof masks and scans, by the name the verdict gives them.
-const BUFFERS: [&str; 4] = [C2H, H2C, "journal", CALLS];
+/// A producer's replay over its masked buffers: the calls, the streams' files, the live journal; its report and the
+/// journal it would publish.
+pub type Dry<'a> = dyn Fn(&[u8], &[Vec<u8>; 2], &[u8], &Scan) -> (Value, Vec<u8>) + 'a;
+
+/// One producer's write-out (the proxy's: [`write_out`]; the driver's: tui.rs `run`): its files, its dry replay and the
+/// exit statuses it can seal.
+pub struct Output<'a> {
+    /// token-verdict.json's `producer` (None: the proxy, which names none).
+    pub producer: Option<&'a str>,
+    /// Each capture stream's (file, name in the end record): one or two.
+    pub files: &'a [(&'a str, &'a str)],
+    pub calls: &'a str,
+    /// The file of the dry replay's report (None: the report is proved and not written).
+    pub report: Option<&'a str>,
+    /// The exit status of a complete run and of any other.
+    pub statuses: [i32; 2],
+    /// The run before the write-out was complete.
+    pub complete: bool,
+    /// A test's pause after the first file (a marker file, then a sleep).
+    pub pause: Option<&'a Path>,
+    /// The producer's dry replay over (the calls with their end record, the capture files, the live journal), its
+    /// decoders' values scanned: (the report with its `verdict.valid`, the journal it publishes).
+    pub dry: &'a Dry<'a>,
+}
+
+impl std::fmt::Debug for Output<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Output")
+            .field("producer", &self.producer)
+            .field("files", &self.files)
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The proof over the final buffers (C1.1, C1.2): K (the host token, then the forwarded values), the header-value
 /// ranges inside the request heads (the allowed occurrences), the union of every occurrence range of every value of K
@@ -1254,11 +1339,13 @@ fn conn_at(places: &BTreeMap<u64, [(usize, usize); 2]>, dir: usize, at: usize) -
         .map(|(c, _)| *c)
 }
 
-/// C1.1, C1.2 over `bufs` (the c2h file, the h2c file, the journal, the call records), in place.
+/// C1.1, C1.2 over `bufs` (the two capture files, the journal, the call records; `names`: what the verdict calls
+/// them), in place.
 fn prove(
     token: &[u8],
     inner: &Inner,
     places: &BTreeMap<u64, [(usize, usize); 2]>,
+    names: [&str; 4],
     bufs: [&mut Vec<u8>; 4],
 ) -> Proof {
     let mut proof = Proof::default();
@@ -1328,7 +1415,7 @@ fn prove(
                 proof.masked.elsewhere += 1;
                 let conn = if i < 2 { conn_at(places, i, a) } else { None };
                 proof.hit(
-                    json!({"reason": "token_elsewhere", "in": BUFFERS[i], "c": conn, "offset": a,
+                    json!({"reason": "token_elsewhere", "in": names[i], "c": conn, "offset": a,
                                  "length": b - a}),
                 );
             }
@@ -1388,6 +1475,30 @@ pub fn write_out(
     complete: bool,
     exit_line: &dyn Fn(Value) -> String,
 ) -> WriteOut {
+    let output = Output {
+        producer: None,
+        files: &[(C2H, "c2h"), (H2C, "h2c")],
+        calls: CALLS,
+        report: Some(REPLAY),
+        statuses: [0, 1],
+        complete,
+        pause,
+        dry: &|calls, files, live, scan| {
+            crate::proxy_replay::dry(calls, &files[0], &files[1], live, scan)
+        },
+    };
+    write_out_as(&output, store, token, dir, journal, exit_line)
+}
+
+/// [`write_out`] for any producer ([`Output`]): the same proof, order and status rule over its own files.
+pub fn write_out_as(
+    output: &Output<'_>,
+    store: &Store,
+    token: &[u8],
+    dir: &Path,
+    journal: &Path,
+    exit_line: &dyn Fn(Value) -> String,
+) -> WriteOut {
     let started = parts::mono_ns();
     let mut inner = {
         let mut guard = store.lock();
@@ -1408,38 +1519,42 @@ pub fn write_out(
             files[dir_i].extend_from_slice(s);
         }
         places.insert(*conn, place);
-        index.push(
-            json!({"c": conn, "c2h": [place[0].0, place[0].1], "h2c": [place[1].0, place[1].1]}),
-        );
+        let mut entry = json!({ "c": conn });
+        for ((_, name), p) in output.files.iter().zip(place) {
+            entry[*name] = json!([p.0, p.1]);
+        }
+        index.push(entry);
     }
     inner.streams.clear();
     let mut journal_buf = std::mem::take(&mut inner.journal);
     let mut calls = std::mem::take(&mut inner.calls);
-    let [c2h_file, h2c_file] = &mut files;
+    let file = |i: usize| output.files.get(i).map_or("", |f| f.0);
+    let [first, second] = &mut files;
     let proof = prove(
         token,
         &inner,
         &places,
-        [c2h_file, h2c_file, &mut journal_buf, &mut calls],
+        [file(0), file(1), "journal", output.calls],
+        [first, second, &mut journal_buf, &mut calls],
     );
     let mut masked = proof.masked;
-    let end = json!({
+    let mut end = json!({
         "k": "end", "records": inner.g, "lines": inner.j, "cap": inner.cap, "cap_option": inner.cap_option,
         "overflow": inner.overflow, "conns": index,
-        "c2h": {"len": files[0].len(), "sha256": sha256_hex(&files[0])},
-        "h2c": {"len": files[1].len(), "sha256": sha256_hex(&files[1])},
         "token": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
                   "invalid": masked.invalid, "unparsed_heads": masked.unparsed_heads,
                   "set_overflow": masked.set_overflow},
         "write_out_ns": parts::mono_ns() - started,
     });
+    for ((_, name), bytes) in output.files.iter().zip(&files) {
+        end[*name] = json!({"len": bytes.len(), "sha256": sha256_hex(bytes)});
+    }
     let records = calls.len();
     calls.extend_from_slice(end.to_string().as_bytes());
     calls.push(b'\n');
     // C1.3: the dry replay over the masked buffers, the decoders' values scanned; then what it would publish.
     let scan = Scan::new(proof.known.clone());
-    let (report, published) =
-        crate::proxy_replay::dry(&calls, &files[0], &files[1], &journal_buf, &scan);
+    let (report, published) = (output.dry)(&calls, &files, &journal_buf, &scan);
     let (decoded, decoded_hits) = scan.found();
     masked.decoded = decoded;
     let report_bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
@@ -1447,7 +1562,8 @@ pub fn write_out(
     hits.extend(decoded_hits);
     // C5.2, C5.4: the exit line of either status (one stamp) and the end record holding its exact bytes are output
     // buffers too, scanned before the first byte like the others.
-    let sealing: Vec<(String, Vec<u8>)> = [0, 1]
+    let sealing: Vec<(String, Vec<u8>)> = output
+        .statuses
         .into_iter()
         .map(|status| {
             let line = exit_line(json!({ "status": status }));
@@ -1458,11 +1574,11 @@ pub fn write_out(
         .collect();
     let mut outputs: Vec<(&str, &[u8])> = vec![
         ("journal", published.as_slice()),
-        (REPLAY, report_bytes.as_slice()),
+        (output.report.unwrap_or("report"), report_bytes.as_slice()),
     ];
     for (line, sealed) in &sealing {
         outputs.push(("exit line", line.as_bytes()));
-        outputs.push((CALLS, sealed.as_slice()));
+        outputs.push((output.calls, sealed.as_slice()));
     }
     for (name, bytes) in outputs {
         for k in &proof.known {
@@ -1498,7 +1614,7 @@ pub fn write_out(
     };
     if !reasons.is_empty() {
         // C1.4: INVALID writes no capture, call record, journal or replay content: the verdict only.
-        let verdict = json!({
+        let mut verdict = json!({
             "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
             "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
                        "decoded": masked.decoded, "invalid": masked.invalid,
@@ -1507,6 +1623,14 @@ pub fn write_out(
             "capture": {"cap": inner.cap, "cap_option": inner.cap_option, "overflow": inner.overflow},
             "hits": hits,
         });
+        if let Some(producer) = output.producer {
+            // One verdict file in a run's directory: an INVALID one of the proxy (counts and offsets) is kept in it.
+            verdict["producer"] = json!(producer);
+            verdict["proxy"] = std::fs::read(dir.join(TOKEN_VERDICT))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
+        }
         write(
             &mut errors,
             &dir.join(TOKEN_VERDICT),
@@ -1519,26 +1643,30 @@ pub fn write_out(
             errors,
             reasons,
             replay_valid,
-            status: 1,
+            status: output.statuses[1],
             exit: None,
         };
     }
-    write(&mut errors, &dir.join(C2H), &files[0]);
-    if let Some(marker) = pause {
-        let _ = std::fs::write(marker, b"{}");
-        std::thread::sleep(Duration::from_secs(30));
+    for (i, ((name, _), bytes)) in output.files.iter().zip(&files).enumerate() {
+        write(&mut errors, &dir.join(name), bytes);
+        if let (0, Some(marker)) = (i, output.pause) {
+            let _ = std::fs::write(marker, b"{}");
+            std::thread::sleep(Duration::from_secs(30));
+        }
     }
-    write(&mut errors, &dir.join(H2C), &files[1]);
     write(&mut errors, journal, &published);
-    write(&mut errors, &dir.join(REPLAY), &report_bytes);
+    if let Some(name) = output.report {
+        write(&mut errors, &dir.join(name), &report_bytes);
+    }
     // C5.2: the status, once, before the call records are sealed; their end record holds the exit line of it.
     let late = store.lock().late;
-    let status = i32::from(!(complete && replay_valid && late == 0 && errors.is_empty()));
-    let (line, sealed) = &sealing[usize::from(status == 1)];
+    let whole = output.complete && replay_valid && late == 0 && errors.is_empty();
+    let status = output.statuses[usize::from(!whole)];
+    let (line, sealed) = &sealing[usize::from(!whole)];
     calls.truncate(records);
     calls.extend_from_slice(sealed);
     calls.push(b'\n');
-    let exit = write(&mut errors, &dir.join(CALLS), &calls).then(|| line.clone());
+    let exit = write(&mut errors, &dir.join(output.calls), &calls).then(|| line.clone());
     WriteOut {
         masked,
         overflow: inner.overflow.is_some(),
@@ -1629,6 +1757,7 @@ mod tests {
             TOKEN,
             &inner,
             &places,
+            [C2H, H2C, "journal", CALLS],
             [&mut c2h, &mut h2c, &mut journal, &mut calls],
         );
         let m = proof.masked;
@@ -1659,6 +1788,7 @@ mod tests {
             TOKEN,
             &inner,
             &BTreeMap::new(),
+            [C2H, H2C, "journal", CALLS],
             [
                 &mut Vec::new(),
                 &mut Vec::new(),
