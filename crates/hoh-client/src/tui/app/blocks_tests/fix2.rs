@@ -136,6 +136,25 @@ impl SegmentFetch for Host {
         }
     }
 
+    fn search(
+        &self,
+        segment: &BodySegment,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<crate::artifact::ArtifactSearchPage, ReaderError> {
+        if let Some(gate) = &self.gate {
+            gate.take();
+        }
+        match self.objects.lock().expect("host").get(&segment.artifact_id) {
+            Some(bytes) => Ok(search_object(bytes, query, limit, cursor)),
+            None => Err(failure(
+                ReaderErrorKind::NotFound,
+                "HTTP 404 ARTIFACT_NOT_FOUND (unknown_id)",
+            )),
+        }
+    }
+
     fn immediate(&self) -> bool {
         self.gate.is_none()
     }

@@ -142,6 +142,28 @@ impl SegmentFetch for Store {
         self.slice(&segment.artifact_id, start, end)
     }
 
+    fn search(
+        &self,
+        segment: &BodySegment,
+        query: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<crate::artifact::ArtifactSearchPage, ReaderError> {
+        self.permit();
+        match self
+            .objects
+            .lock()
+            .expect("store")
+            .get(&segment.artifact_id)
+        {
+            Some(bytes) => Ok(search_object(bytes, query, limit, cursor)),
+            None => Err(failure(
+                ReaderErrorKind::NotFound,
+                "HTTP 404 ARTIFACT_NOT_FOUND (unknown_id)",
+            )),
+        }
+    }
+
     fn immediate(&self) -> bool {
         self.gate.is_none()
     }
@@ -1211,6 +1233,35 @@ fn s5b2_fix1_segment_search_continues_the_hosts_cursor_over_dense_matches() {
     stands_at(&mut blocks, "N wraps to the last", want[130]);
     blocks.next_match(true);
     stands_at(&mut blocks, "n wraps to the first", want[0]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn s5b2_fix1_segment_search_follows_an_empty_page_with_a_cursor() {
+    // The host searches at most 8 MiB per request: a page with no match and a cursor is not the end (a check's
+    // stdout.log or a candidate's patch is one object of any size). One match goes over the host's own 8 MiB edge.
+    let counted = Counted::start();
+    let len = 9 * MIB;
+    let want = [8 * MIB - 3, len - MARK.len()];
+    let body = marked_at(len, &want);
+    let (event, ids) = counted.sealed(1, "big", &body, &[]);
+    let mut blocks = Blocks::new(counted.fetch());
+    let nothing = Store::default();
+    add(&mut blocks, &nothing, &event);
+    blocks.select("big");
+    blocks.open();
+    blocks.search_for(MARK);
+    stands_at(&mut blocks, "x1", want[0] as u64);
+    let searches = counted.searches(&ids);
+    assert_eq!(searches.len(), 2, "{searches:?}");
+    assert!(
+        !searches[0].1.contains("&cursor=") && searches[1].1.contains("&cursor="),
+        "the cursor of the empty page is followed: {searches:?}"
+    );
+    blocks.next_match(true);
+    stands_at(&mut blocks, "x2", want[1] as u64);
+    blocks.next_match(true);
+    stands_at(&mut blocks, "n wraps to the first", want[0] as u64);
 }
 
 #[test]
