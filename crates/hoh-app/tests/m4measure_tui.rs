@@ -919,10 +919,24 @@ fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
         json!([read["tui"]["pid"], read["tui"]["start_time"]])
     );
     assert_eq!(view["model"]["attach"]["child_pid"], read["tui"]["pid"]);
+    // B1 (C7.3): the stable time is the attach settle line's: the last chunk's parse before its quiet window, the first
+    // screen's chunk or a later one (that chunk's own frame lines are stamped after its parse).
     let attach = &view["attach"];
-    assert!(
-        attach["head_seq"].is_u64()
-            && int(&attach["stable_mono_ns"]) >= int(&attach["first_screen_mono_ns"]),
+    let settle = kind(&driver, "settle")[0];
+    let before = &driver[..usize::try_from(int(&settle["seq"]))?];
+    let parsed = before.iter().rev().find(|l| l["kind"] == "out");
+    assert!(attach["head_seq"].is_u64(), "{attach}");
+    assert_eq!(
+        (
+            &attach["stable_mono_ns"],
+            parsed.map(|l| &l["mono_ns"]),
+            &of(&driver, settle)["kind"]
+        ),
+        (
+            &settle["stable_mono_ns"],
+            Some(&settle["stable_mono_ns"]),
+            &json!("attach")
+        ),
         "{attach}"
     );
     assert_eq!(
@@ -1097,9 +1111,9 @@ fn t10s2b_driver_a_tui_that_ends_early_ends_the_driver_at_once() -> R {
 }
 
 /// R-202: SIGKILL to the driver: no teardown of its own runs (r6 A1.4: its journal and its capture are written only
-/// after the teardown, so none exists and the replay and the consumer refuse the run); the kernel
-/// closes the master (the TUI hangs up) and PR_SET_PDEATHSIG stops the proxy, which exchanges the socket names back,
-/// logs its exit and ends; then nothing is left.
+/// after the teardown, so none exists and the replay, which then publishes nothing, and the consumer refuse the run);
+/// the kernel closes the master (the TUI hangs up) and PR_SET_PDEATHSIG stops the proxy, which exchanges the socket
+/// names back, logs its exit and ends; then nothing is left.
 #[test]
 fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a", "hold_ms": 5000}]}]);
@@ -1115,7 +1129,13 @@ fn t10s2b_driver_sigkill_leaves_the_host_socket_restored_and_no_process() -> R {
         );
     }
     assert_eq!(run.replay()["driver"]["verdict"]["valid"], false);
-    let proxy = run.proxy();
+    // Amendment 5 C7.5: the replay is INVALID (the driver's files are missing), so it publishes no line of the proxy's
+    // either; what the proxy did after the kill is read from its own log.
+    assert!(run.proxy().is_empty(), "{:?}", run.proxy());
+    let proxy: Vec<Value> = std::fs::read_to_string(run.dir.join("proxy.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
     assert_eq!(one(&proxy, "swap_back")["restored"], true, "{proxy:?}");
     let last = proxy.last().unwrap_or_else(|| panic!("an empty proxy log"));
     assert_eq!(
@@ -2725,14 +2745,14 @@ def driver(proxy, k, enter, stable):
     phase = add('phase', t0, of=0, size='80x24')
     attach = add('attach', attach_at, of=release)
     child = add('child', attach_at, of=attach, pid=tui['pid'])
-    add('out', stable, read_ns=stable, offset=1)
+    parsed = lines[add('out', stable, read_ns=stable, offset=1)]['mono_ns']
     frame = add('frame', stable, of=phase, end='show_cup', size='80x24', cursor=[22, 2], editor='>')
     add('outcome', stable, of=frame, status='seen')
-    add('settle', stable, of=attach, outcome='quiet')
+    add('settle', stable, of=attach, outcome='quiet', stable_mono_ns=parsed)
     published = add('tui', stable, of=child, **tui)
     add('registered', stable, of=published, **tui)
     add('check', stable, of=attach, ok=True)
-    add('settle', stable, of=phase, outcome='quiet')
+    add('settle', stable, of=phase, outcome='quiet', stable_mono_ns=parsed)
     end = stable
     if enter is not None:
         held = add('lock_held', enter - 50 * MS, of=0)

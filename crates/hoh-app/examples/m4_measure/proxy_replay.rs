@@ -13,7 +13,9 @@
 //! equals a sealed source byte for byte: a relay line the replay's own line, a lifecycle line the exact bytes its
 //! `line` record carries (`t`), the exit line the end record's (`exit`), each at its seq; a lifecycle or exit line
 //! that is not, a lifecycle record without its bytes, an end record without its exit line or a journal without that
-//! last line is `unrecorded_line` (the kind and stamp checks stay as early refusals). Only verified lines are
+//! last line is `unrecorded_line` (the kind and stamp checks stay as early refusals). Amendment 5 C7: the call records
+//! end at their first `end` record (a later one is the DIVERGENCE `after_end`), and the end record and the global seqs
+//! agree with the records and the capture files (`sealed_record`). Only verified lines are
 //! published, each from its source's bytes, and relation (iv) holds on them (an ended response's last body offset is
 //! its decoded_bytes).
 //!
@@ -31,7 +33,8 @@
 //! D/replay.json: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict (valid,
 //! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
 //! calls file's sha256, so a rebuild gives the same file), the capture's account (the `end` record). Exit 0 when
-//! valid, 1 when INVALID (the file is written either way).
+//! valid, 1 when INVALID: the file is written either way, but an INVALID one holds the verdict, the reasons and the
+//! diagnostics only (C7.5, [`withhold`]): no journal line and no fact of either half.
 //!
 //! `m4_measure replay --c2h F --h2c F --out O [--c2h-chunks N,N..] [--h2c-chunks N,N..]` is the known-answer mode
 //! (A1.3 (a)): the semantic facts (as the metamorphic check compares them) of one connection's hand-written client
@@ -82,12 +85,18 @@ pub fn run(argv: &[String]) -> R<i32> {
     };
     let mut report = replay(&dir, &log, seed)?;
     let mut valid = report["verdict"]["valid"] == true;
-    // Phase B: a run the driver started holds the driver's write-out too (its plan file, written before the release,
-    // names it as one): its replay is replay.json's `driver`.
-    if dir.join(crate::tui_env::PLAN).exists() {
-        let driver = crate::tui_replay::replay(&dir, seed);
+    // Phase B: a run the driver started holds the driver's write-out too (any file of the driver's names it as one,
+    // C7.5): its replay is replay.json's `driver`.
+    if let Some(driver) = crate::tui_replay::replay(&dir, seed) {
         valid &= driver["verdict"]["valid"] == true;
         report["driver"] = driver;
+    }
+    // C7.5: one half INVALID, and no line of either is published.
+    if !valid {
+        withhold(&mut report);
+        if report["driver"].is_object() {
+            withhold(&mut report["driver"]);
+        }
     }
     write_json(&out, &report)?;
     Ok(if valid { 0 } else { 1 })
@@ -480,34 +489,62 @@ fn relation_iv(journal: &[Value]) -> Vec<String> {
     out
 }
 
-/// A write-out's call records: the records in their order, the end record (Null when there is none) and what is wrong
-/// with them: not JSON, a record after the end, a capture overflow, the end record's token counts.
+/// A write-out's call records: the records in their order, the end record (Null when there is none), what is wrong with
+/// them, and the records after the end (C7.1: each a divergence, none a record of the capture).
 #[derive(Debug, Default)]
 pub struct Calls {
     pub recs: Vec<Value>,
     pub end: Value,
     pub problems: Vec<String>,
+    pub divergences: Vec<String>,
 }
 
-pub fn read_calls(calls: &[u8]) -> Calls {
-    let mut problems: Vec<String> = Vec::new();
-    let mut recs = Vec::new();
+/// The capture files a producer's end record accounts for: (the name there, the bytes), whether their digests are
+/// checked (the dry replay's buffers were digested by the write-out itself), and whether the producer masks header
+/// values (the proxy; the driver knows the host token alone).
+pub struct Sealed<'a> {
+    pub files: &'a [(&'a str, &'a [u8])],
+    pub digests: bool,
+    pub headers: bool,
+}
+
+/// The call records read (Amendment 5 C7.1, C7.2): a stream ends at its first `end` record, and every field of the end
+/// record but its duration, its header and value counts and the test option's flag equals what the records and the
+/// capture files themselves say.
+pub fn read_calls(calls: &[u8], sealed: &Sealed<'_>) -> Calls {
+    let mut out = Calls::default();
     let mut end = None;
     for (i, line) in calls.split(|b| *b == b'\n').enumerate() {
         if line.is_empty() {
             continue;
         }
+        if end.is_some() {
+            out.divergences.push(format!(
+                "calls line {i}: DIVERGENCE: after_end: a record after the end record"
+            ));
+            continue;
+        }
         match serde_json::from_slice::<Value>(line) {
             Ok(v) if v["k"] == "end" => end = Some(v),
-            Ok(v) if end.is_none() => recs.push(v),
-            Ok(_) => problems.push(format!("calls line {i}: a record after the end record")),
-            Err(e) => problems.push(format!("calls line {i}: not JSON: {e}")),
+            Ok(v) => out.recs.push(v),
+            Err(e) => out.problems.push(format!("calls line {i}: not JSON: {e}")),
         }
     }
-    let end = end.unwrap_or_else(|| {
-        problems.push("no end record: the write-out did not finish".to_owned());
-        Value::Null
-    });
+    match end {
+        Some(end) => {
+            out.problems.extend(end_problems(&end, &out.recs, sealed));
+            out.end = end;
+        }
+        None => out
+            .problems
+            .push("no end record: the write-out did not finish".to_owned()),
+    }
+    out
+}
+
+/// What the end record says against the records and the capture files (C7.2).
+fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<String> {
+    let mut problems = Vec::new();
     if !end["overflow"].is_null() {
         problems.push(format!(
             "capture_overflow: the capture reached its cap at record g={}",
@@ -534,11 +571,92 @@ pub fn read_calls(calls: &[u8]) -> Calls {
             end["token"]["set_overflow"]
         ));
     }
-    Calls {
-        recs,
-        end,
-        problems,
+    let mut sealed_record = |what: String| problems.push(format!("sealed_record: {what}"));
+    if let Some(i) = (0..recs.len()).find(|i| recs[*i]["g"] != json!(i)) {
+        sealed_record(format!(
+            "record {i} has g {}: the global seq is 0..n-1 in physical order",
+            recs[i]["g"]
+        ));
     }
+    let lines = recs.iter().filter(|r| r["k"] == "line").count();
+    for (name, n) in [("records", recs.len()), ("lines", lines)] {
+        if end[name] != json!(n) {
+            sealed_record(format!("the end record's {name} {}, {n} read", end[name]));
+        }
+    }
+    let begin = recs
+        .iter()
+        .find(|r| r["jk"] == "begin")
+        .and_then(|r| serde_json::from_str::<Value>(r["t"].as_str()?).ok())
+        .unwrap_or(Value::Null);
+    if !end["cap"].is_u64() || end["cap"] != begin["capture_cap"] {
+        sealed_record(format!(
+            "the end record's cap {}, the begin line's {}",
+            end["cap"], begin["capture_cap"]
+        ));
+    }
+    if !end["cap_option"].is_boolean() {
+        sealed_record(format!("the end record's cap_option {}", end["cap_option"]));
+    }
+    let token = &end["token"];
+    let known = token["known"].as_u64().unwrap_or(0);
+    let clean = ["elsewhere", "invalid", "unparsed_heads"]
+        .iter()
+        .all(|n| token[n] == json!(0));
+    let masks = if sealed.headers {
+        known >= 1 && token["header_values"].is_u64()
+    } else {
+        known == 1 && token["header_values"] == json!(0)
+    };
+    if !(clean && masks && token["set_overflow"] == false) {
+        sealed_record(format!("the end record's token account {token}"));
+    }
+    // The streams: each connection once, in order, its places one after the other from 0 to the file's end.
+    let mut at = vec![0u64; sealed.files.len()];
+    let mut last = None;
+    for c in end["conns"].as_array().map_or(&[][..], Vec::as_slice) {
+        let conn = c["c"].as_u64();
+        let read = |how: &[&str]| {
+            recs.iter()
+                .any(|r| r["k"] == "read" && r["c"] == c["c"] && how.iter().any(|h| r["r"] == *h))
+        };
+        if conn.is_none() || conn <= last || !read(&["n", "eof"]) {
+            sealed_record(format!("the stream of {} in the end record", c["c"]));
+        }
+        last = conn;
+        for ((name, _), at) in sealed.files.iter().zip(&mut at) {
+            let len = c[*name][1].as_u64().unwrap_or(0);
+            if c[*name] != json!([*at, len]) {
+                sealed_record(format!("the place {} of {}'s {name}", c[*name], c["c"]));
+            }
+            *at = at.saturating_add(len);
+        }
+    }
+    for ((name, bytes), at) in sealed.files.iter().zip(at) {
+        let account = &end[*name];
+        if at != bytes.len() as u64
+            || account["len"] != json!(bytes.len())
+            || (sealed.digests && account["sha256"] != json!(digest(bytes)))
+        {
+            sealed_record(format!(
+                "the {name} capture file ({} bytes) is not the end record's (its length, digest or streams)",
+                bytes.len()
+            ));
+        }
+    }
+    problems
+}
+
+/// What an INVALID replay's output holds (Amendment 5 C7.5): the verdict with its reasons, the metamorphic seed and
+/// differences, the capture's account without its exit line; no journal line and no fact.
+pub fn withhold(report: &mut Value) {
+    report["journal"] = json!([]);
+    report["withheld"] = json!(true);
+    if let Some(capture) = report["capture"].as_object_mut() {
+        capture.remove("exit");
+    }
+    report["metamorphic"] = json!({"seed": report["metamorphic"]["seed"],
+                                   "differences": report["metamorphic"]["differences"]});
 }
 
 /// The metamorphic seed when none is given: the first 8 bytes of the call records' sha256 (a rebuild gives the same).
@@ -619,7 +737,15 @@ fn replay_buffers(
         recs,
         end,
         mut problems,
-    } = read_calls(calls);
+        mut divergences,
+    } = read_calls(
+        calls,
+        &Sealed {
+            files: &[("c2h", c2h_file), ("h2c", h2c_file)],
+            digests: scan.is_none(),
+            headers: true,
+        },
+    );
     let seed = seed.unwrap_or_else(|| default_seed(calls));
     let mut index: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
     for c in end["conns"].as_array().map_or(&[][..], Vec::as_slice) {
@@ -630,7 +756,6 @@ fn replay_buffers(
     let recorded = end["lines"].as_u64().unwrap_or(0);
     let (threads, lines) = by_thread(&recs, recorded, &mut problems);
     let mut replayed: BTreeMap<u64, String> = BTreeMap::new();
-    let mut divergences = Vec::new();
     let mut mix = Mix(seed);
     let mut checked = Vec::new();
     let mut differences = Vec::new();
@@ -698,7 +823,7 @@ fn replay_buffers(
     problems.extend(relation_iv(&compared.journal));
     let equal = compared.problems.is_empty();
     let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
-    let report = json!({
+    let mut report = json!({
         "schema": "m4_measure.proxy_replay/1",
         "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
                     "journal_equal": equal,
@@ -707,5 +832,8 @@ fn replay_buffers(
         "capture": end,
         "journal": compared.journal,
     });
+    if !valid {
+        withhold(&mut report);
+    }
     (report, compared.published)
 }

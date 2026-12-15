@@ -719,10 +719,85 @@ fn t10s2b_r6_b3_an_overflow_is_invalid_and_masked() -> R {
 
 // ---- A1.9, A1.10: mutations of a capture ----------------------------------------------------------------------------
 
-/// replay.json's outputs (the journal, the verdict, the metamorphic result), serialized: everything but the copy of
-/// the capture's own end record.
-fn outputs(rep: &Value) -> String {
-    json!([rep["journal"], rep["verdict"], rep["metamorphic"]]).to_string()
+/// The metamorphic seeds an output-equivalent mutation is compared under (Amendment 5 C7.6: at least two).
+const SEEDS: [u64; 2] = [4242, 77];
+
+/// The output-equivalent rows of the mutation table (C7.6): (the row's name, the fields of replay.json that change,
+/// each with its reason). Every other field is equal under each seed of [`SEEDS`], the capture's account too.
+type Row = (&'static str, &'static [(&'static str, &'static str)]);
+const EQUIVALENT_ROWS: [Row; 2] = [
+    // A key no page digest, count or line reads: the parser's lengths and structure stay.
+    (
+        "a host byte of a JSON key, resealed",
+        &[(
+            "capture.h2c.sha256",
+            "the resealed capture's own digest, the mutation itself: replay.json copies the end record",
+        )],
+    ),
+    // A poll's own stamp: no line takes it, the order of the records stays.
+    ("a clock value of a poll, order kept", &[]),
+];
+
+/// The leaves of one JSON value (a scalar, null, an empty array or object), each with its path.
+fn leaves(value: &Value, path: &str, found: &mut std::collections::BTreeMap<String, Value>) {
+    let name = |key: &str| {
+        if path.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, v) in map {
+                leaves(v, &name(key), found);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (i, v) in items.iter().enumerate() {
+                leaves(v, &name(&i.to_string()), found);
+            }
+        }
+        leaf => {
+            found.insert(path.to_owned(), leaf.clone());
+        }
+    }
+}
+
+/// The fields where two replay.json differ (a field of one that the other lacks too).
+fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
+    let map = |v: &Value| {
+        let mut found = std::collections::BTreeMap::new();
+        leaves(v, "", &mut found);
+        found
+    };
+    let (a, b) = (map(a), map(b));
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| a.get(*k) != b.get(*k))
+        .cloned()
+        .collect()
+}
+
+/// C7.6: the replay of `dir` is output-equivalent to `base` (one replay.json a seed of [`SEEDS`]) but for exactly the
+/// fields `may` names. None, or why it is not.
+fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<String>> {
+    for (seed, base) in SEEDS.into_iter().zip(base) {
+        let (code, rep) = replay_seeded(
+            dir,
+            &dir.join("proxy.jsonl"),
+            &["--seed", &seed.to_string()],
+        )?;
+        let got = changed(base, &rep);
+        let want: std::collections::BTreeSet<String> =
+            may.iter().map(|(f, _)| (*f).to_owned()).collect();
+        if code != 0 || got != want {
+            return Ok(Some(format!(
+                "seed {seed}: exit {code}, the changed fields {got:?}, declared {want:?}"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The checks of one write-out: (A1.2 problems, replay exit, replay.json).
@@ -776,8 +851,8 @@ fn reseal(cap: &Path) -> R {
 }
 
 /// A1.9 (R-957), A1.10: each mutation class of the primitive layer on a real capture is refused by a named A1.2
-/// invariant, a replay divergence, the journal comparison or the metamorphic check, or is output-equivalent with
-/// replay.json byte-identical to the unmutated one. The table goes to stdout.
+/// invariant, a replay divergence, the journal comparison or the metamorphic check, or is output-equivalent as
+/// [`EQUIVALENT_ROWS`] declares it, field by field, under two seeds (C7.6). The table goes to stdout.
 #[test]
 fn t10s2b_r6_mutations_of_a_capture_are_refused_or_output_equivalent() -> R {
     let host = Host::start(TOKEN)?;
@@ -787,7 +862,10 @@ fn t10s2b_r6_mutations_of_a_capture_are_refused_or_output_equivalent() -> R {
     assert!(status.success(), "{status}");
     let (prim, code, base) = checks(&cap, &log)?;
     assert!(prim.is_empty() && code == 0, "{prim:?} {}", base["verdict"]);
-    let base_out = outputs(&base);
+    let bases: Vec<Value> = SEEDS
+        .iter()
+        .map(|seed| replay_seeded(&cap, &log, &["--seed", &seed.to_string()]).map(|r| r.1))
+        .collect::<R<_>>()?;
     let recs = records(&cap)?;
     let h2c = std::fs::read(cap.join("proxy-h2c.bin"))?;
     let page = h2c
@@ -963,9 +1041,15 @@ fn t10s2b_r6_mutations_of_a_capture_are_refused_or_output_equivalent() -> R {
         .filter(|(_, hit)| *hit)
         .map(|(n, _)| *n)
         .collect();
-        let equivalent = refused_by.is_empty() && outputs(&rep) == base_out;
+        let row = EQUIVALENT_ROWS.iter().find(|(n, _)| n == name);
+        let apart = match row {
+            Some((_, may)) => not_equivalent(&dir, &bases, may)?,
+            None => Some("not a declared row".to_owned()),
+        };
+        let equivalent = refused_by.is_empty() && apart.is_none();
         table.push(json!({"mutation": name, "refused_by": refused_by, "a12": prim.iter().take(2).collect::<Vec<_>>(),
-            "divergence": v["divergences"].get(0), "replay_exit": code, "equivalent": equivalent}));
+            "divergence": v["divergences"].get(0), "replay_exit": code, "equivalent": equivalent,
+            "apart": row.and(apart)}));
         assert!(
             refused_by.contains(want) || (*want == "equivalent" && equivalent),
             "mutation {name:?}: expected refusal by {want}, got {}",
