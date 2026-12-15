@@ -28,16 +28,21 @@
 //! an unparsed head holding the header name (`token_in_unparsed_head`) makes the observation INVALID: only
 //! `token-verdict.json` is written (counts, reasons, connection ids, offsets, lengths; never bytes). Otherwise the
 //! masked capture files, the dry replay's journal and replay.json, then the call records are written. K is held in
-//! memory only.
+//! memory only. The exit line (Amendment 4 C5.2) is an output buffer too: its text for either status (one stamp) and
+//! the end record holding it are scanned with the rest before the first byte; the status is computed once, after the
+//! files before the call records were written, and the call records' end record holds the exit line of that status;
+//! [`append_line`] then appends that same line to the journal.
 //!
 //! Record lines (`proxy-calls.jsonl`, one JSON object per call; `c` the connection, absent on the main thread):
-//! `line` (jk: the journal kind, j: its seq), `stop` (pre: the clock before the load, r: its result; `ns` is read
-//! after it), `stop_store` (main; pre: the clock before the store), `socket`, `connect`, `sleep` (req), `nonblock`
-//! (s), `poll` (ec, eh: the events asked of the client and host, null when not polled; r: the count or e: errno; rc,
-//! rh: revents), `read` (s, len; r: n|eof|again|intr|err, n and off: the connection stream's offset, or e),
-//! `write` (s, off: the offered range's offset in its stream, len; r: n|again|intr|err, n or e), `shutdown` (s).
+//! `line` (jk: the journal kind, j: its seq; t: a main-thread line's exact bytes, Amendment 4 C5.1), `stop` (pre:
+//! the clock before the load, r: its result; `ns` is read after it), `stop_store` (main; pre: the clock before the
+//! store), `socket`, `connect`, `sleep` (req), `nonblock` (s), `poll` (ec, eh: the events asked of the client and
+//! host, null when not polled; r: the count or e: errno; rc, rh: revents), `read` (s, len; r: n|eof|again|intr|err,
+//! n and off: the connection stream's offset, or e), `write` (s, off: the offered range's offset in its stream, len;
+//! r: n|again|intr|err, n or e), `shutdown` (s).
 //! The last line is `end` (the write-out: per connection its streams' place in the capture files, the files' lengths
-//! and sha256, the cap, the overflow, the token counts, the write-out's duration).
+//! and sha256, the cap, the overflow, the token counts, the write-out's duration; exit: the exit line's exact bytes,
+//! Amendment 4 C5.2).
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -380,7 +385,9 @@ impl Store {
         inner.keep(g, &rec, None, Some((conn, dir, bytes)));
     }
 
-    /// One journal line: its (seq, mono_ns), stamped under the lock with its `line` record.
+    /// One journal line: its (seq, mono_ns), stamped under the lock with its `line` record. A main-thread line's record
+    /// carries the line's exact bytes (`t`, without its `\n`; Amendment 4 C5.1): the replay publishes a lifecycle line
+    /// only when it equals them.
     pub fn line(
         &self,
         conn: Option<u64>,
@@ -394,12 +401,17 @@ impl Store {
         inner.j += 1;
         let ns = parts::mono_ns();
         let text = journal_line(j, ns, kind, of, fields);
+        let sealed = if conn.is_none() {
+            format!(",\"t\":{}", Value::String(text.clone()))
+        } else {
+            String::new()
+        };
         let rec = rec_line(
             g,
             conn,
             ns,
             "line",
-            &format!(",\"jk\":\"{kind}\",\"j\":{j}"),
+            &format!(",\"jk\":\"{kind}\",\"j\":{j}{sealed}"),
         );
         inner.keep(g, &rec, Some(&text), None);
         (j, ns)
@@ -1343,6 +1355,13 @@ pub struct WriteOut {
     pub reasons: Vec<&'static str>,
     /// The dry replay's verdict.
     pub replay_valid: bool,
+    /// The exit status, computed once (Amendment 4 C5.2): 1 when the token verdict is not clean (no content, no exit
+    /// line); else 0 exactly when the run's relays were complete, the dry replay is valid, no call came after the
+    /// buffers were taken and every file before the call records was written.
+    pub status: i32,
+    /// The exit line, its exact bytes, that the written end record holds (None: no end record holds an exit line, and
+    /// none is appended).
+    pub exit: Option<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1352,16 +1371,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The write-out (A1.4, B8, Amendment 3 C1): the store's buffers taken, the streams joined, masked and proved, the dry
-/// replay run over them in memory; then either only `dir/token-verdict.json` (INVALID), or the capture files, the
-/// journal at `journal` and `dir/replay.json` (the dry replay's), and the calls (its `end` record last) under `dir`.
-/// A test may pause after the first file written (`pause`: a marker file created, then a sleep), to be killed there.
+/// The write-out (A1.4, B8, Amendment 3 C1, Amendment 4 C5.2): the store's buffers taken, the streams joined, masked
+/// and proved, the dry replay run over them in memory, and the exit line (`exit_line`: its text for a status, one
+/// stamp; [`append_line`]) for either status with the end record holding it proved too; then either only
+/// `dir/token-verdict.json` (INVALID: status 1, no exit line), or the capture files, the journal at `journal` and
+/// `dir/replay.json` (the dry replay's), then the status computed once (`complete`: the run's relays all joined, no
+/// failed connect, every upload delivered; the dry replay valid; no late call; those files written) and the calls
+/// with the end record holding the exit line of that status, last. A test may pause after the first file written
+/// (`pause`: a marker file created, then a sleep), to be killed there.
 pub fn write_out(
     store: &Store,
     token: &[u8],
     dir: &Path,
     journal: &Path,
     pause: Option<&Path>,
+    complete: bool,
+    exit_line: &dyn Fn(Value) -> String,
 ) -> WriteOut {
     let started = parts::mono_ns();
     let mut inner = {
@@ -1408,6 +1433,7 @@ pub fn write_out(
                   "set_overflow": masked.set_overflow},
         "write_out_ns": parts::mono_ns() - started,
     });
+    let records = calls.len();
     calls.extend_from_slice(end.to_string().as_bytes());
     calls.push(b'\n');
     // C1.3: the dry replay over the masked buffers, the decoders' values scanned; then what it would publish.
@@ -1419,7 +1445,26 @@ pub fn write_out(
     let report_bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
     let mut hits = proof.hits;
     hits.extend(decoded_hits);
-    for (name, bytes) in [("journal", &published), (REPLAY, &report_bytes)] {
+    // C5.2, C5.4: the exit line of either status (one stamp) and the end record holding its exact bytes are output
+    // buffers too, scanned before the first byte like the others.
+    let sealing: Vec<(String, Vec<u8>)> = [0, 1]
+        .into_iter()
+        .map(|status| {
+            let line = exit_line(json!({ "status": status }));
+            let mut sealed = end.clone();
+            sealed["exit"] = Value::String(line.clone());
+            (line, sealed.to_string().into_bytes())
+        })
+        .collect();
+    let mut outputs: Vec<(&str, &[u8])> = vec![
+        ("journal", published.as_slice()),
+        (REPLAY, report_bytes.as_slice()),
+    ];
+    for (line, sealed) in &sealing {
+        outputs.push(("exit line", line.as_bytes()));
+        outputs.push((CALLS, sealed.as_slice()));
+    }
+    for (name, bytes) in outputs {
         for k in &proof.known {
             for at in occurrences(bytes, k) {
                 masked.residual += 1;
@@ -1442,23 +1487,19 @@ pub fn write_out(
             reasons.push(reason);
         }
     }
-    let mut out = WriteOut {
-        masked,
-        overflow: inner.overflow.is_some(),
-        late: 0,
-        errors: Vec::new(),
-        reasons,
-        replay_valid: report["verdict"]["valid"] == true,
-    };
-    let mut write = |path: &Path, bytes: &[u8]| {
+    let replay_valid = report["verdict"]["valid"] == true;
+    let mut errors = Vec::new();
+    let write = |errors: &mut Vec<String>, path: &Path, bytes: &[u8]| {
         if let Err(e) = std::fs::write(path, bytes) {
-            out.errors.push(format!("{}: {}", path.display(), e.kind()));
+            errors.push(format!("{}: {}", path.display(), e.kind()));
+            return false;
         }
+        true
     };
-    if !out.reasons.is_empty() {
+    if !reasons.is_empty() {
         // C1.4: INVALID writes no capture, call record, journal or replay content: the verdict only.
         let verdict = json!({
-            "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": out.reasons,
+            "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
             "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
                        "decoded": masked.decoded, "invalid": masked.invalid,
                        "unparsed_heads": masked.unparsed_heads, "residual": masked.residual},
@@ -1467,41 +1508,82 @@ pub fn write_out(
             "hits": hits,
         });
         write(
+            &mut errors,
             &dir.join(TOKEN_VERDICT),
             &serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
         );
-        out.late = store.lock().late;
-        return out;
+        return WriteOut {
+            masked,
+            overflow: inner.overflow.is_some(),
+            late: store.lock().late,
+            errors,
+            reasons,
+            replay_valid,
+            status: 1,
+            exit: None,
+        };
     }
-    write(&dir.join(C2H), &files[0]);
+    write(&mut errors, &dir.join(C2H), &files[0]);
     if let Some(marker) = pause {
         let _ = std::fs::write(marker, b"{}");
         std::thread::sleep(Duration::from_secs(30));
     }
-    write(&dir.join(H2C), &files[1]);
-    write(journal, &published);
-    write(&dir.join(REPLAY), &report_bytes);
-    write(&dir.join(CALLS), &calls);
-    out.late = store.lock().late;
-    out
+    write(&mut errors, &dir.join(H2C), &files[1]);
+    write(&mut errors, journal, &published);
+    write(&mut errors, &dir.join(REPLAY), &report_bytes);
+    // C5.2: the status, once, before the call records are sealed; their end record holds the exit line of it.
+    let late = store.lock().late;
+    let status = i32::from(!(complete && replay_valid && late == 0 && errors.is_empty()));
+    let (line, sealed) = &sealing[usize::from(status == 1)];
+    calls.truncate(records);
+    calls.extend_from_slice(sealed);
+    calls.push(b'\n');
+    let exit = write(&mut errors, &dir.join(CALLS), &calls).then(|| line.clone());
+    WriteOut {
+        masked,
+        overflow: inner.overflow.is_some(),
+        late,
+        errors,
+        reasons,
+        replay_valid,
+        status,
+        exit,
+    }
 }
 
-/// The journal's last line, after the write-out: appended to `journal` with the store's next stamp.
-pub fn append_line(
+/// The journal's last line, the exit line (B8, Amendment 4 C5.2): `seal` (the write-out) gets the line's text for any
+/// fields, stamped once, at its first use, with the store's next seq and the clock; it writes the end record holding
+/// the exact bytes of the one it seals and returns those bytes (None: none sealed, no line) with its own result. That
+/// line, the same bytes, is then appended to `journal`: (the seal's result, whether a line was appended).
+pub fn append_line<T>(
     store: &Store,
     journal: &Path,
     kind: &str,
-    fields: Value,
-) -> std::io::Result<()> {
-    let (j, ns) = {
-        let mut inner = store.lock();
-        let j = inner.j;
-        inner.j += 1;
-        (j, parts::mono_ns())
+    seal: impl FnOnce(&dyn Fn(Value) -> String) -> (T, Option<String>),
+) -> (T, std::io::Result<bool>) {
+    let stamp: Cell<Option<(u64, i64)>> = Cell::new(None);
+    let line = |fields: Value| {
+        let (j, ns) = stamp.get().unwrap_or_else(|| {
+            let mut inner = store.lock();
+            let j = inner.j;
+            inner.j += 1;
+            let first = (j, parts::mono_ns());
+            stamp.set(Some(first));
+            first
+        });
+        journal_line(j, ns, kind, None, fields)
     };
-    let mut f = std::fs::OpenOptions::new().append(true).open(journal)?;
-    writeln!(f, "{}", journal_line(j, ns, kind, None, fields))?;
-    f.flush()
+    let (sealed, text) = seal(&line);
+    let Some(text) = text else {
+        return (sealed, Ok(false));
+    };
+    let append = || -> std::io::Result<bool> {
+        let mut f = std::fs::OpenOptions::new().append(true).open(journal)?;
+        writeln!(f, "{text}")?;
+        f.flush()?;
+        Ok(true)
+    };
+    (sealed, append())
 }
 
 #[cfg(test)]

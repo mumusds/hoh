@@ -19,25 +19,25 @@
 //!
 //! On SIGTERM, SIGINT, SIGHUP or its starter's end (PR_SET_PDEATHSIG, the starter checked after it is set) it logs
 //! `stop`, stops accepting, ends its relays (each logs its `relay_end`), exchanges the names back when both still hold
-//! the inodes it recorded (`swap_back`), removes its own socket and exits after its `exit` line: 0 when the evidence
-//! is complete, 1 when a relay did not end within the stop bound, a connect to the host failed, an upload was not
-//! delivered (accepted bytes not all written to the host, or not all in complete requests: a request line the client
-//! cut before its CRLF, r3 E3, R-406), the write-out failed, its dry replay of the masked capture was not valid, or
-//! its token verdict was not clean (Amendment 3 C1.4: a value of the known set outside an X-HoH-Token header value,
-//! raw or in a decoder's value, an unusable extra header value, the known set over its bound, a capture overflow, an
-//! unparsed head holding the header name: then only `token-verdict.json` is written and no `exit` line; stderr names
-//! the counts, never a value). The token is held in memory only, to mask it (DC-T10S2B-OBS r6 B3): `--token-file`
-//! names the file the TUI client reads it from (`<project>/.hoh/host.json`); a token under 16 bytes or not printable
-//! ASCII is refused before anything is measured (`token_invalid`). Core dumps are off and a panic prints no buffer
-//! content.
+//! the inodes it recorded (`swap_back`), removes its own socket and exits after its `exit` line with one status (the
+//! one the call records' end record and the exit line hold, Amendment 4 C5.2): 0 when the evidence is complete, 1
+//! when a relay did not end within the stop bound, a connect to the host failed, an upload was not delivered
+//! (accepted bytes not all written to the host, or not all in complete requests: a request line the client cut
+//! before its CRLF, r3 E3, R-406), a file before the call records was not written, its dry replay of the masked
+//! capture was not valid, or its token verdict was not clean (Amendment 3 C1.4: a value of the known set outside an
+//! X-HoH-Token header value, raw or in a decoder's value, an unusable extra header value, the known set over its
+//! bound, a capture overflow, an unparsed head holding the header name: then only `token-verdict.json` is written and
+//! no `exit` line; stderr names the counts, never a value). The token is held in memory only, to mask it (r6 B3):
+//! `--token-file` names the file the TUI client reads it from (`<project>/.hoh/host.json`); a token under 16 bytes or
+//! not printable ASCII is refused before anything is measured (`token_invalid`). No core dump; a panic shows no bytes.
 //!
 //! Record and replay at the call boundary (DC-T10S2B-OBS r6 A1.1, A1.4, B8, B9; [`crate::proxy_env`]): the relay of
 //! one connection, `Relay::run` from the connect to `relay_end` with `relay`, `forwarded` and the parsers they call,
 //! is generic over one [`Env`]; the live Env records every call in memory (nothing is written on the timed path) and
 //! `m4_measure replay` re-runs the same code over the recorded results. The stop order: the stop, the relays joined
 //! within the stop bound, the names exchanged back, the proved write-out (`--capture DIR`: the two read streams masked,
-//! replay.json and the journal at `--log` from the dry replay, the calls last; or `token-verdict.json` only), then the
-//! `exit` line (when the journal was written), then the exit.
+//! replay.json and the journal at `--log` from the dry replay, the calls last, their end record holding the exit
+//! line; or `token-verdict.json` only), then that `exit` line (when the calls were written), then the exit.
 //!
 //! The log (`--log`; DC-T10S2B-OBS r4 P1): one JSON object per line, appended whole under one lock that
 //! also stamps it, so `seq` is contiguous from 0 and `mono_ns` (the starter's CLOCK_MONOTONIC) non-decreasing; `kind`
@@ -240,7 +240,7 @@ pub fn run(argv: &[String]) -> R<i32> {
     let project = PathBuf::from(opts.get("project")?);
     let journal = PathBuf::from(opts.get("log")?);
     let capture = PathBuf::from(opts.get("capture")?);
-    let pause = opts.opt("pause-write-out").map(PathBuf::from);
+    let pause = opts.opt("pause-write-out").map(Path::new);
     let token = proxy_env::read_token(Path::new(opts.get("token-file")?))?;
     let cap: usize = opts.num_or("capture-cap", proxy_env::CAP)?;
     if cap > proxy_env::CAP {
@@ -321,39 +321,39 @@ pub fn run(argv: &[String]) -> R<i32> {
         None,
         json!({"restored": restored["restored"] == true}),
     );
-    let out = proxy_env::write_out(&store, &token, &capture, &journal, pause.as_deref());
-    drop(token);
     let connect_failed = counts.connect_failed.load(Ordering::SeqCst);
     let truncated = counts.uploads_truncated.load(Ordering::SeqCst);
-    // C1.4: a token verdict that is not clean wrote no content (token-verdict.json only): no journal to end.
-    let written = out.reasons.is_empty();
-    let ok = unjoined == 0
-        && connect_failed == 0
-        && truncated == 0
-        && out.errors.is_empty()
-        && written
-        && out.replay_valid
-        && out.late == 0;
-    let status = i32::from(!ok);
-    let exit = if written {
-        proxy_env::append_line(&store, &journal, "exit", json!({"status": status}))
-    } else {
-        Ok(())
-    };
-    if ok && exit.is_ok() {
+    let complete = unjoined == 0 && connect_failed == 0 && truncated == 0;
+    // Amendment 4 C5.2: the write-out computes the exit status once (the relays complete, its dry replay valid, no late
+    // call, the files before the call records written) and seals the exit line of that status, its exact bytes, in
+    // the call records' end record; `append_line` then appends the same line to the journal, and the same status is
+    // the process's exit (tests/m4measure_sealed.rs compares the real exit code with the sealed and published status).
+    // The line is stamped once, when the write-out first asks for it (after its dry replay, before its first byte: the
+    // exit line of either status and the end record holding it are proved with the other output buffers, C5.4). A
+    // failure to write the call records or to append the line comes after the status: it is on stderr, and the replay
+    // refuses what it leaves (no end record or no exit line: `unrecorded_line`). A token verdict that is not clean
+    // wrote no content and no exit line (C1.4): status 1.
+    let (out, exit) = proxy_env::append_line(&store, &journal, "exit", |line| {
+        let out = proxy_env::write_out(&store, &token, &capture, &journal, pause, complete, line);
+        let exit = out.exit.clone();
+        (out, exit)
+    });
+    drop(token);
+    let status = out.status;
+    if status == 0 && out.errors.is_empty() && matches!(exit, Ok(true)) {
         return Ok(0);
     }
     eprintln!(
-        "m4_measure proxy: incomplete evidence: unjoined relays {unjoined}, failed connects {connect_failed}, \
-         uploads not delivered {truncated}, write-out errors {:?}, exit line {}, capture overflow {}, late calls {}, \
-         token verdict {:?} (occurrences elsewhere {}, decoded {}, unusable header values {}), dry replay valid {}, \
-         names {restored}",
+        "m4_measure proxy: incomplete evidence: exit status {status}, unjoined relays {unjoined}, failed connects \
+         {connect_failed}, uploads not delivered {truncated}, write-out errors {:?}, exit line {}, capture overflow \
+         {}, late calls {}, token verdict {:?} (occurrences elsewhere {}, decoded {}, unusable header values {}), dry \
+         replay valid {}, names {restored}",
         out.errors,
-        if written {
-            exit.as_ref()
-                .map_or_else(|e| e.kind().to_string(), |()| "ok".to_owned())
-        } else {
-            "not written (token-verdict.json only)".to_owned()
+        match &exit {
+            Ok(true) => "ok".to_owned(),
+            Ok(false) if out.reasons.is_empty() => "not written (no call records)".to_owned(),
+            Ok(false) => "not written (token-verdict.json only)".to_owned(),
+            Err(e) => e.kind().to_string(),
         },
         out.overflow,
         out.late,
@@ -363,7 +363,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         out.masked.invalid,
         out.replay_valid,
     );
-    Ok(1)
+    Ok(status)
 }
 
 // ---- one connection ------------------------------------------------------------------------------------------------

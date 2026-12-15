@@ -9,8 +9,13 @@
 //! `\n` (`journal_framing`), its seq values 0..n-1 in physical order (`journal_seq`), each relay line equal byte for
 //! byte to the replay's line of its seq (`line_differs`, `unreplayed_line`), each line outside the relays one of the
 //! main thread's closed list [`MAIN_KINDS`] (begin, accept, stop, swap_back by their `line` records, exit last; else
-//! `foreign_line`), every replayed or recorded line present (`missing_line`). Only verified lines are published, and
-//! relation (iv) holds on them (an ended response's last body offset is its decoded_bytes).
+//! `foreign_line`), every replayed or recorded line present (`missing_line`). Amendment 4 C5: every published line
+//! equals a sealed source byte for byte: a relay line the replay's own line, a lifecycle line the exact bytes its
+//! `line` record carries (`t`), the exit line the end record's (`exit`), each at its seq; a lifecycle or exit line
+//! that is not, a lifecycle record without its bytes, an end record without its exit line or a journal without that
+//! last line is `unrecorded_line` (the kind and stamp checks stay as early refusals). Only verified lines are
+//! published, each from its source's bytes, and relation (iv) holds on them (an ended response's last body offset is
+//! its decoded_bytes).
 //!
 //! The metamorphic check (A1.3 (b), B6) re-feeds each connection's client-read stream (the requests, `head_only` for
 //! HEAD) and its client-write accepted prefix (the responses fed through `forwarded` against those requests) in the
@@ -20,7 +25,8 @@
 //! unfinished request bytes. Never journal lines (progress lines legitimately differ by chunking, R-1055).
 //!
 //! The proxy runs this code in memory over its masked buffers before it writes a byte (the dry replay, Amendment 3
-//! C1.3: [`dry`], the decoders' values scanned), and publishes its journal and replay.json.
+//! C1.3: [`dry`], the decoders' values scanned), and publishes its journal and replay.json; the exit line does not
+//! exist yet then (its end record is not sealed), so the dry replay expects none.
 //!
 //! D/replay.json: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict (valid,
 //! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
@@ -248,22 +254,24 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// The proxy main thread's journal kinds (Amendment 3 C2.3): a closed list, each with the line of proxy.rs's `run`
-/// that writes it (`store.line(None, ..)`, the exit line by `append_line` after the write-out). A line outside every
-/// relay is one of these or `foreign_line`.
+/// that writes it (`store.line(None, ..)`, the exit line by `append_line`, sealed in the end record first). A line
+/// outside every relay is one of these or `foreign_line`.
 pub const MAIN_KINDS: [(&str, &str); 5] = [
     ("begin", "proxy.rs:259"),
     ("accept", "proxy.rs:287"),
     ("stop", "proxy.rs:303"),
     ("swap_back", "proxy.rs:318"),
-    ("exit", "proxy.rs:339"),
+    ("exit", "proxy.rs:336"),
 ];
 
-/// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp.
+/// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp,
+/// and a main-thread line's exact bytes (Amendment 4 C5.1).
 #[derive(Debug)]
 struct LineRec {
     conn: Option<u64>,
     kind: String,
     ns: Option<i64>,
+    text: Option<String>,
 }
 
 /// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (raw, each with its
@@ -275,18 +283,22 @@ struct Compared {
     problems: Vec<String>,
 }
 
-/// C2.1-C2.4: the live journal split on `\n` only, every line ending with exactly `\n` (`journal_framing`); its seq
-/// values exactly 0..n-1 in physical order, checked before any table (`journal_seq`); then each line by its `line`
+/// C2.1-C2.4, C5: the live journal split on `\n` only, every line ending with exactly `\n` (`journal_framing`); its
+/// seq values exactly 0..n-1 in physical order, checked before any table (`journal_seq`); then each line by its `line`
 /// record: a relay's line equal byte for byte to the replay's line of that seq (`unreplayed_line` when the replay
-/// wrote none, `line_differs` when it wrote another), a main-thread line of its record's kind from MAIN_KINDS at its
-/// record's stamp with no `of`, the exit line only last and only at the recorded line count (else `foreign_line`); a
-/// replay line or a line record the live journal lacks is `missing_line`. Only verified lines are published, in the
-/// live order.
+/// wrote none, `line_differs` when it wrote another); a main-thread line of its record's kind from MAIN_KINDS at its
+/// record's stamp with no `of` (else `foreign_line`, the early refusal), then equal byte for byte to the bytes its
+/// record carries (C5.1, else `unrecorded_line`); the exit line (`exit`: Some when the journal is due one, holding the
+/// end record's exit line if it has one) only last and only at the recorded line count (else `foreign_line`), then
+/// equal byte for byte to the end record's (C5.2, else `unrecorded_line`, also when the end record holds none or the
+/// journal has no exit line); a replay line or a line record the live journal lacks is `missing_line`. Only verified
+/// lines are published, each from its sealed source's bytes, in the live order (C5.3).
 fn compare(
     live: &[u8],
     recs: &BTreeMap<u64, LineRec>,
     recorded: u64,
     replayed: &BTreeMap<u64, String>,
+    exit: Option<Option<&str>>,
 ) -> Compared {
     let mut out = Compared::default();
     if !live.is_empty() && live.last() != Some(&b'\n') {
@@ -328,13 +340,15 @@ fn compare(
         parsed.push(v.unwrap_or(Value::Null));
     }
     let main = |k: &str| MAIN_KINDS.iter().any(|(m, _)| *m == k && *m != "exit");
+    let mut exit_seen = false;
     for (i, (line, v)) in raw.iter().zip(parsed).enumerate() {
         let seq = i as u64;
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
-        let verdict = if seq < recorded {
+        // Ok: the sealed source this line equals byte for byte (C5.3: what is published).
+        let verdict: Result<&str, String> = if seq < recorded {
             match recs.get(&seq) {
                 Some(LineRec { conn: Some(c), .. }) => match replayed.get(&seq) {
-                    Some(text) if text.as_bytes() == *line => Ok(()),
+                    Some(text) if text.as_bytes() == *line => Ok(text),
                     Some(_) => Err(format!(
                         "line_differs: seq {seq} (kind {kind:?}, connection {c}): the live line is not the replay's"
                     )),
@@ -346,39 +360,72 @@ fn compare(
                     conn: None,
                     kind: rk,
                     ns,
+                    text,
                 }) => {
-                    if kind == rk
+                    if !(kind == rk
                         && main(kind)
                         && v.get("of").is_none()
-                        && v.get("mono_ns").and_then(Value::as_i64) == *ns
+                        && v.get("mono_ns").and_then(Value::as_i64) == *ns)
                     {
-                        Ok(())
-                    } else {
                         Err(format!(
                             "foreign_line: seq {seq} (kind {kind:?}): its record is the main thread's {rk:?} line; \
                              a line outside the relays is a lifecycle kind at its record's stamp"
                         ))
+                    } else {
+                        match text {
+                            Some(t) if t.as_bytes() == *line => Ok(t),
+                            Some(_) => Err(format!(
+                                "unrecorded_line: seq {seq} (kind {kind:?}): the live line is not the bytes its \
+                                 record carries"
+                            )),
+                            None => Err(format!(
+                                "unrecorded_line: seq {seq} (kind {kind:?}): its record carries no line bytes"
+                            )),
+                        }
                     }
                 }
                 None => Err(format!(
                     "foreign_line: seq {seq} (kind {kind:?}): no line record"
                 )),
             }
-        } else if seq == recorded && kind == "exit" && i + 1 == raw.len() {
-            Ok(())
+        } else if let (Some(sealed), true, true, true) =
+            (exit, seq == recorded, kind == "exit", i + 1 == raw.len())
+        {
+            exit_seen = true;
+            match sealed {
+                Some(t) if t.as_bytes() == *line => Ok(t),
+                Some(_) => Err(format!(
+                    "unrecorded_line: seq {seq} (kind \"exit\"): the exit line is not the end record's"
+                )),
+                None => Err(format!(
+                    "unrecorded_line: seq {seq} (kind \"exit\"): the end record holds no exit line"
+                )),
+            }
         } else {
             Err(format!(
-                "foreign_line: seq {seq} (kind {kind:?}): beyond the {recorded} recorded line(s) only the exit line, last"
+                "foreign_line: seq {seq} (kind {kind:?}): beyond the {recorded} recorded line(s) only the exit line \
+                 of the end record, last"
             ))
         };
         match verdict {
-            Ok(()) => {
-                out.published.extend_from_slice(line);
-                out.published.push(b'\n');
-                out.journal.push(v);
-            }
+            Ok(source) => match serde_json::from_str::<Value>(source) {
+                Ok(sealed) => {
+                    out.published.extend_from_slice(source.as_bytes());
+                    out.published.push(b'\n');
+                    out.journal.push(sealed);
+                }
+                Err(e) => out.problems.push(format!(
+                    "unrecorded_line: seq {seq}: its source is not JSON: {e}"
+                )),
+            },
             Err(why) => out.problems.push(why),
         }
+    }
+    if exit.is_some() && !exit_seen {
+        out.problems.push(format!(
+            "unrecorded_line: seq {recorded} (kind \"exit\"): the journal's last line is not the end record's exit \
+             line"
+        ));
     }
     let wanted: std::collections::BTreeSet<u64> =
         replayed.keys().chain(recs.keys()).copied().collect();
@@ -421,18 +468,19 @@ pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> R<Value> {
     let c2h = std::fs::read(dir.join(C2H))?;
     let h2c = std::fs::read(dir.join(H2C))?;
     let live = std::fs::read(log)?;
-    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None).0)
+    Ok(replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0)
 }
 
 /// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
 /// is written, the decoders' values scanned by `scan`: (replay.json's value, the journal it publishes: the verified
-/// lines, raw).
+/// lines, raw). The journal is due no exit line yet (C5.2: it is sealed after this replay).
 pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> (Value, Vec<u8>) {
-    replay_buffers(calls, c2h, h2c, live, None, Some(scan))
+    replay_buffers(calls, c2h, h2c, live, None, Some(scan), false)
 }
 
 /// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
-/// journal), in memory: the file mode's and the dry replay's one code. (replay.json's value, the published journal.)
+/// journal), in memory: the file mode's and the dry replay's one code; `exit_due`: the journal ends with the exit line
+/// the end record holds (the file mode). (replay.json's value, the published journal.)
 fn replay_buffers(
     calls: &[u8],
     c2h_file: &[u8],
@@ -440,6 +488,7 @@ fn replay_buffers(
     live: &[u8],
     seed: Option<u64>,
     scan: Option<&Scan>,
+    exit_due: bool,
 ) -> (Value, Vec<u8>) {
     let files = [c2h_file, h2c_file];
     let mut problems: Vec<String> = Vec::new();
@@ -516,6 +565,7 @@ fn replay_buffers(
                 conn,
                 kind: r["jk"].as_str().unwrap_or("").to_owned(),
                 ns: r["ns"].as_i64(),
+                text: r["t"].as_str().map(str::to_owned),
             };
             if lines.insert(j, rec).is_some() {
                 problems.push(format!(
@@ -579,7 +629,13 @@ fn replay_buffers(
         );
     }
     // C2: the live journal compared as raw bytes; only verified lines are published.
-    let compared = compare(live, &lines, recorded, &replayed);
+    let compared = compare(
+        live,
+        &lines,
+        recorded,
+        &replayed,
+        exit_due.then(|| end["exit"].as_str()),
+    );
     problems.extend(relation_iv(&compared.journal));
     let equal = compared.problems.is_empty();
     let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
