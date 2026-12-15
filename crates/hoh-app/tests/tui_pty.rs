@@ -1856,6 +1856,303 @@ fn an_attached_tui_whose_host_stops_while_its_window_is_read_goes_on_with_its_ru
     Ok(())
 }
 
+/// FL69-R-100 (DC-FLAKE69-HOST H6, the review's Q1; REQ-005 behaviour 3): the screen CI kept (`暂不可用：GONE the host
+/// is stopping; retry with the next host`, `run.resumed` never drawn), with the product's TUI and a real next host. The
+/// first host's last answer to the window's inputs page is 503 GONE, given by a stand-in on its socket path that took
+/// the request; from before that answer on the next host serves the path (another token, `host.json` names it). Before
+/// the fix the reader's next request (200 ms later, with the old token) reached the next host: 403, the reader ended.
+/// The TUI goes on with its run: the window is read again from the next host, the run's next event is drawn, received
+/// from it, and its pause is accepted there.
+#[cfg(debug_assertions)]
+#[test]
+fn an_attached_tui_whose_window_page_is_answered_503_goes_on_with_its_run_through_the_next_host()
+-> R {
+    use std::io::{Read as _, Write as _};
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let config = || {
+        let mut config = hoh_app::host::HostConfig::new(&project);
+        config.port = 0;
+        config.store.wal_probe = Some(hoh_core::persistence::selftest::ProbeCommand {
+            program: env!("CARGO_BIN_EXE_hoh").into(),
+            args: vec![hoh_core::persistence::selftest::PROBE_ARG.into()],
+            env: Vec::new(),
+            answer_timeout: WAIT,
+        });
+        config
+    };
+    let first = runtime.block_on(hoh_app::host::Host::start(config()))?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, resume_state, created_at) VALUES \
+           ('R', :p, 'PAUSED', 'AUTO', 1, 'CREATED', '2026-11-07T00:00:00Z');",
+    )?;
+    // The reader is held before it reads its window (debug builds only); the TUI is attached meanwhile.
+    let hold = home.join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("tx-snapshot"), b"1")?;
+    let reached = hold.join("tx-snapshot.reached");
+    let hold_s = hold.display().to_string();
+    let pty = Pty::new(30, 100)?;
+    let baseline = pty.stty()?;
+    let child = spawn_in(
+        &pty,
+        &project,
+        &home,
+        &["attach", "R"],
+        &[("HOH_DEBUG_HOLD_DIR", &hold_s)],
+    )?;
+    let mut s = Session {
+        child,
+        pty,
+        baseline,
+    };
+    let end = std::time::Instant::now() + WAIT;
+    while !reached.exists() {
+        if std::time::Instant::now() > end {
+            return Err("the reader never reached its window".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The first host stops; no client of the project starts a host of its own meanwhile.
+    runtime.block_on(first.shutdown());
+    let project_lock = std::fs::File::open(&project)?;
+    rustix::fs::flock(
+        &project_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    // A stand-in takes the first host's socket path: it answers the window's event pages (nothing in them, the
+    // watermark echoed) and holds the inputs page until told, then answers it 503 GONE and leaves.
+    let path = project.join(".hoh/host.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    let (asked_tx, asked) = std::sync::mpsc::channel::<String>();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let stand_in = std::thread::spawn(move || -> Vec<String> {
+        let mut seen = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            let line = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            seen.push(line.clone());
+            if line.contains("/inputs?") {
+                let _ = asked_tx.send(line);
+                let _ = go_rx.recv();
+                let body = r#"{"code":"GONE","message":"the host is stopping; retry with the next host","retryable":true,"current_revision":null}"#;
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                break;
+            }
+            let h = line
+                .split("watermark=")
+                .nth(1)
+                .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+                .unwrap_or("0")
+                .to_owned();
+            let body = format!(r#"{{"items":[],"watermark":{h},"next_cursor":null}}"#);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+        seen
+    });
+    std::fs::remove_file(hold.join("tx-snapshot"))?;
+    asked
+        .recv_timeout(WAIT)
+        .map_err(|_| "the window's inputs page was never asked")?;
+    // The next host serves the socket path from now on (another token; `host.json` names it): the stand-in's
+    // listener is the unlinked inode, the path is the next host's.
+    let second = runtime.block_on(start_when_free(config()))?;
+    // The first host's last answer: 503 GONE.
+    go.send(())?;
+    let seen = stand_in.join().map_err(|_| "stand-in")?;
+    drop(project_lock);
+    let resumed = post_command(
+        &project,
+        r#"{"schema_version":"1.0","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"k-resume","kind":"ResumeRun","run_id":"R","expected_revision":1,"payload":{"reason":"test"}}"#,
+    )?;
+    assert!(resumed.contains(" 202 "), "{resumed}");
+    let shown = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |shown| {
+        shown.contains("run.resumed")
+    })
+    .map_err(|why| format!("{why}; the stand-in took {seen:?}"))?;
+    println!("R-100 the stand-in took {seen:#?}; the screen:\n{shown}");
+    assert!(
+        seen.last()
+            .is_some_and(|line| line.starts_with("GET /v1/runs/R/inputs?")),
+        "the inputs page is the stand-in's last request, answered 503: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|line| line.starts_with("GET /v1/runs/R/events?")
+                || line.starts_with("GET /v1/runs/R/inputs?")),
+        "only the window's pages were asked of the stopping host: {seen:?}"
+    );
+    // Ctrl+C, the second choice (暂停), Enter: sent to the next host.
+    let from = s.pty.output().len();
+    s.pty.send(b"\x03")?;
+    s.pty.wait_for("暂停", from, WAIT)?;
+    s.pty.send(b"\x1b[B")?;
+    std::thread::sleep(Duration::from_millis(100));
+    s.pty.send(b"\r")?;
+    s.pty
+        .wait_for("PauseRun 已受理", from, Duration::from_secs(20))?;
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM commands WHERE kind = 'PauseRun'",
+        )?,
+        "1"
+    );
+    assert_eq!(s.detach()?, Some(0));
+    runtime.block_on(second.shutdown());
+    Ok(())
+}
+
+/// FL69-R-103 (DC-FLAKE69-HOST H5; M4-T05 S5a-2): the screen is stale already (its stream ended when the host
+/// stopped) when the connection is refused: the reconnect guidance (`host 认证失效` in the status line, the note
+/// naming 重新连接) is drawn at once, though no event came. Before the fix the change of the connection's state did
+/// not mark the screen for redraw, and the screen kept `host 已连接`. A stand-in on the stopped host's socket path
+/// answers 403 FORBIDDEN to every request (`host.json` names it with the first host's token): the reader's look for
+/// the host again is refused by its health check (before the fix, by the reopen with the old token).
+#[test]
+fn an_attached_tui_on_a_stale_screen_draws_the_reconnect_guidance_once_its_connection_is_refused()
+-> R {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let config = || {
+        let mut config = hoh_app::host::HostConfig::new(&project);
+        config.port = 0;
+        config.store.wal_probe = Some(hoh_core::persistence::selftest::ProbeCommand {
+            program: env!("CARGO_BIN_EXE_hoh").into(),
+            args: vec![hoh_core::persistence::selftest::PROBE_ARG.into()],
+            env: Vec::new(),
+            answer_timeout: WAIT,
+        });
+        config
+    };
+    let first = runtime.block_on(hoh_app::host::Host::start(config()))?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, resume_state, created_at) VALUES \
+           ('R', :p, 'PAUSED', 'AUTO', 1, 'CREATED', '2026-11-07T00:00:00Z');",
+    )?;
+    let s = open_attach(&project, &home)?;
+    let resumed = post_command(
+        &project,
+        r#"{"schema_version":"1.0","command_id":"00000000-0000-4000-8000-000000000001","idempotency_key":"k-resume","kind":"ResumeRun","run_id":"R","expected_revision":1,"payload":{"reason":"test"}}"#,
+    )?;
+    assert!(resumed.contains(" 202 "), "{resumed}");
+    pty::screen_until(&s.pty, 30, 100, WAIT, |shown| shown.contains("run.resumed"))?;
+    // The project is this test's as long as a client starting a host would hold it: the TUI starts none.
+    let project_lock = std::fs::File::open(&project)?;
+    rustix::fs::flock(
+        &project_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    let named = std::fs::read_to_string(project.join(".hoh/host.json"))?;
+    // The host stops: its stream ends (the screen goes stale) and its files go.
+    runtime.block_on(first.shutdown());
+    // A stand-in takes its socket path at once and answers 403 FORBIDDEN to every request: from now on it is the
+    // host `host.json` names, with the first host's token.
+    let listener = std::os::unix::net::UnixListener::bind(project.join(".hoh/host.sock"))?;
+    listener.set_nonblocking(true)?;
+    let (refused_tx, refused) = std::sync::mpsc::channel::<String>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_in = stop.clone();
+    let stand_in = std::thread::spawn(move || {
+        while !stop_in.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(WAIT));
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        buf.push(byte[0]);
+                    }
+                    let line = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let _ = refused_tx.send(line);
+                    let body = r#"{"code":"FORBIDDEN","message":"missing or wrong X-HoH-Token","retryable":false,"current_revision":null}"#;
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    std::fs::write(project.join(".hoh/host.json"), &named)?;
+    // The screen is stale already: the stream ended.
+    pty::screen_until(&s.pty, 30, 100, WAIT, |shown| shown.contains("stale"))?;
+    // The refusal: the stand-in's first answer (the health check of the look for the host again; before the fix
+    // the reopen with the old token).
+    let line = refused
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|_| "nothing was asked of the stand-in")?;
+    println!("R-103 the stand-in's first request: {line}");
+    pty::screen_until(&s.pty, 30, 100, Duration::from_secs(15), |shown| {
+        shown.contains("认证失效")
+    })
+    .map_err(|why| format!("{why}; the stand-in was asked {line}"))?;
+    let shown = pty::screen(&s.pty.output(), 30, 100)?;
+    println!("R-103 the screen:\n{shown}");
+    assert!(shown.contains("重新连接"), "{shown}");
+    stop.store(true, Ordering::SeqCst);
+    let _ = stand_in.join();
+    drop(project_lock);
+    assert_eq!(s.detach()?, Some(0));
+    Ok(())
+}
+
 /// TEST-001-01's runs, their ids as a host gives them (UUIDs): A PAUSED at revision 7, B COMPLETED; neither has a
 /// specification or a Commander binding, so nothing wakes for them.
 const RUN_A: &str = "a1f04c7e-2b9d-4e63-8c5a-7d2e9b13f046";
