@@ -3054,6 +3054,31 @@ pub(crate) mod toolstream_c2a {
         );
     }
 
+    // BR-6.8: completion("X") has one overlong line and no publishable body.
+    fn assert_granted_line(gap: &PublicPart, end: &PublicPart, seq: u64) {
+        for part in [gap, end] {
+            assert_eq!(part.native_stream, "codex-app-server");
+            assert_eq!(part.block_key, "tool/X");
+            assert_eq!(part.native_item_id, "item/completed/X");
+            assert_eq!(part.stream, "output");
+            assert_eq!(part.received_offset, seq);
+            assert_eq!(part.first_offset, 0);
+            assert!(part.text.is_empty());
+            assert!(!part.complete);
+        }
+        assert_eq!(gap.kind, PublicKind::Gap);
+        assert_eq!(
+            gap.activity.as_deref(),
+            Some("native_tool_output_line_withheld")
+        );
+        assert_eq!(gap.part, 1);
+        assert_eq!(gap.withheld_bytes, Some(1_048_576));
+        assert_eq!(end.kind, PublicKind::ToolEnd);
+        assert_eq!(end.activity, None);
+        assert_eq!(end.part, 2);
+        assert_eq!(end.withheld_bytes, None);
+    }
+
     // G11, reader half.
     pub(crate) async fn binding_and_invalidation() {
         let done = completion("X");
@@ -3069,7 +3094,25 @@ pub(crate) mod toolstream_c2a {
             assert_eq!(got.asks, [Some(1)], "the second completion has no start");
             assert_eq!(got.report.reread_granted, matched);
             assert_eq!(got.report.reread_refused, 1 - matched);
-            today(&got);
+            if matched == 1 {
+                let [start, gap, end, duplicate, eof] = got.parts.as_slice() else {
+                    panic!("expected 5 parts, got {}", got.parts.len());
+                };
+                assert_eq!(start.kind, PublicKind::ToolStart);
+                assert_granted_line(gap, end, 1);
+                assert_eq!(duplicate.kind, PublicKind::Gap);
+                assert_eq!(duplicate.activity.as_deref(), Some("native_frame_reduced"));
+                assert_eq!(duplicate.received_offset, 2);
+                assert_eq!(duplicate.part, 0);
+                assert_eq!(duplicate.first_offset, 0);
+                assert_eq!(duplicate.withheld_bytes, None);
+                assert!(duplicate.text.is_empty());
+                assert!(!duplicate.complete);
+                assert_eq!(eof.kind, PublicKind::Gap);
+                assert_eq!(eof.activity.as_deref(), Some("native_stream_unfinished"));
+            } else {
+                today(&got);
+            }
         }
     }
 
@@ -3152,7 +3195,15 @@ pub(crate) mod toolstream_c2a {
         ] if a == b"{}" && b == START.as_bytes() && c == b"1" && d == b"2"));
         assert_eq!(got.report.reread_granted, 1);
         assert_eq!(got.report.bytes, input.len() as u64 + 4);
-        today(&got);
+        let [first, start, gap, end, summary, eof] = got.parts.as_slice() else {
+            panic!("expected 6 parts, got {}", got.parts.len());
+        };
+        assert_eq!(first.kind, PublicKind::Diagnostic);
+        assert_eq!(start.kind, PublicKind::ToolStart);
+        assert_granted_line(gap, end, 2);
+        assert_eq!(summary.kind, PublicKind::Diagnostic);
+        assert_eq!(eof.kind, PublicKind::Gap);
+        assert_eq!(eof.activity.as_deref(), Some("native_stream_unfinished"));
 
         // A second truncated member, or a marker supplied in the input in place
         // of the watched string, must never cause the reader to ask (BR-1).
@@ -3287,7 +3338,12 @@ pub(crate) mod toolstream_c2a {
             read_stdout_with_copy_for_test(&input, "", Script::Answer(granted(2, 0, "X"))).await;
         assert_eq!(got.asks, [Some(2)]);
         assert_eq!(got.report.reread_granted, 1);
-        today(&got);
+        let [start, other_turn, gap, end] = got.parts.as_slice() else {
+            panic!("expected 4 parts, got {}", got.parts.len());
+        };
+        assert_eq!(start.kind, PublicKind::ToolStart);
+        assert_eq!(other_turn.kind, PublicKind::Diagnostic);
+        assert_granted_line(gap, end, 2);
     }
 }
 

@@ -1362,10 +1362,10 @@ fn low19_fix1_the_envelope_is_exact_and_a_leaf_in_the_reason_clause_is_refused()
         ("a number leaf", &|t| in_reason(t, " 7")),
         ("a boolean leaf", &|t| in_reason(t, " true")),
         ("another revision", &|t| {
-            t.replacen(" rev 1；", " rev 2；", 1)
+            t.replacen(" rev 2；", " rev 1；", 1)
         }),
         ("a non-canonical revision", &|t| {
-            t.replacen(" rev 1；", " rev 01；", 1)
+            t.replacen(" rev 2；", " rev 02；", 1)
         }),
         ("another id", &|t| {
             t.replacen("；消息 ans；", "；消息 other；", 1)
