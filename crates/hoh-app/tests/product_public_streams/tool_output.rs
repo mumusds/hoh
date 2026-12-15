@@ -126,7 +126,23 @@ async fn run_case(case: Case) -> R {
     let project = world.project();
     let path = world.dir.path().join("host.log");
     let log = StderrLog::start(&path, 1 << 20, 2)?;
-    let host = start_when_free(world.config()).await?;
+    let (tx, stats) = std::sync::mpsc::channel();
+    let registry = world.registry();
+    let mut config = world.config_with(Default::default(), registry.clone(), None, None);
+    let execution = &config.config.execution;
+    let executor = hoh_app::host::product::ProductExecutor::new(
+        registry,
+        project.clone(),
+        env!("CARGO_BIN_EXE_hoh").into(),
+        (
+            Duration::from_secs(execution.cancel_native_grace_seconds.into()),
+            Duration::from_secs(execution.cancel_term_grace_seconds.into()),
+        ),
+    )
+    .with_global_root(Some(world.global_root()))
+    .with_reread_stats(tx);
+    config.runner.as_mut().ok_or("no runner")?.executor = std::sync::Arc::new(executor);
+    let host = start_when_free(config).await?;
     let result = async {
         let run = started(&host, &project, "tool-output").await?;
         ready(&project, &run, &[(TASK, &role(TASK))])?;
@@ -241,7 +257,13 @@ async fn run_case(case: Case) -> R {
     }
     assert_eq!(digest(actual.as_bytes()), digest(turn.clean.as_bytes()));
     assert!(actual == turn.clean, "reassembled output differs");
-    check_debug(&std::fs::read_to_string(path)?)?;
+    let peak = check_debug(&std::fs::read_to_string(path)?)?;
+    let (attempt, elapsed, reported_peak) = stats.try_recv()?;
+    assert_eq!(attempt, ATTEMPT);
+    assert_eq!(reported_peak, peak);
+    assert!(stats.try_recv().is_err());
+    assert!(!elapsed.is_zero());
+    println!("5 MiB reread job wall time: {} us", elapsed.as_micros());
     Ok(())
 }
 
@@ -348,7 +370,7 @@ async fn read_body(host: &Host, part: &Value) -> R<String> {
     Ok(body)
 }
 
-fn check_debug(log: &str) -> R {
+fn check_debug(log: &str) -> R<usize> {
     let lines: Vec<_> = log
         .lines()
         .filter_map(|s| s.strip_prefix("DEBUG tool_reread "))
@@ -369,5 +391,5 @@ fn check_debug(log: &str) -> R {
         "timeouts":0,"starts_refused":0,"jobs":1,"peak":peak})
     );
     println!("DEBUG tool_reread {line}");
-    Ok(())
+    Ok(usize::try_from(peak)?)
 }

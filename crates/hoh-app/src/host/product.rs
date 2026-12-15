@@ -37,6 +37,8 @@ pub struct ProductExecutor {
     keys: Option<KeyHook>,
     /// A test's look at each diagnostic a turn collects as it collects it; the product has none.
     observe: Option<hoh_agents::adapter::Observe>,
+    /// Test-only readback of job time and peak, never an event or log field for time.
+    reread_stats: Option<std::sync::mpsc::Sender<(String, Duration, usize)>>,
     /// A test's hold as a finished turn's raw logs are kept, before they are (CR-006); the product has none.
     keeping: Option<KeepingHook>,
     /// A test's call as each turn is about to be prepared; the product has none.
@@ -119,6 +121,7 @@ impl ProductExecutor {
             public_streams: Mutex::default(),
             keys: None,
             observe: None,
+            reread_stats: None,
             keeping: None,
             preparing: None,
             stopping: tokio::sync::watch::Sender::new(false),
@@ -167,6 +170,16 @@ impl ProductExecutor {
     #[doc(hidden)]
     pub fn with_observe(mut self, hook: DiagnosticSeen) -> ProductExecutor {
         self.observe = Some(hoh_agents::adapter::Observe(hook));
+        self
+    }
+
+    /// Observe the elapsed time and peak for each App Server stdout with re-read work.
+    #[doc(hidden)]
+    pub fn with_reread_stats(
+        mut self,
+        tx: std::sync::mpsc::Sender<(String, Duration, usize)>,
+    ) -> Self {
+        self.reread_stats = Some(tx);
         self
     }
 
@@ -1461,7 +1474,23 @@ impl Executor for ProductExecutor {
         }
         let held = match &prepared {
             Prepared::Claude(turn) => hoh_agents::claude::start(&attempt, turn, &gate),
-            Prepared::Codex(turn) => hoh_agents::codex::start(&attempt, turn, &gate),
+            Prepared::Codex(turn) => {
+                let stats = self.reread_stats.clone();
+                hoh_agents::codex::start_with_app_server_stdout(
+                    &attempt,
+                    turn,
+                    &gate,
+                    move |id, report| {
+                        super::log::reread(id, report);
+                        if report.reread_jobs != 0
+                            && let Some(tx) = stats
+                        {
+                            let _ =
+                                tx.send((id.to_owned(), report.reread_elapsed, report.reread_peak));
+                        }
+                    },
+                )
+            }
             Prepared::Pi(turn) => hoh_agents::pi::start(&attempt, turn, &gate),
         }
         .map_err(|r| {
