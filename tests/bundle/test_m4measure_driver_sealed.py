@@ -2,8 +2,8 @@
 
 - C7.3, B1 (R-1500): the stable time is the attach `settle` line's own `stable_mono_ns`, never a later line's stamp: the
   `out` and `frame` clocks apart, a getRun between them.
-- C7.2 (R-1502): the fields each driver line may carry are a closed list in tui_env.rs (LINE_FIELDS), none a base key,
-  equal to tui_path's GRAMMAR; the registration's are REGISTRATION's.
+- C7.2 (R-1502): the fields each driver line may carry are a closed list (schema.rs LINES, C9.1), none a base key, equal
+  to tui_path's GRAMMAR; the registration's are REGISTRATION's.
 - C7.5 (R-1507): the consumer reads no line of a replay that is not valid, and none of a withheld one.
 - C7.4 (R-1503): each file the driver writes before its write-out goes through one proved writer.
 """
@@ -85,12 +85,13 @@ class T10S2BR6BFix1ClosedFields(unittest.TestCase):
     """R-1502: what a driver line may carry is a closed list by kind."""
 
     def test_s2b_r6b_fix1_the_line_fields_are_the_grammars(self):
-        env = (EXAMPLE / 'tui_env.rs').read_text(encoding='utf-8')
-        self.assertIn('pub const LINE_FIELDS', env, 'tui_env.rs has no closed list of the fields a line may carry')
-        table = env[env.index('pub const LINE_FIELDS'):]
+        # One table of both producers since C9.1 (schema.rs LINES, test_m4measure_schema.py): the driver's rows.
+        table = (EXAMPLE / 'schema.rs').read_text(encoding='utf-8')
+        self.assertIn('pub const LINES', table, 'schema.rs has no closed list of the fields a line may carry')
+        table = table[table.index('pub const LINES'):]
         table = table[:table.index('\n];')]
-        fields = {kind: set(re.findall(r'"(\w+)"', names))
-                  for kind, names in re.findall(r'\(\s*"(\w+)",\s*&\[([^\]]*)\]', table)}
+        rows = re.findall(r'line\(Half::Driver, "(\w+)", "tui\.rs:(\d+)", [RDV], Of::\w+, &\[(.*)\]\),', table)
+        fields = {kind: set(re.findall(r'\("(\w+)"', names)) for kind, _, names in rows}
         declared = {kind: {f.name for f in k.fields} for kind, k in tui_path.GRAMMAR['driver'].items()}
         for kind, names in fields.items():
             self.assertEqual(names, declared[kind], kind)
@@ -100,7 +101,7 @@ class T10S2BR6BFix1ClosedFields(unittest.TestCase):
         self.assertEqual(fields['registered'], {f.name for f in tui_path.REGISTRATION})
         # Each row names the line of tui.rs that writes the kind.
         tui = (EXAMPLE / 'tui.rs').read_text(encoding='utf-8').split('\n')
-        for kind, at in re.findall(r'"(\w+)",\s*&\[[^\]]*\],\s*"tui\.rs:(\d+)"', table):
+        for kind, at, _ in rows:
             near = '\n'.join(tui[int(at) - 1:int(at) + 3])
             self.assertIn(f'"{kind}"', near, f'{kind}: tui.rs:{at}')
 

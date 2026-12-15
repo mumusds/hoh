@@ -561,7 +561,7 @@ pub fn winsize(size: Size) -> rustix::termios::Winsize {
 }
 
 /// Opens the PTY: its master, and its slave (the TUI's command takes it).
-fn open_pty(size: Size) -> R<(Master, OwnedFd)> {
+pub(crate) fn open_pty(size: Size) -> R<(Master, OwnedFd)> {
     use rustix::pty::OpenptFlags;
     let master =
         rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
@@ -1327,7 +1327,9 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
     };
     let value = serde_json::from_slice(&plan)?;
-    let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some(), &token));
+    // The option's use is a fact of its own (R-1600): its value may equal the production cap.
+    let cap_option = opts.opt("capture-cap").is_some();
+    let store = Arc::new(Store::new(cap, cap_option, &token));
     // C7.4: a refusal before anything is measured leaves its verdict, the only file.
     let refuse = |why: &str| -> R<i32> {
         store.protocol_hit("token_in_plan", tui_env::PLAN, None);
@@ -1371,7 +1373,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         "begin",
         None,
         json!({"pid": d.timer["pid"], "start_time": d.timer["start_time"], "boot_id": c["boot_id"],
-               "time_ns": c["time_ns"], "capture_cap": cap}),
+               "time_ns": c["time_ns"], "capture_cap": cap, "cap_option": cap_option}),
     );
     d.line(
         "plan",
@@ -1689,6 +1691,7 @@ mod tests {
         begin["boot_id"] = c["boot_id"].clone();
         begin["time_ns"] = c["time_ns"].clone();
         begin["capture_cap"] = json!(tui_env::CAP);
+        begin["cap_option"] = json!(false);
         store.line(None, "begin", None, begin);
         let of = json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns});
         store.line(None, "plan", Some(0), of);

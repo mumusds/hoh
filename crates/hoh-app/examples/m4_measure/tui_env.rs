@@ -66,7 +66,7 @@ pub const READER: u64 = 1;
 ///   `Section::decoded`).
 /// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:804,
 ///   `Section::wait_file`).
-/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:349, `replay_buffers`).
+/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:322, `replay_buffers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Text,
@@ -86,38 +86,8 @@ impl Decoder {
     }
 }
 
-/// The fields each line of the driver's journal may carry beside the base keys (Amendment 5 C7.2), by kind: a closed
-/// list, each with the line of tui.rs that writes the kind (the first of two). A line is produced from the driver code's
-/// own values; of a file another process wrote only the registration's three fields are one ([`registration`]).
-pub const LINE_FIELDS: [(&str, &[&str], &str); 21] = [
-    (
-        "begin",
-        &["pid", "start_time", "boot_id", "time_ns", "capture_cap"],
-        "tui.rs:1370",
-    ),
-    ("plan", &["bound_ns", "settle_ns"], "tui.rs:1376"),
-    ("proxy", &["pid", "start_time"], "tui.rs:1504"),
-    ("release", &[], "tui.rs:776"),
-    ("phase", &["size"], "tui.rs:815"),
-    ("attach", &[], "tui.rs:884"),
-    ("child", &["pid"], "tui.rs:888"),
-    ("tui", &["unit", "pid", "start_time"], "tui.rs:897"),
-    ("registered", &["unit", "pid", "start_time"], "tui.rs:796"),
-    ("input", &["key", "expected", "single_line"], "tui.rs:1122"),
-    ("out", &["read_ns", "offset"], "tui.rs:916"),
-    ("frame", &["end", "size", "cursor", "editor"], "tui.rs:922"),
-    ("outcome", &["status"], "tui.rs:834"),
-    ("timeout", &[], "tui.rs:1141"),
-    ("settle", &["outcome", "stable_mono_ns"], "tui.rs:1052"),
-    ("check", &["ok"], "tui.rs:1078"),
-    ("stop", &["why"], "tui.rs:763"),
-    ("hangup", &["master_closed"], "tui.rs:1239"),
-    ("tui_exit", &["exit", "signal", "killed"], "tui.rs:1530"),
-    ("proxy_exit", &["exit", "signal", "killed"], "tui.rs:1541"),
-    ("exit", &["status"], "tui.rs:1411"),
-];
-
-/// The `registered` line's fields from the registration file's object: exactly `unit` (a string), `pid` and
+/// The `registered` line's fields (schema.rs `LINES`) from the registration file's object, the only line fields another
+/// process wrote: exactly `unit` (a string), `pid` and
 /// `start_time` (integers from 0); any other object (another key, a base key, a missing one, another type) gives none.
 pub fn registration(object: &Value) -> Option<Value> {
     let map = object.as_object().filter(|m| m.len() == 3)?;
@@ -856,7 +826,7 @@ impl<'a> Replay<'a> {
         match r["r"].as_str() {
             Some("again") => rustix::io::Errno::AGAIN,
             Some("intr") => rustix::io::Errno::INTR,
-            _ => rustix::io::Errno::from_raw_os_error(Cursor::errno(r)),
+            _ => Cursor::kernel_errno(r),
         }
     }
 
@@ -1091,7 +1061,13 @@ impl Env for Replay<'_> {
             return Err(rustix::io::Errno::IO);
         }
         match r["r"].as_u64().and_then(|n| usize::try_from(n).ok()) {
-            Some(n) => Ok(n),
+            // A descriptor is ready exactly when it has an event (C9.2-V).
+            Some(n) if (n > 0) == (r["rv"] != json!(0)) => Ok(n),
+            Some(_) => {
+                self.calls
+                    .diverge(format!("record g={}: its rv is not its count's", rec_g(r)));
+                Err(rustix::io::Errno::IO)
+            }
             None => Err(Replay::io(r)),
         }
     }
@@ -1155,6 +1131,147 @@ impl Env for Replay<'_> {
     fn decoded(&self, decoder: Decoder, of: u64, value: &[u8]) {
         if let Some(scan) = self.scan {
             scan.feed_as(MAIN, decoder.tag(), decoder == Decoder::Text, of, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_env::{Output, journal_line, write_out_as};
+    use crate::schema::{Half, end_problems, record_problem};
+    use std::collections::BTreeSet;
+
+    /// C9.1: the records of the live Env's failures, which no whole run of the component tests reaches (no plan file, a
+    /// wait that ends by its limit or by the signal, a file that cannot be written, no command, no identity, a channel
+    /// without its other end, a PTY full, empty or closed), and the end record after them are exactly their rows of the
+    /// schema. (EINTR writes the same fields by the same code; tests/bundle/test_m4measure_schema.py compares every key
+    /// the code can write with the table.)
+    #[test]
+    fn t10s2b_r6b_fix2_the_drivers_live_failures_are_the_schemas() {
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2b-l-")
+            .tempdir()
+            .unwrap();
+        let size = Size::parse("80x24").unwrap();
+        let start = Start {
+            plan_len: 2,
+            plan_sha256: digest(b"[]"),
+            bound_ns: 1,
+            settle_ns: 1,
+            first_screen_ns: 1,
+            size,
+        };
+        let (master, slave) = crate::tui::open_pty(size).unwrap();
+        for fd in [&*master.fd, &slave] {
+            let flags = rustix::fs::fcntl_getfl(fd).unwrap();
+            rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        }
+        let store = Arc::new(Store::new(CAP, false, b"synthetic-token-0123456789"));
+        let term = Arc::new(AtomicBool::new(false));
+        let unit = "t10s2b-l".to_owned();
+        let live = Live::new(
+            Arc::clone(&store),
+            dir.path(),
+            start,
+            Arc::clone(&term),
+            master,
+            None,
+            unit,
+        );
+        let mut buf = [0u8; 64];
+        let is_err = |r: Result<(), String>, what: &str| assert!(r.is_err(), "{what}");
+        // The reader's thread: its receiver gone, then the master closed.
+        let (tx, rx) = mpsc::channel();
+        let reader = live.reader(live.master.borrow().as_ref().unwrap(), tx);
+        assert_eq!(reader.read(&mut buf), Err(rustix::io::Errno::AGAIN));
+        drop(rx);
+        assert!(!reader.send(Chunk::Bytes(1, vec![1])));
+        assert!(!reader.send(Chunk::End(2)));
+        reader.master.borrow_mut().take();
+        assert!(reader.poll().is_err() && reader.read(&mut buf).is_err());
+        // The main thread's.
+        assert!(live.start().is_some());
+        is_err(live.read_plan().map(|_| ()), "no plan file");
+        assert!(live.wait_file("release", 1).is_err(), "the limit");
+        term.store(true, Ordering::SeqCst);
+        assert!(live.wait_file("release", 1).is_err(), "the signal");
+        is_err(live.write_file("no/such.json", &json!({})), "no directory");
+        is_err(live.spawn_tui().map(|_| ()), "no command");
+        is_err(live.publish(), "no identity");
+        assert_eq!(live.recv(1), Recv::Disconnected);
+        assert_eq!(live.try_recv(), Recv::Disconnected);
+        let (tx, rx) = mpsc::channel();
+        *live.rx.borrow_mut() = Some(rx);
+        for (i, chunk) in [Chunk::End(1), Chunk::End(1), Chunk::Bytes(1, vec![1])]
+            .into_iter()
+            .enumerate()
+        {
+            tx.send((i as u64, chunk)).unwrap();
+        }
+        assert_eq!(live.recv(1), Recv::Chunk(Chunk::End(1)));
+        assert_eq!(live.try_recv(), Recv::Chunk(Chunk::End(1)));
+        assert_eq!(live.try_recv(), Recv::Chunk(Chunk::Bytes(1, vec![1])));
+        while live.write(&[b'x'; 1 << 12]).is_ok() {}
+        live.close();
+        is_err(live.start_reader(), "the master closed");
+        is_err(live.tui_identity(1).map(|_| ()), "the master closed");
+        assert!(live.write(b"x").is_err() && live.set_winsize(size, 0).is_err());
+        let seen = RefCell::new(Vec::new());
+        let output = Output {
+            producer: Some("driver"),
+            files: &[(PTY, PTY_NAME)],
+            calls: CALLS,
+            report: None,
+            statuses: [0, 1],
+            complete: true,
+            pause: None,
+            dry: &|calls, _, _, _| {
+                *seen.borrow_mut() = calls.to_vec();
+                (json!({"verdict": {"valid": false}}), Vec::new())
+            },
+        };
+        let line = |fields: Value| journal_line(9, 9, "exit", None, fields);
+        let journal = dir.path().join(JOURNAL);
+        let token = b"synthetic-token-0123456789";
+        write_out_as(&output, &store, token, dir.path(), &journal, &line);
+        let calls = seen.into_inner();
+        let recs: Vec<Value> = calls
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        let (end, recs) = recs.split_last().unwrap();
+        let mut got = BTreeSet::new();
+        for r in recs {
+            assert_eq!(record_problem(Half::Driver, r), None, "{r}");
+            let r_is = r["r"].as_str().unwrap_or("-");
+            got.insert(format!("{} {} {r_is}", r["c"], r["k"].as_str().unwrap()));
+        }
+        assert_eq!(end_problems(Half::Driver, end, false), Vec::<String>::new());
+        for row in [
+            "0 plan err",
+            "0 wait_file err",
+            "0 wait_file signal",
+            "0 write_file err",
+            "0 reader_start err",
+            "0 spawn err",
+            "0 tui err",
+            "0 publish err",
+            "0 recv disconnected",
+            "0 try_recv disconnected",
+            "0 recv end",
+            "0 try_recv end",
+            "0 try_recv chunk",
+            "0 write again",
+            "0 write err",
+            "0 winsize err",
+            "1 poll err",
+            "1 read again",
+            "1 read err",
+            "1 send closed",
+        ] {
+            assert!(got.contains(row), "{row}: {got:?}");
         }
     }
 }

@@ -260,6 +260,8 @@ def F(name, kind, **kw) -> Field:
 
 IDENTITY = (F('pid', 'int', lo=1, hi=2 ** 31 - 1), F('start_time', 'int'))
 CLOCK = (F('boot_id', 'str', grammar=BOOT_ID), F('time_ns', 'str', grammar=TIME_NS))
+# The capture's cap, and whether the test option set it, recorded where the options were parsed (C9.2 D, R-1600).
+CAPTURE = (F('capture_cap', 'int', lo=1), F('cap_option', 'bool'))
 # The TUI's registration (R-509): tui_readback writes D/tui-registered.json through `registration`, the driver logs
 # exactly these fields of it as its `registered` line (tui_env.rs `registration`: an object with another one is
 # refused, C7.2), and the derivation reads that line by this one declaration.
@@ -274,7 +276,7 @@ REQUEST = ('request',)
 RESPONSE = ('response',)
 GRAMMAR = {
     'proxy': {
-        'begin': Kind(IDENTITY + CLOCK + (F('capture_cap', 'int', lo=1),)),   # the proxy, its clock, its capture cap
+        'begin': Kind(IDENTITY + CLOCK + CAPTURE),           # the proxy, its clock, its capture cap
         'accept': Kind(()),                                  # a client connection accepted: its seq names it
         'connect': Kind((), CONN),                           # its relay connected to the host
         'connect_failed': Kind((F('why', 'str'),), CONN),
@@ -307,7 +309,7 @@ GRAMMAR = {
         'exit': Kind((F('status', 'int', hi=255),)),
     },
     'driver': {
-        'begin': Kind(IDENTITY + CLOCK + (F('capture_cap', 'int', lo=1),)),   # the driver: the outer timer, its cap
+        'begin': Kind(IDENTITY + CLOCK + CAPTURE),           # the driver: the outer timer, its cap
         'plan': Kind((F('bound_ns', 'int', lo=1, hi=I63), F('settle_ns', 'int', lo=1, hi=I63)), ('begin',)),
         'proxy': Kind(IDENTITY, ('begin',)),                 # the proxy the driver started, ready
         'release': Kind((), ('begin',)),                     # the orchestrator's release seen
@@ -1191,8 +1193,9 @@ def _refusals(part: dict) -> list:
 
 
 def _cap_problems(journal: list, end, cap: int) -> list:
-    """Amendment 3 C3 (R-1206): the begin line's cap, the end record's cap and its cap_option together: a capture taken
-    under the test-only --capture-cap is never an observation, even at the production value."""
+    """Amendment 3 C3 (R-1206), Amendment 6 C9.2 (R-1600): the begin line's cap and its cap_option, the end record's equal
+    to them: a capture taken under the test-only --capture-cap is never an observation, even at the production value. The
+    option's use is the begin line's fact; the end record alone never clears it."""
     problems = []
     begin = journal[0] if journal and isinstance(journal[0], dict) else {}
     if begin.get('capture_cap') != cap:
@@ -1201,8 +1204,11 @@ def _cap_problems(journal: list, end, cap: int) -> list:
     if end.get('cap') != cap or end.get('cap') != begin.get('capture_cap'):
         problems.append(f'capture: the end record\'s cap {str(end.get("cap"))[:20]} is not the begin line\'s '
                         f'production cap')
-    if end.get('cap_option') is not False:
-        problems.append(f'capture: cap_option {str(end.get("cap_option"))[:10]}: the cap was set by the test option')
+    if begin.get('cap_option') is not False:
+        problems.append(f'capture: cap_option {str(begin.get("cap_option"))[:10]}: the cap was set by the test option')
+    if not (isinstance(end.get('cap_option'), bool) and end.get('cap_option') is begin.get('cap_option')):
+        problems.append(f'capture: the end record\'s cap_option {str(end.get("cap_option"))[:10]} is not the begin '
+                        f'line\'s')
     return problems
 
 
@@ -1220,7 +1226,7 @@ def read_proxy(d: Path) -> tuple[list, list]:
     the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
     metamorphic difference, a capture overflow, a token outside its header), the write-out's primitive invariants
     (proxy_checks.primitive_problems), a capture cap other than the production one in the begin line or the end
-    record, a cap set by the test option (cap_option, Amendment 3 C3). An INVALID replay gives no line (C7.5).
+    record, a cap set by the test option (the begin line's cap_option, Amendment 3 C3, R-1600). An INVALID replay gives no line (C7.5).
     (journal, problems)."""
     d = Path(d)
     replay, problems = _replay(d)

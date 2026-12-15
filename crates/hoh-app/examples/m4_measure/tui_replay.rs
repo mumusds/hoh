@@ -28,15 +28,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::proxy::json_strings;
-use crate::proxy_env::{BASE, DRIVER_INVALID, Scan};
+use crate::proxy_env::{DRIVER_INVALID, Headers, Scan};
 use crate::proxy_replay::{
-    Calls, Lifecycle, Mix, Sealed, by_thread, compare, default_seed, digest, inputs, place,
-    read_calls, refused, slice, split, withhold,
+    Calls, Lifecycle, Mix, Sealed, by_thread, compare, default_seed, digest, inputs, line_problems,
+    place, read_calls, refused, slice, split, token_account, withhold,
 };
+use crate::schema::Half;
 use crate::screen::{Screen, Size};
 use crate::tui::{Section, reader};
 use crate::tui_env::{
-    CALLS, Chunk, Decoder, Event, JOURNAL, LINE_FIELDS, MAIN, PLAN, PTY, PTY_NAME, READER, Replay,
+    CALLS, CAP, Chunk, Decoder, Event, JOURNAL, MAIN, PLAN, PTY, PTY_NAME, READER, Replay,
 };
 
 /// The driver's journal kinds outside its replayed section (Amendment 3 C2.3): a closed list, each with the line of
@@ -44,14 +45,14 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1370"),
-    ("plan", "tui.rs:1376"),
-    ("proxy", "tui.rs:1504"),
-    ("stop", "tui.rs:1391"),
-    ("hangup", "tui.rs:1392"),
-    ("tui_exit", "tui.rs:1530"),
-    ("proxy_exit", "tui.rs:1541"),
-    ("exit", "tui.rs:1411"),
+    ("begin", "tui.rs:1372"),
+    ("plan", "tui.rs:1378"),
+    ("proxy", "tui.rs:1506"),
+    ("stop", "tui.rs:1393"),
+    ("hangup", "tui.rs:1394"),
+    ("tui_exit", "tui.rs:1532"),
+    ("proxy_exit", "tui.rs:1543"),
+    ("exit", "tui.rs:1413"),
 ];
 const SCHEMA: &str = "m4_measure.driver_replay/1";
 /// Of them, the kinds only a driver that never got its release writes itself.
@@ -130,36 +131,6 @@ fn start_state(recs: &[Value], plan: &[u8]) -> Vec<String> {
         ));
     }
     out
-}
-
-/// The journal lines whose fields beside the base keys are not exactly their kind's ([`LINE_FIELDS`], C7.2).
-fn foreign_fields(journal: &[Value]) -> Vec<String> {
-    let fields = |line: &Value| -> Vec<String> {
-        let names = line.as_object().into_iter().flat_map(|m| m.keys());
-        names
-            .filter(|name| !BASE.contains(&name.as_str()))
-            .cloned()
-            .collect()
-    };
-    journal
-        .iter()
-        .filter(|line| {
-            let kind = LINE_FIELDS
-                .iter()
-                .find(|(kind, _, _)| line["kind"] == *kind);
-            let mut want: Vec<&str> = kind.map_or_else(Vec::new, |(_, names, _)| names.to_vec());
-            want.sort_unstable();
-            let mut got = fields(line);
-            got.sort_unstable();
-            kind.is_none() || got != want
-        })
-        .map(|line| {
-            format!(
-                "line_fields: seq {} (kind {}): its fields are not its kind's closed list",
-                line["seq"], line["kind"]
-            )
-        })
-        .collect()
 }
 
 /// A stretch of the PTY-out stream between two resizes: the resize before it, its bytes as pieces.
@@ -272,9 +243,11 @@ pub fn replay_buffers(
     } = read_calls(
         calls,
         &Sealed {
+            half: Half::Driver,
             files: &[(PTY_NAME, pty_file)],
-            digests: scan.is_none(),
-            headers: false,
+            eof: false,
+            cap: CAP,
+            written: exit_due,
         },
     );
     let seed = seed.unwrap_or_else(|| default_seed(calls));
@@ -354,7 +327,9 @@ pub fn replay_buffers(
             }
         }
     }
-    problems.extend(foreign_fields(&compared.journal));
+    // The driver relays no request head: its known set is the host's token alone.
+    problems.extend(token_account(&end["token"], Headers::default()));
+    problems.extend(line_problems(Half::Driver, &compared.journal));
     let equal = compared.problems.is_empty();
     let clean = meta["differences"].as_array().is_some_and(Vec::is_empty);
     let valid = problems.is_empty() && divergences.is_empty() && equal && clean;
@@ -376,27 +351,31 @@ pub fn replay_buffers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_env::BASE;
+    use crate::schema::LINES;
 
-    /// R-1502 (Amendment 5 C7.2): a published line carries exactly its kind's closed list beside the base keys, and no
-    /// list names a base key.
+    /// R-1502 (Amendment 5 C7.2), C9.1: a published line carries exactly its kind's closed list beside the base keys, each
+    /// of its type, and no list names a base key.
     #[test]
     fn t10s2b_r6b_fix1_a_line_carries_exactly_its_kinds_fields() {
         let line = |fields: Value| {
             let text = crate::proxy_env::journal_line(3, 7, "registered", Some(2), fields);
-            foreign_fields(&[serde_json::from_str(&text).unwrap()])
+            line_problems(Half::Driver, &[serde_json::from_str(&text).unwrap()])
         };
         let registered = json!({"unit": "u.scope", "pid": 5, "start_time": 6});
         assert_eq!(line(registered.clone()), Vec::<String>::new());
         let mut more = registered.clone();
         more["note"] = json!(1);
         assert_eq!(line(more).len(), 1);
+        let mut other = registered.clone();
+        other["pid"] = json!("5");
+        assert_eq!(line(other).len(), 1);
         assert_eq!(line(json!({"unit": "u.scope", "pid": 5})).len(), 1);
-        assert_eq!(
-            foreign_fields(&[json!({"seq": 0, "kind": "other"})]).len(),
-            1
-        );
-        for (kind, names, _) in LINE_FIELDS {
-            assert!(!names.iter().any(|n| BASE.contains(n)), "{kind}: {names:?}");
+        let unknown = json!({"seq": 0, "mono_ns": 1, "kind": "other"});
+        assert_eq!(line_problems(Half::Driver, &[unknown]).len(), 1);
+        for row in LINES {
+            let base = row.fields.iter().any(|(n, _)| BASE.contains(n));
+            assert!(!base, "{}: {:?}", row.kind, row.fields);
         }
     }
 }

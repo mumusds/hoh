@@ -222,7 +222,8 @@ def replay_json(**driver):
                         'journal_problems': []},
             'metamorphic': {'seed': 1, 'differences': []},
             'capture': {'cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': False},
-            'journal': [{'seq': 0, 'mono_ns': 1, 'kind': 'begin', 'capture_cap': tui_path.DRIVER_CAPTURE_CAP}]}
+            'journal': [{'seq': 0, 'mono_ns': 1, 'kind': 'begin', 'capture_cap': tui_path.DRIVER_CAPTURE_CAP,
+                         'cap_option': False}]}
     part.update(driver)
     return {'schema': 'm4_measure.proxy_replay/1', 'verdict': copy.deepcopy(part['verdict']), 'journal': [],
             'driver': part}
@@ -249,7 +250,8 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
         diverged = dict(bad, problems=[], divergences=['the main thread: DIVERGENCE: y'])
         unequal = dict(bad, problems=[], journal_equal=False, journal_problems=['unrecorded_line: seq 3'])
         cap = {'cap': 1 << 20, 'cap_option': True}
-        begin = [{'seq': 0, 'kind': 'begin', 'capture_cap': 1 << 20}]
+        begin = [{'seq': 0, 'kind': 'begin', 'capture_cap': 1 << 20, 'cap_option': True}]
+        option = [{'seq': 0, 'kind': 'begin', 'capture_cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': True}]
         cases = {
             'no replay.json': (None, 'replay.json: FileNotFoundError'),
             'not JSON': ('{', 'replay.json: JSONDecodeError'),
@@ -264,7 +266,13 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
                                                      metamorphic={'differences': [{}]}), 'the metamorphic check'),
             'a lower cap': (replay_json(capture=cap, journal=begin), 'driver capture: the cap 1048576'),
             'the test option at the production cap': (
-                replay_json(capture={'cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': True}), 'cap_option True'),
+                replay_json(capture={'cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': True}, journal=option),
+                'cap_option True: the cap was set by the test option'),
+            'the test option, the end record without it': (
+                replay_json(journal=option), 'cap_option True: the cap was set by the test option'),
+            'the end record\'s option alone': (
+                replay_json(capture={'cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': True}),
+                'the end record\'s cap_option True is not the begin line\'s'),
             'the proxy\'s cap': (replay_json(capture={'cap': tui_path.CAPTURE_CAP, 'cap_option': False}),
                                  'driver capture: the end record'),
         }

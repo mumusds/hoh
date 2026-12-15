@@ -123,15 +123,15 @@ pub enum HeadEnd {
 /// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
 /// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
 /// names the same lines.
-/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:689,
-///   `Requests::feed`; `decode` proxy.rs:549, `target` proxy.rs:625).
-/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:603): a command body (proxy.rs:793,
-///   `Requests::command`), an SSE event's data (proxy.rs:1004, `Response::body`), a JSON page (proxy.rs:1040,
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:691,
+///   `Requests::feed`; `decode` proxy.rs:551, `target` proxy.rs:627).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:605): a command body (proxy.rs:795,
+///   `Requests::command`), an SSE event's data (proxy.rs:1006, `Response::body`), a JSON page (proxy.rs:1042,
 ///   `Response::end`).
-/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:984, `Response::body`;
-///   `Dechunk::feed` proxy.rs:454).
-/// - `Sse`: an SSE event's id and data field values (proxy.rs:1004, `Response::body`; parts.rs:222 `SseParser::feed`).
-/// - `Header`: the request's and the response's header values (proxy.rs:734, `Requests::feed`; proxy.rs:879,
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:986, `Response::body`;
+///   `Dechunk::feed` proxy.rs:456).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:1006, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:736, `Requests::feed`; proxy.rs:881,
 ///   `Response::feed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -246,8 +246,8 @@ pub const BASE: [&str; 4] = ["seq", "mono_ns", "kind", "of"];
 
 /// A journal line as live and replay both write it: seq, mono_ns, kind, of, the kind's fields (one JSON object). A base
 /// key is never a field's (Amendment 5 C7.2): the fields of each kind are the code's closed list, without one
-/// (tui_env.rs `LINE_FIELDS`; tests/m4measure_driver.rs compares it with real journals), and an object that held one
-/// could not change the line's own.
+/// (schema.rs `LINES`; tests/m4measure_driver.rs and m4measure_sealed.rs compare it with real journals), and an object
+/// that held one could not change the line's own.
 pub fn journal_line(seq: u64, mono_ns: i64, kind: &str, of: Option<u64>, fields: Value) -> String {
     let mut line = match fields {
         Value::Object(fields) => fields,
@@ -794,6 +794,19 @@ pub struct Replay<'a> {
     streams: [&'a [u8]; 2],
     read_at: Cell<[usize; 2]>,
     totals: Cell<Totals>,
+    /// The request heads the re-run relay forwards, and how many of their tokens can be one (C9.2).
+    heads: RefCell<Vec<(u64, HeadEnd)>>,
+    usable: Cell<u64>,
+}
+
+/// What a re-run over the masked streams recounts of the token account (C9.2): the X-HoH-Token lines, those whose value
+/// can be a token (a head's line that ended, [`TOKEN_MIN`] bytes or more: at most one new value of K each), and the
+/// unparsed heads that hold the name.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Headers {
+    pub values: u64,
+    pub usable: u64,
+    pub unparsed: u64,
 }
 
 pub fn rec_g(r: &Value) -> String {
@@ -878,7 +891,16 @@ impl<'a> Cursor<'a> {
         if r.get("r").and_then(Value::as_str) == Some("ok") {
             Ok(())
         } else {
-            Err(rustix::io::Errno::from_raw_os_error(Cursor::errno(r)))
+            Err(Cursor::kernel_errno(r))
+        }
+    }
+
+    /// A rustix call's errno. A record without one of the kernel's range is refused by its schema (`Ty::Errno`); the code
+    /// still runs on it, so it gets an error, never a panic.
+    pub fn kernel_errno(r: &Value) -> rustix::io::Errno {
+        match Cursor::errno(r) {
+            e @ 1..=4095 => rustix::io::Errno::from_raw_os_error(e),
+            _ => rustix::io::Errno::IO,
         }
     }
 
@@ -939,6 +961,18 @@ impl<'a> Replay<'a> {
             streams: [c2h, h2c],
             read_at: Cell::new([0, 0]),
             totals: Cell::new(Totals::default()),
+            heads: RefCell::new(Vec::new()),
+            usable: Cell::new(0),
+        }
+    }
+
+    /// The header values of the heads the re-run relay forwarded, recounted over the masked stream.
+    pub fn headers(&self) -> Headers {
+        let found = head_spans(self.streams[0], &self.heads.borrow());
+        Headers {
+            values: found.values.len() as u64,
+            usable: self.usable.get(),
+            unparsed: found.unparsed.len() as u64,
         }
     }
 
@@ -997,7 +1031,7 @@ impl Env for Replay<'_> {
             return Err(rustix::io::Errno::IO);
         }
         if r.get("e").is_some() {
-            return Err(rustix::io::Errno::from_raw_os_error(Cursor::errno(r)));
+            return Err(Cursor::kernel_errno(r));
         }
         let bits = |name: &str| {
             PollFlags::from_bits_retain(
@@ -1122,7 +1156,11 @@ impl Env for Replay<'_> {
         self.totals.get()
     }
 
-    fn head(&self, _from: u64, _end: HeadEnd, _tokens: &[&[u8]]) {}
+    fn head(&self, from: u64, end: HeadEnd, tokens: &[&[u8]]) {
+        self.heads.borrow_mut().push((from, end));
+        let usable = tokens.iter().filter(|t| t.len() >= TOKEN_MIN).count();
+        self.usable.set(self.usable.get() + usable as u64);
+    }
 
     fn scanning(&self) -> bool {
         self.scan.is_some()
@@ -1241,6 +1279,44 @@ pub fn header_spans(stream: &[u8]) -> Vec<(usize, usize)> {
         start = end + 1;
     }
     spans
+}
+
+/// The X-HoH-Token lines of a connection's request heads in its client stream (C1.1, C9.2): the one parse the write-out
+/// masks by ([`prove`]) and the replay recounts by (a mask keeps the header's name and its value's length).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HeadSpans {
+    /// Each line's value, from after its colon to its end, within the complete and the cut heads.
+    pub values: Vec<(usize, usize)>,
+    /// The unparsed heads that hold the header's name.
+    pub unparsed: Vec<(usize, usize)>,
+}
+
+pub fn head_spans(stream: &[u8], heads: &[(u64, HeadEnd)]) -> HeadSpans {
+    let mut out = HeadSpans::default();
+    for &(from, end) in heads {
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        if from >= stream.len() {
+            continue;
+        }
+        let to = match end {
+            HeadEnd::Complete(n) => from.saturating_add(n).min(stream.len()),
+            HeadEnd::Partial | HeadEnd::Unparsed => stream.len(),
+        };
+        let head = &stream[from..to];
+        if end == HeadEnd::Unparsed {
+            if head
+                .windows(b"x-hoh-token".len())
+                .any(|w| w.eq_ignore_ascii_case(b"x-hoh-token"))
+            {
+                out.unparsed.push((from, to));
+            }
+            continue;
+        }
+        let spans = header_spans(head);
+        out.values
+            .extend(spans.into_iter().map(|(a, b)| (from + a, from + b)));
+    }
+    out
 }
 
 /// Every occurrence of `needle` in `buf`, overlapping ones too: their start offsets.
@@ -1467,33 +1543,17 @@ fn prove(
         let Some(&[(base, len), _]) = places.get(conn) else {
             continue;
         };
-        for &(from, end) in heads {
-            let from = usize::try_from(from).unwrap_or(usize::MAX);
-            if from >= len {
-                continue;
-            }
-            let to = match end {
-                HeadEnd::Complete(n) => from.saturating_add(n).min(len),
-                HeadEnd::Partial | HeadEnd::Unparsed => len,
-            };
-            let head = &bufs[0][base + from..base + to];
-            if end == HeadEnd::Unparsed {
-                if head
-                    .windows(b"x-hoh-token".len())
-                    .any(|w| w.eq_ignore_ascii_case(b"x-hoh-token"))
-                {
-                    proof.masked.unparsed_heads += 1;
-                    proof.hit(
-                        json!({"reason": "token_in_unparsed_head", "in": C2H, "c": conn,
-                                     "offset": base + from, "length": to - from}),
-                    );
-                }
-                continue;
-            }
-            for (a, b) in header_spans(head) {
-                allowed.push((base + from + a, base + from + b));
-                proof.masked.header_values += 1;
-            }
+        let found = head_spans(&bufs[0][base..base + len], heads);
+        for (from, to) in found.unparsed {
+            proof.masked.unparsed_heads += 1;
+            proof.hit(
+                json!({"reason": "token_in_unparsed_head", "in": C2H, "c": conn,
+                             "offset": base + from, "length": to - from}),
+            );
+        }
+        for (from, to) in found.values {
+            allowed.push((base + from, base + to));
+            proof.masked.header_values += 1;
         }
     }
     allowed.sort_unstable();
@@ -1648,14 +1708,15 @@ pub fn write_out_as(
     journal: &Path,
     exit_line: &dyn Fn(Value) -> String,
 ) -> WriteOut {
-    let started = parts::mono_ns();
-    let mut inner = {
+    let (started, mut inner) = {
         let mut guard = store.lock();
+        // Read under the lock: not before the last record's stamp (C9.2, `write_out_ns`).
+        let started = parts::mono_ns();
         let taken = std::mem::take(&mut *guard);
         guard.closed = true;
         guard.g = taken.g;
         guard.j = taken.j;
-        taken
+        (started, taken)
     };
     // C1.2: the final buffers, the streams joined in the files' layout before anything is masked (R-1202).
     let mut files: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -2034,6 +2095,137 @@ mod tests {
         assert_eq!(
             line,
             json!({"seq": 3, "mono_ns": 70, "kind": "registered", "pid": 5})
+        );
+    }
+
+    /// The write-out's calls as its dry replay sees them (the end record last), of a producer whose capture files are
+    /// `files`; nothing of it is kept.
+    fn sealed_calls(store: &Store, files: &[(&str, &str)]) -> Vec<Value> {
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2b-s-")
+            .tempdir()
+            .unwrap();
+        let seen = RefCell::new(Vec::new());
+        let output = Output {
+            producer: None,
+            files,
+            calls: CALLS,
+            report: None,
+            statuses: [0, 1],
+            complete: true,
+            pause: None,
+            dry: &|calls, _, _, _| {
+                *seen.borrow_mut() = calls.to_vec();
+                (json!({"verdict": {"valid": false}}), Vec::new())
+            },
+        };
+        let line = |fields: Value| journal_line(9, 9, "exit", None, fields);
+        let journal = dir.path().join("journal");
+        write_out_as(&output, store, TOKEN, dir.path(), &journal, &line);
+        let calls = seen.into_inner();
+        calls
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect()
+    }
+
+    /// C9.1: the records of the live Env's failures, which no whole run of the component tests reaches (a host stream not
+    /// connected, a connect refused, a full or an empty socket), and the end record of an empty capture and of one that
+    /// overflowed, are exactly their rows of the schema. (EINTR and a failed socket() write the same fields by the same
+    /// code; tests/bundle/test_m4measure_schema.py compares every key the code can write with the table.)
+    #[test]
+    fn t10s2b_r6b_fix2_the_live_envs_failures_and_end_records_are_the_schemas() {
+        use crate::schema::{Half, end_problems, record_problem};
+        let (client, peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let store = Arc::new(Store::new(CAP, false, TOKEN));
+        let stop = Arc::new(AtomicBool::new(false));
+        let absent = std::env::temp_dir().join("t10s2b-no-such-socket");
+        let env = Live::new(7, Arc::clone(&store), stop, client, absent);
+        assert!(env.connect().is_err(), "no socket yet");
+        env.socket().unwrap();
+        assert!(env.connect().is_err(), "no such host socket");
+        env.sleep(1);
+        let mut buf = [0u8; 64];
+        assert!(env.set_nonblocking(Side::Host).is_err());
+        assert!(env.read(Side::Host, &mut buf).is_err());
+        assert!(env.write(Side::Host, b"x").is_err());
+        assert!(env.shutdown(Side::Host).is_err());
+        assert_eq!(env.read(Side::Client, &mut buf).unwrap(), None);
+        while env.write(Side::Client, &[0u8; 1 << 16]).unwrap() > 0 {}
+        env.poll(None, None).unwrap();
+        env.poll(Some(PollFlags::OUT), None).unwrap();
+        drop(peer);
+        assert!(env.write(Side::Client, b"x").is_err(), "the peer closed");
+        let recs = sealed_calls(&store, &[(C2H, "c2h"), (H2C, "h2c")]);
+        let (end, calls) = recs.split_last().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for r in calls {
+            assert_eq!(record_problem(Half::Proxy, r), None, "{r}");
+            seen.insert(format!("{} {}", r["k"], r["r"]));
+        }
+        for row in [
+            "\"connect\" \"err\"",
+            "\"nonblock\" \"err\"",
+            "\"read\" \"err\"",
+            "\"read\" \"again\"",
+            "\"write\" \"err\"",
+            "\"write\" \"again\"",
+            "\"shutdown\" \"err\"",
+            "\"sleep\" null",
+        ] {
+            assert!(seen.contains(row), "{row}: {seen:?}");
+        }
+        assert_eq!(end_problems(Half::Proxy, end, false), Vec::<String>::new());
+        // Nothing recorded; then a capture over its cap, with a stream kept and one not.
+        for (cap, overflow) in [(CAP, Value::Null), (90, json!(1))] {
+            let store = Store::new(cap, cap != CAP, TOKEN);
+            if cap != CAP {
+                store.record_read(1, 0, ",\"s\":\"c\",\"len\":4,\"r\":\"n\"", b"1234");
+                store.record_read(2, 1, ",\"s\":\"h\",\"len\":4,\"r\":\"n\"", b"1234");
+            }
+            for (half, files) in [
+                (Half::Proxy, &[(C2H, "c2h"), (H2C, "h2c")][..]),
+                (Half::Driver, &[("driver-pty.bin", "pty")][..]),
+            ] {
+                if half == Half::Driver && cap != CAP {
+                    continue;
+                }
+                let recs = sealed_calls(&store, files);
+                let end = recs.last().unwrap();
+                assert_eq!(
+                    end_problems(half, end, false),
+                    Vec::<String>::new(),
+                    "{end}"
+                );
+                assert_eq!(end["overflow"], overflow);
+            }
+        }
+    }
+
+    /// C9.2-R (R-1601): the recount over a masked stream is the write-out's own count: complete heads (any case, an empty
+    /// value), a cut head whose last line the cut left open, an unparsed head that holds the name, body bytes shaped like
+    /// a header line outside every head.
+    #[test]
+    fn t10s2b_r6b_fix2_the_header_values_are_recounted_over_the_mask() {
+        let first = b"GET / HTTP/1.1\r\nX-HoH-Token: 0123456789abcdef-1\r\nx-hoh-token:\r\n\r\n";
+        let body = b"x-hoh-token: body\r\n";
+        let cut = b"GET /2 HTTP/1.1\r\nx-hoh-token: 0123456789abcdef-1\r\nx-hoh-token: 0123";
+        let mut stream = [&first[..], body, cut].concat();
+        let at = (first.len() + body.len()) as u64;
+        let heads = [(0, HeadEnd::Complete(first.len())), (at, HeadEnd::Partial)];
+        let found = head_spans(&stream, &heads);
+        assert_eq!((found.values.len(), found.unparsed.len()), (4, 0));
+        for (a, b) in found.values.clone() {
+            stream[a..b].fill(b'*');
+        }
+        assert_eq!(head_spans(&stream, &heads), found);
+        let unparsed = [(0, HeadEnd::Unparsed), (at + 1000, HeadEnd::Partial)];
+        let found = head_spans(&stream, &unparsed);
+        assert_eq!(
+            (found.values.len(), found.unparsed),
+            (0, vec![(0, stream.len())])
         );
     }
 

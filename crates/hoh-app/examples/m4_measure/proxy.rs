@@ -251,7 +251,9 @@ pub fn run(argv: &[String]) -> R<i32> {
         )
         .into());
     }
-    let store = Arc::new(Store::new(cap, opts.opt("capture-cap").is_some(), &token));
+    // The option's use is a fact of its own (R-1600): its value may equal the production cap.
+    let cap_option = opts.opt("capture-cap").is_some();
+    let store = Arc::new(Store::new(cap, cap_option, &token));
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
     let me = identity(std::process::id())?;
@@ -261,7 +263,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         "begin",
         None,
         json!({"pid": me["pid"], "start_time": me["start_time"], "boot_id": clock["boot_id"],
-               "time_ns": clock["time_ns"], "capture_cap": cap}),
+               "time_ns": clock["time_ns"], "capture_cap": cap, "cap_option": cap_option}),
     );
     // C7.4: proved before it is written; a hit ends the proxy here, its verdict the only file (the names exchanged
     // back when `swap` drops).
