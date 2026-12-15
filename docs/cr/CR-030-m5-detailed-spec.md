@@ -53,6 +53,10 @@ r2 是 r1 之上的增量，不改 r1 已采纳的决定（Q1–Q7、DC-1），�
 | R-150（high） | `LOW_SPACE` 加入各层共用的唯一无结论集合；ADR-028、ADR-029 列入修订载体与 M5-T02；五种历史在逐 TEST、检查级、轮次关闭、发布四层的结果列表固定；新增子例 `_low_space_no_test_rows`、`_low_space_degraded`、`test_056_01_low_space_history`，原有三个低空间子例补检查级与轮次断言 | 共同约定 11；ADR-028/029 修订载体；AC-055-01、AC-056-01；TEST-055-01、TEST-056-01；M5-T02；应用清单 | `acceptance.rs:199–206、232–241`；`closing.rs:1059–1061、1105`；ADR-028:234；ADR-029:108 |
 | R-151（high） | 待收取记录先于对象写入，至多 256 KiB，不经保留空间预检；封存被拒为 `seal_deferred`，未了结时轮次等待、V 不能提交、该检查不重跑；空间恢复后以原身份收取一次；连待收取记录也写不进去为 `evidence_unwritable`，验收 BLOCKED；空间不足的补收失败不使候选置 STALE；新增子例 `_seal_deferred`、`_seal_deferred_tampered`、`_evidence_unwritable`、`test_056_02_seal_deferred` | 共同约定 11；r2 接线表的 `pending_candidates` 行；ADR-027、ADR-028 修订载体；AC-055-01、AC-056-02、REQ-055 失败模式与决定；TEST-055-01、TEST-056-02；M5-T02、M5-T07；应用清单 | `check.rs:1015–1063、1079–1082、1821`；`space.rs:102–123`；CR-028:247；ADR-027:165；ADR-028:133、219、222、286 |
 | R-154（medium） | 阈值须在 16–1024 MiB 之内并等于该次执行的生效阈值；产品驱动在启动命令前写启动事实，`tools/run_check.py` 用固定 32 MiB；越界或不符为 `RECORD_INVALID`；新增子例 `_low_space_threshold`，`test_056_01_low_space` 加两行 | 共同约定 11；`disk_space` 的 schema 补丁段；AC-055-01、AC-056-01；TEST-055-01、TEST-056-01；M5-T02、M5-T07 | `contracts/requirements.json:1284`；`config.rs:1421–1425`；`host/mod.rs:198`（阈值取自宿主启动时的配置） |
+| R-152（high） | 候选包 vB 保留全新安装加一次用户操作，并在两个 OS 的升级序列中于 vB 阶段另提交一次独立操作；每次操作都核对宿主恰好接受这一次与结果状态；vA→vB→vA 的身份断言与“没有生效”反例不变；新增子例 `_candidate_install`、`_candidate_write_lost` | AC-057-05、REQ-057 失败模式；TEST-057-05；M6-T02；AC-057-05 的闭包行 | 修复前唯一的用户操作在 vA 上提交；`65d5541e` 的 AC-057-05 以候选包全新安装并操作 |
+| R-153（medium） | 交互与 -p 各两种冲突（改档、只改其它键）逐行核对本 Run 的选择与来源、`templates.instantiated`、实际文档集、磁盘与重开；`_concurrent_change` 扩为四行并断言总行数 | AC-029-04、REQ-029 失败模式；TEST-029-04；M5-T11 | `persistence/drafting.rs:341–354`（选择取自启动快照，可与磁盘不一致） |
+| R-155（medium） | 结果行中的判定工件引用放在最前并断言不被截断；工件列入对应 AC 的 `raw_evidence`；收取与发布时都复核路径与 sha256；`_live_closure_identity` 增加截断与汇总后篡改反例，新增子例 `test_056_01_identity_artifact` | 共同约定 9；REQ-048 行为；AC-056-01；TEST-048-01、TEST-056-01；M5-T03、M5-T07；应用清单 ADR-045 行 | `adapter_live.py:700–702`；`release_gate.py:107–118、224–234` |
+| R-156（low） | 受锁门禁的改动逐文件列出并写明交付任务；三个文件的补丁在实施时以新的已批准 CR 重锁；应用清单补 `tools/run_check.py` 一行 | 批准后应用清单与其后的汇总表；ADR-027 修订载体；M5-T02、M5-T07 | `tools/baseline.py:20–31`；`contracts/baseline-lock.json` 的 files |
 
 R-100..R-110 是 r2 独立增量审查第 1 轮（Codex，2026-12-15，FAIL：1 critical、4 high、5 medium、1 low）的发现 CR030R2-R-100..110，逐条在 main 上核实后由 fix1 修正。R-150..R-156 是第 2 轮（Codex，2026-12-15，只审 fix1 的 diff，FAIL：3 high、3 medium、1 low）的发现，由 fix2 修正；其中 R-150、R-151、R-154 与 R-100 同属“低空间窗口的可靠性”一类，先由主会话写出设计修正 DC-LOWSPACE，再按它修改。前面各行与正文在同一处冲突时，以最后一次修正的文字为准。
 
@@ -193,8 +197,9 @@ CR-028 来源分支 HEAD：`dde5109f43a2081b5d5e5c507b91a14b12c62143`；所读�
 8. **真实部署范围（Q1）。** M5的浏览器测试是HoH验证受控工程目标的实际浏览器流程，目标fixture有真实进程、DOM/网络、数据与升级回滚断言。它不冒充HoH尚未完成的M6 Web GUI。HoH自身完整Web仍由M6 web-e2e及M7全量验收。Q1已于2026-11-22采纳，不再阻塞本稿应用；实现/验收仍必须有双OS真实记录。
 9. **真实会话的身份（r2，ADR-045、CR-061；fix1 按 R-101 改写）。** 适用于 048-01..04、049-01..04、050-01..03。
    - **会话格式不变。** `live-sessions.json` 仍只写 `contracts/live-session.schema.json` 允许的五个会话字段（agent、cli_version、session_id、resolved_model、plugins；ADR-045 决定 5）。该 schema 是封闭对象，`release_gate.py` 强制校验，所以身份证明不写在这里，schema 也不改。
-   - **证明写在单独的判定工件里。** plugin-live 的 Rust 测试为每个场景写一份身份判定工件，每个真实会话一项：attempt_id、原生 session_id、该会话原始流的 sha256、成立的证明与两种证明的全部输入、进程分类和各扩展根。工件的相对路径与 sha256 写进该 TEST 结果行的 `detail`；`test-results.jsonl` 是计划已声明的工件，随 `execution.json` 绑定，因此 check-plan 不改。
+   - **证明写在单独的判定工件里。** plugin-live 的 Rust 测试为每个场景写一份身份判定工件，每个真实会话一项：attempt_id、原生 session_id、该会话原始流的 sha256、成立的证明与两种证明的全部输入、进程分类和各扩展根。工件写在 `HOH_EVIDENCE_DIR` 之内，它的相对路径与 sha256 写进该 TEST 结果行的 `detail`；`test-results.jsonl` 是计划已声明的工件，随 `execution.json` 绑定，因此 check-plan 不改。引用放在 `detail` 的最前面，写入前断言它完整落在 4096 字符之内，否则该 TEST 为 FAIL：`scripts/product/adapter_live.py:702` 会截掉 4096 字符之后的内容（fix2，R-155）。
    - **分工。** 采样与判定只在 Rust 一侧，复用 `crates/hoh-app/tests/public_streams_live/observe.rs`（`proof`:843、`identity_json`:888、`Proof::as_str`:1089）。Python 驱动复用 `scripts/product/adapter_live.py`，只汇总与核对：`live-sessions.json` 的每个会话恰有一项判定，session_id 相同、摘要相符，否则该 TEST 为 FAIL。
+   - **汇总之后仍要核对（fix2，R-155）。** 汇总后替换或删除判定工件，不会改变两个已声明工件的摘要，而门禁读结果行时只取状态。所以判定工件同时列入对应 AC 的 `raw_evidence`（路径与 sha256）。收取时，产品的证据判定与 `traceability.py` 按结果行中的引用重读工件并重算 sha256，缺失或不符按工件被改处理（ADR-027 规则 7，INVALID）；发布时 `release_gate.py` 用现有的 raw_evidence 核对（`tools/release_gate.py:224–234`）再核一次路径与 sha256，不为此增加门禁代码。
    - **真实 Pi 只接受 E2。** 这些会话都是 Pi，成立的证明只能是 `E2-kernel`，或者监视输给 Pi 改名时的 `E2-gate-record`（E2′，CR-061 决定 1 的四项条件全部成立）。E1 只适用于 Claude 与 Codex 的 ELF 实现，Pi 会话写 E1 即 FAIL；两种 E2 都不成立为 `implementation_outside_snapshot`。
    - **进程、PATH 与环境。** 采样到的进程按 K1、K0、K3、K4a、K2、K4b 的次序分类；K0、K3、K4b 为 FAIL，`~/.pi-lens` 只对 pi 按 K4a 记录。E-live 的 PATH 去掉仓库与主检出的工具目录，并在 `agent-snapshot.json` 记 `path_removed`。清理的继承变量是 NODE_PATH、NODE_OPTIONS、LD_PRELOAD、LD_LIBRARY_PATH、CODEX_MANAGED_* 与 PI_*，其中 `PI_CODING_AGENT_DIR` 保留用户的值（`adapter_live.py` 的 `REMOVED_EXACT`:62、`KEPT`:63、`removed_names`:133）。
    - **插件目录。** HoH 锁定插件目录须以 sha256 登记为单独的根，由 M5-T03 修订 ADR-045 的根表；未登记时按 K4b 失败。PASS 只表示没有观察到越界。
@@ -246,7 +251,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 共同约定 11 的 `disk_space` 是同一 schema 的另一个可选字段，由 M5-T02 先行交付：对象，`additionalProperties=false`，必含 `min_free_bytes`（16777216–1073741824 的整数，两端都含；fix2，R-154）与 `lowest_available_bytes`（非负整数或 null）；同样不进 `required`，不改 `allOf`，旧记录不重写。schema 只挡住越界值，是否等于生效阈值由读取者按共同约定 11 核对。`execution.json` 现在是封闭对象，`artifacts` 又必须等于计划声明的集合（`release_gate.py`、`traceability.py` 的 `ARTIFACTS_DIFFER_FROM_PLAN`），所以窗口只能是受锁 schema 里的字段，不能写成旁置文件或额外工件。
 
-**ADR-027 修订载体（正式应用时同步，代码由 M5-T07 交付）。** 决定10把“本候选全部成员”明确为所选 scope 的全部成员，并规定 scope、成员清单/hash 与本次 traceability 自测行的绑定；决定11的 QA/Review 上下文使用同一 `members(scope)`，发布上下文只引用 `rel(C,V)`。关联更正决定6的环境变量与决定8的执行记录/目录：`contracts/execution.schema.json` 新增可选字符串 `evidence_scope`，只接受 `incremental` 或 `release:<非空V>`，缺省 incremental；V 必须匹配已持久绑定的发布义务。Rust Record 的序列化/解码、驱动及读者同步，旧记录字节不重写。决定5的全局 INVALID 与原逐 TEST 规则保持不变；原则一的 outcome 函数只增加一项：本来会成为 PASS 或合规 DEGRADED 的记录若处在低空间窗口，则为 FAIL（原因 LOW_SPACE、无结论），排在否决、超时与 FAIL 行之后（共同约定 11，由 M5-T02 随同一修订交付）。决定 8 的恢复协议（`docs/adr/ADR-027.md:165`）由 M5-T02 一并修订：待收取记录移到对象写入之前，增加启动事实、`seal_deferred` 与 `evidence_unwritable`；该处末尾的残余（写出待入库事实之前崩溃，对账不处理）改为认作结果缺失的执行。受锁 schema 的实际补丁随 T07 的生产支持一起审查、重锁并运行完整 Rust 回归；本稿的隔离应用只验证九需求/场景/任务片段。M7-T02 继续承担交付真实性与将 traceability/independent-* 的冻结 argv 切换为 v1；scope 选择不改变 argv，不以该移交推迟 T07 的成员实现。
+**ADR-027 修订载体（正式应用时同步，代码由 M5-T07 交付）。** 决定10把“本候选全部成员”明确为所选 scope 的全部成员，并规定 scope、成员清单/hash 与本次 traceability 自测行的绑定；决定11的 QA/Review 上下文使用同一 `members(scope)`，发布上下文只引用 `rel(C,V)`。关联更正决定6的环境变量与决定8的执行记录/目录：`contracts/execution.schema.json` 新增可选字符串 `evidence_scope`，只接受 `incremental` 或 `release:<非空V>`，缺省 incremental；V 必须匹配已持久绑定的发布义务。Rust Record 的序列化/解码、驱动及读者同步，旧记录字节不重写。决定5的全局 INVALID 与原逐 TEST 规则保持不变；原则一的 outcome 函数只增加一项：本来会成为 PASS 或合规 DEGRADED 的记录若处在低空间窗口，则为 FAIL（原因 LOW_SPACE、无结论），排在否决、超时与 FAIL 行之后（共同约定 11，由 M5-T02 随同一修订交付）。决定 8 的恢复协议（`docs/adr/ADR-027.md:165`）由 M5-T02 一并修订：待收取记录移到对象写入之前，增加启动事实、`seal_deferred` 与 `evidence_unwritable`；该处末尾的残余（写出待入库事实之前崩溃，对账不处理）改为认作结果缺失的执行。受锁 schema 的 `evidence_scope` 补丁随 T07 的生产支持一起审查，以新的已批准 CR 重锁（R-156），并运行完整 Rust 回归；本稿的隔离应用只验证九需求/场景/任务片段。M7-T02 继续承担交付真实性与将 traceability/independent-* 的冻结 argv 切换为 v1；scope 选择不改变 argv，不以该移交推迟 T07 的成员实现。
 
 **ADR-028、ADR-029 修订载体（fix2，DC-LOWSPACE；由 M5-T02 与上面的 ADR-027 修订同时交付）。**
 
@@ -388,7 +393,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "仅 alpertarhan 指定来源负责压缩连续性；版本和配置来自安装包可核对内容，不发明设置键。",
     "压缩后强制加载 Runtime 的当前任务、候选、证据、队列与预算，摘要只作线索（docs/24 §3.3）。",
     "单插件无 Hermes flush；含 Hermes 的两插件/三插件组合遵守 flush→compact→resume 与重入保护；各组合经真实 Pi 会话验证。",
-    "plugin-live 的每个真实会话按 ADR-045（CR-061）给出身份证明、进程分类与 E-live 的 PATH/环境清理；证明写在按 Attempt 与原生会话绑定的单独判定工件里，live-sessions.json 的格式不变；该规则对 REQ-048/049/050 的全部 plugin-live 场景成立，内容见共同约定 9，子例放在 TEST-048-01（r2）。"
+    "plugin-live 的每个真实会话按 ADR-045（CR-061）给出身份证明、进程分类与 E-live 的 PATH/环境清理；证明写在按 Attempt 与原生会话绑定的单独判定工件里，live-sessions.json 的格式不变；判定工件列入该 AC 的 raw_evidence，收取与发布时都复核路径与 sha256（fix2）；该规则对 REQ-048/049/050 的全部 plugin-live 场景成立，内容见共同约定 9，子例放在 TEST-048-01（r2）。"
   ],
   "failure_modes": [
     "缺插件、上游不兼容或 hook 能力不足只按共同降级规则处理；没有真实会话不能报 live PASS。",
@@ -728,7 +733,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
   "acceptance": [
     {
       "id": "AC-056-01",
-      "given": "产品发布判定器有完整正对照输入，绑定candidate/tree/spec/environment/test_plan及单一rel(C,V)的成员清单/hash；另分别构造空AC/空检查、缺test、skip/mock、hash错、旧规格/候选、独立会话复用、缺原生记录、缺live agent、soak不足、遗留high；另有 Hermes 召回或模型 claim 声称已PASS/已关闭high、但删去相应观察的变体；再有低空间窗口内产生的 PASS、阈值越界或与生效阈值不符的记录、同一 V 内窗口内记录与随后正常记录组成的历史，以及 HoH 自身正式测量检查内部成功而包装器记录 wrapper.json 不可接受的变体：清理证明不成立、锁未释放、记录缺失、exec_id 不符、摘要不符各一，另有一组这些全部正确、只是包装器最终以非零退出或以 SKIPPED 结束",
+      "given": "产品发布判定器有完整正对照输入，绑定candidate/tree/spec/environment/test_plan及单一rel(C,V)的成员清单/hash；另分别构造空AC/空检查、缺test、skip/mock、hash错、旧规格/候选、独立会话复用、缺原生记录、缺live agent、soak不足、遗留high；另有 Hermes 召回或模型 claim 声称已PASS/已关闭high、但删去相应观察的变体；再有低空间窗口内产生的 PASS、阈值越界或与生效阈值不符的记录、同一 V 内窗口内记录与随后正常记录组成的历史，以及 HoH 自身正式测量检查内部成功而包装器记录 wrapper.json 不可接受的变体：清理证明不成立、锁未释放、记录缺失、exec_id 不符、摘要不符各一，另有一组这些全部正确、只是包装器最终以非零退出或以 SKIPPED 结束；还有汇总之后会话身份判定工件被替换、删除，或没有列入 raw_evidence 的变体",
       "when": "经Runtime请求发布，对每个负例只破坏一个条件并读取最终结果",
       "then": "正对照仅在全部规则满足才有可发布结论；全部负例逐项拒绝并给出缺项；只通过候选或里程碑/v0.1不能输出v1 COMPLETED；Hermes召回/模型claim/截图/进程exit0不替代证据；fixture正对照只证明判定器，绝非HoH v1实测完成；负例请求不改变 Run 的状态，也不写 releases 行；hoh -p 不以 0 退出，退出码按 REQ-004 的表",
       "test_id": "TEST-056-01"
@@ -849,9 +854,9 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     },
     {
       "id": "AC-057-05",
-      "given": "AC-057-01 所用的 Ubuntu 24.04 与 26.04 全新 VM 各一台；候选登记了两个可区分的 HoH 冻结发布包 vA 与 vB，版本号、构建身份与包 sha256 两两不同并写入环境清单，vB 由本次候选构建；VM 中已安装 vA 并有一个含已提交事件的 Run；锁定版本的真实浏览器",
-      "when": "浏览器按用户文档写明的访问方式打开 HoH 自身的 Web GUI，查看该 Run 并提交一次用户操作；随后在 VM 中升级到 vB、重新打开，再回滚到 vA、重新打开",
-      "then": "两个 OS 各有安装、打开、操作、升级后与回滚后的记录；页面显示的 Run 状态、事件与 hoh attach 在同一水位的结果一致，操作在宿主侧恰有一条已接受命令；三次打开依次对应 vA、vB、vA：每一次，Web 一侧（网络响应中的资产身份）与 CLI 一侧（hoh --version 与已安装二进制的 sha256）都各自等于清单中该阶段的包身份，只比较两侧彼此相等不算；升级或回滚报告成功而任一侧仍是原来的包即为 FAIL；断言取自 DOM、网络请求与宿主记录，截图只作辅证；不启动第二个 Engine；缺 VM、浏览器或任一步为未运行，不能 PASS，也不以开发机或目标项目的 Web 应用代替",
+      "given": "AC-057-01 所用的 Ubuntu 24.04 与 26.04 全新 VM，每个 OS 两台，一台从未装过 HoH，一台用于升级；候选登记了两个可区分的 HoH 冻结发布包 vA 与 vB，版本号、构建身份与包 sha256 两两不同并写入环境清单，vB 由本次候选构建；升级用的 VM 中已安装 vA 并有一个含已提交事件的 Run；锁定版本的真实浏览器",
+      "when": "浏览器按用户文档写明的访问方式打开 HoH 自身的 Web GUI。在从未装过 HoH 的 VM 上全新安装候选包 vB，建立一个含已提交事件的 Run，打开、查看并提交一次用户操作；在升级用的 VM 上打开 vA、查看该 Run 并提交一次用户操作，升级到 vB、重新打开并另外提交一次独立的用户操作，再回滚到 vA、重新打开",
+      "then": "两个 OS 各有全新安装、打开、操作、升级后与回滚后的记录；页面显示的 Run 状态、事件与 hoh attach 在同一水位的结果一致；全新安装的 vB、升级前的 vA、升级后的 vB 各自提交的操作分别核对：每次操作用自己的幂等键，在宿主侧恰有这一条已接受命令，并达到预期的结果状态，页面显示同一结果，三次之间不能互相代替；升级序列的三次打开依次对应 vA、vB、vA，全新安装对应 vB：每一次打开，Web 一侧（网络响应中的资产身份）与 CLI 一侧（hoh --version 与已安装二进制的 sha256）都各自等于清单中该阶段的包身份，只比较两侧彼此相等不算；升级或回滚报告成功而任一侧仍是原来的包即为 FAIL；断言取自 DOM、网络请求与宿主记录，截图只作辅证；不启动第二个 Engine；缺 VM、浏览器或任一步为未运行，不能 PASS，也不以开发机或目标项目的 Web 应用代替",
       "test_id": "TEST-057-05"
     }
   ],
@@ -864,7 +869,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
   ],
   "failure_modes": [
     "只有截图或退出0无行为断言不能通过；测试基础设施缺失报告未运行并阻断required验收。",
-    "升级/回滚失败保留旧安装与已验证备份；禁止旧binary直接打开高schema。报告成功但已安装的包没有变成目标包身份，同样是失败（fix1）。"
+    "升级/回滚失败保留旧安装与已验证备份；禁止旧binary直接打开高schema。报告成功但已安装的包没有变成目标包身份，同样是失败（fix1）。候选包自身没有提交过用户操作，或提交后宿主没有接受，也是失败，即使版本身份与页面读取都正确（fix2）。"
   ],
   "doc_refs": [
     "docs/09-testing.md",
@@ -1120,12 +1125,12 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "steps": [
       "必需子例 test_048_01_real_auto_compact：在真实Pi非Commander会话达到锁定版本自动压缩条件后继续原Task一步",
       "必需子例 test_048_01_single_memory_owner：在同会话观察Compact跨会话后端与Hermes实际加载/调用",
-      "必需子例 test_048_01_live_closure_identity：对本场景产生的每个真实Pi会话核对ADR-045/CR-061的live会话身份证明；另以未登记的插件目录、缺判定工件、判定工件的摘要或session_id不符、Pi会话写E1各作一个反例"
+      "必需子例 test_048_01_live_closure_identity：对本场景产生的每个真实Pi会话核对ADR-045/CR-061的live会话身份证明；另以未登记的插件目录、缺判定工件、判定工件的摘要或session_id不符、Pi会话写E1各作一个反例；再使结果行的诊断文字超过4096字符，并在汇总完成后分别替换、删除一份判定工件"
     ],
     "pass_criteria": [
       "test_048_01_real_auto_compact：原生日志证明加载作者/版本及自动compact/resume，任务/AC/spec/candidate/证据hash可解析",
       "test_048_01_single_memory_owner：Compact可选长期记忆未启用，Hermes唯一长期后端，不用手写摘要替压缩",
-      "test_048_01_live_closure_identity：live-sessions.json通过现行schema校验且没有附加字段；每个Pi会话在身份判定工件中恰有一项，attempt_id、原生session_id与会话流摘要相符，工件摘要等于结果行所记；成立的证明是E2-kernel或E2-gate-record，并保留两种证明的输入；采样到的进程按ADR-045分类，HoH锁定插件目录以其摘要登记为独立根；K0/K3/K4b与每个反例都为FAIL，~/.pi-lens只按K4a记录；继承的PI_CODING_AGENT_DIR保持原值，其余PI_*被清理；plugins列表与实际加载一致",
+      "test_048_01_live_closure_identity：live-sessions.json通过现行schema校验且没有附加字段；每个Pi会话在身份判定工件中恰有一项，attempt_id、原生session_id与会话流摘要相符，工件摘要等于结果行所记，结果行中的引用完整、没有被截断，且工件列入本AC的raw_evidence；汇总后被替换或删除的两例在收取核对与release_gate.py的raw_evidence核对中都被拒绝；成立的证明是E2-kernel或E2-gate-record，并保留两种证明的输入；采样到的进程按ADR-045分类，HoH锁定插件目录以其摘要登记为独立根；K0/K3/K4b与每个反例都为FAIL，~/.pi-lens只按K4a记录；继承的PI_CODING_AGENT_DIR保持原值，其余PI_*被清理；plugins列表与实际加载一致",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
     "observables": [
@@ -1781,6 +1786,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "必需子例 test_056_01_low_space_history：在各自独立的V内依次放入五种历史：窗口内无FAIL行的记录后正常PASS；窗口内明确FAIL后正常PASS；窗口内INVALID后正常PASS；没有TEST行的build在窗口内退出0后正常PASS；plugin-live在窗口内本来合规的DEGRADED后正常的合规DEGRADED",
       "必需子例 test_056_01_measurement_wrapper：在HoH自身integration的正对照上逐行只改一项：wrapper.json的proof_ok不为true、没有released、文件缺失、exec_id与m4-measurements.json的post_seal.exec_id不符而摘要正确、sha256与绑定记录不符而exec_id正确",
       "必需子例 test_056_01_wrapper_final_exit：内层检查成功，proof_ok为true、有released、exec_id与sha256都正确，只把包装器的最终结果改为result=FAIL且exit=1、result=DONE且exit=1、result=SKIPPED且exit=78各一行",
+      "必需子例 test_056_01_identity_artifact：在plugin-live的正对照上，汇总完成后分别替换、删除一份会话身份判定工件，再把它从对应AC的raw_evidence中去掉",
       "必需子例 test_056_01_refusal_leaves_run：对上面每个负例记录请求前后的Run状态、releases行与hoh -p退出码"
     ],
     "pass_criteria": [
@@ -1797,6 +1803,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "test_056_01_low_space_history：第一、四种先列为缺项，补上正常PASS后可发布；第二种为FLAKY，不能发布；第三种全局否决候选，新建V也不能发布；第五种先列为缺项，补上后按policy为COMPLETED_DEGRADED；五种的逐TEST与检查级结论都与共同约定11的表相同，断言总行数为5",
       "test_056_01_measurement_wrapper：五行各自被release_gate.py与traceability.py判FAIL，并指出不成立的那一项，内部exit 0不能替代；不带测量包装要求的普通项目不受此规则影响",
       "test_056_01_wrapper_final_exit：三行都被release_gate.py与traceability.py拒绝；前两行判FAIL，SKIPPED记为未测量、不产生满足证据；只核对proof_ok、released、文件存在与身份的判定器变体使断言变红；换回result=DONE且exit=0后恢复为可发布结论",
+      "test_056_01_identity_artifact：前两种被traceability.py按结果行的引用拒绝，也被release_gate.py按raw_evidence拒绝；第三种被发布投影拒绝，它要求结果行引用的每份判定工件都在该AC的raw_evidence中；换回原工件与引用后恢复为可发布结论",
       "test_056_01_refusal_leaves_run：Run状态与请求前相同，releases表无新增行，hoh -p不以0退出且退出码符合REQ-004的表；正对照在同一判定器上得到可发布结论",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
@@ -2121,16 +2128,20 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "check_id": "web-e2e",
     "fixture": "M5-T08 的双 OS 全新 VM 设施；候选登记的两个可区分的冻结发布包 vA、vB 及其身份清单；VM 中一个已有事件的 Run；锁定版本的真实浏览器；各独立反例使用隔离夹具，保留正对照与原始记录。",
     "steps": [
-      "必需子例 test_057_05_ubuntu_2404：fresh 24.04 VM上安装vA后打开HoH Web并提交一次操作，升级vB与回滚vA后各重新打开",
+      "必需子例 test_057_05_ubuntu_2404：fresh 24.04 VM上安装vA后打开HoH Web并提交一次操作；升级vB后重新打开，再提交一次独立的操作；回滚vA后重新打开",
       "必需子例 test_057_05_ubuntu_2604：fresh 26.04 VM上独立执行同一序列",
+      "必需子例 test_057_05_candidate_install：在从未装过HoH的fresh 24.04与26.04 VM上各全新安装候选包vB，建立含已提交事件的Run，打开HoH Web并提交一次操作",
       "必需子例 test_057_05_no_effect：升级器报告成功但没有替换vA；回滚报告成功但仍是vB；升级后CLI已是vB而host仍提供vA的Web资产，各一次",
-      "必需子例 test_057_05_missing_step：分别去掉浏览器、去掉升级后的重新打开、只留截图"
+      "必需子例 test_057_05_candidate_write_lost：用版本身份与页面读取都正常、但命令提交失效的vB变体包，分别执行升级序列与全新安装",
+      "必需子例 test_057_05_missing_step：分别去掉浏览器、去掉升级后的重新打开、去掉vB上的操作、只留截图"
     ],
     "pass_criteria": [
-      "test_057_05_ubuntu_2404：每次打开的DOM状态、事件与同水位attach一致；安装后、升级后、回滚后的Web资产身份与CLI身份各自等于清单中的vA、vB、vA；操作恰有一条已接受命令；无第二个host",
+      "test_057_05_ubuntu_2404：每次打开的DOM状态、事件与同水位attach一致；安装后、升级后、回滚后的Web资产身份与CLI身份各自等于清单中的vA、vB、vA；vA上与vB上的两次操作按各自的幂等键核对，每次恰有一条已接受命令并达到预期的结果状态，页面与attach显示同一结果；无第二个host",
       "test_057_05_ubuntu_2604：同上各项独立成立，不引用24.04的记录",
+      "test_057_05_candidate_install：两个OS各自成立：Web资产身份与CLI身份都等于清单中的vB；该次操作恰有一条已接受命令并达到预期的结果状态；不引用升级序列的记录",
       "test_057_05_no_effect：三种都为FAIL且检查非零，报告写出该阶段期望的包身份与两侧的实际身份；前两种中两侧彼此相等，仍不通过",
-      "test_057_05_missing_step：三种都为未运行或FAIL，检查非零",
+      "test_057_05_candidate_write_lost：两处都为FAIL且检查非零，即使vA上的操作恰好被接受一次、各次版本身份与页面读取都正确",
+      "test_057_05_missing_step：四种都为未运行或FAIL，检查非零",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
     "observables": [
@@ -2139,7 +2150,8 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "每子例原始命令、stdout/stderr、逐测试记录与断言观测",
       "VM镜像名与sha256、浏览器与驱动版本",
       "DOM断言、网络请求与宿主命令记录",
-      "三次打开时期望的包身份、Web资产身份与CLI身份的对照"
+      "每次打开时期望的包身份、Web资产身份与CLI身份的对照",
+      "每次操作的幂等键、宿主命令记录与结果状态"
     ]
   },
   {
@@ -2412,7 +2424,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "checks": [
       "plugin-live"
     ],
-    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。交付plugin-live真实驱动，逐TEST输出与原生session/plugins绑定；未实现集成保持NOT_RUN/非零，不能恒PASS；此时驱动支持与REQ-051的required产品检查验收分开，不能声称三个插件已通过。真实计划argv只随可执行脚本同提交替换占位，不删mode/artifacts/timeout。运行中组合锁、原子安装、RPC设置与doctor、故障/恢复路径齐全。 AC-051-05改由tui-pty真实操作HoH设置表单，覆盖编辑/错误值/合法保存重开/schema不匹配及角色argv，复用M4-T08 CAS；共用provider_content_filter诊断覆盖Codex/Claude/Pi，原生错误保留。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：按共同约定9交付会话身份（ADR-045、CR-061），不另写一套：采样与证明复用crates/hoh-app/tests/public_streams_live/observe.rs，汇总复用scripts/product/adapter_live.py；证明写进按attempt_id、原生session_id与摘要绑定的单独判定工件，live-session.schema.json与live-sessions.json的五个字段不变；真实Pi只接受E2-kernel或E2-gate-record；按K1、K0、K3、K4a、K2、K4b分类，E-live的PATH去掉本仓库及主检出的工具目录并记path_removed，清理NODE_PATH/NODE_OPTIONS/LD_PRELOAD/LD_LIBRARY_PATH/CODEX_MANAGED_*与除PI_CODING_AGENT_DIR外的PI_*；HoH锁定插件目录以sha256登记为独立根，ADR-045的根表由本任务以修订补上；~/.pi-lens只按K4a记录。"
+    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。交付plugin-live真实驱动，逐TEST输出与原生session/plugins绑定；未实现集成保持NOT_RUN/非零，不能恒PASS；此时驱动支持与REQ-051的required产品检查验收分开，不能声称三个插件已通过。真实计划argv只随可执行脚本同提交替换占位，不删mode/artifacts/timeout。运行中组合锁、原子安装、RPC设置与doctor、故障/恢复路径齐全。 AC-051-05改由tui-pty真实操作HoH设置表单，覆盖编辑/错误值/合法保存重开/schema不匹配及角色argv，复用M4-T08 CAS；共用provider_content_filter诊断覆盖Codex/Claude/Pi，原生错误保留。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：按共同约定9交付会话身份（ADR-045、CR-061），不另写一套：采样与证明复用crates/hoh-app/tests/public_streams_live/observe.rs，汇总复用scripts/product/adapter_live.py；证明写进按attempt_id、原生session_id与摘要绑定的单独判定工件，live-session.schema.json与live-sessions.json的五个字段不变；结果行中的工件引用放在detail最前面并断言不被4096字符的上限截断，verification.rs与traceability.py收取时按该引用重算sha256；真实Pi只接受E2-kernel或E2-gate-record；按K1、K0、K3、K4a、K2、K4b分类，E-live的PATH去掉本仓库及主检出的工具目录并记path_removed，清理NODE_PATH/NODE_OPTIONS/LD_PRELOAD/LD_LIBRARY_PATH/CODEX_MANAGED_*与除PI_CODING_AGENT_DIR外的PI_*；HoH锁定插件目录以sha256登记为独立根，ADR-045的根表由本任务以修订补上；~/.pi-lens只按K4a记录。"
   },
   {
     "id": "M5-T09",
@@ -2480,7 +2492,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "acceptance": [
       "AC-029-04"
     ],
-    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。交付Plan的选档步骤：按REQ-029决定的准则表提议、TUI确认、经设置CAS写入[project] document_profile并记录准则与来源；-p只用REQ-030的已授权假设，授权的值同样落盘；crates/hoh-core/src/config/ui_save.rs的CAS（M4-T08）现在只写ui键，本任务把它扩展到[project] document_profile，沿用同一把写锁与写前摘要核对，外部编辑器不取写锁、在核对与rename之间的改动仍是该模块已写明的残余窗口（ADR-041），本任务不声称消除它；crates/hoh-core/src/persistence/drafting.rs的template_selection（:341）现在只读runs.config_snapshot_json，本任务改为优先采用本Run记录的选择；保持AC-029-01..03不变。准则表由一个函数判定并有逐行测试，阈值以CR-030批准时所有者的意见为准。同步docs/00、docs/06、docs/12与config/hoh.example.toml中“计划”的说法。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。"
+    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。交付Plan的选档步骤：按REQ-029决定的准则表提议、TUI确认、经设置CAS写入[project] document_profile并记录准则与来源；-p只用REQ-030的已授权假设，授权的值同样落盘；crates/hoh-core/src/config/ui_save.rs的CAS（M4-T08）现在只写ui键，本任务把它扩展到[project] document_profile，沿用同一把写锁与写前摘要核对，外部编辑器不取写锁、在核对与rename之间的改动仍是该模块已写明的残余窗口（ADR-041），本任务不声称消除它；crates/hoh-core/src/persistence/drafting.rs的template_selection（:341）现在只读runs.config_snapshot_json，本任务改为优先采用本Run记录的选择，写入冲突后记录的选择与来源随最终生效的档更新，再实例化；保持AC-029-01..03不变。准则表由一个函数判定并有逐行测试，阈值以CR-030批准时所有者的意见为准。同步docs/00、docs/06、docs/12与config/hoh.example.toml中“计划”的说法。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。"
   },
   {
     "id": "M5-T07",
@@ -2503,7 +2515,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "AC-056-04",
       "AC-056-05"
     ],
-    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-018：Runtime触发最终候选全范围验证，不开增量轮次，可对ACCEPTED候选运行，普通发布结果不迁移候选/源Task状态（完整性INVALID仍即时否决候选），使多Task Run完成具备真实全量证据。承接CR-020：发布投影传profile，规则16仅核outcome PASS产生的PASS行，RowFact.live_agents来自live-sessions；全Run OPEN/REOPENED critical/high含取消Task，按ADR-029决定10送达/absent条目规则、同事务issues::settle_all；验收失败Issue按新行求解；待确认集与open_issues在导出读快照直接求状态函数；出口仅重验/返工/取消且阻断保持，豁免需所有者。落实DC-1/共同约定7：inc(C)与每个rel(C,V)互斥，V创建时绑定C/义务且不可改绑/改名；驱动按持久生产者设置HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv不变。修订ADR-027决定10/11及关联决定6/8；同步受锁execution.schema、Rust Record、traceability.py、independent.py与产品成员扫描的members(scope)，覆盖目录创建/查重/不重叠/pending/reconcile/冻结守卫/引用保护；扁平索引pending_candidates返回带scope的候选，pending按证据路径识别release层级，两者分别改、分别断言。发布QA/Review只读本V成员，其他required发布检查入库后才运行traceability；发布投影与traceability判定输入成员清单相同，verdict记录清单及hash。record_evidence和reports收取按持久release身份分路，发布行不写增量acceptance_results；普通FAIL只失败V且C仍ACCEPTED，任意scope的INVALID仍同事务全局否决C；重跑新V留旧scope，不移动/拼接成员、不洗白Issue/否决。AC-056-02真实脚本正反对照：仅增量成员发布traceability非零，本V成员齐全退出0；QA/Review上下文、成员投影相等、FAIL不改增量、INVALID全局否决及两次重启/重复收取/取消/旧身份均有断言。schema/源码映射及新迁移经审查重锁并完整cargo test --workspace --locked；自测非验收。M7-T02仍负责交付真实性及v1 argv切换，不承接或推迟本任务的scope实现。全量正对照上测试记忆claim不能替观察。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：以bc4af00b之后的main重做接线核对（见共同约定7之后的r2段）；execution.schema的evidence_scope补丁保留CR-038的started约束；只有CR-060的check类执行可成为发布成员；被中断的发布检查按AC-056-02重跑；改动ADR-044 §0所列可信基文件时用两名互补审查者；新增kind、白名单或静态守卫按CR-045/057/058/059登记；发布投影与release_gate.py按共同约定11拒绝低空间窗口内的PASS、缺disk_space以及阈值越界或不符的发布记录，FAIL与INVALID的优先级不变；V提交前核对该候选全部scope没有未了结的收取义务；release_gate.py与traceability.py按REQ-056决定的五项条件核对ADR-042的包装器记录，负例含清理证明与身份都正确而最终退出非零或SKIPPED的一组。AC-056-06不属本任务，但判定函数须按commit而非tree绑定，供M6直接使用。"
+    "done_when": "指定AC在同一冻结候选的场景检查中有逐TEST原始证据；自测，非验收；独立审查无未解决critical/high；不以缺工具或fixture冒充live。承接CR-018：Runtime触发最终候选全范围验证，不开增量轮次，可对ACCEPTED候选运行，普通发布结果不迁移候选/源Task状态（完整性INVALID仍即时否决候选），使多Task Run完成具备真实全量证据。承接CR-020：发布投影传profile，规则16仅核outcome PASS产生的PASS行，RowFact.live_agents来自live-sessions；全Run OPEN/REOPENED critical/high含取消Task，按ADR-029决定10送达/absent条目规则、同事务issues::settle_all；验收失败Issue按新行求解；待确认集与open_issues在导出读快照直接求状态函数；出口仅重验/返工/取消且阻断保持，豁免需所有者。落实DC-1/共同约定7：inc(C)与每个rel(C,V)互斥，V创建时绑定C/义务且不可改绑/改名；驱动按持久生产者设置HOH_EVIDENCE_SCOPE并写execution.json.evidence_scope（缺省incremental），冻结argv不变。修订ADR-027决定10/11及关联决定6/8；同步受锁execution.schema、Rust Record、traceability.py、independent.py与产品成员扫描的members(scope)，覆盖目录创建/查重/不重叠/pending/reconcile/冻结守卫/引用保护；扁平索引pending_candidates返回带scope的候选，pending按证据路径识别release层级，两者分别改、分别断言。发布QA/Review只读本V成员，其他required发布检查入库后才运行traceability；发布投影与traceability判定输入成员清单相同，verdict记录清单及hash。record_evidence和reports收取按持久release身份分路，发布行不写增量acceptance_results；普通FAIL只失败V且C仍ACCEPTED，任意scope的INVALID仍同事务全局否决C；重跑新V留旧scope，不移动/拼接成员、不洗白Issue/否决。AC-056-02真实脚本正反对照：仅增量成员发布traceability非零，本V成员齐全退出0；QA/Review上下文、成员投影相等、FAIL不改增量、INVALID全局否决及两次重启/重复收取/取消/旧身份均有断言。schema/源码映射及新迁移经审查，受锁文件以新的已批准CR重锁，并完整cargo test --workspace --locked；自测非验收。M7-T02仍负责交付真实性及v1 argv切换，不承接或推迟本任务的scope实现。全量正对照上测试记忆claim不能替观察。 所属场景以本CR必需子例清单生成覆盖断言；漏任一名字/矩阵格或只有聚合日志即输出该TEST的FAIL行并非零，证明删一个子例能变红，不修改release-policy的证据规则。对新增场景先测完整所属check耗时，遵守冻结timeout及既有余量，无法容纳则CTO重规划，绝不减AC。 r2：以bc4af00b之后的main重做接线核对（见共同约定7之后的r2段）；execution.schema的evidence_scope补丁保留CR-038的started约束；只有CR-060的check类执行可成为发布成员；被中断的发布检查按AC-056-02重跑；改动ADR-044 §0所列可信基文件时用两名互补审查者；新增kind、白名单或静态守卫按CR-045/057/058/059登记；发布投影与release_gate.py按共同约定11拒绝低空间窗口内的PASS、缺disk_space以及阈值越界或不符的发布记录，FAIL与INVALID的优先级不变；V提交前核对该候选全部scope没有未了结的收取义务；release_gate.py与traceability.py按REQ-056决定的五项条件核对ADR-042的包装器记录，负例含清理证明与身份都正确而最终退出非零或SKIPPED的一组；发布投影把plugin-live结果行引用的每份身份判定工件列入对应AC的raw_evidence，漏列即拒绝。AC-056-06不属本任务，但判定函数须按commit而非tree绑定，供M6直接使用。"
   },
   {
     "id": "M5-T08",
@@ -2575,14 +2587,14 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "选档步骤（CR-030 r2）：项目配置没有写 document_profile 时，Plan 在只读发现之后、首个起草 Attempt 之前按准则表提议一档并说明每项准则的取值；交互 Run 以问题请用户从 lite、standard、full 中确认，答复前不起草；-p 只在 [assumptions] 列有 document_profile 时以 record_assumption 采用其值。确认或授权的档经设置 CAS 写入磁盘上的 [project] document_profile，并记录提议、准则取值、最终选择与来源；本 Run 的模板实例化采用这次记录的选择，不取 Run 启动时的配置快照。配置已写明时不再询问，重开项目后也不再询问。"
     ],
     "failure_modes": [
-      "交互 Run 的选档问题未答复时不派发起草，Run 为 BLOCKED（NEED_DECISION）；配置写入冲突（写入前核对摘要时发现文件在确认之后已被改动）时拒绝写入，重读后带着磁盘现值再次确认，不覆盖刚写的值。-p 没有人可以再次确认：磁盘上已有 document_profile 时采用它并记来源为 project，没有时按新内容重试授权的值。"
+      "交互 Run 的选档问题未答复时不派发起草，Run 为 BLOCKED（NEED_DECISION）；配置写入冲突（写入前核对摘要时发现文件在确认之后已被改动）时拒绝写入，重读后带着磁盘现值再次确认，不覆盖刚写的值。-p 没有人可以再次确认：磁盘上已有 document_profile 时采用它并记来源为 project，没有时按新内容重试授权的值。冲突之后本 Run 按最终生效的那一档实例化，不沿用被拒的选择。"
     ],
     "acceptance": [
       {
         "id": "AC-029-04",
         "given": "三个没有写 document_profile 的项目，其目标与发现结果按准则表分别应提议 lite、standard、full；第四个项目已写明 lite；-p 的两个变体：[assumptions] 列有 document_profile=\"standard\"，以及空表；另有一个不经 HoH 的写入者，在确认（或授权取值）之后、写入前的摘要核对之前修改同一份配置",
-        "when": "在真实 PTY 中对前三个进入 Plan 起草，逐个查看提议、保持未答复、再确认（其中一个改选另一档）；对第四个直接起草；对两个 -p 变体选择起草；对已确认的和已授权的项目重开 HoH 再次起草；在交互与 -p 下各制造一次上述并发修改",
-        "then": "提议的档与逐项准则取值等于准则表的判定；未答复期间没有起草 Attempt、配置不变、Run 为 BLOCKED（NEED_DECISION）；确认后用户所选的值写入 [project] document_profile，记录含提议、准则取值、选择与 question_id，本 Run 实例化的文档集等于所选档（AC-029-01）；已写明档的项目不提问；列有授权的 -p 把该值写入磁盘上的 [project] document_profile，记 basis=assumptions.document_profile，并在本 Run 按它实例化；重开后磁盘值不变、不再提问，按同一档起草；遇到并发修改时旧的确认不生效，重读并带磁盘现值再次确认后才写入，-p 则保留对方已写的档，任何一种都不静默覆盖对方写入的档、其它键与注释；空表的 -p 不假设、不写配置，按 AC-029-02/03 以缺省 full（来源 default）起草，并在结果中说明未确认",
+        "when": "在真实 PTY 中对前三个进入 Plan 起草，逐个查看提议、保持未答复、再确认（其中一个改选另一档）；对第四个直接起草；对两个 -p 变体选择起草；对已确认的和已授权的项目重开 HoH 再次起草；在交互与 -p 下各制造两种上述并发修改：改成不同的 document_profile，以及只改其它键",
+        "then": "提议的档与逐项准则取值等于准则表的判定；未答复期间没有起草 Attempt、配置不变、Run 为 BLOCKED（NEED_DECISION）；确认后用户所选的值写入 [project] document_profile，记录含提议、准则取值、选择与 question_id，本 Run 实例化的文档集等于所选档（AC-029-01）；已写明档的项目不提问；列有授权的 -p 把该值写入磁盘上的 [project] document_profile，记 basis=assumptions.document_profile，并在本 Run 按它实例化；重开后磁盘值不变、不再提问，按同一档起草；遇到并发修改时旧的确认不生效，重读并带磁盘现值再次确认后才写入，-p 则保留对方已写的档，任何一种都不静默覆盖对方写入的档、其它键与注释；每一种冲突之后，本 Run 记录的来源、templates.instantiated 所记的档与实际生成的文档集，都与磁盘和重开后的档一致；空表的 -p 不假设、不写配置，按 AC-029-02/03 以缺省 full（来源 default）起草，并在结果中说明未确认",
         "test_id": "TEST-029-04"
       }
     ],
@@ -2613,7 +2625,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "必需子例 test_029_04_explicit_profile：对已写lite的项目起草",
       "必需子例 test_029_04_print_mode：以hoh -p起草：授权表含document_profile=\"standard\"与空表各一次",
       "必需子例 test_029_04_reopen_keeps：对交互确认过的项目与-p授权过的项目各退出HoH、重开并再次起草",
-      "必需子例 test_029_04_concurrent_change：在确认之后、写入前的摘要核对之前由另一写入者写入不同的document_profile或只改其它键，交互与-p各做一次"
+      "必需子例 test_029_04_concurrent_change：在确认（或取得授权值）之后、写入前的摘要核对之前由另一写入者改配置，共四行：交互与-p，各做改成不同的document_profile与只改其它键两种；每行起草完成后再重开并起草一次"
     ],
     "pass_criteria": [
       "test_029_04_propose_by_criteria：提议与每项准则取值逐行等于准则表；把任一准则取反的变体使断言变红",
@@ -2622,7 +2634,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
       "test_029_04_explicit_profile：不提问，按lite实例化，来源为project",
       "test_029_04_print_mode：前者在磁盘上写出[project] document_profile=\"standard\"，记basis=assumptions.document_profile，本Run的文档集等于standard；后者无假设记录、配置不变，以full（来源default）起草并说明未确认",
       "test_029_04_reopen_keeps：重开后配置sha256不变、没有新的选档问题，起草采用磁盘上的档，来源为project",
-      "test_029_04_concurrent_change：第一次写入被拒且文件字节等于另一写入者的版本；交互时再次提问并显示磁盘现值，答复后才写入；-p保留对方已写的档，只有其它键被改时写入授权的档；对方的其它键与注释都在；去掉写入前摘要核对的变体使断言变红",
+      "test_029_04_concurrent_change：四行的第一次写入都被拒，且文件字节等于另一写入者的版本；每行逐项核对本Run记录的选择与来源、templates.instantiated所记的档、实际生成的文档集、磁盘上的档、重开后采用的档，五项是同一档：交互两行再次提问并显示磁盘现值，答复后才写入，档等于再次提问的答复，来源为该次答复的question_id；-p改档一行为对方写入的档，来源为project，不是授权的档；-p只改其它键一行为授权的档，basis=assumptions.document_profile；对方的其它键与注释都在；断言总行数为4；去掉写入前摘要核对的变体，以及磁盘与重开都正确、但本Run仍按被拒的选择实例化的变体，都使断言变红",
       "覆盖断言核对上述必需子例名称全集与逐项观测；缺例/缺矩阵格写本TEST的FAIL行并使检查非零。未运行或合法降级按共同约定2/3记录，不伪造PASS。"
     ],
     "observables": [
@@ -2692,7 +2704,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
     "checks": [
       "web-e2e"
     ],
-    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。 （CR-030 r2）AC-057-05：在 M5-T08 交付的双 OS 全新 VM 设施上，以 web-e2e 验证 HoH 自身 Web GUI 的安装、升级、回滚后真实浏览器流程；vA、vB 是两个可区分的冻结包，每个阶段按清单中的预期身份分别核对 Web 与 CLI。"
+    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。 （CR-030 r2）AC-057-05：在 M5-T08 交付的双 OS 全新 VM 设施上，以 web-e2e 验证 HoH 自身 Web GUI 的安装、升级、回滚后真实浏览器流程；vA、vB 是两个可区分的冻结包，每个阶段按清单中的预期身份分别核对 Web 与 CLI；候选包 vB 在两个 OS 上既做全新安装也做升级，两处各提交一次独立的用户操作并核对宿主恰好接受这一次与它的结果状态。"
   },
   {
     "id": "M6-T03",
@@ -2825,7 +2837,7 @@ Q6/DC-1 的现有接线核对（修订起点 `f0c2ff12`，只读源码，不声�
 
 | AC-057-04 | M5-T08 | integration | M5-T07/M5-T05；M2-T14；M4-T04 | 发布验证/备份、systemd安装与deployment、完整M4 PTY；目标Web驱动由本任务交付（Q1），无需M6 HoH Web |
 
-| AC-057-05 | M6-T02 | web-e2e | M5-T08；M2-T14；M6-T02 | 双OS全新VM设施与VM内浏览器驱动（T08）；安装/升级/回滚；本任务交付HoH自身Web与web-e2e检查 |
+| AC-057-05 | M6-T02 | web-e2e | M5-T08；M2-T14；M6-T02 | 双OS全新VM设施与VM内浏览器驱动（T08）；全新安装/升级/回滚；本任务交付HoH自身Web与web-e2e检查 |
 
 | AC-063-01 | M5-T05 | recovery | M2-T01/M2-T05/M2-T14；M4-T04 | SQLite/WAL/事务、reconcile/锁/epoch、维护部署、M4引用对象/GC；本任务交付产品在线备份、引用闭包与backup pin、维护确认与restore（M4没有产品备份，R-103） |
 
@@ -2936,6 +2948,8 @@ r2 需要一次独立审查（非 Claude，因为作者是 Claude）。范围是
 
 第 1 轮（Codex，2026-12-15，审 `65d5541e`）为 FAIL：1 critical、4 high、5 medium、1 low。fix1 逐条处置，见修订表的 R-100..R-110 行；复核只看 fix1 的 diff 及它触及的调用链，结论由复核给出，本文件不自批。
 
+第 2 轮（Codex，2026-12-15，审 `65d5541e` 到 `8653d14a` 的 fix1 diff）为 FAIL：3 high、3 medium、1 low。R-150、R-151 与第 1 轮的 R-100 同属一类（低空间窗口的可靠性），连续两轮出现，所以先由主会话写出设计修正 DC-LOWSPACE，再由 fix2 逐条处置，见修订表的 R-150..R-156 行。第 3 轮由新的非 Claude 会话只审 fix2 的 diff、它触及的调用链与回归；第 4 轮为上限（docs/19）。
+
 r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `/home/ai/dev/…` 的 Markdown 链接，`validate_bundle.py` 在没有这些文件的机器（含 CI）上会报断链；r2 已把它们改为行内代码，目标与文字不变。
 
 ## 批准后应用清单与不变内容
@@ -2950,42 +2964,55 @@ r2 已处理：本文件“来源”与“复现脚本”处原有五个指向 `
 | docs/24-dev-lessons-to-product.md | 正式应用时为吸收条目追加CR-030与AC引用，不删除原经验；本稿不编辑它。r2：36条新条目按吸收表写明载体（AC、CR-031/CR-032或教训CR的编号） |
 | docs/adr/ADR-027.md | 正式应用同步决定10/11的scope/members(scope)、发布QA/Review上下文与同清单/hash投影；关联决定6/8的环境变量/执行字段/目录，决定5全局INVALID不改；原则一的outcome函数增加低空间一项（LOW_SPACE），决定8的恢复协议改为先写待收取记录，两项由M5-T02修订；其余代码由M5-T07交付 |
 | docs/adr/ADR-028.md、docs/adr/ADR-029.md（fix2） | M5-T02按上文的修订载体修改：无结论集合引用acceptance::INCONCLUSIVE并含LOW_SPACE；空间不足的补收失败不计次数、不置STALE；关闭轮次的前提增加evidence_unwritable。同步crates/hoh-core/src/verification/acceptance.rs与persistence/closing.rs的测试 |
-| contracts/execution.schema.json与Rust Record | M5-T02先增加可选disk_space（共同约定11，阈值限定在合法区间），同步两个驱动与verification.rs、traceability.py；M5-T07随生产支持增加可选evidence_scope（incremental或release:<V>，缺省incremental），旧记录不重写；受锁补丁审查/relock，完整Rust契约回归；不在本次文档副本应用器内提前落schema |
+| contracts/execution.schema.json与Rust Record | M5-T02先增加可选disk_space（共同约定11，阈值限定在合法区间），同步两个驱动与verification.rs、traceability.py；M5-T07随生产支持增加可选evidence_scope（incremental或release:<V>，缺省incremental），旧记录不重写；两个受锁补丁各以新的已批准CR重锁（fix2，R-156），完整Rust契约回归；不在本次文档副本应用器内提前落schema |
 | scripts/product/traceability.py、scripts/product/independent.py与产品member-scan | M5-T07实现members(scope)，增量与发布读取互斥；发布上下文引用本V，traceability排在其他required发布记录之后，投影/verdict绑定同成员清单/hash；M7-T02仍负责v1 argv及交付真实性，不推迟T07实现 |
 | crates/hoh-app/src/verify/check.rs、verify/freeze.rs与hoh-core持久收取/投影 | M5-T02先调整封存次序并交付启动事实、seal_deferred、evidence_unwritable与补收（共同约定11，fix2）；M5-T07从持久生产者选HOH_EVIDENCE_SCOPE并写execution；release目录层级接入创建/全scope查重与不重叠/pending/reconcile/引用保护/守卫，其中扁平待收取索引pending_candidates与按证据路径收取的pending分别处理（R-105）；record_evidence与reports按义务分路，增量行不变、全局INVALID同事务、V历史不可迁移；必要新迁移另审 |
 | 实现任务后续ADR/docs/06/07/14/15/用户指南 | 按已采纳Q决定同步已实现行为与执行过的命令；契约/SQL需要变化时先提交细化补丁与新编号迁移，不暗改旧migration |
 | config/plugins.json与tests/check-plan.json | 本次应用片段均不改。M5-T03可执行driver交付时才替换plugin-live占位argv，保持mode/live、timeout/artifacts；版本锁变动须精确来源、完整性与兼容证据 |
+| tools/run_check.py（r2；fix2 补列） | M5-T02 增加 `disk_space` 的采样与写入，阈值固定为 33554432；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出。该文件受锁，以新的已批准 CR 重锁 |
 | 教训 CR（r2，新文件） | M5-T01 落地时按编号登记表取号提出；逐条给出已完成需求的 AC、场景与 owner 任务，所有者批准后另行 relock；未批准前吸收表的这些行仍为未落地 |
 | CR-031、CR-032 的刷新（r2） | M6-T01：AC-056-06 随 REQ-065，AC-057-05 归可用 web-e2e 的任务，VM 设施复用 M5-T08，吸收表中的 CR-031 行；M7-T01：吸收表中的 CR-032 行，M7-T04 在同一候选上覆盖 REQ-057 的两部分 |
-| tools/release_gate.py、scripts/product/traceability.py 的包装器记录（r2，补-1） | M5-T07 按 ADR-042 移交事项实现：只对 HoH 自身的正式 integration 读取 wrapper.json，按 REQ-056 决定的五项条件接受；最终退出非零、清理未证明、锁未释放、缺失、exec_id 不符、摘要不符为 FAIL，SKIPPED 不计满足；release_gate.py 受锁，随 T07 审查并 relock；阈值与 policy 不变。记录的定位方式与封存后的绑定记录写入 ADR-042 的修订 |
+| tools/release_gate.py、scripts/product/traceability.py 的包装器记录（r2，补-1） | M5-T07 按 ADR-042 移交事项实现：只对 HoH 自身的正式 integration 读取 wrapper.json，按 REQ-056 决定的五项条件接受；最终退出非零、清理未证明、锁未释放、缺失、exec_id 不符、摘要不符为 FAIL，SKIPPED 不计满足；release_gate.py 受锁，其补丁（连同共同约定 11 的拒绝）随 T07 审查，以新的已批准 CR 重锁；阈值与 policy 不变。记录的定位方式与封存后的绑定记录写入 ADR-042 的修订 |
 | 静态守卫与登记表（r2） | 新的事件 kind 进入 `crate::kinds` 登记；触及持久层文件、嵌入 Markdown 或 feature 时更新 `scripts/product/persistence-whitelist.json` 并说明理由（CR-045、CR-057、CR-058、CR-059）；守卫只按其规则扩展，不为通过而放宽 |
 | 发布记录的来源（r2） | 测试块与发布成员只来自 check 类执行（CR-060）；`evidence.recorded` 的 kind、candidate_id 与 `candidate.frozen` 的 artifacts 继续作引用保护的根 |
 | 正式测量（r2） | T02/T07 等给 integration 加场景后，用 `python3 scripts/product/m4measure exclusive --out … -- python3 tools/run_check.py …` 实测；结果与 CR-042 的 3000 s 工作预算、600 s 余量对照 |
 | 审查者数量（r2） | 改动 ADR-044 §0 所列文件（`persistence/read_handle.rs`、`query_sql*`、`Reader::run_projection`、`get_run_port.rs` 等）的切片用两名互补审查者，编号段不相交（docs/19） |
-| docs/adr/ADR-045.md（r2） | M5-T03 加入 HoH 锁定插件目录这一根及其摘要来源，并写明身份判定工件的内容与绑定（共同约定 9）；`contracts/live-session.schema.json` 与决定 5 的五个字段不变 |
+| docs/adr/ADR-045.md（r2） | M5-T03 加入 HoH 锁定插件目录这一根及其摘要来源，并写明身份判定工件的内容、绑定与汇总后的复核（共同约定 9）；`contracts/live-session.schema.json` 与决定 5 的五个字段不变 |
 | .hoh-dev/environment.json（r2） | M5-T08 增加 VM 镜像名/版本/sha256、虚拟化、浏览器与驱动条目；该文件不受锁，随候选冻结 |
 | 文档同步（r2，plan.md §5） | README 的基线与任务数、docs/04 的 crate 列表、docs/12 的 `hoh web` 说明在 main 上已同步，应用后按新计数再更新；docs/03 的验收归属段由“计划”改为实际 owner；docs/06 的选档段与 `config/hoh.example.toml` 的注释由 M5-T11 在行为交付时改 |
 | 本文件的绝对路径链接（r2） | 已在 r2 改为行内代码（五处，目标与文字不变）；落地时无需再改 |
 
-不新增需求、不改CONTRACT、不改release_class/release_targets、policy或任何required阈值；gate工具只按ADR-042的移交收紧（r2，补-1），不放宽。正式应用若涉及schema、SQL或枚举，要把源码映射列入影响闭包并运行完整`cargo test --workspace --locked`；本次不改这些文件，不把未运行的Rust/产品/live测试标PASS。
+不新增需求、不改CONTRACT、不改release_class/release_targets、policy或任何required阈值；gate工具与受锁schema的改动只有下表所列（r2，补-1；fix2，R-156），都只收紧，不放宽。正式应用若涉及schema、SQL或枚举，要把源码映射列入影响闭包并运行完整`cargo test --workspace --locked`；本次不改这些文件，不把未运行的Rust/产品/live测试标PASS。
+
+受锁门禁的改动汇总（fix2，R-156）：
+
+| 受锁文件 | 改动 | 交付任务 |
+|---|---|---|
+| `contracts/execution.schema.json` | 可选字段 `disk_space`（共同约定 11） | M5-T02 |
+| `contracts/execution.schema.json` | 可选字段 `evidence_scope`（共同约定 7） | M5-T07 |
+| `tools/run_check.py` | 采样并写 `disk_space`，阈值固定为 33554432；`execution.json` 写不进去时以 `evidence_unwritable` 非零退出 | M5-T02 |
+| `tools/release_gate.py` | 按共同约定 11 拒绝低空间窗口内的 PASS、缺 `disk_space`、阈值越界或不符的发布记录 | M5-T07 |
+| `tools/release_gate.py` | 按 REQ-056 决定的五项条件核对 ADR-042 的包装器记录（补-1） | M5-T07 |
+
+本 CR 只给出这些改动的规格，应用时不改这三个文件。补丁随交付任务实施，各在一份新的、已批准的 CR 下重锁：本 CR 应用并提交之后，`tools/baseline.py:20–31` 不接受对它再次 relock，也不接受 `--amend`。正文与任务中“审查并重锁”都指这个办法。共同约定 9 的判定工件用 `release_gate.py` 现有的 raw_evidence 核对，不改该文件；`scripts/product/traceability.py` 不在受锁清单内。
 
 ## 验证方式
 
 ### r2 的验证（2026-12-15）
 
-r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、scope 实现、真实 Agent 与插件、全新 VM、浏览器和 Rust 回归均为 **NOT_RUN**；CR 为 DRAFT r2，第 1 轮增量审查为 FAIL，fix1 的复核与 CTO 批准都还没有进行。下表是 fix1 定稿后重跑的结果。工作树里只改了本文件。
+r2 只做了**文档机械自测，非验收**。43 条 AC 的产品行为、scope 实现、真实 Agent 与插件、全新 VM、浏览器和 Rust 回归均为 **NOT_RUN**；CR 为 DRAFT r2，增量审查第 1、2 轮均为 FAIL，fix2 的复核与 CTO 批准都还没有进行。下表是 fix2 定稿后重跑的结果。工作树里只改了本文件。
 
-应用与核对在本任务登记的临时目录中进行：从 `eccf685e` 克隆一份副本，放入本文件，只在副本里应用 14 个 JSON 片段（九个需求对象、42 个场景、11 个 M5 任务、REQ-029 追加片段、TEST-029-04、四个其它任务），再生成视图并 relock。副本中的 APPROVED 是机械实验占位，不是批准；副本与它的锁不带回。脚本与原始输出留在工作树的 `.hoh-dev/self-tests/m5t01/cr030r2/`（fix1 的在其下 `fix1/`，不提交）。
+应用与核对在本任务登记的临时目录中进行：从 `eccf685e` 克隆一份副本，放入本文件，只在副本里应用 14 个 JSON 片段（九个需求对象、42 个场景、11 个 M5 任务、REQ-029 追加片段、TEST-029-04、四个其它任务），再生成视图并 relock。副本中的 APPROVED 是机械实验占位，不是批准；副本与它的锁不带回。脚本与原始输出留在工作树的 `.hoh-dev/self-tests/m5t01/cr030r2/`（fix1、fix2 的在其下 `fix1/`、`fix2/`，不提交）。
 
 | 命令 | 退出码 | 结果 |
 |---|---:|---|
 | 副本：`apply_r2.py`、`tools/gen_spec_views.py`、`tools/baseline.py relock --cr docs/cr/CR-030-m5-detailed-spec.md` | 0 | 副本 revision 44，31 个受锁文件 |
 | 副本：`tools/validate_bundle.py` | 0 | BUNDLE_ONLY PASS：70 项需求、60 项 detailed、280 条 AC、80 个任务，product_accepted=false |
-| 副本：`probe_r2.py` | 0 | 43 行闭包表与任务、场景的 owner/check 一致，能力提供者都是祖先或本任务；205 个具名子例与通过标准逐一对应；其余需求、场景、任务与 policy、check-plan、protocol、execution.schema、openapi 未变 |
+| 副本：`probe_r2.py` | 0 | 43 行闭包表与任务、场景的 owner/check 一致，能力提供者都是祖先或本任务；216 个具名子例与通过标准逐一对应；其余需求、场景、任务与 policy、check-plan、protocol、execution.schema、openapi 未变 |
 | 副本：`python3 -m unittest`，模块 test_bundle、test_traceability、test_trace_export、test_gate、test_independent | 0 | 分别为 56、77、9、110、15 项，OK（共跳过 2 项，跳过不计 PASS） |
-| 副本：`bash scripts/check.sh --bundle`（应用后的整套自检） | — | r2 定稿（`65d5541e`）时退出 0，1886 项 OK（跳过 3 项）；fix1 的结果写在交付报告里 |
+| 副本：`bash scripts/check.sh --bundle`（应用后的整套自检） | — | r2 定稿（`65d5541e`）时退出 0，1886 项 OK（跳过 3 项）；fix1、fix2 的结果写在各自的交付报告里 |
 | 临时目录：`scope_patch.py`（jsonschema） | 0 | `evidence_scope` 补丁 12 个正反例符合预期；未打补丁的 schema 拒绝该字段 |
-| 临时目录：`disk_space_patch.py`（jsonschema） | 0 | `disk_space` 补丁 13 个正反例符合预期，`lowest_available_bytes < min_free_bytes` 的窗口判定 6 例一致；未打补丁的 schema 拒绝该字段 |
+| 临时目录：`disk_space_patch.py`（jsonschema） | 0 | `disk_space` 补丁 18 个正反例符合预期，含阈值区间两端与越界值；`lowest_available_bytes < min_free_bytes` 的窗口判定 6 例、阈值绑定 7 例一致；未打补丁的 schema 拒绝该字段 |
 
 每次提交前的整套 bundle 自检结果与日志路径写在交付报告里，不写进本文件，以免提交后再改动。正式应用时须在当时的 main 上重新核对并完整运行 bundle 与 `cargo test --workspace --locked`。
 
