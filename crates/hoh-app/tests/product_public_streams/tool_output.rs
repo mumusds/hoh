@@ -11,6 +11,7 @@ const PART: usize = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    Recorded,
     Large,
     Failed,
     Withheld,
@@ -41,6 +42,12 @@ async fn test_011_05_a_refused_reread_keeps_todays_outcome_through_product_runne
     run_case(Case::Foreign).await
 }
 
+// Replay the original read-file success case without replacing line 27.
+#[tokio::test]
+async fn test_011_05_a_recorded_turn_without_rereads_has_no_reread_debug_line() -> R {
+    run_case(Case::Recorded).await
+}
+
 struct Turn {
     frames: String,
     id: String,
@@ -49,6 +56,27 @@ struct Turn {
 
 fn turn(case: Case) -> R<Turn> {
     use std::fmt::Write as _;
+    let recording = std::fs::read_to_string(format!(
+        "{PROTOCOL}/codex/0.174.0/app-server-read-file-success/stdout.jsonl"
+    ))?;
+    let line = recording.lines().nth(26).ok_or("missing completion")?;
+    let value: Value = serde_json::from_str(line)?;
+    let params = &value["params"];
+    let item = &params["item"];
+    assert_eq!(value["method"], "item/completed");
+    assert_eq!(item["type"], "commandExecution");
+    let id = item["id"].as_str().ok_or("missing command id")?.to_owned();
+    if case == Case::Recorded {
+        return Ok(Turn {
+            frames: recording,
+            id,
+            clean: item["aggregatedOutput"]
+                .as_str()
+                .ok_or("missing output")?
+                .to_owned(),
+        });
+    }
+
     let mut body = String::with_capacity(5_242_920);
     let hidden = format!("{:<63}\n", format!("Authorization: Bearer {SECRET}"));
     for i in 0..81_920 {
@@ -67,16 +95,6 @@ fn turn(case: Case) -> R<Turn> {
         body.insert_str(PART, &format!("{}\n", "w".repeat(300 * 1024)));
     }
 
-    let recording = std::fs::read_to_string(format!(
-        "{PROTOCOL}/codex/0.174.0/app-server-read-file-success/stdout.jsonl"
-    ))?;
-    let line = recording.lines().nth(26).ok_or("missing completion")?;
-    let value: Value = serde_json::from_str(line)?;
-    let params = &value["params"];
-    let item = &params["item"];
-    assert_eq!(value["method"], "item/completed");
-    assert_eq!(item["type"], "commandExecution");
-    let id = item["id"].as_str().ok_or("missing command id")?.to_owned();
     // Splice this one member into the original line. Serializing a Value
     // sorts object keys and loses the CR-041 prefix.
     let before = format!(r#""aggregatedOutput":{}"#, item["aggregatedOutput"]);
@@ -168,7 +186,7 @@ async fn run_case(case: Case) -> R {
     world.stop_fakes()?;
     log.finish()?;
     let (ends, starts, gaps, diagnostics, bodies) = result?;
-    check_raw(&world, &turn)?;
+    check_raw(&world, &turn, case)?;
     assert_eq!(starts.len(), 1, "tool start");
     assert_eq!(starts[0]["stream"], "input");
     assert_eq!(
@@ -178,6 +196,15 @@ async fn run_case(case: Case) -> R {
     let block = starts[0]["block_id"].as_str().ok_or("tool block")?;
     let block_gaps: Vec<_> = gaps.iter().filter(|g| g["block_id"] == block).collect();
     let reduced = gaps.iter().any(|p| p["reason"] == "native_frame_reduced");
+    let log = std::fs::read_to_string(path)?;
+    if case == Case::Recorded {
+        assert!(!reduced);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["complete"], true);
+        assert!(bodies[0] == turn.clean, "recorded tool output differs");
+        assert_eq!(debug_lines(&log).count(), 0, "unexpected reread debug line");
+        return Ok(());
+    }
     if case == Case::Foreign {
         assert!(
             block_gaps
@@ -191,6 +218,20 @@ async fn run_case(case: Case) -> R {
         );
         assert!(reduced);
         assert!(ends.iter().all(|p| p["complete"] == false));
+        // First dispatch of TASK (hoh-core/src/persistence/rounds.rs:307-327).
+        // A foreign turn (codex/app_server.rs:1030-1032) counts once under
+        // not_this_turn, neither a grant nor a timeout (hoh-agents/src/process.rs:
+        // 307-310, 1121-1139). One start fits (public_stream.rs:239-242,
+        // process.rs:1449-1450). No grant means no job and no peak
+        // (process.rs:1323-1326, 1354-1358, 1159, 1198).
+        let counters = debug_counters(&log)?;
+        assert_eq!(
+            counters,
+            json!({"attempt_id":ATTEMPT,"granted":0,"refused":1,"by_reason":{"not_this_turn":1},
+                "timeouts":0,"starts_refused":0,"jobs":0,"peak":0}),
+            "foreign turn reread counters"
+        );
+        println!("DEBUG tool_reread {counters}");
         return Ok(());
     }
 
@@ -257,7 +298,7 @@ async fn run_case(case: Case) -> R {
     }
     assert_eq!(digest(actual.as_bytes()), digest(turn.clean.as_bytes()));
     assert!(actual == turn.clean, "reassembled output differs");
-    let peak = check_debug(&std::fs::read_to_string(path)?)?;
+    let peak = check_debug(&log)?;
     let (attempt, elapsed, reported_peak) = stats.try_recv()?;
     assert_eq!(attempt, ATTEMPT);
     assert_eq!(reported_peak, peak);
@@ -267,7 +308,7 @@ async fn run_case(case: Case) -> R {
     Ok(())
 }
 
-fn check_raw(world: &World, turn: &Turn) -> R {
+fn check_raw(world: &World, turn: &Turn, case: Case) -> R {
     let project = world.project();
     let dir = query(
         &project,
@@ -305,7 +346,7 @@ fn check_raw(world: &World, turn: &Turn) -> R {
          AND kind='adapter.diagnostic' AND json_extract(payload_json,'$.reason')='known item strings truncated'"
             )
         )?,
-        "1"
+        if case == Case::Recorded { "0" } else { "1" }
     );
     Ok(())
 }
@@ -370,11 +411,13 @@ async fn read_body(host: &Host, part: &Value) -> R<String> {
     Ok(body)
 }
 
-fn check_debug(log: &str) -> R<usize> {
-    let lines: Vec<_> = log
-        .lines()
+fn debug_lines(log: &str) -> impl Iterator<Item = &str> {
+    log.lines()
         .filter_map(|s| s.strip_prefix("DEBUG tool_reread "))
-        .collect();
+}
+
+fn debug_counters(log: &str) -> R<Value> {
+    let lines: Vec<_> = debug_lines(log).collect();
     assert_eq!(
         lines.len(),
         1,
@@ -382,7 +425,11 @@ fn check_debug(log: &str) -> R<usize> {
     );
     let line = lines[0];
     assert!(line.len() <= 2048);
-    let counters: Value = serde_json::from_str(line)?;
+    Ok(serde_json::from_str(line)?)
+}
+
+fn check_debug(log: &str) -> R<usize> {
+    let counters = debug_counters(log)?;
     let peak = counters["peak"].as_u64().ok_or("missing peak")?;
     assert!((PART as u64..=936_237).contains(&peak));
     assert_eq!(
@@ -390,6 +437,6 @@ fn check_debug(log: &str) -> R<usize> {
         json!({"attempt_id":ATTEMPT,"granted":1,"refused":0,"by_reason":{},
         "timeouts":0,"starts_refused":0,"jobs":1,"peak":peak})
     );
-    println!("DEBUG tool_reread {line}");
+    println!("DEBUG tool_reread {counters}");
     Ok(usize::try_from(peak)?)
 }
