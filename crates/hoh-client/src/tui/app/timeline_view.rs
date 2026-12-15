@@ -32,10 +32,9 @@ pub(super) struct State {
     /// The list window a selection or a detail started from: rows above the tail, and the document length they were
     /// counted on. `None`: `body_scroll` places the list, as paging and the follow view set it.
     window: Option<(usize, usize)>,
-    /// How many rows the logical page position lies above the window the last list frame drew (DC-T08ANC-2 D7): a
-    /// page that ended above every block, whose frame moved the window down to the oldest one. Zero: the two are
-    /// one, as a selection and the follow view leave them.
-    page_above: Cell<usize>,
+    /// Rows the frame moved a page down to show the oldest block, and the list size those rows belong to
+    /// (DC-T08ANC-2 D7). A selection or a return to following the tail clears the difference.
+    page_above: Cell<Option<(usize, blocks::Room)>>,
     /// S3BF1-Q2 (a): the anchor is the user's (Up/Down/Home/End, a click, a page's re-selection, a detail read).
     /// A load's is AUTO (`false`), and the next reload follows the tail.
     user_selection: Cell<bool>,
@@ -278,7 +277,7 @@ impl App {
             .apply(BlockAction::Select(id));
         self.timeline.user_selection.set(true);
         self.timeline.intent.set(Intent::Pin);
-        self.timeline.page_above.set(0);
+        self.timeline.page_above.set(None);
     }
 
     /// S3BF1-Q2 (b) and (d): the newest block, AUTO, and the tail.
@@ -297,7 +296,7 @@ impl App {
     /// The list window ends `from_end` rows above the tail (clamped to the document's top).
     fn place_list(&mut self, from_end: usize) {
         self.timeline.window = None;
-        self.timeline.page_above.set(0);
+        self.timeline.page_above.set(None);
         self.body_scroll = from_end;
         self.scroll_doc = 0;
     }
@@ -325,10 +324,20 @@ impl App {
     }
 
     /// Where paging stands in the list (DC-T08ANC-2 D7): the window a page key asked for, which the frame may have
-    /// drawn lower to show the anchor. The next PageUp and its seek of an older page start here.
+    /// drawn lower to show the anchor. Check the size here so a temporary resize and return without a
+    /// page key preserves the difference. At another size PageUp and its top test use the drawn window.
     fn page_position(&self) -> (usize, usize) {
         let (from_end, doc) = self.drawn_window();
-        (from_end.saturating_add(self.timeline.page_above.get()), doc)
+        let frame = self.frame_body.borrow();
+        let size = blocks::Room {
+            width: usize::from(frame.main.width),
+            rows: frame.reveal.room,
+        };
+        let above = match self.timeline.page_above.get() {
+            Some((rows, room)) if room == size => rows,
+            _ => 0,
+        };
+        (from_end.saturating_add(above), doc)
     }
 
     /// The one step that agrees the list window with the anchor (DC-T08ANC-2 D2, D2a): `layout_body` runs it once for
@@ -385,8 +394,14 @@ impl App {
                         .min(doc_len.saturating_sub(reveal.room));
                 }
             }
-            if paged {
-                state.page_above.set(asked.saturating_sub(from_end));
+            if paged && let Some((_, width, _)) = self.pane.get() {
+                // pane_lines has set this frame's width. Only the measured room excludes pinned rows.
+                let size = blocks::Room {
+                    width,
+                    rows: reveal.room,
+                };
+                let above = asked.saturating_sub(from_end);
+                state.page_above.set((above > 0).then_some((above, size)));
             }
             state.intent.set(Intent::Pin);
         }
@@ -532,7 +547,7 @@ impl App {
                 self.drawn_window()
             };
             self.timeline.window = None;
-            self.timeline.page_above.set(0);
+            self.timeline.page_above.set(None);
         }
         let (room, max) = {
             let frame = self.frame_body.borrow();
