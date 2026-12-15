@@ -39,8 +39,11 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::parts;
-use crate::proxy_env::{Cursor, DRIVER_INVALID, Scan, Store, TICK, TOKEN_VERDICT, pretty, rec_g};
+use crate::proxy_env::{
+    self, Cursor, DRIVER_INVALID, PROXY_INVALID, Scan, Store, TICK, TOKEN_VERDICT, diverged, pretty,
+};
 use crate::proxy_replay::digest;
+use crate::schema::{Diag, Key};
 use crate::screen::Size;
 use crate::tui::{Wait, read_identity, wait_json, winsize};
 
@@ -70,14 +73,15 @@ pub enum Name {
     Exact(&'static str),
     /// `hold-<cols>x<rows>-<n>.<this>` ([`hold_file`]): a held input's file, the orchestrator's answers to it.
     Hold(&'static str),
-    /// The proxy's own file at the name the driver gives it: a proxy started without a driver has one beside its capture
-    /// too, so it does not make a directory a driver's.
+    /// The proxy's own file at the name the driver gives it (the proxy's ready file, its journal and its stderr): a proxy
+    /// started without a driver has them beside its capture too, so they do not make a directory a driver's.
     Proxy(&'static str),
 }
 
 /// The driver's files in D (Amendment 6 C9.3, R-1602): ONE closed list of every name its code writes, has its proxy write
 /// for it or waits for, used by each of those sites (tests/bundle/test_m4measure_protocol.py) and by the replay, which
-/// takes a directory with any of them but the proxy's own two for a driver's run ([`protocol_file`]).
+/// takes a directory with any of them but the proxy's own three for a driver's run ([`protocol_file`]). Two producers may
+/// name a constant alike: an entry is the constant of its own module, the proxy's under `proxy_env::`.
 pub const PROTOCOL: &[Name] = &[
     // The replay's inputs.
     Name::Exact(PLAN),
@@ -94,6 +98,7 @@ pub const PROTOCOL: &[Name] = &[
     Name::Hold("off"),
     // Its proxy's, at the names it gives it.
     Name::Exact(PROXY_STDOUT),
+    Name::Proxy(proxy_env::JOURNAL),
     Name::Proxy(PROXY_READY),
     Name::Proxy(PROXY_STDERR),
     // Its verdicts.
@@ -101,13 +106,20 @@ pub const PROTOCOL: &[Name] = &[
     Name::Exact(DRIVER_INVALID),
 ];
 
+/// The refusal artifacts (Amendment 7 C12.3), one list: what a producer leaves when it refuses its own observation. The
+/// observation is INVALID as a whole, whatever else the directory holds: the replay refuses both halves
+/// (proxy_replay.rs `inputs`), every consumer the directory (tui_path.py `REFUSALS`, the same names:
+/// tests/bundle/test_m4measure_consume.py).
+pub const REFUSALS: [&str; 3] = [TOKEN_VERDICT, DRIVER_INVALID, PROXY_INVALID];
+
 /// The hold file of the held input `k` (`<cols>x<rows>-<n>`) with the extension `ext` of [`Name::Hold`].
 pub fn hold_file(k: &str, ext: &str) -> String {
     format!("hold-{k}.{ext}")
 }
 
 /// Whether `name` makes a directory a driver's run: one of the driver's files ([`PROTOCOL`], not the proxy's own), or the
-/// sibling a proved write leaves when it is killed before its rename (`Store::write_proved`: `<stem>.tmp`).
+/// sibling a write leaves when it is killed before its rename (`Store::write_proved`: the file's name with the extension
+/// `tmp`; the orchestrator's `release` has no extension, its sibling is `release.tmp`).
 pub fn protocol_file(name: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let hold = |k: &str| {
@@ -120,7 +132,7 @@ pub fn protocol_file(name: &str) -> bool {
     };
     let listed = |name: &str| {
         PROTOCOL.iter().any(|known| match known {
-            Name::Exact(n) => *n == name,
+            Name::Exact(n) => *n == name || Path::new(n).with_extension("tmp") == Path::new(name),
             Name::Hold(ext) => name
                 .strip_prefix("hold-")
                 .and_then(|rest| rest.strip_suffix(ext)?.strip_suffix('.'))
@@ -141,13 +153,13 @@ pub const READER: u64 = 1;
 /// The driver's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for the
 /// host token. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md names the
 /// same lines.
-/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:939,
+/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:1023,
 ///   `Section::decoded`; `Screen::text`).
-/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:942,
+/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:1026,
 ///   `Section::decoded`).
-/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:806,
+/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:890,
 ///   `Section::wait_file`).
-/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:318, `replay_buffers`).
+/// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:332, `replay_buffers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Text,
@@ -821,10 +833,10 @@ pub struct Replay<'a> {
 /// What the replay of one thread left: its journal lines, its divergence, its unconsumed records, what the reader sent,
 /// what the main thread consumed.
 #[derive(Debug)]
-pub struct Replayed {
+pub struct Ran<'a> {
     pub lines: Vec<(u64, String)>,
-    pub divergence: Option<String>,
-    pub left: Vec<String>,
+    pub divergence: Option<Diag>,
+    pub left: Vec<&'a Value>,
     pub sent: Vec<Chunk>,
     pub events: Vec<Event>,
 }
@@ -867,9 +879,9 @@ impl<'a> Replay<'a> {
         }
     }
 
-    pub fn finish(self) -> Replayed {
+    pub fn finish(self) -> Ran<'a> {
         let (lines, divergence, left) = self.calls.finish();
-        Replayed {
+        Ran {
             lines,
             divergence,
             left,
@@ -896,7 +908,7 @@ impl<'a> Replay<'a> {
     fn field<T>(&self, r: &Value, name: &str, v: Option<T>) -> Result<T, String> {
         v.ok_or_else(|| {
             self.calls
-                .diverge(format!("record g={}: no usable {name}", rec_g(r)));
+                .diverge(diverged(r, "not_usable").word(Key::Field, name));
             Replay::why(None)
         })
     }
@@ -920,11 +932,7 @@ impl<'a> Replay<'a> {
             Some("disconnected") => return Recv::Disconnected,
             Some(n) if n == nothing => return Recv::Nothing,
             _ => {
-                self.calls.diverge(format!(
-                    "record g={}: no such receive result {}",
-                    rec_g(r),
-                    r["r"]
-                ));
+                self.calls.diverge(diverged(r, "no_such_result"));
                 return Recv::Disconnected;
             }
         };
@@ -940,17 +948,10 @@ impl<'a> Replay<'a> {
                 }
                 Recv::Chunk(chunk.clone())
             }
-            found => {
-                self.calls.diverge(format!(
-                    "record g={}: {} {i} received, the reader's send {i} is {}",
-                    rec_g(r),
-                    r["r"],
-                    match found {
-                        None => "none",
-                        Some(Chunk::End(_)) => "its end",
-                        Some(Chunk::Bytes(..)) => "a chunk",
-                    }
-                ));
+            // The reader's send `i` is none, or its end for a chunk, or a chunk for its end.
+            _ => {
+                self.calls
+                    .diverge(diverged(r, "another_send").index(Key::Count, i));
                 Recv::Disconnected
             }
         }
@@ -1081,12 +1082,8 @@ impl Env for Replay<'_> {
                 Ok(n)
             }
             _ => {
-                self.calls.diverge(format!(
-                    "record g={}: {} byte(s) accepted of {}",
-                    rec_g(r),
-                    r["n"],
-                    bytes.len()
-                ));
+                self.calls
+                    .diverge(diverged(r, "accepted_size").index(Key::Length, bytes.len()));
                 Err(rustix::io::Errno::IO)
             }
         }
@@ -1140,13 +1137,8 @@ impl Env for Replay<'_> {
             return Err(rustix::io::Errno::IO);
         }
         match r["r"].as_u64().and_then(|n| usize::try_from(n).ok()) {
-            // A descriptor is ready exactly when it has an event (C9.2-V).
-            Some(n) if (n > 0) == (r["rv"] != json!(0)) => Ok(n),
-            Some(_) => {
-                self.calls
-                    .diverge(format!("record g={}: its rv is not its count's", rec_g(r)));
-                Err(rustix::io::Errno::IO)
-            }
+            // Its count is the descriptors with an event: schema.rs `out_of_bounds` (C13.3).
+            Some(n) => Ok(n),
             None => Err(Replay::io(r)),
         }
     }
@@ -1171,14 +1163,11 @@ impl Env for Replay<'_> {
                         Ok(n)
                     }
                     _ => {
-                        self.calls.diverge(format!(
-                            "record g={}: a read of {} byte(s) at offset {}: the capture holds {} and the reads \
-                             before it took {at}",
-                            rec_g(r),
-                            r["n"],
-                            r["off"],
-                            self.pty.len()
-                        ));
+                        self.calls.diverge(
+                            diverged(r, "beyond_capture")
+                                .index(Key::Offset, at)
+                                .index(Key::Length, self.pty.len()),
+                        );
                         Err(rustix::io::Errno::IO)
                     }
                 }
@@ -1218,8 +1207,9 @@ impl Env for Replay<'_> {
 mod tests {
     use super::*;
     use crate::proxy_env::{Output, journal_line, write_out_as};
-    use crate::schema::{Half, end_problems, record_problem};
-    use std::collections::BTreeSet;
+    use crate::proxy_replay::{Invalid, Replayed};
+    use crate::schema::{Half, Reason, end_problem, record_problem};
+    use std::collections::BTreeMap;
 
     /// R-1602 (C9.3): the names of the driver's files, a hold file's exact pattern, the killed write's sibling; no other.
     #[test]
@@ -1261,11 +1251,48 @@ mod tests {
         }
     }
 
-    /// C9.1: the records of the live Env's failures, which no whole run of the component tests reaches (no plan file, a
-    /// wait that ends by its limit or by the signal, a file that cannot be written, no command, no identity, a channel
-    /// without its other end, a PTY full, empty or closed), and the end record after them are exactly their rows of the
-    /// schema. (EINTR writes the same fields by the same code; tests/bundle/test_m4measure_schema.py compares every key
-    /// the code can write with the table.)
+    /// The driver's records no whole run of the component tests reaches, or only by a chunk's timing
+    /// (tests/m4measure_driver.rs `UNREACHED`), each with its exact key set, written out (C13.6).
+    const REACHED_HERE: [(&str, &str); 22] = [
+        ("section plan err", "c g k ns r t"),
+        ("section wait_file err", "c file g k limit ns r t"),
+        ("section wait_file signal", "c file g k limit ns r"),
+        ("section write_file err", "c file g k ns r t v"),
+        ("section reader_start err", "c g k ns r t"),
+        ("section spawn err", "c g k ns r t"),
+        ("section tui err", "c g k ns pid r t"),
+        ("section publish err", "c g k ns r t"),
+        ("section recv disconnected", "c g k ns pre r wait"),
+        ("section try_recv chunk", "c g i k ns pre r"),
+        ("section try_recv disconnected", "c g k ns pre r"),
+        ("section recv end", "c g i k ns pre r wait"),
+        ("section try_recv end", "c g i k ns pre r"),
+        ("section write again", "c g k len ns off r"),
+        ("section write err", "c e g k len ns off r"),
+        ("section winsize err", "at c e g k ns r size"),
+        ("reader poll err", "c e ev g k ns r rv"),
+        ("reader read eof", "c g k len ns r"),
+        ("reader read again", "c g k len ns r"),
+        ("reader read err", "c e g k len ns r"),
+        ("reader send closed", "at c g i k n ns pre r"),
+        ("reader send end closed", "at c end g i k ns pre r"),
+    ];
+    /// The ones nothing can trigger, with the reason.
+    const UNTRIGGERED: [(&str, &str); 2] = [
+        (
+            "section write intr",
+            "the driver's signal handlers are installed with SA_RESTART (signal-hook): the kernel restarts the write",
+        ),
+        (
+            "reader read intr",
+            "the read follows a poll that found the master ready, and a signal's handler restarts it (SA_RESTART)",
+        ),
+    ];
+
+    /// C9.1, C13.6 (R-1710): the records of the live Env's failures (no plan file, a wait that ends by its limit or by the
+    /// signal, a file that cannot be written, no command, no identity, a channel without its other end, a PTY full,
+    /// empty, at its end or closed) are exactly their rows of the schema, each variant with its own key set; so is the end
+    /// record after them.
     #[test]
     fn t10s2b_r6b_fix2_the_drivers_live_failures_are_the_schemas() {
         let dir = tempfile::Builder::new()
@@ -1304,6 +1331,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let reader = live.reader(live.master.borrow().as_ref().unwrap(), tx);
         assert_eq!(reader.read(&mut buf), Err(rustix::io::Errno::AGAIN));
+        // A PTY's master never reads its end as 0 bytes (it fails); the code takes one all the same.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let pty = reader.master.borrow_mut().replace(Master {
+            fd: Arc::new(null.into()),
+            path: PathBuf::new(),
+            rdev: 0,
+        });
+        assert_eq!(reader.read(&mut buf), Ok(0));
+        *reader.master.borrow_mut() = pty;
         drop(rx);
         assert!(!reader.send(Chunk::Bytes(1, vec![1])));
         assert!(!reader.send(Chunk::End(2)));
@@ -1347,7 +1383,8 @@ mod tests {
             pause: None,
             dry: &|calls, _, _, _| {
                 *seen.borrow_mut() = calls.to_vec();
-                (json!({"verdict": {"valid": false}}), Vec::new())
+                let why = vec![Diag::new(Reason::NoEndRecord)];
+                Replayed::Invalid(Invalid::refused("", 0, why))
             },
         };
         let line = |fields: Value| journal_line(9, 9, "exit", None, fields);
@@ -1361,36 +1398,28 @@ mod tests {
             .map(|l| serde_json::from_slice(l).unwrap())
             .collect();
         let (end, recs) = recs.split_last().unwrap();
-        let mut got = BTreeSet::new();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for r in recs {
             assert_eq!(record_problem(Half::Driver, r), None, "{r}");
-            let r_is = r["r"].as_str().unwrap_or("-");
-            got.insert(format!("{} {} {r_is}", r["c"], r["k"].as_str().unwrap()));
+            let thread = if r["c"] == MAIN { "section" } else { "reader" };
+            let end = if r["end"].is_null() { "" } else { " end" };
+            let name = format!(
+                "{thread} {}{end} {}",
+                r["k"].as_str().unwrap(),
+                r["r"].as_str().unwrap_or("-")
+            );
+            let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            seen.insert(name, keys.join(" "));
         }
-        assert_eq!(end_problems(Half::Driver, end, false), Vec::<String>::new());
-        for row in [
-            "0 plan err",
-            "0 wait_file err",
-            "0 wait_file signal",
-            "0 write_file err",
-            "0 reader_start err",
-            "0 spawn err",
-            "0 tui err",
-            "0 publish err",
-            "0 recv disconnected",
-            "0 try_recv disconnected",
-            "0 recv end",
-            "0 try_recv end",
-            "0 try_recv chunk",
-            "0 write again",
-            "0 write err",
-            "0 winsize err",
-            "1 poll err",
-            "1 read again",
-            "1 read err",
-            "1 send closed",
-        ] {
-            assert!(got.contains(row), "{row}: {got:?}");
+        for (name, keys) in REACHED_HERE {
+            assert_eq!(seen.get(name).map(String::as_str), Some(keys), "{name}");
         }
+        assert!(
+            UNTRIGGERED
+                .iter()
+                .all(|(name, _)| !seen.contains_key(*name))
+        );
+        assert_eq!(end_problem(Half::Driver, end, false), None);
     }
 }

@@ -532,7 +532,7 @@ fn t10s2b_r6_b3_a_token_header_split_across_reads_is_masked() -> R {
     let (_, rep) = replay(&cap, &log)?;
     assert_eq!(rep["verdict"]["valid"], true, "{}", rep["verdict"]);
     assert_eq!(rep["capture"]["token"]["header_values"], 1);
-    assert_eq!(rep["capture"]["token"]["elsewhere"], 0);
+    assert_eq!(sealed_end(&cap)?["token"]["elsewhere"], 0);
     Ok(())
 }
 
@@ -579,7 +579,7 @@ fn t10s2b_r6_b3_a_partial_head_at_the_end_is_masked() -> R {
     let (_, rep) = replay(&cap, &log)?;
     assert_eq!(rep["verdict"]["journal_equal"], true, "{}", rep["verdict"]);
     assert_eq!(rep["capture"]["token"]["header_values"], 1);
-    assert_eq!(rep["capture"]["token"]["elsewhere"], 0);
+    assert_eq!(sealed_end(&cap)?["token"]["elsewhere"], 0);
     let end = lines_of(&rep["journal"], "relay_end")[0];
     assert_eq!(int(&end["unfinished_request"]), i64::try_from(raw.len())?);
     Ok(())
@@ -791,6 +791,14 @@ fn leaves(value: &Value, path: &str, found: &mut std::collections::BTreeMap<Stri
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The fields where two replay.json differ (a field of one that the other lacks too).
 fn changed(a: &Value, b: &Value) -> std::collections::BTreeSet<String> {
     let map = |v: &Value| {
@@ -815,7 +823,16 @@ fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<
             &dir.join("proxy.jsonl"),
             &["--seed", &seed.to_string()],
         )?;
-        let got = changed(base, &rep);
+        // The edited file's own digest is another (C12.2: the report names the bytes it was made from), no other one.
+        let mut got = changed(base, &rep);
+        for (i, source) in rep["sources"].as_array().into_iter().flatten().enumerate() {
+            let name = source["name"].as_str().ok_or("a source without a name")?;
+            let of = format!("sources.{i}.sha256");
+            if got.contains(&of) && source["sha256"] == sha256_hex(&std::fs::read(dir.join(name))?)
+            {
+                got.remove(&of);
+            }
+        }
         let want: std::collections::BTreeSet<String> =
             may.iter().map(|(f, _)| (*f).to_owned()).collect();
         if code != 0 || got != want {
@@ -854,6 +871,11 @@ fn records(cap: &Path) -> R<Vec<Value>> {
         .collect::<Result<_, _>>()?)
 }
 
+/// The sealed end record: what is only within bounds there (its `token.elsewhere`) is not in replay.json (C12.4).
+fn sealed_end(cap: &Path) -> R<Value> {
+    Ok(records(cap)?.pop().ok_or("no records")?)
+}
+
 fn write_records(cap: &Path, recs: &[Value]) -> R {
     let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
     std::fs::write(cap.join("proxy-calls.jsonl"), text)?;
@@ -863,16 +885,11 @@ fn write_records(cap: &Path, recs: &[Value]) -> R {
 /// The capture's end record resealed to the mutated capture files (their lengths and digests), so the deeper checks
 /// decide rather than the digest.
 fn reseal(cap: &Path) -> R {
-    use sha2::Digest as _;
     let mut recs = records(cap)?;
     let end = recs.last_mut().ok_or("no records")?;
     for (name, file) in [("c2h", "proxy-c2h.bin"), ("h2c", "proxy-h2c.bin")] {
         let bytes = std::fs::read(cap.join(file))?;
-        let hex: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        end[name] = json!({"len": bytes.len(), "sha256": hex});
+        end[name] = json!({"len": bytes.len(), "sha256": sha256_hex(&bytes)});
     }
     write_records(cap, &recs)
 }
@@ -987,7 +1004,20 @@ fn t10s2b_r6_mutations_of_a_capture_are_refused_or_output_equivalent() -> R {
             edit(a_line, |r| r["ns"] = json!(int(&r["ns"]) + 1)),
             "journal",
         ),
-        ("a revents", edit(a_poll, |r| r["rc"] = json!(0)), "replay"),
+        (
+            "a revents",
+            edit(a_poll, |r| {
+                r["rc"] = json!(0);
+                r["r"] = json!(int(&r["r"]) - 1);
+            }),
+            "replay",
+        ),
+        // Not what a poll returns (C13.3): refused before the relays are re-run.
+        (
+            "a revents, the ready count kept",
+            edit(a_poll, |r| r["rc"] = json!(0)),
+            "problems",
+        ),
         (
             "a stop-flag result",
             edit(a_stop, |r| r["r"] = json!(true)),
@@ -1368,6 +1398,15 @@ fn verdict_text(rep: &Value) -> String {
     rep["verdict"].to_string()
 }
 
+/// Whether the journal comparison names `reason` at `seq` (a diagnostic of the closed schema, C11.1).
+fn journal_problem(rep: &Value, reason: &str, seq: usize) -> bool {
+    let problems = rep["verdict"]["journal_problems"].as_array();
+    problems.is_some_and(|all| {
+        all.iter()
+            .any(|p| p["reason"] == reason && p["seq"] == json!(seq))
+    })
+}
+
 /// One connection whose GET gets `wire` from the host; the client reads `read` bytes of it; the host side is closed
 /// when `close` (else the relay stays open until the proxy's stop).
 fn one_exchange(host: &Host, wire: &[u8], read: usize, close: bool) -> R {
@@ -1441,9 +1480,8 @@ fn t10s2b_r6_fix1_r1200_an_extra_body_after_an_ended_response_is_foreign() -> R 
     let (code, rep) = replay(&cap, &log)?;
     assert_eq!(rep["verdict"]["valid"], false, "{}", verdict_text(&rep));
     assert_ne!(code, 0);
-    let problems = rep["verdict"]["journal_problems"].to_string();
     assert!(
-        problems.contains(&format!("foreign_line: seq {at} ")),
+        journal_problem(&rep, "foreign_line", at),
         "{}",
         verdict_text(&rep)
     );
@@ -1490,9 +1528,7 @@ fn t10s2b_r6_fix1_r1200_a_body_in_the_stop_slot_of_a_partial_response_is_foreign
     assert_eq!(rep["verdict"]["valid"], false, "{}", verdict_text(&rep));
     assert_ne!(code, 0);
     assert!(
-        rep["verdict"]["journal_problems"]
-            .to_string()
-            .contains(&format!("foreign_line: seq {stop} ")),
+        journal_problem(&rep, "foreign_line", stop),
         "{}",
         verdict_text(&rep)
     );
@@ -1582,9 +1618,7 @@ fn t10s2b_r6_fix1_c2_unreplayed_and_missing_lines_are_named() -> R {
     write_lines(&dir.join("proxy.jsonl"), &lines[..cut])?;
     let (_, rep) = replay(&dir, &dir.join("proxy.jsonl"))?;
     assert!(
-        rep["verdict"]["journal_problems"]
-            .to_string()
-            .contains(&format!("missing_line: seq {cut} ")),
+        journal_problem(&rep, "missing_line", cut),
         "{}",
         verdict_text(&rep)
     );

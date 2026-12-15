@@ -1459,15 +1459,34 @@ fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -
             "a chunk becomes a timeout",
             edit(a_recv, |r| {
                 r["r"] = json!("timeout");
+                r.as_object_mut().unwrap().remove("i");
+            }),
+            "replay",
+        ),
+        // Not a timeout's record (C9.1): refused before the section is re-run.
+        (
+            "receive",
+            "a chunk becomes a timeout, its index null",
+            edit(a_recv, |r| {
+                r["r"] = json!("timeout");
                 r["i"] = Value::Null;
+            }),
+            "problems",
+        ),
+        (
+            "receive",
+            "a timeout becomes the end",
+            edit(a_timeout, |r| {
+                r["r"] = json!("end");
+                r["i"] = json!(0);
             }),
             "replay",
         ),
         (
             "receive",
-            "a timeout becomes the end",
+            "a timeout becomes the end, without its index",
             edit(a_timeout, |r| r["r"] = json!("end")),
-            "replay",
+            "problems",
         ),
         (
             "receive",
@@ -1659,6 +1678,29 @@ fn t10s2b_r6b_mutations_of_a_driver_capture_are_refused_or_output_equivalent() -
                 Box::new(move |r| {
                     let x = r.remove(a_write);
                     r.insert(a_write + 4, x);
+                }),
+                true,
+            ),
+            "problems",
+        ),
+        // With the stamps of their places (in order, so the section is re-run).
+        (
+            "record",
+            "moved, renumbered and restamped",
+            shape(
+                Box::new(move |r| {
+                    let places = a_write..a_write + 5;
+                    let stamps: Vec<Value> =
+                        r[places.clone()].iter().map(|x| x["ns"].clone()).collect();
+                    let x = r.remove(a_write);
+                    r.insert(a_write + 4, x);
+                    for (x, ns) in r[places].iter_mut().zip(stamps) {
+                        x["ns"] = ns;
+                    }
+                    // Each clock before a call at the call's own stamp: in order whatever was moved.
+                    for x in r.iter_mut().filter(|x| x["pre"].is_u64()) {
+                        x["pre"] = x["ns"].clone();
+                    }
                 }),
                 true,
             ),
@@ -2303,10 +2345,16 @@ fn t10s2b_r6b_fix1_a_registration_never_overrides_the_drivers_line() -> R {
 fn not_equivalent(dir: &Path, base: &[Value], may: &[(&str, &str)]) -> R<Option<String>> {
     for (seed, base) in SEEDS.into_iter().zip(base) {
         let (code, rep) = replay_with(dir, Some(seed))?;
-        // The edited file's own digest is another (C12.2: the report names the bytes it was made from).
-        let digest = |f: &String| f.starts_with("sources.") && f.ends_with(".sha256");
+        // The edited file's own digest is another (C12.2: the report names the bytes it was made from), no other one.
         let mut got = changed(base, &rep);
-        got.retain(|f| !digest(f));
+        for (i, source) in rep["sources"].as_array().into_iter().flatten().enumerate() {
+            let name = source["name"].as_str().ok_or("a source without a name")?;
+            let of = format!("sources.{i}.sha256");
+            if got.contains(&of) && source["sha256"] == sha256_hex(&std::fs::read(dir.join(name))?)
+            {
+                got.remove(&of);
+            }
+        }
         let want: std::collections::BTreeSet<String> =
             may.iter().map(|(f, _)| (*f).to_owned()).collect();
         if code != 0 || got != want {
@@ -2572,6 +2620,15 @@ fn t10s2b_r6b_fix1_a_token_in_a_protocol_file_writes_no_such_file() -> R {
     Ok(())
 }
 
+/// Whether `verdict` names the driver's missing `file` (a diagnostic of the closed schema, C11.1).
+fn incomplete(verdict: &Value, file: &str) -> bool {
+    let problems = verdict["problems"].as_array();
+    problems.is_some_and(|all| {
+        all.iter()
+            .any(|p| p["reason"] == "driver_incomplete" && p["file"] == file)
+    })
+}
+
 /// R-1504 (C7.5): one driver artifact missing while another is there: INVALID `driver_incomplete` naming it, never a
 /// skipped driver replay; nothing published, the proxy's lines neither. Without any driver artifact the proxy's half is
 /// replayed alone.
@@ -2587,10 +2644,9 @@ fn t10s2b_r6b_fix1_a_missing_driver_artifact_is_driver_incomplete() -> R {
             std::fs::copy(cap.join(f), dir.join(f))?;
         }
         let (code, rep) = replay(&dir)?;
-        let problems = rep["driver"]["verdict"]["problems"].to_string();
         let named = missing
             .iter()
-            .all(|m| problems.contains(&format!("driver_incomplete: {m}")));
+            .all(|m| incomplete(&rep["driver"]["verdict"], m));
         if code == 0 || rep["driver"]["verdict"]["valid"] != false || !named {
             wrong.push(format!(
                 "without {name}: exit {code}, the driver's verdict {}",
@@ -2665,12 +2721,10 @@ fn t10s2b_r6b_fix2_each_protocol_file_alone_makes_a_driver_run() -> R {
     for name in PROTOCOL {
         let (code, rep) = with(name)?;
         let verdict = &rep["driver"]["verdict"];
-        let problems = verdict["problems"].to_string();
-        let missing = FILES
+        let named = FILES
             .iter()
             .filter(|f| **f != name)
-            .all(|f| problems.contains(&format!("driver_incomplete: {f}")));
-        let named = name == "driver-invalid.json" || missing;
+            .all(|f| incomplete(verdict, f));
         if code != 1 || verdict["valid"] != json!(false) || !named || !published(&rep).is_empty() {
             let lines = rep["journal"].as_array().map_or(0, Vec::len);
             wrong.push(format!(

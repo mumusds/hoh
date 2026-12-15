@@ -161,7 +161,13 @@ try:
     d.mkdir()
     (d / 'plan.json').write_text(json.dumps(plan))
     unit = private.tui_unit(p.exec_id, 1)
-    argv = tui_path.driver_argv(exe=exe, d=d, project=project, run=run, hoh=hoh, unit=unit, slice_name=p.slice,
+    # The driver refuses a repeated option (C13.1): a test's own --hoh is given in the place of the measured one.
+    launched, extra = hoh, list(extra)
+    if '--hoh' in extra:
+        at = extra.index('--hoh')
+        _, launched = extra[at:at + 2]
+        del extra[at:at + 2]
+    argv = tui_path.driver_argv(exe=exe, d=d, project=project, run=run, hoh=launched, unit=unit, slice_name=p.slice,
                                 no_expansion=bool(p.no_expansion()),
                                 extra=('--plan', d / 'plan.json', *extra))
     ledger = owned.Owned('t10s2b-' + mode)

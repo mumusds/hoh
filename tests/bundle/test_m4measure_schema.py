@@ -58,7 +58,7 @@ class T10S2BR6BFix2Schema(unittest.TestCase):
     def test_s2b_r6b_fix2_the_replay_holds_every_record_to_the_table(self):
         replay, driver = shipped('proxy_replay.rs'), shipped('tui_replay.rs')
         self.assertTrue('mod schema;' in source('main.rs'), 'the example holds no schema module')
-        for call in ('schema::record_problem(', 'schema::end_problems('):
+        for call in ('schema::record_problem(', 'schema::end_problem('):
             self.assertEqual(replay.count(call), 1, call)
         for half, text in (('the proxy\'s', replay), ('the driver\'s', driver)):
             self.assertTrue('line_problems(' in text, half)

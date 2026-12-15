@@ -35,14 +35,16 @@ Here:
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
 - Both producers' facts come from the REPLAY journals (DC-T10S2B-OBS r6 A1.1), never from a live log: `read_proxy` and
   `read_driver` read D/replay.json, which `m4_measure replay` wrote by re-running the proxy's relays and the driver's
-  section over their recorded calls, and refuse it unless the replay is valid (no divergence, the live journal equal to
-  the replay's, the metamorphic check clean, no capture overflow, no token outside its header), the write-outs'
-  primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each capture cap is
+  section over their recorded calls, and refuse it unless the directory holds none of REFUSALS (a run that is not
+  whole, C12.3), the report's `sources` are exactly the sealed files there, each with the digest it has now (C12.2), the
+  replay is valid (no divergence, the live journal equal to the replay's, the metamorphic check clean, no capture
+  overflow, no token outside its header), the write-outs' primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each capture cap is
   the production one; the derivation checks B4's relations (proxy_checks.relation_problems). The model's full rebuild
   from replay.json with its digest binding (A1.7) is phase C.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -272,6 +274,12 @@ RELAY_TOTALS = ('client_read', 'host_written', 'host_read', 'client_written', 'u
                 'unfinished_request')
 CAPTURE_CAP = 1 << 30        # the proxy's production capture cap (proxy_env.rs CAP): a lower one is a test option
 DRIVER_CAPTURE_CAP = 256 << 20   # the driver's (tui_env.rs CAP)
+# The sealed files a replay reads, each half's: its report names every one that is there with its digest (C12.2).
+SEALED = {'proxy': ('proxy-calls.jsonl', 'proxy-c2h.bin', 'proxy-h2c.bin', 'proxy.jsonl'),
+          'driver': ('driver-calls.jsonl', 'driver-pty.bin', 'driver-plan.json', 'driver.jsonl')}
+# What a producer whose run is not whole leaves (tui_env.rs REFUSALS): with any of them the directory has no evidence,
+# whatever else it holds (C12.3).
+REFUSALS = ('token-verdict.json', 'driver-invalid.json', 'proxy-invalid.json')
 REQUEST = ('request',)
 RESPONSE = ('response',)
 GRAMMAR = {
@@ -1177,16 +1185,23 @@ def derive(proxy_raw: list, driver_raw: list, refused=()) -> Model:
         return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
 
 
+def _said(diagnostic) -> str:
+    """One diagnostic of an INVALID replay (schema.rs DIAGNOSTICS: an object with its `reason`), as text."""
+    if not isinstance(diagnostic, dict):
+        return str(diagnostic)[:200]
+    more = [f'{k} {json.dumps(v)}' for k, v in diagnostic.items() if k != 'reason']
+    return ' '.join([str(diagnostic.get('reason')), *more])[:200]
+
+
 def _refusals(part: dict) -> list:
-    """Why one half of a replay (its verdict, its metamorphic result) that publishes nothing is refused, in its own
-    words: it is not valid, or the other half is not and its lines are withheld (C7.5)."""
+    """Why one half of a replay (its verdict, its metamorphic result) is not valid, in its own words."""
     verdict, metamorphic = part['verdict'], part.get('metamorphic')
     if verdict.get('valid') is True:
-        return ['replay: withheld: the other half of the run is not valid'] if part.get('withheld') else []
-    problems = [f'replay: {p}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
+        return []
+    problems = [f'replay: {_said(p)}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
     if verdict.get('journal_equal') is not True:
         problems.append('replay: the live journal is not the replay\'s')
-        problems += [f'replay: {p}' for p in (verdict.get('journal_problems') or [])[:5]]
+        problems += [f'replay: {_said(p)}' for p in (verdict.get('journal_problems') or [])[:5]]
     if (metamorphic or {}).get('differences'):
         problems.append('replay: the metamorphic check found a difference')
     return problems or ['replay: not valid']
@@ -1212,53 +1227,83 @@ def _cap_problems(journal: list, end, cap: int) -> list:
     return problems
 
 
-def _replay(d: Path) -> tuple:
-    """D/replay.json's object, or None with why it cannot be read."""
+def _markers(d: Path) -> list:
+    """C12.3: the refusal artifacts in the directory, whatever kind of entry has the name."""
+    return [f'{name}: the run is not whole' for name in REFUSALS if os.path.lexists(d / name)]
+
+
+def _binding(d: Path, replay: dict, half: str) -> list:
+    """C12.2: the report binds to the sealed files there now: it names each one in the directory and each of `half`'s,
+    once, with the digest the file has."""
+    listed, known = replay.get('sources'), SEALED['proxy'] + SEALED['driver']
+    if not isinstance(listed, list) or not all(
+            isinstance(s, dict) and set(s) == {'name', 'sha256'} and s['name'] in known for s in listed):
+        return ['sources: not a list of sealed files and their digests']
+    digests = {s['name']: s['sha256'] for s in listed}
+    problems = [] if len(digests) == len(listed) else ['sources: a file is named twice']
+    for name in known:
+        if name not in digests:
+            if name in SEALED[half] or os.path.lexists(d / name):
+                problems.append(f'sources: {name} is not named')
+            continue
+        try:
+            now = hashlib.sha256((d / name).read_bytes()).hexdigest()
+        except OSError as exc:
+            problems.append(f'sources: {name}: {type(exc).__name__}')
+            continue
+        if now != digests[name]:
+            problems.append(f'sources: {name} is not the file that was replayed')
+    return problems
+
+
+def _half(d: Path, half: str) -> tuple:
+    """`half`'s object of D/replay.json when it may be used, else None; the problems found."""
+    problems = _markers(d)
     try:
-        replay = json.loads((Path(d) / 'replay.json').read_text())
+        replay = json.loads((d / 'replay.json').read_text())
     except (OSError, ValueError) as exc:
-        return None, [f'replay.json: {type(exc).__name__}']
-    return (replay, []) if isinstance(replay, dict) else (None, ['replay.json: no verdict or journal'])
+        return None, problems + [f'replay.json: {type(exc).__name__}']
+    if not isinstance(replay, dict):
+        return None, problems + ['replay.json: no verdict or journal']
+    whose, part = ('', replay) if half == 'proxy' else (f'{half} ', replay.get(half))
+    if not isinstance(part, dict) or not isinstance(part.get('verdict'), dict):
+        return None, problems + [f'replay.json: no {whose}verdict or journal']
+    refused = _refusals(part)
+    if not refused:
+        refused = _binding(d, replay, half)
+        if not isinstance(part.get('journal'), list):
+            refused.append(f'replay.json: no {whose}verdict or journal')
+    return (None if problems or refused else part), problems + refused
 
 
 def read_proxy(d: Path) -> tuple[list, list]:
     """The proxy's journal as the replay wrote it (D/replay.json, DC-T10S2B-OBS r6 A1.1) and the problems that make
-    the observation invalid: the replay's verdict (a divergence, the live journal not equal to the replay's, a
-    metamorphic difference, a capture overflow, a token outside its header), the write-out's primitive invariants
+    the observation invalid: a refusal artifact in the directory (C12.3), a report that does not bind to the sealed files
+    there (C12.2), the replay's verdict (a divergence, the live journal not equal to the replay's, a metamorphic
+    difference, a capture overflow, a token outside its header), the write-out's primitive invariants
     (proxy_checks.primitive_problems), a capture cap other than the production one in the begin line or the end
-    record, a cap set by the test option (the begin line's cap_option, Amendment 3 C3, R-1600). An INVALID replay gives no line (C7.5).
-    (journal, problems)."""
+    record, a cap set by the test option (the begin line's cap_option, Amendment 3 C3, R-1600). A refused report gives no
+    line (C7.5). (journal, problems)."""
     d = Path(d)
-    replay, problems = _replay(d)
+    replay, refused = _half(d, 'proxy')
+    problems = refused + [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
     if replay is None:
         return [], problems
-    verdict, journal = replay.get('verdict'), replay.get('journal')
-    if not isinstance(verdict, dict) or not isinstance(journal, list):
-        return [], ['replay.json: no verdict or journal']
-    refused = _refusals(replay)
-    problems = refused + [f'capture: {p}' for p in proxy_checks.primitive_problems(d)]
-    if refused:
-        return [], problems
+    journal = replay['journal']
     return journal, problems + _cap_problems(journal, replay.get('capture'), CAPTURE_CAP)
 
 
 def read_driver(d: Path) -> tuple[list, list]:
     """The driver's journal as the replay wrote it (D/replay.json's `driver`, DC-T10S2B-OBS r6 A1.1 (b)), never the live
-    D/driver.jsonl, and the problems that make the observation invalid: the same four sources as `read_proxy`, the
+    D/driver.jsonl, and the problems that make the observation invalid: the same sources as `read_proxy`, the
     primitive invariants driver_checks.primitive_problems'. (journal, problems)."""
     d = Path(d)
-    replay, problems = _replay(d)
-    if replay is None:
+    driver, refused = _half(d, 'driver')
+    problems = [f'driver {p}' for p in refused]
+    problems += [f'driver capture: {p}' for p in driver_checks.primitive_problems(d)]
+    if driver is None:
         return [], problems
-    driver = replay.get('driver')
-    if not isinstance(driver, dict) or not isinstance(driver.get('verdict'), dict) or not isinstance(
-            driver.get('journal'), list):
-        return [], ['replay.json: no driver verdict or journal']
     journal = driver['journal']
-    refused = [f'driver {p}' for p in _refusals(driver)]
-    problems = refused + [f'driver capture: {p}' for p in driver_checks.primitive_problems(d)]
-    if refused:
-        return [], problems
     return journal, problems + [f'driver {p}' for p in _cap_problems(journal, driver.get('capture'),
                                                                       DRIVER_CAPTURE_CAP)]
 

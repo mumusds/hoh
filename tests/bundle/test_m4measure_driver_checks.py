@@ -229,26 +229,39 @@ def replay_json(**driver):
             'driver': part}
 
 
+def bind(d, replay):
+    """The half's other sealed files written when they are not there, and `replay` with the digest of each sealed file of
+    the directory (C12.2)."""
+    for name in tui_path.SEALED['driver']:
+        if not (d / name).exists():
+            (d / name).write_text('{}\n')
+    there = [n for names in tui_path.SEALED.values() for n in names if (d / n).exists()]
+    return dict(replay, sources=[{'name': n, 'sha256': hashlib.sha256((d / n).read_bytes()).hexdigest()} for n in there])
+
+
 class T10S2BR6DriverConsumer(unittest.TestCase):
     """The consumer's driver facts are the replay's; a replay that is not valid is refused before anything is read."""
 
-    def out(self, replay):
+    def out(self, replay, live=None):
         out = WriteOut(self)
+        if live is not None:
+            (out.dir / 'driver.jsonl').write_text(live)
+        if isinstance(replay, dict):
+            replay = bind(out.dir, replay)
         if replay is not None:
             (out.dir / 'replay.json').write_text(replay if isinstance(replay, str) else json.dumps(replay))
         return out.dir
 
     def test_s2b_r6b_read_driver_reads_the_replays_journal_never_the_live_log(self):
-        d = self.out(replay_json())
-        (d / 'driver.jsonl').write_text('{"seq":0,"kind":"begin","live":true}\n')
+        d = self.out(replay_json(), live='{"seq":0,"kind":"begin","live":true}\n')
         journal, problems = tui_path.read_driver(d)
         self.assertEqual(problems, [])
         self.assertEqual(journal, replay_json()['driver']['journal'])
 
     def test_s2b_r6b_read_driver_refuses_each_invalid_replay(self):
-        bad = {'valid': False, 'problems': ['plan_digest: x'], 'divergences': [], 'journal_equal': True}
-        diverged = dict(bad, problems=[], divergences=['the main thread: DIVERGENCE: y'])
-        unequal = dict(bad, problems=[], journal_equal=False, journal_problems=['unrecorded_line: seq 3'])
+        bad = {'valid': False, 'problems': [{'reason': 'plan_digest', 'file': 'driver-plan.json'}], 'divergences': [], 'journal_equal': True}
+        diverged = dict(bad, problems=[], divergences=[{'reason': 'divergence', 'thread': 'the main thread'}])
+        unequal = dict(bad, problems=[], journal_equal=False, journal_problems=[{'reason': 'unrecorded_line', 'seq': 3}])
         cap = {'cap': 1 << 20, 'cap_option': True}
         begin = [{'seq': 0, 'kind': 'begin', 'capture_cap': 1 << 20, 'cap_option': True}]
         option = [{'seq': 0, 'kind': 'begin', 'capture_cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': True}]
@@ -258,8 +271,8 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
             'not an object': ([], 'no verdict or journal'),
             'no driver part': ({k: v for k, v in replay_json().items() if k != 'driver'}, 'no driver verdict'),
             'a problem': (replay_json(verdict=bad), 'driver replay: plan_digest'),
-            'a divergence': (replay_json(verdict=diverged), 'driver replay: the main thread: DIVERGENCE'),
-            'a live journal that differs': (replay_json(verdict=unequal), 'driver replay: unrecorded_line'),
+            'a divergence': (replay_json(verdict=diverged), 'driver replay: divergence thread "the main thread"'),
+            'a live journal that differs': (replay_json(verdict=unequal), 'driver replay: unrecorded_line seq 3'),
             'a verdict with no reason': (replay_json(verdict={'valid': 1, 'journal_equal': True}),
                                          'driver replay: not valid'),
             'a metamorphic difference': (replay_json(verdict=dict(bad, problems=[]),

@@ -67,6 +67,8 @@ ALLOWED = {
     'proxy_env.rs:Store::write_proved:rename': 'the same file moved to its name (whole or not there)',
     'proxy_env.rs:unsealed:write': 'the record of a write-out that could not be sealed (Amendment 5 C7.5), after it',
     'proxy_env.rs:unsealed:remove_file': 'the proxy\'s own replay.json taken back when its capture is not sealed (C7.5)',
+    'proxy_env.rs:write_out_as:rename': 'the report moved to its name, the last file but the exit line (Amendment 7 C12.1)',
+    'proxy_env.rs:write_out_as:remove_file': 'the report\'s temporary file taken back when the run is not whole (C12.1)',
     'proxy_env.rs:write_out_as:sleep': 'the test-only pause of the write-out (--pause-write-out), after the relays',
     'proxy_env.rs:write_out_as:mono_ns': 'the write-out\'s duration (A1.4, recorded in its end record)',
     'proxy_env.rs:append_line:mono_ns': 'the exit line\'s stamp, after the write-out (B8): not a replayed section',

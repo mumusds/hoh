@@ -64,6 +64,8 @@ use std::time::Duration;
 use rustix::event::PollFlags;
 
 use crate::parts;
+use crate::proxy_replay::{Replayed, Source};
+use crate::schema::{self, Diag, Key, Reason, io_word};
 
 /// The proxy's capture cap (A1.4): calls, captured bytes and journal together.
 pub const CAP: usize = 1 << 30;
@@ -125,15 +127,15 @@ pub enum HeadEnd {
 /// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
 /// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
 /// names the same lines.
-/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:691,
-///   `Requests::feed`; `decode` proxy.rs:551, `target` proxy.rs:627).
-/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:605): a command body (proxy.rs:795,
-///   `Requests::command`), an SSE event's data (proxy.rs:1006, `Response::body`), a JSON page (proxy.rs:1042,
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:707,
+///   `Requests::feed`; `decode` proxy.rs:567, `target` proxy.rs:643).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:621): a command body (proxy.rs:811,
+///   `Requests::command`), an SSE event's data (proxy.rs:1022, `Response::body`), a JSON page (proxy.rs:1058,
 ///   `Response::end`).
-/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:986, `Response::body`;
-///   `Dechunk::feed` proxy.rs:456).
-/// - `Sse`: an SSE event's id and data field values (proxy.rs:1006, `Response::body`; parts.rs:222 `SseParser::feed`).
-/// - `Header`: the request's and the response's header values (proxy.rs:736, `Requests::feed`; proxy.rs:881,
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:1002, `Response::body`;
+///   `Dechunk::feed` proxy.rs:472).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:1022, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:752, `Requests::feed`; proxy.rs:897,
 ///   `Response::feed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -319,7 +321,7 @@ struct Inner {
     heads: BTreeMap<u64, Vec<(u64, HeadEnd)>>,
     /// The host token the files before the write-out are proved against (C7.4), and the hits they had.
     token: Vec<u8>,
-    protocol: Vec<Value>,
+    protocol: Vec<Diag>,
 }
 
 impl Inner {
@@ -473,12 +475,15 @@ impl Store {
 
     /// A hit outside the capture's buffers (C7.4): `file` would hold the host token (at `offset` of its bytes, when one
     /// place holds it). No value is kept.
-    pub fn protocol_hit(&self, reason: &str, file: &str, offset: Option<usize>) {
+    pub fn protocol_hit(&self, reason: Reason, file: &str, offset: Option<usize>) {
         let mut inner = self.lock();
-        let length = inner.token.len();
-        inner
-            .protocol
-            .push(json!({"reason": reason, "in": file, "offset": offset, "length": length}));
+        let hit = Diag::new(reason)
+            .word(Key::In, file)
+            .index(Key::Length, inner.token.len());
+        inner.protocol.push(match offset {
+            Some(at) => hit.index(Key::Offset, at),
+            None => hit,
+        });
     }
 
     /// A JSON file a producer writes before its write-out (C7.4): its exact `bytes`, built in memory, are proved first
@@ -494,7 +499,7 @@ impl Store {
             return Err(format!("{file}: written after the write-out"));
         }
         if let Some(at) = json_hit(bytes, &token) {
-            self.protocol_hit("token_in_protocol_file", &file, Some(at));
+            self.protocol_hit(Reason::TokenInProtocolFile, &file, Some(at));
             return Err(format!(
                 "token_in_protocol_file: {file} would hold the host's token"
             ));
@@ -506,15 +511,15 @@ impl Store {
     }
 
     /// The proxy's refusal of a file before its write-out (C9.5, R-1605), taken over by the driver once the proxy ended:
-    /// the hits of `verdict` (the proxy's token verdict, empty without one) that are such a file's. The run is INVALID as a
-    /// whole: this producer's write-out then writes its verdict only, the proxy's kept in it.
+    /// the hits of `verdict` (the proxy's token verdict, empty without one) that are such a file's, read back key by key
+    /// ([`Verdict::parsed`]). The run is INVALID as a whole: this producer's write-out then writes its verdict only, the
+    /// proxy's kept in it.
     pub fn adopt_refusal(&self, verdict: &[u8]) {
-        let verdict: Value = serde_json::from_slice(verdict).unwrap_or(Value::Null);
-        let hits = verdict["hits"].as_array().map_or(&[][..], Vec::as_slice);
+        let hits = Verdict::parsed(verdict).map_or_else(Vec::new, |v| v.hits);
         let files = hits
-            .iter()
-            .filter(|h| PROTOCOL_REASONS.iter().any(|r| h["reason"] == *r));
-        self.lock().protocol.extend(files.cloned());
+            .into_iter()
+            .filter(|h| PROTOCOL_REASONS.contains(&h.reason()));
+        self.lock().protocol.extend(files);
     }
 
     /// The producer ends before its write-out: token-verdict.json for the hits kept so far (none: no file).
@@ -530,6 +535,7 @@ impl Store {
         };
         let reasons = protocol_reasons(&inner.protocol);
         write_verdict(dir, producer, &reasons, &masked, &inner, &inner.protocol)
+            .map_err(|e| e.to_string())
     }
 
     /// The main thread's stop store (B5b): the clock before it, the store, its record.
@@ -796,7 +802,18 @@ pub struct Cursor<'a> {
     recs: Vec<&'a Value>,
     at: Cell<usize>,
     lines: RefCell<Vec<(u64, String)>>,
-    divergence: RefCell<Option<String>>,
+    divergence: RefCell<Option<Diag>>,
+}
+
+/// What a replayed thread left ([`Cursor::finish`]): the journal lines it wrote as (seq, line), its divergence, the
+/// records it did not consume.
+pub type Finished<'a> = (Vec<(u64, String)>, Option<Diag>, Vec<&'a Value>);
+
+/// The divergence at the record `r`: what is not the code's.
+pub fn diverged(r: &Value, what: &str) -> Diag {
+    Diag::new(Reason::Divergence)
+        .record(r)
+        .word(Key::What, what)
 }
 
 /// One connection's recorded calls, returned in order after their kind and arguments matched the code's call.
@@ -823,10 +840,6 @@ pub struct Headers {
     pub unparsed: u64,
 }
 
-pub fn rec_g(r: &Value) -> String {
-    r.get("g").map_or_else(|| "?".to_owned(), Value::to_string)
-}
-
 impl<'a> Cursor<'a> {
     pub fn new(recs: Vec<&'a Value>) -> Cursor<'a> {
         Cursor {
@@ -837,7 +850,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub fn diverge(&self, why: String) {
+    pub fn diverge(&self, why: Diag) {
         let mut d = self.divergence.borrow_mut();
         if d.is_none() {
             *d = Some(why);
@@ -851,21 +864,17 @@ impl<'a> Cursor<'a> {
         }
         let i = self.at.get();
         let Some(r) = self.recs.get(i).copied() else {
-            let last = i
-                .checked_sub(1)
-                .and_then(|p| self.recs.get(p))
-                .map_or_else(|| "none".to_owned(), |r| rec_g(r));
-            self.diverge(format!(
-                "missing record: the code called {kind} after record g={last}"
-            ));
+            // The code called `kind` after the last record.
+            let last = i.checked_sub(1).and_then(|p| self.recs.get(p));
+            let why = last.map_or_else(
+                || Diag::new(Reason::Divergence).word(Key::What, "no_record"),
+                |r| diverged(r, "no_record"),
+            );
+            self.diverge(why.word(Key::Called, kind));
             return None;
         };
         if r.get("k").and_then(Value::as_str) != Some(kind) {
-            self.diverge(format!(
-                "record g={}: {} recorded, the code called {kind}",
-                rec_g(r),
-                r.get("k").unwrap_or(&Value::Null)
-            ));
+            self.diverge(diverged(r, "another_call").word(Key::Called, kind));
             return None;
         }
         self.at.set(i + 1);
@@ -878,11 +887,7 @@ impl<'a> Cursor<'a> {
         if got == code {
             return true;
         }
-        self.diverge(format!(
-            "record g={} ({}): {name} {got} recorded, the code's {code}",
-            rec_g(r),
-            r.get("k").unwrap_or(&Value::Null)
-        ));
+        self.diverge(diverged(r, "another_argument").word(Key::Field, name));
         false
     }
 
@@ -924,7 +929,7 @@ impl<'a> Cursor<'a> {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok());
         if n.is_none() {
-            self.diverge(format!("record g={}: no count", rec_g(r)));
+            self.diverge(diverged(r, "no_count"));
         }
         n
     }
@@ -939,7 +944,7 @@ impl<'a> Cursor<'a> {
             r.get("j").and_then(Value::as_u64),
             r.get("ns").and_then(Value::as_i64),
         ) else {
-            self.diverge(format!("record g={}: a line without its stamp", rec_g(r)));
+            self.diverge(diverged(r, "no_stamp"));
             return None;
         };
         self.lines
@@ -948,13 +953,9 @@ impl<'a> Cursor<'a> {
         Some((j, ns))
     }
 
-    /// (the journal lines the replay wrote as (seq, line), the divergence, the records not consumed).
-    pub fn finish(self) -> (Vec<(u64, String)>, Option<String>, Vec<String>) {
-        let at = self.at.get();
-        let left: Vec<String> = self.recs[at.min(self.recs.len())..]
-            .iter()
-            .map(|r| format!("g={} ({})", rec_g(r), r.get("k").unwrap_or(&Value::Null)))
-            .collect();
+    pub fn finish(mut self) -> Finished<'a> {
+        let at = self.at.get().min(self.recs.len());
+        let left = self.recs.split_off(at);
         (self.lines.into_inner(), self.divergence.into_inner(), left)
     }
 }
@@ -991,7 +992,7 @@ impl<'a> Replay<'a> {
     }
 
     /// [`Cursor::finish`].
-    pub fn finish(self) -> (Vec<(u64, String)>, Option<String>, Vec<String>) {
+    pub fn finish(self) -> Finished<'a> {
         self.calls.finish()
     }
 }
@@ -1060,8 +1061,7 @@ impl Env for Replay<'_> {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
         else {
-            self.calls
-                .diverge(format!("record g={}: a poll without its count", rec_g(r)));
+            self.calls.diverge(diverged(r, "no_count"));
             return Err(rustix::io::Errno::IO);
         };
         Ok((n, bits("rc"), bits("rh")))
@@ -1089,18 +1089,17 @@ impl Env for Replay<'_> {
                 if !self.calls.arg(r, "off", &json!(at[dir])) {
                     return broken();
                 }
-                let Some(bytes) = self.streams[dir].get(at[dir]..at[dir] + n) else {
-                    self.calls.diverge(format!(
-                        "record g={}: {n} byte(s) at {} beyond the capture ({} bytes)",
-                        rec_g(r),
-                        at[dir],
-                        self.streams[dir].len()
-                    ));
+                let end = at[dir].checked_add(n);
+                let Some(bytes) = end.and_then(|end| self.streams[dir].get(at[dir]..end)) else {
+                    self.calls.diverge(
+                        diverged(r, "beyond_capture")
+                            .index(Key::Offset, at[dir])
+                            .index(Key::Length, self.streams[dir].len()),
+                    );
                     return broken();
                 };
                 if n == 0 || n > buf.len() {
-                    self.calls
-                        .diverge(format!("record g={}: a read of {n} byte(s)", rec_g(r)));
+                    self.calls.diverge(diverged(r, "read_size"));
                     return broken();
                 }
                 buf[..n].copy_from_slice(bytes);
@@ -1140,11 +1139,8 @@ impl Env for Replay<'_> {
                     return broken();
                 };
                 if n > bytes.len() {
-                    self.calls.diverge(format!(
-                        "record g={}: {n} byte(s) accepted of {} offered",
-                        rec_g(r),
-                        bytes.len()
-                    ));
+                    self.calls
+                        .diverge(diverged(r, "accepted_size").index(Key::Length, bytes.len()));
                     return broken();
                 }
                 match side {
@@ -1386,7 +1382,7 @@ pub fn json_hit(text: &[u8], token: &[u8]) -> Option<usize> {
 pub struct Scan {
     known: Vec<Vec<u8>>,
     tails: RefCell<BTreeMap<u64, Vec<u8>>>,
-    hits: RefCell<Vec<Value>>,
+    hits: RefCell<Vec<Diag>>,
     count: Cell<u64>,
 }
 
@@ -1440,14 +1436,17 @@ impl Scan {
         let mut hits = self.hits.borrow_mut();
         if hits.len() < KNOWN_MAX {
             hits.push(
-                json!({"reason": "token_decoded", "in": tag, "c": conn, "of": of,
-                             "length": length}),
+                Diag::new(Reason::TokenDecoded)
+                    .word(Key::In, tag)
+                    .at(Key::C, conn)
+                    .at(Key::Of, of)
+                    .index(Key::Length, length),
             );
         }
     }
 
     /// (the decoded hits' count, the first of them).
-    pub fn found(&self) -> (u64, Vec<Value>) {
+    pub fn found(&self) -> (u64, Vec<Diag>) {
         (self.count.get(), self.hits.borrow().clone())
     }
 }
@@ -1467,11 +1466,10 @@ pub struct Masked {
     pub set_overflow: bool,
 }
 
-/// A producer's replay over its masked buffers: the calls, the streams' files, the live journal; its report and the
-/// journal it would publish.
-pub type Dry<'a> = dyn Fn(&[u8], &[Vec<u8>; 2], &[u8], &Scan) -> (Value, Vec<u8>) + 'a;
+/// A producer's replay over its masked buffers: the calls, the streams' files, the live journal.
+pub type Dry<'a> = dyn Fn(&[u8], &[Vec<u8>; 2], &[u8], &Scan) -> Replayed + 'a;
 
-/// One producer's write-out (the proxy's: [`write_out`]; the driver's: tui.rs `run`): its files, its dry replay and the
+/// One producer's write-out (the proxy's: [`proxy_output`]; the driver's: tui.rs `run`): its files, its dry replay and the
 /// exit statuses it can seal.
 pub struct Output<'a> {
     /// token-verdict.json's `producer` (None: the proxy, which names none).
@@ -1488,7 +1486,7 @@ pub struct Output<'a> {
     /// A test's pause after the first file (a marker file, then a sleep).
     pub pause: Option<&'a Path>,
     /// The producer's dry replay over (the calls with their end record, the capture files, the live journal), its
-    /// decoders' values scanned: (the report with its `verdict.valid`, the journal it publishes).
+    /// decoders' values scanned: only its VALID variant holds what may be written.
     pub dry: &'a Dry<'a>,
 }
 
@@ -1509,11 +1507,11 @@ impl std::fmt::Debug for Output<'_> {
 struct Proof {
     known: Vec<Vec<u8>>,
     masked: Masked,
-    hits: Vec<Value>,
+    hits: Vec<Diag>,
 }
 
 impl Proof {
-    fn hit(&mut self, hit: Value) {
+    fn hit(&mut self, hit: Diag) {
         if self.hits.len() < KNOWN_MAX {
             self.hits.push(hit);
         }
@@ -1545,7 +1543,12 @@ fn prove(
         }
         if !token_ok(value) {
             proof.masked.invalid += 1;
-            proof.hit(json!({"reason": "token_invalid", "in": "header", "c": conn, "length": value.len()}));
+            proof.hit(
+                Diag::new(Reason::TokenInvalid)
+                    .word(Key::In, "header")
+                    .at(Key::C, *conn)
+                    .index(Key::Length, value.len()),
+            );
         }
         proof.known.push(value.clone());
     }
@@ -1561,8 +1564,11 @@ fn prove(
         for (from, to) in found.unparsed {
             proof.masked.unparsed_heads += 1;
             proof.hit(
-                json!({"reason": "token_in_unparsed_head", "in": C2H, "c": conn,
-                             "offset": base + from, "length": to - from}),
+                Diag::new(Reason::TokenInUnparsedHead)
+                    .word(Key::In, C2H)
+                    .at(Key::C, *conn)
+                    .index(Key::Offset, base + from)
+                    .index(Key::Length, to - from),
             );
         }
         for (from, to) in found.values {
@@ -1587,10 +1593,14 @@ fn prove(
             if !inside {
                 proof.masked.elsewhere += 1;
                 let conn = if i < 2 { conn_at(places, i, a) } else { None };
-                proof.hit(
-                    json!({"reason": "token_elsewhere", "in": names[i], "c": conn, "offset": a,
-                                 "length": b - a}),
-                );
+                let hit = Diag::new(Reason::TokenElsewhere)
+                    .word(Key::In, names[i])
+                    .index(Key::Offset, a)
+                    .index(Key::Length, b - a);
+                proof.hit(match conn {
+                    Some(conn) => hit.at(Key::C, conn),
+                    None => hit,
+                });
             }
         }
         if i == 0 {
@@ -1605,50 +1615,114 @@ fn prove(
 }
 
 /// Why a file before the write-out would have held the token (C7.4).
-const PROTOCOL_REASONS: [&str; 2] = ["token_in_plan", "token_in_protocol_file"];
+const PROTOCOL_REASONS: [Reason; 2] = [Reason::TokenInPlan, Reason::TokenInProtocolFile];
 
 /// The distinct reasons of the files before the write-out that would have held the token (C7.4).
-fn protocol_reasons(hits: &[Value]) -> Vec<&'static str> {
+fn protocol_reasons(hits: &[Diag]) -> Vec<Reason> {
     PROTOCOL_REASONS
         .into_iter()
-        .filter(|reason| hits.iter().any(|h| h["reason"] == *reason))
+        .filter(|reason| hits.iter().any(|h| h.reason() == *reason))
         .collect()
 }
 
-/// C1.4: INVALID writes no capture, call record, journal or replay content: `dir`/token-verdict.json only (counts,
-/// reasons, places, lengths; never bytes). One verdict file in a run's directory: the driver's keeps an INVALID one of
-/// the proxy (counts and offsets) in it. Err: the file's name and the error's kind.
+/// token-verdict.json (C1.4): counts, reasons, places, lengths, never bytes: every field of it is one of these
+/// (schema.rs's DIAGNOSTICS, C11.1).
+#[derive(Debug, Default)]
+struct Verdict {
+    /// None: the proxy's.
+    driver: bool,
+    reasons: Vec<Reason>,
+    masked: Masked,
+    cap: u64,
+    cap_option: bool,
+    overflow: Option<u64>,
+    hits: Vec<Diag>,
+    /// The proxy's own one, in the driver's.
+    proxy: Option<Box<Verdict>>,
+}
+
+impl Verdict {
+    fn value(&self) -> Value {
+        let m = &self.masked;
+        let reasons = schema::tags(&self.reasons);
+        let mut verdict = json!({
+            "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
+            "counts": {"known": m.known, "header_values": m.header_values, "elsewhere": m.elsewhere,
+                       "decoded": m.decoded, "invalid": m.invalid, "unparsed_heads": m.unparsed_heads,
+                       "residual": m.residual, "protocol": m.protocol},
+            "set_overflow": m.set_overflow,
+            "capture": {"cap": self.cap, "cap_option": self.cap_option, "overflow": self.overflow},
+            "hits": schema::values(&self.hits),
+        });
+        if self.driver {
+            verdict["producer"] = json!("driver");
+            verdict["proxy"] = self.proxy.as_ref().map_or(Value::Null, |p| p.value());
+        }
+        verdict
+    }
+
+    /// A verdict file's, read field by field: nothing of it is kept that is not one of the fields above, each a count, a
+    /// flag or a word of its list. None: no such verdict.
+    fn parsed(bytes: &[u8]) -> Option<Verdict> {
+        let v = schema::closed(bytes).ok()?;
+        let count = |name: &str| v["counts"][name].as_u64();
+        let reasons = v["reasons"].as_array()?.iter();
+        let hits = v["hits"].as_array()?.iter();
+        Some(Verdict {
+            driver: false,
+            reasons: reasons
+                .map(|r| Reason::of(r.as_str()?))
+                .collect::<Option<_>>()?,
+            masked: Masked {
+                known: count("known")?,
+                header_values: count("header_values")?,
+                elsewhere: count("elsewhere")?,
+                decoded: count("decoded")?,
+                invalid: count("invalid")?,
+                unparsed_heads: count("unparsed_heads")?,
+                residual: count("residual")?,
+                protocol: count("protocol")?,
+                set_overflow: v["set_overflow"].as_bool()?,
+            },
+            cap: v["capture"]["cap"].as_u64()?,
+            cap_option: v["capture"]["cap_option"].as_bool()?,
+            overflow: v["capture"]["overflow"].as_u64(),
+            hits: hits.map(Diag::parsed).collect::<Option<_>>()?,
+            proxy: None,
+        })
+    }
+}
+
+/// C1.4: INVALID writes no capture, call record, journal or replay content: `dir`/token-verdict.json only. One verdict
+/// file in a run's directory: the driver's keeps an INVALID one of the proxy in it. Err: what failed.
 fn write_verdict(
     dir: &Path,
     producer: Option<&str>,
-    reasons: &[&str],
+    reasons: &[Reason],
     masked: &Masked,
     inner: &Inner,
-    hits: &[Value],
-) -> Result<(), String> {
+    hits: &[Diag],
+) -> Result<(), Diag> {
     let path = dir.join(TOKEN_VERDICT);
-    let mut verdict = json!({
-        "schema": "m4_measure.token_verdict/1", "valid": false, "reasons": reasons,
-        "counts": {"known": masked.known, "header_values": masked.header_values, "elsewhere": masked.elsewhere,
-                   "decoded": masked.decoded, "invalid": masked.invalid,
-                   "unparsed_heads": masked.unparsed_heads, "residual": masked.residual,
-                   "protocol": masked.protocol},
-        "set_overflow": masked.set_overflow,
-        "capture": {"cap": inner.cap, "cap_option": inner.cap_option, "overflow": inner.overflow},
-        "hits": hits,
-    });
-    if let Some(producer) = producer {
-        verdict["producer"] = json!(producer);
-        verdict["proxy"] = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Value::Null);
-    }
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&verdict).unwrap_or_default(),
-    )
-    .map_err(|e| format!("{TOKEN_VERDICT}: {}", e.kind()))
+    let of_proxy = producer.and_then(|_| Verdict::parsed(&std::fs::read(&path).ok()?));
+    let verdict = Verdict {
+        driver: producer.is_some(),
+        reasons: reasons.to_vec(),
+        masked: *masked,
+        cap: inner.cap as u64,
+        cap_option: inner.cap_option,
+        overflow: inner.overflow,
+        hits: hits.to_vec(),
+        proxy: of_proxy.map(Box::new),
+    };
+    std::fs::write(&path, pretty(&verdict.value())).map_err(|e| not_written(TOKEN_VERDICT, &e))
+}
+
+/// A file of the write-out that was not written.
+fn not_written(file: &str, e: &std::io::Error) -> Diag {
+    Diag::new(Reason::WriteOutFailed)
+        .word(Key::File, file)
+        .word(Key::Error, io_word(e.kind()))
 }
 
 /// The write-out's account (its `end` record and token-verdict.json hold it).
@@ -1657,13 +1731,15 @@ pub struct WriteOut {
     pub masked: Masked,
     pub overflow: bool,
     pub late: u64,
-    pub errors: Vec<String>,
-    /// The token verdict's reasons (empty: the content was written, C1.4).
-    pub reasons: Vec<&'static str>,
-    /// The dry replay's verdict.
-    pub replay_valid: bool,
-    /// The exit status, computed once (Amendment 4 C5.2): 1 when the token verdict is not clean (no content, no exit
-    /// line); else 0 exactly when the run's relays were complete, the dry replay is valid, no call came after the
+    /// The files not written.
+    pub errors: Vec<Diag>,
+    /// The token verdict's reasons (empty: it is clean, C1.4).
+    pub reasons: Vec<Reason>,
+    /// Why the dry replay is INVALID (C11.2: no content is written then; empty: it is valid, or the token verdict came
+    /// first).
+    pub invalid: Vec<Diag>,
+    /// The exit status, computed once (Amendment 4 C5.2): 1 when the token verdict is not clean or the dry replay is
+    /// INVALID (no content, no exit line); else 0 exactly when the run's relays were complete, no call came after the
     /// buffers were taken and every file before the call records was written.
     pub status: i32,
     /// The exit line, its exact bytes, that the written end record holds (None: no end record holds an exit line, and
@@ -1677,46 +1753,46 @@ fn file_name(path: &Path) -> String {
     })
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The write-out (A1.4, B8, Amendment 3 C1, Amendment 4 C5.2): the store's buffers taken, the streams joined, masked
-/// and proved, the dry replay run over them in memory, and the exit line (`exit_line`: its text for a status, one
-/// stamp; [`append_line`]) for either status with the end record holding it proved too; then either only
-/// `dir/token-verdict.json` (INVALID: status 1, no exit line), or the capture files, the journal at `journal` and
-/// `dir/replay.json` (the dry replay's), then the status computed once (`complete`: the run's relays all joined, no
-/// failed connect, every upload delivered; the dry replay valid; no late call; those files written) and the calls
-/// with the end record holding the exit line of that status, last. A test may pause after the first file written
-/// (`pause`: a marker file created, then a sleep), to be killed there.
-pub fn write_out(
-    store: &Store,
-    token: &[u8],
-    dir: &Path,
-    journal: &Path,
-    pause: Option<&Path>,
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// The proxy's write-out ([`write_out_as`]): `complete`: the run's relays all joined, no failed connect, every upload
+/// delivered; `report`: the file of its own report (None: the driver's proxy, whose run the driver decides on, C12.3).
+/// A test may pause after the first file written (`pause`: a marker file created, then a sleep), to be killed there.
+pub fn proxy_output<'a>(
+    pause: Option<&'a Path>,
     complete: bool,
-    exit_line: &dyn Fn(Value) -> String,
-) -> WriteOut {
-    let output = Output {
+    report: Option<&'a str>,
+) -> Output<'a> {
+    fn dry(calls: &[u8], files: &[Vec<u8>; 2], live: &[u8], scan: &Scan) -> Replayed {
+        crate::proxy_replay::dry(calls, &files[0], &files[1], live, scan)
+    }
+    Output {
         producer: None,
         files: &[(C2H, "c2h"), (H2C, "h2c")],
         calls: CALLS,
-        report: Some(REPLAY),
+        report,
         statuses: [0, 1],
         complete,
         pause,
-        dry: &|calls, files, live, scan| {
-            crate::proxy_replay::dry(calls, &files[0], &files[1], live, scan)
-        },
-    };
-    write_out_as(&output, store, token, dir, journal, exit_line)
+        dry: &dry,
+    }
 }
 
-/// [`write_out`] for any producer ([`Output`]): the same proof, order and status rule over its own files.
+/// The write-out (A1.4, B8, Amendment 3 C1, Amendment 4 C5.2) of either producer ([`Output`]): the store's buffers
+/// taken, the streams joined, masked and proved, the dry replay run over them in memory, and the exit line
+/// (`exit_line`: its text for a status, one stamp; [`append_line`]) for either status with the end record holding it
+/// proved too. Then exactly one of (Amendment 7 C11.2):
+/// - a token verdict that is not clean: `dir`/token-verdict.json only, status 1, no exit line;
+/// - the dry replay INVALID: nothing here ([`unsealed`] writes its diagnostics), status 1, no exit line;
+/// - the dry replay's VALID variant, the only one that holds content: the capture files, its journal at `journal`, then
+///   the status computed once, then the calls with the end record holding the exit line of that status, then the
+///   report with the name and the digest of each of those files as they end (the exit line included, C12.2), last.
 pub fn write_out_as(
     output: &Output<'_>,
     store: &Store,
@@ -1781,108 +1857,175 @@ pub fn write_out_as(
     calls.push(b'\n');
     // C1.3: the dry replay over the masked buffers, the decoders' values scanned; then what it would publish.
     let scan = Scan::new(proof.known.clone());
-    let (report, published) = (output.dry)(&calls, &files, &journal_buf, &scan);
+    let replayed = (output.dry)(&calls, &files, &journal_buf, &scan);
     let (decoded, decoded_hits) = scan.found();
     masked.decoded = decoded;
     masked.protocol = inner.protocol.len() as u64;
-    let report_bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
     let mut hits = inner.protocol.clone();
     hits.extend(proof.hits);
     hits.extend(decoded_hits);
-    // C5.2, C5.4: the exit line of either status (one stamp) and the end record holding its exact bytes are output
-    // buffers too, scanned before the first byte like the others.
-    let sealing: Vec<(String, Vec<u8>)> = output
-        .statuses
-        .into_iter()
-        .map(|status| {
-            let line = exit_line(json!({ "status": status }));
-            let mut sealed = end.clone();
-            sealed["exit"] = Value::String(line.clone());
-            (line, sealed.to_string().into_bytes())
-        })
-        .collect();
-    let mut outputs: Vec<(&str, &[u8])> = vec![
-        ("journal", published.as_slice()),
-        (output.report.unwrap_or("report"), report_bytes.as_slice()),
-    ];
-    for (line, sealed) in &sealing {
-        outputs.push(("exit line", line.as_bytes()));
-        outputs.push((output.calls, sealed.as_slice()));
+    // C5.2, C5.4: the exit line of either status (one stamp), the end record holding its exact bytes and the report naming
+    // the files that end with them are output buffers too, scanned before the first byte like the others.
+    let sealing: Vec<Sealing> = match &replayed {
+        Replayed::Valid(valid) => {
+            let digests = |bytes: &[u8]| Sha256::new_with_prefix(bytes);
+            let (of_calls, of_journal) = (digests(&calls[..records]), digests(valid.journal()));
+            let captures: Vec<Source> = output
+                .files
+                .iter()
+                .map(|(name, field)| Source {
+                    name: (*name).to_owned(),
+                    sha256: end[*field]["sha256"].as_str().unwrap_or("").to_owned(),
+                })
+                .collect();
+            output
+                .statuses
+                .into_iter()
+                .map(|status| {
+                    let line = exit_line(json!({ "status": status }));
+                    let mut sealed = end.clone();
+                    sealed["exit"] = Value::String(line.clone());
+                    let sealed = format!("{sealed}\n").into_bytes();
+                    let (calls, journal_end) = (
+                        of_calls.clone().chain_update(&sealed),
+                        of_journal.clone().chain_update(&line).chain_update(b"\n"),
+                    );
+                    let mut sources = vec![source(output.calls, calls.finalize())];
+                    sources.extend(captures.iter().cloned());
+                    sources.push(source(&file_name(journal), journal_end.finalize()));
+                    Sealing {
+                        line,
+                        sealed,
+                        report: valid.report(&sources),
+                    }
+                })
+                .collect()
+        }
+        Replayed::Invalid(_) => Vec::new(),
+    };
+    let reports: Vec<Vec<u8>> = sealing.iter().map(|s| pretty(&s.report)).collect();
+    let mut outputs: Vec<(&str, &[u8])> = Vec::new();
+    if let Replayed::Valid(valid) = &replayed {
+        outputs.push(("journal", valid.journal()));
+    }
+    for (s, report) in sealing.iter().zip(&reports) {
+        outputs.push(("exit line", s.line.as_bytes()));
+        outputs.push((output.calls, &s.sealed));
+        outputs.push((output.report.unwrap_or("report"), report));
     }
     for (name, bytes) in outputs {
         for k in &proof.known {
             for at in occurrences(bytes, k) {
                 masked.residual += 1;
                 if hits.len() < 2 * KNOWN_MAX {
-                    hits.push(json!({"reason": "token_elsewhere", "in": name, "offset": at, "length": k.len()}));
+                    hits.push(
+                        Diag::new(Reason::TokenElsewhere)
+                            .word(Key::In, name)
+                            .index(Key::Offset, at)
+                            .index(Key::Length, k.len()),
+                    );
                 }
             }
         }
     }
     let mut reasons = protocol_reasons(&inner.protocol);
     for (reason, bad) in [
-        ("token_elsewhere", masked.elsewhere + masked.residual > 0),
-        ("token_decoded", masked.decoded > 0),
-        ("token_invalid", masked.invalid > 0),
-        ("token_set_overflow", masked.set_overflow),
-        ("capture_overflow", inner.overflow.is_some()),
-        ("token_in_unparsed_head", masked.unparsed_heads > 0),
+        (
+            Reason::TokenElsewhere,
+            masked.elsewhere + masked.residual > 0,
+        ),
+        (Reason::TokenDecoded, masked.decoded > 0),
+        (Reason::TokenInvalid, masked.invalid > 0),
+        (Reason::TokenSetOverflow, masked.set_overflow),
+        (Reason::CaptureOverflow, inner.overflow.is_some()),
+        (Reason::TokenInUnparsedHead, masked.unparsed_heads > 0),
     ] {
         if bad {
             reasons.push(reason);
         }
     }
-    let replay_valid = report["verdict"]["valid"] == true;
-    let mut errors = Vec::new();
-    let write = |errors: &mut Vec<String>, path: &Path, bytes: &[u8]| {
+    let mut out = WriteOut {
+        masked,
+        overflow: inner.overflow.is_some(),
+        late: store.lock().late,
+        status: output.statuses[1],
+        ..WriteOut::default()
+    };
+    if !reasons.is_empty() {
+        out.errors
+            .extend(write_verdict(dir, output.producer, &reasons, &masked, &inner, &hits).err());
+        out.reasons = reasons;
+        return out;
+    }
+    // C11.2: the one place a producer's content is written, and only the VALID variant holds any.
+    let valid = match replayed {
+        Replayed::Valid(valid) => valid,
+        Replayed::Invalid(invalid) => {
+            out.invalid = invalid.diagnostics().cloned().collect();
+            return out;
+        }
+    };
+    let write = |errors: &mut Vec<Diag>, path: &Path, bytes: &[u8]| {
         if let Err(e) = std::fs::write(path, bytes) {
-            errors.push(format!("{}: {}", file_name(path), e.kind()));
+            errors.push(not_written(&file_name(path), &e));
             return false;
         }
         true
     };
-    if !reasons.is_empty() {
-        errors.extend(write_verdict(dir, output.producer, &reasons, &masked, &inner, &hits).err());
-        return WriteOut {
-            masked,
-            overflow: inner.overflow.is_some(),
-            late: store.lock().late,
-            errors,
-            reasons,
-            replay_valid,
-            status: output.statuses[1],
-            exit: None,
-        };
-    }
     for (i, ((name, _), bytes)) in output.files.iter().zip(&files).enumerate() {
-        write(&mut errors, &dir.join(name), bytes);
+        write(&mut out.errors, &dir.join(name), bytes);
         if let (0, Some(marker)) = (i, output.pause) {
             let _ = std::fs::write(marker, b"{}");
             std::thread::sleep(Duration::from_secs(30));
         }
     }
-    write(&mut errors, journal, &published);
-    if let Some(name) = output.report {
-        write(&mut errors, &dir.join(name), &report_bytes);
+    let published = valid.into_journal();
+    write(&mut out.errors, journal, &published);
+    out.late = store.lock().late;
+    let whole = |out: &WriteOut| output.complete && out.late == 0 && out.errors.is_empty();
+    // The report under its temporary name (C12.1), of the status so far: one that cannot be written is a failure like the
+    // others', and then there is none.
+    let report = output.report.filter(|_| out.errors.is_empty());
+    let sibling = report.map(|name| dir.join(name).with_extension("tmp"));
+    if let Some(path) = &sibling
+        && let Some(bytes) = reports.get(usize::from(!whole(&out)))
+    {
+        write(&mut out.errors, path, bytes);
     }
     // C5.2: the status, once, before the call records are sealed; their end record holds the exit line of it.
-    let late = store.lock().late;
-    let whole = output.complete && replay_valid && late == 0 && errors.is_empty();
-    let status = output.statuses[usize::from(!whole)];
-    let (line, sealed) = &sealing[usize::from(!whole)];
+    let of = usize::from(!whole(&out));
+    out.status = output.statuses[of];
+    let Some(sealing) = sealing.into_iter().nth(of) else {
+        return out;
+    };
     calls.truncate(records);
-    calls.extend_from_slice(sealed);
-    calls.push(b'\n');
-    let exit = write(&mut errors, &dir.join(output.calls), &calls).then(|| line.clone());
-    WriteOut {
-        masked,
-        overflow: inner.overflow.is_some(),
-        late,
-        errors,
-        reasons,
-        replay_valid,
-        status,
-        exit,
+    calls.extend_from_slice(&sealing.sealed);
+    let sealed = write(&mut out.errors, &dir.join(output.calls), &calls);
+    if let (Some(name), Some(path)) = (report, &sibling) {
+        if !out.errors.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Err(e) = std::fs::rename(path, dir.join(name)) {
+            // After the status: the run is not sealed (`unsealed`).
+            out.errors.push(not_written(name, &e));
+            return out;
+        }
+    }
+    out.exit = sealed.then_some(sealing.line);
+    out
+}
+
+/// What the write-out ends with for one exit status: the exit line, the end record holding it (with its newline), the
+/// report of the files that hold them.
+struct Sealing {
+    line: String,
+    sealed: Vec<u8>,
+    report: Value,
+}
+
+fn source(name: &str, digest: impl AsRef<[u8]>) -> Source {
+    Source {
+        name: name.to_owned(),
+        sha256: hex(digest.as_ref()),
     }
 }
 
@@ -1923,9 +2066,9 @@ pub fn append_line<T>(
 
 /// The process's exit status after the write-out (Amendment 5 C7.5, R-1505). The sealed status when its exit line is in
 /// both the call records' end record and the journal, or when a token verdict wrote no content (already non-zero).
-/// Otherwise the evidence is incomplete whatever status was decided: never 0; the failure (the files' names and the
-/// errors' kinds) is recorded where it can be, in `dir`/`name`, which the replay refuses; the dry replay's `report`
-/// (None: not written) is taken back, so no valid report of an unsealed capture stays.
+/// Otherwise there is no evidence whatever status was decided: never 0; why (the dry replay INVALID, C11.2; the files
+/// not written) is recorded where it can be, in `dir`/`name`, a refusal artifact made of DIAGNOSTICS alone (C11.1); the
+/// producer's own `report` (None: it writes none) is taken back, so no valid report of an unsealed capture stays.
 pub fn unsealed(
     dir: &Path,
     name: &str,
@@ -1938,19 +2081,32 @@ pub fn unsealed(
         return out.status;
     }
     let status = if out.status == 0 { 1 } else { out.status };
-    let mut errors = out.errors.clone();
+    let mut diags = out.errors.clone();
     if let Err(e) = exit {
-        errors.push(format!("exit line: {}", e.kind()));
+        let failed = Diag::new(Reason::WriteOutFailed).word(Key::In, "exit line");
+        diags.push(failed.word(Key::Error, io_word(e.kind())));
     }
     if let Some(report) = report
         && let Err(e) = std::fs::remove_file(dir.join(report))
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        errors.push(format!("{report}: not taken back: {}", e.kind()));
+        diags.push(not_written(report, &e));
     }
-    let record = json!({"schema": "m4_measure.write_out_invalid/1", "valid": false,
-                        "reason": "write_out_failed", "status": status, "errors": errors})
-    .to_string();
+    let mut reasons = Vec::new();
+    if !out.invalid.is_empty() {
+        reasons.push(Reason::DryReplayInvalid);
+    }
+    diags.extend(out.invalid.iter().take(KNOWN_MAX).cloned());
+    for reason in schema::reasons(&diags) {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let reasons = schema::tags(&reasons);
+    let record =
+        json!({"schema": "m4_measure.write_out_invalid/1", "valid": false, "reasons": reasons,
+                        "status": status, "diagnostics": schema::values(&diags)})
+        .to_string();
     if holds(record.as_bytes(), token) {
         return status;
     }
@@ -2017,7 +2173,8 @@ mod tests {
         }
         assert!(c2h.starts_with(b"POST /v1/upload HTTP/1.1\r\nx-hoh-token:*"));
         assert!(c2h[head_len..].starts_with(b"x-hoh-token: *"));
-        assert!(proof.hits.iter().all(|h| h["reason"] == "token_elsewhere"));
+        let reasons = schema::reasons(&proof.hits);
+        assert_eq!(reasons, [Reason::TokenElsewhere]);
     }
 
     /// C7.4 (R-1503): a JSON text holds the token as bytes, or in a string literal once decoded: a value, a key, a
@@ -2091,7 +2248,7 @@ mod tests {
         scan.feed(1, Decoder::Query, 7, &[&b"a="[..], TOKEN].concat());
         let (count, hits) = scan.found();
         assert_eq!(count, 2);
-        assert_eq!(hits[1]["in"], "query");
+        assert_eq!(hits[1].value()["in"], "query");
     }
 
     /// R-1502 (Amendment 5 C7.2): a journal line's base keys are the store's own: no field of its kind's object is one,
@@ -2115,6 +2272,12 @@ mod tests {
         );
     }
 
+    /// A dry replay that refuses: nothing is written after it.
+    fn nothing() -> Replayed {
+        let why = vec![Diag::new(Reason::NoEndRecord)];
+        Replayed::Invalid(crate::proxy_replay::Invalid::refused("", 0, why))
+    }
+
     /// The write-out's calls as its dry replay sees them (the end record last), of a producer whose capture files are
     /// `files`; nothing of it is kept.
     fn sealed_calls(store: &Store, files: &[(&str, &str)]) -> Vec<Value> {
@@ -2133,7 +2296,7 @@ mod tests {
             pause: None,
             dry: &|calls, _, _, _| {
                 *seen.borrow_mut() = calls.to_vec();
-                (json!({"verdict": {"valid": false}}), Vec::new())
+                nothing()
             },
         };
         let line = |fields: Value| journal_line(9, 9, "exit", None, fields);
@@ -2147,54 +2310,119 @@ mod tests {
             .collect()
     }
 
-    /// C9.1: the records of the live Env's failures, which no whole run of the component tests reaches (a host stream not
-    /// connected, a connect refused, a full or an empty socket), and the end record of an empty capture and of one that
-    /// overflowed, are exactly their rows of the schema. (EINTR and a failed socket() write the same fields by the same
-    /// code; tests/bundle/test_m4measure_schema.py compares every key the code can write with the table.)
+    /// The relay's records no whole run of the component tests reaches (tests/m4measure_sealed.rs `UNREACHED`), each with its
+    /// exact key set, written out (C13.6): the row's name there (the thread, the kind, the result), its keys.
+    const REACHED_HERE: [(&str, &str); 10] = [
+        ("relay socket err", "c e g k ns r"),
+        ("relay connect err", "c e g k ns r"),
+        ("relay nonblock err", "c e g k ns r s"),
+        ("relay poll err", "c e ec eh g k ns rc rh"),
+        ("relay sleep", "c g k ns req"),
+        ("relay read again", "c g k len ns r s"),
+        ("relay read err", "c e g k len ns r s"),
+        ("relay write again", "c g k len ns off r s"),
+        ("relay write err", "c e g k len ns off r s"),
+        ("relay shutdown err", "c e g k ns r s"),
+    ];
+    /// The ones nothing can trigger, with the reason.
+    const UNTRIGGERED: [(&str, &str); 2] = [
+        (
+            "relay read intr",
+            "both streams are non-blocking (`nonblock`): the kernel answers EAGAIN before it would sleep, so no signal \
+             interrupts the read",
+        ),
+        (
+            "relay write intr",
+            "as the read: a write that cannot go on answers EAGAIN or its count, it never sleeps",
+        ),
+    ];
+    const CHILD: &str = "T10S2B_WITHOUT_DESCRIPTORS";
+
+    /// C9.1, C13.6 (R-1710): the records of the live Env's failures (no host socket, a host stream not connected, a full or
+    /// an empty socket, a closed peer; without a free descriptor: no socket, a failed poll) are exactly their rows of the
+    /// schema, each variant with its own key set; so is the end record of an empty capture and of one that overflowed.
+    /// The descriptors' limit is the process's: that part runs in a child of this test, this same test.
     #[test]
     fn t10s2b_r6b_fix2_the_live_envs_failures_and_end_records_are_the_schemas() {
-        use crate::schema::{Half, end_problems, record_problem};
+        use crate::schema::{Half, end_problem, record_problem};
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
         let (client, peer) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let store = Arc::new(Store::new(CAP, false, TOKEN));
         let stop = Arc::new(AtomicBool::new(false));
         let absent = std::env::temp_dir().join("t10s2b-no-such-socket");
         let env = Live::new(7, Arc::clone(&store), stop, client, absent);
-        assert!(env.connect().is_err(), "no socket yet");
-        env.socket().unwrap();
-        assert!(env.connect().is_err(), "no such host socket");
-        env.sleep(1);
-        let mut buf = [0u8; 64];
-        assert!(env.set_nonblocking(Side::Host).is_err());
-        assert!(env.read(Side::Host, &mut buf).is_err());
-        assert!(env.write(Side::Host, b"x").is_err());
-        assert!(env.shutdown(Side::Host).is_err());
-        assert_eq!(env.read(Side::Client, &mut buf).unwrap(), None);
-        while env.write(Side::Client, &[0u8; 1 << 16]).unwrap() > 0 {}
-        env.poll(None, None).unwrap();
-        env.poll(Some(PollFlags::OUT), None).unwrap();
-        drop(peer);
-        assert!(env.write(Side::Client, b"x").is_err(), "the peer closed");
+        let child = std::env::var_os(CHILD).is_some();
+        if child {
+            let limit = getrlimit(Resource::Nofile);
+            let none = Rlimit {
+                current: Some(0),
+                ..limit
+            };
+            setrlimit(Resource::Nofile, none).unwrap();
+            let failed = (env.socket(), env.poll(Some(PollFlags::IN), None));
+            setrlimit(Resource::Nofile, limit).unwrap();
+            assert!(failed.0.is_err() && failed.1.is_err(), "{failed:?}");
+        } else {
+            assert!(env.connect().is_err(), "no socket yet");
+            env.socket().unwrap();
+            assert!(env.connect().is_err(), "no such host socket");
+            env.sleep(1);
+            let mut buf = [0u8; 64];
+            assert!(env.set_nonblocking(Side::Host).is_err());
+            assert!(env.read(Side::Host, &mut buf).is_err());
+            assert!(env.write(Side::Host, b"x").is_err());
+            assert!(env.shutdown(Side::Host).is_err());
+            assert_eq!(env.read(Side::Client, &mut buf).unwrap(), None);
+            while env.write(Side::Client, &[0u8; 1 << 16]).unwrap() > 0 {}
+            env.poll(None, None).unwrap();
+            env.poll(Some(PollFlags::OUT), None).unwrap();
+            drop(peer);
+            assert!(env.write(Side::Client, b"x").is_err(), "the peer closed");
+        }
         let recs = sealed_calls(&store, &[(C2H, "c2h"), (H2C, "h2c")]);
         let (end, calls) = recs.split_last().unwrap();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for r in calls {
             assert_eq!(record_problem(Half::Proxy, r), None, "{r}");
-            seen.insert(format!("{} {}", r["k"], r["r"]));
+            let failed = r["r"].is_null() && !r["e"].is_null();
+            let result = r["r"].as_str().or(failed.then_some("err"));
+            let result = result.map_or_else(String::new, |r| format!(" {r}"));
+            let name = format!("relay {}{result}", r["k"].as_str().unwrap());
+            let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            seen.insert(name, keys.join(" "));
         }
-        for row in [
-            "\"connect\" \"err\"",
-            "\"nonblock\" \"err\"",
-            "\"read\" \"err\"",
-            "\"read\" \"again\"",
-            "\"write\" \"err\"",
-            "\"write\" \"again\"",
-            "\"shutdown\" \"err\"",
-            "\"sleep\" null",
-        ] {
-            assert!(seen.contains(row), "{row}: {seen:?}");
+        let [alone, with] = [true, false].map(|limited| {
+            let of_child = ["relay socket err", "relay poll err"];
+            REACHED_HERE
+                .iter()
+                .filter(move |(name, _)| of_child.contains(name) == limited)
+        });
+        for (name, keys) in if child { alone } else { with } {
+            assert_eq!(seen.get(*name).map(String::as_str), Some(*keys), "{name}");
         }
-        assert_eq!(end_problems(Half::Proxy, end, false), Vec::<String>::new());
+        assert!(
+            UNTRIGGERED
+                .iter()
+                .all(|(name, _)| !seen.contains_key(*name))
+        );
+        assert_eq!(end_problem(Half::Proxy, end, false), None);
+        if child {
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&status.stdout).into_owned();
+        assert!(
+            status.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
         // Nothing recorded; then a capture over its cap, with a stream kept and one not.
         for (cap, overflow) in [(CAP, Value::Null), (90, json!(1))] {
             let store = Store::new(cap, cap != CAP, TOKEN);
@@ -2211,11 +2439,7 @@ mod tests {
                 }
                 let recs = sealed_calls(&store, files);
                 let end = recs.last().unwrap();
-                assert_eq!(
-                    end_problems(half, end, false),
-                    Vec::<String>::new(),
-                    "{end}"
-                );
+                assert_eq!(end_problem(half, end, false), None, "{end}");
                 assert_eq!(end["overflow"], overflow);
             }
         }
@@ -2299,7 +2523,8 @@ mod tests {
         });
         let (out, exit) = append_line(store, &journal, "exit", |line| {
             let out = if proxy {
-                write_out(store, TOKEN, d, &journal, None, true, line)
+                let output = proxy_output(None, true, Some(REPLAY));
+                write_out_as(&output, store, TOKEN, d, &journal, line)
             } else {
                 let output = Output {
                     producer: Some("driver"),
@@ -2445,7 +2670,7 @@ mod tests {
         files: &[Vec<u8>; 2],
         live: &[u8],
         scan: &Scan,
-    ) -> (Value, Vec<u8>) {
+    ) -> Replayed {
         if half == crate::schema::Half::Proxy {
             crate::proxy_replay::dry(calls, &files[0], &files[1], live, scan)
         } else {
@@ -2453,8 +2678,8 @@ mod tests {
         }
     }
 
-    fn is_valid(r: &(Value, Vec<u8>)) -> bool {
-        r.0["verdict"]["valid"] == json!(true)
+    fn is_valid(r: &Replayed) -> bool {
+        matches!(r, Replayed::Valid(_))
     }
 
     /// R-1706 (C13.4): the digests of the capture files are re-derived wherever the bytes are there: the dry replay of both

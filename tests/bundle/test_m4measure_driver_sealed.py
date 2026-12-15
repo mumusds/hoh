@@ -4,7 +4,7 @@
   `out` and `frame` clocks apart, a getRun between them.
 - C7.2 (R-1502): the fields each driver line may carry are a closed list (schema.rs LINES, C9.1), none a base key, equal
   to tui_path's GRAMMAR; the registration's are REGISTRATION's.
-- C7.5 (R-1507): the consumer reads no line of a replay that is not valid, and none of a withheld one.
+- C7.5 (R-1507): the consumer reads no line of a replay that is not valid, and none of a half whose other half is not.
 - C7.4 (R-1503): each file the driver writes before its write-out goes through one proved writer.
 """
 import copy, json, re, sys, unittest
@@ -16,7 +16,7 @@ EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 sys.path.insert(0, str(PKG))
 import tui_judge  # noqa: E402
 import tui_path  # noqa: E402
-from test_m4measure_driver_checks import WriteOut, replay_json  # noqa: E402
+from test_m4measure_driver_checks import WriteOut, bind, replay_json  # noqa: E402
 from test_m4measure_tui import MS, edit, nth, valid_run  # noqa: E402
 
 
@@ -113,21 +113,25 @@ class T10S2BR6BFix1Withheld(unittest.TestCase):
         self.out = WriteOut(self)
 
     def read(self, replay):
-        (self.out.dir / 'replay.json').write_text(json.dumps(replay))
+        (self.out.dir / 'replay.json').write_text(json.dumps(bind(self.out.dir, replay)))
         return tui_path.read_driver(self.out.dir)
 
     def test_s2b_r6b_fix1_no_line_of_an_invalid_replay_is_read(self):
         self.assertEqual(self.read(replay_json())[1], [])
-        bad = {'valid': False, 'problems': ['plan_digest: x'], 'divergences': [], 'journal_equal': True}
+        bad = {'valid': False, 'problems': [{'reason': 'plan_digest'}], 'divergences': [], 'journal_equal': True}
         journal, problems = self.read(replay_json(verdict=bad))
         self.assertEqual(journal, [])
         self.assertIn('driver replay: plan_digest', ' '.join(problems))
 
     def test_s2b_r6b_fix1_a_withheld_half_is_refused(self):
-        # The other half's replay is not valid: this one's verdict is, its lines are withheld.
-        journal, problems = self.read(replay_json(withheld=True, journal=[]))
+        # The other half's replay is not valid: this one is INVALID for that reason and holds no line (C11.2).
+        other = {'valid': False, 'reasons': ['other_half_invalid'], 'problems': [{'reason': 'other_half_invalid'}],
+                 'divergences': [], 'journal_equal': False, 'journal_problems': []}
+        replay = replay_json(verdict=other)
+        del replay['driver']['journal']
+        journal, problems = self.read(replay)
         self.assertEqual(journal, [])
-        self.assertIn('withheld', ' '.join(problems))
+        self.assertIn('driver replay: other_half_invalid', ' '.join(problems))
 
 
 class T10S2BR6BFix1ProtocolFiles(unittest.TestCase):

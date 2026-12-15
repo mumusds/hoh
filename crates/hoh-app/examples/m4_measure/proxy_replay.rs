@@ -32,19 +32,24 @@
 //! C1.3: [`dry`], the decoders' values scanned), and publishes its journal and replay.json; the exit line does not
 //! exist yet then (its end record is not sealed), so the dry replay expects none.
 //!
-//! D/replay.json: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict (valid,
-//! problems, divergences, the journal comparison), the metamorphic result with its seed (by default the first 8 bytes of the
-//! calls file's sha256, so a rebuild gives the same file), the capture's account (the `end` record). Exit 0 when
-//! valid, 1 when INVALID: the file is written either way, but an INVALID one holds the verdict, the reasons and the
-//! diagnostics only (C7.5, [`withhold`]): no journal line and no fact of either half. A capture that cannot be replayed
-//! is INVALID the same way ([`refused`]): a file missing (`proxy_incomplete`, the driver's `driver_incomplete`), or the
-//! producer's own record that it could not seal its write-out (`write_out_invalid`).
+//! A replay returns [`Replayed`] (Amendment 7 C11.2): only its VALID variant carries a journal and a report. D/replay.json
+//! of a valid one: the journal (the verified lines, the only input of tui_path's proxy facts), the verdict, the
+//! metamorphic result with its seed (by default the first 8 bytes of the calls file's sha256, so a rebuild gives the same
+//! file), the capture's account (the end record's class R and D fields, C12.4), the driver's half as `driver`, and
+//! `sources`: the name and sha256 of every sealed file it was made from (C12.2: a consumer recomputes them). Exit 0 when
+//! valid, 1 when INVALID: then the file is a new object of schema.rs's DIAGNOSTICS alone ([`Invalid::half`]), no line
+//! and no fact of either half. A capture that cannot be replayed is INVALID the same way: a file missing
+//! (`proxy_incomplete`, the driver's `driver_incomplete`), or a refusal artifact of a producer's in the directory
+//! (`refusal_marker`: tui_env.rs `REFUSALS`, C12.3).
+//!
+//! The report that was there is removed first, before anything is read, and the new one renamed into place last (C12.1):
+//! a replay that fails in between leaves none.
 //!
 //! `m4_measure replay --c2h F --h2c F --out O [--c2h-chunks N,N..] [--h2c-chunks N,N..]` is the known-answer mode
 //! (A1.3 (a)): the semantic facts (as the metamorphic check compares them) of one connection's hand-written client
 //! stream and host stream, fed in the given chunk lengths (the rest as one chunk), through the proxy's own parsers.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -52,34 +57,55 @@ use std::sync::Arc;
 
 use crate::proxy::{Counts, Exchange, Relay, Requests, Response};
 use crate::proxy_env::{
-    C2H, CALLS, CAP, Facts, H2C, Headers, JOURNAL, KNOWN_MAX, PROXY_INVALID, REPLAY, Replay, Scan,
+    C2H, CALLS, CAP, Facts, H2C, Headers, JOURNAL, KNOWN_MAX, REPLAY, Replay, Scan,
 };
-use crate::schema::{self, Half};
-use crate::tui::{Opts, R, write_json};
+use crate::schema::{self, Diag, Half, Key, Reason, io_word};
+use crate::tui::{Opt, Opts, R, Takes, Usage, write_json};
+use crate::tui_env::REFUSALS;
 
 const SCHEMA: &str = "m4_measure.proxy_replay/1";
 
+/// `replay`'s options: a directory's replay (`--dir`), or the known-answer mode (`--c2h`, `--h2c`, `--out`).
+const OPTIONS: [Opt; 8] = [
+    Opt::optional("dir", Takes::Text),
+    Opt::optional("log", Takes::Text),
+    Opt::optional("out", Takes::Text),
+    Opt::optional("seed", Takes::Number(u64::MAX)),
+    Opt::optional("c2h", Takes::Text),
+    Opt::optional("h2c", Takes::Text),
+    Opt::optional("c2h-chunks", Takes::Numbers),
+    Opt::optional("h2c-chunks", Takes::Numbers),
+];
+
+/// C12.1: the report that may be at `path` is gone before anything is read (by a producer: before it measures): what a
+/// failed replay or run leaves is no report.
+pub fn removed(path: &Path) -> R {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("the report cannot be removed: {}", e.kind()).into())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn run(argv: &[String]) -> R<i32> {
-    let opts = Opts::parse(argv)?;
+    let opts = Opts::parse(argv, &OPTIONS)?;
     if let Some(c2h) = opts.opt("c2h") {
-        let lens = |name: &str| -> R<Vec<usize>> {
-            opts.opt(name)
-                .unwrap_or("")
-                .split(',')
-                .filter(|n| !n.is_empty())
-                .map(|n| {
-                    n.parse::<usize>()
-                        .map_err(|e| format!("--{name}: {e}").into())
-                })
-                .collect()
-        };
-        let (c2h, h2c) = (std::fs::read(c2h)?, std::fs::read(opts.get("h2c")?)?);
+        let (h2c, out) = (opts.get("h2c")?, PathBuf::from(opts.get("out")?));
+        removed(&out)?;
+        let (c2h, h2c) = (std::fs::read(c2h)?, std::fs::read(h2c)?);
         let report = facts(
-            &cut(&c2h, &lens("c2h-chunks")?),
-            &cut(&h2c, &lens("h2c-chunks")?),
+            &cut(&c2h, &opts.numbers("c2h-chunks")),
+            &cut(&h2c, &opts.numbers("h2c-chunks")),
         );
-        write_json(Path::new(opts.get("out")?), &report)?;
+        write_json(&out, &report)?;
         return Ok(0);
+    }
+    if ["h2c", "c2h-chunks", "h2c-chunks"]
+        .iter()
+        .any(|name| opts.opt(name).is_some())
+    {
+        return Err(Usage("--h2c and the chunks go with --c2h".to_owned()).into());
     }
     let dir = PathBuf::from(opts.get("dir")?);
     let log = opts
@@ -88,28 +114,161 @@ pub fn run(argv: &[String]) -> R<i32> {
     let out = opts
         .opt("out")
         .map_or_else(|| dir.join(REPLAY), PathBuf::from);
-    let seed = match opts.opt("seed") {
-        Some(s) => Some(s.parse::<u64>().map_err(|e| format!("--seed: {e}"))?),
-        None => None,
-    };
-    let mut report = replay(&dir, &log, seed);
-    let mut valid = report["verdict"]["valid"] == true;
+    let seed = opts.opt("seed").and_then(|s| s.parse::<u64>().ok());
+    removed(&out)?;
     // Phase B: a run the driver started holds the driver's write-out too (any file of the driver's names it as one,
     // C7.5): its replay is replay.json's `driver`.
-    if let Some(driver) = crate::tui_replay::replay(&dir, seed) {
-        valid &= driver["verdict"]["valid"] == true;
-        report["driver"] = driver;
-    }
-    // C7.5: one half INVALID, and no line of either is published.
-    if !valid {
-        withhold(&mut report);
-        if report["driver"].is_object() {
-            withhold(&mut report["driver"]);
-        }
-    }
+    let (proxy, mut sources) = replay(&dir, &log, seed);
+    let driver = crate::tui_replay::replay(&dir, seed).map(|(driver, more)| {
+        sources.extend(more);
+        driver
+    });
+    let (valid, report) = report(proxy, driver, &sources);
     write_json(&out, &report)?;
     Ok(if valid { 0 } else { 1 })
 }
+
+// ---- what a replay returns -----------------------------------------------------------------------------------------
+
+/// A replay's result (Amendment 7 C11.2), the file mode's and the dry one's: what may be published is the VALID
+/// variant's alone.
+#[derive(Debug)]
+pub enum Replayed {
+    Valid(Valid),
+    Invalid(Invalid),
+}
+
+/// A valid replay: the half of replay.json it makes, and its journal (the verified lines, raw).
+#[derive(Debug)]
+pub struct Valid {
+    seed: u64,
+    half: Map<String, Value>,
+    journal: Vec<u8>,
+}
+
+/// An INVALID replay: its diagnostics, each of the closed DIAGNOSTICS schema (schema.rs), nothing of what it replayed.
+#[derive(Debug)]
+pub struct Invalid {
+    pub schema: &'static str,
+    pub seed: u64,
+    pub problems: Vec<Diag>,
+    pub divergences: Vec<Diag>,
+    /// The journal's comparison (None: it was not compared).
+    pub journal: Option<Vec<Diag>>,
+    pub differences: Vec<Diag>,
+}
+
+/// A sealed file a replay read (C12.2): its name in the directory, the sha256 of the bytes read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub name: String,
+    pub sha256: String,
+}
+
+impl Valid {
+    /// The half's object, with the files it was made from when they are known (the dry replay's are not written yet).
+    pub fn report(&self, sources: &[Source]) -> Value {
+        let mut report = self.half.clone();
+        if !sources.is_empty() {
+            let sources = sources
+                .iter()
+                .map(|s| json!({"name": s.name, "sha256": s.sha256}))
+                .collect();
+            report.insert("sources".to_owned(), Value::Array(sources));
+        }
+        Value::Object(report)
+    }
+
+    pub fn journal(&self) -> &[u8] {
+        &self.journal
+    }
+
+    pub fn into_journal(self) -> Vec<u8> {
+        self.journal
+    }
+}
+
+impl Invalid {
+    /// A half that was not replayed: why.
+    pub fn refused(schema: &'static str, seed: u64, problems: Vec<Diag>) -> Invalid {
+        Invalid {
+            schema,
+            seed,
+            problems,
+            divergences: Vec::new(),
+            journal: None,
+            differences: Vec::new(),
+        }
+    }
+
+    /// Every diagnostic, in the report's order.
+    pub fn diagnostics(&self) -> impl Iterator<Item = &Diag> {
+        self.problems
+            .iter()
+            .chain(&self.divergences)
+            .chain(self.journal.iter().flatten())
+            .chain(&self.differences)
+    }
+
+    /// The half's object in an INVALID replay.json (C11.1): built here, from the diagnostics alone.
+    pub fn half(&self) -> Value {
+        let reasons = schema::tags(&schema::reasons(self.diagnostics()));
+        let shown = |diags: &[Diag]| schema::values(&diags[..diags.len().min(SHOWN_IN_ALL)]);
+        let journal = self.journal.as_deref().unwrap_or_default();
+        json!({
+            "schema": self.schema,
+            "verdict": {"valid": false, "reasons": reasons, "problems": shown(&self.problems),
+                        "divergences": shown(&self.divergences),
+                        "journal_equal": self.journal.as_ref().is_some_and(Vec::is_empty),
+                        "journal_problems": shown(journal)},
+            "metamorphic": {"seed": self.seed, "differences": shown(&self.differences)},
+        })
+    }
+}
+
+impl Replayed {
+    /// The half's object in replay.json (the unit tests').
+    #[cfg(test)]
+    pub fn half(&self) -> Value {
+        match self {
+            Replayed::Valid(valid) => valid.report(&[]),
+            Replayed::Invalid(invalid) => invalid.half(),
+        }
+    }
+
+    /// C7.5: the half of a run whose other half is INVALID publishes nothing either.
+    fn refused(self, schema: &'static str) -> Invalid {
+        match self {
+            Replayed::Valid(valid) => {
+                let why = Diag::new(Reason::OtherHalfInvalid);
+                Invalid::refused(schema, valid.seed, vec![why])
+            }
+            Replayed::Invalid(invalid) => invalid,
+        }
+    }
+}
+
+/// replay.json's value, and whether it is valid: both halves valid, with `sources`; else the diagnostics of both.
+fn report(proxy: Replayed, driver: Option<Replayed>, sources: &[Source]) -> (bool, Value) {
+    match (proxy, driver) {
+        (Replayed::Valid(proxy), None) => (true, proxy.report(sources)),
+        (Replayed::Valid(proxy), Some(Replayed::Valid(driver))) => {
+            let mut report = proxy.report(sources);
+            report["driver"] = driver.report(&[]);
+            (true, report)
+        }
+        (proxy, driver) => {
+            let mut report = proxy.refused(SCHEMA).half();
+            if let Some(driver) = driver {
+                report["driver"] = driver.refused(crate::tui_replay::SCHEMA).half();
+            }
+            (false, report)
+        }
+    }
+}
+
+/// How many diagnostics of one list an INVALID report holds.
+const SHOWN_IN_ALL: usize = 20;
 
 /// splitmix64: the seeded interior split offsets.
 #[derive(Debug)]
@@ -150,9 +309,9 @@ fn chunks(recs: &[&Value], kind: &str, side: &str) -> Vec<usize> {
 
 fn cut<'a>(stream: &'a [u8], lens: &[usize]) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
-    let mut at = 0;
+    let mut at = 0usize;
     for &n in lens {
-        let end = (at + n).min(stream.len());
+        let end = at.saturating_add(n).min(stream.len());
         out.push(&stream[at..end]);
         at = end;
     }
@@ -279,11 +438,11 @@ pub fn digest(bytes: &[u8]) -> String {
 /// that writes it (`store.line(None, ..)`, the exit line by `append_line`, sealed in the end record first). A line
 /// outside every relay is one of these or `foreign_line`.
 pub const MAIN_KINDS: [(&str, &str); 5] = [
-    ("begin", "proxy.rs:261"),
-    ("accept", "proxy.rs:295"),
-    ("stop", "proxy.rs:311"),
-    ("swap_back", "proxy.rs:326"),
-    ("exit", "proxy.rs:344"),
+    ("begin", "proxy.rs:274"),
+    ("accept", "proxy.rs:308"),
+    ("stop", "proxy.rs:324"),
+    ("swap_back", "proxy.rs:339"),
+    ("exit", "proxy.rs:358"),
 ];
 
 /// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp,
@@ -303,8 +462,24 @@ pub struct Lifecycle<'a> {
     pub kinds: &'a [(&'a str, &'a str)],
     /// A lifecycle line may name an earlier line (`of`; its bytes are its record's either way).
     pub of: bool,
-    /// What the `c` of a section's records names.
-    pub thread: &'a str,
+    /// The half: what the `c` of a section's records names.
+    pub half: Half,
+}
+
+impl Lifecycle<'_> {
+    /// The word of [`Key::Thread`] for a section's thread `c`.
+    fn thread(&self, c: u64) -> &'static str {
+        thread_word(self.half, c)
+    }
+}
+
+/// The word of [`Key::Thread`] for the thread `c` of `half`.
+pub fn thread_word(half: Half, c: u64) -> &'static str {
+    match (half, c) {
+        (Half::Proxy, _) => "connection",
+        (Half::Driver, crate::tui_env::READER) => "reader",
+        (Half::Driver, _) => "section",
+    }
 }
 
 /// The journal comparison (Amendment 3 C2) over the live journal's raw bytes: the verified lines (raw, each with its
@@ -313,7 +488,7 @@ pub struct Lifecycle<'a> {
 pub struct Compared {
     pub published: Vec<u8>,
     pub journal: Vec<Value>,
-    pub problems: Vec<String>,
+    pub problems: Vec<Diag>,
 }
 
 /// C2.1-C2.4, C5: the live journal split on `\n` only, every line ending with exactly `\n` (`journal_framing`); its
@@ -335,14 +510,13 @@ pub fn compare(
     exit: Option<Option<&str>>,
 ) -> Compared {
     let mut out = Compared::default();
+    let framing = |what: &str| Diag::new(Reason::JournalFraming).word(Key::What, what);
     if !live.is_empty() && live.last() != Some(&b'\n') {
-        out.problems
-            .push("journal_framing: the journal does not end with a newline".to_owned());
+        out.problems.push(framing("no_final_newline"));
     }
     if let Some(at) = live.iter().position(|b| *b == b'\r') {
-        out.problems.push(format!(
-            "journal_framing: a CR at byte {at} (every line ends with exactly a newline)"
-        ));
+        out.problems
+            .push(framing("carriage_return").index(Key::Offset, at));
     }
     let body = live.strip_suffix(b"\n").unwrap_or(live);
     let raw: Vec<&[u8]> = if live.is_empty() {
@@ -351,8 +525,7 @@ pub fn compare(
         body.split(|b| *b == b'\n').collect()
     };
     if let Some(i) = raw.iter().position(|l| l.is_empty()) {
-        out.problems
-            .push(format!("journal_framing: line {i} is empty"));
+        out.problems.push(framing("empty_line").index(Key::Line, i));
     }
     if !out.problems.is_empty() {
         return out;
@@ -365,10 +538,9 @@ pub fn compare(
             .and_then(|v| v.get("seq"))
             .and_then(Value::as_u64);
         if seq != Some(i as u64) {
-            out.problems.push(format!(
-                "journal_seq: line {i} has seq {} (the seq values are exactly 0..n-1 in physical order)",
-                seq.map_or_else(|| "none".to_owned(), |s| s.to_string())
-            ));
+            // The seq values are exactly 0..n-1 in physical order.
+            out.problems
+                .push(Diag::new(Reason::JournalSeq).index(Key::Line, i));
             return out;
         }
         parsed.push(v.unwrap_or(Value::Null));
@@ -378,51 +550,41 @@ pub fn compare(
     for (i, (line, v)) in raw.iter().zip(parsed).enumerate() {
         let seq = i as u64;
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+        let of = |reason: Reason| Diag::new(reason).at(Key::Seq, seq).word(Key::Kind, kind);
+        let why = |reason: Reason, what: &str| of(reason).word(Key::What, what);
         // Ok: the sealed source this line equals byte for byte (C5.3: what is published).
-        let verdict: Result<&str, String> = if seq < recorded {
+        let verdict: Result<&str, Diag> = if seq < recorded {
             match recs.get(&seq) {
-                Some(LineRec { conn: Some(c), .. }) => match replayed.get(&seq) {
-                    Some(text) if text.as_bytes() == *line => Ok(text),
-                    Some(_) => Err(format!(
-                        "line_differs: seq {seq} (kind {kind:?}, {} {c}): the live line is not the replay's",
-                        lifecycle.thread
-                    )),
-                    None => Err(format!(
-                        "unreplayed_line: seq {seq} (kind {kind:?}, {} {c}): the replay wrote no such line",
-                        lifecycle.thread
-                    )),
-                },
+                Some(LineRec { conn: Some(c), .. }) => {
+                    let section =
+                        |d: Diag| d.word(Key::Thread, lifecycle.thread(*c)).at(Key::C, *c);
+                    match replayed.get(&seq) {
+                        Some(text) if text.as_bytes() == *line => Ok(text),
+                        // The live line is not the replay's; the replay wrote no such line.
+                        Some(_) => Err(section(of(Reason::LineDiffers))),
+                        None => Err(section(of(Reason::UnreplayedLine))),
+                    }
+                }
                 Some(LineRec {
                     conn: None,
                     kind: rk,
                     ns,
                     text,
                 }) => {
-                    if !(kind == rk
-                        && main(kind)
-                        && (lifecycle.of || v.get("of").is_none())
-                        && v.get("mono_ns").and_then(Value::as_i64) == *ns)
-                    {
-                        Err(format!(
-                            "foreign_line: seq {seq} (kind {kind:?}): its record is the main thread's {rk:?} line; \
-                             a line outside the relays is a lifecycle kind at its record's stamp"
-                        ))
+                    // A line outside the relays is a lifecycle kind at its record's stamp.
+                    if !(kind == rk && main(kind) && (lifecycle.of || v.get("of").is_none())) {
+                        Err(why(Reason::ForeignLine, "another_kind"))
+                    } else if v.get("mono_ns").and_then(Value::as_i64) != *ns {
+                        Err(why(Reason::ForeignLine, "another_stamp"))
                     } else {
                         match text {
                             Some(t) if t.as_bytes() == *line => Ok(t),
-                            Some(_) => Err(format!(
-                                "unrecorded_line: seq {seq} (kind {kind:?}): the live line is not the bytes its \
-                                 record carries"
-                            )),
-                            None => Err(format!(
-                                "unrecorded_line: seq {seq} (kind {kind:?}): its record carries no line bytes"
-                            )),
+                            Some(_) => Err(why(Reason::UnrecordedLine, "differs")),
+                            None => Err(why(Reason::UnrecordedLine, "no_source_bytes")),
                         }
                     }
                 }
-                None => Err(format!(
-                    "foreign_line: seq {seq} (kind {kind:?}): no line record"
-                )),
+                None => Err(why(Reason::ForeignLine, "no_line_record")),
             }
         } else if let (Some(sealed), true, true, true) =
             (exit, seq == recorded, kind == "exit", i + 1 == raw.len())
@@ -430,51 +592,46 @@ pub fn compare(
             exit_seen = true;
             match sealed {
                 Some(t) if t.as_bytes() == *line => Ok(t),
-                Some(_) => Err(format!(
-                    "unrecorded_line: seq {seq} (kind \"exit\"): the exit line is not the end record's"
-                )),
-                None => Err(format!(
-                    "unrecorded_line: seq {seq} (kind \"exit\"): the end record holds no exit line"
-                )),
+                Some(_) => Err(why(Reason::UnrecordedLine, "differs")),
+                None => Err(why(Reason::UnrecordedLine, "no_source_bytes")),
             }
         } else {
-            Err(format!(
-                "foreign_line: seq {seq} (kind {kind:?}): beyond the {recorded} recorded line(s) only the exit line \
-                 of the end record, last"
-            ))
+            // Beyond the recorded lines only the exit line of the end record, last.
+            Err(why(Reason::ForeignLine, "beyond_the_records"))
         };
         match verdict {
-            Ok(source) => match serde_json::from_str::<Value>(source) {
+            Ok(source) => match schema::closed(source.as_bytes()) {
                 Ok(sealed) => {
                     out.published.extend_from_slice(source.as_bytes());
                     out.published.push(b'\n');
                     out.journal.push(sealed);
                 }
-                Err(e) => out.problems.push(format!(
-                    "unrecorded_line: seq {seq}: its source is not JSON: {e}"
-                )),
+                Err(e) => out.problems.push(why(Reason::UnrecordedLine, e.what())),
             },
             Err(why) => out.problems.push(why),
         }
     }
     if exit.is_some() && !exit_seen {
-        out.problems.push(format!(
-            "unrecorded_line: seq {recorded} (kind \"exit\"): the journal's last line is not the end record's exit \
-             line"
-        ));
+        // The journal's last line is not the end record's exit line.
+        out.problems.push(
+            Diag::new(Reason::UnrecordedLine)
+                .at(Key::Seq, recorded)
+                .word(Key::Kind, "exit")
+                .word(Key::What, "no_exit_line"),
+        );
     }
     let wanted: std::collections::BTreeSet<u64> =
         replayed.keys().chain(recs.keys()).copied().collect();
     for seq in wanted.into_iter().filter(|j| *j >= raw.len() as u64) {
-        out.problems.push(format!(
-            "missing_line: seq {seq} (a recorded or replayed line the live journal lacks)"
-        ));
+        // A recorded or replayed line the live journal lacks.
+        out.problems
+            .push(Diag::new(Reason::MissingLine).at(Key::Seq, seq));
     }
     out
 }
 
 /// Relation (iv) (Amendment 3 C2.5): an ended response's last `body` offset is its `decoded_bytes` (no body line: 0).
-fn relation_iv(journal: &[Value]) -> Vec<String> {
+fn relation_iv(journal: &[Value]) -> Vec<Diag> {
     let mut last: BTreeMap<u64, u64> = BTreeMap::new();
     let mut out = Vec::new();
     for l in journal {
@@ -486,10 +643,13 @@ fn relation_iv(journal: &[Value]) -> Vec<String> {
             Some("body_end") => {
                 let at = last.get(&of).copied().unwrap_or(0);
                 if l["decoded_bytes"].as_u64() != Some(at) {
-                    out.push(format!(
-                        "relation (iv): line {} (body_end): decoded_bytes {}, the response's last body offset {at}",
-                        l["seq"], l["decoded_bytes"]
-                    ));
+                    out.push(
+                        Diag::new(Reason::Relation)
+                            .at(Key::Seq, l["seq"].as_u64().unwrap_or(0))
+                            .word(Key::Kind, "body_end")
+                            .word(Key::Field, "decoded_bytes")
+                            .at(Key::Offset, at),
+                    );
                 }
             }
             _ => {}
@@ -504,14 +664,17 @@ fn relation_iv(journal: &[Value]) -> Vec<String> {
 pub struct Calls {
     pub recs: Vec<Value>,
     pub end: Value,
-    pub problems: Vec<String>,
-    pub divergences: Vec<String>,
+    pub problems: Vec<Diag>,
+    pub divergences: Vec<Diag>,
+    /// A record is not its row's, or outside its bounds, or there is no end record: the producer's code is not run over
+    /// them (C12.1: no number the schema did not bound reaches its arithmetic).
+    pub unusable: bool,
 }
 
 /// What a producer's call records are held to (Amendment 6 C9): its half of the schema; the capture files its end record
 /// accounts for, each (the name there, the bytes), with a stream in `conns` for every thread that read (`eof`: or only
 /// read its end, the proxy's); its production cap; whether the end record is the written one (the file mode: it holds
-/// the exit line, and the files' digests are checked) or the dry replay's (the write-out digested the same buffers).
+/// the exit line) or the dry replay's. The files' digests are checked by both (C13.4).
 #[derive(Debug)]
 pub struct Sealed<'a> {
     pub half: Half,
@@ -528,49 +691,58 @@ pub struct Sealed<'a> {
 pub fn read_calls(calls: &[u8], sealed: &Sealed<'_>) -> Calls {
     let mut out = Calls::default();
     let mut end = None;
+    let mut unusable = Vec::new();
     for (i, line) in calls.split(|b| *b == b'\n').enumerate() {
         if line.is_empty() {
             continue;
         }
         if end.is_some() {
-            out.divergences.push(format!(
-                "calls line {i}: DIVERGENCE: after_end: a record after the end record"
-            ));
+            out.divergences
+                .push(Diag::new(Reason::AfterEnd).index(Key::Line, i));
             continue;
         }
-        match serde_json::from_slice::<Value>(line) {
+        match schema::closed(line) {
             Ok(v) if v["k"] == "end" => end = Some(v),
             Ok(v) => out.recs.push(v),
-            Err(e) => out.problems.push(format!("calls line {i}: not JSON: {e}")),
+            Err(e) => {
+                let reason = match e {
+                    schema::Unread::NotJson => Reason::NotJson,
+                    schema::Unread::RepeatedKey => Reason::SealedRecord,
+                };
+                unusable.push(
+                    Diag::new(reason)
+                        .index(Key::Line, i)
+                        .word(Key::What, e.what()),
+                );
+            }
         }
     }
-    let wrong: Vec<String> = out
-        .recs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| schema::record_problem(sealed.half, r).map(|why| (i, why)))
-        .map(|(i, why)| format!("sealed_record: record {i}: {why}"))
-        .collect();
-    let more = wrong.len().saturating_sub(SHOWN);
-    out.problems.extend(wrong.into_iter().take(SHOWN));
+    unusable.extend(
+        out.recs.iter().enumerate().filter_map(|(i, r)| {
+            Some(schema::record_problem(sealed.half, r)?.index(Key::Record, i))
+        }),
+    );
+    unusable.extend(stamps(&out.recs));
+    if end.is_none() {
+        // The write-out did not finish.
+        unusable.push(Diag::new(Reason::NoEndRecord));
+    }
+    out.unusable = !unusable.is_empty();
+    let more = unusable.len().saturating_sub(SHOWN);
+    out.problems.extend(unusable.into_iter().take(SHOWN));
     if more > 0 {
-        out.problems
-            .push(format!("sealed_record: {more} more record(s)"));
+        out.problems.push(
+            Diag::new(Reason::SealedRecord)
+                .word(Key::What, "more")
+                .index(Key::Count, more),
+        );
     }
-    out.problems.extend(stamps(&out.recs));
-    match end {
-        Some(end) => {
-            out.problems.extend(
-                schema::end_problems(sealed.half, &end, sealed.written)
-                    .into_iter()
-                    .map(|why| format!("sealed_record: the end record: {why}")),
-            );
-            out.problems.extend(end_problems(&end, &out.recs, sealed));
-            out.end = end;
-        }
-        None => out
-            .problems
-            .push("no end record: the write-out did not finish".to_owned()),
+    out.problems.extend(texts(&out.recs));
+    if let Some(end) = end {
+        out.problems
+            .extend(schema::end_problem(sealed.half, &end, sealed.written));
+        out.problems.extend(end_problems(&end, &out.recs, sealed));
+        out.end = end;
     }
     out
 }
@@ -578,9 +750,29 @@ pub fn read_calls(calls: &[u8], sealed: &Sealed<'_>) -> Calls {
 /// How many problems of one class a report names.
 const SHOWN: usize = 8;
 
+/// The lines the main thread's records carry (`t`) that are no JSON object with each key once (C13.2).
+fn texts(recs: &[Value]) -> Vec<Diag> {
+    recs.iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let why =
+                schema::closed(r["t"].as_str().filter(|_| r["k"] == "line")?.as_bytes()).err()?;
+            Some(field_problem("t", why.what()).index(Key::Record, i))
+        })
+        .take(SHOWN)
+        .collect()
+}
+
+/// A field of a sealed record that is not what it must be.
+fn field_problem(field: &str, what: &str) -> Diag {
+    Diag::new(Reason::SealedRecord)
+        .word(Key::Field, field)
+        .word(Key::What, what)
+}
+
 /// The stamps' order (C9.2-V, C3): every record's `ns` is not before the one before it (one lock stamps them all), and a
 /// `pre` lies between its thread's record before and its own.
-fn stamps(recs: &[Value]) -> Vec<String> {
+fn stamps(recs: &[Value]) -> Vec<Diag> {
     let mut last = 0;
     let mut of_thread: BTreeMap<Option<u64>, u64> = BTreeMap::new();
     let mut out = Vec::new();
@@ -590,21 +782,16 @@ fn stamps(recs: &[Value]) -> Vec<String> {
         };
         let thread = of_thread.entry(r["c"].as_u64()).or_insert(0);
         if ns < last {
-            out.push(format!(
-                "sealed_record: record {i}: its ns is before the record's before it"
-            ));
+            out.push(field_problem("ns", "order").index(Key::Record, i));
         }
         if r["pre"]
             .as_u64()
             .is_some_and(|pre| pre < *thread || pre > ns)
         {
-            out.push(format!(
-                "sealed_record: record {i}: its pre is not between its thread's record before and its own ns"
-            ));
+            out.push(field_problem("pre", "order").index(Key::Record, i));
         }
         (last, *thread) = (ns, ns);
     }
-    out.truncate(SHOWN);
     out
 }
 
@@ -639,46 +826,34 @@ fn streams(recs: &[Value], sealed: &Sealed<'_>) -> (Value, Vec<u64>) {
     (Value::Array(conns), at)
 }
 
-/// What the end record says against the records, the begin line and the capture files (C7.2, C9.2).
-fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<String> {
+/// What the end record says against the records, the begin line and the capture files (C7.2, C9.2, C13.4).
+fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<Diag> {
     let mut problems = Vec::new();
     if !end["overflow"].is_null() {
-        problems.push(format!(
-            "capture_overflow: the capture reached its cap at record g={}",
-            end["overflow"]
-        ));
+        // The capture reached its cap at this record.
+        let at = end["overflow"].as_u64().unwrap_or(0);
+        problems.push(Diag::new(Reason::CaptureOverflow).at(Key::Record, at));
     }
-    let count = |name: &str| end["token"][name].as_u64().unwrap_or(0);
-    if count("elsewhere") > 0 {
-        problems.push(format!(
-            "token_elsewhere: {} token occurrence(s) outside X-HoH-Token header values",
-            count("elsewhere")
-        ));
+    for (reason, name) in [
+        (Reason::TokenElsewhere, "elsewhere"),
+        (Reason::TokenInvalid, "invalid"),
+        (Reason::TokenInUnparsedHead, "unparsed_heads"),
+    ] {
+        let n = end["token"][name].as_u64().unwrap_or(0);
+        if n > 0 {
+            problems.push(Diag::new(reason).at(Key::Count, n));
+        }
     }
-    if count("invalid") > 0 {
-        problems.push(format!(
-            "token_invalid: {} X-HoH-Token header value(s) shorter than 16 bytes or not printable ASCII",
-            count("invalid")
-        ));
+    if end["token"]["set_overflow"] == true {
+        problems.push(Diag::new(Reason::TokenSetOverflow));
     }
-    if count("unparsed_heads") > 0 || end["token"]["set_overflow"] == true {
-        problems.push(format!(
-            "token: {} unparsed head(s) with the header name, the known set over its bound: {}",
-            count("unparsed_heads"),
-            end["token"]["set_overflow"]
-        ));
-    }
-    let mut sealed_record = |what: String| problems.push(format!("sealed_record: {what}"));
-    if let Some(i) = (0..recs.len()).find(|i| recs[*i]["g"] != json!(i)) {
-        sealed_record(format!(
-            "record {i} has g {}: the global seq is 0..n-1 in physical order",
-            recs[i]["g"]
-        ));
-    }
+    let mut differs = |field: &str| {
+        problems.push(field_problem(field, "differs").word(Key::Kind, "end"));
+    };
     let lines = recs.iter().filter(|r| r["k"] == "line").count();
     for (name, n) in [("records", recs.len()), ("lines", lines)] {
         if end[name] != json!(n) {
-            sealed_record(format!("the end record's {name} {}, {n} read", end[name]));
+            differs(name);
         }
     }
     // D: the cap and the test option are the begin line's, recorded where the options were parsed (R-1600); the cap is
@@ -686,47 +861,47 @@ fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<String>
     let begin = recs
         .iter()
         .find(|r| r["jk"] == "begin")
-        .and_then(|r| serde_json::from_str::<Value>(r["t"].as_str()?).ok())
+        .and_then(|r| schema::closed(r["t"].as_str()?.as_bytes()).ok())
         .unwrap_or(Value::Null);
     for (name, line) in [("cap", "capture_cap"), ("cap_option", "cap_option")] {
         if end[name] != begin[line] {
-            sealed_record(format!(
-                "the end record's {name} {}, the begin line's {}",
-                end[name], begin[line]
-            ));
+            differs(name);
         }
     }
     let within = end["cap"]
         .as_u64()
         .is_some_and(|cap| cap <= sealed.cap as u64);
     if !within || (end["cap_option"] != true && end["cap"] != json!(sealed.cap)) {
-        sealed_record(format!(
-            "the cap {} without its option, or above the production one",
-            end["cap"]
-        ));
+        // Without its option, or above the production one.
+        problems.push(field_problem("cap", "bounds").word(Key::Kind, "end"));
     }
     let (conns, lens) = streams(recs, sealed);
+    let mut differs = |field: &str| {
+        problems.push(field_problem(field, "differs").word(Key::Kind, "end"));
+    };
     if end["conns"] != conns {
-        sealed_record("the end record's conns are not the streams of the read records".to_owned());
+        differs("conns");
     }
     for ((name, bytes), len) in sealed.files.iter().zip(lens) {
+        // R: its length (the reads' too) and its digest.
         let account = &end[*name];
-        if len != bytes.len() as u64
-            || account["len"] != json!(bytes.len())
-            || (sealed.written && account["sha256"] != json!(digest(bytes)))
-        {
-            sealed_record(format!(
-                "the {name} capture file ({} bytes) is not the end record's (its length, digest or streams)",
-                bytes.len()
-            ));
+        if len != bytes.len() as u64 || account["len"] != json!(bytes.len()) {
+            differs(&format!("{name}.len"));
+        } else if account["sha256"] != json!(digest(bytes)) {
+            differs(&format!("{name}.sha256"));
         }
+    }
+    if let Some(i) = (0..recs.len()).find(|i| recs[*i]["g"] != json!(i)) {
+        // The global seq is 0..n-1 in physical order.
+        problems.push(field_problem("g", "order").index(Key::Record, i));
     }
     // V: the write-out began after the last record and its duration was taken before the exit line's stamp.
     if sealed.written {
-        let exit = end["exit"]
-            .as_str()
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .and_then(|l| l["mono_ns"].as_u64());
+        let exit = end["exit"].as_str().map(|t| schema::closed(t.as_bytes()));
+        if let Some(Err(why)) = &exit {
+            problems.push(field_problem("exit", why.what()).word(Key::Kind, "end"));
+        }
+        let exit = exit.and_then(|l| l.ok()?["mono_ns"].as_u64());
         let last = recs.last().and_then(|r| r["ns"].as_u64());
         let most = exit
             .zip(last)
@@ -736,9 +911,8 @@ fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<String>
             .zip(most)
             .is_some_and(|(took, most)| took <= most)
         {
-            sealed_record(
-                "the end record's write_out_ns is longer than from its last record to its exit line".to_owned(),
-            );
+            // Longer than from its last record to its exit line.
+            problems.push(field_problem("write_out_ns", "bounds").word(Key::Kind, "end"));
         }
     }
     problems
@@ -747,46 +921,45 @@ fn end_problems(end: &Value, recs: &[Value], sealed: &Sealed<'_>) -> Vec<String>
 /// The end record's token account (C9.2, R-1601) against what the re-run recounts over the masked streams (`headers`; the
 /// driver relays no head: all 0): the header values and the unparsed heads equal, every count that must be 0 is 0, the
 /// known set the host's value and at most one new one a usable header value, within its bound, its overflow flag false.
-pub fn token_account(token: &Value, headers: Headers) -> Option<String> {
+/// The first field that is not so.
+pub fn token_account(token: &Value, headers: Headers) -> Option<Diag> {
     let max = u64::try_from(KNOWN_MAX).unwrap_or(u64::MAX);
     let known = token["known"].as_u64().unwrap_or(0);
-    let zero = ["elsewhere", "invalid", "unparsed_heads"]
-        .iter()
-        .all(|n| token[n] == json!(0));
-    let recounted = token["header_values"] == json!(headers.values) && headers.unparsed == 0;
-    let possible = (1..=max).contains(&known) && known <= 1 + headers.usable;
-    // known <= KNOWN_MAX: the producer's overflow flag is false.
-    (!(zero && recounted && possible && token["set_overflow"] == json!(false))).then(|| {
-        format!(
-            "sealed_record: the end record's token account {token}, the masked streams' {headers:?}"
-        )
-    })
+    let most = max.min(headers.usable.saturating_add(1));
+    let rows = [
+        ("token.elsewhere", token["elsewhere"] == json!(0), "bounds"),
+        ("token.invalid", token["invalid"] == json!(0), "bounds"),
+        (
+            "token.unparsed_heads",
+            token["unparsed_heads"] == json!(0) && headers.unparsed == 0,
+            "differs",
+        ),
+        (
+            "token.header_values",
+            token["header_values"] == json!(headers.values),
+            "differs",
+        ),
+        ("token.known", (1..=most).contains(&known), "bounds"),
+        // known <= KNOWN_MAX: the producer's overflow flag is false.
+        (
+            "token.set_overflow",
+            token["set_overflow"] == json!(false),
+            "bounds",
+        ),
+    ];
+    let (field, _, what) = rows.into_iter().find(|(_, holds, _)| !holds)?;
+    Some(field_problem(field, what).word(Key::Kind, "end"))
 }
 
 /// The published lines that are not exactly their kinds' rows of the schema (C7.2, C9.1).
-pub fn line_problems(half: Half, journal: &[Value]) -> Vec<String> {
+pub fn line_problems(half: Half, journal: &[Value]) -> Vec<Diag> {
     journal
         .iter()
         .filter_map(|line| {
-            let why = schema::line_problem(half, line)?;
-            Some(format!(
-                "line_fields: seq {} (kind {}): {why}",
-                line["seq"], line["kind"]
-            ))
+            let seq = line["seq"].as_u64().unwrap_or(0);
+            Some(schema::line_problem(half, line)?.at(Key::Seq, seq))
         })
         .collect()
-}
-
-/// What an INVALID replay's output holds (Amendment 5 C7.5): the verdict with its reasons, the metamorphic seed and
-/// differences, the capture's account without its exit line; no journal line and no fact.
-pub fn withhold(report: &mut Value) {
-    report["journal"] = json!([]);
-    report["withheld"] = json!(true);
-    if let Some(capture) = report["capture"].as_object_mut() {
-        capture.remove("exit");
-    }
-    report["metamorphic"] = json!({"seed": report["metamorphic"]["seed"],
-                                   "differences": report["metamorphic"]["differences"]});
 }
 
 /// The metamorphic seed when none is given: the first 8 bytes of the call records' sha256 (a rebuild gives the same).
@@ -800,7 +973,7 @@ pub fn default_seed(calls: &[u8]) -> u64 {
 pub fn by_thread<'a>(
     recs: &'a [Value],
     recorded: u64,
-    problems: &mut Vec<String>,
+    problems: &mut Vec<Diag>,
 ) -> (BTreeMap<u64, Vec<&'a Value>>, BTreeMap<u64, LineRec>) {
     let mut threads: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
     let mut lines: BTreeMap<u64, LineRec> = BTreeMap::new();
@@ -811,10 +984,8 @@ pub fn by_thread<'a>(
         }
         if r["k"] == "line" {
             let Some(j) = r["j"].as_u64().filter(|j| *j < recorded) else {
-                problems.push(format!(
-                    "record g={}: a line record whose seq is outside the {recorded} recorded line(s)",
-                    r["g"]
-                ));
+                // A line record whose seq is outside the recorded lines.
+                problems.push(Diag::new(Reason::LineRecord).record(r));
                 continue;
             };
             let rec = LineRec {
@@ -824,81 +995,80 @@ pub fn by_thread<'a>(
                 text: r["t"].as_str().map(str::to_owned),
             };
             if lines.insert(j, rec).is_some() {
-                problems.push(format!(
-                    "record g={}: a second line record of seq {j}",
-                    r["g"]
-                ));
+                problems.push(Diag::new(Reason::LineTwice).record(r).at(Key::Seq, j));
             }
         }
     }
     (threads, lines)
 }
 
-/// One half's inputs (C7.5), in `paths`' order: the files' bytes, and why they cannot be replayed: the producer's own
-/// record of a write-out it could not seal (`failed`, `write_out_invalid`), a file that cannot be read
-/// (`<half>_incomplete`).
+/// One half's inputs (C7.5), in `paths`' order: the files' bytes with their names and digests (C12.2), and why they
+/// cannot be replayed: a refusal artifact in the directory (C12.3, whichever producer's: neither half is evidence), a
+/// file that cannot be read (`incomplete`).
 pub fn inputs<const N: usize>(
     dir: &Path,
-    half: &str,
-    failed: &str,
+    incomplete: Reason,
     paths: [&Path; N],
-) -> ([Vec<u8>; N], Vec<String>) {
-    let mut problems = Vec::new();
-    if dir.join(failed).exists() {
-        problems.push(format!("write_out_invalid: {failed}"));
-    }
+) -> ([Vec<u8>; N], Vec<Source>, Vec<Diag>) {
+    let mut problems: Vec<Diag> = REFUSALS
+        .iter()
+        .filter(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+        .map(|name| Diag::new(Reason::RefusalMarker).word(Key::File, name))
+        .collect();
+    let mut sources = Vec::new();
     let bytes = paths.map(|path| {
-        std::fs::read(path).unwrap_or_else(|e| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            problems.push(format!("{half}_incomplete: {name}: {}", e.kind()));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = std::fs::read(path).unwrap_or_else(|e| {
+            problems.push(
+                Diag::new(incomplete)
+                    .word(Key::File, &name)
+                    .word(Key::Error, io_word(e.kind())),
+            );
             Vec::new()
-        })
+        });
+        sources.push(Source {
+            sha256: digest(&bytes),
+            name: name.into_owned(),
+        });
+        bytes
     });
-    (bytes, problems)
+    (bytes, sources, problems)
 }
 
-/// The INVALID report of a half whose inputs cannot be replayed: its `problems`, nothing published.
-pub fn refused(schema: &str, seed: u64, problems: Vec<String>) -> Value {
-    let mut report = json!({
-        "schema": schema,
-        "verdict": {"valid": false, "problems": problems, "divergences": [], "journal_equal": false,
-                    "journal_problems": []},
-        "metamorphic": {"seed": seed, "differences": []},
-        "capture": Value::Null,
-    });
-    withhold(&mut report);
-    report
-}
-
-/// The replay of the write-out in `dir` against the live journal `log`: replay.json's value.
-pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> Value {
+/// The replay of the write-out in `dir` against the live journal `log`, and the files it read.
+pub fn replay(dir: &Path, log: &Path, seed: Option<u64>) -> (Replayed, Vec<Source>) {
     let paths = [CALLS, C2H, H2C].map(|name| dir.join(name));
-    let ([calls, c2h, h2c, live], problems) = inputs(
+    let ([calls, c2h, h2c, live], sources, problems) = inputs(
         dir,
-        "proxy",
-        PROXY_INVALID,
+        Reason::ProxyIncomplete,
         [&paths[0], &paths[1], &paths[2], log],
     );
-    if !problems.is_empty() {
-        return refused(
-            SCHEMA,
-            seed.unwrap_or_else(|| default_seed(&calls)),
-            problems,
-        );
-    }
-    replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true).0
+    let replayed = if problems.is_empty() {
+        replay_buffers(&calls, &c2h, &h2c, &live, seed, None, true)
+    } else {
+        let seed = seed.unwrap_or_else(|| default_seed(&calls));
+        Replayed::Invalid(Invalid::refused(SCHEMA, seed, problems))
+    };
+    (replayed, sources)
 }
 
 /// The proxy's dry replay (Amendment 3 C1.3): this replay's code over the masked buffers in memory, before any file
-/// is written, the decoders' values scanned by `scan`: (replay.json's value, the journal it publishes: the verified
-/// lines, raw). The journal is due no exit line yet (C5.2: it is sealed after this replay).
-pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> (Value, Vec<u8>) {
+/// is written, the decoders' values scanned by `scan`. The journal is due no exit line yet (C5.2: it is sealed after
+/// this replay).
+pub fn dry(calls: &[u8], c2h: &[u8], h2c: &[u8], live: &[u8], scan: &Scan) -> Replayed {
     replay_buffers(calls, c2h, h2c, live, None, Some(scan), false)
+}
+
+/// A thread's re-run that ended with records left: how many, the first.
+pub fn not_consumed(at: Diag, left: &[&Value]) -> Option<Diag> {
+    let first = left.first()?;
+    let at = at.word(Key::What, "not_consumed");
+    Some(at.record(first).index(Key::Count, left.len()))
 }
 
 /// The replay over the write-out's buffers (the calls with their end record, the two capture files, the live
 /// journal), in memory: the file mode's and the dry replay's one code; `exit_due`: the journal ends with the exit line
-/// the end record holds (the file mode). (replay.json's value, the published journal.)
+/// the end record holds (the file mode).
 fn replay_buffers(
     calls: &[u8],
     c2h_file: &[u8],
@@ -907,13 +1077,14 @@ fn replay_buffers(
     seed: Option<u64>,
     scan: Option<&Scan>,
     exit_due: bool,
-) -> (Value, Vec<u8>) {
+) -> Replayed {
     let files = [c2h_file, h2c_file];
     let Calls {
         recs,
         end,
         mut problems,
         mut divergences,
+        unusable,
     } = read_calls(
         calls,
         &Sealed {
@@ -925,6 +1096,11 @@ fn replay_buffers(
         },
     );
     let seed = seed.unwrap_or_else(|| default_seed(calls));
+    if unusable {
+        let mut invalid = Invalid::refused(SCHEMA, seed, problems);
+        invalid.divergences = divergences;
+        return Replayed::Invalid(invalid);
+    }
     let mut index: BTreeMap<u64, [(usize, usize); 2]> = BTreeMap::new();
     for c in end["conns"].as_array().map_or(&[][..], Vec::as_slice) {
         if let Some(conn) = c["c"].as_u64() {
@@ -939,12 +1115,11 @@ fn replay_buffers(
     let mut differences = Vec::new();
     let mut headers = Headers::default();
     for (conn, recs) in &threads {
+        let of = |reason: Reason| Diag::new(reason).at(Key::C, *conn);
         let streams = index.get(conn).copied().unwrap_or_default();
         let (Some(c2h), Some(h2c)) = (slice(files[0], streams[0]), slice(files[1], streams[1]))
         else {
-            problems.push(format!(
-                "connection {conn}: its streams lie outside the capture files"
-            ));
+            problems.push(of(Reason::StreamOutside));
             continue;
         };
         let env = Replay::new(*conn, recs.clone(), c2h, h2c, scan);
@@ -959,18 +1134,14 @@ fn replay_buffers(
         let (lines, divergence, left) = env.finish();
         for (j, text) in lines {
             if replayed.insert(j, text).is_some() {
-                divergences.push(format!("connection {conn}: journal seq {j} written twice"));
+                divergences.push(of(Reason::LineTwice).at(Key::Seq, j));
             }
         }
-        if let Some(d) = divergence {
-            divergences.push(format!("connection {conn}: DIVERGENCE: {d}"));
-        } else if !left.is_empty() {
-            divergences.push(format!(
-                "connection {conn}: DIVERGENCE: {} record(s) not consumed, first {}",
-                left.len(),
-                left[0]
-            ));
-        }
+        divergences.extend(
+            divergence
+                .map(|d| d.at(Key::C, *conn))
+                .or_else(|| not_consumed(of(Reason::Divergence), &left)),
+        );
         // B6: the metamorphic check on the client-read stream and the client-write accepted prefix.
         let wrote = &h2c[..written];
         let reads = cut(c2h, &chunks(recs, "read", "c"));
@@ -980,9 +1151,7 @@ fn replay_buffers(
         let parts = facts(&split(&reads, &mut mix), &split(&writes, &mut mix));
         for (name, other) in [("whole", &whole), ("split", &parts)] {
             if *other != base {
-                differences.push(json!({"c": conn, "chunking": name,
-                    "recorded": digest(base.to_string().as_bytes()),
-                    "other": digest(other.to_string().as_bytes())}));
+                differences.push(of(Reason::Metamorphic).word(Key::Chunking, name));
             }
         }
         checked.push(
@@ -996,7 +1165,7 @@ fn replay_buffers(
         Lifecycle {
             kinds: &MAIN_KINDS,
             of: false,
-            thread: "connection",
+            half: Half::Proxy,
         },
         &lines,
         recorded,
@@ -1009,19 +1178,47 @@ fn replay_buffers(
     }
     problems.extend(line_problems(Half::Proxy, &compared.journal));
     problems.extend(relation_iv(&compared.journal));
-    let equal = compared.problems.is_empty();
-    let valid = problems.is_empty() && divergences.is_empty() && equal && differences.is_empty();
-    let mut report = json!({
-        "schema": SCHEMA,
-        "verdict": {"valid": valid, "problems": problems, "divergences": divergences,
-                    "journal_equal": equal,
-                    "journal_problems": compared.problems.iter().take(20).collect::<Vec<_>>()},
-        "metamorphic": {"seed": seed, "connections": checked, "differences": differences},
-        "capture": end,
-        "journal": compared.journal,
-    });
-    if !valid {
-        withhold(&mut report);
+    judged(
+        Half::Proxy,
+        Invalid {
+            schema: SCHEMA,
+            seed,
+            problems,
+            divergences,
+            journal: Some(compared.problems),
+            differences,
+        },
+        json!({"seed": seed, "connections": checked, "differences": []}),
+        &end,
+        (compared.journal, compared.published),
+    )
+}
+
+/// The one place a replay becomes VALID (C11.2): `found` holds no diagnostic; then its half of replay.json is made of the
+/// metamorphic facts, the end record's class R and D fields (C12.4) and the verified lines. Else `found`, alone.
+pub fn judged(
+    half: Half,
+    found: Invalid,
+    metamorphic: Value,
+    end: &Value,
+    (journal, published): (Vec<Value>, Vec<u8>),
+) -> Replayed {
+    if found.diagnostics().next().is_some() {
+        return Replayed::Invalid(found);
     }
-    (report, compared.published)
+    let parts = [
+        ("schema", json!(found.schema)),
+        (
+            "verdict",
+            json!({"valid": true, "problems": [], "divergences": [], "journal_equal": true, "journal_problems": []}),
+        ),
+        ("metamorphic", metamorphic),
+        ("capture", schema::published_end(half, end)),
+        ("journal", Value::Array(journal)),
+    ];
+    Replayed::Valid(Valid {
+        seed: found.seed,
+        half: parts.map(|(k, v)| (k.to_owned(), v)).into_iter().collect(),
+        journal: published,
+    })
 }
