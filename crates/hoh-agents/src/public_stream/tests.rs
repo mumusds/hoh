@@ -2903,3 +2903,531 @@ fn test_027_01_compat_and_runtime_share_one_normaliser_constructor() {
         }
     }
 }
+
+/// Project one normalized usage part through `activity_view::project` using its serialized
+/// `PublicUsage` JSON (the exact shape written to `events.payload_json`).
+fn ctxuse_project_usage(
+    role: &str,
+    agent: &str,
+    usage_json: Value,
+) -> hoh_core::verification::activity_view::RoleActivity {
+    use hoh_core::verification::activity_view::{BindingInput, FactInput, project};
+    let view = project(
+        &[BindingInput {
+            role: role.to_owned(),
+            role_epoch: 1,
+            agent: Some(agent.to_owned()),
+            session_id: None,
+            resolved_model: None,
+        }],
+        &[],
+        &[FactInput {
+            seq: 1,
+            kind: "public.activity".to_owned(),
+            payload: json!({
+                "role": role,
+                "role_epoch": 1,
+                "activity": "usage",
+                "usage": usage_json,
+            }),
+            created_at: "2026-12-15T00:00:00Z".to_owned(),
+            role: role.to_owned(),
+            role_epoch: 1,
+        }],
+    );
+    view.bindings.into_iter().next().expect("binding row")
+}
+
+fn ctxuse_codex_frame(
+    total_input: u64,
+    total_output: u64,
+    last_input: u64,
+    last_output: u64,
+    last_total: u64,
+    window: u64,
+) -> Value {
+    json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "th-ctxuse",
+            "turnId": "turn-ctxuse",
+            "tokenUsage": {
+                "total": {
+                    "inputTokens": total_input,
+                    "outputTokens": total_output,
+                    "totalTokens": total_input + total_output,
+                    "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 0,
+                    "cacheWriteInputTokens": 0
+                },
+                "last": {
+                    "inputTokens": last_input,
+                    "outputTokens": last_output,
+                    "totalTokens": last_total,
+                    "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 0,
+                    "cacheWriteInputTokens": 0
+                },
+                "modelContextWindow": window
+            }
+        }
+    })
+}
+
+/// T11S2D5-R-105 (a): Codex app-server multi-step frame 13.
+/// Accounting stays on `tokenUsage.total.inputTokens` (397490); `context_used` reads
+/// `tokenUsage.last.totalTokens` (39714); `activity_view` projects 39714/258400 = 15% (not 153%).
+#[test]
+fn ctxuse_codex_app_server_multistep_uses_last_total_tokens_not_cumulative_input() {
+    use hoh_core::verification::activity_view::ContextUse;
+    let mut n = admitted(Mode::CodexAppServer, "0.177.3");
+    let frame = ctxuse_codex_frame(397_490, 5_598, 39_045, 669, 39_714, 258_400);
+    let parts = n.feed(&frame, 1);
+    let u = parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("codex usage part");
+    assert_eq!(u.input_tokens, Some(397_490), "accounting unchanged");
+    assert_eq!(u.context_limit, Some(258_400));
+    let u_json = serde_json::to_value(u).expect("usage json");
+    let row = ctxuse_project_usage("reviewer", "codex", u_json.clone());
+    assert_eq!(
+        (u_json.get("context_used"), row.context),
+        (
+            Some(&json!(39_714)),
+            Some(ContextUse {
+                used: 39_714,
+                limit: 258_400,
+                percent: 15,
+            }),
+        ),
+        "Codex frame 13 must project 39714/258400 = 15%, not cumulative 153%: usage={u_json}"
+    );
+}
+
+/// T11S2D5-R-105 (a2): Codex app-server frame 9 (total.inputTokens=252236 vs last.totalTokens=31506).
+/// Today this produces 97% (which a naive <=100% cap would miss); true occupancy is 12%.
+#[test]
+fn ctxuse_codex_app_server_frame9_uses_last_total_tokens_12_pct_not_97_pct() {
+    use hoh_core::verification::activity_view::ContextUse;
+    let mut n = admitted(Mode::CodexAppServer, "0.177.3");
+    let frame = ctxuse_codex_frame(252_236, 2_070, 31_424, 82, 31_506, 258_400);
+    let parts = n.feed(&frame, 1);
+    let u = parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("codex usage part");
+    assert_eq!(u.input_tokens, Some(252_236), "accounting unchanged");
+    let u_json = serde_json::to_value(u).expect("usage json");
+    let row = ctxuse_project_usage("reviewer", "codex", u_json.clone());
+    assert_eq!(
+        (u_json.get("context_used"), row.context),
+        (
+            Some(&json!(31_506)),
+            Some(ContextUse {
+                used: 31_506,
+                limit: 258_400,
+                percent: 12,
+            }),
+        ),
+        "Codex frame 9 must project 31506/258400 = 12%, not cumulative 97%: usage={u_json}"
+    );
+}
+
+/// T11S2D5-R-105 (a3) / dc-ctxuse A2 swap pair:
+/// (1) Same cumulative with two different current values moves only occupancy (10% -> 20%).
+/// (2) Same current with two different cumulatives moves only accounting; occupancy stays 12%.
+#[test]
+fn ctxuse_codex_app_server_swap_pair_decouples_occupancy_from_cumulative() {
+    use hoh_core::verification::activity_view::ContextUse;
+    let mut n1 = admitted(Mode::CodexAppServer, "0.177.3");
+    let p_a = n1.feed(
+        &ctxuse_codex_frame(300_000, 5_000, 25_000, 840, 25_840, 258_400),
+        1,
+    );
+    let u_a = p_a.iter().find_map(|p| p.usage.as_ref()).expect("usage A");
+    let p_b = n1.feed(
+        &ctxuse_codex_frame(300_000, 5_000, 50_000, 1_680, 51_680, 258_400),
+        2,
+    );
+    let u_b = p_b.iter().find_map(|p| p.usage.as_ref()).expect("usage B");
+    assert_eq!(u_a.input_tokens, u_b.input_tokens);
+    assert_eq!(u_a.output_tokens, u_b.output_tokens);
+    assert_eq!(u_a.total_tokens, u_b.total_tokens);
+    let row_a = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_a).unwrap());
+    let row_b = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_b).unwrap());
+    assert_eq!(
+        (row_a.context, row_b.context),
+        (
+            Some(ContextUse {
+                used: 25_840,
+                limit: 258_400,
+                percent: 10,
+            }),
+            Some(ContextUse {
+                used: 51_680,
+                limit: 258_400,
+                percent: 20,
+            }),
+        ),
+        "same cumulative with different current values must move occupancy only"
+    );
+
+    let mut n2 = admitted(Mode::CodexAppServer, "0.177.3");
+    let p_c = n2.feed(
+        &ctxuse_codex_frame(100_000, 1_000, 31_424, 82, 31_506, 258_400),
+        1,
+    );
+    let u_c = p_c.iter().find_map(|p| p.usage.as_ref()).expect("usage C");
+    let p_d = n2.feed(
+        &ctxuse_codex_frame(397_490, 5_598, 31_424, 82, 31_506, 258_400),
+        2,
+    );
+    let u_d = p_d.iter().find_map(|p| p.usage.as_ref()).expect("usage D");
+    assert_eq!(u_c.input_tokens, Some(100_000));
+    assert_eq!(u_d.input_tokens, Some(397_490));
+    let row_c = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_c).unwrap());
+    let row_d = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_d).unwrap());
+    let want = Some(ContextUse {
+        used: 31_506,
+        limit: 258_400,
+        percent: 12,
+    });
+    assert_eq!(
+        (row_c.context, row_d.context),
+        (want.clone(), want),
+        "same current with different cumulative values must leave occupancy unchanged"
+    );
+}
+
+/// T11S2D5-R-105 (b): Codex exec `turn.completed` carries cumulative usage only ->
+/// `context_used` is `None` (serialized as explicit `null`), `context` is `None` with
+/// `reason: "missing_used"`.
+#[test]
+fn ctxuse_codex_exec_turn_completed_leaves_context_used_none_missing_used() {
+    let mut n = admitted(Mode::CodexExec, "0.166.0");
+    let frame = json!({
+        "type": "turn.completed",
+        "usage": {
+            "input_tokens": 500_000,
+            "cached_input_tokens": 0,
+            "output_tokens": 1_000,
+            "reasoning_output_tokens": 0,
+            "cache_write_input_tokens": 0
+        }
+    });
+    let parts = n.feed(&frame, 1);
+    let u = parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("codex exec usage part");
+    assert_eq!(u.input_tokens, Some(500_000), "accounting unchanged");
+    assert_eq!(u.context_limit, None);
+    let u_json = serde_json::to_value(u).expect("usage json");
+    let row = ctxuse_project_usage("developer", "codex", u_json.clone());
+    assert_eq!(
+        (
+            u_json.as_object().and_then(|o| o.get("context_used")),
+            row.context,
+            row.context_unknown_reason.as_deref(),
+        ),
+        (Some(&Value::Null), None, Some("missing_used")),
+        "Codex exec cumulative usage must report context_used=null and missing_used: usage={u_json}"
+    );
+}
+
+/// T11S2D5-R-105 (c): Claude multi-step with duplicate `message.id`, sub-agent isolation
+/// (`parent_tool_use_id` set with larger usage), and `system/compact_boundary` clearing.
+#[test]
+fn ctxuse_claude_multistep_dedup_subagent_and_compact_boundary() {
+    use hoh_core::verification::activity_view::ContextUse;
+    let mut n = admitted(Mode::Claude, "2.1.346");
+    let frames = [
+        // Main-loop step 1 (emitted twice with the same message.id): 2 + 20905 + 12001 = 32908
+        json!({
+            "type": "assistant",
+            "uuid": "u-s1-a",
+            "session_id": "sess-c1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_step1",
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "text", "text": "step 1a"}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 20_905,
+                    "cache_read_input_tokens": 12_001,
+                    "output_tokens": 17
+                }
+            }
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "u-s1-b",
+            "session_id": "sess-c1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_step1",
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs"}}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 20_905,
+                    "cache_read_input_tokens": 12_001,
+                    "output_tokens": 17
+                }
+            }
+        }),
+        // Sub-agent assistant frame (parent_tool_use_id set) with much larger usage: must not set context_used
+        json!({
+            "type": "assistant",
+            "uuid": "u-sub",
+            "session_id": "sess-c1",
+            "parent_tool_use_id": "toolu_1",
+            "message": {
+                "id": "msg_sub",
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "text", "text": "sub-agent"}],
+                "usage": {
+                    "input_tokens": 500,
+                    "cache_creation_input_tokens": 100_000,
+                    "cache_read_input_tokens": 200_000,
+                    "output_tokens": 50
+                }
+            }
+        }),
+        // Main-loop step 2: 2 + 1337 + 39267 = 40606
+        json!({
+            "type": "assistant",
+            "uuid": "u-s2",
+            "session_id": "sess-c1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_step2",
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 1_337,
+                    "cache_read_input_tokens": 39_267,
+                    "output_tokens": 527
+                }
+            }
+        }),
+        // Result carries cumulative usage (10 / 28603 / 156300) and modelUsage contextWindow=1000000
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "uuid": "u-res",
+            "session_id": "sess-c1",
+            "is_error": false,
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 28_603,
+                "cache_read_input_tokens": 156_300,
+                "output_tokens": 4_254
+            },
+            "total_cost_usd": 0.42,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "canonicalModel": "claude-opus-5-5",
+                    "contextWindow": 1_000_000
+                }
+            }
+        }),
+    ];
+    let mut parts = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        parts.extend(n.feed(frame, i as u64 + 1));
+    }
+    let u = parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("claude usage part");
+    assert_eq!(u.input_tokens, Some(10), "accounting unchanged");
+    assert_eq!(u.output_tokens, Some(4_254));
+    assert_eq!(u.context_limit, Some(1_000_000));
+    let u_json = serde_json::to_value(u).expect("usage json");
+    let row = ctxuse_project_usage("developer", "claude", u_json.clone());
+    assert_eq!(
+        (u_json.get("context_used"), row.context),
+        (
+            Some(&json!(40_606)),
+            Some(ContextUse {
+                used: 40_606,
+                limit: 1_000_000,
+                percent: 4,
+            }),
+        ),
+        "Claude must project latest main-loop 40606/1000000 = 4%, not 10/1000000 = 0%: usage={u_json}"
+    );
+
+    // Compact boundary clears tracked main-loop context_used before result.
+    let mut nc = admitted(Mode::Claude, "2.1.346");
+    let compact_frames = [
+        json!({
+            "type": "assistant",
+            "uuid": "u-pre",
+            "session_id": "sess-c2",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_pre",
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "type": "message",
+                "content": [{"type": "text", "text": "before compact"}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 20_905,
+                    "cache_read_input_tokens": 12_001,
+                    "output_tokens": 17
+                }
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "u-cb",
+            "session_id": "sess-c2"
+        }),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "uuid": "u-res-c",
+            "session_id": "sess-c2",
+            "is_error": false,
+            "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 20_905,
+                "cache_read_input_tokens": 12_001,
+                "output_tokens": 20
+            },
+            "total_cost_usd": 0.05,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "canonicalModel": "claude-opus-5-5",
+                    "contextWindow": 1_000_000
+                }
+            }
+        }),
+    ];
+    let mut c_parts = Vec::new();
+    for (i, frame) in compact_frames.iter().enumerate() {
+        c_parts.extend(nc.feed(frame, i as u64 + 1));
+    }
+    let cu = c_parts
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("claude post-compact usage part");
+    let cu_json = serde_json::to_value(cu).expect("usage json");
+    let c_row = ctxuse_project_usage("developer", "claude", cu_json.clone());
+    assert_eq!(
+        (
+            cu_json.as_object().and_then(|o| o.get("context_used")),
+            c_row.context,
+            c_row.context_unknown_reason.as_deref(),
+        ),
+        (Some(&Value::Null), None, Some("missing_used")),
+        "Claude compact_boundary before result must clear context_used to null: usage={cu_json}"
+    );
+}
+
+/// T11S2D5-R-105 (d): Pi `message_end` assistant uses `usage.totalTokens` (67915, not uncached
+/// `input` 780), and a following `stopReason: "aborted"` all-zero frame emits `context_used: None`
+/// (never 0%).
+#[test]
+fn ctxuse_pi_cached_step_total_tokens_and_aborted_zero_is_none() {
+    let mut n = admitted(Mode::Pi, "1.10.0");
+    let valid_frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "responseId": "resp-qa-1",
+            "content": [{"type": "text", "text": "checked"}],
+            "model": "glm-5.4",
+            "stopReason": "stop",
+            "usage": {
+                "input": 780,
+                "cacheRead": 65_600,
+                "cacheWrite": 0,
+                "output": 1_535,
+                "totalTokens": 67_915,
+                "cost": {"total": 0.05}
+            },
+            "timestamp": 1
+        }
+    });
+    let parts_valid = n.feed(&valid_frame, 1);
+    let u_valid = parts_valid
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("pi valid usage part");
+    assert_eq!(u_valid.input_tokens, Some(780), "accounting unchanged");
+    assert_eq!(u_valid.total_tokens, Some(67_915));
+    assert_eq!(u_valid.context_limit, None);
+    let u_valid_json = serde_json::to_value(u_valid).expect("usage json");
+    assert_eq!(
+        u_valid_json.get("context_used"),
+        Some(&json!(67_915)),
+        "Pi cached step must map context_used to totalTokens=67915: usage={u_valid_json}"
+    );
+
+    let aborted_frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "responseId": "resp-qa-aborted",
+            "content": [],
+            "model": "glm-5.4",
+            "stopReason": "aborted",
+            "usage": {
+                "input": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "output": 0,
+                "totalTokens": 0,
+                "cost": {"total": 0.0}
+            },
+            "timestamp": 2
+        }
+    });
+    let parts_aborted = n.feed(&aborted_frame, 2);
+    let u_aborted = parts_aborted
+        .iter()
+        .find(|p| p.activity.as_deref() == Some("usage"))
+        .and_then(|p| p.usage.as_ref())
+        .expect("pi aborted usage part");
+    let mut u_aborted_json = serde_json::to_value(u_aborted).expect("usage json");
+    assert_eq!(
+        u_aborted_json
+            .as_object()
+            .and_then(|o| o.get("context_used")),
+        Some(&Value::Null),
+        "Pi aborted all-zero frame must map context_used to explicit null, never 0: usage={u_aborted_json}"
+    );
+    // Even if a context_limit were present, an aborted frame must project null/missing_used, never 0%.
+    u_aborted_json["context_limit"] = json!(1_000_000);
+    let aborted_row = ctxuse_project_usage("qa", "pi", u_aborted_json);
+    assert_eq!(
+        aborted_row.context, None,
+        "aborted frame must never project 0%"
+    );
+    assert_eq!(
+        aborted_row.context_unknown_reason.as_deref(),
+        Some("missing_used")
+    );
+}

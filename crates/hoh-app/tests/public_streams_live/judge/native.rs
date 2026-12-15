@@ -1467,3 +1467,249 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
         .extend(out.items.iter().map(|item| item.key.clone()));
     out
 }
+
+#[cfg(test)]
+mod ctxuse_tests {
+    use super::super::{Part, raw_usage_holds};
+    use super::*;
+
+    /// T11S2D5-R-105 (f) / dc-ctxuse A4: the live judge's oracle derives expected `context_used`
+    /// independently from raw frames. A product mapping that uses Codex `total.inputTokens` or
+    /// ignores Claude's cache fields must be judged a mismatch, while the true occupancy holds.
+    #[test]
+    fn ctxuse_live_judge_derives_context_used_and_rejects_accounting_or_cacheless_mapping() {
+        // 1. Codex app-server frame 13: total.inputTokens=397490, last.totalTokens=39714, window=258400.
+        let codex_raw = format!(
+            "{}\n",
+            json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "th-judge",
+                    "turnId": "turn-judge",
+                    "tokenUsage": {
+                        "total": {
+                            "inputTokens": 397_490,
+                            "outputTokens": 5_598,
+                            "totalTokens": 403_088,
+                            "cachedInputTokens": 0,
+                            "reasoningOutputTokens": 0,
+                            "cacheWriteInputTokens": 0
+                        },
+                        "last": {
+                            "inputTokens": 39_045,
+                            "outputTokens": 669,
+                            "totalTokens": 39_714,
+                            "cachedInputTokens": 37_099,
+                            "reasoningOutputTokens": 7,
+                            "cacheWriteInputTokens": 0
+                        },
+                        "modelContextWindow": 258_400
+                    }
+                }
+            })
+        );
+        let codex_part = |usage: Value| {
+            Part::of(
+                1,
+                "public.activity",
+                &json!({
+                    "native_stream": "codex-app-server",
+                    "native_item_id": "usage/0",
+                    "received_offset": 0,
+                    "activity": "usage",
+                    "usage": usage,
+                }),
+                String::new(),
+            )
+        };
+        let codex_true = codex_part(json!({
+            "input_tokens": 397_490,
+            "output_tokens": 5_598,
+            "total_tokens": 403_088,
+            "cost_usd": null,
+            "context_used": 39_714,
+            "context_limit": 258_400,
+        }));
+        let codex_buggy_total = codex_part(json!({
+            "input_tokens": 397_490,
+            "output_tokens": 5_598,
+            "total_tokens": 403_088,
+            "cost_usd": null,
+            "context_used": 397_490,
+            "context_limit": 258_400,
+        }));
+        let codex_buggy_missing = codex_part(json!({
+            "input_tokens": 397_490,
+            "output_tokens": 5_598,
+            "total_tokens": 403_088,
+            "cost_usd": null,
+            "context_limit": 258_400,
+        }));
+        assert_eq!(
+            raw_usage_holds("codex-app-server-v2", codex_raw.as_bytes(), &[codex_true]),
+            Ok(()),
+            "judge must accept Codex context_used=39714 (last.totalTokens)"
+        );
+        assert!(
+            raw_usage_holds(
+                "codex-app-server-v2",
+                codex_raw.as_bytes(),
+                &[codex_buggy_total]
+            )
+            .is_err(),
+            "judge must reject Codex context_used=397490 (total.inputTokens)"
+        );
+        assert!(
+            raw_usage_holds(
+                "codex-app-server-v2",
+                codex_raw.as_bytes(),
+                &[codex_buggy_missing]
+            )
+            .is_err(),
+            "judge must reject Codex usage missing context_used"
+        );
+
+        // 2. Claude: main-loop step 1 (dup id) + sub-agent + main-loop step 2 (40606) + result (in=10).
+        let claude_lines = [
+            json!({
+                "type": "assistant",
+                "uuid": "u-j1",
+                "session_id": "sess-j",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_j1",
+                    "model": "claude-opus-5-5",
+                    "content": [{"type": "text", "text": "s1"}],
+                    "usage": {
+                        "input_tokens": 2,
+                        "cache_creation_input_tokens": 20_905,
+                        "cache_read_input_tokens": 12_001,
+                        "output_tokens": 17
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "u-jsub",
+                "session_id": "sess-j",
+                "parent_tool_use_id": "toolu_sub",
+                "message": {
+                    "id": "msg_jsub",
+                    "model": "claude-opus-5-5",
+                    "content": [{"type": "text", "text": "sub"}],
+                    "usage": {
+                        "input_tokens": 500,
+                        "cache_creation_input_tokens": 100_000,
+                        "cache_read_input_tokens": 200_000,
+                        "output_tokens": 50
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "u-j2",
+                "session_id": "sess-j",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_j2",
+                    "model": "claude-opus-5-5",
+                    "content": [{"type": "text", "text": "s2"}],
+                    "usage": {
+                        "input_tokens": 2,
+                        "cache_creation_input_tokens": 1_337,
+                        "cache_read_input_tokens": 39_267,
+                        "output_tokens": 527
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "uuid": "u-jres",
+                "session_id": "sess-j",
+                "is_error": false,
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_creation_input_tokens": 28_603,
+                    "cache_read_input_tokens": 156_300,
+                    "output_tokens": 4_254
+                },
+                "total_cost_usd": 0.42,
+                "modelUsage": {
+                    "claude-opus-5-5": {
+                        "canonicalModel": "claude-opus-5-5",
+                        "contextWindow": 1_000_000
+                    }
+                }
+            }),
+        ];
+        let claude_raw = claude_lines
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        let claude_part = |usage: Value| {
+            Part::of(
+                1,
+                "public.activity",
+                &json!({
+                    "native_stream": "claude",
+                    "native_item_id": "u-jres",
+                    "received_offset": 3,
+                    "activity": "usage",
+                    "usage": usage,
+                }),
+                String::new(),
+            )
+        };
+        let claude_true = claude_part(json!({
+            "input_tokens": 10,
+            "output_tokens": 4_254,
+            "total_tokens": null,
+            "cost_usd": 0.42,
+            "context_used": 40_606,
+            "context_limit": 1_000_000,
+        }));
+        let claude_buggy_no_cache = claude_part(json!({
+            "input_tokens": 10,
+            "output_tokens": 4_254,
+            "total_tokens": null,
+            "cost_usd": 0.42,
+            "context_used": 10,
+            "context_limit": 1_000_000,
+        }));
+        let claude_buggy_missing = claude_part(json!({
+            "input_tokens": 10,
+            "output_tokens": 4_254,
+            "total_tokens": null,
+            "cost_usd": 0.42,
+            "context_limit": 1_000_000,
+        }));
+        assert_eq!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                claude_raw.as_bytes(),
+                &[claude_true]
+            ),
+            Ok(()),
+            "judge must accept Claude context_used=40606 (latest main-loop input+cache_create+cache_read)"
+        );
+        assert!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                claude_raw.as_bytes(),
+                &[claude_buggy_no_cache]
+            )
+            .is_err(),
+            "judge must reject Claude mapping that ignored cache fields (context_used=10)"
+        );
+        assert!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                claude_raw.as_bytes(),
+                &[claude_buggy_missing]
+            )
+            .is_err(),
+            "judge must reject Claude usage missing context_used"
+        );
+    }
+}
