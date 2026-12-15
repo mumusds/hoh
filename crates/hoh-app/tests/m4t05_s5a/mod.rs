@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// M4-T05 S5b-1's eight-kind PTY case reuses this fixture.
+mod s5b1_kinds;
+
 const ROWS: u16 = 32;
 const COLS: u16 = 120;
 /// A block's read goes through the host's evidence and artifact routes on threads of the client: allow for a loaded

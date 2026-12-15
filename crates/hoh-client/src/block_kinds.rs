@@ -81,6 +81,23 @@ pub fn block_identities(
     vec![block_identity(project_id, seq, kind, payload)]
 }
 
+/// Every block an event of `kind` with `payload` gives, with its kind, in its payload's order (M4-T05 S5b-1).
+pub fn blocks_of(
+    project_id: &str,
+    seq: i64,
+    kind: &str,
+    payload: &Value,
+) -> Vec<(BlockKind, String)> {
+    classify(kind, payload)
+        .map(|block_kind| {
+            block_identities(project_id, seq, block_kind, payload)
+                .into_iter()
+                .map(|id| (block_kind, id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +184,96 @@ mod tests {
             block_identity("p1", 12, BlockKind::Decision, &json!({"block_id": null})),
             "event:p1:12:0"
         );
+    }
+
+    #[test]
+    fn s5b1_classify_maps_candidate_frozen_to_diff_and_check_evidence_to_test() {
+        // CR-060 decisions 1 and 3 (DC-T05-KINDS r4): a frozen candidate is its diff block, entity:diff:<candidate_id>,
+        // whether its patch was stored, could not be stored (diff null and a reason) or is a historical event
+        // without the field.
+        let stored = json!({"candidate_id": "C1", "git_commit": "c1", "diff_base": "b0",
+            "diff_stats": {"files_changed": 1, "insertions": 2, "deletions": 1},
+            "artifacts": [{"artifact_id": "s:p", "sha256": "s", "path": "p", "bytes": 9, "mime": "text/x-diff",
+                "kind": "candidate_diff", "name": "candidate.diff", "text_kind": "text"}]});
+        let unavailable = json!({"candidate_id": "C2", "diff_base": null, "diff_stats": null, "artifacts": [],
+            "diff": null, "diff_reason": "no_base"});
+        let legacy = json!({"candidate_id": "C3", "git_commit": "c3"});
+        for (seq, payload, id) in [
+            (7, &stored, "entity:diff:C1"),
+            (8, &unavailable, "entity:diff:C2"),
+            (9, &legacy, "entity:diff:C3"),
+        ] {
+            assert_eq!(
+                classify("candidate.frozen", payload),
+                Some(BlockKind::Diff),
+                "{payload}"
+            );
+            assert_eq!(
+                blocks_of("p1", seq, "candidate.frozen", payload),
+                [(BlockKind::Diff, id.to_owned())],
+                "candidate.frozen -> Diff: {payload}"
+            );
+        }
+        // A frozen event that names no candidate names no block (the S5a row of an empty payload stays a notice).
+        assert_eq!(classify("candidate.frozen", &json!({})), None);
+        assert!(blocks_of("p1", 10, "candidate.frozen", &json!({"candidate_id": ""})).is_empty());
+        // One check execution's evidence gives two blocks: its evidence (execution.json) and its test output.
+        let check = json!({"evidence_id": "E1", "record_id": "E1", "kind": "check", "check_id": "unit",
+            "candidate_id": "C1"});
+        assert_eq!(
+            classify("evidence.recorded", &check),
+            Some(BlockKind::Evidence)
+        );
+        assert_eq!(
+            blocks_of("p1", 11, "evidence.recorded", &check),
+            [
+                (BlockKind::Evidence, "event:p1:11:0".to_owned()),
+                (BlockKind::Test, "entity:test:E1".to_owned())
+            ],
+            "evidence.recorded kind=check -> Evidence and Test"
+        );
+        // Never guessed from the check id, empty observations or an empty output: an attempt-level verdict naming a
+        // planned check, a historical event without the kind, and a check without an evidence id give the evidence
+        // block only.
+        for (seq, payload) in [
+            (
+                12,
+                json!({"evidence_id": "E2", "kind": "attempt", "check_id": "independent-review",
+                    "candidate_id": "C1", "observations": []}),
+            ),
+            (
+                13,
+                json!({"evidence_id": "E3", "check_id": "unit", "observations": [], "candidate_id": "C1"}),
+            ),
+            (14, json!({"kind": "check", "check_id": "unit"})),
+            (
+                15,
+                json!({"evidence_id": "E5", "kind": "Check", "check_id": "unit"}),
+            ),
+        ] {
+            assert_eq!(
+                blocks_of("p1", seq, "evidence.recorded", &payload),
+                [(BlockKind::Evidence, format!("event:p1:{seq}:0"))],
+                "non-check evidence -> Evidence only: {payload}"
+            );
+        }
+        // The other kinds keep their one identity.
+        assert_eq!(
+            blocks_of("p1", 16, "public.message", &json!({"block_id": "blk-1"})),
+            [(BlockKind::Message, "blk-1".to_owned())]
+        );
+        assert_eq!(
+            blocks_of(
+                "p1",
+                17,
+                "plan.imported",
+                &json!({"tasks": [{"task_id": "T1"}, {"task_id": "T2"}]})
+            ),
+            [
+                (BlockKind::Task, "entity:task:T1".to_owned()),
+                (BlockKind::Task, "entity:task:T2".to_owned())
+            ]
+        );
+        assert!(blocks_of("p1", 18, "public.gap", &json!({})).is_empty());
     }
 }
