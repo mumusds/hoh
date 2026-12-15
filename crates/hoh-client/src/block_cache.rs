@@ -421,14 +421,19 @@ struct Entry {
     load: Load,
     /// Bytes the caller keeps for this version besides the body ([`BlockList::set_retained`]).
     retained: usize,
+    /// The window being read or held instead of the whole body (a body above [`MAX_CACHED_BODY_BYTES`], M4-T05
+    /// S5b-2): its first byte and its length.
+    window: Option<(usize, usize)>,
 }
 
 impl Entry {
-    /// The bytes this block counts against [`MAX_CACHED_BODY_BYTES`]: its loaded or loading body plus its retained
-    /// bytes (M4-T05 S5a DC-T05S5A-MEM MEM-1: one ledger, every holder counted).
+    /// The bytes this block counts against [`MAX_CACHED_BODY_BYTES`]: its loaded or loading body (its window's bytes
+    /// for a body above the bound) plus its retained bytes (M4-T05 S5a DC-T05S5A-MEM MEM-1: one ledger, every holder
+    /// counted).
     fn held(&self) -> usize {
+        let body = self.window.map_or(self.body_len, |(_, len)| len);
         match self.load {
-            Load::Loaded | Load::Loading(_) => self.body_len.saturating_add(self.retained),
+            Load::Loaded | Load::Loading(_) => body.saturating_add(self.retained),
             Load::Idle | Load::Failed(_) => self.retained,
         }
     }
@@ -448,6 +453,18 @@ pub struct BlockList<R> {
     dropped: Vec<String>,
     /// Blocks whose retained bytes or loaded body were dropped since the last [`BlockList::take_released`].
     released: Vec<String>,
+    /// The search pages in flight ([`BlockList::request_scan`]) and those answered, not yet taken.
+    scans: BTreeSet<RequestId>,
+    scanned: Vec<Scanned>,
+}
+
+/// One answered search page of a body ([`BlockList::request_scan`]): its block, version and first byte.
+#[derive(Debug)]
+pub struct Scanned {
+    pub block_id: String,
+    pub seq: u64,
+    pub offset: usize,
+    pub bytes: Result<Vec<u8>, ReaderError>,
 }
 
 enum PageStep {
@@ -467,6 +484,8 @@ impl<R: PageReader> BlockList<R> {
             next_request: 1,
             dropped: Vec::new(),
             released: Vec::new(),
+            scans: BTreeSet::new(),
+            scanned: Vec::new(),
         }
     }
 
@@ -508,7 +527,7 @@ impl<R: PageReader> BlockList<R> {
         self.entries
             .values()
             .filter(|e| matches!(e.load, Load::Loading(_)))
-            .map(|e| e.body_len)
+            .map(|e| e.window.map_or(e.body_len, |(_, len)| len))
             .sum()
     }
 
@@ -584,6 +603,7 @@ impl<R: PageReader> BlockList<R> {
         let loaded = matches!(entry.load, Load::Loaded);
         if loaded || matches!(entry.load, Load::Loading(_)) {
             entry.load = Load::Idle;
+            entry.window = None;
         }
         entry.retained = 0;
         if loaded {
@@ -721,6 +741,7 @@ impl<R: PageReader> BlockList<R> {
             body_len,
             load: Load::Idle,
             retained: 0,
+            window: None,
         };
         if existed {
             self.entries.insert(block_id, fresh);
@@ -813,6 +834,98 @@ impl<R: PageReader> BlockList<R> {
         BodyRequest::Started { request, evicted }
     }
 
+    /// Starts reading one window of a body above [`MAX_CACHED_BODY_BYTES`] (M4-T05 S5b-2, lead ruling Q1): bytes
+    /// `start..start + len` (at most one page, cut at the body's end) as one page request in the same two slots, room
+    /// made for it in the same ledger. The window held before is dropped first (its bytes leave the ledger; the
+    /// anchor stays). Once answered the window starts at the first character boundary from `start` and ends at the
+    /// last one within it ([`BlockList::window`]); the state's body is the window's text.
+    pub fn request_window(&mut self, block_id: &str, start: usize, len: usize) -> BodyRequest {
+        let Some(entry) = self.entries.get(block_id) else {
+            return BodyRequest::Refused(Refusal::UnknownBlock);
+        };
+        let (seq, body_len) = (entry.seq, entry.body_len);
+        if let Load::Loading(a) = &entry.load {
+            return BodyRequest::Loading { request: a.request };
+        }
+        let start = start.min(body_len);
+        let len = len.min(MAX_PAGE_BYTES).min(body_len - start);
+        if len == 0 {
+            return BodyRequest::Refused(Refusal::UnknownBlock);
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
+            return BodyRequest::Refused(Refusal::InFlightLimit);
+        }
+        if matches!(entry.load, Load::Loaded) {
+            self.state
+                .apply(BlockAction::EvictBody(block_id.to_owned()));
+        }
+        if let Some(entry) = self.entries.get_mut(block_id) {
+            entry.load = Load::Idle;
+            entry.window = None;
+        }
+        let evicted = match self.make_room(block_id, len, true) {
+            Ok(evicted) => evicted,
+            Err(refusal) => return BodyRequest::Refused(refusal),
+        };
+        let request = self.issue(block_id, seq, start, len);
+        if let Some(entry) = self.entries.get_mut(block_id) {
+            entry.window = Some((start, len));
+            entry.load = Load::Loading(Assembly {
+                request,
+                received: 0,
+                text: String::new(),
+                decoder: Utf8PageDecoder::new(),
+            });
+        }
+        BodyRequest::Started { request, evicted }
+    }
+
+    /// The window of `block_id` held now: its first byte and its length (M4-T05 S5b-2).
+    pub fn window(&self, block_id: &str) -> Option<(usize, usize)> {
+        self.entries
+            .get(block_id)
+            .filter(|e| matches!(e.load, Load::Loaded))
+            .and_then(|e| e.window)
+    }
+
+    /// Drops `block_id`'s window (its bytes leave the ledger; its anchor stays): the anchor's own window goes last,
+    /// when the transcript takes the budget (M4-T05 S5b-2, DC-T10-TRANSCRIPT R8).
+    pub fn release_window(&mut self, block_id: &str) -> bool {
+        let windowed = self
+            .entries
+            .get(block_id)
+            .is_some_and(|e| e.window.is_some() && matches!(e.load, Load::Loaded));
+        if windowed {
+            self.release(block_id);
+        }
+        windowed
+    }
+
+    /// Asks for one search page of `block_id` at version `seq` (M4-T05 S5b-2): bytes `offset..offset + len` (at most
+    /// one page) in the same two slots. Nothing is kept of it but its answer, taken by [`BlockList::take_scanned`].
+    pub fn request_scan(
+        &mut self,
+        block_id: &str,
+        seq: u64,
+        offset: usize,
+        len: usize,
+    ) -> Result<RequestId, Refusal> {
+        if !self.entries.get(block_id).is_some_and(|e| e.seq == seq) {
+            return Err(Refusal::UnknownBlock);
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
+            return Err(Refusal::InFlightLimit);
+        }
+        let id = self.issue(block_id, seq, offset, len.min(MAX_PAGE_BYTES));
+        self.scans.insert(id);
+        Ok(id)
+    }
+
+    /// The search pages answered since the last call, taken once.
+    pub fn take_scanned(&mut self) -> Vec<Scanned> {
+        std::mem::take(&mut self.scanned)
+    }
+
     /// Collects every answered page request without blocking; see the module docs.
     pub fn poll(&mut self) -> Vec<LoadEvent> {
         let mut events = Vec::new();
@@ -824,8 +937,26 @@ impl<R: PageReader> BlockList<R> {
                 continue;
             };
             let request = self.in_flight.remove(i);
+            if self.scans.remove(&id) {
+                self.scanned.push(Scanned {
+                    block_id: request.block_id,
+                    seq: request.seq,
+                    offset: request.offset,
+                    bytes: answer,
+                });
+                continue;
+            }
             let next_id = self.next_request;
             let step = match self.entries.get_mut(&request.block_id) {
+                Some(Entry {
+                    seq,
+                    body_len,
+                    load: Load::Loading(assembly),
+                    window: Some(window),
+                    ..
+                }) if *seq == request.seq && assembly.request == id => {
+                    accept_window(window, *body_len, &request, answer)
+                }
                 Some(Entry {
                     seq,
                     body_len,
@@ -1074,6 +1205,65 @@ fn accept_page(
         offset: assembly.received,
         len: (body_len - assembly.received).min(MAX_PAGE_BYTES),
     }))
+}
+
+/// The one page of a window (M4-T05 S5b-2): exactly the bytes asked, cut to whole characters. Up to
+/// [`MAX_UTF8_CARRY_BYTES`] continuation bytes at its start (a character begun before it) and an incomplete character
+/// at its end (one the next window begins with) are left out, never at the body's own start or end; anything else
+/// that is not UTF-8 fails the window. `window` becomes the bytes kept.
+fn accept_window(
+    window: &mut (usize, usize),
+    body_len: usize,
+    request: &PageRequest,
+    answer: Result<Vec<u8>, ReaderError>,
+) -> Result<PageStep, LoadError> {
+    let page = answer.map_err(LoadError::Reader)?;
+    let got = page.len();
+    if got > request.len {
+        return Err(LoadError::PageLongerThanRequested {
+            got,
+            requested: request.len,
+        });
+    }
+    if got < request.len {
+        return Err(LoadError::ShortPage {
+            got,
+            requested: request.len,
+        });
+    }
+    let continuation = |b: &u8| b & 0xC0 == 0x80;
+    let head = if request.offset == 0 {
+        0
+    } else {
+        page.iter()
+            .take(MAX_UTF8_CARRY_BYTES)
+            .take_while(|b| continuation(b))
+            .count()
+    };
+    let mut tail = page.len();
+    if request.offset + got < body_len {
+        // The last character's first byte within the last four bytes: cut before it when it is incomplete.
+        if let Some(lead) = (head..page.len())
+            .rev()
+            .take(MAX_UTF8_CARRY_BYTES + 1)
+            .find(|i| !continuation(&page[*i]))
+        {
+            let need = match page[lead] {
+                b if b < 0x80 => 1,
+                b if b >= 0xF0 => 4,
+                b if b >= 0xE0 => 3,
+                _ => 2,
+            };
+            if lead + need > page.len() {
+                tail = lead;
+            }
+        }
+    }
+    let text = std::str::from_utf8(&page[head..tail]).map_err(|e| LoadError::InvalidUtf8 {
+        offset: request.offset + head + e.valid_up_to(),
+    })?;
+    *window = (request.offset + head, text.len());
+    Ok(PageStep::Complete(text.to_owned()))
 }
 
 fn utf8_load_error(error: Utf8PageError) -> LoadError {
