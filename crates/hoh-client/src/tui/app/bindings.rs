@@ -344,6 +344,10 @@ impl App {
             KeyCode::PageUp | KeyCode::PageDown
                 if self.block_actions_live() && self.blocks.page(key.code == KeyCode::PageDown) => {
             }
+            // Home/End: the selected open block's first or last page (M4-T05 S5b-2: any offset of a body above the
+            // 4 MiB bound is reachable, after any eviction).
+            KeyCode::Home | KeyCode::End
+                if self.block_actions_live() && self.blocks.jump(key.code == KeyCode::End) => {}
             KeyCode::Up | KeyCode::PageUp => self.scroll_body(true),
             KeyCode::Down | KeyCode::PageDown => self.scroll_body(false),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
