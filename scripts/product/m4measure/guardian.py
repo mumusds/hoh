@@ -627,6 +627,8 @@ class Guardian:
         result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
                       proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe(),
                       declared_rebind=self.cleanup_rebind)
+        if failed is not None:  # FL48-R-105: a retry names the first pass in the test output. Output only.
+            print(f'passes_failed={result["passes_failed"]} first_pass_problems={failed.get("problems")}', flush=True)
         self.proof = result
         self.record(lambda: write_json(self.state / 'cleanup.json', result))  # the proof itself is the reply's
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])
