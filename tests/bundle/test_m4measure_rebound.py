@@ -16,7 +16,7 @@ or none.
 - C24 (R-2055, R-2056): nothing of an earlier replay is bound; what the docs say of `capture`.
 Each row here is a probe of the phase C review (probe-result.json) or its sibling. The run is the captured one
 (test_m4measure_captured)."""
-import ast, atexit, copy, dataclasses, hashlib, itertools, json, os, pickle, re, shutil, sys, tempfile, unittest
+import ast, atexit, collections, copy, dataclasses, hashlib, itertools, json, os, pickle, re, shutil, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -198,6 +198,17 @@ def unbuilt(values, cls=tui_path.Model):
     return m
 
 
+def turns(then):
+    """An attribute hook that gives what the object holds on the first reading of a name, and `then`'s value on the next, in
+    turn: the seal reads the one, a converter the other."""
+    read = collections.Counter()
+
+    def get(self, name):
+        read[name] += name in then
+        return object.__getattribute__(self, name) if read[name] % 2 or name not in then else then[name]
+    return get
+
+
 def saying(cls, text, **more):
     """A subclass of `cls` whose repr is `text`."""
     return type('Evil', (cls,), {'__repr__': lambda self: text, **more})
@@ -228,10 +239,9 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
         # The probe's two: c15_other_constructors' evil and evil2.
         yield 'a subclass past __post_init__ with a sealed model\'s repr', evil(repr(good))(None, **forged)
         yield 'a subclass that prints as a failed read\'s model', evil(repr(missing))(None, **dict(forged, invalid=()))
-        # It holds the sealed values, and gives every reader others.
+        # It holds the sealed values and shows them to the seal, and gives the next reader others.
         yield 'a subclass that gives other values than it holds', unbuilt(values, evil(
-            repr(good), __getattribute__=lambda self, name: forged[name] if name in forged else object.__getattribute__(
-                self, name)))
+            repr(good), __getattribute__=turns({name: forged[name] for name in ('attach', 'samples')})))
         yield 'another record\'s subclass in the attach', unbuilt(dict(values, attach=nested(
             tui_path.Attach, good.attach, start=1)))
         yield 'another record\'s subclass in a sample', unbuilt(first(nested(tui_path.Sample, mine[0], expected='FORGED')))
@@ -242,12 +252,23 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
         yield 'a tuple that prints as another', unbuilt(dict(values, samples=saying(tuple, repr(good.samples))(
             forged['samples'])))
         yield 'a record of a type that says it is Attach', unbuilt(dict(values, attach=unbuilt(
-            dict(vars(good.attach), start=1), type('Same', (type,), {
-                '__eq__': lambda cls, other: True, '__hash__': lambda cls: 1})('Attach', (), {
-                    '__repr__': lambda self: repr(good.attach)}))))
+            vars(good.attach), type('Same', (type,), {
+                '__eq__': lambda cls, other: other is tui_path.Attach, '__hash__': lambda cls: 1})('Attach', (), {
+                    '__repr__': lambda self: repr(good.attach), '__getattribute__': turns({'start': 1})}))))
         detach = copy.copy(plain.detach)
         object.__setattr__(detach, 'whole', lambda: True)
         yield 'an attribute that is no field, before a method', unbuilt(dict(held(plain), detach=detach))
+        class Short(dict):
+            """The same attributes, the one that is no field left out of what it lists."""
+
+            def __iter__(self):
+                return (k for k in super().__iter__() if k != 'whole')
+
+            def keys(self):
+                return [*self]
+        quiet = copy.copy(plain.detach)
+        object.__setattr__(quiet, '__dict__', Short(vars(detach)))
+        yield 'the same, not listed', unbuilt(dict(held(plain), detach=quiet))
 
     def test_s2b_r6cf2_r2000_a_forged_model_is_not_sealed(self):
         good = placed(*valid_run())
@@ -265,7 +286,7 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
                     out = getattr(tui_path, name)(m)
                     self.assertIn("not the derivation's", ' '.join(out.get('invalid') or out.get('error') or []), name)
                 self.assertEqual(tui_path.detach_verdict((m,))['reason'], 'OBSERVATION_INVALID')
-        self.assertEqual(seen, 10)
+        self.assertEqual(seen, 11)
         # What it does not refuse: the same values in a Model, however they came there.
         for same in (good, copy.copy(good), copy.deepcopy(good), pickle.loads(pickle.dumps(good)), unbuilt(held(good))):
             self.assertTrue(tui_path.sealed(same))

@@ -3,8 +3,9 @@
 
 /// The prelude of an embedded python script (argv 1: the repository): the measurement's modules, and `bound(d, exe)`: the
 /// run in `d` replayed by the build `exe`, bound in an evidence directory of its own (tui_bind.bind_run) and read back
-/// from there (tui_path.read_run): (the model, what the binding said). Without `exe` the measured build is a stand-in that
-/// leaves the directory as it is: the report there is bound, or refused, as it stands.
+/// from there (tui_path.read_run): (the model, what the binding said). Without `exe` the measured build is a stand-in whose
+/// replay writes the report that stands there (none: nothing), so that one is bound, or refused, as it stands: the binding
+/// itself takes no report from before its replay (Amendment 9 C24, R-2055).
 pub const BOUND: &str = r##"
 import json, os, sys, tempfile
 from pathlib import Path
@@ -23,8 +24,10 @@ def evidence(root, exe):
 def bound(d, exe=None):
     with tempfile.TemporaryDirectory(prefix='m4t10s2b-ev-') as root:
         if exe is None:
-            exe = Path(root) / 'as-it-is'
-            exe.write_text('#!/bin/sh\nexit 0\n')
+            exe, there, kept = Path(root) / 'as-it-is', Path(d) / 'replay.json', Path(root) / 'kept.json'
+            if there.exists():
+                kept.write_bytes(there.read_bytes())
+            exe.write_text(f'#!/bin/sh\n[ ! -e "{kept}" ] || cp "{kept}" "$3/replay.json"\n')
             exe.chmod(0o755)
         ev, said = evidence(root, exe), []
         tui_bind.bind_run(ev, Path(d), 'tui-service-1', Deadline.after(300), said.append)

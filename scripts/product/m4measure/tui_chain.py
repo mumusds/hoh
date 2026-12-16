@@ -1,10 +1,11 @@
 """The files of a TUI run's binding, held the same way when a run is bound and when it is read (M4-T10 S2-B r6 phase C fix 1;
-DC-T10S2B-OBS r6 C5, C12, Amendment 8 C16, C17).
+DC-T10S2B-OBS r6 C5, C12, Amendment 8 C16, C17, Amendment 9 C21).
 
 The chain is the binary m4/builds.json names, builds.json, the run's record.json, replay.json and each sealed file. Every one
 is a regular file with one name: a symlink, a second hard link or any other entry is refused before a byte of it is read.
-The binary alone may have cargo's own second name (release.py:107 records an example's path, which cargo hard-links to
-`<name>-<16 hex digits>` beside it); any other is refused.
+The binary alone may have two (Amendment 9 C21; release.py:107 records an example's path, which cargo hard-links to another
+name beside it): its own is `m4_measure`, and exactly one other entry of its directory is the same file, named `m4_measure-`
+and 16 lowercase hex digits. A third name, another base name, a partner elsewhere or of any other form is refused.
 
 - `linked`: what stands in a place of the chain and may not, asked of every place before any of them is read.
 - `read`: a file's bytes; `digest`: the binary's sha256; both through a descriptor of the file that was checked.
@@ -30,6 +31,8 @@ SEALED = {'proxy': ('proxy-calls.jsonl', 'proxy-c2h.bin', 'proxy-h2c.bin', 'prox
 # whatever else it holds (C12.3).
 REFUSALS = ('token-verdict.json', 'driver-invalid.json', 'proxy-invalid.json')
 BLOCK = 1 << 20
+BINARY = 'm4_measure'         # the measured example, as cargo names it; its partner is cargo's own name of the same file
+PARTNER = re.compile(BINARY + '-[0-9a-f]{16}')
 MFD_EXEC = 0x10              # linux/memfd.h (6.3): the file may be executed, whatever vm.memfd_noexec defaults to
 
 
@@ -38,8 +41,8 @@ class Refused(Exception):
 
 
 def whole(path: Path, binary: bool = False) -> os.stat_result:
-    """`path` is a regular file with one name (`binary`: or with cargo's own second one too), or Refused: lstat alone, no
-    byte read."""
+    """`path` is a regular file with one name (`binary`: or with cargo's one partner too, `_partnered`), or Refused: lstat
+    alone, no byte read."""
     path = Path(path)
     try:
         st = os.lstat(path)
@@ -49,7 +52,7 @@ def whole(path: Path, binary: bool = False) -> os.stat_result:
         raise Refused(f'{path.name}: a symbolic link')
     if not stat.S_ISREG(st.st_mode):
         raise Refused(f'{path.name}: not a regular file')
-    if st.st_nlink != 1 and not (binary and st.st_nlink == _cargos(path, st)):
+    if st.st_nlink != 1 and not (binary and st.st_nlink == 2 and _partnered(path, st)):
         raise Refused(f'{path.name}: {st.st_nlink} hard links')
     return st
 
@@ -65,12 +68,15 @@ def linked(paths) -> str | None:
     return None
 
 
-def _cargos(path: Path, st: os.stat_result) -> int:
-    """How many of the file's names are `path` itself and cargo's second one beside it."""
-    second = re.compile(re.escape(path.name) + r'-[0-9a-f]{16}')
-    with os.scandir(path.parent) as entries:
-        beside = [e for e in entries if second.fullmatch(e.name) and e.inode() == st.st_ino]
-    return 1 + sum(e.stat(follow_symlinks=False).st_dev == st.st_dev for e in beside)
+def _partnered(path: Path, st: os.stat_result) -> bool:
+    """C21: the file is m4_measure, and of the other entries beside it exactly one is the same file, by cargo's name for it."""
+    try:
+        with os.scandir(path.parent) as entries:
+            others = [e.name for e in entries if e.name != path.name and e.inode() == st.st_ino
+                      and e.stat(follow_symlinks=False).st_dev == st.st_dev]
+    except OSError:
+        return False
+    return path.name == BINARY and len(others) == 1 and PARTNER.fullmatch(others[0]) is not None
 
 
 def _blocks(path: Path, binary: bool = False):

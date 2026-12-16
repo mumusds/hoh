@@ -58,7 +58,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import InitVar, dataclass, replace
+from dataclasses import InitVar, dataclass, fields, replace
 from pathlib import Path
 
 import driver_checks
@@ -628,9 +628,9 @@ _DERIVED = set()              # the digest of every model read_run built
 class Model:
     """One TUI run derived from its two logs (P2, P3), built only by `read_run`: `invalid` says why it is
     OBSERVATION_INVALID (then it holds no fact), else every value the converters use, each traced to its producer's
-    lines by tui_rules.TRACE. Sealed (r5 M5, C15): the constructor refuses without this module's token, and a converter
-    takes only a model whose content is one `read_run` built (`sealed`): a replaced, rebuilt or mutated one is
-    OBSERVATION_INVALID."""
+    lines by tui_rules.TRACE. Sealed (r5 M5, C15, C20): the constructor refuses without this module's token, the class
+    refuses a subclass, and a converter takes only a Model itself whose values are one's that `read_run` built (`sealed`):
+    a replaced, rebuilt, mutated or impersonated one is OBSERVATION_INVALID."""
     seal: InitVar[object]
     invalid: tuple = ()
     source: Source | None = None       # the bound report (A1.7)
@@ -649,10 +649,41 @@ class Model:
         if seal is not _SEAL:
             raise TypeError('a Model is built only from a bound run (tui_path.read_run)')
 
+    def __init_subclass__(cls, **kw):
+        raise TypeError('a Model has no subclass (C20)')
+
+
+_RECORDS = (Model, Source, Attach, Request, Event, Sample, Detach)      # what a model is made of, with the types below
+
+
+def _canonical(value) -> bytes:
+    """`value` with its type and its length, so that two values have the same bytes only when they are the same one. It is
+    read as what it is, never as it says (C20): its type is exactly one of these, whose methods no one overrides, and a
+    record's fields are its class's declared ones. A record of exactly one of `_RECORDS` has no attribute hook of its own,
+    so getattr is object.__getattribute__ itself (a name DC-R23c item 5 refuses in these sources). Another type, a subclass
+    of one of these, or a record with more or fewer attributes than its fields, is a TypeError."""
+    record = next((r for r in _RECORDS if type(value) is r), None)
+    if value is None:
+        body = b''
+    elif type(value) is bool or type(value) is int:
+        body = b'%x' % value
+    elif type(value) is str:
+        body = value.encode('utf-8', 'surrogatepass')
+    elif type(value) is tuple:
+        body = b''.join(map(_canonical, value))
+    elif record is not None:
+        names, held = [f.name for f in fields(record)], vars(value)
+        if type(held) is not dict or set(held) != set(names):
+            raise TypeError('a record with other attributes than its fields')
+        body = b''.join([_canonical(getattr(value, name)) for name in names])
+    else:
+        raise TypeError('no value of a model')
+    return b'%s %d ' % (type(value).__name__.encode(), len(body)) + body
+
 
 def _digest(m: Model) -> str:
-    """The sha256 of the model's canonical serialization: every value of every nested record, with its type."""
-    return hashlib.sha256(repr(m).encode('utf-8', 'backslashreplace')).hexdigest()
+    """The sha256 of the model's values: each one of every nested record, with its type; a TypeError if one is none."""
+    return hashlib.sha256(_canonical(m)).hexdigest()
 
 
 def _invalid(*why) -> dict:
@@ -661,8 +692,11 @@ def _invalid(*why) -> dict:
 
 
 def sealed(m) -> bool:
-    """`m` is a model `read_run` built, as it built it."""
-    return isinstance(m, Model) and _digest(m) in _DERIVED
+    """`m` is a model `read_run` built, as it built it: a Model exactly, with the values of one."""
+    try:
+        return type(m) is Model and _digest(m) in _DERIVED
+    except TypeError:
+        return False
 
 
 def _fields(line: Line) -> dict:
@@ -1488,7 +1522,7 @@ def detach_verdict(runs: tuple) -> dict:
     boot): checked before any other field is read. The round's clocks are each run's (driver, proxy and lock
     poller: the lock window is in the driver's log), so a run on another boot fails CLOCK_IDENTITY; the readers are
     the first run's timer and renderer, no load agent."""
-    if not isinstance(runs, tuple) or not runs or any(not isinstance(m, Model) for m in runs):
+    if type(runs) is not tuple or not runs or any(type(m) is not Model for m in runs):
         return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: a tuple of the runs\' models'])
     problems = [f'detach.runs: run {k}: ' + '; '.join(why)[:200] for k, why in enumerate(map(_why, runs)) if why]
     if not problems:

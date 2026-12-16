@@ -11,6 +11,9 @@ BOUNDS: the time each producer allows a step of its lifecycle (Amendment 8 C18),
 after the line the row counts from, so a step that ended just before the producer's deadline may be a run to the producer and
 none here, never the other way round. The bounds inside the sections are re-executed with them.
 
+STOP_ORDER: the two producers' stop, step by step (B8, Amendment 9 C22), one row of R4 over both journals: each log's own stamps
+order its own lines, and only this row orders one log's against the other's.
+
 TRACE: each Model field's producer lines, with C9's class: R, the replayed code wrote the line again; D, the line record's
 bytes and the live journal hold it, or the bound record and the file it names do. No field is of class V (held within
 bounds, never published). OUTPUTS: each converter output's Model fields. Both are data the tests hold to the code both
@@ -68,6 +71,21 @@ BOUNDS = {
     'driver.tui_exit_bound': Bound('driver:hangup', 'driver:tui_exit', 10 * SECOND, 'tui.rs:1657'),
     'driver.proxy_exit_bound': Bound('driver:tui_exit', 'driver:proxy_exit', 60 * SECOND, 'tui.rs:1668'),
 }
+
+
+@dataclass(frozen=True)
+class Step:
+    """A step of the stop: its line (`producer:kind`), and where that producer writes it."""
+    line: str
+    at: str
+
+
+# B8: the hangup, the TUI's end, the proxy's stop on the driver's signal, the socket's names back, the proxy's exit line
+# after its write-out, and the driver's line once it reaped the proxy. Each step causes the next one, so on one
+# CLOCK_MONOTONIC (run.boot) no stamp is before the one of the step it follows.
+STOP_ORDER = (Step('driver:hangup', 'tui.rs:1325'), Step('driver:tui_exit', 'tui.rs:1658'), Step('proxy:stop', 'proxy.rs:328'),
+              Step('proxy:swap_back', 'proxy.rs:343'), Step('proxy:exit', 'proxy.rs:362'),
+              Step('driver:proxy_exit', 'tui.rs:1669'))
 
 
 @dataclass(frozen=True)
@@ -228,6 +246,16 @@ def _run_window(logs):
             raise Refused(f'run.window: proxy line {line.seq} (accept): a connection before the TUI was spawned')
 
 
+def _run_stop_order(logs):
+    last = None
+    for step in STOP_ORDER:
+        producer, kind = step.line.split(':')
+        line = logs.one(producer, kind)
+        if last is not None and line.mono_ns < last.mono_ns:
+            raise at(producer, line, f'{last.mono_ns - line.mono_ns} ns before the {last.kind} it follows (B8)')
+        last = line
+
+
 def _run_identity(logs):
     three = {_identity(logs.one('driver', k)) for k in ('begin', 'registered', 'proxy')}
     if len(three) != 3:
@@ -271,6 +299,9 @@ R4 = (
     Rule('run.window', ('proxy:begin', 'proxy:accept', 'proxy:exit', 'driver:begin', 'driver:proxy', 'driver:proxy_exit'),
          'the proxy log lies within the driver\'s start and its proxy\'s exit, its connections after the TUI\'s spawn',
          _run_window),
+    Rule('run.stop_order', tuple(step.line for step in STOP_ORDER),
+         'the TUI ended after the hangup, and only then the proxy stopped, exchanged the names back and exited, and the driver '
+         'reaped it', _run_stop_order),
     Rule('run.identity', ('driver:begin', 'driver:proxy'), 'the driver, its TUI and its proxy are three processes',
          _run_identity),
 )

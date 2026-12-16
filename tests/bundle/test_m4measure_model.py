@@ -156,8 +156,8 @@ class T10S2BR6CSealed(unittest.TestCase):
         # Nor what an object says of itself (C20): no repr, no str() of one, no isinstance.
         functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples'}
         pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
-                              'all', 'any', 'bool', 'dict', 'enumerate', 'int', 'len', 'list', 'map', 'object', 'set', 'sorted',
-                              'str', 'tuple', 'type', 'zip', 'TypeError'}
+                              'all', 'any', 'bool', 'dict', 'enumerate', 'getattr', 'int', 'len', 'list', 'map', 'next', 'set',
+                              'sorted', 'str', 'tuple', 'type', 'vars', 'zip', 'TypeError'}
         seen, loaded, todo = set(), set(), list(CONVERTERS) + ['detach_verdict']
 
         def names(code):
