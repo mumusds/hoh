@@ -1,4 +1,9 @@
 //! AC-012-01 preparation. Read the wire independently of the scripted producer.
+//!
+//! Interrupting this component can leave its temporary project on disk. SIGKILL
+//! to the whole test process group also kills the Python cleanup owner. The
+//! delegated host and appender can then survive until the outer manager scope's
+//! RuntimeMaxSec (at most one hour). A killed test supplies no cleanup proof.
 use super::{R, sha256_hex};
 use serde_json::Value;
 use std::path::Path;
@@ -172,7 +177,9 @@ try:
     p.start()
     p.start_slice()
     with owned.Owned('t05-blocks') as ledger:
-        chain = t05_setup.Blocks(p, exe, index, ledger=ledger)
+        # No identity readback in this component. An accidental select must
+        # fail instead of being sent to the spec-index launcher.
+        chain = t05_setup.Blocks(p, exe, index, helper=out / 'readback-helper', ledger=ledger)
         chain.host_duty = ledger.register('host', 't05-blocks', stop=chain.stop_host, ended=chain.host_ended)
         try:
             run = chain.build(out / 'expected')
@@ -244,7 +251,7 @@ try:
             assert not failures, failures
             print(json.dumps(facts))
         except setup.StepFailed as error:
-            print('failed setup step', error.step, file=sys.stderr)
+            print('failed setup step', error.step, getattr(error, 'public_detail', ''), file=sys.stderr)
             raise SystemExit(1) from None
         except private.SetupError as error:
             print('setup failure', error.reason, file=sys.stderr)

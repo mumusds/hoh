@@ -9,11 +9,11 @@ import json
 from pathlib import Path
 import re
 import shlex
+from typing import LiteralString
 from urllib.parse import quote
 
 from deadline import Deadline
 import setup
-from setup import check
 
 HERE = Path(__file__).resolve().parent / 'fixtures'
 ROUND = 't05-blocks'
@@ -27,6 +27,16 @@ print(x + '\\n' + ''.join(f'test · {i:04} public text\\n' for i in range(200)) 
 result = dict(schema_version='1.0', test_id='TEST-901-01', name='t05 fixture work', status='PASS')
 (Path(os.environ['HOH_EVIDENCE_DIR']) / 'test-results.jsonl').write_text(json.dumps(result) + '\\n')
 """
+
+
+def check(step, cond, detail: LiteralString | int):
+    # Only this module's literal diagnostics can reach stderr. Chain also raises
+    # StepFailed with raw client output, event tails and other private data.
+    if not cond:
+        error = setup.StepFailed(step, detail)
+        if isinstance(detail, str):
+            error.public_detail = detail
+        raise error
 
 
 def digest(data):
@@ -53,8 +63,8 @@ def pretty(value):
 
 
 class Blocks(setup.Chain):
-    def __init__(self, priv, hoh: Path, m4_measure: Path, *, ledger):
-        super().__init__(priv, 'scope', hoh, m4_measure, m4_measure, ledger=ledger)
+    def __init__(self, priv, hoh: Path, m4_measure: Path, *, helper: Path, ledger):
+        super().__init__(priv, 'scope', hoh, m4_measure, helper, ledger=ledger)
         self.base = priv.root / ROUND
         self.project, self.agent = self.base / 'p', self.base / 'agent'
         self.bin, self.fwd = self.base / 'bin', self.base / 'fwd'
@@ -71,6 +81,10 @@ class Blocks(setup.Chain):
         path.chmod(0o755)
 
     def prepare(self):
+        # before_copy walks the original absolute path with O_NOFOLLOW.
+        check('project', self.project.is_absolute() and '..' not in self.project.parts, 'invalid project path')
+        check('project', not any(p.is_symlink() for p in (*reversed(self.project.parents), self.project)),
+              'symlink in project path')
         super().prepare()
         (self.agent / 'marker').write_text(self.x)
         self._launcher('claude', HERE / 't05_claude.py', setup.PKG / 'fixtures/claude',
@@ -113,19 +127,23 @@ class Blocks(setup.Chain):
             self.record['tool_input'] = dict(seed=self.seed, sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
         self._launcher('codex', HERE / 't05_codex', self.agent,
                        setup.REPO / 'tests/fixtures/protocol/codex/0.174.0')
-        self._configure(proof['draft'], {
+        self.initial_bindings = {
             't05reader': dict(agent='codex', prompt='builtin:reviewer'),
-            'cto': dict(model=self.x + '-before')})
+            'cto': dict(model=self.x + '-before')}
+        self._configure(proof['draft'], self.initial_bindings)
         run = self.cli(10, 'm4 load t05-blocks')['run_id']
         self.load_run = run
         team = self.get(f'/v1/runs/{run}/team')['items']
         bindings = {r['role']: r['agent'] for r in team}
         check('team', len(team) == 7 and bindings == {**dict.fromkeys(setup.ROLES, 'claude'), 't05reader': 'codex'},
               'unexpected bindings')
+        self.old_cto = one('cto', (r for r in team if r['role'] == 'cto'))
+        self.spec = proof['approved'][0]['payload']
         self._await('adoption', lambda: self.matching('spec.changed', run))
         adoption = self.matching('spec.changed', run)[0]['payload']
         check('adoption', adoption['cause'] == 'adopted'
-              and adoption['spec_id'] == proof['approved'][0]['payload']['spec_id'], 'wrong specification')
+              and adoption['spec_id'] == self.spec['spec_id']
+              and adoption['spec_revision'] == self.spec['spec_revision'], 'wrong specification')
         self._await('readiness', lambda: self.matching('readiness.passed', run))
         self._await('C1', lambda: self.matching('candidate.frozen', run))
         result = one('reader', self._await('reader', lambda: self.fixture_rows('t05-result.jsonl')))
@@ -134,17 +152,25 @@ class Blocks(setup.Chain):
         check('TaskResult', result['role'] == 't05reader' and result['role_epoch'] == reader['role_epoch']
               and result['run_id'] == run and result['task_id'] == run + '-tool'
               and result['status'] == 'COMPLETED', 'wrong reader receipt')
+        self.reader_result = result
         attempt = result['attempt_id']
         self._await('settled', lambda: [e for e in self.matching('attempt.moved', run)
                     if e['payload']['attempt_id'] == attempt and e['payload']['to'] == 'SETTLED'])
         self._await('appender message', lambda: [e for e in self.matching('public.message', run)
                     if e['payload']['attempt_id'] == appender['attempt_id']
                     and e['payload'].get('text') == 't05 appender ready' and e['payload']['complete']])
-        self._configure(run, {'cto': dict(model='after-' + self.x)})
-        self._await('handoff', lambda: self.matching('handoff.prepared', run))
+        self.next_bindings = {'cto': dict(model='after-' + self.x)}
+        self._configure(run, self.next_bindings)
+        prepared = one('handoff', self._await('handoff', lambda: self.matching('handoff.prepared', run)))
+        message_id = prepared['payload']['message_id']
+        delivered = one('delivery', self._await('delivery', lambda: [
+            e for e in self.matching('handoff.delivered', run)
+            if e['payload'].get('role') == 'cto' and e['payload'].get('message_id') == message_id
+            and e['payload'].get('role_epoch') == prepared['payload']['role_epoch']]))
         snapshot = self.snapshot(run)
         self.caught_up(10, snapshot, 'block preparation')
         self.watermark = snapshot['watermark']
+        check('delivery', prepared['seq'] < delivered['seq'] <= self.watermark, 'delivery outside preparation')
         frozen = one('C1', self.matching('candidate.frozen', run))
         check('appender', appender['run_id'] == run and any(
             e['payload']['attempt_id'] == appender['attempt_id'] and e['payload']['to'] == 'RUNNING'
@@ -208,6 +234,23 @@ class Blocks(setup.Chain):
         task = one('reader', (t for t in self.tasks(run) if t['role'] == 't05reader'))
         check('reader', task['writer'] is False and task['task_id'] == run + '-tool'
               and task['state'] == 'IMPLEMENTED', 'not a completed reader')
+        # SETTLED and the fixture's private receipt alone do not prove delivery.
+        receipt = self.reader_result
+
+        def product_row(kind, step):
+            event = one(step, (e for e in self.matching(kind, run) if e['attempt_id'] == attempt
+                               and e['seq'] <= self.watermark))
+            check(step, event['payload']['attempt_id'] == attempt, 'wrong product attempt')
+            return event['payload']
+
+        output = product_row('attempt.outputs', 'TaskResult')
+        check('TaskResult', output['success'] is True and output['truncated'] is False
+              and output['lines'] == [json.dumps(receipt)] and receipt['attempt_id'] == attempt,
+              'missing or different product result')
+        grant = product_row('schedule.round', 'reader lease')
+        check('reader lease', grant['task_id'] == task['task_id']
+              and re.fullmatch(r'reader-[1-9][0-9]*', (grant.get('lease') or {}).get('kind', '')),
+              'expected a reader slot')
         start = one('tool start', self.matching('public.tool_started', run))
         block = start['payload']['block_id']
         check('tool start', start['payload']['attempt_id'] == attempt
@@ -291,29 +334,74 @@ class Blocks(setup.Chain):
 
     def _structured(self):
         run = self.load_run
-        target, dependency = run + '-target', run + '-' + self.x
-        task = one('target', (t for t in self.tasks(run) if t['task_id'] == target))
-        check('task', not task['lease_holder'] and not task['lease'] and not task['writer']
-              and task['dependencies'] == task['depends_on'] and dependency in task['dependencies'],
-              'task lease or aliases')
+        # The fixture's emitted envelopes precede import. Never rebuild the
+        # proposed plan from the route whose serialization we are testing.
+        sent = [(index, entry['message']) for turn in self.fixture_rows('commander.jsonl')
+                for index, entry in enumerate(turn['messages']) if entry['message']['run_id'] == run]
+        index, proposal = one('decision', ((i, m) for i, m in sent if m['payload']['kind'] == 'create_tasks'))
+        decision_id = proposal['attempt_id'] + '/' + proposal['message_id']
         plan = one('plan', self.matching('plan.imported', run))
-        one('imported target', (t for t in plan['payload']['tasks'] if t['task_id'] == target))
-        self._record('task', plan, pretty(task), block_id='entity:task:' + target, task_id=target)
-
-        decision = one('decision', (e for e in self.matching('decision.applied', run)
-                                   if e['payload']['decision_id'] == plan['payload']['decision_id']))
+        check('plan', plan['payload']['decision_id'] == decision_id, 'wrong plan identity')
+        decisions = self.matching('decision.applied', run)
+        decision = one('decision', (e for e in decisions if e['payload']['decision_id'] == decision_id))
+        expected = dict(decision_id=decision_id, causation_id=proposal['causation_id'],
+                        output_id=proposal['attempt_id'] + '/output/' + str(index),
+                        kind='create_tasks', payload=proposal['payload'])
+        # The clock is assigned at runtime. All other fields come from the sender.
         payload = decision['payload']
-        tasks = payload['payload']['plan']['tasks']
-        check('decision', payload['kind'] == 'create_tasks' and tasks[0]['task_id'] == dependency
-              and tasks[-1]['task_id'] == target and dependency in tasks[-1]['depends_on'], 'plan mismatch')
-        self._record('decision', decision, pretty(payload), decision_id=payload['decision_id'])
+        expected['decided_at'] = payload['decided_at']
+        tasks = proposal['payload']['plan']['tasks']
+        target, dependency = run + '-target', run + '-' + self.x
+        check('decision', tasks[0]['task_id'] == dependency and tasks[-1]['task_id'] == target
+              and dependency in tasks[-1]['depends_on'] and pretty(payload) == pretty(expected),
+              'applied decision differs from emitted plan')
+        self._record('decision', decision, pretty(expected), decision_id=decision_id)
+        self._task(plan, target, tasks[-1])
+        self._handoff(decisions, sent)
 
+    def _task(self, plan, target, proposed):
+        run = self.load_run
+        imported = one('task', (t for t in plan['payload']['tasks'] if t['task_id'] == target))
+        check('task', imported['title'] == proposed['title'], 'wrong imported title')
+        task = one('task', (t for t in self.tasks(run) if t['task_id'] == target))
+        # As in the client, only task.* events and plan.imported name a Task block.
+        changes = [e for e in list(self.events) if e['run_id'] == run and plan['seq'] < e['seq'] <= self.watermark
+                   and e['kind'].startswith('task.') and e['payload'].get('task_id') == target]
+        latest = max(changes, key=lambda e: e['seq'], default=plan)
+        deps = sorted(proposed['depends_on'])
+        expected = dict(task_id=proposed['task_id'], role=proposed['role'], writer=proposed['writer'],
+                        requirement_ids=sorted(proposed['requirement_ids']), dependencies=deps, depends_on=deps,
+                        spec_id=self.spec['spec_id'], lease=None, lease_holder=None, parent_task_id=None,
+                        deadline=None, budget={}, revision=len(changes),
+                        state=latest['payload'].get('to', imported['state']))
+        check('task', proposed['writer'] is False and pretty(task) == pretty(expected),
+              'task differs from emitted plan or latest version')
+        self._record('task', latest, pretty(expected), block_id='entity:task:' + target, task_id=target)
+
+    def _handoff(self, decisions, sent):
+        run = self.load_run
         handoff = one('handoff', self.matching('handoff.prepared', run))
         data = handoff['payload']
-        old, new = data['from'], data['to']
         cto = one('cto', (r for r in self.get(f'/v1/runs/{run}/team')['items'] if r['role'] == 'cto'))
-        check('handoff', data['role'] == 'cto' and old['agent'] == new['agent'] == cto['agent'] == 'claude'
-              and old['role_epoch'] + 1 == data['role_epoch'] == new['role_epoch'] == cto['role_epoch']
-              and old['model'] == self.x + '-before' and new['model'] == cto['model'] == 'after-' + self.x,
+        before = self.initial_bindings['cto']['model']
+        after = self.next_bindings['cto']['model']
+        epoch = self.old_cto['role_epoch']
+        check('handoff', self.old_cto['agent'] == cto['agent'] == 'claude'
+              and self.old_cto['model'] == before == self.x + '-before'
+              and cto['model'] == after == 'after-' + self.x and cto['role_epoch'] == epoch + 1,
               'checkpoint binding not applied')
-        self._record('handoff', handoff, pretty(data), role_epoch=data['role_epoch'])
+        applied = sorted(e['payload']['decision_id'] for e in decisions if e['seq'] < handoff['seq'])
+        emitted = {m['attempt_id'] + '/' + m['message_id'] for _, m in sent}
+        check('handoff', set(applied) <= emitted, 'unknown applied decision')
+        # C1 has already been accepted. No current FROZEN or VERIFYING candidate,
+        # open issue, unacked message or queued input remains at this checkpoint.
+        expected = {
+            'run_id': run, 'role': 'cto', 'role_epoch': epoch + 1,
+            'message_id': f'{run}/session-start/cto/{epoch + 1}',
+            'from': dict(agent='claude', model=before, role_epoch=epoch, session_id=f'{run}/session/cto/{epoch}'),
+            'to': dict(agent='claude', model=after, role_epoch=epoch + 1),
+            'candidate_id': None, 'spec_revision': self.spec['spec_revision'],
+            'state': dict(applied_decision_ids=applied, open_issue_ids=[], queued_input_ids=[], unacked_message_ids=[]),
+        }
+        check('handoff', pretty(data) == pretty(expected), 'handoff differs from checkpoint inputs')
+        self._record('handoff', handoff, pretty(expected), role_epoch=epoch + 1)

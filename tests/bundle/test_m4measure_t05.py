@@ -269,7 +269,8 @@ class Preparation(unittest.TestCase):
             # The parent must never get a chance to create files through the alias.
             with patch.object(t05_setup.setup.Chain, 'prepare', side_effect=AssertionError('followed link')):
                 with self.assertRaises(t05_setup.setup.StepFailed) as error:
-                    chain = t05_setup.Blocks(priv, Path('hoh'), Path('m4_measure'), ledger=None)
+                    chain = t05_setup.Blocks(priv, Path('hoh'), Path('m4_measure'),
+                                             helper=Path('readback-helper'), ledger=None)
                     chain.prepare()
             self.assertEqual(error.exception.detail, 'symlink in project path')
             self.assertFalse((root / 'nested').exists())
