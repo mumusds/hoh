@@ -36,8 +36,10 @@
 //!
 //! `last_activity_at` is the commit time of the binding's newest activity fact: a tool start or
 //! end, a compaction, an assistant `public.message`, any `public.activity`, a service wait or
-//! queue fact above, or a terminal `attempt.moved`. An unknown activity string such as
-//! `planning` moves that time but is not `idle`.
+//! queue fact above, or a terminal `attempt.moved`. Only the current attempt can supply
+//! attempt activity. STARTING and RUNNING supply no time, so a run or task wait can still
+//! be the latest activity. Without any qualifying fact the time is unknown. An unknown
+//! activity string such as `planning` moves that time but is not `idle`.
 //!
 //! Context percent is `context_used * 100 / context_limit` when both are present, the limit is
 //! positive, and the fact's role epoch matches the binding. A session id on both sides that
@@ -420,12 +422,15 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
     // current describes the write, not the snapshot. The end transaction can already
     // have left RUNNING when it publishes this attempt's own final sample. Without a
     // bound attempt we cannot attribute such a drain to the current measurement.
-    if kind.starts_with("public.") {
-        let belongs = match &binding.resolved_model {
-            Some(latest) => payload["attempt_id"].as_str() == Some(latest.attempt_id.as_str()),
-            None => payload["current"] != false,
-        };
-        if !belongs {
+    let public = kind.starts_with("public.");
+    if (public || kind == "attempt.moved")
+        && let Some(latest) = &binding.resolved_model
+        && payload["attempt_id"].as_str() != Some(latest.attempt_id.as_str())
+    {
+        return;
+    }
+    if public {
+        if binding.resolved_model.is_none() && payload["current"] == false {
             return;
         }
         if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty())
