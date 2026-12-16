@@ -1,4 +1,4 @@
-"""M4-T10 S2-B r6 phase C fixes 1 and 2 (DC-T10S2B-OBS r6 Amendments 8 and 9, C15-C24): a consumer publishes the bound value
+"""M4-T10 S2-B r6 phase C fixes 1 to 3 (DC-T10S2B-OBS r6 Amendments 8 and 9, C15-C24): a consumer publishes the bound value
 or none.
 
 - C15 (R-1900): read_run over a bound directory is the one constructor of a sealed Model. `placed` is how every other test
@@ -9,14 +9,17 @@ or none.
 - C17 (R-1903): the bytes that replay are the bytes that were hashed, whatever becomes of the file after its hash.
 - C18 (R-1905): the producers' own lifecycle bounds are rows of R4; the docs name each time bound of proxy.rs and tui.rs.
 - C19: R-1952 to R-1954 and R-1956.
-- C20 (R-2000): what is sealed is a Model itself with the values of one, whatever an object says of itself.
-- C21 (R-2050, R-2001): the binary's second name is cargo's own one or it is refused, at the binding and at the read.
+- C20 (R-2000, R-3A-2103): what is sealed is a Model itself with the values of one, whatever an object says of itself.
+- C21 (R-2050, R-2001, R-3A-2101): the binary's second name is cargo's own one or it is refused, at the binding and at the
+  read, and the names it is opened with are those it was checked with.
 - C22 (R-2051): the two journals' stop, in B8's order, is a row of R4.
-- C23 (R-2052 to R-2054): the assertions fix 1 weakened catch again what they caught: each is run here on the fault it missed.
+- C23 (R-2052 to R-2054, R-2150): the assertions fixes 1 and 2 weakened catch again what they caught: each is run here on the
+  fault it missed.
 - C24 (R-2055, R-2056): nothing of an earlier replay is bound; what the docs say of `capture`.
 Each row here is a probe of the phase C review (probe-result.json) or its sibling. The run is the captured one
 (test_m4measure_captured)."""
-import ast, atexit, collections, copy, dataclasses, hashlib, itertools, json, os, pickle, re, shutil, sys, tempfile, unittest
+import ast, atexit, collections, contextlib, copy, dataclasses, hashlib, itertools, json, os, pickle, re, shutil, sys, tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -255,6 +258,10 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
             vars(good.attach), type('Same', (type,), {
                 '__eq__': lambda cls, other: other is tui_path.Attach, '__hash__': lambda cls: 1})('Attach', (), {
                     '__repr__': lambda self: repr(good.attach), '__getattribute__': turns({'start': 1})}))))
+        # It holds Attach's own values and lies in none: its type alone is another one, which says it equals Attach.
+        yield 'a record of a type that equals Attach, with its values', unbuilt(dict(values, attach=unbuilt(
+            vars(good.attach), type('Equal', (type,), {
+                '__eq__': lambda cls, other: other is tui_path.Attach, '__hash__': lambda cls: 1})('Attach', (), {}))))
         detach = copy.copy(plain.detach)
         object.__setattr__(detach, 'whole', lambda: True)
         yield 'an attribute that is no field, before a method', unbuilt(dict(held(plain), detach=detach))
@@ -286,7 +293,7 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
                     out = getattr(tui_path, name)(m)
                     self.assertIn("not the derivation's", ' '.join(out.get('invalid') or out.get('error') or []), name)
                 self.assertEqual(tui_path.detach_verdict((m,))['reason'], 'OBSERVATION_INVALID')
-        self.assertEqual(seen, 11)
+        self.assertEqual(seen, 12)
         # What it does not refuse: the same values in a Model, however they came there.
         for same in (good, copy.copy(good), copy.deepcopy(good), pickle.loads(pickle.dumps(good)), unbuilt(held(good))):
             self.assertTrue(tui_path.sealed(same))
@@ -488,6 +495,28 @@ class T10S2BR6CF2Links(unittest.TestCase):
              ('a partner of 17 digits', 'm4_measure', (f'm4_measure-{HEX}0',), 2),
              ('an uppercase partner', 'm4_measure', (f'm4_measure-{HEX.upper()}',), 2),
              ('another partner', 'm4_measure', ('other',), 2))
+    # (what, its other names when it is checked, the one made between the check and the open; None: another file of the same
+    # bytes in its place): refused (R-3A-2101).
+    LATE = (('a second name made between the lstat and the open', (), 'other'),
+            ('cargo\'s name made between the lstat and the open', (), f'm4_measure-{HEX}'),
+            ('a third name made between the lstat and the open', (f'm4_measure-{HEX}',), 'other'),
+            ('another file of its bytes put there between the lstat and the open', (), None))
+
+    @contextlib.contextmanager
+    def late(self, run, name):
+        """The binary gets `name` (None: is replaced) when it is first opened by its path, after its lstat. Gives what was done."""
+        real, made = os.open, []
+
+        def opened(path, *args, **kw):
+            if not made and os.fspath(path) == str(run.exe):
+                made.append(name)
+                if name is None:
+                    os.replace(shutil.copy2(run.exe, run.root / 'copy'), run.exe)
+                else:
+                    os.link(run.exe, run.root / name)
+            return real(path, *args, **kw)
+        with mock.patch.object(os, 'open', opened):
+            yield made
 
     def run_of(self, name):
         """A captured run whose binary has the one name `name` and says that it ran."""
@@ -513,6 +542,17 @@ class T10S2BR6CF2Links(unittest.TestCase):
                     self.assertFalse(self.ran.exists(), 'it ran')
                     invalid(self, run.read(), 'executable')
             self.doCleanups()
+        for what, partners, late in self.LATE:
+            with self.subTest(names=what):
+                run = self.run_of('m4_measure')
+                for partner in partners:
+                    os.link(run.exe, run.root / partner)
+                with self.late(run, late) as made:
+                    record = run.bind()
+                self.assertEqual(made, [late], 'nothing was done between the two')
+                self.assertEqual((record['valid'], record['reasons']), (False, ['executable']), run.said)
+                self.assertFalse(self.ran.exists(), 'it ran')
+            self.doCleanups()
 
     def test_s2b_r6cf2_r2050_the_binarys_names_at_the_read(self):
         for what, name, partners, refused in self.TABLE:
@@ -527,6 +567,20 @@ class T10S2BR6CF2Links(unittest.TestCase):
                     invalid(self, run.read(), f'the measured m4_measure: {name}: {refused} hard links')
                 for partner in partners:
                     (run.root / partner).unlink()
+                self.assertEqual(run.read().invalid, ())
+            self.doCleanups()
+        for what, partners, late in self.LATE:
+            with self.subTest(names=what):
+                run = self.run_of('m4_measure')
+                self.assertEqual((run.bind()['valid'], run.said), (True, []))
+                for partner in partners:
+                    os.link(run.exe, run.root / partner)
+                with self.late(run, late) as made:
+                    m = run.read()
+                self.assertEqual(made, [late], 'nothing was done between the two')
+                invalid(self, m, 'the measured m4_measure: m4_measure: ')
+                if late is not None:
+                    (run.root / late).unlink()
                 self.assertEqual(run.read().invalid, ())
             self.doCleanups()
 
@@ -909,8 +963,8 @@ class T10S2BR6CF2StopOrder(unittest.TestCase):
 
 # -- C23 ------------------------------------------------------------------------------------------------------------------
 class T10S2BR6CF2Assertions(unittest.TestCase):
-    """C23, R-2052 to R-2054: three older assertions that fix 1 made weaker. Each is run on the fault its weaker form let
-    through, and fails; without the fault it passes (the module's own run of it)."""
+    """C23, R-2052 to R-2054 and R-2150: older assertions that fix 1 or fix 2 made weaker. Each is run on the fault its weaker
+    form let through, and fails; without the fault it passes (the module's own run of it)."""
 
     def caught(self, cls, method):
         """The older test fails by an assertion."""
@@ -966,6 +1020,25 @@ class T10S2BR6CF2Assertions(unittest.TestCase):
                                     (T10S2BR6CSealed, 'test_s2b_r6c_an_invalid_model_holds_its_reasons_alone')):
                     self.caught(cls, method)
 
+    def test_s2b_r6cf3_r2150_a_refusal_has_its_shape_and_the_seals_words(self):
+        # A converter's answer to what was never sealed (the reviewer's c23-predicate rows). The first two hold the seal's
+        # words and are no refusal: an `error` without the reason OBSERVATION_INVALID.
+        from test_m4measure_bound import T10S2BR6CBinding     # late: not a test of this module
+        words = "model: not the derivation's, as it built it"
+        for what, answer in (('the words on error alone', {'error': [words]}),
+                             ('the words on error beside a fact', {'error': [words], 'sent': {'80x24': ['80x24/1']}}),
+                             ('the reason without the words', {'reason': 'OBSERVATION_INVALID', 'error': ['refused']}),
+                             ('invalid without the words', {'invalid': ['refused']}), ('nothing', {})):
+            # The other two's answers are read by a verdict, which such an answer stops by a KeyError.
+            for name in ('attach_window', 'cache_verdict', 'command_facts', 'detach_sample', 'input_verdict'):
+                real = getattr(tui_path, name)
+                with mock.patch.object(tui_path, name, lambda m, real=real, answer=answer: (
+                        real(m) if tui_path.sealed(m) else copy.deepcopy(answer))):
+                    for cls, method in ((T10S2BR6CBinding, 'test_s2b_r6c_an_unbound_report_is_refused'),
+                                        (T10S2BR6CF2SealIdentity, 'test_s2b_r6cf2_r2000_a_forged_model_is_not_sealed')):
+                        with self.subTest(answer=what, converter=name, test=method):
+                            self.caught(cls, method)
+
 
 def docs_table(test, header):
     """The rows under the docs' table `header`: each cell's backticked names and its text."""
@@ -1017,6 +1090,21 @@ class T10S2BR6CF1Docs(unittest.TestCase):
     def test_s2b_r6cf2_the_docs_state_the_seal_the_links_and_the_older_report(self):
         self.said('恰好另有一个名字', '`m4_measure-<16 位小写十六进制>`', '`type(m) is Model`', '`Model` 拒绝子类',
                   '启动重放之前先删去 `D` 里先前的报告')
+
+    def test_s2b_r6cf3_r2102_the_binary_is_its_digest_not_its_path(self):
+        # What the docs say of it, and what the read does: the same bytes at another path are the measured binary.
+        run = Run(self, real=captured(self))
+        self.assertEqual((run.bind()['valid'], run.said), (True, []))
+        other = run.root / 'other'
+        shutil.copy2(run.exe, other)
+        run.builds(other)
+        self.assertEqual(run.read().invalid, ())
+        other.write_bytes(other.read_bytes() + b'# later\n')
+        invalid(self, run.read(), 'the measured m4_measure')
+        self.said('二进制的身份是它的摘要，不是它的路径')
+
+    def test_s2b_r6cf3_r2101_the_docs_say_that_the_open_file_is_the_checked_one(self):
+        self.said('打开后的描述符须仍是检查过的那个文件，名字数也相同')
 
     def test_s2b_r6cf1_c17_the_docs_state_the_mechanism_and_the_boundary(self):
         self.said('封存的内存文件', '`/proc/self/fd/<n>`', '同时改写几个文件使其自洽，或在运行进行中替换文件，是伪造',
