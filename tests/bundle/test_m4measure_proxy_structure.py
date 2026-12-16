@@ -59,6 +59,8 @@ ALLOWED = {
     'proxy_env.rs:Store::stop_store:mono_ns': 'the main thread\'s stop store\'s pre-time (B5 b), in its record',
     'proxy_env.rs:read_token:read_to_string': 'the token file read once before the relays start (B3), never replayed',
     'proxy_env.rs:write_out_as:write': 'the write-out\'s files after the relays joined (B8): not a replayed section',
+    'proxy_env.rs:write_journal:write': 'the off arm\'s live journal (--no-capture, B7), proved first, after the relays '
+                                        'joined (B8); that run is replayed by nobody',
     'proxy_env.rs:write_verdict:read': 'the proxy\'s token verdict (names and counts), kept in the driver\'s INVALID one, '
                                        'outside the section (B8)',
     'proxy_env.rs:write_verdict:write': 'token-verdict.json, the only file of an INVALID token verdict (C1.4)',

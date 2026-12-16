@@ -272,8 +272,9 @@ def F(name, kind, **kw) -> Field:
 
 IDENTITY = (F('pid', 'int', lo=1, hi=2 ** 31 - 1), F('start_time', 'int'))
 CLOCK = (F('boot_id', 'str', grammar=BOOT_ID), F('time_ns', 'str', grammar=TIME_NS))
-# The capture's cap, and whether the test option set it, recorded where the options were parsed (C9.2 D, R-1600).
-CAPTURE = (F('capture_cap', 'int', lo=1), F('cap_option', 'bool'))
+# The capture's cap, and whether the test option set it, recorded where the options were parsed (C9.2 D, R-1600); `capture`
+# the perturbation A/B's flag (B7: off, `--no-capture`, keeps the live journal alone and is never acceptance).
+CAPTURE = (F('capture_cap', 'int', lo=1), F('cap_option', 'bool'), F('capture', 'enum', values=('on', 'off')))
 # The TUI's registration (R-509): tui_readback writes D/tui-registered.json through `registration`, the driver logs
 # exactly these fields of it as its `registered` line (tui_env.rs `registration`: an object with another one is
 # refused, C7.2), and the derivation reads that line by this one declaration.

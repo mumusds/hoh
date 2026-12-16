@@ -1363,8 +1363,10 @@ const NS_OF_MS: u64 = 1_000_000;
 const NS_OF_S: u64 = 1_000_000_000;
 
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
-/// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--capture-cap BYTES]
-/// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+/// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--no-capture]
+/// [--capture-cap BYTES] [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+/// `--no-capture`: the perturbation arm (B7), its proxy's too: the live journals alone, `capture: off` in every output, no
+/// observation.
 #[rustfmt::skip]
 const OPTIONS: [Opt; 17] = [
     Opt::required("dir", Takes::Text),
@@ -1380,7 +1382,8 @@ const OPTIONS: [Opt; 17] = [
     Opt::optional("plan", Takes::Text),
     Opt::optional("bound-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
     Opt::optional("settle-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
-    Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)), Opt::optional("no-capture", Takes::Flag), // stub: taken, nothing changes
+    Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)),
+    Opt::optional("no-capture", Takes::Flag),
     // Amendment 3 C3 (R-1206): the test option only lowers the cap.
     Opt::optional("capture-cap", Takes::Number(tui_env::CAP as u64)),
     Opt::optional("pause-write-out", Takes::Text),
@@ -1440,7 +1443,8 @@ pub fn run(argv: &[String]) -> R<i32> {
     // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
     // (R-1703), never derived from a value.
     let cap_option = opts.given("capture-cap");
-    let store = Arc::new(Store::new(cap, cap_option, &token));
+    let off = opts.given("no-capture");
+    let store = Arc::new(Store::new(cap, cap_option, &token).without_capture(off));
     // C7.4: a refusal before anything is measured leaves its verdict, the only file.
     let refuse = |why: &str| -> R<i32> {
         store.protocol_hit(Reason::TokenInPlan, tui_env::PLAN, None);
@@ -1486,7 +1490,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         "begin",
         None,
         json!({"pid": d.timer["pid"], "start_time": d.timer["start_time"], "boot_id": c["boot_id"],
-               "time_ns": c["time_ns"], "capture_cap": cap, "cap_option": cap_option}),
+               "time_ns": c["time_ns"], "capture": d.store.arm(), "capture_cap": cap, "cap_option": cap_option}),
     );
     d.line(
         "plan",
@@ -1564,11 +1568,12 @@ impl Driver {
         self.opened = true;
         let unit = opts.get("tui-unit")?.to_owned();
         let command = tui_command(opts, project, &unit, slave)?;
-        let ready = self.start_proxy(project)?;
+        let ready = self.start_proxy(opts, project)?;
         self.store.write_proved(
             &self.dir.join(tui_env::READY),
             &proxy_env::pretty(&json!({
-                "driver": self.timer, "clock": clock()?, "pty": {"path": master.path, "rdev": master.rdev},
+                "driver": self.timer, "clock": clock()?, "capture": self.store.arm(),
+                "pty": {"path": master.path, "rdev": master.rdev},
                 "proxy": ready, "size": start.size.name()})),
         )?;
         wait_json(
@@ -1588,9 +1593,9 @@ impl Driver {
     }
 
     /// The proxy started and ready: its ready file's object.
-    fn start_proxy(&mut self, project: &Path) -> R<Value> {
+    fn start_proxy(&mut self, opts: &Opts, project: &Path) -> R<Value> {
         let ready = self.dir.join(tui_env::PROXY_READY);
-        let args: Vec<String> = [
+        let mut args: Vec<String> = [
             "--project",
             &project.to_string_lossy(),
             "--log",
@@ -1609,6 +1614,9 @@ impl Driver {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        if opts.given("no-capture") {
+            args.push("--no-capture".to_owned());
+        }
         let child = relaunch("proxy", &args)?
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(self.dir.join(tui_env::PROXY_STDOUT))?)
@@ -1808,6 +1816,7 @@ mod tests {
         let (mut begin, c) = (identity(std::process::id()).unwrap(), clock().unwrap());
         begin["boot_id"] = c["boot_id"].clone();
         begin["time_ns"] = c["time_ns"].clone();
+        begin["capture"] = json!(store.arm());
         begin["capture_cap"] = json!(tui_env::CAP);
         begin["cap_option"] = json!(false);
         store.line(None, "begin", None, begin);

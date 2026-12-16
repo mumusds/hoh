@@ -126,7 +126,7 @@ pub const BASE: [Field; 3] = [
         "ns",
         U64,
         V,
-        "not before the record before it, all stamped under one lock [proxy_env.rs:402 `let ns = parts::mono_ns();`], \
+        "not before the record before it, all stamped under one lock [proxy_env.rs:427 `let ns = parts::mono_ns();`], \
          at most STAMP_MAX; a line's is its journal line's mono_ns",
     ),
     f("k", Str, R, "the call the replayed code makes there"),
@@ -146,7 +146,7 @@ const PRE: Field = f(
     U64,
     V,
     "the consumer's C3 check: its thread's previous clock value <= pre <= its own ns \
-     [proxy_env.rs:543 `let pre = parts::mono_ns();`]",
+     [proxy_env.rs:573 `let pre = parts::mono_ns();`]",
 );
 /// A call's result: the replay runs the producer's code on it, and every later record and line must be that run's. A
 /// number's own bounds are [`bound_problem`]'s (C13.3), each `by` with the producer's line that gives them.
@@ -167,9 +167,9 @@ const OS_E: Field = f(
     OsError,
     V,
     "1 <= e <= 4095, or -1 on the host's side: a stream not connected \
-     [proxy_env.rs:598 `None => Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),`]; of a read or a write \
+     [proxy_env.rs:628 `None => Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),`]; of a read or a write \
      never EAGAIN or EINTR (their own results) \
-     [proxy_env.rs:719 `Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {`]",
+     [proxy_env.rs:749 `Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {`]",
 );
 const WHY: Field = f("t", Str, V, RESULT);
 const AGAIN: Field = f("r", Is("again"), V, RESULT);
@@ -179,20 +179,20 @@ const COUNT: Field = f(
     U64,
     V,
     "the descriptors with an event, at most the polled ones \
-     [proxy_env.rs:673 `let r = rustix::event::poll(&mut fds, Some(&TICK));`], \
+     [proxy_env.rs:703 `let r = rustix::event::poll(&mut fds, Some(&TICK));`], \
      [tui_env.rs:734 `let r = rustix::event::poll(&mut fds, Some(&TICK));`]",
 );
 /// A relay poll's returned events of one side.
 /// The proxy's two sides are connected Unix streams: the kernel gives both bits from the one state of the peer's close.
 const REVENTS: &str = "events of the asked ones, POLLERR, POLLHUP and POLLNVAL, in 16 bits; POLLIN with POLLHUP when it was asked (a \
      connected stream's hang-up is its end of file too); none of a side not polled or of a failed poll \
-     [proxy_env.rs:674 `let mut revents = fds.iter().map(rustix::event::PollFd::revents);`]";
+     [proxy_env.rs:704 `let mut revents = fds.iter().map(rustix::event::PollFd::revents);`]";
 const SOME: Field = f("r", Is("n"), V, RESULT);
 const ACCEPTED: Field = f(
     "n",
     U64,
     V,
-    "at most the bytes offered [proxy_env.rs:740 `let r = self.with(side, |mut s| s.write(bytes));`], \
+    "at most the bytes offered [proxy_env.rs:770 `let r = self.with(side, |mut s| s.write(bytes));`], \
      [tui_env.rs:671 `let r = self.with_master(|fd| rustix::io::write(fd, bytes));`]",
 );
 const READ: Field = f(
@@ -305,7 +305,7 @@ pub const RECORDS: &[Record] = &[
                 V,
                 "the first screen's deadline: the section re-run under it sees its first frame, or not, where the \
                  records say [tui.rs:917 `let deadline = start.saturating_add(self.start.first_screen_ns);`]; at most \
-                 STAMP_MAX, as every duration option [tui.rs:1383 `Opt::optional(\"first-screen-s\", Takes::Number(STAMP_MAX / NS_OF_S)),`]",
+                 STAMP_MAX, as every duration option [tui.rs:1385 `Opt::optional(\"first-screen-s\", Takes::Number(STAMP_MAX / NS_OF_S)),`]",
             ),
             f("size", Str, R, "the plan file's first size"),
             f("rx", Bool, R, "the section starts without a receiver"),
@@ -475,8 +475,8 @@ const TOKEN: &[Field] = &[
         U64,
         V,
         "1 <= known <= KNOWN_MAX, known <= 1 + the forwarded header values of 16 bytes or more [proxy_env.rs:80 `pub const KNOWN_MAX: usize = 64;`]: the host value \
-         [proxy_env.rs:1539 `proof.known.push(token.to_vec());`] and at most one new value a header value that can be \
-         one [proxy.rs:746 `.filter(|v| !v.is_empty())`], [proxy_env.rs:1544 `if !token_ok(value) {`]",
+         [proxy_env.rs:1569 `proof.known.push(token.to_vec());`] and at most one new value a header value that can be \
+         one [proxy.rs:750 `.filter(|v| !v.is_empty())`], [proxy_env.rs:1574 `if !token_ok(value) {`]",
     ),
     f(
         "header_values",
@@ -484,33 +484,33 @@ const TOKEN: &[Field] = &[
         R,
         "the X-HoH-Token lines of the request heads the re-run relays forward, over the masked stream (the mask keeps \
          the name and the length): the write-out's own count \
-         [proxy_env.rs:1576 `proof.masked.header_values += 1;`]",
+         [proxy_env.rs:1606 `proof.masked.header_values += 1;`]",
     ),
     f(
         "elsewhere",
         U64,
         V,
-        "0: any other writes no content [proxy_env.rs:1935 `masked.elsewhere + masked.residual > 0,`]",
+        "0: any other writes no content [proxy_env.rs:1653 `masked.elsewhere + masked.residual > 0,`]",
     ),
     f(
         "invalid",
         U64,
         V,
-        "0: any other writes no content [proxy_env.rs:1938 `(Reason::TokenInvalid, masked.invalid > 0),`]",
+        "0: any other writes no content [proxy_env.rs:1656 `(Reason::TokenInvalid, masked.invalid > 0),`]",
     ),
     f(
         "unparsed_heads",
         U64,
         R,
         "the re-run relays' unparsed heads that hold the header's name, 0: any other writes no content \
-         [proxy_env.rs:1941 `(Reason::TokenInUnparsedHead, masked.unparsed_heads > 0),`]",
+         [proxy_env.rs:1659 `(Reason::TokenInUnparsedHead, masked.unparsed_heads > 0),`]",
     ),
     f(
         "set_overflow",
         Bool,
         V,
-        "known > KNOWN_MAX [proxy_env.rs:1556 `proof.masked.set_overflow = inner.known_overflow || proof.known.len() > KNOWN_MAX;`], \
-         false: an overflow writes no content [proxy_env.rs:1939 `(Reason::TokenSetOverflow, masked.set_overflow),`]",
+        "known > KNOWN_MAX [proxy_env.rs:1586 `proof.masked.set_overflow = inner.known_overflow || proof.known.len() > KNOWN_MAX;`], \
+         false: an overflow writes no content [proxy_env.rs:1657 `(Reason::TokenSetOverflow, masked.set_overflow),`]",
     ),
 ];
 const STREAM: Field = f(
@@ -528,22 +528,22 @@ const END_CAP: Field = f(
     U64,
     D,
     "the begin line's capture_cap; the production cap unless the option was used, never above it \
-     [proxy.rs:222 `Opt::optional(\"capture-cap\", Takes::Number(proxy_env::CAP as u64)),`], \
-     [tui.rs:1385 `Opt::optional(\"capture-cap\", Takes::Number(tui_env::CAP as u64)),`]",
+     [proxy.rs:224 `Opt::optional(\"capture-cap\", Takes::Number(proxy_env::CAP as u64)),`], \
+     [tui.rs:1388 `Opt::optional(\"capture-cap\", Takes::Number(tui_env::CAP as u64)),`]",
 );
 const END_OPTION: Field = f("cap_option", Bool, D, "the begin line's cap_option");
 const END_OVERFLOW: Field = f(
     "overflow",
     OrNull(&U64),
     V,
-    "null: an overflow writes no content [proxy_env.rs:1940 `(Reason::CaptureOverflow, inner.overflow.is_some()),`]",
+    "null: an overflow writes no content [proxy_env.rs:1658 `(Reason::CaptureOverflow, inner.overflow.is_some()),`]",
 );
 const END_WRITE_OUT: Field = f(
     "write_out_ns",
     U64,
     V,
     "a duration that began after the last record and ended before the exit line's stamp: at most the one's mono_ns \
-     less the other's ns [proxy_env.rs:1850 `\"write_out_ns\": parts::mono_ns() - started,`]",
+     less the other's ns [proxy_env.rs:1908 `\"write_out_ns\": parts::mono_ns() - started,`]",
 );
 /// The exit line's exact bytes (C5.2): in the sealed record only, the dry replay runs before it.
 const END_EXIT: Field = f("exit", Str, D, "the live journal's last line");
@@ -639,38 +639,38 @@ const fn line(
 #[rustfmt::skip]
 pub const LINES: &[Line] = &[
     // The proxy's main thread.
-    line(Half::Proxy, "begin", "proxy.rs:274", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture_cap", U64), ("cap_option", Bool)]),
-    line(Half::Proxy, "accept", "proxy.rs:308", D, Of::No, &[]),
-    line(Half::Proxy, "stop", "proxy.rs:324", D, Of::No, &[]),
-    line(Half::Proxy, "swap_back", "proxy.rs:339", D, Of::No, &[("restored", Bool)]),
-    line(Half::Proxy, "exit", "proxy.rs:358", D, Of::No, &[("status", U64)]),
+    line(Half::Proxy, "begin", "proxy.rs:277", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture", Str), ("capture_cap", U64), ("cap_option", Bool)]),
+    line(Half::Proxy, "accept", "proxy.rs:312", D, Of::No, &[]),
+    line(Half::Proxy, "stop", "proxy.rs:328", D, Of::No, &[]),
+    line(Half::Proxy, "swap_back", "proxy.rs:343", D, Of::No, &[("restored", Bool)]),
+    line(Half::Proxy, "exit", "proxy.rs:362", D, Of::No, &[("status", U64)]),
     // A relay's.
-    line(Half::Proxy, "connect", "proxy.rs:1138", R, Of::Yes, &[]),
-    line(Half::Proxy, "connect_failed", "proxy.rs:1134", R, Of::Yes, &[("why", Str)]),
-    line(Half::Proxy, "client_read", "proxy.rs:1226", R, Of::Yes, &[("offset", U64)]),
-    line(Half::Proxy, "host_write", "proxy.rs:1283", R, Of::Yes, &[("offset", U64)]),
-    line(Half::Proxy, "request", "proxy.rs:701", R, Of::Yes, &[("method", Str), ("path", Str), ("query", Json), ("query_repeated", Json)]),
-    line(Half::Proxy, "request_head", "proxy.rs:774", R, Of::Yes, &[("length", U64), ("range", Json)]),
-    line(Half::Proxy, "command", "proxy.rs:821", R, Of::Yes, &[("name", Str), ("command_id", Str)]),
-    line(Half::Proxy, "response", "proxy.rs:956", R, Of::Yes, &[("status", U64), ("media", Str), ("framing", Str), ("declared_len", OrNull(&U64))]),
-    line(Half::Proxy, "body", "proxy.rs:1009", R, Of::Yes, &[("offset", U64)]),
-    line(Half::Proxy, "event", "proxy.rs:1030", R, Of::Yes, &[("id", OrNull(&Str)), ("data_bytes", U64), ("json", Bool), ("text_bytes", U64)]),
-    line(Half::Proxy, "body_end", "proxy.rs:1070", R, Of::Yes, &[("items", OrNull(&U64)), ("watermark", OrNull(&U64)), ("wire_bytes", U64), ("decoded_bytes", U64)]),
-    line(Half::Proxy, "invalid", "proxy.rs:729", R, Of::Yes, &[("why", Str)]),
-    line(Half::Proxy, "stray", "proxy.rs:1328", R, Of::Yes, &[("side", Str), ("bytes", U64)]),
-    line(Half::Proxy, "client_eof", "proxy.rs:1222", R, Of::Yes, &[]),
-    line(Half::Proxy, "client_close", "proxy.rs:1161", R, Of::Yes, &[]),
-    line(Half::Proxy, "host_shut", "proxy.rs:1300", R, Of::Yes, &[]),
-    line(Half::Proxy, "host_eof", "proxy.rs:1267", R, Of::Yes, &[]),
-    line(Half::Proxy, "client_shut", "proxy.rs:1313", R, Of::Yes, &[]),
-    line(Half::Proxy, "relay_end", "proxy.rs:1121", R, Of::Yes, &[("client_read", U64), ("host_written", U64), ("host_read", U64), ("client_written", U64), ("unfinished_response", U64), ("unfinished_request", U64)]),
+    line(Half::Proxy, "connect", "proxy.rs:1142", R, Of::Yes, &[]),
+    line(Half::Proxy, "connect_failed", "proxy.rs:1138", R, Of::Yes, &[("why", Str)]),
+    line(Half::Proxy, "client_read", "proxy.rs:1230", R, Of::Yes, &[("offset", U64)]),
+    line(Half::Proxy, "host_write", "proxy.rs:1287", R, Of::Yes, &[("offset", U64)]),
+    line(Half::Proxy, "request", "proxy.rs:705", R, Of::Yes, &[("method", Str), ("path", Str), ("query", Json), ("query_repeated", Json)]),
+    line(Half::Proxy, "request_head", "proxy.rs:778", R, Of::Yes, &[("length", U64), ("range", Json)]),
+    line(Half::Proxy, "command", "proxy.rs:825", R, Of::Yes, &[("name", Str), ("command_id", Str)]),
+    line(Half::Proxy, "response", "proxy.rs:960", R, Of::Yes, &[("status", U64), ("media", Str), ("framing", Str), ("declared_len", OrNull(&U64))]),
+    line(Half::Proxy, "body", "proxy.rs:1013", R, Of::Yes, &[("offset", U64)]),
+    line(Half::Proxy, "event", "proxy.rs:1034", R, Of::Yes, &[("id", OrNull(&Str)), ("data_bytes", U64), ("json", Bool), ("text_bytes", U64)]),
+    line(Half::Proxy, "body_end", "proxy.rs:1074", R, Of::Yes, &[("items", OrNull(&U64)), ("watermark", OrNull(&U64)), ("wire_bytes", U64), ("decoded_bytes", U64)]),
+    line(Half::Proxy, "invalid", "proxy.rs:733", R, Of::Yes, &[("why", Str)]),
+    line(Half::Proxy, "stray", "proxy.rs:1332", R, Of::Yes, &[("side", Str), ("bytes", U64)]),
+    line(Half::Proxy, "client_eof", "proxy.rs:1226", R, Of::Yes, &[]),
+    line(Half::Proxy, "client_close", "proxy.rs:1165", R, Of::Yes, &[]),
+    line(Half::Proxy, "host_shut", "proxy.rs:1304", R, Of::Yes, &[]),
+    line(Half::Proxy, "host_eof", "proxy.rs:1271", R, Of::Yes, &[]),
+    line(Half::Proxy, "client_shut", "proxy.rs:1317", R, Of::Yes, &[]),
+    line(Half::Proxy, "relay_end", "proxy.rs:1125", R, Of::Yes, &[("client_read", U64), ("host_written", U64), ("host_read", U64), ("client_written", U64), ("unfinished_response", U64), ("unfinished_request", U64)]),
     // The driver's main thread outside its section.
-    line(Half::Driver, "begin", "tui.rs:1485", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture_cap", U64), ("cap_option", Bool)]),
-    line(Half::Driver, "plan", "tui.rs:1491", D, Of::Yes, &[("bound_ns", U64), ("settle_ns", U64)]),
-    line(Half::Driver, "proxy", "tui.rs:1624", D, Of::Yes, &[("pid", U64), ("start_time", U64)]),
-    line(Half::Driver, "tui_exit", "tui.rs:1650", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
-    line(Half::Driver, "proxy_exit", "tui.rs:1661", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
-    line(Half::Driver, "exit", "tui.rs:1529", D, Of::No, &[("status", U64)]),
+    line(Half::Driver, "begin", "tui.rs:1489", D, Of::No, &[("pid", U64), ("start_time", U64), ("boot_id", Str), ("time_ns", Str), ("capture", Str), ("capture_cap", U64), ("cap_option", Bool)]),
+    line(Half::Driver, "plan", "tui.rs:1495", D, Of::Yes, &[("bound_ns", U64), ("settle_ns", U64)]),
+    line(Half::Driver, "proxy", "tui.rs:1632", D, Of::Yes, &[("pid", U64), ("start_time", U64)]),
+    line(Half::Driver, "tui_exit", "tui.rs:1658", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
+    line(Half::Driver, "proxy_exit", "tui.rs:1669", D, Of::Maybe, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("killed", Bool)]),
+    line(Half::Driver, "exit", "tui.rs:1533", D, Of::No, &[("status", U64)]),
     // The section's (stop and hangup a driver's that never got its release too: [`UNRELEASED`]).
     line(Half::Driver, "release", "tui.rs:862", R, Of::Yes, &[]),
     line(Half::Driver, "phase", "tui.rs:901", R, Of::Yes, &[("size", Str)]),
@@ -970,6 +970,7 @@ pub const DIAGNOSTICS: &[(&str, Holds)] = &[
     ("protocol", NUMBER),
     ("set_overflow", Holds::Flag),
     ("capture", Holds::Object),
+    ("recorded", Holds::Flag),
     ("cap", NUMBER),
     ("cap_option", Holds::Flag),
     ("overflow", Holds::OrNull(&NUMBER)),

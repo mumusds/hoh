@@ -153,6 +153,13 @@ def _identity(line) -> tuple:
     return line['pid'], line['start_time']
 
 
+def _run_capture(logs):
+    for producer in ('proxy', 'driver'):
+        line = logs.one(producer, 'begin')
+        if line['capture'] != 'on':
+            raise at(producer, line, f'capture={line["capture"]}: the perturbation A/B\'s arm, never acceptance (B7)')
+
+
 def _run_boot(logs):
     mine, its = logs.one('driver', 'begin'), logs.one('proxy', 'begin')
     if any(mine[k] != its[k] for k in ('boot_id', 'time_ns')):
@@ -201,6 +208,7 @@ R4 = (
          _tui_exit),
     Rule('driver.proxy_exit', ('driver:proxy_exit',), 'the proxy ended once, after the TUI, 0 on its stop', _proxy_exit),
     Rule('driver.exit', ('driver:exit',), 'the driver exited 0, right after its proxy\'s exit', _exit),
+    Rule('run.capture', ('proxy:begin', 'driver:begin'), 'both producers recorded their calls (B7)', _run_capture),
     Rule('run.boot', ('proxy:begin', 'driver:begin'), 'both logs are on one boot and time namespace', _run_boot),
     Rule('run.proxy', ('proxy:begin', 'driver:proxy'), 'the proxy log is the driver\'s proxy\'s', _run_proxy),
     Rule('run.window', ('proxy:begin', 'proxy:accept', 'proxy:exit', 'driver:begin', 'driver:proxy', 'driver:proxy_exit'),

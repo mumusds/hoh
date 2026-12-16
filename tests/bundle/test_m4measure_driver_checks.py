@@ -223,7 +223,7 @@ def replay_json(**driver):
             'metamorphic': {'seed': 1, 'differences': []},
             'capture': {'cap': tui_path.DRIVER_CAPTURE_CAP, 'cap_option': False},
             'journal': [{'seq': 0, 'mono_ns': 1, 'kind': 'begin', 'capture_cap': tui_path.DRIVER_CAPTURE_CAP,
-                         'cap_option': False}]}
+                         'cap_option': False, 'capture': 'on'}]}
     part.update(driver)
     return {'schema': 'm4_measure.proxy_replay/1', 'verdict': copy.deepcopy(part['verdict']), 'journal': [],
             'driver': part}
