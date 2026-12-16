@@ -1,5 +1,7 @@
-"""Handwritten S2-B journals, never PTY measurements or release results (TEST-012-01)."""
+"""Recorded S2-B attach and synthetic clause tests. No release results (TEST-012-01)."""
+from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -69,7 +71,7 @@ def openings(*, slow=5, count=100, extra=0, retract=False, unseen=False, fractio
 
 
 def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
-          limit=500, route='tasks', artifact='tool-part'):
+          limit=500, route='tasks', artifact='tool-part', extra=(), burst_at=None):
     p, d = logs()
     # A body, descriptor and extra page. Releasing the body on headers would hide a peak of three.
     a, b, c = [p.conn(2 * S) for _ in range(3)]
@@ -93,7 +95,21 @@ def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
         if post != 'incomplete':
             p.response(r, status=post, body=10)
         p.close(conn)
+    # The final check is at 3020 ms. The driver exits at 3422 ms.
     d.key('char', '> draft', 3 * S)
+    if burst_at is not None:
+        pending = []
+        for _ in range(3):
+            conn = p.conn(burst_at)
+            pending.append((conn, p.request(conn, '/v1/runs/L/events?limit=20')))
+        for conn, request in pending:
+            p.response(request, burst_at + MS, body=80, items=1)
+            p.close(conn)
+    for at, method, path, command in extra:
+        conn = p.conn(at)
+        r = p.request(conn, path, method=method, command=command)
+        p.response(r, status=202 if command else 200, body=10)
+        p.close(conn)
     return finish(p, d, (a,) if unfinished else ())
 
 
@@ -134,28 +150,41 @@ class T05(unittest.TestCase):
             with self.subTest(changed=changed):
                 self.failed(judge.first_screens(*openings(**changed)))
         self.failed(judge.first_screens(*openings(unseen=True)), 'SAMPLE_LOST')
+        # A navigation input reusing a confirmed opening id must fail even
+        # with matching sent/confirmed lists and an intact opening plan.
+        (size, ids), = model.sent
+        (_, samples), = model.samples
+        duplicate = replace(model, sent=((size, (ids[0], *ids)),),
+                            samples=((size, (replace(samples[0], input='enter', expected='navigation'), *samples)),))
+        self.failed(judge.first_screens(duplicate, plan), 'SAMPLE_LOST')
         for incorrect in [plan[:-1], plan + plan[:1], [dict(plan[0], kind='tool'), *plan[1:]],
                           [dict(plan[0], block_id='different'), *plan[1:]]]:
             self.failed(judge.first_screens(model, incorrect))
 
+    def copies(self, project, run_id='L'):
+        exports = project / '.hoh/exports'
+        exports.mkdir(parents=True)
+        records, receipts = {}, {}
+        for seq, kind in enumerate(KINDS, 1):
+            raw = f'X {kind} 正文 X'.encode() + (b'\n' if kind == 'diff' else b'')
+            sha = hashlib.sha256(raw).hexdigest()
+            identity = dict(kind=kind, block_id='id-' + kind, candidate_id='C1', run_id=run_id,
+                            seq=seq, sha256=sha, bytes=len(raw))
+            if kind in ('test', 'evidence'):
+                identity.update(evidence_id='e1', artifact_id=kind + '-artifact')
+            records[kind] = dict(identity, raw=raw)
+            receipts[kind] = dict(identity, path=str(exports / (sha + '.txt')))
+        before = judge.before_copy(project, records)
+        for k, r in receipts.items():
+            Path(r['path']).write_bytes(records[k]['raw'])
+
+        return records, receipts, before
+
     def test_012_01_copy_candidate_text_and_no_commands(self):
         with tempfile.TemporaryDirectory(prefix='s5b3-copy-') as tmp:
             project = Path(tmp)
+            records, receipts, before = self.copies(project)
             exports = project / '.hoh/exports'
-            exports.mkdir(parents=True)
-            records, receipts = {}, {}
-            for seq, kind in enumerate(KINDS, 1):
-                raw = f'X {kind} 正文 X'.encode() + (b'\n' if kind == 'diff' else b'')
-                sha = hashlib.sha256(raw).hexdigest()
-                identity = dict(kind=kind, block_id='id-' + kind, candidate_id='C1', run_id='L',
-                                seq=seq, sha256=sha, bytes=len(raw))
-                if kind in ('test', 'evidence'):
-                    identity.update(evidence_id='e1', artifact_id=kind + '-artifact')
-                records[kind] = dict(identity, raw=raw)
-                receipts[kind] = dict(identity, path=str(exports / (sha + '.txt')))
-            before = judge.before_copy(project, records)
-            for k, r in receipts.items():
-                Path(r['path']).write_bytes(records[k]['raw'])
 
             def verify(m=None, events=(), start=before):
                 return judge.copy_and_commands(m or proxy(), project, records, receipts, start,
@@ -164,6 +193,17 @@ class T05(unittest.TestCase):
             model = proxy()
             self.assertFalse(model.invalid, model.invalid)
             self.passed(verify(model))
+            for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'):
+                with self.subTest(method=method):
+                    attempt = proxy(extra=[(2200 * MS, method, '/v1/runs/L/tasks', None)])
+                    self.assertFalse(attempt.invalid, attempt.invalid)
+                    self.failed(verify(attempt), 'COMMAND_ATTEMPT')
+            for path in ('/v1/commands', '/v1/runs/L/unknown', '/v1/runs/L/tasks/extra',
+                         '/v1//runs/L/tasks', '/v1/runs//tasks', '/not-declared'):
+                with self.subTest(unknown=path):
+                    attempt = proxy(extra=[(2200 * MS, 'GET', path, None)])
+                    self.assertFalse(attempt.invalid, attempt.invalid)
+                    self.failed(verify(attempt), 'COMMAND_ATTEMPT')
             path = Path(receipts['diff']['path'])
             raw = records['diff']['raw']
             for damaged in [raw[:-1], raw[:-1] + b' ']:
@@ -215,6 +255,62 @@ class T05(unittest.TestCase):
             exports.symlink_to(moved, target_is_directory=True)
             self.failed(verify())
 
+    def test_012_01_writer_attach_routes(self):
+        # Original DR5 journals recorded by m4measure_tui.rs (component,
+        # Run::view). Use both entire logs in their original order.
+        folder = Path(__file__).with_name('fixtures') / 't05-attach'
+        def journal(name):
+            return [json.loads(line) for line in (folder / name).read_bytes().splitlines()]
+        driver = journal('driver.jsonl')
+        model = tui_path.derive(journal('proxy.jsonl'), driver)
+        self.assertFalse(model.invalid, model.invalid)
+        paths = {r.path for r in model.requests if r.method == 'GET'}
+        run, = [r.path.split('/')[-1] for r in model.requests if r.kind == 'run']
+        self.assertTrue({'/healthz', '/v1/runs', f'/v1/runs/{run}/inputs'} <= paths)
+        # DR5 itself has no copy or Tool read. Supply independent copy fixtures
+        # to exercise both legs of the judge, keeping the entire journal intact.
+        with tempfile.TemporaryDirectory(prefix='s5b3-dr5-') as tmp:
+            project = Path(tmp)
+            copies = self.copies(project, run)
+            self.passed(judge.copy_and_commands(model, project, *copies, run_id=run, candidate_id='C1', events=[]))
+        self.failed(judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part']),
+                    'CACHE_UNOBSERVED')
+
+    def test_012_01_plan_window_and_only_teardown_cancel(self):
+        tmp = tempfile.TemporaryDirectory(prefix='s5b3-window-')
+        self.addCleanup(tmp.cleanup)
+        project = Path(tmp.name)
+        copies = self.copies(project)
+
+        def check(model, command_reason=None, page_reason=None):
+            self.assertFalse(model.invalid, model.invalid)
+            self.assertEqual(model.detach.exit, 3422 * MS)
+            copied = judge.copy_and_commands(model, project, *copies, run_id='L', candidate_id='C1', events=[])
+            if command_reason:
+                self.failed(copied, command_reason)
+            else:
+                self.passed(copied)
+                self.assertEqual(copied['commands'], 0)
+            result = judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'])
+            if page_reason:
+                self.failed(result, page_reason)
+            else:
+                self.passed(result)
+                self.assertEqual(result['peak'], 2)
+
+        cancel = (3500 * MS, 'POST', '/v1/commands', ('CancelRun', 'c1'))
+        with self.subTest('cancel only after exit'):
+            check(proxy(extra=[cancel]))
+        with self.subTest('overlap after final check'):
+            check(proxy(burst_at=3020 * MS + 1))
+        with self.subTest('inclusive final instant'):
+            check(proxy(burst_at=3020 * MS), page_reason='CACHE_IN_FLIGHT')
+        for extra in [[(ms * MS, *cancel[1:])] for ms in (3020, 3021, 3422)] + [
+                [cancel, cancel], [(*cancel[:3], ('SendInput', 'c1'))],
+                [(3500 * MS, 'GET', '/undeclared', None)], [(3500 * MS, 'POST', '/v1/runs/L/tasks', None)]]:
+            with self.subTest(extra=extra):
+                check(proxy(extra=extra), 'COMMAND_ATTEMPT', 'UNEXPECTED_ROUTE')
+
     def test_012_01_proxy_pages_and_debug_rows_are_both_required(self):
         def evaluate(model, rows=None, samples=None):
             return judge.pages_and_debug(model, debug() if rows is None else rows,
@@ -224,6 +320,9 @@ class T05(unittest.TestCase):
         self.passed(evaluate(model))
         self.passed(evaluate(proxy(route='search')))
         self.passed(evaluate(proxy(route='evidence')))
+        self.passed(evaluate(proxy(extra=[(2200 * MS, 'GET', path, None)
+                                          for path in ('/healthz', '/v1/runs', '/v1/runs/L/inputs',
+                                                       '/v1/runs/L/issues', '/v1/capabilities')])))
         for change in [dict(tie=True, route='search'), dict(tie=True), dict(unfinished=True), dict(span=262145), dict(length=262145),
                        dict(limit=501), dict(artifact='other'), dict(route='unknown')]:
             with self.subTest(change=change):
