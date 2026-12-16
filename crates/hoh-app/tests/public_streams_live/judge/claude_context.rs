@@ -17,7 +17,7 @@
 //! | 6. A compaction boundary clears only the current sample. An unreviewed boundary is still a boundary. | `evaluate_main` | `ctxuse_r101_judge_refuses_replayed_message_after_compact`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G2_boundary` |
 //! | J2. Each frame kind has this module's closed member list, which is G's member and type table. `tool_use.input` keys `command`, `file_path` and `path` are strings when present. The drift test still compares the JSON both ways. | `shape_holds`, `closed_frame_shapes` | `ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways` |
 //! | J5. A configuration no rule decides is an error, never a number and never a default unknown. Init with no `session_id` key, a `parent_tool_use_id` that is neither null nor a string, and an unreviewed result stay `undecided`. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
-//! | J9. The judge decides only inside G. Any other frame in the attempt is `non-conformant <kind>, <line>`. | `parse_events` | `ctxuse_r400_j9_round4_claude_cases_are_in_g_or_error` |
+//! | J9. The judge decides only inside G. Any other frame in the attempt is `non-conformant <kind>, <line>`. A real frame outside G (an unrecorded shape, or a member the product's protocol review has not reviewed) fails the live check closed; it is caught, never judged. | `parse_events` | `ctxuse_r400_j9_round4_claude_cases_are_in_g_or_error`; `fix2_judge_accepts_every_real_recording_through_product_normalizer_p4` |
 //!
 //! Domain G (Amendment 9). A present member must match the cell. A round-4 shape with no
 //! recorded real frame is outside G. Citations are type-only; no raw line is copied here.
@@ -45,6 +45,14 @@
 //!
 //! A main-loop assistant (`parent_tool_use_id` JSON null) with no non-empty string `session_id`
 //! is outside G. An attempt with no `system/init` is outside G (`non-conformant system/init, 1`).
+//!
+//! Amendment 12 K2. G is the recorded real shapes whose every member is in the J2 table above.
+//! `tests/fixtures/protocol/claude/2.1.318/unauthenticated/stdout.jsonl` line 2 is a recorded
+//! assistant carrying `error` (string) and `is_api_error_message` (bool). Neither member is in
+//! the J2 table, so the frame is outside G and the verdict is `non-conformant assistant, 2`.
+//! Those members are not added to this table. A real frame outside G (an unrecorded shape, or a
+//! member the product's protocol review has not reviewed) fails the live check closed; it is
+//! caught, never judged.
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
