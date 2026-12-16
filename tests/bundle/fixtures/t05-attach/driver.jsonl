@@ -1,0 +1,38 @@
+{"boot_id":"60be0e8c-9de6-405d-b625-1f4fce967005","cap_option":false,"capture_cap":268435456,"kind":"begin","mono_ns":1581890786306782,"pid":3868674,"seq":0,"start_time":158189077,"time_ns":"time:[4026531834]"}
+{"bound_ns":2000000000,"kind":"plan","mono_ns":1581890786340775,"of":0,"seq":1,"settle_ns":300000000}
+{"kind":"proxy","mono_ns":1581890796924909,"of":0,"pid":3868675,"seq":2,"start_time":158189078}
+{"kind":"release","mono_ns":1581890837593872,"of":0,"seq":3}
+{"kind":"phase","mono_ns":1581890837788843,"of":0,"seq":4,"size":"80x24"}
+{"kind":"attach","mono_ns":1581890837943951,"of":3,"seq":5}
+{"kind":"child","mono_ns":1581890838497003,"of":5,"pid":3868680,"seq":6}
+{"kind":"out","mono_ns":1581890874242718,"offset":86,"read_ns":1581890874104315,"seq":7}
+{"kind":"out","mono_ns":1581890877903245,"offset":1944,"read_ns":1581890877614283,"seq":8}
+{"cursor":[0,0],"editor":"","end":"show_cup","kind":"frame","mono_ns":1581890877920820,"of":4,"seq":9,"size":"80x24"}
+{"cursor":[22,2],"editor":">","end":"show_cup","kind":"frame","mono_ns":1581890877930561,"of":4,"seq":10,"size":"80x24"}
+{"kind":"outcome","mono_ns":1581890877947869,"of":10,"seq":11,"status":"seen"}
+{"kind":"out","mono_ns":1581890982496015,"offset":4432,"read_ns":1581890982127324,"seq":12}
+{"cursor":[22,2],"editor":">","end":"show_cup","kind":"frame","mono_ns":1581890982534739,"of":4,"seq":13,"size":"80x24"}
+{"kind":"settle","mono_ns":1581891282756268,"of":5,"outcome":"quiet","seq":14,"stable_mono_ns":1581890982496015}
+{"kind":"tui","mono_ns":1581891283035045,"of":6,"pid":3868680,"seq":15,"start_time":158189083,"unit":"hoh-m4-tui-t2b7db40a-1.scope"}
+{"kind":"registered","mono_ns":1581891313718323,"of":15,"pid":3868680,"seq":16,"start_time":158189083,"unit":"hoh-m4-tui-t2b7db40a-1.scope"}
+{"kind":"check","mono_ns":1581891313797755,"of":5,"ok":true,"seq":17}
+{"expected":"> a","key":"char","kind":"input","mono_ns":1581891313828357,"of":4,"seq":18,"single_line":true}
+{"kind":"out","mono_ns":1581891320820012,"offset":4472,"read_ns":1581891320536107,"seq":19}
+{"cursor":[22,3],"editor":"> a","end":"show_cup","kind":"frame","mono_ns":1581891320842756,"of":18,"seq":20,"size":"80x24"}
+{"kind":"outcome","mono_ns":1581891320859378,"of":20,"seq":21,"status":"seen"}
+{"kind":"check","mono_ns":1581891320871838,"of":18,"ok":true,"seq":22}
+{"expected":"> ab","key":"char","kind":"input","mono_ns":1581891320880591,"of":4,"seq":23,"single_line":true}
+{"kind":"out","mono_ns":1581891324309816,"offset":4512,"read_ns":1581891324052993,"seq":24}
+{"cursor":[22,4],"editor":"> ab","end":"show_cup","kind":"frame","mono_ns":1581891324324958,"of":23,"seq":25,"size":"80x24"}
+{"kind":"outcome","mono_ns":1581891324336039,"of":25,"seq":26,"status":"seen"}
+{"kind":"check","mono_ns":1581891324346565,"of":23,"ok":true,"seq":27}
+{"expected":"> a","key":"backspace","kind":"input","mono_ns":1581891324353896,"of":4,"seq":28,"single_line":true}
+{"kind":"out","mono_ns":1581891327467189,"offset":4552,"read_ns":1581891327175483,"seq":29}
+{"cursor":[22,3],"editor":"> a","end":"show_cup","kind":"frame","mono_ns":1581891327480638,"of":28,"seq":30,"size":"80x24"}
+{"kind":"outcome","mono_ns":1581891327491085,"of":30,"seq":31,"status":"seen"}
+{"kind":"settle","mono_ns":1581891627705814,"of":4,"outcome":"quiet","seq":32,"stable_mono_ns":1581891327467189}
+{"kind":"check","mono_ns":1581891627773254,"of":28,"ok":true,"seq":33}
+{"kind":"hangup","master_closed":true,"mono_ns":1581891631994939,"of":0,"seq":34}
+{"exit":129,"killed":false,"kind":"tui_exit","mono_ns":1581891642271139,"of":6,"seq":35,"signal":null}
+{"exit":0,"killed":false,"kind":"proxy_exit","mono_ns":1581891662554131,"of":2,"seq":36,"signal":null}
+{"kind":"exit","mono_ns":1581891675384686,"seq":37,"status":0}
