@@ -1,7 +1,7 @@
 //! Occupancy of the link's decoded event queue, including public payloads.
 use super::Got;
-use super::{Connection, Failure, HostInfo, inputs_page_limit};
-use crate::client::{call, encode, transport};
+use super::{Connection, Failure, HostInfo, Look, Read, inputs_page_limit, look_again, said};
+use crate::client::{Reply, call, encode, transport};
 use hoh_core::persistence::InputsPage;
 use serde_json::Value;
 use std::sync::{
@@ -415,11 +415,9 @@ fn tail(get: &Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Fa
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Boot {
     At(i64),
-    /// Stopped, the connection changed, a 403, or the link closed: the reader ends.
+    /// Stopped, the connection changed, a 403, any other answer of the route (said once), or the link closed: the
+    /// reader ends.
     Ended,
-    /// A page got no answer and the host was not found again: the host is looked for again before the window is read
-    /// once more, as a stream that got no answer is (REQ-005 behaviour 3, ADR-021 decision 10).
-    Unanswered,
 }
 
 /// Start from the snapshot even on the first reconnect. A rebuild is visible and
@@ -431,8 +429,96 @@ pub(super) fn bootstrap(
     send: &Sender,
     stop: &AtomicBool,
     generation: u64,
+    outage: &std::cell::Cell<bool>,
 ) -> Boot {
-    read_window(connection, run, snapshot, send, stop, generation).unwrap_or(Boot::Ended)
+    read_window(connection, run, snapshot, send, stop, generation, outage).unwrap_or(Boot::Ended)
+}
+
+/// Why [`page`] ends the reader (every other failure is the route's answer, or said by it).
+const ENDED: &str = "ENDED";
+
+fn ended() -> Failure {
+    Failure::new(ENDED, "the reader ends", 69)
+}
+
+/// A 503's own words, as its body names them (ADR-016 decision 12).
+fn host_words(reply: &Reply) -> String {
+    let doc = reply.json();
+    format!(
+        "{} {}",
+        doc["code"].as_str().unwrap_or("GONE"),
+        doc["message"].as_str().unwrap_or("the host is stopping")
+    )
+}
+
+/// (DC-FLAKE69-HOST H1-H3) The reader's one page request, for every page it reads (getRun, each page of the
+/// window, the project page): `path` is asked of the connection's host and the outcome classified by [`Read::of`].
+/// A 503 or no answer is that host's end: said once per outage ([`said`]), then the host is looked for again
+/// ([`look_again`], until it is found: nothing is asked meanwhile) and once found the same `path` is asked of it, so
+/// the window keeps its query and watermark and the old token never reaches the next host. `unanswered` is what a
+/// request without an answer is said as at once (`getRun unavailable`); `None` says nothing until the look fails,
+/// and then why the host was not found (as a page's read did), once. A 403 is the answer (`Ok`): the route ends the
+/// reader with the host's words (ADR-021 decision 10); any other answer is the route's too. `Err` ends the reader:
+/// stopped, changed, closed or refused meanwhile. A host's answer ends the outage.
+pub(super) fn page(
+    connection: &Connection,
+    path: &str,
+    send: &Sender,
+    stop: &AtomicBool,
+    generation: u64,
+    outage: &std::cell::Cell<bool>,
+    unanswered: Option<&str>,
+) -> Result<Reply, Failure> {
+    let current = || !stop.load(Ordering::Acquire) && connection.generation() == generation;
+    loop {
+        if !current() {
+            return Err(ended());
+        }
+        let answer = call(&connection.host(), "GET", path, None);
+        match Read::of(answer.as_ref().ok().map(|reply| reply.status), connection) {
+            Read::Answered => {
+                outage.set(false);
+                return answer.map_err(|_| ended());
+            }
+            // A 403 is the route's answer; a connection refused meanwhile ends the reader here.
+            Read::Refused => {
+                outage.set(false);
+                return match answer {
+                    Ok(reply) if reply.status == 403 => Ok(reply),
+                    _ => Err(ended()),
+                };
+            }
+            Read::Gone => {
+                if let Ok(reply) = &answer
+                    && said(outage, send, &host_words(reply)).is_err()
+                {
+                    return Err(ended());
+                }
+            }
+            Read::Lost => {
+                if let Some(words) = unanswered
+                    && said(outage, send, words).is_err()
+                {
+                    return Err(ended());
+                }
+            }
+        }
+        // The host's end: looked for again until it is found (one look per 500 ms, nothing asked meanwhile); the
+        // failure said once.
+        loop {
+            match look_again(connection, stop, generation) {
+                Look::Found => break,
+                Look::NotFound(why) => {
+                    if unanswered.is_none()
+                        && said(outage, send, &format!("{}: {}", why.code, why.message)).is_err()
+                    {
+                        return Err(ended());
+                    }
+                }
+                Look::Ended => return Err(ended()),
+            }
+        }
+    }
 }
 
 /// [`bootstrap`]'s read; `None` once the link closed under it.
@@ -443,37 +529,32 @@ fn read_window(
     send: &Sender,
     stop: &AtomicBool,
     generation: u64,
+    outage: &std::cell::Cell<bool>,
 ) -> Option<Boot> {
-    // A dead socket during E/T/I has the same one rediscovery as a shell GET.
-    // Keep its exact query and H. A reply (including 403) is never a lost socket.
+    // (DC-FLAKE69-HOST H1-H3) Every page is read by [`page`]: a 503 or a page without an answer is the host's end,
+    // said once and looked for again before the same page is read of the host found again (its query and the H
+    // kept; the old token never reaches the next host). Any other answer is the route's, below.
     let current = || !stop.load(Ordering::Acquire) && connection.generation() == generation;
-    let get =
-        |path: &str| super::get_from_while(connection, path, current).map_err(Failure::unreachable);
-    let mut notified = false;
+    let get = |path: &str| page(connection, path, send, stop, generation, outage, None);
     while current() && connection.refused().is_none() {
         if snapshot.is_none() {
-            match get(&format!("/v1/runs/{}", encode(run))) {
+            match page(
+                connection,
+                &format!("/v1/runs/{}", encode(run)),
+                send,
+                stop,
+                generation,
+                outage,
+                Some("getRun unavailable"),
+            ) {
                 Ok(reply) if reply.status == 200 => snapshot = Some(reply.json()),
-                Ok(reply) if reply.status == 503 => {
-                    if !notified {
-                        send.send(Got::Unavailable("getRun HTTP 503".to_owned()))
-                            .ok()?;
-                        notified = true;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    continue;
-                }
-                // A getRun that got no answer is looked for again before it is read once more; any other answer ends.
-                Err(_) if current() && connection.refused().is_none() => {
-                    send.send(Got::Unavailable("getRun unavailable".to_owned()))
-                        .ok()?;
-                    return Some(Boot::Unanswered);
-                }
-                _ => {
+                // Any other answer ends the reader, as before.
+                Ok(_) => {
                     send.send(Got::Unavailable("getRun unavailable".to_owned()))
                         .ok()?;
                     return Some(Boot::Ended);
                 }
+                Err(_) => return Some(Boot::Ended),
             }
         }
         let value = snapshot.as_ref()?;
@@ -484,6 +565,8 @@ fn read_window(
             return Some(Boot::Ended);
         }
         match tail(&get, run, value, h) {
+            // The reader ends under the read (stopped, changed, closed or refused): nothing is said.
+            Err(e) if e.code == ENDED => return Some(Boot::Ended),
             // A 403 itself advances the generation. Report this refusal on
             // its own link, then end without retrying or installing a window.
             Err(e) if e.status == Some(403) => {
@@ -510,14 +593,14 @@ fn read_window(
                 // A fixture can have a Run without a positive project seq. There is no
                 // valid SSE cursor yet. Wait for a real watermark before resnapshotting.
                 loop {
-                    if !current() || connection.refused().is_some() {
-                        return Some(Boot::Ended);
-                    }
                     if let Ok(page) = get("/v1/project/events?order=desc&limit=1")
                         && page.status == 200
                         && page.json()["watermark"].as_i64().is_some_and(|h| h > 0)
                     {
                         break;
+                    }
+                    if !current() || connection.refused().is_some() {
+                        return Some(Boot::Ended);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
@@ -527,21 +610,12 @@ fn read_window(
                 send.send(Got::Expired(e.snapshot_watermark)).ok()?;
                 snapshot = None;
             }
+            // (H1 `Answered`, H4) Any other answer of the route (a 5xx, a 404, a body the page cannot use) is said
+            // once and ends the reader, as on f2fad213: never a lost page, read again without end (R-104). A 503
+            // or a page without an answer never comes this far.
             Err(e) => {
-                if !notified {
-                    send.send(Got::Unavailable(format!("{} {}", e.code, e.message)))
-                        .ok()?;
-                    notified = true;
-                }
-                if e.status != Some(503) {
-                    // No answer and no host found again: the caller looks for the host before reading once more
-                    // (the reason was said). A stale or changed connection, or a stop, ends the reader.
-                    return Some(if current() && connection.refused().is_none() {
-                        Boot::Unanswered
-                    } else {
-                        Boot::Ended
-                    });
-                }
+                said(outage, send, &format!("{} {}", e.code, e.message)).ok()?;
+                return Some(Boot::Ended);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
