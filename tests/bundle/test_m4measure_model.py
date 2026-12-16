@@ -1,13 +1,14 @@
 """M4-T10 S2-B r6 phase C (DC-T10S2B-OBS r6 R4, M4-M6, A1.9, C9, C11): the sealed Model, the converters that read nothing
 else, and the reduced run protocol.
 
-- M5: a Model is built by the derivation alone; a replaced, rebuilt or mutated one is OBSERVATION_INVALID.
+- M5, C15: a Model is built by read_run alone, from a bound report; a replaced, rebuilt or mutated one is OBSERVATION_INVALID.
 - C9: tui_rules.TRACE names every Model field's producer lines and their class (schema.rs LINES'); no class V, none unnamed.
   An edit of a line changes only the Model fields that name it.
 - M6: no converter, nor a function it reaches, loads a name outside a pinned list; tui_rules.OUTPUTS names each output's
   Model fields, and an edit of a field changes only the outputs that name it.
-- R4: tui_rules.R4 covers exactly the lifecycle lines (schema.rs LINES' class D, stop and hangup of an unreleased driver);
-  each row refuses its own edits by its name, and without the row nothing else says so.
+- R4: tui_rules.R4 covers exactly the lifecycle lines (schema.rs LINES' class D, stop and hangup of an unreleased driver)
+  and the five section lines its rows hold to them (SECTION); each row refuses its own edits by its name, and without the
+  row nothing else says so.
 - R5: the docs view's tables (docs/m4-fixture-verification.md) are the code's.
 - r5 M4: one process in two runs of a round is refused, for each producer alone.
 Synthetic logs (test_m4measure_tui); the real runs are the Rust tests'."""

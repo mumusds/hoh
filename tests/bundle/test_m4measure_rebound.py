@@ -19,7 +19,7 @@ PKG = ROOT / 'scripts/product/m4measure'
 EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 DOCS = ROOT / 'docs/m4-fixture-verification.md'
 sys.path.insert(0, str(PKG))
-import collect, derive, owned, tui_path, tui_rules  # noqa: E402
+import collect, derive, owned, tui_chain, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, NAME, SEALED, Run, invalid, outputs, sha  # noqa: E402
 from test_m4measure_captured import captured  # noqa: E402
 from test_m4measure_tui import renumber, valid_run  # noqa: E402
@@ -334,14 +334,15 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
         run.builds(run.exe)
         return run
 
-    def refused(self, run, reason):
+    def refused(self, run, reason, read=None):
+        """The binding is INVALID for `reason` alone, and the read refuses it by that name, or by `read`."""
         try:
             record = run.bind()
         except (OSError, collect.CollectError) as exc:
             self.fail(f'{type(exc).__name__} left the binding without a record')
         self.assertEqual((record['valid'], record['reasons']), (False, [reason]), run.said)
         self.assertEqual({p.name for p in run.at.iterdir()}, {'record.json'})
-        invalid(self, run.read(), reason)
+        invalid(self, run.read(), read or reason)
 
     def test_s2b_r6cf1_r1902_symlink_before(self):
         for name in ALL:
@@ -373,11 +374,14 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
 
     def test_s2b_r6cf1_the_measured_binary_behind_a_link_is_not_run(self):
         for what, file in (('the binary', lambda r: r.exe), ('builds.json', lambda r: r.ev / 'm4/builds.json')):
-            for how in ('a symlink', 'a hard link', 'a directory'):
+            for how, said in (('a symlink', 'a symbolic link'), ('a hard link', '2 hard links'),
+                              ('a directory', 'not a regular file')):
                 with self.subTest(file=what, now=how):
                     run = self.run_of()
                     links(file(run), how, self)
-                    self.refused(run, 'executable')
+                    # The read asks every place of the chain first: it meets builds.json's own state before the record.
+                    self.refused(run, 'executable', f'builds.json: {said}' if what == 'builds.json' else None)
+                    self.assertIn(f': {said}', run.said[0])
                     self.assertFalse(self.ran.exists(), 'it ran')
                 self.doCleanups()
 
@@ -408,6 +412,21 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
                 run.exe.write_bytes(kept)
                 self.assertEqual(outputs(run.read()), want)
             self.doCleanups()
+
+    def test_s2b_r6cf1_r1903_the_image_is_the_hashed_bytes_for_good(self):
+        # What is executed: no writer, the process itself included, changes it after its hash; no one has it after its use.
+        run = self.run_of()
+        data = run.exe.read_bytes()
+        with tui_chain.image(run.exe) as (program, sha256):
+            run.exe.write_bytes(b'another program')
+            for change in (lambda: Path(program).write_bytes(b'x'), lambda: os.truncate(program, 0),
+                           lambda: os.pwrite(int(Path(program).name), b'x', 0),
+                           lambda: os.pwrite(int(Path(program).name), b'x', len(data))):
+                with self.assertRaises(OSError):
+                    change()
+            self.assertEqual((Path(program).read_bytes(), sha256), (data, sha(data)))
+            self.assertFalse(os.get_inheritable(int(Path(program).name)))
+        self.assertFalse(os.path.exists(program))
 
     def test_s2b_r6cf1_r1952_a_binary_that_does_not_start_is_replay_exit(self):
         for what, make in (('no program', lambda p: p.write_bytes(b'\x00\x01 no program\n')), ('no execute bit', lambda p: p.chmod(0o644))):

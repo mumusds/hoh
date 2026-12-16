@@ -8,7 +8,6 @@ that is not valid first. The real captures are the Rust tests' (crates/hoh-app/t
 m4measure_tui.rs)."""
 import copy, hashlib, json, shutil, sys, tempfile, unittest
 from pathlib import Path
-from unittest import mock
 from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'

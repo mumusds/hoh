@@ -28,11 +28,11 @@ Here:
   kind's fields, `of` to the earlier line it belongs to), no stored duration, end, total, count or summary. GRAMMAR
   declares every kind; `load` checks only the generic invariants; `derive` holds the lifecycle lines and the two logs'
   shared clock and boot to R4's table (tui_rules.R4) and places every line of the sections in ONE pass per log
-  (P2), giving a sealed `Model` (P3, r5 M5; each field's producer lines in tui_rules.TRACE) or OBSERVATION_INVALID
-  naming the row or the line's seq. Every converter takes only the model: `attach_window` (the Q6 attach window),
-  `cache_facts` and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7), `detach_sample` and
-  `detach_verdict` (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
-  (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
+  (P2), giving the facts of a `Model` (P3; each field's producer lines in tui_rules.TRACE) or OBSERVATION_INVALID
+  naming the row or the line's seq. It seals nothing. Every converter takes only the sealed model: `attach_window` (the
+  Q6 attach window), `cache_facts` and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7),
+  `detach_sample` and `detach_verdict` (tui_judge.detach_clause on the tuple of the round's models), `input_samples`
+  and `input_verdict` (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
 - Both producers' facts come from the REPLAY journals (DC-T10S2B-OBS r6 A1.1), never from a live log: `read_proxy` and
   `read_driver` read D/replay.json, which `m4_measure replay` wrote by re-running the proxy's relays and the driver's
@@ -42,8 +42,9 @@ Here:
   overflow, no token outside its header), the report's own journal and capture are the sealed files' (R-1851), the
   write-outs' primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each
   capture cap is the production one; the derivation checks B4's relations (proxy_checks.relation_problems).
-- A run's model has one way in (A1.7): tui_bind.bind_run judges the run with those two readers in the measure phase and
-  binds its report, and `read_run` builds the model from the bound replay.json alone (derive.bound_replay).
+- A run's model has one way in (A1.7, Amendment 8 C15): tui_bind.bind_run judges the run with those two readers in the
+  measure phase and binds its report; derive.bound_replay holds the whole binding again when the report is read (C16), and
+  `read_run` alone then builds and seals a `Model`, from that report (r5 M5).
 
 An observation is VALID iff A1.2's invariants hold, the replay consumed every record without divergence, the live journals
 are the replay's, A1.3's checks pass, R4 accepts the lifecycle, and the report is bound. Guaranteed then: every number a
@@ -64,12 +65,14 @@ import driver_checks
 import judge
 import private
 import proxy_checks
+import tui_chain
 import tui_judge
 import tui_rules
 from deadline import Deadline
 from derive import Unbound, bound_replay, result
 from private import SetupError
 from proc import alive_as, cgroup_of, parent, start_time, stat_fields, write_json
+from tui_chain import REFUSALS, SEALED  # noqa: F401  (the declarations, also by this module's name)
 
 READY_S = 60.0       # the driver's D/ready.json after its launcher started: the PTY opened, the proxy ready
 TUI_S = 120.0        # D/tui.json after the release: the TUI's first stable screen
@@ -285,12 +288,6 @@ RELAY_TOTALS = ('client_read', 'host_written', 'host_read', 'client_written', 'u
                 'unfinished_request')
 CAPTURE_CAP = 1 << 30        # the proxy's production capture cap (proxy_env.rs CAP): a lower one is a test option
 DRIVER_CAPTURE_CAP = 256 << 20   # the driver's (tui_env.rs CAP)
-# The sealed files a replay reads, each half's: its report names every one that is there with its digest (C12.2).
-SEALED = {'proxy': ('proxy-calls.jsonl', 'proxy-c2h.bin', 'proxy-h2c.bin', 'proxy.jsonl'),
-          'driver': ('driver-calls.jsonl', 'driver-pty.bin', 'driver-plan.json', 'driver.jsonl')}
-# What a producer whose run is not whole leaves (tui_env.rs REFUSALS): with any of them the directory has no evidence,
-# whatever else it holds (C12.3).
-REFUSALS = ('token-verdict.json', 'driver-invalid.json', 'proxy-invalid.json')
 REQUEST = ('request',)
 RESPONSE = ('response',)
 GRAMMAR = {
@@ -623,16 +620,16 @@ class Source:
     captures: tuple           # ((name, sha256), ...)
 
 
-_SEAL = object()              # the derivation's private token: what builds a Model
-_DERIVED = set()              # the digest of every model the derivation built
+_SEAL = object()              # read_run's private token: what builds a Model
+_DERIVED = set()              # the digest of every model read_run built
 
 
 @dataclass(frozen=True)
 class Model:
-    """One TUI run derived from its two logs (P2, P3), built only by `derive`: `invalid` says why it is
+    """One TUI run derived from its two logs (P2, P3), built only by `read_run`: `invalid` says why it is
     OBSERVATION_INVALID (then it holds no fact), else every value the converters use, each traced to its producer's
-    lines by tui_rules.TRACE. Sealed (r5 M5): the constructor refuses without the derivation's token, and a converter
-    takes only a model whose content is one the derivation built (`sealed`): a replaced, rebuilt or mutated one is
+    lines by tui_rules.TRACE. Sealed (r5 M5, C15): the constructor refuses without this module's token, and a converter
+    takes only a model whose content is one `read_run` built (`sealed`): a replaced, rebuilt or mutated one is
     OBSERVATION_INVALID."""
     seal: InitVar[object]
     invalid: tuple = ()
@@ -650,7 +647,7 @@ class Model:
 
     def __post_init__(self, seal):
         if seal is not _SEAL:
-            raise TypeError('a Model is built only by the derivation (tui_path.derive)')
+            raise TypeError('a Model is built only from a bound run (tui_path.read_run)')
 
 
 def _digest(m: Model) -> str:
@@ -658,19 +655,13 @@ def _digest(m: Model) -> str:
     return hashlib.sha256(repr(m).encode('utf-8', 'backslashreplace')).hexdigest()
 
 
-def _model(**facts) -> Model:
-    m = Model(_SEAL, **facts)
-    _DERIVED.add(_digest(m))
-    return m
-
-
-def _invalid(*why) -> Model:
-    """An invalid observation (C11): a new model with its reasons alone, never a valid one with facts taken away."""
-    return _model(invalid=tuple(str(w)[:300] for w in why)[:10])
+def _invalid(*why) -> dict:
+    """The facts of an invalid observation (C11): its reasons alone, never a valid one's with some taken away."""
+    return {'invalid': tuple(str(w)[:300] for w in why)[:10]}
 
 
 def sealed(m) -> bool:
-    """`m` is a model the derivation built, as it built it."""
+    """`m` is a model `read_run` built, as it built it."""
     return isinstance(m, Model) and _digest(m) in _DERIVED
 
 
@@ -1190,19 +1181,14 @@ def _at_detach(requests: tuple, dt: Detach) -> Detach:
     return replace(dt, commands=tuple(dict.fromkeys(near)), send_input=send)
 
 
-def derive(proxy_raw: list, driver_raw: list, refused=(), source: Source | None = None) -> Model:
+def derive(proxy_raw: list, driver_raw: list) -> dict:
     """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (their replay journals) through
     `load`'s generic invariants, then R4's table over the lifecycle lines and both logs (tui_rules.R4: one boot and time
     namespace, the proxy log the driver's proxy's and inside its window, three processes, the start and end orders, the
     exits), then ONE pass each that places every line of the sections and reads its facts; the getRun watermark read by a
     getRun request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID
-    naming the first broken row and the first line each pass refuses, and the model holds no fact. Never an exception.
-    `refused`: the problems the reader found (each makes the model invalid). `source`: the bound replay.json the logs are
-    from (`read_run`); logs from anywhere else are no observation (A1.7)."""
-    if refused:
-        return _invalid(*refused)
-    if not isinstance(source, Source):
-        return _invalid('replay.json: not bound: these journals are no run\'s (A1.7)')
+    naming the first broken row and the first line each pass refuses, and no fact. Never an exception. It gives a Model's
+    fields, not a Model: nothing here says whose logs these are, so no converter takes the result (C15; `read_run`)."""
     found = []
     try:
         plines, problems = load(proxy_raw, 'proxy')
@@ -1226,9 +1212,9 @@ def derive(proxy_raw: list, driver_raw: list, refused=(), source: Source | None 
         head_seq = runs[0].watermark if runs else None
         attach = Attach(start=start, first_screen=first, first_screen_read=read, stable=stable, child_pid=child,
                         head_seq=head_seq)
-        return _model(source=source, driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'],
-                      attach=attach, requests=requests, events=events, sent=run['sent'], samples=run['samples'],
-                      detach=_at_detach(requests, run['detach']))
+        return dict(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
+                    requests=requests, events=events, sent=run['sent'], samples=run['samples'],
+                    detach=_at_detach(requests, run['detach']))
     except Unplaced as exc:
         return _invalid(*found, str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
@@ -1246,11 +1232,6 @@ def _said(diagnostic) -> str:
 VALID = {'valid': True, 'problems': [], 'divergences': [], 'journal_equal': True, 'journal_problems': []}
 
 
-def _same(a, b) -> bool:
-    """One JSON value: of the same types too (Python's True equals 1, its 1 equals 1.0)."""
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
-
-
 def _refusals(part: dict) -> list:
     """Why one half of a replay (its verdict, its metamorphic result) is not valid, in its own words: valid is exactly
     the verdict a replay without any diagnostic writes (proxy_replay.rs `judged`)."""
@@ -1261,7 +1242,7 @@ def _refusals(part: dict) -> list:
         problems += [f'replay: {_said(p)}' for p in _listed(verdict, 'journal_problems')[:5]]
     if not isinstance(metamorphic, dict) or metamorphic.get('differences') != []:
         problems.append('replay: the metamorphic check found a difference')
-    return problems or ([] if _same(verdict, VALID) else ['replay: not valid'])
+    return problems or ([] if tui_chain.same(verdict, VALID) else ['replay: not valid'])
 
 
 def _listed(part: dict, key: str) -> list:
@@ -1288,14 +1269,9 @@ def _cap_problems(journal: list, end, cap: int) -> list:
     return problems
 
 
-def _markers(d: Path) -> list:
-    """C12.3: the refusal artifacts in the directory, whatever kind of entry has the name."""
-    return [f'{name}: the run is not whole' for name in REFUSALS if os.path.lexists(d / name)]
-
-
-def _binding(d: Path, replay: dict, half: str) -> list:
+def _binding(d: Path, replay: dict, half: str, sealed_files: dict) -> list:
     """C12.2: the report binds to the sealed files there now: it names each one in the directory and each of `half`'s,
-    once, with the digest the file has."""
+    once, with the digest the file has. Their bytes go into `sealed_files`, by name."""
     listed, known = replay.get('sources'), SEALED['proxy'] + SEALED['driver']
     if not isinstance(listed, list) or not all(
             isinstance(s, dict) and set(s) == {'name', 'sha256'} and s['name'] in known for s in listed):
@@ -1308,11 +1284,11 @@ def _binding(d: Path, replay: dict, half: str) -> list:
                 problems.append(f'sources: {name} is not named')
             continue
         try:
-            now = hashlib.sha256((d / name).read_bytes()).hexdigest()
-        except OSError as exc:
-            problems.append(f'sources: {name}: {type(exc).__name__}')
+            sealed_files[name] = tui_chain.read(d / name)
+        except tui_chain.Refused as exc:
+            problems.append(f'sources: {exc}')
             continue
-        if now != digests[name]:
+        if hashlib.sha256(sealed_files[name]).hexdigest() != digests[name]:
             problems.append(f'sources: {name} is not the file that was replayed')
     return problems
 
@@ -1330,43 +1306,20 @@ def _part(replay, half: str) -> tuple:
     return (None if refused else part), refused
 
 
-def _published(d: Path, part: dict, half: str) -> list:
-    """R-1851: what the report publishes is the sealed files' (C7.5, C12.4): its journal line for line the sealed
-    journal's, its `capture` the fields of the call records' end record. The report's own digest is bound after this
-    (A1.7, tui_bind); here an edit of it between the replay and the binding is seen. No fact is read from the live
-    journal: it can only refuse."""
-    calls, _, _, journal = SEALED[half]
-    try:
-        live = [json.loads(line) for line in (d / journal).read_bytes().splitlines()]
-        end = json.loads((d / calls).read_bytes().splitlines()[-1])
-    except (OSError, ValueError, IndexError) as exc:
-        return [f'replay.json: the sealed files are not read: {type(exc).__name__}']
-    problems = []
-    if not _same(part['journal'], live):
-        problems.append(f'replay.json: its journal is not {journal} (R-1851)')
-    capture = part.get('capture')
-    if not isinstance(capture, dict) or not isinstance(end, dict) or not _within(capture, end):
-        problems.append(f'replay.json: its capture is not the end record of {calls} (R-1851)')
-    return problems
-
-
-def _within(a, b) -> bool:
-    """Every field of `a`, at any depth of objects, is `b`'s."""
-    if isinstance(a, dict) and isinstance(b, dict):
-        return all(k in b and _within(v, b[k]) for k, v in a.items())
-    return _same(a, b)
-
-
 def _half(d: Path, half: str) -> tuple:
     """`half`'s object of D/replay.json when it may be used, else None; the problems found."""
-    problems = _markers(d)
+    problems = [f'{name}: the run is not whole' for name in tui_chain.markers(d)]
     try:
-        replay = json.loads((d / 'replay.json').read_text())
-    except (OSError, ValueError) as exc:
+        replay = json.loads(tui_chain.read(d / 'replay.json'))
+    except tui_chain.Refused as exc:
+        return None, problems + [str(exc)]
+    except ValueError as exc:
         return None, problems + [f'replay.json: {type(exc).__name__}']
     part, refused = _part(replay, half)
     if part is not None:
-        refused = _binding(d, replay, half) or _published(d, part, half)
+        files = {}
+        refused = _binding(d, replay, half, files) or [
+            f'replay.json: {p}' for p in tui_chain.unpublished(part, half, files)]
     return (None if problems or refused else part), problems + refused
 
 
@@ -1408,18 +1361,22 @@ SCHEMAS = {'proxy': 'm4_measure.proxy_replay/1', 'driver': 'm4_measure.driver_re
 
 
 def read_run(evidence: Path, name: str) -> Model:
-    """The model of the TUI run bound as `name` (tui_bind.bind_run), and the only way to a run's model: both halves'
-    journals from the bound replay.json alone (`derive.bound_replay`, A1.7: never a directory's, never a live log). A
-    record or a report that does not bind (another execution's, another build's, edited, incomplete) makes the model
-    invalid. Never an exception."""
+    """The model of the TUI run bound as `name` (tui_bind.bind_run), and the only way to a run's model (C15): both halves'
+    journals from the bound replay.json alone, after `derive.bound_replay` held its binding again (A1.7, C16: never a
+    directory's report, never a live log). A record or a report that does not bind (another execution's, another build's,
+    edited, incomplete) makes the model invalid. Never an exception."""
     try:
-        report, record = bound_replay(evidence, name)
+        facts = _facts(*bound_replay(evidence, name))
     except Unbound as exc:
-        return _invalid(f'replay.json: {exc}')
-    named = [s['name'] for s in record['captures']]
-    refused = [] if sorted(named) == sorted(SEALED['proxy'] + SEALED['driver']) else [
-        'sources: not both halves\' sealed files, each once']
-    journals = {}
+        facts = _invalid(f'replay.json: {exc}')
+    m = Model(_SEAL, **facts)
+    _DERIVED.add(_digest(m))
+    return m
+
+
+def _facts(report: dict, record: dict) -> dict:
+    """A Model's fields from a bound report and its record: the reader's own checks of both halves, then the derivation's."""
+    refused, journals = [], {}
     for half, cap in (('proxy', CAPTURE_CAP), ('driver', DRIVER_CAPTURE_CAP)):
         part, problems = _part(report, half)
         if part is not None:
@@ -1428,14 +1385,18 @@ def read_run(evidence: Path, name: str) -> Model:
             problems = problems + _cap_problems(part['journal'], part.get('capture'), cap)
             journals[half] = part['journal']
         refused += problems if half == 'proxy' else [f'driver {p}' for p in problems]
-    source = Source(replay_sha256=record['replay_sha256'], executable_sha256=record['executable_sha256'],
-                    captures=tuple((s['name'], s['sha256']) for s in record['captures']))
-    return derive(journals.get('proxy'), journals.get('driver'), refused=refused, source=source)
+    if refused:
+        return _invalid(*refused)
+    facts = derive(journals['proxy'], journals['driver'])
+    if 'invalid' in facts:
+        return facts
+    return dict(facts, source=Source(replay_sha256=record['replay_sha256'], executable_sha256=record['executable_sha256'],
+                                     captures=tuple((s['name'], s['sha256']) for s in record['captures'])))
 
 
 # -- the converters: each takes only the derived Model (P3) -----------------------------------------------------------
 def _why(m: Model) -> list:
-    """Why no converter may use `m`: it is not the model the derivation built, or an invalid one; else nothing."""
+    """Why no converter may use `m`: it is not the model `read_run` built, or an invalid one; else nothing."""
     if not sealed(m):
         return ["model: not the derivation's, as it built it"]
     return list(m.invalid)
