@@ -6507,6 +6507,216 @@ fn assert_public_diagnostics_or_one_end_gap(rows: &[Value], require_one: bool) -
     }
 }
 
+/// FLA-R-100: [`assert_public_diagnostics_or_one_end_gap`] case by case. Every verdict is stated here by
+/// hand from the helper's contract, never computed by the helper: a row is `public.diagnostic` or
+/// `public.gap`; the gaps are none, or exactly one all-zero `public_storage_interrupted_at_process_end`
+/// of block `T2/attempt-1/public/end`; `require_one` (the held-drain reproduction) must see that one gap.
+/// Every other shape is refused.
+#[test]
+fn flake73_table_test_027_04_a_only_diagnostics_or_one_legal_end_gap() {
+    use serde_json::json;
+    const END: &str = "public_storage_interrupted_at_process_end";
+    const BLOCK: &str = "T2/attempt-1/public/end";
+    fn gap(reason: &str, bytes: i64, parts: i64, unrecorded: i64, block: &str) -> Value {
+        json!({"kind": "public.gap", "payload": {"reason": reason, "dropped_bytes": bytes,
+            "dropped_parts": parts, "unrecorded_parts": unrecorded, "block_id": block,
+            "first_dropped_offset": 5}})
+    }
+    let legal = || gap(END, 0, 0, 0, BLOCK);
+    let diag = || json!({"kind": "public.diagnostic", "payload": {}});
+    let other = || json!({"kind": "public.part", "payload": {}});
+    // (case, rows, require_one, accepted)
+    let mut cases: Vec<(String, Vec<Value>, bool, bool)> = vec![
+        // No gap: the original shape passes; the held-drain shape, which must see the gap, is refused.
+        ("no gap/original".into(), vec![diag()], false, true),
+        (
+            "a part row/original".into(),
+            vec![diag(), other()],
+            false,
+            false,
+        ),
+        ("no gap/held drain".into(), vec![diag()], true, false),
+        ("no rows/original".into(), vec![], false, true),
+        ("no rows/held drain".into(), vec![], true, false),
+        // Exactly one legal gap, in either position.
+        (
+            "one legal gap/original".into(),
+            vec![diag(), legal()],
+            false,
+            true,
+        ),
+        (
+            "one legal gap/held drain".into(),
+            vec![diag(), legal()],
+            true,
+            true,
+        ),
+        (
+            "only the legal gap/held drain".into(),
+            vec![legal()],
+            true,
+            true,
+        ),
+        (
+            "the legal gap first/held drain".into(),
+            vec![legal(), diag()],
+            true,
+            true,
+        ),
+        // A second gap is never the one legal gap.
+        (
+            "two legal gaps/original".into(),
+            vec![diag(), legal(), legal()],
+            false,
+            false,
+        ),
+        (
+            "two legal gaps/held drain".into(),
+            vec![diag(), legal(), legal()],
+            true,
+            false,
+        ),
+        (
+            "two legal gaps only/held drain".into(),
+            vec![legal(), legal()],
+            true,
+            false,
+        ),
+    ];
+    // A non-zero dropped or unrecorded count is a loss, never the legal all-zero gap.
+    for (name, bytes, parts, unrecorded) in [
+        ("bytes", 1, 0, 0),
+        ("parts", 0, 1, 0),
+        ("unrecorded", 0, 0, 1),
+        ("all", 50, 3, 7),
+    ] {
+        for require_one in [false, true] {
+            cases.push((
+                format!("dropped {name}/require_one={require_one}"),
+                vec![diag(), gap(END, bytes, parts, unrecorded, BLOCK)],
+                require_one,
+                false,
+            ));
+        }
+    }
+    // Another reason is another gap.
+    for reason in [
+        "public_output_lost",
+        "public_drain_lost",
+        "",
+        "public_storage_interrupted_at_process_en",
+        "PUBLIC_STORAGE_INTERRUPTED_AT_PROCESS_END",
+    ] {
+        for require_one in [false, true] {
+            cases.push((
+                format!("reason {reason:?}/require_one={require_one}"),
+                vec![diag(), gap(reason, 0, 0, 0, BLOCK)],
+                require_one,
+                false,
+            ));
+        }
+    }
+    // Another block is another gap: the legal one is the end gap of T2's first attempt.
+    for block in [
+        "T2/attempt-1/public/stdout",
+        "T1/attempt-1/public/end",
+        "T2/attempt-2/public/end",
+        "T2/attempt-1/public/end/",
+        "",
+    ] {
+        for require_one in [false, true] {
+            cases.push((
+                format!("block {block:?}/require_one={require_one}"),
+                vec![diag(), gap(END, 0, 0, 0, block)],
+                require_one,
+                false,
+            ));
+        }
+    }
+    // A gap that lacks a field, types a count wrong, goes negative, comes with a part row or is not a gap row.
+    for require_one in [false, true] {
+        cases.push((
+            format!("no block_id/require_one={require_one}"),
+            vec![
+                diag(),
+                json!({"kind": "public.gap", "payload": {"reason": END, "dropped_bytes": 0,
+                    "dropped_parts": 0, "unrecorded_parts": 0}}),
+            ],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("no reason/require_one={require_one}"),
+            vec![
+                diag(),
+                json!({"kind": "public.gap", "payload": {"dropped_bytes": 0, "dropped_parts": 0,
+                    "unrecorded_parts": 0, "block_id": BLOCK}}),
+            ],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("counts as strings/require_one={require_one}"),
+            vec![
+                diag(),
+                json!({"kind": "public.gap", "payload": {"reason": END, "dropped_bytes": "0",
+                    "dropped_parts": 0, "unrecorded_parts": 0, "block_id": BLOCK}}),
+            ],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("a null count/require_one={require_one}"),
+            vec![
+                diag(),
+                json!({"kind": "public.gap", "payload": {"reason": END, "dropped_bytes": null,
+                    "dropped_parts": 0, "unrecorded_parts": 0, "block_id": BLOCK}}),
+            ],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("a negative count/require_one={require_one}"),
+            vec![diag(), gap(END, -1, 0, 0, BLOCK)],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("the legal gap and a part row/require_one={require_one}"),
+            vec![legal(), other()],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("a gap without payload/require_one={require_one}"),
+            vec![diag(), json!({"kind": "public.gap"})],
+            require_one,
+            false,
+        ));
+        cases.push((
+            format!("a gap without kind/require_one={require_one}"),
+            vec![
+                diag(),
+                json!({"payload": {"reason": END, "dropped_bytes": 0, "dropped_parts": 0,
+                    "unrecorded_parts": 0, "block_id": BLOCK}}),
+            ],
+            require_one,
+            false,
+        ));
+    }
+    let mut mismatches = Vec::new();
+    for (name, rows, require_one, accepted) in &cases {
+        let got = assert_public_diagnostics_or_one_end_gap(rows, *require_one).is_ok();
+        if got != *accepted {
+            mismatches.push(format!(
+                "{name}: require_one={require_one} accepted={accepted} got={got}"
+            ));
+        }
+    }
+    assert_eq!(cases.len(), 56, "the table must keep every case");
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch() -> R {
     public_group_change_alone(None).await

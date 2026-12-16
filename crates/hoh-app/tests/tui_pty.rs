@@ -9957,6 +9957,8 @@ fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
 /// TEST-011-02: two writer commits produce two `iteration.completed/<candidate>` fingerprints plus
 /// `milestone_ready/` and `release_request/`. Each prefix has a settled turn and every HANDLED trigger
 /// of those prefixes has a SETTLED turn, so the run is quiet. The `= 3` count says it is not.
+/// The negative row (FLA-R-105): a HANDLED trigger of a listed prefix whose turn is not SETTLED
+/// is not quiet, by `every_handled_prefix_trigger_settled` alone.
 #[test]
 fn flake76_test_011_02_two_iteration_fingerprints_with_settled_turns_are_quiet() -> R {
     let world = world::World::named("flake76q")?;
@@ -10015,6 +10017,54 @@ fn flake76_test_011_02_two_iteration_fingerprints_with_settled_turns_are_quiet()
         got, "1",
         "four settled fingerprints (distinct={distinct}) are not quiet under the '= 3' count: {got}"
     );
+    // FLA-R-105, the negative row: a fifth HANDLED trigger of a listed prefix whose turn is not SETTLED (its
+    // attempt was CANCELLED: terminal, so not in flight) is not quiet. Only `every_handled_prefix_trigger_settled`
+    // says so: each prefix still has a settled turn and every other clause still holds.
+    world.exec(
+        "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES \
+         (:p, 'f76-e5', 'flake76', 'iteration.completed', '{}', '2026-12-16T00:00:05Z'); \
+         INSERT INTO supervisor_triggers(trigger_id, run_id, fingerprint, severity, event_seqs_json, \
+           first_seq, last_seq, due_at, state, created_at) \
+         SELECT 'tr-ic3', 'flake76', 'iteration.completed/c3', 'normal', '[1]', seq, seq, \
+           '2026-12-16T00:00:00Z', 'HANDLED', '2026-12-16T00:00:00Z' FROM events WHERE event_id='f76-e5'; \
+         INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq) VALUES \
+         ('tr-ic3/turn/1', 'flake76', 'spec-world', 'IMPLEMENTED', 'commander', 0, 5); \
+         INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision) VALUES \
+         ('tr-ic3/turn/1/a', 'tr-ic3/turn/1', 'CANCELLED', 1, 1, 1); \
+         UPDATE supervisor_cursor SET last_handled_seq = \
+           (SELECT coalesce(max(seq), 0) FROM events WHERE run_id='flake76') WHERE run_id='flake76';",
+    )?;
+    let mut clauses = std::collections::BTreeMap::new();
+    for (name, predicate) in supervision_quiet_clauses("flake76") {
+        clauses.insert(
+            name,
+            world.query(&format!(
+                "SELECT CASE WHEN {predicate} THEN '1' ELSE '0' END"
+            ))?,
+        );
+    }
+    assert_eq!(
+        clauses["every_handled_prefix_trigger_settled"], "0",
+        "a HANDLED trigger whose turn is not SETTLED counts as settled: {clauses:?}"
+    );
+    assert_eq!(
+        clauses["each_prefix_has_a_settled_turn"], "1",
+        "{clauses:?}"
+    );
+    assert!(
+        clauses
+            .iter()
+            .all(|(name, value)| name == "every_handled_prefix_trigger_settled" || value == "1"),
+        "the negative row must change one clause only: {clauses:?}"
+    );
+    assert_eq!(
+        world.query(&supervision_quiet_sql("flake76"))?,
+        "0",
+        "a HANDLED trigger whose turn is not SETTLED is quiet: {clauses:?}"
+    );
+    // Settling that turn makes the run quiet again.
+    world.exec("UPDATE attempts SET state='SETTLED' WHERE attempt_id='tr-ic3/turn/1/a'")?;
+    assert_eq!(world.query(&supervision_quiet_sql("flake76"))?, "1");
     Ok(())
 }
 

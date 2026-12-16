@@ -4589,14 +4589,11 @@ mod tests {
             .unwrap();
         // An environ read before exec finishes is Ok(empty), which marked_scan treats as "not marked"
         // (FLAKE-75). The hidden case already waits for `ready` (observe.rs). Do not retry an empty read.
-        {
-            use std::io::{BufRead as _, BufReader};
-            let mut ready = String::new();
-            BufReader::new(shown.stdout.take().unwrap())
-                .read_line(&mut ready)
-                .unwrap();
-            assert_eq!(ready, "ready\n", "the shown process did not finish exec");
-        }
+        wait_for_exec(
+            &mut shown,
+            &std::sync::atomic::AtomicBool::new(false),
+            READY_WAIT,
+        );
         let (left, problems) = marked_scan(&project_id);
         let (hidden_pid, shown_pid) = (hidden.id(), shown.id());
         drop(hidden);
@@ -4616,10 +4613,70 @@ mod tests {
         );
     }
 
+    /// How long [`wait_for_exec`] waits for a shown child's `ready` line.
+    const READY_WAIT: Duration = Duration::from_secs(30);
+
+    /// FLAKE-75: `/proc/<pid>/environ` read before the child has finished exec is `Ok(empty)`, which `marked_scan`
+    /// treats as "not marked". A test that scans a shown child waits for its `ready` line first: the child prints
+    /// it after exec. The read ends within `wait` (FLA-R-103): a child that prints nothing fails the test here and
+    /// is killed and reaped, instead of hanging the test until the outer timeout. `exec_finished` records the
+    /// handshake for the [`EmptyEnvironUntil`] seam.
+    fn wait_for_exec(
+        child: &mut std::process::Child,
+        exec_finished: &std::sync::atomic::AtomicBool,
+        wait: Duration,
+    ) {
+        use std::io::Read as _;
+        let mut stdout = child
+            .stdout
+            .take()
+            .expect("the shown child has a piped stdout");
+        let deadline = Instant::now() + wait;
+        let mut line = Vec::new();
+        while !line.contains(&b'\n') {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // This test's own child: kill() addresses the Child handle, never a looked-up pid.
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the shown process did not print `ready` within {wait:?}");
+            }
+            let mut fds = [rustix::event::PollFd::new(
+                &stdout,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(
+                &mut fds,
+                Some(
+                    &rustix::event::Timespec::try_from(left).expect("a wait that fits a Timespec"),
+                ),
+            ) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(why) => panic!("the shown process's stdout cannot be polled: {why}"),
+            }
+            let mut buffer = [0u8; 64];
+            match stdout.read(&mut buffer) {
+                Ok(0) => panic!("the shown process ended before it printed `ready`"),
+                Ok(n) => line.extend_from_slice(&buffer[..n]),
+                Err(why) if why.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(why) if why.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(why) => panic!("the shown process's stdout cannot be read: {why}"),
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&line),
+            "ready\n",
+            "the shown process did not finish exec"
+        );
+        exec_finished.store(true, Ordering::SeqCst);
+    }
+
     /// FLAKE-75: `/proc/<pid>/environ` read before the child has finished exec is `Ok(empty)`.
     /// `marked_scan` treats that as "not marked", so the shown pid is absent from `left`.
-    /// `EmptyEnvironUntil` returns that empty read until `ready` is set. The scan runs only after
-    /// the child has printed `ready`, which is when exec has finished.
+    /// `EmptyEnvironUntil` answers that empty read until `ready` is set, and only the handshake
+    /// ([`wait_for_exec`]) sets it.
     struct EmptyEnvironUntil {
         pid: u32,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4662,21 +4719,83 @@ mod tests {
             pid,
             ready: ready.clone(),
         };
-        {
-            use std::io::{BufRead as _, BufReader};
-            let mut line = String::new();
-            BufReader::new(shown.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "ready\n", "the shown process did not finish exec");
-        }
-        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        let environ = format!("/proc/{pid}/environ");
+        // Before the handshake the seam answers the pre-exec empty read (the shape the red test reproduced):
+        // the pid is neither left nor a problem, so a leak check that ran now passes over a live turn.
+        let (left, problems) = marked_scan_by(&reads, &project_id);
+        assert!(
+            !left.contains(&pid),
+            "an empty environ before exec is left: {left:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains(&environ)),
+            "{problems:?}"
+        );
+        // The handshake is what turns the seam to the real read.
+        wait_for_exec(&mut shown, &ready, READY_WAIT);
         let (left, problems) = marked_scan_by(&reads, &project_id);
         drop(shown.stdin.take());
         let _ = shown.wait();
         assert!(
             left.contains(&pid),
             "empty environ before exec is not left: {left:?} problems={problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains(&environ)),
+            "{problems:?}"
+        );
+    }
+
+    /// FLA-R-103: the `ready` read is bounded. A shown child that prints nothing makes [`wait_for_exec`] fail
+    /// within its bound, after ending that child, instead of hanging the test until the outer timeout.
+    #[test]
+    fn flake75_a_shown_child_that_never_prints_ready_fails_the_handshake_within_its_bound() {
+        use std::sync::mpsc;
+        let wait = Duration::from_secs(2);
+        let slack = Duration::from_secs(20);
+        let mut silent = Command::new("/usr/bin/perl")
+            .args(["-e", "<STDIN>"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Dropped only when the handshake does not return: the child then reads EOF and ends, which frees a
+        // read that waited without a bound.
+        let held_stdin = silent.stdin.take().unwrap();
+        let exec_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = exec_finished.clone();
+        let (tx, rx) = mpsc::channel();
+        let began = Instant::now();
+        let handshake = std::thread::spawn(move || {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_for_exec(&mut silent, &flag, wait)
+            }))
+            .is_err();
+            tx.send((failed, silent)).unwrap();
+        });
+        let outcome = rx.recv_timeout(wait + slack);
+        if outcome.is_err() {
+            drop(held_stdin);
+            let _ = handshake.join();
+        }
+        let (failed, mut silent) =
+            outcome.expect("the `ready` read has no bound: the handshake did not return");
+        let took = began.elapsed();
+        assert!(
+            failed,
+            "a shown child that printed nothing passed the handshake"
+        );
+        assert!(
+            took >= wait,
+            "the handshake returned after {took:?}, before its bound of {wait:?}"
+        );
+        assert!(
+            !exec_finished.load(Ordering::SeqCst),
+            "the handshake recorded an exec that did not happen"
+        );
+        assert!(
+            silent.try_wait().unwrap().is_some(),
+            "the shown child that printed nothing was left running"
         );
     }
 
