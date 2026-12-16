@@ -519,7 +519,6 @@ class Make(Base):
         with self.assertRaises(snap.Blocked):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(self.staging_children(),[])
     def test_t11s2b_a_signal_during_make_cleans_staging(self):
-        live_thread(self)
         s=StandIn(self.base/'install')
         # The node stand-in signals this process while make waits for it.
         node=s.nvm_bin/'node';text=node.read_text().replace('a=sys.argv[1:]\n','a=sys.argv[1:]\nimport signal;os.kill(os.getppid(),signal.SIGTERM)\nimport time;time.sleep(5)\n',1)
@@ -555,7 +554,6 @@ class Make(Base):
                 with self.assertRaises(ValueError):snap.make(self.root,s.environ,task=task)
         self.assertFalse(os.path.lexists(self.root));self.assertEqual(sorted(os.listdir(self.base)),['install'])
     def test_t11s2b_a_signal_while_a_probe_home_is_removed_still_removes_it(self):
-        live_thread(self)
         s=StandIn(self.base/'install');real=snap._remove_owned_dir;n={'i':0}
         def interrupted(parent,name):
             n['i']+=1
@@ -660,7 +658,6 @@ class Make(Base):
         if mine and alive(pid):sigkill_gone_ok(pid)
     def test_t11s2b_fix1_a_second_signal_while_a_probe_group_is_terminated_still_kills_it(self):
         # S2B-R-103 (CASE-15): the probe ignores SIGTERM and has a child; make gets SIGTERM twice.
-        live_thread(self)
         s=StandIn(self.base/'install');pidfile=self.base/'grandchild.pid'
         code=('a=sys.argv[1:]\nimport signal,subprocess,time\n'
               'if a==["--version"]:\n'
@@ -684,8 +681,7 @@ class Make(Base):
         self.assertFalse(alive(pid),f'the probe group survived make ({diag})');self.assertLess(elapsed,10,diag)
         self.assertEqual(self.staging_children(),[])
     def test_t11s2b_fix1_a_signal_at_the_rename_leaves_a_complete_read_only_snapshot(self):
-        # S2B-R-104 (CASE-07): rename and the final root fchmod are one shielded step.
-        live_thread(self)
+        # S2B-R-104 (CASE-07): rename and the final root fchmod are one masked step.
         s=StandIn(self.base/'install');real=os.rename
         def rename(*a,**k):
             real(*a,**k);os.kill(os.getpid(),signal.SIGTERM)
@@ -697,13 +693,14 @@ class Make(Base):
         self.assertEqual(self.staging_children(),[])
         self.assertEqual(snap.delete(c,self.root)['status'],'DELETED')
     def test_t11s2b_fix1_a_signal_during_staging_cleanup_still_removes_the_staging_directory(self):
-        # S2B-R-103/104: the cleanup after a failed probe runs with SIGTERM deferred, then raises it.
-        live_thread(self)
+        # S2B-R-103/104 + DC-FLAKE68 A5: cleanup after a failed probe runs with SIGTERM masked, removes staging, and
+        # raises the in-flight MakeFailed with SIGTERM attached as a note.
         s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
         def interrupted(*a):
             os.kill(os.getpid(),signal.SIGTERM);return real(*a)
         with patch.object(snap,'cleanup_staging',side_effect=interrupted):
-            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertTrue(any('SIGTERM' in n for n in getattr(c.exception,'__notes__',())),getattr(c.exception,'__notes__',()))
         self.assertEqual(self.staging_children(),[])
     def signal_after_mkdir(self, staging: bool):
         """os.mkdir that sends this process SIGTERM right after it makes the first staging directory (staging=True) or
@@ -717,7 +714,6 @@ class Make(Base):
         return patch.object(snap.os,'mkdir',side_effect=mkdir),done
     def test_t11s2b_fix1_a_signal_right_after_the_staging_directory_is_made_still_removes_it(self):
         # S2B-R-104: the window between making the staging directory and the cleanup scope.
-        live_thread(self)
         s=StandIn(self.base/'install');p,done=self.signal_after_mkdir(staging=True)
         with p:
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
@@ -821,35 +817,51 @@ class Make(Base):
             with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(os.listdir(outside),[]);self.assertIn('staging cleanup stopped',str(c.exception))
     def test_t11s2b_fix2_a_signal_right_after_a_probe_home_is_made_still_removes_it(self):
-        # S2B-R-302: the E-probe directory is made inside the shielded cleanup scope.
-        live_thread(self)
+        # S2B-R-302: the E-probe directory is made inside the masked cleanup scope.
         s=StandIn(self.base/'install');p,done=self.signal_after_mkdir(staging=False)
         with p:
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(len(done),1);self.assertEqual(self.staging_children(),[])
     def test_t11s2b_fix2_a_signal_while_cleanup_stops_keeps_the_cleanup_reason(self):
-        # S2B-R-303: the deferred SIGTERM is raised with the reason the staging cleanup stopped.
-        live_thread(self)
+        # S2B-R-303 + DC-FLAKE68 A5: when SIGTERM arrives while staging cleanup stops, the in-flight MakeFailed keeps
+        # both SIGTERM and the cleanup reason; when SIGTERM itself ends make, Terminated keeps the cleanup reason.
         s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
         def interrupted(*a):
             os.kill(os.getpid(),signal.SIGTERM);return real(*a)
         with self.planted_in_finalize(lambda d:write(d/'stray','x',0o444)),patch.object(snap,'cleanup_staging',side_effect=interrupted):
-            with self.assertRaises(snap.Terminated) as c:snap.make(self.root,s.environ,task='t11s2b')
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
         self.assertIn('SIGTERM',str(c.exception));self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception))
         [left]=self.staging_children();self.assertTrue((self.root/'.staging'/left/'stray').is_file())
+        with self.subTest('signal ends make with stopped staging cleanup'):
+            root2=self.base/'snaps-sig';s2=StandIn(self.base/'install-sig');real_fm=snap.finalize_modes;planted=[]
+            def plant_and_term(fd,*a):
+                rv=real_fm(fd,*a)
+                if not planted:
+                    planted.append(1);d=Path(f'/proc/self/fd/{fd}').resolve()
+                    os.chmod(d,0o755);write(d/'stray','x',0o444);os.chmod(d,0o555)
+                    os.kill(os.getpid(),signal.SIGTERM)
+                return rv
+            with patch.object(snap,'finalize_modes',side_effect=plant_and_term):
+                with self.assertRaises(snap.Terminated) as c2:snap.make(root2,s2.environ,task='t11s2b')
+            self.assertIn('SIGTERM',str(c2.exception));self.assertIn('staging cleanup stopped: unregistered entries left',str(c2.exception))
     def test_t11s2b_fix2_a_signal_while_the_shield_is_installed_restores_every_handler(self):
-        # S2B-R-303: a signal delivered between two handler swaps still restores the swapped ones.
+        # S2B-R-303 rewritten for DC-FLAKE68 A1 (mask, don't shield): a signal delivered during entry handler swap
+        # leaves every handler and the caller's signal mask restored.
         def mine(signum,frame):raise snap.Terminated(signal.Signals(signum).name)
         previous={s:signal.signal(s,mine) for s in snap.SHIELDED}
-        self.addCleanup(lambda:[signal.signal(s,h) for s,h in previous.items()])
-        real=signal.getsignal
-        def getsignal(s):
-            if s==signal.SIGHUP:raise snap.Terminated('SIGHUP')  # as if it arrived before SIGHUP's swap
-            return real(s)
-        with patch.object(snap.signal,'getsignal',side_effect=getsignal):
-            with self.assertRaises(snap.Terminated):
-                with snap._shielded():pass
-        self.assertEqual({s:real(s) for s in snap.SHIELDED},{s:mine for s in snap.SHIELDED})
+        orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
+        self.addCleanup(lambda:([signal.signal(s,h) for s,h in previous.items()],signal.pthread_sigmask(signal.SIG_SETMASK,orig_mask)))
+        real=signal.signal;sent=[]
+        def swap(s,h):
+            old=real(s,h)
+            if s==signal.SIGTERM and not sent and h is not mine:sent.append(s);os.kill(os.getpid(),signal.SIGHUP)
+            return old
+        with patch.object(snap.signal,'signal',side_effect=swap):
+            with self.assertRaises(snap.Terminated) as cm:
+                with snap._masked_entry():snap._check_interrupted()
+        self.assertEqual(str(cm.exception),'SIGHUP')
+        self.assertEqual({s:signal.getsignal(s) for s in snap.SHIELDED},{s:mine for s in snap.SHIELDED})
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
     def test_t11s2b_fix2_a_probe_home_is_removed_through_the_pinned_staging_directory(self):
         # DC-S2B-FD (1): .staging swapped, after make pinned it, for another directory holding the probe home's name.
         s=StandIn(self.base/'install');foreign=self.base/'foreign-staging';real=snap._remove_owned_dir;done=[]
@@ -912,7 +924,6 @@ class Make(Base):
     def test_t11s2b_fix3_a_signal_while_a_probe_home_is_not_removed_keeps_the_reason(self):
         # S2B-R-402 (a): the deferred signal is raised with the reason the E-probe directory was not removed; SIGINT's
         # KeyboardInterrupt as well as SIGTERM's Terminated.
-        live_thread(self)
         previous=signal.signal(signal.SIGINT,signal.default_int_handler);self.addCleanup(signal.signal,signal.SIGINT,previous)
         for i,(sig,exc) in enumerate(((signal.SIGTERM,snap.Terminated),(signal.SIGINT,KeyboardInterrupt))):
             with self.subTest(signal.Signals(sig).name):
@@ -927,16 +938,28 @@ class Make(Base):
                 self.assertIn('E-probe directory not removed',str(c.exception));self.assertIn('is gone',str(c.exception))
                 self.assertEqual(self.staging_children(),[]);self.assertTrue(moved[0].is_dir())
     def test_t11s2b_fix3_sigint_while_cleanup_stops_keeps_the_cleanup_reason(self):
-        # S2B-R-402 (a): KeyboardInterrupt, like Terminated (S2B-R-303), carries the reason the staging cleanup stopped.
-        live_thread(self)
+        # S2B-R-402 (a) + DC-FLAKE68 A5: when SIGINT arrives while staging cleanup stops after a probe failure,
+        # in-flight MakeFailed carries both SIGINT and the cleanup reason; when SIGINT ends make, KeyboardInterrupt keeps it.
         previous=signal.signal(signal.SIGINT,signal.default_int_handler);self.addCleanup(signal.signal,signal.SIGINT,previous)
         s=StandIn(self.base/'install',version_exit=1);real=snap.cleanup_staging
         def interrupted(*a):
             os.kill(os.getpid(),signal.SIGINT);return real(*a)
         with self.planted_in_finalize(lambda d:write(d/'stray','x',0o444)),patch.object(snap,'cleanup_staging',side_effect=interrupted):
-            with self.assertRaises(KeyboardInterrupt) as c:snap.make(self.root,s.environ,task='t11s2b')
-        self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception))
+            with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
+        self.assertIn('SIGINT',str(c.exception));self.assertIn('staging cleanup stopped: unregistered entries left',str(c.exception))
         [left]=self.staging_children();self.assertTrue((self.root/'.staging'/left/'stray').is_file())
+        with self.subTest('sigint ends make with stopped staging cleanup'):
+            root2=self.base/'snaps-int';s2=StandIn(self.base/'install-int');real_fm=snap.finalize_modes;planted=[]
+            def plant_and_int(fd,*a):
+                rv=real_fm(fd,*a)
+                if not planted:
+                    planted.append(1);d=Path(f'/proc/self/fd/{fd}').resolve()
+                    os.chmod(d,0o755);write(d/'stray','x',0o444);os.chmod(d,0o555)
+                    os.kill(os.getpid(),signal.SIGINT)
+                return rv
+            with patch.object(snap,'finalize_modes',side_effect=plant_and_int):
+                with self.assertRaises(KeyboardInterrupt) as c2:snap.make(root2,s2.environ,task='t11s2b')
+            self.assertIn('staging cleanup stopped: unregistered entries left',str(c2.exception))
     def test_t11s2b_fix3_a_root_switched_to_a_symlink_after_the_check_is_refused_through_its_fd(self):
         # S2B-R-402 (b) (agy M26): the root passes the check by path, then becomes a symlink into a refused place;
         # _prepare_root checks the directory its fd opened and refuses before anything is made there.
@@ -1164,7 +1187,6 @@ class Flake68ProbeSignalWindows(Base):
         while alive(pid) and time.monotonic()<deadline:time.sleep(0.05)
     def test_flake68_window_a_signal_after_popen_kills_probe_group(self):
         # Window A (agent_snapshot.py:1054-1056): SIGTERM right after Popen returns, before wait loop.
-        live_thread(self)
         s=StandIn(self.base/'install');pidfile=self.base/'gc-window-a.pid'
         self.install_stubborn_probe(s,pidfile,send_sigterm=False)
         roots=[];injected=[];tg=[];real_popen=subprocess.Popen;real_tg=snap.terminate_group
@@ -1187,13 +1209,12 @@ class Flake68ProbeSignalWindows(Base):
         self.assertFalse(alive(roots[0][0]),f'the probe survived make (window A; pid={roots[0][0]} {proc_diag(roots[0][0])})')
         self.assertEqual(self.staging_children(),[])
     def test_flake68_window_b_second_signal_before_terminate_shield_kills_probe_group(self):
-        # Window B: first signal arrives only after handshake that wait phase has begun (R-154); SIGTERM #2 right
-        # before _terminate_shielded's shield.
-        live_thread(self)
+        # Window B: first signal arrives only after handshake that wait phase has begun (R-154, R-256); SIGTERM #2
+        # right before _terminate_probe.
         s=StandIn(self.base/'install');pidfile=self.base/'gc-window-b.pid';wait_ready=self.base/'wait-ready-b'
         self.install_stubborn_probe(s,pidfile,send_sigterm=True,wait_ready=wait_ready)
         roots=[];injected=[];tg=[];wait_phase=[]
-        real_popen=subprocess.Popen;real_ts=snap._terminate_shielded;real_tg=snap.terminate_group;real_wait=snap._waitid_exited
+        real_popen=subprocess.Popen;real_tp=snap._terminate_probe;real_tg=snap.terminate_group;real_poll=snap._poll_probe_exited
         self.addCleanup(self.kill_group_and_reap,roots,pidfile)
         def popen(*a,**k):
             p=real_popen(*a,**k)
@@ -1202,15 +1223,15 @@ class Flake68ProbeSignalWindows(Base):
         def spy_wait(pid):
             if roots and pid==roots[0][0] and not wait_phase:
                 wait_phase.append(pid);wait_ready.touch()
-            return real_wait(pid)
-        def before_shield(p):
-            if not injected:injected.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)
-            return real_ts(p)
+            return real_poll(pid)
+        def before_terminate(owner):
+            if not injected:injected.append(owner.pgid);os.kill(os.getpid(),signal.SIGTERM)
+            return real_tp(owner)
         def spy_tg(p,*a,**k):
             tg.append(p.pid);return real_tg(p,*a,**k)
         with patch.object(snap.subprocess,'Popen',side_effect=popen),\
-             patch.object(snap,'_waitid_exited',side_effect=spy_wait),\
-             patch.object(snap,'_terminate_shielded',side_effect=before_shield),\
+             patch.object(snap,'_poll_probe_exited',side_effect=spy_wait),\
+             patch.object(snap,'_terminate_probe',side_effect=before_terminate),\
              patch.object(snap,'terminate_group',side_effect=spy_tg):
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         self.assertTrue(wait_phase,'window-B wait phase never ran')
@@ -1221,8 +1242,7 @@ class Flake68ProbeSignalWindows(Base):
         self.assertTrue(tg,f'terminate_group never ran (window B; pid={pid} {proc_diag(pid)})')
         self.assertEqual(self.staging_children(),[])
     def test_flake68_probe_copy_window_a_and_b_kill_probe_group(self):
-        # Further caller probe_copy() installs the same raising handler before run_probe(); window B handshakes on wait (R-154).
-        live_thread(self)
+        # Further caller probe_copy() masks signals across run_probe(); window B handshakes on wait (R-154, R-256).
         s=StandIn(self.base/'install')
         extra=('a=sys.argv[1:]\nimport signal,subprocess,time\nfrom pathlib import Path\n'
                'if a[:1]==["flake68-hold"]:\n'
@@ -1244,7 +1264,7 @@ class Flake68ProbeSignalWindows(Base):
                 pidfile=self.base/f'gc-probe-copy-{window}.pid'
                 wait_ready=self.base/f'wait-ready-copy-{window}'
                 roots=[];injected=[];tg=[];wait_phase=[]
-                real_popen=subprocess.Popen;real_ts=snap._terminate_shielded;real_tg=snap.terminate_group;real_wait=snap._waitid_exited
+                real_popen=subprocess.Popen;real_tp=snap._terminate_probe;real_tg=snap.terminate_group;real_poll=snap._poll_probe_exited
                 self.addCleanup(self.kill_group_and_reap,roots,pidfile)
                 def popen(*a,**k):
                     p=real_popen(*a,**k)
@@ -1256,17 +1276,17 @@ class Flake68ProbeSignalWindows(Base):
                 def spy_wait(pid):
                     if window=='B' and roots and pid==roots[0][0] and not wait_phase:
                         wait_phase.append(pid);wait_ready.touch()
-                    return real_wait(pid)
-                def before_shield(p):
-                    if window=='B' and not injected:injected.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)
-                    return real_ts(p)
+                    return real_poll(pid)
+                def before_terminate(owner):
+                    if window=='B' and not injected:injected.append(owner.pgid);os.kill(os.getpid(),signal.SIGTERM)
+                    return real_tp(owner)
                 def spy_tg(p,*a,**k):
                     tg.append(p.pid);return real_tg(p,*a,**k)
                 mode='nosignal' if window=='A' else 'signal'
                 args=['flake68-hold',str(pidfile),mode]+([str(wait_ready)] if window=='B' else [])
                 with patch.object(snap.subprocess,'Popen',side_effect=popen),\
-                     patch.object(snap,'_waitid_exited',side_effect=spy_wait),\
-                     patch.object(snap,'_terminate_shielded',side_effect=before_shield),\
+                     patch.object(snap,'_poll_probe_exited',side_effect=spy_wait),\
+                     patch.object(snap,'_terminate_probe',side_effect=before_terminate),\
                      patch.object(snap,'terminate_group',side_effect=spy_tg):
                     with self.assertRaises(snap.Terminated):
                         snap.probe_copy(c,'claude',args,env,task='t11s2b')
@@ -1279,10 +1299,9 @@ class Flake68ProbeSignalWindows(Base):
                 self.assertEqual(self.staging_children(),[])
         self.assertEqual(snap.verify(c)['result'],'OK')
     def test_flake68_observe_once_window_b_signal_before_end_shield_finishes_trace(self):
-        # Further site _observe_once()/_end() under observe_snapshot()'s raising handler: Window B between
-        # trace.run() and _end()'s _shielded() skips trace.finish() and leaks the probe.
+        # Further site _observe_once()/_end() under observe_snapshot()'s masked entry: Window B between
+        # trace.run() and _end() still finishes trace and kills the probe.
         # No ptrace: _child_subreaper, preexec_fn, and _Trace.{begin,run,finish} are patched at agent_snapshot's own seams.
-        live_thread(self)
         s,r=self.made();c=Path(r['path']);env={**s.environ,'PATH':'/usr/bin:/bin'}
         for case in ('after signal in trace.run','after normal trace.run'):
             with self.subTest(case=case):
@@ -1385,7 +1404,6 @@ class Flake68Fix1(Base):
         cases=[('make',False),('probe_copy',False),('make',True),('probe_copy',True)]
         for idx,(api,interrupt) in enumerate(cases):
             with self.subTest(api=api,interrupt=interrupt):
-                live_thread(self)
                 sub=self.base/f'r150-{idx}';sub.mkdir();root=sub/'snaps'
                 s=StandIn(sub/'install')
                 leader_f=sub/'leader';ready=sub/'ready';release=sub/'release';ack=sub/'ack'
@@ -1484,119 +1502,127 @@ class Flake68Fix1(Base):
         self.assertIn('process group',str(cm.exception))
         self.assertEqual(self.staging_children(),[])
     def test_flake68_fix1_r151_shielded_replays_all_recorded_signals_and_after_restore_interrupt(self):
-        # R-151 (DC-FLAKE68 S3): (a) two distinct signals recorded -> both replayed in order, first exception raised;
-        # (b) nested shield -> outer recorder receives all in order; (c) signal during restore -> all handlers
-        # restored, recorded signals STILL replayed, restore-phase exception raised.
-        import inspect
+        # R-151 rewritten for DC-FLAKE68 A1/A6 (mask, don't shield): (a) two distinct signals recorded -> both
+        # accounted for, first raised; (b) nested _masked_entry -> outer accounts for all in order without re-blocking;
+        # (c) signal during restore -> handlers & mask restored, every recorded signal accounted for, first raised.
+        orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
         with self.subTest('two distinct signals in make E-probe cleanup'):
-            live_thread(self)
             s=StandIn(self.base/'install-a');root=self.base/'snaps-a'
-            real_rm=snap._remove_owned_dir;real_raise=signal.raise_signal
-            recorded=[];replayed=[]
+            before={sig:signal.getsignal(sig) for sig in snap.SHIELDED}
+            real_rm=snap._remove_owned_dir;sent=[]
             def intercept(*a,**k):
-                if not recorded:
-                    h=signal.getsignal(signal.SIGTERM)
-                    os.kill(os.getpid(),signal.SIGTERM);os.kill(os.getpid(),signal.SIGHUP)
-                    recorded.extend(inspect.getclosurevars(h).nonlocals['got'])
+                if not sent:
+                    sent.append(1)
+                    os.kill(os.getpid(),signal.SIGTERM);snap._ACTIVE_SESSION.poll()
+                    os.kill(os.getpid(),signal.SIGHUP);snap._ACTIVE_SESSION.poll()
                 return real_rm(*a,**k)
-            def spy_raise(sig):
-                replayed.append(sig);return real_raise(sig)
-            with patch.object(snap,'_remove_owned_dir',side_effect=intercept),\
-                 patch.object(snap.signal,'raise_signal',side_effect=spy_raise):
+            with patch.object(snap,'_remove_owned_dir',side_effect=intercept):
                 with self.assertRaises(snap.Terminated) as cm:
                     snap.make(root,s.environ,task='fl68f1')
-            self.assertEqual(recorded,[signal.SIGTERM,signal.SIGHUP])
-            self.assertEqual(replayed,[signal.SIGTERM,signal.SIGHUP],'both recorded signals must be replayed in order')
-            self.assertIn('SIGTERM',str(cm.exception))
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            notes=getattr(cm.exception,'__notes__',())
+            self.assertTrue(any('SIGHUP' in n for n in notes),f'second signal SIGHUP not accounted for: {notes!r}')
+            self.assertEqual({sig:signal.getsignal(sig) for sig in snap.SHIELDED},before)
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
             self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
-        with self.subTest('nested shield records all replayed signals in outer'):
-            prev=snap.install_termination_handlers()
-            try:
-                outer_seen=[]
-                with self.assertRaises(snap.Terminated) as cm:
-                    with snap._shielded() as outer:
-                        with snap._shielded():
-                            os.kill(os.getpid(),signal.SIGTERM);os.kill(os.getpid(),signal.SIGHUP)
-                        outer_seen.extend(outer)
-                self.assertEqual(outer_seen,[signal.SIGTERM,signal.SIGHUP])
-                self.assertIn('SIGTERM',str(cm.exception))
-            finally:snap.restore_handlers(prev)
-        with self.subTest('signal during restore phase still replays recorded signals'):
-            prev=snap.install_termination_handlers()
+        with self.subTest('nested masked entry accounts for all signals in order without re-blocking'):
             before={sig:signal.getsignal(sig) for sig in snap.SHIELDED}
-            real_sig=signal.signal;real_raise=signal.raise_signal
-            injected=[];replayed=[]
+            outer_seen=[]
+            with self.assertRaises(snap.Terminated) as cm:
+                with snap._masked_entry() as outer:
+                    with snap._masked_entry() as inner:
+                        self.assertIs(inner,outer)
+                        os.kill(os.getpid(),signal.SIGTERM);inner.poll()
+                        os.kill(os.getpid(),signal.SIGHUP);inner.poll()
+                    outer_seen.extend(outer.signals)
+            self.assertEqual(outer_seen,[signal.SIGTERM,signal.SIGHUP])
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertTrue(any('SIGHUP' in n for n in getattr(cm.exception,'__notes__',())))
+            self.assertEqual({sig:signal.getsignal(sig) for sig in snap.SHIELDED},before)
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
+        with self.subTest('signal during restore phase still accounts for all signals and restores handlers/mask'):
+            before={sig:signal.getsignal(sig) for sig in snap.SHIELDED}
+            real_sig=signal.signal;injected=[]
             def swap(sig,h):
                 old=real_sig(sig,h)
                 if sig==signal.SIGTERM and h==before[signal.SIGTERM] and not injected:
                     injected.append(sig);os.kill(os.getpid(),signal.SIGTERM)
                 return old
-            def spy_raise(sig):
-                replayed.append(sig);return real_raise(sig)
             try:
-                with patch.object(snap.signal,'signal',side_effect=swap),\
-                     patch.object(snap.signal,'raise_signal',side_effect=spy_raise):
+                with patch.object(snap.signal,'signal',side_effect=swap):
                     with self.assertRaises(snap.Terminated) as cm:
-                        with snap._shielded():
-                            os.kill(os.getpid(),signal.SIGHUP)
+                        with snap._masked_entry() as sess:
+                            os.kill(os.getpid(),signal.SIGHUP);sess.poll()
                 left=[sig.name for sig,h in before.items() if signal.getsignal(sig)!=h]
                 self.assertEqual(injected,[signal.SIGTERM])
                 self.assertEqual(left,[],f'handlers left swapped: {left}')
-                self.assertEqual(replayed,[signal.SIGHUP],'recorded signal was dropped after restore-phase interrupt')
-                self.assertIn('SIGTERM',str(cm.exception),'first exception (restore phase) must be raised')
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
+                self.assertEqual(str(cm.exception),'SIGHUP','first recorded signal SIGHUP must be raised')
+                self.assertTrue(any('SIGTERM' in n for n in getattr(cm.exception,'__notes__',())),
+                                f'restore-phase signal SIGTERM not accounted for: {getattr(cm.exception,"__notes__",())!r}')
             finally:
                 for sig,h in before.items():real_sig(sig,h)
-                snap.restore_handlers(prev)
+                signal.pthread_sigmask(signal.SIG_SETMASK,orig_mask)
     def test_flake68_fix1_r100_r152_signal_after_swap_before_registration_restores_all_handlers(self):
-        # R-100 & R-152 (DC-FLAKE68 S3): signal arrives after real signal.signal(SIGTERM, rec) returns into the
-        # swap wrapper before assignment to previous[s]. S3 registers previous[s]=getsignal(s) BEFORE swapping.
-        prev=snap.install_termination_handlers()
+        # R-100 & R-152 rewritten for DC-FLAKE68 A1/A6: signal arrives right after signal.signal(SIGTERM, ...) during
+        # entry setup. Under A1 signals are already blocked before any swap, so every handler and the caller's mask
+        # are restored and the signal is raised.
+        orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
         before={sig:signal.getsignal(sig) for sig in snap.SHIELDED}
         real_sig=signal.signal;injected=[]
         def swap(sig,h):
             old=real_sig(sig,h)
-            if sig==signal.SIGTERM and not injected:
+            if sig==signal.SIGTERM and not injected and h is not before[sig]:
                 injected.append(sig);os.kill(os.getpid(),signal.SIGHUP)
             return old
         try:
             with patch.object(snap.signal,'signal',side_effect=swap):
-                with self.assertRaises(snap.Terminated):
-                    with snap._shielded():self.fail('shield body should not run after entry signal')
+                with self.assertRaises(snap.Terminated) as cm:
+                    with snap._masked_entry():
+                        snap._check_interrupted()
+                        self.fail('entry body should not run past check point after entry signal')
             left=[sig.name for sig,h in before.items() if signal.getsignal(sig)!=h]
             self.assertEqual(injected,[signal.SIGTERM])
+            self.assertEqual(str(cm.exception),'SIGHUP')
             self.assertEqual(left,[],f'handlers left swapped after entry interrupt: {left}')
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
         finally:
             for sig,h in before.items():real_sig(sig,h)
-            snap.restore_handlers(prev)
+            signal.pthread_sigmask(signal.SIG_SETMASK,orig_mask)
     def test_flake68_fix1_r102_restore_phase_interruption_restores_all_handlers_and_raises_signal(self):
-        # R-102 (DC-FLAKE68 S3/S5): interruption during restore phase restores every handler (kills RA1) and
-        # still raises the signal exception (kills RA2).
+        # R-102 rewritten for DC-FLAKE68 A1/A6: single/double signal during restore phase inside blocked span restores
+        # every handler and the caller's mask, accounts for all signals, and raises the first one (kills RV7 & RV9).
+        orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
         for mode in ('single','double'):
             with self.subTest(mode=mode):
-                prev=snap.install_termination_handlers()
                 before={sig:signal.getsignal(sig) for sig in snap.SHIELDED}
                 real_sig=signal.signal;injected=[]
                 def swap(sig,h):
                     old=real_sig(sig,h)
                     if sig==signal.SIGTERM and h==before[signal.SIGTERM] and 'TERM' not in injected:
                         injected.append('TERM');os.kill(os.getpid(),signal.SIGTERM)
+                        if snap._ACTIVE_SESSION is not None:snap._ACTIVE_SESSION.poll()
                     elif mode=='double' and sig==signal.SIGHUP and h==before[signal.SIGHUP] and 'HUP' not in injected:
                         injected.append('HUP');os.kill(os.getpid(),signal.SIGHUP)
+                        if snap._ACTIVE_SESSION is not None:snap._ACTIVE_SESSION.poll()
                     return old
                 try:
                     with patch.object(snap.signal,'signal',side_effect=swap):
                         with self.assertRaises(snap.Terminated) as cm:
-                            with snap._shielded():pass
+                            with snap._masked_entry():pass
                     left=[sig.name for sig,h in before.items() if signal.getsignal(sig)!=h]
                     self.assertIn('TERM',injected)
-                    if mode=='double':self.assertIn('HUP',injected)
+                    if mode=='double':
+                        self.assertIn('HUP',injected)
+                        self.assertTrue(any('SIGHUP' in n for n in getattr(cm.exception,'__notes__',())))
                     self.assertEqual(left,[],f'handlers left swapped ({mode}): {left}')
-                    self.assertIn('SIGTERM',str(cm.exception))
+                    self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),orig_mask)
+                    self.assertEqual(str(cm.exception),'SIGTERM')
                 finally:
                     for sig,h in before.items():real_sig(sig,h)
-                    snap.restore_handlers(prev)
+                    signal.pthread_sigmask(signal.SIG_SETMASK,orig_mask)
     def test_flake68_fix1_r103_real_trace_run_ends_promptly_on_recorded_signal(self):
-        # R-103 (DC-FLAKE68 S5): the real _Trace.run (NOT replaced) ends promptly on a recorded signal with a
+        # R-103 (DC-FLAKE68 S5): the real _Trace.run (NOT replaced) ends promptly on a pending signal with a
         # real stub tracee (no ptrace). Kills mutant RA3 (drop `if interrupted(): return`).
         s=StandIn(self.base/'install')
         c=Path(snap.make(self.root,s.environ,task='fl68f1')['path'])
@@ -1605,7 +1631,6 @@ class Flake68Fix1(Base):
         self.addCleanup(signal.signal,signal.SIGINT,prev_int)
         for sig,exc_type in ((signal.SIGTERM,snap.Terminated),(signal.SIGINT,KeyboardInterrupt)):
             with self.subTest(sig=sig.name):
-                live_thread(self)
                 before={x:signal.getsignal(x) for x in snap.SHIELDED}
                 owned=[];roots=[];fin=[];sent=[];real_popen=subprocess.Popen
                 self.addCleanup(self.kill_verified,owned)
@@ -1641,54 +1666,53 @@ class Flake68Fix1(Base):
                 self.assertEqual(self.staging_children(),[])
                 self.assertEqual({x:signal.getsignal(x) for x in snap.SHIELDED},before)
     def test_flake68_fix1_r104_r153_one_and_two_signals_during_staging_cleanup_remove_staging(self):
-        # R-104 & R-153 (DC-FLAKE68 S2): one signal (on non-signal failure during staging cleanup shield swap-in)
-        # and two signals (SIGTERM during E-probe cleanup, then SIGHUP right before staging cleanup shield) both
-        # complete cleanup_staging and leave .staging empty. Kills 'drop staging retry' mutant.
-        with self.subTest('R-104 one signal during staging cleanup shield swap-in'):
-            live_thread(self)
+        # R-104 & R-153 updated for DC-FLAKE68 A1/A5: (a) non-signal failure + SIGHUP at staging cleanup completes
+        # cleanup_staging, leaves .staging empty, and raises in-flight MakeFailed with SIGHUP noted; (b) two signals
+        # (SIGTERM in E-probe cleanup, then SIGHUP at staging cleanup) complete cleanup_staging, leave .staging empty,
+        # and raise first signal SIGTERM with SIGHUP noted (kills RV9 & DROP_STAGING_CLEANUP).
+        with self.subTest('R-104 one signal during staging cleanup after non-signal failure'):
             s=StandIn(self.base/'install-104',version_exit=1);root=self.base/'snaps-104'
-            real_sig=signal.signal;armed=[];hit=[]
+            real_cs=snap.cleanup_staging;armed=[];hit=[]
             def fail_make(*a,**k):
                 armed.append(1);raise snap.MakeFailed('probe failed (injected)')
-            def spy_sig(n,h):
-                old=real_sig(n,h)
-                if armed and not hit and n==signal.SIGTERM:
-                    hit.append(1);os.kill(os.getpid(),signal.SIGHUP);time.sleep(0)
-                return old
+            def spy_cs(*a,**k):
+                if armed and not hit:hit.append(1);os.kill(os.getpid(),signal.SIGHUP)
+                return real_cs(*a,**k)
             with patch.object(snap,'_make_in',side_effect=fail_make),\
-                 patch.object(snap.signal,'signal',side_effect=spy_sig),\
-                 patch.object(snap,'cleanup_staging',wraps=snap.cleanup_staging) as cleanup:
-                with self.assertRaises(snap.Terminated):
+                 patch.object(snap,'cleanup_staging',side_effect=spy_cs) as cleanup:
+                with self.assertRaises(snap.MakeFailed) as cm:
                     snap.make(root,s.environ,task='fl68f1')
-            self.assertEqual(hit,[1],'R-104 swap-in seam did not fire')
+            self.assertEqual(hit,[1],'R-104 staging cleanup seam did not fire')
+            self.assertIn('probe failed (injected)',str(cm.exception))
+            self.assertTrue(any('SIGHUP' in n for n in getattr(cm.exception,'__notes__',())))
             self.assertGreaterEqual(cleanup.call_count,1,'cleanup_staging never ran (R-104)')
             self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[],
-                             'staging directory leaked on single signal during cleanup shield swap-in (R-104)')
-        with self.subTest('R-153 two signals: TERM in E-probe cleanup then HUP before staging shield'):
-            live_thread(self)
+                             'staging directory leaked on single signal during cleanup (R-104)')
+        with self.subTest('R-153 two signals: TERM in E-probe cleanup then HUP at staging cleanup'):
             s=StandIn(self.base/'install-153');root=self.base/'snaps-153'
-            real_shield=snap._shielded;real_rm=snap._remove_owned_dir
+            real_cs=snap.cleanup_staging;real_rm=snap._remove_owned_dir
             hits=[];staging_before=[]
             def on_rm(*a,**k):
                 val=real_rm(*a,**k)
                 if not hits:hits.append('eprobe');os.kill(os.getpid(),signal.SIGTERM)
                 return val
-            def on_shield():
-                if len(hits)==1 and isinstance(sys.exception(),snap.Terminated):
-                    hits.append('before-staging-shield')
+            def on_cs(*a,**k):
+                if len(hits)==1:
+                    hits.append('before-staging-cleanup')
                     staging_before.extend(sorted(os.listdir(root/'.staging')))
                     os.kill(os.getpid(),signal.SIGHUP)
-                return real_shield()
-            with patch.object(snap,'_shielded',side_effect=on_shield),\
-                 patch.object(snap,'_remove_owned_dir',side_effect=on_rm),\
-                 patch.object(snap,'cleanup_staging',wraps=snap.cleanup_staging) as cleanup:
-                with self.assertRaises(snap.Terminated):
+                return real_cs(*a,**k)
+            with patch.object(snap,'cleanup_staging',side_effect=on_cs) as cleanup,\
+                 patch.object(snap,'_remove_owned_dir',side_effect=on_rm):
+                with self.assertRaises(snap.Terminated) as cm:
                     snap.make(root,s.environ,task='fl68f1')
-            self.assertEqual(hits,['eprobe','before-staging-shield'])
+            self.assertEqual(hits,['eprobe','before-staging-cleanup'])
+            self.assertEqual(str(cm.exception),'SIGTERM','R-153/RV9: first signal SIGTERM must be raised')
+            self.assertTrue(any('SIGHUP' in n for n in getattr(cm.exception,'__notes__',())))
             self.assertEqual(len(staging_before),1)
             self.assertGreaterEqual(cleanup.call_count,1,'cleanup_staging never ran (R-153)')
             self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[],
-                             'staging directory leaked on second signal before staging shield (R-153)')
+                             'staging directory leaked on second signal at staging cleanup (R-153)')
     def test_flake68_fix1_r101_non_signal_failure_keeps_eprobe_directory_reason(self):
         # R-101 & S4: non-signal failure (timeout) + unremoved E-probe dir raises one MakeFailed naming both in
         # run_probe (make and probe_copy) and _observe_once; a signal keeps Terminated/KeyboardInterrupt with add_note.
@@ -1741,7 +1765,6 @@ class Flake68Fix1(Base):
             self.assertIn('E-probe directory not removed',msg)
             self.assertIn('is gone',msg)
         with self.subTest('S4 signal keeps type with add_note'):
-            live_thread(self)
             prev_int=signal.signal(signal.SIGINT,signal.default_int_handler)
             self.addCleanup(signal.signal,signal.SIGINT,prev_int)
             for i,(sig,exc_type) in enumerate(((signal.SIGTERM,snap.Terminated),(signal.SIGINT,KeyboardInterrupt))):
@@ -1775,6 +1798,7 @@ class Flake68Fix1(Base):
                 # Pause briefly before wait phase starts: a handshaked probe must NOT send SIGTERM yet.
                 end=time.monotonic()+0.25
                 while time.monotonic()<end:
+                    if signal.SIGTERM in signal.sigpending():premature.append([int(signal.SIGTERM)]);break
                     h=signal.getsignal(signal.SIGTERM)
                     try:got=inspect.getclosurevars(h).nonlocals.get('got')
                     except TypeError:got=None
@@ -2240,8 +2264,9 @@ class Flake68Fix2(Base):
             real_rm=snap._remove_owned_dir;hits=[]
             def interrupted(*a,**k):
                 hits.append(1)
+                rv=real_rm(*a,**k)
                 if len(hits)==1:raise KeyboardInterrupt('first-interruption')
-                return real_rm(*a,**k)
+                return rv
             with patch.object(snap,'_remove_owned_dir',side_effect=interrupted):
                 with self.assertRaises(KeyboardInterrupt) as cm:
                     snap.make(root,s.environ,task='fl68f2')
@@ -2257,8 +2282,9 @@ class Flake68Fix2(Base):
                 return real_popen(cmd,*a,**k)
             def interrupted(*a,**k):
                 hits.append(1)
+                rv=real_rm(*a,**k)
                 if len(hits)==1:raise KeyboardInterrupt('observe-eprobe-int')
-                return real_rm(*a,**k)
+                return rv
             with patch.object(snap,'_child_subreaper',return_value=False),\
                  patch.object(snap.subprocess,'Popen',side_effect=spawn),\
                  patch.object(snap._Trace,'begin',lambda tr,argv:None),\
@@ -2472,7 +2498,10 @@ class Flake68Fix2(Base):
              patch.object(subprocess,'Popen',side_effect=gated_popen):
             res=case.run()
         self.assertNotIn('poll_loop',callers,f'schedule did not skip wait phase: {callers}')
+        self.assertEqual(res.errors,[],f'R-256: unexpected error in Window-B check: {res.errors}')
         self.assertFalse(res.wasSuccessful(),'R-256: wait_phase marker was falsely satisfied by terminate_group alone')
+        self.assertTrue(any('window-B wait phase never ran' in tb for _,tb in res.failures),
+                        f'R-256: expected wait-phase failure, got {res.failures}')
     def test_flake68_fix2_a1_signal_mask_blocked_restored_child_reset_and_single_thread(self):
         # DC-FLAKE68 A1/A6: (a) SigBlk contains TERM/HUP/INT during make, probe_copy and observe_snapshot;
         # (b) caller's mask is restored exactly; (c) spawned probe has SigBlk == 0; (d) non-main thread or
@@ -2525,7 +2554,7 @@ class Flake68Fix2(Base):
         with patch.object(snap,'_child_subreaper',return_value=False),\
              patch.object(snap.subprocess,'Popen',side_effect=obs_spawn),\
              patch.object(snap._Trace,'begin',lambda tr,argv:None),\
-             patch.object(snap._Trace,'run',lambda tr,argv,*a:None),\
+             patch.object(snap._Trace,'run',lambda tr,argv,*a:self.assertTrue(self._wait_until(obs_child_mask.exists,4.0))),\
              patch.object(snap._Trace,'finish',lambda tr:(snap.terminate_group(tr.p,grace=0.2),None)[1]):
             snap.observe_snapshot(c,{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
         self.assertEqual(observed_masks.get('in_observe',0)&want_bits,want_bits,'A1: TERM/HUP/INT not blocked during observe_snapshot')
@@ -3443,7 +3472,7 @@ class ObserveFix1(Base):
         self.assertLess(took,8,'no reader stall: every tracee was reaped before the readers were joined')
         self.assertEqual(self.staging_children(),[])
     def test_s2b2_fix1_a_signal_between_popen_and_the_trace_options_kills_and_reaps_the_probe(self):
-        live_thread(self);s,c,env=self.standin();roots=[];real=subprocess.Popen
+        s,c,env=self.standin();roots=[];real=subprocess.Popen
         def popen(*a,**k):
             p=real(*a,**k)
             if k.get('start_new_session'):roots.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)  # the probe, not git
@@ -3460,12 +3489,16 @@ class ObserveFix1(Base):
         self.assertEqual(len(roots),1);self.assertFalse(alive(roots[0]),'the probe stopped at its exec is killed and reaped')
         self.assertEqual(self.staging_children(),[])
     def test_s2b2_fix1_a_second_signal_during_the_cleanup_still_reaps_every_tracee(self):
-        live_thread(self);s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);kill=os.kill;sent=[]
+        # DC-FLAKE68 A5: OUTLIVE MakeFailed ends trace.run, SIGTERM arrives during trace.finish -> tracee reaped,
+        # in-flight MakeFailed raised with SIGTERM attached as note.
+        s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);kill=os.kill;sent=[]
         def interrupting(pid,sig):
             if not sent:sent.append(pid);kill(os.getpid(),signal.SIGTERM)
             return kill(pid,sig)
         with patch.object(snap,'OUTLIVE',1,create=True),patch.object(snap.os,'kill',side_effect=interrupting):
-            with self.assertRaises(snap.Terminated):self.observe(s,c,env,{'pi':[['--help']]})
+            with self.assertRaises(snap.MakeFailed) as cm:self.observe(s,c,env,{'pi':[['--help']]})
+        self.assertIn('descendants outlived the probe',str(cm.exception))
+        self.assertTrue(any('SIGTERM' in n for n in getattr(cm.exception,'__notes__',())))
         self.assertTrue(sent);g=int(gc.read_text());self.assertFalse(alive(g),f'grandchild {g} left')
         self.assertEqual(self.staging_children(),[])
     def test_s2b2_fix1_the_probe_is_killed_should_the_tracer_die_before_exitkill(self):
@@ -3473,7 +3506,7 @@ class ObserveFix1(Base):
         o=self.observe(s,c,env,{'pi':[['--help']]})
         self.assertEqual(o['status'],'PASS');self.assertEqual(out.read_text(),str(int(signal.SIGKILL)))
     def test_s2b2_fix1_a_deferred_signal_keeps_why_the_e_probe_directory_stayed(self):
-        live_thread(self);s,c,env=self.standin();real=snap._remove_owned_dir;moved=[]
+        s,c,env=self.standin();real=snap._remove_owned_dir;moved=[]
         def moved_away(parent,home):
             if not moved:
                 moved.append(self.base/'moved-home');os.rename(self.root/'.staging'/home.name,moved[0]);os.kill(os.getpid(),signal.SIGTERM)
@@ -3668,15 +3701,16 @@ class ObserveFix3(Base):
         self.assertNotIn(foreign,waited);self.assertEqual([x for x in signalled if foreign in x[1:2]],[])
         self.assertIn(('kill',101,signal.SIGKILL),signalled)
 
-    # S2B2-R-301: fix round 1's defensive branches.
+    # S2B2-R-301: fix round 1's defensive branches (updated for DC-FLAKE68 A5: in-flight MakeFailed keeps residual + SIGTERM).
     def test_s2b2_fix3_a_deferred_signal_keeps_the_tracees_left_after_the_cleanup(self):
-        live_thread(self);s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);real=snap._Trace.finish
+        s,c,env=self.standin();gc=self.base/'gc.pid';self.outlived(s,gc);real=snap._Trace.finish
         residual='tracees left 10 s after SIGKILL: [stand-in residual]'
         def finishing(trace):
             real(trace);os.kill(os.getpid(),signal.SIGTERM);return residual
         with patch.object(snap,'OUTLIVE',1,create=True),patch.object(snap._Trace,'finish',finishing):
-            with self.assertRaises(snap.Terminated) as cm:self.observe(s,c,env,{'pi':[['--help']]})
+            with self.assertRaises(snap.MakeFailed) as cm:self.observe(s,c,env,{'pi':[['--help']]})
         self.assertIn(residual,str(cm.exception))
+        self.assertIn('SIGTERM',str(cm.exception))
         self.assertFalse(alive(int(gc.read_text())));self.assertEqual(self.staging_children(),[])
     def test_s2b2_fix3_the_use_lock_refuses_a_fifo_a_symlink_a_missing_locks_and_a_bad_name(self):
         s,c,env=self.standin();lock=self.root/'.locks'/f'{c.name}.lock';spawned=self.spawned();n=len(s.calls())
