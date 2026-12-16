@@ -1,11 +1,11 @@
 # CR-063 · listEvidence 返回证据对象登记的文本分类
 
 ID：CR-063
-状态：DRAFT
-批准人：待独立审查后由 lead 依 CR-003 D1 批准并重锁
+状态：APPROVED
+批准人：lead（CTO）依 CR-003 D1 于 2026-12-16 在记录提交批准并重锁（基线第 43 版 → 第 44 版）。本 CR 为附加细化：`listEvidence` 的工件增加可选 `text_kind`，不改 REQ、AC、检查计划或门禁。本 CR 与实现经两段互补审查（Pi 半 A：SQL、登记与 host，TEXTKIND-R-100..149；agy 半 B：CR-063、客户端与测试，TEXTKIND-R-150..199）：第 1 轮两半均 PASS，无 critical、high、medium。记录见 `reports/reviews/M4-T05-TEXTKIND.md`
 日期：2026-12-15
 类别：CR-003 D1 细化
-基线：`task/M4-T05-textkind` 起点 `8943a20868a2249e5726d0499989a05c8cc4369d`（第 43 版）
+基线：起草于 `task/M4-T05-textkind`，起点 `8943a20868a2249e5726d0499989a05c8cc4369d`（第 43 版）；审查通过后分支 rebase 到 main `575456ee3`（range-diff 全为“=”，见审查记录），在记录提交重锁为第 44 版。
 依据：REQ-012、[CR-060 决定 1、2](CR-060-frozen-diff-and-test-sources.md)、T05-TEXTKIND-ROUTES。
 
 ## 问题与范围
