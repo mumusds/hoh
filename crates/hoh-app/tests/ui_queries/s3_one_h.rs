@@ -1124,7 +1124,7 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "ActivityBindingWindow",
-        "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
+        "SELECT w.seq, e.kind, e.payload_json, e.created_at, w.attempt_rowid, w.attempt_id, w.resolved_model FROM (SELECT i.seq, a.rowid AS attempt_rowid, a.attempt_id, a.resolved_model FROM ui_event_index i INDEXED BY ui_events_binding_seq LEFT JOIN attempts a ON a.attempt_id = i.attempt_id AND a.role_epoch = i.role_epoch WHERE i.generation = ?1 AND i.run_id = ?4 AND i.role = ?2 AND i.role_epoch = ?5 AND i.seq <= ?3 ORDER BY i.seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
     ),
     (
         "ActivityInFlight",

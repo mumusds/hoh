@@ -404,9 +404,24 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
         .chain(marks.iter().map(|mark| (mark.seq, Step::Mark(mark))))
         .collect();
     steps.sort_by_key(|(seq, _)| *seq);
+    // Direct callers may have facts but no attempt rows. Only a start
+    // identifies a new owner here: a late sample or terminal never does.
+    let fallback = if binding.resolved_model.is_none() {
+        steps.iter().rev().find_map(|(_, step)| match step {
+            Step::Fact(fact)
+                if fact.kind == "attempt.moved"
+                    && matches!(fact.payload["to"].as_str(), Some("STARTING" | "RUNNING")) =>
+            {
+                fact.payload["attempt_id"].as_str()
+            }
+            _ => None,
+        })
+    } else {
+        None
+    };
     for (_, step) in steps {
         match step {
-            Step::Fact(fact) => apply_fact(binding, fact, &mut scan),
+            Step::Fact(fact) => apply_fact(binding, fact, fallback, &mut scan),
             Step::Mark(mark) => {
                 scan.waiting = Some(mark.wait);
                 scan.last_activity = Some(mark.at.clone());
@@ -416,12 +431,11 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark
     scan
 }
 
-fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
+fn apply_fact(binding: &BindingInput, fact: &FactInput, fallback: Option<&str>, scan: &mut Scan) {
     let kind = fact.kind.as_str();
     let payload = &fact.payload;
     // current describes the write, not the snapshot. The end transaction can already
-    // have left RUNNING when it publishes this attempt's own final sample. Without a
-    // bound attempt we cannot attribute such a drain to the current measurement.
+    // have left RUNNING when it publishes this attempt's own final sample.
     let public = kind.starts_with("public.");
     if (public || matches!(kind, "attempt.moved" | "attempt.provider_reset"))
         && let Some(latest) = &binding.resolved_model
@@ -430,8 +444,14 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
         return;
     }
     if public {
-        if binding.resolved_model.is_none() && payload["current"] == false {
-            return;
+        if binding.resolved_model.is_none() {
+            let belongs = match (fallback, payload["attempt_id"].as_str()) {
+                (Some(latest), Some(id)) => latest == id,
+                _ => payload["current"] != false,
+            };
+            if !belongs {
+                return;
+            }
         }
         if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty())
             && session_matches(payload, binding.session_id.as_deref())
