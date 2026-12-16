@@ -265,7 +265,7 @@ impl Intersection {
         embedded::build_intersection::<ADOPT_LAST_COLUMN>()
     }
 
-    pub(crate) fn build<const ADOPT_LAST_COLUMN: bool>(
+    fn build<const ADOPT_LAST_COLUMN: bool>(
         platforms: &[&str],
         tables: &[PathTable],
     ) -> Result<Self, TableError> {
@@ -1534,6 +1534,59 @@ mod tests {
                 Intersection::of(&[A], &range_tables),
                 Err(TableError::InvalidMeasurements(_))
             ));
+        }
+    }
+
+    #[test]
+    fn smaller_non_zero_or_concat_span_disqualifies_decision_2_exception() {
+        // T07S4B1-302: kills mutant R5 (`nz <= s && cc <= s` in `intersect_item`).
+        // Start span is 3 while non_zero or concatenation has a strictly smaller Safe span (2).
+        let seq_smaller_nz = "AB";
+        let seq_smaller_cc = "CD";
+        let base_seqs = [(seq_smaller_nz, Cells(3)), (seq_smaller_cc, Cells(3))];
+        let mut tables = all(&[A, B], &base_seqs);
+        for t in &mut tables {
+            let cp_3403 = if t.path == TerminalPath::Tmux {
+                unequal_span_last_col_unsafe(3, 2, 3)
+            } else {
+                Cells(3)
+            };
+            let cp_3404 = if t.path == TerminalPath::Tmux {
+                unequal_span_last_col_unsafe(3, 3, 2)
+            } else {
+                Cells(3)
+            };
+            t.ranges.push(r(0x3403, 0x3403, cp_3403));
+            t.ranges.push(r(0x3404, 0x3404, cp_3404));
+            t.ranges.sort_by_key(|x| x.first);
+            if matches!(t.path, TerminalPath::Tmux | TerminalPath::SshTmux) {
+                t.sequences.insert(
+                    seq_smaller_nz.to_owned(),
+                    unequal_span_last_col_unsafe(3, 2, 3),
+                );
+                t.sequences.insert(
+                    seq_smaller_cc.to_owned(),
+                    unequal_span_last_col_unsafe(3, 3, 2),
+                );
+            }
+        }
+
+        let opt_a = Intersection::build::<false>(&[A, B], &tables).unwrap();
+        let opt_b = Intersection::build::<true>(&[A, B], &tables).unwrap();
+
+        for cluster in [seq_smaller_nz, seq_smaller_cc, "\u{3403}", "\u{3404}"] {
+            assert_eq!(
+                opt_a.last_column_eligible_cells(cluster),
+                None,
+                "smaller non-zero/concat span must not qualify under ADOPT=false: {cluster:?}"
+            );
+            assert_eq!(
+                opt_b.last_column_eligible_cells(cluster),
+                None,
+                "smaller non-zero/concat span must not qualify under ADOPT=true: {cluster:?}"
+            );
+            assert_eq!(opt_a.cells(cluster), None);
+            assert_eq!(opt_b.cells(cluster), None);
         }
     }
 }
