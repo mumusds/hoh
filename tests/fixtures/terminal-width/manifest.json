@@ -88,14 +88,15 @@
         "machine": "x86_64",
         "measurer": {
           "sources_sha256": {
+            "crates/hoh-client/src/width/classify.rs": "77649c1f71a14da106a86d5adac8d0b02e77dee3d198e97cdfe5ca1fe7877617",
             "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
             "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-            "tools/terminal-width/examples/measure/main.rs": "8e29620cbf9812f3e24870980ac844d2230f9c332aba1b9ba31d232565cee855",
+            "tools/terminal-width/examples/measure/main.rs": "be31147c118033e280c9150db02be99aa2cf2e431109c5f9ec8de288b2236a4b",
             "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
             "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
-            "tools/terminal-width/examples/measure/terminal.rs": "c51168dbd298c5cbca25f393adf922cb2b1d6ad0df9369663f2aa459bcec6a4f",
-            "tools/terminal-width/examples/measure/transport.rs": "255096344c8becbefe16ad2674f916291cd55f9e19dd69a615a715560471c407",
-            "tools/terminal-width/src/lib.rs": "324e03b31ecf24656886150a33a2b4bff4a9c33e48b277105c12dd054f4c7014"
+            "tools/terminal-width/examples/measure/terminal.rs": "c076e5189d86e0922a24d0321d31e2c44ad71e42c3732d78a006576e4a1cac0b",
+            "tools/terminal-width/examples/measure/transport.rs": "bcd3cb41a6fdee15dab6d9990b24521b086f44798fae184258eef141d54c65a6",
+            "tools/terminal-width/src/lib.rs": "70ef2b5d164639f2a3435df95e40b3a400db6b0563943d9fa2cfb8d8e7488050"
           }
         },
         "os_release": {
@@ -114,7 +115,7 @@
           "VERSION_ID": "26.04"
         },
         "platform": "ubuntu-26.04-x86_64",
-        "regenerator_sha256": "39719bde748ab116330545bae4f25e1ed40eda6e6f5ca03601d3e7358da9b8d1",
+        "regenerator_sha256": "01270ad65d1d98327438103520e1ffcbb3f2a514b328fb35192cbf15d0e80234",
         "schema_version": "1.0",
         "unicode": {
           "emoji_version": "16.0",
