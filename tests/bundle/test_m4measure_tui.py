@@ -292,13 +292,16 @@ class T10S2RssPoll(unittest.TestCase):
 
     def test_flake77_ended_accepts_exit_dead_and_does_not_reread(self):
         """FLAKE-77: `ended` accepts X as rss_poll.py does, and the wait returns the loop's result
-        (one stat read). A second read that sees X after the loop saw Z reports the process alive."""
-        frames = []
-        for state in (b'Z', b'X'):
+        (one stat read). The loop's only read sees X: without X a second read is needed, and a
+        second read after the loop must not happen."""
+
+        def frame(state, start=7):
+            # The 20 fields of /proc/<pid>/stat after ") ": state, ..., starttime (index 19).
             fields = [b'0'] * 20
-            fields[0] = state
-            fields[19] = b'7'
-            frames.append(fields)
+            fields[0], fields[19] = state, str(start).encode()
+            return fields
+
+        frames = [frame(b'X'), frame(b'Z')]
         calls = {'n': 0}
 
         def fake(_pid):
@@ -315,6 +318,15 @@ class T10S2RssPoll(unittest.TestCase):
             (True, 1),
             'ended() must accept X and the wait must return the loop result without a second read',
         )
+        # The contract of `ended`, one frame each, by hand: gone (Z, X) or another process's pid is ended;
+        # a live process of the same start is not.
+        table = [(frame(b'X'), True), (frame(b'Z'), True), (frame(b'S'), False), (frame(b'S', 8), True)]
+        for fields, ended_expected in table:
+            with self.subTest(state=fields[0], start=fields[19]):
+                with mock.patch(f'{__name__}.stat_fields', return_value=fields):
+                    self.assertIs(ended(123, 7), ended_expected)
+        with mock.patch(f'{__name__}.stat_fields', side_effect=FileNotFoundError('gone')):
+            self.assertIs(ended(123, 7), True)
 
     def test_s2_rss_poll_whose_starter_is_already_gone_samples_not(self):
         host, tui = self.standin(), self.standin()
