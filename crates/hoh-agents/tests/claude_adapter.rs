@@ -1967,3 +1967,82 @@ async fn a_resume_that_ran_on_another_session_is_unknown() -> R {
     );
     Ok(())
 }
+
+/// The stdout of the recorded provider fault `case` of claude 2.1.325, as a resume of the recorded session would print it
+/// (no recording has a refused resume): its frames, their session id replaced.
+fn refused_resume(case: &str) -> R<Vec<u8>> {
+    let recorded = std::fs::read(format!("{FAULTS}/{case}/stdout.jsonl"))?;
+    let mut out = Vec::new();
+    for line in recorded
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mut frame: serde_json::Value = serde_json::from_slice(line)?;
+        frame["session_id"] = json!(RECORDED_SESSION);
+        out.extend(format!("{frame}\n").into_bytes());
+    }
+    Ok(out)
+}
+
+/// Waits for the next second of the clock the attempts' start times are written by: two attempts that start in the same
+/// second have no order (T9).
+async fn next_second() -> R {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let rest = Duration::from_secs(now.as_secs() + 1).saturating_sub(now);
+    tokio::time::sleep(rest + Duration::from_millis(5)).await;
+    Ok(())
+}
+
+/// TOKACCT-FIX2-Q1, T12, T14: after the recorded first turn (17086 tokens, 0.0489618 usd) the provider refuses the
+/// resume before it used anything, by a 429 or by the usage limit: a measured 0 in its row, beside no running total. The
+/// recorded resume after it is still reduced by the first turn: 34215 - 17086 = 17129 tokens, 0.081591 - 0.0489618 =
+/// 0.0326292 usd.
+#[tokio::test]
+async fn a_resume_after_a_refused_one_counts_its_own_work() -> R {
+    for fault in ["fault-429-retry-after-long", "fault-usage-limit"] {
+        let world = World::new()?;
+        let first = world.fake("first", &fixture("success")?, b"", 0)?;
+        let refused = world.fake("refused", &refused_resume(fault)?, b"", 1)?;
+        let third = world.fake("third", &fixture("resume")?, b"", 0)?;
+        world
+            .run(&world.attempt("A1").await?, &world.turn(&first, "logs/A1")?)
+            .await?;
+        next_second().await?;
+        let outcome = world
+            .run(
+                &world.attempt("A2").await?,
+                &resuming(&world, &refused, "logs/A2")?,
+            )
+            .await?;
+        assert_eq!(outcome.state, AttemptState::Failed, "{fault}");
+        assert_eq!(
+            stored_usage(&world, "A2")?,
+            Some(json!({
+                "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
+                "native": {"id": RECORDED_SESSION, "total_tokens": null, "total_cost_usd": null,
+                           "clean_exit": false},
+            })),
+            "{fault}"
+        );
+        next_second().await?;
+        world
+            .run(
+                &world.attempt("A3").await?,
+                &resuming(&world, &third, "logs/A3")?,
+            )
+            .await?;
+        assert_eq!(
+            counted(&world, "A3")?,
+            Some(17_129.0),
+            "{fault}: 34215 - 17086"
+        );
+        let cost = stored_usage(&world, "A3")?
+            .and_then(|usage| usage["reported_cost_usd"].as_f64())
+            .ok_or("no cost")?;
+        assert!(
+            (cost - 0.0326292).abs() < 1e-12,
+            "{fault}: 0.081591 - 0.0489618 = 0.0326292, stored {cost}"
+        );
+    }
+    Ok(())
+}

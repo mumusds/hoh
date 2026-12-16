@@ -1237,3 +1237,227 @@ async fn a_cost_without_a_usable_baseline_is_left_out() -> R {
     }
     Ok(())
 }
+
+// DC-TOKACCT Amendment 2 (T14): a predecessor whose requests the provider refused before it used anything.
+
+/// What the Claude adapter reports of a process that resumed the session `id` and had its request refused before it used
+/// anything (T12): a measured 0, no running total, and exit status 1. The recorded `fault-429-retry-after-long` and
+/// `fault-usage-limit` of claude 2.1.325 (tests/fixtures/protocol/_provider-faults/claude) print `modelUsage: {}`, zeros
+/// in every usage counter and `total_cost_usd: 0`; hoh-agents' claude_adapter
+/// `a_resume_after_a_refused_one_counts_its_own_work` pins this object to them.
+fn refused(id: &str) -> Value {
+    json!({
+        "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
+        "native": {"id": id, "total_tokens": null, "total_cost_usd": null, "clean_exit": false},
+    })
+}
+
+/// The same of a process that started the session `id`.
+fn refused_first(id: &str) -> Value {
+    let mut usage = refused(id);
+    usage["native"]["baseline"] = json!("none");
+    usage
+}
+
+/// T1's attempts A1, A2.. run one after another in the session S1 and end with the usages `ends`; then T3's A5 starts,
+/// `between` changes the rows, and A5 settles with `last`. What the bound counts for T3, and the cost in A5's row.
+async fn resumed_after(
+    ends: Vec<Value>,
+    last: Value,
+    between: &str,
+) -> R<(Option<f64>, Option<f64>)> {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    store.upsert_session(session(Some("n"))).await?;
+    for (at, usage) in ends.into_iter().enumerate() {
+        let id = format!("A{}", at + 1);
+        running(&store, &id, "T1").await?;
+        store
+            .move_attempt(if usage["native"]["clean_exit"] == true {
+                settle(&id, usage)
+            } else {
+                failed(&id, Some(usage))
+            })
+            .await?;
+    }
+    let resume = "A5";
+    running(&store, resume, "T3").await?;
+    Connection::open(&path)?.execute_batch(between)?;
+    store.move_attempt(settle(resume, last)).await?;
+    let usage = store.reader()?.attempt(resume)?.ok_or("no attempt")?.usage;
+    Ok((
+        counted(&path, "T3")?,
+        usage.and_then(|usage| usage["reported_cost_usd"].as_f64()),
+    ))
+}
+
+/// `usage` with the session's running cost as claude printed it.
+fn costing(mut usage: Value, total: f64) -> Value {
+    usage["native"]["total_cost_usd"] = json!(total);
+    usage
+}
+
+/// T14 (TOKACCT-FIX2-Q1). A1 ran n to 1,000,000 tokens and 0.5 usd; the provider refused the next resume, or the next
+/// two, before they used anything, so n's totals are still A1's; the resume after them prints 9,000,000 and 2.25 usd.
+/// Its own work is 9,000,000 - 1,000,000 = 8,000,000 tokens and 2.25 - 0.5 = 1.75 usd.
+#[tokio::test]
+async fn a_refused_resume_leaves_the_next_one_its_baseline() -> R {
+    let mut counts = Vec::new();
+    for refusals in [1, 2] {
+        let mut ends = vec![costing(fresh("n", 1_000_000), 0.5)];
+        ends.extend(std::iter::repeat_n(refused("n"), refusals));
+        let last = costing(resumed("n", 9_000_000), 2.25);
+        counts.push((refusals, resumed_after(ends, last, "").await?));
+    }
+    let own = (Some(8_000_000.0), Some(1.75));
+    assert_eq!(
+        counts,
+        [(1, own), (2, own)],
+        "refused resumes; tokens 9,000,000 - 1,000,000, usd 2.25 - 0.5"
+    );
+    Ok(())
+}
+
+/// T14. The session's first turn, or its first two, were refused before they used anything: n holds no work, and all of
+/// the 17,129 tokens and 0.25 usd the next resume prints are its own.
+#[tokio::test]
+async fn a_session_whose_every_turn_was_refused_starts_at_zero() -> R {
+    let mut counts = Vec::new();
+    for ends in [
+        vec![refused_first("n")],
+        vec![refused_first("n"), refused("n")],
+    ] {
+        let last = costing(resumed("n", 17_129), 0.25);
+        counts.push((ends.len(), resumed_after(ends, last, "").await?));
+    }
+    let own = (Some(17_129.0), Some(0.25));
+    assert_eq!(counts, [(1, own), (2, own)], "refused turns; 17,129 - 0");
+    Ok(())
+}
+
+/// T14, T9. A refused attempt that has not ended is in flight: what it will have used is not known. Once it has ended,
+/// the same resume counts 9,000,000 - 1,000,000 = 8,000,000.
+#[tokio::test]
+async fn a_refused_attempt_still_in_flight_leaves_the_resume_unknown() -> R {
+    let mut counts = Vec::new();
+    for state in ["PREPARED", "STARTING", "RUNNING", "FAILED"] {
+        let ends = vec![fresh("n", 1_000_000), refused("n")];
+        let between = format!("UPDATE attempts SET state = '{state}' WHERE attempt_id = 'A2';");
+        let (own, _) = resumed_after(ends, resumed("n", 9_000_000), &between).await?;
+        counts.push((state, own));
+    }
+    assert_eq!(
+        counts,
+        [
+            ("PREPARED", None),
+            ("STARTING", None),
+            ("RUNNING", None),
+            ("FAILED", Some(8_000_000.0))
+        ],
+        "the refused attempt's state, the resume's count"
+    );
+    Ok(())
+}
+
+/// T14, T9, T16. The refused attempt is passed over, and no condition with it: the predecessor behind it, n's second
+/// turn, must itself give a baseline, and the attempts must have an order. With all of that, the resume's own work is
+/// 9,500 - 4,000 = 5,500.
+#[tokio::test]
+async fn the_predecessor_behind_a_refused_attempt_keeps_every_condition() -> R {
+    let second = || resumed("n", 4_000);
+    let mut counts = Vec::new();
+    for (what, behind, total, between) in [
+        ("nothing is wrong", second(), 9_500, ""),
+        ("it did not exit by itself", killed(second()), 9_500, ""),
+        ("its total is not known", totalless("n", true), 9_500, ""),
+        ("it recorded no native id", json!({}), 9_500, ""),
+        ("its total is above the resume's", second(), 3_999, ""),
+        (
+            "it started in the second the first turn started in",
+            second(),
+            9_500,
+            "UPDATE attempts SET started_at = '2026-11-04T00:00:10Z' WHERE attempt_id = 'A2'",
+        ),
+        (
+            "the first turn still ran as it started",
+            second(),
+            9_500,
+            "UPDATE attempts SET ended_at = '2026-11-04T00:00:25Z' WHERE attempt_id = 'A1'",
+        ),
+        (
+            "it still ran as the refused one started",
+            second(),
+            9_500,
+            "UPDATE attempts SET ended_at = '2026-11-04T00:00:35Z' WHERE attempt_id = 'A2'",
+        ),
+        (
+            "it and the refused one started in the same second",
+            second(),
+            9_500,
+            "UPDATE attempts SET started_at = '2026-11-04T00:00:20Z' WHERE attempt_id = 'A3'",
+        ),
+        (
+            "the refused one still ran as the resume started",
+            second(),
+            9_500,
+            "UPDATE attempts SET ended_at = '2026-11-04T00:00:55Z' WHERE attempt_id = 'A3'",
+        ),
+    ] {
+        let ends = vec![fresh("n", 1_000), behind, refused("n")];
+        let (own, _) = resumed_after(ends, resumed("n", total), between).await?;
+        if own.is_some() {
+            counts.push((what, own));
+        }
+    }
+    assert_eq!(
+        counts,
+        [("nothing is wrong", Some(5_500.0))],
+        "the one case with a baseline: 9,500 - 4,000"
+    );
+    Ok(())
+}
+
+/// T14, T12, T16, T17. Only a refusal on n that used nothing is passed over. A1 left n at 1,000 tokens and 0.5 usd.
+/// After A2, refused before it used anything, the resume's own work is 9,500 - 1,000 = 8,500; after any other A2 that did
+/// not exit by itself, or has no total or no id, 8,500 could count A2's work as the resume's. The last one is a Codex App
+/// Server turn whose context window was rewritten (hoh-agents
+/// `a_rewrite_to_below_the_threads_earlier_total_is_no_refusal`): 0 beside no total too, yet its thread's total is not
+/// the one before it.
+#[tokio::test]
+async fn only_a_refusal_that_used_nothing_is_passed_over() -> R {
+    let mut nameless = refused("n");
+    nameless["native"] = Value::Null;
+    let mut counts = Vec::new();
+    for (what, second) in [
+        ("refused, nothing used", refused("n")),
+        ("refused, and no frame named its session", nameless),
+        ("refused after it used 3,000", killed(resumed("n", 4_000))),
+        (
+            "refused after a message that used some",
+            totalless("n", false),
+        ),
+        (
+            "killed, its total still 1,000 and 0.5 usd",
+            costing(killed(resumed("n", 1_000)), 0.5),
+        ),
+        (
+            "a rewritten codex thread",
+            json!({"total": {"totalTokens": 0},
+                   "native": {"id": "n", "total_tokens": null, "clean_exit": true}}),
+        ),
+    ] {
+        let ends = vec![costing(fresh("n", 1_000), 0.5), second];
+        let (own, _) = resumed_after(ends, resumed("n", 9_500), "").await?;
+        if own.is_some() {
+            counts.push((what, own));
+        }
+    }
+    assert_eq!(
+        counts,
+        [("refused, nothing used", Some(8_500.0))],
+        "9,500 - 1,000"
+    );
+    Ok(())
+}

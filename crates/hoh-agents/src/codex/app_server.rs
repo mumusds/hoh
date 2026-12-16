@@ -2894,6 +2894,33 @@ mod toolstream_c2a {
         );
     }
 
+    /// T14, T17. A resumed thread at 500000 repeats its total in the new turn, then the request that overflows the context
+    /// window rewrites it to the window, 258400. The turn's own total is 500000 - 500000 = 0, and the block has no running
+    /// total: the thread goes on from 258400. That 0 is no refused request's (hoh-core `consult::bounds`), which Claude
+    /// alone reports and with its cost, 0 too. Synthetic, as above.
+    #[test]
+    fn a_rewrite_to_below_the_threads_earlier_total_is_no_refusal() {
+        let thread = "thread-window";
+        let usage = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-2",
+                Some(token_line(thread, "turn-1", 500_000)),
+                &[
+                    token_line(thread, "turn-2", 500_000),
+                    token_line(thread, "turn-2", 258_400),
+                ],
+            ),
+        )
+        .expect("window turn")
+        .expect("a usage");
+        assert_eq!(usage["total"], json!({"totalTokens": 0}), "{usage}");
+        assert_eq!(usage["native"]["id"], thread, "{usage}");
+        assert_eq!(usage["native"]["total_tokens"], Value::Null, "{usage}");
+        assert_eq!(usage.get("reported_cost_usd"), None, "{usage}");
+    }
+
     /// T2. A resumed thread that never reports its earlier total is unknown, not the whole total
     /// seen after the new turn starts.
     #[test]
