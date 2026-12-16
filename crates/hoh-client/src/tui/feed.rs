@@ -459,7 +459,8 @@ fn host_words(reply: &Reply) -> String {
 /// request without an answer is said as at once (`getRun unavailable`); `None` says nothing until the look fails,
 /// and then why the host was not found (as a page's read did), once. A 403 is the answer (`Ok`): the route ends the
 /// reader with the host's words (ADR-021 decision 10); any other answer is the route's too. `Err` ends the reader:
-/// stopped, changed, closed or refused meanwhile. A host's answer ends the outage.
+/// stopped, changed, closed or refused meanwhile. Only a usable 200 (status 200 and a positive watermark) ends
+/// the outage.
 pub(super) fn page(
     connection: &Connection,
     path: &str,
@@ -477,8 +478,17 @@ pub(super) fn page(
         let answer = call(&connection.host(), "GET", path, None);
         match Read::of(answer.as_ref().ok().map(|reply| reply.status), connection) {
             Read::Answered => {
-                outage.set(false);
-                return answer.map_err(|_| ended());
+                let reply = answer.map_err(|_| ended())?;
+                // A usable 200 (status 200 and a positive watermark) is the only answer that ends the outage
+                // (H4, FL69-R-201). A 500, a 404, or a 200 with no positive watermark leaves it set.
+                if reply.status == 200
+                    && reply.json()["watermark"]
+                        .as_i64()
+                        .is_some_and(|mark| mark > 0)
+                {
+                    outage.set(false);
+                }
+                return Ok(reply);
             }
             // A 403 is the route's answer; a connection refused meanwhile ends the reader here.
             Read::Refused => {
