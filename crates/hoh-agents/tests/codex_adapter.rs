@@ -3177,3 +3177,271 @@ async fn test_011_05_adapter_item_raw_codex_app_server_and_exec_producers_withho
     }
     Ok(())
 }
+
+// DC-TOKACCT Amendment 1 (BNTK-R-200, R-202, R-203): what a `codex exec` attempt's row holds of its consumption.
+
+/// The thread of the recorded `exec` turn: 14634 + 8 = 14642 tokens (the cached input is inside the input).
+const EXEC_THREAD: &str = "01a1a3fe-be5e-7d50-9545-92d20e884ca3";
+/// The thread of the recorded `app-server-turn`, at 14642 in all.
+const APP_SERVER_THREAD: &str = "01a1a3ff-0661-7af2-b012-07f03f3c06dc";
+
+/// What `codex exec resume` of `thread` prints. Synthetic: no resumed exec is recorded. The frames are the recorded
+/// `exec` turn's; `turn.completed` carries the thread's running total (codex rust-v0.177.3,
+/// codex-rs/exec/src/event_processor_with_jsonl_output.rs `usage_from_last_total`), here the numbers of the recorded
+/// `app-server-resume` (line 22): 29298 + 16 = 29314, the first turn's 14642 included. This turn's own work is
+/// 29314 - 14642 = 14672.
+fn resumed_exec(thread: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "thread.started", "thread_id": thread}),
+        json!({"type": "turn.started"}),
+        json!({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "HOH_SAMPLE_OK"}}),
+        json!({"type": "turn.completed", "usage": {"input_tokens": 29298, "cached_input_tokens": 28672,
+               "cache_write_input_tokens": 0, "output_tokens": 16, "reasoning_output_tokens": 0}}),
+    ]
+}
+
+/// An exec turn of `fake`, resuming `resume`.
+fn exec_turn(world: &World, fake: &Path, logs: &str, resume: Option<&str>) -> R<Turn> {
+    let mut turn = world.turn(fake, logs)?;
+    turn.launch.app_server_help = None;
+    turn.launch.exec_resume_help = Some(turn.launch.exec_help.clone());
+    turn.launch.resume = resume.map(str::to_owned);
+    Ok(turn)
+}
+
+/// The usage of attempt `id`'s row.
+fn stored_usage(world: &World, id: &str) -> R<Option<Value>> {
+    Ok(world
+        .store
+        .reader()?
+        .attempt(id)?
+        .ok_or("no attempt")?
+        .usage)
+}
+
+/// The tokens `consult::bounds::tokens` (hoh-core) reads from it: `total.totalTokens`, or exec's flat input and output.
+fn counted(world: &World, id: &str) -> R<Option<f64>> {
+    Ok(stored_usage(world, id)?.and_then(|usage| {
+        usage
+            .pointer("/total/totalTokens")
+            .and_then(Value::as_f64)
+            .or_else(|| Some(usage["input_tokens"].as_f64()? + usage["output_tokens"].as_f64()?))
+    }))
+}
+
+/// `turn` in the runner's mode, its facts recorded as the runner records them: the attempt moves with the facts' usage.
+async fn runner_turn(world: &World, attempt: &AttemptRef, turn: &Turn) -> R {
+    use hoh_core::persistence::{AttemptFacts, AttemptMove, Session};
+    let now = || Some(hoh_core::time::rfc3339_utc(std::time::SystemTime::now()));
+    world
+        .store
+        .upsert_session(Session {
+            session_id: attempt.session_id.clone(),
+            agent: "codex".to_owned(),
+            role: attempt.role.clone(),
+            native_id: turn.launch.resume.clone(),
+            native_path: None,
+            agent_version: attempt.agent_version.clone(),
+            capabilities: json!({"structured_events": true, "resume": true}),
+        })
+        .await?;
+    let held = codex::start(attempt, turn, &gate(world)?)?;
+    let step = |from, to, facts| AttemptMove {
+        attempt_id: attempt.attempt_id.clone(),
+        from,
+        to,
+        facts,
+    };
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Prepared,
+            AttemptState::Starting,
+            AttemptFacts {
+                session_id: Some(attempt.session_id.clone()),
+                started_at: now(),
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Starting,
+            AttemptState::Running,
+            AttemptFacts {
+                pid: Some(i64::from(held.pid)),
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    held.open.send(()).map_err(|()| "gate closed")?;
+    let facts = tokio::time::timeout(Duration::from_secs(30), held.ended).await??;
+    assert_eq!(facts.state, AttemptState::Settled, "{facts:?}");
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Running,
+            facts.state,
+            AttemptFacts {
+                ended_at: now(),
+                usage: facts.usage,
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    Ok(())
+}
+
+/// BNTK-R-203, T8: in both modes the row of the recorded exec turn holds the usage codex printed and the native block
+/// the next resume is reduced by, and the resumed turn's row its own work alone, with the thread's total in its block.
+#[tokio::test]
+async fn a_resumed_exec_turn_stores_its_own_work_and_the_threads_total() -> R {
+    for runner in [false, true] {
+        let world = World::new()?;
+        let first = world.fake("first", None, "exec", false)?;
+        let second = world.fake("second", None, "exec", false)?;
+        rewrite_exec(&second, &resumed_exec(EXEC_THREAD))?;
+        for (id, turn) in [
+            ("A1", exec_turn(&world, &first, "logs/A1", None)?),
+            (
+                "A2",
+                exec_turn(&world, &second, "logs/A2", Some(EXEC_THREAD))?,
+            ),
+        ] {
+            let attempt = world.attempt(id).await?;
+            if runner {
+                runner_turn(&world, &attempt, &turn).await?;
+            } else {
+                let outcome = run(&world, &attempt, &turn).await?;
+                assert_eq!(
+                    (outcome.state, outcome.mode),
+                    (AttemptState::Settled, Mode::Exec)
+                );
+            }
+        }
+        let mode = if runner { "runner" } else { "direct" };
+        assert_eq!(
+            stored_usage(&world, "A1")?,
+            Some(json!({
+                "input_tokens": 14634, "cached_input_tokens": 12160, "cache_write_input_tokens": 0,
+                "output_tokens": 8, "reasoning_output_tokens": 0,
+                "native": {"id": EXEC_THREAD, "total_tokens": 14642, "clean_exit": true},
+            })),
+            "{mode}"
+        );
+        assert_eq!(
+            stored_usage(&world, "A2")?,
+            Some(json!({
+                "total": {"totalTokens": 14672},
+                "native": {"id": EXEC_THREAD, "total_tokens": 29314, "clean_exit": true},
+            })),
+            "{mode}"
+        );
+    }
+    Ok(())
+}
+
+/// T8: the App Server's attempt is a predecessor too. A role whose App Server degraded resumes the same thread over exec
+/// (docs/adr/ADR-022.md decision 15): 29314 - 14642 = 14672.
+#[tokio::test]
+async fn an_exec_resume_of_an_app_server_thread_counts_its_own_work() -> R {
+    let world = World::new()?;
+    let case = Case::load("app-server-turn")?;
+    assert_eq!(case.thread_id()?, APP_SERVER_THREAD);
+    let first = world.fake("first", Some(&case), "exec", false)?;
+    let outcome = run(
+        &world,
+        &world.attempt("A1").await?,
+        &world.turn(&first, "logs/A1")?,
+    )
+    .await?;
+    assert_eq!(
+        (outcome.state, outcome.mode),
+        (AttemptState::Settled, Mode::AppServer)
+    );
+    let second = world.fake("second", None, "exec", false)?;
+    rewrite_exec(&second, &resumed_exec(APP_SERVER_THREAD))?;
+    let turn = exec_turn(&world, &second, "logs/A2", Some(APP_SERVER_THREAD))?;
+    run(&world, &world.attempt("A2").await?, &turn).await?;
+    assert_eq!(counted(&world, "A1")?, Some(14_642.0));
+    assert_eq!(counted(&world, "A2")?, Some(14_672.0), "29314 - 14642");
+    Ok(())
+}
+
+/// BNTK-R-202, T11: a sub-agent works on a thread of its own, whose tokens are in no total of the main thread, and exec
+/// prints the last total any thread reported. Synthetic: the item is `CollabToolCallItem` of codex rust-v0.177.3
+/// (codex-rs/exec/src/exec_events.rs, `ThreadItemDetails::CollabToolCall`), in each of the frames that carry an item.
+#[tokio::test]
+async fn an_exec_turn_with_a_sub_agent_is_unknown() -> R {
+    let world = World::new()?;
+    let mut counts = Vec::new();
+    for (i, kind) in ["item.started", "item.updated", "item.completed"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("collab-{i}");
+        let fake = world.fake(&name, None, "exec", false)?;
+        let mut lines = resumed_exec(EXEC_THREAD);
+        lines.insert(
+            2,
+            json!({"type": kind, "item": {
+                "id": "item_1", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": EXEC_THREAD,
+                "receiver_thread_ids": ["01a1a3fe-0000-7000-8000-000000000001"], "prompt": "look",
+                "agents_states": {}, "status": if kind == "item.completed" { "completed" } else { "in_progress" }
+            }}),
+        );
+        rewrite_exec(&fake, &lines)?;
+        let id = format!("A{i}");
+        let turn = exec_turn(&world, &fake, &format!("logs/{name}"), None)?;
+        let attempt = world
+            .attempt_in("codex", &id, &format!("S{i}"), "0.166.0")
+            .await?;
+        run(&world, &attempt, &turn).await?;
+        counts.push((kind, counted(&world, &id)?));
+    }
+    assert_eq!(
+        counts,
+        [
+            ("item.started", None),
+            ("item.updated", None),
+            ("item.completed", None)
+        ]
+    );
+    Ok(())
+}
+
+/// T8: an exec turn asked to resume one thread that ran on another has no known baseline.
+#[tokio::test]
+async fn an_exec_resume_that_ran_on_another_thread_is_unknown() -> R {
+    let world = World::new()?;
+    let first = world.fake("first", None, "exec", false)?;
+    run(
+        &world,
+        &world.attempt("A1").await?,
+        &exec_turn(&world, &first, "logs/A1", None)?,
+    )
+    .await?;
+    let second = world.fake("second", None, "exec", false)?;
+    rewrite_exec(&second, &resumed_exec(APP_SERVER_THREAD))?;
+    let turn = exec_turn(&world, &second, "logs/A2", Some(EXEC_THREAD))?;
+    run(&world, &world.attempt("A2").await?, &turn).await?;
+    assert_eq!(counted(&world, "A2")?, None);
+    Ok(())
+}
+
+/// T2, unknown is never 0: with no usage reported in the turn, exec prints zeros (`usage_from_last_total`'s default in
+/// rust-v0.177.3), which measure nothing. Synthetic for that reason.
+#[tokio::test]
+async fn an_exec_turn_whose_usage_is_all_zero_is_unknown() -> R {
+    let world = World::new()?;
+    let fake = world.fake("zeros", None, "exec", false)?;
+    let mut lines = resumed_exec(EXEC_THREAD);
+    lines[3]["usage"] = json!({"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                               "output_tokens": 0, "reasoning_output_tokens": 0});
+    rewrite_exec(&fake, &lines)?;
+    let turn = exec_turn(&world, &fake, "logs/A1", None)?;
+    run(&world, &world.attempt("A1").await?, &turn).await?;
+    assert_eq!(counted(&world, "A1")?, None);
+    Ok(())
+}

@@ -2499,6 +2499,125 @@ async fn a_session_resumes_only_its_own_latest_completed_turn() -> R {
     Ok(())
 }
 
+/// Second `second` of the minute the turns of the test below run in.
+fn at(second: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_799_000_000 + second)
+}
+
+/// Attempt `attempt_id` RUNNING since second `started`, then ended five seconds later by the runner as a turn that
+/// showed native session `native` and this usage.
+async fn turn_ends_with_usage(
+    store: &Store,
+    path: &PathBuf,
+    (attempt_id, started): (&str, u64),
+    success: bool,
+    native: &str,
+    usage: Value,
+) -> R {
+    exec(
+        path,
+        &format!(
+            "UPDATE attempts SET state = 'RUNNING', pid = 4242, started_at = '{}' WHERE attempt_id = '{attempt_id}';",
+            crate::time::rfc3339_utc(at(started))
+        ),
+    )?;
+    store
+        .runner_finished(
+            attempt_id,
+            crate::persistence::Ending {
+                success,
+                detail: if success { "done" } else { "is_error" }.to_owned(),
+                class: crate::retry::FailureClass::Transient { retry_after: None },
+                at: at(started + 5),
+                draw: 0,
+                observed: crate::persistence::Observed {
+                    native_session: Some(native.to_owned()),
+                    usage: Some(usage),
+                    ..crate::persistence::Observed::default()
+                },
+                unknown_effect: false,
+            },
+        )
+        .await?;
+    exec(
+        path,
+        &format!("DELETE FROM leases WHERE attempt_id = '{attempt_id}';"),
+    )
+}
+
+/// BNTK-R-200 (DC-TOKACCT T9, T13) through the scheduler's rounds and the runner's settle. The developer's first turn
+/// ran the native session n1 to 5,000,000 tokens and failed; the next starts its own, n2, uses 1,000,000 and completes;
+/// the third is assigned n2 to resume, and claude prints n2's total, 1,000,000 + 8,000,000 = 9,000,000. The third
+/// turn's own work is 9,000,000 - 1,000,000 = 8,000,000.
+#[tokio::test]
+async fn a_turn_that_resumes_the_second_native_session_counts_only_its_own_tokens() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    working(&store, &path).await?;
+    a0_ends(&path)?;
+    exec(
+        &path,
+        "UPDATE sessions SET capabilities_json = '{\"structured_events\": true, \"resume\": true}' WHERE session_id = 'sd';",
+    )?;
+    let context = crate::decision::Context {
+        required_capabilities: [(
+            "developer".to_owned(),
+            ["structured_events".to_owned()].into(),
+        )]
+        .into(),
+        ..crate::decision::Context::default()
+    };
+    let resumed = |d: &crate::persistence::Dispatched| -> R<Option<String>> {
+        Ok(super::assignment(
+            &Connection::open(&path)?,
+            "p1",
+            "R1",
+            &d.task_id,
+            &d.attempt_id,
+            "developer",
+        )?
+        .native_session)
+    };
+    let usage = |id: &str, total: u64, clean: bool| {
+        json!({
+            "total": {"totalTokens": total},
+            "native": {"id": id, "total_tokens": total, "clean_exit": clean, "baseline": "none"},
+        })
+    };
+    let first = store
+        .schedule_round("R1", context.clone())
+        .await?
+        .dispatched
+        .ok_or("T1 not dispatched")?;
+    assert_eq!(resumed(&first)?, None);
+    let turn = (first.attempt_id.as_str(), 0);
+    let spent = usage("n1", 5_000_000, false);
+    turn_ends_with_usage(&store, &path, turn, false, "n1", spent).await?;
+    let second = dispatch_next(&store, &path, &context, "T2", 3).await?;
+    assert_eq!(resumed(&second)?, None, "a failed turn is not resumed");
+    let turn = (second.attempt_id.as_str(), 10);
+    let spent = usage("n2", 1_000_000, true);
+    turn_ends_with_usage(&store, &path, turn, true, "n2", spent).await?;
+    let third = dispatch_next(&store, &path, &context, "T3", 4).await?;
+    assert_eq!(resumed(&third)?.as_deref(), Some("n2"));
+    // `hoh_attempt_account` is what the adapters of 596c25a98 hand over for this turn; it goes with the fix.
+    let spent = json!({
+        "hoh_attempt_account": {"kind": "claude", "cumulative_tokens": 9_000_000, "native_session": "n2"},
+        "native": {"id": "n2", "total_tokens": 9_000_000, "clean_exit": true, "baseline": "predecessor"},
+    });
+    let turn = (third.attempt_id.as_str(), 20);
+    turn_ends_with_usage(&store, &path, turn, true, "n2", spent).await?;
+    let mut conn = Connection::open(&path)?;
+    let tx = conn.transaction()?;
+    let counted = crate::persistence::consult::consumed(&tx, "T3", "tokens", 0.0, at(30))?;
+    assert_eq!(
+        counted,
+        Some(8_000_000.0),
+        "9,000,000 - 1,000,000; subtracting the failed turn's 5,000,000 too gives 3,000,000"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_session_native_record_comes_only_from_a_completed_turns_settle() -> R {
     // M2T17R-700 (docs/adr/ADR-024.md decision 4, round 8): the record that names a session to resume is reserved. A
