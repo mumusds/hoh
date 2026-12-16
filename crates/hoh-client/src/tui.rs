@@ -181,8 +181,9 @@ impl Conn {
                 // ADR-021 decision 10). Every request of the reader is classified by [`Read::of`], the stream's
                 // frames included: a closed stream is a lost answer and looks first too (R-101).
                 let mut found = true;
-                // Whether the outage in course was said (H4): one `暂不可用` per outage, again only after the host
-                // answered.
+                // Whether the outage in course was said (H4): one `暂不可用` per outage, again only after a usable
+                // 200 (status 200 and a positive watermark) ends it (FL69-R-201). Any other answer of the host
+                // leaves the outage. A stopping host's 503 can reach this reader (Amendment 2).
                 let outage = std::cell::Cell::new(false);
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
@@ -462,8 +463,10 @@ impl Read {
     }
 }
 
-/// (H4) Says `why` once per outage: [`Got::Unavailable`] when no outage is in course, nothing while it lasts (a host's
-/// answer ends it, [`feed::page`]). `Err` once the link closed under it.
+/// (H4) Says `why` once per outage: [`Got::Unavailable`] when no outage is in course, nothing while it lasts.
+/// A usable 200 (status 200 and a positive watermark) ends the outage ([`feed::page`], FL69-R-201); a host's
+/// other answer does not. A reason that ends the reader is said by that branch, also inside an outage
+/// (FL69-R-300), not through here. `Err` once the link closed under it.
 fn said(outage: &std::cell::Cell<bool>, send: &feed::Sender, why: &str) -> Result<(), ()> {
     if outage.get() {
         return Ok(());

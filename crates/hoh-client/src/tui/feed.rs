@@ -481,7 +481,9 @@ pub(super) fn page(
                 let reply = answer.map_err(|_| ended())?;
                 // A usable 200 (status 200 and a positive watermark) is the only answer that ends the outage
                 // (H4, FL69-R-201). A 500, a 404, or a 200 with no positive watermark leaves it set.
-                if reply.status == 200
+                // The body is parsed only while an outage is in course (FL69-R-303).
+                if outage.get()
+                    && reply.status == 200
                     && reply.json()["watermark"]
                         .as_i64()
                         .is_some_and(|mark| mark > 0)
@@ -620,11 +622,12 @@ fn read_window(
                 send.send(Got::Expired(e.snapshot_watermark)).ok()?;
                 snapshot = None;
             }
-            // (H1 `Answered`, H4) Any other answer of the route (a 5xx, a 404, a body the page cannot use) is said
-            // once and ends the reader, as on f2fad213: never a lost page, read again without end (R-104). A 503
-            // or a page without an answer never comes this far.
+            // (H1 `Answered`) Any other answer of the route (a 5xx, a 404, a body the page cannot use) ends the
+            // reader, as on f2fad213, and that reason is said once even inside an outage (FL69-R-300). H4 bounds
+            // the outage notice, not this end. A 503 or a page without an answer never comes this far.
             Err(e) => {
-                said(outage, send, &format!("{} {}", e.code, e.message)).ok()?;
+                send.send(Got::Unavailable(format!("{} {}", e.code, e.message)))
+                    .ok()?;
                 return Some(Boot::Ended);
             }
         }
