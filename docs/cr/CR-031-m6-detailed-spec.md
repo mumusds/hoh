@@ -64,9 +64,36 @@ M6 的 6 项需求（REQ-058、059、060、061、065、066）都是 `spec_maturi
 3. **PR 交付经 gh**：推送与建 PR 是 Runtime 的外部效果（不经 Agent），每步一条 effect；建 PR 前按 run 标记查找（docs/07 §5）。HoH 不合并 PR（C7）：合并对外且不可逆，由用户或仓库规则完成；HoH 观察合并，在目标分支的最终提交上重新冻结并完整验证（C18），这就是“merge 后重新绑定最终 SHA”。等待 CI 与合并时 Run 为 WAITING_EXTERNAL（已有状态，不改 Run 的迁移表与 AC-036-01）。
 4. **目标分支前移用 merge**：rebase 会改写已推送的提交；merge 产生新提交、推送不需 force（C8）。
 5. **载体**：交付的外部操作记在一个由 Runtime 执行、`attempts.agent` 为空的交付 Attempt 上（001 的 `attempts.agent` 可空，`effects.attempt_id` 必填），其 Task 为 `kind='work'`、由 Runtime 建立、不进 Agent 派发。具体形状由 M6-T06 的 ADR 定；若实现证明必须给 `tasks.kind` 增加取值，那需要新的迁移，须另写 CR（M4 的 CR-028 已预定 003），不在本 CR 中预设（C19）。
-6. **两类候选（C23；取得、冻结与清理的机制见 C26）**：*工作分支候选*由写者在用户工作树中提交后冻结，commit 是工作分支的头，按 REQ-052 的规则从用户工作树冻结（未提交或未跟踪的文件即拒绝）；本地交付与 PR 头的验证都用它。*最终交付候选*只在 PR 交付且观察到合并后出现，commit 是目标分支上的最终提交 F，而用户工作树的 HEAD 仍在工作分支（merge、squash、rebase 三种合并后都可能仍是 H1）：Runtime (a) 以 `git fetch --no-tags --no-write-fetch-head --refmap= <remote> +refs/heads/<目标分支>:refs/hoh/delivery/<run_id>/base` 取得目标分支：只写 `refs/hoh/` 下 HoH 自己的这一个引用；`--no-tags` 使远端标签不被自动跟随写入 `refs/tags/`（CR31D-51），`--refmap=`（空）使 git 不按 `remote.<name>.fetch` 顺带更新 `refs/remotes/`（不加它时以 remote 名取得会顺带移动 `refs/remotes/<remote>/<目标分支>`，第 3 稿的实测见“验证方式”），`--no-write-fetch-head` 使 `.git/FETCH_HEAD` 不变；用户的分支、`refs/remotes/`、`refs/tags/`、HEAD、index 与工作树都不变。(b) 核对 F：`gh pr view` 报告 state=MERGED 与 mergeCommit=F，F 存在于取得的对象中且是取得的目标分支头的祖先或其本身，PR 的 baseRefName 等于 run.work_branch 当前记录的目标分支。第一次不符时不冻结、不提问，等待一个轮询间隔（30 s，第 3 条的起始间隔）后重做一次 (a) 与 (b)（合并刚发生时 forge 与目标分支可能短暂不一致，CR31D-54）；仍不符则 Run 以 NEED_DECISION 提问（delivery_merge_unverified），问题列出每个不符项（字段、forge 报告的值、本地核对的值）与三个选项：*再次取得并核对*（重做一次 (a) 与 (b)，通过即继续 (c)，仍不符再提同一问题）、*改为本地交付*（不再观察这个 PR，按第 2 条以已通过发布验证的 PR 头候选完成本地交付：releases 绑定它，`delivery.completed{mode: "local", branch: 工作分支, commit: H1, candidate_id}`）、*取消*（Run 取消，不绑定 release）。(c) 建立 F 的核验 checkout V：位置与验证者的运行目录同根、在项目树之外（ADR-028 决定 6）：`<运行目录的根>/<project_id>/delivery-<run_id>-<F 的前 12 个十六进制字符>/`，先把这个确切路径登记为交付 Attempt 的资源再创建。*V 不被运行目录清扫器删除（C27，CR31D-100）*：今天的清扫器（`host/verifying.rs` 的 `remove_unused`，host 启动时与 runner 的每个 tick 调用）只保留由存活 Attempt 的 id 经 `rundir::dir_of` 算出的目录，其余逐项交给 `rundir::remove`，后者只跳过在途检查持有的路径（`verify/check.rs` 的 `hold_checkout`），所以 V 必须显式进入保留：(c1) 登记在 `git clone` 之前提交，同时在 `rundir::remove` 查询的同一在途登记中取得 V 的进程内持有；(c2) 清扫器的保留集合除存活 Attempt 的运行目录外，还加入存活的交付 Attempt 登记而尚未注销的每个 V；(c3) `rundir::remove` 照旧在列出目录之后、删除每一项之前核对进程内持有，所以 tick 先读出存活 Attempt 与登记、之后 V 才建成的交错中，V 要么不在该 tick 的目录列表中，要么已被持有而被跳过；(c4) 持有与登记一直保留到冻结返回、V 上的全部文件操作（clone、checkout、environment 的复制、冻结对 V 的读取）结束、并由交付按确切路径删除 V 之后，才注销登记、释放持有。创建与运行目录相同：`git clone --shared --no-checkout` 项目（不复制对象、不写项目的仓库），`git checkout --detach F`，建立 V 的 `.hoh/`（被 git 忽略），把项目当前的 `.hoh/environment.json`（先按 `verify/environment.rs` 确保它是本环境的描述）逐字节复制到 V 的 `.hoh/environment.json`。任何写者与 Agent 都不在 V 中运行。(d) 冻结：以 V 为 checkout、V 的 `.hoh/` 为 HoH 的状态目录调用同一个冻结驱动，所以 REQ-052 的清洁规则、状态守卫与 environment 规则（`.hoh/environment.json` 是该状态目录中的普通文件）照常成立；对象库的根显式传入，为项目（M6-T06 给冻结驱动增加这个参数，现有调用方传 `state.parent()`，行为不变），所以清单导出、spec、environment、test plan 与 release policy 的对象都写进项目的 `.hoh/objects/`，`candidates.source_path` 仍是导出的对象路径（ADR-027 决定 4），检查驱动照旧以 `project.join(source_path)` 读它。清单为 commit=F、tree 为 F 的 tree、environment 的路径 `.hoh/environment.json` 与摘要同项目的环境描述；candidate.frozen 载荷为 `{branch: 目标分支, source: "merged", pr_url, pr_head, checkout: V}`。(e) 冻结返回（冻结或被拒）后立即按登记的确切路径删除 V（交付自己删除，不经 `rundir::remove` 的持有判断），之后才注销登记、释放持有（c4）；V 只含 git 的检出与 `.hoh/` 下的两个文件，对象目录中只有指向项目的 alternates（实测见“验证方式”），HoH 的对象都在项目的 `.hoh/objects/` 中，所以删除 V 不会删掉候选的导出或任何冻结的输入。(f) 在 C' 上运行完整的发布验证（C18），与任何候选相同：验证者在各自的运行目录中从项目的对象与 F 检出（`verify/rundir.rs`），不使用 V；`refs/hoh/delivery/<run_id>/base` 使 F 在验证期间可达，release 绑定或 Run 结束后才以 `git update-ref -d` 删除 `refs/hoh/delivery/<run_id>/` 下的引用。V 存在期间 host 被 kill -9：重启后进程内持有为空而登记仍在，交付 Attempt 仍存活时清扫器按登记保留 V（c2），交付的恢复按登记的确切路径删除遗留的 V（不按名称模式查找）并注销登记，再从 (a) 重做；交付 Attempt 已结束时（例如 Run 被取消），它的结束处理同样按登记删除 V 并注销，没有存活登记也没有持有的残留目录才由清扫器与其他不再使用的运行目录一样删除；同一内容在同一 Run 中再冻结得到同一个候选（REQ-052 决定 1），不会产生第二个。最终交付候选验证失败时写 Issue（绑定该候选）并唤醒 Commander，Run 不 COMPLETED；修复仍在工作分支上按第 4 条 merge 目标分支后进行，产生新的 PR。
+6. **两类候选（C23；取得、冻结与清理的机制见 C26）**：*工作分支候选*由写者在用户工作树中提交后冻结，commit 是工作分支的头，按 REQ-052 的规则从用户工作树冻结（未提交或未跟踪的文件即拒绝）；本地交付与 PR 头的验证都用它。*最终交付候选*只在 PR 交付且观察到合并后出现，commit 是目标分支上的最终提交 F，而用户工作树的 HEAD 仍在工作分支（merge、squash、rebase 三种合并后都可能仍是 H1）：Runtime (a) 以 `git fetch --no-tags --no-write-fetch-head --refmap= <remote> +refs/heads/<目标分支>:refs/hoh/delivery/<run_id>/base` 取得目标分支：只写 `refs/hoh/` 下 HoH 自己的这一个引用；`--no-tags` 使远端标签不被自动跟随写入 `refs/tags/`（CR31D-51），`--refmap=`（空）使 git 不按 `remote.<name>.fetch` 顺带更新 `refs/remotes/`（不加它时以 remote 名取得会顺带移动 `refs/remotes/<remote>/<目标分支>`，第 3 稿的实测见“验证方式”），`--no-write-fetch-head` 使 `.git/FETCH_HEAD` 不变；用户的分支、`refs/remotes/`、`refs/tags/`、HEAD、index 与工作树都不变。(b) 核对 F：`gh pr view` 报告 state=MERGED 与 mergeCommit=F，F 存在于取得的对象中且是取得的目标分支头的祖先或其本身，PR 的 baseRefName 等于 run.work_branch 当前记录的目标分支。第一次不符时不冻结、不提问，等待一个轮询间隔（30 s，第 3 条的起始间隔）后重做一次 (a) 与 (b)（合并刚发生时 forge 与目标分支可能短暂不一致，CR31D-54）；仍不符则 Run 以 NEED_DECISION 提问（delivery_merge_unverified），问题列出每个不符项（字段、forge 报告的值、本地核对的值）与三个选项：*再次取得并核对*（重做一次 (a) 与 (b)，通过即继续 (c)，仍不符再提同一问题）、*改为本地交付*（不再观察这个 PR，按第 2 条以已通过发布验证的 PR 头候选完成本地交付：releases 绑定它，`delivery.completed{mode: "local", branch: 工作分支, commit: H1, candidate_id}`）、*取消*（Run 取消，不绑定 release）。(c) 建立 F 的核验 checkout V：位置与验证者的运行目录同根、在项目树之外（ADR-028 决定 6）：`<运行目录的根>/<project_id>/delivery-<run_id>-<F 的前 12 个十六进制字符>/`，先把这个确切路径登记为交付 Attempt 的资源再创建。*V 不被运行目录清扫器删除（C27，CR31D-100）*：今天的清扫器（`host/verifying.rs` 的 `remove_unused`，host 启动时与 runner 的每个 tick 调用）只保留由存活 Attempt 的 id 经 `rundir::dir_of` 算出的目录，其余逐项交给 `rundir::remove`，后者只跳过在途检查持有的路径（`verify/check.rs` 的 `hold_checkout`），所以 V 必须显式进入保留：(c1) 登记在 `git clone` 之前提交，同时在 `rundir::remove` 查询的同一在途登记中取得 V 的进程内持有；(c2) 清扫器的保留集合除存活 Attempt 的运行目录外，还加入存活的交付 Attempt 登记而尚未注销的每个 V；(c3) `rundir::remove` 照旧在列出目录之后、删除每一项之前核对进程内持有，所以 tick 先读出存活 Attempt 与登记、之后 V 才建成的交错中，V 要么不在该 tick 的目录列表中，要么已被持有而被跳过；(c4) 持有与登记一直保留到冻结返回、V 上的全部文件操作（clone、checkout、environment 的复制、冻结对 V 的读取）结束、并由交付按确切路径删除 V 之后，才注销登记、释放持有。创建与运行目录相同：`git clone --shared --no-checkout` 项目（不复制对象、不写项目的仓库），`git checkout --detach F`，建立 V 的 `.hoh/`（被 git 忽略），把项目当前的 `.hoh/environment.json`（先按 `verify/environment.rs` 确保它是本环境的描述）逐字节复制到 V 的 `.hoh/environment.json`。任何写者与 Agent 都不在 V 中运行。(d) 冻结：以 V 为 checkout、V 的 `.hoh/` 为 HoH 的状态目录调用同一个冻结驱动，所以 REQ-052 的清洁规则、状态守卫与 environment 规则（`.hoh/environment.json` 是该状态目录中的普通文件）照常成立；对象库的根显式传入，为项目（M6-T06 给冻结驱动增加这个参数，现有调用方传 `state.parent()`，行为不变），所以清单导出、spec、environment、test plan 与 release policy 的对象都写进项目的 `.hoh/objects/`，`candidates.source_path` 仍是导出的对象路径（ADR-027 决定 4），检查驱动照旧从它的末段取摘要、经项目的对象库读它（`verify/check.rs`、`verify/rundir.rs` 的 `objects::get`；r2 更正，r1 写作以 `project.join(source_path)` 读）。清单为 commit=F、tree 为 F 的 tree、environment 的路径 `.hoh/environment.json` 与摘要同项目的环境描述；candidate.frozen 载荷为 `{branch: 目标分支, source: "merged", pr_url, pr_head, checkout: V}`，与原有字段（commit、tree、spec 与 CR-060 的 diff 来源）并存，不取代它们。(e) 冻结返回（冻结或被拒）后立即按登记的确切路径删除 V（交付自己删除，不经 `rundir::remove` 的持有判断），之后才注销登记、释放持有（c4）；V 只含 git 的检出与 `.hoh/` 下的两个文件，对象目录中只有指向项目的 alternates（实测见“验证方式”），HoH 的对象都在项目的 `.hoh/objects/` 中，所以删除 V 不会删掉候选的导出或任何冻结的输入。(f) 在 C' 上运行完整的发布验证（C18），与任何候选相同：验证者在各自的运行目录中从项目的对象与 F 检出（`verify/rundir.rs`），不使用 V；`refs/hoh/delivery/<run_id>/base` 使 F 在验证期间可达，release 绑定或 Run 结束后才以 `git update-ref -d` 删除 `refs/hoh/delivery/<run_id>/` 下的引用。V 存在期间 host 被 kill -9：重启后进程内持有为空而登记仍在，交付 Attempt 仍存活时清扫器按登记保留 V（c2），交付的恢复按登记的确切路径删除遗留的 V（不按名称模式查找）并注销登记，再从 (a) 重做；交付 Attempt 已结束时（例如 Run 被取消），它的结束处理同样按登记删除 V 并注销，没有存活登记也没有持有的残留目录才由清扫器与其他不再使用的运行目录一样删除；同一内容在同一 Run 中再冻结得到同一个候选（REQ-052 决定 1），不会产生第二个。最终交付候选验证失败时写 Issue（绑定该候选）并唤醒 Commander，Run 不 COMPLETED；修复仍在工作分支上按第 4 条 merge 目标分支后进行，产生新的 PR。
 
 **未采用**：HoH 自动合并 PR（对外、不可逆，且会替用户改目标分支）；在本地自动把工作分支合并进 base（改用户的分支）；rebase 加 `--force-with-lease`（违反所有者规则）；不经 gh、自己实现 GitHub REST 客户端与认证（要处理凭证，超出“不读写凭证”）；合并后把用户工作树切到 F 再冻结（改用户的 HEAD 与工作树，且与写者所在的工作分支冲突）；把核验 checkout 的路径写进 `candidates.source_path`（第 2 稿的写法：违反 ADR-027 决定 4，检查驱动读不到导出，CR31D-50）；以 `git worktree add` 在项目的 `.hoh/` 下建立核验 checkout（写项目仓库的 worktree 管理数据；项目的 `.hoh/` 是它的父目录，冻结驱动的 environment 规则拒绝 `..`；若把状态目录放进它，对象随它一起被删除）；把 PR 头候选的证据转给 F（docs/07 §7）。
+
+### 2a. 发布证据的承接（r2，RF-004）
+
+r1 只写了“冻结新候选并完整验证”。CR-030 r2 的共同约定 7、11 与 DC-CR030-UNKNOWN（U1–U12）规定了发布证据怎样成立，M5-T02 与 M5-T07 交付实现；M6 只使用这些接口，不另写一套账本、读取者或门禁。适用于本地交付、PR 头的验证、最终提交 F、改为本地交付（AC-065-04 的 U2 情形）、Web 的 Quality 页与 M6-T04。
+
+**记号。** C 是候选；V 是持久的 `release_validation_id`；第 2 节第 6 条与 C26、C27 中名为 V 的核验 checkout 在本节写作“核验 checkout”，两者无关：删除核验 checkout 不影响账本、发布证据与导出的对象。AC-065-04 的 U1、U2 是 mergeCommit 不符的两种情形，与下面的账本规则 U1–U12 无关。
+
+- **scope 与生产者。** 每次交付引用 M5-T07 的一个持久发布义务，它以 CAS 绑定 run、spec、C、environment、test plan、profile、两个独立只读 Attempt 与送达确认集。`HOH_EVIDENCE_SCOPE` 与 `execution.json` 的 `evidence_scope` 由持久生产者决定，只有 `incremental`（旧记录的缺省）与 `release:<V>` 两种，冻结的 argv 不变。发布判定只读一个 `rel(C,V)`；增量的通过、另一个 V 的通过都不能补上缺项，另一个 V 的普通失败也不污染它；不移动、不复制、不改名、不拼接。归属不明、不一致或缺失即拒绝，不从目录或任务轮次猜测。
+- **判定与提交。** Candidate Gate 与发布验证是两件事，发布验证不开增量轮次。其他 required 检查与两份独立报告入库之后，最后运行该 V 的 traceability；它读的成员清单（路径、记录 id、摘要、scope 与清单 hash）随 verdict 保存。提交时再以 CAS 核对身份、成员、账本、产物与 Issue 快照，含被取消 Task 的 critical/high Issue 与同事务的 `settle_all`；清单变了就重新验证。普通的发布失败只使该 V 失败并登记 Issue，不改增量行、源 Task 与候选状态，旧 V 与 Issue 都保留；返工产生新候选。
+- **全局否决。** 任何 scope 的完整性 INVALID 在入库的同一事务否决 C，已是 ACCEPTED 的也一样，之后的通过与换 V 都不解除；只有新提交的新候选经完整的 Candidate Gate 才能继续。
+- **低空间与未了结的收取。** 窗口内本来的 PASS 或合规 DEGRADED 为无结论的 LOW_SPACE，空间恢复后重跑可以补上；明确的 FAIL 与 INVALID 不受窗口影响，FAIL 之后的 PASS 是 FLAKY。发布记录缺 `disk_space` 不能满足门禁；阈值越界或与启动行不符为 RECORD_INVALID，只拒绝该记录。收取义务未了结（含 `seal_deferred`）时，发布不提交，该检查也不重跑。
+- **合并之后（AC-056-06 与 REQ-065）。** 对 F 冻结新的 C' 并建立新的 V'，重新执行全部 required 发布检查；releases 行、发布 manifest 与 run.result 在同一事务中关联到同一个 candidate_id。PR 头的证据与它的 V 保留为历史，逐字节不变。
+
+| 账本规则（DC-CR030-UNKNOWN；CR-030 r2 共同约定 11） | M6 怎样承接 | 必须能看到的失败 |
+|---|---|---|
+| U1 有启动事实而没有留下结果，即 RESULT_UNKNOWN | 以 C 的交付在任何 V 下都阻断；Quality 页与“仍在收取”分开显示 | 之后的 PASS 或腾出空间解除了阻断 |
+| U2 只有“执行单元仍在运行”的正面证据才允许同一 V 重跑 | T06 的重启恢复只调用产品的对账，不自行判断 | 只剩子进程、unit 不在或身份不符时仍重跑 |
+| U3 结束标记不给予任何资格 | 交付、页面与报告都不读它 | 过期的“运行中”标记换来重跑 |
+| U4 每个候选一本账本，两道门禁读整本 | 核验 checkout 与 VM 内的检查都写同一个项目根的账本；发布清单带 `ledger` 的路径与 head | 只列 PASS 的清单被接受 |
+| U5 恢复原结果的出口未启用 | 不提供该入口，`recovered` 行不被承认 | 以它满足了检查 |
+| U6 七类故障由 M5 举证 | 合并路径另加一例：F 的 build 丢失结果，之后的 PASS 不能发布 | F 被发布 |
+| U7 门槛与 M5 的 AC 不变 | 已证实的中断既不满足也不阻断检查 | 中断被记为通过 |
+| U8 账本按字节只追加 | 恢复、清理与备份都不截短、不改写 | 残缺的末行被去掉后继续 |
+| U9 写不下中断事实时等待再次对账 | 等待期间显示“等待对账”，不显示失败或通过 | 提前下了定论 |
+| U10 不区分哪个驱动丢了结果 | `tools/run_check.py` 丢失的结果同样阻断产品的发布 | 产品的 PASS 盖过它 |
+| U11 账本字节与所绑定的记录决定判定 | 页面显示的判定来自 host 投影，不来自驱动的退出码 | `ledger_unconfirmed` 被当成结论 |
+| U12 每种断链形状都拒绝追加 | 显示 `ledger_broken`，出口是新候选 | 中间行损坏后仍启动了命令 |
 
 ### 3. 新增的原因码（`contracts/protocol.schema.json`，CR-003 D1 第 1 条）
 
@@ -1201,7 +1228,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
 
 #### REQ-065 Git集成与交付（5 条 AC；实现：M6-T06）
 
-`contracts/requirements.json` 中 REQ-065 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-065-01；第 2 稿改写行为 2、6 与 AC-065-01、-02、-04，CR31D-02、-03、-08；第 3 稿改写行为 2、6、两条失败模式、决定与 AC-065-04，增加一条失败模式，CR31D-50、-51、-54）：
+`contracts/requirements.json` 中 REQ-065 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-065-01；第 2 稿改写行为 2、6 与 AC-065-01、-02、-04，CR31D-02、-03、-08；第 3 稿改写行为 2、6、两条失败模式、决定与 AC-065-04，增加一条失败模式，CR31D-50、-51、-54；r2 承接 docs/24 的九条 Git 教训 L01–L09、发布证据契约与交付事件的登记，给五条 AC 各追加子句，RF-004、-009）：
 
 ```json
 {
@@ -1218,14 +1245,17 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "spec_maturity": "detailed",
   "summary": "分支候选、PR/CI可选；merge后重新绑定最终SHA；无remote本地release可验收",
   "behavior": [
-    "工作分支：Run 的第一个写 Attempt 准备时，Runtime 写 run.work_branch{branch, base_branch, base_commit}。HEAD 在分支 B 上时工作分支就是 B，HoH 不切换用户的分支；HEAD 游离、或 [git] delivery=\"pr\" 而 B 就是 PR 的目标分支时，Runtime 在当前提交上新建并切换到 hoh/run-<run_id 的前 12 个十六进制字符>（git switch -c，保留未提交的改动；无法切换时提问），记为该 Attempt 的 effect（C10）。目标分支为 [git] base，未配置时为 B。之后每个写 Attempt 派发前核对 HEAD 在工作分支上；不在时不派发，Run 以 NEED_DECISION 提问（问题原因 work_branch_moved：回到工作分支后继续，或取消）。",
-    "候选绑定分支，两类候选（C23）：工作分支候选从用户工作树冻结（REQ-052 的清洁规则不变：有未提交或未跟踪的文件即拒绝，被 git 忽略的文件不在此列），commit 必须是工作分支的头，candidate.frozen 的载荷加 {branch: 工作分支, source: \"work_branch\"}；最终交付候选只在 PR 交付观察到合并后按行为 6 产生，commit 是目标分支上的最终提交 F，从项目树之外的核验 checkout 冻结、对象写进项目的对象库，载荷为 {branch: 目标分支, source: \"merged\", pr_url, pr_head, checkout}。本地交付与 PR 头的验证只用工作分支候选。",
-    "本地交付（[git] delivery=\"local\"，缺省，C6）：Run 的最终候选通过发布验证（REQ-056）后，Runtime 写 delivery.completed{mode: \"local\", branch, commit, tree, candidate_id}，releases 行绑定该候选；不 push、不调用 gh、不增删 remote、不改其他分支的引用；没有 remote 的仓库照样完成（docs/11）。",
+    "工作分支：Run 的第一个写 Attempt 准备时，Runtime 写 run.work_branch{branch, base_branch, base_commit}。HEAD 在分支 B 上时工作分支就是 B，HoH 不切换用户的分支；HEAD 游离、或 [git] delivery=\"pr\" 而 B 就是 PR 的目标分支时，Runtime 在当前提交上新建并切换到 hoh/run-<run_id 的前 12 个十六进制字符>（git switch -c，保留未提交的改动；无法切换时提问），记为该 Attempt 的 effect（C10）。目标分支为 [git] base，未配置时为 B。之后每个写 Attempt 派发前核对 HEAD 在工作分支上；不在时不派发，Run 以 NEED_DECISION 提问（问题原因 work_branch_moved：回到工作分支后继续，或取消）。由 Runtime 登记的恢复（REQ-044：失败引用加上以 CAS 把工作分支前移到新的恢复提交）不算用户切走，恢复提交照常重新冻结与验证。",
+    "候选绑定分支，两类候选（C23）：工作分支候选从用户工作树冻结（REQ-052 的清洁规则不变：有未提交或未跟踪的文件即拒绝，被 git 忽略的文件不在此列），commit 必须是工作分支的头，candidate.frozen 的载荷加 {branch: 工作分支, source: \"work_branch\"}；最终交付候选只在 PR 交付观察到合并后按行为 6 产生，commit 是目标分支上的最终提交 F，从项目树之外的核验 checkout 冻结、对象写进项目的对象库，载荷为 {branch: 目标分支, source: \"merged\", pr_url, pr_head, checkout}。本地交付与 PR 头的验证只用工作分支候选。branch、source、pr_url、pr_head 与 checkout 是 candidate.frozen 的增加项：它原有的 commit、tree、spec、superseded、source_path 与冻结 diff 的来源和工件（CR-060）全部保留，diff 仍是自最早写者起点的累计补丁，不取 commit 的父提交。",
+    "本地交付（[git] delivery=\"local\"，缺省，C6）：Run 的最终候选在一个持久的发布验证 V 下通过（REQ-056，CR-031 第 2a 节）后，Runtime 写 delivery.completed{mode: \"local\", branch, commit, tree, candidate_id}，releases 行绑定该候选；不 push、不调用 gh、不增删 remote、不改其他分支的引用；没有 remote 的仓库照样完成（docs/11）。",
     "PR 交付（[git] delivery=\"pr\"；[git] remote 缺省为 origin，须指向 github.com；PATH 中有 gh 且 gh auth status 成功）：最终候选通过发布验证后，Runtime (a) 以 git push <remote> <工作分支> 推送（不带 --force、--force-with-lease，从不推送目标分支）；(b) 先以 gh pr list --head <工作分支> --state all 按 run 标记（PR 正文中的 hoh-run: <run_id>）查找已有 PR，没有才 gh pr create --base <目标分支> --head <工作分支>；(c) Run 进入 WAITING_EXTERNAL（resume_state 为当时的状态），轮询 PR 与 CI 的状态（间隔 30 s 起加倍，至多 600 s；常量）。每个外部操作是交付 Attempt 的一条 effect（PREPARED→STARTED→OBSERVED→COMMITTED，REQ-041）；重启后按远端引用与 run 标记核对，不重复推送或建 PR（docs/07 §5），无法确认的为 UNKNOWN_EFFECT 并交诊断。",
-    "CI 可选：PR 没有检查时不等待；有检查时等全部结束；任一失败时写 Issue（severity high，fingerprint ci:<检查名>，绑定 PR 头的候选）并唤醒 Commander，交付停止直到出现新的候选；CI 全部成功不等于合并。",
-    "合并后重新绑定最终 SHA：HoH 不合并 PR（C7）。观察到 PR 已合并后，Runtime 取得并核对最终提交 F（merge 提交、squash 或 rebase 合并产生的新提交），再冻结最终交付候选 C'（C23、C26）：(a) git fetch --no-tags --no-write-fetch-head --refmap= <remote> +refs/heads/<目标分支>:refs/hoh/delivery/<run_id>/base：只写 refs/hoh/ 下 HoH 自己的这一个引用，不改用户的分支、refs/remotes/、refs/tags/、.git/FETCH_HEAD、HEAD、index 与工作树；(b) 核对：gh pr view 报告 state=MERGED、mergeCommit=F、baseRefName 等于 run.work_branch 当前记录的目标分支，且 F 是取得的目标分支头的祖先或其本身；第一次不符时不冻结、不提问，等待一个轮询间隔（30 s）后重做一次 (a) 与 (b)；仍不符则 Run 以 NEED_DECISION 提问（delivery_merge_unverified），列出每个不符项（字段、forge 报告的值、本地核对的值）与三个选项：再次取得并核对（重做一次 (a) 与 (b)，通过即继续，仍不符再提同一问题）、改为本地交付（不再观察这个 PR，以已通过发布验证的 PR 头候选按行为 3 完成本地交付）、取消（Run 取消，不绑定 release）；(c) 核验 checkout V：先登记确切路径 <运行目录的根>/<project_id>/delivery-<run_id>-<F 的前 12 个十六进制字符>/（与验证者的运行目录同根、在项目树之外，ADR-028 决定 6），登记在创建之前提交并同时取得 V 的进程内持有；运行目录清扫器（host 启动时与每个 tick）保留存活的交付 Attempt 登记而未注销的 V，并在列出目录之后、删除每一项之前核对持有，所以从创建之前到冻结返回、V 上的文件操作结束，V 都不会被清扫（C27）；再以 git clone --shared --no-checkout 项目、git checkout --detach F 建立，V 的 .hoh/ 被 git 忽略，其中的 environment.json 是项目 .hoh/environment.json 的逐字节副本；任何写者与 Agent 都不在 V 中运行；(d) 以 V 为 checkout、V 的 .hoh/ 为状态目录、项目为对象库的根调用同一个冻结驱动（REQ-052 的清洁规则、状态守卫与 environment 规则不变）：清单 commit=F、tree 为 F 的 tree、environment 为 .hoh/environment.json（摘要等于项目的环境描述）；导出与冻结的输入都写进项目的 .hoh/objects/，candidates.source_path 为导出的对象路径（ADR-027 决定 4）；candidate.frozen 的载荷为 {branch: 目标分支, source: \"merged\", pr_url, pr_head, checkout: V}；(e) 冻结返回（冻结或被拒）后立即按登记的确切路径删除 V，之后才注销登记、释放持有；V 中没有 HoH 的对象，删除它不影响候选的导出与冻结的输入；(f) 在 C' 上运行完整的发布验证：验证者照常在各自的运行目录中从项目的对象与 F 检出，不复用 PR 头候选的任何证据，即使 tree 相同（docs/07 §6、§7，C18）；release 绑定或 Run 结束后删除 refs/hoh/delivery/<run_id>/ 下的引用。用户工作树的 HEAD、分支与文件在整个过程中不变。通过后 releases 行与 delivery.completed{mode: \"pr\", pr_url, merged_commit: F, candidate_id} 绑定 C'，Run 才能 COMPLETED；PR 头候选的证据保留为历史。最终交付候选的验证失败：写 Issue（绑定该候选）并唤醒 Commander，Run 不 COMPLETED，修复在工作分支上按行为 7 先 merge 目标分支再进行，并产生新的 PR。PR 被关闭而未合并：NEED_DECISION（delivery_pr_closed：重新打开后继续、改为本地交付或取消）。",
-    "目标分支前移与改目标：PR 落后于目标分支，或 PR 的目标被改为另一分支时，Runtime 在持有写者租约、工作树干净、HEAD 在工作分支上时 fetch，并把目标分支 merge 进工作分支（新提交，第一父为原分支头）；不 rebase、不改写已推送的提交、不 force push（docs/24 第 5 节；未推送过的工作分支也用 merge，一条规则，C8）；推送后在新提交上冻结候选并重新验证，旧候选不再是交付候选。merge 冲突：git merge --abort，HEAD 与工作树回到 merge 之前，不推送，Run 以 NEED_DECISION 提问（delivery_conflict，列出冲突路径）。",
-    "只用 git 与 gh 的 argv（不经 shell，docs/04）；不读写凭证，认证由 git 与 gh 自己的配置负责；hoh doctor 报告 git 与 gh 的版本与 gh auth status 的结论，不输出凭证。"
+    "CI 可选：PR 没有检查时不等待；有检查时等全部结束；任一失败时写 Issue（severity high，fingerprint ci:<检查名>，绑定 PR 头的候选）并唤醒 Commander，交付停止直到出现新的候选；CI 全部成功不等于合并。采信 CI 之前核对它测的是什么（L06）：记录 PR 的 head、目标分支当时的头与该次运行实际测试的合并父提交；PR 重新打开、目标前移、父提交过期或读不到时，旧结果不算当前证据，等待刷新后的运行。没有配置检查、尚未出现、缺少要求的平台、失败是四种不同的显示，缺少的不算通过。",
+    "合并后重新绑定最终 SHA：HoH 不合并 PR（C7）。观察到 PR 已合并后，Runtime 取得并核对最终提交 F（merge 提交、squash 或 rebase 合并产生的新提交），再冻结最终交付候选 C'（C23、C26）：(a) git fetch --no-tags --no-write-fetch-head --refmap= <remote> +refs/heads/<目标分支>:refs/hoh/delivery/<run_id>/base：只写 refs/hoh/ 下 HoH 自己的这一个引用，不改用户的分支、refs/remotes/、refs/tags/、.git/FETCH_HEAD、HEAD、index 与工作树；(b) 核对：gh pr view 报告 state=MERGED、mergeCommit=F、baseRefName 等于 run.work_branch 当前记录的目标分支，且 F 是取得的目标分支头的祖先或其本身；第一次不符时不冻结、不提问，等待一个轮询间隔（30 s）后重做一次 (a) 与 (b)；仍不符则 Run 以 NEED_DECISION 提问（delivery_merge_unverified），列出每个不符项（字段、forge 报告的值、本地核对的值）与三个选项：再次取得并核对（重做一次 (a) 与 (b)，通过即继续，仍不符再提同一问题）、改为本地交付（不再观察这个 PR，以已通过发布验证的 PR 头候选按行为 3 完成本地交付）、取消（Run 取消，不绑定 release）；(c) 核验 checkout V：先登记确切路径 <运行目录的根>/<project_id>/delivery-<run_id>-<F 的前 12 个十六进制字符>/（与验证者的运行目录同根、在项目树之外，ADR-028 决定 6），登记在创建之前提交并同时取得 V 的进程内持有；运行目录清扫器（host 启动时与每个 tick）保留存活的交付 Attempt 登记而未注销的 V，并在列出目录之后、删除每一项之前核对持有，所以从创建之前到冻结返回、V 上的文件操作结束，V 都不会被清扫（C27）；再以 git clone --shared --no-checkout 项目、git checkout --detach F 建立，V 的 .hoh/ 被 git 忽略，其中的 environment.json 是项目 .hoh/environment.json 的逐字节副本；任何写者与 Agent 都不在 V 中运行；(d) 以 V 为 checkout、V 的 .hoh/ 为状态目录、项目为对象库的根调用同一个冻结驱动（REQ-052 的清洁规则、状态守卫与 environment 规则不变）：清单 commit=F、tree 为 F 的 tree、environment 为 .hoh/environment.json（摘要等于项目的环境描述）；导出与冻结的输入都写进项目的 .hoh/objects/，candidates.source_path 为导出的对象路径（ADR-027 决定 4）；candidate.frozen 的载荷为 {branch: 目标分支, source: \"merged\", pr_url, pr_head, checkout: V}；(e) 冻结返回（冻结或被拒）后立即按登记的确切路径删除 V，之后才注销登记、释放持有；V 中没有 HoH 的对象，删除它不影响候选的导出与冻结的输入；(f) 在 C' 上运行完整的发布验证：验证者照常在各自的运行目录中从项目的对象与 F 检出，不复用 PR 头候选的任何证据，即使 tree 相同（docs/07 §6、§7，C18），也不以任何一次 CI 代替；它是 C' 上新的发布验证 V'，全部 required 记录都属于 rel(C',V')，releases、发布 manifest 与 run.result 在同一事务中关联（AC-056-06）；release 绑定或 Run 结束后删除 refs/hoh/delivery/<run_id>/ 下的引用。用户工作树的 HEAD、分支与文件在整个过程中不变。通过后 releases 行与 delivery.completed{mode: \"pr\", pr_url, merged_commit: F, candidate_id} 绑定 C'，Run 才能 COMPLETED；PR 头候选的证据保留为历史。最终交付候选的验证失败：写 Issue（绑定该候选）并唤醒 Commander，Run 不 COMPLETED，修复在工作分支上按行为 7 先 merge 目标分支再进行，并产生新的 PR。PR 被关闭而未合并：NEED_DECISION（delivery_pr_closed：重新打开后继续、改为本地交付或取消）。",
+    "目标分支前移与改目标：PR 落后于目标分支，或 PR 的目标被改为另一分支时，Runtime 在持有写者租约、工作树干净、HEAD 在工作分支上时 fetch，并把目标分支 merge 进工作分支（新提交，第一父为原分支头）；不 rebase、不改写已推送的提交、不 force push（docs/24 第 5 节；未推送过的工作分支也用 merge，一条规则，C8）；推送前先对合并结果运行项目配置的全目标编译或静态检查（L08；Rust 项目为 cargo clippy --all-targets），失败即停，不启动完整检查，也不以它满足任何检查；推送后在新提交上冻结候选并重新验证（完整检查，L07），旧候选不再是交付候选。目标分支上新增了整树门禁时，合并后先更新该门禁所需的清单并重新验证，清单的每一处扩大都列出理由，不静默放宽（L03）。merge 冲突：git merge --abort，HEAD 与工作树回到 merge 之前，不推送，Run 以 NEED_DECISION 提问（delivery_conflict，列出冲突路径）。",
+    "只用 git 与 gh 的 argv（不经 shell，docs/04）；不读写凭证，认证由 git 与 gh 自己的配置负责；hoh doctor 报告 git 与 gh 的版本与 gh auth status 的结论，不输出凭证。",
+    "派发修复之前先查重（L01、L02）：CI 失败需要修复时，先读目标分支的最新提交与排队中的改动，按受影响的行或失败指纹查找已有的修复，并把查过的提交与匹配写进任务简报。已有匹配的修复时只安排同步与重新验证，不再派发写任务；没有匹配、或查询结果已过期时重新查询后再决定。多个分支因同一上游原因失败时，只有一个修复负责人与一个阻塞项，其他分支暂缓改动该依赖，修复合入并验证后各自恢复。",
+    "可合并性（L09）：PR 建成后立即读取 forge 报告的可合并状态（含变基合并是否可用的字段），区分尚未算出与明确拒绝。明确拒绝时（例如提交过多）提出拆分建议：拆成几个可审查的 PR，最后一个的 tree 等于已审查的 tree，并保留历史；不改写已推送的提交。按读到的字段判断，不以提交数量推断。",
+    "交付事件的登记（RF-009）：run.work_branch、delivery.completed 与每个 delivery.* 都登记在受编译检查的事件种类表中，写明时间线层级（REQ-013、AC-013-04）；未登记的种类不得产生。"
   ],
   "failure_modes": [
     "delivery=\"pr\" 而 gh 缺失：Run BLOCKED(BLOCKED_CAPABILITY)；gh 未认证：BLOCKED(BLOCKED_AUTH)；问题给出“修好后继续”或“改为本地交付”，不自动降级为本地交付。",
@@ -1235,7 +1265,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "核验 checkout 存在期间 host 被 kill -9：重启后清扫器按未注销的登记保留 V，交付的恢复按登记的确切路径删除遗留的 V 并注销登记，再从行为 6 (a) 重做；同一内容在同一 Run 中再冻结得到同一个候选，不产生第二个。",
     "工作分支候选冻结时用户有普通未跟踪文件：REQ-052 拒绝冻结，HoH 不提交、不删除、不忽略该文件，Run 不能以它完成；用户删除、提交或忽略它之后才能继续。",
     "工作分支被用户切走或删除：不派发写 Attempt，以 work_branch_moved 提问。",
-    "delivery=\"local\" 时完全不触网，有无 remote 都一样。"
+    "delivery=\"local\" 时完全不触网，有无 remote 都一样。",
+    "CI 记录的父提交不是当前的目标分支头：显示“CI 已过期”，不进入等待合并，也不作为任何候选的证据。",
+    "F 的任一 required 检查结果丢失、账本断链或收取未了结：该次发布不提交，PR 头的证据不能代替（CR-031 第 2a 节）。"
   ],
   "doc_refs": [
     "docs/04-architecture.md",
@@ -1253,35 +1285,35 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "id": "AC-065-01",
       "given": "三个没有 remote 的夹具 git 仓库：G1 的 HEAD 在分支 feature、工作树干净，另有用户文件 notes.local，它由 .git/info/exclude 忽略（不改任何已跟踪文件）；G2 的 HEAD 游离、工作树干净；G3 同 G1，但另有一个未被忽略的用户未跟踪文件 notes.txt；PATH 中的 gh 是记录调用的垫片；产品 host 与 FakeAgent 可把 BUILD Run 跑到 COMPLETED（含发布验证），FakeAgent 不触碰 notes.local 与 notes.txt",
       "when": "在 G1、G2 各运行一个 Run 直到 COMPLETED；在 G3 运行同样的 Run 直到它不再派发写 Attempt；前后导出全部引用（git for-each-ref）、git remote -v 与用户文件的 sha256",
-      "then": "G1：run.work_branch 的 branch=feature，没有新分支，候选 commit 是 feature 的头，candidate.frozen 的 source=work_branch，releases 行绑定该候选，delivery.completed 的 mode=local、branch=feature、commit 为候选 commit；notes.local 字节不变，未被跟踪，也不在任何提交中；G2：新建 hoh/run-<run_id 前 12 位> 并在其上提交；G1、G2 的 git remote -v 前后为空，gh 垫片被调用 0 次，没有 push，引用导出前后只有工作分支变化；G3（反例，REQ-052 不变）：每次冻结都被拒且拒绝原因列出 notes.txt，candidates 行数为 0，没有 delivery.completed 与 releases 行，Run 不是 COMPLETED；notes.txt 字节不变、未被跟踪、不在任何提交中，.gitignore 与 .git/info/exclude 不变",
+      "then": "G1：run.work_branch 的 branch=feature，没有新分支，候选 commit 是 feature 的头，candidate.frozen 的 source=work_branch，releases 行绑定该候选，delivery.completed 的 mode=local、branch=feature、commit 为候选 commit；notes.local 字节不变，未被跟踪，也不在任何提交中；G2：新建 hoh/run-<run_id 前 12 位> 并在其上提交；G1、G2 的 git remote -v 前后为空，gh 垫片被调用 0 次，没有 push，引用导出前后只有工作分支变化；G3（反例，REQ-052 不变）：每次冻结都被拒且拒绝原因列出 notes.txt，candidates 行数为 0，没有 delivery.completed 与 releases 行，Run 不是 COMPLETED；notes.txt 字节不变、未被跟踪、不在任何提交中，.gitignore 与 .git/info/exclude 不变；releases 行与 delivery.completed 引用同一个发布验证 V，V 的成员只有 rel(C,V)；该候选上有一次未了结的收取或 RESULT_UNKNOWN 的执行时不产生 releases 行；candidate.frozen 仍含 commit、tree、spec 与 diff 来源，run.work_branch 与 delivery.completed 在时间线上按登记的层级显示",
       "test_id": "TEST-065-01"
     },
     {
       "id": "AC-065-02",
       "given": "夹具仓库的 origin 是形如 https://github.com/o/r.git 的地址，经 git 的 url.<path>.insteadOf 指向本地 bare 仓库；PATH 中的 git 是记录每次 argv 后转调真实 git 的垫片，gh 是按录制的 gh JSON 字段形状实现的假 forge（记录每次 argv，可设为查询失败）；debug 构建的 host 有交付屏障接缝：在指定 effect 已为 STARTED 而外部调用之前，或外部调用已返回成功而 OBSERVED 尚未提交时停住并通知测试；[git] delivery=\"pr\"、base=main，工作分支 feature；Run 的最终候选 C 已通过发布验证；交付屏障接缝另有最终交付候选的两处：V 已建成而冻结之前（B1），冻结已返回而删除 V 之前（B2）；debug 构建的清扫接缝让测试在 runner 的 tick 之外触发一次清扫（与 tick 调用同一个清扫函数、同一个读者，在自己的线程上执行，所以交付是否在 tick 中推进都不受影响），并可让该次清扫在读出保留集合之后、列出目录之前停住，直到测试放行；测试可在 <运行目录的根>/<project_id>/ 下放置不属于任何 Attempt 的哨兵目录，每次清扫都应删除它（证明清扫确实执行）；(f)、(g) 中假 forge 以 merge 提交 F 合并该 PR",
       "when": "七次独立运行。(a)–(e) 各在一个屏障处对 host kill -9 并重启，直到 PR 建成或 Run 停下：(a) push 的外部调用之前；(b) push 已在 bare 仓库生效、OBSERVED 未提交；(c) gh pr create 之前；(d) forge 已建成 PR、OBSERVED 未提交；(e) 同 (d)，但重启后 forge 的查询（gh pr list）返回失败。(f) 跨 tick：PR 合并之前，测试触发一次在读出保留集合之后停住的清扫 S0（它的保留集合在 V 的登记提交之前读出）；之后假 forge 合并 PR，交付取得、核对并建成 V 后停在 B1，再放行 S0（它的目录列表中有 V 而保留集合中没有）；之后在 B1 与 B2 各两次放一个哨兵并触发一次清扫，再放行交付，直到 C' 进入发布验证后再放一个哨兵并触发一次清扫。(g) 重启：交付停在 B1 时对 host kill -9 并重启（host 启动时照常清扫），直到 C' 进入发布验证后再放一个哨兵并触发一次清扫",
-      "then": "(a)–(d)：bare 仓库中 feature 指向 C 的提交，main 未被推送，所有 git push 都不带 --force 或 --force-with-lease；(a) 重启后 git push 恰执行一次；(b) 重启后不再执行 git push（远端分支已是该提交即采用）；(c) gh pr create 恰被调用一次；(d) 重启后按标记的 gh pr list 找到已建的 PR 并采用，gh pr create 总共恰一次，forge 上只有一个 PR；每个 gh pr create 之前都有按标记查找的 gh pr list；PR 正文含 hoh-run: <run_id>；push 与 create 两条 effect 为 COMMITTED，create 那条的 external_ref 为 PR 地址；没有 UNKNOWN；Run 为 WAITING_EXTERNAL；(e)（反例）：create 那条 effect 为 UNKNOWN，交付 Attempt 为 UNKNOWN_EFFECT，有含该 effect_key 的诊断事件，重启后 gh pr create 被调用 0 次，forge 上只有一个 PR，Run 既不是 WAITING_EXTERNAL 也不是 COMPLETED；(f)：S0 结束后，以及 B1、B2 处的每次清扫之后，V 都存在，其 HEAD 为 F、.hoh/environment.json 的摘要等于项目的环境描述；冻结成功，candidates 中恰有 C' 一行；B2 放行后 V 不存在，最后一次清扫之后 C' 的导出对象与冻结输入（清单所引的 spec、environment、test plan 与 release policy 的对象）都在项目的 .hoh/objects/ 中且摘要与清单相符，没有未注销的 V 登记，哨兵都已被删除；(g)：重启后取得从行为 6 (a) 重做（git 垫片记录第二次相同 argv 的 fetch 与第二次向同一路径的 clone，后者成功），candidates 中 C' 恰一行（同一内容同一候选），之后的清理结论同 (f)：V 不存在、导出对象与冻结输入都在且摘要相符、没有未注销的 V 登记",
+      "then": "(a)–(d)：bare 仓库中 feature 指向 C 的提交，main 未被推送，所有 git push 都不带 --force 或 --force-with-lease；(a) 重启后 git push 恰执行一次；(b) 重启后不再执行 git push（远端分支已是该提交即采用）；(c) gh pr create 恰被调用一次；(d) 重启后按标记的 gh pr list 找到已建的 PR 并采用，gh pr create 总共恰一次，forge 上只有一个 PR；每个 gh pr create 之前都有按标记查找的 gh pr list；PR 正文含 hoh-run: <run_id>；push 与 create 两条 effect 为 COMMITTED，create 那条的 external_ref 为 PR 地址；没有 UNKNOWN；Run 为 WAITING_EXTERNAL；(e)（反例）：create 那条 effect 为 UNKNOWN，交付 Attempt 为 UNKNOWN_EFFECT，有含该 effect_key 的诊断事件，重启后 gh pr create 被调用 0 次，forge 上只有一个 PR，Run 既不是 WAITING_EXTERNAL 也不是 COMPLETED；(f)：S0 结束后，以及 B1、B2 处的每次清扫之后，V 都存在，其 HEAD 为 F、.hoh/environment.json 的摘要等于项目的环境描述；冻结成功，candidates 中恰有 C' 一行；B2 放行后 V 不存在，最后一次清扫之后 C' 的导出对象与冻结输入（清单所引的 spec、environment、test plan 与 release policy 的对象）都在项目的 .hoh/objects/ 中且摘要与清单相符，没有未注销的 V 登记，哨兵都已被删除；(g)：重启后取得从行为 6 (a) 重做（git 垫片记录第二次相同 argv 的 fetch 与第二次向同一路径的 clone，后者成功），candidates 中 C' 恰一行（同一内容同一候选），之后的清理结论同 (f)：V 不存在、导出对象与冻结输入都在且摘要相符、没有未注销的 V 登记；清理全程只删除登记的确切路径，(f)、(g) 中账本、发布证据与导出对象的摘要在清理前后相同",
       "test_id": "TEST-065-02"
     },
     {
       "id": "AC-065-03",
-      "given": "AC-065-02 的 PR 已建成；假 forge 有三种情形：PR 没有检查；两个检查先 pending 后都 success；两个检查中一个 failure",
+      "given": "AC-065-02 的 PR 已建成；假 forge 有三种情形：PR 没有检查；两个检查先 pending 后都 success；两个检查中一个 failure；假 forge 另有五种情形：检查记录的父提交是旧的 main；PR 关闭后重新打开；要求的两个平台只出现一个；可合并性先为尚未算出，后为明确拒绝（rebaseable=false）；两个分支因同一上游原因失败，且 main 上或排队中已有或没有匹配的修复",
       "when": "以可控时钟推进轮询直到每种情形稳定",
-      "then": "没有检查：不等待 CI，直接等待合并；pending→success：轮询间隔依次为 30、60、120…s 且不超过 600 s，成功后 Run 仍为 WAITING_EXTERNAL 等待合并；failure：写一条 Issue（severity high，fingerprint ci:<检查名>，candidate_id 为 PR 头的候选），Commander 被唤醒，交付停止、不再观察合并；三种情形下假 forge 都没有收到 gh pr merge",
+      "then": "没有检查：不等待 CI，直接等待合并；pending→success：轮询间隔依次为 30、60、120…s 且不超过 600 s，成功后 Run 仍为 WAITING_EXTERNAL 等待合并；failure：写一条 Issue（severity high，fingerprint ci:<检查名>，candidate_id 为 PR 头的候选），Commander 被唤醒，交付停止、不再观察合并；三种情形下假 forge 都没有收到 gh pr merge；过期父提交与重新打开的 PR：旧的 success 不计入，记录期望与实际的父提交，等到在当前目标上重新运行的结果；缺一个平台时显示缺少的平台，不当作全部成功，也不当作没有检查；可合并性尚未算出时继续读取，明确拒绝时给出拆分建议，没有改写已推送的提交；同一上游失败只有一个修复任务与一个阻塞项，已有匹配的修复时派发的写任务为 0，简报写明查过的提交与匹配，没有匹配时恰派发一个，查询结果过期时先重新查询",
       "test_id": "TEST-065-03"
     },
     {
       "id": "AC-065-04",
       "given": "PR 头候选 C（commit H1、tree T1）已通过发布验证；用户工作树的 HEAD 在 feature=H1、工作树干净，用户的本地分支 main 与 refs/remotes/origin/main 都指向 M0；PATH 中的 git 是记录每次 argv 后转调真实 git 的垫片；可控时钟；FakeAgent 验证者开始时记录核验 checkout 的路径是否存在；假 forge 合并该 PR 并以 gh pr view 报告 state=MERGED 与 mergeCommit，合并后在 bare 仓库的新 main 头上加标签 v-new。六种情形各一次独立运行：R（rebase 合并，得到 tree 与 T1 相同、SHA 不同的 F1）、M（merge 提交 F2，两个父）、S（squash，F3）；T（短暂不一致：第一次 gh pr view 报告的 mergeCommit 不在 bare 仓库的 main 中，30 s 后与 main 一致）；U1、U2（持续不一致：mergeCommit 一直不在 main 中，U1 在问题出现后由测试使 forge 一致）",
       "when": "host 观察到合并，测试按需推进可控时钟；U1 在问题出现后以 AnswerQuestion 选择“再次取得并核对”，U2 选择“改为本地交付”",
-      "then": "R、M、S：git 垫片记录的每次取得的 argv 都是 git fetch --no-tags --no-write-fetch-head --refmap= origin +refs/heads/main:refs/hoh/delivery/<run_id>/base；新候选 C' 的 commit=F、tree 为 F 的 tree，candidate.frozen 的 source=merged、branch=main、checkout 为 <运行目录的根>/<project_id>/delivery-<run_id>-<F 前 12 位>/（在项目树之外）；C' 的 candidates.source_path 是项目 .hoh/objects/ 下的对象路径，该对象存在、其 sha256 等于路径中的摘要、内容的 git_commit=F，清单的 environment 为 .hoh/environment.json 且摘要等于项目 .hoh/environment.json 的摘要；C' 的每个 FakeAgent 验证者开始时核验 checkout 的路径都已不存在；新的检查记录与证据都属于 C'，C 的证据不计入 C' 的验收；C' 通过之前 Run 不是 COMPLETED；通过后 releases 行与 delivery.completed 绑定 C' 与 F，Run 为 COMPLETED，此时 C' 的导出对象与冻结输入（清单所引的 spec、environment、test plan 与 release policy 的对象）都仍在项目的 .hoh/objects/ 中且摘要与清单相符，没有未注销的核验 checkout 登记；R 中 F1≠H1 而 tree 相同，仍重新验证；从观察到合并到结束，用户工作树的 HEAD 仍为 feature=H1，git status 与文件摘要不变，refs/heads/、refs/remotes/、refs/tags/ 下的引用与 .git/FETCH_HEAD 不变（本地 main 与 origin/main 仍为 M0，没有 v-new）；结束后 refs/hoh/delivery/<run_id>/ 下没有引用。T：两次取得之间的可控时钟间隔为 30 s，没有提问，之后结果同 R、M、S。U1、U2：恰两次取得与核对之后（间隔 30 s）Run 为 BLOCKED(NEED_DECISION)，问题原因 delivery_merge_unverified，不符项列出 mergeCommit 字段、forge 报告的值与“不在取得的 main 中”，选项恰为再次取得并核对、改为本地交付、取消，此前没有冻结任何候选；U1 作答后再取得一次并冻结 C'，之后结果同 R、M、S；U2 作答后不再调用 gh pr view，releases 与 delivery.completed{mode: local, branch: feature, commit: H1} 绑定 C，Run 为 COMPLETED",
+      "then": "R、M、S：git 垫片记录的每次取得的 argv 都是 git fetch --no-tags --no-write-fetch-head --refmap= origin +refs/heads/main:refs/hoh/delivery/<run_id>/base；新候选 C' 的 commit=F、tree 为 F 的 tree，candidate.frozen 的 source=merged、branch=main、checkout 为 <运行目录的根>/<project_id>/delivery-<run_id>-<F 前 12 位>/（在项目树之外）；C' 的 candidates.source_path 是项目 .hoh/objects/ 下的对象路径，该对象存在、其 sha256 等于路径中的摘要、内容的 git_commit=F，清单的 environment 为 .hoh/environment.json 且摘要等于项目 .hoh/environment.json 的摘要；C' 的每个 FakeAgent 验证者开始时核验 checkout 的路径都已不存在；新的检查记录与证据都属于 C'，C 的证据不计入 C' 的验收；C' 通过之前 Run 不是 COMPLETED；通过后 releases 行与 delivery.completed 绑定 C' 与 F，Run 为 COMPLETED，此时 C' 的导出对象与冻结输入（清单所引的 spec、environment、test plan 与 release policy 的对象）都仍在项目的 .hoh/objects/ 中且摘要与清单相符，没有未注销的核验 checkout 登记；R 中 F1≠H1 而 tree 相同，仍重新验证；从观察到合并到结束，用户工作树的 HEAD 仍为 feature=H1，git status 与文件摘要不变，refs/heads/、refs/remotes/、refs/tags/ 下的引用与 .git/FETCH_HEAD 不变（本地 main 与 origin/main 仍为 M0，没有 v-new）；结束后 refs/hoh/delivery/<run_id>/ 下没有引用。T：两次取得之间的可控时钟间隔为 30 s，没有提问，之后结果同 R、M、S。U1、U2：恰两次取得与核对之后（间隔 30 s）Run 为 BLOCKED(NEED_DECISION)，问题原因 delivery_merge_unverified，不符项列出 mergeCommit 字段、forge 报告的值与“不在取得的 main 中”，选项恰为再次取得并核对、改为本地交付、取消，此前没有冻结任何候选；U1 作答后再取得一次并冻结 C'，之后结果同 R、M、S；U2 作答后不再调用 gh pr view，releases 与 delivery.completed{mode: local, branch: feature, commit: H1} 绑定 C，Run 为 COMPLETED；C' 的 candidate_id 按冻结清单重算相同，发布验证是与 C 不同的新 V'，全部 required 记录只在 rel(C',V') 中，releases 行、发布 manifest 与 run.result 在同一事务中关联；把 C 的记录复制到 C' 名下、只引用合并前的 CI、或令 C' 的 build 丢失结果后再补一次 PASS，三种反例都不能发布；candidate.frozen 保留原有的 spec 与 diff 来源",
       "test_id": "TEST-065-04"
     },
     {
       "id": "AC-065-05",
       "given": "PR 已建成，工作分支 feature 的头 H1 已推送；假 forge 依次：main 前移一个不冲突的提交；把 PR 的目标改为 release；把目标改回 main 并使 main 前移一个与 feature 冲突的提交",
       "when": "host 观察到每一次变化",
-      "then": "第一次：feature 上出现第一父为 H1、第二父为新 main 头的 merge 提交 M1，推送不带 force，bare 仓库中 feature 的历史包含 H1，在 M1 上冻结新候选并重新验证，旧候选不再是交付候选；第二次：run.work_branch 的 base_branch 记为 release，release 被 merge 进 feature 并产生新候选；第三次：merge 冲突后执行 merge --abort，HEAD 不变、git status 干净，没有推送，Run 为 BLOCKED(NEED_DECISION)，问题原因 delivery_conflict 并列出冲突路径；全程没有 force push 与 rebase",
+      "then": "第一次：feature 上出现第一父为 H1、第二父为新 main 头的 merge 提交 M1，推送不带 force，bare 仓库中 feature 的历史包含 H1，在 M1 上冻结新候选并重新验证，旧候选不再是交付候选；第二次：run.work_branch 的 base_branch 记为 release，release 被 merge 进 feature 并产生新候选；第三次：merge 冲突后执行 merge --abort，HEAD 不变、git status 干净，没有推送，Run 为 BLOCKED(NEED_DECISION)，问题原因 delivery_conflict 并列出冲突路径；全程没有 force push 与 rebase；每次合入目标分支之后先运行全目标编译或静态检查：在文本无冲突而编译失败的变体中停在这一步，没有启动完整检查；目标分支新增整树门禁的变体中，先更新清单并逐处写明理由再重新验证；目标代码变化后完整检查在合并结果上重跑，之前的通过不沿用",
       "test_id": "TEST-065-05"
     }
   ],
@@ -1320,7 +1352,10 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "notes.local 不变、未跟踪、不在提交中",
       "G2 新建 hoh/run-<前 12 位>",
       "G1、G2 remote 为空、gh 0 次、无 push、引用只有工作分支变化",
-      "G3 冻结被拒并列出 notes.txt，无候选、无 release，Run 未 COMPLETED，notes.txt 不变且未进入提交"
+      "G3 冻结被拒并列出 notes.txt，无候选、无 release，Run 未 COMPLETED，notes.txt 不变且未进入提交",
+      "releases 与 delivery.completed 引用同一个 V，成员只有 rel(C,V)",
+      "收取未了结或 RESULT_UNKNOWN 时无 releases 行",
+      "candidate.frozen 保留原有字段，两种交付事件按登记的层级显示"
     ],
     "observables": [
       "引用导出前后",
@@ -1356,7 +1391,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "(e) effect UNKNOWN、Attempt UNKNOWN_EFFECT、有诊断、重启后 pr create 0 次",
       "(f) S0 结束后与 B1、B2 的每次清扫后 V 都存在且 HEAD 为 F、environment 摘要相符，C' 恰一行",
       "(f) 放行后 V 不存在，导出对象与冻结输入都在且摘要相符，没有未注销的 V 登记，哨兵已删除",
-      "(g) 重启后从 (a) 重做、clone 成功，C' 恰一行，清理结论同 (f)"
+      "(g) 重启后从 (a) 重做、clone 成功，C' 恰一行，清理结论同 (f)",
+      "清理前后账本、发布证据与导出对象的摘要相同"
     ],
     "observables": [
       "bare 仓库引用",
@@ -1372,18 +1408,24 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-065",
     "acceptance_id": "AC-065-03",
     "check_id": "integration",
-    "fixture": "已建成的 PR + 假 gh forge 的三种 CI 情形 + 可控时钟",
+    "fixture": "已建成的 PR + 假 gh forge 的三种 CI 情形 + 可控时钟；另有过期父提交、重新打开、缺平台、可合并性未算出与被拒、同一上游失败五组（forge 字段形状取自带版本的只读录制）",
     "steps": [
       "推进时钟直到稳定（无检查）",
       "推进时钟直到稳定（pending→success）",
       "推进时钟直到稳定（一个 failure）",
-      "导出轮询时刻、issues 与 forge 记录"
+      "导出轮询时刻、issues 与 forge 记录",
+      "五组各推进到稳定并导出父提交、任务简报与写任务数"
     ],
     "pass_criteria": [
       "无检查时不等待 CI",
       "轮询间隔 30、60、120…且不超过 600 s，成功后仍等待合并",
       "失败时一条 high Issue 绑定 PR 头候选且唤醒 Commander、交付停止",
-      "没有 gh pr merge"
+      "没有 gh pr merge",
+      "旧父提交上的 success 不计入，记录期望与实际父提交",
+      "缺平台、没有检查与失败分开显示",
+      "可合并性未算出与被拒分开，被拒时只提出拆分建议",
+      "同一上游失败只有一个修复任务与一个阻塞项",
+      "已有匹配修复时写任务为 0，没有匹配时为 1，过期查询先刷新"
     ],
     "observables": [
       "轮询时刻",
@@ -1418,7 +1460,11 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "用户 HEAD、工作树、refs/heads/、refs/remotes/、refs/tags/ 与 FETCH_HEAD 不变，refs/hoh/delivery/ 结束后移除",
       "短暂不一致：间隔 30 s 再核对一次、不提问",
       "持续不一致：两次核对后以 delivery_merge_unverified 提问，列出不符项与三个选项，未冻结候选",
-      "再次取得并核对后冻结并验证；改为本地交付后 releases 绑定 C 且 mode=local"
+      "再次取得并核对后冻结并验证；改为本地交付后 releases 绑定 C 且 mode=local",
+      "C' 在新的 V' 下验证，required 记录只在 rel(C',V') 中",
+      "复制记录、只引用旧 CI、丢失 build 结果三种反例都不能发布",
+      "releases、manifest 与 run.result 同一事务关联",
+      "candidate.frozen 保留原有 spec 与 diff 来源"
     ],
     "observables": [
       "git argv 记录",
@@ -1447,7 +1493,10 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "base_branch 记为 release 且产生新候选",
       "冲突后 merge --abort、HEAD 不变、工作树干净、无推送",
       "Run BLOCKED(NEED_DECISION) 且问题列出冲突路径",
-      "全程无 force push 与 rebase"
+      "全程无 force push 与 rebase",
+      "合入后先做全目标编译或静态检查，失败时不启动完整检查",
+      "新增整树门禁时先更新清单并写明理由",
+      "完整检查在合并结果上重跑"
     ],
     "observables": [
       "git log --graph 导出",
@@ -1462,7 +1511,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
 
 #### REQ-066 安装使用文档（3 条 AC；实现：M6-T03）
 
-`contracts/requirements.json` 中 REQ-066 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-066-01）：
+`contracts/requirements.json` 中 REQ-066 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-066-01；r2 补上安装器对 hoh/manifest.json 的安装、外壳提供之后的核对、M5-T08 设施的复用与重装比较的边界，RF-003、-010）：
 
 ```json
 {
@@ -1479,18 +1528,19 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "spec_maturity": "detailed",
   "summary": "二进制、内置资源、Web资产版本一致；安装配置命令经实跑",
   "behavior": [
-    "发布包（build 检查产出的 hoh-release.tar.gz）含 hoh/bin/hoh、hoh/resources、hoh/web（含 web/manifest.json）、install.sh、LICENSE、THIRD_PARTY_NOTICES.md 与 hoh/manifest.json；hoh/manifest.json 记录 hoh 版本、构建 commit、resource_bundle_version、二进制与 web/manifest.json 的 sha256，由同一次构建写出（ADR-023 决定 8 的 commit 规则）。",
-    "版本一致：hoh --version 的版本与 commit、内置资源的 resource_bundle_version、web/manifest.json 的版本与 commit 必须相同；host 第一次提供外壳之前核对 web/manifest.json 与其中每个文件的 sha256，不一致或缺失时外壳返回 503 WEB_ASSETS_UNAVAILABLE（REQ-058）；hoh doctor 增加 web_assets 一项（ok、missing、mismatch 或 corrupt）并报告 resource_bundle_version；页面页脚显示版本与 commit。",
+    "发布包（build 检查产出的 hoh-release.tar.gz）含 hoh/bin/hoh、hoh/resources、hoh/web（含 web/manifest.json）、install.sh、LICENSE、THIRD_PARTY_NOTICES.md 与 hoh/manifest.json；hoh/manifest.json 记录 hoh 版本、构建 commit、resource_bundle_version、二进制与 web/manifest.json 的 sha256，由同一次构建写出（ADR-023 决定 8 的 commit 规则）。安装器把它与 web/ 一起装进版本目录（今天 scripts/install.sh 不复制它），doctor 从已安装的位置读它；它与套件自检的 BUNDLE-MANIFEST 是两件事。",
+    "版本一致：hoh --version 的版本与 commit、内置资源的 resource_bundle_version、web/manifest.json 的版本与 commit 必须相同；host 第一次提供外壳之前核对 web/manifest.json 与其中每个文件的 sha256，不一致或缺失时外壳返回 503 WEB_ASSETS_UNAVAILABLE（REQ-058）；已经提供过之后资产被替换、损坏或删除的，下一次请求即按同一规则拒绝，不再提供旧的核对结果；hoh doctor 增加 web_assets 一项（ok、missing、mismatch 或 corrupt）并报告 resource_bundle_version；页面页脚显示版本与 commit。",
     "发布包的 THIRD_PARTY_NOTICES.md 列出打包进 web/ 的每个 npm 包（名称、版本、许可证，取自 web/package-lock.json）；许可证不在允许清单（与 deny.toml 的允许清单相同）中时构建失败。",
     "文档实跑：docs/12 中安装、配置、Web 访问、诊断与卸载各节的每个 shell 代码块，都由文档执行器在全新 VM 中按原文执行，经非交互、非登录的 ssh 会话（与用户经 SSH 使用无桌面 VM 的方式相同，docs/24 第 5 节的 XDG_RUNTIME_DIR 教训），退出码与文档写明的一致；不能在没有 Agent 凭证的环境中执行的块必须带机器可读的不实跑标注与理由，执行器逐个列出；没有既未执行又未标注的块。",
-    "支持的平台：Ubuntu 24.04 与 26.04 x86_64（CONTRACT 第 15 条）各在一台全新的官方云镜像 VM 中实跑，记录镜像名、版本与 sha256（与官方 SHA256SUMS 一致）；文档不声明其他平台。",
-    "卸载保留数据：install.sh --uninstall 不动项目的 .hoh/、~/.config/hoh/ 与 drop-in（ADR-023）；重新安装同一个包后，原 Run 的 state、revision 与事件数不变且可以读出。"
+    "支持的平台：Ubuntu 24.04 与 26.04 x86_64（CONTRACT 第 15 条）各在一台全新的官方云镜像 VM 中实跑，记录镜像名、版本与 sha256（与官方 SHA256SUMS 一致）；文档不声明其他平台。镜像、VM 生命周期、VM 内的浏览器、PTY 与 service 驱动、版本锁定与清理都用 M5-T08 交付的设施，不另建一套；KVM 不可用即失败，不以 TCG 或容器代替。",
+    "卸载保留数据：install.sh --uninstall 不动项目的 .hoh/、~/.config/hoh/ 与 drop-in（ADR-023）；重新安装同一个包后，原 Run 的 state、revision 与事件数不变且可以读出。比较以卸载前停机时的事件水位为界：该 Run 的持久数据与 drop-in 逐项相同，重新启动的 host 自己写的生命周期事件与临时 socket 单独列出，不计入差异。"
   ],
   "failure_modes": [
     "文档中的命令失败或退出码与文档不符：执行器指出文件、行号与命令，检查失败；不以“示例”为由跳过。",
     "web/ 与二进制来自不同 commit（混装两个版本）：外壳 503 WEB_ASSETS_UNAVAILABLE{mismatch}，doctor 报告 mismatch，hoh web 以 1 退出；TUI 与 hoh -p 不受影响。",
     "VM 镜像取不到或摘要不符：检查失败，说明镜像与摘要，不记为 PASS。",
-    "安装或文档命令需要 sudo：检查失败（安装不需要 root，docs/11）。"
+    "安装或文档命令需要 sudo：检查失败（安装不需要 root，docs/11）。",
+    "发布包或安装目录缺少 hoh/manifest.json，或它的摘要与实际文件不符：doctor 报告，安装验收失败，不以其余版本一致代替。"
   ],
   "doc_refs": [
     "CONTRACT.md",
@@ -1508,21 +1558,21 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "id": "AC-066-01",
       "given": "本候选构建的发布包；Ubuntu 24.04 与 26.04 的官方云镜像（sha256 与官方 SHA256SUMS 一致）各起一台全新 VM（qemu/KVM；cloud-init 只建一个非 root 用户与 ssh 密钥，不预装 hoh、Node、Rust 或任何 Agent）",
       "when": "把发布包复制进 VM，文档执行器经非交互、非登录的 ssh 依次执行 docs/12 安装、配置、Web 访问、诊断与卸载各节的全部 shell 代码块",
-      "then": "两台 VM 中每个未标注的块都以文档写明的退出码完成（含 install.sh、hoh --version、hoh doctor --output json、hoh web 打印地址、install.sh --uninstall），全程没有调用 sudo；hoh --version 的 commit 等于候选 commit；标注不实跑的块逐个列出理由；没有既未执行又未标注的块；记录两镜像的名称、版本与 sha256",
+      "then": "两台 VM 中每个未标注的块都以文档写明的退出码完成（含 install.sh、hoh --version、hoh doctor --output json、hoh web 打印地址、install.sh --uninstall），全程没有调用 sudo；hoh --version 的 commit 等于候选 commit；标注不实跑的块逐个列出理由；没有既未执行又未标注的块；记录两镜像的名称、版本与 sha256；两台 VM 与镜像由 M5-T08 的设施建立和清理，资源按登记的身份删除；缺 KVM、镜像或驱动为前提缺失，不通过",
       "test_id": "TEST-066-01"
     },
     {
       "id": "AC-066-02",
       "given": "本候选的发布包在临时 HOME 中安装（私有 systemd --user 管理器）；另有一个由不同 commit 构建的包的 web/ 目录",
-      "when": "读取 hoh/manifest.json、hoh --version、hoh doctor --output json 的 resource_bundle_version 与 web/manifest.json，并在页面页脚读出版本；之后把已安装版本目录中的 web/ 换成另一 commit 的 web/，请求 GET / 并运行 hoh web 与 hoh doctor --output json；再把原 web/ 换回后改掉一个文件的一个字节，重复一次",
-      "then": "四处的版本与 commit 相同，manifest 中每个文件的 sha256 与实际文件一致；THIRD_PARTY_NOTICES.md 列出 web/ 中打包的全部 npm 包及其许可证；换入另一 commit 的 web/ 后 GET / 为 503 WEB_ASSETS_UNAVAILABLE 且 details.reason=mismatch，hoh web 以 1 退出且 stdout 为空，doctor 的 web_assets 为 mismatch；改一个字节后三处都为 corrupt；两种情况下 /v1/runs 与 hoh -p 都照常",
+      "when": "读取 hoh/manifest.json、hoh --version、hoh doctor --output json 的 resource_bundle_version 与 web/manifest.json，并在页面页脚读出版本；之后把已安装版本目录中的 web/ 换成另一 commit 的 web/，请求 GET / 并运行 hoh web 与 hoh doctor --output json；再把原 web/ 换回后改掉一个文件的一个字节，重复一次；另在外壳已成功提供过一次之后，各做一次换入另一 commit 的 web/、改一个字节与删除 web/manifest.json",
+      "then": "四处的版本与 commit 相同，manifest 中每个文件的 sha256 与实际文件一致；THIRD_PARTY_NOTICES.md 列出 web/ 中打包的全部 npm 包及其许可证；换入另一 commit 的 web/ 后 GET / 为 503 WEB_ASSETS_UNAVAILABLE 且 details.reason=mismatch，hoh web 以 1 退出且 stdout 为空，doctor 的 web_assets 为 mismatch；改一个字节后三处都为 corrupt；两种情况下 /v1/runs 与 hoh -p 都照常；hoh/manifest.json 在发布包与安装目录中都存在且摘要与实际文件相符；页面页脚可见的版本与 commit 等于冻结环境中登记的本候选的构建身份，不以四处彼此相等代替；已经提供过之后的三种改动在下一次请求时依次为 mismatch、corrupt、missing，/v1 仍照常",
       "test_id": "TEST-066-02"
     },
     {
       "id": "AC-066-03",
-      "given": "AC-066-01 的 26.04 VM 在卸载之前：夹具 git 项目中以 hoh -p 'x' --detach 创建的 Run（没有规格，为 BLOCKED），记下它的 run_id、state、revision 与事件数",
+      "given": "AC-066-01 的 26.04 VM 在卸载之前：夹具 git 项目中以 hoh -p 'x' --detach 创建的 Run（没有规格，为 BLOCKED），记下它的 run_id、state、revision 与事件数；卸载之前先停止 host 并记下事件水位",
       "when": "执行 install.sh --uninstall，列出 ~/.local/bin、安装版本目录、unit、项目 .hoh/ 与 ~/.config/hoh/；重新安装同一个包后经 hoh attach <run_id> --output json 读出该 Run",
-      "then": "卸载退出 0，二进制、版本目录与 unit 都不在；项目 .hoh/ 的全部文件与 ~/.config/hoh/ 都在；重新安装后读出同一 run_id、state 与 revision，事件数不变；全程没有调用 sudo",
+      "then": "卸载退出 0，二进制、版本目录与 unit 都不在；项目 .hoh/ 的全部文件与 ~/.config/hoh/ 都在；重新安装后读出同一 run_id、state 与 revision，事件数不变；全程没有调用 sudo；以该水位为界，这个 Run 的持久行与 drop-in 逐项相同，Run 仍为 BLOCKED 且 no_spec 问题仍未作答；重新启动的 host 新写的生命周期事件逐条列出，不属于该 Run",
       "test_id": "TEST-066-03"
     }
   ],
@@ -1543,7 +1593,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-066",
     "acceptance_id": "AC-066-01",
     "check_id": "deployment",
-    "fixture": "本候选的发布包 + Ubuntu 24.04 与 26.04 官方云镜像（摘要与 SHA256SUMS 一致，缓存在项目盘）+ qemu/KVM + cloud-init（非 root 用户与密钥）+ 文档执行器 + sudo 记录垫片",
+    "fixture": "本候选的发布包 + Ubuntu 24.04 与 26.04 官方云镜像（摘要与 SHA256SUMS 一致，缓存在项目盘）+ qemu/KVM + cloud-init（非 root 用户与密钥）+ 文档执行器 + sudo 记录垫片；VM 设施为 M5-T08 所交付",
     "steps": [
       "校验镜像摘要并启动两台 VM",
       "复制发布包",
@@ -1557,7 +1607,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "hoh --version 的 commit 等于候选",
       "不实跑块都有理由",
       "没有未执行也未标注的块",
-      "记录镜像名、版本与摘要"
+      "记录镜像名、版本与摘要",
+      "VM 由 M5-T08 的设施建立并按登记清理，前提缺失不通过"
     ],
     "observables": [
       "文档执行器报告",
@@ -1578,14 +1629,18 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "核对 manifest 摘要与第三方声明",
       "换入另一 commit 的 web/ 后请求外壳、运行 hoh web 与 doctor",
       "换回后改一字节并重复",
-      "请求 /v1/runs 并运行 hoh -p"
+      "请求 /v1/runs 并运行 hoh -p",
+      "外壳成功提供一次之后换入、改字节、删除 manifest 各一次"
     ],
     "pass_criteria": [
       "四处版本与 commit 相同、摘要一致",
       "第三方声明覆盖全部打包的 npm 包",
       "mismatch 时 503 且 reason=mismatch、hoh web 退出 1 且无输出、doctor 为 mismatch",
       "改字节后三处为 corrupt",
-      "/v1 与 hoh -p 照常"
+      "/v1 与 hoh -p 照常",
+      "hoh/manifest.json 随包安装且摘要相符",
+      "页脚的版本与 commit 等于登记的构建身份",
+      "提供之后的三种改动依次为 mismatch、corrupt、missing，/v1 照常"
     ],
     "observables": [
       "manifest 与 --version 输出",
@@ -1612,7 +1667,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "卸载退出 0 且安装物不在",
       ".hoh/ 与 ~/.config/hoh/ 都在",
       "重新安装后 run_id、state、revision 与事件数不变",
-      "没有 sudo 调用"
+      "没有 sudo 调用",
+      "以停机水位为界，持久行与 drop-in 相同，no_spec 问题未作答",
+      "host 的新生命周期事件单独列出"
     ],
     "observables": [
       "目录列表前后",
