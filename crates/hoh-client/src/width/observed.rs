@@ -334,6 +334,17 @@ mod tests {
     use crate::width::{CaseResult, CaseResults, Measure, TerminalPath, expand};
     use serde_json::{Value, json};
 
+    /// Hand constant. A measured cell count `n` is `Safe(n)` on every case.
+    /// This does not call `CaseResults::all_safe`.
+    fn expected_safe(span: u16) -> CaseResults {
+        CaseResults {
+            start: CaseResult::Safe(span),
+            non_zero: CaseResult::Safe(span),
+            concatenation: CaseResult::Safe(span),
+            last_column: CaseResult::Safe(span),
+        }
+    }
+
     fn fixture() -> Value {
         let mut value = json!({"schema_version":"1.0","platform":"synthetic","path":"direct",
             "observations":[{"cells":1,"unsafe_reasons":[]},{"cells":null,"unsafe_reasons":["zero-span"]}],
@@ -477,13 +488,10 @@ mod tests {
         let direct = PathTable::from_measurements_json(direct_bytes).unwrap();
 
         // Safe items keep all four cases Safe(span).
-        assert_eq!(tmux.case_results("a"), Some(CaseResults::all_safe(1)));
-        assert_eq!(tmux.case_results("中"), Some(CaseResults::all_safe(2)));
-        assert_eq!(tmux.case_results("🙂"), Some(CaseResults::all_safe(2)));
-        assert_eq!(
-            direct.case_results("✈\u{fe0f}"),
-            Some(CaseResults::all_safe(2))
-        );
+        assert_eq!(tmux.case_results("a"), Some(expected_safe(1)));
+        assert_eq!(tmux.case_results("中"), Some(expected_safe(2)));
+        assert_eq!(tmux.case_results("🙂"), Some(expected_safe(2)));
+        assert_eq!(direct.case_results("✈\u{fe0f}"), Some(expected_safe(2)));
 
         // Last-column-only unsafe on tmux: start/non-zero/concatenation Safe(2), last_column Unsafe.
         let plane = tmux.case_results("✈\u{fe0f}").unwrap();
@@ -761,11 +769,8 @@ mod tests {
 
         // 6. direct: requires neither pane nor DSR and keeps full per-case results.
         let direct = PathTable::from_measurements_json(direct_bytes).unwrap();
-        assert_eq!(direct.case_results("A"), Some(CaseResults::all_safe(1)));
-        assert_eq!(
-            direct.case_results("✈\u{fe0f}"),
-            Some(CaseResults::all_safe(2))
-        );
+        assert_eq!(direct.case_results("A"), Some(expected_safe(1)));
+        assert_eq!(direct.case_results("✈\u{fe0f}"), Some(expected_safe(2)));
     }
 
     #[test]
@@ -1108,7 +1113,11 @@ mod tests {
         matching["observations"][0]["cells"] = json!(1);
         let loaded_ok =
             PathTable::from_measurements_json(&serde_json::to_vec(&matching).unwrap()).unwrap();
-        assert_eq!(loaded_ok.case_results("A"), Some(CaseResults::all_safe(1)));
+        let got = loaded_ok.case_results("A").expect("A");
+        assert_eq!(got.start, CaseResult::Safe(1));
+        assert_eq!(got.non_zero, CaseResult::Safe(1));
+        assert_eq!(got.concatenation, CaseResult::Safe(1));
+        assert_eq!(got.last_column, CaseResult::Safe(1));
         assert_eq!(
             expand(&loaded_ok.ranges).unwrap(),
             vec![('A', Measure::Cells(1))]
@@ -1150,7 +1159,11 @@ mod tests {
             "positive literal outer token 'B' must split range 0x41..=0x43 so 'B' classifies as Cells(1)"
         );
         assert_eq!(loaded.case_results("A"), None);
-        assert_eq!(loaded.case_results("B"), Some(CaseResults::all_safe(1)));
+        let got_b = loaded.case_results("B").expect("B");
+        assert_eq!(got_b.start, CaseResult::Safe(1));
+        assert_eq!(got_b.non_zero, CaseResult::Safe(1));
+        assert_eq!(got_b.concatenation, CaseResult::Safe(1));
+        assert_eq!(got_b.last_column, CaseResult::Safe(1));
         assert_eq!(loaded.case_results("C"), None);
     }
 

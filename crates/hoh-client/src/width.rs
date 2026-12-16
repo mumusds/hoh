@@ -18,11 +18,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-#[cfg(test)]
-mod acceptance_pure;
 pub mod classify;
 pub mod embedded;
-mod observed;
+pub mod observed;
 
 pub use classify::{CaseResult, CaseResults};
 
@@ -260,8 +258,13 @@ impl Intersection {
         embedded::intersection()
     }
 
-    #[cfg(test)]
-    pub(crate) fn embedded_with<const ADOPT_LAST_COLUMN: bool>() -> Result<Self, TableError> {
+    /// Both compile-time last-column settings, for the integration-test oracle.
+    ///
+    /// [`embedded`] is what the renderer calls, and it always passes
+    /// [`ADOPTS_LAST_COLUMN_EXCEPTION`]. This function does not read the environment or pick a
+    /// setting at run time: the caller names the const generic. It is public so that oracle can
+    /// live outside this crate, where `crate::width::classify` does not resolve (I5).
+    pub fn embedded_with<const ADOPT_LAST_COLUMN: bool>() -> Result<Self, TableError> {
         embedded::build_intersection::<ADOPT_LAST_COLUMN>()
     }
 
@@ -854,6 +857,8 @@ mod tests {
         assert_eq!(fallback("e\u{301}"), "<U+0065 U+0301>");
         assert_eq!(fallback("\u{1}"), "<U+0001>");
         assert_eq!(fallback("👍🏽"), "<U+1F44D U+1F3FD>");
+        // Trailing VS16 stays in the reversible form (R-151). Dropping it yields `<U+2708>`.
+        assert_eq!(fallback("✈\u{fe0f}"), "<U+2708 U+FE0F>");
         assert_eq!(fallback("\u{10ffff}"), "<U+10FFFF>");
         assert_eq!(
             fallback(FAMILY),

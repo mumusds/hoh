@@ -13,36 +13,59 @@ spec = importlib.util.spec_from_file_location('regenerate', SOURCE)
 regenerate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(regenerate)
 
+
+def stat_bytes(comm: bytes, start: bytes) -> bytes:
+    """`/proc/<pid>/stat` with field 22 (index 19 after the last `) `) set to `start`."""
+    tail = b' '.join([b'S'] + [b'0'] * 18 + [start])
+    return b'456 (' + comm + b') ' + tail
+
+
+def stat_start(stat: bytes) -> bytes:
+    return stat.rsplit(b') ', 1)[1].split()[19]
+
+
 class Cancellation(unittest.TestCase):
     def test_active_measurer_gets_the_signal_before_its_compressor(self):
         # Fault seam: killpg would signal gzip at the same time, discarding completed raw rows.
         child = Mock(pid=123)
         owner = json.dumps({'pid': 456, 'start': '777'})
-        stat = '456 (measurer) ' + ' '.join(['S'] + ['0'] * 18 + ['777'])
-        with patch.object(Path, 'read_text', side_effect=[owner, stat]), \
+        stat = stat_bytes(b'measurer', b'777')
+        self.assertEqual(stat_start(stat), b'777')
+        with patch.object(Path, 'read_text', return_value=owner) as read_text, \
+             patch.object(Path, 'read_bytes', return_value=stat) as read_bytes, \
              patch.object(regenerate.os, 'kill') as kill, \
              patch.object(regenerate.os, 'killpg') as killpg:
             regenerate.stop_child(child, Path('evidence'), 'ssh')
+        read_text.assert_called_once()
+        read_bytes.assert_called_once()
         kill.assert_called_once_with(456, signal.SIGTERM)
         killpg.assert_not_called()
 
     def test_queued_wrapper_without_a_measurer_is_stopped_as_its_owned_group(self):
         child = Mock(pid=123)
         with patch.object(Path, 'read_text', side_effect=FileNotFoundError), \
+             patch.object(Path, 'read_bytes') as read_bytes, \
              patch.object(regenerate.os, 'kill') as kill, \
              patch.object(regenerate.os, 'killpg') as killpg:
             regenerate.stop_child(child, Path('evidence'), 'ssh')
+        read_bytes.assert_not_called()
         kill.assert_not_called()
         killpg.assert_called_once_with(123, signal.SIGTERM)
 
     def test_reused_measurer_pid_is_never_signalled(self):
         child = Mock(pid=123)
         owner = json.dumps({'pid': 456, 'start': '777'})
-        stat = '456 (other) ' + ' '.join(['S'] + ['0'] * 18 + ['999'])
-        with patch.object(Path, 'read_text', side_effect=[owner, stat]), \
+        stat = stat_bytes(b'other', b'999')
+        # The stat bytes that were actually read carry a different start time than the owner.
+        self.assertEqual(stat_start(stat), b'999')
+        self.assertNotEqual(stat_start(stat), b'777')
+        with patch.object(Path, 'read_text', return_value=owner) as read_text, \
+             patch.object(Path, 'read_bytes', return_value=stat) as read_bytes, \
              patch.object(regenerate.os, 'kill') as kill, \
              patch.object(regenerate.os, 'killpg') as killpg:
             regenerate.stop_child(child, Path('evidence'), 'ssh')
+        read_text.assert_called_once()
+        read_bytes.assert_called_once()
         kill.assert_not_called()
         killpg.assert_not_called()
 

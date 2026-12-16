@@ -361,6 +361,14 @@ pub fn classify_cases(cases: &[Case], item: &[u32]) -> Result<Classified, Classi
         {
             reasons.insert("ruler-changes-input-cells".to_owned());
         }
+        // A continuation with no wide head beside it is a capture fault. Column 0 has no left
+        // neighbour. A wrapped wide head stays paired: the head is column 0 of the next row and
+        // the continuation is column 1 (T07S4B2-R-153).
+        for stage in [&before, &after] {
+            if has_unpaired_continuation(&stage.outer.cells) {
+                reasons.insert("unpaired-continuation".to_owned());
+            }
+        }
 
         for r in &reasons {
             merged.insert(r.clone());
@@ -433,6 +441,20 @@ fn logical_cursor(stage: &Stage) -> [u16; 2] {
             pane.cursor[0] + pane.origin[0],
             pane.cursor[1] + pane.origin[1],
         ]
+    })
+}
+
+fn has_unpaired_continuation(cells: &[Cell]) -> bool {
+    cells.iter().any(|cell| {
+        if !cell.4 {
+            return false;
+        }
+        if cell.1 == 0 {
+            return true;
+        }
+        !cells
+            .iter()
+            .any(|prev| prev.0 == cell.0 && prev.1 + 1 == cell.1 && prev.3 && !prev.4)
     })
 }
 

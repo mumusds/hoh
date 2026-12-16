@@ -600,7 +600,13 @@ mod tests {
         let mut hits = Vec::new();
         for pat in forbidden {
             if prod.contains(pat) {
-                hits.push(format!("{rel_path}: forbidden path/env hint {pat}"));
+                // Literal patterns name content. Report the rule and the length only (G6).
+                if pat.starts_with('"') || pat.starts_with('/') {
+                    let n = pat.chars().filter(|c| *c != '"').count();
+                    hits.push(format!("{rel_path}: rule=G6 literal-hit len={n}"));
+                } else {
+                    hits.push(format!("{rel_path}: rule=G3 path-hint {pat}"));
+                }
             }
         }
         // Catch braced/aliased `use std::{env as host, ...}`, `use core::option_env as ...`,
@@ -613,9 +619,8 @@ mod tests {
                     for &forbidden_mod in &["env", "option_env", "fs", "process"] {
                         if tail[1..].contains(&forbidden_mod) {
                             hits.push(format!(
-                                "{rel_path}: forbidden {}::{forbidden_mod} import in `{}`",
-                                tail[0],
-                                stmt.trim()
+                                "{rel_path}: rule=G3 import {}::{forbidden_mod}",
+                                tail[0]
                             ));
                         }
                     }
@@ -626,7 +631,8 @@ mod tests {
         for joined in extract_concat_strings(&prod) {
             if is_forbidden_hint_value(&joined) {
                 hits.push(format!(
-                    "{rel_path}: forbidden concat! path/env hint {joined:?}"
+                    "{rel_path}: rule=G6 literal-hit len={}",
+                    joined.chars().count()
                 ));
             }
         }
@@ -636,7 +642,69 @@ mod tests {
         // `ADOPTS_LAST_COLUMN_EXCEPTION` must be a plain boolean literal (`false` or `true`),
         // with no `cfg!` expression and no `#[cfg(...)]`/`#[cfg_attr(...)]` attribute (T07S4B1-303).
         check_adopts_constant_literal(rel_path, &prod, &mut hits);
+        check_default_deny_tokens(rel_path, &prod, &mut hits);
         hits
+    }
+
+    /// G3/G4 tokens the name denylist misses: a macro ident with no `!(`, `cfg!`, a leftover
+    /// `#[cfg]` / `#[cfg_attr]`, and a const-generic argument other than the adoption constant.
+    fn check_default_deny_tokens(rel_path: &str, prod: &str, hits: &mut Vec<String>) {
+        let bytes = prod.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i < n {
+            if let Some(next) = skip_raw_string(bytes, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i = skip_quoted_string(prod, i);
+                continue;
+            }
+            if let Some(next) = skip_char_literal(prod, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &prod[start..i];
+                let mut j = i;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let bang = j < n && bytes[j] == b'!';
+                match word {
+                    "option_env" => {
+                        hits.push(format!("{rel_path}: rule=G3 option_env"));
+                    }
+                    "env" if bang => {
+                        hits.push(format!("{rel_path}: rule=G3 env!"));
+                    }
+                    "include_str" => {
+                        hits.push(format!("{rel_path}: rule=G3 include_str"));
+                    }
+                    "include" if bang => {
+                        hits.push(format!("{rel_path}: rule=G3 include!"));
+                    }
+                    "cfg" if bang => {
+                        hits.push(format!("{rel_path}: rule=G4 cfg"));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            i += 1;
+        }
+        if prod.contains("#[cfg") || prod.contains("#[cfg_attr") {
+            hits.push(format!("{rel_path}: rule=G4 cfg"));
+        }
+        if prod.contains("::<true>") || prod.contains("::<false>") || prod.contains("::<{") {
+            hits.push(format!("{rel_path}: rule=G4 const-generic"));
+        }
     }
 
     fn check_include_macros_literal_fixtures(rel_path: &str, prod: &str, hits: &mut Vec<String>) {
@@ -700,18 +768,18 @@ mod tests {
                                 }
                             }
                             let arg = prod[arg_start..j.saturating_sub(1)].trim();
-                            let is_plain_fixture_lit = word == "include_bytes"
-                                && arg.starts_with('"')
-                                && skip_quoted_string(arg, 0) == arg.len()
-                                && {
-                                    let inner = &arg[1..arg.len() - 1];
-                                    inner.contains("tests/fixtures/terminal-width/")
-                                        && !inner.starts_with('/')
-                                        && !inner.contains("/proc/")
-                                };
-                            if !is_plain_fixture_lit {
+                            // The only production include is the four committed tables, by exact path (G3).
+                            let exact_table = matches!(
+                                arg,
+                                "\"../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json\""
+                                    | "\"../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json\""
+                                    | "\"../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json\""
+                                    | "\"../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json\""
+                            );
+                            if !(word == "include_bytes" && exact_table) {
                                 hits.push(format!(
-                                    "{rel_path}: {word}! must use a plain literal fixture path under tests/fixtures/terminal-width/, got `{arg}`"
+                                    "{rel_path}: rule=G3 include len={}",
+                                    arg.chars().count()
                                 ));
                             }
                             i = j;
@@ -764,7 +832,8 @@ mod tests {
             let rhs = rhs.trim();
             if rhs != "false" && rhs != "true" {
                 hits.push(format!(
-                    "{rel_path}: ADOPTS_LAST_COLUMN_EXCEPTION must be a literal `false` or `true`, got `{rhs}`"
+                    "{rel_path}: rule=G4 adopts-initializer len={}",
+                    rhs.chars().count()
                 ));
             }
         }
@@ -949,6 +1018,59 @@ mod tests {
             missed.is_empty(),
             "source guard did not reject cfg/wrapped-macro bypasses: {}",
             missed.join(", ")
+        );
+    }
+
+    /// G5 (vii) / R6: `option_env!` and `env!` of an allowlisted name are still tokens.
+    /// The name denylist also emits `rule=G3 path-hint`, so the killer requires the token-arm text.
+    #[test]
+    fn test_t07s4b2_g5_r6_option_env_of_allowed_name_is_rejected() {
+        let option_env = check_no_env_or_path_hints(
+            "synthetic.rs",
+            "pub const H: Option<&str> = option_env!(\"HOH_BUILD_COMMIT\");\n",
+        );
+        assert!(
+            option_env.iter().any(|h| h.contains("rule=G3 option_env")),
+            "token arm missed option_env of an allowlisted name: {option_env:?}"
+        );
+        let env_bang = check_no_env_or_path_hints(
+            "synthetic.rs",
+            "pub const V: &str = env!(\"CARGO_PKG_VERSION\");\n",
+        );
+        assert!(
+            env_bang.iter().any(|h| h.contains("rule=G3 env!")),
+            "token arm missed env! of an allowlisted name: {env_bang:?}"
+        );
+    }
+
+    /// G4 only: `cfg!` is not a std path and not a literal.
+    #[test]
+    fn test_t07s4b2_g4_cfg_bang_is_rejected() {
+        let hits = check_no_env_or_path_hints(
+            "synthetic.rs",
+            "pub fn adopts() -> bool { cfg!(not(debug_assertions)) }\n",
+        );
+        assert!(hits.iter().any(|h| h.contains("rule=G4")), "{hits:?}");
+        assert!(
+            hits.iter()
+                .all(|h| !h.contains("rule=G1") && !h.contains("rule=G6")),
+            "{hits:?}"
+        );
+    }
+
+    /// G6: a literal hit names the rule and the length, and does not contain the characters.
+    #[test]
+    fn test_t07s4b2_g6_source_literal_does_not_echo() {
+        let hits =
+            check_no_env_or_path_hints("synthetic.rs", "pub fn f() -> &'static str { \"TMUX\" }\n");
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("rule=G6") && h.ends_with("len=4")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| !h.contains("TMUX")),
+            "literal content leaked: {hits:?}"
         );
     }
 }

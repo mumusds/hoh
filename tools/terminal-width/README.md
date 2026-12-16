@@ -117,7 +117,10 @@ register or modify the tui-pty check plan. All these results are developer self-
 Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
 process can finish the raw report. A queued wrapper with no measurer is stopped as its registered process group.
 Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases, PID reuse and
-output isolation. The compressor has its own process group, so a foreground group SIGINT leaves it alive until the
+output isolation. The bundle loads that same file through `tests/bundle/test_terminal_width_regenerate.py`
+(`load_tests`), so `bash scripts/check.sh --bundle` runs these seams. The owner record is read as text and the
+`/proc/<pid>/stat` start time as bytes; a reused PID whose start time differs is not signalled. The
+compressor has its own process group, so a foreground group SIGINT leaves it alive until the
 measurer closes its input and waits for its trailer. A subprocess regression sends SIGINT to the real driver group
 and then decompresses the completed record. Another regression loads all four committed tables and requires all
 65 unique named clusters, independently of the synthetic compression test.
