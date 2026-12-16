@@ -846,6 +846,9 @@ def claude():
                         entry['contextWindow'] = cw
                     frame['modelUsage'] = {mname: entry}
         out(frame)
+    # Keep the attempt running while S4 inspects this turn's committed result.
+    if b.get('after_result_gate'):
+        park(ident.get('attempt_id'), b['after_result_gate'])
     return 0
 
 
