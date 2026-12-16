@@ -264,7 +264,13 @@ pub struct Normalizer {
     pi_message: Option<String>,
     claude_context: BTreeMap<Option<String>, ClaudeContextSample>,
     claude_context_seq: u64,
+    /// Message ids already seen on a main-loop frame that carried `input_tokens`.
+    /// A compaction boundary does not clear this set (CTXUSE-R-100).
     claude_seen_messages: BTreeSet<String>,
+    /// Session from the first Claude `system/init`. The frame stays unprojected.
+    claude_init_session: Option<String>,
+    /// Two init frames named different sessions (CTXUSE-R-104).
+    claude_init_conflict: bool,
     received: Option<u64>,
     native_seen: BTreeSet<String>,
     coalescing: bool,
@@ -390,6 +396,8 @@ impl Normalizer {
             claude_context: BTreeMap::new(),
             claude_context_seq: 0,
             claude_seen_messages: BTreeSet::new(),
+            claude_init_session: None,
+            claude_init_conflict: false,
             received: None,
             native_seen: BTreeSet::new(),
             coalescing: false,
@@ -1265,35 +1273,41 @@ impl Normalizer {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("receive/{offset}"));
         let mut out = Vec::new();
+        if kind == "system" && f["subtype"] == "init" {
+            // Record only. `system/init` stays unprojected (`handled` stays false).
+            if let Some(session) = claude_init_session_of(f) {
+                match &self.claude_init_session {
+                    None => self.claude_init_session = Some(session),
+                    Some(have) if have != &session => self.claude_init_conflict = true,
+                    _ => {}
+                }
+            }
+        }
         if matches!(kind, "assistant" | "user") {
             let m = &f["message"];
-            if kind == "assistant"
-                && f["parent_tool_use_id"].is_null()
-                && let Some(input) = m["usage"]["input_tokens"].as_u64()
-            {
-                let msg_id = m["id"].as_str();
-                let duplicate =
-                    msg_id.is_some_and(|mid| !self.claude_seen_messages.insert(mid.to_owned()));
-                if !duplicate {
-                    let cache_create = m["usage"]["cache_creation_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    let cache_read = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                    let context_used = input
-                        .saturating_add(cache_create)
-                        .saturating_add(cache_read);
-                    let session_id = f["session_id"].as_str().map(str::to_owned);
-                    let model = m["model"].as_str().map(str::to_owned);
-                    self.claude_context_seq += 1;
-                    self.claude_context.insert(
-                        session_id.clone(),
-                        ClaudeContextSample {
-                            seq: self.claude_context_seq,
-                            session_id,
-                            model,
-                            context_used,
-                        },
-                    );
+            if kind == "assistant" && claude_main_loop(f) {
+                let usage = &m["usage"];
+                if let Some(mid) = m["id"].as_str().filter(|mid| !mid.is_empty())
+                    && usage.get("input_tokens").and_then(Value::as_u64).is_some()
+                {
+                    let first = self.claude_seen_messages.insert(mid.to_owned());
+                    if first && let Some(context_used) = claude_context_sum(usage) {
+                        let session_id = f["session_id"]
+                            .as_str()
+                            .filter(|session| !session.is_empty())
+                            .map(str::to_owned);
+                        let model = m["model"].as_str().map(str::to_owned);
+                        self.claude_context_seq += 1;
+                        self.claude_context.insert(
+                            session_id.clone(),
+                            ClaudeContextSample {
+                                seq: self.claude_context_seq,
+                                session_id,
+                                model,
+                                context_used,
+                            },
+                        );
+                    }
                 }
             }
             if let Some(parts) = m["content"].as_array() {
@@ -1375,16 +1389,24 @@ impl Normalizer {
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("usage".into());
-            let result_sid = f["session_id"].as_str();
-            let sample = self
-                .claude_context
-                .values()
-                .filter(|s| match (result_sid, s.session_id.as_deref()) {
-                    (Some(r), Some(a)) => r == a,
-                    _ => true,
-                })
-                .max_by_key(|s| s.seq)
-                .cloned();
+            let result_sid = f["session_id"]
+                .as_str()
+                .filter(|session| !session.is_empty());
+            let sample = if self.claude_init_conflict {
+                None
+            } else {
+                self.claude_context
+                    .values()
+                    .filter(|sample| {
+                        !claude_sessions_conflict(&[
+                            self.claude_init_session.as_deref(),
+                            sample.session_id.as_deref(),
+                            result_sid,
+                        ])
+                    })
+                    .max_by_key(|sample| sample.seq)
+                    .cloned()
+            };
             p.usage = Some(usage(&f["usage"], false));
             if let Some(u) = p.usage.as_mut() {
                 u.cost_usd = f["total_cost_usd"]
@@ -1413,8 +1435,8 @@ impl Normalizer {
             *handled = true;
             out.push(p);
         } else if kind == "system" && f["subtype"] == "compact_boundary" {
+            // Clear the current sample only. Seen message ids and the init session stay.
             self.claude_context.clear();
-            self.claude_seen_messages.clear();
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("compaction_completed".into());
@@ -2057,6 +2079,54 @@ fn public_text(v: &Value) -> String {
             .unwrap_or_default()
     }
 }
+/// The session a Claude `system/init` frame establishes. The frame stays unprojected: callers
+/// record the session and do not publish it. An empty or non-string `session_id` is absent.
+pub(crate) fn claude_init_session_of(frame: &Value) -> Option<String> {
+    if frame.get("type").and_then(Value::as_str) != Some("system")
+        || frame.get("subtype").and_then(Value::as_str) != Some("init")
+    {
+        return None;
+    }
+    frame
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty())
+        .map(str::to_owned)
+}
+
+/// Main-loop only when the key is present and JSON null. An absent key is not null (CTXUSE-R-107).
+fn claude_main_loop(frame: &Value) -> bool {
+    matches!(frame.get("parent_tool_use_id"), Some(Value::Null))
+}
+
+/// Checked sum of the three context fields. A missing field is unknown, never zero.
+/// An explicit zero is a real zero. A sum that does not fit is unknown (CTXUSE-R-107).
+fn claude_context_sum(usage: &Value) -> Option<u64> {
+    let input = usage.get("input_tokens")?.as_u64()?;
+    let created = usage.get("cache_creation_input_tokens")?.as_u64()?;
+    let read = usage.get("cache_read_input_tokens")?.as_u64()?;
+    input.checked_add(created)?.checked_add(read)
+}
+
+/// Two present session sides that differ are a conflict. A missing side neither matches all
+/// nor invents a conflict (CTXUSE-R-104).
+fn claude_sessions_conflict(sides: &[Option<&str>]) -> bool {
+    let mut seen = None;
+    for side in sides
+        .iter()
+        .copied()
+        .flatten()
+        .filter(|side| !side.is_empty())
+    {
+        match seen {
+            None => seen = Some(side),
+            Some(have) if have != side => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn usage(v: &Value, camel: bool) -> PublicUsage {
     PublicUsage {
         input_tokens: v[if camel { "inputTokens" } else { "input_tokens" }].as_u64(),

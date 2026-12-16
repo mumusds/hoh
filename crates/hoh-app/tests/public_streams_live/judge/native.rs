@@ -3,7 +3,7 @@
 use super::Part;
 use hoh_agents::frame::Frame as Read;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -281,72 +281,145 @@ fn tokens(v: &Value, camel: bool) -> Value {
         "cost_usd":null, "context_used":null, "context_limit":null})
 }
 
-#[derive(Clone)]
-struct ClaudeSample {
-    seq: u64,
-    session_id: Option<String>,
-    model: Option<String>,
+/// One eligible Claude sample, borrowed from the raw prefix. This walk is not the producer's
+/// map, seen-set, sequence counter or clear-on-compact state machine (CTXUSE-R-101 / A4).
+struct ClaudePick<'a> {
+    model: Option<&'a str>,
     used: u64,
 }
 
-/// Independent judge tracker for Claude main-loop context occupancy (DC-CTXUSE C3 / A4).
-#[derive(Clone, Default)]
-struct ClaudeContext {
-    samples: std::collections::BTreeMap<Option<String>, ClaudeSample>,
-    seq: u64,
-    seen_messages: BTreeSet<String>,
+fn claude_init(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("system")
+        && frame.get("subtype").and_then(Value::as_str) == Some("init")
 }
 
-impl ClaudeContext {
-    fn observe_assistant(&mut self, v: &Value) {
-        if !v["parent_tool_use_id"].is_null() {
-            return;
+fn claude_boundary(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("system")
+        && frame.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+}
+
+fn claude_main_loop(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("assistant")
+        && matches!(frame.get("parent_tool_use_id"), Some(Value::Null))
+}
+
+fn claude_sum(usage: &Value) -> Option<u64> {
+    let input = usage.get("input_tokens")?.as_u64()?;
+    let created = usage.get("cache_creation_input_tokens")?.as_u64()?;
+    let read = usage.get("cache_read_input_tokens")?.as_u64()?;
+    input.checked_add(created)?.checked_add(read)
+}
+
+fn claude_conflict(sides: &[Option<&str>]) -> bool {
+    let mut seen = None;
+    for side in sides
+        .iter()
+        .copied()
+        .flatten()
+        .filter(|side| !side.is_empty())
+    {
+        match seen {
+            None => seen = Some(side),
+            Some(have) if have != side => return true,
+            _ => {}
         }
-        let m = &v["message"];
-        let Some(input) = m["usage"]["input_tokens"].as_u64() else {
-            return;
+    }
+    false
+}
+
+/// Latest eligible main-loop sample in `prior` (frames the normaliser was fed before this result).
+/// A message id is consumed by its first main-loop frame that has `input_tokens`, including one
+/// whose other fields are missing or whose sum overflows. Only an id whose first such frame is
+/// after the last compaction boundary, and whose own sum fits, can be the sample.
+fn claude_pick<'a>(prior: &'a [Value], result: &Value) -> Option<ClaudePick<'a>> {
+    let mut init = None;
+    let mut init_conflict = false;
+    for frame in prior {
+        if !claude_init(frame) {
+            continue;
+        }
+        let Some(session) = frame
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())
+        else {
+            continue;
         };
-        if let Some(mid) = m["id"].as_str()
-            && !self.seen_messages.insert(mid.to_owned())
-        {
-            return;
+        match init {
+            None => init = Some(session),
+            Some(have) if have != session => init_conflict = true,
+            _ => {}
         }
-        let cache_create = m["usage"]["cache_creation_input_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let cache_read = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-        let used = input
-            .saturating_add(cache_create)
-            .saturating_add(cache_read);
-        let session_id = v["session_id"].as_str().map(str::to_owned);
-        let model = m["model"].as_str().map(str::to_owned);
-        self.seq += 1;
-        self.samples.insert(
-            session_id.clone(),
-            ClaudeSample {
-                seq: self.seq,
-                session_id,
-                model,
-                used,
-            },
-        );
     }
-
-    fn clear(&mut self) {
-        self.samples.clear();
-        self.seen_messages.clear();
+    if init_conflict {
+        return None;
     }
-
-    fn sample_for(&self, result_sid: Option<&str>) -> Option<(Option<&str>, u64)> {
-        self.samples
-            .values()
-            .filter(|s| match (result_sid, s.session_id.as_deref()) {
-                (Some(r), Some(a)) => r == a,
-                _ => true,
-            })
-            .max_by_key(|s| s.seq)
-            .map(|s| (s.model.as_deref(), s.used))
+    let mut first_input: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, frame) in prior.iter().enumerate() {
+        if !claude_main_loop(frame) {
+            continue;
+        }
+        let Some(mid) = frame
+            .get("message")
+            .and_then(|message| message.get("id"))
+            .and_then(Value::as_str)
+            .filter(|mid| !mid.is_empty())
+        else {
+            continue;
+        };
+        let has_input = frame
+            .get("message")
+            .and_then(|message| message.get("usage"))
+            .and_then(|usage| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .is_some();
+        if has_input {
+            first_input.entry(mid).or_insert(index);
+        }
     }
+    let start = prior.iter().rposition(claude_boundary).map_or(0, |i| i + 1);
+    let result_sid = result
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty());
+    let mut best = None;
+    for (index, frame) in prior.iter().enumerate().skip(start) {
+        if !claude_main_loop(frame) {
+            continue;
+        }
+        let Some(mid) = frame
+            .get("message")
+            .and_then(|message| message.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if first_input.get(mid).copied() != Some(index) {
+            continue;
+        }
+        let Some(used) = frame
+            .get("message")
+            .and_then(|message| message.get("usage"))
+            .and_then(claude_sum)
+        else {
+            continue;
+        };
+        let session = frame
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty());
+        if claude_conflict(&[init, session, result_sid]) {
+            continue;
+        }
+        best = Some(ClaudePick {
+            model: frame
+                .get("message")
+                .and_then(|message| message.get("model"))
+                .and_then(Value::as_str),
+            used,
+        });
+    }
+    best
 }
 fn cost(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
@@ -400,7 +473,7 @@ impl Log {
     pub fn new(family: Family, raw: &[u8]) -> Self {
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
-        let mut claude_ctx = ClaudeContext::default();
+        let mut prior_claude: Vec<Value> = Vec::new();
         let claude_keys = (family == Family::Claude)
             .then(|| hoh_agents::compat::public::reviewed_keys("claude-stream-json-v1").ok())
             .flatten();
@@ -421,14 +494,13 @@ impl Log {
             };
             {
                 let previous_pi = pi_message.clone();
-                let previous_claude = claude_ctx.clone();
                 let claude_ok = claude_keys.as_ref().is_none_or(|t| t.check(&v).is_empty());
                 let mut mapped = frame(
                     family,
                     &v,
                     offset,
                     &mut pi_message,
-                    &mut claude_ctx,
+                    &prior_claude,
                     claude_ok,
                 );
                 if mapped
@@ -437,12 +509,13 @@ impl Log {
                     .is_some_and(|key| !seen.insert(key.clone()))
                 {
                     pi_message = previous_pi;
-                    claude_ctx = previous_claude;
                     mapped.suppressed = true;
                     mapped.items.clear();
                     mapped.usage = None;
                     mapped.activity = None;
                     mapped.unmapped_activity = true;
+                } else if family == Family::Claude && claude_ok {
+                    prior_claude.push(v);
                 }
                 // DC-S2C-HELD (1): only the first frame naming a message's id starts it.
                 if mapped
@@ -1054,7 +1127,7 @@ fn frame(
     v: &Value,
     offset: u64,
     pi_message: &mut Option<String>,
-    claude_ctx: &mut ClaudeContext,
+    prior_claude: &[Value],
     claude_ok: bool,
 ) -> Frame {
     let kind = tag(&v[if matches!(family, Family::Codex | Family::CodexHeld) {
@@ -1111,9 +1184,6 @@ fn frame(
         (Family::Claude, "assistant" | "user") => {
             let id = v["uuid"].as_str().unwrap_or(&receive);
             let m = &v["message"];
-            if kind == "assistant" && claude_ok {
-                claude_ctx.observe_assistant(v);
-            }
             if let Some(first) = m["content"]
                 .as_array()
                 .and_then(|cs| cs.first())
@@ -1179,12 +1249,12 @@ fn frame(
             let id = v["uuid"].as_str().unwrap_or(&receive);
             let mut usage = tokens(&v["usage"], false);
             usage["cost_usd"] = json!(cost(&v["total_cost_usd"]));
-            let sample = claude_ctx.sample_for(v["session_id"].as_str());
-            usage["context_used"] = json!(sample.map(|(_, used)| used));
+            let sample = claude_ok.then(|| claude_pick(prior_claude, v)).flatten();
+            usage["context_used"] = json!(sample.as_ref().map(|pick| pick.used));
             if let Some(models) = v["modelUsage"].as_object().filter(|m| m.len() == 1)
                 && let Some((model_key, model)) = models.iter().next()
             {
-                let sample_model = sample.and_then(|(m, _)| m);
+                let sample_model = sample.as_ref().and_then(|pick| pick.model);
                 let model_matches = match sample_model {
                     None => true,
                     Some(sm) => {
@@ -1229,9 +1299,6 @@ fn frame(
                 out.native_kind = format!("system/{sub}");
             }
             if v["subtype"] == "compact_boundary" {
-                if claude_ok {
-                    claude_ctx.clear();
-                }
                 let id = v["uuid"].as_str().unwrap_or(&receive);
                 out.activity = Some("compaction_completed".into());
                 out.items.push(item(
