@@ -923,4 +923,474 @@ mod chain {
         assert!(runtime.block_on(host.shutdown()));
         outcome
     }
+
+    /// CTXUSE-R-202 / Amendment 5 E4: role_context_field binds the field to the named role's own
+    /// Focus panel or activity line. Another role's line (decoy), left-pane history/timeline,
+    /// historical Focus header, Focus body after cost, or digit/letter prefix must never pass.
+    #[test]
+    fn ctxuse_r202_role_context_field_rejects_other_role_history_and_body() {
+        // Reviewer's other-role.log: focused reviewer wrong (112%), QA row right (12%).
+        let other_role = "聚焦 reviewer\n上下文 112% (31506/258400)\n活动 qa epoch 2 pi · 上下文 12% (31506/258400)\n";
+        assert!(
+            role_context_field(other_role, "reviewer", "12% (31506/258400)").is_err(),
+            "another role's activity row must never satisfy focused reviewer"
+        );
+
+        // Two-pane split decoy layout matching decoy-display.log (col 84 right pane).
+        let pad = |left: &str, right: &str| {
+            let spaces = 84usize.saturating_sub(left.len());
+            format!("{left}{}{right}", " ".repeat(spaces))
+        };
+        let split_decoy = [
+            pad("#3 run.created", "聚焦 developer"),
+            pad("#11 question.asked", "上下文 14% (40606/1000000)"),
+            pad(
+                "#12 run.blocked",
+                "活动 qa epoch 2 pi · 上下文 4% (40606/1000000)",
+            ),
+        ]
+        .join("\n");
+        assert!(
+            role_context_field(&split_decoy, "developer", "4% (40606/1000000)").is_err(),
+            "split-pane QA decoy row must not satisfy developer Focus panel"
+        );
+
+        // Left-pane timeline/history text must not satisfy right-pane Focus panel.
+        let left_history = [
+            pad("#3 run.created", "聚焦 reviewer"),
+            pad("#4 上下文 12% (31506/258400)", "上下文 112% (31506/258400)"),
+        ]
+        .join("\n");
+        assert!(
+            role_context_field(&left_history, "reviewer", "12% (31506/258400)").is_err(),
+            "left-pane timeline text must not satisfy right-pane Focus panel"
+        );
+
+        // Historical Focus panel (`聚焦 <role> · 历史`) must never satisfy current role context.
+        let historical_focus = "聚焦 reviewer · 历史\n上下文 12% (31506/258400)\n";
+        assert!(
+            role_context_field(historical_focus, "reviewer", "12% (31506/258400)").is_err(),
+            "historical Focus panel must not satisfy current role context"
+        );
+
+        // Body text after `费用 ` inside Focus panel must never satisfy Focus header context.
+        let body_after_cost = "聚焦 reviewer\n上下文 未知（reviewer/codex，无用量）\n费用 $0.42\n上下文 12% (31506/258400)\n";
+        assert!(
+            role_context_field(body_after_cost, "reviewer", "12% (31506/258400)").is_err(),
+            "body text after cost line must not satisfy Focus header context"
+        );
+        let body_without_header_ctx = "聚焦 reviewer\n费用 $0.42\n上下文 12% (31506/258400)\n";
+        assert!(
+            role_context_field(body_without_header_ctx, "reviewer", "12% (31506/258400)").is_err(),
+            "body text after cost line must not satisfy when Focus header has no context line"
+        );
+
+        // Letter prefix and digit prefix must fail.
+        let letter_prefix = "聚焦 reviewer\n上下文 x12% (31506/258400)\n";
+        assert!(
+            role_context_field(letter_prefix, "reviewer", "12% (31506/258400)").is_err(),
+            "letter prefix must fail"
+        );
+        let digit_prefix = "聚焦 developer\n上下文 1150% (150/100)\n";
+        assert!(
+            role_context_field(digit_prefix, "developer", "150% (150/100)").is_err(),
+            "digit prefix must fail"
+        );
+
+        // Activity row belonging to a different role must fail.
+        let wrong_activity_role = "活动 qa epoch 1 pi: 运行中 · 上下文 15% (39714/258400)\n";
+        assert!(
+            role_context_field(wrong_activity_role, "reviewer", "15% (39714/258400)").is_err(),
+            "qa activity row must not satisfy reviewer"
+        );
+
+        // Positive: real two-pane split Focus panel for reviewer.
+        let real_split = [
+            pad("#3 run.created", "聚焦 reviewer"),
+            pad("#4 task.created", "sess-att-rev"),
+            pad("#5 attempt.created", "epoch 1 · codex"),
+            pad("#6 attempt.moved", "att-rev"),
+            pad("#7 public.activity", "模型 gpt-5.3-codex"),
+            pad("#8 public.activity", "活动 运行中"),
+            pad("#9 public.activity", "最近活动 2026-12-15T00:00:00Z"),
+            pad("#10 run.blocker_claimed", "上下文 12% (31506/258400)"),
+            pad("#11 question.asked", "费用 $0.10"),
+        ]
+        .join("\n");
+        assert!(
+            role_context_field(&real_split, "reviewer", "12% (31506/258400)").is_ok(),
+            "real split Focus panel must pass"
+        );
+        let activity_with_analysis =
+            "活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400) · 分析：reading\n";
+        assert!(
+            role_context_field(activity_with_analysis, "reviewer", "15% (39714/258400)").is_ok(),
+            "named role activity row with trailing analysis must pass"
+        );
+    }
+
+    /// Amendment 5 E1 / CTXUSE-R-200 end-to-end chain (reviewer incomplete.log scenario):
+    /// init("s") -> X("s", missing input_tokens) -> compact_boundary -> Y("s", 7+11+55=73) ->
+    /// X'("s", 7+11+23=41) -> result("s", input=241, output=17, cost=0.625, window=100).
+    /// Hand derivation: ("s", "X") was registered before compaction despite missing input_tokens;
+    /// Y is the newest post-boundary main-loop message (7+11+55 = 73, 73*100/100 = 73%);
+    /// X' carries already-seen ("s", "X") and must not overwrite Y.
+    /// Expected at SQL, HTTP, first PTY attach, and reconnect: 73% (73/100).
+    /// RED on 375f329a7 until Part A (producer E1 fix) lands: current producer outputs 41% (41/100).
+    #[test]
+    fn ctxuse_e1_incomplete_x_compaction_y_then_x_replay_sql_http_pty_and_reconnect() -> R {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let dir = tmp_dir("e1-incomp")?;
+        let home = tmp_dir("e1-incomp-home")?;
+        let host = runtime.block_on(start_host(dir.path()))?;
+        let outcome = (|| -> R {
+            let run = runtime.block_on(start_run(&host, "ctxuse-e1-incomp"))?;
+            let db = dir.path().join(".hoh/state.db");
+            let sha = "d".repeat(64);
+            seed_sql(
+                &db,
+                &format!(
+                    "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-e1-inc','{}','{sha}',1);\
+                     UPDATE runs SET spec_id='spec-e1-inc' WHERE run_id='{run}';",
+                    host.project_id
+                ),
+            )?;
+            runtime.block_on(prepare_role(
+                &host,
+                &run,
+                "task-e1-inc",
+                "att-e1-inc",
+                "developer",
+                "claude",
+                1,
+            ))?;
+            seed_sql(
+                &db,
+                "UPDATE attempts SET state='RUNNING', pid=4904, started_at='2026-12-15T00:00:00Z' \
+                 WHERE attempt_id='att-e1-inc';",
+            )?;
+            let mut norm = admitted_normalizer(Mode::Claude, "claude-stream-json-v1", "2.1.346")?;
+            let frames = [
+                json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "uuid": "start",
+                    "session_id": "s",
+                    "model": "init-model"
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "parent_tool_use_id": null,
+                    "session_id": "s",
+                    "message": {
+                        "id": "X",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "old"}],
+                        "usage": {
+                            "cache_creation_input_tokens": 11,
+                            "cache_read_input_tokens": 23,
+                            "output_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "uuid": "boundary",
+                    "session_id": "s"
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "b1",
+                    "parent_tool_use_id": null,
+                    "session_id": "s",
+                    "message": {
+                        "id": "Y",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "new"}],
+                        "usage": {
+                            "input_tokens": 7,
+                            "cache_creation_input_tokens": 11,
+                            "cache_read_input_tokens": 55,
+                            "output_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "a2",
+                    "parent_tool_use_id": null,
+                    "session_id": "s",
+                    "message": {
+                        "id": "X",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "old again"}],
+                        "usage": {
+                            "input_tokens": 7,
+                            "cache_creation_input_tokens": 11,
+                            "cache_read_input_tokens": 23,
+                            "output_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "uuid": "end",
+                    "session_id": "s",
+                    "usage": {"input_tokens": 241, "output_tokens": 17},
+                    "total_cost_usd": 0.625,
+                    "modelUsage": {
+                        "claude-opus-5-5": {
+                            "canonicalModel": "claude-opus-5-5",
+                            "contextWindow": 100
+                        }
+                    }
+                }),
+            ];
+            let seqs =
+                runtime.block_on(record_frames(&host, &mut norm, "att-e1-inc", 1, 1, &frames))?;
+            assert!(
+                !seqs.is_empty(),
+                "E1 incomplete-X chain frames must persist"
+            );
+
+            let mut mismatches = Vec::new();
+            let sql_u = latest_usage_payload_sql(&db, "att-e1-inc")?;
+            if sql_u["usage"].get("context_used") != Some(&json!(73)) {
+                mismatches.push(format!(
+                    "E1 incomplete-X SQL context_used: got {:?}, want 73 (payload={})",
+                    sql_u["usage"].get("context_used"),
+                    sql_u["usage"]
+                ));
+            }
+            if sql_u["usage"]["input_tokens"] != json!(241)
+                || sql_u["usage"]["output_tokens"] != json!(17)
+            {
+                mismatches.push(format!(
+                    "E1 incomplete-X SQL accounting: got input {} output {}, want 241 and 17",
+                    sql_u["usage"]["input_tokens"], sql_u["usage"]["output_tokens"]
+                ));
+            }
+            let (st, http) =
+                runtime.block_on(http_req(&host, "GET", &format!("/v1/runs/{run}"), None))?;
+            assert_eq!(st, 200);
+            let dev = binding(&http, "developer")?;
+            let want_ctx = json!({"used": 73, "limit": 100, "percent": 73});
+            if dev["context"] != want_ctx {
+                mismatches.push(format!(
+                    "E1 incomplete-X HTTP developer.context: got {}, want {want_ctx}",
+                    dev["context"]
+                ));
+            }
+
+            let mut pty1 = Pty::new(ROWS, COLS)?;
+            let child1 = spawn_in(&pty1, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty1, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty1, ROWS, COLS, "developer")?;
+            let screen1 = wait_focus_context(&pty1, |s| {
+                s.contains("聚焦 developer") && s.contains("费用 $")
+            })?;
+            if let Err(why) = role_context_field(&screen1, "developer", "73% (73/100)") {
+                mismatches.push(format!("E1 incomplete-X first attach PTY: {why}"));
+            }
+            close_pty(child1);
+
+            let mut pty2 = Pty::new(ROWS, COLS)?;
+            let child2 = spawn_in(&pty2, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty2, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty2, ROWS, COLS, "developer")?;
+            let reconn = wait_focus_context(&pty2, |s| {
+                s.contains("聚焦 developer") && s.contains("费用 $")
+            })?;
+            if let Err(why) = role_context_field(&reconn, "developer", "73% (73/100)") {
+                mismatches.push(format!("E1 incomplete-X reconnect PTY: {why}"));
+            }
+            close_pty(child2);
+
+            assert!(
+                mismatches.is_empty(),
+                "E1 incomplete-X compaction chain mismatches:\n{}",
+                mismatches.join("\n---\n")
+            );
+            Ok(())
+        })();
+        assert!(runtime.block_on(host.shutdown()));
+        outcome
+    }
+
+    /// Amendment 5 E1 / CTXUSE-R-203 end-to-end chain (foreign-session X -> own X):
+    /// init("s") -> X("t", 7+11+55=73) -> X("s", 7+11+23=41) -> result("s", input=241, output=17,
+    /// cost=0.625, window=100).
+    /// Hand derivation: foreign X registers under ("t", "X"), never under ("s", "X"). Own X is the
+    /// first appearance of ("s", "X") in established session "s" (7+11+23 = 41, 41*100/100 = 41%).
+    /// Expected at SQL, HTTP, first PTY attach, and reconnect: 41% (41/100).
+    /// RED on 375f329a7 until Part A (producer E1 fix) lands: current producer keys seen ids without
+    /// session, so foreign X shadows own X and outputs context_used=null (missing_used).
+    #[test]
+    fn ctxuse_e1_foreign_session_x_then_own_x_sql_http_pty_and_reconnect() -> R {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let dir = tmp_dir("e1-foreign")?;
+        let home = tmp_dir("e1-foreign-home")?;
+        let host = runtime.block_on(start_host(dir.path()))?;
+        let outcome = (|| -> R {
+            let run = runtime.block_on(start_run(&host, "ctxuse-e1-foreign"))?;
+            let db = dir.path().join(".hoh/state.db");
+            let sha = "e".repeat(64);
+            seed_sql(
+                &db,
+                &format!(
+                    "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-e1-for','{}','{sha}',1);\
+                     UPDATE runs SET spec_id='spec-e1-for' WHERE run_id='{run}';",
+                    host.project_id
+                ),
+            )?;
+            runtime.block_on(prepare_role(
+                &host,
+                &run,
+                "task-e1-for",
+                "att-e1-for",
+                "developer",
+                "claude",
+                1,
+            ))?;
+            seed_sql(
+                &db,
+                "UPDATE attempts SET state='RUNNING', pid=4905, started_at='2026-12-15T00:00:00Z' \
+                 WHERE attempt_id='att-e1-for';",
+            )?;
+            let mut norm = admitted_normalizer(Mode::Claude, "claude-stream-json-v1", "2.1.346")?;
+            let frames = [
+                json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "uuid": "u-fs-init",
+                    "session_id": "s",
+                    "model": "init-model"
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "u-fs-foreign",
+                    "parent_tool_use_id": null,
+                    "session_id": "t",
+                    "message": {
+                        "id": "X",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "foreign"}],
+                        "usage": {
+                            "input_tokens": 7,
+                            "cache_creation_input_tokens": 11,
+                            "cache_read_input_tokens": 55,
+                            "output_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "u-fs-own",
+                    "parent_tool_use_id": null,
+                    "session_id": "s",
+                    "message": {
+                        "id": "X",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "own"}],
+                        "usage": {
+                            "input_tokens": 7,
+                            "cache_creation_input_tokens": 11,
+                            "cache_read_input_tokens": 23,
+                            "output_tokens": 2
+                        }
+                    }
+                }),
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "uuid": "u-fs-end",
+                    "session_id": "s",
+                    "usage": {"input_tokens": 241, "output_tokens": 17},
+                    "total_cost_usd": 0.625,
+                    "modelUsage": {
+                        "claude-opus-5-5": {
+                            "canonicalModel": "claude-opus-5-5",
+                            "contextWindow": 100
+                        }
+                    }
+                }),
+            ];
+            let seqs =
+                runtime.block_on(record_frames(&host, &mut norm, "att-e1-for", 1, 1, &frames))?;
+            assert!(!seqs.is_empty(), "E1 foreign-X chain frames must persist");
+
+            let mut mismatches = Vec::new();
+            let sql_u = latest_usage_payload_sql(&db, "att-e1-for")?;
+            if sql_u["usage"].get("context_used") != Some(&json!(41)) {
+                mismatches.push(format!(
+                    "E1 foreign-X SQL context_used: got {:?}, want 41 (payload={})",
+                    sql_u["usage"].get("context_used"),
+                    sql_u["usage"]
+                ));
+            }
+            if sql_u["usage"]["input_tokens"] != json!(241)
+                || sql_u["usage"]["output_tokens"] != json!(17)
+            {
+                mismatches.push(format!(
+                    "E1 foreign-X SQL accounting: got input {} output {}, want 241 and 17",
+                    sql_u["usage"]["input_tokens"], sql_u["usage"]["output_tokens"]
+                ));
+            }
+            let (st, http) =
+                runtime.block_on(http_req(&host, "GET", &format!("/v1/runs/{run}"), None))?;
+            assert_eq!(st, 200);
+            let dev = binding(&http, "developer")?;
+            let want_ctx = json!({"used": 41, "limit": 100, "percent": 41});
+            if dev["context"] != want_ctx {
+                mismatches.push(format!(
+                    "E1 foreign-X HTTP developer.context: got {}, want {want_ctx}",
+                    dev["context"]
+                ));
+            }
+
+            let mut pty1 = Pty::new(ROWS, COLS)?;
+            let child1 = spawn_in(&pty1, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty1, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty1, ROWS, COLS, "developer")?;
+            let screen1 = wait_focus_context(&pty1, |s| {
+                s.contains("聚焦 developer") && s.contains("费用 $")
+            })?;
+            if let Err(why) = role_context_field(&screen1, "developer", "41% (41/100)") {
+                mismatches.push(format!("E1 foreign-X first attach PTY: {why}"));
+            }
+            close_pty(child1);
+
+            let mut pty2 = Pty::new(ROWS, COLS)?;
+            let child2 = spawn_in(&pty2, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty2, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty2, ROWS, COLS, "developer")?;
+            let reconn = wait_focus_context(&pty2, |s| {
+                s.contains("聚焦 developer") && s.contains("费用 $")
+            })?;
+            if let Err(why) = role_context_field(&reconn, "developer", "41% (41/100)") {
+                mismatches.push(format!("E1 foreign-X reconnect PTY: {why}"));
+            }
+            close_pty(child2);
+
+            assert!(
+                mismatches.is_empty(),
+                "E1 foreign-session X chain mismatches:\n{}",
+                mismatches.join("\n---\n")
+            );
+            Ok(())
+        })();
+        assert!(runtime.block_on(host.shutdown()));
+        outcome
+    }
 }
