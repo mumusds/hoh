@@ -249,7 +249,8 @@ mod history {
 
     // Seed the writer's order, including the attempt id in the serving index.
     // Read through getRun's transaction so the identity lookup is exercised too.
-    fn projection(session: Option<&str>, facts: &[(&str, Value)]) -> R<ActivityView> {
+    fn projection(prepared_epoch: Option<i64>, facts: &[(&str, Value)]) -> R<ActivityView> {
+        let session = prepared_epoch.map(|_| "sd");
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(".hoh/state.db");
         let store = Store::open(
@@ -299,6 +300,20 @@ mod history {
              target_watermark=(SELECT max(seq) FROM events) WHERE active=1",
             [],
         )?;
+        if let Some(epoch) = prepared_epoch {
+            // This committed row is ahead of the indexed facts. No in-flight
+            // model can mask a missing lookup: the task is still READY.
+            db.execute(
+                "INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+                   VALUES ('next','r','s','READY','developer',2)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision)
+                   VALUES ('b','next','sd','PREPARED',?1,1,1)",
+                [epoch],
+            )?;
+        }
         Ok(store.reader()?.run_projection("r")?.ok_or("run")?.15)
     }
 
@@ -358,6 +373,37 @@ mod history {
         facts.push(late);
         let view = projection(None, &facts)?;
         assert_eq!(measurement(&view)?, (30, 100, 30, 2.0));
+        Ok(())
+    }
+
+    // AC-014-04, ST5. A shared session id cannot make epoch 2 the owner
+    // of the epoch-1 binding. The epoch-1 measurement must remain visible.
+    #[test]
+    fn newest_session_row_of_another_epoch_is_excluded() -> R {
+        let view = projection(Some(2), &[usage(true, 25, 1.25)])?;
+        let row = developer(&view)?;
+        assert_eq!(row.resolved_model.as_deref(), Some("model-a"));
+        assert_eq!(measurement(&view)?, (25, 100, 25, 1.25));
+        Ok(())
+    }
+
+    // AC-014-01/03. Same epoch, same session, no facts from B yet. B's
+    // PREPARED row must supersede the visible sample even with a null model.
+    #[test]
+    fn prepared_attempt_owns_the_binding_before_its_first_event() -> R {
+        let view = projection(Some(1), &[usage(true, 25, 1.25)])?;
+        let row = developer(&view)?;
+        assert_eq!(row.resolved_model, None);
+        assert!(row.context.is_none());
+        assert_eq!(row.context_unknown_reason.as_deref(), Some("no_usage"));
+        assert_eq!(row.last_activity_at, "unknown");
+        assert!(view.cost.known.is_empty());
+        assert!(
+            view.cost
+                .missing
+                .iter()
+                .any(|c| { c.role == "developer" && c.role_epoch == 1 && c.reason == "no_usage" })
+        );
         Ok(())
     }
 }
