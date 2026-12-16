@@ -4,10 +4,14 @@ R2 writes m4/sse/<path>.json as {rows: [{subscenario, path, samples: {path, sha2
 `facts` contains observations (seq sets, input event seqs, clocks, auth, stream limits), never an accepted verdict.
 The collector verifies the files before calling evaluate(); derive() accepts only its evaluated rows. Future task
 owners extend REQUIRED in code; neither a driver's claim nor the frozen environment can reduce these obligations.
+
+`bound_replay` is the one reader of a TUI run's replay.json (DC-T10S2B-OBS r6 A1.7): the report tui_bind.bind_run bound
+in the measure phase, from the evidence directory alone.
 """
 from __future__ import annotations
-import json, math
-import admission
+import hashlib, json, math
+from pathlib import Path
+import admission, collect
 
 PATHS = ('service', 'scope')
 SSE = ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
@@ -27,21 +31,60 @@ def result(status, reason=None, **detail):
     return {'status': status, **({'reason': reason} if reason else {}), **detail}
 
 
-# Phase C's names on the old behaviour (the red commit's stub): nothing is bound, nothing checked.
+# The subrecord of a TUI run's replay (A1.7): m4/<name>/record.json names m4/<name>/replay.json and the sealed files beside
+# it. A valid one is exactly `replay_record` of them: no field of it is taken on its word.
 REPLAY, REPLAY_RECORD = 'replay.json', 'm4measure.tui_replay/1'
 
 
 class Unbound(Exception):
-    pass
+    """A TUI run's report that is not bound to this execution, its measured build and its sealed files."""
 
 
-def replay_record(replay_sha256, executable_sha256, captures):
-    return {'gate': False, 'mode': 'component', 'schema': REPLAY_RECORD, 'valid': True, 'reasons': [], 'replay_exit': 0}
+def canonical(value) -> str:
+    return json.dumps(value, sort_keys=True)
 
 
-def bound_replay(evidence, name):
-    at = evidence / 'm4' / name
-    return json.loads((at / REPLAY).read_text()), json.loads((at / 'record.json').read_text())['record']
+def replay_record(replay_sha256: str, executable_sha256: str, captures: list) -> dict:
+    """The record of a valid run: every field's only source is the argument or the constant here."""
+    return {'gate': False, 'mode': 'component', 'schema': REPLAY_RECORD, 'valid': True, 'reasons': [], 'replay_exit': 0,
+            'replay_sha256': replay_sha256, 'executable_sha256': executable_sha256, 'captures': captures}
+
+
+def bound_replay(evidence: Path, name: str) -> tuple[dict, dict]:
+    """(the report, its record) of the TUI run bound as `name`, or Unbound: the record is this execution's
+    (collect.read_bound); the file it names has the digest it names, taken over the very bytes parsed here; the
+    executable is the measured m4_measure of m4/builds.json; the captures are the report's own `sources`, each beside it
+    with that digest (hashed, never read for a fact)."""
+    evidence = Path(evidence)
+    try:
+        bound = collect.read_bound(evidence, evidence / 'm4' / name / 'record.json')
+        record = bound['record']
+        if record.get('valid') is not True:
+            raise Unbound(f'the run is not valid: {", ".join(map(str, record["reasons"]))[:200]}')
+        data = (evidence / 'm4' / name / REPLAY).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != record['replay_sha256']:
+            raise Unbound('not the file the record names')
+        builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
+        measured = builds['candidate']['binaries']['m4_measure']['sha256']
+        if record['executable_sha256'] != measured:
+            raise Unbound('written by another m4_measure than the measured one')
+        report = json.loads(data)
+        captures = report['sources']
+        if canonical(record) != canonical(replay_record(digest, measured, captures)):
+            raise Unbound('the record is not the report\'s')
+        files = [{'path': f'm4/{name}/{f["name"]}', 'sha256': f['sha256']}
+                 for f in [{'name': REPLAY, 'sha256': digest}, *captures]]
+        if set(bound) != {'subcase', 'at', 'run', 'record', 'files'} or bound['subcase'] != name \
+                or canonical(bound['files']) != canonical(files):
+            raise Unbound('the record names other files than the report')
+        for ref in files:
+            collect.checked_file(evidence, ref)
+    except Unbound:
+        raise
+    except (collect.CollectError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise Unbound(f'not bound: {type(exc).__name__}') from None
+    return report, record
 
 
 LOAD_COUNT = 10000   # the load's markers (decision 2): the reconnect window is LOAD_COUNT/2 +- LOAD_COUNT/10
