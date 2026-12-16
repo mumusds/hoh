@@ -1374,6 +1374,11 @@ fn unavailable(got: &[Got]) -> String {
 /// host takes its socket path with a token of its own. The stream opens again against the host found again, never
 /// against the one that did not answer: asked with the first host's token, the next host answers 403, which marked
 /// the connection stale and ended the reader. The run's next event arrives from the new host.
+///
+/// DC-FLAKE69-HOST H2 (R-101): the reopen after a closed stream looks for the host first. The stopping host's 503
+/// answers the look's own health check, never a request of the reader's (before, the reopen was asked of it and its
+/// 503 was said as `暂不可用：SSE 503 GONE …`); the look finds the host that took the socket path, and the stream
+/// opens against it. An outage shorter than one look is not said (R-107: the lead's decision on this text is pending).
 #[test]
 fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
     let (dir, project) = project()?;
@@ -1391,15 +1396,18 @@ fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
     // The host stops: its streams end, it answers 503 GONE, and the next host takes its socket path at once.
     again.set_life(Life::Stopping);
     again.end_streams();
-    let got = expect(&link, Duration::from_secs(5), &["down", "unavailable"])?;
-    assert_eq!(
-        unavailable(&got),
-        "SSE 503 GONE the host is stopping; retry with the next host"
-    );
-    // The stream opens again against the host found again: the run's next event comes from it.
-    let got = expect(&link, Duration::from_secs(5), &["up", "caught", "event"])
-        .map_err(|why| format!("{why}: the 503 was followed by the first host's token on the next host's socket (403, stale)"))?;
-    let Got::Event(event) = &got[2] else {
+    // The stream is down; the reader looks for the host again first (its health check is the stopping host's 503,
+    // which hands the socket path over), and the stream opens against the host found again: the run's next event
+    // comes from it.
+    let got = expect(
+        &link,
+        Duration::from_secs(5),
+        &["down", "up", "caught", "event"],
+    )
+    .map_err(|why| {
+        format!("{why}: the reopen was asked before the host was found again (403, stale)")
+    })?;
+    let Got::Event(event) = &got[3] else {
         return Err("not an event".into());
     };
     assert_eq!(
@@ -1407,14 +1415,15 @@ fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
         (Some(6), Some("run.resumed"))
     );
     let seen = again.seen();
-    // The last request that carried the first host's token is the reopen the stopping host answered 503.
+    // The last request that carried the first host's token is the look's health check, the one the stopping host
+    // answered 503: no reopen of the reader's was asked of it.
     let stopped = seen
         .iter()
         .rposition(|line| line.ends_with(" first"))
-        .ok_or_else(|| format!("the reopen was not asked of the stopping host: {seen:?}"))?;
-    assert!(
-        seen[stopped].starts_with("GET /v1/events?run_id=R&after=5"),
-        "the first host's last request was its 503: {seen:?}"
+        .ok_or_else(|| format!("the stopping host was not looked for: {seen:?}"))?;
+    assert_eq!(
+        seen[stopped], "GET /healthz first",
+        "the first host's last request was the look's health check: {seen:?}"
     );
     assert_eq!(
         seen[stopped + 1..],

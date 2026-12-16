@@ -174,11 +174,16 @@ impl Conn {
                 let mut booting = seed.is_some() || h0 <= 0;
                 let generation = connection.generation();
                 let mut up = false;
-                // Whether the connection's host was found again since a read failed. After a failure (a 503 on the
-                // stream, a page without an answer) the host is looked for again first, never asked against the one
-                // that did not answer: its socket path may be the next host's, which answers this token 403 and
-                // would end the reader while the run goes on (REQ-005 behaviour 3, ADR-021 decision 10).
+                // Whether the connection's host was found again since a read failed ([`Read::Gone`] or
+                // [`Read::Lost`]). After a failure the host is looked for again first ([`look_again`]), never asked
+                // against the one that did not answer: its socket path may be the next host's, which answers this
+                // token 403 and would end the reader while the run goes on (DC-FLAKE69-HOST H2; REQ-005 behaviour 3,
+                // ADR-021 decision 10). Every request of the reader is classified by [`Read::of`], the stream's
+                // frames included: a closed stream is a lost answer and looks first too (R-101).
                 let mut found = true;
+                // Whether the outage in course was said (H4): one `暂不可用` per outage, again only after the host
+                // answered.
+                let outage = std::cell::Cell::new(false);
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
                 // Debug builds: the seq dropped once, held again when it is redelivered.
@@ -190,12 +195,11 @@ impl Conn {
                         return;
                     }
                     if !found {
-                        std::thread::sleep(Duration::from_millis(500));
-                        if stop.load(Ordering::Acquire) {
-                            return;
+                        if let Look::Found = look_again(&connection, &stop, generation) {
+                            found = true;
                         }
-                        found = connection.find_again().is_ok();
-                        // Another request was answered 403 meanwhile: this reader ends as one whose own read did.
+                        // The stream's outage is not said again: stale is on screen (as before). A refusal ends the
+                        // reader here; a stop or a change at the loop's top.
                         if connection.refused().is_some() {
                             return;
                         }
@@ -203,25 +207,26 @@ impl Conn {
                     }
                     if booting {
                         if run_id.is_empty() {
-                            let page = match get_from_while(
+                            // (DC-FLAKE69-HOST H1-H4) The project's page is read by the one page request of the
+                            // reader: a 503 or no answer is said once and the host is looked for again before the same
+                            // page is read of the host found again (R-102); any other answer is the route's, said
+                            // once while it lasts (H4) and polled as before.
+                            let page = match feed::page(
                                 &connection,
                                 "/v1/project/events?order=desc&limit=1",
-                                || {
-                                    !stop.load(Ordering::Acquire)
-                                        && connection.generation() == generation
-                                },
+                                &send,
+                                &stop,
+                                generation,
+                                &outage,
+                                None,
                             ) {
                                 Ok(page) => page,
-                                Err(e) => {
-                                    let _ = send.send(Got::Unavailable(e));
-                                    return;
-                                }
+                                Err(_) => return,
                             };
                             h0 = page.json()["watermark"].as_i64().unwrap_or_default();
                             if page.status != 200 || h0 <= 0 {
                                 if page.status != 200 {
-                                    let _ = send
-                                        .send(Got::Unavailable(format!("HTTP {}", page.status)));
+                                    let _ = said(&outage, &send, &format!("HTTP {}", page.status));
                                 }
                                 std::thread::sleep(Duration::from_millis(500));
                                 continue;
@@ -236,15 +241,11 @@ impl Conn {
                                 &send,
                                 &stop,
                                 generation,
+                                &outage,
                             ) {
                                 feed::Boot::At(h) => h,
+                                // Stopped, changed, refused, closed, or any other answer of the route (said once).
                                 feed::Boot::Ended => return,
-                                // The window is read once more once the host is found again (the stream is not
-                                // opened before it): `booting` stays, `found` is looked at first.
-                                feed::Boot::Unanswered => {
-                                    found = false;
-                                    continue;
-                                }
                             };
                             crate::debug_hold::at("tx-tail");
                         }
@@ -261,53 +262,59 @@ impl Conn {
                         after,
                     ) {
                         Ok(stream) => stream,
-                        Err(error) if error.status == 410 && !run_id.is_empty() => {
-                            if send.send(Got::Expired(None)).is_err() {
-                                return;
-                            }
-                            booting = true;
-                            continue;
-                        }
-                        Err(error)
-                            if error.status == 409
-                                || error.status == 410
-                                || error.code == "CONFLICT"
-                                || error.code == "CURSOR_EXPIRED" =>
-                        {
-                            let _ = send.send(Got::Conflict(format_stream_open(&error)));
-                            return;
-                        }
-                        // Answered 403, or stopped because the connection is stale: this reader ends; the stream
-                        // opens again only after `connection.reconnect` took its snapshot (lead ruling Q2).
-                        Err(error) if error.status == 403 || connection.refused().is_some() => {
-                            if up {
-                                let _ = send.send(Got::Down);
-                            }
-                            return;
-                        }
-                        // Said, then the host is looked for again before the stream opens (never against the one
-                        // that answered: it is stopping, and the next host may hold its socket path).
-                        Err(error) if error.status == 503 => {
-                            if send
-                                .send(Got::Unavailable(format_stream_open(&error)))
-                                .is_err()
+                        // (DC-FLAKE69-HOST H1) The one classification of the answer: 403 or refused meanwhile, 503,
+                        // any other answer, or no answer.
+                        Err(error) => {
+                            match Read::of((error.status != 0).then_some(error.status), &connection)
                             {
-                                return;
+                                // Answered 403, or stopped because the connection is stale: this reader ends; the stream
+                                // opens again only after `connection.reconnect` took its snapshot (lead ruling Q2).
+                                Read::Refused => {
+                                    if up {
+                                        let _ = send.send(Got::Down);
+                                    }
+                                    return;
+                                }
+                                // Said once, then the host is looked for again before the stream opens (never against
+                                // the one that answered: it is stopping, and the next host holds its socket path).
+                                Read::Gone => {
+                                    if said(&outage, &send, &format_stream_open(&error)).is_err() {
+                                        return;
+                                    }
+                                    found = false;
+                                    continue;
+                                }
+                                Read::Answered if error.status == 410 && !run_id.is_empty() => {
+                                    if send.send(Got::Expired(None)).is_err() {
+                                        return;
+                                    }
+                                    booting = true;
+                                    continue;
+                                }
+                                Read::Answered
+                                    if error.status == 409
+                                        || error.status == 410
+                                        || error.code == "CONFLICT"
+                                        || error.code == "CURSOR_EXPIRED" =>
+                                {
+                                    let _ = send.send(Got::Conflict(format_stream_open(&error)));
+                                    return;
+                                }
+                                // Any other answer (the existing retry, not stale), or no answer: the host is looked
+                                // for again before the stream opens (R-101: a stream that closed too).
+                                Read::Answered | Read::Lost => {
+                                    if up {
+                                        up = false;
+                                        let _ = send.send(Got::Down);
+                                    }
+                                    found = false;
+                                    continue;
+                                }
                             }
-                            found = false;
-                            continue;
-                        }
-                        // A failure before the stream has been up is the existing retry, not stale: the host is
-                        // looked for again before the stream opens.
-                        Err(_) => {
-                            if up {
-                                up = false;
-                                let _ = send.send(Got::Down);
-                            }
-                            found = false;
-                            continue;
                         }
                     };
+                    // The stream opens: the outage is over.
+                    outage.set(false);
                     up = true;
                     if send.send(Got::Up).is_err() {
                         return;
@@ -379,6 +386,15 @@ impl Conn {
                                 let _ = send.send(Got::Unreadable(e.to_string()));
                                 return;
                             }
+                            // An open stream that closed or failed is no answer ([`Read::Lost`], R-101): the host
+                            // is looked for again before the stream opens, never against the one it came from.
+                            Err(_) if Read::of(None, &connection) == Read::Lost => {
+                                up = false;
+                                let _ = send.send(Got::Down);
+                                found = false;
+                                break;
+                            }
+                            // Refused meanwhile: the stream is down, and the loop's top ends the reader (as before).
                             Err(_) => {
                                 up = false;
                                 let _ = send.send(Got::Down);
@@ -415,6 +431,72 @@ fn format_stream_open(error: &crate::client::StreamOpenError) -> String {
         line.push_str(&format!(" snapshot_watermark={watermark}"));
     }
     line
+}
+
+/// (DC-FLAKE69-HOST H1) How a request of the reader to its connection's host ended: the one classification of every
+/// outcome, whatever the site (a stream open, a frame read on an open stream, getRun, a page of the window, the
+/// project page). The site decides what it does with it; nothing else tells a 503 from a lost request.
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    /// An answer the site goes on with: it reads the body (a body it cannot use is the site's own failure, never a
+    /// lost request).
+    Answered,
+    /// 403, or the connection was refused meanwhile: the reader ends (ADR-021 decision 10).
+    Refused,
+    /// 503 on any route: the host is stopping (ADR-016 decision 12).
+    Gone,
+    /// No answer: the connection failed or timed out, or an open stream closed or failed.
+    Lost,
+}
+
+impl Read {
+    /// `answer`: the status the host answered with, or `None` when it did not answer.
+    fn of(answer: Option<u16>, connection: &Connection) -> Read {
+        match answer {
+            _ if answer == Some(403) || connection.refused().is_some() => Read::Refused,
+            Some(503) => Read::Gone,
+            Some(_) => Read::Answered,
+            None => Read::Lost,
+        }
+    }
+}
+
+/// (H4) Says `why` once per outage: [`Got::Unavailable`] when no outage is in course, nothing while it lasts (a host's
+/// answer ends it, [`feed::page`]). `Err` once the link closed under it.
+fn said(outage: &std::cell::Cell<bool>, send: &feed::Sender, why: &str) -> Result<(), ()> {
+    if outage.get() {
+        return Ok(());
+    }
+    outage.set(true);
+    send.send(Got::Unavailable(why.to_owned()))
+}
+
+/// (H3) What the reader's look for the host again ended in ([`look_again`]).
+enum Look {
+    Found,
+    NotFound(Failure),
+    /// Stopped, the connection changed or was refused: the reader ends.
+    Ended,
+}
+
+/// (H3) The reader's one look for the host again after [`Read::Gone`] or [`Read::Lost`]: a pause of 500 ms first,
+/// then stop and the generation looked at (nothing is asked of any host after a stop), then the look. The reader's
+/// next request is made only once the host was found, and to that host: never to the one that did not answer with
+/// its token (its socket path may be the next host's, which answers that token 403).
+fn look_again(connection: &Connection, stop: &AtomicBool, generation: u64) -> Look {
+    std::thread::sleep(Duration::from_millis(500));
+    if stop.load(Ordering::Acquire) || connection.generation() != generation {
+        return Look::Ended;
+    }
+    let found = connection.find_again();
+    // Another request was answered 403 meanwhile, or the look's own: this reader ends as one whose own read did.
+    if connection.refused().is_some() {
+        return Look::Ended;
+    }
+    match found {
+        Ok(_) => Look::Found,
+        Err(why) => Look::NotFound(why),
+    }
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_DROP_AFTER_SEQ` names the seq after which the reader closes once.
@@ -1943,6 +2025,8 @@ fn event_loop(
     let mut decoder = input::Decoder::default();
     let mut buf = [0u8; 4096];
     let mut dirty = true;
+    // The connection's state as the event loop last showed it (DC-FLAKE69-HOST H5).
+    let mut connection_shown: Option<String> = None;
     // `spawn` drops the `JoinHandle`. Returning from this loop drops both channels and does not
     // join, so detach is not ordered behind an in-flight POST or `busy_timeout` (ADR-041 S4).
     let (jobs, effects) = worker::spawn();
@@ -2051,8 +2135,14 @@ fn event_loop(
         {
             dirty = true;
         }
-        // The connection's state as its requests found it (M4-T05 S5a-2).
-        app.set_connection(conn.refused().as_deref());
+        // The connection's state as its requests found it (M4-T05 S5a-2); a change is drawn at once, though no
+        // event came (DC-FLAKE69-HOST H5, R-103: a 403 on an already stale screen kept `host 已连接`).
+        let refused = conn.refused();
+        if refused != connection_shown {
+            app.set_connection(refused.as_deref());
+            connection_shown = refused;
+            dirty = true;
+        }
         if resized.swap(false, Ordering::SeqCst) {
             dirty = true;
         }
