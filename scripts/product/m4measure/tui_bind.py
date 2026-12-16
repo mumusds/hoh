@@ -3,7 +3,9 @@
 The chain, each link checked where it is used, each file of it a regular file with one name (tui_chain, Amendment 8 C16):
 1. `m4/builds.json` (bound to this execution) names the measured `m4_measure` and its sha256. Its bytes are copied into a
    sealed memory file and hashed there: they are the ones named, or nothing runs.
-2. That memory file, and no path, is executed (C17, R-1903): `replay --dir D` over the run's sealed files: D/replay.json.
+2. That memory file, and no path, is executed (C17, R-1903): `replay --dir D` over the run's sealed files: D/replay.json. A
+   report that stood there before is another replay's: it is removed first, as the replay itself would (C12.1), so what is
+   there afterwards is this one's; a replay that never started has none (Amendment 9 C24, R-2055).
 3. The report and the sealed files it was made from are copied to `m4/<name>/`, each copy with the digest the report names.
 4. The copies are judged: the replay's verdict, its `sources` against the files (C12.2), its journal and `capture` against
    the sealed ones (R-1851), the primitive invariants (A1.2), the caps; and no refusal artifact stands in D (C12.3). Then
@@ -13,7 +15,7 @@ The chain, each link checked where it is used, each file of it a regular file wi
    the one sealed model from it alone (C15).
 
 A run that fails any of it is bound as INVALID: a record made of `REASONS` and counts (C11), no copy of a sealed file, the
-report beside it only when it is itself an INVALID one (diagnostics alone).
+report beside it only when this replay ran and left an INVALID one (diagnostics alone).
 
 S2-C's call, in measure.py after the driver has ended and before the path's teardown (phase C adds none there, Q13):
 
@@ -79,7 +81,7 @@ def bind_run(evidence: Path, d: Path, name: str, deadline: Deadline, say=lambda 
                 return record
     for path in [to / n for n in (REPLAY, *SEALED)]:
         path.unlink(missing_ok=True)
-    report = [to / REPLAY] if reasons == ['replay_exit'] and _diagnostics(d / REPLAY, to / REPLAY) else []
+    report = [to / REPLAY] if reasons == ['replay_exit'] and code and _diagnostics(d / REPLAY, to / REPLAY) else []
     record = {'gate': False, 'mode': 'component', 'schema': REPLAY_RECORD, 'valid': False, 'reasons': reasons,
               'replay_exit': code, 'problems': problems}
     collect.subrecord(evidence, name, record, report)
@@ -99,6 +101,7 @@ def _replayed(evidence: Path, d: Path, deadline: Deadline) -> tuple:
             linked = tui_chain.linked(d / name for name in (REPLAY, *SEALED))
             if linked:
                 return 'copy', None, None, linked
+            (d / REPLAY).unlink(missing_ok=True)
             code = owned.run([program, 'replay', '--dir', str(d)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, pass_fds=(int(Path(program).name),),
                              timeout=deadline.remaining()).returncode

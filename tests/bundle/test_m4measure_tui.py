@@ -1766,8 +1766,10 @@ class DriverLog(Log):
         self.exit_at = enter + took
 
     def finish(self, proxy_end):
-        at = getattr(self, 'exit_at', None) or self.t + 2 * MS
-        self.add('hangup', at - MS, of=0, master_closed=True)
+        """The teardown in B8's order (R4 `run.stop_order`): a proxy log that ends where this one stands stops no earlier than
+        the TUI ended."""
+        at = getattr(self, 'exit_at', None) or self.t
+        self.add('hangup', max(at - MS, self.t), of=0, master_closed=True)
         self.add('tui_exit', at, of=self.child, exit=0, signal=None, killed=False)
         if any(line['kind'] == 'lock_held' for line in self.lines):
             self.add('lock_free', at + 50 * MS, of=next(x['seq'] for x in self.lines if x['kind'] == 'lock_held'))

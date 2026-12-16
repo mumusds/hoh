@@ -941,23 +941,26 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
 - 绑定（A1.7，R-1851，修订 8 C15–C17；`tui_bind.py`、`tui_chain.py`、`derive.bound_replay`、`collect.subrecord`）。链条的每一环都在用到它的地方
   核对。链条上的文件是：`m4/builds.json` 与它指的二进制、`record.json`、`replay.json`、每个封存文件及其复制件；每个都必须是只有一个名字的普通文件，
-  符号链接、第二个硬链接或别的种类在读第一个字节之前就被拒绝（C16）。只有二进制可以多出 cargo 自己的那个名字：`release.py:107` 记下的示例路径
-  在同一目录里另有一个硬链接 `<名>-<16 位十六进制>`。
+  符号链接、第二个硬链接或别的种类在读第一个字节之前就被拒绝（C16）。只有二进制可以有两个名字（修订 9 C21，R-2050）：`release.py:107` 记下的示例
+  路径由 cargo 硬链接到同一目录的另一个名字，所以它自己须叫 `m4_measure`，同一目录里恰好另有一个名字是同一个文件，且形如
+  `m4_measure-<16 位小写十六进制>`；第三个名字、另一个基名、别处的或别的形式的伙伴，在绑定时和读取时都拒绝。
   1. `m4/builds.json`（绑定到本次执行）给出被测 `m4_measure` 的路径与 sha256；那个路径上的文件必须是它，否则不运行（`executable`）。
-  2. 只有这个二进制对 `D` 运行 `replay --dir D`，写出 `D/replay.json`；`D` 里先前的报告从不被采用。执行的字节就是散列过的字节（C17，R-1903）：
+  2. 只有这个二进制对 `D` 运行 `replay --dir D`，写出 `D/replay.json`。启动重放之前先删去 `D` 里先前的报告，所以其后在那里的只能是
+     这一次写的；没有启动的重放什么都不采用，绑定只记下这一次的失败（修订 9 C24，R-2055）。执行的字节就是散列过的字节（C17，R-1903）：
      二进制的字节先复制进本进程的一个封存的内存文件（`memfd_create`，`F_SEAL_WRITE` 等四个封印，权限取自原文件），摘要从封存之后的内存文件
      计算，执行的是它的描述符（`/proc/self/fd/<n>`），从不再经过那个路径；原路径上的文件在散列之后被换掉或改写，都不影响这次重放。
   3. 报告与它 `sources` 列出的每个封存文件复制到 `m4/<name>/`，每份复制件的摘要须是报告写的那个；`D` 里有它没列出的封存文件即无效。
-  4. 在复制件上判定：重放的判定、`sources` 与文件、报告自己的日志逐行等于封存的 `proxy.jsonl`、`driver.jsonl`、`capture` 等于 end 记录
-     （R-1851）、原始不变量、上限；`D` 里有拒绝标记即无效。然后 `collect.subrecord` 写 `m4/<name>/record.json`，内容恰是
-     `derive.replay_record`：报告的 sha256、执行的那些字节的 sha256、每个捕获的 sha256。
+  4. 在复制件上判定：重放的判定、`sources` 与文件、报告自己的日志逐行等于封存的 `proxy.jsonl`、`driver.jsonl`（日志则逐字节比较），
+     `capture` 的每个字段都与 end 记录的同名字段相同（R-1851；生产者发布的字段见 `schema.rs` 的 `published_end`，R-2056）、原始不变量、上限；
+     `D` 里有拒绝标记即无效。然后 `collect.subrecord` 写 `m4/<name>/record.json`，内容恰是 `derive.replay_record`：报告的 sha256、执行的那些
+     字节的 sha256、每个捕获的 sha256。
   5. `derive.bound_replay(evidence, name)` 是唯一的读取处，取任何事实之前把绑定重新核对一遍（C16）：`m4/<name>/` 里没有拒绝标记；链条上每个文件
      仍是只有一个名字的普通文件；记录属于本次执行，报告的摘要对解析的那些字节本身计算；`m4/builds.json` 现在写的摘要等于记录里的，也等于此刻
      从那个路径上的二进制重新算出的；捕获恰是两半的全部封存文件、就是报告自己的 `sources`，每个的摘要重新计算；报告发布的每一行与封存的
-     `proxy.jsonl`、`driver.jsonl` 逐字节相同（C5），`capture` 等于 end 记录。`tui_path.read_run(evidence, name)` 只由它建模型。
+     `proxy.jsonl`、`driver.jsonl` 逐字节相同（C5），`capture` 按第 4 步的同一规则核对。`tui_path.read_run(evidence, name)` 只由它建模型。
   没有绑定、属于先前的执行、别的构建写的、或绑定之后改过一个字节的报告都是 OBSERVATION_INVALID（C12）。不成立的运行也绑定，但记录只有
   闭合的原因（`executable`、`replay_time`、`replay_exit`、`refusal`、`copy`、`proxy`、`driver`）与计数，不复制任何封存文件（C11）；报告
-  只在它本身就是只含诊断的 INVALID 报告时留下。`executable` 也包括二进制或 `m4/builds.json` 是链接；`replay_exit` 也包括二进制没有启动（不是
+  只在它是这一次启动了的重放写下的、只含诊断的 INVALID 报告时留下。`executable` 也包括二进制或 `m4/builds.json` 是链接；`replay_exit` 也包括二进制没有启动（不是
   程序、没有执行权限，R-1952），这时记录的 `replay_exit` 为 null；`copy` 也包括 `D` 里的封存文件或先前的报告是链接（此时什么都不运行）。
   边界（C17）：R5 的威胁模型不变。同时改写几个文件使其自洽，或在运行进行中替换文件，是伪造，由来源回答，不由这条链回答：QA 从冻结的提交重建，
   对封存文件再跑 `replay`，逐字节比较 `replay.json`；由新会话的 QA 重跑场景。C15–C17 关上的是其余每一条到达发布值的路：只改一个文件、陈旧的、
@@ -967,9 +970,10 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   事后复核（A1.7）：从冻结的提交重建，对 `m4/<name>/` 的封存文件再跑 `replay`，比较 `replay.json` 的字节；蜕变检查的种子默认取自 calls 的
   摘要，所以结果相同（`t10s2b_r6c_the_measured_builds_replay_is_bound_and_read` 用同一构建核对过）。
 - 封存的模型（r5 M5，R6，C15）：`Model` 只由 `tui_path.read_run` 在 `bound_replay` 成功之后构造（构造函数要私有令牌；绑定不成立时建的模型只有
-  原因），并把每个模型内容的 sha256 记下；`derive` 只返回字段，没有哪个 `Source`、夹具或辅助函数能封存一个模型（R-1900）。转换函数只接受内容在其中的模型，
-  替换、重建或改过的模型是 OBSERVATION_INVALID。无效的模型是新建的、只有原因的对象，从不由有效的模型减去字段得到（C11）。每个字段的
-  来源在 `tui_rules.TRACE` 中按 C9 的类别声明：R，重放的代码重新写出的行；D，生命期行（它的 `line` 记录与实时日志两处相同）或绑定的记录与
+  原因），并把每个模型内容的 sha256 记下；`derive` 只返回字段，没有哪个 `Source`、夹具或辅助函数能封存一个模型（R-1900）。转换函数只接受封存的模型：
+  `type(m) is Model`，且它各字段的值的摘要在记下的之中（修订 9 C20，R-2000）。摘要按值本身的确切类型（`type(v) is …`）与类声明的字段（`dataclasses.fields`）取，
+  不经过 `repr`、`str` 或任何可被子类改写的方法：类型确切时 `getattr` 就是 `object.__getattribute__`，后者的写法被测量源码的守卫拒绝（DC-R23c 第 5 条）；`Model` 拒绝子类。替换、重建、改过或冒充的模型都是 OBSERVATION_INVALID。无效的模型是新建的、
+  只有原因的对象，从不由有效的模型减去字段得到（C11）。每个字段的来源在 `tui_rules.TRACE` 中按 C9 的类别声明：R，重放的代码重新写出的行；D，生命期行（它的 `line` 记录与实时日志两处相同）或绑定的记录与
   它指的文件；没有 V 类字段。两个方向都有测试：改一个字段只能改变声明了它的模型字段，声明了的来源都能改变它。
 
   | 模型字段 | 类别 | 值取自 | 由这些行选出或命名 |
@@ -1051,6 +1055,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `run.boot` | `proxy:begin`、`driver:begin` | 两份日志同一 boot_id 与时间命名空间 |
   | `run.proxy` | `proxy:begin`、`driver:proxy` | 代理日志是驱动启动的那个代理写的（pid、start_time） |
   | `run.window` | `proxy:begin`、`proxy:accept`、`proxy:exit`、`driver:begin`、`driver:proxy`、`driver:proxy_exit` | 代理日志在驱动的 `begin` 与它看到代理退出之间，且代理在驱动写它就绪之前已开始，连接都不早于 `attach`（生成 TUI 的前一行） |
+  | `run.stop_order` | `driver:hangup`、`driver:tui_exit`、`proxy:stop`、`proxy:swap_back`、`proxy:exit`、`driver:proxy_exit` | 两份日志合起来的停止次序（B8，修订 9 C22，R-2051）：挂断 `tui.rs:1325`，TUI 结束 `tui.rs:1658`，代理看到停止 `proxy.rs:328`，换回套接字名 `proxy.rs:343`，代理的退出行 `proxy.rs:362`，驱动收回代理 `tui.rs:1669`；每一步的戳不早于前一步，相等也接受 |
   | `run.identity` | `driver:begin`、`driver:proxy` | 驱动、它的 TUI、它的代理是三个进程 |
 
   时限（C18，C13.3；`tui_rules.BOUNDS`）。生产者对自己生命期每一步的时限各有一行 R4；从该步之前的那一行起算，而生产者的时钟在写完那一行之后才
@@ -1159,7 +1164,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   限度：没有事件负载（它由 S2-C 提供；事件 p95、合并窗口与翻页场景由 S2-C、S3、S4 各按同一规程测）；`off` 一臂仍会构造记录的文字再丢弃，
   所以对照量到的是加锁、保存、证明与写出的代价，不含格式化。
 - 测试：`tests/bundle/test_m4measure_bound.py`（绑定的每一环、INVALID 记录、扫掠）、`test_m4measure_rebound.py`（修订 8：唯一的构造处，读取时与绑定时
-  的链接、标记、摘要与逐字节核对，执行的字节，生产者的时限）、`test_m4measure_captured.py`（一次真实运行的封存文件与
+  的链接、标记、摘要与逐字节核对，执行的字节，生产者的时限；修订 9：冒充的模型、二进制的名字表（绑定时与读取时）、停止次序的每一步、没有启动的重放、
+  被改过的断言自己的守护行）、`test_m4measure_captured.py`（一次真实运行的封存文件与
   重放报告，压缩内嵌、由各文件的 sha256 管住：A1.2、绑定、R4、模型与转换函数，A1.7 的夹具）、`test_m4measure_model.py`（封存、只读固定名字的转换函数、
   `TRACE` 与 `OUTPUTS`、R4 每行的正反例与逐行消融、本节三张表与数据一致）、`test_m4measure_perturb.py`（对照的算术与界）；
   `m4measure_driver.rs` 的 `t10s2b_r6c_*`（真实重放的绑定；`--no-capture` 的三个测试：
