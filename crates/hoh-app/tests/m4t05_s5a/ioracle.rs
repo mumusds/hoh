@@ -353,3 +353,112 @@ fn ioracle_pty_a_public_gap_is_a_timeline_row_with_its_reason() -> R {
     );
     Ok(())
 }
+
+/// CR-065 (IAUD-005): a Timeline row whose summary was cut at 512 bytes ends with `…`; the whole text stays in the
+/// message's own block in the Workspace.
+#[test]
+fn ioracle_pty_a_cut_timeline_summary_ends_with_a_mark() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    // 600 one-byte characters: 512 - 3 (the mark's bytes) = 509 "q" stay, the other 91 are "z".
+    let (ascii, ascii_seq) = fixture.message(
+        "iora-600",
+        &format!("{}{}", "q".repeat(509), "z".repeat(91)),
+    )?;
+    // 300 characters of 3 bytes: 169 (507 bytes) fit in those 509, 170 (510) do not; the other 131 are "尾".
+    let (cjk, cjk_seq) = fixture.message(
+        "iora-cjk",
+        &format!("{}{}", "汉".repeat(169), "尾".repeat(131)),
+    )?;
+    let mut tui = fixture.open("ioracle-summary")?;
+    tui.draft_and_list()?;
+    for (id, tail, count) in [(&ascii, 'z', 91), (&cjk, '尾', 131)] {
+        open_loaded(&mut tui, id)?;
+        let block = tui.screen()?;
+        let body = block
+            .split_once("Space 折叠")
+            .ok_or("the expanded block")?
+            .1;
+        assert_eq!(body.matches(tail).count(), count, "{id}:\n{block}");
+        tui.esc(0)?;
+    }
+    // The Timeline from the palette's last row, then A1's rows (public messages are rows of their Agent).
+    tui.key(b"\x10")?;
+    for _ in 0..30 {
+        tui.key(DOWN)?;
+    }
+    tui.key(b"\r")?;
+    tui.screen_until("the Timeline", |s| s.contains("> #"))?;
+    tui.key(b"a")?;
+    let list = tui.screen_until("the two messages' Timeline rows", |s| {
+        s.contains("Agent A1")
+            && s.contains(&format!("#{ascii_seq} public.message"))
+            && s.contains(&format!("#{cjk_seq} public.message"))
+            && s.contains('汉')
+    })?;
+    // One summary as drawn: the rest of its first row and the rows it wraps into, which hold its own characters only.
+    let text = |seq: i64, own: [char; 3]| -> R<String> {
+        let shown = rows(&list);
+        let head = format!("#{seq} public.message");
+        let at = shown
+            .iter()
+            .position(|row| row.contains(&head))
+            .ok_or("the summary's first row")?;
+        let first = shown[at].split_once(&head).ok_or("the kind")?.1.trim();
+        let wrapped = shown[at + 1..]
+            .iter()
+            .map(|row| row.trim())
+            .take_while(|row| !row.is_empty() && row.chars().all(|c| own.contains(&c)));
+        Ok(wrapped.fold(first.to_owned(), |all, row| all + row))
+    };
+    assert_eq!(
+        text(ascii_seq, ['q', 'z', '…'])?,
+        format!("{}…", "q".repeat(509)),
+        "600 ASCII bytes:\n{list}"
+    );
+    assert_eq!(
+        text(cjk_seq, ['汉', '尾', '…'])?,
+        format!("{}…", "汉".repeat(169)),
+        "300 Chinese characters:\n{list}"
+    );
+    Ok(())
+}
+
+/// IORA-A-002: the count of a body being read is drawn when a page arrives, with no key and no other event: the second
+/// page is held, and the first one's 262,144 bytes (256 KiB) show.
+#[test]
+fn ioracle_pty_a_body_being_read_is_drawn_when_its_page_arrives() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    let (slow, _) = fixture.message("iora-600k", &"c".repeat(600_000))?;
+    let hold = Hold::start(&fixture.root(), 262_144)?;
+    let mut tui = fixture.open("ioracle-progress")?;
+    tui.draft_and_list()?;
+    tui.select(&slow)?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    let end = Instant::now() + LOAD;
+    while !hold.held.load(Ordering::SeqCst) {
+        if Instant::now() > end {
+            return Err(format!("the second page was not asked:\n{}", tui.screen()?).into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The second page is asked once the first one is in. 4 s with no key and no signal, under the 10 s the client
+    // gives a page.
+    let want = "  读取中 262144/600000 字节";
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut left_alone = tui.screen()?;
+    while !rows(&left_alone).contains(&want) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        left_alone = tui.screen()?;
+    }
+    // What the client held then, in a frame the test asks for.
+    tui.fence()?;
+    let redrawn = tui.screen()?;
+    hold.release();
+    tui.settle(since, Some("loaded"))?;
+    one_row(&redrawn, want);
+    one_row(&left_alone, want);
+    assert_eq!(tui.detach()?, Some(0));
+    drop(hold);
+    Ok(())
+}
