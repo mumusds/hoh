@@ -1559,8 +1559,9 @@ fn flake69_a_window_read_whose_host_was_not_found_again_is_read_once_more() -> R
 
 /// FLAKE-69, the window's own read: the reader starts from no snapshot (its H is 0) and the host closes its getRun
 /// without an answer (said once: `getRun unavailable`); the project is another client's and cannot be opened for
-/// the lock a client starting a host takes, so the host is not found again at once. Before the fix that one
-/// unanswered page ended the reader. The host started again is found, the window is read from its fresh snapshot and
+/// the lock a client starting a host takes, so the host is not found again at once. This test pins that the window
+/// is read once more once that same host is found again (FL69-R-250: an unanswered page did not end the reader; it
+/// kept looking). The host started again is found, the window is read from its fresh snapshot and
 /// the run's next event arrives from it. The host started again is published only after two of the reader's looks for
 /// the host again were seen to fail, each as its probe of the health check of the host `host.json` names
 /// (FL69-R-150: no fixed sleep stands in for the reader's turns).
@@ -1777,6 +1778,10 @@ struct Healthy {
     socket: PathBuf,
     asked: Arc<AtomicUsize>,
     health: Arc<AtomicUsize>,
+    /// Connections `accept` returned, including one whose request was not read yet (FL69-R-251).
+    accepted: Arc<AtomicUsize>,
+    /// Every request line, in the order the stub read it, the health check included (FL69-R-200).
+    seen: Arc<Mutex<Vec<String>>>,
     live: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1789,23 +1794,36 @@ impl Healthy {
     ) -> R<Healthy> {
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
-        let (asked, health, stop) = (
+        let (asked, health, accepted, stop) = (
+            Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
         );
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let live = Arc::new(AtomicBool::new(true));
-        let (asked_in, health_in, stop_in, live_in) =
-            (asked.clone(), health.clone(), stop.clone(), live.clone());
+        let (asked_in, health_in, accepted_in, seen_in, stop_in, live_in) = (
+            asked.clone(),
+            health.clone(),
+            accepted.clone(),
+            seen.clone(),
+            stop.clone(),
+            live.clone(),
+        );
         let thread = std::thread::spawn(move || {
             while !stop_in.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        accepted_in.fetch_add(1, Ordering::SeqCst);
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let Some((line, _token)) = read_request(&mut stream) else {
                             continue;
                         };
+                        seen_in
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(line.clone());
                         if line == "GET /healthz" {
                             health_in.fetch_add(1, Ordering::SeqCst);
                             let reply = if live_in.load(Ordering::SeqCst) {
@@ -1835,6 +1853,8 @@ impl Healthy {
             socket,
             asked,
             health,
+            accepted,
+            seen,
             live,
             stop,
             thread: Some(thread),
@@ -1870,6 +1890,19 @@ impl Healthy {
             self.asked.load(Ordering::SeqCst),
             self.health.load(Ordering::SeqCst),
         )
+    }
+
+    /// Connections accepted so far (FL69-R-251).
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Request lines in the order they were read.
+    fn seen(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -2444,8 +2477,14 @@ fn flake69_r105_a_link_dropped_while_its_reader_pauses_before_it_looks_again_ask
     };
     assert_eq!(why.as_str(), "getRun unavailable");
     // The reader pauses 500 ms before it looks for the host again: the link is dropped within that pause.
+    // The absence is the stub's next accept, capped so a reader that never connects still ends the test
+    // (FL69-R-251: not a fixed sleep that ignores an accept inside the window).
     drop(link);
-    std::thread::sleep(Duration::from_millis(1500));
+    let accepted = healthy.accepted();
+    let bound = Instant::now() + Duration::from_millis(1500);
+    while healthy.accepted() == accepted && Instant::now() < bound {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (asked, health) = healthy.counts();
     assert_eq!(
         (asked, health),
@@ -2513,10 +2552,15 @@ fn flake69_r107_an_outage_the_reader_sees_is_said_once_and_once_more_after_the_h
         "a look that fails is said once (the health check was asked {} times)",
         healthy.counts().1
     );
-    // Found again (the same host, live now): the page is asked three times more, without an answer.
+    // Found again (the same host, live now): three more asks than have already happened, without an
+    // answer. The sample after that covers one 500 ms pause, so a notice on that beat is inside it
+    // (FL69-R-252).
     healthy.set_live(true);
-    until("the page asked three times more", || healthy.counts().0 > 3)?;
-    let (more, ended) = collect(&link, Duration::from_millis(300));
+    let asked = healthy.counts().0;
+    until("the page asked three times more", || {
+        healthy.counts().0 >= asked + 3
+    })?;
+    let (more, ended) = collect(&link, Duration::from_millis(700));
     assert!(!ended, "the reader ended while its page had no answer");
     assert_eq!(
         more,
@@ -2548,6 +2592,222 @@ fn flake69_r107_an_outage_the_reader_sees_is_said_once_and_once_more_after_the_h
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )?;
     drop(project_lock);
+    drop(link);
+    Ok(())
+}
+
+fn lines_of(seen: &[String], whose: &str) -> Vec<String> {
+    seen.iter()
+        .filter(|line| line.ends_with(whose))
+        .cloned()
+        .collect()
+}
+
+/// FL69-R-200 (probe A): the reader's first request is the stream's open, and that open is answered 503 GONE.
+/// The stopping host's 503 reaches the stream open, not the look's `/healthz` (Amendment 1 A3's premise does not
+/// hold: a first open, or an open when the scope changes, is asked of the current host). The next host has taken
+/// the socket path by the time the 503 is answered. The reader looks before it opens again: the first host's only
+/// request is that open. A mutant that sleeps and opens the stream again with the old token is refused.
+#[test]
+fn flake69_r200_a_stream_open_answered_503_opens_against_the_next_host() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::Stopping,
+    )?;
+    again.announce(&project)?;
+    again.takes_over_after_503(&project);
+    let conn = Conn::new(
+        &project,
+        HostInfo {
+            token: "t-first".into(),
+            ..again.host()
+        },
+    );
+    let link = conn.resume("R", false, 5);
+    let got = expect(
+        &link,
+        Duration::from_secs(6),
+        &["unavailable", "up", "caught", "event"],
+    );
+    let seen = again.seen();
+    assert!(
+        got.is_ok() && conn.refused().is_none(),
+        "{:?}; seen={seen:?}",
+        got.err()
+    );
+    assert_eq!(
+        lines_of(&seen, " first"),
+        vec!["GET /v1/events?run_id=R&after=5 first".to_owned()],
+        "the 503 reached the stream open, and that open was not asked again: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .find(|line| line.starts_with("GET /healthz"))
+            .map(String::as_str),
+        Some("GET /healthz second"),
+        "after the stream's 503 the next request is the look, of the host found again: {seen:?}"
+    );
+    Ok(())
+}
+
+/// FL69-R-200 (probe B): the stream's open gets no answer. The reader looks before it opens the stream again,
+/// so the next host, already serving, is the one that is asked. A mutant that opens the stream again with the
+/// old token is refused by that host.
+#[test]
+fn flake69_r200_b_a_stream_open_without_answer_opens_against_the_next_host() -> R {
+    let (dir, project) = project()?;
+    let again = Again::start(
+        dir.path().join("host.sock"),
+        "t-first",
+        "t-second",
+        Life::NoAnswer,
+    )?;
+    again.announce(&project)?;
+    let conn = Conn::new(&project, again.host());
+    let link = conn.resume("R", false, 5);
+    until("the open got no answer", || !again.seen().is_empty())?;
+    again.set_life(Life::Second);
+    again.announce(&project)?;
+    let got = expect(&link, Duration::from_secs(6), &["up", "caught", "event"]);
+    let seen = again.seen();
+    assert!(
+        got.is_ok() && conn.refused().is_none(),
+        "{:?}; seen={seen:?}",
+        got.err()
+    );
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("GET /v1/events?run_id=R&after=5 first no-answer"),
+        "the lost answer reached the stream open: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|line| line == "GET /healthz second"),
+        "the reader looked before it opened the stream again: {seen:?}"
+    );
+    Ok(())
+}
+
+/// FL69-R-200 (RM1, Amendment 1 A1): a page answered 503 `DB_BUSY` is `Gone` like any other 503. The next request
+/// is the look's `GET /healthz`, never the same page asked again of the same host.
+#[test]
+fn flake69_r200_after_db_busy_the_next_request_is_the_health_check() -> R {
+    let busy = reply_bytes(
+        "503 Service Unavailable",
+        &json!({
+            "code": "DB_BUSY",
+            "message": "the index is rebuilding",
+            "retryable": true
+        }),
+    );
+    let (dir, project) = project()?;
+    let healthy = Healthy::start(dir.path().join("host.sock"), {
+        let busy = busy.clone();
+        move |line: &str| {
+            if line.starts_with("GET /v1/project/events?") {
+                Some(busy.clone())
+            } else {
+                None
+            }
+        }
+    })?;
+    healthy.announce(&project)?;
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.resume("", true, 0);
+    until("the request after DB_BUSY", || healthy.seen().len() >= 2)?;
+    let seen = healthy.seen();
+    assert!(
+        seen[0].starts_with("GET /v1/project/events?"),
+        "the reader's page was asked first: {seen:?}"
+    );
+    assert_eq!(
+        seen[1], "GET /healthz",
+        "after DB_BUSY the next request is the look, not the same page: {seen:?}"
+    );
+    drop(link);
+    Ok(())
+}
+
+/// FL69-R-201 (H4): a project page that keeps answering 500 or 404 is said once per outage. A usable 200 is the
+/// only answer that ends the outage; every other answer of that page used to clear the flag, so 6 s said 12 lines.
+#[test]
+fn flake69_r201_a_project_page_answered_500_or_404_is_said_once() -> R {
+    for (status, body) in [
+        (
+            "500 Internal Server Error",
+            json!({"code": "ERROR", "message": "boom"}),
+        ),
+        (
+            "404 Not Found",
+            json!({"code": "NOT_FOUND", "message": "no"}),
+        ),
+    ] {
+        let (dir, project) = project()?;
+        let reply = reply_bytes(status, &body);
+        let healthy = Healthy::start(dir.path().join("host.sock"), move |_| Some(reply.clone()))?;
+        healthy.announce(&project)?;
+        let conn = Conn::new(&project, healthy.host());
+        let link = conn.resume("", true, 0);
+        let end = Instant::now() + Duration::from_secs(6);
+        let mut said = 0;
+        while Instant::now() < end {
+            if let Ok(got) = link.events.recv_timeout(Duration::from_millis(100)) {
+                link.budget.release(&got);
+                if matches!(got, Got::Unavailable(_)) {
+                    said += 1;
+                }
+            }
+        }
+        let (asked, health) = healthy.counts();
+        println!("R-201 project page {status}: asked {asked}, health {health}, said {said} in 6 s");
+        assert_eq!(said, 1, "{status}: one notice per outage, not {said}");
+        drop(link);
+    }
+    Ok(())
+}
+
+/// FL69-R-204: a successful reconnect clears the refusal the event loop drew. The same refusal immediately
+/// afterwards is shown again (the top bar names 认证失效). Without the clear the texts match and the loop skips it.
+#[test]
+fn flake69_r204_a_refusal_right_after_a_reconnect_is_shown_again() -> R {
+    let (dir, project) = project()?;
+    let old = Stub::start(dir.path().join("old.sock"), "t-old", Mode::Refuse)?;
+    let new = Stub::start(dir.path().join("new.sock"), "t-new", Mode::Serve)?;
+    new.announce(&project)?;
+    let conn = Conn::new(&project, old.host());
+    assert_eq!(conn.get("/v1/runs/R")?.status, 403);
+    let why = conn.refused().ok_or("the 403 was not kept")?;
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.set_connection(Some(&why));
+    let mut shown = Some(why.clone());
+    let mut link = None;
+    reconnect_shown(&mut app, &conn, &mut link, &mut shown)?;
+    let rows = screen(&app, 120, 32);
+    assert!(
+        rows[0].contains("host 已连接"),
+        "the reconnect cleared the stale bar: {:?}",
+        rows[0]
+    );
+    crate::connection::answered(&conn.host(), 403);
+    assert_eq!(conn.refused().as_deref(), Some(why.as_str()));
+    assert!(
+        show_connection(&mut app, &mut shown, conn.refused().as_deref()),
+        "a refusal right after a reconnect is shown again (the loop still remembered {shown:?})"
+    );
+    let rows = screen(&app, 120, 32);
+    assert!(
+        rows[0].contains("host 认证失效"),
+        "the top bar names the new refusal: {:?}",
+        rows[0]
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("认证失效 stale")),
+        "the status line names it again:\n{}",
+        rows.join("\n")
+    );
     drop(link);
     Ok(())
 }
