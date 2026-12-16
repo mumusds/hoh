@@ -1640,6 +1640,8 @@ mod tests {
 #[cfg(test)]
 mod fix3;
 #[cfg(test)]
+mod fix4;
+#[cfg(test)]
 mod frames;
 #[cfg(test)]
 mod held;

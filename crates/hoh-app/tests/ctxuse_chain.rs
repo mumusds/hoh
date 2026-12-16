@@ -1790,4 +1790,105 @@ mod chain {
         );
         Ok(())
     }
+
+    /// CTXUSE-R-403 / R-404 / Amendment 9 J11. Round-4 decoys on a 32×140 screen, the chain
+    /// size (`ROWS`/`COLS`). The detail pane is 56 columns, so its text starts at column 84
+    /// (`app.rs` `columns` and `plan_frame`). Focus is not the Workspace, so the team band is
+    /// empty (`team_band_lines`) and the header block starts at row 1. With an attempt id and
+    /// no analysis line, `上下文` is the 8th header field, screen row 8
+    /// (`focus_items` then `focus_header_lines`). These screens put that semantic decoy on
+    /// those rows. The reviewer's own row numbers are not the client's.
+    #[test]
+    fn ctxuse_r403_j11_round4_decoys_follow_the_panel_table() {
+        let exact = "66% (53/80)";
+        let good = "上下文 66% (53/80)";
+        let bad = "上下文 166% (53/80)";
+        let activity =
+            "活动 developer epoch 1 claude: 空闲 · 最近活动 未知 · 模型 m · 上下文 66% (53/80)";
+        let pane = |text: &str| format!("{}{text}", " ".repeat(84));
+        let mut lines = vec![String::new(); 32];
+        lines[0] = "Run".to_owned();
+        lines[30] = ">".to_owned();
+        lines[31] = "host 已连接".to_owned();
+        let frame = |puts: &[(usize, String)]| {
+            let mut rows = lines.clone();
+            for (index, text) in puts {
+                rows[*index] = text.clone();
+            }
+            rows.join("\n")
+        };
+        let legal = frame(&[
+            (1, pane("聚焦 developer")),
+            (2, pane("sess-dev")),
+            (3, pane("epoch 1 · claude")),
+            (4, pane("att-dev")),
+            (5, pane("模型 m")),
+            (6, pane("活动 空闲")),
+            (7, pane("最近活动 未知")),
+            (8, pane(good)),
+            (9, pane("费用 $0.25")),
+        ]);
+        let another = frame(&[
+            (1, pane("聚焦 developer")),
+            (8, pane(bad)),
+            (9, pane("费用 $0.25")),
+            (11, pane("聚焦 qa")),
+            (12, pane(good)),
+        ]);
+        let other_body = frame(&[
+            (1, pane("聚焦 developer · 历史")),
+            (8, pane(bad)),
+            (11, pane("聚焦 developer")),
+            (12, pane(good)),
+        ]);
+        let scrollback = frame(&[
+            (1, "聚焦 developer".to_owned()),
+            (2, good.to_owned()),
+            (8, pane(bad)),
+        ]);
+        let wrapped_title = frame(&[
+            (1, pane("分析：旧记录折到下一行")),
+            (2, pane("聚焦 developer")),
+            (3, pane(good)),
+            (8, pane(bad)),
+        ]);
+        // Rows between the title and the early good field stay non-empty, so the
+        // text search reaches that field. The computed context row still holds the
+        // bad value.
+        let wrapped_value = frame(&[
+            (1, pane("聚焦 developer")),
+            (2, pane("sess-dev")),
+            (3, pane("epoch 1 · claude")),
+            (4, pane("att-dev")),
+            (5, pane(good)),
+            (6, pane("活动 空闲")),
+            (7, pane("最近活动 未知")),
+            (8, pane(bad)),
+            (9, pane("费用 $0.25")),
+        ]);
+        let focused_missing = frame(&[(1, pane("选择聚焦 developer")), (29, activity.to_owned())]);
+        let short_history = format!("# 最近历史\n{activity}\n{bad}\n>\nhost 已连接");
+        let status_page = frame(&[(12, activity.to_owned()), (29, "常规状态".to_owned())]);
+        let mut missed = Vec::new();
+        for (name, screen, expect) in [
+            ("another_panel", another, false),
+            ("other_body", other_body, false),
+            ("scrollback", scrollback, false),
+            ("wrapped_title", wrapped_title, false),
+            ("wrapped_value", wrapped_value, false),
+            ("focused_missing", focused_missing, false),
+            ("short_history", short_history, false),
+            ("activity_on_status_page", status_page, true),
+            ("current_control", legal, true),
+        ] {
+            let got = role_context_field(&screen, "developer", exact).is_ok();
+            if got != expect {
+                missed.push(name);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "round-4 panel decisions on a 140-column screen: {missed:?}"
+        );
+    }
 }
