@@ -1106,16 +1106,11 @@ impl Again {
                             .push(format!("{line} {whose}"));
                         let (bytes, stream_open, stopping) =
                             answer_again(&line, life, whose == "first", whose == "second");
-                        let _ = stream.write_all(&bytes);
-                        if stream_open {
-                            held_in
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(stream);
-                        }
                         if stopping {
                             stopped_in.store(true, Ordering::SeqCst);
-                            // The host started again takes the socket path at once: `host.json` names it from now on.
+                            // The host started again takes the socket path at once: `host.json` names it from now on,
+                            // before the 503 is answered (a client that looks for the host again on that answer finds
+                            // the next one at once, as the product's does once the lock of the start is released).
                             if let Some(project) = takes_over_in
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1131,6 +1126,13 @@ impl Again {
                                         .to_string(),
                                 );
                             }
+                        }
+                        let _ = stream.write_all(&bytes);
+                        if stream_open {
+                            held_in
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(stream);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1276,6 +1278,9 @@ fn answer_again(line: &str, life: Life, first: bool, second: bool) -> (Vec<u8>, 
     match life {
         Life::Stopping => (gone().0, false, true),
         Life::StopsMidst if inputs => (gone().0, false, true),
+        // The product's health check is not authenticated (hoh-app host/http.rs): the next host answers it whatever
+        // token it carries, so a client's look for the host is never refused by it.
+        Life::Second if line == "GET /healthz" => json_reply("200 OK", json!({"status": "ok"})),
         Life::Second if !second => refused(),
         Life::First | Life::StopsMidst if !first => refused(),
         _ if inputs => json_reply(
