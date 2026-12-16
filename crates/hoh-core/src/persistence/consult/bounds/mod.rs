@@ -106,9 +106,13 @@ fn tokens(usage: &Value) -> Option<f64> {
 /// those totals started from:
 /// - `none`: the attempt started the native session, so they are its own, unless an attempt ran on it before;
 /// - `predecessor`: it resumed the session, so its own work is what they grew by since its latest predecessor;
-/// - absent: the adapter settled the consumption itself.
+/// - absent: the adapter settled the consumption itself. That is so for a process whose requests the provider refused
+///   before it used anything: a measured 0 beside no running total ([`refused_unused`]).
 ///
-/// What is not known is left out, never 0, and a total below its baseline is not clamped.
+/// What is not known is left out, never 0, and a total below its baseline is not clamped. The adapters leave the running
+/// total null where the native one is not what the session goes on from, so that its next resume is unknown: after a
+/// Codex App Server turn whose context window was rewritten (T17, crates/hoh-agents/src/codex/app_server.rs
+/// `finish_usage`).
 pub(in super::super) fn reduce_attempt_usage(
     tx: &Transaction<'_>,
     attempt_id: &str,
@@ -161,6 +165,20 @@ struct Other {
     ended: Option<SystemTime>,
     /// Its `native` block; null when it recorded none.
     native: Value,
+    /// Its requests were refused before it used anything ([`refused_unused`]).
+    refused: bool,
+}
+
+/// Whether `usage`, as a row keeps it, is the measured 0 of a Claude process whose only results were the provider's
+/// refusals and which used nothing (DC-TOKACCT T12): 0 tokens for 0 usd and, for the session it names, no running total,
+/// as the adapter writes it (crates/hoh-agents/src/claude.rs, `materialize_usage` and `usage_for_attempt`). Nothing else
+/// is stored so: a consumption the store reduced to 0 has its running total beside it, and an App Server turn after a
+/// rewrite can have 0 and no total, but no cost.
+fn refused_unused(usage: &Value) -> bool {
+    tokens(usage) == Some(0.0)
+        && usage["reported_cost_usd"].as_f64() == Some(0.0)
+        && usage["native"]["id"].is_string()
+        && usage["native"]["total_tokens"].is_null()
 }
 
 /// The other attempts of `attempt_id`'s HoH session. No other attempt can have resumed the native session this one runs
@@ -201,6 +219,7 @@ fn other_attempts(tx: &Transaction<'_>, attempt_id: &str) -> Result<Vec<Other>, 
             started: at(started),
             ended: at(ended),
             native: usage["native"].clone(),
+            refused: refused_unused(&usage),
         });
     }
     Ok(others)
@@ -208,10 +227,18 @@ fn other_attempts(tx: &Transaction<'_>, attempt_id: &str) -> Result<Vec<Other>, 
 
 /// The tokens and the cost of the native session `id` as `attempt_id` resumed it: the running totals its latest
 /// predecessor printed, which already hold every earlier one's (T9). The predecessors are the attempts whose block names
-/// `id`; one that ran without recording any id may be one, so it counts as one of unknown totals. `None`, not known,
-/// when there is no predecessor; when an attempt of the session is still in flight; when they have no order in time
-/// (two started in the same second, or one still ran as the next or this one started); or when the latest printed no
-/// total or did not exit by itself, for then what it saved is not known (BNTK-R-201).
+/// `id`; one that ran without recording any id may be one, so it counts as one of unknown totals (T16).
+///
+/// A predecessor whose requests were refused before it used anything left the totals as it found them, so it is passed
+/// over: the baseline is the one it would have had itself, under the same conditions, and 0 when every predecessor was
+/// refused so, for then the session holds no work (T14). The wait for the provider's reset is thereby not replaced by a
+/// stop of the consult for an unknown consumption.
+///
+/// `None`, not known, when there is no predecessor; when an attempt of the HoH session is still in flight, a parallel one
+/// too, for it may run on `id` and the work of two attempts on one native session cannot be told apart (T15); when the
+/// predecessors, refused ones too, have no order in time (two started in the same second, or one still ran as the next
+/// or this one started; T16); or when the latest that was not passed over printed no total or did not exit by itself,
+/// for then what it saved is not known (BNTK-R-201).
 fn baseline(
     tx: &Transaction<'_>,
     attempt_id: &str,
@@ -234,22 +261,33 @@ fn baseline(
         .filter(|other| other.native["id"] == id || (other.ran && other.native["id"].is_null()))
         .collect();
     predecessors.sort_by_key(|other| other.started);
-    let Some((latest, earlier)) = predecessors.split_last() else {
+    if predecessors.is_empty() {
         return Ok(None);
-    };
+    }
     let over = |other: &Other, next: Option<SystemTime>| {
         other.ended.is_some_and(|ended| Some(ended) <= next)
     };
-    let ordered = over(latest, started)
-        && earlier.iter().all(|other| {
-            other.started.is_some() && other.started < latest.started && over(other, latest.started)
-        });
-    if !ordered || latest.native["clean_exit"] != true {
-        return Ok(None);
+    while let Some(latest) = predecessors.pop() {
+        let ordered = over(latest, started)
+            && predecessors.iter().all(|other| {
+                other.started.is_some()
+                    && other.started < latest.started
+                    && over(other, latest.started)
+            });
+        if !ordered {
+            return Ok(None);
+        }
+        if latest.refused {
+            continue;
+        }
+        if latest.native["clean_exit"] != true {
+            return Ok(None);
+        }
+        return Ok(latest.native["total_tokens"]
+            .as_u64()
+            .map(|tokens| (tokens, latest.native["total_cost_usd"].as_f64())));
     }
-    Ok(latest.native["total_tokens"]
-        .as_u64()
-        .map(|tokens| (tokens, latest.native["total_cost_usd"].as_f64())))
+    Ok(Some((0, Some(0.0))))
 }
 
 pub(in super::super) fn accrue_wall(
