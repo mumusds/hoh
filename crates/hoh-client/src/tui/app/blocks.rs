@@ -4404,6 +4404,19 @@ impl Blocks {
             .filter(|(_, ticket)| !self.current(ticket))
             .map(|(id, ticket)| (id.clone(), ticket.seq))
             .collect();
+        // IORA-A-002: how much of each body being read (two at most) arrived. A page that comes in moves it, and its
+        // row (`读取中 k/M 字节`) is drawn again.
+        let received = |blocks: &Self| -> Vec<usize> {
+            blocks
+                .reads
+                .keys()
+                .filter_map(|id| match blocks.list.body_load(id) {
+                    Some(BodyLoad::Loading { received, .. }) => Some(received),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = received(self);
         let events = self
             .list
             .poll_current(|r| stale.get(&r.block_id) != Some(&r.seq));
@@ -4411,7 +4424,10 @@ impl Blocks {
         let scanned = self.list.take_scanned();
         self.after_list();
         let searched = self.take_searched();
-        let changed = !events.is_empty() || !scanned.is_empty() || searched.is_some();
+        let changed = !events.is_empty()
+            || !scanned.is_empty()
+            || searched.is_some()
+            || received(self) != before;
         for page in scanned {
             self.scanned(page);
         }
