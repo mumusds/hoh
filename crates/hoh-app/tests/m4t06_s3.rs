@@ -1517,6 +1517,53 @@ mod ctxhist {
         Ok(seq)
     }
 
+    // AC-014-04 / M4T06S3-500-L1: B opened its tool at 01:00. A settles at
+    // 02:00 in the same binding, with no change to B on attach or reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_end_of_a_keeps_b_tool_running() -> R {
+        let dir = tmp_dir("ctxhist-concurrent")?;
+        let (host, run) = setup(dir.path(), "claude").await?;
+        start_b(&host, &run, "claude").await?;
+        advance(&host, "b", Starting, Running).await?;
+        let tool_seq = write(&host, "b", &[tool("tool-b")], B_TIME).await?;
+        let started = persisted(&host, tool_seq, "b", "public.tool_started", true)?;
+        assert_eq!(started["block_id"], "b/public/claude/tool/tool-b");
+        let before = Observation::collect(&host, dir.path(), &run).await?;
+        advance(&host, "a", Running, Settled).await?;
+        let settled = host
+            .store()
+            .reader()?
+            .events_after(tool_seq, 1)?
+            .pop()
+            .ok_or("settled")?;
+        assert_eq!(settled.kind, "attempt.moved");
+        assert_eq!(settled.payload["attempt_id"], "a");
+        assert_eq!(settled.payload["to"], "SETTLED");
+        restamp(&host, settled.seq, LATE).await?;
+        let after = Observation::collect(&host, dir.path(), &run).await?;
+        assert!(host.shutdown().await);
+        for obs in [&before, &after] {
+            obs.check(
+                json!([
+                    null,
+                    "no_usage",
+                    null,
+                    "no_usage",
+                    "row-b",
+                    "tool_running",
+                    null,
+                    B_TIME
+                ]),
+                &[
+                    "模型 row-b",
+                    "活动 工具运行",
+                    "最近活动 2026-12-03T01:00:00Z",
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     // AC-014-01/04: (c). Both starts must forget A before B's first sample.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn new_attempt() -> R {

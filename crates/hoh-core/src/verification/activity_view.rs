@@ -2037,6 +2037,57 @@ mod tests {
             check_b(&view);
         }
 
+        // AC-014-04 / M4T06S3-500-L1: A and B can occupy two reader slots.
+        #[test]
+        fn late_move_cannot_close_b_tool() {
+            let facts = [
+                movement(1, "a", "RUNNING"),
+                movement(2, "b", "RUNNING"),
+                fact(
+                    3,
+                    "public.tool_started",
+                    json!({"attempt_id":"b","current":true,"session_id":"same","block_id":"tool-b"}),
+                    "00:50",
+                ),
+                fact(
+                    4,
+                    "attempt.moved",
+                    json!({"attempt_id":"a","to":"SETTLED"}),
+                    "00:55",
+                ),
+            ];
+            let view = project(&[developer()], &[attempt("RUNNING")], &facts);
+            let b = row(&view, "developer");
+            assert_eq!(
+                (b.state.as_deref(), b.last_activity_at.as_str()),
+                (Some("tool_running"), "00:50")
+            );
+        }
+
+        #[test]
+        fn provider_reset_applies_only_to_its_attempt() {
+            for (id, state, time) in [
+                ("a", "unknown", "time-b"),
+                ("b", "waiting_service", "00:55"),
+            ] {
+                let facts = [
+                    sample(1, "b", true, 40, 0.2, "model-b"),
+                    fact(
+                        2,
+                        "attempt.provider_reset",
+                        json!({"attempt_id":id}),
+                        "00:55",
+                    ),
+                ];
+                let view = project(&[developer()], &[attempt("RUNNING")], &facts);
+                let b = row(&view, "developer");
+                assert_eq!(
+                    (b.state.as_deref(), b.last_activity_at.as_str()),
+                    (Some(state), time)
+                );
+            }
+        }
+
         #[test]
         fn new_attempt_has_no_sample() {
             let facts = [
