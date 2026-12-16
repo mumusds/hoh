@@ -163,7 +163,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "8a94630d36f2f6eb3d014dee210e75b0e25e4fd3a7c393431a6c6a44671178b0"
+    "sha256": "9aab57fbe6e496b413f753410195167462a9aae18ad5940c4da4e242bb416d6d"
    },
    "public_derived_from": [
     {
@@ -185,7 +185,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "309cf67ed50c7d4023ce54afa73a914ee3af3ab896aa5ba5c1e34c1394e5fe02"
+    "sha256": "864e14f3252271789635644ad10388a384520f2808138fbee4e98884898f9eaa"
    },
    "selection": {
     "kind": "active"
