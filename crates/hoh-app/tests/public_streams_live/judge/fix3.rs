@@ -98,6 +98,26 @@ fn assert_result_constants(name: &str, frame: &Value) {
 fn ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong() {
     let rows = hand_rows();
     assert_eq!(rows.len(), 32, "the reviewer corpus is 32 cases");
+    // Amendment 9 J9: these corpus frames are outside G, so both values are non-conformant.
+    const NON_G: &[(&str, &str, u64)] = &[
+        ("R204_number", "system/init", 1),
+        ("G2_own", "system/init", 1),
+        ("G2_absent", "system/init", 1),
+        ("G2_foreign", "system/init", 1),
+        ("G2_boundary", "system/init", 1),
+        ("G2_ok", "system/init", 1),
+        // session_id "" is unrecorded, so this frame fails before the missing init.
+        ("G2_first_missing", "assistant", 1),
+        ("no_init_valid_result", "system/init", 1),
+        ("G5_extra", "system/init", 1),
+        ("G5_reinit", "system/init", 1),
+        ("refused_newest", "assistant", 3),
+        ("refused_repair", "assistant", 2),
+        ("absent_to_named", "assistant", 2),
+        ("named_to_absent", "assistant", 5),
+        ("repair_with_sid", "assistant", 2),
+        ("repair_without_sid", "assistant", 3),
+    ];
     let mut bad = Vec::new();
     for row in &rows {
         let name = row["case"].as_str().expect("case name");
@@ -122,7 +142,14 @@ fn ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong() {
             &parts_for(frames, wrong),
         );
         println!("PAIR {name} correct={expected} {good:?} wrong={wrong} {refused:?}");
-        if good.is_err() || refused.is_ok() {
+        if let Some((_, kind, line)) = NON_G.iter().find(|(id, _, _)| *id == name) {
+            let needle = format!("non-conformant {kind}, {line}");
+            let marks =
+                |got: &Result<(), String>| got.as_ref().is_err_and(|err| err.contains(&needle));
+            if !marks(&good) || !marks(&refused) {
+                bad.push(format!("{name} want {needle}"));
+            }
+        } else if good.is_err() || refused.is_ok() {
             bad.push(name.to_owned());
         }
     }
@@ -367,12 +394,11 @@ fn ctxuse_fix3_mutant_frames_judge_is_null_and_producer_agrees() {
     for (name, frames) in cases {
         let raw = jsonl(&frames);
         let derived = super::claude_context::derive_claude_results(raw.as_bytes());
-        let judge_used = derived
+        // J9: dev_noinit and own_extra have no in-G init; dev_nosid's assistant omits session_id.
+        // The judge is non-conformant. The producer's hand stays null.
+        let judge_closed = derived
             .as_ref()
-            .ok()
-            .and_then(|map| map.get(&((frames.len() - 1) as u64)))
-            .and_then(|row| row.usage.get("context_used"))
-            .cloned();
+            .is_err_and(|err| err.contains("non-conformant"));
         let parts = super::replays::replay(Mode::Claude, "2.1.346", raw.as_bytes(), false);
         let producer_used = parts
             .iter()
@@ -381,11 +407,9 @@ fn ctxuse_fix3_mutant_frames_judge_is_null_and_producer_agrees() {
             .and_then(|part| part.usage.as_ref())
             .and_then(|usage| usage.get("context_used"))
             .cloned();
-        // Hand value copied from mutations.log: null. A number here is the old judge's miss.
-        if judge_used.as_ref() != Some(&Value::Null) || producer_used.as_ref() != Some(&Value::Null)
-        {
+        if !judge_closed || producer_used.as_ref() != Some(&Value::Null) {
             bad_rows.push(format!(
-                "{name}: judge {judge_used:?} producer {producer_used:?} hand null"
+                "{name}: judge {derived:?} producer {producer_used:?} hand null"
             ));
         }
     }

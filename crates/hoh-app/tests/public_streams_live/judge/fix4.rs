@@ -537,7 +537,8 @@ fn ctxuse_r400_j9_amendment8_corpus_verdicts_follow_g() {
         ("G2_foreign", "system/init", 1),
         ("G2_boundary", "system/init", 1),
         ("G2_ok", "system/init", 1),
-        ("G2_first_missing", "system/init", 1),
+        // session_id "" is unrecorded (0 of 26 assistants), so this frame fails before the missing init.
+        ("G2_first_missing", "assistant", 1),
         ("no_init_valid_result", "system/init", 1),
         ("G5_extra", "system/init", 1),
         ("G5_reinit", "system/init", 1),

@@ -78,10 +78,9 @@ const ID_NOT_SHOWN: &str = "(id not shown)";
 /// The holding family's id, which the unrecognised decision's diagnostic names in its body.
 const HELD_FAMILY: &str = "codex-app-server-v2";
 /// DC-S2C-SEQ: exceptional paths that write a gap on frames they count. `unreviewed_native_shape` is decided by
-/// [`guard_of`] (a tainted block's later frame has no gap). `final_answer_item_id_reused`: a frame the product's reuse
-/// state machine refuses ([`Log::reused_offsets`]) that carries its reuse gap, or that the product writes none for
-/// ([`Log::reuse_gap_exempt`]: its block already tainted by an earlier gap, or it names no block; S2C2-FIX1-GUARD-RR as
-/// LOW19-R-100 bounds it). `streamed_answer_display_restricted` stays first-or-gap: a block already tainted is not
+/// [`guard_of`] (a tainted block's later frame has no gap). `final_answer_item_id_reused` counts the forward scan
+/// ([`Log::reused_offsets`]), and the summary check refuses a gap that is not one of those positions.
+/// `streamed_answer_display_restricted` stays first-or-gap: a block already tainted is not
 /// recorded again, so the product and the gap agree.
 const GAPPED: [&str; 3] = [
     "unreviewed_native_shape",
@@ -90,7 +89,6 @@ const GAPPED: [&str; 3] = [
 ];
 const UNREVIEWED: &str = "unreviewed_native_shape";
 const ID_REUSED: &str = "final_answer_item_id_reused";
-const RESTRICTED: &str = "streamed_answer_display_restricted";
 /// The fixed tail after the unrecognised diagnostic's reason clause (public_stream.rs `publish_held`'s template).
 const UNRECOGNISED_TAIL: &str = "；按 block 处理，原文不公开（CR-054）";
 /// The product guard's verdict on a frame (docs/adr/ADR-043.md decision 4; public_stream.rs `feed_mapped`): the
@@ -613,10 +611,10 @@ impl Log {
     /// frame the guard rejects (`guard`: [`guard_of`] the granted family) that carries no gap of a reused id (that check
     /// comes first); `private_or_unmapped_native_frame` every frame the guard reports only as unreviewed by its family,
     /// and every frame it passes that the table maps to nothing (no item, usage or activity), that registers no held
-    /// message, and that carries no gap of an exceptional path; `final_answer_item_id_reused` (holding family) every
-    /// frame carrying its reuse gap, and every frame the product's reuse state machine refuses
-    /// ([`Self::reused_offsets`]) that the product writes no reuse gap for ([`Self::reuse_gap_exempt`]: its block
-    /// already tainted by an earlier gap, or a kind that names no block); a frame the state machine refuses is never
+    /// message, and that carries no gap of an exceptional path; `final_answer_item_id_reused` (holding family) the
+    /// offsets [`Self::reused_offsets`] returns for that kind (the forward scan, not a frame that only carries a
+    /// gap). The summary check also requires the first diagnostic on that first offset and every gap of this kind
+    /// to sit inside that set; a frame the state machine refuses is never
     /// `unreviewed_native_shape` (the reuse check comes before the guard); the other [`GAPPED`] activities the frames
     /// carrying their gap and their first entry's.
     pub fn counted(
@@ -646,17 +644,13 @@ impl Log {
         } else {
             Vec::new()
         };
-        // S2C2-FIX1-GUARD-RR, LOW19-R-100: a refused frame is counted with its reuse gap, or without one only where the
-        // product writes none. Every other reused frame needs its gap.
+        // Amendment 9 J10: the counted offsets are the scan's reuse positions. A gap on a frame the
+        // scan does not call reuse does not add a position. summaries_hold compares the gap set.
         if activity == ID_REUSED && held {
             return self
                 .frames
                 .iter()
-                .filter(|f| f.native_kind == kind)
-                .filter(|f| {
-                    (!f.suppressed && gap_at(f.offset, ID_REUSED))
-                        || (reused.contains(&f.offset) && self.reuse_gap_exempt(f, parts))
-                })
+                .filter(|f| f.native_kind == kind && reused.contains(&f.offset))
                 .map(|f| f.offset)
                 .collect();
         }
@@ -709,9 +703,16 @@ impl Log {
             .map(|f| f.offset)
             .collect()
     }
-    /// Offsets of frames of `kind` that `hold::reuse` refuses, walked in raw order over every frame including ones
-    /// the judge's dedup marks suppressed. The product inserts a digest into its processed set only for a frame it
-    /// maps, so two identical frames that were both refused are both counted; a duplicate of a mapped frame is not.
+    /// DC-S2BP-REUSE (`docs/m4-native-public-streams.md`, the item-id reuse paragraph): once an id's own
+    /// item/completed has been processed, a later frame with that id is reuse, except an exact duplicate of an
+    /// already-processed item/started or item/completed, which is a repeat and not a gap. An agentMessage on an id
+    /// opened as another type, another type on an agentMessage id, and a withheld-phase item/started that restarts
+    /// an unfinished streamed message are reuse too. This is a forward scan keyed by item id, plus the set of
+    /// already-processed frames. It does not call hold.rs.
+    ///
+    /// Offsets of frames of `kind` the scan calls reuse, walked in raw order over every frame including ones
+    /// the judge's dedup marks suppressed. The processed set records a digest only for a frame the scan maps, so
+    /// two identical frames that were both refused are both counted; a duplicate of a mapped frame is not.
     /// The digest is this table's `dedup_key` (`method` + params), which is the preimage of the product's digest, so
     /// equality matches without rebuilding a frame value. State updates that the product applies only after a mapped
     /// return (the first agentMessage class, an unstarted delta, `item/completed` terminal, `turn/completed`
@@ -811,42 +812,6 @@ impl Log {
         }
         out
     }
-    /// LOW19-R-100: whether the product writes no reuse gap on the reused frame `f` (public_stream.rs `id_reused`: a gap
-    /// on each block the frame names ([`reuse_block`]) that `taint_for` taints for the first time). (b) A kind that
-    /// names no block: `id_reused` taints nothing and writes no gap. (a) Its block already tainted by an earlier gap in
-    /// `parts`: `taint_for` writes nothing for a tainted block. A block is tainted by an `final_answer_item_id_reused`
-    /// or `streamed_answer_display_restricted` gap on it, and, a message block only, by an `unreviewed_native_shape`
-    /// gap (`reject` taints the streamed blocks; a tool's gap taints nothing). The gap names the block
-    /// (`gap/<offset>/<reason>/<block>`, or a block the named one lies under), or, for an id that is no safe
-    /// discriminant, is the unnamed `gap/<offset>/<reason>` of a frame whose block it is.
-    fn reuse_gap_exempt(&self, f: &Frame, parts: &[&Part]) -> bool {
-        let Some(block) = reuse_block(f) else {
-            return true;
-        };
-        parts.iter().any(|g| {
-            let (Some(at), Some(reason)) = (g.received_offset, g.activity.as_deref()) else {
-                return false;
-            };
-            let taints = match reason {
-                ID_REUSED | RESTRICTED => true,
-                UNREVIEWED => block.starts_with("message/"),
-                _ => false,
-            };
-            if g.kind != "public.gap" || at >= f.offset || !taints {
-                return false;
-            }
-            match g.native_item_id.strip_prefix(&format!("gap/{at}/{reason}")) {
-                Some("") => self
-                    .at(at)
-                    .and_then(reuse_block)
-                    .is_some_and(|named| under(&block, &named)),
-                Some(rest) => rest
-                    .strip_prefix('/')
-                    .is_some_and(|named| under(&block, named)),
-                None => false,
-            }
-        })
-    }
     pub fn ended(&self, p: &Part) -> bool {
         // BR-12.5: a B' part ends with its block's verified completion.
         if let Some(block) = self.reread.verdict(p) {
@@ -915,36 +880,6 @@ fn phase_label(item: &Value) -> Option<&'static str> {
         Some(Value::Null) => Some("phase_null"),
         Some(_) => Some("phase_unknown"),
     }
-}
-/// The block the product's `blocks` names for an App Server frame of the holding family (public_stream.rs `blocks`,
-/// its codex branch): `message/<id>` for an agentMessage delta or item, `tool/<id>` for a tool item, `activity/<id>`
-/// for a context compaction, none for any other item type.
-fn reuse_block(f: &Frame) -> Option<String> {
-    let id = f.names.as_deref()?;
-    if f.native_kind == "item/agentMessage/delta" {
-        return Some(format!("message/{id}"));
-    }
-    let ty = f
-        .native_kind
-        .strip_prefix("item/started/")
-        .or_else(|| f.native_kind.strip_prefix("item/completed/"))?;
-    match ty {
-        "agentMessage" | "agent_message" => Some(format!("message/{id}")),
-        "commandExecution"
-        | "command_execution"
-        | "collabAgentToolCall"
-        | "mcpToolCall"
-        | "dynamicToolCall" => Some(format!("tool/{id}")),
-        "contextCompaction" => Some(format!("activity/{id}")),
-        _ => None,
-    }
-}
-/// The product's `under` (public_stream.rs): `block` is `key` or lies below it.
-fn under(block: &str, key: &str) -> bool {
-    block == key
-        || block
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 /// Every string, number and boolean leaf of `v` (null skipped). Numbers and bools use their JSON rendering.
 fn leaf_values(v: &Value, out: &mut Vec<String>) {
@@ -2407,8 +2342,9 @@ mod ctxuse_tests {
         );
     }
 
-    /// Amendment 5 E2/E3: malformed non-string session_id on init (123) or assistant (null)
-    /// must make context unknown rather than waving it through as absent.
+    /// Amendment 9 J9 retargets Amendment 5 E2. A non-string session_id is outside G: recorded
+    /// init and assistant session ids are strings (`success/stdout.jsonl:1` and `:2`). The judge
+    /// returns non-conformant for every value, including the old unknown hand.
     #[test]
     fn ctxuse_r201_malformed_session_id_type_is_unknown() {
         let x = r201_assistant("a1", "X", "s", 13); // 7 + 11 + 13 = 31
@@ -2416,23 +2352,38 @@ mod ctxuse_tests {
 
         let mut bad_init = r201_init("s");
         bad_init["session_id"] = json!(123);
-        assert_r201_pair(
-            "e2_malformed_init_session_id",
-            &[bad_init, x.clone(), end_s.clone()],
-            None,
-            None,
-            Some(31),
-        );
-
-        let mut bad_asst = x;
+        let mut bad_asst = x.clone();
         bad_asst["session_id"] = Value::Null;
-        assert_r201_pair(
-            "e2_illtyped_assistant_session_id",
-            &[r201_init("s"), bad_asst, end_s],
-            None,
-            None,
-            Some(31),
-        );
+        let rows = [
+            (
+                "e2_malformed_init_session_id",
+                vec![bad_init, x, end_s.clone()],
+                "system/init",
+                1u64,
+            ),
+            (
+                "e2_illtyped_assistant_session_id",
+                vec![r201_init("s"), bad_asst, end_s.clone()],
+                "assistant",
+                2u64,
+            ),
+        ];
+        for (label, frames, kind, line) in rows {
+            let raw = claude_lines(&frames);
+            let at = (frames.len() - 1) as u64;
+            let needle = format!("non-conformant {kind}, {line}");
+            for used in [None, Some(31)] {
+                let got = raw_usage_holds(
+                    "claude-stream-json-v1",
+                    raw.as_bytes(),
+                    &r201_parts(None, at, used),
+                );
+                assert!(
+                    got.as_ref().is_err_and(|err| err.contains(&needle)),
+                    "{label}: value {used:?} must be {needle}, got {got:?}"
+                );
+            }
+        }
     }
 
     /// Amendment 5 E3: a missing judge input is a refusal, never a pass-through.

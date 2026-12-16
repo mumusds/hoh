@@ -332,14 +332,6 @@ mod chain {
         }
     }
 
-    fn display_col_of(line: &str, byte_idx: usize) -> usize {
-        use unicode_width::UnicodeWidthChar as _;
-        line[..byte_idx]
-            .chars()
-            .map(|ch| ch.width().unwrap_or(0))
-            .sum()
-    }
-
     fn slice_from_display_col(line: &str, target_col: usize) -> &str {
         use unicode_width::UnicodeWidthChar as _;
         let mut col = 0usize;
@@ -352,103 +344,70 @@ mod chain {
         ""
     }
 
-    /// Locate a current (non-historical) Focus panel header `聚焦 {role}` in `lines`, returning
-    /// its `(row_index, display_column)`. Historical headers (`聚焦 {role} · 历史`) and inline
-    /// prose never match.
-    fn find_focus_panel_header(lines: &[&str], role: &str) -> Option<(usize, usize)> {
-        let label = format!("聚焦 {role}");
-        for (row_idx, line) in lines.iter().enumerate() {
-            let trimmed = line.trim_end();
-            let Some(prefix) = trimmed.strip_suffix(&label) else {
-                continue;
-            };
-            if prefix.is_empty() || prefix.ends_with("  ") {
-                return Some((row_idx, display_col_of(trimmed, prefix.len())));
-            }
-        }
-        None
+    /// Chain geometry (`ctxuse_chain::ROWS`/`COLS` = 32×140). Detail pane x is 84
+    /// (`app.rs` `columns` 1777 and `plan_frame` 6955-6963, detail width 56). Header row
+    /// is 1: row 0 is the top bar, and a Focus view's team band is empty
+    /// (`team_band_lines` 7585; `TEAM_BAND_MIN_ROWS` is 30 at `app.rs:1318`).
+    const CHAIN_COLS: usize = 140;
+    const DETAIL_X: usize = 84;
+    const _: () = assert!(DETAIL_X + 56 == CHAIN_COLS);
+    const HEADER_ROW: usize = 1;
+    const MIN_ROWS: usize = 12;
+
+    fn pane_text(line: &str) -> &str {
+        slice_from_display_col(line, DETAIL_X).trim_end()
     }
 
-    /// Read the Focus panel's own header `上下文 <value>` line directly below `聚焦 {role}` at
-    /// `focus_col`, stopping before the cost line (`费用 `) or Focus body/boundaries.
-    fn focus_panel_context_value(
-        lines: &[&str],
-        header_row: usize,
-        focus_col: usize,
-    ) -> Option<String> {
-        const MAX_FOCUS_HEADER_ROWS: usize = 12;
-        let end = (header_row + 1 + MAX_FOCUS_HEADER_ROWS).min(lines.len());
-        for line in &lines[header_row + 1..end] {
-            let pane = slice_from_display_col(line, focus_col).trim_end();
-            if pane.is_empty()
-                || pane.starts_with("费用 ")
-                || pane.starts_with("Attempt 边界")
-                || pane.starts_with("会话交接")
-                || pane.starts_with("块 ")
-                || pane.starts_with("聚焦 ")
-            {
-                break;
-            }
-            if let Some(val) = pane.strip_prefix("上下文 ") {
-                return Some(val.to_owned());
-            }
+    /// The context field on its declared row (`focus_items` 5866-5909, then
+    /// `focus_header_lines` 201-260). Order: title, session, epoch, optional attempt id,
+    /// optional `已移除`, `模型`, `活动`, optional `分析：`, `最近活动`, `上下文`. Each field
+    /// is complete on that row. A wrap or a historical title returns none.
+    fn focus_header_context<'a>(lines: &'a [&str], role: &str) -> Option<&'a str> {
+        let header = pane_text(lines.get(HEADER_ROW).copied().unwrap_or(""));
+        let title = format!("聚焦 {role}");
+        if header != title {
+            return None;
         }
-        None
-    }
-
-    /// A Focus title drawn by the client: `聚焦 ` at column 0, or after a two-space
-    /// pane pad. `聚焦 {role} · 历史` counts. `聚焦内容为空` has no space. A `选择聚焦 `
-    /// prompt does not end in two spaces, so it is not a title.
-    fn line_has_focus_title(line: &str) -> bool {
-        let trimmed = line.trim_end();
-        let Some(at) = trimmed.find("聚焦 ") else {
-            return false;
-        };
-        let prefix = &trimmed[..at];
-        prefix.is_empty() || prefix.ends_with("  ")
-    }
-
-    /// Rows whose text is allowed to carry an unfocused context reading.
-    ///
-    /// `TEAM_BAND_MIN_ROWS` is 30 (`crates/hoh-client/src/tui/app.rs:1318`); `plan_frame`
-    /// shows the team band only at that height (`app.rs:6932`) and splits the frame at
-    /// `app.rs:6946-6953` into top 1, team band, body, status_bar, editor 1, status 1.
-    /// The binding row is written by `statusline.rs:831` into that status_bar, which
-    /// sits directly above the editor (the second-to-last row). Walk upward from the
-    /// editor and stop at the first line that is not a statusline fact, so a body or
-    /// history copy stays outside the region.
-    ///
-    /// A shorter screen is a unit-test fragment, not a laid-out frame. The fragment
-    /// is the candidate text; `statusline_activity_context` is what admits a row.
-    fn activity_region_lines<'a>(lines: &'a [&str]) -> Vec<&'a str> {
-        const TEAM_BAND_MIN_ROWS: usize = 30;
-        if lines.len() < TEAM_BAND_MIN_ROWS {
-            return lines.to_vec();
+        let mut row = HEADER_ROW + 1;
+        let session = pane_text(lines.get(row).copied().unwrap_or(""));
+        if session.is_empty() || session.starts_with("模型 ") || session.starts_with("epoch ") {
+            return None;
         }
-        let editor_at = lines.len().saturating_sub(2);
-        let mut region = Vec::new();
-        let mut row = editor_at;
-        while row > 0 {
-            row -= 1;
-            let trimmed = lines[row].trim_end();
-            if trimmed.is_empty() {
-                if region.is_empty() {
-                    continue;
-                }
-                break;
-            }
-            if trimmed.starts_with("活动 ")
-                || trimmed.starts_with("费用 ")
-                || trimmed.starts_with("缺项 ")
-                || trimmed.starts_with("导出 ")
-            {
-                region.push(lines[row]);
-                continue;
-            }
-            break;
+        row += 1;
+        if !pane_text(lines.get(row).copied().unwrap_or("")).starts_with("epoch ") {
+            return None;
         }
-        region.reverse();
-        region
+        row += 1;
+        let mut next = pane_text(lines.get(row).copied().unwrap_or(""));
+        if !next.starts_with("模型 ") {
+            if next.is_empty() {
+                return None;
+            }
+            row += 1;
+            next = pane_text(lines.get(row).copied().unwrap_or(""));
+        }
+        if next == "已移除" {
+            row += 1;
+            next = pane_text(lines.get(row).copied().unwrap_or(""));
+        }
+        if !next.starts_with("模型 ") {
+            return None;
+        }
+        row += 1;
+        if !pane_text(lines.get(row).copied().unwrap_or("")).starts_with("活动 ") {
+            return None;
+        }
+        row += 1;
+        let mut field = pane_text(lines.get(row).copied().unwrap_or(""));
+        if field.starts_with("分析：") {
+            row += 1;
+            field = pane_text(lines.get(row).copied().unwrap_or(""));
+        }
+        if !field.starts_with("最近活动 ") {
+            return None;
+        }
+        row += 1;
+        pane_text(lines.get(row).copied().unwrap_or("")).strip_prefix("上下文 ")
     }
 
     /// Statusline binding row (`crates/hoh-client/src/tui/statusline.rs:831`):
@@ -489,18 +448,33 @@ mod chain {
         None
     }
 
-    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 8 J7.
-    /// A focused screen is read only from that role's current Focus panel header.
-    /// Any other Focus title (including `聚焦 {role} · 历史`) with no current panel
-    /// for this role is a failure: history, another role's body, and analysis text
-    /// are not a fallback. An unfocused screen reads only a statusline binding row
-    /// inside the activity region.
+    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 9 J11.
+    /// A focused screen is read only from the computed header row of the detail pane.
+    /// The row must be exactly `聚焦 {role}` with no `· 历史`, and the context value is
+    /// the declared field on its own row. A non-empty header that is not that title
+    /// fails and does not fall through. An empty header reads only body rows
+    /// (row 1 inclusive, two rows above the bottom exclusive): the status page and the
+    /// status bar. A frame shorter than 12 rows fails. Nothing is found by searching
+    /// the whole screen. Test terminals are 140 columns wide.
     fn role_context_field(screen: &str, role: &str, exact: &str) -> Result<(), String> {
         let lines: Vec<&str> = screen.lines().collect();
-        if let Some((row, col)) = find_focus_panel_header(&lines, role) {
-            let Some(actual) = focus_panel_context_value(&lines, row, col) else {
+        if lines.len() < MIN_ROWS {
+            return Err(format!(
+                "terminal height {} is below {MIN_ROWS}:\n{screen}",
+                lines.len()
+            ));
+        }
+        let header = pane_text(lines.get(HEADER_ROW).copied().unwrap_or(""));
+        let title = format!("聚焦 {role}");
+        if !header.is_empty() {
+            if header != title {
                 return Err(format!(
-                    "Focus panel for {role} (row {row}, col {col}) has no header `上下文` line:\n{screen}"
+                    "header pane is `{header}`, not the current Focus title `{title}`:\n{screen}"
+                ));
+            }
+            let Some(actual) = focus_header_context(&lines, role) else {
+                return Err(format!(
+                    "Focus header for {role} is not the declared field order:\n{screen}"
                 ));
             };
             if actual == exact {
@@ -510,12 +484,13 @@ mod chain {
                 "Focus panel for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
             ));
         }
-        if lines.iter().any(|line| line_has_focus_title(line)) {
-            return Err(format!(
-                "screen focuses a role but has no current Focus panel for {role}:\n{screen}"
-            ));
-        }
-        if let Some(actual) = statusline_activity_context(&activity_region_lines(&lines), role) {
+        let end = lines.len().saturating_sub(2);
+        let region = if end > HEADER_ROW {
+            &lines[HEADER_ROW..end]
+        } else {
+            &[]
+        };
+        if let Some(actual) = statusline_activity_context(region, role) {
             if actual == exact {
                 return Ok(());
             }
@@ -524,25 +499,57 @@ mod chain {
             ));
         }
         Err(format!(
-            "screen has no current Focus panel or statusline activity row for {role} carrying `上下文 {exact}`:\n{screen}"
+            "screen has no current Focus header or status-page activity row for {role} carrying `上下文 {exact}`:\n{screen}"
         ))
+    }
+
+    /// A 32×140 frame. `context_line` is the pane's `上下文` row when `activity` is absent.
+    /// An activity line is drawn at body row 12 and the header pane stays empty.
+    fn laid_out(role: &str, context_line: &str, activity: Option<&str>) -> String {
+        let pane = |text: &str| format!("{}{text}", " ".repeat(DETAIL_X));
+        let mut rows = vec![String::new(); 32];
+        rows[0] = "Run".to_owned();
+        rows[30] = ">".to_owned();
+        rows[31] = "host 已连接".to_owned();
+        if let Some(line) = activity {
+            rows[12] = line.to_owned();
+        } else {
+            rows[1] = pane(&format!("聚焦 {role}"));
+            rows[2] = pane("sess");
+            rows[3] = pane("epoch 1 · agent");
+            rows[4] = pane("att");
+            rows[5] = pane("模型 m");
+            rows[6] = pane("活动 运行中");
+            rows[7] = pane("最近活动 未知");
+            rows[8] = pane(context_line);
+            rows[9] = pane("费用 $0.10");
+        }
+        rows.join("\n")
     }
 
     #[test]
     fn ctxuse_r102_context_field_rejects_prefixed_percent() {
-        let prefixed = "聚焦 reviewer\n上下文 112% (31506/258400)\n";
+        let prefixed = laid_out("reviewer", "上下文 112% (31506/258400)", None);
         assert!(
-            role_context_field(prefixed, "reviewer", "12% (31506/258400)").is_err(),
+            role_context_field(&prefixed, "reviewer", "12% (31506/258400)").is_err(),
             "a leading digit must not satisfy 12%"
         );
-        let exact = "聚焦 reviewer\n上下文 12% (31506/258400)\n";
-        assert!(role_context_field(exact, "reviewer", "12% (31506/258400)").is_ok());
-        let activity = "活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400)\n";
-        assert!(role_context_field(activity, "reviewer", "15% (39714/258400)").is_ok());
-        let activity_bad = "活动 reviewer epoch 1 codex: 运行中 · 上下文 115% (39714/258400)\n";
-        assert!(role_context_field(activity_bad, "reviewer", "15% (39714/258400)").is_err());
-        let claude_bad = "聚焦 developer\n上下文 14% (40606/1000000)\n";
-        assert!(role_context_field(claude_bad, "developer", "4% (40606/1000000)").is_err());
+        let exact = laid_out("reviewer", "上下文 12% (31506/258400)", None);
+        assert!(role_context_field(&exact, "reviewer", "12% (31506/258400)").is_ok());
+        let activity = laid_out(
+            "reviewer",
+            "",
+            Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400)"),
+        );
+        assert!(role_context_field(&activity, "reviewer", "15% (39714/258400)").is_ok());
+        let activity_bad = laid_out(
+            "reviewer",
+            "",
+            Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 115% (39714/258400)"),
+        );
+        assert!(role_context_field(&activity_bad, "reviewer", "15% (39714/258400)").is_err());
+        let claude_bad = laid_out("developer", "上下文 14% (40606/1000000)", None);
+        assert!(role_context_field(&claude_bad, "developer", "4% (40606/1000000)").is_err());
     }
 
     fn close_pty(mut child: pty::Hoh) {
@@ -1153,15 +1160,15 @@ mod chain {
             "body text after cost line must not satisfy when Focus header has no context line"
         );
 
-        // Letter prefix and digit prefix must fail.
-        let letter_prefix = "聚焦 reviewer\n上下文 x12% (31506/258400)\n";
+        // Letter prefix and digit prefix must fail on the computed context row.
+        let letter_prefix = laid_out("reviewer", "上下文 x12% (31506/258400)", None);
         assert!(
-            role_context_field(letter_prefix, "reviewer", "12% (31506/258400)").is_err(),
+            role_context_field(&letter_prefix, "reviewer", "12% (31506/258400)").is_err(),
             "letter prefix must fail"
         );
-        let digit_prefix = "聚焦 developer\n上下文 1150% (150/100)\n";
+        let digit_prefix = laid_out("developer", "上下文 1150% (150/100)", None);
         assert!(
-            role_context_field(digit_prefix, "developer", "150% (150/100)").is_err(),
+            role_context_field(&digit_prefix, "developer", "150% (150/100)").is_err(),
             "digit prefix must fail"
         );
 
@@ -1172,27 +1179,49 @@ mod chain {
             "qa activity row must not satisfy reviewer"
         );
 
-        // Positive: real two-pane split Focus panel for reviewer.
-        let real_split = [
-            pad("#3 run.created", "聚焦 reviewer"),
-            pad("#4 task.created", "sess-att-rev"),
-            pad("#5 attempt.created", "epoch 1 · codex"),
-            pad("#6 attempt.moved", "att-rev"),
-            pad("#7 public.activity", "模型 gpt-5.3-codex"),
-            pad("#8 public.activity", "活动 运行中"),
-            pad("#9 public.activity", "最近活动 2026-12-15T00:00:00Z"),
-            pad("#10 run.blocker_claimed", "上下文 12% (31506/258400)"),
-            pad("#11 question.asked", "费用 $0.10"),
-        ]
-        .join("\n");
+        // Positive: real two-pane split Focus panel for reviewer, on a 32×140 frame.
+        // Row 0 is the top bar. The left pane still carries the timeline text.
+        let mut split_rows = vec![String::new(); 32];
+        split_rows[0] = "Run".to_owned();
+        let right = [
+            "聚焦 reviewer",
+            "sess-att-rev",
+            "epoch 1 · codex",
+            "att-rev",
+            "模型 gpt-5.3-codex",
+            "活动 运行中",
+            "最近活动 2026-12-15T00:00:00Z",
+            "上下文 12% (31506/258400)",
+            "费用 $0.10",
+        ];
+        let left = [
+            "#3 run.created",
+            "#4 task.created",
+            "#5 attempt.created",
+            "#6 attempt.moved",
+            "#7 public.activity",
+            "#8 public.activity",
+            "#9 public.activity",
+            "#10 run.blocker_claimed",
+            "#11 question.asked",
+        ];
+        for (index, (left_text, right_text)) in left.iter().zip(right).enumerate() {
+            split_rows[index + 1] = pad(left_text, right_text);
+        }
+        split_rows[30] = ">".to_owned();
+        split_rows[31] = "host 已连接".to_owned();
+        let real_split = split_rows.join("\n");
         assert!(
             role_context_field(&real_split, "reviewer", "12% (31506/258400)").is_ok(),
             "real split Focus panel must pass"
         );
-        let activity_with_analysis =
-            "活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400) · 分析：reading\n";
+        let activity_with_analysis = laid_out(
+            "reviewer",
+            "",
+            Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400) · 分析：reading"),
+        );
         assert!(
-            role_context_field(activity_with_analysis, "reviewer", "15% (39714/258400)").is_ok(),
+            role_context_field(&activity_with_analysis, "reviewer", "15% (39714/258400)").is_ok(),
             "named role activity row with trailing analysis must pass"
         );
     }
@@ -1609,7 +1638,7 @@ mod chain {
         );
         assert!(
             role_context_field(
-                "聚焦 developer\n上下文 71% (89/125)\n费用 $0.38\n",
+                &laid_out("developer", "上下文 71% (89/125)", None),
                 "developer",
                 right
             )
@@ -1618,7 +1647,11 @@ mod chain {
         );
         assert!(
             role_context_field(
-                "活动 developer epoch 1 claude: 运行中 · 上下文 71% (89/125)\n",
+                &laid_out(
+                    "developer",
+                    "",
+                    Some("活动 developer epoch 1 claude: 运行中 · 上下文 71% (89/125)")
+                ),
                 "developer",
                 right
             )
@@ -1890,5 +1923,45 @@ mod chain {
             missed.is_empty(),
             "round-4 panel decisions on a 140-column screen: {missed:?}"
         );
+    }
+
+    /// Amendment 9 J11. The layout table is pinned to the client drawing code. The chain
+    /// PTY tests (`ctxuse_e1_*`, the codex and claude chains, `ctxuse_j6c_*`) are the pin
+    /// against real screens of those fixtures: they call `role_context_field` on the
+    /// captured 32×140 frame. If a cited line moves, this test fails and the table is
+    /// reviewed. The reader does not search the screen for a new row.
+    #[test]
+    fn ctxuse_r403_j11_layout_pin_matches_client_drawing_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-client/src/tui");
+        let read = |name: &str| {
+            let path = root.join(name);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+        };
+        let app = read("app.rs");
+        let status = read("statusline.rs");
+        let icons = read("icons.rs");
+        assert!(
+            app.contains("const TEAM_BAND_MIN_ROWS: u16 = 30"),
+            "team band minimum moved"
+        );
+        assert!(
+            app.contains("if self.view != View::Workspace"),
+            "team band is no longer limited to the Workspace"
+        );
+        assert!(
+            app.contains("Constraint::Length(56)"),
+            "detail pane width moved"
+        );
+        assert!(
+            app.contains("let mut title = format!(\"聚焦 {}\", target.role);"),
+            "focus title format moved"
+        );
+        assert!(status.contains("\"上下文 {}\""), "context field moved");
+        assert!(
+            status.contains("活动 {role} epoch {epoch} {agent}:"),
+            "activity line moved"
+        );
+        assert!(icons.contains("Icon::Dot => \"·\""), "dot glyph moved");
     }
 }
