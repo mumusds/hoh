@@ -2558,4 +2558,91 @@ mod ctxuse_tests {
             );
         }
     }
+
+    fn j8_held_log(lines: &[Value]) -> Log {
+        let raw = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        Log::new(Family::CodexHeld, raw.as_bytes())
+    }
+
+    fn j8_clean(n: u64) -> BTreeMap<u64, Guard> {
+        (0..n).map(|offset| (offset, Guard::Clean)).collect()
+    }
+
+    fn j8_started(id: &str, ty: &str, marker: &str) -> Value {
+        json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "t",
+                "turnId": "r",
+                "item": {
+                    "id": id,
+                    "type": ty,
+                    "phase": "final_answer",
+                    "marker": marker
+                }
+            }
+        })
+    }
+
+    fn j8_completed(id: &str) -> Value {
+        json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "t",
+                "turnId": "r",
+                "item": { "id": id, "type": "agentMessage", "phase": "final_answer" }
+            }
+        })
+    }
+
+    /// Amendment 8 J8 hand positions (docs/m4-native-public-streams.md, after an id's own
+    /// item/completed). Offset 0 opens agentMessage `m`, offset 1 completes it, offset 2 starts
+    /// the same id again with a different marker so it is not an exact duplicate.
+    /// Hand: the only `item/started/agentMessage` reuse is offset 2.
+    #[test]
+    fn ctxuse_j8_reuse_position_after_completed_is_offset_2() {
+        let frames = [
+            j8_started("m", "agentMessage", "a"),
+            j8_completed("m"),
+            j8_started("m", "agentMessage", "b"),
+        ];
+        let log = j8_held_log(&frames);
+        assert_eq!(
+            log.reused_offsets("item/started/agentMessage", &j8_clean(3)),
+            vec![2],
+            "hand reuse position of the later item/started is 2"
+        );
+    }
+
+    /// Amendment 8 J8: an exact repeat of item/started before completion is dropped, not diagnosed.
+    /// Hand: reuse count of `item/started/agentMessage` is 0.
+    #[test]
+    fn ctxuse_j8_identical_item_started_before_complete_is_not_reuse() {
+        let started = j8_started("m", "agentMessage", "same");
+        let log = j8_held_log(&[started.clone(), started]);
+        let got = log.reused_offsets("item/started/agentMessage", &j8_clean(2));
+        assert!(
+            got.is_empty(),
+            "hand reuse count of an identical item/started is 0, got {got:?}"
+        );
+    }
+
+    /// Amendment 8 J8: item/started commandExecution, then item/started agentMessage on the same id.
+    /// Hand: offset 1 is a reuse of kind `item/started/agentMessage`.
+    #[test]
+    fn ctxuse_j8_command_then_agent_message_reuses_offset_1() {
+        let frames = [
+            j8_started("m", "commandExecution", "tool"),
+            j8_started("m", "agentMessage", "msg"),
+        ];
+        let log = j8_held_log(&frames);
+        assert_eq!(
+            log.reused_offsets("item/started/agentMessage", &j8_clean(2)),
+            vec![1],
+            "hand reuse position of the agentMessage start is 1"
+        );
+    }
 }

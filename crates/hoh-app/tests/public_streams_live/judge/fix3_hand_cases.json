@@ -1,0 +1,2345 @@
+[
+ {
+  "case": "sum",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 37,
+  "wrong": 271
+ },
+ {
+  "case": "no_creation",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 37,
+  "wrong": 24
+ },
+ {
+  "case": "output_counted",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 37,
+  "wrong": 43
+ },
+ {
+  "case": "uncapped",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "w",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "W",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "w"
+      }
+     ],
+     "usage": {
+      "input_tokens": 56,
+      "cache_creation_input_tokens": 31,
+      "cache_read_input_tokens": 101,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 188,
+  "wrong": 125
+ },
+ {
+  "case": "R200",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xm",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xm"
+      }
+     ],
+     "usage": {
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 89,
+  "wrong": 37
+ },
+ {
+  "case": "R200_absent",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xu",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xu"
+      }
+     ]
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "R203",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 37,
+  "wrong": 89
+ },
+ {
+  "case": "R204_number",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": 87
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "R204_conflict",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i2",
+    "session_id": "other"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "R205",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xm",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xm"
+      }
+     ],
+     "usage": {
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "new_unmeasurable",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xu",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xu"
+      }
+     ]
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 64
+ },
+ {
+  "case": "overflow",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "o",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "O",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "o"
+      }
+     ],
+     "usage": {
+      "input_tokens": 18446744073709551615,
+      "cache_creation_input_tokens": 1,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 64
+ },
+ {
+  "case": "noid",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "p",
+    "parent_tool_use_id": null,
+    "message": {
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "p"
+      }
+     ],
+     "usage": {
+      "input_tokens": 4,
+      "cache_creation_input_tokens": 5,
+      "cache_read_input_tokens": 12,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 64
+ },
+ {
+  "case": "G1",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 64
+ },
+ {
+  "case": "G2_own",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 89
+ },
+ {
+  "case": "G2_absent",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    }
+   }
+  ],
+  "expected": null,
+  "wrong": 89
+ },
+ {
+  "case": "G2_foreign",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "other"
+   }
+  ],
+  "expected": null,
+  "wrong": 89
+ },
+ {
+  "case": "G2_boundary",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "other"
+   }
+  ],
+  "expected": null,
+  "wrong": 89
+ },
+ {
+  "case": "G2_ok",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    }
+   }
+  ],
+  "expected": 89,
+  "wrong": 64
+ },
+ {
+  "case": "G2_first_missing",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": ""
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "yf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "yf"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "other"
+   }
+  ],
+  "expected": null,
+  "wrong": 89
+ },
+ {
+  "case": "G5_extra",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own",
+    "extra_unknown": 1
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "G5_reinit",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own",
+    "extra_unknown": 1
+   },
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i2",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "refused_newest",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xx",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own",
+    "extra_unknown": 1
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "refused_repair",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xx",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own",
+    "extra_unknown": 1
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "absent_to_named",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xn",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xn"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    }
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 89,
+  "wrong": 37
+ },
+ {
+  "case": "named_to_absent",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "system",
+    "subtype": "compact_boundary",
+    "uuid": "k",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xn",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xn"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    }
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 89,
+  "wrong": 37
+ },
+ {
+  "case": "repair_with_sid",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "b",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xm"
+      }
+     ],
+     "usage": {
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    }
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "repair_without_sid",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xm",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xm"
+      }
+     ],
+     "usage": {
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xn",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "xn"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    }
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "legal_subagent",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": "tool",
+    "message": {
+     "id": "Y",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 64,
+  "wrong": 89
+ },
+ {
+  "case": "replayed_foreign",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "xf",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "assistant",
+    "uuid": "z",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "Z",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "z"
+      }
+     ],
+     "usage": {
+      "input_tokens": 17,
+      "cache_creation_input_tokens": 18,
+      "cache_read_input_tokens": 29,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "q2",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "other"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": null,
+  "wrong": 64
+ },
+ {
+  "case": "no_init_valid_result",
+  "frames": [
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "other"
+   }
+  ],
+  "expected": null,
+  "wrong": 37
+ },
+ {
+  "case": "two_blocks_same_id",
+  "frames": [
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "i",
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "x",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ],
+     "usage": {
+      "input_tokens": 3,
+      "cache_creation_input_tokens": 13,
+      "cache_read_input_tokens": 21,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "assistant",
+    "uuid": "y",
+    "parent_tool_use_id": null,
+    "message": {
+     "id": "X",
+     "model": "m",
+     "content": [
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ],
+     "usage": {
+      "input_tokens": 5,
+      "cache_creation_input_tokens": 16,
+      "cache_read_input_tokens": 68,
+      "output_tokens": 6
+     }
+    },
+    "session_id": "own"
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "r",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 271,
+     "output_tokens": 19
+    },
+    "total_cost_usd": 0.375,
+    "modelUsage": {
+     "m": {
+      "contextWindow": 125,
+      "canonicalModel": "m"
+     }
+    },
+    "session_id": "own"
+   }
+  ],
+  "expected": 37,
+  "wrong": 89
+ }
+]
