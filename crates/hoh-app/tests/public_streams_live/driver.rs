@@ -827,15 +827,19 @@ pub fn marked(project_id: &str) -> (Vec<u32>, Vec<String>) {
 /// or a stat that fails is a problem; an environment that cannot be read is a problem unless the process provably is
 /// not a turn's ([`observe::may_be_ours`]); a process gone is not left.
 pub fn marked_scan(project_id: &str) -> (Vec<u32>, Vec<String>) {
-    use observe::Reads as _;
+    marked_scan_by(&observe::Procfs, project_id)
+}
+
+/// [`marked_scan`] through `reads`, so a test can show an empty environ before exec finishes.
+pub fn marked_scan_by(reads: &impl observe::Reads, project_id: &str) -> (Vec<u32>, Vec<String>) {
     let marker = format!("{}={project_id}/", hoh_app::host::ATTEMPT_ENV);
     let (mut left, mut problems) = (Vec::new(), Vec::new());
-    let pids = match observe::Procfs.pids() {
+    let pids = match reads.pids() {
         Ok(pids) => pids,
         Err(problem) => return (left, vec![problem]),
     };
     for pid in pids.into_iter().filter(|pid| *pid != std::process::id()) {
-        let start = match observe::stat_read(pid) {
+        let start = match observe::stat_by(reads, pid) {
             Ok(Some(stat)) => stat.start,
             Ok(None) => continue,
             Err(problem) => {
@@ -843,8 +847,8 @@ pub fn marked_scan(project_id: &str) -> (Vec<u32>, Vec<String>) {
                 continue;
             }
         };
-        let environ = observe::Procfs.read(pid, "environ");
-        match observe::proc_read(&observe::Procfs, pid, start, "environ", environ) {
+        let environ = reads.read(pid, "environ");
+        match observe::proc_read(reads, pid, start, "environ", environ) {
             Ok(Some(env)) => {
                 if env
                     .split(|b| *b == 0)
@@ -4598,6 +4602,60 @@ mod tests {
         assert!(
             !problems.iter().any(|p| p.contains("/proc/1/")),
             "{problems:?}"
+        );
+    }
+
+    /// FLAKE-75: `/proc/<pid>/environ` read before the child has finished exec is `Ok(empty)`.
+    /// `marked_scan` treats that as "not marked", so the shown pid is absent from `left`.
+    /// `EmptyEnvironUntil` returns that empty read until `ready` is set. This scan does not wait.
+    struct EmptyEnvironUntil {
+        pid: u32,
+        ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl observe::Reads for EmptyEnvironUntil {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            observe::Procfs.pids()
+        }
+
+        fn read(&self, pid: u32, file: &str) -> std::io::Result<Vec<u8>> {
+            if pid == self.pid
+                && file == "environ"
+                && !self.ready.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Vec::new());
+            }
+            observe::Procfs.read(pid, file)
+        }
+
+        fn link(&self, pid: u32, link: &str) -> std::io::Result<std::path::PathBuf> {
+            observe::Procfs.link(pid, link)
+        }
+    }
+
+    #[test]
+    fn flake75_s2d1_fix2_p3_empty_environ_before_exec_is_not_left() {
+        let project_id = format!("s2d1-fix2-flake75-{}", std::process::id());
+        let marker = format!("{project_id}/attempt-1");
+        let mut shown = Command::new("/usr/bin/perl")
+            .args(["-e", "$|=1; print \"ready\\n\"; <STDIN>"])
+            .env(hoh_app::host::ATTEMPT_ENV, &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = shown.id();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads = EmptyEnvironUntil {
+            pid,
+            ready: ready.clone(),
+        };
+        let (left, problems) = marked_scan_by(&reads, &project_id);
+        drop(shown.stdin.take());
+        let _ = shown.wait();
+        assert!(
+            left.contains(&pid),
+            "empty environ before exec is not left: {left:?} problems={problems:?}"
         );
     }
 
