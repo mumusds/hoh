@@ -102,7 +102,9 @@ mod tests {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "ucd" {
+            // `ucd` is locked Unicode data. `s4b2-fix1-guard-cases` holds synthetic
+            // guard sources the width guard scans; it is not a measured platform.
+            if name == "ucd" || name == "s4b2-fix1-guard-cases" {
                 continue;
             }
             on_disk.insert(name);
@@ -915,6 +917,38 @@ mod tests {
         assert!(
             missed.is_empty(),
             "width source guard missed S4b-2 bypasses / invariants: {missed:?}"
+        );
+    }
+
+    /// Source-only bypasses the denylist does not see: `cfg!`, `#[cfg]`, and macro-wrapped
+    /// `option_env` / `include_str` idents (no `option_env!(` / `include_str!(` token).
+    #[test]
+    fn test_t07s4b2_r100_source_guard_misses_cfg_and_wrapped_macros() {
+        let root = repo_root();
+        let text = std::fs::read_to_string(
+            root.join("tests/fixtures/terminal-width/s4b2-fix1-guard-cases/cases.json"),
+        )
+        .unwrap();
+        let cases: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids = [
+            "P1-cfg-debug_assertions-helper",
+            "P2-const-generic-arg",
+            "P3-attr-cfg-fn",
+            "M2-macro-wrapped-allowed-name",
+            "M4-macro-wrapped-include_str-rs",
+        ];
+        let mut missed = Vec::new();
+        for id in ids {
+            let width = cases[id]["hoh-client/src/width.rs"].as_str().unwrap_or("");
+            assert!(!width.is_empty(), "{id}: fixture has no width.rs");
+            if check_no_env_or_path_hints("hoh-client/src/width.rs", width).is_empty() {
+                missed.push(id);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "source guard did not reject cfg/wrapped-macro bypasses: {}",
+            missed.join(", ")
         );
     }
 }
