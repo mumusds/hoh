@@ -911,7 +911,7 @@ fn test_027_01_reviewed_keys_close_the_projected_objects_but_not_maps_or_bags() 
     // A frame the projection never reads is not checked.
     assert!(
         claude
-            .check(&json!({"type": "system", "subtype": "init", "anything": 1}))
+            .check(&json!({"type": "system", "subtype": "status", "anything": 1}))
             .is_empty()
     );
     // Malformed tables are refused.
@@ -1979,4 +1979,81 @@ fn test_027_01_ctxuse_reviewed_keys_cover_newly_mapped_context_fields() {
         !pi.check(&pi_bad_stop).is_empty(),
         "pi-rpc-v1 must reject non-string stopReason"
     );
+}
+
+/// CTXUSE-R-204, DC-CTXUSE Amendment 5 E2: the claude normaliser reads `system/init.session_id` to decide a public
+/// value (`context_used`), so the init frame is reviewed key by key: its session is mapped as a string, a value of
+/// another type is a finding and never a missing session, and a member no review knows is reported.
+#[test]
+fn test_027_01_ctxuse_e2_the_init_session_id_is_a_mapped_reviewed_key() {
+    let claude = keys_of("claude-stream-json-v1");
+    let init =
+        json!({"type": "system", "subtype": "init", "uuid": "u", "session_id": "s", "cwd": "/w"});
+    assert_eq!(claude.check(&init), []);
+    let mut numeric = init.clone();
+    numeric["session_id"] = json!(123);
+    assert_eq!(
+        claude.check(&numeric),
+        [keys::Finding::Type {
+            path: "system/init".into(),
+            key: "session_id".into(),
+            want: "string".into(),
+            got: "integer".into()
+        }]
+    );
+    let mut extra = init.clone();
+    extra["x_future"] = json!(1);
+    assert_eq!(
+        claude.check(&extra),
+        [keys::Finding::Unreviewed {
+            path: "system/init".into(),
+            key: "x_future".into()
+        }]
+    );
+    // Only what is read is mapped: the model, the tools and the paths of an init stay reviewed_ignored.
+    assert_eq!(
+        claude
+            .frame_spec_of(&init)
+            .expect("a reviewed init")
+            .mapped
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["session_id", "subtype", "type", "uuid"]
+    );
+    // Every init of the family's recordings is inside the review, and its session is checked in each.
+    let family = built()
+        .family("claude-stream-json-v1")
+        .expect("claude-stream-json-v1");
+    let mut recorded = 0;
+    for (at, mut frame) in declared_frames(family) {
+        if frame["type"] != "system" || frame["subtype"] != "init" {
+            continue;
+        }
+        recorded += 1;
+        assert_eq!(claude.check(&frame), [], "{at}");
+        frame["session_id"] = json!(1);
+        assert_eq!(claude.check(&frame).len(), 1, "{at}");
+    }
+    assert!(recorded > 0, "no recorded init");
+    // The family's own fixture probes both, so the suite's reviewed_keys case fails for a table that stops checking
+    // the init (every one before mapping it: the frame was listed as never projected).
+    let fixture = fixture_of(family);
+    let (truth, why) = reviewed_keys_case(&claude, &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    let mut table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    table["frames"]
+        .as_object_mut()
+        .expect("frames")
+        .remove("system/init")
+        .expect("the init spec");
+    table["unprojected"]
+        .as_array_mut()
+        .expect("unprojected")
+        .push(json!("system/init"));
+    let unread = keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).expect("keys");
+    let (truth, why) = reviewed_keys_case(&unread, &fixture);
+    assert_eq!(truth, Truth::No, "{why}");
+    assert!(why.contains("reject probe"), "{why}");
 }

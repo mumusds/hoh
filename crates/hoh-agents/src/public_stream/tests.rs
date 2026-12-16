@@ -4073,6 +4073,648 @@ fn ctxuse_r107_missing_parent_does_not_consume_the_message_id() {
     );
 }
 
+// DC-CTXUSE Amendment 5 E1 and E2. Hand constants, written down from the frames below and never computed by the product:
+//   X = 7 + 11 + 23 = 41    Y = 7 + 11 + 55 = 73    Z = 7 + 11 + 46 = 64
+// The window is 100, so a known value v reads v%. The result's accounting is input 241, output 17, cost 0.625 in every
+// case: no accounting number equals a context value. The own session is `s`, the foreign one `t`.
+
+const E1_X: u64 = 23;
+const E1_Y: u64 = 55;
+const E1_Z: u64 = 46;
+
+/// One content block of the main-loop message `id` in `session`: input 7, cache creation 11, `read` from the cache.
+fn ctxuse_e1_block(uuid: &str, session: &str, id: &str, read: u64) -> Value {
+    json!({
+        "type": "assistant",
+        "uuid": uuid,
+        "session_id": session,
+        "parent_tool_use_id": null,
+        "message": {
+            "id": id,
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "m"}],
+            "usage": {
+                "input_tokens": 7,
+                "cache_creation_input_tokens": 11,
+                "cache_read_input_tokens": read,
+                "output_tokens": 2
+            }
+        }
+    })
+}
+
+/// `block` without the member `key` of its `message.usage`.
+fn ctxuse_e1_without(mut block: Value, key: &str) -> Value {
+    block["message"]["usage"]
+        .as_object_mut()
+        .expect("usage")
+        .remove(key)
+        .expect("the member was there");
+    block
+}
+
+/// `block` without its whole `message.usage`.
+fn ctxuse_e1_without_usage(mut block: Value) -> Value {
+    block["message"]
+        .as_object_mut()
+        .expect("message")
+        .remove("usage")
+        .expect("the usage was there");
+    block
+}
+
+fn ctxuse_e1_init() -> Value {
+    json!({"type": "system", "subtype": "init", "uuid": "init", "session_id": "s"})
+}
+
+fn ctxuse_e1_boundary() -> Value {
+    json!({"type": "system", "subtype": "compact_boundary", "uuid": "boundary", "session_id": "s"})
+}
+
+fn ctxuse_e1_result(session: Option<&str>) -> Value {
+    let mut frame = json!({
+        "type": "result",
+        "subtype": "success",
+        "uuid": "end",
+        "is_error": false,
+        "usage": {"input_tokens": 241, "output_tokens": 17},
+        "total_cost_usd": 0.625,
+        "modelUsage": {"claude-opus-5-5": {"contextWindow": 100}}
+    });
+    if let Some(session) = session {
+        frame["session_id"] = json!(session);
+    }
+    frame
+}
+
+/// The persisted usage (the whole payload) and the projected context and reason of `frames`' only `result`.
+/// `want` is the hand value: known reads `want`% with no reason, unknown reads null with the reason `missing_used`.
+fn ctxuse_e1_check(frames: &[Value], want: Option<u64>, why: &str) {
+    use hoh_core::verification::activity_view::ContextUse;
+    let mut n = admitted(Mode::Claude, "2.1.346");
+    let usages: Vec<Value> = frames
+        .iter()
+        .enumerate()
+        .flat_map(|(i, frame)| n.feed(frame, i as u64))
+        .filter_map(|part| part.usage)
+        .map(|usage| serde_json::to_value(usage).expect("usage JSON"))
+        .collect();
+    assert_eq!(usages.len(), 1, "{why}: one result, one usage");
+    let row = ctxuse_project_usage("developer", "claude", usages[0].clone());
+    assert_eq!(
+        (
+            usages[0].clone(),
+            row.context,
+            row.context_unknown_reason.as_deref(),
+        ),
+        (
+            json!({
+                "input_tokens": 241,
+                "output_tokens": 17,
+                "total_tokens": null,
+                "cost_usd": 0.625,
+                "context_used": want,
+                "context_limit": 100
+            }),
+            want.map(|used| ContextUse {
+                used,
+                limit: 100,
+                percent: used,
+            }),
+            want.is_none().then_some("missing_used"),
+        ),
+        "{why}"
+    );
+}
+
+/// CTXUSE-R-200: X's block without `input_tokens` appeared before the boundary, so X' after it is no new message.
+/// probe.log `incomplete_pre`: unknown, never 41.
+#[test]
+fn ctxuse_e1_r200_incomplete_message_replayed_after_compaction_is_unknown() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_without(ctxuse_e1_block("x1", "s", "X", E1_X), "input_tokens"),
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "X appeared before the boundary without input_tokens; X' must not become 41",
+    );
+}
+
+/// CTXUSE-R-200: Y is the only new message after the boundary. probe.log `incomplete_pre_new`: Y = 73, never X' = 41.
+#[test]
+fn ctxuse_e1_r200_incomplete_message_replayed_after_a_new_one_keeps_the_new_one() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_without(ctxuse_e1_block("x1", "s", "X", E1_X), "input_tokens"),
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("y1", "s", "Y", E1_Y),
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(73),
+        "Y = 73 is the newest message after the boundary; X' must not replace it with 41",
+    );
+}
+
+/// CTXUSE-R-200: the whole `usage` is absent from X's first block. probe.log `no_usage_pre`: unknown, never 41.
+#[test]
+fn ctxuse_e1_r200_message_without_usage_replayed_after_compaction_is_unknown() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_without_usage(ctxuse_e1_block("x1", "s", "X", E1_X)),
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "X appeared before the boundary without usage; X' must not become 41",
+    );
+}
+
+/// CTXUSE-R-200, the same chain one step earlier: the reviewed keys refuse X's first block (a string `input_tokens`),
+/// so nothing of it is mapped, and X still appeared. Derivation: E1 registers a block "whatever its usage holds", so X'
+/// after the boundary is unknown, never 41.
+#[test]
+fn ctxuse_e1_r200_refused_message_replayed_after_compaction_is_unknown() {
+    let mut refused = ctxuse_e1_block("x1", "s", "X", E1_X);
+    refused["message"]["usage"]["input_tokens"] = json!("7");
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            refused,
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "the guard refused X's first block, which still appeared; X' must not become 41",
+    );
+}
+
+/// CTXUSE-R-203: session `t`'s X does not use up session `s`'s X. probe.log `different_session_same_id`: 41.
+#[test]
+fn ctxuse_e1_r203_foreign_message_does_not_hide_the_own_one() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("f1", "t", "X", E1_Y),
+            ctxuse_e1_block("x1", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(41),
+        "session s's X is a new message of s: 41",
+    );
+}
+
+/// CTXUSE-R-203 across a boundary. probe.log `different_session_across_boundary`: 41.
+#[test]
+fn ctxuse_e1_r203_foreign_message_before_compaction_does_not_hide_the_own_one() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("f1", "t", "X", E1_Y),
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("x1", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(41),
+        "session s's X was never seen before the boundary: 41",
+    );
+}
+
+/// CTXUSE-R-203: the own X comes last, so it is the newest message. edges.log `first_wrong_then_valid`: X's value.
+#[test]
+fn ctxuse_e1_r203_own_message_after_a_foreign_one_and_another_is_the_newest() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("f1", "t", "X", E1_X),
+            ctxuse_e1_block("y1", "s", "Y", E1_Y),
+            ctxuse_e1_block("x1", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(41),
+        "session s's X is newer than Y: 41, not 73",
+    );
+}
+
+/// E1 decides a case the old text left open: a block of a conflicting session after a legal own message. Derivation: "a
+/// block whose session conflicts with the established session ... makes the current context UNKNOWN". edges.log
+/// `later_foreign` had 64 under the old text.
+#[test]
+fn ctxuse_e1_foreign_block_after_an_own_message_is_unknown() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            ctxuse_e1_block("f1", "t", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "a session conflict makes the current context unknown; 64 must not stand",
+    );
+    // The next own message is the newest one again.
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            ctxuse_e1_block("f1", "t", "X", E1_X),
+            ctxuse_e1_block("y1", "s", "Y", E1_Y),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(73),
+        "Y is the newest own message after the conflict: 73",
+    );
+}
+
+/// The same decision for a later block of a foreign message already seen: E1 says "a block", not "a message".
+#[test]
+fn ctxuse_e1_later_block_of_a_foreign_message_is_unknown_too() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("f1", "t", "X", E1_X),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            ctxuse_e1_block("f2", "t", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "a later block of the foreign message is a conflict too; 64 must not stand",
+    );
+}
+
+/// CTXUSE-R-205: the newest call decides. Z = 64 is legal, then a new message lacks a cache field. edges.log
+/// `later_incomplete`: unknown, never the previous 64.
+#[test]
+fn ctxuse_e1_r205_newest_message_missing_a_field_is_unknown_not_the_previous_value() {
+    for key in [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        ctxuse_e1_check(
+            &[
+                ctxuse_e1_init(),
+                ctxuse_e1_block("z1", "s", "Z", E1_Z),
+                ctxuse_e1_without(ctxuse_e1_block("x1", "s", "X", E1_X), key),
+                ctxuse_e1_result(Some("s")),
+            ],
+            None,
+            &format!("the newest message lacks {key}; 64 must not stand"),
+        );
+    }
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            ctxuse_e1_without_usage(ctxuse_e1_block("x1", "s", "X", E1_X)),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "the newest message lacks its usage; 64 must not stand",
+    );
+}
+
+/// CTXUSE-R-205: 7 + 11 + u64::MAX does not fit. edges.log `later_overflow`: unknown, never the previous 64.
+#[test]
+fn ctxuse_e1_r205_newest_message_overflowing_is_unknown_not_the_previous_value() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            ctxuse_e1_block("x1", "s", "X", u64::MAX),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "the newest message's sum does not fit; 64 must not stand",
+    );
+}
+
+/// CTXUSE-R-205 for a block the reviewed keys refuse (an unreviewed `usage` member): it is the newest message and has
+/// no measurement. Derivation: E1's "a missing value means unknown, never the previous value".
+#[test]
+fn ctxuse_e1_r205_newest_message_refused_is_unknown_not_the_previous_value() {
+    let mut refused = ctxuse_e1_block("x1", "s", "X", E1_X);
+    refused["message"]["usage"]["x_future"] = json!(1);
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("z1", "s", "Z", E1_Z),
+            refused,
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "the guard refused the newest message; 64 must not stand",
+    );
+}
+
+/// A block the reviewed keys refuse is its message's first appearance: the complete block after it repairs nothing.
+#[test]
+fn ctxuse_e1_refused_first_block_is_not_repaired_by_a_later_one() {
+    let mut refused = ctxuse_e1_block("x1", "s", "X", E1_X);
+    refused["message"]["usage"]["x_future"] = json!(1);
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            refused,
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "X's first block was refused; its second must not become 41",
+    );
+}
+
+/// The first appearance decides: X's first block lacks `input_tokens`, its second is complete. Derivation: E1's "a
+/// later block of the same message never repairs it". edges.log `first_no_input_then_valid` had 31 under the old text.
+#[test]
+fn ctxuse_e1_first_block_decides_and_a_later_block_never_repairs_it() {
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_without(ctxuse_e1_block("x1", "s", "X", E1_X), "input_tokens"),
+            ctxuse_e1_block("x2", "s", "X", E1_X),
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "X's first block has no input_tokens; its second must not become 41",
+    );
+    // A later block of a measured message does not replace its value (41, not 73).
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("x1", "s", "X", E1_X),
+            ctxuse_e1_block("x2", "s", "X", E1_Y),
+            ctxuse_e1_result(Some("s")),
+        ],
+        Some(41),
+        "X's first block is 41; its second does not count",
+    );
+}
+
+/// E1: a main-loop block without a message id makes the current context unknown. The next message with one is known.
+#[test]
+fn ctxuse_e1_main_loop_block_without_a_message_id_is_unknown() {
+    let mut absent = ctxuse_e1_block("n1", "s", "", E1_X);
+    absent["message"]
+        .as_object_mut()
+        .expect("message")
+        .remove("id");
+    let mut numeric = ctxuse_e1_block("n1", "s", "", E1_X);
+    numeric["message"]["id"] = json!(7);
+    for (nameless, what) in [
+        (absent, "absent"),
+        (ctxuse_e1_block("n1", "s", "", E1_X), "empty"),
+        (numeric, "a number"),
+    ] {
+        ctxuse_e1_check(
+            &[
+                ctxuse_e1_init(),
+                ctxuse_e1_block("z1", "s", "Z", E1_Z),
+                nameless.clone(),
+                ctxuse_e1_result(Some("s")),
+            ],
+            None,
+            &format!("the newest block's message id is {what}; 64 must not stand"),
+        );
+        ctxuse_e1_check(
+            &[
+                ctxuse_e1_init(),
+                nameless,
+                ctxuse_e1_block("y1", "s", "Y", E1_Y),
+                ctxuse_e1_result(Some("s")),
+            ],
+            Some(73),
+            &format!("Y is newer than the block whose id is {what}: 73"),
+        );
+    }
+}
+
+/// The reviewer's resident case: the init session outlives the boundary, so a message of another session after it
+/// conflicts although the result names no session. probe.log `after_compact_init`: unknown, never 41.
+#[test]
+fn ctxuse_e1_init_session_outlives_compaction() {
+    for before in [None, Some(ctxuse_e1_block("y1", "s", "Y", E1_Y))] {
+        let mut frames = vec![ctxuse_e1_init()];
+        frames.extend(before);
+        frames.extend([
+            ctxuse_e1_boundary(),
+            ctxuse_e1_block("f1", "t", "X", E1_X),
+            ctxuse_e1_result(None),
+        ]);
+        ctxuse_e1_check(
+            &frames,
+            None,
+            "init named s before the boundary; t's X must not become 41",
+        );
+    }
+}
+
+/// Without an init the first main-loop block that names a session establishes it. Derivation: Amendment 4 R-104, "a
+/// missing side never waves a conflict through": the missing side here is init, the conflict is between two messages.
+#[test]
+fn ctxuse_e1_without_init_two_message_sessions_conflict() {
+    for result in [None, Some("t")] {
+        ctxuse_e1_check(
+            &[
+                ctxuse_e1_block("z1", "s", "Z", E1_Z),
+                ctxuse_e1_block("y1", "t", "Y", E1_Y),
+                ctxuse_e1_result(result),
+            ],
+            None,
+            "messages of s and t conflict with no init to choose; 73 must not stand",
+        );
+    }
+}
+
+/// A block without `session_id` may be of any session: the same id after the boundary is not a new message.
+#[test]
+fn ctxuse_e1_block_without_a_session_still_registers_its_message() {
+    let mut sessionless = ctxuse_e1_block("x1", "s", "X", E1_X);
+    sessionless
+        .as_object_mut()
+        .expect("frame")
+        .remove("session_id");
+    let mut later = sessionless.clone();
+    later["uuid"] = json!("x2");
+    for (before, after) in [
+        (sessionless, ctxuse_e1_block("x2", "s", "X", E1_X)),
+        (ctxuse_e1_block("x1", "s", "X", E1_X), later),
+    ] {
+        ctxuse_e1_check(
+            &[
+                ctxuse_e1_init(),
+                before,
+                ctxuse_e1_boundary(),
+                after,
+                ctxuse_e1_result(Some("s")),
+            ],
+            None,
+            "X appeared before the boundary; one side without a session must not bring 41 back",
+        );
+    }
+}
+
+/// A boundary the reviewed keys refuse is still a boundary. Derivation: E1 takes the sample "after the last compaction
+/// boundary", and a value measured before one is never current.
+#[test]
+fn ctxuse_e1_refused_compaction_boundary_still_clears_the_current_sample() {
+    let mut refused = ctxuse_e1_boundary();
+    refused["x_future"] = json!(1);
+    ctxuse_e1_check(
+        &[
+            ctxuse_e1_init(),
+            ctxuse_e1_block("x1", "s", "X", E1_X),
+            refused,
+            ctxuse_e1_result(Some("s")),
+        ],
+        None,
+        "the context was compacted after X; 41 must not stand",
+    );
+}
+
+/// An init the reviewed keys refuse, with the finding that names why: its `session_id` is a number, or it has a member
+/// no review knows.
+fn ctxuse_e2_refused_inits() -> [(Value, &'static str); 2] {
+    let mut numeric = ctxuse_e1_init();
+    numeric["session_id"] = json!(123);
+    let mut extra = ctxuse_e1_init();
+    extra["x_future"] = json!(1);
+    [
+        (
+            numeric,
+            "system/init/\"session_id\": integer, reviewed string",
+        ),
+        (
+            extra,
+            "system/init/\"x_future\": key outside the reviewed set",
+        ),
+    ]
+}
+
+/// CTXUSE-R-204 (E2): an init outside the review is reported as one, like every frame the projection reads.
+#[test]
+fn ctxuse_e2_r204_init_outside_the_review_is_reported() {
+    for (init, finding) in ctxuse_e2_refused_inits() {
+        let mut n = admitted(Mode::Claude, "2.1.346");
+        let parts = n.feed(&init, 0);
+        assert_eq!(
+            s1e_unreviewed(&parts)
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>(),
+            [format!(
+                "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：\n{finding}"
+            )],
+            "{parts:?}"
+        );
+        ctxuse_e2_init_is_silent(&parts);
+    }
+}
+
+/// CTXUSE-R-204 (E2): "a wrong type is a key-table finding, never missing". A refused init establishes no session, and
+/// that is not the same as a stream without init. edges.log `malformed_init`: unknown, never the value.
+#[test]
+fn ctxuse_e2_r204_refused_init_is_never_a_missing_session() {
+    for (init, finding) in ctxuse_e2_refused_inits() {
+        ctxuse_e1_check(
+            &[
+                init,
+                ctxuse_e1_block("x1", "s", "X", E1_X),
+                ctxuse_e1_result(Some("s")),
+            ],
+            None,
+            &format!("{finding}: the native session is not established; 41 must not stand"),
+        );
+    }
+}
+
+/// E2: what an init published has no activity, usage, model or body, and projects no activity time and no model.
+fn ctxuse_e2_init_is_silent(parts: &[PublicPart]) {
+    use hoh_core::verification::activity_view::{BindingInput, FactInput, UNKNOWN_TIME, project};
+    assert!(s1e_content(parts).is_empty(), "{parts:?}");
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.usage.is_none() && p.model.is_none() && p.speaker.is_none()),
+        "{parts:?}"
+    );
+    let facts: Vec<FactInput> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let mut payload = serde_json::to_value(part).expect("part JSON");
+            payload["role"] = json!("developer");
+            payload["role_epoch"] = json!(1);
+            FactInput {
+                seq: i as i64 + 1,
+                kind: part.kind.event_kind().to_owned(),
+                payload,
+                created_at: "2026-12-15T00:00:00Z".to_owned(),
+                role: "developer".to_owned(),
+                role_epoch: 1,
+            }
+        })
+        .collect();
+    let view = project(
+        &[BindingInput {
+            role: "developer".to_owned(),
+            role_epoch: 1,
+            agent: Some("claude".to_owned()),
+            session_id: None,
+            resolved_model: None,
+        }],
+        &[],
+        &facts,
+    );
+    let row = &view.bindings[0];
+    assert_eq!(
+        (
+            row.last_activity_at.as_str(),
+            row.resolved_model.as_deref(),
+            row.context.clone(),
+            row.context_unknown_reason.as_deref(),
+        ),
+        (UNKNOWN_TIME, None, None, Some("no_usage")),
+        "{parts:?}"
+    );
+}
+
+/// E2: a reviewed init is read for its session alone. It publishes the one unmapped-frame diagnostic it always did.
+#[test]
+fn ctxuse_e2_reviewed_init_publishes_no_activity_usage_model_or_time() {
+    let mut init = ctxuse_e1_init();
+    init["model"] = json!("init-model");
+    init["cwd"] = json!("/w");
+    init["tools"] = json!(["Read"]);
+    let mut n = admitted(Mode::Claude, "2.1.346");
+    let parts = n.feed(&init, 0);
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| (
+                p.kind,
+                p.activity.as_deref(),
+                p.frame_kind.as_deref(),
+                p.text.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            PublicKind::Diagnostic,
+            Some("private_or_unmapped_native_frame"),
+            Some("system/init"),
+            ""
+        )]
+    );
+    ctxuse_e2_init_is_silent(&parts);
+}
+
 /// CTXUSE-R-106: the version line is shown and never compared. The cases of one family grant
 /// that family. v1 recording: last.totalTokens 14642, total.inputTokens 14634, total.outputTokens 8,
 /// window 258400. v2 recording: 14867 then 14974; inputs 14817 then 29764; outputs 50 then 77.
