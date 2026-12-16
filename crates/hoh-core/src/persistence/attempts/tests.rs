@@ -629,7 +629,7 @@ async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() ->
             json!({
                 "total": {"totalTokens": 22046},
                 "reported_cost_usd": 0.0829922,
-                "native": {"id": "a262a7", "total_tokens": 22046, "total_cost_usd": 0.0829922,
+                "native": {"id": "a262a7", "scale": SCALE, "total_tokens": 22046, "total_cost_usd": 0.0829922,
                            "clean_exit": true, "baseline": "none"}
             }),
         ))
@@ -639,7 +639,7 @@ async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() ->
         .move_attempt(settle(
             "A2",
             json!({
-                "native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+                "native": {"id": "a262a7", "scale": SCALE, "total_tokens": 44141, "total_cost_usd": 0.088189,
                            "clean_exit": true, "baseline": "predecessor"}
             }),
         ))
@@ -724,7 +724,7 @@ async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
         .move_attempt(settle(
             "A1",
             json!({
-                "native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+                "native": {"id": "a262a7", "scale": SCALE, "total_tokens": 44141, "total_cost_usd": 0.088189,
                            "clean_exit": true, "baseline": "predecessor"}
             }),
         ))
@@ -733,7 +733,7 @@ async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
     assert_eq!(
         row.usage,
         Some(
-            json!({"native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+            json!({"native": {"id": "a262a7", "scale": SCALE, "total_tokens": 44141, "total_cost_usd": 0.088189,
                                "clean_exit": true}})
         ),
         "no baseline: the row holds no consumption, only what the session's next resume is reduced by"
@@ -744,25 +744,28 @@ async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
 
 // DC-TOKACCT Amendment 1 (BNTK-R-200..R-206): a resumed attempt's baseline is what its predecessors recorded.
 
+/// The scale of the totals below: Claude's (crates/hoh-agents/src/claude.rs, T18).
+const SCALE: &str = "claude_model_usage";
+
 /// What an adapter reports of a fresh attempt whose process printed the running total `total` for the native session
 /// `id` and exited by itself (T8).
 fn fresh(id: &str, total: u64) -> Value {
     json!({
         "total": {"totalTokens": total},
-        "native": {"id": id, "total_tokens": total, "clean_exit": true, "baseline": "none"},
+        "native": {"id": id, "scale": SCALE, "total_tokens": total, "clean_exit": true, "baseline": "none"},
     })
 }
 
 /// The same of an attempt that resumed `id`: `total` includes the session's earlier work, and the store reduces it.
 fn resumed(id: &str, total: u64) -> Value {
     json!({
-        "native": {"id": id, "total_tokens": total, "clean_exit": true, "baseline": "predecessor"},
+        "native": {"id": id, "scale": SCALE, "total_tokens": total, "clean_exit": true, "baseline": "predecessor"},
     })
 }
 
 /// What an adapter reports of an attempt on `id` that printed no total.
 fn totalless(id: &str, clean: bool) -> Value {
-    json!({"native": {"id": id, "total_tokens": null, "clean_exit": clean}})
+    json!({"native": {"id": id, "scale": SCALE, "total_tokens": null, "clean_exit": clean}})
 }
 
 /// `usage` of a process that did not exit by itself with status 0.
@@ -954,7 +957,7 @@ async fn an_attempt_that_ran_on_another_native_session_is_no_predecessor() -> R 
     let (store, path) = open(&dir)?;
     seed(&path)?;
     more_tasks(&path)?;
-    let elsewhere = json!({"native": {"id": "m", "total_tokens": 3_000_000, "clean_exit": true}});
+    let elsewhere = json!({"native": {"id": "m", "scale": SCALE, "total_tokens": 3_000_000, "clean_exit": true}});
     let usages = [fresh("n", 1_000_000), elsewhere, resumed("n", 9_000_000)];
     one_after_another(&store, "m", usages).await?;
     assert_eq!(
@@ -1193,19 +1196,23 @@ async fn an_attempts_row_holds_its_own_total_and_the_native_block() -> R {
         stored("A1")?,
         Some(json!({
             "total": {"totalTokens": 1_000}, "reported_cost_usd": 0.5,
-            "native": {"id": "n", "total_tokens": 1_000, "total_cost_usd": 0.5, "clean_exit": true},
+            "native": {"id": "n", "scale": SCALE, "total_tokens": 1_000, "total_cost_usd": 0.5,
+                       "clean_exit": true},
         }))
     );
     assert_eq!(
         stored("A2")?,
         Some(json!({
             "total": {"totalTokens": 3_000}, "reported_cost_usd": 0.25,
-            "native": {"id": "n", "total_tokens": 4_000, "total_cost_usd": 0.75, "clean_exit": true},
+            "native": {"id": "n", "scale": SCALE, "total_tokens": 4_000, "total_cost_usd": 0.75,
+                       "clean_exit": true},
         }))
     );
     assert_eq!(
         stored("A3")?,
-        Some(json!({"native": {"id": "m", "total_tokens": 7_000, "clean_exit": true}}))
+        Some(
+            json!({"native": {"id": "m", "scale": SCALE, "total_tokens": 7_000, "clean_exit": true}})
+        )
     );
     Ok(())
 }
@@ -1248,7 +1255,7 @@ async fn a_cost_without_a_usable_baseline_is_left_out() -> R {
 fn refused(id: &str) -> Value {
     json!({
         "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
-        "native": {"id": id, "total_tokens": null, "total_cost_usd": null, "clean_exit": false},
+        "native": {"id": id, "scale": SCALE, "total_tokens": null, "total_cost_usd": null, "clean_exit": false},
     })
 }
 
@@ -1419,12 +1426,11 @@ async fn the_predecessor_behind_a_refused_attempt_keeps_every_condition() -> R {
     Ok(())
 }
 
-/// T14, T12, T16, T17. Only a refusal on n that used nothing is passed over. A1 left n at 1,000 tokens and 0.5 usd.
+/// T14, T12, T16, T19. Only a refusal on n that used nothing is passed over. A1 left n at 1,000 tokens and 0.5 usd.
 /// After A2, refused before it used anything, the resume's own work is 9,500 - 1,000 = 8,500; after any other A2 that did
 /// not exit by itself, or has no total or no id, 8,500 could count A2's work as the resume's. The last one is a Codex App
-/// Server turn whose context window was rewritten (hoh-agents
-/// `a_rewrite_to_below_the_threads_earlier_total_is_no_refusal`): 0 beside no total too, yet its thread's total is not
-/// the one before it.
+/// Server turn whose context window was rewritten, as rows written before T19 hold it: 0 beside no total too, yet its
+/// thread's total is not the one before it.
 #[tokio::test]
 async fn only_a_refusal_that_used_nothing_is_passed_over() -> R {
     let mut nameless = refused("n");
@@ -1459,5 +1465,202 @@ async fn only_a_refusal_that_used_nothing_is_passed_over() -> R {
         [("refused, nothing used", Some(8_500.0))],
         "9,500 - 1,000"
     );
+    Ok(())
+}
+
+// DC-TOKACCT Amendment 3 (BNTK-R-300, R-301): one comparable scale per baseline, and the order of all predecessors.
+
+/// A row's block as the Codex adapters write it: `total` is the component sum of the thread total.
+fn codex(total: Value) -> Value {
+    json!({"native": {"id": "n", "scale": "codex_components", "total_tokens": total, "clean_exit": true}})
+}
+
+/// BNTK-R-300 (the reviewer's rv3_cross_transport), T18. A total is subtracted only from one of the same scale. The
+/// thread was rewritten in A2 (codex rust-v0.177.3 protocol.rs:2701-2715: total 258,400, components 0), and the exec
+/// resume after it prints its components alone, 1,000,000 of its own work. 1d6602eef stored the rewritten 258,400 as
+/// A2's total and counted 1,000,000 - 258,400 = 741,600. A row with no scale, or with another one, gives no baseline.
+/// With the components' sum, 0 at the rewrite, under its scale the resume counts 1,000,000 - 0 = 1,000,000.
+#[tokio::test]
+async fn a_predecessor_without_the_resumes_scale_gives_no_baseline() -> R {
+    let rewritten = |scale: Value| {
+        let mut usage = codex(json!(258_400));
+        usage["native"]["scale"] = scale;
+        usage
+    };
+    let mut scaleless = rewritten(Value::Null);
+    if let Some(native) = scaleless["native"].as_object_mut() {
+        native.remove("scale");
+    }
+    let mut counts = Vec::new();
+    for (what, second) in [
+        ("no scale, as 1d6602eef stored it", scaleless),
+        ("a null scale", rewritten(Value::Null)),
+        ("the thread total's", rewritten(json!("codex_thread_total"))),
+        ("claude's", rewritten(json!(SCALE))),
+        ("its own, the total unknown", codex(Value::Null)),
+        ("its own, the components' sum", codex(json!(0))),
+    ] {
+        let mut resume = codex(json!(1_000_000));
+        resume["native"]["baseline"] = json!("predecessor");
+        let (own, _) = resumed_after(vec![codex(json!(500_000)), second], resume, "").await?;
+        if own.is_some() {
+            counts.push((what, own));
+        }
+    }
+    assert_eq!(
+        counts,
+        [("its own, the components' sum", Some(1_000_000.0))],
+        "A2's scale, the resume's count"
+    );
+    Ok(())
+}
+
+/// T18. A resume whose own total has no scale cannot be compared with a row that has none either.
+#[tokio::test]
+async fn two_totals_without_a_scale_are_not_compared() -> R {
+    let bare =
+        |total: u64| json!({"native": {"id": "n", "total_tokens": total, "clean_exit": true}});
+    let mut resume = bare(9_500);
+    resume["native"]["baseline"] = json!("predecessor");
+    let (own, _) = resumed_after(vec![bare(1_000)], resume, "").await?;
+    assert_eq!(own, None);
+    Ok(())
+}
+
+/// BNTK-R-300 (the reviewer's rv3_budget), T18. A consult limited to 900,000 tokens resumes the thread with `codex exec`
+/// and uses 1,000,000: no attempt more. The thread was rewritten in A1 (258,400, components 0); A2, an App Server turn,
+/// added 14,672: thread total 273,072, components 14,672; A3 prints components 14,672 + 1,000,000 = 1,014,672. With A2's
+/// components stored, A3's own work is 1,000,000 and the limit is passed. With 273,072 stored, as 1d6602eef did, it is
+/// not known, which stops a consult too; 1,014,672 - 273,072 = 741,600 let another attempt start.
+#[tokio::test]
+async fn a_resume_after_a_rewritten_thread_cannot_pass_the_token_limit() -> R {
+    let mut stops = Vec::new();
+    for second in [
+        json!({"id": "n", "total_tokens": 273_072, "clean_exit": true}),
+        json!({"id": "n", "scale": "codex_components", "total_tokens": 14_672, "codex_thread_total": 273_072,
+               "clean_exit": true}),
+    ] {
+        let second = json!({"total": {"totalTokens": 14_672}, "native": second});
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        seed(&path)?;
+        more_tasks(&path)?;
+        let mut resume = codex(json!(1_014_672));
+        resume["native"]["baseline"] = json!("predecessor");
+        one_after_another(&store, "n", [codex(Value::Null), second, resume]).await?;
+        let mut conn = Connection::open(&path)?;
+        conn.execute(
+            "INSERT INTO budgets(scope_kind, scope_id, kind, limit_value) VALUES ('task', 'T3', 'tokens', 900000)",
+            [],
+        )?;
+        let payload = json!({"task_id": "T3", "deadline": "2099-01-01T00:00:00Z",
+                             "reserved_budget": {"tokens": 900_000.0}});
+        conn.execute(
+            "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) \
+             VALUES ('p1', 'consult', 'R', 'task.consult', ?1, 'now')",
+            params![payload.to_string()],
+        )?;
+        let now = crate::time::parse_rfc3339("2026-11-22T00:00:00Z").ok_or("wall")?;
+        let tx = conn.transaction()?;
+        let stop = crate::persistence::budget_view::load(&tx, "R", now, now)?
+            .task_stop("T3")
+            .map(|denied| denied.to_string());
+        drop(tx);
+        stops.push((counted(&path, "T3")?, stop));
+    }
+    let stopped = |reason: &str| Some(reason.to_owned());
+    assert_eq!(
+        stops,
+        [
+            (None, stopped("consult_tokens_usage_unknown")),
+            (Some(1_000_000.0), stopped("consult_tokens")),
+        ],
+        "A2's row as 1d6602eef stored it, then with its scale"
+    );
+    Ok(())
+}
+
+/// BNTK-R-301 (the reviewer's rv3_full_order), T20. n's turns A1, A2 and A3 run from :10, :20 and :30 for 9 seconds and
+/// the resume A5 from :50; n's total is 4,000 after A3 and 9,500 after A5: 9,500 - 4,000 = 5,500. A3 alone has an order
+/// with A5 in every case; but with two turns anywhere before it at once, or no time of one, what n's total is made of is
+/// not known, so nothing is counted. One that ends in the second the next starts in (times are whole seconds) has an
+/// order.
+#[tokio::test]
+async fn every_predecessor_has_an_order_before_one_is_chosen() -> R {
+    let end = |id: &str, at: &str| {
+        format!("UPDATE attempts SET ended_at = '2026-11-04T00:00:{at}Z' WHERE attempt_id = '{id}'")
+    };
+    let start = |id: &str, at: &str| {
+        format!(
+            "UPDATE attempts SET started_at = '2026-11-04T00:00:{at}Z' WHERE attempt_id = '{id}'"
+        )
+    };
+    let mut counts = Vec::new();
+    for (what, second, between) in [
+        ("in order", resumed("n", 2_000), String::new()),
+        (
+            "each ends as the next starts",
+            resumed("n", 2_000),
+            end("A1", "20"),
+        ),
+        (
+            "A1 still ran as A2 started",
+            resumed("n", 2_000),
+            end("A1", "25"),
+        ),
+        (
+            "A1 and A2 started together",
+            resumed("n", 2_000),
+            start("A2", "10"),
+        ),
+        (
+            "A1 still ran as the refused A2 started",
+            refused("n"),
+            end("A1", "25"),
+        ),
+        (
+            "A1 still ran as A2, of no id, started",
+            json!({}),
+            end("A1", "25"),
+        ),
+        (
+            "the refused A2 and A1 started together",
+            refused("n"),
+            start("A2", "10"),
+        ),
+        (
+            "A1's end is not known",
+            resumed("n", 2_000),
+            "UPDATE attempts SET ended_at = NULL WHERE attempt_id = 'A1'".to_owned(),
+        ),
+        (
+            "A3 and the resume started together",
+            resumed("n", 2_000),
+            format!("{}; {}", start("A3", "50"), end("A3", "50")),
+        ),
+    ] {
+        let ends = vec![fresh("n", 1_000), second, resumed("n", 4_000)];
+        let (own, _) = resumed_after(ends, resumed("n", 9_500), &between).await?;
+        if own.is_some() {
+            counts.push((what, own));
+        }
+    }
+    let own = Some(5_500.0);
+    assert_eq!(
+        counts,
+        [("in order", own), ("each ends as the next starts", own)],
+        "9,500 - 4,000"
+    );
+    Ok(())
+}
+
+/// T19. A total below the thread's earlier one means the total was set anew between them, so it is no baseline either:
+/// 900 after A1, 400 after A2, and what the resume's 1,000 holds beside its own work is not known. 1d6602eef counted
+/// 1,000 - 400 = 600.
+#[tokio::test]
+async fn a_total_below_the_earlier_one_is_no_baseline() -> R {
+    let ends = vec![fresh("n", 900), resumed("n", 400)];
+    let (own, _) = resumed_after(ends, resumed("n", 1_000), "").await?;
+    assert_eq!(own, None);
     Ok(())
 }

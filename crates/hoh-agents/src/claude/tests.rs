@@ -914,8 +914,8 @@ fn a_resumed_claude_session_marks_the_session_cumulative() {
         include_bytes!("../../../../tests/fixtures/protocol/claude/2.1.318/resume/stdout.jsonl");
     let (driven, _) = judged(bytes).expect("judged");
     let native = |baseline: &str| {
-        json!({"id": SESSION, "total_tokens": 34_215, "total_cost_usd": 0.081591, "clean_exit": true,
-               "baseline": baseline})
+        json!({"id": SESSION, "scale": "claude_model_usage", "total_tokens": 34_215, "total_cost_usd": 0.081591,
+               "clean_exit": true, "baseline": baseline})
     };
     assert_eq!(
         super::usage_for_attempt(&driven, Some(SESSION), "2.1.318"),
@@ -1061,4 +1061,123 @@ fn every_models_tokens_count_once() {
     ]);
     let (driven, _) = judged(&bytes).expect("judged");
     assert_eq!(counted(driven.usage.as_ref()), Some(17_213.0));
+}
+
+// DC-TOKACCT Amendment 3 (BNTK-R-302, R-303): the measured 0 of refused requests.
+
+/// The frames of a recorded provider fault, and where its assistant error frame is.
+fn fault_frames(case: &str) -> (Vec<Value>, usize) {
+    let lines: Vec<Value> = recorded_fault(case)
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a frame"))
+        .collect();
+    let error = lines
+        .iter()
+        .position(|frame| frame["type"] == "assistant" && frame["error"] == "rate_limit")
+        .expect("the error frame");
+    (lines, error)
+}
+
+/// BNTK-R-302 (the reviewer's rv3_stale_rejection), T21. Each error result needs its own evidence that the provider
+/// refused it. Synthetic: the recorded 429 and usage-limit processes, then a second result of the same session, an error
+/// `error_during_execution` of which no frame says why. It printed no usage, so what it used is not known. With the
+/// turn's refusal before that result too, both are refused: 0.
+#[test]
+fn a_refusal_types_only_the_result_it_came_before() {
+    let mut counts = Vec::new();
+    for case in [
+        "2.1.325/fault-429-retry-after-long",
+        "2.1.333/fault-usage-limit",
+    ] {
+        let (lines, error) = fault_frames(case);
+        let result = lines.last().expect("a frame").clone();
+        assert_eq!(result["type"], "result", "{case}");
+        let local = json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+                           "session_id": result["session_id"], "errors": ["local failure"]});
+        let zero = |extra: &[Value]| {
+            let mut lines = lines.clone();
+            lines.extend_from_slice(extra);
+            counted(judged(&frames(&lines)).expect("judged").0.usage.as_ref())
+        };
+        counts.push((case, "refused", zero(&[])));
+        counts.push((
+            case,
+            "then a local failure",
+            zero(std::slice::from_ref(&local)),
+        ));
+        counts.push((
+            case,
+            "then refused again",
+            zero(&[lines[error].clone(), result]),
+        ));
+    }
+    // A rejected `rate_limit_event` alone is evidence for one result too.
+    let (mut lines, error) = fault_frames("2.1.333/fault-usage-limit");
+    lines.remove(error);
+    let result = lines.last().expect("a frame").clone();
+    lines.push(result);
+    let (driven, _) = judged(&frames(&lines)).expect("judged");
+    counts.push((
+        "the event alone",
+        "two results",
+        counted(driven.usage.as_ref()),
+    ));
+    let wrong: Vec<_> = counts
+        .into_iter()
+        .filter(|(_, what, count)| {
+            let refused = ["refused", "then refused again"].contains(what);
+            *count != refused.then_some(0.0)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// What `usage_for_attempt` makes of the recorded 429 process, asked to resume `resume` on claude `version`: whether it
+/// is the measured 0.
+fn refused_zero(resume: Option<&str>, version: &str) -> bool {
+    let bytes = recorded_fault("2.1.325/fault-429-retry-after-long");
+    let (driven, _) = judged(&bytes).expect("judged");
+    let usage = super::usage_for_attempt(&driven, resume, version).expect("a native block");
+    assert_eq!(usage["native"]["total_tokens"], Value::Null, "{usage}");
+    let own = (&usage["total"], &usage["reported_cost_usd"]);
+    if own == (&Value::Null, &Value::Null) {
+        return false;
+    }
+    assert_eq!(own, (&json!({"totalTokens": 0}), &json!(0.0)), "{usage}");
+    true
+}
+
+/// BNTK-R-303 (the reviewer's rv3_mismatch), T22. A refused process that was to resume one session and whose frames name
+/// another is unknown, like any other on the wrong session, not a 0 the next resume passes over.
+#[test]
+fn a_refused_resume_on_another_session_is_no_zero() {
+    let (lines, _) = fault_frames("2.1.325/fault-429-retry-after-long");
+    let ran_on = lines[0]["session_id"].as_str().expect("an init frame");
+    assert!(refused_zero(Some(ran_on), "2.1.325"));
+    assert!(!refused_zero(Some("another-session"), "2.1.325"));
+}
+
+/// BNTK-R-303, T22, T10. So is one whose Claude is below 2.1.277, where a resume started the session's totals again, or
+/// of no known version. A process that resumed nothing used 0 on any version.
+#[test]
+fn a_refused_resume_below_the_version_floor_is_no_zero() {
+    let (lines, _) = fault_frames("2.1.325/fault-429-retry-after-long");
+    let session = lines[0]["session_id"].as_str().expect("an init frame");
+    let versions = [
+        "2.1.276 (Claude Code)",
+        "unknown",
+        "",
+        "2.1.277 (Claude Code)",
+    ];
+    assert_eq!(
+        versions.map(|version| (version, refused_zero(Some(session), version))),
+        [
+            ("2.1.276 (Claude Code)", false),
+            ("unknown", false),
+            ("", false),
+            ("2.1.277 (Claude Code)", true)
+        ]
+    );
+    assert!(refused_zero(None, "2.1.276 (Claude Code)"));
 }
