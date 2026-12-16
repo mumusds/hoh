@@ -612,7 +612,10 @@ impl Tui {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        pty::in_poll(self.hoh()?, WAIT)
+        pty::in_poll(self.hoh()?, WAIT)?;
+        // Same gap as the keyboard fence: the record mtime moves before the reader drains
+        // the bytes after SHOW_CURSOR (FLAKE-70).
+        self.pty.drained(WAIT)
     }
 
     /// Type `bytes`, wait until `hoh` read them, then the next frame.

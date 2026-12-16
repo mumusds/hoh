@@ -143,10 +143,11 @@ pub fn stat(pid: u32) -> Option<(u32, u64)> {
     stat_read(pid).ok().flatten().map(|s| (s.ppid, s.start))
 }
 
-/// Whether `pid` with `start` is alive and no zombie, by `reads` (P1, P2): `Ok(false)` when it has gone or another
-/// process holds the pid; a stat that cannot be read is the problem, never "not alive".
+/// Whether `pid` with `start` is alive and neither a zombie (`Z`) nor exit-dead (`X`), by `reads` (P1, P2):
+/// `Ok(false)` when it has gone or another process holds the pid; a stat that cannot be read is the problem, never
+/// "not alive". `X` is gone the same way `Z` is (rss_poll.py accepts both).
 pub fn alive_by(reads: &impl Reads, pid: u32, start: u64) -> Result<bool, String> {
-    Ok(stat_by(reads, pid)?.is_some_and(|s| s.state != 'Z' && s.start == start))
+    Ok(stat_by(reads, pid)?.is_some_and(|s| s.state != 'Z' && s.state != 'X' && s.start == start))
 }
 
 /// [`alive_by`] of the kernel's `/proc`.
@@ -493,14 +494,16 @@ type EnvironFacts = (Vec<Vec<u8>>, BTreeMap<&'static str, bool>);
 
 /// The names (and, for the two claude switches only, whether the value is `1`) of `pid`'s environment, by `reads`
 /// through [`proc_read`]. Its content is required: an empty environment of a process still running is a problem, never
-/// "no NODE_OPTIONS"; a zombie's, or an exiting process's after its memory went (`PF_EXITING`), reads empty: GONE.
+/// "no NODE_OPTIONS"; a zombie's or an exit-dead process's (`Z` or `X`), or an exiting process's after its memory went
+/// (`PF_EXITING`), reads empty: GONE.
 fn environ_by(reads: &impl Reads, pid: u32, start: u64) -> Result<Option<EnvironFacts>, String> {
     let Some(raw) = proc_read(reads, pid, start, "environ", reads.read(pid, "environ"))? else {
         return Ok(None);
     };
     if raw.is_empty() {
-        let running = stat_by(reads, pid)?
-            .is_some_and(|s| s.start == start && s.state != 'Z' && s.flags & PF_EXITING == 0);
+        let running = stat_by(reads, pid)?.is_some_and(|s| {
+            s.start == start && s.state != 'Z' && s.state != 'X' && s.flags & PF_EXITING == 0
+        });
         return if running {
             Err(format!(
                 "process_observation: /proc/{pid}/environ is empty while the process runs"

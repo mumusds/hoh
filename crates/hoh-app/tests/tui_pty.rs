@@ -9896,34 +9896,100 @@ fn await_011_02_stalled_turn_held(world: &world::World, run: &str) -> R<String> 
     }
 }
 
+/// One clause of [`supervision_quiet_sql`]. A name and a SQL predicate (no trailing AND).
+/// The fingerprint clause is the product rule (supervise.rs): each of the three prefixes has a
+/// HANDLED trigger with a SETTLED turn, and every HANDLED trigger of those prefixes has one.
+/// Two writer commits make four fingerprints; `= 3` is not that rule (FLAKE-76).
+fn supervision_quiet_clauses(run: &str) -> Vec<(String, String)> {
+    let prefixes = "(st.fingerprint LIKE 'iteration.completed/%' \
+         OR st.fingerprint LIKE 'milestone_ready/%' \
+         OR st.fingerprint LIKE 'release_request/%')";
+    let settled = "EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+         WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')";
+    vec![
+        (
+            "iteration.completed".to_owned(),
+            format!(
+                "(SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= 1"
+            ),
+        ),
+        (
+            "milestone_ready".to_owned(),
+            format!(
+                "(SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1"
+            ),
+        ),
+        (
+            "release_request".to_owned(),
+            format!(
+                "(SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1"
+            ),
+        ),
+        (
+            "no_pending_trigger".to_owned(),
+            format!(
+                "(SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0"
+            ),
+        ),
+        (
+            "each_prefix_has_a_settled_turn".to_owned(),
+            format!(
+                "(SELECT count(DISTINCT CASE \
+                 WHEN st.fingerprint LIKE 'iteration.completed/%' THEN 'iteration.completed' \
+                 WHEN st.fingerprint LIKE 'milestone_ready/%' THEN 'milestone_ready' \
+                 WHEN st.fingerprint LIKE 'release_request/%' THEN 'release_request' END) \
+                 FROM supervisor_triggers st \
+                 WHERE st.run_id = '{run}' AND st.state = 'HANDLED' AND {prefixes} AND {settled}) = 3"
+            ),
+        ),
+        (
+            "every_handled_prefix_trigger_settled".to_owned(),
+            format!(
+                "(SELECT count(*) FROM supervisor_triggers st \
+                 WHERE st.run_id = '{run}' AND st.state = 'HANDLED' AND {prefixes} AND NOT {settled}) = 0"
+            ),
+        ),
+        (
+            "no_inflight_attempt".to_owned(),
+            format!(
+                "(SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0"
+            ),
+        ),
+        (
+            "commander_tasks_terminal".to_owned(),
+            format!(
+                "(SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
+                 AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0"
+            ),
+        ),
+        (
+            "cursor_caught_up".to_owned(),
+            format!(
+                "CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
+                 >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER)"
+            ),
+        ),
+        (
+            "supervisor_output_closed".to_owned(),
+            format!(
+                "(SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
+                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
+                     AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
+                     AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0"
+            ),
+        ),
+    ]
+}
+
 /// The quiet predicate of [`await_011_02_supervision_settled`], one row `'1'` or `'0'`.
-/// Clause 5 counts distinct HANDLED fingerprints of the three prefixes and requires exactly 3.
 fn supervision_quiet_sql(run: &str) -> String {
-    format!(
-        "SELECT CASE WHEN \
-         (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= 1 \
-         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
-         AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1 \
-         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
-         AND (SELECT count(DISTINCT fingerprint) FROM supervisor_triggers st \
-              WHERE st.run_id = '{run}' AND st.state = 'HANDLED' \
-              AND (st.fingerprint LIKE 'iteration.completed/%' \
-                   OR st.fingerprint LIKE 'milestone_ready/%' \
-                   OR st.fingerprint LIKE 'release_request/%') \
-              AND EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
-                          WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')) = 3 \
-         AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-              WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
-         AND (SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
-              AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0 \
-         AND CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
-             >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER) \
-         AND (SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
-              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
-                  AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
-                  AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
-         THEN '1' ELSE '0' END"
-    )
+    let body = supervision_quiet_clauses(run)
+        .into_iter()
+        .map(|(_, predicate)| predicate)
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!("SELECT CASE WHEN {body} THEN '1' ELSE '0' END")
 }
 
 /// FLAKE-17: the passable join writes `iteration.completed`, `milestone_ready` and `release_request` in one
@@ -9947,9 +10013,20 @@ fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
                 "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
                  WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
             ))?;
+            let mut clauses = Vec::new();
+            for (name, predicate) in supervision_quiet_clauses(run) {
+                let value = world.query(&format!(
+                    "SELECT CASE WHEN {predicate} THEN '1' ELSE '0' END"
+                ))?;
+                clauses.push(format!("{name}={value}"));
+            }
+            let triggers = world.rows(&format!(
+                "SELECT trigger_id, fingerprint, state FROM supervisor_triggers WHERE run_id = '{run}'"
+            ))?;
             return Err(format!(
                 "supervision not quiescent within 60s: commands={commands} tasks={tasks} \
-                 attempts={attempts} pending_triggers={pending} in_flight_attempts={inflight}"
+                 attempts={attempts} pending_triggers={pending} in_flight_attempts={inflight} \
+                 clauses={clauses:?} triggers={triggers:?}"
             )
             .into());
         }

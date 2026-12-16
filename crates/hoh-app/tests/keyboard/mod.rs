@@ -523,6 +523,9 @@ impl Client {
             std::thread::yield_now();
         }
         pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("fence after: {e}"))?;
+        // paint_cycle updates the draft mtime before the reader has taken the cursor-move
+        // bytes that follow SHOW_CURSOR (FLAKE-70, FLAKE-72).
+        self.pty.drained(WAIT)?;
         Ok(())
     }
 
