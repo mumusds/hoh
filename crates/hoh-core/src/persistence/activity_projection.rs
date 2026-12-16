@@ -16,13 +16,13 @@
 //! - [`ReadSql::ActivityInFlight`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
 //!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
 //! - [`ReadSql::ActivityLatestSessionModel`], once per binding: the newest attempt of its session,
-//!   bounded by LIMIT 1 on `attempts_session`; only the matching epoch supplies an id and model.
+//!   bounded by LIMIT 1 on `attempts_session`; only the matching Run, role and epoch supply an id and model.
 //!   The lookup and the window share a read transaction. Only the event window is capped at
 //!   H: a committed PREPARED attempt can already own the binding before its first indexed
 //!   event. This can make a measurement unknown, never substitute another attempt's value.
 //!   On a miss, the same statement takes the newest attempt of this Run, role and epoch
-//!   by `attempt_bindings.seq` (CR-064). The window supplies facts only. In-flight state
-//!   must belong to the selected attempt as well.
+//!   by `attempt_bindings.seq` (CR-064). The window supplies facts only. Only the selected
+//!   attempt supplies a pid, but any started attempt of this binding precludes queueing.
 //! - [`ReadSql::ActivityLatestRoundWaited`] and [`ReadSql::ActivityLatestRunWaiting`], once each: the roles of the tasks the
 //!   Run's latest `schedule.round` waited (rounds.rs:380-420) and its latest `run.waiting` lists
 //!   (retry.rs:822-829), each the newest event of its kind by `events_run_kind`, LIMIT 1.
@@ -93,6 +93,13 @@ pub(super) fn load(
         watermark,
         Wait::Queue,
     )?;
+    // ADR-041:474, CTXHIST-R-300. A round blocked by a running peer alone
+    // supplies neither a queue state nor a time for the owner. If the owner
+    // has started, state_of already excludes queued and keeps the round's
+    // time as required by M4T06S3-500.
+    marks.retain(|mark| {
+        !attempts.started.contains(&mark.role) || attempts.started_owners.contains(&mark.role)
+    });
     marks.extend(latest_marks(
         conn,
         ReadSql::ActivityLatestRunWaiting,
@@ -110,7 +117,7 @@ pub(super) fn load(
             .iter()
             .all(|(role, oldest)| *role != mark.role || mark.seq >= *oldest)
     });
-    Ok(project_with(&bindings, &attempts, &facts, &marks))
+    Ok(project_with(&bindings, &attempts.owners, &facts, &marks))
 }
 
 fn binding_window(
@@ -158,11 +165,18 @@ fn binding_window(
     Ok(facts)
 }
 
+#[derive(Default)]
+struct InFlight {
+    owners: Vec<AttemptInput>,
+    started: std::collections::HashSet<String>,
+    started_owners: std::collections::HashSet<String>,
+}
+
 fn in_flight(
     conn: &dyn Reads,
     run_id: &str,
     bindings: &[BindingInput],
-) -> Result<Vec<AttemptInput>, PersistError> {
+) -> Result<InFlight, PersistError> {
     let mut statement = conn.statement(ReadSql::ActivityInFlight)?;
     let rows = statement
         .query_map(params![run_id], |row| {
@@ -179,25 +193,34 @@ fn in_flight(
             ))
         })
         .map_err(sqlite_error)?;
-    let mut current = Vec::new();
+    let mut flights = InFlight::default();
     for row in rows {
         let (id, attempt) = row.map_err(sqlite_error)?;
-        if bindings.iter().any(|binding| {
-            binding.role == attempt.role
-                && binding.role_epoch == attempt.role_epoch
-                && binding
-                    .resolved_model
-                    .as_ref()
-                    .is_some_and(|owner| owner.attempt_id == id)
-        }) {
-            current.push(attempt);
+        let Some(binding) = bindings.iter().find(|binding| {
+            binding.role == attempt.role && binding.role_epoch == attempt.role_epoch
+        }) else {
+            continue;
+        };
+        let started = matches!(attempt.state.as_str(), "STARTING" | "RUNNING");
+        if started {
+            flights.started.insert(attempt.role.clone());
+        }
+        if binding
+            .resolved_model
+            .as_ref()
+            .is_some_and(|owner| owner.attempt_id == id)
+        {
+            if started {
+                flights.started_owners.insert(attempt.role.clone());
+            }
+            flights.owners.push(attempt);
         }
     }
-    Ok(current)
+    Ok(flights)
 }
 
-// The session is scoped to the binding. Test the newest session row's epoch
-// before falling back. A match with a NULL model still owns the binding.
+// Check the newest session row's Run, role and epoch before falling back.
+// A match with a NULL model still owns the binding.
 fn latest_session_model(
     conn: &dyn Reads,
     run_id: &str,

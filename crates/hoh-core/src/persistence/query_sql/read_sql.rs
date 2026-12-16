@@ -559,7 +559,7 @@ impl ReadSql {
                 "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model, a.attempt_id FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
             }
             ReadSql::ActivityLatestSessionModel => {
-                "WITH matched AS MATERIALIZED (SELECT w.role_epoch, w.resolved_model, w.attempt_id FROM (SELECT role_epoch, resolved_model, attempt_id FROM attempts WHERE session_id = ?4 ORDER BY rowid DESC LIMIT 1) w WHERE w.role_epoch = ?3) SELECT * FROM matched UNION ALL SELECT * FROM (SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM attempt_bindings b JOIN attempts a ON a.attempt_id=b.attempt_id WHERE b.run_id=?1 AND b.role=?2 AND b.role_epoch=?3 ORDER BY b.seq DESC LIMIT 1) fallback WHERE NOT EXISTS (SELECT 1 FROM matched)"
+                "WITH matched AS MATERIALIZED (SELECT w.role_epoch, w.resolved_model, w.attempt_id FROM (SELECT role_epoch, resolved_model, attempt_id FROM attempts WHERE session_id = ?4 ORDER BY rowid DESC LIMIT 1) w JOIN attempt_bindings s ON s.attempt_id=w.attempt_id WHERE s.run_id=?1 AND s.role=?2 AND w.role_epoch = ?3) SELECT * FROM matched UNION ALL SELECT * FROM (SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM attempt_bindings b JOIN attempts a ON a.attempt_id=b.attempt_id WHERE b.run_id=?1 AND b.role=?2 AND b.role_epoch=?3 ORDER BY b.seq DESC LIMIT 1) fallback WHERE NOT EXISTS (SELECT 1 FROM matched)"
             }
             ReadSql::IssueCandidateOrder => {
                 "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events \

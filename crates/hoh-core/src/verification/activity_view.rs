@@ -91,8 +91,9 @@ pub struct BindingInput {
     pub resolved_model: Option<AttemptModel>,
 }
 
-/// A row in the bounded session lookup identifies the attempt even if its model
-/// is unknown or its start has already left the event window.
+/// The bounded lookup selects the newest session row if it matches this
+/// Run, role and epoch, otherwise the newest attempt of the binding. Its
+/// id is known even with a NULL model or a start outside the event window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptModel {
     pub attempt_id: String,
