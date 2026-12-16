@@ -1,6 +1,7 @@
 //! Slice E, TEST-011-05. Product executor, writer and HTTP routes, synthetic
 //! command output in a recorded 0.174.0 turn. No live agent or UI timing.
 use super::*;
+use futures_util::FutureExt as _;
 use hoh_app::host::log::StderrLog;
 use hoh_core::specindex::digest;
 
@@ -161,7 +162,9 @@ async fn run_case(case: Case) -> R {
     .with_reread_stats(tx);
     config.runner.as_mut().ok_or("no runner")?.executor = std::sync::Arc::new(executor);
     let host = start_when_free(config).await?;
-    let result = async {
+    // The panic hook also writes to fd 2. Keep the payload across shutdown
+    // so libtest sees failures from the turn and the HTTP reads.
+    let result = std::panic::AssertUnwindSafe(async {
         let run = started(&host, &project, "tool-output").await?;
         ready(&project, &run, &[(TASK, &role(TASK))])?;
         until(
@@ -180,12 +183,20 @@ async fn run_case(case: Case) -> R {
             bodies.push(read_body(&host, part).await?);
         }
         R::Ok((ends, starts, gaps, diagnostics, bodies))
-    }
+    })
+    .catch_unwind()
     .await;
     host.shutdown().await;
     world.stop_fakes()?;
     log.finish()?;
-    let (ends, starts, gaps, diagnostics, bodies) = result?;
+    let (ends, starts, gaps, diagnostics, bodies) = result.unwrap_or_else(|payload| {
+        let reason = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        panic!("tool output turn failed: {reason}");
+    })?;
     check_raw(&world, &turn, case)?;
     assert_eq!(starts.len(), 1, "tool start");
     assert_eq!(starts[0]["stream"], "input");
@@ -218,12 +229,13 @@ async fn run_case(case: Case) -> R {
         );
         assert!(reduced);
         assert!(ends.iter().all(|p| p["complete"] == false));
-        // First dispatch of TASK (hoh-core/src/persistence/rounds.rs:307-327).
-        // A foreign turn (codex/app_server.rs:1030-1032) counts once under
-        // not_this_turn, neither a grant nor a timeout (hoh-agents/src/process.rs:
-        // 307-310, 1121-1139). One start fits (public_stream.rs:239-242,
-        // process.rs:1449-1450). No grant means no job and no peak
-        // (process.rs:1323-1326, 1354-1358, 1159, 1198).
+        // First dispatch of TASK (hoh-core/src/persistence/rounds.rs:307-327,
+        // ids.rs:28-31). All counters start at zero (hoh-agents/src/process.rs:1210).
+        // The one foreign completion (codex/app_server.rs:1030-1032) adds one
+        // refusal under not_this_turn and skips grant and timeout (process.rs:1121-1139,
+        // 307-310). One start fits (public_stream.rs:239-242, process.rs:1449-1450).
+        // Without a grant (process.rs:1323-1326, public_stream.rs:1125) there
+        // is no job to increment jobs or peak (process.rs:1159,1198).
         let counters = debug_counters(&log)?;
         assert_eq!(
             counters,
@@ -431,6 +443,10 @@ fn debug_counters(log: &str) -> R<Value> {
 fn check_debug(log: &str) -> R<usize> {
     let counters = debug_counters(log)?;
     let peak = counters["peak"].as_u64().ok_or("missing peak")?;
+    // Pass 2 peak in hoh-agents/src/public_stream/reread.rs:128-131,366-368:
+    // 65,536 (frame.rs:31, reread.rs:67) + 262,144 (PART, reread.rs:9,342)
+    // + 4,096 × 48 (PLAN_CAP × padded Entry, reread.rs:10,27-36,343)
+    // + 411,949 (floor(PART / 7) × 11 + 10, reread.rs:219-220,275) = 936,237 B.
     assert!((PART as u64..=936_237).contains(&peak));
     assert_eq!(
         counters,
