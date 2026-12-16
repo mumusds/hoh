@@ -1560,7 +1560,8 @@ enum Seen {
 /// restarted host's token before a request of the client's own, sent with the old token, was answered 403 by the
 /// real host. Once one was, the held connection is closed without an answer: nothing of that look reaches the host
 /// (the test asserts it), and the reader, whose connection is stale from then on, never looks again. From the test's
-/// reconnect step on ([`Proxy::release`]) every request is passed on.
+/// reconnect step on ([`Proxy::release`]) every request is passed on. Only [`Proxy::start`] arms this hold;
+/// [`Proxy::forward`] holds nothing (FLAKE-79).
 struct Proxy {
     log: Arc<std::sync::Mutex<Vec<Seen>>>,
     open: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,

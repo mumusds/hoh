@@ -124,6 +124,50 @@ Lead check (Claude):
 
 Evidence: `.hoh-dev/flake69/fix3-grok-final.txt` and the worktree's `.hoh-dev/self-tests/m4-flake69/fix3/`.
 
+## After the record: FLAKE-79 (the rebase brought a test the proxy held)
+
+The first pre-pr on the record commit (1f9eb0d84) failed one test:
+- the test: tui_pty `m4t05_s5a::test_012_02_evidence_bound_binary_object_shows_metadata_and_zero_marker_bytes`;
+- the text: 'the host did not become ready in 10 s'.
+
+Pi's read-only triage (`.hoh-dev/flake79/facts.md`), verified by the lead at `m4t05_s5a/mod.rs:1116,1591,1743`, gave
+the cause:
+- Fix 1b's shared test Proxy holds every `GET /healthz` until a 403 or `release()`.
+- test_012_02 came from main in the branch's rebase. It binds `Proxy::forward` before the client attaches and never
+  releases it.
+- So `client::ensure`'s two health probes each spent `WAIT = 10 s`, and `start()` ran with an expired deadline.
+
+The failure was deterministic, not load. The lead first recorded it as unrelated to this branch; that was wrong.
+
+The fix ('M4: FLAKE-79: the request-counting proxy holds nothing, ...', lead-written):
+- `Proxy::forward` holds nothing.
+- `Proxy::start`, the 403 fixture, keeps the hold.
+- Both go through `Proxy::spawn(root, old, new, hold)`.
+
+The lead's cells (`.hoh-dev/flake69/fl79-fix/`):
+- red on the base binary: 30.63 s, the exact text;
+- green: 6 of 6;
+- the m4t05_s5a group: 9 passed;
+- bundle 0, static 0.
+
+Review (Pi; the fix is Claude-authored), `.hoh-dev/flake69/fl79-fix/review-pi-final.txt`:
+- No critical/high.
+- The chain is verified line by line.
+- Every Proxy caller was checked, and the 403 test's hold is unchanged.
+- No other test binds a holding proxy before attaching.
+- Its cells, run by the lead under the PI CELLS RULE (`review-pi-evidence/slot-session.log`), were all as predicted:
+  - head: the group 9 passed, test_012_02 x5, test_012_03_403;
+  - M1 (forward holds again): test_012_02 fails in 30.63 s;
+  - M3 (release is a no-op): test_012_03_403 fails;
+  - M2 (start holds nothing): survives 5 of 5. This is pre-existing, FL79-R-101: the hold is a race guard, not a
+    behaviour assertion. It is in the backlog.
+
+Lows:
+- FL79-R-100: the Proxy doc now says that only `start` arms the hold. Fixed in this commit.
+- FL79-R-101: in the M4 backlog.
+- FL79-R-102: in the M4 backlog. `client::ensure` sets its deadline before the lock wait. This is a product question
+  outside this branch.
+
 ## Deferred, with reasons
 
 | Item | Severity | Reason |
