@@ -332,32 +332,128 @@ mod chain {
         }
     }
 
-    /// CTXUSE-R-102: the named role's context field is the whole `上下文 {exact}` token.
-    /// A digit immediately before the percent (`上下文 112% …`) is not `12% …`.
+    fn display_col_of(line: &str, byte_idx: usize) -> usize {
+        use unicode_width::UnicodeWidthChar as _;
+        line[..byte_idx]
+            .chars()
+            .map(|ch| ch.width().unwrap_or(0))
+            .sum()
+    }
+
+    fn slice_from_display_col(line: &str, target_col: usize) -> &str {
+        use unicode_width::UnicodeWidthChar as _;
+        let mut col = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            if col >= target_col {
+                return &line[byte_idx..];
+            }
+            col += ch.width().unwrap_or(0);
+        }
+        ""
+    }
+
+    /// Locate a current (non-historical) Focus panel header `聚焦 {role}` in `lines`, returning
+    /// its `(row_index, display_column)`. Historical headers (`聚焦 {role} · 历史`) and inline
+    /// prose never match.
+    fn find_focus_panel_header(lines: &[&str], role: &str) -> Option<(usize, usize)> {
+        let label = format!("聚焦 {role}");
+        for (row_idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_end();
+            let Some(prefix) = trimmed.strip_suffix(&label) else {
+                continue;
+            };
+            if prefix.is_empty() || prefix.ends_with("  ") {
+                return Some((row_idx, display_col_of(trimmed, prefix.len())));
+            }
+        }
+        None
+    }
+
+    /// Read the Focus panel's own header `上下文 <value>` line directly below `聚焦 {role}` at
+    /// `focus_col`, stopping before the cost line (`费用 `) or Focus body/boundaries.
+    fn focus_panel_context_value(
+        lines: &[&str],
+        header_row: usize,
+        focus_col: usize,
+    ) -> Option<String> {
+        const MAX_FOCUS_HEADER_ROWS: usize = 12;
+        let end = (header_row + 1 + MAX_FOCUS_HEADER_ROWS).min(lines.len());
+        for line in &lines[header_row + 1..end] {
+            let pane = slice_from_display_col(line, focus_col).trim_end();
+            if pane.is_empty()
+                || pane.starts_with("费用 ")
+                || pane.starts_with("Attempt 边界")
+                || pane.starts_with("会话交接")
+                || pane.starts_with("块 ")
+                || pane.starts_with("聚焦 ")
+            {
+                break;
+            }
+            if let Some(val) = pane.strip_prefix("上下文 ") {
+                return Some(val.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Read the exact `上下文 <value>` field from the named role's own activity row
+    /// (`活动 {role} epoch ... · 上下文 <value>`).
+    fn role_activity_line_context_value(lines: &[&str], role: &str) -> Option<String> {
+        let prefix = format!("活动 {role} epoch ");
+        for line in lines {
+            let trimmed = line.trim_end();
+            let row = if trimmed.starts_with(&prefix) {
+                trimmed
+            } else if let Some(at) = trimmed.find(&prefix) {
+                if trimmed[..at].ends_with("  ") {
+                    &trimmed[at..]
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let Some((_, after_ctx)) = row.split_once(" · 上下文 ") else {
+                continue;
+            };
+            let val = after_ctx
+                .split_once(" · ")
+                .map_or(after_ctx, |(head, _)| head)
+                .trim_end();
+            return Some(val.to_owned());
+        }
+        None
+    }
+
+    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 5 E4: bind the context field strictly to the named
+    /// role's own Focus panel header or activity row and require the exact `NN% (used/limit)` value
+    /// with exact left/right boundaries. Another role's row, history, or Focus body never passes.
     fn role_context_field(screen: &str, role: &str, exact: &str) -> Result<(), String> {
-        let names_role = screen.lines().any(|line| {
-            line.contains(&format!("聚焦 {role}")) || line.contains(&format!("活动 {role}"))
-        });
-        if !names_role {
-            return Err(format!("screen does not name {role}:\n{screen}"));
+        let lines: Vec<&str> = screen.lines().collect();
+        if let Some((row, col)) = find_focus_panel_header(&lines, role) {
+            let Some(actual) = focus_panel_context_value(&lines, row, col) else {
+                return Err(format!(
+                    "Focus panel for {role} (row {row}, col {col}) has no header `上下文` line:\n{screen}"
+                ));
+            };
+            if actual == exact {
+                return Ok(());
+            }
+            return Err(format!(
+                "Focus panel for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
+            ));
         }
-        let field = format!("上下文 {exact}");
-        let Some(at) = screen.find(&field) else {
-            return Err(format!("missing whole field `{field}`:\n{screen}"));
-        };
-        let bytes = screen.as_bytes();
-        let prev_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
-        let end = at + field.len();
-        let next_ok = end == bytes.len() || bytes[end].is_ascii_whitespace();
-        let pct = at + "上下文 ".len();
-        let digit_before = pct > 0 && bytes[pct - 1].is_ascii_digit();
-        if prev_ok && next_ok && !digit_before {
-            Ok(())
-        } else {
-            Err(format!(
-                "field `{field}` is not a whole token (left boundary fails):\n{screen}"
-            ))
+        if let Some(actual) = role_activity_line_context_value(&lines, role) {
+            if actual == exact {
+                return Ok(());
+            }
+            return Err(format!(
+                "activity line for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
+            ));
         }
+        Err(format!(
+            "screen has no Focus panel or activity line for {role} carrying `上下文 {exact}`:\n{screen}"
+        ))
     }
 
     #[test]
@@ -1043,8 +1139,8 @@ mod chain {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let dir = tmp_dir("e1-incomp")?;
-        let home = tmp_dir("e1-incomp-home")?;
+        let dir = tmp_dir("e1i")?;
+        let home = tmp_dir("e1i-h")?;
         let host = runtime.block_on(start_host(dir.path()))?;
         let outcome = (|| -> R {
             let run = runtime.block_on(start_run(&host, "ctxuse-e1-incomp"))?;
@@ -1238,8 +1334,8 @@ mod chain {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let dir = tmp_dir("e1-foreign")?;
-        let home = tmp_dir("e1-foreign-home")?;
+        let dir = tmp_dir("e1f")?;
+        let home = tmp_dir("e1f-h")?;
         let host = runtime.block_on(start_host(dir.path()))?;
         let outcome = (|| -> R {
             let run = runtime.block_on(start_run(&host, "ctxuse-e1-foreign"))?;

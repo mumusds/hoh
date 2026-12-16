@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
+mod claude_context;
 mod native;
 mod reread;
 use std::path::{Path, PathBuf};
@@ -608,6 +609,11 @@ pub fn raw_usage_split(
     below: u64,
 ) -> Result<(), String> {
     let family = native::Family::of(family).ok_or_else(|| "unknown native family".to_owned())?;
+    let claude_expected = if family == native::Family::Claude {
+        Some(claude_context::derive_claude_results(raw)?)
+    } else {
+        None
+    };
     let log = native::Log::new(family, raw);
     let parts = judged;
     for p in parts
@@ -654,8 +660,15 @@ pub fn raw_usage_split(
                     f.offset
                 ));
             }
+            let expected_usage = if let Some(derived) = &claude_expected
+                && activity == "usage"
+            {
+                Some(&claude_context::require_result_usage(derived, f.offset)?.usage)
+            } else {
+                f.usage.as_ref()
+            };
             for p in persisted {
-                if p.activity.as_ref() != Some(activity) || p.usage != f.usage {
+                if p.activity.as_ref() != Some(activity) || p.usage.as_ref() != expected_usage {
                     return Err(format!(
                         "raw_usage_mismatch: part {} at {} differs from parsed native values",
                         p.seq, f.offset

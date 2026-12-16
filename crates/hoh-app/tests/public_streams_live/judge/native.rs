@@ -5,6 +5,24 @@ use hoh_agents::frame::Frame as Read;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Local hold-state classification for Codex App Server v2 `item/started` reuse checks,
+/// avoiding any import of `hoh_agents::public_stream` in this judge module (DC-CTXUSE E3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldClass {
+    Streamed,
+    Held(&'static str),
+    Done,
+    Completed,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReuseKind {
+    Mapped,
+    Repeated,
+    Reused,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Claude,
@@ -206,9 +224,9 @@ pub struct Frame {
     /// phase label the product's `hold::class_of` gives it: an agentMessage item/started by its `phase` ([`phase_label`]),
     /// an agentMessage delta (`unstarted`). A streamed (commentary, partial_answer) message opens nothing.
     pub opens: Option<(String, &'static str)>,
-    /// The product's `hold::class_of` of an agentMessage `item/started`, kept after [`Log::new`] clears `opens` on a
+    /// Local hold classification of an agentMessage `item/started`, kept after [`Log::new`] clears `opens` on a
     /// later frame that names the same id (the reuse state machine reads it; S2C2-FIX1-GUARD-RR).
-    pub hold_class: Option<hoh_agents::public_stream::hold::Hold>,
+    pub hold_class: Option<HoldClass>,
     /// An App Server agentMessage delta whose `params.delta` is a string: the product's delta mapping records the id's
     /// state only then (public_stream.rs `codex`, LOW19-R-103).
     pub delta_text: bool,
@@ -281,146 +299,6 @@ fn tokens(v: &Value, camel: bool) -> Value {
         "cost_usd":null, "context_used":null, "context_limit":null})
 }
 
-/// One eligible Claude sample, borrowed from the raw prefix. This walk is not the producer's
-/// map, seen-set, sequence counter or clear-on-compact state machine (CTXUSE-R-101 / A4).
-struct ClaudePick<'a> {
-    model: Option<&'a str>,
-    used: u64,
-}
-
-fn claude_init(frame: &Value) -> bool {
-    frame.get("type").and_then(Value::as_str) == Some("system")
-        && frame.get("subtype").and_then(Value::as_str) == Some("init")
-}
-
-fn claude_boundary(frame: &Value) -> bool {
-    frame.get("type").and_then(Value::as_str) == Some("system")
-        && frame.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-}
-
-fn claude_main_loop(frame: &Value) -> bool {
-    frame.get("type").and_then(Value::as_str) == Some("assistant")
-        && matches!(frame.get("parent_tool_use_id"), Some(Value::Null))
-}
-
-fn claude_sum(usage: &Value) -> Option<u64> {
-    let input = usage.get("input_tokens")?.as_u64()?;
-    let created = usage.get("cache_creation_input_tokens")?.as_u64()?;
-    let read = usage.get("cache_read_input_tokens")?.as_u64()?;
-    input.checked_add(created)?.checked_add(read)
-}
-
-fn claude_conflict(sides: &[Option<&str>]) -> bool {
-    let mut seen = None;
-    for side in sides
-        .iter()
-        .copied()
-        .flatten()
-        .filter(|side| !side.is_empty())
-    {
-        match seen {
-            None => seen = Some(side),
-            Some(have) if have != side => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Latest eligible main-loop sample in `prior` (frames the normaliser was fed before this result).
-/// A message id is consumed by its first main-loop frame that has `input_tokens`, including one
-/// whose other fields are missing or whose sum overflows. Only an id whose first such frame is
-/// after the last compaction boundary, and whose own sum fits, can be the sample.
-fn claude_pick<'a>(prior: &'a [Value], result: &Value) -> Option<ClaudePick<'a>> {
-    let mut init = None;
-    let mut init_conflict = false;
-    for frame in prior {
-        if !claude_init(frame) {
-            continue;
-        }
-        let Some(session) = frame
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|session| !session.is_empty())
-        else {
-            continue;
-        };
-        match init {
-            None => init = Some(session),
-            Some(have) if have != session => init_conflict = true,
-            _ => {}
-        }
-    }
-    if init_conflict {
-        return None;
-    }
-    let mut first_input: BTreeMap<&str, usize> = BTreeMap::new();
-    for (index, frame) in prior.iter().enumerate() {
-        if !claude_main_loop(frame) {
-            continue;
-        }
-        let Some(mid) = frame
-            .get("message")
-            .and_then(|message| message.get("id"))
-            .and_then(Value::as_str)
-            .filter(|mid| !mid.is_empty())
-        else {
-            continue;
-        };
-        let has_input = frame
-            .get("message")
-            .and_then(|message| message.get("usage"))
-            .and_then(|usage| usage.get("input_tokens"))
-            .and_then(Value::as_u64)
-            .is_some();
-        if has_input {
-            first_input.entry(mid).or_insert(index);
-        }
-    }
-    let start = prior.iter().rposition(claude_boundary).map_or(0, |i| i + 1);
-    let result_sid = result
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty());
-    let mut best = None;
-    for (index, frame) in prior.iter().enumerate().skip(start) {
-        if !claude_main_loop(frame) {
-            continue;
-        }
-        let Some(mid) = frame
-            .get("message")
-            .and_then(|message| message.get("id"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        if first_input.get(mid).copied() != Some(index) {
-            continue;
-        }
-        let Some(used) = frame
-            .get("message")
-            .and_then(|message| message.get("usage"))
-            .and_then(claude_sum)
-        else {
-            continue;
-        };
-        let session = frame
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|session| !session.is_empty());
-        if claude_conflict(&[init, session, result_sid]) {
-            continue;
-        }
-        best = Some(ClaudePick {
-            model: frame
-                .get("message")
-                .and_then(|message| message.get("model"))
-                .and_then(Value::as_str),
-            used,
-        });
-    }
-    best
-}
 fn cost(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
 }
@@ -473,10 +351,11 @@ impl Log {
     pub fn new(family: Family, raw: &[u8]) -> Self {
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
-        let mut prior_claude: Vec<Value> = Vec::new();
-        let claude_keys = (family == Family::Claude)
-            .then(|| hoh_agents::compat::public::reviewed_keys("claude-stream-json-v1").ok())
-            .flatten();
+        let claude_results = if family == Family::Claude {
+            super::claude_context::derive_claude_results(raw).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
         for (offset, read) in frames(family, raw) {
@@ -494,14 +373,12 @@ impl Log {
             };
             {
                 let previous_pi = pi_message.clone();
-                let claude_ok = claude_keys.as_ref().is_none_or(|t| t.check(&v).is_empty());
                 let mut mapped = frame(
                     family,
                     &v,
                     offset,
                     &mut pi_message,
-                    &prior_claude,
-                    claude_ok,
+                    claude_results.get(&offset).map(|r| &r.usage),
                 );
                 if mapped
                     .dedup_key
@@ -514,8 +391,6 @@ impl Log {
                     mapped.usage = None;
                     mapped.activity = None;
                     mapped.unmapped_activity = true;
-                } else if family == Family::Claude && claude_ok {
-                    prior_claude.push(v);
                 }
                 // DC-S2C-HELD (1): only the first frame naming a message's id starts it.
                 if mapped
@@ -849,8 +724,8 @@ impl Log {
         kind: &str,
         guard: &std::collections::BTreeMap<u64, Guard>,
     ) -> Vec<u64> {
-        use hoh_agents::public_stream::hold::{self, Hold};
-        let mut ids: std::collections::BTreeMap<String, Hold> = std::collections::BTreeMap::new();
+        let mut ids: std::collections::BTreeMap<String, HoldClass> =
+            std::collections::BTreeMap::new();
         let mut processed: BTreeSet<String> = BTreeSet::new();
         let mut out = Vec::new();
         for f in &self.frames {
@@ -859,8 +734,8 @@ impl Log {
             }
             if f.native_kind == "turn/completed" {
                 for hold in ids.values_mut() {
-                    if matches!(hold, Hold::Held(_)) {
-                        *hold = Hold::Done;
+                    if matches!(hold, HoldClass::Held(_)) {
+                        *hold = HoldClass::Done;
                     }
                 }
                 continue;
@@ -882,53 +757,56 @@ impl Log {
                 .then(|| f.dedup_key.clone())
                 .flatten();
             let verdict = match ids.get(id).copied() {
-                Some(Hold::Completed) if digest.as_ref().is_some_and(|d| processed.contains(d)) => {
-                    hold::Reuse::Repeated
+                Some(HoldClass::Completed)
+                    if digest.as_ref().is_some_and(|d| processed.contains(d)) =>
+                {
+                    ReuseKind::Repeated
                 }
-                Some(Hold::Completed) => hold::Reuse::Reused,
-                Some(Hold::Other) if message => hold::Reuse::Reused,
-                Some(Hold::Other) if started => hold::Reuse::Repeated,
-                Some(Hold::Streamed | Hold::Held(_) | Hold::Done) if !message => {
-                    hold::Reuse::Reused
+                Some(HoldClass::Completed) => ReuseKind::Reused,
+                Some(HoldClass::Other) if message => ReuseKind::Reused,
+                Some(HoldClass::Other) if started => ReuseKind::Repeated,
+                Some(HoldClass::Streamed | HoldClass::Held(_) | HoldClass::Done) if !message => {
+                    ReuseKind::Reused
                 }
-                Some(Hold::Streamed) if started => {
-                    if f.hold_class == Some(Hold::Streamed) {
-                        hold::Reuse::Repeated
+                Some(HoldClass::Streamed) if started => {
+                    if f.hold_class == Some(HoldClass::Streamed) {
+                        ReuseKind::Repeated
                     } else {
-                        ids.insert(id.to_owned(), Hold::Completed);
-                        hold::Reuse::Reused
+                        ids.insert(id.to_owned(), HoldClass::Completed);
+                        ReuseKind::Reused
                     }
                 }
-                Some(Hold::Held(_) | Hold::Done) if started => hold::Reuse::Repeated,
-                Some(_) => hold::Reuse::Mapped,
+                Some(HoldClass::Held(_) | HoldClass::Done) if started => ReuseKind::Repeated,
+                Some(_) => ReuseKind::Mapped,
                 None => {
                     if started && !message {
-                        ids.insert(id.to_owned(), Hold::Other);
+                        ids.insert(id.to_owned(), HoldClass::Other);
                     }
-                    hold::Reuse::Mapped
+                    ReuseKind::Mapped
                 }
             };
-            if let (hold::Reuse::Mapped, Some(digest)) = (verdict, digest) {
+            if let (ReuseKind::Mapped, Some(digest)) = (verdict, digest) {
                 processed.insert(digest);
             }
-            if verdict == hold::Reuse::Reused && f.native_kind == kind {
+            if verdict == ReuseKind::Reused && f.native_kind == kind {
                 out.push(f.offset);
             }
-            if verdict != hold::Reuse::Mapped {
+            if verdict != ReuseKind::Mapped {
                 continue;
             }
             let clean = guard.get(&f.offset) == Some(&Guard::Clean);
             if clean && started && message && !ids.contains_key(id) {
                 ids.insert(
                     id.to_owned(),
-                    f.hold_class.unwrap_or(Hold::Held("phase_missing")),
+                    f.hold_class.unwrap_or(HoldClass::Held("phase_missing")),
                 );
             }
             if clean && delta && f.delta_text {
-                ids.entry(id.to_owned()).or_insert(Hold::Held("unstarted"));
+                ids.entry(id.to_owned())
+                    .or_insert(HoldClass::Held("unstarted"));
             }
             if completed {
-                ids.insert(id.to_owned(), Hold::Completed);
+                ids.insert(id.to_owned(), HoldClass::Completed);
             }
         }
         out
@@ -1127,8 +1005,7 @@ fn frame(
     v: &Value,
     offset: u64,
     pi_message: &mut Option<String>,
-    prior_claude: &[Value],
-    claude_ok: bool,
+    claude_usage: Option<&Value>,
 ) -> Frame {
     let kind = tag(&v[if matches!(family, Family::Codex | Family::CodexHeld) {
         "method"
@@ -1247,25 +1124,7 @@ fn frame(
         }
         (Family::Claude, "result") => {
             let id = v["uuid"].as_str().unwrap_or(&receive);
-            let mut usage = tokens(&v["usage"], false);
-            usage["cost_usd"] = json!(cost(&v["total_cost_usd"]));
-            let sample = claude_ok.then(|| claude_pick(prior_claude, v)).flatten();
-            usage["context_used"] = json!(sample.as_ref().map(|pick| pick.used));
-            if let Some(models) = v["modelUsage"].as_object().filter(|m| m.len() == 1)
-                && let Some((model_key, model)) = models.iter().next()
-            {
-                let sample_model = sample.as_ref().and_then(|pick| pick.model);
-                let model_matches = match sample_model {
-                    None => true,
-                    Some(sm) => {
-                        sm == model_key.as_str() || model["canonicalModel"].as_str() == Some(sm)
-                    }
-                };
-                if model_matches {
-                    usage["context_limit"] = json!(model["contextWindow"].as_u64());
-                }
-            }
-            out.usage = Some(usage);
+            out.usage = claude_usage.cloned();
             out.activity = Some("usage".into());
             out.items.push(item(
                 id,
@@ -1328,8 +1187,12 @@ fn frame(
                 if app {
                     out.names = Some(native.into());
                     if kind == "item/started" && ty == "agentMessage" {
-                        out.opens = phase_label(it).map(|label| (native.into(), label));
-                        out.hold_class = Some(hoh_agents::public_stream::hold::class_of(it));
+                        let phase = phase_label(it);
+                        out.opens = phase.map(|label| (native.into(), label));
+                        out.hold_class = Some(match phase {
+                            None => HoldClass::Streamed,
+                            Some(label) => HoldClass::Held(label),
+                        });
                     }
                     if done && ty == "agentMessage" {
                         leaf_values(&it["moderation"], &mut out.moderation_values);
