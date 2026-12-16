@@ -70,6 +70,10 @@ def openings(*, slow=5, count=100, extra=0, retract=False, unseen=False, fractio
     return finish(p, d), plan
 
 
+# proxy() writes its last check at 3 s plus the 20 ms frame latency.
+LAST_CHECK = 3020 * MS
+
+
 def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
           limit=500, route='tasks', artifact='tool-part', extra=(), burst_at=None):
     p, d = logs()
@@ -188,7 +192,8 @@ class T05(unittest.TestCase):
 
             def verify(m=None, events=(), start=before):
                 return judge.copy_and_commands(m or proxy(), project, records, receipts, start,
-                                               run_id='L', candidate_id='C1', events=events)
+                                               run_id='L', candidate_id='C1', events=events,
+                                               last_recheck_ns=LAST_CHECK)
 
             model = proxy()
             self.assertFalse(model.invalid, model.invalid)
@@ -259,9 +264,12 @@ class T05(unittest.TestCase):
         # Original DR5 journals recorded by m4measure_tui.rs (component,
         # Run::view). Use both entire logs in their original order.
         folder = Path(__file__).with_name('fixtures') / 't05-attach'
+
         def journal(name):
             return [json.loads(line) for line in (folder / name).read_bytes().splitlines()]
+
         driver = journal('driver.jsonl')
+        last = max(row['mono_ns'] for row in driver if row['kind'] == 'check' and row['ok'])
         model = tui_path.derive(journal('proxy.jsonl'), driver)
         self.assertFalse(model.invalid, model.invalid)
         paths = {r.path for r in model.requests if r.method == 'GET'}
@@ -272,8 +280,10 @@ class T05(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='s5b3-dr5-') as tmp:
             project = Path(tmp)
             copies = self.copies(project, run)
-            self.passed(judge.copy_and_commands(model, project, *copies, run_id=run, candidate_id='C1', events=[]))
-        self.failed(judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part']),
+            self.passed(judge.copy_and_commands(model, project, *copies, run_id=run, candidate_id='C1',
+                                                events=[], last_recheck_ns=last))
+        self.failed(judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'],
+                                          last_recheck_ns=last),
                     'CACHE_UNOBSERVED')
 
     def test_012_01_plan_window_and_only_teardown_cancel(self):
@@ -282,29 +292,34 @@ class T05(unittest.TestCase):
         project = Path(tmp.name)
         copies = self.copies(project)
 
-        def check(model, command_reason=None, page_reason=None):
+        def check(model, command_reason=None, page_reason=None, *, end=LAST_CHECK):
             self.assertFalse(model.invalid, model.invalid)
             self.assertEqual(model.detach.exit, 3422 * MS)
-            copied = judge.copy_and_commands(model, project, *copies, run_id='L', candidate_id='C1', events=[])
+            copied = judge.copy_and_commands(model, project, *copies, run_id='L', candidate_id='C1',
+                                             events=[], last_recheck_ns=end)
             if command_reason:
                 self.failed(copied, command_reason)
             else:
                 self.passed(copied)
                 self.assertEqual(copied['commands'], 0)
-            result = judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'])
+            result = judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'], last_recheck_ns=end)
             if page_reason:
                 self.failed(result, page_reason)
             else:
                 self.passed(result)
                 self.assertEqual(result['peak'], 2)
 
+        for end in (None, True, LAST_CHECK - 1, 3422 * MS, 3500 * MS):
+            with self.subTest(end=end):
+                check(proxy(), 'OBSERVATION_INVALID', 'OBSERVATION_INVALID', end=end)
         cancel = (3500 * MS, 'POST', '/v1/commands', ('CancelRun', 'c1'))
         with self.subTest('cancel only after exit'):
             check(proxy(extra=[cancel]))
         with self.subTest('overlap after final check'):
-            check(proxy(burst_at=3020 * MS + 1))
+            check(proxy(burst_at=LAST_CHECK + 1))
         with self.subTest('inclusive final instant'):
-            check(proxy(burst_at=3020 * MS), page_reason='CACHE_IN_FLIGHT')
+            for at in (LAST_CHECK - 1, LAST_CHECK):
+                check(proxy(burst_at=at), page_reason='CACHE_IN_FLIGHT')
         for extra in [[(ms * MS, *cancel[1:])] for ms in (3020, 3021, 3422)] + [
                 [cancel, cancel], [(*cancel[:3], ('SendInput', 'c1'))],
                 [(3500 * MS, 'GET', '/undeclared', None)], [(3500 * MS, 'POST', '/v1/runs/L/tasks', None)]]:
@@ -314,15 +329,20 @@ class T05(unittest.TestCase):
     def test_012_01_proxy_pages_and_debug_rows_are_both_required(self):
         def evaluate(model, rows=None, samples=None):
             return judge.pages_and_debug(model, debug() if rows is None else rows,
-                                         owners() if samples is None else samples, tool_artifacts=['tool-part'])
+                                         owners() if samples is None else samples, tool_artifacts=['tool-part'],
+                                         last_recheck_ns=LAST_CHECK)
         model = proxy()
         self.assertFalse(model.invalid, model.invalid)
         self.passed(evaluate(model))
         self.passed(evaluate(proxy(route='search')))
         self.passed(evaluate(proxy(route='evidence')))
-        self.passed(evaluate(proxy(extra=[(2200 * MS, 'GET', path, None)
-                                          for path in ('/healthz', '/v1/runs', '/v1/runs/L/inputs',
-                                                       '/v1/runs/L/issues', '/v1/capabilities')])))
+        reads = ('/healthz', '/v1/runs', '/v1/runs/L/inputs', '/v1/runs/L/issues', '/v1/capabilities')
+        self.passed(evaluate(proxy(extra=[((2200 + i) * MS, 'GET', path, None) for i, path in enumerate(reads)])))
+        # At equal timestamps the three cursor pages overlap. Neither healthz
+        # nor capabilities is a page, even while the other two pages are open.
+        self.failed(evaluate(proxy(extra=[(2200 * MS, 'GET', path, None) for path in reads])), 'CACHE_IN_FLIGHT')
+        self.passed(evaluate(proxy(extra=[(2200 * MS, 'GET', path, None) for path in reads if 'issues' not in path])))
+        self.failed(evaluate(proxy(tie=True, route='inputs')), 'CACHE_IN_FLIGHT')
         for change in [dict(tie=True, route='search'), dict(tie=True), dict(unfinished=True), dict(span=262145), dict(length=262145),
                        dict(limit=501), dict(artifact='other'), dict(route='unknown')]:
             with self.subTest(change=change):

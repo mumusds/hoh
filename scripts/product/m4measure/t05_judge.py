@@ -5,7 +5,9 @@ release rows. The scenario must confirm each expected predicate by a complete fr
 and check_chain before the replay model can contain its Sample.
 """
 from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -132,23 +134,64 @@ def _copied(directory, name, raw):
         return os.path.samestat(start, end) and start.st_ctime_ns == end.st_ctime_ns
 
 
-# S2-B records the normalized route without the query. Count the extra GET pages
-# in addition to its descriptor/body classes. Unknown routes cannot prove zero commands.
-_EXTRA = re.compile(r'/v1/(?:runs/[^/]+/(?:tasks|evidence|team)|artifacts/[^/]+/search)')
+def _routes():
+    """Match whole OpenAPI paths. A parameter consumes exactly one nonempty segment."""
+    paths = json.loads((Path(__file__).resolve().parents[3] / 'contracts/openapi.json').read_bytes())['paths']
+    reads, pages = [], []
+    for path, operations in paths.items():
+        if 'get' not in operations:
+            continue
+        route = re.compile('/'.join(r'[^/?#]+' if part.startswith('{') and part.endswith('}') else re.escape(part)
+                                    for part in path.split('/')))
+        reads.append(route)
+        if any(p.get('$ref') == '#/components/parameters/Cursor' or p.get('name') == 'cursor'
+               for p in operations['get'].get('parameters', [])):
+            pages.append(route)
+    return reads, pages
+
+
+# S2-B's path has no query. Its page classes also cover non-cursor reads (Range).
+_READS, _PAGES = _routes()
 
 
 def _read_only(r):
     return (r.method == 'GET' and r.command is None
-            and (r.kind in ('body', 'descriptors', 'run', 'events')
-                 or r.kind == 'other' and _EXTRA.fullmatch(r.path)))
+            and any(route.fullmatch(r.path) for route in _READS))
 
 
-def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events):
+def _window(model, last_recheck_ns, route_error):
+    """The scenario supplies the replayed final append check, distinct from TUI exit.
+
+    Bind both clauses to the same inclusive interval. If the proxy also observed
+    teardown, only a single CancelRun after tui_exit can be outside the GET set.
+    The caller separately verifies that cancellation took effect.
+    """
+    if (model.invalid or model.attach is None or model.attach.head_seq is None
+            or model.detach is None or model.detach.exit is None or type(last_recheck_ns) is not int
+            or not model.attach.stable <= last_recheck_ns < model.detach.exit
+            or any(s.visible > last_recheck_ns for _, samples in model.samples for s in samples)):
+        return None, 'OBSERVATION_INVALID'
+    reads = []
+    cancelled = False
+    for r in model.requests:
+        if _read_only(r):
+            if model.attach.start <= r.start <= last_recheck_ns:
+                reads.append(r)
+        elif (not cancelled and r.start > model.detach.exit and r.kind == 'command'
+              and r.method == 'POST' and r.path == '/v1/commands' and r.command and r.command[0] == 'CancelRun'):
+            cancelled = True
+        else:
+            return None, route_error
+    if not reads:
+        return None, 'OBSERVATION_INVALID'
+    return replace(model, requests=tuple(reads)), None
+
+
+def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events, last_recheck_ns):
     """The window excludes preparation and cancellation. Events are its public replay delta."""
-    if model.invalid or model.attach is None or not model.requests:
-        return _result('OBSERVATION_INVALID')
-    if any(not _read_only(r) for r in model.requests):
-        return _result('COMMAND_ATTEMPT')
+    _, reason = _window(model, last_recheck_ns, 'COMMAND_ATTEMPT')
+    if reason:
+        return _result(reason)
     if not isinstance(events, (list, tuple)) or any(
             not isinstance(e, dict) or e.get('run_id') != run_id
             or e.get('kind') not in ('public.message', 'public.activity', 'public.diagnostic') for e in events):
@@ -209,19 +252,20 @@ def _owners_ok(samples):
     return last[0] > 0 and last[1] > 0
 
 
-def pages_and_debug(model, debug, owners, *, tool_artifacts):
+def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns):
     """Reapply S2-B's Range, length, descriptor and attach bounds, then include other read pages."""
-    cache = tui_path.cache_verdict(model)
+    window, reason = _window(model, last_recheck_ns, 'UNEXPECTED_ROUTE')
+    if reason:
+        return _result(reason)
+    cache = tui_path.cache_verdict(window)
     if cache.get('status') != 'PASS':
         return _result(cache.get('reason') or 'CACHE_INVALID')
     if not isinstance(tool_artifacts, (list, tuple)) or not tool_artifacts:
         return _result('TOOL_UNOBSERVED')
     tool_seen = False
     edges = []
-    for r in model.requests:
-        if not _read_only(r):
-            return _result('UNEXPECTED_ROUTE')
-        if r.kind in ('run', 'events'):
+    for r in window.requests:
+        if r.kind not in tui_judge.PAGE_KINDS and not any(route.fullmatch(r.path) for route in _PAGES):
             continue
         if r.kind == 'body':
             if r.status != 206 or not r.bytes or r.bytes > r.range[1] - r.range[0] + 1:
