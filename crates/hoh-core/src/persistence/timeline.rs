@@ -871,11 +871,13 @@ fn sanitise_public_text(raw: &str, max_bytes: usize) -> String {
     if cleaned.len() <= max_bytes {
         return cleaned;
     }
-    let mut end = max_bytes;
+    // CR-065: a cut text ends with `…` inside the bound, so the reader sees that there was more.
+    const MARK: &str = "…";
+    let mut end = max_bytes.saturating_sub(MARK.len());
     while end > 0 && !cleaned.is_char_boundary(end) {
         end -= 1;
     }
-    cleaned[..end].to_owned()
+    format!("{}{MARK}", &cleaned[..end])
 }
 
 fn public_summary(kind: &str, payload: &Value) -> String {
