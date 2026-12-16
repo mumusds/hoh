@@ -958,11 +958,15 @@ fn t10s2b_r6b_fix2_the_round_2_proxy_end_edits_are_refused() -> R {
             }
             "edge" => {
                 assert_eq!(end["cap_option"], json!(true), "the option was used");
+                // The report a consumer judges is `m4_measure replay`'s: the producer's own has no exit line, so it is
+                // not the sealed journal (R-1851).
+                let dir = host.project().join("the edge run replayed");
+                copy_dir(&host.cap(), &dir)?;
+                assert_eq!(replay(&dir)?.0, 0, "the edge run's replay");
+                let refused = read_proxy(&dir)?;
                 assert!(
-                    read_proxy(&host.cap())?
-                        .iter()
-                        .any(|p| p.contains("cap_option")),
-                    "the consumer refuses the edge run"
+                    refused.iter().any(|p| p.contains("cap_option")),
+                    "the consumer refuses the edge run: {refused:?}"
                 );
                 vec![("cap_option true -> false", with("cap_option", json!(false)))]
             }

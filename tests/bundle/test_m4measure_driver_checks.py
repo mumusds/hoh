@@ -230,11 +230,16 @@ def replay_json(**driver):
 
 
 def bind(d, replay):
-    """The half's other sealed files written when they are not there, and `replay` with the digest of each sealed file of
-    the directory (C12.2)."""
+    """The driver's other sealed files written when they are not there, its live journal and its end record's fields the
+    report's (R-1851), and `replay` with the digest of each sealed file of the directory (C12.2)."""
+    calls, capture = d / driver_checks.CALLS, replay.get('driver', {}).get('capture')
+    if calls.exists() and capture:
+        *records, end = calls.read_text().splitlines()
+        calls.write_text('\n'.join([*records, json.dumps({**json.loads(end), **capture})]) + '\n')
     for name in tui_path.SEALED['driver']:
         if not (d / name).exists():
-            (d / name).write_text('{}\n')
+            lines = replay['driver'].get('journal') or [] if name == 'driver.jsonl' and 'driver' in replay else [{}]
+            (d / name).write_text(''.join(json.dumps(line) + '\n' for line in lines))
     there = [n for names in tui_path.SEALED.values() for n in names if (d / n).exists()]
     return dict(replay, sources=[{'name': n, 'sha256': hashlib.sha256((d / n).read_bytes()).hexdigest()} for n in there])
 
@@ -253,10 +258,13 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
         return out.dir
 
     def test_s2b_r6b_read_driver_reads_the_replays_journal_never_the_live_log(self):
-        d = self.out(replay_json(), live='{"seq":0,"kind":"begin","live":true}\n')
-        journal, problems = tui_path.read_driver(d)
-        self.assertEqual(problems, [])
-        self.assertEqual(journal, replay_json()['driver']['journal'])
+        # A live log that is not the replay's refuses the half (R-1851); its lines are read for nothing else.
+        live = '{"seq":0,"kind":"begin","live":true}\n'
+        journal, problems = tui_path.read_driver(self.out(replay_json(), live=live))
+        self.assertEqual(journal, [])
+        self.assertIn('R-1851', ' '.join(problems))
+        journal, problems = tui_path.read_driver(self.out(replay_json()))
+        self.assertEqual((journal, problems), (replay_json()['driver']['journal'], []))
 
     def test_s2b_r6b_read_driver_refuses_each_invalid_replay(self):
         bad = {'valid': False, 'problems': [{'reason': 'plan_digest', 'file': 'driver-plan.json'}], 'divergences': [], 'journal_equal': True}
@@ -299,12 +307,20 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
         self.assertIn('driver capture: driver-pty.bin', ' '.join(tui_path.read_driver(d)[1]))
 
     def test_s2b_r6b_read_run_is_invalid_when_either_half_is_refused(self):
-        with mock.patch.object(tui_path, 'read_proxy', return_value=([], [])), \
-                mock.patch.object(tui_path, 'read_driver', return_value=([], ['driver replay: not valid'])):
-            self.assertEqual(tui_path.read_run(Path('.')).invalid, ('driver replay: not valid',))
-        with mock.patch.object(tui_path, 'read_proxy', return_value=([], ['replay: not valid'])), \
-                mock.patch.object(tui_path, 'read_driver', return_value=([], ['driver replay: not valid'])):
-            self.assertEqual(tui_path.read_run(Path('.')).invalid, ('replay: not valid', 'driver replay: not valid'))
+        # A1.7: the bound report's halves (a forged record: the reader's own checks, after the binding's).
+        good = replay_json()['driver']
+        names = [{'name': n, 'sha256': '0' * 64} for half in tui_path.SEALED.values() for n in half]
+        record = {'replay_sha256': '0' * 64, 'executable_sha256': '0' * 64, 'captures': names}
+        bad = dict(good, verdict={'valid': False, 'problems': [], 'divergences': [], 'journal_equal': True})
+        for proxy, driver, want in ((good, bad, ('driver replay: not valid',)), (bad, good, ('replay: not valid',)),
+                                    (bad, bad, ('replay: not valid', 'driver replay: not valid'))):
+            report = dict(proxy, schema='m4_measure.proxy_replay/1', sources=names,
+                          driver=dict(driver, schema='m4_measure.driver_replay/1'))
+            if proxy is good:
+                begin = dict(good['journal'][0], capture_cap=tui_path.CAPTURE_CAP)
+                report.update(journal=[begin], capture={'cap': tui_path.CAPTURE_CAP, 'cap_option': False})
+            with mock.patch.object(tui_path, 'bound_replay', return_value=(report, record)):
+                self.assertEqual(tui_path.read_run(Path('.'), 'tui-1').invalid, want)
 
 
 if __name__ == '__main__':

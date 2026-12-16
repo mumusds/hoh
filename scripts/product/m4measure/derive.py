@@ -27,6 +27,23 @@ def result(status, reason=None, **detail):
     return {'status': status, **({'reason': reason} if reason else {}), **detail}
 
 
+# Phase C's names on the old behaviour (the red commit's stub): nothing is bound, nothing checked.
+REPLAY, REPLAY_RECORD = 'replay.json', 'm4measure.tui_replay/1'
+
+
+class Unbound(Exception):
+    pass
+
+
+def replay_record(replay_sha256, executable_sha256, captures):
+    return {'gate': False, 'mode': 'component', 'schema': REPLAY_RECORD, 'valid': True, 'reasons': [], 'replay_exit': 0}
+
+
+def bound_replay(evidence, name):
+    at = evidence / 'm4' / name
+    return json.loads((at / REPLAY).read_text()), json.loads((at / 'record.json').read_text())['record']
+
+
 LOAD_COUNT = 10000   # the load's markers (decision 2): the reconnect window is LOAD_COUNT/2 +- LOAD_COUNT/10
 
 
