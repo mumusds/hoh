@@ -49,12 +49,16 @@ class Run:
         self.dir = Path(tempfile.mkdtemp(prefix='m4t10s2b-consume-'))
         test.addCleanup(shutil.rmtree, self.dir)
         self.names = [n for h in halves for n in SEALED[h]]
-        for i, name in enumerate(self.names):
-            (self.dir / name).write_text(f'{name} {i}\n')
-        self.report = {'schema': 'm4_measure.proxy_replay/1', **half(tui_path.CAPTURE_CAP),
-                       'sources': sources(self.dir, self.names)}
+        self.report = {'schema': 'm4_measure.proxy_replay/1', **half(tui_path.CAPTURE_CAP)}
         if 'driver' in halves:
             self.report['driver'] = half(tui_path.DRIVER_CAPTURE_CAP)
+        # The report's lines and capture are the sealed files' (R-1851).
+        for i, name in enumerate(self.names):
+            part = self.report if name.startswith('proxy') else self.report['driver']
+            text = {'calls.jsonl': dict(part['capture'], k='end'), 'jsonl': part['journal'][0]}.get(
+                name.split('-', 1)[-1] if '-' in name else name.split('.', 1)[1])
+            (self.dir / name).write_text(f'{name} {i}\n' if text is None else json.dumps(text) + '\n')
+        self.report['sources'] = sources(self.dir, self.names)
         self.write()
 
     def write(self):

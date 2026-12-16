@@ -18,13 +18,16 @@
 //! - Lifetime: a SIGTERM to the driver and a failed required predicate each end with the TUI, its scope, the proxy and
 //!   the driver gone, the socket names restored, the ledger's every duty ended and no process left in the slice.
 //! - Evidence (DC-T10S2B-OBS r4): the driver and the proxy each keep one log of primitive observations; every assertion
-//!   on a run reads those lines or the model `tui_path.derive` gives (the one derivation the measurement uses), and each
+//!   on a run reads those lines or the model of the run's bound replay (`tui_bind.bind_run`, `tui_path.read_run`: r6 phase
+//!   C, the one way the measurement uses), and each
 //!   valid run's logs carry the grammar's generated corruptions (every one OBSERVATION_INVALID). r6 (A1.1, A1.4): each
 //!   producer writes its journal and its capture only at its exit; each test replays the captures (`m4_measure replay`)
 //!   and reads the facts from the replay's journals (`tui_path.read_proxy`, `read_driver`, which refuse a capture that
 //!   does not replay); the barriers read processes (the proxy's relay threads), the hold files or the peers' sockets,
-//!   never a journal. With `HOH_M4T10_RECORD` set (a directory), each run's two logs and its
+//!   never a journal. With `HOH_M4T10_RECORD` set (a directory), each run's sealed files, its report and its
 //!   view are copied there (the real baselines' record).
+//! - r6 phase C (A1.9, item 7): every field of a real run's bound report and of its record edited, by the sweep of
+//!   tests/bundle/test_m4measure_bound.py.
 //!
 //! Like `m4_client_identity_read_before_release` they need a user manager to create the private manager's scope (CI
 //! runs one).
@@ -40,6 +43,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+mod m4measure_bound;
+use m4measure_bound::BOUND;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -263,6 +269,18 @@ finally:
     print(json.dumps(out, default=str))
 "##;
 
+/// Every sealed file of a run (tui_path.SEALED).
+const SEALED: [&str; 8] = [
+    "proxy-calls.jsonl",
+    "proxy-c2h.bin",
+    "proxy-h2c.bin",
+    "proxy.jsonl",
+    "driver-calls.jsonl",
+    "driver-pty.bin",
+    "driver-plan.json",
+    "driver.jsonl",
+];
+
 struct Run {
     out: Value,
     dir: PathBuf,
@@ -291,10 +309,12 @@ impl Run {
     /// corruptions of both logs; recorded under `HOH_M4T10_RECORD` when it is set.
     fn view(&self, mode: &str, corrupt: bool) -> R<Value> {
         let out = Command::new("python3")
-            .args(["-c", VIEW])
+            .arg("-c")
+            .arg(format!("{BOUND}{VIEW}"))
             .arg(repository())
             .arg(&self.dir)
             .arg(if corrupt { "1" } else { "0" })
+            .arg(example()?)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::null())
             .output()?;
@@ -307,7 +327,7 @@ impl Run {
         if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
             let to = Path::new(&record).join(mode);
             std::fs::create_dir_all(&to)?;
-            for name in ["driver.jsonl", "proxy.jsonl", "replay.json"] {
+            for name in SEALED.iter().chain(&["replay.json"]) {
                 if self.dir.join(name).exists() {
                     std::fs::copy(self.dir.join(name), to.join(name))?;
                 }
@@ -335,18 +355,17 @@ impl Run {
     }
 }
 
-/// A run's view through tui_path (argv: repo dir corrupt): the one derivation's model, every converter's output,
+/// A run's view through the measurement's own chain (after [`BOUND`]; argv: repo dir corrupt exe): the run replayed by the
+/// built m4_measure and bound, the model the bound report gives, every converter's output,
 /// start_identity on the input samples, and with `corrupt` the grammar's generated corruptions of both logs (P5),
 /// each derived with the other log unchanged: counts per producer and kind, and the labels of any that derived valid.
 const VIEW: &str = r##"
-import dataclasses, json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
-import tui_judge, tui_path
-d, corrupt = Path(sys.argv[2]), sys.argv[3] == '1'
-(proxy, refused), (driver, more) = tui_path.read_proxy(d), tui_path.read_driver(d)
-m = tui_path.derive(proxy, driver, refused=refused + more)
-out = {'model': dataclasses.asdict(m), 'attach': tui_path.attach_window(m), 'cache': tui_path.cache_verdict(m),
+import dataclasses
+import tui_judge
+d, corrupt, exe = Path(sys.argv[2]), sys.argv[3] == '1', sys.argv[4]
+m, said = bound(d, exe)
+proxy, driver = tui_path.read_proxy(d)[0], tui_path.read_driver(d)[0]
+out = {'model': dataclasses.asdict(m), 'said': said, 'attach': tui_path.attach_window(m), 'cache': tui_path.cache_verdict(m),
        'commands': tui_path.command_facts(m), 'detach': tui_path.detach_sample(m),
        'input': tui_path.input_samples(m), 'input_verdict': tui_path.input_verdict(m)}
 if not m.invalid:
@@ -358,7 +377,8 @@ if corrupt:
     counts, survived = {}, []
     for producer, log in (('proxy', proxy), ('driver', driver)):
         for label, kind, bad in tui_path.corruptions(log, producer):
-            c = tui_path.derive(bad, driver) if producer == 'proxy' else tui_path.derive(proxy, bad)
+            logs = (bad, driver) if producer == 'proxy' else (proxy, bad)
+            c = tui_path.derive(*logs, source=m.source)
             counts[f'{producer}:{kind}'] = counts.get(f'{producer}:{kind}', 0) + 1
             if not c.invalid:
                 survived.append(label)
@@ -831,6 +851,56 @@ fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
     );
     assert_eq!(view["input_verdict"]["reason"], "OBSERVATION_INVALID");
     assert_all_ended(&run);
+    Ok(())
+}
+
+/// The sweep of tests/bundle/test_m4measure_bound.py over a real run (argv: repo dir): its counts.
+const SWEEP: &str = r##"
+import json, sys, unittest
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + '/tests/bundle')
+from test_m4measure_bound import Run, sweeps
+class Sweep(unittest.TestCase):
+    def runTest(self):
+        print(json.dumps(sweeps(self, Run(self, real=Path(sys.argv[2])))))
+result = unittest.TextTestRunner(stream=sys.stderr).run(Sweep())
+sys.exit(0 if result.wasSuccessful() else 1)
+"##;
+
+/// Item (7), A1.9 on a real run (the TUI, its host, the driver and the proxy): every field of the report between its
+/// replay and its binding, of the bound report, and of its record file, edited: each edit refused, or every converter's
+/// output the same bytes (the metamorphic facts and the record's wall-clock note only, which no converter reads).
+#[test]
+fn t10s2b_r6c_every_field_of_a_real_runs_report_and_record_is_held() -> R {
+    let plan =
+        json!([{"size": "80x24", "steps": [step("char", Some("a")), step("backspace", None)]}]);
+    let run = component("sweep", &plan, &[], "none")?;
+    let view = run.view("sweep", false)?;
+    assert_eq!(view["model"]["invalid"], json!([]), "{}", view["model"]);
+    let out = Command::new("python3")
+        .args(["-c", SWEEP])
+        .arg(repository())
+        .arg(&run.dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout)?;
+    println!("sweep: {got}");
+    let (report, bound) = (&got["report"], &got["bound"]);
+    assert!(
+        int(&report["edits"]) > 1000 && int(&got["record"]["edits"]) > 50,
+        "{got}"
+    );
+    assert_eq!(
+        (&bound["edits"], &bound["refused"]),
+        (&report["edits"], &report["edits"]),
+        "{got}"
+    );
     Ok(())
 }
 
@@ -1434,27 +1504,29 @@ fn read_all(mut s: UnixStream) -> R<Vec<u8>> {
 
 /// A proxy's journal through tui_path (argv: repo capture-dir): the replay's journal and what `read_proxy` refused
 /// (the replay's verdict, the write-out's primitive invariants; DC-T10S2B-OBS r6 A1.1, A1.2), `load`'s generic
-/// invariants and the proxy log's one pass
+/// invariants, R4's rows of a proxy log alone (tui_rules.protocol) and the proxy log's one pass
 /// (connections, requests with their P4 ends and upload completion, responses, events), the raw lines, and for a log
 /// that derives the grammar's generated corruptions of it (P5), each through the same pass.
 const PVIEW: &str = r##"
 import dataclasses, json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
-import tui_path
+import tui_path, tui_rules
 def one_pass(raw):
     lines, problems = tui_path.load(raw, 'proxy')
     if problems:
         return list(problems), (), ()
+    broken = tui_rules.protocol(tui_rules.Logs(lines, ()), of=('proxy',))
+    found, requests, events = [broken] if broken else [], (), ()
     p = tui_path._Proxy(lines)
     try:
         p.run()
         requests, events = p.model()
     except tui_path.Unplaced as exc:
-        return [str(exc)], (), ()
+        found.append(str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
-        return [f'the log did not derive: {type(exc).__name__}'], (), ()
-    return [], requests, events
+        found.append(f'the log did not derive: {type(exc).__name__}')
+    return (found, (), ()) if found else ([], requests, events)
 raw, refused = tui_path.read_proxy(Path(sys.argv[2]))
 invalid, requests, events = one_pass(raw)
 out = {'invalid': list(refused) + invalid, 'refused': list(refused),
@@ -2776,7 +2848,9 @@ spec = json.loads(sys.argv[2])
 models, out = [], {'runs': []}
 for r in spec['runs']:
     proxy, refused = tui_path.read_proxy(Path(r['proxy']).parent)
-    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), refused=refused)
+    # No run wrote these driver logs, so no binding names them: the source says so, and these models are no evidence.
+    synthetic = tui_path.Source(replay_sha256='synthetic', executable_sha256='synthetic', captures=())
+    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), refused=refused, source=synthetic)
     models.append(m)
     out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
                         'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})

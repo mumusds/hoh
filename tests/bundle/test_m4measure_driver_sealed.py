@@ -17,7 +17,7 @@ sys.path.insert(0, str(PKG))
 import tui_judge  # noqa: E402
 import tui_path  # noqa: E402
 from test_m4measure_driver_checks import WriteOut, bind, replay_json  # noqa: E402
-from test_m4measure_tui import MS, edit, nth, valid_run  # noqa: E402
+from test_m4measure_tui import MS, derived, edit, nth, valid_run  # noqa: E402
 
 
 def sealed_run(apart=50 * MS):
@@ -46,14 +46,14 @@ class T10S2BR6BFix1StableTime(unittest.TestCase):
         proxy, driver = sealed_run()
         out, frame = nth(driver, 'out')['mono_ns'], nth(driver, 'frame')['mono_ns']
         self.assertEqual(frame - out, 50 * MS)
-        m = tui_path.derive(proxy, driver)
+        m = derived(proxy, driver)
         self.assertEqual(m.invalid, ())
         self.assertEqual((m.attach.first_screen, m.attach.stable), (frame, out))
         self.assertEqual(tui_path.attach_window(m)['stable_mono_ns'], out)
 
     def test_s2b_r6b_fix1_a_read_between_the_two_clocks_is_not_the_attachs(self):
         # valid_run's getRun starts in the window; a second one 10 ms after the last out, 40 ms before the frame line.
-        m = tui_path.derive(*sealed_run())
+        m = derived(*sealed_run())
         self.assertEqual(m.invalid, ())
         facts = tui_path.cache_facts(m)
         out = nth(sealed_run()[1], 'out')['mono_ns']
@@ -75,10 +75,10 @@ class T10S2BR6BFix1StableTime(unittest.TestCase):
             'a value that is not the last chunk\'s': (edit(driver, 'settle', stable_mono_ns=out + 1), 'last out'),
             'a cap with a value': (edit(driver, 'settle', outcome='cap'), 'cap'),
         }
-        self.assertEqual(tui_path.derive(proxy, driver).invalid, ())
+        self.assertEqual(derived(proxy, driver).invalid, ())
         for name, (lines, word) in cases.items():
             with self.subTest(case=name):
-                self.assertIn(word, ' '.join(tui_path.derive(proxy, lines).invalid))
+                self.assertIn(word, ' '.join(derived(proxy, lines).invalid))
 
 
 class T10S2BR6BFix1ClosedFields(unittest.TestCase):

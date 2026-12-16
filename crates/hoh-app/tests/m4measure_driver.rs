@@ -31,7 +31,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod m4measure_bound;
 mod m4measure_sweep;
+use m4measure_bound::BOUND;
 use m4measure_sweep::{
     Capture, Equivalent, Half, SEEDS, changed, classes, edits, leaves, line_kinds, named,
     path_name, path_of, published, rows, schema, set, shapes, sweep, undeclared, v_fields,
@@ -440,16 +442,16 @@ fn driver_part(rep: &Value) -> R<&Value> {
     }
 }
 
-/// A python expression over the write-out in `dir` (`d`), the measurement's modules imported: its JSON value.
+/// A python expression over the write-out in `dir` (`d`) after [`BOUND`] (`exe`: the example): its JSON value.
 fn python(expr: &str, dir: &Path) -> R<Value> {
     let out = Command::new("python3")
         .arg("-c")
         .arg(format!(
-            "import json, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')\n\
-             import tui_path\nd = Path(sys.argv[2])\n{expr}"
+            "{BOUND}\nd, exe = Path(sys.argv[2]), sys.argv[3]\n{expr}"
         ))
         .arg(repository())
         .arg(dir)
+        .arg(example()?)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .output()?;
@@ -735,7 +737,7 @@ fn t10s2b_r6b_a_hit_on_the_second_frame_of_one_chunk_takes_that_frames_stamp() -
         "{hit} {out}"
     );
     let samples = python(
-        "m = tui_path.read_run(d)\nprint(json.dumps([list(m.invalid), tui_path.input_samples(m)['samples']]))",
+        "m, said = bound(d, exe)\nprint(json.dumps([list(m.invalid) + said, tui_path.input_samples(m)['samples']]))",
         &d,
     )?;
     assert_eq!(samples[0], json!([]), "{samples}");
@@ -2178,7 +2180,7 @@ fn t10s2b_r6b_fix1_the_stable_time_is_the_sealed_settle_value() -> R {
     }
     assert!(checked >= 3, "{checked} settle line(s)");
     let got = python(
-        "import tui_judge\nm = tui_path.read_run(d)\nassert not m.invalid, m.invalid\n\
+        "import tui_judge\nm, said = bound(d, exe)\nassert not m.invalid, (m.invalid, said)\n\
          j = json.loads((d / 'replay.json').read_text())['driver']['journal']\n\
          at = next(i for i, l in enumerate(j) if l['kind'] == 'settle')\n\
          out, frame = [next(l['mono_ns'] for l in reversed(j[:at]) if l['kind'] == k) for k in ('out', 'frame')]\n\
@@ -2979,11 +2981,11 @@ fn replay_over(dir: &Path) -> R<(i32, Option<Value>)> {
 /// whole run's model).
 type Consumed = (usize, Vec<String>, usize, Vec<String>, Vec<String>);
 
-/// What the consumer (`tui_path`) takes from `dir`.
+/// What the consumer (`tui_path`) takes from `dir`, the report there bound as it stands.
 fn consumer(dir: &Path) -> R<Consumed> {
     Ok(serde_json::from_value(python(
-        "p, d2 = tui_path.read_proxy(d), tui_path.read_driver(d)\n\
-         print(json.dumps([len(p[0]), p[1], len(d2[0]), d2[1], list(tui_path.read_run(d).invalid)]))",
+        "p, d2, (m, said) = tui_path.read_proxy(d), tui_path.read_driver(d), bound(d)\n\
+         print(json.dumps([len(p[0]), p[1], len(d2[0]), d2[1], [*m.invalid, *said]]))",
         dir,
     )?)?)
 }
@@ -3434,5 +3436,88 @@ fn t10s2b_r6b_fix3_r1751_the_releases_sibling_makes_a_driver_run() -> R {
         (1, &json!(false), 0),
         "release.tmp alone beside a complete proxy capture"
     );
+    Ok(())
+}
+
+// ---- r6 phase C: the binding in the measure phase (A1.7) -----------------------------------------------------------
+
+/// A1.7, C12 on a real run: the built m4_measure replays the run and its report is bound with that build's sha256, the
+/// report's own and each sealed file's; what stood as replay.json before the replay is no source; the sealed copies
+/// replay to the same bytes again (the post-hoc rebuild's check). The run's model is the bound report's alone: the bound
+/// report, a sealed copy, the record or the measured build changed afterwards, each makes it OBSERVATION_INVALID.
+#[test]
+fn t10s2b_r6c_the_measured_builds_replay_is_bound_and_read() -> R {
+    let s = complete()?;
+    let got = python(
+        r##"
+import shutil, subprocess
+with tempfile.TemporaryDirectory(prefix='m4t10s2b-ev-') as root:
+    ev, said, name = evidence(root, exe), [], 'tui-service-1'
+    at = ev / 'm4' / name
+    (d / 'replay.json').write_text('{"verdict": "another build\'s"}')
+    record = tui_bind.bind_run(ev, d, name, Deadline.after(300), said.append)
+    m = tui_path.read_run(ev, name)
+    unnamed = [k for k in ('executable_sha256', 'replay_sha256', 'captures') if not record.get(k)]
+    if unnamed:
+        print(json.dumps({'unnamed': unnamed, 'said': said}))
+        sys.exit()
+    out = {'bound': [record['valid'], said, list(m.invalid)], 'samples': len(tui_path.input_samples(m)['samples']),
+           'executable': record['executable_sha256'] == sha256_file(Path(exe)) == m.source.executable_sha256,
+           'report': record['replay_sha256'] == sha256_file(at / 'replay.json') == m.source.replay_sha256,
+           'captures': sorted(c['name'] for c in record['captures']
+                              if c['sha256'] == sha256_file(d / c['name']) == sha256_file(at / c['name']))}
+    again = Path(root) / 'again'
+    again.mkdir()
+    for c in record['captures']:
+        shutil.copyfile(at / c['name'], again / c['name'])
+    subprocess.run([exe, 'replay', '--dir', str(again)], check=True, stdout=subprocess.DEVNULL)
+    out['again'] = (again / 'replay.json').read_bytes() == (at / 'replay.json').read_bytes()
+    def read():
+        return list(tui_path.read_run(ev, name).invalid)
+    def edited(file, old, new):
+        kept = file.read_bytes()
+        assert kept.count(old) > 0, (file.name, old)
+        file.write_bytes(kept.replace(old, new, 1))
+        got = read()
+        file.write_bytes(kept)
+        return got
+    other = Path(root) / 'other'
+    shutil.copyfile(exe, other)
+    with other.open('ab') as f:
+        f.write(b'another build')
+    out['edited'] = {
+        'the bound report': edited(at / 'replay.json', b'"mono_ns":', b'"mono_ns":1'),
+        'a sealed copy': edited(at / 'driver-pty.bin', b'\x1b', b'\x1c'),
+        'the record': edited(at / 'record.json', record['replay_sha256'].encode(), b'0' * 64),
+        'the measured build': edited(ev / 'm4/builds.json', record['executable_sha256'].encode(),
+                                     sha256_file(other).encode())}
+    out['after'] = read()
+print(json.dumps(out))
+"##,
+        &s.d(),
+    )?;
+    assert_eq!(
+        got.get("unnamed"),
+        None,
+        "the record does not name them: {got}"
+    );
+    assert_eq!(got["bound"], json!([true, [], []]), "{got}");
+    // Each input of the plan and the second size's resize, every one seen and confirmed.
+    assert_eq!(got["samples"], json!(9), "{got}");
+    for link in ["executable", "report", "again"] {
+        assert_eq!(got[link], json!(true), "{link}: {got}");
+    }
+    let mut sealed: Vec<&str> = FILES.iter().chain(&PROXY_FILES).copied().collect();
+    sealed.sort_unstable();
+    assert_eq!(got["captures"], json!(sealed), "{got}");
+    for (name, why) in got["edited"].as_object().ok_or("no edits")? {
+        assert!(
+            why[0]
+                .as_str()
+                .is_some_and(|w| w.starts_with("replay.json: ")),
+            "{name} changed after the binding: read as {why}"
+        );
+    }
+    assert_eq!(got["after"], json!([]), "the files put back");
     Ok(())
 }

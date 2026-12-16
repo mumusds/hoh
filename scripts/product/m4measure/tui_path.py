@@ -57,7 +57,7 @@ import private
 import proxy_checks
 import tui_judge
 from deadline import Deadline
-from derive import result
+from derive import Unbound, bound_replay, result  # noqa: F401 (phase C's names)
 from private import SetupError
 from proc import alive_as, cgroup_of, parent, start_time, stat_fields, write_json
 
@@ -593,6 +593,16 @@ class Detach:
     restore: int | None
     lock_from: int | None
     lock_until: int | None
+    commands: tuple = ()
+    send_input: tuple | None = None
+
+
+# Phase C's names on the old behaviour (the red commit's stub): no seal, no binding, a run read from a directory.
+@dataclass(frozen=True)
+class Source:
+    replay_sha256: str
+    executable_sha256: str
+    captures: tuple
 
 
 @dataclass(frozen=True)
@@ -610,6 +620,22 @@ class Model:
     sent: tuple = ()                   # ((size, (id, ...)), ...) in phase order
     samples: tuple = ()                # ((size, (Sample, ...)), ...)
     detach: Detach | None = None
+    source: Source | None = None
+
+
+_SEAL = None
+
+
+def _model(**facts) -> Model:
+    return Model(**facts)
+
+
+def _invalid(*why) -> Model:
+    return Model(invalid=why)
+
+
+def sealed(m) -> bool:
+    return isinstance(m, Model)
 
 
 def _fields(line: Line) -> dict:
@@ -1138,7 +1164,7 @@ class _Driver:
                     sent=tuple(sent), samples=tuple(samples), detach=detach)
 
 
-def derive(proxy_raw: list, driver_raw: list, refused=()) -> Model:
+def derive(proxy_raw: list, driver_raw: list, refused=(), source=None) -> Model:
     """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (their replay journals) through
     `load`'s generic invariants, then ONE pass each that places every line, then the cross-log comparisons on the
     shared CLOCK_MONOTONIC and boot: both logs on one boot and time namespace (run.boot: every verdict); the proxy
@@ -1308,9 +1334,10 @@ def read_driver(d: Path) -> tuple[list, list]:
                                                                       DRIVER_CAPTURE_CAP)]
 
 
-def read_run(d: Path) -> Model:
+def read_run(evidence: Path, name: str) -> Model:
     """A run's model from its directory: the proxy's and the driver's journals as the replay wrote them (`read_proxy`,
     `read_driver`); a problem of either makes the model invalid."""
+    d = Path(evidence) / 'm4' / name
     (proxy, refused), (driver, more) = read_proxy(d), read_driver(d)
     return derive(proxy, driver, refused=refused + more)
 

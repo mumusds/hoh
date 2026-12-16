@@ -1826,8 +1826,16 @@ def valid_run(k=0, inputs=2, enter=ENTER, send='busy', ident=PROXY_ID):
     return p.lines, d.lines
 
 
+# What a synthetic run's journals are said to be from (A1.7): the binding itself is tests/bundle/test_m4measure_bound.py's.
+SOURCE = tui_path.Source(replay_sha256='0' * 64, executable_sha256='1' * 64, captures=())
+
+
+def derived(proxy, driver):
+    return tui_path.derive(proxy, driver, source=SOURCE)
+
+
 def model(proxy, driver):
-    return tui_path.derive(copy.deepcopy(proxy), copy.deepcopy(driver))
+    return derived(copy.deepcopy(proxy), copy.deepcopy(driver))
 
 
 def renumber(lines):
@@ -1964,7 +1972,7 @@ class T10S2BFix4Logs(unittest.TestCase):
                 lines, problems = tui_path.load(raw, 'proxy')
                 self.assertEqual(lines, ())
                 self.assertTrue(problems, name)
-                self.assertTrue(tui_path.derive(raw, driver).invalid)
+                self.assertTrue(derived(raw, driver).invalid)
 
 
 class T10S2BFix4Generator(unittest.TestCase):
@@ -2055,7 +2063,7 @@ class T10S2BFix4Generator(unittest.TestCase):
         counts, valid = {}, []
         for producer, raw in (('proxy', proxy), ('driver', driver)):
             for label, kind, bad in tui_path.corruptions(copy.deepcopy(raw), producer):
-                m = tui_path.derive(bad, driver) if producer == 'proxy' else tui_path.derive(proxy, bad)
+                m = derived(bad, driver) if producer == 'proxy' else derived(proxy, bad)
                 counts[(producer, kind)] = counts.get((producer, kind), 0) + 1
                 if not m.invalid:
                     valid.append(label)
@@ -2093,7 +2101,9 @@ class T10S2BFix4Derivation(unittest.TestCase):
         self.assertEqual([s.frame_index for s in samples], [2, 3, 4, 5])
         enter = nth(driver, 'enter')['mono_ns']
         self.assertEqual(m.detach, tui_path.Detach(enter=enter, exit=enter + 400 * MS, restore=enter + 300 * MS,
-                                                   lock_from=enter - 50 * MS, lock_until=enter + 450 * MS))
+                                                   lock_from=enter - 50 * MS, lock_until=enter + 450 * MS,
+                                                   commands=(('SendInput', 'c0'),),
+                                                   send_input=('c0', enter - 100 * MS, enter + 200 * MS)))
 
     def test_s2b_fix4_the_model_is_immutable_and_binds_its_run(self):
         # R-503: the run binding is the model's value; the "binding assignable" mutant (a model not frozen) fails.
@@ -2281,7 +2291,8 @@ CONVERTERS = {'attach_window': 'm', 'cache_facts': 'm', 'cache_verdict': 'm', 'c
 
 
 def five(**kw):
-    return tuple(model(*valid_run(k=k, **kw)) for k in range(5))
+    """Five runs, each with its own driver, TUI and proxy (r5 M4)."""
+    return tuple(model(*valid_run(k=k, ident=(900 + k, 91 + k), **kw)) for k in range(5))
 
 
 class T10S2BFix4Converters(unittest.TestCase):
@@ -2383,13 +2394,13 @@ class T10S2BFix4Converters(unittest.TestCase):
         self.assertEqual(twice['reason'], 'OBSERVATION_INVALID', twice)
         self.assertIn('not two runs', ' '.join(twice['error']), twice)
         bad = list(five())
-        bad[3] = model(*valid_run(k=3, send=None))
+        bad[3] = model(*valid_run(k=3, ident=(903, 94), send=None))
         got = tui_path.detach_verdict(tuple(bad))
         self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
         for runs in (list(five()), five()[:1] + (dict(),) + five()[2:], ()):
             self.assertEqual(tui_path.detach_verdict(runs)['reason'], 'OBSERVATION_INVALID')
         other = list(five())
-        proxy, driver = valid_run(k=4)
+        proxy, driver = valid_run(k=4, ident=(904, 95))
         boot = '5b1c0000-0000-4000-8000-0000000000ff'
         other[4] = model(edit(proxy, 'begin', boot_id=boot), edit(driver, 'begin', boot_id=boot))
         self.assertEqual(tui_path.detach_verdict(tuple(other))['reason'], 'CLOCK_IDENTITY')
@@ -2607,7 +2618,8 @@ class T10S2BFix4Fix1Properties(unittest.TestCase):
         # attempt has no response time; the sample's SendInput starts at the first attempt and is answered after the
         # Enter; five such runs pass the detach clause.
         def y4(k):
-            p, d = ProxyLog(), DriverLog(k=k)
+            ident = (900 + k, 91 + k)   # five runs, five proxies (r5 M4)
+            p, d = ProxyLog(ident=ident), DriverLog(k=k, proxy=ident)
             d.attach()
             d.end_phase(2 * S)
             enter = ENTER
