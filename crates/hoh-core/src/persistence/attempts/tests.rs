@@ -4,7 +4,7 @@ use super::*;
 use crate::persistence::{Change, Options, StateCas, Store, selftest};
 use std::path::{Path, PathBuf};
 
-type R = Result<(), Box<dyn std::error::Error>>;
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn open(dir: &tempfile::TempDir) -> Result<(Store, PathBuf), PersistError> {
     let path = dir.path().join(".hoh/state.db");
@@ -549,13 +549,20 @@ async fn s2_fix1_attempt_created_names_its_creation_session() -> R {
     Ok(())
 }
 
+/// Second `offset` of the ten seconds attempt `A<n>` runs in: a session's turns run one after another, A1 from :10 to
+/// :19, A2 from :20 to :29.
+fn second(id: &str, offset: u32) -> String {
+    let n: u32 = id[1..].parse().expect("an attempt named A<n>");
+    format!("2026-11-04T00:00:{:02}Z", n * 10 + offset)
+}
+
 fn settle(id: &str, usage: Value) -> AttemptMove {
     AttemptMove {
         attempt_id: id.to_owned(),
         from: AttemptState::Running,
         to: AttemptState::Settled,
         facts: AttemptFacts {
-            ended_at: Some("2026-11-04T00:00:09Z".to_owned()),
+            ended_at: Some(second(id, 9)),
             usage: Some(usage),
             ..AttemptFacts::default()
         },
@@ -580,7 +587,7 @@ async fn running(store: &Store, id: &str, task: &str) -> R {
             from: AttemptState::Prepared,
             to: AttemptState::Starting,
             facts: AttemptFacts {
-                started_at: Some("2026-11-04T00:00:01Z".to_owned()),
+                started_at: Some(second(id, 0)),
                 ..AttemptFacts::default()
             },
         })
@@ -758,5 +765,506 @@ async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
         "no baseline, but stored {:?}",
         row.usage
     );
+    Ok(())
+}
+
+// DC-TOKACCT Amendment 1 (BNTK-R-200..R-206): a resumed attempt's baseline is what its predecessors recorded.
+
+/// What an adapter reports of a fresh attempt whose process printed the running total `total` for the native session
+/// `id` and exited by itself (T8).
+fn fresh(id: &str, total: u64) -> Value {
+    json!({
+        "total": {"totalTokens": total},
+        "native": {"id": id, "total_tokens": total, "clean_exit": true, "baseline": "none"},
+    })
+}
+
+/// The same of an attempt that resumed `id`: `total` includes the session's earlier work, and the store reduces it.
+/// `hoh_attempt_account` is what the adapters of 596c25a98 hand over for the same turn, so that this red measures that
+/// store's baseline and not an input it does not know; it goes with the fix.
+fn resumed(id: &str, total: u64) -> Value {
+    json!({
+        "hoh_attempt_account": {"kind": "claude", "cumulative_tokens": total, "native_session": id},
+        "native": {"id": id, "total_tokens": total, "clean_exit": true, "baseline": "predecessor"},
+    })
+}
+
+/// What an adapter reports of an attempt on `id` that printed no total.
+fn totalless(id: &str, clean: bool) -> Value {
+    json!({"native": {"id": id, "total_tokens": null, "clean_exit": clean}})
+}
+
+/// `usage` of a process that did not exit by itself with status 0.
+fn killed(mut usage: Value) -> Value {
+    usage["native"]["clean_exit"] = json!(false);
+    usage
+}
+
+/// `id` ended FAILED with `usage`.
+fn failed(id: &str, usage: Option<Value>) -> AttemptMove {
+    let mut end = settle(id, json!(null));
+    end.to = AttemptState::Failed;
+    end.facts.usage = usage;
+    end.facts.failure_reason = Some("is_error".to_owned());
+    end.facts.workspace = Some(json!({"test": true}));
+    end
+}
+
+/// Tasks T2 and T3 next to T1, all worked by the developer's one HoH session S1.
+fn more_tasks(path: &Path) -> R {
+    Connection::open(path)?.execute_batch(
+        "INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES
+           ('T2', 'R', 's1', 'LEASED', 'developer', 2), ('T3', 'R', 's1', 'LEASED', 'developer', 3);",
+    )?;
+    Ok(())
+}
+
+/// What the token bound counts for `task` (`None`: unknown).
+fn counted(path: &Path, task: &str) -> R<Option<f64>> {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction()?;
+    let now = std::time::SystemTime::now();
+    Ok(crate::persistence::consult::consumed(
+        &tx, task, "tokens", 0.0, now,
+    )?)
+}
+
+/// A1 of T1, A2 of T2 and A3 of T3 run one after another in the session S1 (its row naming `native`) and settle with
+/// these usages.
+async fn one_after_another(store: &Store, native: &str, usages: [Value; 3]) -> R {
+    store.upsert_session(session(Some(native))).await?;
+    let attempts = [("A1", "T1"), ("A2", "T2"), ("A3", "T3")];
+    for ((id, task), usage) in attempts.into_iter().zip(usages) {
+        running(store, id, task).await?;
+        store.move_attempt(settle(id, usage)).await?;
+    }
+    Ok(())
+}
+
+/// BNTK-R-200's order in one HoH session: A1 of T1 ran the native session n1 to 5,000,000 tokens and failed, so ADR-024
+/// decision 4 does not resume it; A2 of T1 ran its own, n2, to 1,000,000 and completed, so the runner points
+/// sessions.native_id at n2; A3 of `third` resumed n2, whose total is then 1,000,000 + 8,000,000 = 9,000,000.
+async fn failed_then_new_then_resumed(store: &Store, third: &str) -> R {
+    store.upsert_session(session(None)).await?;
+    running(store, "A1", "T1").await?;
+    store
+        .move_attempt(failed("A1", Some(fresh("n1", 5_000_000))))
+        .await?;
+    running(store, "A2", "T1").await?;
+    store
+        .move_attempt(settle("A2", fresh("n2", 1_000_000)))
+        .await?;
+    store.upsert_session(session(Some("n2"))).await?;
+    running(store, "A3", third).await?;
+    store
+        .move_attempt(settle("A3", resumed("n2", 9_000_000)))
+        .await?;
+    Ok(())
+}
+
+/// BNTK-R-200. A3's own work is 9,000,000 - 1,000,000 = 8,000,000: A1's 5,000,000 are on n1 and in no total of n2.
+#[tokio::test]
+async fn a_failed_attempt_on_another_native_session_is_outside_the_baseline() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    failed_then_new_then_resumed(&store, "T3").await?;
+    assert_eq!(
+        counted(&path, "T3")?,
+        Some(8_000_000.0),
+        "9,000,000 - 1,000,000; subtracting A1's 5,000,000 too gives 3,000,000"
+    );
+    Ok(())
+}
+
+/// BNTK-R-200. One consult task used 5,000,000 + 1,000,000 + 8,000,000 = 14,000,000 of its 10,000,000: no attempt more.
+#[tokio::test]
+async fn three_attempts_over_the_token_limit_stop_the_consult() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    failed_then_new_then_resumed(&store, "T1").await?;
+    let mut conn = Connection::open(&path)?;
+    conn.execute(
+        "INSERT INTO budgets(scope_kind, scope_id, kind, limit_value) VALUES ('task', 'T1', 'tokens', 10000000)",
+        [],
+    )?;
+    let payload = json!({"task_id": "T1", "deadline": "2099-01-01T00:00:00Z",
+                         "reserved_budget": {"tokens": 10_000_000.0}});
+    conn.execute(
+        "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) \
+         VALUES ('p1', 'consult', 'R', 'task.consult', ?1, 'now')",
+        params![payload.to_string()],
+    )?;
+    let now = crate::time::parse_rfc3339("2026-11-22T00:00:00Z").ok_or("wall")?;
+    let tx = conn.transaction()?;
+    let stop = crate::persistence::budget_view::load(&tx, "R", now, now)?
+        .task_stop("T1")
+        .map(|denied| denied.to_string());
+    assert_eq!(
+        stop.as_deref(),
+        Some("consult_tokens"),
+        "5M + 1M + 8M = 14M used of 10M"
+    );
+    Ok(())
+}
+
+/// BNTK-R-200. A1 ran n1 and its total is not known. n2's earlier total is A2's 1,000,000 alone, so A3's own work is
+/// known: 9,000,000 - 1,000,000 = 8,000,000.
+#[tokio::test]
+async fn an_unknown_attempt_on_another_native_session_does_not_hide_the_baseline() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [
+        totalless("n1", false),
+        fresh("n2", 1_000_000),
+        resumed("n2", 9_000_000),
+    ];
+    one_after_another(&store, "n2", usages).await?;
+    assert_eq!(
+        counted(&path, "T3")?,
+        Some(8_000_000.0),
+        "9,000,000 - 1,000,000"
+    );
+    Ok(())
+}
+
+/// BNTK-R-200 on recorded numbers (tests/fixtures/protocol/claude/2.1.318, each result frame's modelUsage): A1 is
+/// `sigint-cancel`, its own session, 2 + 108 + 11269 + 5843 = 17222; A2 `success`, 2 + 15 + 11269 + 5800 = 17086 for
+/// 0.0489618 usd; A3 `resume` of A2's session, 6 + 30 + 24675 + 9504 = 34215 for 0.081591 usd. A3's own turn is
+/// 34215 - 17086 = 17129 tokens and 0.081591 - 0.0489618 = 0.0326292 usd.
+#[tokio::test]
+async fn the_recorded_cancel_success_and_resume_count_the_resumed_turn() -> R {
+    const CANCEL: &str = "fb49beec-f287-4a6d-a9f8-c64819adabce";
+    const SUCCESS: &str = "45cc4ead-f19d-499e-bc42-a8a5074d49c0";
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    store.upsert_session(session(None)).await?;
+    running(&store, "A1", "T1").await?;
+    let mut cancel = failed("A1", Some(killed(fresh(CANCEL, 17_222))));
+    cancel.to = AttemptState::Cancelled;
+    cancel.facts.failure_reason = None;
+    cancel.facts.cancel_requested = Some(true);
+    store.move_attempt(cancel).await?;
+    running(&store, "A2", "T2").await?;
+    let mut success = fresh(SUCCESS, 17_086);
+    success["reported_cost_usd"] = json!(0.0489618);
+    success["native"]["total_cost_usd"] = json!(0.0489618);
+    store.move_attempt(settle("A2", success)).await?;
+    store.upsert_session(session(Some(SUCCESS))).await?;
+    running(&store, "A3", "T3").await?;
+    let mut resume = resumed(SUCCESS, 34_215);
+    resume["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.081591);
+    resume["native"]["total_cost_usd"] = json!(0.081591);
+    store.move_attempt(settle("A3", resume)).await?;
+    assert_eq!(counted(&path, "T3")?, Some(17_129.0), "34215 - 17086");
+    let usage = store.reader()?.attempt("A3")?.ok_or("no attempt")?.usage;
+    let cost = usage
+        .as_ref()
+        .and_then(|u| u["reported_cost_usd"].as_f64())
+        .ok_or("the resumed attempt's cost is unknown")?;
+    assert!(
+        (cost - 0.0326292).abs() < 1e-12,
+        "0.081591 - 0.0489618 = 0.0326292, stored {cost}"
+    );
+    Ok(())
+}
+
+/// BNTK-R-200, T8. A2 was to resume n, but its own frames named another session, m, where it used 3,000,000; the
+/// session row names m, the id last seen. A3 resumes n. Its predecessor is A1, the one attempt that ran on n, so its
+/// own work is 9,000,000 - 1,000,000 = 8,000,000.
+#[tokio::test]
+async fn an_attempt_that_ran_on_another_native_session_is_no_predecessor() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let elsewhere = json!({"native": {"id": "m", "total_tokens": 3_000_000, "clean_exit": true}});
+    let usages = [fresh("n", 1_000_000), elsewhere, resumed("n", 9_000_000)];
+    one_after_another(&store, "m", usages).await?;
+    assert_eq!(
+        counted(&path, "T3")?,
+        Some(8_000_000.0),
+        "9,000,000 - 1,000,000"
+    );
+    Ok(())
+}
+
+/// BNTK-R-201. Claude saves a session's totals only when its process exits normally. A2 resumed n (1,000,000 saved),
+/// printed 6,000,000 and was killed: whether its 5,000,000 are in A3's 9,000,000 is not known, so A3's own work is
+/// 3,000,000 or 8,000,000: unknown.
+#[tokio::test]
+async fn a_predecessor_without_a_clean_exit_leaves_the_resume_unknown() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [
+        fresh("n", 1_000_000),
+        killed(resumed("n", 6_000_000)),
+        resumed("n", 9_000_000),
+    ];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(counted(&path, "T3")?, None);
+    Ok(())
+}
+
+/// T9. Two predecessors on n, at 1,000 and then 4,000 in all: n's total before A3 is the 4,000 the latest one printed,
+/// so A3's own work is 9,500 - 4,000 = 5,500 (not 9,500 - 1,000 = 8,500, not 9,500 - 5,000 = 4,500).
+#[tokio::test]
+async fn two_predecessors_subtract_only_the_latest_total() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [fresh("n", 1_000), resumed("n", 4_000), resumed("n", 9_500)];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(counted(&path, "T2")?, Some(3_000.0), "4,000 - 1,000");
+    assert_eq!(counted(&path, "T3")?, Some(5_500.0), "9,500 - 4,000");
+    Ok(())
+}
+
+/// T9. A1's total on n is not known, so A2's own work is not either; but A2 printed n's total, 4,000, and exited by
+/// itself: the next resume starts from that, and A3's own work is 9,500 - 4,000 = 5,500.
+#[tokio::test]
+async fn the_latest_predecessors_total_is_the_whole_baseline() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [
+        totalless("n", true),
+        resumed("n", 4_000),
+        resumed("n", 9_500),
+    ];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(counted(&path, "T2")?, None, "nothing known to subtract");
+    assert_eq!(counted(&path, "T3")?, Some(5_500.0), "9,500 - 4,000");
+    Ok(())
+}
+
+/// T9. The latest predecessor on n printed no total: the one before it is no substitute (9,500 - 1,000 would count
+/// A2's work as A3's).
+#[tokio::test]
+async fn a_latest_predecessor_of_unknown_total_leaves_the_resume_unknown() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [fresh("n", 1_000), totalless("n", true), resumed("n", 9_500)];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(counted(&path, "T3")?, None);
+    Ok(())
+}
+
+/// T9. 400 - 900 is negative: unknown, never 0.
+#[tokio::test]
+async fn a_total_below_its_baseline_is_unknown() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [totalless("m", true), fresh("n", 900), resumed("n", 400)];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(counted(&path, "T2")?, Some(900.0));
+    assert_eq!(counted(&path, "T3")?, None, "400 - 900 is negative");
+    Ok(())
+}
+
+/// T9. A3 started fresh, yet its frames named n, which A2 ran on: its 3,000 would include A2's 1,000.
+#[tokio::test]
+async fn a_fresh_attempt_on_a_native_id_with_a_predecessor_is_unknown() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let usages = [fresh("m", 500), fresh("n", 1_000), fresh("n", 3_000)];
+    one_after_another(&store, "n", usages).await?;
+    assert_eq!(
+        (counted(&path, "T1")?, counted(&path, "T2")?),
+        (Some(500.0), Some(1_000.0))
+    );
+    assert_eq!(counted(&path, "T3")?, None);
+    Ok(())
+}
+
+/// T9. An attempt of the same HoH session that has not ended has recorded no native id yet: it may be on n, and its
+/// work in n's total.
+#[tokio::test]
+async fn an_attempt_of_the_session_still_in_flight_leaves_the_resume_unknown() -> R {
+    let mut counts = Vec::new();
+    for state in ["PREPARED", "STARTING", "RUNNING"] {
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        seed(&path)?;
+        more_tasks(&path)?;
+        store.upsert_session(session(Some("n"))).await?;
+        running(&store, "A1", "T1").await?;
+        store
+            .move_attempt(settle("A1", fresh("n", 1_000_000)))
+            .await?;
+        running(&store, "A2", "T2").await?;
+        Connection::open(&path)?.execute(
+            "UPDATE attempts SET state = ?1 WHERE attempt_id = 'A2'",
+            params![state],
+        )?;
+        running(&store, "A3", "T3").await?;
+        store
+            .move_attempt(settle("A3", resumed("n", 9_000_000)))
+            .await?;
+        counts.push((state, counted(&path, "T3")?));
+    }
+    assert_eq!(
+        counts,
+        [("PREPARED", None), ("STARTING", None), ("RUNNING", None)],
+        "A2's state, A3's count"
+    );
+    Ok(())
+}
+
+/// T9. Which predecessor was the latest is not known when two started in the same second, nor what the resume began
+/// from when one still ran as the next began.
+#[tokio::test]
+async fn predecessors_without_an_order_leave_the_resume_unknown() -> R {
+    let mut known = Vec::new();
+    for (what, times) in [
+        (
+            "A1 and A2 started in the same second",
+            "UPDATE attempts SET started_at = '2026-11-04T00:00:10Z' WHERE attempt_id = 'A2'",
+        ),
+        (
+            "A1 ended after A2 started",
+            "UPDATE attempts SET ended_at = '2026-11-04T00:00:25Z' WHERE attempt_id = 'A1'",
+        ),
+        (
+            "A2 ended after A3 started",
+            "UPDATE attempts SET ended_at = '2026-11-04T00:00:35Z' WHERE attempt_id = 'A2'",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        seed(&path)?;
+        more_tasks(&path)?;
+        store.upsert_session(session(Some("n"))).await?;
+        running(&store, "A1", "T1").await?;
+        store.move_attempt(settle("A1", fresh("n", 1_000))).await?;
+        running(&store, "A2", "T2").await?;
+        store
+            .move_attempt(settle("A2", resumed("n", 4_000)))
+            .await?;
+        running(&store, "A3", "T3").await?;
+        Connection::open(&path)?.execute(times, [])?;
+        store
+            .move_attempt(settle("A3", resumed("n", 9_500)))
+            .await?;
+        if let Some(own) = counted(&path, "T3")? {
+            known.push((what, own));
+        }
+    }
+    assert_eq!(known, [], "counted although the order is not known");
+    Ok(())
+}
+
+/// T9. An attempt that ended with no native id recorded (its host was lost, say) ran on an id nobody knows. Before the
+/// latest predecessor it changes nothing: n's total is still A2's 1,000,000, and A3's own work 8,000,000. After it, it
+/// may have been on n: unknown.
+#[tokio::test]
+async fn an_attempt_with_no_native_id_counts_only_after_the_latest_predecessor() -> R {
+    for (nameless, named, own) in [("A1", "A2", Some(8_000_000.0)), ("A2", "A1", None)] {
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        seed(&path)?;
+        more_tasks(&path)?;
+        store.upsert_session(session(Some("n"))).await?;
+        for id in ["A1", "A2"] {
+            running(&store, id, "T1").await?;
+            store
+                .move_attempt(if id == nameless {
+                    failed(nameless, None)
+                } else {
+                    settle(named, fresh("n", 1_000_000))
+                })
+                .await?;
+        }
+        running(&store, "A3", "T3").await?;
+        store
+            .move_attempt(settle("A3", resumed("n", 9_000_000)))
+            .await?;
+        assert_eq!(counted(&path, "T3")?, own, "{nameless} recorded no id");
+    }
+    Ok(())
+}
+
+/// BNTK-R-204, T8. What the rows hold: the attempt's own total in the one shape `tokens` reads, and the native block as
+/// the agent printed it; nothing repeats or contradicts it. A2 is 4,000 - 1,000 = 3,000 tokens and 0.75 - 0.5 = 0.25
+/// usd. A3, with no predecessor on its id, stores the block alone.
+#[tokio::test]
+async fn an_attempts_row_holds_its_own_total_and_the_native_block() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    more_tasks(&path)?;
+    let mut first = fresh("n", 1_000);
+    first["reported_cost_usd"] = json!(0.5);
+    first["native"]["total_cost_usd"] = json!(0.5);
+    let mut second = resumed("n", 4_000);
+    second["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.75);
+    second["native"]["total_cost_usd"] = json!(0.75);
+    one_after_another(&store, "n", [first, second, resumed("m", 7_000)]).await?;
+    let stored = |id: &str| -> R<Option<Value>> {
+        Ok(store.reader()?.attempt(id)?.ok_or("no attempt")?.usage)
+    };
+    assert_eq!(
+        stored("A1")?,
+        Some(json!({
+            "total": {"totalTokens": 1_000}, "reported_cost_usd": 0.5,
+            "native": {"id": "n", "total_tokens": 1_000, "total_cost_usd": 0.5, "clean_exit": true},
+        }))
+    );
+    assert_eq!(
+        stored("A2")?,
+        Some(json!({
+            "total": {"totalTokens": 3_000}, "reported_cost_usd": 0.25,
+            "native": {"id": "n", "total_tokens": 4_000, "total_cost_usd": 0.75, "clean_exit": true},
+        }))
+    );
+    assert_eq!(
+        stored("A3")?,
+        Some(json!({"native": {"id": "m", "total_tokens": 7_000, "clean_exit": true}}))
+    );
+    Ok(())
+}
+
+/// T9, T5. The cost has the same baseline, the latest predecessor's running total, or none: with A1's cost not known, or
+/// above A2's, A2's tokens count (4,000 - 1,000 = 3,000) and its row names no cost.
+#[tokio::test]
+async fn a_cost_without_a_usable_baseline_is_left_out() -> R {
+    for before in [None, Some(0.75)] {
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        seed(&path)?;
+        more_tasks(&path)?;
+        let mut first = fresh("n", 1_000);
+        if let Some(cost) = before {
+            first["reported_cost_usd"] = json!(cost);
+            first["native"]["total_cost_usd"] = json!(cost);
+        }
+        let mut second = resumed("n", 4_000);
+        second["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.5);
+        second["native"]["total_cost_usd"] = json!(0.5);
+        one_after_another(&store, "n", [first, second, resumed("n", 4_000)]).await?;
+        assert_eq!(counted(&path, "T2")?, Some(3_000.0), "{before:?}");
+        let usage = store.reader()?.attempt("A2")?.ok_or("no attempt")?.usage;
+        assert_eq!(
+            usage.map(|usage| usage["reported_cost_usd"].clone()),
+            Some(Value::Null),
+            "{before:?}"
+        );
+    }
     Ok(())
 }

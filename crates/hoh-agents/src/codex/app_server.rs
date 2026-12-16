@@ -2901,4 +2901,93 @@ mod toolstream_c2a {
             "a resumed thread with no baseline stored the whole total {usage:?}"
         );
     }
+
+    /// The `item/completed` of `item` in a turn of the main thread.
+    fn item_line(thread: &str, turn: &str, item: Value) -> Value {
+        json!({
+            "method": "item/completed",
+            "params": {"threadId": thread, "turnId": turn, "item": item}
+        })
+    }
+
+    /// BNTK-R-202, T11 (DC-TOKACCT Amendment 1). A sub-agent works on a thread of its own: the main thread's total does
+    /// not include it, so the attempt's consumption is unknown. Synthetic: no recording has a sub-agent. The items are
+    /// `collabAgentToolCall` and `subAgentActivity` of the recorded 0.177.3 schema (ServerNotification.json ThreadItem);
+    /// the other thread's report is a `thread/tokenUsage/updated` with its own `threadId`, before or after the main
+    /// thread's. The main thread's total is 100, the other's 900.
+    #[test]
+    fn a_turn_with_a_sub_agent_is_unknown() {
+        let (thread, other) = ("thread-main", "thread-sub");
+        let main = || token_line(thread, "turn-1", 100);
+        let mut known = Vec::new();
+        for (what, lines) in [
+            (
+                "a collab-agent tool call",
+                vec![
+                    item_line(
+                        thread,
+                        "turn-1",
+                        json!({"type": "collabAgentToolCall", "id": "c1", "tool": "spawnAgent",
+                               "status": "completed", "senderThreadId": thread,
+                               "receiverThreadIds": [other], "agentsStates": {}, "prompt": "look"}),
+                    ),
+                    main(),
+                ],
+            ),
+            (
+                "a sub-agent's activity",
+                vec![
+                    item_line(
+                        thread,
+                        "turn-1",
+                        json!({"type": "subAgentActivity", "id": "s1", "kind": "started",
+                               "agentThreadId": other, "agentPath": "root/look"}),
+                    ),
+                    main(),
+                ],
+            ),
+            (
+                "another thread's usage before the main thread's",
+                vec![token_line(other, "turn-sub", 900), main()],
+            ),
+            (
+                "another thread's usage after the main thread's",
+                vec![main(), token_line(other, "turn-sub", 900)],
+            ),
+        ] {
+            let usage = drove_lines(None, &handshake(thread, "turn-1", None, &lines))
+                .expect("a settled turn");
+            if let Some(total) = usage_total(&usage) {
+                known.push((what, total));
+            }
+        }
+        assert_eq!(known, [], "counted although a sub-agent ran");
+        let alone = drove_lines(None, &handshake(thread, "turn-1", None, &[main()]))
+            .expect("a settled turn");
+        assert_eq!(usage_total(&alone), Some(100.0), "no sub-agent");
+    }
+
+    /// BNTK-R-204, T8. The recorded resumed turn's stored usage: its own total (29314 - 14642 = 14672) in the totals-only
+    /// shape, and the native block. The object codex sent has inputTokens 29298 beside it, which contradicts 14672.
+    #[test]
+    fn a_resumed_app_server_turn_stores_its_own_total_and_the_threads() {
+        let thread = "01a1a3ff-0661-7af2-b012-07f03f3c06dc";
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/protocol/codex/0.166.0/app-server-resume/stdout.jsonl"
+        ));
+        let mut turn = super::super::replay_turn();
+        turn.launch.resume = Some(thread.to_owned());
+        let usage = match drove(fixture.as_bytes(), &turn).expect("fixture judged") {
+            Drove::Ended(driven) => driven.usage,
+            Drove::Degrade(why) => panic!("fixture degraded: {}", why.reason),
+        };
+        assert_eq!(
+            usage,
+            Some(json!({
+                "total": {"totalTokens": 14672},
+                "native": {"id": thread, "total_tokens": 29314, "clean_exit": true},
+            }))
+        );
+    }
 }

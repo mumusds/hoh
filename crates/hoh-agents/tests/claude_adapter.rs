@@ -1659,3 +1659,296 @@ async fn s2c_cited_claude_fault_recordings_replay_to_an_allowed_terminal() -> R 
     }
     Ok(())
 }
+
+// DC-TOKACCT Amendment 1 (BNTK-R-200..R-207): what a Claude attempt's row holds of its consumption, from the recorded
+// processes of claude 2.1.318. `success` ran its own session: modelUsage 2 + 15 + 11269 + 5800 = 17086 tokens for
+// 0.0489618 usd. `resume` resumed it: 6 + 30 + 24675 + 9504 = 34215 for 0.081591 usd, the first turn included, so the
+// second turn's own work is 34215 - 17086 = 17129 tokens and 0.081591 - 0.0489618 = 0.0326292 usd.
+
+/// The session of the recorded `success` and `resume`.
+const RECORDED_SESSION: &str = "45cc4ead-f19d-499e-bc42-a8a5074d49c0";
+
+/// The usage of attempt `id`'s row.
+fn stored_usage(world: &World, id: &str) -> R<Option<serde_json::Value>> {
+    Ok(world
+        .store
+        .reader()?
+        .attempt(id)?
+        .ok_or("no attempt")?
+        .usage)
+}
+
+/// The tokens `consult::bounds::tokens` (hoh-core) reads from it: the totals-only shape, or Claude's four fields.
+fn counted(world: &World, id: &str) -> R<Option<f64>> {
+    let Some(usage) = stored_usage(world, id)? else {
+        return Ok(None);
+    };
+    if let Some(total) = usage.pointer("/total/totalTokens") {
+        return Ok(total.as_f64());
+    }
+    let field = |key: &str| usage.get(key).and_then(serde_json::Value::as_f64);
+    let (Some(input), Some(output)) = (field("input_tokens"), field("output_tokens")) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        input
+            + output
+            + field("cache_creation_input_tokens").unwrap_or(0.0)
+            + field("cache_read_input_tokens").unwrap_or(0.0),
+    ))
+}
+
+/// A turn of `fake` that resumes the recorded session.
+fn resuming(world: &World, fake: &Path, logs: &str) -> R<Turn> {
+    let mut turn = world.turn(fake, logs)?;
+    turn.launch.resume = Some(RECORDED_SESSION.to_owned());
+    Ok(turn)
+}
+
+/// `turn` in the runner's mode, its facts recorded as the runner records them: the attempt moves with the facts' usage.
+async fn runner_turn(world: &World, attempt: &AttemptRef, turn: &Turn) -> R {
+    use hoh_core::persistence::{AttemptFacts, AttemptMove, Session};
+    let now = || Some(hoh_core::time::rfc3339_utc(std::time::SystemTime::now()));
+    world
+        .store
+        .upsert_session(Session {
+            session_id: attempt.session_id.clone(),
+            agent: "claude".to_owned(),
+            role: attempt.role.clone(),
+            native_id: turn.launch.resume.clone(),
+            native_path: None,
+            agent_version: attempt.agent_version.clone(),
+            capabilities: json!({"structured_events": true, "resume": true}),
+        })
+        .await?;
+    let held = claude::start(attempt, turn, &gate(world, "p/A1")?)?;
+    let step = |from, to, facts| AttemptMove {
+        attempt_id: attempt.attempt_id.clone(),
+        from,
+        to,
+        facts,
+    };
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Prepared,
+            AttemptState::Starting,
+            AttemptFacts {
+                session_id: Some(attempt.session_id.clone()),
+                started_at: now(),
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Starting,
+            AttemptState::Running,
+            AttemptFacts {
+                pid: Some(i64::from(held.pid)),
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    held.open.send(()).map_err(|()| "gate closed")?;
+    let facts = tokio::time::timeout(Duration::from_secs(20), held.ended).await??;
+    assert_eq!(facts.state, AttemptState::Settled, "{facts:?}");
+    world
+        .store
+        .move_attempt(step(
+            AttemptState::Running,
+            facts.state,
+            AttemptFacts {
+                ended_at: now(),
+                usage: facts.usage,
+                ..AttemptFacts::default()
+            },
+        ))
+        .await?;
+    Ok(())
+}
+
+/// BNTK-R-203, R-204, T8: in both modes the row of the recorded first turn holds its total and the native block the next
+/// resume is reduced by, and the row of the recorded resume its own work alone, with the session's total in its block.
+#[tokio::test]
+async fn a_resumed_claude_turn_stores_its_own_work_and_the_sessions_total() -> R {
+    let (success, resume) = (fixture("success")?, fixture("resume")?);
+    for runner in [false, true] {
+        let world = World::new()?;
+        let first = world.turn(&world.fake("first", &success, b"", 0)?, "logs/A1")?;
+        let second = resuming(&world, &world.fake("second", &resume, b"", 0)?, "logs/A2")?;
+        for (id, turn) in [("A1", &first), ("A2", &second)] {
+            let attempt = world.attempt(id).await?;
+            if runner {
+                runner_turn(&world, &attempt, turn).await?;
+            } else {
+                assert_eq!(
+                    world.run(&attempt, turn).await?.state,
+                    AttemptState::Settled
+                );
+            }
+        }
+        let mode = if runner { "runner" } else { "direct" };
+        assert_eq!(
+            stored_usage(&world, "A1")?,
+            Some(json!({
+                "total": {"totalTokens": 17_086}, "reported_cost_usd": 0.0489618,
+                "native": {"id": RECORDED_SESSION, "total_tokens": 17_086, "total_cost_usd": 0.0489618,
+                           "clean_exit": true},
+            })),
+            "{mode}"
+        );
+        let mut own = stored_usage(&world, "A2")?.ok_or("no usage")?;
+        let cost = own["reported_cost_usd"].take().as_f64().ok_or("no cost")?;
+        assert!(
+            (cost - 0.0326292).abs() < 1e-12,
+            "{mode}: 0.081591 - 0.0489618 = 0.0326292, stored {cost}"
+        );
+        assert_eq!(
+            own,
+            json!({
+                "total": {"totalTokens": 17_129}, "reported_cost_usd": null,
+                "native": {"id": RECORDED_SESSION, "total_tokens": 34_215, "total_cost_usd": 0.081591,
+                           "clean_exit": true},
+            }),
+            "{mode}"
+        );
+    }
+    Ok(())
+}
+
+/// BNTK-R-206, T10: before claude 2.1.277 a resumed session's totals restarted at zero, so a difference of two of them
+/// means nothing. The version is the one recorded for the attempt's session (the first line of `claude --version`).
+#[tokio::test]
+async fn a_resume_on_claude_below_2_1_277_or_of_no_known_version_is_unknown() -> R {
+    let mut wrong = Vec::new();
+    for (version, own) in [
+        ("2.1.276 (Claude Code)", None),
+        ("2.0.999 (Claude Code)", None),
+        ("unknown", None),
+        ("2.1.277 (Claude Code)", Some(17_129.0)),
+        ("2.1.318", Some(17_129.0)),
+        ("2.2.0 (Claude Code)", Some(17_129.0)),
+        ("3.0.0 (Claude Code)", Some(17_129.0)),
+    ] {
+        let world = World::new()?;
+        let first = world.turn(
+            &world.fake("first", &fixture("success")?, b"", 0)?,
+            "logs/A1",
+        )?;
+        let second = resuming(
+            &world,
+            &world.fake("second", &fixture("resume")?, b"", 0)?,
+            "logs/A2",
+        )?;
+        for (id, turn) in [("A1", &first), ("A2", &second)] {
+            let attempt = world.attempt_in("claude", id, "S1", version).await?;
+            world.run(&attempt, turn).await?;
+        }
+        assert_eq!(counted(&world, "A1")?, Some(17_086.0), "{version}");
+        let stored = counted(&world, "A2")?;
+        if stored != own {
+            wrong.push((version, stored));
+        }
+    }
+    assert_eq!(wrong, [], "the resumed turn's count on these versions");
+    Ok(())
+}
+
+/// The count of the recorded `resume` turn after A1.
+async fn counted_after(world: &World) -> R<Option<f64>> {
+    assert_eq!(
+        counted(world, "A1")?,
+        Some(17_086.0),
+        "what A1 used is known"
+    );
+    let second = world.fake("second", &fixture("resume")?, b"", 0)?;
+    let turn = resuming(world, &second, "logs/A2")?;
+    world.run(&world.attempt("A2").await?, &turn).await?;
+    counted(world, "A2")
+}
+
+/// BNTK-R-201, T8: Claude saves a session's totals only when its process exits normally. After a first turn whose process
+/// ended with status 1 behind its result, whether the resumed total includes it is not known.
+#[tokio::test]
+async fn a_first_turn_that_exited_with_an_error_leaves_the_resume_unknown() -> R {
+    let world = World::new()?;
+    let first = world.fake("first", &fixture("success")?, b"", 1)?;
+    let outcome = world
+        .run(&world.attempt("A1").await?, &world.turn(&first, "logs/A1")?)
+        .await?;
+    assert_eq!(outcome.failure.as_deref(), Some("exit code 1"));
+    assert_eq!(counted_after(&world).await?, None);
+    Ok(())
+}
+
+/// BNTK-R-201, T8: nor after a first turn that was interrupted, though its process then exited with 0.
+#[tokio::test]
+async fn a_first_turn_that_was_interrupted_leaves_the_resume_unknown() -> R {
+    let world = World::new()?;
+    // It prints the recorded turn, says it is ready, and exits with 0 on SIGINT.
+    let recorded = world.dir.path().join("recorded.jsonl");
+    std::fs::write(&recorded, fixture("success")?)?;
+    let ready = world.dir.path().join("ready");
+    let program = world.script(
+        "interrupted",
+        &format!(
+            "exec python3 -c '\
+import signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGINT}})
+sys.stdin.read()
+sys.stdout.write(open(sys.argv[1]).read())
+sys.stdout.flush()
+open(sys.argv[2], \"w\").close()
+signal.sigtimedwait({{signal.SIGINT}}, 30)
+' '{}' '{}'",
+            recorded.display(),
+            ready.display()
+        ),
+    )?;
+    let mut turn = world.turn(&program, "logs/A1")?;
+    turn.escalation.native_grace = Duration::from_secs(20);
+    let first = world.attempt("A1").await?;
+    let latch = CancelLatch::new();
+    let (outcome, ()) = tokio::join!(claude::run(&world.store, &first, &turn, &latch), async {
+        for _ in 0..500 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        latch.request();
+    });
+    let outcome = outcome?;
+    assert_eq!(outcome.state, AttemptState::Cancelled);
+    assert_eq!(
+        outcome.exit,
+        Some(hoh_agents::process::Termination::Code(0)),
+        "the interrupted process exited with 0"
+    );
+    assert_eq!(counted_after(&world).await?, None);
+    Ok(())
+}
+
+/// T8: a turn asked to resume one session whose frames name another is on a session whose earlier work is not known. The
+/// frames are the recorded `sigint-cancel` turn's, session fb49beec, 2 + 108 + 11269 + 5843 = 17222 tokens.
+#[tokio::test]
+async fn a_resume_that_ran_on_another_session_is_unknown() -> R {
+    let world = World::new()?;
+    let first = world.turn(
+        &world.fake("first", &fixture("success")?, b"", 0)?,
+        "logs/A1",
+    )?;
+    world.run(&world.attempt("A1").await?, &first).await?;
+    let elsewhere = world.fake("second", &fixture("sigint-cancel")?, b"", 0)?;
+    let second = resuming(&world, &elsewhere, "logs/A2")?;
+    world.run(&world.attempt("A2").await?, &second).await?;
+    assert_eq!(counted(&world, "A2")?, None);
+    assert_eq!(
+        stored_usage(&world, "A2")?.map(|usage| usage["native"]["id"].clone()),
+        Some(json!("fb49beec-f287-4a6d-a9f8-c64819adabce")),
+        "the block names the session the process ran on"
+    );
+    Ok(())
+}

@@ -939,3 +939,145 @@ fn a_resumed_claude_session_marks_the_session_cumulative() {
         "a fresh process stores the cumulative {fresh}, not the last turn 22095"
     );
 }
+
+// DC-TOKACCT Amendment 1 (BNTK-R-203, R-205, R-207).
+
+/// The tokens `consult::bounds::tokens` (hoh-core) reads from a stored usage object: the totals-only shape, or Claude's
+/// four fields.
+fn counted(usage: Option<&Value>) -> Option<f64> {
+    let usage = usage?;
+    usage
+        .pointer("/total/totalTokens")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            usage.get("input_tokens")?;
+            Some(claude_fields(usage))
+        })
+}
+
+/// The stdout of a recorded provider fault, `<claude version>/<case>`.
+fn recorded_fault(case: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/../../tests/fixtures/protocol/_provider-faults/claude/{case}/stdout.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("stdout.jsonl")
+}
+
+/// BNTK-R-205, T12. A request the provider refused used nothing, and the adapter types it: the recorded 429 and usage
+/// limit processes print one result, an error, with `modelUsage: {}`, every usage counter 0 and `total_cost_usd: 0`,
+/// after a main-thread assistant frame `error: "rate_limit"`. That is a measured 0, so that the wait for the reset
+/// (owner, 2026-11-16) is not replaced by a stop of the consult for an unknown consumption.
+#[test]
+fn a_rejected_request_that_used_nothing_counts_zero() {
+    for version in ["2.1.325", "2.1.333"] {
+        for fault in [
+            "fault-429-retry-after-long",
+            "fault-429-retry-after-short",
+            "fault-usage-limit",
+        ] {
+            let case = format!("{version}/{fault}");
+            let (driven, _) = judged(&recorded_fault(&case)).expect("judged");
+            assert_eq!(counted(driven.usage.as_ref()), Some(0.0), "{case}");
+            assert_eq!(driven.cost, Some(0.0), "{case} prints total_cost_usd 0");
+        }
+    }
+}
+
+/// T12. A failure the adapter has no rejection type for stays unknown, though it printed the same zeros: a 503 (recorded
+/// as `error: "server_error"`), a refused or a missing login.
+#[test]
+fn an_all_zero_error_without_a_rejection_type_stays_unknown() {
+    for case in [
+        "2.1.325/fault-503-retry-after-long",
+        "2.1.333/fault-503-retry-after-long",
+        "2.1.333/fault-401-authentication",
+        "2.1.333/fault-403-permission",
+        "2.1.333/fault-unauthenticated",
+    ] {
+        let (driven, _) = judged(&recorded_fault(case)).expect("judged");
+        assert_eq!(counted(driven.usage.as_ref()), None, "{case}");
+    }
+}
+
+/// T12. A rejection is a measured 0 only for a process that used nothing. Synthetic: the recorded 429 process with one
+/// more frame. After an assistant message that used 3 + 5 = 8 tokens, the rejected turn's zeros say nothing of them;
+/// after a result whose modelUsage is 10 + 20 + 30 + 40 = 100, the 100 stand.
+#[test]
+fn a_rejection_after_real_usage_is_no_zero() {
+    let recorded = recorded_fault("2.1.325/fault-429-retry-after-long");
+    let init = recorded
+        .split_inclusive(|b| *b == b'\n')
+        .position(|line| {
+            serde_json::from_slice::<Value>(line)
+                .is_ok_and(|f| f["type"] == "system" && f["subtype"] == "init")
+        })
+        .expect("an init frame");
+    let with = |extra: Value| {
+        let mut bytes = Vec::new();
+        for (at, line) in recorded.split_inclusive(|b| *b == b'\n').enumerate() {
+            bytes.extend_from_slice(line);
+            if at == init {
+                bytes.extend(format!("{extra}\n").into_bytes());
+            }
+        }
+        judged(&bytes).expect("judged").0
+    };
+    let used = with(json!({
+        "type": "assistant", "parent_tool_use_id": null,
+        "message": {"model": "m", "content": [], "usage": {"input_tokens": 3, "output_tokens": 5}}
+    }));
+    assert_eq!(counted(used.usage.as_ref()), None, "8 tokens were used");
+    let settled = with(json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "ok", "total_cost_usd": 0.5,
+        "modelUsage": {"m": {"inputTokens": 10, "outputTokens": 20,
+                             "cacheReadInputTokens": 30, "cacheCreationInputTokens": 40}}
+    }));
+    assert_eq!(counted(settled.usage.as_ref()), Some(100.0));
+}
+
+/// T12. A rejected `rate_limit_event` types the failure it came with too, unless the turn's last error says it failed on
+/// something else. Synthetic: the recorded usage-limit process without its assistant error frame, then with that frame's
+/// `error` changed to the recorded 503's `server_error`.
+#[test]
+fn a_rejected_limit_event_counts_zero_unless_the_turn_failed_otherwise() {
+    let recorded = recorded_fault("2.1.333/fault-usage-limit");
+    let mut lines: Vec<Value> = recorded
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("a frame"))
+        .collect();
+    let error = lines
+        .iter()
+        .position(|frame| frame["type"] == "assistant" && frame["error"] == "rate_limit")
+        .expect("the error frame");
+    lines[error]["error"] = json!("server_error");
+    let (otherwise, _) = judged(&frames(&lines)).expect("judged");
+    assert_eq!(counted(otherwise.usage.as_ref()), None, "a server error");
+    lines.remove(error);
+    let (event, _) = judged(&frames(&lines)).expect("judged");
+    assert_eq!(counted(event.usage.as_ref()), Some(0.0), "the event alone");
+}
+
+/// BNTK-R-203, T3. Every model's tokens count, and the ephemeral fields, which repeat the cache creation, do not.
+/// Synthetic (no recording has two models); the fields are those of the recorded 2.1.318 results.
+/// big: 2 + 15 + 11269 + 5800 = 17086; small: 100 + 20 + 3 + 4 = 127; together 17213. Adding the ephemeral fields
+/// would give 17213 + 5800 + 4 = 23017.
+#[test]
+fn every_models_tokens_count_once() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "big"}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok",
+        "session_id": "s", "total_cost_usd": 0.05,
+        "modelUsage": {
+            "big": {"inputTokens": 2, "outputTokens": 15, "cacheReadInputTokens": 11269,
+                    "cacheCreationInputTokens": 5800, "cacheCreationEphemeral1hInputTokens": 5800,
+                    "cacheCreationEphemeral5mInputTokens": 0},
+            "small": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 3,
+                      "cacheCreationInputTokens": 4, "cacheCreationEphemeral1hInputTokens": 0,
+                      "cacheCreationEphemeral5mInputTokens": 4}
+        }}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    assert_eq!(counted(driven.usage.as_ref()), Some(17_213.0));
+}
