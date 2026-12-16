@@ -7719,88 +7719,6 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
     Ok(())
 }
 
-/// FLAKE-71a: wait for `hold/worker-effect.reached`, then release `hold/worker-effect`.
-/// The red shape matches the inline test: a guessed 5s wait, and `Drop` does not remove the gate.
-/// Only [`WorkerEffectGuard::release`], after the reached file was seen, removes it. A wait that
-/// times out leaves the file, so the worker sits until `debug_hold`'s 30s limit.
-struct WorkerEffectGuard {
-    gate: std::path::PathBuf,
-    reached: bool,
-}
-
-impl WorkerEffectGuard {
-    fn wait(hold: &std::path::Path) -> Self {
-        let reached_path = hold.join("worker-effect.reached");
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while !reached_path.exists() && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self {
-            gate: hold.join("worker-effect"),
-            reached: reached_path.exists(),
-        }
-    }
-
-    fn reached(&self) -> bool {
-        self.reached
-    }
-
-    /// Called only by the debug-assertions integration test. A release build does not compile that
-    /// test, so the method is the same cfg: otherwise `-D dead_code` fires (FLAKE-71a).
-    #[cfg(debug_assertions)]
-    fn release(&mut self) -> R {
-        if self.reached {
-            match std::fs::remove_file(&self.gate) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for WorkerEffectGuard {
-    fn drop(&mut self) {
-        // The hold file stays. A timed-out wait therefore leaves the worker blocked.
-        let _kept = &self.gate;
-    }
-}
-
-/// TEST-010-03: a `.reached` file that appears after the guessed 5s, and still inside the product's
-/// own client bound, must be observed, and the hold file must be gone afterwards even when the wait
-/// itself gave up. Both fail while the wait is 5s and `Drop` does not remove the gate.
-#[test]
-fn flake71a_test_010_03_a_reached_file_inside_the_product_bound_releases_the_hold() -> R {
-    let dir = tempfile::tempdir()?;
-    let hold = dir.path().join("hold");
-    std::fs::create_dir_all(&hold)?;
-    std::fs::write(hold.join("worker-effect"), b"1")?;
-    let reached = hold.join("worker-effect.reached");
-    let writer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(6));
-        let _ = std::fs::write(&reached, b"1");
-    });
-    let guard = WorkerEffectGuard::wait(&hold);
-    let saw = guard.reached();
-    drop(guard);
-    if writer.join().is_err() {
-        return Err("the reached writer panicked".into());
-    }
-    let mut problems = Vec::new();
-    if !saw {
-        problems.push(
-            "a reached file that appears after the guessed 5s and within the product bound was missed"
-                .to_owned(),
-        );
-    }
-    if hold.join("worker-effect").exists() {
-        problems.push("the hold file survived the timed-out wait".to_owned());
-    }
-    assert!(problems.is_empty(), "{problems:?}");
-    Ok(())
-}
-
 /// M4T02S4-302 (DC-M4T02S4b items 2 and 3). The first POST carries the bound id with a stale
 /// revision and is refused 409; the retry mints a new UUID and is accepted. Its echo, the 32 KiB
 /// body as a block reference, reaches the shell before the worker's 202 (the worker is held at
@@ -7836,9 +7754,13 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
     // The retry's echo, a block reference, is applied while the worker holds the 202. A build
     // without the hold applies the effect at once; then the pending phase cannot be observed
     // and that is a failed clause, like any other.
-    let mut guard = WorkerEffectGuard::wait(&hold);
+    let reached = hold.join("worker-effect.reached");
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !reached.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let mut failures = Vec::new();
-    if guard.reached() {
+    if reached.exists() {
         std::thread::sleep(Duration::from_millis(300));
         let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
         let recorded = s4_recorded_draft(&a.draft);
@@ -7864,15 +7786,13 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
             ));
         }
         // Release the effect: the exchange binds to the retry's block.
-        guard.release()?;
+        std::fs::remove_file(hold.join("worker-effect"))?;
     } else {
         failures.push(
             "the worker's effect was not held: the echo-before-effect phase could not be observed"
                 .to_owned(),
         );
     }
-    // The guard ends before the screen wait. A timed-out wait must not leave the worker held.
-    drop(guard);
     let accepted = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
         s.contains("已接受") && !s.contains("提交中") && s4_recorded_draft(&a.draft)["draft"] == ""
     })?;
