@@ -667,7 +667,8 @@ mod tests {
         assert_eq!(
             marked,
             Some(json!({"native": {
-                "id": "thread-1", "total_tokens": 14_642, "clean_exit": true, "baseline": "predecessor"
+                "id": "thread-1", "scale": "codex_components", "total_tokens": 14_642, "clean_exit": true,
+                "baseline": "predecessor"
             }})),
             "14634 + 8 = 14642; cached input is not added again"
         );
