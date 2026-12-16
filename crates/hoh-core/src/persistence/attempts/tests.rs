@@ -1064,7 +1064,7 @@ async fn a_fresh_attempt_on_a_native_id_with_a_predecessor_is_unknown() -> R {
 }
 
 /// T9. An attempt of the same HoH session that has not ended has recorded no native id yet: it may be on n, and its
-/// work in n's total.
+/// work in n's total. A2 is as each state leaves its row: PREPARED with no start and no pid, STARTING with no pid.
 #[tokio::test]
 async fn an_attempt_of_the_session_still_in_flight_leaves_the_resume_unknown() -> R {
     let mut counts = Vec::new();
@@ -1080,7 +1080,8 @@ async fn an_attempt_of_the_session_still_in_flight_leaves_the_resume_unknown() -
             .await?;
         running(&store, "A2", "T2").await?;
         Connection::open(&path)?.execute(
-            "UPDATE attempts SET state = ?1 WHERE attempt_id = 'A2'",
+            "UPDATE attempts SET state = ?1, pid = iif(?1 = 'RUNNING', pid, NULL), \
+             started_at = iif(?1 = 'PREPARED', NULL, started_at) WHERE attempt_id = 'A2'",
             params![state],
         )?;
         running(&store, "A3", "T3").await?;

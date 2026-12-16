@@ -3416,10 +3416,24 @@ async fn an_exec_turn_with_a_sub_agent_is_unknown() -> R {
     Ok(())
 }
 
-/// T8: an exec turn asked to resume one thread that ran on another has no known baseline.
+/// T8: an exec turn asked to resume one thread that ran on another is unknown, also when an attempt ran on that other
+/// one before: reduced by the App Server's turn A0, at 14642, it would count 29314 - 14642 = 14672.
 #[tokio::test]
 async fn an_exec_resume_that_ran_on_another_thread_is_unknown() -> R {
     let world = World::new()?;
+    let other = world.fake(
+        "other",
+        Some(&Case::load("app-server-turn")?),
+        "exec",
+        false,
+    )?;
+    run(
+        &world,
+        &world.attempt("A0").await?,
+        &world.turn(&other, "logs/A0")?,
+    )
+    .await?;
+    assert_eq!(counted(&world, "A0")?, Some(14_642.0));
     let first = world.fake("first", None, "exec", false)?;
     run(
         &world,
