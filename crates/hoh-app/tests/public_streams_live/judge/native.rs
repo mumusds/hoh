@@ -2140,4 +2140,559 @@ mod ctxuse_tests {
             "judge must accept context_used null when parent_tool_use_id is absent"
         );
     }
+
+    /// Hand-built persisted Claude usage matching the R-201 matrix accounting values
+    /// (input=241, output=17, total=null, cost=0.625, limit=100).
+    fn r201_usage(context_used: Option<u64>) -> Value {
+        json!({
+            "input_tokens": 241,
+            "output_tokens": 17,
+            "total_tokens": null,
+            "cost_usd": 0.625,
+            "context_used": context_used,
+            "context_limit": 100,
+        })
+    }
+
+    fn r201_init(sid: &str) -> Value {
+        json!({"type":"system","subtype":"init","uuid":"start","session_id":sid,"model":"init-model"})
+    }
+
+    fn r201_compact() -> Value {
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","session_id":"s"})
+    }
+
+    fn r201_assistant(uuid: &str, id: &str, sid: &str, cache_read: u64) -> Value {
+        json!({
+            "type":"assistant","uuid":uuid,"parent_tool_use_id":null,"session_id":sid,
+            "message":{
+                "id":id,"model":"claude-opus-5-5","content":[{"type":"text","text":"m"}],
+                "usage":{
+                    "input_tokens":7,
+                    "cache_creation_input_tokens":11,
+                    "cache_read_input_tokens":cache_read,
+                    "output_tokens":2
+                }
+            }
+        })
+    }
+
+    fn r201_result(sid: Option<&str>) -> Value {
+        let mut v = json!({
+            "type":"result","subtype":"success","is_error":false,"uuid":"end",
+            "usage":{"input_tokens":241,"output_tokens":17},
+            "total_cost_usd":0.625,
+            "modelUsage":{"claude-opus-5-5":{"contextWindow":100}}
+        });
+        if let Some(sid) = sid {
+            v["session_id"] = json!(sid);
+        }
+        v
+    }
+
+    fn r201_parts(
+        boundary: Option<u64>,
+        result_offset: u64,
+        context_used: Option<u64>,
+    ) -> Vec<Part> {
+        let mut parts = Vec::new();
+        if let Some(at) = boundary {
+            parts.push(claude_activity(
+                at,
+                "boundary",
+                "compaction_completed",
+                None,
+            ));
+        }
+        parts.push(claude_activity(
+            result_offset,
+            "end",
+            "usage",
+            Some(r201_usage(context_used)),
+        ));
+        parts
+    }
+
+    fn assert_r201_pair(
+        label: &str,
+        frames: &[Value],
+        boundary: Option<u64>,
+        expected: Option<u64>,
+        wrong: Option<u64>,
+    ) {
+        let raw = claude_lines(frames);
+        let at = (frames.len() - 1) as u64;
+        let good = raw_usage_holds(
+            "claude-stream-json-v1",
+            raw.as_bytes(),
+            &r201_parts(boundary, at, expected),
+        );
+        assert_eq!(
+            good,
+            Ok(()),
+            "{label}: judge must accept hand-derived context_used={expected:?}"
+        );
+        let bad = raw_usage_holds(
+            "claude-stream-json-v1",
+            raw.as_bytes(),
+            &r201_parts(boundary, at, wrong),
+        );
+        assert!(
+            bad.as_ref()
+                .is_err_and(|err| err.contains("raw_usage_mismatch")),
+            "{label}: judge must refuse wrong context_used={wrong:?} with raw_usage_mismatch, got {bad:?}"
+        );
+    }
+
+    /// CTXUSE-R-201 table (hand derivations):
+    /// - Normal call X: 7 + 11 + 23 = 41 (limit 100); result accounting input 241 refused,
+    ///   dropped cache_creation (7 + 23 = 30) refused.
+    /// - Over-window O: 7 + 11 + 157 = 175 (limit 100); capped 100 refused.
+    /// - Replayed complete X after compact_boundary: unknown (None); replayed 41 refused.
+    /// - Init/assistant session conflict (init="s", X="t", result absent or "t"; two inits "s"/"t"):
+    ///   unknown (None); 41 refused.
+    /// - Missing cache_read on X (7 + 11): unknown (None); zero-filled 18 refused.
+    #[test]
+    fn ctxuse_r201_judge_table_refuses_accounting_cacheless_cap_replay_and_conflict() {
+        let init = r201_init("s");
+        let cb = r201_compact();
+        let x1 = r201_assistant("a1", "X", "s", 23); // 7 + 11 + 23 = 41
+        let x2 = r201_assistant("a2", "X", "s", 23);
+        let over = r201_assistant("ao", "O", "s", 157); // 7 + 11 + 157 = 175
+        let end_s = r201_result(Some("s"));
+        let end_none = r201_result(None);
+        let end_t = r201_result(Some("t"));
+
+        assert_r201_pair(
+            "r201_accounting_241",
+            &[init.clone(), x1.clone(), end_s.clone()],
+            None,
+            Some(41),
+            Some(241),
+        );
+        assert_r201_pair(
+            "r201_missing_cache_write_30",
+            &[init.clone(), x1.clone(), end_s.clone()],
+            None,
+            Some(41),
+            Some(30),
+        );
+        assert_r201_pair(
+            "r201_capped_100",
+            &[init.clone(), over, end_s.clone()],
+            None,
+            Some(175),
+            Some(100),
+        );
+        assert_r201_pair(
+            "r201_replayed_old_41",
+            &[init.clone(), x1.clone(), cb, x2, end_s.clone()],
+            Some(2),
+            None,
+            Some(41),
+        );
+        assert_r201_pair(
+            "r201_init_assistant_conflict_no_result_sid",
+            &[init.clone(), r201_assistant("af", "X", "t", 23), end_none],
+            None,
+            None,
+            Some(41),
+        );
+        assert_r201_pair(
+            "r201_init_assistant_conflict_result_matches_foreign",
+            &[init.clone(), r201_assistant("af2", "X", "t", 23), end_t],
+            None,
+            None,
+            Some(41),
+        );
+        let mut init_t = r201_init("t");
+        init_t["uuid"] = json!("start-2");
+        assert_r201_pair(
+            "r201_two_conflicting_inits",
+            &[init.clone(), init_t, x1.clone(), end_s.clone()],
+            None,
+            None,
+            Some(41),
+        );
+        let mut no_read = x1;
+        no_read["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("cache_read_input_tokens");
+        assert_r201_pair(
+            "r201_missing_cache_read_18",
+            &[init, no_read, end_s],
+            None,
+            None,
+            Some(18),
+        );
+    }
+
+    /// Amendment 5 E1 (R-200, R-201):
+    /// Case 1: incomplete X (missing input_tokens, or missing entire usage) -> compaction -> X' (7+11+23=41).
+    /// Hand derivation: X is a main-loop block (parent_tool_use_id=null) and registers ("s", "X") at first
+    /// appearance before usage is inspected. Compaction clears current only and retains seen keys.
+    /// Post-boundary X' carries already-seen ("s", "X") and cannot become the current sample -> unknown (None);
+    /// persisted 41 must be refused.
+    #[test]
+    fn ctxuse_r201_e1_incomplete_x_compaction_x_replay_is_unknown() {
+        let init = r201_init("s");
+        let cb = r201_compact();
+        let x_full = r201_assistant("a2", "X", "s", 23); // 7 + 11 + 23 = 41
+        let end_s = r201_result(Some("s"));
+
+        let mut x_no_input = r201_assistant("a1", "X", "s", 23);
+        x_no_input["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("input_tokens");
+        assert_r201_pair(
+            "e1_incomplete_x_no_input_then_compact_then_x",
+            &[
+                init.clone(),
+                x_no_input,
+                cb.clone(),
+                x_full.clone(),
+                end_s.clone(),
+            ],
+            Some(2),
+            None,
+            Some(41),
+        );
+
+        let mut x_no_usage = r201_assistant("a1u", "X", "s", 23);
+        x_no_usage["message"]
+            .as_object_mut()
+            .expect("message obj")
+            .remove("usage");
+        assert_r201_pair(
+            "e1_incomplete_x_no_usage_then_compact_then_x",
+            &[init, x_no_usage, cb, x_full, end_s],
+            Some(2),
+            None,
+            Some(41),
+        );
+    }
+
+    /// Amendment 5 E1 (R-200, R-201):
+    /// Case 2: incomplete X (missing input_tokens) -> compaction -> Y (7+11+55=73) -> X' (7+11+23=41).
+    /// Hand derivation: ("s", "X") is registered before compaction. Post-boundary Y registers ("s", "Y")
+    /// with 7 + 11 + 55 = 73. Subsequent X' has already-seen ("s", "X") and does not overwrite Y -> 73;
+    /// persisted 41 must be refused.
+    #[test]
+    fn ctxuse_r201_e1_incomplete_x_compaction_y_then_x_replay_is_73() {
+        let init = r201_init("s");
+        let cb = r201_compact();
+        let mut x_no_input = r201_assistant("a1", "X", "s", 23);
+        x_no_input["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("input_tokens");
+        let y = r201_assistant("b1", "Y", "s", 55); // 7 + 11 + 55 = 73
+        let x_replay = r201_assistant("a2", "X", "s", 23); // 7 + 11 + 23 = 41
+        let end_s = r201_result(Some("s"));
+
+        assert_r201_pair(
+            "e1_incomplete_x_compact_y_x_replay",
+            &[init, x_no_input, cb, y, x_replay, end_s],
+            Some(2),
+            Some(73),
+            Some(41),
+        );
+    }
+
+    /// Amendment 5 E1 (R-203, R-201):
+    /// Case 3: foreign-session X ("t", 7+11+55=73) -> own-session X ("s", 7+11+23=41), both without
+    /// and across a compaction boundary.
+    /// Hand derivation: foreign X registers under ("t", "X"), never ("s", "X"). Own X is the first
+    /// appearance of ("s", "X") in established session "s" with 7 + 11 + 23 = 41 -> 41;
+    /// persisted unknown (None) and foreign 73 must be refused.
+    #[test]
+    fn ctxuse_r201_e1_foreign_session_x_then_own_x_is_41() {
+        let init = r201_init("s");
+        let cb = r201_compact();
+        let x_foreign = r201_assistant("af", "X", "t", 55); // 7 + 11 + 55 = 73 in foreign session "t"
+        let x_own = r201_assistant("ao", "X", "s", 23); // 7 + 11 + 23 = 41 in own session "s"
+        let end_s = r201_result(Some("s"));
+
+        assert_r201_pair(
+            "e1_foreign_x_then_own_x_refuses_none",
+            &[
+                init.clone(),
+                x_foreign.clone(),
+                x_own.clone(),
+                end_s.clone(),
+            ],
+            None,
+            Some(41),
+            None,
+        );
+        assert_r201_pair(
+            "e1_foreign_x_then_own_x_refuses_foreign_73",
+            &[
+                init.clone(),
+                x_foreign.clone(),
+                x_own.clone(),
+                end_s.clone(),
+            ],
+            None,
+            Some(41),
+            Some(73),
+        );
+        assert_r201_pair(
+            "e1_foreign_x_compact_own_x",
+            &[init, x_foreign, cb, x_own, end_s],
+            Some(2),
+            Some(41),
+            None,
+        );
+    }
+
+    /// Amendment 5 E1 (R-205, R-201):
+    /// Case 4: known Y (7+11+46=64) then a newer main-loop message X missing a cache field (or
+    /// overflowing u64, or lacking message.id, or conflicting session "q").
+    /// Hand derivation: the newest main-loop call decides; when its first block lacks a required field,
+    /// overflows, has no message id, or conflicts on session, current context becomes unknown (None),
+    /// and older 64 never stands in for it -> unknown (None); persisted 64 must be refused.
+    #[test]
+    fn ctxuse_r201_e1_64_then_new_message_missing_cache_overflow_noid_or_foreign_is_unknown() {
+        let init = r201_init("s");
+        let y64 = r201_assistant("y0", "Y", "s", 46); // 7 + 11 + 46 = 64
+        let end_s = r201_result(Some("s"));
+
+        let mut x_no_cache_read = r201_assistant("x0", "X", "s", 13);
+        x_no_cache_read["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("cache_read_input_tokens");
+        assert_r201_pair(
+            "e1_64_then_missing_cache_read",
+            &[init.clone(), y64.clone(), x_no_cache_read, end_s.clone()],
+            None,
+            None,
+            Some(64),
+        );
+
+        let x_overflow = r201_assistant("xo", "X", "s", u64::MAX);
+        assert_r201_pair(
+            "e1_64_then_overflow",
+            &[init.clone(), y64.clone(), x_overflow, end_s.clone()],
+            None,
+            None,
+            Some(64),
+        );
+
+        let mut x_no_id = r201_assistant("xn", "X", "s", 13);
+        x_no_id["message"]
+            .as_object_mut()
+            .expect("message obj")
+            .remove("id");
+        assert_r201_pair(
+            "e1_64_then_missing_message_id",
+            &[init.clone(), y64.clone(), x_no_id, end_s.clone()],
+            None,
+            None,
+            Some(64),
+        );
+
+        let x_foreign = r201_assistant("xq", "X", "q", 13); // 7 + 11 + 13 = 31 in foreign session "q"
+        assert_r201_pair(
+            "e1_64_then_foreign_session_conflict",
+            &[init, y64, x_foreign, end_s],
+            None,
+            None,
+            Some(64),
+        );
+    }
+
+    /// Amendment 5 E1 (R-205, R-201):
+    /// Case 5: first block of X missing input_tokens (or cache_read_input_tokens), then a complete
+    /// second block of the same message X (7+11+23=41).
+    /// Hand derivation: ("s", "X") is registered at its first block before usage is inspected;
+    /// first appearance decides and a later block of the same message never repairs it -> unknown (None);
+    /// persisted 41 must be refused.
+    #[test]
+    fn ctxuse_r201_e1_first_block_missing_input_then_complete_block_is_unknown() {
+        let init = r201_init("s");
+        let x_complete = r201_assistant("a2", "X", "s", 23); // 7 + 11 + 23 = 41
+        let end_s = r201_result(Some("s"));
+
+        let mut x_no_input = r201_assistant("a1", "X", "s", 23);
+        x_no_input["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("input_tokens");
+        assert_r201_pair(
+            "e1_first_missing_input_then_complete",
+            &[init.clone(), x_no_input, x_complete.clone(), end_s.clone()],
+            None,
+            None,
+            Some(41),
+        );
+
+        let mut x_no_read = r201_assistant("a1r", "X", "s", 23);
+        x_no_read["message"]["usage"]
+            .as_object_mut()
+            .expect("usage obj")
+            .remove("cache_read_input_tokens");
+        assert_r201_pair(
+            "e1_first_missing_cache_read_then_complete",
+            &[init, x_no_read, x_complete, end_s],
+            None,
+            None,
+            Some(41),
+        );
+    }
+
+    /// Amendment 5 E2/E3: malformed non-string session_id on init (123) or assistant (null)
+    /// must make context unknown rather than waving it through as absent.
+    #[test]
+    fn ctxuse_r201_malformed_session_id_type_is_unknown() {
+        let x = r201_assistant("a1", "X", "s", 13); // 7 + 11 + 13 = 31
+        let end_s = r201_result(Some("s"));
+
+        let mut bad_init = r201_init("s");
+        bad_init["session_id"] = json!(123);
+        assert_r201_pair(
+            "e2_malformed_init_session_id",
+            &[bad_init, x.clone(), end_s.clone()],
+            None,
+            None,
+            Some(31),
+        );
+
+        let mut bad_asst = x;
+        bad_asst["session_id"] = Value::Null;
+        assert_r201_pair(
+            "e2_illtyped_assistant_session_id",
+            &[r201_init("s"), bad_asst, end_s],
+            None,
+            None,
+            Some(31),
+        );
+    }
+
+    /// Amendment 5 E3: a missing judge input is a refusal, never a pass-through.
+    #[test]
+    fn ctxuse_e3_judge_refuses_missing_inputs() {
+        let usage_part = claude_activity(0, "end", "usage", Some(r201_usage(Some(41))));
+        assert!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                b"",
+                std::slice::from_ref(&usage_part)
+            )
+            .is_err(),
+            "empty raw input must be refused"
+        );
+        assert!(
+            raw_usage_holds("unknown-family", b"{}\n", std::slice::from_ref(&usage_part)).is_err(),
+            "unknown family must be refused"
+        );
+        let no_offset = Part::of(
+            1,
+            "public.activity",
+            &json!({
+                "native_stream": "claude",
+                "native_item_id": "end",
+                "activity": "usage",
+                "usage": r201_usage(Some(41)),
+            }),
+            String::new(),
+        );
+        let raw = claude_lines(&[
+            r201_init("s"),
+            r201_assistant("a1", "X", "s", 23),
+            r201_result(Some("s")),
+        ]);
+        assert!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[no_offset]).is_err(),
+            "missing received_offset must be refused"
+        );
+        let no_usage_payload = claude_activity(2, "end", "usage", None);
+        assert!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[no_usage_payload]).is_err(),
+            "missing persisted usage payload on result must be refused"
+        );
+        let oob_part = claude_activity(99, "end", "usage", Some(r201_usage(Some(41))));
+        assert!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[oob_part]).is_err(),
+            "out-of-bounds offset must be refused"
+        );
+    }
+
+    /// Amendment 5 E3 source-text pin: the independent Claude context judge module imports
+    /// nothing from hoh_agents (neither public_stream nor compat), uses no reviewed_keys table,
+    /// and contains no ok()/is_none_or pass-through; judge.rs and native.rs likewise import
+    /// nothing from hoh_agents::public_stream and native.rs Log::new uses no reviewed_keys.
+    #[test]
+    fn ctxuse_e3_judge_module_imports_no_hoh_agents_public_stream_or_compat() {
+        let judge_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/public_streams_live/judge");
+        let claude_ctx_path = judge_dir.join("claude_context.rs");
+        let claude_ctx_src = std::fs::read_to_string(&claude_ctx_path).unwrap_or_else(|e| {
+            panic!(
+                "missing independent Claude context judge module {}: {e}",
+                claude_ctx_path.display()
+            )
+        });
+        let code_lines = |src: &str| -> String {
+            src.lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let claude_code = code_lines(&claude_ctx_src);
+        for forbidden in [
+            "hoh_agents",
+            "public_stream",
+            "compat",
+            "reviewed_keys",
+            ".ok()",
+            "is_none_or",
+        ] {
+            assert!(
+                !claude_code.contains(forbidden),
+                "claude_context.rs must not reference `{forbidden}`"
+            );
+        }
+
+        let judge_rs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/public_streams_live/judge.rs"),
+        )
+        .expect("read judge.rs");
+        let judge_code = code_lines(&judge_rs);
+        for forbidden in [
+            "hoh_agents::public_stream",
+            "hoh_agents::compat",
+            "reviewed_keys",
+        ] {
+            assert!(
+                !judge_code.contains(forbidden),
+                "judge.rs must not reference `{forbidden}`"
+            );
+        }
+
+        let native_rs =
+            std::fs::read_to_string(judge_dir.join("native.rs")).expect("read judge/native.rs");
+        let prod_section = native_rs
+            .split("#[cfg(test)]")
+            .next()
+            .expect("native.rs production section");
+        let native_code = code_lines(prod_section);
+        for forbidden in [
+            "hoh_agents::public_stream",
+            "reviewed_keys(\"claude-stream-json-v1\")",
+            "claude_keys",
+            "claude_pick",
+            "claude_sum",
+            "claude_conflict",
+        ] {
+            assert!(
+                !native_code.contains(forbidden),
+                "judge/native.rs must not reference `{forbidden}`"
+            );
+        }
+    }
 }
