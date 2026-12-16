@@ -251,3 +251,147 @@ fn ctxuse_j5_undecided_init_without_session_is_an_error() {
         "undecided init must be an error containing 'undecided', got {got:?}"
     );
 }
+
+/// Amendment 8 J5: parent_tool_use_id present but neither null nor a string is a
+/// configuration no rule decides. The judge returns an error, never a number.
+#[test]
+fn ctxuse_j5_undecided_parent_type_is_an_error() {
+    let raw = jsonl(&[
+        json!({"type":"system","subtype":"init","uuid":"i","session_id":"own"}),
+        json!({
+            "type":"assistant","uuid":"x","parent_tool_use_id":1,"session_id":"own",
+            "message":{
+                "id":"X","model":"m",
+                "content":[{"type":"text","text":"x"}],
+                "usage":{
+                    "input_tokens":3,
+                    "cache_creation_input_tokens":13,
+                    "cache_read_input_tokens":21,
+                    "output_tokens":6
+                }
+            }
+        }),
+        json!({
+            "type":"result","subtype":"success","uuid":"r","session_id":"own","is_error":false,
+            "usage":{"input_tokens":271,"output_tokens":19},
+            "total_cost_usd":0.375,
+            "modelUsage":{"m":{"contextWindow":125,"canonicalModel":"m"}}
+        }),
+    ]);
+    let got = super::claude_context::derive_claude_results(raw.as_bytes());
+    assert!(
+        got.as_ref().is_err_and(|err| err.contains("undecided")),
+        "undecided parent type must be an error containing 'undecided', got {got:?}"
+    );
+}
+
+/// Amendment 8 J5: a result outside the closed member list is an error, not a guessed unknown.
+#[test]
+fn ctxuse_j5_undecided_unreviewed_result_is_an_error() {
+    let raw = jsonl(&[
+        json!({"type":"system","subtype":"init","uuid":"i","session_id":"own"}),
+        json!({
+            "type":"assistant","uuid":"x","parent_tool_use_id":null,"session_id":"own",
+            "message":{
+                "id":"X","model":"m",
+                "content":[{"type":"text","text":"x"}],
+                "usage":{
+                    "input_tokens":3,
+                    "cache_creation_input_tokens":13,
+                    "cache_read_input_tokens":21,
+                    "output_tokens":6
+                }
+            }
+        }),
+        json!({
+            "type":"result","subtype":"success","uuid":"r","session_id":"own","is_error":false,
+            "extra_unknown":1,
+            "usage":{"input_tokens":271,"output_tokens":19},
+            "total_cost_usd":0.375,
+            "modelUsage":{"m":{"contextWindow":125,"canonicalModel":"m"}}
+        }),
+    ]);
+    let got = super::claude_context::derive_claude_results(raw.as_bytes());
+    assert!(
+        got.as_ref().is_err_and(|err| err.contains("undecided")),
+        "unreviewed result must be an error containing 'undecided', got {got:?}"
+    );
+}
+
+/// Frames copied from the reviewer's mutations.rs. Hand context_used is null.
+/// mutations.log on 1ad86d466: the old judge emitted the mutant's wrong value
+/// (dev_noinit 73, dev_nosid 41, own_extra 41). This test does not sum tokens.
+#[test]
+fn ctxuse_fix3_mutant_frames_judge_is_null_and_producer_agrees() {
+    use hoh_agents::public_stream::Mode;
+    let init = json!({"type":"system","subtype":"init","uuid":"init","session_id":"s"});
+    let mut bad = init.clone();
+    bad["x_future"] = json!(1);
+    let boundary =
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","session_id":"s"});
+    let result_open = json!({
+        "type":"result","subtype":"success","uuid":"end","is_error":false,
+        "usage":{"input_tokens":241,"output_tokens":17},"total_cost_usd":0.625,
+        "modelUsage":{"claude-opus-5-5":{"contextWindow":100}}
+    });
+    let mut result_s = result_open.clone();
+    result_s["session_id"] = json!("s");
+    let x = json!({
+        "type":"assistant","uuid":"x1","session_id":"s","parent_tool_use_id":null,
+        "message":{"id":"X","model":"claude-opus-5-5","content":[{"type":"text","text":"m"}],
+            "usage":{"input_tokens":7,"cache_creation_input_tokens":11,"cache_read_input_tokens":23,"output_tokens":2}}
+    });
+    let mut later = x.clone();
+    later["uuid"] = json!("x2");
+    let mut anon = x.clone();
+    anon.as_object_mut().expect("object").remove("session_id");
+    let mut z = x.clone();
+    z["uuid"] = json!("z1");
+    z["message"]["id"] = json!("Z");
+    z["message"]["usage"]["cache_read_input_tokens"] = json!(46);
+    let mut y = x.clone();
+    y["uuid"] = json!("y1");
+    y["message"]["id"] = json!("Y");
+    y["message"]["usage"]["cache_read_input_tokens"] = json!(55);
+    let mut foreign = y.clone();
+    foreign["session_id"] = json!("t");
+    let cases = [
+        ("dev_noinit", vec![z, foreign, result_open]),
+        (
+            "dev_nosid",
+            vec![init, anon, boundary, later, result_s.clone()],
+        ),
+        ("own_extra", vec![bad, x, result_s]),
+    ];
+    let mut bad_rows = Vec::new();
+    for (name, frames) in cases {
+        let raw = jsonl(&frames);
+        let derived = super::claude_context::derive_claude_results(raw.as_bytes());
+        let judge_used = derived
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(&((frames.len() - 1) as u64)))
+            .and_then(|row| row.usage.get("context_used"))
+            .cloned();
+        let parts = super::replays::replay(Mode::Claude, "2.1.346", raw.as_bytes(), false);
+        let producer_used = parts
+            .iter()
+            .rev()
+            .find(|part| part.activity.as_deref() == Some("usage"))
+            .and_then(|part| part.usage.as_ref())
+            .and_then(|usage| usage.get("context_used"))
+            .cloned();
+        // Hand value copied from mutations.log: null. A number here is the old judge's miss.
+        if judge_used.as_ref() != Some(&Value::Null) || producer_used.as_ref() != Some(&Value::Null)
+        {
+            bad_rows.push(format!(
+                "{name}: judge {judge_used:?} producer {producer_used:?} hand null"
+            ));
+        }
+    }
+    assert!(
+        bad_rows.is_empty(),
+        "mutant frames disagree:\n{}",
+        bad_rows.join("\n")
+    );
+}

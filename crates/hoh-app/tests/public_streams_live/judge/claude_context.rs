@@ -1,20 +1,30 @@
-//! Independent Claude stream-json context-occupancy oracle (DC-CTXUSE Amendment 5 E1 & E3).
+//! Independent Claude stream-json context oracle (DC-CTXUSE Amendment 8 J1-J5).
 //!
-//! Parses raw JSONL frames directly with `serde_json` using its own field list, with zero
-//! imports from the producer crate (`hoh_agents`) and no shared key table, state machine,
-//! set, counter, or default. A missing judge input is a refusal (`Err`), never a pass-through.
+//! The judge reads raw JSONL with its own closed member list. It does not import the
+//! producer. A configuration no rule decides is an error. Unknown is a decided verdict.
+//!
+//! | Rule | Function | Tests |
+//! | --- | --- | --- |
+//! | 1. A main-loop block has `parent_tool_use_id` JSON null. A missing key is not null. A string parent is a sub-agent and does not count. | `parent_class` | `ctxuse_r101_judge_refuses_missing_parent_key`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `legal_subagent` |
+//! | 2. Register every main-loop block by message id before reading usage. A block with no session id is the same message as any block with that id. Two explicit sessions are different messages. The first appearance decides. | `note_message` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `absent_to_named`, `named_to_absent`, `repair_with_sid`, `repair_without_sid`, `two_blocks_same_id`, `R203` |
+//! | 3. The own session is the init `session_id`. | `session_prefix` | `ctxuse_r101_judge_refuses_init_session_conflict`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `R204_conflict`, `R204_number` |
+//! | G1. A main-loop block whose explicit session differs from the own session makes the current sample unknown. | `evaluate_main` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G1` |
+//! | G2. With no init, the first main-loop block that names a session establishes it. A later block or the result naming another session makes the current sample unknown. | `establish_named` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `G2_absent`, `G2_foreign`, `G2_boundary`, `G2_ok`, `G2_first_missing`, `G2_own`, `no_init_valid_result` |
+//! | G5. An init outside the closed list, or a second init that names a different session, leaves the session undetermined for the rest of the stream. A refused init is not "no init". | `session_prefix` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `G5_extra`, `G5_reinit` |
+//! | 4. The current sample is the newest first appearance after the latest compaction boundary. All three usage fields must be present. There is no cap. | `evaluate_main` | `ctxuse_r101_judge_refuses_capped_value`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `sum`, `uncapped`, `R200` |
+//! | 5. Unknown when the first block is incomplete, the sum overflows, the message id is missing, the block is outside the closed list, or the block's session differs from the own session. A later block of the same message does not repair it. A conflicting replay clears the current sample. | `evaluate_main` | `ctxuse_r101_judge_refuses_zero_filled_missing_cache_read`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `R205`, `overflow`, `noid`, `new_unmeasurable`, `refused_newest`, `refused_repair`, `replayed_foreign`, `G1` |
+//! | 6. A compaction boundary clears only the current sample. An unreviewed boundary is still a boundary. | `evaluate_main` | `ctxuse_r101_judge_refuses_replayed_message_after_compact`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G2_boundary` |
+//! | J2. Each frame kind has this module's closed member list. | `shape_holds`, `closed_frame_shapes` | `ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways` |
+//! | J5. A configuration no rule decides is an error, never a number and never a default unknown. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Own closed field list for Claude stream-json frames.
 const KEY_TYPE: &str = "type";
 const KEY_SUBTYPE: &str = "subtype";
 const KEY_UUID: &str = "uuid";
 const KEY_SESSION_ID: &str = "session_id";
 const KEY_PARENT_TOOL_USE_ID: &str = "parent_tool_use_id";
-const KEY_ERROR: &str = "error";
-const KEY_IS_API_ERROR_MESSAGE: &str = "is_api_error_message";
 const KEY_MESSAGE: &str = "message";
 const KEY_ID: &str = "id";
 const KEY_MODEL: &str = "model";
@@ -35,7 +45,11 @@ const TYPE_RESULT: &str = "result";
 const SUBTYPE_INIT: &str = "init";
 const SUBTYPE_COMPACT_BOUNDARY: &str = "compact_boundary";
 
-/// Why a Claude result's current context occupancy is unknown under Amendment 5 E1.
+/// Closed member lists for the four frame kinds this judge reviews, copied from the
+/// recorded frames. The drift test compares them; this function does not open the fixture.
+const CLOSED_FRAME_SHAPES_JSON: &str = r#"{"system/init":{"mapped":{"type":"string","subtype":"string","uuid":"string","session_id":"string"},"reviewed_ignored":["additional_directories","agents","analytics_disabled","apiKeySource","capabilities","claude_code_version","cwd","fast_mode_disabled_reason","fast_mode_state","mcp_servers","memory_paths","messaging_socket_path","model","original_cwd","output_style","per_turn_effort_active","permissionMode","plugins","product_feedback_disabled","sandbox_enabled","served_by_anthropic","skills","slash_commands","terminal_slash_commands","tools","ultrathink_available","ultrathink_typed_raises","view_mode","written_at"]},"system/compact_boundary":{"mapped":{"type":"string","subtype":"string","uuid":"string"},"reviewed_ignored":["compact_metadata","session_id"]},"assistant":{"mapped":{"type":"string","uuid":"string","parent_tool_use_id":"string|null","session_id":"string","message":"object"},"reviewed_ignored":["request_id","timestamp","wire_tool_inputs"],"objects":{"message":{"mapped":{"content":"array","id":"string","model":"string","usage":"object"},"reviewed_ignored":["container","context_management","diagnostics","input_transformations","role","stop_details","stop_reason","stop_sequence","type"],"objects":{"usage":{"mapped":{"input_tokens":"integer","cache_creation_input_tokens":"integer","cache_read_input_tokens":"integer"},"reviewed_ignored":["cache_creation","fallback_credit","inference_geo","iterations","output_tokens","output_tokens_details","server_tool_use","service_tier","speed"]}},"arrays":{"content":{"discriminator":"type","unprojected":["thinking"],"variants":{"text":{"mapped":{"type":"string","text":"string"},"required":["text"]},"tool_use":{"mapped":{"type":"string","id":"string","name":"string","input":"object"},"required":["id"],"reviewed_ignored":["caller"],"bags":{"input":["command","file_path","path"]}}}}}}}},"result/*":{"mapped":{"type":"string","subtype":"string","uuid":"string","session_id":"string","is_error":"boolean","errors":"array","usage":"object","total_cost_usd":"number","modelUsage":"object"},"reviewed_ignored":["api_error_status","credential_expires_at","duration_api_ms","duration_ms","fast_mode_disabled_reason","fast_mode_state","first_content_frame_ms","model_usage_since_last_result","num_turns","permission_denials","queued_turn_count","result","result_index","safety_stops","stop_reason","subagent_stats","terminal_reason","time_to_request_ms","ttft_ms","ttft_stream_ms","written_at"],"objects":{"usage":{"mapped":{"input_tokens":"integer","output_tokens":"integer","total_tokens":"integer"},"reviewed_ignored":["cache_creation","cache_creation_input_tokens","cache_read_input_tokens","fallback_credit","inference_geo","iterations","output_tokens_details","server_tool_use","service_tier","speed"]}},"elements":{"errors":"string"},"maps":{"modelUsage":{"mapped":{"canonicalModel":"string","contextWindow":"integer"},"reviewed_ignored":["cacheCreationEphemeral1hInputTokens","cacheCreationEphemeral5mInputTokens","cacheCreationInputTokens","cacheReadInputTokens","costBasis","costUSD","inputTokens","maxOutputTokens","outputTokens","provider","thinkingTokens","webSearchRequests"]}}}}"#;
+
+/// Why a Claude result's current context occupancy is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownWhy {
     NoSample,
@@ -61,7 +75,28 @@ pub struct ExpectedClaudeResult {
     pub verdict: ContextVerdict,
 }
 
-/// Strict parsing of a `session_id` member: absent/empty vs valid string vs ill-typed.
+/// Amendment 8 J2: the judge's own closed member list, one entry per reviewed frame kind.
+pub fn closed_frame_shapes() -> BTreeMap<&'static str, Value> {
+    let mut out = BTreeMap::new();
+    let Ok(parsed) = serde_json::from_str::<Value>(CLOSED_FRAME_SHAPES_JSON) else {
+        return out;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return out;
+    };
+    for kind in [
+        "system/init",
+        "system/compact_boundary",
+        "assistant",
+        "result/*",
+    ] {
+        if let Some(shape) = obj.get(kind) {
+            out.insert(kind, shape.clone());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSlot<'a> {
     Absent,
@@ -69,11 +104,21 @@ enum SessionSlot<'a> {
     Malformed,
 }
 
-/// Parsed record of a deduplicated raw Claude JSONL line that participates in E1 evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionOwned {
+    Absent,
+    Valid(String),
+    Malformed,
+}
+
 enum ParsedEvent {
-    Init(SessionOwned),
-    CompactBoundary,
-    MainLoopAssistant {
+    Init {
+        clean: bool,
+        session: SessionOwned,
+    },
+    Compact,
+    Main {
+        clean: bool,
         session: SessionOwned,
         message_id: Option<String>,
         model: Option<String>,
@@ -81,17 +126,23 @@ enum ParsedEvent {
     },
     Result {
         offset: u64,
+        clean: bool,
         session: SessionOwned,
         accounting: AccountingFields,
         model_usage: Option<SingleModelWindow>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SessionOwned {
-    Absent,
-    Valid(String),
-    Malformed,
+#[derive(PartialEq, Eq)]
+enum ParentClass {
+    Main,
+    NotMain,
+}
+
+#[derive(Default)]
+struct Seen {
+    explicit: BTreeSet<String>,
+    sessionless: bool,
 }
 
 struct AccountingFields {
@@ -107,8 +158,6 @@ struct SingleModelWindow {
     context_window: Option<u64>,
 }
 
-/// Split raw JSONL bytes into LF-terminated lines with 0-based frame ordinals.
-/// Trailing bytes without a terminating LF are incomplete frames and are excluded.
 fn complete_lines(raw: &[u8]) -> Vec<(u64, &[u8])> {
     let mut lines = Vec::new();
     let mut start = 0usize;
@@ -209,10 +258,153 @@ fn parse_single_model_window(obj: &Map<String, Value>) -> Option<SingleModelWind
     })
 }
 
-fn parse_events(raw: &[u8]) -> Vec<ParsedEvent> {
+fn type_ok(spec: &str, value: &Value) -> bool {
+    spec.split('|').any(|one| match one {
+        "string" => value.is_string(),
+        "null" => value.is_null(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.as_f64().is_some(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        _ => false,
+    })
+}
+
+fn listed(shape: &Value, field: &str, key: &str) -> bool {
+    shape
+        .get(field)
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(key)))
+}
+
+fn bag_key(shape: &Value, key: &str) -> bool {
+    shape
+        .get("bags")
+        .and_then(Value::as_object)
+        .is_some_and(|bags| bags.contains_key(key))
+}
+
+/// A frame holds when every present member is mapped or ignored, mapped types match,
+/// required variant members are present, and bag objects are not closed.
+fn shape_holds(shape: &Value, obj: &Map<String, Value>) -> bool {
+    let mapped = shape.get("mapped").and_then(Value::as_object);
+    for (key, value) in obj {
+        if let Some(spec) = mapped
+            .and_then(|table| table.get(key))
+            .and_then(Value::as_str)
+        {
+            if !type_ok(spec, value) {
+                return false;
+            }
+            continue;
+        }
+        if bag_key(shape, key) || listed(shape, "reviewed_ignored", key) {
+            continue;
+        }
+        return false;
+    }
+    if let Some(objects) = shape.get("objects").and_then(Value::as_object) {
+        for (key, sub) in objects {
+            if let Some(child) = obj.get(key).and_then(Value::as_object)
+                && !shape_holds(sub, child)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(arrays) = shape.get("arrays").and_then(Value::as_object) {
+        for (key, spec) in arrays {
+            let Some(items) = obj.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            let disc = spec
+                .get("discriminator")
+                .and_then(Value::as_str)
+                .unwrap_or("type");
+            for item in items {
+                let Some(element) = item.as_object() else {
+                    return false;
+                };
+                let ty = element.get(disc).and_then(Value::as_str);
+                if ty.is_some_and(|name| listed(spec, "unprojected", name)) {
+                    continue;
+                }
+                let Some(name) = ty else {
+                    return false;
+                };
+                let Some(variant) = spec
+                    .get("variants")
+                    .and_then(Value::as_object)
+                    .and_then(|variants| variants.get(name))
+                else {
+                    return false;
+                };
+                if !shape_holds(variant, element) {
+                    return false;
+                }
+                if let Some(required) = variant.get("required").and_then(Value::as_array) {
+                    for field in required {
+                        if field
+                            .as_str()
+                            .is_some_and(|name| !element.contains_key(name))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(elements) = shape.get("elements").and_then(Value::as_object) {
+        for (key, spec) in elements {
+            let Some(spec) = spec.as_str() else {
+                continue;
+            };
+            let Some(items) = obj.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                if !type_ok(spec, item) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(maps) = shape.get("maps").and_then(Value::as_object) {
+        for (key, sub) in maps {
+            let Some(map) = obj.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            for (_name, entry) in map {
+                let Some(child) = entry.as_object() else {
+                    return false;
+                };
+                if !shape_holds(sub, child) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn parent_class(obj: &Map<String, Value>) -> Result<ParentClass, String> {
+    match obj.get(KEY_PARENT_TOOL_USE_ID) {
+        None => Ok(ParentClass::NotMain),
+        Some(Value::Null) => Ok(ParentClass::Main),
+        Some(Value::String(_)) => Ok(ParentClass::NotMain),
+        Some(_) => Err("undecided: parent_tool_use_id is neither null nor a string".to_owned()),
+    }
+}
+
+fn parse_events(raw: &[u8]) -> Result<Vec<ParsedEvent>, String> {
+    let shapes = closed_frame_shapes();
+    let init_shape = &shapes["system/init"];
+    let assistant_shape = &shapes["assistant"];
+    let result_shape = &shapes["result/*"];
     let mut events = Vec::new();
     let mut seen_uuids: BTreeSet<String> = BTreeSet::new();
-
     for (offset, bytes) in complete_lines(raw) {
         let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
             continue;
@@ -228,180 +420,203 @@ fn parse_events(raw: &[u8]) -> Vec<ParsedEvent> {
         match frame_type {
             TYPE_SYSTEM => match obj.get(KEY_SUBTYPE).and_then(Value::as_str) {
                 Some(SUBTYPE_INIT) => {
-                    events.push(ParsedEvent::Init(own_session_slot(read_session_slot(&obj))));
+                    let clean = shape_holds(init_shape, &obj);
+                    let session = own_session_slot(read_session_slot(&obj));
+                    if clean && matches!(session, SessionOwned::Absent) {
+                        return Err("undecided: init names no session_id".to_owned());
+                    }
+                    events.push(ParsedEvent::Init { clean, session });
                 }
-                Some(SUBTYPE_COMPACT_BOUNDARY) => {
-                    events.push(ParsedEvent::CompactBoundary);
-                }
+                Some(SUBTYPE_COMPACT_BOUNDARY) => events.push(ParsedEvent::Compact),
                 _ => {}
             },
             TYPE_ASSISTANT => {
-                // Amendment 5 E1: a main-loop assistant block has parent_tool_use_id explicitly null.
-                if !matches!(obj.get(KEY_PARENT_TOOL_USE_ID), Some(Value::Null)) {
+                if parent_class(&obj)? == ParentClass::NotMain {
                     continue;
                 }
-                // Local CLI synthetic API error messages (e.g. unauthenticated `<synthetic>` frames
-                // carrying `is_api_error_message: true` / `error`) are not real model API calls.
-                if obj.get(KEY_IS_API_ERROR_MESSAGE) == Some(&Value::Bool(true))
-                    || obj.get(KEY_ERROR).is_some()
-                {
-                    continue;
-                }
+                let clean = shape_holds(assistant_shape, &obj);
                 let session = own_session_slot(read_session_slot(&obj));
                 let msg_obj = obj.get(KEY_MESSAGE).and_then(Value::as_object);
                 let model = msg_obj
-                    .and_then(|m| m.get(KEY_MODEL))
+                    .and_then(|message| message.get(KEY_MODEL))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if model.as_deref() == Some("<synthetic>") {
-                    continue;
-                }
                 let message_id = msg_obj
-                    .and_then(|m| m.get(KEY_ID))
+                    .and_then(|message| message.get(KEY_ID))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
                 let usage_sum = match msg_obj {
-                    Some(m) => checked_context_total(m),
+                    Some(message) => checked_context_total(message),
                     None => Err(UnknownWhy::MissingUsageField),
                 };
-                events.push(ParsedEvent::MainLoopAssistant {
+                events.push(ParsedEvent::Main {
+                    clean,
                     session,
                     message_id,
                     model,
                     usage_sum,
                 });
             }
-            TYPE_RESULT => {
-                events.push(ParsedEvent::Result {
-                    offset,
-                    session: own_session_slot(read_session_slot(&obj)),
-                    accounting: parse_accounting(&obj),
-                    model_usage: parse_single_model_window(&obj),
-                });
-            }
+            TYPE_RESULT => events.push(ParsedEvent::Result {
+                offset,
+                clean: shape_holds(result_shape, &obj),
+                session: own_session_slot(read_session_slot(&obj)),
+                accounting: parse_accounting(&obj),
+                model_usage: parse_single_model_window(&obj),
+            }),
             _ => {}
         }
     }
-    events
+    Ok(events)
 }
 
-/// Resolve the established native session across all prior `init` events and the `result` event.
-/// Any malformed session_id or disagreement between present sides fails closed to `Err(UnknownWhy)`.
-fn resolve_established_session<'a>(
-    prior: &'a [ParsedEvent],
-    result_session: &'a SessionOwned,
-) -> Result<Option<&'a str>, UnknownWhy> {
-    let mut init_sid: Option<&'a str> = None;
+fn session_prefix(prior: &[ParsedEvent]) -> Result<(bool, Option<String>, bool), String> {
+    let mut poison = false;
+    let mut established: Option<String> = None;
+    let mut saw_init = false;
     for ev in prior {
-        let ParsedEvent::Init(slot) = ev else {
+        let ParsedEvent::Init { clean, session } = ev else {
             continue;
         };
-        match slot {
-            SessionOwned::Malformed => return Err(UnknownWhy::MalformedSession),
-            SessionOwned::Absent => {}
-            SessionOwned::Valid(sid) => match init_sid {
-                None => init_sid = Some(sid.as_str()),
-                Some(existing) if existing != sid.as_str() => {
-                    return Err(UnknownWhy::SessionConflict);
+        saw_init = true;
+        if !clean {
+            poison = true;
+            continue;
+        }
+        match session {
+            SessionOwned::Valid(sid) => {
+                if established.as_ref().is_some_and(|prev| prev != sid) {
+                    poison = true;
+                } else if !poison && established.is_none() {
+                    established = Some(sid.clone());
                 }
-                Some(_) => {}
-            },
+            }
+            SessionOwned::Absent => {
+                return Err("undecided: init names no session_id".to_owned());
+            }
+            SessionOwned::Malformed => poison = true,
         }
     }
-    let result_sid = match result_session {
-        SessionOwned::Malformed => return Err(UnknownWhy::MalformedSession),
-        SessionOwned::Absent => None,
-        SessionOwned::Valid(sid) => Some(sid.as_str()),
-    };
-    match (init_sid, result_sid) {
-        (Some(a), Some(b)) if a != b => Err(UnknownWhy::SessionConflict),
-        (Some(a), _) => Ok(Some(a)),
-        (None, Some(b)) => Ok(Some(b)),
-        (None, None) => Ok(None),
+    if poison {
+        established = None;
+    }
+    Ok((poison, established, !saw_init))
+}
+
+fn same_message(seen: &Seen, sid: Option<&str>) -> bool {
+    match sid {
+        None => true,
+        Some(_) if seen.sessionless => true,
+        Some(sid) => seen.explicit.contains(sid),
     }
 }
 
-/// Evaluate Amendment 5 E1 over the prefix `prior` for a single `result` frame.
-fn evaluate_e1_for_result(prior: &[ParsedEvent], result_session: &SessionOwned) -> ContextVerdict {
-    let established = match resolve_established_session(prior, result_session) {
-        Ok(sid) => sid,
-        Err(why) => return ContextVerdict::Unknown(why),
-    };
+fn note_message(seen: &mut BTreeMap<String, Seen>, mid: &str, sid: Option<&str>) {
+    let entry = seen.entry(mid.to_owned()).or_default();
+    match sid {
+        Some(sid) => {
+            entry.explicit.insert(sid.to_owned());
+        }
+        None => entry.sessionless = true,
+    }
+}
 
-    // Identity keys `(native_session, message.id)` registered at first appearance and preserved
-    // across compaction boundaries (E1).
-    let mut seen_keys: BTreeSet<(Option<&str>, &str)> = BTreeSet::new();
+fn establish_named(established: &mut Option<String>, allow: bool, session: &SessionOwned) {
+    if !allow || established.is_some() {
+        return;
+    }
+    if let SessionOwned::Valid(sid) = session {
+        *established = Some(sid.clone());
+    }
+}
+
+fn evaluate_main(
+    prior: &[ParsedEvent],
+    result_session: &SessionOwned,
+    mut established: Option<String>,
+    allow_establish: bool,
+) -> ContextVerdict {
+    let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
     let mut current = ContextVerdict::Unknown(UnknownWhy::NoSample);
-
     for ev in prior {
         match ev {
-            ParsedEvent::Init(_) | ParsedEvent::Result { .. } => {}
-            ParsedEvent::CompactBoundary => {
-                // Compaction clears only the current sample; seen identity keys persist.
+            ParsedEvent::Init { .. } | ParsedEvent::Result { .. } => {}
+            ParsedEvent::Compact => {
                 current = ContextVerdict::Unknown(UnknownWhy::Compacted);
             }
-            ParsedEvent::MainLoopAssistant {
+            ParsedEvent::Main {
+                clean,
                 session,
                 message_id,
                 model,
                 usage_sum,
             } => {
+                establish_named(&mut established, allow_establish, session);
                 let block_sid = match session {
                     SessionOwned::Malformed => {
                         current = ContextVerdict::Unknown(UnknownWhy::MalformedSession);
                         continue;
                     }
                     SessionOwned::Absent => None,
-                    SessionOwned::Valid(s) => Some(s.as_str()),
+                    SessionOwned::Valid(sid) => Some(sid.as_str()),
                 };
-                // E1: a main-loop block without a message id makes the current context unknown.
                 let Some(mid) = message_id.as_deref() else {
                     current = ContextVerdict::Unknown(UnknownWhy::MissingMessageId);
                     continue;
                 };
-
-                // E1: register (native session, message.id) at first appearance BEFORE looking at usage.
-                let first_appearance = seen_keys.insert((block_sid, mid));
-
-                // E1: a block whose session conflicts with the established session registered under
-                // its own key above, never the established one, and makes current context unknown.
-                if let (Some(est), Some(bs)) = (established, block_sid)
-                    && est != bs
-                {
+                let same = seen
+                    .get(mid)
+                    .is_some_and(|prior_seen| same_message(prior_seen, block_sid));
+                // Record this appearance even when it is the same message, so a
+                // session-less block stays a bridge for a later explicit session.
+                note_message(&mut seen, mid, block_sid);
+                let conflicts = matches!(
+                    (established.as_deref(), block_sid),
+                    (Some(own), Some(sid)) if own != sid
+                );
+                if conflicts {
                     current = ContextVerdict::Unknown(UnknownWhy::SessionConflict);
                     continue;
                 }
-
-                // Subsequent blocks of an already-registered key (replays after compaction or
-                // later content blocks of the same message) never repair or overwrite current.
-                if !first_appearance {
+                if same {
                     continue;
                 }
-
-                // First appearance of the newest main-loop message in this session decides current.
-                current = match usage_sum {
-                    Ok(used) => ContextVerdict::Known {
-                        used: *used,
-                        model: model.clone(),
-                    },
-                    Err(why) => ContextVerdict::Unknown(*why),
+                current = if !clean {
+                    ContextVerdict::Unknown(UnknownWhy::MalformedSession)
+                } else {
+                    match usage_sum {
+                        Err(why) => ContextVerdict::Unknown(*why),
+                        Ok(_) if established.is_none() => {
+                            ContextVerdict::Unknown(UnknownWhy::NoSample)
+                        }
+                        Ok(used) => ContextVerdict::Known {
+                            used: *used,
+                            model: model.clone(),
+                        },
+                    }
                 };
             }
         }
     }
-    current
+    match result_session {
+        SessionOwned::Malformed => ContextVerdict::Unknown(UnknownWhy::MalformedSession),
+        SessionOwned::Valid(sid) if established.as_ref().is_some_and(|own| own != sid) => {
+            ContextVerdict::Unknown(UnknownWhy::SessionConflict)
+        }
+        SessionOwned::Valid(_) | SessionOwned::Absent => current,
+    }
 }
 
-/// Independently derive the expected persisted usage JSON for every deduplicated Claude `result`
-/// frame in `raw`, keyed by its 0-based raw frame offset.
+/// Independently derive the expected persisted usage JSON for every deduplicated Claude
+/// `result` frame in `raw`, keyed by its 0-based raw frame offset.
 pub fn derive_claude_results(raw: &[u8]) -> Result<BTreeMap<u64, ExpectedClaudeResult>, String> {
-    let events = parse_events(raw);
+    let events = parse_events(raw)?;
     let mut out = BTreeMap::new();
-
     for (idx, ev) in events.iter().enumerate() {
         let ParsedEvent::Result {
             offset,
+            clean,
             session,
             accounting,
             model_usage,
@@ -409,7 +624,17 @@ pub fn derive_claude_results(raw: &[u8]) -> Result<BTreeMap<u64, ExpectedClaudeR
         else {
             continue;
         };
-        let verdict = evaluate_e1_for_result(&events[..idx], session);
+        if !clean {
+            return Err(format!(
+                "undecided: result at offset {offset} is outside the closed member list"
+            ));
+        }
+        let (poison, established, allow_establish) = session_prefix(&events[..idx])?;
+        let verdict = if poison {
+            ContextVerdict::Unknown(UnknownWhy::SessionConflict)
+        } else {
+            evaluate_main(&events[..idx], session, established, allow_establish)
+        };
         let (context_used, sample_model) = match &verdict {
             ContextVerdict::Known { used, model } => (Some(*used), model.as_deref()),
             ContextVerdict::Unknown(_) => (None, None),
@@ -450,18 +675,4 @@ pub fn require_result_usage(
             "missing_judge_input: no independent Claude result derivation at offset {offset}"
         )),
     }
-}
-
-/// Amendment 8 J2: the judge's own closed member list, one entry per frame kind it reviews.
-/// The red list is empty on purpose: the drift test must fail until each kind is filled from
-/// the recorded frames. Callers compare it; this function does not read a fixture.
-pub fn closed_frame_shapes() -> BTreeMap<&'static str, Value> {
-    [
-        ("system/init", json!({})),
-        ("system/compact_boundary", json!({})),
-        ("assistant", json!({})),
-        ("result/*", json!({})),
-    ]
-    .into_iter()
-    .collect()
 }
