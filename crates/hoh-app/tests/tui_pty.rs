@@ -13313,6 +13313,22 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
             }
         }),
     )?;
+    // DC-CTXUSE Amendment 3: the Focus scenario holds d2 both before its
+    // first measurement and after its own result. The hold probes stay as-is.
+    if matches!(probe, S4HoldProbe::None) {
+        world.setting(
+            &["developer", "tasks", "d2"],
+            json!({
+                "hold_gate": "sample-d2.gate",
+                "after_result_gate": "release-h2-d2.gate",
+                "resolved_model": "claude-s4-d2",
+                "assistant_usage": {"input_tokens": 80, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                "result_usage": {"input_tokens": 330, "output_tokens": 12},
+                "result_context_limit": 200,
+                "result_cost_usd": 0.73
+            }),
+        )?;
+    }
     // Turns 1–2 run during H1. Turn 3 holds so d2's acceptance stays pending after the reviewer
     // reopens the issue (DC-T06S4-SINGLEH). An empty turn keeps checks/scope/report.
     world.setting(
@@ -13387,6 +13403,56 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
                 && d2_running == "1"
         })?;
         s4_await_quiescent(&world, &run, Some(&d2_task), 1, false)?;
+        if matches!(probe, S4HoldProbe::None) {
+            // The first park precedes the assistant and result. Check this
+            // snapshot directly, without polling for the expected measurement.
+            let (status, snap) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            assert_eq!(status, 200);
+            let activity = &snap["projection"]["activity"];
+            let dev = activity["bindings"]
+                .as_array()
+                .ok_or("bindings")?
+                .iter()
+                .find(|row| row["role"] == "developer")
+                .ok_or("developer")?;
+            assert!(
+                dev["context"].is_null(),
+                "d2 inherited context before its sample: {dev}"
+            );
+            assert_eq!(dev["context_unknown_reason"], "no_usage");
+            assert!(
+                dev["resolved_model"].is_null(),
+                "d2 inherited a model: {dev}"
+            );
+            let cost = &activity["cost"];
+            assert!(
+                !cost["known"]
+                    .as_array()
+                    .ok_or("known")?
+                    .iter()
+                    .any(|row| row["role"] == "developer")
+            );
+            assert!(
+                cost["missing"]
+                    .as_array()
+                    .ok_or("missing")?
+                    .iter()
+                    .any(|row| {
+                        row["role"] == "developer"
+                            && row["role_epoch"] == dev["role_epoch"]
+                            && row["reason"] == "no_usage"
+                    })
+            );
+            std::fs::write(world.fakes().join("sample-d2.gate"), "go\n")?;
+            // The old gate is open. Quiescence now requires the result to
+            // have committed and d2 to be parked on the release gate.
+            s4_await_quiescent(&world, &run, Some(&d2_task), 1, false)?;
+        }
         // The third QA and reviewer calls are the ones that hold. If H1 already consumed them, the
         // pending windows below would never open.
         let qa_n =
@@ -13761,14 +13827,20 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
         assert!(
             !ws_focus_fields.contains("agent developer/claude")
                 && !ws_focus_fields.contains("model claude-s4-01403")
-                && !ws_focus_fields.contains("context 30%"),
+                && !ws_focus_fields.contains("context 30%")
+                && !ws_focus_fields.contains("model claude-s4-d2")
+                && !ws_focus_fields.contains("context 40%"),
             "Focus-only fields must not appear without Focus:\n{ws_focus_fields}"
         );
         let dev_focus = h1_hold.focus_role(&mut pty3, 32, 180, "developer")?;
         assert!(
             dev_focus.contains("agent developer/claude")
-                && dev_focus.contains("model claude-s4-01403")
-                && dev_focus.contains("context 30% (30/100)"),
+                && dev_focus.contains("model claude-s4-d2")
+                && dev_focus.contains("context 40% (80/200)")
+                && dev_focus.contains("费用 $0.73")
+                && !dev_focus.contains("model claude-s4-01403")
+                && !dev_focus.contains("context 30% (30/100)")
+                && !dev_focus.contains("费用 $0.42"),
             "Focus-only fields must appear in Focus:\n{dev_focus}"
         );
 
@@ -14060,6 +14132,7 @@ fn s4_statusline_scenario(probe: S4HoldProbe) -> R {
         pty5.drained(WAIT)?;
         Ok(())
     })();
+    let _ = std::fs::write(world.fakes().join("sample-d2.gate"), "go\n");
     let _ = std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n");
     let _ = std::fs::write(world.fakes().join("release-h2-reviewer.gate"), "go\n");
     let _ = std::fs::write(world.fakes().join("release-h2-qa.gate"), "go\n");
