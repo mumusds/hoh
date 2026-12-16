@@ -1,4 +1,5 @@
-"""M4-T10 S2-B r6 phase C fix 1 (DC-T10S2B-OBS r6 Amendment 8 C15-C18): a consumer publishes the bound value or none.
+"""M4-T10 S2-B r6 phase C fixes 1 and 2 (DC-T10S2B-OBS r6 Amendments 8 and 9, C15-C24): a consumer publishes the bound value
+or none.
 
 - C15 (R-1900): read_run over a bound directory is the one constructor of a sealed Model. `placed` is how every other test
   gets one: its two logs in the place of a captured run's, in a bound directory, read by read_run.
@@ -8,9 +9,14 @@
 - C17 (R-1903): the bytes that replay are the bytes that were hashed, whatever becomes of the file after its hash.
 - C18 (R-1905): the producers' own lifecycle bounds are rows of R4; the docs name each time bound of proxy.rs and tui.rs.
 - C19: R-1952 to R-1954 and R-1956.
+- C20 (R-2000): what is sealed is a Model itself with the values of one, whatever an object says of itself.
+- C21 (R-2050, R-2001): the binary's second name is cargo's own one or it is refused, at the binding and at the read.
+- C22 (R-2051): the two journals' stop, in B8's order, is a row of R4.
+- C23 (R-2052 to R-2054): the assertions fix 1 weakened catch again what they caught: each is run here on the fault it missed.
+- C24 (R-2055, R-2056): nothing of an earlier replay is bound; what the docs say of `capture`.
 Each row here is a probe of the phase C review (probe-result.json) or its sibling. The run is the captured one
 (test_m4measure_captured)."""
-import ast, atexit, hashlib, json, os, re, shutil, sys, tempfile, unittest
+import ast, atexit, copy, dataclasses, hashlib, itertools, json, os, pickle, re, shutil, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -22,10 +28,11 @@ sys.path.insert(0, str(PKG))
 import collect, derive, owned, tui_chain, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, NAME, SEALED, Run, invalid, outputs, sha  # noqa: E402
 from test_m4measure_captured import captured  # noqa: E402
-from test_m4measure_tui import renumber, valid_run  # noqa: E402
+from test_m4measure_tui import five, renumber, valid_run  # noqa: E402
 
 ALL = SEALED['proxy'] + SEALED['driver']
 MARKERS = ('token-verdict.json', 'driver-invalid.json', 'proxy-invalid.json')
+RESERVED = ('enter', 'restore', 'lock_held', 'lock_free')     # S3-A's kinds (A1.10): an S2-B run has none
 
 
 def line_text(line):
@@ -95,6 +102,17 @@ def placed(proxy, driver):
     return _PLACED[0].read(proxy, driver)
 
 
+def binding():
+    """Each `Source.` field of a model of the bound directory as it stands, from its files' own bytes (R-2053)."""
+    [run] = _PLACED
+    data = (run.at / 'replay.json').read_bytes()
+    names = [s['name'] for s in json.loads(data)['sources']]
+    assert sorted(names) == sorted(ALL), names
+    exe = json.loads((run.ev / 'm4/builds.json').read_text())['builds']['candidate']['binaries']['m4_measure']['path']
+    return {'Source.replay_sha256': [sha(data)], 'Source.executable_sha256': [sha(Path(exe).read_bytes())],
+            'Source.captures': [tuple((n, sha((run.at / n).read_bytes())) for n in names)]}
+
+
 # -- C15 ------------------------------------------------------------------------------------------------------------------
 class T10S2BR6CF1OneConstructor(unittest.TestCase):
     """R-1900: only read_run, after the binding, seals a Model."""
@@ -157,6 +175,114 @@ class T10S2BR6CF1OneConstructor(unittest.TestCase):
             return str(caught.exception)
         finally:
             (at / 'driver-pty.bin').write_bytes(kept)
+
+
+# -- C20 ------------------------------------------------------------------------------------------------------------------
+class Quiet:
+    """A base whose hook stands before Model's: with it a subclass is made although Model refuses one."""
+
+    def __init_subclass__(cls, **kw):
+        pass
+
+
+def held(m):
+    """The model's fields by name, each as it is."""
+    return {f.name: getattr(m, f.name) for f in dataclasses.fields(tui_path.Model)}
+
+
+def unbuilt(values, cls=tui_path.Model):
+    """A `cls` holding `values` that no constructor made."""
+    m = object.__new__(cls)
+    for name, value in values.items():
+        object.__setattr__(m, name, value)
+    return m
+
+
+def saying(cls, text, **more):
+    """A subclass of `cls` whose repr is `text`."""
+    return type('Evil', (cls,), {'__repr__': lambda self: text, **more})
+
+
+class T10S2BR6CF2SealIdentity(unittest.TestCase):
+    """C20, R-2000: the seal is the identity of a Model and of its values, never what an object says of itself."""
+
+    def forgeries(self, good, missing, plain):
+        """(what, the forged model): each holds or gives a value that is not the bound run's, and says it is `good`, or the
+        INVALID model of a failed read (`missing`), or the detach-less `plain`."""
+        values = held(good)
+        attach = dataclasses.replace(good.attach, start=1)
+        size, mine = good.samples[0]
+        sample = dataclasses.replace(mine[0], expected='FORGED-EXPECTED')
+        forged = dict(values, attach=attach, samples=((size, (sample,) + mine[1:]),) + good.samples[1:])
+        past = dict(__post_init__=lambda self, seal: None)
+
+        def evil(text, **more):
+            return type('Evil', (Quiet, tui_path.Model), {'__repr__': lambda self: text, **past, **more})
+
+        def nested(cls, record, **change):
+            """`record` with `change`, of a subclass that prints as `record` does."""
+            return unbuilt(dict(vars(record), **change), saying(cls, repr(record)))
+
+        def first(record):
+            return dict(values, samples=((size, (record,) + mine[1:]),) + good.samples[1:])
+        # The probe's two: c15_other_constructors' evil and evil2.
+        yield 'a subclass past __post_init__ with a sealed model\'s repr', evil(repr(good))(None, **forged)
+        yield 'a subclass that prints as a failed read\'s model', evil(repr(missing))(None, **dict(forged, invalid=()))
+        # It holds the sealed values, and gives every reader others.
+        yield 'a subclass that gives other values than it holds', unbuilt(values, evil(
+            repr(good), __getattribute__=lambda self, name: forged[name] if name in forged else object.__getattribute__(
+                self, name)))
+        yield 'another record\'s subclass in the attach', unbuilt(dict(values, attach=nested(
+            tui_path.Attach, good.attach, start=1)))
+        yield 'another record\'s subclass in a sample', unbuilt(first(nested(tui_path.Sample, mine[0], expected='FORGED')))
+        yield 'a string that prints as another', unbuilt(first(dataclasses.replace(
+            mine[0], expected=saying(str, repr(mine[0].expected))('FORGED'))))
+        yield 'a number that prints as another', unbuilt(dict(values, attach=dataclasses.replace(
+            good.attach, start=saying(int, repr(good.attach.start))(1))))
+        yield 'a tuple that prints as another', unbuilt(dict(values, samples=saying(tuple, repr(good.samples))(
+            forged['samples'])))
+        yield 'a record of a type that says it is Attach', unbuilt(dict(values, attach=unbuilt(
+            dict(vars(good.attach), start=1), type('Same', (type,), {
+                '__eq__': lambda cls, other: True, '__hash__': lambda cls: 1})('Attach', (), {
+                    '__repr__': lambda self: repr(good.attach)}))))
+        detach = copy.copy(plain.detach)
+        object.__setattr__(detach, 'whole', lambda: True)
+        yield 'an attribute that is no field, before a method', unbuilt(dict(held(plain), detach=detach))
+
+    def test_s2b_r6cf2_r2000_a_forged_model_is_not_sealed(self):
+        good = placed(*valid_run())
+        proxy, driver = valid_run()
+        plain = placed(proxy, renumber([x for x in driver if x['kind'] not in RESERVED]))
+        with Placed.alone():
+            missing = tui_path.read_run(_PLACED[0].ev, 'tui-none-1')
+        self.assertEqual((good.invalid, plain.invalid, bool(missing.invalid)), ((), (), True))
+        seen = 0
+        for what, m in self.forgeries(good, missing, plain):
+            with self.subTest(forgery=what):
+                seen += 1
+                self.assertFalse(tui_path.sealed(m), 'a forged model is taken as sealed')
+                for name in CONVERTERS:
+                    out = getattr(tui_path, name)(m)
+                    self.assertIn("not the derivation's", ' '.join(out.get('invalid') or out.get('error') or []), name)
+                self.assertEqual(tui_path.detach_verdict((m,))['reason'], 'OBSERVATION_INVALID')
+        self.assertEqual(seen, 10)
+        # What it does not refuse: the same values in a Model, however they came there.
+        for same in (good, copy.copy(good), copy.deepcopy(good), pickle.loads(pickle.dumps(good)), unbuilt(held(good))):
+            self.assertTrue(tui_path.sealed(same))
+            self.assertEqual(outputs(same), outputs(good))
+
+    def test_s2b_r6cf2_r2000_a_model_has_no_subclass(self):
+        with self.assertRaises(TypeError):
+            type('Evil', (tui_path.Model,), {})
+
+    def test_s2b_r6cf2_r2000_a_round_is_a_tuple_itself(self):
+        # The round's models are read more than once: what they are read from gives the same ones each time.
+        class Round(tuple):
+            pass
+        runs = five()
+        self.assertEqual(tui_path.detach_verdict(runs)['status'], 'PASS')
+        got = tui_path.detach_verdict(Round(runs))
+        self.assertEqual(got.get('error'), ['detach.runs: a tuple of the runs\' models'], got)
 
 
 # -- C16: read time -----------------------------------------------------------------------------------------------------
@@ -322,6 +448,68 @@ class T10S2BR6CF1ReadTime(unittest.TestCase):
         self.assertEqual(run.read().invalid, ())
 
 
+# -- C21 ------------------------------------------------------------------------------------------------------------------
+class T10S2BR6CF2Links(unittest.TestCase):
+    """C21, R-2050, R-2001: the binary has one name, or its own m4_measure and cargo's one m4_measure-<16 lowercase hex digits>
+    beside it. The same table at the binding and at the read."""
+
+    HEX = '0123456789abcdef'
+    # (what, the binary's name, its other names: those with a slash in D, another directory), the links refused or None.
+    TABLE = (('one name', 'm4_measure', (), None),
+             ('cargo\'s one partner', 'm4_measure', (f'm4_measure-{HEX}',), None),
+             ('two partners like cargo\'s', 'm4_measure', (f'm4_measure-{HEX}', 'm4_measure-' + 16 * 'a'), 3),
+             ('three partners like cargo\'s', 'm4_measure', tuple('m4_measure-' + 16 * c for c in 'abc'), 4),
+             ('another base name with its partner', 'renamed', (f'renamed-{HEX}',), 2),
+             ('another base name with m4_measure\'s partner', 'renamed', (f'm4_measure-{HEX}',), 2),
+             ('a partner in another directory', 'm4_measure', (f'd/m4_measure-{HEX}',), 2),
+             ('cargo\'s partner and one in another directory', 'm4_measure', (f'm4_measure-{HEX}', f'd/m4_measure-{HEX}'), 3),
+             ('a partner of 15 digits', 'm4_measure', (f'm4_measure-{HEX[:15]}',), 2),
+             ('a partner of 17 digits', 'm4_measure', (f'm4_measure-{HEX}0',), 2),
+             ('an uppercase partner', 'm4_measure', (f'm4_measure-{HEX.upper()}',), 2),
+             ('another partner', 'm4_measure', ('other',), 2))
+
+    def run_of(self, name):
+        """A captured run whose binary has the one name `name` and says that it ran."""
+        run = Run(self, real=captured(self))
+        self.ran = run.root / 'ran'
+        run.build(run.exe, more=f'touch {self.ran}')
+        run.exe = run.exe.rename(run.root / name)
+        run.builds(run.exe)
+        return run
+
+    def test_s2b_r6cf2_r2050_the_binarys_names_at_the_binding(self):
+        for what, name, partners, refused in self.TABLE:
+            with self.subTest(names=what):
+                run = self.run_of(name)
+                for partner in partners:
+                    os.link(run.exe, run.root / partner)
+                record = run.bind()
+                if refused is None:
+                    self.assertEqual((record['valid'], run.said, run.read().invalid), (True, [], ()))
+                else:
+                    self.assertEqual((record['valid'], record['reasons']), (False, ['executable']), run.said)
+                    self.assertIn(f'{name}: {refused} hard links', run.said[0])
+                    self.assertFalse(self.ran.exists(), 'it ran')
+                    invalid(self, run.read(), 'executable')
+            self.doCleanups()
+
+    def test_s2b_r6cf2_r2050_the_binarys_names_at_the_read(self):
+        for what, name, partners, refused in self.TABLE:
+            with self.subTest(names=what):
+                run = self.run_of(name)
+                self.assertEqual((run.bind()['valid'], run.said), (True, []))
+                for partner in partners:
+                    os.link(run.exe, run.root / partner)
+                if refused is None:
+                    self.assertEqual(run.read().invalid, ())
+                else:
+                    invalid(self, run.read(), f'the measured m4_measure: {name}: {refused} hard links')
+                for partner in partners:
+                    (run.root / partner).unlink()
+                self.assertEqual(run.read().invalid, ())
+            self.doCleanups()
+
+
 # -- C16, C17: bind time ------------------------------------------------------------------------------------------------
 class T10S2BR6CF1BindTime(unittest.TestCase):
     """C16 at the binding; R-1903; R-1952."""
@@ -439,6 +627,67 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
                 self.assertIsNone(stored['replay_exit'])
             self.doCleanups()
 
+    @staticmethod
+    def diagnostic(seed):
+        """An INVALID replay's report: diagnostics alone (C11)."""
+        verdict = {'valid': False, 'reasons': ['DIVERGENCE'], 'problems': [], 'divergences': [{'reason': 'DIVERGENCE'}],
+                   'journal_equal': False, 'journal_problems': []}
+        part = {'verdict': verdict, 'metamorphic': {'seed': seed, 'differences': []}}
+        return dict(part, schema='m4_measure.proxy_replay/1', driver=part)
+
+    def test_s2b_r6cf2_r2055_a_replay_that_never_started_adopts_nothing(self):
+        # The probe's: an INVALID report of another replay stands in D, and this one's binary does not start.
+        for what, make in (('no program', lambda p: p.write_bytes(b'\x00\x01 no program\n')),
+                           ('no execute bit', lambda p: p.chmod(0o644))):
+            with self.subTest(binary=what):
+                run = self.run_of()
+                (run.d / 'replay.json').write_text(json.dumps(self.diagnostic(8)))
+                make(run.exe)
+                run.builds(run.exe)
+                self.refused(run, 'replay_exit')
+                stored = json.loads((run.at / 'record.json').read_text())
+                self.assertEqual((stored['record']['replay_exit'], stored['files']), (None, []))
+            self.doCleanups()
+
+    def test_s2b_r6cf2_r2055_a_report_this_replay_did_not_write_is_not_bound(self):
+        # It started, and ended without a report: the one that stands in D, INVALID or valid, is another replay's.
+        for what, old, code, reason in (
+                ('an INVALID one, exit 1', lambda run: self.diagnostic(8), 1, 'replay_exit'),
+                ('a valid one, exit 1', lambda run: run.report, 1, 'replay_exit'),
+                ('a valid one, exit 0', lambda run: run.report, 0, 'copy')):
+            with self.subTest(report=what):
+                run = self.run_of()
+                run.build(run.exe, more=f'touch {self.ran}\nexit {code}')
+                run.builds(run.exe)
+                (run.d / 'replay.json').write_text(json.dumps(old(run)))
+                self.refused(run, reason)
+                self.assertTrue(self.ran.exists(), 'it did not run')
+            self.doCleanups()
+
+    def test_s2b_r6cf2_r2055_an_older_report_that_stays_stops_the_replay(self):
+        # It cannot be taken away: nothing runs, and it is not this run's.
+        run = self.run_of()
+        old, unlink = run.d / 'replay.json', Path.unlink
+        old.write_text(json.dumps(self.diagnostic(8)))
+
+        def denied(path, missing_ok=False):
+            if path == old:
+                raise PermissionError(13, 'denied')
+            return unlink(path, missing_ok)
+        with mock.patch.object(Path, 'unlink', denied):
+            self.refused(run, 'replay_exit')
+        self.assertFalse(self.ran.exists(), 'it ran')
+
+    def test_s2b_r6cf2_r2055_the_report_this_replay_wrote_is_bound(self):
+        run = self.run_of()
+        run.build(run.exe, code=1)
+        run.builds(run.exe)
+        (run.d / 'replay.json').write_text(json.dumps(self.diagnostic(8)))
+        run.report = self.diagnostic(9)
+        record = run.bind()
+        self.assertEqual((record['reasons'], record['replay_exit']), (['replay_exit'], 1))
+        self.assertEqual(json.loads((run.at / 'replay.json').read_bytes()), self.diagnostic(9))
+
 
 # -- C18 ------------------------------------------------------------------------------------------------------------------
 S = 1_000_000_000
@@ -530,6 +779,173 @@ class T10S2BR6CF1Bounds(unittest.TestCase):
             self.assertRegex(line.replace('_', ''), rf'\b(?:{bound.ns}|{bound.ns // S})\b', bound.at)
 
 
+# -- C22 ------------------------------------------------------------------------------------------------------------------
+# B8's stop, each step's line, and the producer's line that writes it (schema.rs LINES).
+STEPS = (('driver', 'hangup', 'tui.rs:1325'), ('driver', 'tui_exit', 'tui.rs:1658'), ('proxy', 'stop', 'proxy.rs:328'),
+         ('proxy', 'swap_back', 'proxy.rs:343'), ('proxy', 'exit', 'proxy.rs:362'), ('driver', 'proxy_exit', 'tui.rs:1669'))
+
+
+def stopped(logs, stamps):
+    """The run with its six steps at `stamps`; every other line after the first of them in its log has the stamp of the line
+    before it."""
+    out = []
+    for half, lines in zip(('proxy', 'driver'), logs):
+        at = {(h, kind): t for (h, kind, _), t in zip(STEPS, stamps)}
+        new, last = [], None
+        for line in lines:
+            step = at.get((half, line['kind']))
+            last = step if step is not None else last
+            new.append(dict(line) if last is None else dict(line, mono_ns=last))
+        out.append(new)
+    return tuple(out)
+
+
+class T10S2BR6CF2StopOrder(unittest.TestCase):
+    """C22, R-2051: hangup <= tui_exit <= stop <= swap_back <= exit <= proxy_exit, over the two journals."""
+
+    ROW = 'run.stop_order'
+
+    def cases(self):
+        """(what, the six stamps, whether they are a run's): the steps 10 ms apart, then each pair equal, all equal, and
+        each pair reversed by one nanosecond."""
+        first = next(x for x in valid_run()[1] if x['kind'] == 'hangup')['mono_ns']
+        apart = [first + 10_000_000 * k for k in range(6)]
+        yield 'apart', apart, True
+        yield 'all equal', [first] * 6, True
+        for k in range(5):
+            name = f'{STEPS[k][1]}, {STEPS[k + 1][1]}'
+            yield f'{name} equal', apart[:k + 1] + [apart[k]] + apart[k + 2:], True
+            yield f'{name} reversed', apart[:k + 1] + [apart[k] - 1] + apart[k + 2:], False
+
+    def row(self):
+        rows = {rule.name: rule for rule in tui_rules.R4}
+        self.assertIn(self.ROW, rows, 'R4 has no such row')
+        return rows[self.ROW]
+
+    def test_s2b_r6cf2_r2051_a_run_stops_in_b8s_order(self):
+        for what, stamps, run in self.cases():
+            with self.subTest(steps=what):
+                m = placed(*stopped(valid_run(), stamps))
+                if run:
+                    self.assertEqual(m.invalid, ())
+                else:
+                    invalid(self, m)
+
+    def test_s2b_r6cf2_r2051_the_row_alone_holds_each_step(self):
+        # Two steps of one log are held to their order by the log's own stamps first: here the row is asked by itself.
+        rule = self.row()
+        self.assertEqual(rule.lines, tuple(f'{half}:{kind}' for half, kind, _ in STEPS))
+        logs = [tui_path.load(raw, half)[0] for raw, half in zip(valid_run(), ('proxy', 'driver'))]
+        for what, stamps, run in self.cases():
+            with self.subTest(steps=what):
+                at = {(half, kind): t for (half, kind, _), t in zip(STEPS, stamps)}
+                both = [tuple(dataclasses.replace(line, mono_ns=at.get((half, line.kind), line.mono_ns)) for line in lines)
+                        for half, lines in zip(('proxy', 'driver'), logs)]
+                if run:
+                    rule.check(tui_rules.Logs(*both))
+                else:
+                    with self.assertRaises(tui_rules.Refused):
+                        rule.check(tui_rules.Logs(*both))
+
+    def test_s2b_r6cf2_r2051_a_proxy_that_ended_first_is_no_run(self):
+        # The probe's: the proxy stopped 1 ns before the TUI ended, or before the hangup; all of it before the hangup; and
+        # the captured run with its TUI's end 1 ns after the stop.
+        logs = valid_run()
+        at = {x['kind']: x['mono_ns'] for x in logs[1]}
+        ends = [x['mono_ns'] for x in logs[0] if x['kind'] == 'exit'] + [at['proxy_exit']]
+        report = json.loads((captured(self) / 'replay.json').read_bytes())
+        proxy, driver = report['journal'], copy.deepcopy(report['driver']['journal'])
+        next(x for x in driver if x['kind'] == 'tui_exit')['mono_ns'] = next(
+            x for x in proxy if x['kind'] == 'stop')['mono_ns'] + 1
+        early = at['hangup'] - 1
+        for what, bad in (
+                ('the stop before the TUI\'s end', stopped(logs, [at['hangup'], at['tui_exit'], at['tui_exit'] - 1, *ends[:1], *ends])),
+                ('the stop before the hangup', stopped(logs, [at['hangup'], at['tui_exit'], early, *ends[:1], *ends])),
+                ('the whole teardown before the hangup', stopped(
+                    logs, [at['hangup'], at['tui_exit'], early, early, early, ends[-1]])),
+                ('a captured run', (proxy, driver))):
+            with self.subTest(case=what):
+                invalid(self, placed(*bad), f'R4 {self.ROW}: proxy line ')
+
+    def test_s2b_r6cf2_r2051_the_captured_run_keeps_the_order_with_its_margins(self):
+        self.row()
+        report = json.loads((captured(self) / 'replay.json').read_bytes())
+        logs = {'proxy': report['journal'], 'driver': report['driver']['journal']}
+        at = [next(x for x in logs[half] if x['kind'] == kind)['mono_ns'] for half, kind, _ in STEPS]
+        self.assertEqual([b - a for a, b in zip(at, at[1:])], [10_183_717, 317_829, 115_079, 14_877_665, 5_006_089])
+        self.assertEqual(placed(logs['proxy'], logs['driver']).invalid, ())
+
+    def test_s2b_r6cf2_r2051_the_docs_name_each_step_at_its_producers_line(self):
+        self.row()
+        self.assertEqual([(step.line, step.at) for step in tui_rules.STOP_ORDER],
+                         [(f'{half}:{kind}', place) for half, kind, place in STEPS])
+        schema = (EXAMPLE / 'schema.rs').read_text(encoding='utf-8')
+        for half, kind, place in STEPS:
+            self.assertIn(f'line(Half::{half.capitalize()}, "{kind}", "{place}",', schema)
+        [row] = [r for r in docs_table(self, 'R4 行（拒绝名）') if r[0][0] == [self.ROW]]
+        self.assertEqual([x for x in row[2][0] if re.fullmatch(r'\w+\.rs:\d+', x)], [place for *_, place in STEPS])
+
+
+# -- C23 ------------------------------------------------------------------------------------------------------------------
+class T10S2BR6CF2Assertions(unittest.TestCase):
+    """C23, R-2052 to R-2054: three older assertions that fix 1 made weaker. Each is run on the fault its weaker form let
+    through, and fails; without the fault it passes (the module's own run of it)."""
+
+    def caught(self, cls, method):
+        """The older test fails by an assertion."""
+        got = unittest.TestResult()
+        cls(method).run(got)
+        self.assertEqual((got.testsRun, got.errors, got.skipped), (1, [], []), [t for _, t in got.errors])
+        self.assertTrue(got.failures, f'{method} passes with the fault')
+
+    def test_s2b_r6cf2_r2052_the_view_takes_no_refusal_without_a_reason_or_with_a_fact(self):
+        # m4measure_tui.rs VIEW's own loop over the generated corruptions, on the captured run's journals.
+        source = (ROOT / 'crates/hoh-app/tests/m4measure_tui.rs').read_text(encoding='utf-8')
+        view = source.split('const VIEW: &str = r##"', 1)[1].split('"##;', 1)[0]
+        loop = view[view.index('if corrupt:'):view.index('print(json.dumps(out))')]
+        report = json.loads((captured(self) / 'replay.json').read_bytes())
+        logs = report['journal'], report['driver']['journal']
+        real, corruptions = tui_path.derive, tui_path.corruptions
+
+        def survived(derive):
+            with mock.patch.object(tui_path, 'derive', derive), mock.patch.object(
+                    tui_path, 'corruptions', lambda *a: itertools.islice(corruptions(*a), 20)):
+                space = dict(proxy=logs[0], driver=logs[1], tui_path=tui_path, corrupt=True, out={})
+                exec(loop, space)
+            got = space['out']['corruptions']
+            self.assertEqual(got['total'], 40)
+            return len(space['survived'])
+        self.assertEqual(survived(real), 0)
+        for what, fault in (('no reason', lambda *a: {'invalid': ()}), ('no refusal', lambda *a: {}),
+                            ('a fact beside the reasons', lambda *a: dict(real(*a), requests=()))):
+            with self.subTest(fault=what):
+                self.assertEqual(survived(fault), 40, 'the corruptions derived as if refused')
+
+    def test_s2b_r6cf2_r2053_the_trace_catches_a_source_that_is_not_the_bindings(self):
+        from test_m4measure_model import T10S2BR6CTrace     # late: it takes its tables from here
+        real = tui_path._facts
+        for what, change in (
+                ('the executable from the proxy\'s journal', lambda report, record: dict(record, executable_sha256=sha(
+                    repr(report['journal']).encode()))),
+                ('the report\'s digest from its driver half', lambda report, record: dict(record, replay_sha256=sha(
+                    repr(report['driver']).encode()))),
+                ('the captures without the last', lambda report, record: dict(record, captures=record['captures'][:-1]))):
+            with self.subTest(fault=what), mock.patch.object(
+                    tui_path, '_facts', lambda report, record: real(report, change(report, record))):
+                self.caught(T10S2BR6CTrace, 'test_s2b_r6c_an_edit_changes_only_the_fields_that_name_its_line')
+
+    def test_s2b_r6cf2_r2054_an_invalid_model_has_exactly_the_defaults(self):
+        from test_m4measure_model import T10S2BR6CProtocol, T10S2BR6CSealed     # late: it takes its tables from here
+        real = tui_path._invalid
+        for what, more in (('no requests for an empty tuple', {'requests': None}), ('a list for a tuple', {'events': []}),
+                           ('a zero for None', {'attach': 0}), ('a fact', {'driver': (1, 1)})):
+            with self.subTest(fault=what), mock.patch.object(tui_path, '_invalid', lambda *why: dict(real(*why), **more)), \
+                    mock.patch.object(tui_path, '_digest', lambda m: 'one'):
+                for cls, method in ((T10S2BR6CProtocol, 'test_s2b_r6c_capture_off_is_refused_by_every_converter'),
+                                    (T10S2BR6CSealed, 'test_s2b_r6c_an_invalid_model_holds_its_reasons_alone')):
+                    self.caught(cls, method)
+
+
 def docs_table(test, header):
     """The rows under the docs' table `header`: each cell's backticked names and its text."""
     lines = DOCS.read_text(encoding='utf-8').split('\n')
@@ -572,6 +988,14 @@ class T10S2BR6CF1Docs(unittest.TestCase):
         self.said('判定是 OUTSIDE', '第 2 对的 80x24 下降 11.0%', '**B7 尚未满足**', '就归因而言无效（INVALID）',
                   '同时运行着我们自己的一次 bundle', '由 S2-C 在安静的机器上重跑', '界不变')
         self.assertFalse('裁定之前' in self.docs, 'the ruling is given')
+
+    def test_s2b_r6cf2_r2056_the_docs_say_what_capture_is_compared_on(self):
+        self.said('`capture` 的每个字段都与 end 记录的同名字段相同', '`schema.rs` 的 `published_end`', '日志则逐字节比较')
+        self.assertFalse('`capture` 等于 end 记录' in self.docs, 'the end record has fields that `capture` does not')
+
+    def test_s2b_r6cf2_the_docs_state_the_seal_the_links_and_the_older_report(self):
+        self.said('恰好另有一个名字', '`m4_measure-<16 位小写十六进制>`', '`type(m) is Model`', '`Model` 拒绝子类',
+                  '启动重放之前先删去 `D` 里先前的报告')
 
     def test_s2b_r6cf1_c17_the_docs_state_the_mechanism_and_the_boundary(self):
         self.said('封存的内存文件', '`/proc/self/fd/<n>`', '同时改写几个文件使其自洽，或在运行进行中替换文件，是伪造',
