@@ -6414,3 +6414,82 @@ fn width_call_graph_and_compile_time_guard_rejects_all_bypasses() {
     assert_eq!(clean_prod.width_adopts_values.get("dev"), Some(&false));
     assert_eq!(clean_prod.width_adopts_values.get("release"), Some(&false));
 }
+
+/// Half A's bypass cases that passed both the source denylist and the MIR denylist.
+/// Each must produce a width-guard hit. `ctl-clean` stays empty.
+#[test]
+fn test_t07s4b2_r100_mir_denylist_lets_the_bypass_cases_through() {
+    const MIR_IDS: &[&str] = &[
+        "A1-io-is_terminal",
+        "A2-path-exists",
+        "A3-path-read_link-fd",
+        "A4-stdin-dsr",
+        "A6-path-absolute-cwd",
+        "A7-systemtime",
+        "A8-thread-parallelism",
+        "A9-backtrace-env",
+        "H1-std-trait-Default",
+        "H2-std-trait-Display",
+        "H3-static-LazyLock",
+        "H4-static-atomic-set-elsewhere",
+        "H5-static-fn-pointer",
+        "H6-inherent-impl-other-module",
+        "H7-helper-is_terminal",
+        "H8-From-Into",
+        "H9-Deref",
+        "H10-static-dyn-read",
+        "M5-path-attr-module",
+        "M6-helper-const-allowed-env",
+        "V1-closure-param",
+        "X1-core-compile-time-option_env",
+        "X2-core-compile-time-include_str",
+        "X3-core-facade-reexport-fn",
+        "X4-core-facade-reexport-method",
+        "X5-core-std-trait-Default",
+        "P4-runtime-choice",
+    ];
+    let root = repository();
+    let text = std::fs::read_to_string(
+        root.join("tests/fixtures/terminal-width/s4b2-fix1-guard-cases/cases.json"),
+    )
+    .unwrap();
+    let cases: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&text).unwrap();
+    let scan_case = |id: &str| -> Result<Scan, String> {
+        let files = cases
+            .get(id)
+            .ok_or_else(|| format!("{id}: missing fixture"))?;
+        let owned: Vec<(String, String)> =
+            files.iter().map(|(p, t)| (p.clone(), t.clone())).collect();
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        eprintln!("t07s4b2 mir case {id}");
+        scan_of(&refs, &scratch_options(&["dev"]))
+    };
+    let clean = scan_case("ctl-clean").expect("ctl-clean compiles");
+    assert!(
+        clean.width_env_hits.is_empty(),
+        "ctl-clean must stay empty, got {:?}",
+        clean.width_env_hits
+    );
+    let mut passed_through = Vec::new();
+    let mut compile_failed = Vec::new();
+    for id in MIR_IDS {
+        match scan_case(id) {
+            Ok(scan) if scan.width_env_hits.is_empty() => passed_through.push((*id).to_owned()),
+            Ok(_) => {}
+            Err(err) => compile_failed.push(format!("{id}: {err}")),
+        }
+    }
+    assert!(
+        compile_failed.is_empty(),
+        "bypass fixtures failed to compile:\n{}",
+        compile_failed.join("\n")
+    );
+    assert!(
+        passed_through.is_empty(),
+        "denylist guard let bypass cases through (empty width_env_hits): {}",
+        passed_through.join(", ")
+    );
+}

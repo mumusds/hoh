@@ -1262,4 +1262,163 @@ mod tests {
             "mod independent must import nothing from width/classify.rs: {indep_bad:?}"
         );
     }
+
+    /// The same span-2 geometry as `classify.rs`'s pairing fixture, as raw JSON the independent
+    /// classifier reads. `unpair_start` clears only case 0's wide-head flag.
+    fn span2_snap_cases(unpair_start: bool) -> Vec<Value> {
+        let left = i64::from(b'L');
+        let item = -1_i64;
+        let ruler: Vec<i64> = "0123456789"
+            .chars()
+            .map(|c| i64::from(u32::from(c)))
+            .collect();
+        let cell = |row: u16, col: u16, toks: Vec<i64>, wide: bool, cont: bool| {
+            serde_json::json!([row, col, toks, wide, cont])
+        };
+        let ruler_cells = |row: u16, col: u16| -> Vec<Value> {
+            ruler
+                .iter()
+                .enumerate()
+                .map(|(i, &tok)| {
+                    cell(
+                        row,
+                        col + u16::try_from(i).unwrap(),
+                        vec![tok],
+                        false,
+                        false,
+                    )
+                })
+                .collect()
+        };
+        let stage = |cursor: [u16; 2], cells: Vec<Value>| serde_json::json!({"outer": {"cursor": cursor, "cells": cells}, "pane": null, "dsr": null});
+        let one = |start: [u16; 2],
+                   copies: u16,
+                   before_cur: [u16; 2],
+                   after_cur: [u16; 2],
+                   before_cells: Vec<Value>,
+                   ruler_at: [u16; 2]| {
+            let mut after_cells = before_cells.clone();
+            after_cells.extend(ruler_cells(ruler_at[0], ruler_at[1]));
+            serde_json::json!({
+                "start": start,
+                "copies": copies,
+                "before_ruler": stage(before_cur, before_cells),
+                "after_ruler": stage(after_cur, after_cells),
+            })
+        };
+        let start_wide = !unpair_start;
+        vec![
+            one(
+                [1, 0],
+                1,
+                [1, 2],
+                [1, 12],
+                vec![
+                    cell(1, 0, vec![item], start_wide, false),
+                    cell(1, 1, vec![], false, true),
+                ],
+                [1, 2],
+            ),
+            one(
+                [1, 5],
+                1,
+                [1, 7],
+                [1, 17],
+                vec![
+                    cell(1, 4, vec![left], false, false),
+                    cell(1, 5, vec![item], true, false),
+                    cell(1, 6, vec![], false, true),
+                ],
+                [1, 7],
+            ),
+            one(
+                [1, 5],
+                2,
+                [1, 9],
+                [1, 19],
+                vec![
+                    cell(1, 4, vec![left], false, false),
+                    cell(1, 5, vec![item], true, false),
+                    cell(1, 6, vec![], false, true),
+                    cell(1, 7, vec![item], true, false),
+                    cell(1, 8, vec![], false, true),
+                ],
+                [1, 9],
+            ),
+            one(
+                [1, 127],
+                1,
+                [2, 2],
+                [2, 12],
+                vec![
+                    cell(1, 126, vec![left], false, false),
+                    cell(2, 0, vec![item], true, false),
+                    cell(2, 1, vec![], false, true),
+                ],
+                [2, 2],
+            ),
+        ]
+    }
+
+    fn classify_span2(unpair_start: bool) -> Option<(Option<u16>, IndepCaseResults)> {
+        let value = serde_json::Value::Array(span2_snap_cases(unpair_start));
+        let cases: Vec<independent::SnapCase> = serde_json::from_value(value).unwrap();
+        independent::classify_four_cases(independent::PathKind::Direct, &cases, &[u32::from('A')])
+    }
+
+    #[test]
+    fn test_t07s4b2_r153_independent_paired_span2_stays_safe() {
+        let (cells, results) = classify_span2(false).expect("paired span-2 fixture classifies");
+        assert_eq!(
+            cells,
+            Some(2),
+            "paired control must be Safe(2), got {results:?}"
+        );
+        assert!(
+            matches!(
+                (
+                    &results.start,
+                    &results.non_zero,
+                    &results.concatenation,
+                    &results.last_column
+                ),
+                (
+                    IndepCaseResult::Safe(2),
+                    IndepCaseResult::Safe(2),
+                    IndepCaseResult::Safe(2),
+                    IndepCaseResult::Safe(2)
+                )
+            ),
+            "every paired case must be Safe(2), got {results:?}"
+        );
+    }
+
+    #[test]
+    fn test_t07s4b2_r153_independent_unpaired_continuation_is_unsafe() {
+        let (cells, results) = classify_span2(true).expect("unpaired span-2 fixture classifies");
+        match &results.start {
+            IndepCaseResult::Unsafe(reasons)
+                if reasons.iter().any(|r| r == "unpaired-continuation") => {}
+            other => panic!(
+                "unpaired continuation must be Unsafe(unpaired-continuation), got {other:?}; cells={cells:?}"
+            ),
+        }
+        assert!(
+            cells.is_none(),
+            "unpaired continuation makes the observation Unsafe, got {cells:?}"
+        );
+    }
+
+    #[test]
+    fn test_t07s4b2_r154_compile_boundary_does_not_hold() {
+        let src = std::fs::read_to_string(
+            repo_root().join("crates/hoh-client/src/width/acceptance_pure.rs"),
+        )
+        .unwrap();
+        let inside_library = src.contains("mod independent {");
+        assert!(
+            !inside_library,
+            "compile boundary does not hold: independent classifier still lives in the hoh_client crate where crate::width::classify::decode resolves"
+        );
+    }
 }
