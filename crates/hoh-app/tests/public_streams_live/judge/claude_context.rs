@@ -1,7 +1,8 @@
-//! Independent Claude stream-json context oracle (DC-CTXUSE Amendment 8 J1-J5).
+//! Independent Claude stream-json context oracle (DC-CTXUSE Amendment 8 J1-J5, Amendment 9 J9).
 //!
 //! The judge reads raw JSONL with its own closed member list. It does not import the
 //! producer. A configuration no rule decides is an error. Unknown is a decided verdict.
+//! A frame outside domain G is `non-conformant <kind>, <line>` and refuses every value.
 //!
 //! | Rule | Function | Tests |
 //! | --- | --- | --- |
@@ -14,8 +15,36 @@
 //! | 4. The current sample is the newest first appearance after the latest compaction boundary. All three usage fields must be present. There is no cap. | `evaluate_main` | `ctxuse_r101_judge_refuses_capped_value`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `sum`, `uncapped`, `R200` |
 //! | 5. Unknown when the first block is incomplete, the sum overflows, the message id is missing, the block is outside the closed list, or the block's session differs from the own session. A later block of the same message does not repair it. A conflicting replay clears the current sample. | `evaluate_main` | `ctxuse_r101_judge_refuses_zero_filled_missing_cache_read`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `R205`, `overflow`, `noid`, `new_unmeasurable`, `refused_newest`, `refused_repair`, `replayed_foreign`, `G1` |
 //! | 6. A compaction boundary clears only the current sample. An unreviewed boundary is still a boundary. | `evaluate_main` | `ctxuse_r101_judge_refuses_replayed_message_after_compact`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G2_boundary` |
-//! | J2. Each frame kind has this module's closed member list. | `shape_holds`, `closed_frame_shapes` | `ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways` |
-//! | J5. A configuration no rule decides is an error, never a number and never a default unknown. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
+//! | J2. Each frame kind has this module's closed member list, which is G's member and type table. `tool_use.input` keys `command`, `file_path` and `path` are strings when present. The drift test still compares the JSON both ways. | `shape_holds`, `closed_frame_shapes` | `ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways` |
+//! | J5. A configuration no rule decides is an error, never a number and never a default unknown. Init with no `session_id` key, a `parent_tool_use_id` that is neither null nor a string, and an unreviewed result stay `undecided`. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
+//! | J9. The judge decides only inside G. Any other frame in the attempt is `non-conformant <kind>, <line>`. | `parse_events` | `ctxuse_r400_j9_round4_claude_cases_are_in_g_or_error` |
+//!
+//! Domain G (Amendment 9). A present member must match the cell. A round-4 shape with no
+//! recorded real frame is outside G. Citations are type-only; no raw line is copied here.
+//!
+//! | Kind | Member | Type | Recorded frame |
+//! | --- | --- | --- | --- |
+//! | system/init | type, subtype, uuid, session_id | string | `tests/fixtures/protocol/claude/2.1.318/success/stdout.jsonl:1` |
+//! | system/compact_boundary | type, subtype, uuid | string | no stdout line; `reviewed-keys.json:91` and `known-frames.json:173` sources `["binary"]`. A clean boundary is in G. An unreviewed member is not. |
+//! | assistant | type, uuid, session_id | string | `success/stdout.jsonl:2` |
+//! | assistant | parent_tool_use_id | null, or the declared string | JSON null at `success/stdout.jsonl:2`. No stdout line is a string. The string alternate stays because the closed list declares it and J1 is unchanged. |
+//! | assistant | message | object | `success/stdout.jsonl:2` |
+//! | assistant.message | content | array | `success/stdout.jsonl:2` |
+//! | assistant.message | id, model | string | `success/stdout.jsonl:2`. An omitted id or an omitted usage object stays in G (docs item 5). |
+//! | assistant.message.usage | input_tokens, cache_creation_input_tokens, cache_read_input_tokens | integer | `success/stdout.jsonl:2` |
+//! | assistant.message.content text | type, text | string | `success/stdout.jsonl:2` |
+//! | assistant.message.content tool_use | type, id, name | string; input object | `tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl:2` |
+//! | tool_use.input | command | string | `tool-success/stdout.jsonl:2` |
+//! | tool_use.input | file_path | string | `tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl:2` |
+//! | tool_use.input | path | string | no recorded frame. A non-string `path` is outside G. |
+//! | tool_use.input | any other key | free | `tool-success/stdout.jsonl:2` has `description`. |
+//! | result/* | type, subtype, uuid, session_id | string | `success/stdout.jsonl:4` |
+//! | result/* | is_error | boolean | `success/stdout.jsonl:4` |
+//! | result/* | total_cost_usd | number | `success/stdout.jsonl:4` |
+//! | result/* | usage, modelUsage | object | `success/stdout.jsonl:4` |
+//!
+//! A main-loop assistant (`parent_tool_use_id` JSON null) with no non-empty string `session_id`
+//! is outside G. An attempt with no `system/init` is outside G (`non-conformant system/init, 1`).
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,6 +314,37 @@ fn bag_key(shape: &Value, key: &str) -> bool {
         .is_some_and(|bags| bags.contains_key(key))
 }
 
+/// Declared bag children are strings when present. Undeclared children stay free.
+fn bag_members_are_strings(shape: &Value, key: &str, value: &Value) -> bool {
+    let bags = match shape.get("bags").and_then(Value::as_object) {
+        Some(bags) => bags,
+        None => return true,
+    };
+    let names = match bags.get(key).and_then(Value::as_array) {
+        Some(names) => names,
+        None => return true,
+    };
+    let obj = match value.as_object() {
+        Some(obj) => obj,
+        None => return true,
+    };
+    for name in names {
+        let Some(field) = name.as_str() else {
+            continue;
+        };
+        if let Some(child) = obj.get(field)
+            && !child.is_string()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn nonconformant(kind: &str, offset: u64) -> String {
+    format!("non-conformant {kind}, {}", offset + 1)
+}
+
 /// A frame holds when every present member is mapped or ignored, mapped types match,
 /// required variant members are present, and bag objects are not closed.
 fn shape_holds(shape: &Value, obj: &Map<String, Value>) -> bool {
@@ -295,6 +355,9 @@ fn shape_holds(shape: &Value, obj: &Map<String, Value>) -> bool {
             .and_then(Value::as_str)
         {
             if !type_ok(spec, value) {
+                return false;
+            }
+            if !bag_members_are_strings(shape, key, value) {
                 return false;
             }
             continue;
@@ -401,6 +464,7 @@ fn parent_class(obj: &Map<String, Value>) -> Result<ParentClass, String> {
 fn parse_events(raw: &[u8]) -> Result<Vec<ParsedEvent>, String> {
     let shapes = closed_frame_shapes();
     let init_shape = &shapes["system/init"];
+    let boundary_shape = &shapes["system/compact_boundary"];
     let assistant_shape = &shapes["assistant"];
     let result_shape = &shapes["result/*"];
     let mut events = Vec::new();
@@ -420,22 +484,41 @@ fn parse_events(raw: &[u8]) -> Result<Vec<ParsedEvent>, String> {
         match frame_type {
             TYPE_SYSTEM => match obj.get(KEY_SUBTYPE).and_then(Value::as_str) {
                 Some(SUBTYPE_INIT) => {
-                    let clean = shape_holds(init_shape, &obj);
+                    if !shape_holds(init_shape, &obj) {
+                        return Err(nonconformant("system/init", offset));
+                    }
                     let session = own_session_slot(read_session_slot(&obj));
-                    if clean && matches!(session, SessionOwned::Absent) {
+                    // J5: a shape-clean init that omits session_id is undecided, not non-G.
+                    if matches!(session, SessionOwned::Absent) {
                         return Err("undecided: init names no session_id".to_owned());
                     }
-                    events.push(ParsedEvent::Init { clean, session });
+                    events.push(ParsedEvent::Init {
+                        clean: true,
+                        session,
+                    });
                 }
-                Some(SUBTYPE_COMPACT_BOUNDARY) => events.push(ParsedEvent::Compact),
+                Some(SUBTYPE_COMPACT_BOUNDARY) => {
+                    if !shape_holds(boundary_shape, &obj) {
+                        return Err(nonconformant("system/compact_boundary", offset));
+                    }
+                    events.push(ParsedEvent::Compact);
+                }
                 _ => {}
             },
             TYPE_ASSISTANT => {
-                if parent_class(&obj)? == ParentClass::NotMain {
+                // J5 parent type before the shape failure, including a sub-agent frame.
+                let parent = parent_class(&obj)?;
+                if !shape_holds(assistant_shape, &obj) {
+                    return Err(nonconformant("assistant", offset));
+                }
+                if parent == ParentClass::NotMain {
                     continue;
                 }
-                let clean = shape_holds(assistant_shape, &obj);
                 let session = own_session_slot(read_session_slot(&obj));
+                // Every recorded main-loop assistant has a non-empty string session_id.
+                if !matches!(session, SessionOwned::Valid(_)) {
+                    return Err(nonconformant("assistant", offset));
+                }
                 let msg_obj = obj.get(KEY_MESSAGE).and_then(Value::as_object);
                 let model = msg_obj
                     .and_then(|message| message.get(KEY_MODEL))
@@ -451,13 +534,14 @@ fn parse_events(raw: &[u8]) -> Result<Vec<ParsedEvent>, String> {
                     None => Err(UnknownWhy::MissingUsageField),
                 };
                 events.push(ParsedEvent::Main {
-                    clean,
+                    clean: true,
                     session,
                     message_id,
                     model,
                     usage_sum,
                 });
             }
+            // A result outside the closed list stays J5 undecided (clean = false).
             TYPE_RESULT => events.push(ParsedEvent::Result {
                 offset,
                 clean: shape_holds(result_shape, &obj),
@@ -467,6 +551,12 @@ fn parse_events(raw: &[u8]) -> Result<Vec<ParsedEvent>, String> {
             }),
             _ => {}
         }
+    }
+    let saw_init = events
+        .iter()
+        .any(|ev| matches!(ev, ParsedEvent::Init { .. }));
+    if !saw_init {
+        return Err("non-conformant system/init, 1".to_owned());
     }
     Ok(events)
 }

@@ -210,6 +210,44 @@ fn summaries_hold<'a>(
         if counted.len() as u64 != count {
             return why(format!("counts {count}, the raw stream {}", counted.len()));
         }
+        // Amendment 9 J10. DC-S2BP-REUSE: reuse positions come from the forward scan. The summary's
+        // first offset is that scan's first position, and every gap of this kind is one of them.
+        // A gap the scan does not call reuse is refused. Gaps may be a subset: a clean summary
+        // can name no gap.
+        if activity == "final_answer_item_id_reused" {
+            let first_name = format!("diagnostic/{activity}/{kind}/first");
+            let first_at = parts.iter().find_map(|frame| {
+                if frame.kind == "public.diagnostic"
+                    && frame.native_stream == s.native_stream
+                    && frame.native_item_id == first_name
+                {
+                    frame.received_offset
+                } else {
+                    None
+                }
+            });
+            if counted.first().copied() != first_at {
+                return why(format!(
+                    "first entry {first_at:?} is not the first reuse {:?}",
+                    counted.first()
+                ));
+            }
+            for gap in parts {
+                if gap.kind != "public.gap"
+                    || gap.native_stream != s.native_stream
+                    || gap.activity.as_deref() != Some(activity)
+                {
+                    continue;
+                }
+                let Some(at) = gap.received_offset else {
+                    continue;
+                };
+                let same_kind = log.at(at).is_some_and(|frame| frame.native_kind == kind);
+                if same_kind && !counted.contains(&at) {
+                    return why(format!("gap at {at} is not a reuse position"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1611,21 +1649,28 @@ mod tests {
         );
         let claude = b"{\"type\":\"result\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n";
         assert!(raw_usage_holds("claude-stream-json-v1", claude, &[]).is_err());
+        // J9: this assistant has no init. Recorded Claude streams start with system/init
+        // (success/stdout.jsonl:1), so the attempt is non-conformant before the unmapped check.
         let assistant = b"{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n";
-        assert_eq!(
-            raw_usage_holds("claude-stream-json-v1", assistant, &[]),
-            Ok(())
+        let bare = raw_usage_holds("claude-stream-json-v1", assistant, &[]);
+        assert!(
+            bare.as_ref()
+                .is_err_and(|err| err.contains("non-conformant")),
+            "{bare:?}"
         );
         let mut yielded = part(1, "public.activity", "usage/0", 0, "");
         yielded.activity = Some("usage".to_owned());
         yielded.usage = Some(json!({"input_tokens": 4}));
+        let yielded_err = raw_usage_holds(
+            "claude-stream-json-v1",
+            assistant,
+            std::slice::from_ref(&yielded),
+        );
         assert!(
-            raw_usage_holds(
-                "claude-stream-json-v1",
-                assistant,
-                std::slice::from_ref(&yielded)
-            )
-            .is_err_and(|e| e.contains("unmapped_frame_yielded_part"))
+            yielded_err
+                .as_ref()
+                .is_err_and(|err| err.contains("non-conformant")),
+            "{yielded_err:?}"
         );
         let codex = b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"total\":{\"totalTokens\":1}}}}\n";
         assert!(raw_usage_holds("codex-app-server-v1", codex, &[]).is_err());
