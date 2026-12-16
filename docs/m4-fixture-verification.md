@@ -466,7 +466,8 @@ crates/hoh-app/src/host/http.rs:1912-1922）。它从不记录头部的值（令
 自己的 socket，写 `exit`：转发线程未在停止期限内回收、连接 host 失败、上传未送达（已接受的字节没有全部写给 host，或不全属于
 完整的请求：例如还没有 CRLF 的请求行，r3 E3，R-406）或日志写入、flush 失败时以 1 退出（stderr 写出这些计数），否则 0。
 
-**推导（P2）与模型（P3）。** `tui_path.derive(proxy_raw, driver_raw, refused, source)`（r6 阶段 C 起两份重放日志只取自绑定的 `replay.json`，`source` 是那份绑定，没有它就是无效；唯一的入口是 `read_run`）先由
+**推导（P2）与模型（P3）。** `tui_path.derive(proxy_raw, driver_raw)` 给出模型的各个字段，自己不封存任何东西（r6 阶段 C 起两份重放日志只取自绑定的
+`replay.json`，封存的模型只由 `read_run` 建，见下）。它先由
 `load` 只核对通用不变量：日志是非空列表，每行是对象，`kind` 已声明，键恰是 `seq`、`mono_ns`、`kind`、可有的 `of` 与该种类的
 字段，`seq` 等于行号，`mono_ns` 不减，`of` 指更早的、声明允许的种类的行，每个字段合其声明，`begin` 恰在第一行、`exit` 恰在
 最后一行。然后由 R4 的表（`tui_rules.R4`，见 r6 阶段 C）核对两份日志的生命期行，每份日志再按整轮的日志顺序只走一遍（`_Proxy`、
@@ -938,23 +939,35 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 **r6 阶段 C：绑定、模型、转换函数与扰动对照（DC-T10S2B-OBS r6 A1.7–A1.10、R4–R6，r5 M4–M6，修订 2 B7，修订 7 C11–C13）。**
 只记录的测量工具，不关闭任何 AC；`measure.py` 没有改动，TUI 轮由 S2-C 加（Q13）。
 
-- 绑定（A1.7，R-1851；`tui_bind.py`、`derive.bound_replay`、`collect.subrecord`）。链条的每一环都在用到它的地方核对：
+- 绑定（A1.7，R-1851，修订 8 C15–C17；`tui_bind.py`、`tui_chain.py`、`derive.bound_replay`、`collect.subrecord`）。链条的每一环都在用到它的地方
+  核对。链条上的文件是：`m4/builds.json` 与它指的二进制、`record.json`、`replay.json`、每个封存文件及其复制件；每个都必须是只有一个名字的普通文件，
+  符号链接、第二个硬链接或别的种类在读第一个字节之前就被拒绝（C16）。只有二进制可以多出 cargo 自己的那个名字：`release.py:107` 记下的示例路径
+  在同一目录里另有一个硬链接 `<名>-<16 位十六进制>`。
   1. `m4/builds.json`（绑定到本次执行）给出被测 `m4_measure` 的路径与 sha256；那个路径上的文件必须是它，否则不运行（`executable`）。
-  2. 只有这个二进制对 `D` 运行 `replay --dir D`，写出 `D/replay.json`；`D` 里先前的报告从不被采用。
+  2. 只有这个二进制对 `D` 运行 `replay --dir D`，写出 `D/replay.json`；`D` 里先前的报告从不被采用。执行的字节就是散列过的字节（C17，R-1903）：
+     二进制的字节先复制进本进程的一个封存的内存文件（`memfd_create`，`F_SEAL_WRITE` 等四个封印，权限取自原文件），摘要从封存之后的内存文件
+     计算，执行的是它的描述符（`/proc/self/fd/<n>`），从不再经过那个路径；原路径上的文件在散列之后被换掉或改写，都不影响这次重放。
   3. 报告与它 `sources` 列出的每个封存文件复制到 `m4/<name>/`，每份复制件的摘要须是报告写的那个；`D` 里有它没列出的封存文件即无效。
   4. 在复制件上判定：重放的判定、`sources` 与文件、报告自己的日志逐行等于封存的 `proxy.jsonl`、`driver.jsonl`、`capture` 等于 end 记录
      （R-1851）、原始不变量、上限；`D` 里有拒绝标记即无效。然后 `collect.subrecord` 写 `m4/<name>/record.json`，内容恰是
-     `derive.replay_record`：报告的 sha256、可执行文件的 sha256、每个捕获的 sha256。
-  5. `derive.bound_replay(evidence, name)` 是唯一的读取处：记录属于本次执行，报告的摘要对解析的那些字节本身计算，可执行文件是
-     `m4/builds.json` 现在写的那个，捕获恰是报告自己的 `sources` 且每个文件还在、摘要相同。`tui_path.read_run(evidence, name)` 只由它建模型。
+     `derive.replay_record`：报告的 sha256、执行的那些字节的 sha256、每个捕获的 sha256。
+  5. `derive.bound_replay(evidence, name)` 是唯一的读取处，取任何事实之前把绑定重新核对一遍（C16）：`m4/<name>/` 里没有拒绝标记；链条上每个文件
+     仍是只有一个名字的普通文件；记录属于本次执行，报告的摘要对解析的那些字节本身计算；`m4/builds.json` 现在写的摘要等于记录里的，也等于此刻
+     从那个路径上的二进制重新算出的；捕获恰是两半的全部封存文件、就是报告自己的 `sources`，每个的摘要重新计算；报告发布的每一行与封存的
+     `proxy.jsonl`、`driver.jsonl` 逐字节相同（C5），`capture` 等于 end 记录。`tui_path.read_run(evidence, name)` 只由它建模型。
   没有绑定、属于先前的执行、别的构建写的、或绑定之后改过一个字节的报告都是 OBSERVATION_INVALID（C12）。不成立的运行也绑定，但记录只有
   闭合的原因（`executable`、`replay_time`、`replay_exit`、`refusal`、`copy`、`proxy`、`driver`）与计数，不复制任何封存文件（C11）；报告
-  只在它本身就是只含诊断的 INVALID 报告时留下。
+  只在它本身就是只含诊断的 INVALID 报告时留下。`executable` 也包括二进制或 `m4/builds.json` 是链接；`replay_exit` 也包括二进制没有启动（不是
+  程序、没有执行权限，R-1952），这时记录的 `replay_exit` 为 null；`copy` 也包括 `D` 里的封存文件或先前的报告是链接（此时什么都不运行）。
+  边界（C17）：R5 的威胁模型不变。同时改写几个文件使其自洽，或在运行进行中替换文件，是伪造，由来源回答，不由这条链回答：QA 从冻结的提交重建，
+  对封存文件再跑 `replay`，逐字节比较 `replay.json`；由新会话的 QA 重跑场景。C15–C17 关上的是其余每一条到达发布值的路：只改一个文件、陈旧的、
+  换掉的、经链接的，以及代码里绕过绑定的。
   S2-C 在 `measure.py` 里要加的调用，在驱动结束之后、该路径拆除之前：`tui_bind.bind_run(evidence, d, 'tui-<path>-<k>', deadline, say)`；
   推导子句处：`tui_path.read_run(evidence, 'tui-<path>-<k>')`。
   事后复核（A1.7）：从冻结的提交重建，对 `m4/<name>/` 的封存文件再跑 `replay`，比较 `replay.json` 的字节；蜕变检查的种子默认取自 calls 的
   摘要，所以结果相同（`t10s2b_r6c_the_measured_builds_replay_is_bound_and_read` 用同一构建核对过）。
-- 封存的模型（r5 M5，R6）：`Model` 只由推导构造（构造函数要私有令牌），推导把每个模型内容的 sha256 记下；转换函数只接受内容在其中的模型，
+- 封存的模型（r5 M5，R6，C15）：`Model` 只由 `tui_path.read_run` 在 `bound_replay` 成功之后构造（构造函数要私有令牌；绑定不成立时建的模型只有
+  原因），并把每个模型内容的 sha256 记下；`derive` 只返回字段，没有哪个 `Source`、夹具或辅助函数能封存一个模型（R-1900）。转换函数只接受内容在其中的模型，
   替换、重建或改过的模型是 OBSERVATION_INVALID。无效的模型是新建的、只有原因的对象，从不由有效的模型减去字段得到（C11）。每个字段的
   来源在 `tui_rules.TRACE` 中按 C9 的类别声明：R，重放的代码重新写出的行；D，生命期行（它的 `line` 记录与实时日志两处相同）或绑定的记录与
   它指的文件；没有 V 类字段。两个方向都有测试：改一个字段只能改变声明了它的模型字段，声明了的来源都能改变它。
@@ -1019,21 +1032,50 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `proxy.stop` | `proxy:stop` | 代理恰看到一次停止 |
   | `proxy.accept` | `proxy:accept` | 每个连接都在停止之前接受 |
   | `proxy.relay` | `proxy:accept` | 每个接受的连接先 `connect`（或 `connect_failed`），最后一行是恰一次的 `relay_end` |
+  | `proxy.stop_bound` | `proxy:stop`、`proxy:relay_end` | 每个 relay 都在停止之后 5 s 内结束；代理以 0 退出也不例外（C18） |
   | `proxy.swap_back` | `proxy:swap_back` | 套接字名恰换回一次且成功，在停止与每个 relay 的最后一行之后（B8） |
   | `proxy.exit` | `proxy:exit` | 代理退出 0 |
   | `driver.start` | `driver:begin`、`driver:plan`、`driver:proxy` | 驱动依次写 `begin`、`plan`、`proxy`，各一次 |
+  | `driver.ready_bound` | `driver:plan`、`driver:proxy` | 代理在 `plan` 之后 30 s 内就绪（C18） |
   | `driver.stop` | `driver:stop` | 驱动没有在计划结束之前停止（没有 `stop` 行） |
-  | `driver.release` | `driver:hangup` | 编排者的放行恰一次，紧跟代理就绪（没有放行的驱动只有生命期行） |
-  | `driver.registered` | （段内行的跨行身份，无生命期行） | 编排者登记的 TUI 是驱动发布的那个（R-509），也是它生成的子进程（R-503） |
+  | `driver.release` | `driver:release` | 编排者的放行恰一次，紧跟代理就绪（没有放行的驱动只有生命期行） |
+  | `driver.release_bound` | `driver:proxy`、`driver:release` | 放行在代理就绪之后 600 s 内到达（C18） |
+  | `driver.registered` | `driver:child`、`driver:tui`、`driver:registered` | 编排者登记的 TUI 是驱动发布的那个（R-509），也是它生成的子进程（R-503） |
   | `driver.hangup` | `driver:hangup` | 恰一次挂断结束重放段，其后只有各个退出（与 S3-A 的 `lock_free`） |
   | `driver.tui_exit` | `driver:tui_exit` | TUI 恰结束一次，在挂断之后，退出码与信号恰有其一 |
+  | `driver.tui_exit_bound` | `driver:hangup`、`driver:tui_exit` | TUI 在挂断之后 10 s 内自己结束，没有被杀（C18） |
   | `driver.proxy_exit` | `driver:proxy_exit` | 代理恰结束一次，在 TUI 之后，因停止而退出 0 |
+  | `driver.proxy_exit_bound` | `driver:tui_exit`、`driver:proxy_exit` | 代理（含它的写出，B8）在 TUI 之后 60 s 内结束（C18） |
   | `driver.exit` | `driver:exit` | 驱动退出 0，紧跟代理的退出 |
   | `run.capture` | `proxy:begin`、`driver:begin` | 两个生产者都记录了调用：`capture` 为 `on`（B7；扰动对照的 `off` 一臂从不是验收证据） |
   | `run.boot` | `proxy:begin`、`driver:begin` | 两份日志同一 boot_id 与时间命名空间 |
   | `run.proxy` | `proxy:begin`、`driver:proxy` | 代理日志是驱动启动的那个代理写的（pid、start_time） |
   | `run.window` | `proxy:begin`、`proxy:accept`、`proxy:exit`、`driver:begin`、`driver:proxy`、`driver:proxy_exit` | 代理日志在驱动的 `begin` 与它看到代理退出之间，且代理在驱动写它就绪之前已开始，连接都不早于 `attach`（生成 TUI 的前一行） |
   | `run.identity` | `driver:begin`、`driver:proxy` | 驱动、它的 TUI、它的代理是三个进程 |
+
+  时限（C18，C13.3；`tui_rules.BOUNDS`）。生产者对自己生命期每一步的时限各有一行 R4；从该步之前的那一行起算，而生产者的时钟在写完那一行之后才
+  起动，所以恰在时限边上的一轮可能被生产者接受而在这里被拒绝（更严，只会使一轮无效），从不相反。`proxy.rs`、`tui.rs`（测试之外）里每一处
+  时限、等待与周期都在下表，或归于一行 R4，或写明为什么没有：
+
+  | 生产者的时限（文件:行） | R4 行，或为什么没有 |
+  | --- | --- |
+  | `proxy.rs:104`、`proxy.rs:331` | `proxy.stop_bound`：relay 的回收期限 5 s |
+  | `tui.rs:1626` | `driver.ready_bound`：等代理就绪 30 s |
+  | `tui.rs:1581` | `driver.release_bound`：等放行 600 s |
+  | `tui.rs:1657` | `driver.tui_exit_bound`：等 TUI 结束 10 s，过时即杀 |
+  | `tui.rs:1668` | `driver.proxy_exit_bound`：等代理结束 60 s，过时即杀；`driver.proxy_exit` 另外拒绝被杀的 |
+  | `tui.rs:1710` | `driver.tui_exit_bound`、`driver.proxy_exit_bound`：`end_child` 由上两行的秒数算期限 |
+  | `tui.rs:879` | 无：等登记 60 s，在重放段内，它的每次调用与时钟值都被重新执行；过时的运行写 `stop`，由 `driver.stop` 拒绝 |
+  | `tui.rs:1047` | 无：段内一次接收的等待上限 50 ms，被重新执行 |
+  | `tui.rs:1131` | 无：每次等屏幕安静的上限 5 s（挂接、输入、尺寸末尾），段内，被重新执行；结局写在 `settle` 行 |
+  | `tui.rs:1181`、`tui.rs:1188` | 无：等编排者的保持与解除文件，10 s 与保持时长加 10 s，段内，被重新执行；过时的运行同样写 `stop` |
+  | `tui.rs:1470`、`tui.rs:1471`、`tui.rs:1472` | 无：计划的选项（每输入的界、安静期、首屏期限）的默认值，不是生命期时限；计划已封存，用到它们的段被重新执行 |
+  | `tui.rs:306`、`tui.rs:1650`、`tui.rs:1716` | 无：等待循环的 10 ms 周期，期限由所在的循环给出 |
+  | `proxy.rs:305` | 无：接受循环 20 ms 的轮询周期，停止之后最多多等一个周期，不是期限 |
+  | `proxy.rs:335` | 无：回收 relay 的 5 ms 周期，期限在 `proxy.rs:331` |
+  | `proxy.rs:1104` | 无：连接 host 的重试间隔 20 ms，relay 段内，被重新执行 |
+
+  没有时限的步骤：换回名字（`swap_back`）与两个生产者的写出，代理的写出由驱动的 `driver.proxy_exit_bound` 管住。
 
 - 有效性（R5，A1.9）。观测有效当且仅当：原始不变量成立（A1.2）；每段重放消费全部记录且无分歧；实时日志等于重放日志；蜕变与已知答案的检查
   通过（A1.3）；R4 接受生命期；报告经 A1.7 绑定。
@@ -1106,14 +1148,24 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   调用与字节，只留两份实时日志（写出前同样证明没有令牌）；`begin` 行与两个就绪文件写 `capture: off`，`token-verdict.json` 写
   `recorded: false`；重放与绑定都是 INVALID，R4 的 `run.capture` 使每个转换函数拒绝它作验收证据。次序 ABABAB，三对；每臂是 AC-015-05 的输入
   场景（80x24 与 180x40，各至少 1000 个输入）；两臂由同一段代码从实时日志取数（`on` 一臂的 p95 还须等于它的转换函数给出的）。界：输入 p95
-  之差（不论正负）≤ 10 ms，输入速率下降 ≤ 5%；它们核对的是工具，不是产品门槛，出界即停下报告，不重跑。测试
+  之差（不论正负）≤ 10 ms，输入速率下降 ≤ 5%；它们核对的是工具，不是产品门槛，出界即停下报告，不重跑。输入速率 = 该尺寸的输入数 ÷
+  （最后一个样本的 `visible` − 第一个样本的 `start`）（每秒；要求每个输入都已确认）；下降是（`off` 的速率 − `on` 的速率）÷ `off` 的速率，逐对、
+  逐尺寸比较，从不合并（`tui_perturb.facts`、`verdict`）。测试
   `t10s2b_r6c_b7_the_capture_is_within_its_perturbation_bounds`（`--ignored`，release 构建，单独一次）。
+  唯一一次正式运行（2026-12-16，release，三对，每个尺寸 1006 或 1011 个输入）的判定是 OUTSIDE：输入 p95 之差最大 0.16 ms，都在界内；六个速率
+  中第 2 对的 80x24 下降 11.0%，出界，其余五个在界内。按规程停下，没有重跑，也没有改界。
+  主控裁定（T10S2B-R-1950、R-1956）：**B7 尚未满足**。这次运行记为 OUTSIDE，并且就归因而言无效（INVALID）：它运行时，同一台机器上
+  同时运行着我们自己的一次 bundle，所以出界不能归于记录本身，这次运行也不能当作“记录不扰动测量”的证据。由 S2-C 在安静的机器上重跑；界不变。
   限度：没有事件负载（它由 S2-C 提供；事件 p95、合并窗口与翻页场景由 S2-C、S3、S4 各按同一规程测）；`off` 一臂仍会构造记录的文字再丢弃，
   所以对照量到的是加锁、保存、证明与写出的代价，不含格式化。
-- 测试：`tests/bundle/test_m4measure_bound.py`（绑定的每一环、INVALID 记录、扫掠）、`test_m4measure_captured.py`（一次真实运行的封存文件与
+- 测试：`tests/bundle/test_m4measure_bound.py`（绑定的每一环、INVALID 记录、扫掠）、`test_m4measure_rebound.py`（修订 8：唯一的构造处，读取时与绑定时
+  的链接、标记、摘要与逐字节核对，执行的字节，生产者的时限）、`test_m4measure_captured.py`（一次真实运行的封存文件与
   重放报告，压缩内嵌、由各文件的 sha256 管住：A1.2、绑定、R4、模型与转换函数，A1.7 的夹具）、`test_m4measure_model.py`（封存、只读固定名字的转换函数、
   `TRACE` 与 `OUTPUTS`、R4 每行的正反例与逐行消融、本节三张表与数据一致）、`test_m4measure_perturb.py`（对照的算术与界）；
-  `m4measure_driver.rs` 的 `t10s2b_r6c_*`（真实重放的绑定、`--no-capture` 的两个测试）、`m4measure_tui.rs` 的扫掠与对照。
-- 限度：绑定之前（驱动退出到 `bind_run` 结束之间）有权写 `D` 的同一用户可以同时改写捕获、记录与日志使其自洽，这是伪造，不在范围内；
-  `tui_path.derive` 的 `source` 参数不是凭证，只记下来源，凭证是 `read_run` 的绑定；`tests/bundle` 的其余测试用合成日志，内嵌的真实捕获只有
-  80x24 的两个输入，两个尺寸与两臂的真实运行在 Rust 测试里。
+  `m4measure_driver.rs` 的 `t10s2b_r6c_*`（真实重放的绑定；`--no-capture` 的三个测试：
+  `t10s2b_r6c_no_capture_keeps_the_live_journals_alone_and_is_no_observation`、
+  `t10s2b_r6c_a_capture_of_the_off_arm_is_refused_by_the_replay`、
+  `t10s2b_r6c_no_capture_proves_its_journal_before_it_is_written`）、`m4measure_tui.rs` 的扫掠与对照。
+- 限度：绑定之前（驱动退出到 `bind_run` 结束之间）有权写 `D` 的同一用户可以同时改写捕获、记录与日志使其自洽，这是伪造，不在范围内（上文的边界）；
+  `tests/bundle` 的其余测试用合成日志，放进由那次真实捕获复制出的绑定目录，同样只经 `read_run` 得到模型（`test_m4measure_rebound.placed`）；
+  内嵌的真实捕获只有 80x24 的两个输入，两个尺寸与两臂的真实运行在 Rust 测试里。

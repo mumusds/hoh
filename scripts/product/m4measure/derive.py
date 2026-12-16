@@ -6,12 +6,12 @@ The collector verifies the files before calling evaluate(); derive() accepts onl
 owners extend REQUIRED in code; neither a driver's claim nor the frozen environment can reduce these obligations.
 
 `bound_replay` is the one reader of a TUI run's replay.json (DC-T10S2B-OBS r6 A1.7): the report tui_bind.bind_run bound
-in the measure phase, from the evidence directory alone.
+in the measure phase, from the evidence directory alone, with everything the binding held held again (Amendment 8 C16).
 """
 from __future__ import annotations
 import hashlib, json, math
 from pathlib import Path
-import admission, collect
+import admission, collect, tui_chain
 
 PATHS = ('service', 'scope')
 SSE = ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
@@ -50,38 +50,75 @@ def replay_record(replay_sha256: str, executable_sha256: str, captures: list) ->
             'replay_sha256': replay_sha256, 'executable_sha256': executable_sha256, 'captures': captures}
 
 
-def bound_replay(evidence: Path, name: str) -> tuple[dict, dict]:
-    """(the report, its record) of the TUI run bound as `name`, or Unbound: the record is this execution's
-    (collect.read_bound); the file it names has the digest it names, taken over the very bytes parsed here; the
-    executable is the measured m4_measure of m4/builds.json; the captures are the report's own `sources`, each beside it
-    with that digest (hashed, never read for a fact)."""
-    evidence = Path(evidence)
+def measured(evidence: Path) -> dict:
+    """{path, sha256} of the measured m4_measure, as this execution's m4/builds.json names it, or tui_chain.Refused."""
+    path = Path(evidence) / 'm4/builds.json'
+    tui_chain.whole(path)
     try:
-        bound = collect.read_bound(evidence, evidence / 'm4' / name / 'record.json')
+        built = collect.read_bound(Path(evidence), path)['builds']['candidate']['binaries']['m4_measure']
+        if not all(isinstance(built[k], str) for k in ('path', 'sha256')):
+            raise TypeError
+    except (collect.CollectError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise tui_chain.Refused(f'm4/builds.json does not name the measured m4_measure: {type(exc).__name__}') from None
+    return built
+
+
+def bound_replay(evidence: Path, name: str) -> tuple[dict, dict]:
+    """(the report, its record) of the TUI run bound as `name`, or Unbound. Before any fact (Amendment 8 C16): no refusal
+    marker stands in its directory; builds.json, the record, the report, the binary and each sealed file is a regular file
+    with one name (tui_chain.whole); the record is this execution's (collect.read_bound); the report has the digest the
+    record names, taken over the very bytes parsed here; the executable is the measured m4_measure of m4/builds.json, and
+    the file at its path has that digest now; the captures are the report's own `sources`, both halves' sealed files, each
+    beside it with that digest; every line the report publishes is the sealed journal's, byte for byte (C5)."""
+    evidence = Path(evidence)
+    at = evidence / 'm4' / name
+    try:
+        markers = tui_chain.markers(at)
+        if markers:
+            raise Unbound(f'{", ".join(markers)}: the run is not whole')
+        names = [n for half in tui_chain.SEALED.values() for n in half]
+        linked = tui_chain.linked([evidence / 'm4/builds.json', *(at / n for n in ('record.json', REPLAY, *names))])
+        if linked:
+            raise Unbound(f'not bound: {linked}')
+        bound = collect.read_bound(evidence, at / 'record.json')
         record = bound['record']
         if record.get('valid') is not True:
             raise Unbound(f'the run is not valid: {", ".join(map(str, record["reasons"]))[:200]}')
-        data = (evidence / 'm4' / name / REPLAY).read_bytes()
+        data = tui_chain.read(at / REPLAY)
         digest = hashlib.sha256(data).hexdigest()
         if digest != record['replay_sha256']:
             raise Unbound('not the file the record names')
-        builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
-        measured = builds['candidate']['binaries']['m4_measure']['sha256']
-        if record['executable_sha256'] != measured:
+        built = measured(evidence)
+        if record['executable_sha256'] != built['sha256']:
             raise Unbound('written by another m4_measure than the measured one')
+        try:
+            if tui_chain.digest(built['path']) != built['sha256']:
+                raise tui_chain.Refused('not the file m4/builds.json names')
+        except tui_chain.Refused as exc:
+            raise Unbound(f'the measured m4_measure: {exc}') from None
         report = json.loads(data)
         captures = report['sources']
-        if canonical(record) != canonical(replay_record(digest, measured, captures)):
+        if canonical(record) != canonical(replay_record(digest, built['sha256'], captures)):
             raise Unbound('the record is not the report\'s')
         files = [{'path': f'm4/{name}/{f["name"]}', 'sha256': f['sha256']}
                  for f in [{'name': REPLAY, 'sha256': digest}, *captures]]
         if set(bound) != {'subcase', 'at', 'run', 'record', 'files'} or bound['subcase'] != name \
                 or canonical(bound['files']) != canonical(files):
             raise Unbound('the record names other files than the report')
-        for ref in files:
-            collect.checked_file(evidence, ref)
+        if sorted(s['name'] for s in captures) != sorted(names):
+            raise Unbound('sources: not both halves\' sealed files, each once')
+        sealed = {s['name']: tui_chain.read(at / s['name']) for s in captures}
+        for source in captures:
+            if hashlib.sha256(sealed[source['name']]).hexdigest() != source['sha256']:
+                raise Unbound(f'not bound: {source["name"]} is not the file that was replayed')
+        problems = [p for half in tui_chain.SEALED
+                    for p in tui_chain.unpublished(report if half == 'proxy' else report[half], half, sealed)]
+        if problems:
+            raise Unbound('; '.join(problems))
     except Unbound:
         raise
+    except tui_chain.Refused as exc:
+        raise Unbound(f'not bound: {exc}') from None
     except (collect.CollectError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise Unbound(f'not bound: {type(exc).__name__}') from None
     return report, record

@@ -7,6 +7,10 @@ code that orders them. `R4` is the one table of what they must be: each row name
 refusal (`R4 <name>: ...`). Inside a section nothing is restated here: its control flow is re-executed (A1.9). The
 detach's kinds (enter, restore, lock_held, lock_free) stay reserved for S3-A (A1.10): no row asks for one.
 
+BOUNDS: the time each producer allows a step of its lifecycle (Amendment 8 C18), each a row of R4. The producer's clock starts
+after the line the row counts from, so a step that ended just before the producer's deadline may be a run to the producer and
+none here, never the other way round. The bounds inside the sections are re-executed with them.
+
 TRACE: each Model field's producer lines, with C9's class: R, the replayed code wrote the line again; D, the line record's
 bytes and the live journal hold it, or the bound record and the file it names do. No field is of class V (held within
 bounds, never published). OUTPUTS: each converter output's Model fields. Both are data the tests hold to the code both
@@ -43,6 +47,27 @@ class Logs:
         if not found:
             raise Refused(f'{producer}: no {kind} line')
         return found[0]
+
+
+SECOND = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class Bound:
+    """A producer's own bound on a step: `end` at most `ns` after `start` (`producer:kind`), as `at` in its code says."""
+    start: str
+    end: str
+    ns: int
+    at: str
+
+
+BOUNDS = {
+    'proxy.stop_bound': Bound('proxy:stop', 'proxy:relay_end', 5 * SECOND, 'proxy.rs:104'),
+    'driver.ready_bound': Bound('driver:plan', 'driver:proxy', 30 * SECOND, 'tui.rs:1626'),
+    'driver.release_bound': Bound('driver:proxy', 'driver:release', 600 * SECOND, 'tui.rs:1581'),
+    'driver.tui_exit_bound': Bound('driver:hangup', 'driver:tui_exit', 10 * SECOND, 'tui.rs:1657'),
+    'driver.proxy_exit_bound': Bound('driver:tui_exit', 'driver:proxy_exit', 60 * SECOND, 'tui.rs:1668'),
+}
 
 
 @dataclass(frozen=True)
@@ -92,7 +117,7 @@ def _start(logs):
     if got != ['begin', 'plan', 'proxy']:
         raise at('driver', logs.driver[min(len(logs.driver) - 1, 2)],
                  f'the driver starts with begin, plan and proxy, not {", ".join(got)}')
-    for kind in ('plan', 'proxy'):
+    for kind in ('begin', 'plan', 'proxy'):
         logs.one('driver', kind)
 
 
@@ -149,6 +174,27 @@ def _exit(logs):
         raise at('driver', line, 'the exit not right after the proxy\'s')
 
 
+def _bounded(name: str) -> Callable:
+    """The check of BOUNDS' row `name`."""
+    bound = BOUNDS[name]
+
+    def check(logs):
+        producer, kind = bound.end.split(':')
+        since = logs.one(*bound.start.split(':')).mono_ns
+        for line in logs.all(producer, kind):
+            if line.mono_ns - since > bound.ns:
+                raise at(producer, line, f'{line.mono_ns - since} ns after the {bound.start.split(":")[1]}, more than the '
+                                         f'{bound.ns // SECOND} s of {bound.at}')
+    return check
+
+
+def _tui_exit_bound(logs):
+    line = logs.one('driver', 'tui_exit')
+    if line['killed'] is not False:
+        raise at('driver', line, 'the TUI was killed: it did not end within its bound (tui.rs:1657)')
+    _bounded('driver.tui_exit_bound')(logs)
+
+
 def _identity(line) -> tuple:
     return line['pid'], line['start_time']
 
@@ -172,7 +218,7 @@ def _run_proxy(logs):
 
 
 def _run_window(logs):
-    first, last = logs.proxy[0], logs.proxy[-1]
+    first, last = logs.one('proxy', 'begin'), logs.one('proxy', 'exit')
     if not (logs.one('driver', 'begin').mono_ns <= first.mono_ns <= logs.one('driver', 'proxy').mono_ns
             and last.mono_ns <= logs.one('driver', 'proxy_exit').mono_ns):
         raise Refused("run.window: the proxy log lies outside the driver's start and its proxy's exit")
@@ -193,20 +239,31 @@ R4 = (
     Rule('proxy.accept', ('proxy:accept',), 'every connection was accepted before the stop', _accept),
     Rule('proxy.relay', ('proxy:accept',), 'every accepted connection\'s relay connected first and ended once, last',
          _relay),
+    Rule('proxy.stop_bound', ('proxy:stop', 'proxy:relay_end'), 'every relay ended at most 5 s after the stop',
+         _bounded('proxy.stop_bound')),
     Rule('proxy.swap_back', ('proxy:swap_back',),
          'the socket names were exchanged back once, after the stop and after every relay\'s last line', _swap_back),
     Rule('proxy.exit', ('proxy:exit',), 'the proxy exited 0', _proxy_exit_status),
     Rule('driver.start', ('driver:begin', 'driver:plan', 'driver:proxy'),
          'the driver began, sealed its plan and saw its proxy ready, once each, in that order', _start),
+    Rule('driver.ready_bound', ('driver:plan', 'driver:proxy'), 'the proxy was ready at most 30 s after the plan',
+         _bounded('driver.ready_bound')),
     Rule('driver.stop', ('driver:stop',), 'the driver was not stopped before its plan\'s end', _stopped),
-    Rule('driver.release', ('driver:hangup',), 'the orchestrator\'s release came once, right after the proxy was ready '
+    Rule('driver.release', ('driver:release',), 'the orchestrator\'s release came once, right after the proxy was ready '
          '(a driver without it has only its lifecycle lines)', _release),
-    Rule('driver.registered', (), 'the orchestrator registered the TUI the driver published, the child it spawned',
+    Rule('driver.release_bound', ('driver:proxy', 'driver:release'),
+         'the release came at most 600 s after the proxy was ready', _bounded('driver.release_bound')),
+    Rule('driver.registered', ('driver:child', 'driver:tui', 'driver:registered'),
+         'the orchestrator registered the TUI the driver published, the child it spawned',
          _registered),
     Rule('driver.hangup', ('driver:hangup',), 'one hangup ends the section: only the exits follow it', _hangup),
     Rule('driver.tui_exit', ('driver:tui_exit',), 'the TUI ended once, after the hangup, with an exit code or a signal',
          _tui_exit),
+    Rule('driver.tui_exit_bound', ('driver:hangup', 'driver:tui_exit'),
+         'the TUI ended by itself at most 10 s after the hangup', _tui_exit_bound),
     Rule('driver.proxy_exit', ('driver:proxy_exit',), 'the proxy ended once, after the TUI, 0 on its stop', _proxy_exit),
+    Rule('driver.proxy_exit_bound', ('driver:tui_exit', 'driver:proxy_exit'), 'the proxy ended at most 60 s after the TUI',
+         _bounded('driver.proxy_exit_bound')),
     Rule('driver.exit', ('driver:exit',), 'the driver exited 0, right after its proxy\'s exit', _exit),
     Rule('run.capture', ('proxy:begin', 'driver:begin'), 'both producers recorded their calls (B7)', _run_capture),
     Rule('run.boot', ('proxy:begin', 'driver:begin'), 'both logs are on one boot and time namespace', _run_boot),

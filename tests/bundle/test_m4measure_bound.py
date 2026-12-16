@@ -180,7 +180,7 @@ class T10S2BR6CBinding(unittest.TestCase):
         invalid(self, run.read('tui-none-1'), 'not bound')
         # And what the derivation makes of its journals alone is no model: every converter refuses it (C15).
         got = tui_path.derive(run.report['journal'], run.report['driver']['journal'])
-        self.assertFalse(tui_path.sealed(got) and not got.invalid)
+        self.assertFalse(tui_path.sealed(got))
         for name in CONVERTERS:
             out = getattr(tui_path, name)(got)
             self.assertTrue(out.get('invalid') or out.get('reason') == 'OBSERVATION_INVALID', (name, out))

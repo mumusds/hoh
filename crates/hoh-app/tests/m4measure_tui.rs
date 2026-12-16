@@ -389,9 +389,9 @@ if corrupt:
     for producer, log in (('proxy', proxy), ('driver', driver)):
         for label, kind, bad in tui_path.corruptions(log, producer):
             logs = (bad, driver) if producer == 'proxy' else (proxy, bad)
-            c = tui_path.derive(*logs, source=m.source)
+            c = tui_path.derive(*logs)
             counts[f'{producer}:{kind}'] = counts.get(f'{producer}:{kind}', 0) + 1
-            if not c.invalid:
+            if 'invalid' not in c:
                 survived.append(label)
     out['corruptions'] = {'total': sum(counts.values()), 'counts': counts, 'survived': survived[:20],
                           'lines': {'proxy': len(proxy), 'driver': len(driver)}}
@@ -2913,11 +2913,14 @@ fn t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read() -> R {
 /// `stable`, and with `enter` the lock held from 50 ms before it, the Enter, the restore 300 ms and the TUI's exit
 /// 400 ms after it. Each run has its own driver and TUI identity (k). The spec: {runs: [{proxy, k, enter, stable}]};
 /// out: every run's model (invalid), cache verdict and detach sample, and the round's detach verdict (tuple of models).
+/// A model is read_run's alone (Amendment 8 C15), so the two logs are placed in a bound directory, as every synthetic log of
+/// tests/bundle is (test_m4measure_rebound.placed): no run wrote these driver logs, and these models are no evidence.
 const SYNTH: &str = r##"
 import json, sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[1] + '/scripts/product/m4measure')
+sys.path[:0] = [sys.argv[1] + '/scripts/product/m4measure', sys.argv[1] + '/tests/bundle']
 import tui_path
+from test_m4measure_rebound import placed
 MS = 1_000_000
 def driver(proxy, k, enter, stable):
     p0 = proxy[0]
@@ -2966,9 +2969,9 @@ spec = json.loads(sys.argv[2])
 models, out = [], {'runs': []}
 for r in spec['runs']:
     proxy, refused = tui_path.read_proxy(Path(r['proxy']).parent)
-    # No run wrote these driver logs, so no binding names them: the source says so, and these models are no evidence.
-    synthetic = tui_path.Source(replay_sha256='synthetic', executable_sha256='synthetic', captures=())
-    m = tui_path.derive(proxy, driver(proxy, r['k'], r['enter'], r['stable']), refused=refused, source=synthetic)
+    if refused:
+        sys.exit(f'{r["proxy"]}: {refused}')
+    m = placed(proxy, driver(proxy, r['k'], r['enter'], r['stable']))
     models.append(m)
     out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
                         'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})
