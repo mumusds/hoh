@@ -230,6 +230,12 @@ struct Early {
     seq: Option<u64>,
 }
 
+/// One `thread/tokenUsage/updated` total for this thread, in arrival order.
+struct UsageSample {
+    turn: Option<String>,
+    total: f64,
+}
+
 /// Everything one App Server turn knows.
 struct State<'a> {
     /// The store in the direct mode; none in the runner's, which records what the turn saw (docs/adr/ADR-022.md
@@ -259,6 +265,9 @@ struct State<'a> {
     thread_result: Option<Value>,
     model: Option<String>,
     usage: Option<Value>,
+    /// Totals seen for this thread, including a resumed thread's total from before this turn.
+    /// A replayed early frame is noted twice; the baseline is the sample before this turn's first.
+    usage_samples: Vec<UsageSample>,
     status: Option<String>,
     error: Option<Value>,
     reply: Option<String>,
@@ -649,6 +658,14 @@ impl State<'_> {
         seq: Option<u64>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
+        // Note before the early buffer. A resumed thread reports its previous total before this
+        // turn's id is known, and that frame is not this turn's notification (DC-TOKACCT T2).
+        if method == "thread/tokenUsage/updated"
+            && self.thread_id.is_some()
+            && params["threadId"].as_str() == self.thread_id.as_deref()
+        {
+            self.note_usage_sample(params);
+        }
         if let Some((thread, turn)) = scope_of(method, params) {
             let this_thread = self.thread_id.is_some() && thread == self.thread_id;
             if this_thread && self.turn_id.is_none() && self.phase < Phase::Done {
@@ -696,6 +713,76 @@ impl State<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn note_usage_sample(&mut self, params: &Value) {
+        let Some(total) = params
+            .pointer("/tokenUsage/total/totalTokens")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+        else {
+            return;
+        };
+        self.usage_samples.push(UsageSample {
+            turn: params["turnId"].as_str().map(str::to_owned),
+            total,
+        });
+    }
+
+    /// This attempt's consumption is max(total during this turn) minus the thread total before
+    /// the turn. A fresh monotonic turn whose last total already is that value keeps the object
+    /// codex sent (M1T04R-19). A resumed thread with no total before the turn stays unknown.
+    /// A later rewrite that lowers the total does not (the max stands). A negative delta is unknown.
+    fn finish_usage(&mut self) {
+        let resumed = self.turn.launch.resume.is_some();
+        let our = self.turn_id.as_deref();
+        let Some(first) = self
+            .usage_samples
+            .iter()
+            .position(|sample| our.is_some() && sample.turn.as_deref() == our)
+        else {
+            if resumed {
+                self.usage = None;
+            }
+            return;
+        };
+        if first == 0 && resumed {
+            self.usage = None;
+            return;
+        }
+        let baseline = if first == 0 {
+            0.0
+        } else {
+            self.usage_samples[first - 1].total
+        };
+        let max = self.usage_samples[first..]
+            .iter()
+            .map(|sample| sample.total)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let delta = max - baseline;
+        if !baseline.is_finite() || !max.is_finite() || !delta.is_finite() || delta < 0.0 {
+            self.usage = None;
+            return;
+        }
+        let last_total = self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.pointer("/total/totalTokens"))
+            .and_then(Value::as_f64);
+        // The last frame already carries this attempt's total. Leave the object untouched.
+        if baseline == 0.0 && last_total == Some(delta) {
+            return;
+        }
+        if let Some(total) = self
+            .usage
+            .as_mut()
+            .and_then(|usage| usage.get_mut("total"))
+            .and_then(Value::as_object_mut)
+        {
+            total.insert("totalTokens".to_owned(), json!(delta));
+            return;
+        }
+        self.usage = Some(json!({ "total": { "totalTokens": delta } }));
     }
 
     /// A server request: the headless policy answers it at once; one not in the version's registry is also kept as an
@@ -982,6 +1069,7 @@ impl<'a> State<'a> {
             thread_result: None,
             model: None,
             usage: None,
+            usage_samples: Vec::new(),
             status: None,
             error: None,
             reply: None,
@@ -1262,6 +1350,7 @@ impl<'a> State<'a> {
             )
             .await?;
         }
+        self.finish_usage();
         let recorded = self.take_recorded();
         Ok(Drove::Ended(Box::new(Driven {
             state,
