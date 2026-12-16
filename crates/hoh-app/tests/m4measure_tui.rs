@@ -391,7 +391,8 @@ if corrupt:
             logs = (bad, driver) if producer == 'proxy' else (proxy, bad)
             c = tui_path.derive(*logs)
             counts[f'{producer}:{kind}'] = counts.get(f'{producer}:{kind}', 0) + 1
-            if 'invalid' not in c:
+            # Refused: with a reason, and with no fact beside it (R-2052).
+            if not c.get('invalid') or set(c) != {'invalid'}:
                 survived.append(label)
     out['corruptions'] = {'total': sum(counts.values()), 'counts': counts, 'survived': survived[:20],
                           'lines': {'proxy': len(proxy), 'driver': len(driver)}}
@@ -3066,6 +3067,11 @@ fn detach_run(shape: &str, k: usize, keep: &Path) -> R<(PathBuf, i64)> {
         drop(client);
     }
     drop(server);
+    // The driver stops its proxy after the TUI's exit (B8, R4 `run.stop_order`): here that exit is SYNTH's `tui_exit`,
+    // 400 ms after the Enter.
+    while mono_ns() <= enter + 400 * MS {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let view = proxy.stop()?;
     assert_derived(&view);
     Ok((log, enter))

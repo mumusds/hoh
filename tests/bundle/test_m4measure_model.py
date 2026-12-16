@@ -21,7 +21,7 @@ EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 sys.path.insert(0, str(PKG))
 import derive, tui_bind, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, outputs  # noqa: E402
-from test_m4measure_rebound import BOUNDS, late  # noqa: E402
+from test_m4measure_rebound import BOUNDS, binding, late  # noqa: E402
 from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
 
@@ -77,6 +77,15 @@ def flat(value, path=()):
             out.setdefault('.'.join(at), []).append(v)
     walk(value, ())
     return {k: v for k, v in out.items() if k != 'invalid'}
+
+
+def reasons_alone(test, m):
+    """The invalid model holds its reasons and nothing else: every other field is its declaration's own default, of its type
+    (R-2054: None is no empty tuple)."""
+    test.assertTrue(m.invalid)
+    fields = [f for f in dataclasses.fields(tui_path.Model) if f.name != 'invalid']
+    test.assertEqual({f.name: (type(getattr(m, f.name)), getattr(m, f.name)) for f in fields},
+                     {f.name: (type(f.default), f.default) for f in fields})
 
 
 class T10S2BR6CSealed(unittest.TestCase):
@@ -137,18 +146,18 @@ class T10S2BR6CSealed(unittest.TestCase):
                         ('a line of a section', model(edit(proxy, 'event', id=None), driver)),
                         ('a line that does not load', model(proxy[:-1], driver))):
             with self.subTest(case=what):
-                self.assertTrue(m.invalid)
-                held = {f.name: getattr(m, f.name) for f in dataclasses.fields(m) if f.name != 'invalid'}
-                self.assertEqual({k for k, v in held.items() if v}, set())
+                reasons_alone(self, m)
         source = inspect.getsource(tui_path)
         self.assertEqual(len(re.findall(r'\bModel\(_SEAL', source)), 1, 'one place builds a model')
 
     def test_s2b_r6c_the_converters_load_only_the_pinned_names(self):
         # r5 M6: each converter and every module function it reaches; a name outside the list (a file, a counter, a
         # mutable global, a look-back constant read here) fails.
-        functions = {'_why', 'sealed', '_digest', '_attempt', 'cache_facts', 'detach_sample', 'input_samples'}
-        pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', 'hashlib',
-                              'all', 'any', 'dict', 'enumerate', 'isinstance', 'list', 'map', 'repr', 'sorted', 'tuple', 'zip'}
+        # Nor what an object says of itself (C20): no repr, no str() of one, no isinstance.
+        functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples'}
+        pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
+                              'all', 'any', 'bool', 'dict', 'enumerate', 'int', 'len', 'list', 'map', 'object', 'set', 'sorted',
+                              'str', 'tuple', 'type', 'zip', 'TypeError'}
         seen, loaded, todo = set(), set(), list(CONVERTERS) + ['detach_verdict']
 
         def names(code):
@@ -295,6 +304,7 @@ class T10S2BR6CTrace(unittest.TestCase):
 
     def test_s2b_r6c_an_edit_changes_only_the_fields_that_name_its_line(self):
         changed, accepted = {}, 0
+        sources = {field for field in tui_rules.TRACE if field.startswith('Source.')}
         for proxy, driver in self.runs():
             base = leaves(model(proxy, driver))
             self.assertEqual(model(proxy, driver).invalid, ())
@@ -305,10 +315,13 @@ class T10S2BR6CTrace(unittest.TestCase):
                         continue
                     accepted += 1
                     got = leaves(m)
-                    # The bound files' digests are the binding's: another log is another report.
+                    # What it is from is the binding's, whatever line was edited (R-2053): the same executable, and each
+                    # digest the one of the file that is bound now; another log is another report.
+                    self.assertEqual({field: got.get(field) for field in sources}, binding(), f'{half}:{place}')
+                    self.assertEqual(got['Source.executable_sha256'], base['Source.executable_sha256'])
                     self.assertNotEqual(got['Source.replay_sha256'], base['Source.replay_sha256'])
-                    for field in set(base) | set(got):
-                        if field in tui_rules.TRACE and got.get(field) != base.get(field) and not field.startswith('Source.'):
+                    for field in (set(base) | set(got)) - sources:
+                        if field in tui_rules.TRACE and got.get(field) != base.get(field):
                             changed.setdefault(field, set()).add(f'{half}:{place}')
         self.assertGreater(accepted, 200)
         for field, places in changed.items():
@@ -490,6 +503,8 @@ class T10S2BR6CProtocol(unittest.TestCase):
         yield 'run.window', 'before the driver', edit(p, 'begin', mono_ns=100 * MS), d
         yield 'run.window', 'ready before it began', edit(p, 'begin', mono_ns=1060 * MS), d
         yield 'run.window', 'a connection before the spawn', edit(p, 'accept', mono_ns=1100 * MS), d
+        yield 'run.stop_order', 'the stop one nanosecond before the TUI\'s end', edit(
+            p, 'stop', mono_ns=nth(d, 'tui_exit')['mono_ns'] - 1), d
         for row, start, end, ns in BOUNDS:
             yield row, 'one nanosecond past it', *late((p, d), start, end, ns + 1)
         yield 'driver.tui_exit_bound', 'killed', p, edit(d, 'tui_exit', exit=None, signal=9, killed=True)
@@ -533,7 +548,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
                 'driver': (valid_run()[0], edit(valid_run()[1], 'begin', capture='off'))}.items():
             m = model(proxy, driver)
             with self.subTest(off=producer):
-                self.assertEqual({f.name for f in dataclasses.fields(m) if getattr(m, f.name)}, {'invalid'})
+                reasons_alone(self, m)
                 self.assertEqual(m.invalid, (f'R4 run.capture: {producer} line 0 (begin): capture=off: the perturbation '
                                              'A/B\'s arm, never acceptance (B7)',))
                 for name in ('attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'):
