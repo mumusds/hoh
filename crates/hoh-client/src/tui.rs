@@ -209,8 +209,9 @@ impl Conn {
                         if run_id.is_empty() {
                             // (DC-FLAKE69-HOST H1-H4) The project's page is read by the one page request of the
                             // reader: a 503 or no answer is said once and the host is looked for again before the same
-                            // page is read of the host found again (R-102); any other answer is the route's, said
-                            // once while it lasts (H4) and polled as before.
+                            // page is read of the host found again (R-102). A 500 or a 404 is the route's answer, said
+                            // once per outage and polled until a usable 200 (status 200 and a positive watermark) ends
+                            // it (H4, FL69-R-201).
                             let page = match feed::page(
                                 &connection,
                                 "/v1/project/events?order=desc&limit=1",
@@ -2315,9 +2316,8 @@ fn reconnect_shown(
     shown: &mut Option<String>,
 ) -> Result<(), String> {
     let result = reconnect(app, conn, link);
-    // The clear is the fix. Until then a success leaves the text the loop drew, and the same refusal is skipped.
     if result.is_ok() {
-        let _kept = shown.as_deref();
+        *shown = None;
     }
     result
 }

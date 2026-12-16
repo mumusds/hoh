@@ -1042,7 +1042,9 @@ enum Life {
 /// A host of the test's own on one socket path whose life the test changes while a reader is attached. It knows
 /// both tokens (the first host's and the next one's) and is the host its [`Again::life`] names. Every request is
 /// written down as `METHOD path first|second|none` by the token it carried, and `no-answer` when it was closed
-/// without one; the streams it serves stay open until [`Again::end_streams`] or the stub is dropped.
+/// without one; the streams it serves stay open until [`Again::end_streams`] or the stub is dropped. A served
+/// stream is held before its first byte is written (FL69-R-202), so a close that races the first byte still
+/// reaches the stream the reader already saw.
 struct Again {
     socket: PathBuf,
     token: String,
@@ -1127,13 +1129,15 @@ impl Again {
                                 );
                             }
                         }
-                        let _ = stream.write_all(&bytes);
-                        if stream_open {
+                        // Hold a clone before the first byte (FL69-R-202). Dropping one fd does not close the
+                        // connection while the other is alive, and `end_streams` closes what is already held.
+                        if stream_open && let Ok(kept) = stream.try_clone() {
                             held_in
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(stream);
+                                .push(kept);
                         }
+                        let _ = stream.write_all(&bytes);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
