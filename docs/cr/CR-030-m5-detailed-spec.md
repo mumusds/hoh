@@ -1,8 +1,8 @@
 # CR-030 · M5 证据、恢复与 Pi 插件需求细化（第 4 稿，r2 增量）
 
 ID：CR-030
-状态：DRAFT r2 (CR-030 APPROVED r1 2026-11-21; r2 pending CTO approval after an independent delta review)
-批准人：r2 待 CTO 在独立增量审查后批准；r1：CTO 依 CR-003 D1 预授权批准（2026-11-22）：设计审查第 1 轮（Claude）FAIL、第 2 轮（Grok）FAIL、第 3 轮（Claude）FAIL，同一类问题（发布验证证据的成员归属）连续三轮后由 CTO 写设计修正 DC-1，第 4 稿实现，第 4 轮（Codex，新会话，轮次上限）PASS 无发现（审查收敛规则，所有者 2026-11-21）；Q1–Q7 已采纳。批准不是应用：本 CR 在 M5-T01 领取时（M4-T04 之后）按当时的 main 与已应用的 M4 规格重新核对后应用并 relock
+状态：APPROVED r2（2026-12-16，CTO 依 CR-003 D1；r1 已于 2026-11-21 批准）；尚未应用：在 M5-T01 领取时按当时的 main 重新核对后应用并 relock
+批准人：r2：CTO 依 CR-003 D1 批准（2026-12-16）。增量审查第 1–4 轮（Codex）均 FAIL，四次修订后在上限轮之后由新会话做最后一轮（Codex），仍 FAIL（high CR030R2-R-400）。按所有者 2026-11-23 的常设指示（不弹窗，执行 lead 的建议并报告）由 lead 决定：写设计修正 DC-CR030-UNKNOWN 补充 1（U8–U10）并做 fix5；修订差异审查（Codex）RESOLVED R-400..R-404，又发现 high R-450 与 medium R-451；lead 写补充 2（U11、U12）并由非 Claude 写者（agy）做 fix6；lead 核对 fix6 PASS 后批准。审查记录 `reports/reviews/M5-T01-CR-030-r2.md`；升级处理与剩余风险已报告所有者。r1：r1：CTO 依 CR-003 D1 预授权批准（2026-11-22）：设计审查第 1 轮（Claude）FAIL、第 2 轮（Grok）FAIL、第 3 轮（Claude）FAIL，同一类问题（发布验证证据的成员归属）连续三轮后由 CTO 写设计修正 DC-1，第 4 稿实现，第 4 轮（Codex，新会话，轮次上限）PASS 无发现（审查收敛规则，所有者 2026-11-21）；Q1–Q7 已采纳。批准不是应用：本 CR 在 M5-T01 领取时（M4-T04 之后）按当时的 main 与已应用的 M4 规格重新核对后应用并 relock
 日期：2026-11-22（沿用所引用 CTO/所有者决定的标注日期；执行日志保留实际 UTC 时间）；r2 增量：2026-12-15
 原稿输入基线：`8d9ae599d30982fd431b950dec229786cdc15379`；本次修订起点：`f0c2ff12e8264b9ad8b92c349a88869bdade8282`；工作树 `/home/ai/dev/hoh-wt/m5-spec`；分支 `prep/M5-T01-spec`（以上为 r1 的历史）。r2 输入基线：main `bc4af00b`（锁 revision 43，31 个受锁文件；70 项需求、246 条 AC、51 项 detailed、73 个任务），r1 副本由 `eccf685e` 逐字节带入；分支 `prep/M5-T01-spec-r2`
 适用任务：M5-T01 准备；正式应用仍须 M4-T04 完成、领取 M5-T01、独立审查通过及 CTO 按 CR-003 D1 批准
