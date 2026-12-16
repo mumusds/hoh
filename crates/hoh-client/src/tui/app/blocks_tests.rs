@@ -1634,6 +1634,7 @@ mod fix3;
 
 mod fix4;
 mod fix5;
+mod ioracle;
 mod s5b1;
 mod s5b2;
 
