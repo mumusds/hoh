@@ -71,8 +71,12 @@ pub(super) fn load(
     // The oldest is the window's minimum seq, not its first row: it does not rest on the row order
     // the SQL returns (M4T06S3-403).
     let mut covered = Vec::new();
-    for binding in &bindings {
-        let window = binding_window(conn, *generation, run_id, watermark, binding)?;
+    for binding in &mut bindings {
+        let (window, latest) = binding_window(conn, *generation, run_id, watermark, binding)?;
+        // The session lookup wins even if its attempt has no events at H.
+        if binding.resolved_model.is_none() {
+            binding.resolved_model = latest;
+        }
         if window.len() == WINDOW
             && let Some(oldest) = window.iter().map(|fact| fact.seq).min()
         {
@@ -114,8 +118,13 @@ fn binding_window(
     run_id: &str,
     watermark: i64,
     binding: &BindingInput,
-) -> Result<Vec<FactInput>, PersistError> {
+) -> Result<(Vec<FactInput>, Option<AttemptModel>), PersistError> {
     let mut statement = conn.statement(ReadSql::ActivityBindingWindow)?;
+    // With no session match, use the newest attempt represented in this role/epoch
+    // window. A primary-key lookup per indexed row gives creation order even when
+    // the starts have fallen out of the window and an older attempt writes last.
+    let mut latest = None;
+    let mut newest = None;
     let rows = statement
         .query_map(
             params![
@@ -126,6 +135,16 @@ fn binding_window(
                 binding.role_epoch
             ],
             |row| {
+                if binding.resolved_model.is_none()
+                    && let Some(rowid) = row.get::<_, Option<i64>>(4)?
+                    && newest.is_none_or(|previous| rowid > previous)
+                {
+                    newest = Some(rowid);
+                    latest = Some(AttemptModel {
+                        attempt_id: row.get(5)?,
+                        model: row.get(6)?,
+                    });
+                }
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -150,7 +169,7 @@ fn binding_window(
             role_epoch: binding.role_epoch,
         });
     }
-    Ok(facts)
+    Ok((facts, latest))
 }
 
 fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {

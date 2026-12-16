@@ -553,7 +553,7 @@ impl ReadSql {
                 "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value"
             }
             ReadSql::ActivityBindingWindow => {
-                "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq"
+                "SELECT w.seq, e.kind, e.payload_json, e.created_at, w.attempt_rowid, w.attempt_id, w.resolved_model FROM (SELECT i.seq, a.rowid AS attempt_rowid, a.attempt_id, a.resolved_model FROM ui_event_index i INDEXED BY ui_events_binding_seq LEFT JOIN attempts a ON a.attempt_id = i.attempt_id AND a.role_epoch = i.role_epoch WHERE i.generation = ?1 AND i.run_id = ?4 AND i.role = ?2 AND i.role_epoch = ?5 AND i.seq <= ?3 ORDER BY i.seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq"
             }
             ReadSql::ActivityInFlight => {
                 "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
