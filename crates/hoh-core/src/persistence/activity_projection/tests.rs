@@ -291,6 +291,90 @@ fn m4t06s3_105_activity_reads_do_not_grow_with_history() -> R {
     Ok(())
 }
 
+/// CR-064 / CTXHIST-R-200. Grow each dimension separately. Unrelated rows
+/// come *after* the target, so a reverse walk with residual filters pays for
+/// them. The binding's own older rows precede the target.
+#[test]
+fn m4t06s3_105_latest_attempt_search_is_bounded_on_session_miss() -> R {
+    let sql = ReadSql::ActivityLatestSessionModel.sql();
+    assert!(
+        sql.contains("FROM attempt_bindings b"),
+        "missing binding lookup: {sql}"
+    );
+    for (dimension, task, epoch) in [
+        ("role", "qa", 2),
+        ("run", "other", 2),
+        ("epoch", "t-0", 1),
+        ("same binding", "t-0", 2),
+    ] {
+        let mut steps = Vec::new();
+        for n in [100, 800] {
+            let dir = tempfile::tempdir()?;
+            let (db, _, _) = world(&dir, 1)?;
+            db.execute_batch(
+                "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at)
+                   VALUES ('other','p1','s1','RUNNING','BUILD','2026-12-03T00:00:00Z');
+                 INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+                   VALUES ('qa','r-105','s1','ACCEPTED','qa',2),
+                          ('other','other','s1','ACCEPTED','developer',1);",
+            )?;
+            let insert = |id: &str, task: &str, epoch: i64| {
+                db.execute(
+                    "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+                     VALUES (?1,?2,'SETTLED',?3,1,1)",
+                    params![id, task, epoch],
+                )
+            };
+            let same = task == "t-0" && epoch == 2;
+            if !same {
+                insert("target", "t-0", 2)?;
+            }
+            for i in 0..n {
+                insert(&format!("past-{i}"), task, epoch)?;
+            }
+            if same {
+                insert("target", "t-0", 2)?;
+            }
+            let values = [
+                RUN.to_owned().into(),
+                ROLE.to_owned().into(),
+                2_i64.into(),
+                rusqlite::types::Value::Null,
+            ];
+            let plan = plan_of(&db, sql, &values)?;
+            let searches: Vec<_> = plan
+                .iter()
+                .map(|r| r.2.as_str())
+                .filter(|line| line.starts_with("SEARCH b ") || line.starts_with("SEARCH a "))
+                .collect();
+            assert_eq!(
+                searches,
+                [
+                    "SEARCH b USING INDEX attempt_bindings_binding (run_id=? AND role=? AND role_epoch=?)",
+                    "SEARCH a USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)",
+                ],
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|r| r.2.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+            let mut statement = db.prepare(sql)?;
+            let ids = statement
+                .query_map(rusqlite::params_from_iter(&values), |r| {
+                    r.get::<_, String>(2)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(ids, ["target"], "{dimension} N={n}");
+            let vm = statement.get_status(StatementStatus::VmStep);
+            eprintln!("CR-064 {dimension} N={n} vm_steps={vm} plan={plan:?}");
+            steps.push(vm);
+        }
+        assert!(steps[1] <= steps[0] * 3 / 2 + 64, "{dimension}: {steps:?}");
+    }
+    Ok(())
+}
+
 /// Whether a SEARCH by `index` with `constraints` (the plan's `(a=? AND b=?)` text) is a unique
 /// lookup: the index is UNIQUE and every one of its columns is bound by `=`.
 fn index_is_unique(conn: &Connection, index: &str, constraints: &str) -> bool {
