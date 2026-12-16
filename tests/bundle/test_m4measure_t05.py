@@ -1,0 +1,245 @@
+"""Handwritten S2-B journals, never PTY measurements or release results (TEST-012-01)."""
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from helpers import ROOT
+from test_m4measure_tui import DriverLog, ProxyLog, MS, S
+
+sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
+import tui_path
+import t05_judge as judge
+
+KINDS = ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff')
+DEBUG = ('test_012_01_parametric_block_producer_markers_and_frame_bounds',
+         'test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
+         'test_012_01_t05_driver_captures_replays_and_restores_socket')
+
+
+def logs():
+    # Log helpers only serialize hand-placed lines (including the r6 relay totals).
+    d, p = DriverLog(), ProxyLog()
+    d.attach()
+    c = p.conn(1250 * MS)
+    r = p.request(c, '/v1/runs/L')
+    p.response(r, 1260 * MS, body=40, watermark=5)
+    p.close(c, 1270 * MS)
+    return p, d
+
+
+def finish(p, d, open_conns=()):
+    d.end_phase(d.t + 400 * MS)
+    p.end(max(p.t, d.t) + MS, open_conns=open_conns)
+    d.finish(p.t)
+    return tui_path.derive(p.lines, d.lines)
+
+
+def openings(*, slow=5, count=100, extra=0, retract=False, unseen=False, fractional=False):
+    p, d = logs()
+    plan = []
+    for kind in KINDS:
+        n = count if kind == 'tool' else 100 + (extra if kind == 'task' else 0)
+        for ordinal in range(1, n + 1):
+            pos = len(plan) + 1
+            block = 'block-' + kind
+            sha = hashlib.sha256(kind.encode()).hexdigest()
+            key = 'double_click' if ordinal == 1 else 'enter'
+            plan.append(dict(id=f'80x24/{pos}', kind=kind, ordinal=ordinal, block_id=block, sha256=sha))
+            start = d.t + MS
+            expected = f't05-first/{kind}/{ordinal}/{sha}/{block}'
+            i = d.add('input', start, of=d.phase_line, key=key, expected=expected, single_line=True)
+            # Both frames in one chunk. Read and first (loading) frame are fast, the hit is frame two.
+            tool = kind == 'tool'
+            d.chunk(start + 2 * MS)
+            d.frame(i, 'loading')
+            latency = 500 * MS + int(ordinal <= slow) if tool else 5 * MS
+            d.t = start + latency
+            f = d.frame(i, 'draft', end='hide')
+            if tool and ordinal == 1 and fractional:
+                d.lines[f]['mono_ns'] = float(d.t)
+            if tool and ordinal == 1 and unseen:
+                d.add('timeout', start + 2 * S, of=i)
+                d.settle(d.t + 400 * MS, i)
+            else:
+                d.add('outcome', of=f, status='seen')
+            d.add('check', of=i, ok=not (tool and ordinal == 1 and retract))
+    return finish(p, d), plan
+
+
+def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
+          limit=500, route='tasks', artifact='tool-part'):
+    p, d = logs()
+    # A body, descriptor and extra page. Releasing the body on headers would hide a peak of three.
+    a, b, c = [p.conn(2 * S) for _ in range(3)]
+    first = p.request(a, '/v1/artifacts/' + artifact, rng=[17, 16 + span])
+    head = p.response(first, 2001 * MS, status=206, media='other', body=length, end=False)
+    second = p.request(b, f'/v1/runs/L/events?limit={limit}', 2002 * MS)
+    if not unfinished:
+        p.add('body_end', 2003 * MS, of=head, items=None, watermark=None)
+    path = '/v1/artifacts/tool-part/search' if route == 'search' else '/v1/runs/L/' + route
+    third = p.request(c, path + '?limit=100', (2003 if tie else 2004) * MS)
+    p.response(second, 2005 * MS, body=1234, items=5)
+    p.response(third, 2006 * MS, body=200, items=10)
+    for conn in (b, c):
+        p.close(conn)
+    if not unfinished:
+        p.close(a)
+    if post:
+        conn = p.conn(2100 * MS)
+        r = p.request(conn, '/v1/commands', method='POST',
+                      command=None if post == 'incomplete' else ('SendInput', 'x'))
+        if post != 'incomplete':
+            p.response(r, status=post, body=10)
+        p.close(conn)
+    d.key('char', '> draft', 3 * S)
+    return finish(p, d, (a,) if unfinished else ())
+
+
+def debug():
+    return [dict(test_id='TEST-012-01', name='t05::' + n, status='PASS') for n in DEBUG]
+
+
+def owners():
+    resident = [1000, 4194304, 0, 1000] + [0] * 84
+    return [dict(resident=resident, peak=resident.copy(), paint=[1, 0, 0, 0, 0, 1])]
+
+
+class T05(unittest.TestCase):
+    def passed(self, result):
+        self.assertEqual(result['status'], 'PASS', result.get('reason'))
+        self.assertIs(result['gate'], False)
+        self.assertEqual(result['mode'], 'component')
+
+    def failed(self, result, reason=None):
+        self.assertEqual(result['status'], 'FAIL')
+        if reason:
+            self.assertEqual(result.get('reason'), reason)
+
+    def test_012_01_first_screen_frame_clock_per_kind_and_sample_loss(self):
+        model, plan = openings()
+        self.assertFalse(model.invalid, model.invalid)
+        verdict = judge.first_screens(model, plan)
+        self.passed(verdict)
+        self.assertEqual(set(verdict['kinds']), set(KINDS))
+        self.assertEqual(verdict['kinds']['tool'], dict(n=100, p95_ns=500000000))
+        self.assertEqual(verdict['kinds']['message']['p95_ns'], 5000000)
+        self.assertEqual(verdict['sample_lost'], 0)
+        self.failed(judge.first_screens(*openings(slow=6)), 'FIRST_SCREEN_P95')
+        # At 101 the nearest rank is 96, not 95.
+        self.failed(judge.first_screens(*openings(slow=6, count=101)), 'FIRST_SCREEN_P95')
+        self.passed(judge.first_screens(*openings(count=101)))
+        for changed in [dict(count=99, extra=1), dict(count=0), dict(retract=True), dict(fractional=True)]:
+            with self.subTest(changed=changed):
+                self.failed(judge.first_screens(*openings(**changed)))
+        self.failed(judge.first_screens(*openings(unseen=True)), 'SAMPLE_LOST')
+        for incorrect in [plan[:-1], plan + plan[:1], [dict(plan[0], kind='tool'), *plan[1:]],
+                          [dict(plan[0], block_id='different'), *plan[1:]]]:
+            self.failed(judge.first_screens(model, incorrect))
+
+    def test_012_01_copy_candidate_text_and_no_commands(self):
+        with tempfile.TemporaryDirectory(prefix='s5b3-copy-') as tmp:
+            project = Path(tmp)
+            exports = project / '.hoh/exports'
+            exports.mkdir(parents=True)
+            records, receipts = {}, {}
+            for seq, kind in enumerate(KINDS, 1):
+                raw = f'X {kind} 正文 X'.encode() + (b'\n' if kind == 'diff' else b'')
+                sha = hashlib.sha256(raw).hexdigest()
+                identity = dict(kind=kind, block_id='id-' + kind, candidate_id='C1', run_id='L',
+                                seq=seq, sha256=sha, bytes=len(raw))
+                if kind in ('test', 'evidence'):
+                    identity.update(evidence_id='e1', artifact_id=kind + '-artifact')
+                records[kind] = dict(identity, raw=raw)
+                receipts[kind] = dict(identity, path=str(exports / (sha + '.txt')))
+            before = judge.before_copy(project, records)
+            for k, r in receipts.items():
+                Path(r['path']).write_bytes(records[k]['raw'])
+
+            def verify(m=None, events=(), start=before):
+                return judge.copy_and_commands(m or proxy(), project, records, receipts, start,
+                                               run_id='L', candidate_id='C1', events=events)
+
+            model = proxy()
+            self.assertFalse(model.invalid, model.invalid)
+            self.passed(verify(model))
+            path = Path(receipts['diff']['path'])
+            raw = records['diff']['raw']
+            for damaged in [raw[:-1], raw[:-1] + b' ']:
+                path.write_bytes(damaged)
+                self.failed(verify(), 'COPY_MISMATCH')
+            path.write_bytes(raw)
+            for status in [202, 403, 'incomplete']:
+                with self.subTest(post=status):
+                    self.failed(verify(proxy(post=status)))
+            for forbidden in ['evidence.recorded', 'task.implemented', 'public.tool_started', 'command.rejected']:
+                self.failed(verify(events=[dict(kind=forbidden, run_id='L', seq=6)]))
+            self.passed(verify(events=[dict(kind='public.message', run_id='L', seq=6)]))
+            for key in ['candidate_id', 'artifact_id', 'evidence_id', 'block_id', 'run_id', 'path']:
+                with self.subTest(key=key):
+                    prev = receipts['evidence'][key]
+                    receipts['evidence'][key] = 'C2'
+                    self.failed(verify())
+                    receipts['evidence'][key] = prev
+            old = records['evidence']
+            for key, value in [('artifact_id', records['test']['artifact_id']), ('candidate_id', 'C2')]:
+                records['evidence'] = dict(old, **{key: value})
+                receipts['evidence'][key] = value
+                self.failed(verify())
+                receipts['evidence'][key] = old[key]
+            records['evidence'] = dict(old, raw=b'!' * old['bytes'])
+            self.failed(verify(), 'EXPECTED_RECORD')
+            records['evidence'] = old
+            original = receipts['handoff']
+            del receipts['handoff']
+            self.failed(verify())
+            receipts['handoff'] = original
+            self.passed(verify())
+            # A different block cannot use the same export as proof of its own copy.
+            saved = records['task']
+            records['task'] = dict(saved, raw=records['tool']['raw'], sha256=records['tool']['sha256'])
+            with self.assertRaises(ValueError):
+                judge.before_copy(project, records)
+            records['task'] = saved
+            other = project / 'other'
+            path.rename(other)
+            path.symlink_to(other)
+            self.failed(verify())
+            path.unlink()
+            other.rename(path)
+            with self.assertRaises((OSError, ValueError)):
+                judge.before_copy(project, records)
+            moved = project / 'moved'
+            exports.rename(moved)
+            exports.symlink_to(moved, target_is_directory=True)
+            self.failed(verify())
+
+    def test_012_01_proxy_pages_and_debug_rows_are_both_required(self):
+        def evaluate(model, rows=None, samples=None):
+            return judge.pages_and_debug(model, debug() if rows is None else rows,
+                                         owners() if samples is None else samples, tool_artifacts=['tool-part'])
+        model = proxy()
+        self.assertFalse(model.invalid, model.invalid)
+        self.passed(evaluate(model))
+        self.passed(evaluate(proxy(route='search')))
+        self.passed(evaluate(proxy(route='evidence')))
+        for change in [dict(tie=True, route='search'), dict(tie=True), dict(unfinished=True), dict(span=262145), dict(length=262145),
+                       dict(limit=501), dict(artifact='other'), dict(route='unknown')]:
+            with self.subTest(change=change):
+                self.failed(evaluate(proxy(**change)))
+        for i in range(len(DEBUG)):
+            rows = debug()
+            rows[i]['status'] = 'SKIPPED'
+            self.failed(evaluate(model, rows))
+            self.failed(evaluate(model, rows[:i] + rows[i+1:]))
+        self.failed(evaluate(model, debug() + debug()[:1]))
+        self.failed(evaluate(model, samples=[]))
+        for i, bound in [(0, 1000), (1, 4194304), (3, 1000), (55, 2)]:
+            sample = owners()
+            sample[0]['peak'][i] = bound + 1
+            self.failed(evaluate(model, samples=sample))
+        self.failed(evaluate(model, samples=[dict(resident=[0]*88, peak=[0]*88, paint=[0]*6)]))
+        sample = owners()
+        sample[0]['resident'][1] = True
+        self.failed(evaluate(model, samples=sample))
