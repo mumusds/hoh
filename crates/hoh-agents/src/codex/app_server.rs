@@ -2745,23 +2745,26 @@ mod toolstream_c2a {
             .and_then(Value::as_f64)
     }
 
-    /// `total` is the only recorded figure. The other counters are zeros so the object still has
-    /// the app-server shape; the assertion reads `total.totalTokens` only.
-    fn token_line(thread: &str, turn: &str, total: u64) -> Value {
+    /// A usage notification: the thread total's `totalTokens` and its input and output together, then the same of `last`.
+    fn usage_line(thread: &str, turn: &str, total: [u64; 2], last: [u64; 2]) -> Value {
+        let breakdown = |[total, components]: [u64; 2]| {
+            json!({"totalTokens": total, "inputTokens": components, "cachedInputTokens": 0,
+                   "cacheWriteInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0})
+        };
         json!({
             "method": "thread/tokenUsage/updated",
             "params": {
                 "threadId": thread,
                 "turnId": turn,
-                "tokenUsage": {
-                    "total": {"totalTokens": total, "inputTokens": 0, "cachedInputTokens": 0,
-                              "cacheWriteInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0},
-                    "last": {"totalTokens": 1, "inputTokens": 0, "cachedInputTokens": 0,
-                             "cacheWriteInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0},
-                    "modelContextWindow": 258400
-                }
+                "tokenUsage": {"total": breakdown(total), "last": breakdown(last), "modelContextWindow": 258400}
             }
         })
+    }
+
+    /// The notification after a model call. As in every recorded one, the total is its input and output together
+    /// (tests/fixtures/protocol/codex: 12 frames of 4 versions).
+    fn token_line(thread: &str, turn: &str, total: u64) -> Value {
+        usage_line(thread, turn, [total, total], [1, 1])
     }
 
     fn drove_lines(resume: Option<&str>, lines: &[Value]) -> Result<Option<Value>, String> {
@@ -2866,11 +2869,11 @@ mod toolstream_c2a {
     /// review evidence. Synthetic, from the path the review names (codex rust-v0.177.3:
     /// protocol.rs `fill_to_context_window`, session/turn.rs `ContextWindowExceeded`,
     /// session/mod.rs `set_total_tokens_full` then `send_token_count_event`): the thread total
-    /// climbs 300000 then 400000, then the notification rewrites it to the window 258400.
-    /// The attempt's consumption is the max, 400000, not the rewritten last value. Baseline is 0
-    /// (fresh thread). A cap must not hide the higher total.
+    /// climbs 300000 then 400000, then the notification rewrites it to the window 258400, every
+    /// component 0, with `last` max(258400 - 400000, 0) = 0. What the turn used is not known after a
+    /// rewrite (DC-TOKACCT T19, which replaces the 400000 of T2): neither 400000 nor 258400.
     #[test]
-    fn a_context_window_rewrite_keeps_the_largest_total() {
+    fn a_context_window_rewrite_leaves_the_turn_unknown() {
         let thread = "thread-window";
         let usage = drove_lines(
             None,
@@ -2881,23 +2884,212 @@ mod toolstream_c2a {
                 &[
                     token_line(thread, "turn-w", 300_000),
                     token_line(thread, "turn-w", 400_000),
-                    token_line(thread, "turn-w", 258_400),
+                    usage_line(thread, "turn-w", [258_400, 0], [0, 0]),
                 ],
             ),
         )
         .expect("window turn");
+        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+    }
+
+    /// The native block of a turn that ran on `thread` and left it at `at` tokens, its components' sum and its total alike.
+    fn block(thread: &str, at: Option<u64>) -> Value {
+        json!({"id": thread, "scale": "codex_components", "total_tokens": at, "codex_thread_total": at, "clean_exit": true})
+    }
+
+    /// The same of a turn that started the thread, marked so for the store (hoh-core `consult::bounds`).
+    fn fresh_block(thread: &str, at: Option<u64>) -> Value {
+        let mut native = block(thread, at);
+        native["baseline"] = json!("none");
+        native
+    }
+
+    /// BNTK-R-300 (the reviewer's rv3_window), T19. The turn's one notification is the rewrite: codex rust-v0.177.3
+    /// protocol.rs:2701-2715 `fill_to_context_window` sets the thread total to the window, 258400, with every component 0,
+    /// and `last` to max(258400 - the earlier total, 0). The thread stood at 500000 (`last` 0), at 100000 (258400 - 100000
+    /// = 158400) and at the window (0). Nothing says what the turn used, and 258400 is no sum of the thread's work.
+    #[test]
+    fn a_rewrite_alone_in_a_resumed_turn_is_unknown() {
+        let thread = "thread-window";
+        let mut known = Vec::new();
+        for (earlier, last) in [(500_000, 0), (100_000, 158_400), (258_400, 0)] {
+            let mut lines = handshake(
+                thread,
+                "turn-2",
+                Some(token_line(thread, "turn-1", earlier)),
+                &[usage_line(thread, "turn-2", [258_400, 0], [last, 0])],
+            );
+            let turn = &mut lines.last_mut().expect("turn/completed")["params"]["turn"];
+            turn["status"] = json!("failed");
+            turn["error"] =
+                json!({"message": "overflow", "codexErrorInfo": "contextWindowExceeded"});
+            let usage = drove_lines(Some(thread), &lines).expect("a failed turn");
+            if usage != Some(json!({"native": block(thread, None)})) {
+                known.push((earlier, usage));
+            }
+        }
+        assert!(known.is_empty(), "known after a rewrite: {known:?}");
+    }
+
+    /// T19. A second rewrite to the same window: the difference between the total and its components, 258400, does not
+    /// change. The thread was rewritten before this turn and stood at 258400 (components 0), or went on from there by a
+    /// call of 14672 to 273072 (components 14672); then it is at 258400, components 0, and `last` is 0 both times.
+    #[test]
+    fn a_second_rewrite_to_the_same_window_is_unknown() {
+        let thread = "thread-window";
+        let mut known = Vec::new();
+        for (earlier, last) in [([258_400, 0], [0, 0]), ([273_072, 14_672], [14_672; 2])] {
+            let usage = drove_lines(
+                Some(thread),
+                &handshake(
+                    thread,
+                    "turn-2",
+                    Some(usage_line(thread, "turn-1", earlier, last)),
+                    &[usage_line(thread, "turn-2", [258_400, 0], [0, 0])],
+                ),
+            )
+            .expect("window turn");
+            if usage != Some(json!({"native": block(thread, None)})) {
+                known.push((earlier, usage));
+            }
+        }
+        assert!(known.is_empty(), "known after a rewrite: {known:?}");
+    }
+
+    /// T19. After a rewrite the components start again at 0, so a later sum above the earlier one says nothing: 100000
+    /// before the turn, a rewrite to 258400 (`last` 158400), then calls of 150000 in all to 408400 with components 150000.
+    /// The turn used 150000 and what the refused request followed, not 150000 - 100000 = 50000, nor 408400 - 100000 =
+    /// 308400. Synthetic: no recording has a rewrite.
+    #[test]
+    fn components_that_regrow_past_the_baseline_after_a_rewrite_are_unknown() {
+        let thread = "thread-window";
+        let usage = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-2",
+                Some(token_line(thread, "turn-1", 100_000)),
+                &[
+                    usage_line(thread, "turn-2", [258_400, 0], [158_400, 0]),
+                    usage_line(thread, "turn-2", [408_400, 150_000], [150_000; 2]),
+                ],
+            ),
+        )
+        .expect("window turn");
+        assert_eq!(usage, Some(json!({"native": block(thread, None)})));
+    }
+
+    /// T19. A rewrite shows in the totals alone when its own notification was not seen. The thread stood at 100000: after a
+    /// rewrite to the window and calls of 150000 it is at 408400 with components 150000, 258400 apart where they agreed;
+    /// set anew to 90000, both below where they were, it did not grow by calls either.
+    #[test]
+    fn a_first_total_off_its_baseline_is_unknown() {
+        let thread = "thread-window";
+        let mut known = Vec::new();
+        for total in [[408_400, 150_000], [90_000, 90_000]] {
+            let usage = drove_lines(
+                Some(thread),
+                &handshake(
+                    thread,
+                    "turn-2",
+                    Some(token_line(thread, "turn-1", 100_000)),
+                    &[usage_line(thread, "turn-2", total, [10_000; 2])],
+                ),
+            )
+            .expect("window turn");
+            if usage != Some(json!({"native": block(thread, None)})) {
+                known.push((total, usage));
+            }
+        }
+        assert!(known.is_empty(), "known after a rewrite: {known:?}");
+    }
+
+    /// T19 (c), T18. The turn after a rewritten one: the thread is restored at 258400, components 0, which is the earlier
+    /// turn's rewrite and not this one's. One call of 14672 takes it to 273072 and its components to 14672: the turn used
+    /// 14672 - 0 = 14672, and the thread's comparable total is 14672.
+    #[test]
+    fn a_turn_after_a_rewritten_one_counts_its_own_work() {
+        let thread = "thread-window";
+        let usage = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-2",
+                Some(usage_line(thread, "turn-1", [258_400, 0], [158_400, 0])),
+                &[usage_line(thread, "turn-2", [273_072, 14_672], [14_672; 2])],
+            ),
+        )
+        .expect("resumed turn");
+        let mut native = block(thread, Some(14_672));
+        native["codex_thread_total"] = json!(273_072);
         assert_eq!(
-            usage_total(&usage),
-            Some(400_000.0),
-            "the rewritten last total counted {:?}; the largest total in the attempt is 400000",
-            usage_total(&usage)
+            usage,
+            Some(json!({"total": {"totalTokens": 14_672}, "native": native}))
         );
     }
 
-    /// T14, T17. A resumed thread at 500000 repeats its total in the new turn, then the request that overflows the context
-    /// window rewrites it to the window, 258400. The turn's own total is 500000 - 500000 = 0, and the block has no running
-    /// total: the thread goes on from 258400. That 0 is no refused request's (hoh-core `consult::bounds`), which Claude
-    /// alone reports and with its cost, 0 too. Synthetic, as above.
+    /// T19 (b). An installed compaction reports the unchanged thread total, 100000, with a `last` of an estimate alone,
+    /// here 12000 and components 0 (codex rust-v0.177.3 session/mod.rs:6366-6409 `recompute_token_usage`), a rewrite's
+    /// `last`. The compaction's own call may be in no thread total (compact_remote_v2.rs:516-558), so 140000 at the end is
+    /// not what the turn used: unknown.
+    #[test]
+    fn a_turn_with_a_compaction_is_unknown() {
+        let thread = "thread-compacted";
+        let usage = drove_lines(
+            None,
+            &handshake(
+                thread,
+                "turn-1",
+                None,
+                &[
+                    token_line(thread, "turn-1", 100_000),
+                    usage_line(thread, "turn-1", [100_000; 2], [12_000, 0]),
+                    token_line(thread, "turn-1", 140_000),
+                ],
+            ),
+        )
+        .expect("compacted turn");
+        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+    }
+
+    /// T19 (a). A usage notification without the numbers shows nothing of the thread's total between its neighbours.
+    #[test]
+    fn a_turn_with_an_unreadable_total_is_unknown() {
+        let thread = "thread-unreadable";
+        let mut unreadable = token_line(thread, "turn-1", 200);
+        unreadable["params"]["tokenUsage"]["total"]["outputTokens"] = Value::Null;
+        let lines = [
+            token_line(thread, "turn-1", 100),
+            unreadable,
+            token_line(thread, "turn-1", 300),
+        ];
+        let usage = drove_lines(None, &handshake(thread, "turn-1", None, &lines)).expect("a turn");
+        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+    }
+
+    /// The first notifications of a turn can come before the answer to turn/start that names it, and are judged again
+    /// then: each counts once, in its order. 14642 before the turn, 29314 in it: 14672.
+    #[test]
+    fn notifications_before_the_turn_is_known_count_once() {
+        let thread = "thread-early";
+        let mut lines = handshake(
+            thread,
+            "turn-2",
+            Some(token_line(thread, "turn-1", 14_642)),
+            &[],
+        );
+        lines.insert(3, token_line(thread, "turn-2", 29_314));
+        assert_eq!(lines[4]["id"], 2, "the answer to turn/start comes after it");
+        let usage = drove_lines(Some(thread), &lines).expect("a turn");
+        assert_eq!(
+            usage,
+            Some(json!({"total": {"totalTokens": 14_672}, "native": block(thread, Some(29_314))}))
+        );
+    }
+
+    /// T14, T19. A resumed thread at 500000 repeats its total in the new turn, then the request that overflows the context
+    /// window rewrites it to the window, 258400. The turn has no total, and neither has the block. No such row is a refused
+    /// request's (hoh-core `consult::bounds`), a 0 which Claude alone reports and with its cost, 0 too. Synthetic, as above.
     #[test]
     fn a_rewrite_to_below_the_threads_earlier_total_is_no_refusal() {
         let thread = "thread-window";
@@ -2909,16 +3101,13 @@ mod toolstream_c2a {
                 Some(token_line(thread, "turn-1", 500_000)),
                 &[
                     token_line(thread, "turn-2", 500_000),
-                    token_line(thread, "turn-2", 258_400),
+                    usage_line(thread, "turn-2", [258_400, 0], [0, 0]),
                 ],
             ),
         )
         .expect("window turn")
         .expect("a usage");
-        assert_eq!(usage["total"], json!({"totalTokens": 0}), "{usage}");
-        assert_eq!(usage["native"]["id"], thread, "{usage}");
-        assert_eq!(usage["native"]["total_tokens"], Value::Null, "{usage}");
-        assert_eq!(usage.get("reported_cost_usd"), None, "{usage}");
+        assert_eq!(usage, json!({"native": block(thread, None)}));
     }
 
     /// T2. A resumed thread that never reports its earlier total is unknown, not the whole total
@@ -2938,7 +3127,7 @@ mod toolstream_c2a {
         .expect("resumed without a prior total");
         assert_eq!(
             usage,
-            Some(json!({"native": {"id": thread, "total_tokens": 713_484, "clean_exit": true}})),
+            Some(json!({"native": block(thread, Some(713_484))})),
             "a resumed thread with no baseline has no consumption, only the thread's total for its next resume"
         );
     }
@@ -3027,7 +3216,7 @@ mod toolstream_c2a {
             usage,
             Some(json!({
                 "total": {"totalTokens": 14672},
-                "native": {"id": thread, "total_tokens": 29314, "clean_exit": true},
+                "native": block(thread, Some(29_314)),
             }))
         );
     }

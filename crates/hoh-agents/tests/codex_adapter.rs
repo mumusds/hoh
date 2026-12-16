@@ -359,7 +359,8 @@ async fn test_024_01_a_recorded_turn_settles_in_handshake_order_with_one_unknown
         .map(|f| f["params"]["tokenUsage"].clone())
         .ok_or("no token usage in the recording")?;
     // Beside it the native block an exec turn that resumes the thread is reduced by (DC-TOKACCT T8): 14634 + 8.
-    usage["native"] = json!({"id": case.thread_id()?, "total_tokens": 14642, "clean_exit": true});
+    usage["native"] = json!({"id": case.thread_id()?, "scale": "codex_components", "total_tokens": 14642,
+                             "codex_thread_total": 14642, "clean_exit": true});
     assert_eq!(row.usage, Some(usage));
     let session = reader.session("S1")?.ok_or("no session")?;
     assert_eq!(session.native_id, Some(case.thread_id()?));
@@ -1840,8 +1841,7 @@ async fn an_exec_session_resumes_only_if_a_resumed_exec_turn_could_start() -> R 
         .map(|f| f["usage"].clone())
         .ok_or("no turn.completed")?;
     // Beside it the native block the thread's next resume is reduced by (DC-TOKACCT T8): 14634 + 8.
-    recorded_exec_usage["native"] =
-        json!({"id": EXEC_THREAD, "total_tokens": 14642, "clean_exit": true});
+    recorded_exec_usage["native"] = exec_block(EXEC_THREAD, 14642);
     let no_model = "Usage: codex exec resume [SESSION_ID]\n  --json\n  --dangerously-bypass-approvals-and-sandbox\n";
     let no_yolo = "Usage: codex exec resume [SESSION_ID]\n  --json\n  -m, --model <MODEL>\n";
     for (i, (help, yolo, resumable)) in [
@@ -3205,6 +3205,21 @@ fn resumed_exec(thread: &str) -> Vec<Value> {
     ]
 }
 
+/// The native block of an exec turn that left `thread` at `total`: exec prints the components of the thread total, not
+/// its `totalTokens` (DC-TOKACCT T18).
+fn exec_block(thread: &str, total: u64) -> Value {
+    json!({"id": thread, "scale": "codex_components", "total_tokens": total, "clean_exit": true})
+}
+
+/// Waits for the next second of the clock the attempts' start times are written by: two attempts that start in the same
+/// second have no order (T20).
+async fn next_second() -> R {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let rest = Duration::from_secs(now.as_secs() + 1).saturating_sub(now);
+    tokio::time::sleep(rest + Duration::from_millis(5)).await;
+    Ok(())
+}
+
 /// An exec turn of `fake`, resuming `resume`.
 fn exec_turn(world: &World, fake: &Path, logs: &str, resume: Option<&str>) -> R<Turn> {
     let mut turn = world.turn(fake, logs)?;
@@ -3314,6 +3329,7 @@ async fn a_resumed_exec_turn_stores_its_own_work_and_the_threads_total() -> R {
                 exec_turn(&world, &second, "logs/A2", Some(EXEC_THREAD))?,
             ),
         ] {
+            next_second().await?;
             let attempt = world.attempt(id).await?;
             if runner {
                 runner_turn(&world, &attempt, &turn).await?;
@@ -3331,7 +3347,7 @@ async fn a_resumed_exec_turn_stores_its_own_work_and_the_threads_total() -> R {
             Some(json!({
                 "input_tokens": 14634, "cached_input_tokens": 12160, "cache_write_input_tokens": 0,
                 "output_tokens": 8, "reasoning_output_tokens": 0,
-                "native": {"id": EXEC_THREAD, "total_tokens": 14642, "clean_exit": true},
+                "native": exec_block(EXEC_THREAD, 14642),
             })),
             "{mode}"
         );
@@ -3339,7 +3355,7 @@ async fn a_resumed_exec_turn_stores_its_own_work_and_the_threads_total() -> R {
             stored_usage(&world, "A2")?,
             Some(json!({
                 "total": {"totalTokens": 14672},
-                "native": {"id": EXEC_THREAD, "total_tokens": 29314, "clean_exit": true},
+                "native": exec_block(EXEC_THREAD, 29314),
             })),
             "{mode}"
         );
@@ -3368,9 +3384,140 @@ async fn an_exec_resume_of_an_app_server_thread_counts_its_own_work() -> R {
     let second = world.fake("second", None, "exec", false)?;
     rewrite_exec(&second, &resumed_exec(APP_SERVER_THREAD))?;
     let turn = exec_turn(&world, &second, "logs/A2", Some(APP_SERVER_THREAD))?;
+    next_second().await?;
     run(&world, &world.attempt("A2").await?, &turn).await?;
     assert_eq!(counted(&world, "A1")?, Some(14_642.0));
     assert_eq!(counted(&world, "A2")?, Some(14_672.0), "29314 - 14642");
+    Ok(())
+}
+
+/// T18: the other way round too, and back. An exec turn starts the thread and leaves it at 14634 + 8 = 14642; the recorded
+/// `app-server-resume` restores 14642 and ends at 29314: 14672; an exec turn then prints 60000 + 14 = 60014, of which
+/// 60014 - 29314 = 30700 are its own.
+#[tokio::test]
+async fn an_app_server_resume_between_two_exec_turns_counts_like_them() -> R {
+    let world = World::new()?;
+    let exec = |name: &str, input: u64, output: u64| -> R<PathBuf> {
+        let fake = world.fake(name, None, "exec", false)?;
+        let mut lines = resumed_exec(APP_SERVER_THREAD);
+        lines[3]["usage"]["input_tokens"] = json!(input);
+        lines[3]["usage"]["output_tokens"] = json!(output);
+        rewrite_exec(&fake, &lines)?;
+        Ok(fake)
+    };
+    let first = exec_turn(&world, &exec("first", 14_634, 8)?, "logs/A1", None)?;
+    let case = Case::load("app-server-resume")?;
+    let mut second = world.turn(
+        &world.fake("second", Some(&case), "exec", false)?,
+        "logs/A2",
+    )?;
+    second.launch.resume = Some(APP_SERVER_THREAD.to_owned());
+    let third = exec("third", 60_000, 14)?;
+    let third = exec_turn(&world, &third, "logs/A3", Some(APP_SERVER_THREAD))?;
+    let mut modes = Vec::new();
+    for (id, turn) in [("A1", &first), ("A2", &second), ("A3", &third)] {
+        next_second().await?;
+        modes.push(run(&world, &world.attempt(id).await?, turn).await?.mode);
+    }
+    assert_eq!(modes, [Mode::Exec, Mode::AppServer, Mode::Exec]);
+    assert_eq!(
+        [
+            counted(&world, "A1")?,
+            counted(&world, "A2")?,
+            counted(&world, "A3")?
+        ],
+        [Some(14_642.0), Some(14_672.0), Some(30_700.0)]
+    );
+    Ok(())
+}
+
+/// BNTK-R-300 (the reviewer's rv3_handoff), T18. The recorded `app-server-resume` on a thread whose window was rewritten
+/// before: codex rust-v0.177.3 protocol.rs:2701-2715 sets the thread total to the window, 258400, and its components to
+/// 0, and :2676-2681 then adds each call's usage to both. The turn's one call of 14672 takes them to 273072 and 14672.
+/// The exec turn after it uses 1000000 and prints the components alone (event_processor_with_jsonl_output.rs:572-590):
+/// 14672 + 1000000 = 1014564 + 108. 1d6602eef subtracted the 273072 from them and counted 741600.
+#[tokio::test]
+async fn an_exec_resume_of_a_rewritten_thread_counts_its_own_work() -> R {
+    let world = World::new()?;
+    let mut case = Case::load("app-server-resume")?;
+    let none = json!({"totalTokens": 0, "inputTokens": 0, "cachedInputTokens": 0, "cacheWriteInputTokens": 0,
+                      "outputTokens": 0, "reasoningOutputTokens": 0});
+    let mut usages = case
+        .frames
+        .iter_mut()
+        .filter(|f| f["method"] == "thread/tokenUsage/updated")
+        .map(|f| &mut f["params"]["tokenUsage"]);
+    let restored = usages.next().ok_or("no restored total")?;
+    restored["last"] = none.clone();
+    restored["total"] = none;
+    restored["total"]["totalTokens"] = json!(258_400);
+    let own = usages.next().ok_or("no total in the turn")?;
+    assert_eq!(own["last"]["totalTokens"], 14_672, "the recorded call");
+    own["total"] = own["last"].clone();
+    own["total"]["totalTokens"] = json!(273_072);
+    assert!(usages.next().is_none());
+    let first = world.fake("first", Some(&case), "exec", false)?;
+    let mut turn = world.turn(&first, "logs/A1")?;
+    turn.launch.resume = Some(APP_SERVER_THREAD.to_owned());
+    let outcome = run(&world, &world.attempt("A1").await?, &turn).await?;
+    assert_eq!(
+        (outcome.state, outcome.mode),
+        (AttemptState::Settled, Mode::AppServer)
+    );
+    next_second().await?;
+    let second = world.fake("second", None, "exec", false)?;
+    let mut lines = resumed_exec(APP_SERVER_THREAD);
+    lines[3]["usage"]["input_tokens"] = json!(1_014_564);
+    lines[3]["usage"]["output_tokens"] = json!(108);
+    rewrite_exec(&second, &lines)?;
+    let turn = exec_turn(&world, &second, "logs/A2", Some(APP_SERVER_THREAD))?;
+    run(&world, &world.attempt("A2").await?, &turn).await?;
+    assert_eq!(counted(&world, "A1")?, Some(14_672.0));
+    assert_eq!(counted(&world, "A2")?, Some(1_000_000.0), "1014672 - 14672");
+    Ok(())
+}
+
+/// T19 on exec. The thread total is rewritten on a request the context window is too small for, which ends the turn: codex
+/// exec then prints `error` and `turn.failed` and no usage; when only the compaction after a completed turn overflowed,
+/// it prints `turn.completed` with the rewritten components, all 0 (the sources are in crates/hoh-agents/src/codex/
+/// exec.rs, `exec_usage`). Neither is a total: the turn is unknown, and no baseline for the next one.
+#[tokio::test]
+async fn an_exec_turn_whose_window_was_rewritten_is_unknown_and_no_baseline() -> R {
+    let failure = json!({"message": "Codex ran out of room in the model's context window."});
+    let failed = [
+        json!({"type": "error", "message": failure["message"]}),
+        json!({"type": "turn.failed", "error": failure}),
+    ];
+    let zeros = [
+        json!({"type": "turn.completed", "usage": {"input_tokens": 0, "cached_input_tokens": 0,
+                              "cache_write_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}}),
+    ];
+    for (what, end) in [("failed", &failed[..]), ("all zero", &zeros[..])] {
+        let world = World::new()?;
+        let first = world.fake("first", None, "exec", false)?;
+        let second = world.fake("second", None, "exec", false)?;
+        let mut lines = resumed_exec(EXEC_THREAD);
+        lines.truncate(3);
+        lines.extend_from_slice(end);
+        rewrite_exec(&second, &lines)?;
+        let third = world.fake("third", None, "exec", false)?;
+        rewrite_exec(&third, &resumed_exec(EXEC_THREAD))?;
+        for (id, fake, resume) in [
+            ("A1", &first, None),
+            ("A2", &second, Some(EXEC_THREAD)),
+            ("A3", &third, Some(EXEC_THREAD)),
+        ] {
+            next_second().await?;
+            let turn = exec_turn(&world, fake, &format!("logs/{id}"), resume)?;
+            run(&world, &world.attempt(id).await?, &turn).await?;
+        }
+        assert_eq!(counted(&world, "A1")?, Some(14_642.0), "{what}");
+        let usage = stored_usage(&world, "A2")?.ok_or("no usage")?;
+        assert_eq!(usage["native"]["id"], EXEC_THREAD, "{what}");
+        assert_eq!(usage["native"]["total_tokens"], Value::Null, "{what}");
+        assert_eq!(counted(&world, "A2")?, None, "{what}");
+        assert_eq!(counted(&world, "A3")?, None, "{what}");
+    }
     Ok(())
 }
 
@@ -3434,6 +3581,7 @@ async fn an_exec_resume_that_ran_on_another_thread_is_unknown() -> R {
     )
     .await?;
     assert_eq!(counted(&world, "A0")?, Some(14_642.0));
+    next_second().await?;
     let first = world.fake("first", None, "exec", false)?;
     run(
         &world,
@@ -3444,6 +3592,7 @@ async fn an_exec_resume_that_ran_on_another_thread_is_unknown() -> R {
     let second = world.fake("second", None, "exec", false)?;
     rewrite_exec(&second, &resumed_exec(APP_SERVER_THREAD))?;
     let turn = exec_turn(&world, &second, "logs/A2", Some(EXEC_THREAD))?;
+    next_second().await?;
     run(&world, &world.attempt("A2").await?, &turn).await?;
     assert_eq!(counted(&world, "A2")?, None);
     Ok(())

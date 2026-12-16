@@ -1352,7 +1352,8 @@ async fn claude_run_keeps_the_agents_own_cost_estimate_only_in_usage() -> R {
         // Beside it the native block (DC-TOKACCT T8): a result without modelUsage prints no running total.
         expected.insert(
             "native".to_owned(),
-            json!({"id": "sid-1", "total_tokens": null, "total_cost_usd": null, "clean_exit": true}),
+            json!({"id": "sid-1", "scale": "claude_model_usage", "total_tokens": null, "total_cost_usd": null,
+                   "clean_exit": true}),
         );
         assert_eq!(row.usage, Some(serde_json::Value::Object(expected)));
     }
@@ -1377,8 +1378,8 @@ async fn claude_runner_mode_keeps_the_agents_own_cost_estimate_in_the_usage() ->
         Some(serde_json::json!({
             "input_tokens": 3, "reported_cost_usd": 0.25,
             // The native block for the store (DC-TOKACCT T8); a result without modelUsage prints no running total.
-            "native": {"id": "sid-1", "total_tokens": null, "total_cost_usd": null, "clean_exit": true,
-                       "baseline": "none"},
+            "native": {"id": "sid-1", "scale": "claude_model_usage", "total_tokens": null, "total_cost_usd": null,
+                       "clean_exit": true, "baseline": "none"},
         }))
     );
     Ok(())
@@ -1789,6 +1790,7 @@ async fn a_resumed_claude_turn_stores_its_own_work_and_the_sessions_total() -> R
         let first = world.turn(&world.fake("first", &success, b"", 0)?, "logs/A1")?;
         let second = resuming(&world, &world.fake("second", &resume, b"", 0)?, "logs/A2")?;
         for (id, turn) in [("A1", &first), ("A2", &second)] {
+            next_second().await?;
             let attempt = world.attempt(id).await?;
             if runner {
                 runner_turn(&world, &attempt, turn).await?;
@@ -1804,8 +1806,8 @@ async fn a_resumed_claude_turn_stores_its_own_work_and_the_sessions_total() -> R
             stored_usage(&world, "A1")?,
             Some(json!({
                 "total": {"totalTokens": 17_086}, "reported_cost_usd": 0.0489618,
-                "native": {"id": RECORDED_SESSION, "total_tokens": 17_086, "total_cost_usd": 0.0489618,
-                           "clean_exit": true},
+                "native": {"id": RECORDED_SESSION, "scale": "claude_model_usage", "total_tokens": 17_086,
+                           "total_cost_usd": 0.0489618, "clean_exit": true},
             })),
             "{mode}"
         );
@@ -1819,8 +1821,8 @@ async fn a_resumed_claude_turn_stores_its_own_work_and_the_sessions_total() -> R
             own,
             json!({
                 "total": {"totalTokens": 17_129}, "reported_cost_usd": null,
-                "native": {"id": RECORDED_SESSION, "total_tokens": 34_215, "total_cost_usd": 0.081591,
-                           "clean_exit": true},
+                "native": {"id": RECORDED_SESSION, "scale": "claude_model_usage", "total_tokens": 34_215,
+                           "total_cost_usd": 0.081591, "clean_exit": true},
             }),
             "{mode}"
         );
@@ -1853,6 +1855,7 @@ async fn a_resume_on_claude_below_2_1_277_or_of_no_known_version_is_unknown() ->
             "logs/A2",
         )?;
         for (id, turn) in [("A1", &first), ("A2", &second)] {
+            next_second().await?;
             let attempt = world.attempt_in("claude", id, "S1", version).await?;
             world.run(&attempt, turn).await?;
         }
@@ -1875,6 +1878,7 @@ async fn counted_after(world: &World) -> R<Option<f64>> {
     );
     let second = world.fake("second", &fixture("resume")?, b"", 0)?;
     let turn = resuming(world, &second, "logs/A2")?;
+    next_second().await?;
     world.run(&world.attempt("A2").await?, &turn).await?;
     counted(world, "A2")
 }
@@ -1952,12 +1956,14 @@ async fn a_resume_that_ran_on_another_session_is_unknown() -> R {
         .run(&world.attempt("A0").await?, &world.turn(&other, "logs/A0")?)
         .await?;
     assert_eq!(counted(&world, "A0")?, Some(17_222.0));
+    next_second().await?;
     let first = world.turn(
         &world.fake("first", &fixture("success")?, b"", 0)?,
         "logs/A1",
     )?;
     world.run(&world.attempt("A1").await?, &first).await?;
     let second = resuming(&world, &other, "logs/A2")?;
+    next_second().await?;
     world.run(&world.attempt("A2").await?, &second).await?;
     assert_eq!(counted(&world, "A2")?, None);
     assert_eq!(
@@ -1985,7 +1991,7 @@ fn refused_resume(case: &str) -> R<Vec<u8>> {
 }
 
 /// Waits for the next second of the clock the attempts' start times are written by: two attempts that start in the same
-/// second have no order (T9).
+/// second have no order (T20).
 async fn next_second() -> R {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let rest = Duration::from_secs(now.as_secs() + 1).saturating_sub(now);
@@ -2019,8 +2025,8 @@ async fn a_resume_after_a_refused_one_counts_its_own_work() -> R {
             stored_usage(&world, "A2")?,
             Some(json!({
                 "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
-                "native": {"id": RECORDED_SESSION, "total_tokens": null, "total_cost_usd": null,
-                           "clean_exit": false},
+                "native": {"id": RECORDED_SESSION, "scale": "claude_model_usage", "total_tokens": null,
+                           "total_cost_usd": null, "clean_exit": false},
             })),
             "{fault}"
         );

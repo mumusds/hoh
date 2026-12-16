@@ -2563,6 +2563,9 @@ async fn turn_ran(
     )
 }
 
+/// The scale of claude's totals in the usages below (DC-TOKACCT T18, crates/hoh-agents/src/claude.rs).
+const SCALE: &str = "claude_model_usage";
+
 /// BNTK-R-200 (DC-TOKACCT T9, T13) through the scheduler's rounds and the runner's settle. The developer's first turn
 /// ran the native session n1 to 5,000,000 tokens and failed; the next starts its own, n2, uses 1,000,000 and completes;
 /// the third is assigned n2 to resume, and claude prints n2's total, 1,000,000 + 8,000,000 = 9,000,000. The third
@@ -2599,7 +2602,7 @@ async fn a_turn_that_resumes_the_second_native_session_counts_only_its_own_token
     let usage = |id: &str, total: u64, clean: bool| {
         json!({
             "total": {"totalTokens": total},
-            "native": {"id": id, "total_tokens": total, "clean_exit": clean, "baseline": "none"},
+            "native": {"id": id, "scale": SCALE, "total_tokens": total, "clean_exit": clean, "baseline": "none"},
         })
     };
     let first = store
@@ -2619,7 +2622,8 @@ async fn a_turn_that_resumes_the_second_native_session_counts_only_its_own_token
     let third = dispatch_next(&store, &path, &context, "T3", 4).await?;
     assert_eq!(resumed(&third)?.as_deref(), Some("n2"));
     let spent = json!({
-        "native": {"id": "n2", "total_tokens": 9_000_000, "clean_exit": true, "baseline": "predecessor"},
+        "native": {"id": "n2", "scale": SCALE, "total_tokens": 9_000_000, "clean_exit": true,
+                   "baseline": "predecessor"},
     });
     let turn = (third.attempt_id.as_str(), 20);
     turn_ends_with_usage(&store, &path, turn, true, "n2", spent).await?;
@@ -2692,7 +2696,8 @@ async fn a_consult_refused_by_the_provider_goes_on_after_the_wait() -> R {
         let first = round(0).await?.ok_or("T2 not dispatched")?;
         let own = json!({
             "total": {"totalTokens": 1_000_000},
-            "native": {"id": "n1", "total_tokens": 1_000_000, "clean_exit": true, "baseline": "none"},
+            "native": {"id": "n1", "scale": SCALE, "total_tokens": 1_000_000, "clean_exit": true,
+                       "baseline": "none"},
         });
         ran(&first, 1, None, own).await?;
         let request: crate::protocol::Message = serde_json::from_value(json!({
@@ -2710,7 +2715,8 @@ async fn a_consult_refused_by_the_provider_goes_on_after_the_wait() -> R {
         assert_eq!(resumed(&turn)?.as_deref(), Some("n1"));
         let refused = json!({
             "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
-            "native": {"id": "n1", "total_tokens": null, "total_cost_usd": null, "clean_exit": false},
+            "native": {"id": "n1", "scale": SCALE, "total_tokens": null, "total_cost_usd": null,
+                       "clean_exit": false},
         });
         ran(&turn, 11, Some(60), refused).await?;
         assert!(round(20).await?.is_none(), "it waits for the reset, at 76");
@@ -2718,7 +2724,8 @@ async fn a_consult_refused_by_the_provider_goes_on_after_the_wait() -> R {
         assert_eq!(turn.task_id, consult);
         assert_eq!(resumed(&turn)?.as_deref(), Some("n1"));
         let used = json!({
-            "native": {"id": "n1", "total_tokens": 4_000_000, "clean_exit": false, "baseline": "predecessor"},
+            "native": {"id": "n1", "scale": SCALE, "total_tokens": 4_000_000, "clean_exit": false,
+                       "baseline": "predecessor"},
         });
         ran(&turn, 81, Some(60), used).await?;
         let stops = values(
