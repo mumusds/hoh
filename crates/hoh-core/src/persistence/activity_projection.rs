@@ -50,7 +50,7 @@ pub(super) fn load(
     };
     let mut bindings = Vec::new();
     for member in team.members.iter().filter(|member| !member.removed) {
-        let (latest_attempt_id, resolved_model) = latest_session_attempt(
+        let (latest_attempt_id, resolved_model) = latest_session_model(
             conn,
             member.session_id.as_deref().unwrap_or(""),
             member.role_epoch,
@@ -171,7 +171,7 @@ fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, Persis
 
 // team::session_id is scoped to the run, role and epoch. Read identity alongside the
 // model at H, even for a terminal attempt or one whose start fell out of the window.
-fn latest_session_attempt(
+fn latest_session_model(
     conn: &dyn Reads,
     session_id: &str,
     role_epoch: i64,
