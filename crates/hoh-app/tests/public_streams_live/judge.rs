@@ -1694,6 +1694,8 @@ mod fix3;
 #[cfg(test)]
 mod fix4;
 #[cfg(test)]
+mod fix5;
+#[cfg(test)]
 mod frames;
 #[cfg(test)]
 mod held;

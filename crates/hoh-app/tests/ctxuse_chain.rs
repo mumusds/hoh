@@ -1104,60 +1104,87 @@ mod chain {
     /// historical Focus header, Focus body after cost, or digit/letter prefix must never pass.
     #[test]
     fn ctxuse_r202_role_context_field_rejects_other_role_history_and_body() {
-        // Reviewer's other-role.log: focused reviewer wrong (112%), QA row right (12%).
-        let other_role = "聚焦 reviewer\n上下文 112% (31506/258400)\n活动 qa epoch 2 pi · 上下文 12% (31506/258400)\n";
-        assert!(
-            role_context_field(other_role, "reviewer", "12% (31506/258400)").is_err(),
-            "another role's activity row must never satisfy focused reviewer"
-        );
-
-        // Two-pane split decoy layout matching decoy-display.log (col 84 right pane).
-        let pad = |left: &str, right: &str| {
-            let spaces = 84usize.saturating_sub(left.len());
-            format!("{left}{}{right}", " ".repeat(spaces))
+        // 31506/258400 = 12%, 40606/1000000 = 4%. Change just the current
+        // field (or the title) with the decoy kept fixed in both screens.
+        let reviewer = "12% (31506/258400)";
+        let developer = "4% (40606/1000000)";
+        let pad = split_line;
+        let mut failures = Vec::new();
+        let mut reject = |case, screen: String, role: &str, value: &str, why| {
+            check_focus_control(&screen, role, value, why);
+            check_decoy(
+                &mut failures,
+                case,
+                &screen,
+                role_context_field(&screen, role, value),
+                why,
+            );
         };
-        let split_decoy = [
-            pad("#3 run.created", "聚焦 developer"),
-            pad("#11 question.asked", "上下文 14% (40606/1000000)"),
-            pad(
-                "#12 run.blocked",
-                "活动 qa epoch 2 pi · 上下文 4% (40606/1000000)",
-            ),
-        ]
-        .join("\n");
-        assert!(
-            role_context_field(&split_decoy, "developer", "4% (40606/1000000)").is_err(),
-            "split-pane QA decoy row must not satisfy developer Focus panel"
+        let mut other = focus_rows("reviewer", reviewer);
+        other[12] = "活动 qa epoch 2 pi · 上下文 12% (31506/258400)".into();
+        other[8] = pad("", "上下文 112% (31506/258400)");
+        reject(
+            "other_role",
+            other.join("\n"),
+            "reviewer",
+            reviewer,
+            "wrong Focus context",
         );
 
-        // Left-pane timeline/history text must not satisfy right-pane Focus panel.
-        let left_history = [
-            pad("#3 run.created", "聚焦 reviewer"),
-            pad("#4 上下文 12% (31506/258400)", "上下文 112% (31506/258400)"),
-        ]
-        .join("\n");
-        assert!(
-            role_context_field(&left_history, "reviewer", "12% (31506/258400)").is_err(),
-            "left-pane timeline text must not satisfy right-pane Focus panel"
+        let mut split = focus_rows("developer", developer);
+        split[1] = pad("#3 run.created", "聚焦 developer");
+        split[12] = pad(
+            "#12 run.blocked",
+            "活动 qa epoch 2 pi · 上下文 4% (40606/1000000)",
+        );
+        split[8] = pad("#11 question.asked", "上下文 14% (40606/1000000)");
+        reject(
+            "split_decoy",
+            split.join("\n"),
+            "developer",
+            developer,
+            "wrong Focus context",
         );
 
-        // Historical Focus panel (`聚焦 <role> · 历史`) must never satisfy current role context.
-        let historical_focus = "聚焦 reviewer · 历史\n上下文 12% (31506/258400)\n";
-        assert!(
-            role_context_field(historical_focus, "reviewer", "12% (31506/258400)").is_err(),
-            "historical Focus panel must not satisfy current role context"
+        let mut left = focus_rows("reviewer", reviewer);
+        left[1] = pad("#3 run.created", "聚焦 reviewer");
+        left[8] = pad("#4 上下文 12% (31506/258400)", "上下文 112% (31506/258400)");
+        reject(
+            "left_history",
+            left.join("\n"),
+            "reviewer",
+            reviewer,
+            "wrong Focus context",
         );
 
-        // Body text after `费用 ` inside Focus panel must never satisfy Focus header context.
-        let body_after_cost = "聚焦 reviewer\n上下文 未知（reviewer/codex，无用量）\n费用 $0.42\n上下文 12% (31506/258400)\n";
-        assert!(
-            role_context_field(body_after_cost, "reviewer", "12% (31506/258400)").is_err(),
-            "body text after cost line must not satisfy Focus header context"
+        let mut history = focus_rows("reviewer", reviewer);
+        history[1] = pad("", "聚焦 reviewer · 历史");
+        reject(
+            "historical_focus",
+            history.join("\n"),
+            "reviewer",
+            reviewer,
+            "historical Focus title",
         );
-        let body_without_header_ctx = "聚焦 reviewer\n费用 $0.42\n上下文 12% (31506/258400)\n";
-        assert!(
-            role_context_field(body_without_header_ctx, "reviewer", "12% (31506/258400)").is_err(),
-            "body text after cost line must not satisfy when Focus header has no context line"
+
+        let mut body = focus_rows("reviewer", reviewer);
+        body[9] = pad("", "费用 $0.42");
+        body[10] = pad("", "上下文 12% (31506/258400)");
+        body[8] = pad("", "上下文 未知（reviewer/codex，无用量）");
+        reject(
+            "body_after_cost",
+            body.join("\n"),
+            "reviewer",
+            reviewer,
+            "wrong Focus context",
+        );
+        body[8] = pad("", "");
+        reject(
+            "body_without_header_ctx",
+            body.join("\n"),
+            "reviewer",
+            reviewer,
+            "missing Focus context",
         );
 
         // Letter prefix and digit prefix must fail on the computed context row.
@@ -1172,12 +1199,28 @@ mod chain {
             "digit prefix must fail"
         );
 
-        // Activity row belonging to a different role must fail.
-        let wrong_activity_role = "活动 qa epoch 1 pi: 运行中 · 上下文 15% (39714/258400)\n";
-        assert!(
-            role_context_field(wrong_activity_role, "reviewer", "15% (39714/258400)").is_err(),
-            "qa activity row must not satisfy reviewer"
+        // 39714/258400 = 15%, but only QA has the field.
+        let wrong = laid_out(
+            "qa",
+            "",
+            Some("活动 qa epoch 1 pi: 运行中 · 上下文 15% (39714/258400)"),
         );
+        assert_eq!(
+            role_context_field(
+                &wrong.replace("活动 qa", "活动 reviewer"),
+                "reviewer",
+                "15% (39714/258400)"
+            ),
+            Ok(())
+        );
+        check_decoy(
+            &mut failures,
+            "wrong_activity_role",
+            &wrong,
+            role_context_field(&wrong, "reviewer", "15% (39714/258400)"),
+            "missing role activity",
+        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
 
         // Positive: real two-pane split Focus panel for reviewer, on a 32×140 frame.
         // Row 0 is the top bar. The left pane still carries the timeline text.
@@ -1598,44 +1641,54 @@ mod chain {
     #[test]
     fn ctxuse_j7_terminal_reading_rejects_history_and_body_decoys() {
         let right = "71% (89/125)";
-        let history_panel = "\
-聚焦 developer · 历史
-上下文 171% (89/125)
-费用 $0.38
-块 1
-活动 developer epoch 1 · 上下文 71% (89/125)
-";
-        let history_column = "\
-#23  活动 developer epoch 1 claude · 上下文 71% (89/125)
-聚焦 developer · 历史
-上下文 171% (89/125)
-";
-        let other_body = "\
-聚焦 qa
-上下文 29% (37/125)
-费用 $0.38
-块 1
-活动 developer epoch 1 claude · 上下文 71% (89/125)
-";
-        let analysis = "\
-上下文 29% (37/125)
-活动 qa epoch 2 pi · 分析：x  活动 developer epoch 1 claude · 上下文 71% (89/125)
-";
-        let mut accepted = Vec::new();
-        for (label, screen) in [
-            ("history_focus_panel", history_panel),
-            ("history_column", history_column),
-            ("other_role_body", other_body),
-            ("analysis_two_spaces", analysis),
-        ] {
-            if role_context_field(screen, "developer", right).is_ok() {
-                accepted.push(label);
-            }
-        }
-        assert!(
-            accepted.is_empty(),
-            "terminal reading accepted a decoy value: {accepted:?}"
+        // 89/125 = 71%. The right value in each decoy must not override the declared view.
+        let mut panel = focus_rows("developer", "171% (89/125)");
+        panel[1] = split_line("", "聚焦 developer · 历史");
+        panel[10] = split_line("", "块 1");
+        panel[11] = split_line("", "活动 developer epoch 1 · 上下文 71% (89/125)");
+        let mut column = focus_rows("developer", "171% (89/125)");
+        column[1] = split_line(
+            "#23  活动 developer epoch 1 claude · 上下文 71% (89/125)",
+            "聚焦 developer · 历史",
         );
+        let mut other = focus_rows("qa", "29% (37/125)");
+        other[10] = split_line("", "块 1");
+        other[11] = split_line("", "活动 developer epoch 1 claude · 上下文 71% (89/125)");
+        let mut analysis = focus_rows("developer", "29% (37/125)");
+        analysis[12] =
+            "活动 qa epoch 2 pi · 分析：x  活动 developer epoch 1 claude · 上下文 71% (89/125)"
+                .into();
+        let mut failures = Vec::new();
+        for (label, mut rows, why) in [
+            ("history_focus_panel", panel, "historical Focus title"),
+            ("history_column", column, "historical Focus title"),
+            ("other_role_body", other, "wrong Focus role"),
+            ("analysis_two_spaces", analysis, "wrong Focus context"),
+        ] {
+            if why != "wrong Focus context" {
+                // Keep J7's combined decoy too, then isolate the title as
+                // the only fault. The correct value must still be rejected.
+                let original = rows.join("\n");
+                check_decoy(
+                    &mut failures,
+                    label,
+                    &original,
+                    role_context_field(&original, "developer", right),
+                    why,
+                );
+                rows[8] = split_line("", "上下文 71% (89/125)");
+            }
+            check_focus_control(&rows.join("\n"), "developer", right, why);
+            let screen = rows.join("\n");
+            check_decoy(
+                &mut failures,
+                label,
+                &screen,
+                role_context_field(&screen, "developer", right),
+                why,
+            );
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         assert!(
             role_context_field(
                 &laid_out("developer", "上下文 71% (89/125)", None),
@@ -1963,5 +2016,145 @@ mod chain {
             "activity line moved"
         );
         assert!(icons.contains("Icon::Dot => \"·\""), "dot glyph moved");
+    }
+    // A positive control differs at exactly one location. Preserve the
+    // left column (including a tempting history value) on that same row.
+    fn check_focus_control(screen: &str, role: &str, exact: &str, why: &str) {
+        let mut rows: Vec<_> = screen.lines().map(str::to_owned).collect();
+        let (row, replacement) = match why {
+            "historical Focus title" | "wrong Focus role" => (1, format!("聚焦 {role}")),
+            "wrong Focus context" | "missing Focus context" => (8, format!("上下文 {exact}")),
+            _ => panic!("unexpected one-field negative {why}"),
+        };
+        let end = rows[row].len() - slice_from_display_col(&rows[row], 84).len();
+        rows[row].replace_range(end.., &replacement);
+        assert_eq!(
+            role_context_field(&rows.join("\n"), role, exact),
+            Ok(()),
+            "{why} control"
+        );
+    }
+
+    fn split_line(left: &str, right: &str) -> String {
+        use unicode_width::UnicodeWidthStr;
+        let pad = " ".repeat(DETAIL_X - left.width());
+        format!("{left}{pad}{right}")
+    }
+
+    fn focus_rows(role: &str, exact: &str) -> Vec<String> {
+        laid_out(role, &format!("上下文 {exact}"), None)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn check_decoy(
+        failures: &mut Vec<String>,
+        case: &str,
+        screen: &str,
+        got: Result<(), String>,
+        why: &str,
+    ) {
+        use unicode_width::UnicodeWidthStr;
+        assert_eq!(screen.lines().count(), 32, "{case}");
+        assert!(
+            screen.lines().all(|s| s.width() <= 140),
+            "{case}: screen overflow"
+        );
+        let observed = match &got {
+            Ok(()) => "accepted",
+            Err(error) => error.lines().next().unwrap_or_default(),
+        };
+        if observed != why {
+            failures.push(format!("{case}: expected {why}, got {observed}"));
+        }
+    }
+
+    #[test]
+    fn r502_the_view_cannot_be_inferred_from_decoys() {
+        // 53/80 = 66% truncated. 166% is wrong even when the decoy reads 66%.
+        let exact = "66% (53/80)";
+        let activity =
+            "活动 developer epoch 1 claude: 空闲 · 最近活动 未知 · 模型 m · 上下文 66% (53/80)";
+        let pane = |text: &str| split_line("", text);
+        let mut empty = vec![String::new(); 32];
+        empty[0] = "Run".into();
+        empty[30] = ">".into();
+        empty[31] = "host 已连接".into();
+        // Round 4 decoys.raw: title pane on row 1 is empty on BOTH screens.
+        let mut missing = empty.clone();
+        missing[2] = "选择聚焦 developer".into();
+        missing[3] = "上下文 166% (53/80)".into();
+        missing[4] = "费用 $0.25".into();
+        missing[29] = activity.into();
+        let mut body = empty.clone();
+        body[2] = "历史记录".into();
+        body[16] = activity.into();
+        body[28] = "常规状态".into();
+        // Round 5 own_terminal.log: a full 56-cell recent-activity line, its
+        // continuation and the wrong actual context, then three blank-title screens.
+        let mut legal = empty;
+        for (row, text) in [
+            "聚焦 developer",
+            "s",
+            "epoch 1 · claude",
+            "att-d",
+            "模型 m",
+            "活动 空闲",
+            "最近活动 未知",
+            "上下文 66% (53/80)",
+            "费用 $0.25",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            legal[row + 1] = pane(text);
+        }
+        assert_eq!(
+            role_context_field(&legal.join("\n"), "developer", exact),
+            Ok(())
+        );
+        let mut continued = legal.clone();
+        continued[7] = pane(&format!("最近活动 {}", "z".repeat(47)));
+        continued[9] = pane("上下文 166% (53/80)");
+        continued[10] = pane("费用 $0.25");
+        let mut history = legal;
+        history[1].clear();
+        history[8] = pane("上下文 166% (53/80)");
+        let mut footer = history.clone();
+        let mut unfocused = history.clone();
+        history[13] = pane("聚焦 developer · 历史");
+        history[15] = activity.into();
+        footer[12] = "聚焦 developer".into();
+        footer[29] = activity.into();
+        unfocused[5] = "历史".into();
+        unfocused[6] = activity.into();
+        let mut failures = Vec::new();
+        for (label, rows, why) in [
+            ("focused_missing", missing, "missing Focus title"),
+            ("activity_in_body", body, "missing role activity"),
+            (
+                "continued_recent_activity",
+                continued,
+                "wrapped Focus field",
+            ),
+            (
+                "blank_title_history_activity",
+                history,
+                "missing Focus title",
+            ),
+            ("blank_title_footer", footer, "missing Focus title"),
+            ("unfocused_history_body", unfocused, "missing role activity"),
+        ] {
+            let screen = rows.join("\n");
+            check_decoy(
+                &mut failures,
+                label,
+                &screen,
+                role_context_field(&screen, "developer", exact),
+                why,
+            );
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
