@@ -6,8 +6,10 @@
 
 use serde_json::Value;
 mod claude_context;
+mod gate;
 mod native;
 mod reread;
+mod reuse;
 use std::path::{Path, PathBuf};
 
 /// A committed public part of one attempt as the driver read it (timeline or the host's export of `public.%`).
@@ -116,6 +118,9 @@ pub fn seq_follows_raw_order_by<'a>(
     granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
+    if granted.contains(&REREAD_FAMILY) {
+        reuse::check(parts, &raw)?;
+    }
     let mut sorted: Vec<&Part> = parts
         .iter()
         .filter(|p| p.received_offset.is_some())
@@ -181,6 +186,11 @@ fn summaries_hold<'a>(
         }) {
             return why(format!("has no first-occurrence entry {first} before it"));
         }
+        // M2 checked the entire multiset from raw, including first, last
+        // and count even when no summary survived. Keep the seq rule above.
+        if activity == reuse::REASON && judged_family(&s.native_stream, granted) == REREAD_FAMILY {
+            continue;
+        }
         let family_id = judged_family(&s.native_stream, granted);
         let Some(family) = native::Family::of(family_id) else {
             return why("is on an unknown native family".into());
@@ -209,51 +219,6 @@ fn summaries_hold<'a>(
         }
         if counted.len() as u64 != count {
             return why(format!("counts {count}, the raw stream {}", counted.len()));
-        }
-        // Amendment 9 J10, Amendment 12 K1. DC-S2BP-REUSE: reuse positions come from the forward
-        // scan. The summary's first offset is that scan's first position. The persisted gap
-        // offsets of this kind must equal the gaps the docs sentence requires
-        // ([`native::Log::expected_reuse_gaps`]): a missing gap is refused, and a gap at a
-        // position that does not owe one is refused.
-        if activity == "final_answer_item_id_reused" {
-            let first_name = format!("diagnostic/{activity}/{kind}/first");
-            let first_at = parts.iter().find_map(|frame| {
-                if frame.kind == "public.diagnostic"
-                    && frame.native_stream == s.native_stream
-                    && frame.native_item_id == first_name
-                {
-                    frame.received_offset
-                } else {
-                    None
-                }
-            });
-            if counted.first().copied() != first_at {
-                return why(format!(
-                    "first entry {first_at:?} is not the first reuse {:?}",
-                    counted.first()
-                ));
-            }
-            let expected = log.expected_reuse_gaps(kind, &stream, &guard);
-            let mut persisted = std::collections::BTreeSet::new();
-            for gap in parts {
-                if gap.kind != "public.gap"
-                    || gap.native_stream != s.native_stream
-                    || gap.activity.as_deref() != Some(activity)
-                {
-                    continue;
-                }
-                let Some(at) = gap.received_offset else {
-                    continue;
-                };
-                if log.at(at).is_some_and(|frame| frame.native_kind == kind) {
-                    persisted.insert(at);
-                }
-            }
-            if persisted != expected {
-                return why(format!(
-                    "reuse gap set {persisted:?} is not the expected set {expected:?}"
-                ));
-            }
         }
     }
     Ok(())
@@ -654,8 +619,9 @@ pub fn raw_usage_split(
     below: u64,
 ) -> Result<(), String> {
     let family = native::Family::of(family).ok_or_else(|| "unknown native family".to_owned())?;
+    let frames = gate::attempt(family, raw)?;
     let claude_expected = if family == native::Family::Claude {
-        Some(claude_context::derive_claude_results(raw)?)
+        Some(claude_context::derive_validated(&frames)?)
     } else {
         None
     };
@@ -705,15 +671,23 @@ pub fn raw_usage_split(
                     f.offset
                 ));
             }
-            let expected_usage = if let Some(derived) = &claude_expected
-                && activity == "usage"
-            {
-                Some(&claude_context::require_result_usage(derived, f.offset)?.usage)
+            let expected_usage = if activity != "usage" {
+                None
+            } else if let Some(derived) = &claude_expected {
+                Some(
+                    claude_context::require_result_usage(derived, f.offset)?
+                        .usage
+                        .clone(),
+                )
             } else {
-                f.usage.as_ref()
+                let (_, value) = frames
+                    .get(f.offset as usize)
+                    .filter(|(at, _)| *at == f.offset)
+                    .ok_or_else(|| format!("no validated usage frame at {}", f.offset))?;
+                Some(native::usage(family, value)?)
             };
             for p in persisted {
-                if p.activity.as_ref() != Some(activity) || p.usage.as_ref() != expected_usage {
+                if p.activity.as_ref() != Some(activity) || p.usage != expected_usage {
                     return Err(format!(
                         "raw_usage_mismatch: part {} at {} differs from parsed native values",
                         p.seq, f.offset

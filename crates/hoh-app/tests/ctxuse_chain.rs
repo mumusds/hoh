@@ -352,62 +352,74 @@ mod chain {
     const DETAIL_X: usize = 84;
     const _: () = assert!(DETAIL_X + 56 == CHAIN_COLS);
     const HEADER_ROW: usize = 1;
-    const MIN_ROWS: usize = 12;
+    // app.rs:6932-55, 7484-87, 7585, 7797-7806, 7849, 7877 and statusline.rs:40,513-584.
+    // This fixture opens Status from Focus (no Workspace band). On 32x140 the
+    // standard bar has one row, followed by the editor and connection status.
+    const BAR_START: usize = 29;
+    const EDITOR: usize = 30;
+
+    #[derive(Clone, Copy)]
+    enum View<'a> {
+        Focus { role: &'a str },
+        StatusPage { role: &'a str },
+        Statusline { role: &'a str },
+    }
+    use View::*;
 
     fn pane_text(line: &str) -> &str {
         slice_from_display_col(line, DETAIL_X).trim_end()
     }
 
-    /// The context field on its declared row (`focus_items` 5866-5909, then
-    /// `focus_header_lines` 201-260). Order: title, session, epoch, optional attempt id,
-    /// optional `已移除`, `模型`, `活动`, optional `分析：`, `最近活动`, `上下文`. Each field
-    /// is complete on that row. A wrap or a historical title returns none.
-    fn focus_header_context<'a>(lines: &'a [&str], role: &str) -> Option<&'a str> {
-        let header = pane_text(lines.get(HEADER_ROW).copied().unwrap_or(""));
-        let title = format!("聚焦 {role}");
-        if header != title {
-            return None;
+    /// app.rs:5866-5909, statusline.rs:224-260. Consume the whole header,
+    /// including cost. A continuation that looks like context cannot terminate
+    /// parsing early and hide the actual context on the following row.
+    fn focus_header_context<'a>(lines: &[&'a str], role: &str) -> Result<&'a str, String> {
+        let mut fields = lines[HEADER_ROW..BAR_START]
+            .iter()
+            .map(|s| pane_text(s))
+            .peekable();
+        let header = fields.next().ok_or("missing Focus title")?;
+        if header.is_empty() {
+            return Err("missing Focus title".into());
         }
-        let mut row = HEADER_ROW + 1;
-        let session = pane_text(lines.get(row).copied().unwrap_or(""));
+        if header.contains("· 历史") {
+            return Err("historical Focus title".into());
+        }
+        if header != format!("聚焦 {role}") {
+            return Err("wrong Focus role".into());
+        }
+        let session = fields.next().ok_or("missing Focus session")?;
         if session.is_empty() || session.starts_with("模型 ") || session.starts_with("epoch ") {
-            return None;
+            return Err("missing Focus session".into());
         }
-        row += 1;
-        if !pane_text(lines.get(row).copied().unwrap_or("")).starts_with("epoch ") {
-            return None;
+        let epoch = fields
+            .next()
+            .and_then(|s| s.strip_prefix("epoch "))
+            .and_then(|s| s.split_once(" · "));
+        if !epoch.is_some_and(|(n, agent)| n.parse::<u64>().is_ok() && !agent.is_empty()) {
+            return Err("invalid Focus epoch".into());
         }
-        row += 1;
-        let mut next = pane_text(lines.get(row).copied().unwrap_or(""));
-        if !next.starts_with("模型 ") {
-            if next.is_empty() {
-                return None;
+        if fields
+            .peek()
+            .is_some_and(|s| !s.starts_with("模型 ") && *s != "已移除")
+        {
+            let attempt = fields.next().ok_or("missing Focus attempt")?;
+            if attempt.is_empty() {
+                return Err("missing Focus attempt".into());
             }
-            row += 1;
-            next = pane_text(lines.get(row).copied().unwrap_or(""));
         }
-        if next == "已移除" {
-            row += 1;
-            next = pane_text(lines.get(row).copied().unwrap_or(""));
-        }
-        if !next.starts_with("模型 ") {
-            return None;
-        }
-        row += 1;
-        if !pane_text(lines.get(row).copied().unwrap_or("")).starts_with("活动 ") {
-            return None;
-        }
-        row += 1;
-        let mut field = pane_text(lines.get(row).copied().unwrap_or(""));
-        if field.starts_with("分析：") {
-            row += 1;
-            field = pane_text(lines.get(row).copied().unwrap_or(""));
-        }
-        if !field.starts_with("最近活动 ") {
-            return None;
-        }
-        row += 1;
-        pane_text(lines.get(row).copied().unwrap_or("")).strip_prefix("上下文 ")
+        fields.next_if_eq(&"已移除");
+        let field = |s: Option<&'a str>, prefix: &str| {
+            s.and_then(|s| s.strip_prefix(prefix))
+                .filter(|s| !s.is_empty())
+        };
+        field(fields.next(), "模型 ").ok_or("missing Focus model")?;
+        field(fields.next(), "活动 ").ok_or("missing Focus activity")?;
+        fields.next_if(|s| s.starts_with("分析："));
+        field(fields.next(), "最近活动 ").ok_or("missing recent activity")?;
+        let value = field(fields.next(), "上下文 ").ok_or("missing Focus context")?;
+        field(fields.next(), "费用 ").ok_or("wrapped Focus field")?;
+        Ok(value)
     }
 
     /// Statusline binding row (`crates/hoh-client/src/tui/statusline.rs:831`):
@@ -436,7 +448,10 @@ mod chain {
             if agent.is_empty() || agent.contains(' ') {
                 continue;
             }
-            let Some((_, after_ctx)) = after_agent.split_once(" · 上下文 ") else {
+            let facts = after_agent
+                .split_once(" · 分析：")
+                .map_or(after_agent, |(facts, _)| facts);
+            let Some((_, after_ctx)) = facts.split_once(" · 上下文 ") else {
                 continue;
             };
             let val = after_ctx
@@ -448,59 +463,36 @@ mod chain {
         None
     }
 
-    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 9 J11.
-    /// A focused screen is read only from the computed header row of the detail pane.
-    /// The row must be exactly `聚焦 {role}` with no `· 历史`, and the context value is
-    /// the declared field on its own row. A non-empty header that is not that title
-    /// fails and does not fall through. An empty header reads only body rows
-    /// (row 1 inclusive, two rows above the bottom exclusive): the status page and the
-    /// status bar. A frame shorter than 12 rows fails. Nothing is found by searching
-    /// the whole screen. Test terminals are 140 columns wide.
-    fn role_context_field(screen: &str, role: &str, exact: &str) -> Result<(), String> {
-        let lines: Vec<&str> = screen.lines().collect();
-        if lines.len() < MIN_ROWS {
-            return Err(format!(
-                "terminal height {} is below {MIN_ROWS}:\n{screen}",
-                lines.len()
-            ));
+    /// The caller selected a view before capturing the screen. No field
+    /// or missing field on that screen can select another view.
+    fn role_context_field(screen: &str, view: View<'_>, exact: &str) -> Result<(), String> {
+        use unicode_width::UnicodeWidthStr;
+        let lines: Vec<_> = screen.lines().collect();
+        if lines.len() != usize::from(ROWS) || lines.iter().any(|s| s.width() > CHAIN_COLS) {
+            return Err("wrong terminal geometry".into());
         }
-        let header = pane_text(lines.get(HEADER_ROW).copied().unwrap_or(""));
-        let title = format!("聚焦 {role}");
-        if !header.is_empty() {
-            if header != title {
-                return Err(format!(
-                    "header pane is `{header}`, not the current Focus title `{title}`:\n{screen}"
-                ));
+        let (region, role) = match view {
+            Focus { role } => {
+                let actual = focus_header_context(&lines, role)?;
+                return if actual == exact {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "wrong Focus context\n{role}: {actual}, want {exact}"
+                    ))
+                };
             }
-            let Some(actual) = focus_header_context(&lines, role) else {
-                return Err(format!(
-                    "Focus header for {role} is not the declared field order:\n{screen}"
-                ));
-            };
-            if actual == exact {
-                return Ok(());
-            }
-            return Err(format!(
-                "Focus panel for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
-            ));
-        }
-        let end = lines.len().saturating_sub(2);
-        let region = if end > HEADER_ROW {
-            &lines[HEADER_ROW..end]
-        } else {
-            &[]
+            StatusPage { role } => (&lines[HEADER_ROW..BAR_START], role),
+            Statusline { role } => (&lines[BAR_START..EDITOR], role),
         };
-        if let Some(actual) = statusline_activity_context(region, role) {
-            if actual == exact {
-                return Ok(());
-            }
-            return Err(format!(
-                "activity line for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
-            ));
+        let actual = statusline_activity_context(region, role).ok_or("missing role activity")?;
+        if actual == exact {
+            Ok(())
+        } else {
+            Err(format!(
+                "wrong activity context\n{role}: {actual}, want {exact}"
+            ))
         }
-        Err(format!(
-            "screen has no current Focus header or status-page activity row for {role} carrying `上下文 {exact}`:\n{screen}"
-        ))
     }
 
     /// A 32×140 frame. `context_line` is the pane's `上下文` row when `activity` is absent.
@@ -531,25 +523,49 @@ mod chain {
     fn ctxuse_r102_context_field_rejects_prefixed_percent() {
         let prefixed = laid_out("reviewer", "上下文 112% (31506/258400)", None);
         assert!(
-            role_context_field(&prefixed, "reviewer", "12% (31506/258400)").is_err(),
+            role_context_field(&prefixed, Focus { role: "reviewer" }, "12% (31506/258400)")
+                .is_err(),
             "a leading digit must not satisfy 12%"
         );
         let exact = laid_out("reviewer", "上下文 12% (31506/258400)", None);
-        assert!(role_context_field(&exact, "reviewer", "12% (31506/258400)").is_ok());
+        assert!(
+            role_context_field(&exact, Focus { role: "reviewer" }, "12% (31506/258400)").is_ok()
+        );
         let activity = laid_out(
             "reviewer",
             "",
             Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400)"),
         );
-        assert!(role_context_field(&activity, "reviewer", "15% (39714/258400)").is_ok());
+        assert!(
+            role_context_field(
+                &activity,
+                StatusPage { role: "reviewer" },
+                "15% (39714/258400)"
+            )
+            .is_ok()
+        );
         let activity_bad = laid_out(
             "reviewer",
             "",
             Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 115% (39714/258400)"),
         );
-        assert!(role_context_field(&activity_bad, "reviewer", "15% (39714/258400)").is_err());
+        assert!(
+            role_context_field(
+                &activity_bad,
+                StatusPage { role: "reviewer" },
+                "15% (39714/258400)"
+            )
+            .is_err()
+        );
         let claude_bad = laid_out("developer", "上下文 14% (40606/1000000)", None);
-        assert!(role_context_field(&claude_bad, "developer", "4% (40606/1000000)").is_err());
+        assert!(
+            role_context_field(
+                &claude_bad,
+                Focus { role: "developer" },
+                "4% (40606/1000000)"
+            )
+            .is_err()
+        );
     }
 
     fn close_pty(mut child: pty::Hoh) {
@@ -561,6 +577,15 @@ mod chain {
     /// checked at SQL, HTTP getRun, live PTY Focus, and a second client reconnect.
     #[test]
     fn ctxuse_chain_codex_frames_9_and_13_sql_http_pty_and_reconnect() -> R {
+        codex_chain(false)
+    }
+
+    #[test]
+    fn ctxuse_r403_j11_layout_pin_matches_client_drawing_code() -> R {
+        codex_chain(true)
+    }
+
+    fn codex_chain(pin: bool) -> R {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -658,7 +683,9 @@ mod chain {
             let screen9 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 reviewer") && s.contains("/258400)")
             })?;
-            if let Err(why) = role_context_field(&screen9, "reviewer", "12% (31506/258400)") {
+            if let Err(why) =
+                role_context_field(&screen9, Focus { role: "reviewer" }, "12% (31506/258400)")
+            {
                 mismatches.push(format!("frame9 PTY: {why}"));
             }
 
@@ -723,7 +750,9 @@ mod chain {
                 s.contains("聚焦 reviewer")
                     && (s.contains("39714/258400)") || s.contains("397490/258400)"))
             })?;
-            if let Err(why) = role_context_field(&screen13, "reviewer", "15% (39714/258400)") {
+            if let Err(why) =
+                role_context_field(&screen13, Focus { role: "reviewer" }, "15% (39714/258400)")
+            {
                 mismatches.push(format!("frame13 PTY: {why}"));
             }
             close_pty(child1);
@@ -736,8 +765,13 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 reviewer") && s.contains("/258400)")
             })?;
-            if let Err(why) = role_context_field(&reconn, "reviewer", "15% (39714/258400)") {
+            if let Err(why) =
+                role_context_field(&reconn, Focus { role: "reviewer" }, "15% (39714/258400)")
+            {
                 mismatches.push(format!("reconnect PTY: {why}"));
+            }
+            if pin {
+                pin_layout(&mut pty2, &reconn)?;
             }
             close_pty(child2);
 
@@ -927,7 +961,9 @@ mod chain {
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("/1000000)")
             })?;
-            if let Err(why) = role_context_field(&screen1, "developer", "4% (40606/1000000)") {
+            if let Err(why) =
+                role_context_field(&screen1, Focus { role: "developer" }, "4% (40606/1000000)")
+            {
                 mismatches.push(format!("claude PTY: {why}"));
             }
             close_pty(child1);
@@ -939,7 +975,9 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 developer") && s.contains("/1000000)")
             })?;
-            if let Err(why) = role_context_field(&reconn, "developer", "4% (40606/1000000)") {
+            if let Err(why) =
+                role_context_field(&reconn, Focus { role: "developer" }, "4% (40606/1000000)")
+            {
                 mismatches.push(format!("claude reconnect PTY: {why}"));
             }
             close_pty(child2);
@@ -1073,7 +1111,9 @@ mod chain {
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("(150/100)")
             })?;
-            if let Err(why) = role_context_field(&screen1, "developer", "150% (150/100)") {
+            if let Err(why) =
+                role_context_field(&screen1, Focus { role: "developer" }, "150% (150/100)")
+            {
                 mismatches.push(format!("over first attach: {why}"));
             }
             close_pty(child1);
@@ -1084,7 +1124,9 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 developer") && s.contains("(150/100)")
             })?;
-            if let Err(why) = role_context_field(&reconn, "developer", "150% (150/100)") {
+            if let Err(why) =
+                role_context_field(&reconn, Focus { role: "developer" }, "150% (150/100)")
+            {
                 mismatches.push(format!("over reconnect: {why}"));
             }
             close_pty(child2);
@@ -1116,7 +1158,7 @@ mod chain {
                 &mut failures,
                 case,
                 &screen,
-                role_context_field(&screen, role, value),
+                role_context_field(&screen, Focus { role }, value),
                 why,
             );
         };
@@ -1190,12 +1232,18 @@ mod chain {
         // Letter prefix and digit prefix must fail on the computed context row.
         let letter_prefix = laid_out("reviewer", "上下文 x12% (31506/258400)", None);
         assert!(
-            role_context_field(&letter_prefix, "reviewer", "12% (31506/258400)").is_err(),
+            role_context_field(
+                &letter_prefix,
+                Focus { role: "reviewer" },
+                "12% (31506/258400)"
+            )
+            .is_err(),
             "letter prefix must fail"
         );
         let digit_prefix = laid_out("developer", "上下文 1150% (150/100)", None);
         assert!(
-            role_context_field(&digit_prefix, "developer", "150% (150/100)").is_err(),
+            role_context_field(&digit_prefix, Focus { role: "developer" }, "150% (150/100)")
+                .is_err(),
             "digit prefix must fail"
         );
 
@@ -1208,7 +1256,7 @@ mod chain {
         assert_eq!(
             role_context_field(
                 &wrong.replace("活动 qa", "活动 reviewer"),
-                "reviewer",
+                StatusPage { role: "reviewer" },
                 "15% (39714/258400)"
             ),
             Ok(())
@@ -1217,7 +1265,11 @@ mod chain {
             &mut failures,
             "wrong_activity_role",
             &wrong,
-            role_context_field(&wrong, "reviewer", "15% (39714/258400)"),
+            role_context_field(
+                &wrong,
+                StatusPage { role: "reviewer" },
+                "15% (39714/258400)",
+            ),
             "missing role activity",
         );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1255,7 +1307,12 @@ mod chain {
         split_rows[31] = "host 已连接".to_owned();
         let real_split = split_rows.join("\n");
         assert!(
-            role_context_field(&real_split, "reviewer", "12% (31506/258400)").is_ok(),
+            role_context_field(
+                &real_split,
+                Focus { role: "reviewer" },
+                "12% (31506/258400)"
+            )
+            .is_ok(),
             "real split Focus panel must pass"
         );
         let activity_with_analysis = laid_out(
@@ -1264,7 +1321,12 @@ mod chain {
             Some("活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400) · 分析：reading"),
         );
         assert!(
-            role_context_field(&activity_with_analysis, "reviewer", "15% (39714/258400)").is_ok(),
+            role_context_field(
+                &activity_with_analysis,
+                StatusPage { role: "reviewer" },
+                "15% (39714/258400)"
+            )
+            .is_ok(),
             "named role activity row with trailing analysis must pass"
         );
     }
@@ -1436,7 +1498,9 @@ mod chain {
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("费用 $")
             })?;
-            if let Err(why) = role_context_field(&screen1, "developer", "73% (73/100)") {
+            if let Err(why) =
+                role_context_field(&screen1, Focus { role: "developer" }, "73% (73/100)")
+            {
                 mismatches.push(format!("E1 incomplete-X first attach PTY: {why}"));
             }
             close_pty(child1);
@@ -1448,7 +1512,9 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 developer") && s.contains("费用 $")
             })?;
-            if let Err(why) = role_context_field(&reconn, "developer", "73% (73/100)") {
+            if let Err(why) =
+                role_context_field(&reconn, Focus { role: "developer" }, "73% (73/100)")
+            {
                 mismatches.push(format!("E1 incomplete-X reconnect PTY: {why}"));
             }
             close_pty(child2);
@@ -1606,7 +1672,9 @@ mod chain {
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("费用 $")
             })?;
-            if let Err(why) = role_context_field(&screen1, "developer", "41% (41/100)") {
+            if let Err(why) =
+                role_context_field(&screen1, Focus { role: "developer" }, "41% (41/100)")
+            {
                 mismatches.push(format!("E1 foreign-X first attach PTY: {why}"));
             }
             close_pty(child1);
@@ -1618,7 +1686,9 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 developer") && s.contains("费用 $")
             })?;
-            if let Err(why) = role_context_field(&reconn, "developer", "41% (41/100)") {
+            if let Err(why) =
+                role_context_field(&reconn, Focus { role: "developer" }, "41% (41/100)")
+            {
                 mismatches.push(format!("E1 foreign-X reconnect PTY: {why}"));
             }
             close_pty(child2);
@@ -1673,7 +1743,7 @@ mod chain {
                     &mut failures,
                     label,
                     &original,
-                    role_context_field(&original, "developer", right),
+                    role_context_field(&original, Focus { role: "developer" }, right),
                     why,
                 );
                 rows[8] = split_line("", "上下文 71% (89/125)");
@@ -1684,7 +1754,7 @@ mod chain {
                 &mut failures,
                 label,
                 &screen,
-                role_context_field(&screen, "developer", right),
+                role_context_field(&screen, Focus { role: "developer" }, right),
                 why,
             );
         }
@@ -1692,7 +1762,7 @@ mod chain {
         assert!(
             role_context_field(
                 &laid_out("developer", "上下文 71% (89/125)", None),
-                "developer",
+                Focus { role: "developer" },
                 right
             )
             .is_ok(),
@@ -1705,7 +1775,7 @@ mod chain {
                     "",
                     Some("活动 developer epoch 1 claude: 运行中 · 上下文 71% (89/125)")
                 ),
-                "developer",
+                StatusPage { role: "developer" },
                 right
             )
             .is_ok(),
@@ -1854,8 +1924,11 @@ mod chain {
                     close_pty(child);
                     match got {
                         Ok(screen) => {
-                            if let Err(why) = role_context_field(&screen, "developer", screen_text)
-                            {
+                            if let Err(why) = role_context_field(
+                                &screen,
+                                Focus { role: "developer" },
+                                screen_text,
+                            ) {
                                 bad.push(format!("{label} PTY {pass}: {why}"));
                             }
                         }
@@ -1956,18 +2029,43 @@ mod chain {
         let short_history = format!("# 最近历史\n{activity}\n{bad}\n>\nhost 已连接");
         let status_page = frame(&[(12, activity.to_owned()), (29, "常规状态".to_owned())]);
         let mut missed = Vec::new();
-        for (name, screen, expect) in [
-            ("another_panel", another, false),
-            ("other_body", other_body, false),
-            ("scrollback", scrollback, false),
-            ("wrapped_title", wrapped_title, false),
-            ("wrapped_value", wrapped_value, false),
-            ("focused_missing", focused_missing, false),
-            ("short_history", short_history, false),
-            ("activity_on_status_page", status_page, true),
-            ("current_control", legal, true),
+        for (name, screen, view, expect) in [
+            ("another_panel", another, Focus { role: "developer" }, false),
+            ("other_body", other_body, Focus { role: "developer" }, false),
+            ("scrollback", scrollback, Focus { role: "developer" }, false),
+            (
+                "wrapped_title",
+                wrapped_title,
+                Focus { role: "developer" },
+                false,
+            ),
+            (
+                "wrapped_value",
+                wrapped_value,
+                Focus { role: "developer" },
+                false,
+            ),
+            (
+                "focused_missing",
+                focused_missing,
+                Focus { role: "developer" },
+                false,
+            ),
+            (
+                "short_history",
+                short_history,
+                Statusline { role: "developer" },
+                false,
+            ),
+            (
+                "activity_on_status_page",
+                status_page,
+                StatusPage { role: "developer" },
+                true,
+            ),
+            ("current_control", legal, Focus { role: "developer" }, true),
         ] {
-            let got = role_context_field(&screen, "developer", exact).is_ok();
+            let got = role_context_field(&screen, view, exact).is_ok();
             if got != expect {
                 missed.push(name);
             }
@@ -1978,13 +2076,124 @@ mod chain {
         );
     }
 
-    /// Amendment 9 J11. The layout table is pinned to the client drawing code. The chain
-    /// PTY tests (`ctxuse_e1_*`, the codex and claude chains, `ctxuse_j6c_*`) are the pin
-    /// against real screens of those fixtures: they call `role_context_field` on the
-    /// captured 32×140 frame. If a cited line moves, this test fails and the table is
-    /// reviewed. The reader does not search the screen for a new row.
+    /// M3/J11. On a real, connected, focused fixture check the independently
+    /// calculated row and column, the complete field order, and both boundaries
+    /// of the status region. Open the status layer through its command menu.
+    fn pin_layout(terminal: &mut Pty, screen: &str) -> R {
+        let focus: Vec<_> = screen.lines().collect();
+        assert_eq!(focus.len(), 32);
+        assert_eq!(pane_text(focus[1]), "聚焦 reviewer");
+        // app.rs:5607. No binding in projection.team for this seeded attempt.
+        assert_eq!(pane_text(focus[2]), "无");
+        assert_eq!(pane_text(focus[3]), "epoch 1 · codex");
+        assert_eq!(pane_text(focus[4]), "att-rev");
+        for (row, label) in [
+            (5, "模型 "),
+            (6, "活动 "),
+            (7, "最近活动 "),
+            (8, "上下文 15% (39714/258400)"),
+            (9, "费用 "),
+        ] {
+            assert!(
+                pane_text(focus[row]).starts_with(label),
+                "Focus row {row} needs {label}"
+            );
+        }
+        terminal.send(&[0x10])?;
+        pty::screen_until(terminal, ROWS, COLS, WAIT, |s| s.contains("命令面板"))?;
+        for label in ["> 团队", "> 聚焦", "> 分屏", "> 状态"] {
+            terminal.send(b"\x1b[B")?;
+            pty::screen_until(terminal, ROWS, COLS, WAIT, |s| {
+                s.contains("命令面板") && s.contains(label)
+            })?;
+        }
+        terminal.send(b"\r")?;
+        let status = pty::screen_until(terminal, ROWS, COLS, WAIT, |s| {
+            s.contains("mode ") && s.contains("requirements ")
+        })?;
+        let page: Vec<_> = status.lines().collect();
+        assert_eq!(page.len(), 32);
+        for (i, label) in [
+            "mode ",
+            "phase ",
+            "task ",
+            "requirements ",
+            "blocked ",
+            "open ",
+            "reopened ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                page[HEADER_ROW + i].starts_with(label),
+                "status page field {label}"
+            );
+        }
+        assert_eq!(BAR_START, EDITOR - 1);
+        assert_ne!(
+            page[BAR_START - 1],
+            focus[BAR_START - 1],
+            "body ends at row 28"
+        );
+        for frame in [&page, &focus] {
+            assert!(
+                frame[BAR_START].contains("blocked="),
+                "one factual status row"
+            );
+            assert!(!frame[EDITOR].is_empty(), "editor below statusline");
+        }
+        // The unscrolled body can end before the role rows. Scroll the page
+        // a line at a time, keeping the bar and editor out of the search.
+        let deadline = Instant::now() + WAIT;
+        let mut current = status;
+        // app/status_page.rs:6-22 wraps at the cell limit. With this
+        // fixture the first row ends at 25 of the denominator 258400.
+        // Bring both rows into the body to check the physical boundary.
+        while !current
+            .lines()
+            .take(BAR_START - 1)
+            .skip(HEADER_ROW)
+            .any(|s| s.starts_with("活动 reviewer epoch "))
+        {
+            let remain = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("status page deadline")?;
+            let (next, changed) = pty::scroll_step_checked(
+                terminal,
+                ROWS,
+                COLS,
+                b"\x1b[B",
+                &current,
+                remain,
+                &|| Ok(()),
+            )?;
+            if !changed {
+                return Err("reviewer missing from status page".into());
+            }
+            current = next;
+        }
+        let rows: Vec<_> = current.lines().collect();
+        let pair = rows[HEADER_ROW..BAR_START]
+            .windows(2)
+            .find(|pair| pair[0].starts_with("活动 reviewer epoch 1 codex:"))
+            .ok_or("reviewer outside status body")?;
+        assert!(pair[0].ends_with(" · 上下文 15% (39714/25"));
+        assert_eq!(pair[1], "8400)");
+        // The geometry check above does not allow the context reader to
+        // join adjacent lines and call it a complete field.
+        let truncated = role_context_field(
+            &current,
+            StatusPage { role: "reviewer" },
+            "15% (39714/258400)",
+        );
+        assert!(truncated.is_err_and(|e| e.starts_with("wrong activity context")));
+        Ok(())
+    }
+
+    // Keep all seven original source assumptions as an additional drift check.
     #[test]
-    fn ctxuse_r403_j11_layout_pin_matches_client_drawing_code() {
+    fn ctxuse_j11_client_source_assumptions() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-client/src/tui");
         let read = |name: &str| {
             let path = root.join(name);
@@ -2029,7 +2238,7 @@ mod chain {
         let end = rows[row].len() - slice_from_display_col(&rows[row], 84).len();
         rows[row].replace_range(end.., &replacement);
         assert_eq!(
-            role_context_field(&rows.join("\n"), role, exact),
+            role_context_field(&rows.join("\n"), Focus { role }, exact),
             Ok(()),
             "{why} control"
         );
@@ -2082,6 +2291,17 @@ mod chain {
         empty[30] = ">".into();
         empty[31] = "host 已连接".into();
         // Round 4 decoys.raw: title pane on row 1 is empty on BOTH screens.
+        let mut bar = empty.clone();
+        bar[29] = activity.into();
+        let bar = bar.join("\n");
+        assert_eq!(
+            role_context_field(&bar, Statusline { role: "developer" }, exact),
+            Ok(())
+        );
+        assert_eq!(
+            role_context_field(&bar, StatusPage { role: "developer" }, exact),
+            Err("missing role activity".into())
+        );
         let mut missing = empty.clone();
         missing[2] = "选择聚焦 developer".into();
         missing[3] = "上下文 166% (53/80)".into();
@@ -2111,7 +2331,7 @@ mod chain {
             legal[row + 1] = pane(text);
         }
         assert_eq!(
-            role_context_field(&legal.join("\n"), "developer", exact),
+            role_context_field(&legal.join("\n"), Focus { role: "developer" }, exact),
             Ok(())
         );
         let mut continued = legal.clone();
@@ -2130,28 +2350,50 @@ mod chain {
         unfocused[5] = "历史".into();
         unfocused[6] = activity.into();
         let mut failures = Vec::new();
-        for (label, rows, why) in [
-            ("focused_missing", missing, "missing Focus title"),
-            ("activity_in_body", body, "missing role activity"),
+        for (label, rows, view, why) in [
+            (
+                "focused_missing",
+                missing,
+                Focus { role: "developer" },
+                "missing Focus title",
+            ),
+            (
+                "activity_in_body",
+                body,
+                Statusline { role: "developer" },
+                "missing role activity",
+            ),
             (
                 "continued_recent_activity",
                 continued,
+                Focus { role: "developer" },
                 "wrapped Focus field",
             ),
             (
                 "blank_title_history_activity",
                 history,
+                Focus { role: "developer" },
                 "missing Focus title",
             ),
-            ("blank_title_footer", footer, "missing Focus title"),
-            ("unfocused_history_body", unfocused, "missing role activity"),
+            (
+                "blank_title_footer",
+                footer,
+                Focus { role: "developer" },
+                "missing Focus title",
+            ),
+            (
+                "unfocused_history_body",
+                unfocused,
+                Statusline { role: "developer" },
+                "missing role activity",
+            ),
         ] {
             let screen = rows.join("\n");
             check_decoy(
                 &mut failures,
                 label,
                 &screen,
-                role_context_field(&screen, "developer", exact),
+                role_context_field(&screen, view, exact),
                 why,
             );
         }
