@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod pty;
+mod t05;
 mod world;
 
 use serde_json::{Value, json};
