@@ -2122,6 +2122,33 @@ mod tests {
             }
         }
 
+        // No session lookup. Pick B's own drain despite A's later sample and
+        // the newer start of another epoch of the same role.
+        #[test]
+        fn unbound_drain_follows_the_latest_start_of_this_epoch() {
+            let mut next_epoch = movement(7, "c", "STARTING");
+            next_epoch.role_epoch = 2;
+            let facts = [
+                movement(1, "a", "RUNNING"),
+                movement(2, "b", "RUNNING"),
+                sample(3, "b", true, 25, 1.25, "model-b"),
+                sample(4, "b", false, 30, 2.0, "model-b"),
+                movement(5, "b", "SETTLED"),
+                sample(6, "a", false, 90, 1.7, "old-model"),
+                next_epoch,
+            ];
+            let view = project(&[binding("developer", 1)], &[], &facts);
+            let b = row(&view, "developer");
+            assert_eq!(
+                (
+                    b.context.as_ref().map(|ctx| ctx.percent),
+                    view.cost.known[0].cost_usd
+                ),
+                (Some(30), 2.0)
+            );
+            assert_eq!(b.resolved_model.as_deref(), Some("model-b"));
+        }
+
         #[test]
         fn new_attempt_has_no_sample() {
             let facts = [
