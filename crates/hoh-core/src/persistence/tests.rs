@@ -114,7 +114,7 @@ async fn opening_creates_a_migrated_database_with_verified_settings() -> R {
             )?,
         ))
     })?;
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert!(tables >= 30, "{tables} tables");
     // CR044-108: the real Store is ready immediately, without a Host or a backfill tick.
     let status = reader.ui_index_status()?;
@@ -151,13 +151,13 @@ async fn reopening_keeps_the_schema_and_a_newer_one_is_refused() -> R {
     let applied: i64 = store
         .reader()?
         .with(|c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0)))?;
-    assert_eq!(applied, 6, "each migration ran once");
+    assert_eq!(applied, 7, "each migration ran once");
     drop(store);
-    Connection::open(&path)?.pragma_update(None, "user_version", 7)?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 8)?;
     match Store::open(&path, test_options()) {
         Err(PersistError::SchemaTooNew {
-            found: 7,
-            supported: 6,
+            found: 8,
+            supported: 7,
         }) => Ok(()),
         other => Err(format!("{other:?}").into()),
     }
@@ -2233,7 +2233,7 @@ async fn cr044_nonempty_evidence_first_open_component() -> R {
     let elapsed = started.elapsed();
     let reader = store.reader()?;
     let (version, count, integrity):(i64,i64,String) = reader.with(|db| Ok((db.pragma_query_value(None,"user_version",|r|r.get(0))?,db.query_row("SELECT count(*) FROM evidence INDEXED BY evidence_candidate_outcome WHERE candidate_id='c' AND outcome='PASS'",[],|r|r.get(0))?,db.query_row("PRAGMA integrity_check",[],|r|r.get(0))?)))?;
-    assert_eq!((version, count, integrity.as_str()), (4, 20_000, "ok"));
+    assert_eq!((version, count, integrity.as_str()), (7, 20_000, "ok"));
     println!(
         "CR044_COMPONENT {{\"mode\":\"product\",\"fixture\":\"synthetic authority rows\",\"events\":0,\"evidence\":20000,\"store_open_seconds\":{},\"db_bytes_before\":{},\"db_bytes_after\":{},\"wal_bytes_after\":{}}}",
         elapsed.as_secs_f64(),

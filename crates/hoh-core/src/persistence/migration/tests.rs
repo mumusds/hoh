@@ -20,7 +20,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
             )?;
         }
         let before = snapshot(&conn)?;
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
         let after = snapshot(&conn)?;
         for table in [
             "events",
@@ -55,7 +55,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
             );
         }
         assert_eq!(conn.query_row("SELECT access_version,index_ready,active,target_watermark FROM ui_index_generations ORDER BY generation DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?)))?, (5,0,0,1));
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
         assert_eq!(
             snapshot(&conn)?,
             after,
@@ -64,7 +64,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
         assert!(matches!(
             migrate(&conn, &MIGRATIONS[..3]),
             Err(PersistError::SchemaTooNew {
-                found: 6,
+                found: 7,
                 supported: 3
             })
         ));
@@ -83,7 +83,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
 #[test]
 fn test_064_01_cr044_empty_database_ready_without_host() -> R {
     let conn = Connection::open_in_memory()?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
     assert_eq!(conn.query_row("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?, (1,5,0,0,1,1));
     Ok(())
 }
@@ -114,7 +114,7 @@ fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
     assert_eq!(user_version(&conn)?, 4);
     assert_eq!(snapshot(&conn)?, before);
     fk_on(&conn)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
     assert_eq!(snapshot(&conn)?, v4, "a failed 005 restores 004");
     fk_on(&conn)?;
     // The real upgrade.
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -256,7 +256,7 @@ fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
     assert!(matches!(
         migrate(&conn, &MIGRATIONS[..4]),
         Err(PersistError::SchemaTooNew {
-            found: 6,
+            found: 7,
             supported: 4
         })
     ));
@@ -883,8 +883,8 @@ fn test_013_05_kill_during_migration_003_rolls_back_to_version_2() -> R {
     );
     // M4T03I2-202: the rolled-back chain then continues through 004 and CR-046's 005 (the fixture's
     // task and event survive it).
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
-    assert_eq!(user_version(&conn)?, 6);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+    assert_eq!(user_version(&conn)?, 7);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -1007,7 +1007,7 @@ fn test_064_01_cr052_006_adds_the_binding_index_and_a_failed_006_restores_005() 
     assert_eq!(snapshot(&conn)?, v5, "a failed 006 restores 005");
     assert_eq!(indexes(&conn)?, v5_indexes);
     fk_on(&conn)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6);
+    assert_eq!(migrate(&conn, &MIGRATIONS[..6])?, 6);
     // Only schema_migrations gains its row 6; every other table keeps its rows.
     let mut v6 = snapshot(&conn)?;
     let mut rows = v6
@@ -1033,7 +1033,7 @@ fn test_064_01_cr052_006_adds_the_binding_index_and_a_failed_006_restores_005() 
             "CREATE INDEX ui_events_binding_seq ON ui_event_index(generation,run_id,role,role_epoch,seq)"
         ]
     );
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 6, "reopen runs nothing");
+    assert_eq!(migrate(&conn, &MIGRATIONS[..6])?, 6, "reopen runs nothing");
     assert!(matches!(
         migrate(&conn, &MIGRATIONS[..5]),
         Err(PersistError::SchemaTooNew {
@@ -1043,4 +1043,159 @@ fn test_064_01_cr052_006_adds_the_binding_index_and_a_failed_006_restores_005() 
     ));
     fk_on(&conn)?;
     Ok(())
+}
+
+/// CR-064: compare every column and the order independently of the mirror.
+/// The ordering of the authority here is the insertion order before VACUUM.
+fn assert_attempt_bindings(db: &Connection) -> R {
+    let bindings = |sql: &str| {
+        db.prepare(sql)?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    assert_eq!(
+        bindings("SELECT attempt_id,run_id,role,role_epoch FROM attempt_bindings ORDER BY seq")?,
+        bindings(
+            "SELECT a.attempt_id,t.run_id,t.role,a.role_epoch
+             FROM attempts a JOIN tasks t ON a.task_id=t.task_id ORDER BY a.rowid"
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+fn cr064_attempt_bindings_follow_writes_and_preserve_seq_across_vacuum() -> R {
+    let db = populated()?;
+    migrate(&db, MIGRATIONS)?;
+    fk_on(&db)?;
+    db.execute_batch(
+        "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at)
+           VALUES('next','p','s','RUNNING','AUTO','now');
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+           VALUES ('z','t','SETTLED',1,1,1),('b','t','RUNNING',1,1,1);",
+    )?;
+    assert_attempt_bindings(&db)?;
+    for sql in [
+        "UPDATE attempts SET role_epoch=2 WHERE attempt_id='b'",
+        "UPDATE attempts SET task_id='t0' WHERE attempt_id='b'",
+        "UPDATE attempts SET attempt_id='renamed' WHERE attempt_id='b'",
+        "UPDATE tasks SET role='reviewer' WHERE task_id='t0'",
+        "UPDATE tasks SET run_id='next' WHERE task_id='t0'",
+        "DELETE FROM attempts WHERE attempt_id='z'",
+    ] {
+        assert_eq!(db.execute(sql, [])?, 1, "{sql}");
+        assert_attempt_bindings(&db)?;
+    }
+    let order = || {
+        db.prepare("SELECT seq,attempt_id FROM attempt_bindings ORDER BY seq")?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let before = order()?;
+    // A gap makes rebuilding dense sequence numbers observable.
+    assert_eq!(before, [(1, "a".to_owned()), (3, "renamed".to_owned())]);
+    db.execute_batch("VACUUM")?;
+    assert_eq!(order()?, before);
+    assert_attempt_bindings(&db)?;
+    db.execute_batch("BEGIN; DELETE FROM attempts WHERE attempt_id='renamed';")?;
+    assert_attempt_bindings(&db)?;
+    db.execute_batch("ROLLBACK")?;
+    assert_eq!(order()?, before);
+    assert_attempt_bindings(&db)
+}
+
+#[test]
+fn cr064_upgrade_002_through_006_backfills_attempts_in_creation_order() -> R {
+    for old in 2..=6 {
+        let db = populated()?;
+        assert_eq!(migrate(&db, &MIGRATIONS[..old])?, old as i64);
+        db.execute_batch(
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+               VALUES ('z','t0','SETTLED',1,1,1),('b','t','RUNNING',2,1,1);",
+        )?;
+        let before = snapshot(&db)?;
+        assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+        fk_on(&db)?;
+        assert_attempt_bindings(&db)?;
+        let after = snapshot(&db)?;
+        for table in ["attempts", "tasks", "events"] {
+            assert_eq!(after[table], before[table], "from {old}: {table}");
+        }
+        assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+        assert_eq!(snapshot(&db)?, after, "second open from {old}");
+        assert!(matches!(
+            migrate(&db, &MIGRATIONS[..6]),
+            Err(PersistError::SchemaTooNew {
+                found: 7,
+                supported: 6
+            })
+        ));
+        assert_eq!(snapshot(&db)?, after, "v6 refusal must preserve v7");
+    }
+    Ok(())
+}
+
+#[test]
+fn cr064_empty_database_reopens_at_007() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("empty.db");
+    let db = Connection::open(&path)?;
+    assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+    assert_attempt_bindings(&db)?;
+    let empty = snapshot(&db)?;
+    assert!(empty["attempt_bindings"].1.is_empty());
+    assert_eq!(empty["schema_migrations"].1.len(), 7);
+    drop(db);
+    let reopened = Connection::open(path)?;
+    assert_eq!(user_version(&reopened)?, 7);
+    assert_eq!(migrate(&reopened, MIGRATIONS)?, 7);
+    assert_eq!(snapshot(&reopened)?, empty);
+    Ok(())
+}
+
+#[test]
+fn cr064_failed_007_restores_006_and_can_retry() -> R {
+    let db = populated()?;
+    assert_eq!(migrate(&db, &MIGRATIONS[..6])?, 6);
+    let before = snapshot(&db)?;
+    let schema = || {
+        db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let original = schema()?;
+    assert_eq!(MIGRATIONS.last().map(|m| m.0), Some(7));
+    // Inject after backfill, trigger creation and both version writes.
+    let broken = format!(
+        "{}\nSELECT cr064_injected_missing_function();",
+        MIGRATIONS[6].1
+    );
+    let mut migrations = MIGRATIONS[..6].to_vec();
+    migrations.push((7, &broken));
+    let error = migrate(&db, &migrations).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cr064_injected_missing_function"),
+        "{error}"
+    );
+    fk_on(&db)?;
+    assert_eq!(user_version(&db)?, 6);
+    assert_eq!(schema()?, original);
+    assert_eq!(snapshot(&db)?, before);
+    assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+    assert_attempt_bindings(&db)
 }
