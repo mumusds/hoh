@@ -2514,21 +2514,39 @@ async fn turn_ends_with_usage(
     native: &str,
     usage: Value,
 ) -> R {
+    let failure = (!success).then_some(crate::retry::FailureClass::Transient { retry_after: None });
+    let times = [at(started), at(started + 5)];
+    turn_ran(store, path, attempt_id, times, failure, native, usage).await
+}
+
+/// Attempt `attempt_id` RUNNING from the first of `times`, ended at the second by the runner as a turn that showed native
+/// session `native` and this usage: completed, or failed as `failure`.
+async fn turn_ran(
+    store: &Store,
+    path: &PathBuf,
+    attempt_id: &str,
+    [started, ended]: [std::time::SystemTime; 2],
+    failure: Option<crate::retry::FailureClass>,
+    native: &str,
+    usage: Value,
+) -> R {
     exec(
         path,
         &format!(
             "UPDATE attempts SET state = 'RUNNING', pid = 4242, started_at = '{}' WHERE attempt_id = '{attempt_id}';",
-            crate::time::rfc3339_utc(at(started))
+            crate::time::rfc3339_utc(started)
         ),
     )?;
+    let success = failure.is_none();
     store
         .runner_finished(
             attempt_id,
             crate::persistence::Ending {
                 success,
                 detail: if success { "done" } else { "is_error" }.to_owned(),
-                class: crate::retry::FailureClass::Transient { retry_after: None },
-                at: at(started + 5),
+                class: failure
+                    .unwrap_or(crate::retry::FailureClass::Transient { retry_after: None }),
+                at: ended,
                 draw: 0,
                 observed: crate::persistence::Observed {
                     native_session: Some(native.to_owned()),
@@ -2612,6 +2630,118 @@ async fn a_turn_that_resumes_the_second_native_session_counts_only_its_own_token
         counted,
         Some(8_000_000.0),
         "9,000,000 - 1,000,000; subtracting the failed turn's 5,000,000 too gives 3,000,000"
+    );
+    Ok(())
+}
+
+/// TOKACCT-FIX2-Q1 (DC-TOKACCT T14; the owner's decision of 2026-11-16: an exhausted quota waits for its reset) through
+/// the consult request, the scheduler's rounds and the runner's settle. A turn of the researcher left its native
+/// session n1 at 1,000,000 tokens. The developer's consult resumes n1 and the provider refuses it before it used
+/// anything (a measured 0, the recorded fault-429 and fault-usage-limit shape); after the wait it resumes n1 again, n1's
+/// total reaches 4,000,000 and the provider refuses the next request. The consult has used 0 + (4,000,000 - 1,000,000)
+/// = 3,000,000: below a limit of 10,000,000 it waits again and goes on, above one of 2,500,000 it stops for its tokens.
+/// Neither is a stop for an unknown consumption.
+#[tokio::test]
+async fn a_consult_refused_by_the_provider_goes_on_after_the_wait() -> R {
+    use std::time::Duration;
+    let mut ends = Vec::new();
+    for limit in [10_000_000, 2_500_000] {
+        let dir = tempfile::tempdir()?;
+        let (store, path) = open(&dir)?;
+        working(&store, &path).await?;
+        exec(
+            &path,
+            "UPDATE tasks SET state = 'CANCELLED' WHERE task_id = 'T1';
+             INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
+               ('sr', 'claude', 'researcher', '1', '{\"structured_events\": true, \"resume\": true}');
+             UPDATE role_bindings SET session_id = 'sr', agent = 'claude' WHERE run_id = 'R1' AND role = 'researcher';
+             UPDATE attempts SET session_id = 'sd' WHERE attempt_id = 'A0';
+             INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate)
+               VALUES ('T2', 'R1', 's1', 'READY', 1, 'researcher', 0, 3, 1);",
+        )?;
+        let base = std::time::SystemTime::now();
+        let after = |seconds: u64| base + Duration::from_secs(seconds);
+        let round = async |seconds: u64| -> R<Option<crate::persistence::Dispatched>> {
+            let context = crate::decision::Context {
+                required_capabilities: [("researcher".to_owned(), Default::default())].into(),
+                now: Some(after(seconds)),
+                ..crate::decision::Context::default()
+            };
+            Ok(store.schedule_round("R1", context).await?.dispatched)
+        };
+        let resumed = |d: &crate::persistence::Dispatched| -> R<Option<String>> {
+            Ok(super::assignment(
+                &Connection::open(&path)?,
+                "p1",
+                "R1",
+                &d.task_id,
+                &d.attempt_id,
+                "researcher",
+            )?
+            .native_session)
+        };
+        let ran = async |d: &crate::persistence::Dispatched, from: u64, retry_after, usage| -> R {
+            let failure = Option::map(retry_after, |seconds| {
+                crate::retry::FailureClass::Transient {
+                    retry_after: Some(Duration::from_secs(seconds)),
+                }
+            });
+            let times = [after(from), after(from + 5)];
+            turn_ran(&store, &path, &d.attempt_id, times, failure, "n1", usage).await
+        };
+        let first = round(0).await?.ok_or("T2 not dispatched")?;
+        let own = json!({
+            "total": {"totalTokens": 1_000_000},
+            "native": {"id": "n1", "total_tokens": 1_000_000, "clean_exit": true, "baseline": "none"},
+        });
+        ran(&first, 1, None, own).await?;
+        let request: crate::protocol::Message = serde_json::from_value(json!({
+            "schema_version": "1.0", "message_id": "ask", "run_id": "R1", "task_id": "T0", "attempt_id": "A0",
+            "sender_role": "developer", "recipient_role": "researcher", "role_epoch": 1, "correlation_id": "ask",
+            "causation_id": null, "idempotency_key": "ask", "expected_revision": 2,
+            "spec_sha256": format!("{:064}", 1), "candidate_id": null, "kind": "query",
+            "payload": {"intent": "consult", "question": "which parser?", "deadline": "2099-01-01T00:00:00Z",
+                        "budget": {"tokens": limit}},
+        }))?;
+        let asked = store.consult_request(request).await?.ok_or("no reply")?;
+        let consult = asked["task_id"].as_str().ok_or(asked.to_string())?;
+        let turn = round(10).await?.ok_or("the consult was not dispatched")?;
+        assert_eq!(turn.task_id, consult);
+        assert_eq!(resumed(&turn)?.as_deref(), Some("n1"));
+        let refused = json!({
+            "total": {"totalTokens": 0}, "reported_cost_usd": 0.0,
+            "native": {"id": "n1", "total_tokens": null, "total_cost_usd": null, "clean_exit": false},
+        });
+        ran(&turn, 11, Some(60), refused).await?;
+        assert!(round(20).await?.is_none(), "it waits for the reset, at 76");
+        let turn = round(80).await?.ok_or("no turn after the wait")?;
+        assert_eq!(turn.task_id, consult);
+        assert_eq!(resumed(&turn)?.as_deref(), Some("n1"));
+        let used = json!({
+            "native": {"id": "n1", "total_tokens": 4_000_000, "clean_exit": false, "baseline": "predecessor"},
+        });
+        ran(&turn, 81, Some(60), used).await?;
+        let stops = values(
+            &path,
+            "SELECT json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') FROM events \
+             WHERE kind = 'task.consult_finished'",
+        )?;
+        let mut conn = Connection::open(&path)?;
+        let tx = conn.transaction()?;
+        let counted =
+            crate::persistence::consult::consumed(&tx, consult, "tokens", 0.0, after(90))?;
+        drop(tx);
+        let next = round(150).await?.map(|d| d.task_id == consult);
+        ends.push((limit, counted, stops, next));
+    }
+    let exhausted = vec![json!("budget_exhausted"), json!("consult_tokens")];
+    assert_eq!(
+        ends,
+        [
+            (10_000_000, Some(3_000_000.0), vec![], Some(true)),
+            (2_500_000, Some(3_000_000.0), vec![exhausted], None)
+        ],
+        "the limit; what the consult counts, 4,000,000 - 1,000,000; its stop; whether it is dispatched again"
     );
     Ok(())
 }
