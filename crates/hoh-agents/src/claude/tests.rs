@@ -899,3 +899,43 @@ fn a_result_with_no_cumulative_usage_stays_unknown() {
         driven.usage
     );
 }
+
+/// T3. Run 5 A2, resumed session a262a7. modelUsage is 6+40+34025+10070 = 44141 and
+/// total_cost_usd is 0.088189, both including the earlier attempt. result.usage is one turn:
+/// 4+47+22024+20 = 22095. The adapter marks the session cumulative for the store to reduce.
+#[test]
+fn a_resumed_claude_session_marks_the_session_cumulative() {
+    let bytes = frames(&[
+        json!({"type": "system", "subtype": "init", "session_id": "a262a7", "model": "m"}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "two",
+        "session_id": "a262a7", "total_cost_usd": 0.088189,
+        "usage": {"input_tokens": 4, "output_tokens": 47,
+                  "cache_creation_input_tokens": 20,
+                  "cache_read_input_tokens": 22024},
+        "modelUsage": {"claude": {
+            "inputTokens": 6, "outputTokens": 40,
+            "cacheReadInputTokens": 34025, "cacheCreationInputTokens": 10070
+        }}}),
+    ]);
+    let (driven, _) = judged(&bytes).expect("judged");
+    let marked = super::usage_for_attempt(&driven, true).expect("marker");
+    let account = &marked["hoh_attempt_account"];
+    assert_eq!(account["kind"].as_str(), Some("claude"));
+    assert_eq!(account["native_session"].as_str(), Some("a262a7"));
+    assert_eq!(
+        account["cumulative_tokens"].as_f64(),
+        Some(44_141.0),
+        "6+40+34025+10070 = 44141; the one turn is 4+47+22024+20 = 22095"
+    );
+    let cost = account["cumulative_cost_usd"].as_f64().unwrap_or(-1.0);
+    assert!(
+        (cost - 0.088189).abs() < 1e-12,
+        "the marker keeps total_cost_usd 0.088189, stored {cost}"
+    );
+    let fresh = super::usage_for_attempt(&driven, false).expect("fresh");
+    assert_eq!(
+        claude_fields(&fresh),
+        44_141.0,
+        "a fresh process stores the cumulative {fresh}, not the last turn 22095"
+    );
+}

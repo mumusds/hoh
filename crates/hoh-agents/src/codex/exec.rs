@@ -494,9 +494,43 @@ pub(super) async fn drive(
         };
         seen.on_line(recorder, id, &line).await?;
     };
-    Ok(seen
+    let mut driven = seen
         .conclude(recorder, id, cancelled, fed.as_ref(), report)
-        .await?)
+        .await?;
+    // A resumed exec has no earlier total in this process. The flat usage is the thread total.
+    // The store subtracts earlier attempts on this native thread (DC-TOKACCT T2).
+    if turn.launch.resume.is_some() {
+        driven.usage = exec_attempt_usage(
+            driven.usage.take(),
+            driven
+                .thread_id
+                .as_deref()
+                .or(turn.launch.resume.as_deref()),
+        );
+    }
+    Ok(driven)
+}
+
+/// Marker for a resumed exec turn. `cached_input_tokens` is already inside `input_tokens`.
+fn exec_attempt_usage(usage: Option<Value>, native_session: Option<&str>) -> Option<Value> {
+    let usage = usage?;
+    let native = native_session?;
+    let total = usage
+        .pointer("/total/totalTokens")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            let input = usage.get("input_tokens")?.as_f64()?;
+            let output = usage.get("output_tokens")?.as_f64()?;
+            Some(input + output)
+        })
+        .filter(|n| n.is_finite() && *n >= 0.0)?;
+    Some(json!({
+        "hoh_attempt_account": {
+            "kind": "codex-exec",
+            "cumulative_tokens": total,
+            "native_session": native,
+        }
+    }))
 }
 
 /// Replay `bytes` (exec's stdout, with the host's cancel where [`crate::adapter::REPLAY_CANCEL`] stands) through this
@@ -581,5 +615,26 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// 0.166.0 `turn.completed` usage is flat: input_tokens + output_tokens is the thread total.
+    /// cached_input_tokens is already inside input, so 14634 + 8 = 14642, not 14634 + 14000 + 8.
+    /// A resumed turn stores that total as a marker; it does not count the whole thread.
+    #[test]
+    fn a_resumed_exec_marks_the_thread_total_for_the_store_to_reduce() {
+        let usage = json!({
+            "input_tokens": 14634,
+            "cached_input_tokens": 14000,
+            "output_tokens": 8
+        });
+        let marked = exec_attempt_usage(Some(usage), Some("thread-1")).expect("marker");
+        let account = &marked["hoh_attempt_account"];
+        assert_eq!(account["kind"].as_str(), Some("codex-exec"));
+        assert_eq!(account["native_session"].as_str(), Some("thread-1"));
+        assert_eq!(
+            account["cumulative_tokens"].as_f64(),
+            Some(14_642.0),
+            "14634 + 8 = 14642; cached input is not added again"
+        );
     }
 }

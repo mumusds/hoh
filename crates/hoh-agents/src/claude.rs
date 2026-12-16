@@ -510,7 +510,7 @@ pub async fn run(
             resolved_model: driven.model.clone(),
             failure_reason: failure.clone(),
             cancel_requested: Some(driven.cancelled),
-            usage: usage_with_estimate(driven.usage.clone(), driven.cost),
+            usage: usage_for_attempt(&driven, turn.launch.resume.is_some()),
             ..AttemptFacts::default()
         },
         cancel,
@@ -537,6 +537,30 @@ pub async fn run(
     })
 }
 
+/// The attempt's usage. A fresh process stores its cumulative. A resumed session stores a marker
+/// the store reduces by earlier attempts on that native session (DC-TOKACCT T3, T5). With no
+/// cumulative on a resumed session the attempt stays unknown.
+fn usage_for_attempt(driven: &Driven, resumed: bool) -> Option<Value> {
+    if !resumed {
+        return usage_with_estimate(driven.usage.clone(), driven.cost);
+    }
+    let (Some(tokens), Some(session)) = (driven.session_tokens, driven.native_session.as_deref())
+    else {
+        return None;
+    };
+    if !tokens.is_finite() || tokens < 0.0 {
+        return None;
+    }
+    Some(json!({
+        "hoh_attempt_account": {
+            "kind": "claude",
+            "cumulative_tokens": tokens,
+            "cumulative_cost_usd": driven.session_cost,
+            "native_session": session,
+        }
+    }))
+}
+
 /// Claude's estimate is diagnostic usage, never a priced attempt cost (ADR-020, M2T19R-64).
 fn usage_with_estimate(usage: Option<Value>, cost: Option<f64>) -> Option<Value> {
     match (usage, cost) {
@@ -547,6 +571,51 @@ fn usage_with_estimate(usage: Option<Value>, cost: Option<f64>) -> Option<Value>
         (None, Some(cost)) => Some(json!({"reported_cost_usd": cost})),
         (usage, _) => usage,
     }
+}
+
+/// `modelUsage` summed across models. Empty, all-zero or non-finite is not a cumulative.
+/// `cacheCreationEphemeral5m` / `1h` are not added: they repeat cache creation.
+fn model_usage_tokens(frame: &Value) -> Option<f64> {
+    let models = frame.get("modelUsage")?.as_object()?;
+    if models.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut saw = false;
+    for model in models.values() {
+        for key in [
+            "inputTokens",
+            "outputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+        ] {
+            let Some(n) = model.get(key).and_then(Value::as_f64) else {
+                continue;
+            };
+            if !n.is_finite() {
+                return None;
+            }
+            sum += n;
+            saw = true;
+        }
+    }
+    (saw && sum > 0.0).then_some(sum)
+}
+
+fn claude_usage_positive(usage: &Value) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .into_iter()
+    .any(|key| {
+        usage
+            .get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n.is_finite() && n > 0.0)
+    })
 }
 
 /// The process settings of `turn`: its escalation, its deadline, its raw logs and the frames over the limit it skips.
@@ -626,6 +695,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
     let attempt_id = attempt.attempt_id.clone();
     let observer = Observer::new(&attempt_id, turn.observe.clone());
     let gate = gate.clone();
+    let resumed = turn.launch.resume.is_some();
     let ended = tokio::spawn(async move {
         // Nothing reaches the gate before it is opened; unopened, its input ends and the agent never runs.
         if opened.await.is_err() {
@@ -667,7 +737,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         {
             return observer.refused(refused);
         }
-        let usage = usage_with_estimate(driven.usage, driven.cost);
+        let usage = usage_for_attempt(&driven, resumed);
         Facts {
             state,
             failure,
@@ -709,6 +779,10 @@ struct Driven {
     result: Option<ResultFrame>,
     usage: Option<Value>,
     cost: Option<f64>,
+    /// Largest `modelUsage` sum in this process: the invocation's cumulative tokens.
+    session_tokens: Option<f64>,
+    /// `total_cost_usd` of the frame that set [`Driven::session_tokens`].
+    session_cost: Option<f64>,
     diagnostics: usize,
     too_large: bool,
     /// Frames over the limit the reader skipped ([`SKIP`]), numbering their events.
@@ -829,6 +903,8 @@ impl Driven {
             result: None,
             usage: None,
             cost: None,
+            session_tokens: None,
+            session_cost: None,
             diagnostics: 0,
             too_large: false,
             skipped: 0,
@@ -892,8 +968,7 @@ impl Driven {
                     is_error: frame["is_error"].as_bool(),
                     text: frame["result"].as_str().map(str::to_owned),
                 };
-                self.usage = frame.get("usage").filter(|u| u.is_object()).cloned();
-                self.cost = frame["total_cost_usd"].as_f64();
+                self.note_result_usage(&frame);
                 self.results += 1;
                 // Kept whatever the end: after a cancel it is only a diagnostic (CR-003).
                 recorder
@@ -913,6 +988,50 @@ impl Driven {
             _ => {}
         }
         Ok(())
+    }
+
+    /// One `result`. `modelUsage` summed across models (input, output, cache read, cache
+    /// creation; not the ephemeral cache fields, which repeat creation) is this process's
+    /// cumulative. The largest sum counts, so a later all-zero error does not replace it and
+    /// does not count as 0. With no `modelUsage`, a non-zero `result.usage` is kept
+    /// (M2T19R-64). An all-zero object is not a measured zero.
+    fn note_result_usage(&mut self, frame: &Value) {
+        let cost = frame["total_cost_usd"].as_f64().filter(|n| n.is_finite());
+        if let Some(sum) = model_usage_tokens(frame) {
+            if self.session_tokens.is_none_or(|prev| sum > prev) {
+                self.session_tokens = Some(sum);
+                self.session_cost = cost;
+            }
+            return;
+        }
+        if self.session_tokens.is_some() {
+            return;
+        }
+        if let Some(usage) = frame.get("usage").filter(|u| u.is_object())
+            && claude_usage_positive(usage)
+        {
+            self.usage = Some(usage.clone());
+            self.cost = cost;
+            return;
+        }
+        if self.usage.is_none() && cost.is_some_and(|n| n > 0.0) {
+            self.cost = cost;
+        }
+    }
+
+    /// Store the cumulative as the Claude four-field shape `tokens` reads. Absent when no
+    /// `modelUsage` was seen: the fallback `result.usage` (or none) stays.
+    fn materialize_usage(&mut self) {
+        let Some(tokens) = self.session_tokens else {
+            return;
+        };
+        self.usage = Some(json!({
+            "input_tokens": tokens,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }));
+        self.cost = self.session_cost;
     }
 
     fn verdict(&self) -> (AttemptState, Option<String>) {
@@ -1042,6 +1161,7 @@ async fn drive(
             )
             .await?;
     }
+    driven.materialize_usage();
     Ok(driven)
 }
 
@@ -1161,6 +1281,7 @@ fn judged(bytes: &[u8]) -> Result<(Driven, Vec<Recorded>), Replayed> {
         }
     }
     driven.report = Some(crate::adapter::replayed_exit());
+    driven.materialize_usage();
     let recorded = match recorder {
         Recorder::Collect(recorded, _) => recorded,
         Recorder::Store { .. } => Vec::new(),

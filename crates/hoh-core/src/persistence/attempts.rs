@@ -466,6 +466,9 @@ pub(super) fn move_attempt_with_task(
         details: None,
     })?;
     let f = &m.facts;
+    // A resumed Claude session or Codex exec thread stores a marker. Reduce it to this attempt's
+    // own delta before the row is written (DC-TOKACCT). An ordinary usage object passes through.
+    let reduced_usage = super::consult::reduce_attempt_usage(tx, &m.attempt_id, f.usage.as_ref())?;
     if m.from == AttemptState::Prepared && m.to == AttemptState::Starting {
         let at = instant(&m.attempt_id, "started_at", f.started_at.as_deref())?;
         leases::require_writer(tx, &m.attempt_id, &task_id, &at)?;
@@ -489,7 +492,7 @@ pub(super) fn move_attempt_with_task(
                 f.resolved_model,
                 f.failure_reason,
                 f.cancel_requested.map(i64::from),
-                f.usage.as_ref().map(Value::to_string),
+                reduced_usage.as_ref().map(Value::to_string),
                 f.cost_usd,
                 m.attempt_id,
                 m.from.as_str(),
