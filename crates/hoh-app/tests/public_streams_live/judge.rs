@@ -210,10 +210,11 @@ fn summaries_hold<'a>(
         if counted.len() as u64 != count {
             return why(format!("counts {count}, the raw stream {}", counted.len()));
         }
-        // Amendment 9 J10. DC-S2BP-REUSE: reuse positions come from the forward scan. The summary's
-        // first offset is that scan's first position, and every gap of this kind is one of them.
-        // A gap the scan does not call reuse is refused. Gaps may be a subset: a clean summary
-        // can name no gap.
+        // Amendment 9 J10, Amendment 12 K1. DC-S2BP-REUSE: reuse positions come from the forward
+        // scan. The summary's first offset is that scan's first position. The persisted gap
+        // offsets of this kind must equal the gaps the docs sentence requires
+        // ([`native::Log::expected_reuse_gaps`]): a missing gap is refused, and a gap at a
+        // position that does not owe one is refused.
         if activity == "final_answer_item_id_reused" {
             let first_name = format!("diagnostic/{activity}/{kind}/first");
             let first_at = parts.iter().find_map(|frame| {
@@ -232,6 +233,8 @@ fn summaries_hold<'a>(
                     counted.first()
                 ));
             }
+            let expected = log.expected_reuse_gaps(kind, &stream, &guard);
+            let mut persisted = std::collections::BTreeSet::new();
             for gap in parts {
                 if gap.kind != "public.gap"
                     || gap.native_stream != s.native_stream
@@ -242,10 +245,14 @@ fn summaries_hold<'a>(
                 let Some(at) = gap.received_offset else {
                     continue;
                 };
-                let same_kind = log.at(at).is_some_and(|frame| frame.native_kind == kind);
-                if same_kind && !counted.contains(&at) {
-                    return why(format!("gap at {at} is not a reuse position"));
+                if log.at(at).is_some_and(|frame| frame.native_kind == kind) {
+                    persisted.insert(at);
                 }
+            }
+            if persisted != expected {
+                return why(format!(
+                    "reuse gap set {persisted:?} is not the expected set {expected:?}"
+                ));
             }
         }
     }

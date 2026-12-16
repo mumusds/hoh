@@ -79,7 +79,8 @@ const ID_NOT_SHOWN: &str = "(id not shown)";
 const HELD_FAMILY: &str = "codex-app-server-v2";
 /// DC-S2C-SEQ: exceptional paths that write a gap on frames they count. `unreviewed_native_shape` is decided by
 /// [`guard_of`] (a tainted block's later frame has no gap). `final_answer_item_id_reused` counts the forward scan
-/// ([`Log::reused_offsets`]), and the summary check refuses a gap that is not one of those positions.
+/// ([`Log::reused_offsets`]). Amendment 12 K1 compares that scan's expected gap set both ways
+/// ([`Log::expected_reuse_gaps`]): a missing gap is refused, and a gap at a non-reuse position is refused.
 /// `streamed_answer_display_restricted` stays first-or-gap: a block already tainted is not
 /// recorded again, so the product and the gap agree.
 const GAPPED: [&str; 3] = [
@@ -89,6 +90,7 @@ const GAPPED: [&str; 3] = [
 ];
 const UNREVIEWED: &str = "unreviewed_native_shape";
 const ID_REUSED: &str = "final_answer_item_id_reused";
+const RESTRICTED: &str = "streamed_answer_display_restricted";
 /// The fixed tail after the unrecognised diagnostic's reason clause (public_stream.rs `publish_held`'s template).
 const UNRECOGNISED_TAIL: &str = "；按 block 处理，原文不公开（CR-054）";
 /// The product guard's verdict on a frame (docs/adr/ADR-043.md decision 4; public_stream.rs `feed_mapped`): the
@@ -644,8 +646,8 @@ impl Log {
         } else {
             Vec::new()
         };
-        // Amendment 9 J10: the counted offsets are the scan's reuse positions. A gap on a frame the
-        // scan does not call reuse does not add a position. summaries_hold compares the gap set.
+        // Amendment 9 J10: the counted offsets are the scan's reuse positions, including a reuse
+        // that owes no gap. summaries_hold compares the gap set with [`Self::expected_reuse_gaps`].
         if activity == ID_REUSED && held {
             return self
                 .frames
@@ -812,6 +814,71 @@ impl Log {
         }
         out
     }
+    /// Amendment 12 K1. Offsets that owe a `final_answer_item_id_reused` gap for `kind`.
+    ///
+    /// The docs sentence (docs/m4-native-public-streams.md, DC-S2BP-REUSE) requires one gap on
+    /// the block the reuse would write, once per block, at the receive position when the id is
+    /// not a safe discriminant (the same section, and S1-e: an id over 128 bytes or with a
+    /// control character is not used to name the gap). [`Self::reuse_gap_exempt`] removes the
+    /// documented exemptions. The persisted gap offsets must equal this set.
+    pub fn expected_reuse_gaps(
+        &self,
+        kind: &str,
+        parts: &[&Part],
+        guard: &std::collections::BTreeMap<u64, Guard>,
+    ) -> BTreeSet<u64> {
+        if self.family != Family::CodexHeld {
+            return BTreeSet::new();
+        }
+        self.reused_offsets(kind, guard)
+            .into_iter()
+            .filter(|&offset| {
+                self.at(offset)
+                    .is_some_and(|frame| !self.reuse_gap_exempt(frame, parts))
+            })
+            .collect()
+    }
+    /// Whether `f` owes no reuse gap. Restated from 92139d6db `reuse_gap_exempt` on the raw frame
+    /// and the public parts only.
+    ///
+    /// (b) A kind that names no block writes no gap. docs/m4-native-public-streams.md: a reasoning
+    /// item does not enter a public block, and the reuse sentence records the gap on the block
+    /// the frame would write.
+    /// (a) A block already tainted by an earlier gap writes none. The reuse sentence records the
+    /// gap once per block; S1-e says a tainted block gets no second gap (`taint` returns empty).
+    /// An earlier `final_answer_item_id_reused` or `streamed_answer_display_restricted` gap taints
+    /// the block it names. An earlier `unreviewed_native_shape` gap taints a message block only
+    /// (S1-e: `reject` taints the streamed blocks; a tool gap taints nothing). The gap names the
+    /// block (`gap/<offset>/<reason>/<block>`, or a block under that name) or, when the id is not
+    /// a safe discriminant, is the unnamed `gap/<offset>/<reason>` of the frame whose block it is.
+    fn reuse_gap_exempt(&self, f: &Frame, parts: &[&Part]) -> bool {
+        let Some(block) = reuse_block(f) else {
+            return true;
+        };
+        parts.iter().any(|g| {
+            let (Some(at), Some(reason)) = (g.received_offset, g.activity.as_deref()) else {
+                return false;
+            };
+            let taints = match reason {
+                ID_REUSED | RESTRICTED => true,
+                UNREVIEWED => block.starts_with("message/"),
+                _ => false,
+            };
+            if g.kind != "public.gap" || at >= f.offset || !taints {
+                return false;
+            }
+            match g.native_item_id.strip_prefix(&format!("gap/{at}/{reason}")) {
+                Some("") => self
+                    .at(at)
+                    .and_then(reuse_block)
+                    .is_some_and(|named| under(&block, &named)),
+                Some(rest) => rest
+                    .strip_prefix('/')
+                    .is_some_and(|named| under(&block, named)),
+                None => false,
+            }
+        })
+    }
     pub fn ended(&self, p: &Part) -> bool {
         // BR-12.5: a B' part ends with its block's verified completion.
         if let Some(block) = self.reread.verdict(p) {
@@ -867,6 +934,37 @@ impl Log {
             deltas.contains(text)
         })
     }
+}
+/// The block a holding-family frame would write, read from the raw frame's kind and item id.
+/// docs/m4-native-public-streams.md: an agentMessage is `message/<id>`, a tool item is
+/// `tool/<id>`, a context compaction is `activity/<id>`. A reasoning item does not enter a
+/// public block (the same doc: reasoning items stay out of public blocks), so it names none.
+fn reuse_block(f: &Frame) -> Option<String> {
+    let id = f.names.as_deref()?;
+    if f.native_kind == "item/agentMessage/delta" {
+        return Some(format!("message/{id}"));
+    }
+    let ty = f
+        .native_kind
+        .strip_prefix("item/started/")
+        .or_else(|| f.native_kind.strip_prefix("item/completed/"))?;
+    match ty {
+        "agentMessage" | "agent_message" => Some(format!("message/{id}")),
+        "commandExecution"
+        | "command_execution"
+        | "collabAgentToolCall"
+        | "mcpToolCall"
+        | "dynamicToolCall" => Some(format!("tool/{id}")),
+        "contextCompaction" => Some(format!("activity/{id}")),
+        _ => None,
+    }
+}
+/// `block` is `key`, or it lies under `key` (`key/...`).
+fn under(block: &str, key: &str) -> bool {
+    block == key
+        || block
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 /// S2C2-F-PHASE: the starting phase label of a message whose first frame is its agentMessage item/started, by the rule
 /// of the product's reviewed `hold::class_of` (docs/m4-native-public-streams.md, the five labels): `commentary` and

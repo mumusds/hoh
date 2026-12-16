@@ -175,6 +175,11 @@ fn family(mode: Mode) -> &'static str {
     }
 }
 
+/// Amendment 12 K2. `claude/2.1.318/unauthenticated/stdout.jsonl` line 2 is a recorded
+/// assistant whose members `error` (string) and `is_api_error_message` (bool) are outside the
+/// J2 table, so the frame is outside G. Both coalesce modes are exactly
+/// `non-conformant assistant, 2`. ERROR refuses every value. The other 38 recordings stay
+/// accepted. The J2 table is not extended (backlog PROTO-CLAUDE-APIERR).
 #[test]
 fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/protocol");
@@ -206,17 +211,29 @@ fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
                         .expect("utf8"),
                 );
                 let raw = std::fs::read(&path).expect("recording");
+                let outside_g = name == "claude/2.1.318/unauthenticated/stdout.jsonl";
                 for coalesce in [false, true] {
                     let parts =
                         replay(mode, &version.file_name().to_string_lossy(), &raw, coalesce);
                     assert!(!parts.is_empty(), "{name}: no product parts");
+                    let usage = raw_usage_holds(family(mode), &raw, &parts);
+                    if outside_g {
+                        if usage.as_ref().err().map(String::as_str)
+                            != Some("non-conformant assistant, 2")
+                        {
+                            failures.push(format!(
+                                "{name} coalesce={coalesce} usage: {usage:?}, want exactly non-conformant assistant, 2"
+                            ));
+                        }
+                    } else if let Err(why) = usage {
+                        failures.push(format!("{name} coalesce={coalesce} usage: {why}"));
+                    }
                     let mut checks = vec![
                         ("identity", parts_locate_frames(&parts, &raw)),
                         (
                             "native_end",
                             no_invented_complete(&parts, |p| native_end_after(&parts, p, &raw)),
                         ),
-                        ("usage", raw_usage_holds(family(mode), &raw, &parts)),
                     ];
                     for p in parts.iter().filter(|p| {
                         p.kind == "public.message"
@@ -240,6 +257,12 @@ fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
     }
     used.sort();
     println!("recordings ({}):\n{}", used.len(), used.join("\n"));
+    assert_eq!(used.len(), 39, "one outside-G recording and 38 accepted");
+    assert!(
+        used.iter()
+            .any(|p| p == "claude/2.1.318/unauthenticated/stdout.jsonl"),
+        "the outside-G recording was not replayed"
+    );
     assert!(
         used.iter()
             .any(|p| p == "claude/2.1.333/read-file-success/stdout.jsonl")
@@ -257,6 +280,45 @@ fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
             .any(|p| p == "pi/1.8.0/rpc-read-file-success/stdout.jsonl")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Amendment 12 K2, J6b-style lock. No product test asserts the user-visible context
+/// value of `claude/2.1.318/unauthenticated`. The hand is JSON null.
+///
+/// docs/m4-native-public-streams.md, "Claude 的上下文样本：先认身份，再看用量": item 2
+/// registers a main-loop block the reviewed-key guard refuses and publishes none of its
+/// content; item 5 says that first block leaves `context_used` null. The same section
+/// persists every unknown case as `context_used = null`, and the projection gives
+/// `context = null` with reason `missing_used`. Line 2 is that block: `parent_tool_use_id`
+/// is JSON null, and `error` plus `is_api_error_message` sit outside the reviewed table.
+/// This test does not edit the producer.
+#[test]
+fn fix4b_k2_unauthenticated_producer_context_is_null() {
+    let raw = recording("claude/2.1.318/unauthenticated/stdout.jsonl");
+    for coalesce in [false, true] {
+        let parts = replay(Mode::Claude, "2.1.318", &raw, coalesce);
+        let usages: Vec<_> = parts
+            .iter()
+            .filter(|part| part.activity.as_deref() == Some("usage"))
+            .collect();
+        let got = usages.last().and_then(|part| {
+            part.usage
+                .as_ref()
+                .and_then(|usage| usage.get("context_used"))
+                .cloned()
+        });
+        assert_eq!(
+            usages.len(),
+            1,
+            "coalesce={coalesce}: usage parts {}",
+            usages.len()
+        );
+        assert_eq!(
+            got,
+            Some(json!(null)),
+            "coalesce={coalesce}: producer context_used {got:?}, hand null"
+        );
+    }
 }
 
 #[test]
