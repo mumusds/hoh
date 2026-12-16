@@ -7,10 +7,11 @@
 
 | 模式与来源版本 | 原生通知 | 允许读取的 JSON 路径 | 公共含义 |
 | --- | --- | --- | --- |
-| Claude stream-json 2.1.317、2.1.318 | assistant | `/uuid`、`/message/id`、`/session_id`、`/parent_tool_use_id`；`/message/content/*` 仅 `type=text` 的 `text`，或 `type=tool_use` 的 `id/name/input`；主循环（`parent_tool_use_id == null`）的 `/message/usage/{input_tokens,cache_creation_input_tokens,cache_read_input_tokens}` | 助手正文、工具开始；input 逐字段筛选，非递归公开；按 `message.id` 去重追踪最近一次有效主循环调用的上下文已用量（不在 assistant 帧发布 usage） |
+| Claude stream-json 2.1.317、2.1.318 | assistant | `/uuid`、`/message/id`、`/session_id`、`/parent_tool_use_id`；`/message/content/*` 仅 `type=text` 的 `text`，或 `type=tool_use` 的 `id/name/input`；主循环（`parent_tool_use_id == null`）的 `/message/usage/{input_tokens,cache_creation_input_tokens,cache_read_input_tokens}` | 助手正文、工具开始；input 逐字段筛选，非递归公开；按（会话，`message.id`）登记首次出现，由最新一条主循环消息决定上下文已用量（不在 assistant 帧发布 usage） |
 | 同上 | user | `/uuid`、`/session_id`；`/message/content/*` 中 `type=tool_result` 的 `tool_use_id/content/is_error`，仅 text 内容 | 工具结束／公开结果；不公开内部提示词的 user 回显 |
-| 同上 | result | `/uuid`、`/session_id`、`/usage/input_tokens`、`/usage/output_tokens`、`/total_cost_usd`；`/modelUsage/<model>/contextWindow`、`canonicalModel` | 结束时真实记账用量与 `context_used`（同会话最近一次有效主循环 `assistant` 的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，`compact_boundary` 清空）；单模型 `modelUsage` 与样本模型一致时给 `context_limit`，否则 `null`；结束之前未知 |
+| 同上 | result | `/uuid`、`/session_id`、`/usage/input_tokens`、`/usage/output_tokens`、`/total_cost_usd`；`/modelUsage/<model>/contextWindow`、`canonicalModel` | 结束时真实记账用量与 `context_used`（本会话在最近一次 `compact_boundary` 之后最新一条主循环消息首块的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`；缺项、溢出或会话冲突时为 `null`，不沿用更早的值）；单模型 `modelUsage` 与样本模型一致时给 `context_limit`，否则 `null`；结束之前未知 |
 | Claude stream-json 2.1.317、2.1.318，max-turns-error 录制 | result 且 is_error=true | `/errors/*` 仅字符串，经去敏 | 公开错误；用量仍单独保留 |
+| Claude stream-json 2.1.317 至 2.1.346 | system / init | `/type`、`/subtype`、`/uuid`、`/session_id` | 只用 `session_id` 作本流的原生会话身份，核对上下文样本；不产生公开活动、用量、模型或时间，仍只有既有的未映射诊断 |
 | 同上；compat 合成夹具 | system / compact_boundary | `/uuid`、`/subtype` | 显式压缩活动；其它 system 字段不公开 |
 | Codex App Server 0.166.0 | item/started、item/completed | `/params/threadId`、`turnId`、`item/id`、`item/type`；`agentMessage` 的 `text`；`commandExecution` 的 `command/status/aggregatedOutput/exitCode` | 稳定消息、工具边界及结果 |
 | 同上，原生 ServerNotification schema | item/agentMessage/delta | `/params/threadId`、`turnId`、`itemId`、`delta` | 同块追加；通知没有 offset 时用持久接收序号，不能伪称 provider offset |
@@ -817,5 +818,37 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
 
 - **Codex App Server（`codex-app-server-v1`、`codex-app-server-v2`，`mapping_revision = 3`）**：`context_used = params.tokenUsage.last.totalTokens`，`context_limit = params.tokenUsage.modelContextWindow`；记账字段保持读取 `params.tokenUsage.total`。
 - **Codex Exec（`codex-exec-v1`，`mapping_revision = 2` 不变）**：`turn.completed.usage` 为累计记账值，`context_used = null`、`context_limit = null`。
-- **Claude stream-json（`claude-stream-json-v1`，`mapping_revision = 3`）**：只把 `parent_tool_use_id` 键存在且为 JSON null 的 `assistant` 帧当主循环（缺键不是 null，子代理帧忽略）。`input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` 三项都必须在场，用校验加法求和；缺字段不当作 0，和放不进 `u64` 则该样本未知，显式 0 照常相加。带 `input_tokens` 的主循环帧按 `message.id` 记入已见集合，即使求和失败也占用该 id，后到的同 id 块不能补成样本。`system/compact_boundary` 只清当前样本，已见 id 和 init 会话都保留，所以边界前见过的 id 在边界后不能再成为样本，边界后的新 id 可以。`system/init` 仍不投影，只取其非空 `session_id` 作为冲突的一方：init、样本、`result` 里任意两个在场的会话不同就弃用样本；缺的一方既不放行已有冲突，也不另造冲突；两次 init 会话不同则样本未知。`usage` 仍只在 `result` 帧发布。`result.modelUsage` 仅在单模型且其键或 `canonicalModel` 与样本 `assistant.message.model` 一致时提供 `context_limit`（样本没有模型时不因此拒绝上限）；多模型或模型不符时 `context_limit = null`。
+- **Claude stream-json（`claude-stream-json-v1`，`mapping_revision = 3`）**：`context_used` 取本会话当前最新一条主循环消息首块的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，规则见下节。`usage` 仍只在 `result` 帧发布。`result.modelUsage` 仅在单模型且其键或 `canonicalModel` 与样本 `assistant.message.model` 一致时提供 `context_limit`（没有样本或样本没有模型时不因此拒绝上限）；多模型或模型不符时 `context_limit = null`。
 - **Pi RPC（`pi-rpc-v1`，`mapping_revision = 3`）**：`message_end`（`role == "assistant"`）当 `stopReason` 为 `"aborted"` 或 `"error"` 时该事件 `context_used = null`（不沿用、不报 0）；否则严格取 `usage.totalTokens`（仅当 `> 0`，缺失或为 0 则 `null`）；`context_limit` 保持 `null`（`missing_limit`）。
+
+### Claude 的上下文样本：先认身份，再看用量（DC-CTXUSE Amendment 5 E1、E2）
+
+“这条消息出现过”和“这个块能计量”是两件事，分开处理：
+
+1. **主循环块**：`parent_tool_use_id` 键存在且为 JSON null 的 `assistant` 帧。缺键不是 null，子代理帧不算。
+2. **登记**：每个主循环块在读取用量之前，就按（自己的 `session_id`，`message.id`）登记，不论它的用量是什么样。受审键守卫拒绝的块不发布任何内容，但同样登记。没有 `session_id` 的块可能属于任一会话，因此与任何同 id 的块视为同一条消息。
+3. **本会话**：以 `system/init` 的 `session_id` 为准；没有 init 时，以第一个写明会话的主循环块为准。两个 init 的会话不同，或 init 被受审键守卫拒绝，则本会话无法确定，此后上下文一律未知。init 被拒绝不等于没有 init。
+4. **当前样本**：最近一次压缩边界之后，最新一条首次出现的主循环消息。只看它的首块：三项都必须在场，用校验加法求和，显式 0 照常相加。
+5. **未知**：首块缺任一项、和放不进 `u64`、没有 `message.id`、首块被守卫拒绝，或该块的会话与本会话或 `result` 的会话不同，`context_used` 都是 `null`。同一消息后到的块不能补救，更早消息的值也不能顶替。下一条本会话的新消息会重新给出值。
+6. **压缩边界**只清当前样本。已登记的消息和会话都保留，所以边界之前出现过的消息不会在边界之后成为样本。被守卫拒绝的边界帧仍然是边界。
+
+`system/init` 自此是受审帧：`type`、`subtype`、`uuid`、`session_id` 为 mapped（string），录制中见过的其余 29 个成员为 reviewed_ignored。前面各节把它记为登记的不投影帧，以本节为准。类型不符或出现未审成员时，按 `unreviewed_native_shape` 报告。合格的 init 仍只有既有的 `private_or_unmapped_native_frame` 诊断，不产生公开活动、用量、模型或时间。
+
+公开载荷没有单独的原因字段。以上未知情形都以 `context_used = null` 持久化，投影给出 `context = null` 和原因 `missing_used`。
+
+旧文未定、由 E1 定下预期值的情形如下。X = 7 + 11 + 23 = 41，Y = 7 + 11 + 55 = 73，Z = 7 + 11 + 46 = 64，窗口为 100；X′ 是 X 的另一个块，s 是本会话，t 是其他会话。
+
+| 帧顺序 | 预期 | 依据 |
+| --- | --- | --- |
+| X 缺 `input_tokens` 或整个 `usage` → 压缩 → X′ | 未知 | X 在边界之前已经登记 |
+| X 缺 `input_tokens` → 压缩 → Y → X′ | 73 | 边界之后只有 Y 是新消息 |
+| X 首块缺 `input_tokens` → X′ 完整 | 未知 | 首次出现决定，后到的块不能补救 |
+| t 的 X → s 的 X（中间有无压缩均同） | 41 | 登记的键含会话，t 的 X 不占用 s 的 X |
+| t 的 X → s 的 Y → s 的 X | 41 | s 的 X 是更新的一条本会话消息 |
+| s 的 Z → 新消息缺任一项，或求和溢出 | 未知 | 最新一条决定，缺值不沿用 64 |
+| s 的 Z → 新消息的块被受审键守卫拒绝 | 未知 | 该消息出现过且没有计量 |
+| s 的 Z → 没有 `message.id` 的块 | 未知 | 无法判断它是哪条消息 |
+| s 的 Z → t 的任一块 | 未知 | 会话冲突的块使当前上下文未知，直到 s 的下一条新消息 |
+| 没有 init，s 的 Z → t 的 Y | 未知 | 本会话是 s，缺少 init 不能免除已有的冲突 |
+| init 的 `session_id` 为数字，或 init 有未审成员 → X | 未知，并报告 init | 类型不符是键表发现，不是缺失 |
+| X → 被守卫拒绝的压缩边界 | 未知 | X 的测量早于最近一次边界 |

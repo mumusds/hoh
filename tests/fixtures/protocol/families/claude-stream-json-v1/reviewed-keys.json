@@ -3,7 +3,7 @@
  "family": "claude-stream-json-v1",
  "mapping_revision": 3,
  "frame_key": "claude",
- "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); claude 2.1.346 read-file-success (agent snapshot C'', M4-T11 S2-b4: the assistant envelope's wire_tool_inputs, a map from a tool_use id to that call's input recorded beside message.content's tool_use input, reviewed_ignored: never projected, its contents never read); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
+ "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); claude 2.1.346 read-file-success (agent snapshot C'', M4-T11 S2-b4: the assistant envelope's wire_tool_inputs, a map from a tool_use id to that call's input recorded beside message.content's tool_use input, reviewed_ignored: never projected, its contents never read); the compat synthetic compaction fixture (system/compact_boundary). system/init (DC-CTXUSE Amendment 5 E2) is reviewed for its session_id, the native session a context sample is checked against; its other members are the union of every recorded init (2.1.317 to 2.1.346), reviewed_ignored, and the frame publishes no activity, usage, model or time. mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
  "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
    "prompt_suggestion", "rate_limit_event", "stream_event", "system/agents_killed", "system/api_error",
    "system/api_retry", "system/away_summary", "system/background_tasks_changed", "system/bridge_state",
@@ -11,7 +11,7 @@
    "system/code_change_published", "system/commands_changed", "system/control_request_progress", "system/dev_intent",
    "system/elicitation_complete", "system/feedback_draft_queued", "system/file_attachments_missing",
    "system/file_snapshot", "system/hook_callback", "system/hook_progress", "system/hook_response",
-   "system/hook_started", "system/informational", "system/inherited_asks_settled", "system/init",
+   "system/hook_started", "system/informational", "system/inherited_asks_settled",
    "system/instruction_size_warning", "system/late_allow_not_run", "system/local_command", "system/memory_recall",
    "system/memory_saved", "system/mirror_error", "system/model_consent_fallback", "system/model_fallback",
    "system/model_refusal_fallback", "system/model_refusal_no_fallback", "system/notification",
@@ -83,6 +83,10 @@
      "reviewed_ignored": ["cacheCreationEphemeral1hInputTokens", "cacheCreationEphemeral5mInputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "costBasis", "costUSD", "inputTokens", "maxOutputTokens", "outputTokens", "provider", "thinkingTokens", "webSearchRequests"]
     }
    }
+  },
+  "system/init": {
+   "mapped": {"type": "string", "subtype": "string", "uuid": "string", "session_id": "string"},
+   "reviewed_ignored": ["additional_directories", "agents", "analytics_disabled", "apiKeySource", "capabilities", "claude_code_version", "cwd", "fast_mode_disabled_reason", "fast_mode_state", "mcp_servers", "memory_paths", "messaging_socket_path", "model", "original_cwd", "output_style", "per_turn_effort_active", "permissionMode", "plugins", "product_feedback_disabled", "sandbox_enabled", "served_by_anthropic", "skills", "slash_commands", "terminal_slash_commands", "tools", "ultrathink_available", "ultrathink_typed_raises", "view_mode", "written_at"]
   },
   "system/compact_boundary": {
    "mapped": {"type": "string", "subtype": "string", "uuid": "string"},

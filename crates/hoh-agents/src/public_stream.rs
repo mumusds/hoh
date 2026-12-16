@@ -244,13 +244,21 @@ impl Starts {
     }
 }
 
-/// Latest valid main-loop Claude `assistant` context-window sample (DC-CTXUSE C3).
-#[derive(Debug, Clone)]
+/// The context window one main-loop Claude call used, measured on its message's first block (DC-CTXUSE C3).
+#[derive(Debug)]
 struct ClaudeContextSample {
-    seq: u64,
-    session_id: Option<String>,
     model: Option<String>,
     context_used: u64,
+}
+
+/// The newest main-loop Claude message since the last compaction boundary (DC-CTXUSE E1). It is the newest one whether
+/// or not it could be measured: a message without a `sample` makes the context unknown, and no older one replaces it.
+#[derive(Debug)]
+struct ClaudeNewest {
+    session: Option<String>,
+    /// `None`: no message id, a block the reviewed keys refuse, a field absent, a sum that does not fit, or a later
+    /// block of another session's message.
+    sample: Option<ClaudeContextSample>,
 }
 
 #[derive(Debug)]
@@ -262,15 +270,17 @@ pub struct Normalizer {
     unsupported: Option<String>,
     streams: BTreeMap<String, TextStreamState>,
     pi_message: Option<String>,
-    claude_context: BTreeMap<Option<String>, ClaudeContextSample>,
-    claude_context_seq: u64,
-    /// Message ids already seen on a main-loop frame that carried `input_tokens`.
-    /// A compaction boundary does not clear this set (CTXUSE-R-100).
-    claude_seen_messages: BTreeSet<String>,
-    /// Session from the first Claude `system/init`. The frame stays unprojected.
+    claude_newest: Option<ClaudeNewest>,
+    /// The sessions each main-loop message id appeared in (`None`: a block that named none), whatever its blocks held.
+    /// A compaction boundary clears nothing here (CTXUSE-R-100, R-200, R-203).
+    claude_seen: BTreeMap<String, BTreeSet<Option<String>>>,
+    /// Session from the first Claude `system/init`, a frame that publishes nothing but its unmapped diagnostic.
     claude_init_session: Option<String>,
-    /// Two init frames named different sessions (CTXUSE-R-104).
-    claude_init_conflict: bool,
+    /// Session of the first main-loop block that names one: the established session while no init named one.
+    claude_first_session: Option<String>,
+    /// No session is established: two init frames named different ones (CTXUSE-R-104), or the reviewed keys refused an
+    /// init (CTXUSE-R-204).
+    claude_session_unknown: bool,
     received: Option<u64>,
     native_seen: BTreeSet<String>,
     coalescing: bool,
@@ -393,11 +403,11 @@ impl Normalizer {
             starts: None,
             streams: BTreeMap::new(),
             pi_message: None,
-            claude_context: BTreeMap::new(),
-            claude_context_seq: 0,
-            claude_seen_messages: BTreeSet::new(),
+            claude_newest: None,
+            claude_seen: BTreeMap::new(),
             claude_init_session: None,
-            claude_init_conflict: false,
+            claude_first_session: None,
+            claude_session_unknown: false,
             received: None,
             native_seen: BTreeSet::new(),
             coalescing: false,
@@ -701,6 +711,9 @@ impl Normalizer {
             && frame["message"]["role"] == "assistant"
         {
             self.pi_message = Some(format!("message/{offset}"));
+        }
+        if self.mode == Mode::Claude {
+            self.claude_identity(frame, false);
         }
         let (streams, others) = self.blocks(frame, offset);
         let mut gaps = Vec::new();
@@ -1266,6 +1279,74 @@ impl Normalizer {
             parts
         }
     }
+    /// DC-CTXUSE E1, identity before measurement: what a frame says of the native session and of its message, read
+    /// before any of its usage and whatever the reviewed keys decided of it (`reviewed`). A refused frame publishes
+    /// nothing, but the init, the boundary or the message it carries still happened. Publishes nothing itself.
+    fn claude_identity(&mut self, f: &Value, reviewed: bool) {
+        match (f["type"].as_str(), f["subtype"].as_str()) {
+            (Some("system"), Some("init")) => {
+                self.claude_session_unknown |= !reviewed;
+                if let Some(session) = claude_init_session_of(f).filter(|_| reviewed) {
+                    let first = self
+                        .claude_init_session
+                        .get_or_insert_with(|| session.clone());
+                    self.claude_session_unknown |= *first != session;
+                }
+            }
+            // The current message only: the messages already seen and the sessions stay.
+            (Some("system"), Some("compact_boundary")) => self.claude_newest = None,
+            (Some("assistant"), _) if claude_main_loop(f) => self.claude_message(f, reviewed),
+            _ => {}
+        }
+    }
+    /// A main-loop block registers its message under its own session. At the message's first appearance it becomes the
+    /// newest one, measured or not; a later block changes nothing, except that any block of another session than the
+    /// established one leaves the context unknown.
+    fn claude_message(&mut self, f: &Value, reviewed: bool) {
+        let m = &f["message"];
+        let session = claude_session_of(f).map(str::to_owned);
+        if self.claude_first_session.is_none() {
+            self.claude_first_session.clone_from(&session);
+        }
+        let id = m["id"].as_str().filter(|id| !id.is_empty());
+        let first = id.is_none_or(|id| {
+            let seen = self.claude_seen.entry(id.to_owned()).or_default();
+            // A block that names no session may be of any.
+            let again = match session {
+                Some(_) => seen.contains(&session) || seen.contains(&None),
+                None => !seen.is_empty(),
+            };
+            seen.insert(session.clone());
+            !again
+        });
+        if first || claude_sessions_conflict(&[self.claude_session(), session.as_deref()]) {
+            let context_used =
+                claude_context_sum(&m["usage"]).filter(|_| first && reviewed && id.is_some());
+            self.claude_newest = Some(ClaudeNewest {
+                session,
+                sample: context_used.map(|context_used| ClaudeContextSample {
+                    model: m["model"].as_str().map(str::to_owned),
+                    context_used,
+                }),
+            });
+        }
+    }
+    /// The established native session: the init's, else the first main-loop block's.
+    fn claude_session(&self) -> Option<&str> {
+        self.claude_init_session
+            .as_deref()
+            .or(self.claude_first_session.as_deref())
+    }
+    /// The current sample at a `result` of `session`: the newest message's own, when no two of the established session,
+    /// the message's and the result's differ.
+    fn claude_current(&self, session: Option<&str>) -> Option<&ClaudeContextSample> {
+        let newest = self.claude_newest.as_ref()?;
+        let sides = [self.claude_session(), newest.session.as_deref(), session];
+        if self.claude_session_unknown || claude_sessions_conflict(&sides) {
+            return None;
+        }
+        newest.sample.as_ref()
+    }
     fn claude(&mut self, f: &Value, offset: u64, handled: &mut bool) -> Vec<RedactedPart> {
         let kind = f["type"].as_str().unwrap_or("");
         let id = f["uuid"]
@@ -1273,43 +1354,9 @@ impl Normalizer {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("receive/{offset}"));
         let mut out = Vec::new();
-        if kind == "system" && f["subtype"] == "init" {
-            // Record only. `system/init` stays unprojected (`handled` stays false).
-            if let Some(session) = claude_init_session_of(f) {
-                match &self.claude_init_session {
-                    None => self.claude_init_session = Some(session),
-                    Some(have) if have != &session => self.claude_init_conflict = true,
-                    _ => {}
-                }
-            }
-        }
+        self.claude_identity(f, true);
         if matches!(kind, "assistant" | "user") {
             let m = &f["message"];
-            if kind == "assistant" && claude_main_loop(f) {
-                let usage = &m["usage"];
-                if let Some(mid) = m["id"].as_str().filter(|mid| !mid.is_empty())
-                    && usage.get("input_tokens").and_then(Value::as_u64).is_some()
-                {
-                    let first = self.claude_seen_messages.insert(mid.to_owned());
-                    if first && let Some(context_used) = claude_context_sum(usage) {
-                        let session_id = f["session_id"]
-                            .as_str()
-                            .filter(|session| !session.is_empty())
-                            .map(str::to_owned);
-                        let model = m["model"].as_str().map(str::to_owned);
-                        self.claude_context_seq += 1;
-                        self.claude_context.insert(
-                            session_id.clone(),
-                            ClaudeContextSample {
-                                seq: self.claude_context_seq,
-                                session_id,
-                                model,
-                                context_used,
-                            },
-                        );
-                    }
-                }
-            }
             if let Some(parts) = m["content"].as_array() {
                 for (i, c) in parts.iter().enumerate() {
                     let mut p = match (kind, c["type"].as_str().unwrap_or("")) {
@@ -1389,30 +1436,13 @@ impl Normalizer {
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("usage".into());
-            let result_sid = f["session_id"]
-                .as_str()
-                .filter(|session| !session.is_empty());
-            let sample = if self.claude_init_conflict {
-                None
-            } else {
-                self.claude_context
-                    .values()
-                    .filter(|sample| {
-                        !claude_sessions_conflict(&[
-                            self.claude_init_session.as_deref(),
-                            sample.session_id.as_deref(),
-                            result_sid,
-                        ])
-                    })
-                    .max_by_key(|sample| sample.seq)
-                    .cloned()
-            };
+            let sample = self.claude_current(claude_session_of(f));
             p.usage = Some(usage(&f["usage"], false));
             if let Some(u) = p.usage.as_mut() {
                 u.cost_usd = f["total_cost_usd"]
                     .as_f64()
                     .filter(|n| n.is_finite() && *n >= 0.0);
-                u.context_used = sample.as_ref().map(|s| s.context_used);
+                u.context_used = sample.map(|s| s.context_used);
             }
             if let Some(models) = f["modelUsage"].as_object()
                 && models.len() == 1
@@ -1420,7 +1450,7 @@ impl Normalizer {
             {
                 p.model = public_name(&values["canonicalModel"])
                     .or_else(|| public_name(&Value::String(model.clone())));
-                let sample_model = sample.as_ref().and_then(|s| s.model.as_deref());
+                let sample_model = sample.and_then(|s| s.model.as_deref());
                 let model_matches = match sample_model {
                     None => true,
                     Some(sm) => {
@@ -1435,8 +1465,6 @@ impl Normalizer {
             *handled = true;
             out.push(p);
         } else if kind == "system" && f["subtype"] == "compact_boundary" {
-            // Clear the current sample only. Seen message ids and the init session stay.
-            self.claude_context.clear();
             self.flush_pending_text(&mut out);
             let mut p = self.part(id.clone(), id, offset, PublicKind::Activity, String::new());
             p.activity = Some("compaction_completed".into());
@@ -2079,19 +2107,22 @@ fn public_text(v: &Value) -> String {
             .unwrap_or_default()
     }
 }
-/// The session a Claude `system/init` frame establishes. The frame stays unprojected: callers
-/// record the session and do not publish it. An empty or non-string `session_id` is absent.
+/// The session a Claude `system/init` frame names. The frame is reviewed for it and publishes nothing of it.
 pub(crate) fn claude_init_session_of(frame: &Value) -> Option<String> {
     if frame.get("type").and_then(Value::as_str) != Some("system")
         || frame.get("subtype").and_then(Value::as_str) != Some("init")
     {
         return None;
     }
+    claude_session_of(frame).map(str::to_owned)
+}
+
+/// The native session a Claude frame names. An empty one names none.
+fn claude_session_of(frame: &Value) -> Option<&str> {
     frame
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|session| !session.is_empty())
-        .map(str::to_owned)
 }
 
 /// Main-loop only when the key is present and JSON null. An absent key is not null (CTXUSE-R-107).
