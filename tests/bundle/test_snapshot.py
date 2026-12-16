@@ -381,6 +381,14 @@ class Manifest(Base):
         # Stricter than the kernel on purpose: C' is renamed from .staging into the root, so its name is not stable.
         self.assertEqual((self.kernel_verdict(t/'reenter',t),self.tool_verdict('reenter',problems)),('ok','escapes'))
 
+def proc_diag(pid: int) -> str:
+    """state, ppid and pgid from /proc/<pid>/stat (bytes, FLAKE-52), or 'gone'."""
+    try:
+        f=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()
+        return f'state={f[0].decode("ascii","replace")} ppid={int(f[1])} pgid={int(f[2])}'
+    except (OSError,IndexError,ValueError):
+        return 'gone'
+
 class Make(Base):
     def test_t11s2b_make_lays_out_the_three_agents_and_node_read_only(self):
         s,r=self.made()
@@ -1091,6 +1099,166 @@ class Make(Base):
             with self.assertRaises(snap.MakeFailed) as c:snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(len(done),1);self.assertIn('snapshot.json: 2 hard links',str(c.exception))
         self.assertEqual(outside_mode(alias),(0o444,2));self.assertEqual(self.snapshots(),[])
+
+class Flake68ProbeSignalWindows(Base):
+    """FLAKE-68: deterministic reds for raising-handler windows between spawn/wait and shielded cleanup in run_probe
+    (via make and probe_copy) and _observe_once (via observe_snapshot). No ptrace and no load-dependent sleeps."""
+    def kill_group_and_reap(self, roots: list[int], pidfile: Path|None=None) -> None:
+        """Test cleanup (tolerating ESRCH, FLAKE-51): kill any surviving probe group/grandchild and reap roots."""
+        for pid in roots:
+            with contextlib.suppress(ProcessLookupError):os.killpg(pid,signal.SIGKILL)
+            try:os.waitpid(pid,0)
+            except ChildProcessError:pass
+        if pidfile is not None and pidfile.exists():
+            try:g=int(pidfile.read_text())
+            except (OSError,ValueError):return
+            try:mine=b'flake68-grandchild' in Path(f'/proc/{g}/cmdline').read_bytes()
+            except OSError:return
+            if mine and alive(g):sigkill_gone_ok(g)
+    def install_stubborn_probe(self, s: StandIn, pidfile: Path, *, send_sigterm: bool) -> None:
+        """Make claude --version ignore SIGTERM, spawn a 30s grandchild, atomically write its pid, optionally send
+        SIGTERM to make, and sleep 3s so Popen.__exit__ finishes quickly on red while the grandchild still survives."""
+        sig_line=' os.kill(os.getppid(),signal.SIGTERM)\n' if send_sigterm else ''
+        code=('a=sys.argv[1:]\nimport signal,subprocess,time\n'
+              'if a==["--version"]:\n'
+              ' signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+              ' g=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)  # flake68-grandchild"])\n'
+              f' p={str(pidfile)!r};open(p+".tmp","w").write(str(g.pid));os.replace(p+".tmp",p)\n'
+              f'{sig_line}'
+              ' time.sleep(3);sys.exit(0)\n')
+        s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',code,1))
+    def wait_pidfile(self, pidfile: Path) -> None:
+        end=time.monotonic()+10
+        while not pidfile.exists() and time.monotonic()<end:time.sleep(0.01)
+        self.assertTrue(pidfile.exists(),f'stand-in probe did not write {pidfile.name}')
+    def test_flake68_window_a_signal_after_popen_kills_probe_group(self):
+        # Window A (agent_snapshot.py:1054-1056): SIGTERM right after Popen returns, before try: communicate().
+        live_thread(self)
+        s=StandIn(self.base/'install');pidfile=self.base/'gc-window-a.pid'
+        self.install_stubborn_probe(s,pidfile,send_sigterm=False)
+        roots=[];injected=[];tg=[];real_popen=subprocess.Popen;real_tg=snap.terminate_group
+        self.addCleanup(self.kill_group_and_reap,roots,pidfile)
+        def popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session') and not injected:
+                roots.append(p.pid);self.wait_pidfile(pidfile);injected.append(p.pid)
+                os.kill(os.getpid(),signal.SIGTERM)
+            return p
+        def spy_tg(p,*a,**k):
+            tg.append(p.pid);return real_tg(p,*a,**k)
+        with patch.object(snap.subprocess,'Popen',side_effect=popen),patch.object(snap,'terminate_group',side_effect=spy_tg):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(injected),1,'window-A seam did not fire')
+        pid=int(pidfile.read_text())
+        self.assertFalse(alive(pid),f'the probe group survived make (window A; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
+        self.assertTrue(tg,f'terminate_group never ran (window A; pid={pid} {proc_diag(pid)})')
+        self.assertFalse(alive(roots[0]),f'the probe survived make (window A; pid={roots[0]} {proc_diag(roots[0])})')
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_window_b_second_signal_before_terminate_shield_kills_probe_group(self):
+        # Window B (agent_snapshot.py:1056-1060 -> 1041 -> 1328-1330): SIGTERM #2 right before _terminate_shielded's
+        # _shielded() swaps the raising handler installed by make().
+        live_thread(self)
+        s=StandIn(self.base/'install');pidfile=self.base/'gc-window-b.pid'
+        self.install_stubborn_probe(s,pidfile,send_sigterm=True)
+        roots=[];injected=[];tg=[];real_popen=subprocess.Popen;real_ts=snap._terminate_shielded;real_tg=snap.terminate_group
+        self.addCleanup(self.kill_group_and_reap,roots,pidfile)
+        def popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):roots.append(p.pid)
+            return p
+        def before_shield(p):
+            if not injected:injected.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)
+            return real_ts(p)
+        def spy_tg(p,*a,**k):
+            tg.append(p.pid);return real_tg(p,*a,**k)
+        with patch.object(snap.subprocess,'Popen',side_effect=popen),\
+             patch.object(snap,'_terminate_shielded',side_effect=before_shield),\
+             patch.object(snap,'terminate_group',side_effect=spy_tg):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        self.assertEqual(len(injected),1,'window-B seam did not fire')
+        pid=int(pidfile.read_text())
+        self.assertFalse(alive(pid),f'the probe group survived make (window B; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
+        self.assertTrue(tg,f'terminate_group never ran (window B; pid={pid} {proc_diag(pid)})')
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_probe_copy_window_a_and_b_kill_probe_group(self):
+        # Further caller probe_copy() (agent_snapshot.py:1418-1423) installs the same raising handler before run_probe().
+        live_thread(self)
+        s=StandIn(self.base/'install')
+        extra=('a=sys.argv[1:]\nimport signal,subprocess,time\n'
+               'if a[:1]==["flake68-hold"]:\n'
+               ' signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+               ' g=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)  # flake68-grandchild"])\n'
+               ' p=a[1];open(p+".tmp","w").write(str(g.pid));os.replace(p+".tmp",p)\n'
+               ' if a[2]=="signal":os.kill(os.getppid(),signal.SIGTERM)\n'
+               ' time.sleep(3);sys.exit(0)\n')
+        s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',extra,1))
+        r=snap.make(self.root,s.environ,task='t11s2b');c=Path(r['path'])
+        env={**s.environ,'PATH':'/usr/bin:/bin'}
+        for window in ('A','B'):
+            with self.subTest(window=window):
+                pidfile=self.base/f'gc-probe-copy-{window}.pid'
+                roots=[];injected=[];tg=[];real_popen=subprocess.Popen;real_ts=snap._terminate_shielded;real_tg=snap.terminate_group
+                self.addCleanup(self.kill_group_and_reap,roots,pidfile)
+                def popen(*a,**k):
+                    p=real_popen(*a,**k)
+                    if k.get('start_new_session'):
+                        roots.append(p.pid)
+                        if window=='A' and not injected:
+                            self.wait_pidfile(pidfile);injected.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)
+                    return p
+                def before_shield(p):
+                    if window=='B' and not injected:injected.append(p.pid);os.kill(os.getpid(),signal.SIGTERM)
+                    return real_ts(p)
+                def spy_tg(p,*a,**k):
+                    tg.append(p.pid);return real_tg(p,*a,**k)
+                mode='nosignal' if window=='A' else 'signal'
+                with patch.object(snap.subprocess,'Popen',side_effect=popen),\
+                     patch.object(snap,'_terminate_shielded',side_effect=before_shield),\
+                     patch.object(snap,'terminate_group',side_effect=spy_tg):
+                    with self.assertRaises(snap.Terminated):
+                        snap.probe_copy(c,'claude',['flake68-hold',str(pidfile),mode],env,task='t11s2b')
+                self.assertEqual(len(injected),1,f'probe_copy window-{window} seam did not fire')
+                pid=int(pidfile.read_text())
+                self.assertFalse(alive(pid),f'the probe group survived probe_copy (window {window}; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
+                self.assertTrue(tg,f'terminate_group never ran in probe_copy (window {window}; pid={pid} {proc_diag(pid)})')
+                self.assertEqual(self.staging_children(),[])
+        self.assertEqual(snap.verify(c)['result'],'OK')
+    def test_flake68_observe_once_window_b_signal_before_end_shield_finishes_trace(self):
+        # Further site _observe_once()/_end() (agent_snapshot.py:1812-1827, 1784-1792) under observe_snapshot()'s raising
+        # handler (1893): Window B between trace.run() and _end()'s _shielded() skips trace.finish() and leaks the probe.
+        # No ptrace: _child_subreaper, preexec_fn, and _Trace.{begin,run,finish} are patched at agent_snapshot's own seams.
+        live_thread(self)
+        s,r=self.made();c=Path(r['path']);env={**s.environ,'PATH':'/usr/bin:/bin'}
+        for case in ('after signal in trace.run','after normal trace.run'):
+            with self.subTest(case=case):
+                roots=[];injected=[];finished=[];real_popen=subprocess.Popen;real_end=snap._end
+                self.addCleanup(self.kill_group_and_reap,roots)
+                def popen(cmd,*a,**k):
+                    if k.get('start_new_session'):
+                        k=dict(k);k.pop('preexec_fn',None)
+                        p=real_popen([PY,'-c','import time;time.sleep(30)  # flake68-observe-probe'],*a,**k)
+                        roots.append(p.pid);return p
+                    return real_popen(cmd,*a,**k)
+                def fake_run(trace,argv,*a):
+                    if case=='after signal in trace.run':os.kill(os.getpid(),signal.SIGTERM)
+                def fake_finish(trace):
+                    finished.append(trace.p.pid);snap.terminate_group(trace.p,grace=0.2);return None
+                def before_end_shield(trace,argv,e):
+                    if not injected:injected.append(trace.root);os.kill(os.getpid(),signal.SIGTERM)
+                    return real_end(trace,argv,e)
+                with patch.object(snap,'_child_subreaper',return_value=False),\
+                     patch.object(snap,'READER_GRACE',0.1),\
+                     patch.object(snap.subprocess,'Popen',side_effect=popen),\
+                     patch.object(snap._Trace,'begin',lambda trace,argv:None),\
+                     patch.object(snap._Trace,'run',fake_run),\
+                     patch.object(snap._Trace,'finish',fake_finish),\
+                     patch.object(snap,'_end',side_effect=before_end_shield):
+                    with self.assertRaises(snap.Terminated):
+                        snap.observe_snapshot(c,env,task='t11s2b',user_home=str(s.home),probes={'claude':[['--version']]})
+                self.assertEqual(len(injected),1,f'observe Window-B seam did not fire ({case})')
+                self.assertFalse(alive(roots[0]),f'the observed probe survived observe_snapshot ({case}; finished={finished}; pid={roots[0]} {proc_diag(roots[0])})')
+                self.assertEqual(finished,[roots[0]],f'trace.finish never ran ({case})')
+                self.assertEqual(self.staging_children(),[])
 
 class Verify(Base):
     def setUp(self):
