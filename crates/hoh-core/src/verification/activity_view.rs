@@ -423,7 +423,7 @@ fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
     // have left RUNNING when it publishes this attempt's own final sample. Without a
     // bound attempt we cannot attribute such a drain to the current measurement.
     let public = kind.starts_with("public.");
-    if (public || kind == "attempt.moved")
+    if (public || matches!(kind, "attempt.moved" | "attempt.provider_reset"))
         && let Some(latest) = &binding.resolved_model
         && payload["attempt_id"].as_str() != Some(latest.attempt_id.as_str())
     {
