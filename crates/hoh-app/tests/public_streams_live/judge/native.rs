@@ -5,24 +5,6 @@ use hoh_agents::frame::Frame as Read;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Local hold-state classification for Codex App Server v2 `item/started` reuse checks,
-/// avoiding any import of `hoh_agents::public_stream` in this judge module (DC-CTXUSE E3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldClass {
-    Streamed,
-    Held(&'static str),
-    Done,
-    Completed,
-    Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReuseKind {
-    Mapped,
-    Repeated,
-    Reused,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Claude,
@@ -78,9 +60,7 @@ const ID_NOT_SHOWN: &str = "(id not shown)";
 /// The holding family's id, which the unrecognised decision's diagnostic names in its body.
 const HELD_FAMILY: &str = "codex-app-server-v2";
 /// DC-S2C-SEQ: exceptional paths that write a gap on frames they count. `unreviewed_native_shape` is decided by
-/// [`guard_of`] (a tainted block's later frame has no gap). `final_answer_item_id_reused` counts the forward scan
-/// ([`Log::reused_offsets`]). Amendment 12 K1 compares that scan's expected gap set both ways
-/// ([`Log::expected_reuse_gaps`]): a missing gap is refused, and a gap at a non-reuse position is refused.
+/// [`guard_of`] (a tainted block's later frame has no gap). Reuse is checked separately from raw obligations.
 /// `streamed_answer_display_restricted` stays first-or-gap: a block already tainted is not
 /// recorded again, so the product and the gap agree.
 const GAPPED: [&str; 3] = [
@@ -102,39 +82,27 @@ pub enum Guard {
     Unreviewed,
     Unprojected,
 }
-/// [`Guard`] of every frame of `raw` the normaliser judges, by its received offset ([`frames`]), under the reviewed keys of the family
-/// `family_id` (the product's embedded table, hoh_agents::compat::public::reviewed_keys, the one the runtime guard
-/// reads).
-pub fn guard_of(
-    family_id: &str,
-    raw: &[u8],
-) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
-    use hoh_agents::compat::public::reviewed_keys;
-    let table = reviewed_keys(family_id)
-        .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
+/// Diagnostic classification from the reviewed fixtures, independent of the
+/// production checker. M1 uses the stricter attempt gate for usage.
+fn verdict(family: Family, value: &Value) -> Guard {
+    match super::gate::reviewed(family, value) {
+        None => Guard::Unprojected,
+        Some(false) => Guard::Unreviewed,
+        Some(true) => Guard::Clean,
+    }
+}
+
+pub fn guard_of(family_id: &str, raw: &[u8]) -> Result<BTreeMap<u64, Guard>, String> {
     let family = Family::of(family_id).ok_or_else(|| format!("no family {family_id}"))?;
-    let mut out = std::collections::BTreeMap::new();
-    // The guard judges what the normaliser is fed: a JSON line, reduced or not (process.rs `normalise`).
+    let mut out = BTreeMap::new();
     for (offset, read) in frames(family, raw) {
-        let (Read::Line(line) | Read::Reduced { line, .. }) = &read else {
-            continue;
-        };
-        if let Ok(v) = serde_json::from_slice::<Value>(line) {
-            out.insert(offset, verdict(&table.check(&v)));
+        if let Read::Line(line) | Read::Reduced { line, .. } = read
+            && let Ok(v) = serde_json::from_slice::<Value>(&line)
+        {
+            out.insert(offset, verdict(family, &v));
         }
     }
     Ok(out)
-}
-/// The [`Guard`] of the reviewed keys' findings on one frame value.
-fn verdict(findings: &[hoh_agents::compat::public::keys::Finding]) -> Guard {
-    use hoh_agents::compat::public::keys::Finding;
-    if findings.iter().any(|f| !matches!(f, Finding::Frame { .. })) {
-        Guard::Unreviewed
-    } else if findings.is_empty() {
-        Guard::Clean
-    } else {
-        Guard::Unprojected
-    }
 }
 
 /// DC-S2C-FRAMES (ADR-045): the frames of a native log of `family` as the PRODUCT's frame reader yields them, each with
@@ -214,7 +182,6 @@ pub struct Frame {
     pub native_kind: String,
     pub items: Vec<Item>,
     pub blocks: Vec<String>,
-    pub usage: Option<Value>,
     pub activity: Option<String>,
     /// Unmapped usage fields do not make the other, mapped text/tool fields unmapped.
     pub unmapped_activity: bool,
@@ -224,12 +191,6 @@ pub struct Frame {
     /// phase label the product's `hold::class_of` gives it: an agentMessage item/started by its `phase` ([`phase_label`]),
     /// an agentMessage delta (`unstarted`). A streamed (commentary, partial_answer) message opens nothing.
     pub opens: Option<(String, &'static str)>,
-    /// Local hold classification of an agentMessage `item/started`, kept after [`Log::new`] clears `opens` on a
-    /// later frame that names the same id (the reuse state machine reads it; S2C2-FIX1-GUARD-RR).
-    pub hold_class: Option<HoldClass>,
-    /// An App Server agentMessage delta whose `params.delta` is a string: the product's delta mapping records the id's
-    /// state only then (public_stream.rs `codex`, LOW19-R-103).
-    pub delta_text: bool,
     /// DC-S2C-HELD's extension: every string, number and boolean leaf inside an agentMessage completion's
     /// `moderation` member. The unrecognised decision's diagnostic must not carry one, except the exact words
     /// `show`, `hide` and `block` (S2C2-FIX1-MEMBER).
@@ -247,13 +208,10 @@ impl Frame {
             native_kind: String::new(),
             items: Vec::new(),
             blocks: Vec::new(),
-            usage: None,
             activity: None,
             unmapped_activity: false,
             names: None,
             opens: None,
-            hold_class: None,
-            delta_text: false,
             moderation_values: Vec::new(),
         }
     }
@@ -262,6 +220,7 @@ impl Frame {
 pub struct Log {
     pub family: Family,
     pub frames: Vec<Frame>,
+    reuse: super::reuse::Obligations,
     /// DC-T05-TOOLSTREAM BR-12: the B' blocks of the parts the table was built with ([`Log::with_parts`]); none in
     /// [`Log::new`]'s table, which judges every part by the rules below alone.
     pub reread: super::reread::Blocks,
@@ -299,6 +258,46 @@ fn tokens(v: &Value, camel: bool) -> Value {
         "cost_usd":null, "context_used":null, "context_limit":null})
 }
 
+/// Called only after the complete attempt passed gate::attempt. The
+/// transport/identity index never derives or silently defaults a usage.
+pub(super) fn usage(family: Family, v: &Value) -> Result<Value, String> {
+    match family {
+        Family::Codex | Family::CodexHeld | Family::Exec => {
+            let app = family != Family::Exec;
+            let mut usage = tokens(
+                if app {
+                    &v["params"]["tokenUsage"]["total"]
+                } else {
+                    &v["usage"]
+                },
+                app,
+            );
+            if app {
+                usage["context_used"] =
+                    json!(v["params"]["tokenUsage"]["last"]["totalTokens"].as_u64());
+                usage["context_limit"] =
+                    json!(v["params"]["tokenUsage"]["modelContextWindow"].as_u64());
+            }
+
+            Ok(usage)
+        }
+        Family::Pi => {
+            let m = &v["message"];
+            let invalid_stop = matches!(m["stopReason"].as_str(), Some("aborted" | "error"));
+            let context_used = if invalid_stop {
+                None
+            } else {
+                m["usage"]["totalTokens"].as_u64().filter(|&n| n > 0)
+            };
+            Ok(
+                json!({"input_tokens":m["usage"]["input"].as_u64(), "output_tokens":m["usage"]["output"].as_u64(),
+                    "total_tokens":m["usage"]["totalTokens"].as_u64(), "cost_usd":cost(&m["usage"]["cost"]["total"]), "context_used":context_used, "context_limit":null}),
+            )
+        }
+        Family::Claude => Err("Claude usage requires its attempt history".into()),
+    }
+}
+
 fn cost(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
 }
@@ -334,13 +333,9 @@ impl Log {
         raw: &[u8],
     ) -> Result<std::collections::BTreeMap<u64, Guard>, String> {
         let mut out = guard_of(family_id, raw)?;
-        let mut substituted = self.reread.substituted().peekable();
-        if substituted.peek().is_some() {
-            let table = hoh_agents::compat::public::reviewed_keys(family_id)
-                .map_err(|e| format!("no reviewed keys of family {family_id}: {e}"))?;
-            for (offset, value) in substituted {
-                out.insert(offset, verdict(&table.check(value)));
-            }
+        let family = Family::of(family_id).ok_or_else(|| format!("no family {family_id}"))?;
+        for (offset, value) in self.reread.substituted() {
+            out.insert(offset, verdict(family, value));
         }
         Ok(out)
     }
@@ -349,13 +344,13 @@ impl Log {
     /// frames the normaliser is fed (a JSON line, reduced or not) mapped by the table, the others unread with the
     /// reason of the product's gap.
     pub fn new(family: Family, raw: &[u8]) -> Self {
+        let reuse = if family == Family::CodexHeld {
+            super::reuse::Obligations::scan(raw)
+        } else {
+            Default::default()
+        };
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
-        let claude_results = if family == Family::Claude {
-            super::claude_context::derive_claude_results(raw).unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
         for (offset, read) in frames(family, raw) {
@@ -373,13 +368,7 @@ impl Log {
             };
             {
                 let previous_pi = pi_message.clone();
-                let mut mapped = frame(
-                    family,
-                    &v,
-                    offset,
-                    &mut pi_message,
-                    claude_results.get(&offset).map(|r| &r.usage),
-                );
+                let mut mapped = frame(family, &v, offset, &mut pi_message);
                 if mapped
                     .dedup_key
                     .as_ref()
@@ -388,7 +377,6 @@ impl Log {
                     pi_message = previous_pi;
                     mapped.suppressed = true;
                     mapped.items.clear();
-                    mapped.usage = None;
                     mapped.activity = None;
                     mapped.unmapped_activity = true;
                 }
@@ -408,6 +396,7 @@ impl Log {
         Self {
             family,
             frames: mapped_frames,
+            reuse,
             reread: Default::default(),
         }
     }
@@ -614,7 +603,7 @@ impl Log {
     /// comes first); `private_or_unmapped_native_frame` every frame the guard reports only as unreviewed by its family,
     /// and every frame it passes that the table maps to nothing (no item, usage or activity), that registers no held
     /// message, and that carries no gap of an exceptional path; `final_answer_item_id_reused` (holding family) the
-    /// offsets [`Self::reused_offsets`] returns for that kind (the forward scan, not a frame that only carries a
+    /// offsets [`super::reuse::Obligations::positions`] returns for that kind (the forward scan, not a frame that only carries a
     /// gap). The summary check also requires the first diagnostic on that first offset and every gap of this kind
     /// to sit inside that set; a frame the state machine refuses is never
     /// `unreviewed_native_shape` (the reuse check comes before the guard); the other [`GAPPED`] activities the frames
@@ -640,21 +629,9 @@ impl Log {
             .find(|p| p.kind == "public.diagnostic" && p.native_item_id == first)
             .and_then(|p| p.received_offset);
         let held = self.family == Family::CodexHeld;
-        // The frames the product's reuse check refuses (holding family only: no other family runs it).
-        let reused = if held {
-            self.reused_offsets(kind, guard)
-        } else {
-            Vec::new()
-        };
-        // Amendment 9 J10: the counted offsets are the scan's reuse positions, including a reuse
-        // that owes no gap. summaries_hold compares the gap set with [`Self::expected_reuse_gaps`].
+        let reused = self.reuse.positions(kind);
         if activity == ID_REUSED && held {
-            return self
-                .frames
-                .iter()
-                .filter(|f| f.native_kind == kind && reused.contains(&f.offset))
-                .map(|f| f.offset)
-                .collect();
+            return reused;
         }
         let opened: BTreeSet<&str> = self
             .frames
@@ -686,7 +663,6 @@ impl Log {
                     Some(Guard::Unreviewed) | None => false,
                     Some(Guard::Clean) => {
                         f.items.is_empty()
-                            && f.usage.is_none()
                             && f.activity.is_none()
                             && !(held && f.opens.is_some())
                             && !GAPPED.iter().any(|reason| gap_at(f.offset, reason))
@@ -704,180 +680,6 @@ impl Log {
             })
             .map(|f| f.offset)
             .collect()
-    }
-    /// DC-S2BP-REUSE (`docs/m4-native-public-streams.md`, the item-id reuse paragraph): once an id's own
-    /// item/completed has been processed, a later frame with that id is reuse, except an exact duplicate of an
-    /// already-processed item/started or item/completed, which is a repeat and not a gap. An agentMessage on an id
-    /// opened as another type, another type on an agentMessage id, and a withheld-phase item/started that restarts
-    /// an unfinished streamed message are reuse too. This is a forward scan keyed by item id, plus the set of
-    /// already-processed frames. It does not call hold.rs.
-    ///
-    /// Offsets of frames of `kind` the scan calls reuse, walked in raw order over every frame including ones
-    /// the judge's dedup marks suppressed. The processed set records a digest only for a frame the scan maps, so
-    /// two identical frames that were both refused are both counted; a duplicate of a mapped frame is not.
-    /// The digest is this table's `dedup_key` (`method` + params), which is the preimage of the product's digest, so
-    /// equality matches without rebuilding a frame value. State updates that the product applies only after a mapped
-    /// return (the first agentMessage class, an unstarted delta, `item/completed` terminal, `turn/completed`
-    /// withholding) are applied here the same way; the first two only for a frame the guard passes (`guard`), and an
-    /// unstarted delta only when its `params.delta` is a string: the product records them in its codex mapping, which
-    /// a guard-rejected frame never reaches (public_stream.rs `feed_mapped`, `codex`; LOW19-R-103). `hold::reuse` is not
-    /// called: a reconstructed value is not the frame.
-    fn reused_offsets(
-        &self,
-        kind: &str,
-        guard: &std::collections::BTreeMap<u64, Guard>,
-    ) -> Vec<u64> {
-        let mut ids: std::collections::BTreeMap<String, HoldClass> =
-            std::collections::BTreeMap::new();
-        let mut processed: BTreeSet<String> = BTreeSet::new();
-        let mut out = Vec::new();
-        for f in &self.frames {
-            if f.unread.is_some() {
-                continue;
-            }
-            if f.native_kind == "turn/completed" {
-                for hold in ids.values_mut() {
-                    if matches!(hold, HoldClass::Held(_)) {
-                        *hold = HoldClass::Done;
-                    }
-                }
-                continue;
-            }
-            let Some(id) = f.names.as_deref() else {
-                continue;
-            };
-            let started =
-                f.native_kind == "item/started" || f.native_kind.starts_with("item/started/");
-            let completed =
-                f.native_kind == "item/completed" || f.native_kind.starts_with("item/completed/");
-            let delta = f.native_kind == "item/agentMessage/delta";
-            if !started && !completed && !delta {
-                continue;
-            }
-            let message =
-                delta || f.hold_class.is_some() || f.native_kind.ends_with("/agentMessage");
-            let digest = (started || completed)
-                .then(|| f.dedup_key.clone())
-                .flatten();
-            let verdict = match ids.get(id).copied() {
-                Some(HoldClass::Completed)
-                    if digest.as_ref().is_some_and(|d| processed.contains(d)) =>
-                {
-                    ReuseKind::Repeated
-                }
-                Some(HoldClass::Completed) => ReuseKind::Reused,
-                Some(HoldClass::Other) if message => ReuseKind::Reused,
-                Some(HoldClass::Other) if started => ReuseKind::Repeated,
-                Some(HoldClass::Streamed | HoldClass::Held(_) | HoldClass::Done) if !message => {
-                    ReuseKind::Reused
-                }
-                Some(HoldClass::Streamed) if started => {
-                    if f.hold_class == Some(HoldClass::Streamed) {
-                        ReuseKind::Repeated
-                    } else {
-                        ids.insert(id.to_owned(), HoldClass::Completed);
-                        ReuseKind::Reused
-                    }
-                }
-                Some(HoldClass::Held(_) | HoldClass::Done) if started => ReuseKind::Repeated,
-                Some(_) => ReuseKind::Mapped,
-                None => {
-                    if started && !message {
-                        ids.insert(id.to_owned(), HoldClass::Other);
-                    }
-                    ReuseKind::Mapped
-                }
-            };
-            if let (ReuseKind::Mapped, Some(digest)) = (verdict, digest) {
-                processed.insert(digest);
-            }
-            if verdict == ReuseKind::Reused && f.native_kind == kind {
-                out.push(f.offset);
-            }
-            if verdict != ReuseKind::Mapped {
-                continue;
-            }
-            let clean = guard.get(&f.offset) == Some(&Guard::Clean);
-            if clean && started && message && !ids.contains_key(id) {
-                ids.insert(
-                    id.to_owned(),
-                    f.hold_class.unwrap_or(HoldClass::Held("phase_missing")),
-                );
-            }
-            if clean && delta && f.delta_text {
-                ids.entry(id.to_owned())
-                    .or_insert(HoldClass::Held("unstarted"));
-            }
-            if completed {
-                ids.insert(id.to_owned(), HoldClass::Completed);
-            }
-        }
-        out
-    }
-    /// Amendment 12 K1. Offsets that owe a `final_answer_item_id_reused` gap for `kind`.
-    ///
-    /// The docs sentence (docs/m4-native-public-streams.md, DC-S2BP-REUSE) requires one gap on
-    /// the block the reuse would write, once per block, at the receive position when the id is
-    /// not a safe discriminant (the same section, and S1-e: an id over 128 bytes or with a
-    /// control character is not used to name the gap). [`Self::reuse_gap_exempt`] removes the
-    /// documented exemptions. The persisted gap offsets must equal this set.
-    pub fn expected_reuse_gaps(
-        &self,
-        kind: &str,
-        parts: &[&Part],
-        guard: &std::collections::BTreeMap<u64, Guard>,
-    ) -> BTreeSet<u64> {
-        if self.family != Family::CodexHeld {
-            return BTreeSet::new();
-        }
-        self.reused_offsets(kind, guard)
-            .into_iter()
-            .filter(|&offset| {
-                self.at(offset)
-                    .is_some_and(|frame| !self.reuse_gap_exempt(frame, parts))
-            })
-            .collect()
-    }
-    /// Whether `f` owes no reuse gap. Restated from 92139d6db `reuse_gap_exempt` on the raw frame
-    /// and the public parts only.
-    ///
-    /// (b) A kind that names no block writes no gap. docs/m4-native-public-streams.md: a reasoning
-    /// item does not enter a public block, and the reuse sentence records the gap on the block
-    /// the frame would write.
-    /// (a) A block already tainted by an earlier gap writes none. The reuse sentence records the
-    /// gap once per block; S1-e says a tainted block gets no second gap (`taint` returns empty).
-    /// An earlier `final_answer_item_id_reused` or `streamed_answer_display_restricted` gap taints
-    /// the block it names. An earlier `unreviewed_native_shape` gap taints a message block only
-    /// (S1-e: `reject` taints the streamed blocks; a tool gap taints nothing). The gap names the
-    /// block (`gap/<offset>/<reason>/<block>`, or a block under that name) or, when the id is not
-    /// a safe discriminant, is the unnamed `gap/<offset>/<reason>` of the frame whose block it is.
-    fn reuse_gap_exempt(&self, f: &Frame, parts: &[&Part]) -> bool {
-        let Some(block) = reuse_block(f) else {
-            return true;
-        };
-        parts.iter().any(|g| {
-            let (Some(at), Some(reason)) = (g.received_offset, g.activity.as_deref()) else {
-                return false;
-            };
-            let taints = match reason {
-                ID_REUSED | RESTRICTED => true,
-                UNREVIEWED => block.starts_with("message/"),
-                _ => false,
-            };
-            if g.kind != "public.gap" || at >= f.offset || !taints {
-                return false;
-            }
-            match g.native_item_id.strip_prefix(&format!("gap/{at}/{reason}")) {
-                Some("") => self
-                    .at(at)
-                    .and_then(reuse_block)
-                    .is_some_and(|named| under(&block, &named)),
-                Some(rest) => rest
-                    .strip_prefix('/')
-                    .is_some_and(|named| under(&block, named)),
-                None => false,
-            }
-        })
     }
     pub fn ended(&self, p: &Part) -> bool {
         // BR-12.5: a B' part ends with its block's verified completion.
@@ -935,37 +737,6 @@ impl Log {
         })
     }
 }
-/// The block a holding-family frame would write, read from the raw frame's kind and item id.
-/// docs/m4-native-public-streams.md: an agentMessage is `message/<id>`, a tool item is
-/// `tool/<id>`, a context compaction is `activity/<id>`. A reasoning item does not enter a
-/// public block (the same doc: reasoning items stay out of public blocks), so it names none.
-fn reuse_block(f: &Frame) -> Option<String> {
-    let id = f.names.as_deref()?;
-    if f.native_kind == "item/agentMessage/delta" {
-        return Some(format!("message/{id}"));
-    }
-    let ty = f
-        .native_kind
-        .strip_prefix("item/started/")
-        .or_else(|| f.native_kind.strip_prefix("item/completed/"))?;
-    match ty {
-        "agentMessage" | "agent_message" => Some(format!("message/{id}")),
-        "commandExecution"
-        | "command_execution"
-        | "collabAgentToolCall"
-        | "mcpToolCall"
-        | "dynamicToolCall" => Some(format!("tool/{id}")),
-        "contextCompaction" => Some(format!("activity/{id}")),
-        _ => None,
-    }
-}
-/// `block` is `key`, or it lies under `key` (`key/...`).
-fn under(block: &str, key: &str) -> bool {
-    block == key
-        || block
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
 /// S2C2-F-PHASE: the starting phase label of a message whose first frame is its agentMessage item/started, by the rule
 /// of the product's reviewed `hold::class_of` (docs/m4-native-public-streams.md, the five labels): `commentary` and
 /// `partial_answer` stream (no label); `final_answer`; no `phase` key `phase_missing`; `phase: null` `phase_null`; any
@@ -996,9 +767,7 @@ fn leaf_values(v: &Value, out: &mut Vec<String>) {
 /// `mapping_revision` (the table the product's admitted normaliser holds). `None` when the envelope differs or the
 /// reason clause is empty.
 fn unrecognised_reason<'a>(body: &'a str, shown: &str) -> Option<&'a str> {
-    let revision = hoh_agents::compat::public::reviewed_keys(HELD_FAMILY)
-        .ok()?
-        .mapping_revision;
+    let revision = super::gate::table(Family::CodexHeld)["mapping_revision"].as_u64()?;
     let head =
         format!("公开流 {UNRECOGNISED}：族 {HELD_FAMILY} rev {revision}；消息 {shown}；原因：");
     body.strip_prefix(head.as_str())?
@@ -1033,13 +802,7 @@ fn base_id(id: &str) -> &str {
 
 /// The ONE closed table: (family, parsed native frame type) -> identity paths, text paths, native ends,
 /// usage values and mapped activity. Unknown rows yield only a diagnostic; no substring match on JSON bytes.
-fn frame(
-    family: Family,
-    v: &Value,
-    offset: u64,
-    pi_message: &mut Option<String>,
-    claude_usage: Option<&Value>,
-) -> Frame {
+fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>) -> Frame {
     let kind = tag(&v[if matches!(family, Family::Codex | Family::CodexHeld) {
         "method"
     } else {
@@ -1080,13 +843,10 @@ fn frame(
         native_kind: kind.into(),
         items: Vec::new(),
         blocks: Vec::new(),
-        usage: None,
         activity: None,
         unmapped_activity: true,
         names: None,
         opens: None,
-        hold_class: None,
-        delta_text: false,
         moderation_values: Vec::new(),
     };
     let receive = format!("receive/{offset}");
@@ -1157,7 +917,6 @@ fn frame(
         }
         (Family::Claude, "result") => {
             let id = v["uuid"].as_str().unwrap_or(&receive);
-            out.usage = claude_usage.cloned();
             out.activity = Some("usage".into());
             out.items.push(item(
                 id,
@@ -1222,10 +981,6 @@ fn frame(
                     if kind == "item/started" && ty == "agentMessage" {
                         let phase = phase_label(it);
                         out.opens = phase.map(|label| (native.into(), label));
-                        out.hold_class = Some(match phase {
-                            None => HoldClass::Streamed,
-                            Some(label) => HoldClass::Held(label),
-                        });
                     }
                     if done && ty == "agentMessage" {
                         leaf_values(&it["moderation"], &mut out.moderation_values);
@@ -1328,7 +1083,6 @@ fn frame(
             if let Some(id) = v["params"]["itemId"].as_str() {
                 out.names = Some(id.into());
                 out.opens = Some((id.into(), "unstarted"));
-                out.delta_text = v["params"]["delta"].is_string();
                 let mut i = item(
                     &format!("delta/{id}/{offset}"),
                     format!("message/{id}"),
@@ -1343,21 +1097,6 @@ fn frame(
         }
         (Family::Codex, "thread/tokenUsage/updated") | (Family::Exec, "turn.completed") => {
             let app = family == Family::Codex;
-            let mut usage = tokens(
-                if app {
-                    &v["params"]["tokenUsage"]["total"]
-                } else {
-                    &v["usage"]
-                },
-                app,
-            );
-            if app {
-                usage["context_used"] =
-                    json!(v["params"]["tokenUsage"]["last"]["totalTokens"].as_u64());
-                usage["context_limit"] =
-                    json!(v["params"]["tokenUsage"]["modelContextWindow"].as_u64());
-            }
-            out.usage = Some(usage);
             out.activity = Some("usage".into());
             out.items.push(item(
                 &format!("usage/{offset}"),
@@ -1445,16 +1184,6 @@ fn frame(
                         index as u64,
                     ));
                 }
-                let invalid_stop = matches!(m["stopReason"].as_str(), Some("aborted" | "error"));
-                let context_used = if invalid_stop {
-                    None
-                } else {
-                    m["usage"]["totalTokens"].as_u64().filter(|&n| n > 0)
-                };
-                out.usage = Some(
-                    json!({"input_tokens":m["usage"]["input"].as_u64(), "output_tokens":m["usage"]["output"].as_u64(),
-                    "total_tokens":m["usage"]["totalTokens"].as_u64(), "cost_usd":cost(&m["usage"]["cost"]["total"]), "context_used":context_used, "context_limit":null}),
-                );
                 out.activity = Some("usage".into());
                 // Product usage.part is the number of message parts this frame emitted (zero or more, coalescing dependent).
                 let count = out.items.len();
@@ -2624,10 +2353,6 @@ mod ctxuse_tests {
         Log::new(Family::CodexHeld, raw.as_bytes())
     }
 
-    fn j8_clean(n: u64) -> BTreeMap<u64, Guard> {
-        (0..n).map(|offset| (offset, Guard::Clean)).collect()
-    }
-
     fn j8_started(id: &str, ty: &str, marker: &str) -> Value {
         json!({
             "method": "item/started",
@@ -2668,7 +2393,7 @@ mod ctxuse_tests {
         ];
         let log = j8_held_log(&frames);
         assert_eq!(
-            log.reused_offsets("item/started/agentMessage", &j8_clean(3)),
+            log.reuse.positions("item/started/agentMessage"),
             vec![2],
             "hand reuse position of the later item/started is 2"
         );
@@ -2680,7 +2405,7 @@ mod ctxuse_tests {
     fn ctxuse_j8_identical_item_started_before_complete_is_not_reuse() {
         let started = j8_started("m", "agentMessage", "same");
         let log = j8_held_log(&[started.clone(), started]);
-        let got = log.reused_offsets("item/started/agentMessage", &j8_clean(2));
+        let got = log.reuse.positions("item/started/agentMessage");
         assert!(
             got.is_empty(),
             "hand reuse count of an identical item/started is 0, got {got:?}"
@@ -2697,7 +2422,7 @@ mod ctxuse_tests {
         ];
         let log = j8_held_log(&frames);
         assert_eq!(
-            log.reused_offsets("item/started/agentMessage", &j8_clean(2)),
+            log.reuse.positions("item/started/agentMessage"),
             vec![1],
             "hand reuse position of the agentMessage start is 1"
         );

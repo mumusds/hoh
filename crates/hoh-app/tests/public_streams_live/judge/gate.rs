@@ -1,0 +1,305 @@
+//! Amendment 14 M1. The usage domain G. This module reads the wire, never a
+//! normalizer verdict. Validation finishes for the attempt before evaluation starts.
+//! Paths below are under tests/fixtures/protocol/families, file reviewed-keys.json.
+//!
+//! | family | mapped rows (including descendants) | explicitly ignored kinds |
+//! | --- | --- | --- |
+//! | claude-stream-json-v1 | J2 in claude_context.rs, plus user:53-69 | :7-29, see CLAUDE_IGNORED below |
+//! | codex-app-server-v1 | :34-81 started/completed, delta, usage, error, shared item :82-99 | :7-32 unprojected + responses |
+//! | codex-app-server-v2 | :104-272 same five, shared item :273-523 | :7-102 unprojected + responses |
+//! | codex-exec-v1 | :9-32 item.started/completed, turn.completed/failed, error | :7 item.updated, thread.started, turn.started |
+//! | pi-rpc-v1 | :12-74 message_update/start/end, tool_execution_start/end, response, compaction_start/end, auto_retry_start/end | :7-10 unprojected |
+//!
+//! Each family's literal unprojected array is its exhaustive ignore list, including
+//! nested variants. No catch-all method, system subtype or unknown discriminator.
+//! Reviewed opaque payloads are not projected. Counter types in ignored
+//! members are pinned by recordings too (see ignored_member). Declared bag children have string type, other bag keys are free.
+use super::{claude_context, native::Family};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+macro_rules! family_table {
+    ($family:literal) => {
+        LazyLock::new(|| {
+            serde_json::from_str(include_str!(concat!(
+                "../../../../../tests/fixtures/protocol/families/",
+                $family,
+                "/reviewed-keys.json"
+            )))
+            .expect("protocol review JSON")
+        })
+    };
+}
+
+static APP: LazyLock<Value> = family_table!("codex-app-server-v1");
+static HELD: LazyLock<Value> = family_table!("codex-app-server-v2");
+static EXEC: LazyLock<Value> = family_table!("codex-exec-v1");
+static PI: LazyLock<Value> = family_table!("pi-rpc-v1");
+
+// Claude recordings, stdout.jsonl: 2.1.317/max-turns-error:3,
+// 2.1.317/sigint-cancel:4-5, 2.1.346/read-file-success:2. The other two
+// ignored types are explicitly reviewed (claude-stream-json-v1:7-8).
+const CLAUDE_IGNORED: &[&str] = &[
+    "rate_limit_event",
+    "system/task_started",
+    "system/task_notification",
+    "system/commands_changed",
+    "keep_alive",
+    "stream_event",
+];
+
+static CLAUDE: LazyLock<Value> = LazyLock::new(|| {
+    // The four context rows are independent of the protocol review (J2).
+    // user is not a sample. It still has a closed shape, including tool results.
+    let mut frames = json!(claude_context::closed_frame_shapes());
+    let text = json!({"mapped":{"type":"string","text":"string"},"required":["text"]});
+    frames["user"] = json!({
+        "mapped":{"type":"string","uuid":"string","message":"object","input_id":"string"},
+        "reviewed_ignored":["parent_tool_use_id","session_id","timestamp","tool_result_meta","tool_use_result"],
+        "objects":{"message":{
+            "mapped":{"content":"array|string","input_id":"string"},"reviewed_ignored":["role"],
+            "arrays":{"content":{"discriminator":"type","variants":{
+                "text":text,
+                "tool_result":{"mapped":{"type":"string","tool_use_id":"string","content":"string|array","is_error":"boolean"},
+                    "required":["tool_use_id"],"arrays":{"content":{"discriminator":"type","variants":{"text":text}}}}
+            }}}
+        }}
+    });
+    json!({"frames":frames,"unprojected":CLAUDE_IGNORED})
+});
+
+pub(super) fn table(family: Family) -> &'static Value {
+    match family {
+        Family::Claude => &CLAUDE,
+        Family::Codex => &APP,
+        Family::CodexHeld => &HELD,
+        Family::Exec => &EXEC,
+        Family::Pi => &PI,
+    }
+}
+
+fn listed(shape: &Value, field: &str, key: &str) -> bool {
+    shape[field]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == key))
+}
+
+fn type_ok(spec: &str, v: &Value) -> bool {
+    spec.split('|').any(|ty| match ty {
+        "string" => v.is_string(),
+        "null" => v.is_null(),
+        "integer" => v.is_u64() || v.is_i64(),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        _ => false,
+    })
+}
+
+// The family reviews name these ignored usage members, but do not give
+// them scalar types. Pin those types independently from stdout.jsonl in
+// codex/0.166.0/app-server-interrupt:31 and claude/2.1.317/max-turns-error:2,5.
+fn ignored_member(key: &str, v: &Value) -> bool {
+    match key {
+        "cacheWriteInputTokens"
+        | "cachedInputTokens"
+        | "reasoningOutputTokens"
+        | "inputTokens"
+        | "outputTokens"
+        | "output_tokens"
+        | "cache_creation_input_tokens"
+        | "cache_read_input_tokens"
+        | "cacheCreationEphemeral1hInputTokens"
+        | "cacheCreationEphemeral5mInputTokens"
+        | "cacheCreationInputTokens"
+        | "cacheReadInputTokens"
+        | "maxOutputTokens"
+        | "thinkingTokens"
+        | "webSearchRequests"
+        | "emittedAtMs" => type_ok("integer", v),
+        "costUSD" => v.is_number(),
+        "threadId" | "turnId" | "session_id" | "costBasis" => v.is_string(),
+        _ => true,
+    }
+}
+
+/// Follow every declared edge, even when the containing frame will be ignored.
+/// A missing optional member is distinct from a present null.
+fn conforms(review: &Value, shape: &Value, value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let shape = match shape["$shared"].as_str() {
+        Some(name) => &review["shared"][name],
+        None => shape,
+    };
+    if let Some(disc) = shape["discriminator"].as_str() {
+        let Some(name) = value[disc].as_str() else {
+            return false;
+        };
+        return listed(shape, "unprojected", name)
+            || shape["variants"]
+                .get(name)
+                .is_some_and(|variant| conforms(review, variant, value));
+    }
+    let Some(mapped) = shape["mapped"].as_object() else {
+        return false;
+    };
+    if shape["required"].as_array().is_some_and(|keys| {
+        keys.iter()
+            .any(|k| !k.as_str().is_some_and(|key| obj.contains_key(key)))
+    }) {
+        return false;
+    }
+    for (key, v) in obj {
+        let Some(spec) = mapped.get(key).and_then(Value::as_str) else {
+            if (listed(shape, "reviewed_ignored", key) && ignored_member(key, v))
+                || listed(shape, "decisions", key)
+            {
+                continue;
+            }
+            return false;
+        };
+        if !type_ok(spec, v) {
+            return false;
+        }
+        if let Some(names) = shape["bags"][key].as_array()
+            && names
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| v.get(name).is_some_and(|x| !x.is_string()))
+        {
+            return false;
+        }
+        if v.is_object() {
+            if let Some(child) = shape["objects"].get(key)
+                && !conforms(review, child, v)
+            {
+                return false;
+            }
+            if let Some(entry) = shape["maps"].get(key)
+                && v.as_object()
+                    .is_some_and(|map| map.values().any(|x| !conforms(review, entry, x)))
+            {
+                return false;
+            }
+        }
+        if let Some(array) = v.as_array() {
+            if let Some(child) = shape["arrays"].get(key)
+                && !array.iter().all(|x| conforms(review, child, x))
+            {
+                return false;
+            }
+            if let Some(ty) = shape["elements"][key].as_str()
+                && !array.iter().all(|x| type_ok(ty, x))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn kind(family: Family, v: &Value) -> String {
+    let key = if matches!(family, Family::Codex | Family::CodexHeld) {
+        "method"
+    } else {
+        "type"
+    };
+    let name = v[key].as_str().unwrap_or("unknown");
+    if family == Family::Claude && name == "system" {
+        format!("system/{}", v["subtype"].as_str().unwrap_or("unknown"))
+    } else {
+        name.to_owned()
+    }
+}
+
+/// None means no such kind. The diagnostic judge distinguishes this from a
+/// reviewed kind with a bad member. Neither can yield an accepted usage.
+pub(super) fn reviewed(family: Family, v: &Value) -> Option<bool> {
+    let t = table(family);
+    let k = kind(family, v);
+    // system/foo and result/* are table selectors, never wire type values.
+    if family == Family::Claude && v["type"].as_str().is_some_and(|name| name.contains('/')) {
+        return None;
+    }
+    if listed(t, "unprojected", &k) {
+        return Some(true);
+    }
+    if t["responses_unprojected"] == true
+        && v.get("method").is_none()
+        && (v["id"].is_string() || type_ok("integer", &v["id"]))
+        && v.as_object().is_some_and(|o| o.len() == 2)
+        && (v["result"].is_object() || v["error"].is_object())
+    {
+        return Some(true);
+    }
+    let row = if family == Family::Claude
+        && k == "result"
+        && v["subtype"].as_str().is_some_and(|s| !s.is_empty())
+    {
+        "result/*"
+    } else {
+        k.as_str()
+    };
+    let shape = t["frames"].get(row)?;
+    Some(conforms(t, shape, v))
+}
+
+fn validate(family: Family, v: &Value, offset: u64) -> Result<(), String> {
+    let k = kind(family, v);
+    let failure = || format!("non-conformant {k}, {}", offset + 1);
+    // K2 replays both App Server versions through the common stream.
+    // v2 extends the item rows (e.g. contentTokenCount, 0.174.0/
+    // app-server-read-file-success/stdout.jsonl:14) and declares phase's
+    // type. Use this closed superset for items even on the common reader.
+    // Diagnostic classification still uses exactly the granted review.
+    let schema =
+        if family == Family::Codex && matches!(k.as_str(), "item/started" | "item/completed") {
+            Family::CodexHeld
+        } else {
+            family
+        };
+    let valid = reviewed(schema, v) == Some(true);
+    if family == Family::Claude {
+        let named = v["session_id"].as_str().is_some_and(|s| !s.is_empty());
+        let reason = match k.as_str() {
+            "system/init" if valid && !named => Some("init names no session_id"),
+            "assistant"
+                if v.get("parent_tool_use_id")
+                    .is_some_and(|p| !p.is_null() && !p.is_string()) =>
+            {
+                Some("parent_tool_use_id is neither null nor a string")
+            }
+            "assistant" if v.get("parent_tool_use_id") == Some(&Value::Null) && !named => {
+                return Err(failure());
+            }
+            "result" if !valid => Some("result is outside the closed member list"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return Err(format!("{} (undecided: {reason})", failure()));
+        }
+    }
+    if valid { Ok(()) } else { Err(failure()) }
+}
+
+/// Original wire order, including frames a transport filter would reduce or skip.
+/// Only complete native JSON frames can contribute to a context sample.
+pub(super) fn attempt(family: Family, raw: &[u8]) -> Result<Vec<(u64, Value)>, String> {
+    let mut frames = Vec::new();
+    for (index, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
+        let offset = index as u64;
+        let v: Value = serde_json::from_slice(line)
+            .map_err(|_| format!("non-conformant invalid_native_frame, {}", index + 1))?;
+        validate(family, &v, offset)?;
+        if line.ends_with(b"\n") {
+            frames.push((offset, v));
+        }
+    }
+    if family == Family::Claude && !frames.iter().any(|(_, v)| kind(family, v) == "system/init") {
+        return Err("non-conformant system/init, 1".into());
+    }
+    Ok(frames)
+}

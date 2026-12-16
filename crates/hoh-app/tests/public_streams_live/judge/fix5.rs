@@ -325,3 +325,106 @@ fn r504_native_ids_are_not_prefixes() {
         ],
     );
 }
+
+#[test]
+fn r500_first_invalid_frame_precedes_all_other_decisions() {
+    // One valid sample (29), then a malformed ignored counter and a bad result.
+    // The first violation wins even with no persisted activity at all.
+    let [init, p, mut q, mut end] = claude();
+    q["message"]["usage"]["output_tokens"] = json!(["8"]);
+    end["errors"] = json!([false]);
+    let raw = lines(&[init.clone(), p.clone(), q, end.clone()]);
+    assert_eq!(
+        raw_usage_holds("claude", raw.as_bytes(), &[]),
+        Err("non-conformant assistant, 3".into())
+    );
+    assert!(
+        claude_usage(&[init.clone(), p.clone(), end], json!(29))
+            .is_err_and(|e| e.starts_with("non-conformant result, 3"))
+    );
+    for ty in ["system/init", "result/*"] {
+        let fake = json!({"type":ty,"session_id":"u","subtype":"init"});
+        assert_eq!(
+            raw_usage_holds("claude", lines(&[init.clone(), fake]).as_bytes(), &[]),
+            Err(format!("non-conformant {ty}, 2"))
+        );
+    }
+    // A known, explicitly ignored method does not excuse a malformed successor.
+    let ignored = json!({"method":"turn/started"});
+    let bad = json!({"method":"thread/tokenUsage/updated",
+        "params":{"tokenUsage":{"total":{"inputTokens":"125"}}}});
+    for family in ["codex-app-server-v1", "codex-app-server-v2"] {
+        assert_eq!(
+            raw_usage_holds(
+                family,
+                lines(&[ignored.clone(), bad.clone()]).as_bytes(),
+                &[]
+            ),
+            Err("non-conformant thread/tokenUsage/updated, 2".into())
+        );
+    }
+}
+
+#[test]
+fn r503_an_absent_group_and_a_swapped_block_are_both_refused() {
+    // The raw frames still owe the diagnostics at 3 and 5 and blocks L and R.
+    let mut wrong = gap(4, "R");
+    wrong.block_id = "D/public/codex-app-server/tool/L".into();
+    check_reuse(
+        &two_blocks(),
+        &[
+            ("all_missing", vec![], false),
+            (
+                "wrong_public_block",
+                vec![
+                    diag(1, 3, TOOL, "first"),
+                    gap(3, "L"),
+                    wrong,
+                    diag(10, 5, TOOL, "summary/3"),
+                ],
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn r503_unsafe_native_id_uses_the_receive_position() {
+    // 129 ASCII bytes exceed the 128-byte limit. The sole reuse is at 1.
+    let id = "x".repeat(129);
+    let raw = lines(&[done(&id), tool(&id, "one")]);
+    let first = diag(1, 1, TOOL, "first");
+    let receive = public(2, 1, "public.gap", "gap/1", format!("gap/1/{REUSE}"));
+    check_reuse(
+        &raw,
+        &[
+            ("receive", vec![first.clone(), receive], true),
+            ("leaked_id", vec![first.clone(), gap(1, &id)], false),
+            ("missing", vec![first], false),
+        ],
+    );
+}
+
+#[test]
+fn r503_independent_scan_has_no_product_guard_or_hold_types() {
+    for src in [include_str!("gate.rs"), include_str!("reuse.rs")] {
+        for line in src
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+        {
+            for forbidden in [
+                "hoh_agents",
+                "reviewed_keys(",
+                "hold::",
+                "guard_of(",
+                "HoldClass",
+                "ReuseKind",
+            ] {
+                assert!(
+                    !line.contains(forbidden),
+                    "independence violation: {forbidden}"
+                );
+            }
+        }
+    }
+}
