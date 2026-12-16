@@ -1031,7 +1031,7 @@ impl Driven {
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "init" => {
-                self.native_session = frame["session_id"].as_str().map(str::to_owned);
+                self.native_session = crate::public_stream::claude_init_session_of(&frame);
                 self.model = frame["model"].as_str().map(str::to_owned);
                 if let Some(native) = &self.native_session {
                     recorder.native_session(native).await?;

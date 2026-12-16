@@ -1,6 +1,6 @@
 use super::*;
 use crate::compat::admission::testing;
-use crate::compat::{Agent, SUITE_SET_SHA256, SuiteStatus};
+use crate::compat::{Agent, SUITE_SET_SHA256, SuiteCase, SuiteStatus, public};
 use hoh_core::public_output::PublicKind;
 use serde_json::json;
 
@@ -4073,15 +4073,28 @@ fn ctxuse_r107_missing_parent_does_not_consume_the_message_id() {
     );
 }
 
-/// CTXUSE-R-106 red: `admission` shows the version and grants the first family.
-/// v1 recording: last.totalTokens 14642, total.inputTokens 14634, total.outputTokens 8, window 258400.
-/// v2 recording: 14867 then 14974; inputs 14817 then 29764; outputs 50 then 77; window 258400.
+/// CTXUSE-R-106: the version line is shown and never compared. The cases of one family grant
+/// that family. v1 recording: last.totalTokens 14642, total.inputTokens 14634, total.outputTokens 8,
+/// window 258400. v2 recording: 14867 then 14974; inputs 14817 then 29764; outputs 50 then 77.
 fn ctxuse_r106_replay(family_id: &str, version: &str, rel: &str) -> Vec<PublicUsage> {
-    let grant = admission(Mode::CodexAppServer, version).grant(Mode::CodexAppServer.transport());
+    let transport = Mode::CodexAppServer.transport();
+    let (agent, _) = testing::reference(transport);
+    let family = public::table()
+        .expect("family table")
+        .family(family_id)
+        .unwrap_or_else(|| panic!("missing family {family_id}"));
+    assert_eq!(family.transport, transport, "{family_id}");
+    let mut cases = testing::core_cases();
+    cases.extend(family.cases.iter().map(|case| SuiteCase {
+        case: public::case_name(transport, family_id, case),
+        status: SuiteStatus::Pass,
+    }));
+    let grant = testing::admission(agent, &testing::probed(agent, transport, version), cases)
+        .grant(transport);
     assert_eq!(
         grant.granted().map(|g| g.family_id.as_str()),
         Some(family_id),
-        "CTXUSE-R-106: version {version} is shown and never compared; want family {family_id}"
+        "CTXUSE-R-106: explicit cases of {family_id} grant that family; version {version} is shown, never compared"
     );
     let mut n = Normalizer::admitted(&grant);
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
