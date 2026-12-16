@@ -243,3 +243,45 @@ class T05(unittest.TestCase):
         sample = owners()
         sample[0]['resident'][1] = True
         self.failed(evaluate(model, samples=sample))
+
+
+class Preparation(unittest.TestCase):
+    def test_012_01_helper_is_distinct_from_spec_index(self):
+        from types import SimpleNamespace
+        import t05_setup
+
+        priv = SimpleNamespace(root=ROOT, exec_id='abc')
+        helper = Path('readback-helper')
+        chain = t05_setup.Blocks(priv, Path('hoh'), Path('m4_measure'), helper=helper, ledger=None)
+        self.assertEqual(chain.helper, helper)
+        self.assertEqual(chain.m4_measure, Path('m4_measure'))
+
+    def test_012_01_no_link_in_project_before_prepare(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import t05_setup
+
+        with tempfile.TemporaryDirectory(prefix='s5b3-link-') as tmp:
+            root = Path(tmp)
+            link = root / 'alias'
+            link.symlink_to(root, target_is_directory=True)
+            priv = SimpleNamespace(root=link / 'nested', exec_id='abc')
+            # The parent must never get a chance to create files through the alias.
+            with patch.object(t05_setup.setup.Chain, 'prepare', side_effect=AssertionError('followed link')):
+                with self.assertRaises(t05_setup.setup.StepFailed) as error:
+                    chain = t05_setup.Blocks(priv, Path('hoh'), Path('m4_measure'), ledger=None)
+                    chain.prepare()
+            self.assertEqual(error.exception.detail, 'symlink in project path')
+            self.assertFalse((root / 'nested').exists())
+
+    def test_012_01_only_static_failure_details_are_public(self):
+        import t05_setup
+
+        for check, detail, public in [(t05_setup.check, 'deadline', 'deadline'),
+                                      (t05_setup.check, 'SSE lost', 'SSE lost'),
+                                      (t05_setup.setup.check, 'arbitrary runtime data', None),
+                                      (t05_setup.setup.check, {'untrusted': 'runtime data'}, None)]:
+            with self.subTest(public=public):
+                with self.assertRaises(t05_setup.setup.StepFailed) as error:
+                    check('handoff', False, detail)
+                self.assertEqual(getattr(error.exception, 'public_detail', None), public)

@@ -112,6 +112,27 @@ for length in [1048576, 1048577]:
     Ok(())
 }
 
+// toolstream draft 4 §6. Hash the specified rows independently of both the
+// App Server recording and the expected record (which must agree with the wire).
+fn tool_digest(marker: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let alphabet = "abcdefghijklmnopqrstuvwxyz".repeat(3);
+    let mut hash = Sha256::new();
+    hash.update(format!("{marker}{}\n", &alphabet[..39]));
+    for i in 1..327_680 {
+        let start = i % 26;
+        hash.update(format!("{i:010} "));
+        if i == 327_679 {
+            hash.update(&alphabet[start..start + 29]);
+            hash.update(marker);
+        } else {
+            hash.update(&alphabet[start..start + 52]);
+            hash.update(b"\n");
+        }
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // As in m4_setup.rs, the fixture CTO invokes this binary solely for spec-index.
 // A clean cargo test has no prebuilt m4_measure example.
 #[test]
@@ -170,6 +191,57 @@ try:
                 facts['result'] = reply['attempt_id']
                 facts['states'] = [e['payload']['to'] for e in chain.matching('attempt.moved', run)
                                    if e['payload']['attempt_id'] == reply['attempt_id']]
+            facts['exec_id'] = p.exec_id
+            facts['seed'] = chain.record['tool_input']['seed']
+            # Use the captured events, independently of the record's choice of source.
+            target = run + '-target'
+            events = [e for e in chain.events if e['run_id'] == run and e['seq'] <= chain.watermark]
+            versions = [e for e in events if e['kind'].startswith('task.') and e['payload'].get('task_id') == target]
+            latest = max(versions, key=lambda e: e['seq'])
+            task = chain.records['task']
+            failures = []
+            if (task['seq'], task['event_id']) != (latest['seq'], latest['event_id']):
+                failures.append(f"task identity {task['seq']} != {latest['seq']}")
+            if not any(e['kind'] == 'handoff.delivered' and e['payload'].get('role') == 'cto'
+                       and e['payload']['role_epoch'] == chain.records['handoff']['role_epoch']
+                       and e['seq'] > chain.records['handoff']['seq'] for e in events):
+                failures.append('watermark before CTO delivery')
+            # Replay one damaged public fact at a time, leaving the originals and files untouched.
+            from unittest.mock import patch
+            def rejected(label, method, rows, verify):
+                with patch.object(chain, method, rows), patch.object(chain, '_record'):
+                    try:
+                        verify()
+                    except setup.StepFailed as exc:
+                        assert exc.step == label, 'unexpected failure step'
+                    else:
+                        failures.append('accepted corrupt ' + label)
+            def corrupt(kind, select, damage):
+                original = chain.matching
+                def read(name, run_id=None):
+                    rows = original(name, run_id)
+                    if name == kind:
+                        rows = json.loads(json.dumps(rows))
+                        row, = [e['payload'] for e in rows if select(e['payload'])]
+                        damage(row)
+                    return rows
+                return read
+            def recheck_tool():
+                chain._tool(chain.agent / 'tool.jsonl', facts['result'])
+            def reader(row):
+                return row.get('attempt_id') == facts['result']
+            rejected('TaskResult', 'matching', corrupt('attempt.outputs', reader,
+                     lambda row: row.update(lines=[])), recheck_tool)
+            rejected('reader lease', 'matching', corrupt('schedule.round', reader,
+                     lambda row: row['lease'].update(kind='writer')), recheck_tool)
+            tasks = chain.tasks(run)
+            rejected('task', 'tasks', lambda _: [dict(t, role='qa') if t['task_id'] == target else t
+                                                 for t in tasks], chain._structured)
+            rejected('decision', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
+                     lambda row: row['payload']['plan']['tasks'][1].update(title='WRONG')), chain._structured)
+            rejected('handoff', 'matching', corrupt('handoff.prepared', lambda p: p['role'] == 'cto',
+                     lambda row: row.update(candidate_id='CAND-wrong', spec_revision=99)), chain._structured)
+            assert not failures, failures
             print(json.dumps(facts))
         except setup.StepFailed as error:
             print('failed setup step', error.step, file=sys.stderr)
@@ -227,6 +299,9 @@ finally:
             .any(|s| s == "RUNNING")
     );
     assert_eq!(facts["candidates"].as_array().ok_or("candidates")?.len(), 1);
+    let seed = sha256_hex(facts["exec_id"].as_str().ok_or("exec_id")?.as_bytes());
+    assert_eq!(facts["seed"], seed);
+    let x = format!("HOH-T20-{}", &sha256_hex(seed.as_bytes())[..16]);
     let mut ids = std::collections::BTreeSet::new();
     for kind in kinds {
         let record: Value =
@@ -241,6 +316,16 @@ finally:
         assert_eq!(record["bytes"], body.len());
         let marker = record["X"].as_str().ok_or("marker")?;
         assert_eq!(marker.len(), 24);
+        assert_eq!(marker, x);
+        if matches!(kind, "message" | "test") {
+            let lines = (0..200)
+                .map(|n| format!("{kind} · {n:04} public text\n"))
+                .collect::<String>();
+            assert!(
+                body == format!("{x}\n{lines}{x}").as_bytes(),
+                "{kind} bytes"
+            );
+        }
         let text = std::str::from_utf8(&body)?;
         let hits = text
             .match_indices(marker)
@@ -254,6 +339,7 @@ finally:
         }
         if kind == "tool" {
             assert_eq!(body.len(), 20_971_520);
+            assert_eq!(record["sha256"], tool_digest(&x), "Tool digest from seed");
             assert_eq!(record["attempt_id"], facts["result"]);
         }
         println!("{kind} {} {:?} {}", body.len(), hits, record["sha256"]);
