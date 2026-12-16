@@ -9,6 +9,14 @@ type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 // Seed the writer's order, including the attempt id in the serving index.
 // Read through getRun's transaction so the identity lookup is exercised too.
 fn projection(prepared_epoch: Option<i64>, facts: &[(&str, Value)]) -> R<ActivityView> {
+    projection_with(prepared_epoch, facts, |_| Ok(()))
+}
+
+fn projection_with(
+    prepared_epoch: Option<i64>,
+    facts: &[(&str, Value)],
+    after_index: impl FnOnce(&Connection) -> R,
+) -> R<ActivityView> {
     let session = prepared_epoch.map(|_| "sd");
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(".hoh/state.db");
@@ -73,6 +81,7 @@ fn projection(prepared_epoch: Option<i64>, facts: &[(&str, Value)]) -> R<Activit
             [epoch],
         )?;
     }
+    after_index(&db)?;
     Ok(store.reader()?.run_projection("r")?.ok_or("run")?.15)
 }
 
@@ -163,5 +172,41 @@ fn prepared_attempt_owns_the_binding_before_its_first_event() -> R {
             .iter()
             .any(|c| { c.role == "developer" && c.role_epoch == 1 && c.reason == "no_usage" })
     );
+    Ok(())
+}
+
+// AC-014-01/03/04, CTXHIST-R-200. No session, no in-flight read (task
+// ACCEPTED), and exactly 256 indexed samples of A. B has no events at H.
+#[test]
+fn no_session_newer_attempt_outside_the_window_owns_the_binding() -> R {
+    let facts = vec![usage(true, 25, 1.25); 256];
+    let view = projection_with(None, &facts, |db| {
+        db.execute(
+            "INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision,resolved_model)
+             VALUES ('b','t',NULL,'RUNNING',1,1,1,'model-b')",
+            [],
+        )?;
+        let newer: bool = db.query_row(
+            "SELECT b.rowid > a.rowid FROM attempts a, attempts b WHERE a.attempt_id='a' AND b.attempt_id='b'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(newer);
+        Ok(())
+    })?;
+    let row = developer(&view)?;
+    eprintln!("developer={row:?} cost={:?}", view.cost);
+    assert_eq!(row.resolved_model.as_deref(), Some("model-b"));
+    assert!(row.context.is_none());
+    assert_eq!(row.context_unknown_reason.as_deref(), Some("no_usage"));
+    assert!(view.cost.known.is_empty());
+    assert!(
+        view.cost
+            .missing
+            .iter()
+            .any(|c| { c.role == "developer" && c.role_epoch == 1 && c.reason == "no_usage" })
+    );
+    assert_eq!(row.last_activity_at, "unknown");
+    assert_eq!(row.state, None);
     Ok(())
 }

@@ -1661,6 +1661,83 @@ mod ctxhist {
         )
     }
 
+    // AC-014-01/03/04, CTXHIST-R-200: B is committed without an event.
+    // The 256 newest indexed facts all belong to A. Neither the binding
+    // session nor the in-flight task list can identify B.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_session_newer_attempt_outside_the_window_on_attach_and_reconnect() -> R {
+        let dir = tmp_dir("ctxhist-outside")?;
+        let (host, run) = setup(dir.path(), "claude").await?;
+        let db = dir.path().join(".hoh/state.db");
+        seed_sql(
+            &db,
+            &format!(
+            "UPDATE role_bindings SET session_id=NULL WHERE run_id='{run}' AND role='developer';
+             UPDATE attempts SET session_id=NULL,resolved_model=NULL WHERE attempt_id='a';"
+        ),
+        )?;
+        let mut frames = vec![assistant("a-first", "model-a", 25)];
+        frames.extend((0..256).map(|i| result(&format!("a-{i}"), "model-a", 25, 1.25)));
+        let seqs = record_native(&host, "a", 1, Mode::Claude, "2.1.318", &frames).await?;
+        assert_eq!(seqs.len(), 257);
+        let last = seqs[256];
+        // Seed only the unreported transition and a distinct time for A.
+        // Moving B via the writer would give it an indexed boundary.
+        seed_sql(&db, &format!(
+            "BEGIN;
+             UPDATE events SET created_at='2026-12-03T00:30:00Z' WHERE seq BETWEEN {} AND {last};
+             UPDATE attempts SET state='SETTLED' WHERE attempt_id='a';
+             UPDATE tasks SET state='ACCEPTED' WHERE task_id='task-a';
+             INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision,resolved_model)
+               VALUES ('b','task-a',NULL,'RUNNING',1,1,1,'model-b');
+             COMMIT;", seqs[1]
+        ))?;
+        let saved = host.store().reader()?.events_after(seqs[0], 256)?;
+        assert_eq!(saved.len(), 256);
+        for (row, seq) in saved.iter().zip(&seqs[1..]) {
+            assert_eq!(row.seq, *seq);
+            assert_eq!(row.kind, "public.activity");
+            assert_eq!(row.created_at, "2026-12-03T00:30:00Z");
+            assert_eq!(row.payload["attempt_id"], "a");
+            assert_eq!(row.payload["session_id"], Value::Null);
+            assert_eq!(row.payload["current"], true);
+            usage(&row.payload, 25, 1.25, "model-a");
+        }
+        eprintln!(
+            "SQL 256 public.activity of A through seq={last}: model-a 25/100 $1.25 at 00:30Z"
+        );
+        let obs = Observation::collect(&host, dir.path(), &run).await?;
+        let h = obs.snapshot["watermark"].as_i64().ok_or("H")?;
+        history(&host, &run, h, last, "public.activity", &saved[255].payload).await?;
+        assert!(host.shutdown().await);
+        assert_eq!(
+            obs.snapshot["projection"]["ui"]["last_activity"]["seq"],
+            last
+        );
+        obs.check(
+            json!([
+                null, "no_usage", null, "no_usage", "model-b", null, null, "unknown"
+            ]),
+            &[
+                "模型 model-b",
+                "最近活动 未知",
+                "上下文 未知（developer/claude，未提供用量）",
+                "费用 未知（developer/claude，未提供费用）",
+            ],
+        )?;
+        for screen in &obs.screens {
+            for old in [
+                "模型 model-a",
+                "上下文 25%",
+                "费用 $1.25",
+                "最近活动 2026-12-03T00:30:00Z",
+            ] {
+                assert!(!screen.contains(old), "stale {old} in Focus");
+            }
+        }
+        Ok(())
+    }
+
     // (d) As in host_role_activity_follows_committed_tool_and_compaction_facts,
     // use the Codex start fixture and exercise Claude's standalone compact boundary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
