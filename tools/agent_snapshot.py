@@ -1035,6 +1035,8 @@ def eprobe_env(environ: Mapping[str,str], home: Path, c: Path) -> tuple[dict[str
     env['PATH']=f'{c}/bin:{c}/node/bin'+(f':{environ["PATH"]}' if environ.get('PATH') else '')
     return env,sorted(removed)
 
+PROBE_POLL=0.05
+
 def _terminate_shielded(p: subprocess.Popen) -> None:
     """terminate_group with SIGTERM/SIGHUP/SIGINT blocked: a second signal cannot cut its wait short and skip the
     SIGKILL of the probe's group; it is delivered once the group is gone."""
@@ -1042,33 +1044,47 @@ def _terminate_shielded(p: subprocess.Popen) -> None:
 
 def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
     """argv[0] is a path relative to the copy C'; the process runs in its own empty E-probe directory, made through the
-    pinned .staging fd inside the shielded cleanup scope and removed through it (S2B-R-302)."""
-    home=None
+    pinned .staging fd inside the shielded cleanup scope and removed through it (S2B-R-302). From E-probe creation
+    through Popen, the short-timeout communicate poll loop, terminate_group and E-probe removal, SIGTERM/SIGHUP/SIGINT
+    are recorded rather than raised so no raising handler is active between spawn, wait and terminate_group (FLAKE-68)."""
+    home=None;problem=None;out=err=b'';rc=None
     try:
-        with _shielded():home=_mkdtemp_at(pins.staging_fd,f'{task}-')
-        path=pins.staging_path/home.name
-        try:st=os.stat(path)
-        except OSError as e:raise MakeFailed(f'E-probe directory {path} is not the directory make created: {e.strerror or e}') from e
-        if not _same_object(st,home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory make created')
-        env,_=eprobe_env(environ,path,c)
-        with subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE,start_new_session=True) as p:
-            try:out,err=p.communicate(timeout=PROBE_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                _terminate_shielded(p);raise MakeFailed(f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s')
-            except BaseException:
-                _terminate_shielded(p);raise
-    finally:
-        if home is not None:
-            problem=None
+        with _shielded() as got:
             try:
-                with _shielded():problem=_remove_owned_dir(pins.staging_fd,home)  # a signal here is raised after the directory is gone
-            except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed (S2B-R-402)
-                if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
-                raise
-            finally:os.close(home.fd)
-            if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
-    return {'argv':list(argv),'exit_code':p.returncode,'exit_text':out.decode('utf-8','replace'),
+                home=_mkdtemp_at(pins.staging_fd,f'{task}-')
+                if got:return {}
+                path=pins.staging_path/home.name
+                try:st=os.stat(path)
+                except OSError as e:raise MakeFailed(f'E-probe directory {path} is not the directory make created: {e.strerror or e}') from e
+                if not _same_object(st,home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory make created')
+                env,_=eprobe_env(environ,path,c)
+                if got:return {}
+                with subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE,start_new_session=True) as p:
+                    deadline=time.monotonic()+PROBE_TIMEOUT;timed_out=False
+                    try:
+                        while True:
+                            if got:_terminate_shielded(p);break
+                            remaining=deadline-time.monotonic()
+                            if remaining<=0:timed_out=True;_terminate_shielded(p);break
+                            try:
+                                out,err=p.communicate(timeout=min(PROBE_POLL,remaining))
+                                if got:_terminate_shielded(p)
+                                break
+                            except subprocess.TimeoutExpired:continue
+                    except BaseException:
+                        _terminate_shielded(p);raise
+                    if timed_out:raise MakeFailed(f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s')
+                    rc=p.returncode
+            finally:
+                if home is not None:
+                    try:problem=_remove_owned_dir(pins.staging_fd,home)  # still shielded: signal raised after dir is gone
+                    finally:os.close(home.fd)
+    except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed (S2B-R-402)
+        if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
+        raise
+    if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
+    return {'argv':list(argv),'exit_code':rc,'exit_text':out.decode('utf-8','replace'),
             'stderr':err.decode('utf-8','replace'),'_stdout':out}
 
 def version_line(text: str) -> str|None:
@@ -1320,17 +1336,24 @@ SHIELDED=(signal.SIGTERM,signal.SIGHUP,signal.SIGINT)
 @contextlib.contextmanager
 def _shielded():
     """Defer SIGTERM/SIGHUP/SIGINT until the block is done: their handlers are swapped for a recorder, then restored,
-    and each recorded signal is raised again for them. Handler-level, so it holds whichever thread the kernel delivers
+    and each recorded signal is raised again for them. Yields the list of received signals so a polling wait can
+    observe them without dropping the shield (FLAKE-68). Handler-level, so it holds whichever thread the kernel delivers
     to (a signal mask covers the calling thread only); an ignored or non-Python disposition is left alone. A signal
-    that arrives while the handlers are being swapped still has every swapped one restored (S2B-R-303)."""
+    that arrives while the handlers are being swapped or restored still has every swapped one restored (S2B-R-303)."""
     got=[];previous={}
     try:
         for s in SHIELDED:
             h=signal.getsignal(s)
             if h is not None and h!=signal.SIG_IGN:previous[s]=signal.signal(s,lambda signum,frame:got.append(signum))
-        yield
+        yield got
     finally:
-        for s,h in previous.items():signal.signal(s,h)
+        pending=list(previous.items());exc=None
+        while pending:
+            s,h=pending[0]
+            try:signal.signal(s,h);pending.pop(0)
+            except (Terminated,KeyboardInterrupt) as e:
+                if exc is None:exc=e
+        if exc is not None:raise exc
         for s in got:signal.raise_signal(s)
 
 def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now: str|None=None) -> dict:
@@ -1722,10 +1745,11 @@ class _Trace:
     def close(self) -> None:
         for u in self.untraced.values():
             if u['fd'] is not None:os.close(u['fd']);u['fd']=None
-    def run(self, argv: list[str]) -> None:
+    def run(self, argv: list[str], interrupted: Callable[[],bool]=lambda:False) -> None:
         """Until every tracee has exited and /proc names no other; a timeout fails with each tracee's state."""
         deadline=time.monotonic()+OBSERVE_TIMEOUT;outlive=None
         while True:
+            if interrupted():return
             got=self.poll();now=time.monotonic()
             if outlive is None and self.root not in self.live:outlive=now+OUTLIVE
             if (not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live:return
@@ -1781,70 +1805,76 @@ class _Hashes:
             except OSError:self.seen[path]=None
         return self.seen[path]
 
-def _end(trace: _Trace, argv: list[str], e: BaseException|None) -> None:
-    """trace.finish(), signal-shielded: a deferred signal keeps what was left, and so does the failure raised for it."""
+def _end(trace: _Trace, argv: list[str], e: BaseException|None) -> str|None:
+    """trace.finish(), signal-shielded: returns any residual problem; when called outside an outer shield a deferred
+    signal keeps what was left, and without a deferred signal a caller raises MakeFailed."""
     problem=None
     try:
         with _shielded():problem=trace.finish()
     except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps why processes are left
         if problem:raise type(t)(f'{str(t) or type(t).__name__}; {problem}') from e
         raise
-    if problem:raise MakeFailed(f'{type(e).__name__}: {e}; {problem}' if e is not None else f'{" ".join(argv)}: {problem}') from e
+    return problem
 
 def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, classes_of: Callable[[str],Classes]) -> dict:
     """One probe under observation, traced from its exec until it and every descendant have been reaped (see _Trace),
-    this process a child subreaper meanwhile. Popen to PTRACE_SETOPTIONS runs signal-shielded; at the end, on a
-    timeout, a failure or a signal every tracee and every untraced process of the probe is SIGKILLed and reaped,
-    shielded, before the readers are joined and the E-probe directory is removed (S2B2-R-101, -350)."""
-    home=None;procs={};out={'stdout':b'','stderr':b''};p=None;trace=None;readers=[];subreaper=None
+    this process a child subreaper meanwhile. From E-probe creation through Popen, PTRACE_SETOPTIONS, trace.run(),
+    trace.finish(), reader cleanup and E-probe removal, SIGTERM/SIGHUP/SIGINT are recorded rather than raised so no
+    signal can skip trace.finish() and leak tracees or untraced descendants (S2B2-R-101, -350; FLAKE-68)."""
+    home=None;home_problem=None;end_problem=None;procs={};out={'stdout':b'','stderr':b''};p=None;trace=None;readers=[];subreaper=None
     try:
-        with _shielded():home=_mkdtemp_at(pins.staging_fd,f'{task}-')
-        path=pins.staging_path/home.name
-        if not _same_object(os.stat(path),home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory made')
-        env,_=eprobe_env(environ,path,c);classes=classes_of(str(path));_libc()
-        def take(tid: int) -> None:
-            s=_proc_sample(tid)
-            if s is None:return
-            key=(s['tgid'],s['exe'],tuple(s['argv']))
-            rec=procs.setdefault(key,{'pid':s['tgid'],'ppid':s['ppid'],'root':s['tgid']==p.pid,'stage':'probe','exe':s['exe'],
-                                      'argv':s['argv'],'first_stop':trace.stops,'maps':set()})
-            rec['maps']|=s['maps']
-        try:
-            with _shielded():  # a signal from here on is raised once the root is traced with EXITKILL, or reaped
-                subreaper=_child_subreaper(True)  # the probe's orphans become this process's children (S2B2-R-350)
-                p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE,start_new_session=True,preexec_fn=functools.partial(_traceme,os.getpid()))
-                trace=_Trace(p,take)
-                readers=[threading.Thread(target=lambda k,f:out.__setitem__(k,f.read()),args=(k,f),daemon=True)
-                         for k,f in (('stdout',p.stdout),('stderr',p.stderr))]
-                for t in readers:t.start()
-                trace.begin(argv)
-            trace.run(argv)
-        except BaseException as e:
-            if p is None:raise
-            trace=trace or _Trace(p,take);_end(trace,argv,e)
-            raise
-        else:_end(trace,argv,None)  # untraced processes of the probe killed, its orphans reaped
-        finally:
-            if subreaper is not None:_child_subreaper(subreaper)
-            if trace is not None:trace.close()
-            grace=time.monotonic()+READER_GRACE
-            for t in readers:t.join(max(0.0,grace-time.monotonic()))
-            if p is not None and not any(t.is_alive() for t in readers):  # closing a pipe a reader still blocks on would block here
-                for f in (p.stdout,p.stderr):f.close()
-        if any(t.is_alive() for t in readers):
-            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
-                             'was reaped (held outside the trace)')
-    finally:
-        if home is not None:
-            problem=None
+        with _shielded() as got:
             try:
-                with _shielded():problem=_remove_owned_dir(pins.staging_fd,home)
-            except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed
-                if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
-                raise
-            finally:os.close(home.fd)
-            if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
+                home=_mkdtemp_at(pins.staging_fd,f'{task}-')
+                if got:return {}
+                path=pins.staging_path/home.name
+                if not _same_object(os.stat(path),home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory made')
+                env,_=eprobe_env(environ,path,c);classes=classes_of(str(path));_libc()
+                if got:return {}
+                def take(tid: int) -> None:
+                    s=_proc_sample(tid)
+                    if s is None:return
+                    key=(s['tgid'],s['exe'],tuple(s['argv']))
+                    rec=procs.setdefault(key,{'pid':s['tgid'],'ppid':s['ppid'],'root':s['tgid']==p.pid,'stage':'probe','exe':s['exe'],
+                                              'argv':s['argv'],'first_stop':trace.stops,'maps':set()})
+                    rec['maps']|=s['maps']
+                try:
+                    subreaper=_child_subreaper(True)  # the probe's orphans become this process's children (S2B2-R-350)
+                    p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE,start_new_session=True,preexec_fn=functools.partial(_traceme,os.getpid()))
+                    trace=_Trace(p,take)
+                    readers=[threading.Thread(target=lambda k,f:out.__setitem__(k,f.read()),args=(k,f),daemon=True)
+                             for k,f in (('stdout',p.stdout),('stderr',p.stderr))]
+                    for t in readers:t.start()
+                    trace.begin(argv)
+                    if not got:trace.run(argv,lambda:bool(got))
+                except BaseException as e:
+                    if p is None:raise
+                    trace=trace or _Trace(p,take);end_problem=_end(trace,argv,e)
+                    if end_problem and not got:raise MakeFailed(f'{type(e).__name__}: {e}; {end_problem}') from e
+                    raise
+                else:
+                    end_problem=_end(trace,argv,None)  # untraced processes of the probe killed, its orphans reaped
+                    if end_problem and not got:raise MakeFailed(f'{" ".join(argv)}: {end_problem}')
+                finally:
+                    if subreaper is not None:_child_subreaper(subreaper)
+                    if trace is not None:trace.close()
+                    grace=time.monotonic()+READER_GRACE
+                    for t in readers:t.join(max(0.0,grace-time.monotonic()))
+                    if p is not None and not any(t.is_alive() for t in readers):  # closing a pipe a reader still blocks on would block here
+                        for f in (p.stdout,p.stderr):f.close()
+                if not got and any(t.is_alive() for t in readers):
+                    raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
+                                     'was reaped (held outside the trace)')
+            finally:
+                if home is not None:
+                    try:home_problem=_remove_owned_dir(pins.staging_fd,home)
+                    finally:os.close(home.fd)
+    except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps why tracees or the directory stayed
+        reasons=[r for r in (end_problem,f'E-probe directory not removed: {home_problem}' if home_problem else None) if r]
+        if reasons:raise type(t)(f'{str(t) or type(t).__name__}; {"; ".join(reasons)}') from t
+        raise
+    if home_problem:raise MakeFailed(f'E-probe directory not removed: {home_problem}')
     return {'exit_code':p.returncode,'samples':trace.stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
             'tracees_found_in_proc':len(trace.found),'untraced':trace.report(),'stdout':out['stdout'],'stderr':out['stderr']}
 
