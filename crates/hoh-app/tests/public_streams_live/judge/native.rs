@@ -1548,8 +1548,16 @@ mod ctxuse_tests {
             "judge must reject Codex usage missing context_used"
         );
 
-        // 2. Claude: main-loop step 1 (dup id) + sub-agent + main-loop step 2 (40606) + result (in=10).
+        // 2. Claude: init + main-loop step 1 (dup id) + sub-agent + main-loop step 2 (40606) + result (in=10).
+        // J9: an attempt with no system/init is non-conformant before any sample is read. This lock is the
+        // derivation, so the sample starts with a recorded init shape (string type, subtype, uuid, session_id).
         let claude_lines = [
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "uuid": "u-jinit",
+                "session_id": "sess-j"
+            }),
             json!({
                 "type": "assistant",
                 "uuid": "u-j1",
@@ -1633,7 +1641,7 @@ mod ctxuse_tests {
                 &json!({
                     "native_stream": "claude",
                     "native_item_id": "u-jres",
-                    "received_offset": 3,
+                    "received_offset": 4,
                     "activity": "usage",
                     "usage": usage,
                 }),
