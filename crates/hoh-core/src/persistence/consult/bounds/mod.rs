@@ -102,17 +102,18 @@ fn tokens(usage: &Value) -> Option<f64> {
 ///
 /// The adapter reports the block from the agent's own frames: `id`, the native session or thread the process ran on;
 /// `total_tokens` and, from Claude, `total_cost_usd`, the running totals the agent printed for it, unreduced (null: not
-/// known); `clean_exit`, whether the process exited by itself with status 0. `baseline`, which is not stored, says what
-/// those totals started from:
+/// known); `scale`, what `total_tokens` counts (T18); `clean_exit`, whether the process exited by itself with status 0.
+/// An App Server turn's `codex_thread_total` beside them is another scale's number and is not read here. `baseline`,
+/// which is not stored, says what those totals started from:
 /// - `none`: the attempt started the native session, so they are its own, unless an attempt ran on it before;
 /// - `predecessor`: it resumed the session, so its own work is what they grew by since its latest predecessor;
 /// - absent: the adapter settled the consumption itself. That is so for a process whose requests the provider refused
 ///   before it used anything: a measured 0 beside no running total ([`refused_unused`]).
 ///
-/// What is not known is left out, never 0, and a total below its baseline is not clamped. The adapters leave the running
-/// total null where the native one is not what the session goes on from, so that its next resume is unknown: after a
-/// Codex App Server turn whose context window was rewritten (T17, crates/hoh-agents/src/codex/app_server.rs
-/// `finish_usage`).
+/// What is not known is left out, never 0. A total below its baseline is not clamped either: the session's total was set
+/// anew between them, and what it counts now is not known, so the row keeps none for the next resume (T19). The adapters
+/// leave the running total null in the same case: after a Codex App Server turn whose thread total was rewritten
+/// (crates/hoh-agents/src/codex/app_server.rs, `thread_total`) and after an exec turn that printed none.
 pub(in super::super) fn reduce_attempt_usage(
     tx: &Transaction<'_>,
     attempt_id: &str,
@@ -138,19 +139,21 @@ pub(in super::super) fn reduce_attempt_usage(
         let first = others.iter().all(|other| other.native["id"] != id);
         return Ok(Some(if first { usage } else { own }));
     }
-    let Some((tokens, cost)) = baseline(tx, attempt_id, id, &others)? else {
+    let Some((tokens, cost)) = baseline(tx, attempt_id, native, &others)? else {
         return Ok(Some(own));
     };
-    if let Some(used) = native["total_tokens"]
+    let Some(used) = native["total_tokens"]
         .as_u64()
         .and_then(|total| total.checked_sub(tokens))
-    {
-        own["total"] = json!({ "totalTokens": used });
-        if let (Some(total), Some(before)) = (native["total_cost_usd"].as_f64(), cost) {
-            let used = total - before;
-            if used.is_finite() && used >= 0.0 {
-                own["reported_cost_usd"] = json!(used);
-            }
+    else {
+        own["native"]["total_tokens"] = Value::Null;
+        return Ok(Some(own));
+    };
+    own["total"] = json!({ "totalTokens": used });
+    if let (Some(total), Some(before)) = (native["total_cost_usd"].as_f64(), cost) {
+        let used = total - before;
+        if used.is_finite() && used >= 0.0 {
+            own["reported_cost_usd"] = json!(used);
         }
     }
     Ok(Some(own))
@@ -172,8 +175,8 @@ struct Other {
 /// Whether `usage`, as a row keeps it, is the measured 0 of a Claude process whose only results were the provider's
 /// refusals and which used nothing (DC-TOKACCT T12): 0 tokens for 0 usd and, for the session it names, no running total,
 /// as the adapter writes it (crates/hoh-agents/src/claude.rs, `materialize_usage` and `usage_for_attempt`). Nothing else
-/// is stored so: a consumption the store reduced to 0 has its running total beside it, and an App Server turn after a
-/// rewrite can have 0 and no total, but no cost.
+/// is stored so: a consumption the store reduced to 0 has its running total beside it, and rows of App Server turns
+/// written before T19 can have 0 and no total, but no cost.
 fn refused_unused(usage: &Value) -> bool {
     tokens(usage) == Some(0.0)
         && usage["reported_cost_usd"].as_f64() == Some(0.0)
@@ -225,9 +228,14 @@ fn other_attempts(tx: &Transaction<'_>, attempt_id: &str) -> Result<Vec<Other>, 
     Ok(others)
 }
 
-/// The tokens and the cost of the native session `id` as `attempt_id` resumed it: the running totals its latest
-/// predecessor printed, which already hold every earlier one's (T9). The predecessors are the attempts whose block names
-/// `id`; one that ran without recording any id may be one, so it counts as one of unknown totals (T16).
+/// The tokens and the cost of the native session of `native`, the block of `attempt_id`, as that attempt resumed it: the
+/// running totals its latest predecessor printed, which already hold every earlier one's (T9). The predecessors are the
+/// attempts whose block names the session's id; one that ran without recording any id may be one, so it counts as one of
+/// unknown totals (T16).
+///
+/// First the attempts must have an order in time, all the predecessors, refused ones and those of no id too, and this
+/// attempt (T20): each started after the one before it did, and not before that one had ended. Where two ran at once, or
+/// a time is missing, any total printed since may hold the work of either, however many ran in order after them.
 ///
 /// A predecessor whose requests were refused before it used anything left the totals as it found them, so it is passed
 /// over: the baseline is the one it would have had itself, under the same conditions, and 0 when every predecessor was
@@ -235,19 +243,29 @@ fn other_attempts(tx: &Transaction<'_>, attempt_id: &str) -> Result<Vec<Other>, 
 /// stop of the consult for an unknown consumption.
 ///
 /// `None`, not known, when there is no predecessor; when an attempt of the HoH session is still in flight, a parallel one
-/// too, for it may run on `id` and the work of two attempts on one native session cannot be told apart (T15); when the
-/// predecessors, refused ones too, have no order in time (two started in the same second, or one still ran as the next
-/// or this one started; T16); or when the latest that was not passed over printed no total or did not exit by itself,
-/// for then what it saved is not known (BNTK-R-201).
+/// too, for it may run on the session and the work of two attempts on one native session cannot be told apart (T15); when
+/// there is no such order; or when the latest predecessor that was not passed over printed no total, did not exit by
+/// itself, for then what it saved is not known (BNTK-R-201), or counted on another scale than this attempt or on none:
+/// two totals are subtracted only where both count the same, and none is converted (T18).
 fn baseline(
     tx: &Transaction<'_>,
     attempt_id: &str,
-    id: &str,
+    native: &Value,
     others: &[Other],
 ) -> Result<Option<(u64, Option<f64>)>, PersistError> {
     if others.iter().any(|other| other.in_flight) {
         return Ok(None);
     }
+    let mut predecessors: Vec<&Other> = others
+        .iter()
+        .filter(|other| {
+            other.native["id"] == native["id"] || (other.ran && other.native["id"].is_null())
+        })
+        .collect();
+    if predecessors.is_empty() {
+        return Ok(None);
+    }
+    predecessors.sort_by_key(|other| other.started);
     let started: Option<String> = tx
         .query_row(
             "SELECT started_at FROM attempts WHERE attempt_id = ?1",
@@ -256,38 +274,28 @@ fn baseline(
         )
         .map_err(sqlite_error)?;
     let started = started.and_then(|text| crate::time::parse_rfc3339(&text));
-    let mut predecessors: Vec<&Other> = others
+    let next = predecessors.iter().skip(1).map(|other| other.started);
+    let ordered = predecessors
         .iter()
-        .filter(|other| other.native["id"] == id || (other.ran && other.native["id"].is_null()))
-        .collect();
-    predecessors.sort_by_key(|other| other.started);
-    if predecessors.is_empty() {
+        .zip(next.chain([started]))
+        .all(|(other, next)| {
+            let before = |at: Option<SystemTime>| at.zip(next);
+            before(other.started).is_some_and(|(at, next)| at < next)
+                && before(other.ended).is_some_and(|(at, next)| at <= next)
+        });
+    if !ordered {
         return Ok(None);
     }
-    let over = |other: &Other, next: Option<SystemTime>| {
-        other.ended.is_some_and(|ended| Some(ended) <= next)
+    let Some(latest) = predecessors.iter().rev().find(|other| !other.refused) else {
+        return Ok(Some((0, Some(0.0))));
     };
-    while let Some(latest) = predecessors.pop() {
-        let ordered = over(latest, started)
-            && predecessors.iter().all(|other| {
-                other.started.is_some()
-                    && other.started < latest.started
-                    && over(other, latest.started)
-            });
-        if !ordered {
-            return Ok(None);
-        }
-        if latest.refused {
-            continue;
-        }
-        if latest.native["clean_exit"] != true {
-            return Ok(None);
-        }
-        return Ok(latest.native["total_tokens"]
-            .as_u64()
-            .map(|tokens| (tokens, latest.native["total_cost_usd"].as_f64())));
+    let scale = &latest.native["scale"];
+    if !scale.is_string() || *scale != native["scale"] || latest.native["clean_exit"] != true {
+        return Ok(None);
     }
-    Ok(Some((0, Some(0.0))))
+    Ok(latest.native["total_tokens"]
+        .as_u64()
+        .map(|tokens| (tokens, latest.native["total_cost_usd"].as_f64())))
 }
 
 pub(in super::super) fn accrue_wall(
