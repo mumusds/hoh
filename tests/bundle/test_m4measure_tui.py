@@ -1827,12 +1827,11 @@ def valid_run(k=0, inputs=2, enter=ENTER, send='busy', ident=PROXY_ID):
     return p.lines, d.lines
 
 
-# What a synthetic run's journals are said to be from (A1.7): the binding itself is tests/bundle/test_m4measure_bound.py's.
-SOURCE = tui_path.Source(replay_sha256='0' * 64, executable_sha256='1' * 64, captures=())
-
-
 def derived(proxy, driver):
-    return tui_path.derive(proxy, driver, source=SOURCE)
+    """The Model of a run with these logs: read_run's over a bound directory holding them (C15, R-1900), never the
+    derivation's own."""
+    from test_m4measure_rebound import placed     # late: it takes its run from the modules that import this one
+    return placed(proxy, driver)
 
 
 def model(proxy, driver):

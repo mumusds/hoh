@@ -58,7 +58,7 @@ class Run:
             part = self.report if name.startswith('proxy') else self.report['driver']
             text = {'calls.jsonl': dict(part['capture'], k='end'), 'jsonl': part['journal'][0]}.get(
                 name.split('-', 1)[-1] if '-' in name else name.split('.', 1)[1])
-            (self.dir / name).write_text(f'{name} {i}\n' if text is None else json.dumps(text) + '\n')
+            (self.dir / name).write_text(f'{name} {i}\n' if text is None else json.dumps(text, separators=(',', ':')) + '\n')
         self.report['sources'] = sources(self.dir, self.names)
         self.write()
 

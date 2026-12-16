@@ -20,6 +20,7 @@ EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 sys.path.insert(0, str(PKG))
 import derive, tui_bind, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, outputs  # noqa: E402
+from test_m4measure_rebound import BOUNDS, late  # noqa: E402
 from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
 
@@ -130,7 +131,7 @@ class T10S2BR6CSealed(unittest.TestCase):
 
     def test_s2b_r6c_an_invalid_model_holds_its_reasons_alone(self):
         proxy, driver = valid_run()
-        for what, m in (('a refused report', tui_path.derive(proxy, driver, refused=['x'], source=tui_path.Source('', '', ()))),
+        for what, m in (('a refused report', model(edit(proxy, 'begin', capture_cap=1), driver)),
                         ('a lifecycle line', model(edit(proxy, 'exit', status=1), driver)),
                         ('a line of a section', model(edit(proxy, 'event', id=None), driver)),
                         ('a line that does not load', model(proxy[:-1], driver))):
@@ -238,15 +239,13 @@ class T10S2BR6CTrace(unittest.TestCase):
                     self.assertEqual(row.class_, 'D')
 
     @staticmethod
-    def spread(proxy, driver, k=1000):
-        """The run with every stamp of a log its own (the synthetic lines share some): an edit of one by 1 keeps the order."""
+    def spread(proxy, driver):
+        """The run with every stamp of a log its own (the synthetic lines share some, each a whole millisecond): an edit of one
+        by 1 keeps the order."""
         proxy, driver = copy.deepcopy(proxy), copy.deepcopy(driver)
         for log in (proxy, driver):
             for line in log:
-                line['mono_ns'] = line['mono_ns'] * k + line['seq']
-                for field in ('read_ns', 'bound_ns', 'settle_ns'):
-                    if field in line:
-                        line[field] *= k
+                line['mono_ns'] += line['seq']
                 if line['kind'] == 'settle':
                     line['stable_mono_ns'] = [x for x in log[:line['seq']] if x['kind'] == 'out'][-1]['mono_ns']
         return proxy, driver
@@ -305,8 +304,10 @@ class T10S2BR6CTrace(unittest.TestCase):
                         continue
                     accepted += 1
                     got = leaves(m)
+                    # The bound files' digests are the binding's: another log is another report.
+                    self.assertNotEqual(got['Source.replay_sha256'], base['Source.replay_sha256'])
                     for field in set(base) | set(got):
-                        if field in tui_rules.TRACE and got.get(field) != base.get(field):
+                        if field in tui_rules.TRACE and got.get(field) != base.get(field) and not field.startswith('Source.'):
                             changed.setdefault(field, set()).add(f'{half}:{place}')
         self.assertGreater(accepted, 200)
         for field, places in changed.items():
@@ -320,6 +321,7 @@ class T10S2BR6CTrace(unittest.TestCase):
     def test_s2b_r6c_every_output_names_its_model_fields(self):
         self.assertEqual(set(tui_rules.OUTPUTS), set(CONVERTERS) | {'detach_verdict'})
         m = model(*valid_run())
+        self.assertEqual(m.invalid, ())
         facts = [n for n in tui_rules.OUTPUTS if not any(v and v[0].endswith('()') for v in tui_rules.OUTPUTS[n].values())]
         self.assertEqual(sorted(facts), ['attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'])
 
@@ -329,8 +331,11 @@ class T10S2BR6CTrace(unittest.TestCase):
         self.assertEqual(set(base), {f'{n}.{k}' for n in facts for k in tui_rules.OUTPUTS[n]})
         changed = {}
         for field, new in self.other_fields(m):
-            tui_path._DERIVED.add(tui_path._digest(new))     # as if derived: what the converters do with each value
-            got = all_outputs(new)
+            # What the converters do with each value, if it were a bound run's: nothing seals such a model (C15), so the
+            # check is asked to say yes here.
+            self.assertFalse(tui_path.sealed(new), field)
+            with mock.patch.object(tui_path, 'sealed', return_value=True):
+                got = all_outputs(new)
             for place in set(base) | set(got):
                 if got.get(place) != base.get(place):
                     changed.setdefault(place, set()).add(field)
@@ -392,6 +397,11 @@ FIXED = {'Source.replay_sha256', 'Source.executable_sha256', 'Source.captures', 
          'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request'}
 
 
+# The lines of a section that a row of R4 holds to a lifecycle line: the release (the section's first line of a released
+# driver), the three lines of the registration, the relay's end (its bound is the stop's).
+SECTION = {'driver:release', 'driver:child', 'driver:tui', 'driver:registered', 'proxy:relay_end'}
+
+
 class T10S2BR6CProtocol(unittest.TestCase):
     """R4: the run protocol on the lifecycle lines, each row a named refusal."""
 
@@ -400,11 +410,26 @@ class T10S2BR6CProtocol(unittest.TestCase):
         unreleased = re.search(r'pub const UNRELEASED: \[\(&str, Class\); \d+\] = \[([^;]*)\];',
                                (EXAMPLE / 'schema.rs').read_text(encoding='utf-8'))[1]
         table |= {f'driver:{k}' for k in re.findall(r'\("(\w+)", D\)', unreleased)}
-        self.assertEqual({line for rule in tui_rules.R4 for line in rule.lines}, table)
+        self.assertEqual({line for rule in tui_rules.R4 for line in rule.lines}, table | SECTION)
         self.assertEqual(len({rule.name for rule in tui_rules.R4}), len(tui_rules.R4))
         for rule in tui_rules.R4:
             self.assertTrue(rule.says.strip(), rule.name)
             self.assertFalse(any(line.split(':')[1] in RESERVED for line in rule.lines), rule.name)
+
+    def test_s2b_r6cf1_r1908_each_row_names_lines_its_check_reads(self):
+        read = []
+
+        class Asked(tui_rules.Logs):
+            def all(self, producer, kind):
+                read.append(f'{producer}:{kind}')
+                return super().all(producer, kind)
+        logs = Asked(*(tui_path.load(raw, half)[0] for raw, half in zip(valid_run(), ('proxy', 'driver'))))
+        for rule in tui_rules.R4:
+            with self.subTest(row=rule.name):
+                read.clear()
+                rule.check(logs)
+                self.assertTrue(rule.lines, 'it names no line')
+                self.assertEqual(set(rule.lines) - set(read), set(), 'named and not read')
 
     def cases(self):
         """Each row's edits of a valid run: (the row, what, proxy, driver)."""
@@ -464,6 +489,9 @@ class T10S2BR6CProtocol(unittest.TestCase):
         yield 'run.window', 'before the driver', edit(p, 'begin', mono_ns=100 * MS), d
         yield 'run.window', 'ready before it began', edit(p, 'begin', mono_ns=1060 * MS), d
         yield 'run.window', 'a connection before the spawn', edit(p, 'accept', mono_ns=1100 * MS), d
+        for row, start, end, ns in BOUNDS:
+            yield row, 'one nanosecond past it', *late((p, d), start, end, ns + 1)
+        yield 'driver.tui_exit_bound', 'killed', p, edit(d, 'tui_exit', exit=None, signal=9, killed=True)
         yield 'run.identity', 'the driver its own TUI', p, edit(d, 'begin', pid=500, start_time=77)
         yield 'run.identity', 'the driver its own proxy', edit(p, 'begin', pid=300, start_time=40), edit(
             d, 'proxy', pid=300, start_time=40)
@@ -493,7 +521,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
                 # Without the row nothing refuses it by that name: the table is the one place that says it.
                 rest = tuple(rule for rule in tui_rules.R4 if rule.name != name)
                 with mock.patch.object(tui_rules, 'R4', rest):
-                    self.assertFalse(' '.join(model(proxy, driver).invalid).startswith(f'R4 {name}'))
+                    self.assertFalse(' '.join(model(proxy, driver).invalid).startswith(f'R4 {name}: '))
         self.assertEqual(seen, {rule.name for rule in tui_rules.R4})
         self.assertEqual(model(*valid_run()).invalid, ())
 
@@ -504,7 +532,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
                 'driver': (valid_run()[0], edit(valid_run()[1], 'begin', capture='off'))}.items():
             m = model(proxy, driver)
             with self.subTest(off=producer):
-                self.assertEqual(m, tui_path._invalid(*m.invalid))
+                self.assertEqual({f.name for f in dataclasses.fields(m) if getattr(m, f.name)}, {'invalid'})
                 self.assertEqual(m.invalid, (f'R4 run.capture: {producer} line 0 (begin): capture=off: the perturbation '
                                              'A/B\'s arm, never acceptance (B7)',))
                 for name in ('attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'):

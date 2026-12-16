@@ -239,7 +239,7 @@ def bind(d, replay):
     for name in tui_path.SEALED['driver']:
         if not (d / name).exists():
             lines = replay['driver'].get('journal') or [] if name == 'driver.jsonl' and 'driver' in replay else [{}]
-            (d / name).write_text(''.join(json.dumps(line) + '\n' for line in lines))
+            (d / name).write_text(''.join(json.dumps(line, separators=(',', ':')) + '\n' for line in lines))
     there = [n for names in tui_path.SEALED.values() for n in names if (d / n).exists()]
     return dict(replay, sources=[{'name': n, 'sha256': hashlib.sha256((d / n).read_bytes()).hexdigest()} for n in there])
 
@@ -307,20 +307,21 @@ class T10S2BR6DriverConsumer(unittest.TestCase):
         self.assertIn('driver capture: driver-pty.bin', ' '.join(tui_path.read_driver(d)[1]))
 
     def test_s2b_r6b_read_run_is_invalid_when_either_half_is_refused(self):
-        # A1.7: the bound report's halves (a forged record: the reader's own checks, after the binding's).
-        good = replay_json()['driver']
-        names = [{'name': n, 'sha256': '0' * 64} for half in tui_path.SEALED.values() for n in half]
-        record = {'replay_sha256': '0' * 64, 'executable_sha256': '0' * 64, 'captures': names}
-        bad = dict(good, verdict={'valid': False, 'problems': [], 'divergences': [], 'journal_equal': True})
-        for proxy, driver, want in ((good, bad, ('driver replay: not valid',)), (bad, good, ('replay: not valid',)),
-                                    (bad, bad, ('replay: not valid', 'driver replay: not valid'))):
-            report = dict(proxy, schema='m4_measure.proxy_replay/1', sources=names,
-                          driver=dict(driver, schema='m4_measure.driver_replay/1'))
-            if proxy is good:
-                begin = dict(good['journal'][0], capture_cap=tui_path.CAPTURE_CAP)
-                report.update(journal=[begin], capture={'cap': tui_path.CAPTURE_CAP, 'cap_option': False})
-            with mock.patch.object(tui_path, 'bound_replay', return_value=(report, record)):
-                self.assertEqual(tui_path.read_run(Path('.'), 'tui-1').invalid, want)
+        # A1.7: the bound report's halves, in a bound directory whose digests all follow the edit (a forger's): the reader's
+        # own checks, after the binding's.
+        from test_m4measure_bound import Run
+        from test_m4measure_rebound import synced
+        bad = {'valid': False, 'problems': [], 'divergences': [], 'journal_equal': True}
+        run = Run(self)
+        run.bind()
+        report = json.loads((run.at / 'replay.json').read_bytes())
+        for proxy, driver, want in ((report, bad, ('driver replay: not valid',)), (bad, report, ('replay: not valid',)),
+                                    (bad, bad, ('replay: not valid', 'driver replay: not valid')), (report, report, ())):
+            def verdicts(r):
+                r.update(verdict=bad if proxy is bad else report['verdict'])
+                r['driver'].update(verdict=bad if driver is bad else report['driver']['verdict'])
+            synced(run, verdicts)
+            self.assertEqual(run.read().invalid, want)
 
 
 if __name__ == '__main__':

@@ -81,7 +81,7 @@ class T10S2BR6CCaptured(unittest.TestCase):
 
     def test_s2b_r6c_a_captured_runs_edited_file_is_refused_by_its_invariants(self):
         # Every sealed file with one change, its new digest in the report: what is left to see it is A1.2 and R-1851. None:
-        # the converters' outputs are the captured run's, the same JSON value or the plan, which only the replay reads.
+        # the converters' outputs are the captured run's: the plan, which only the replay reads.
         run = Run(self, real=captured(self))
         run.bind()
         same = outputs(run.read())
@@ -94,7 +94,8 @@ class T10S2BR6CCaptured(unittest.TestCase):
                 ('driver-calls.jsonl', b'{"g":3,', b'{"g":4,', 'driver'), ('driver-pty.bin', b'\x1b', b'\x1c', 'driver'),
                 ('driver-plan.json', b'"80x24"', b'"80x25"', None),
                 ('driver.jsonl', b'"expected":"> a"', b'"expected":"> b"', 'driver'),
-                ('driver.jsonl', b'"cursor":', b'"cursor": ', None)):
+                # The same JSON value in other bytes: no line the report publishes (C16.4).
+                ('driver.jsonl', b'"cursor":', b'"cursor": ', 'driver')):
             with self.subTest(file=name, new=new):
                 d = captured(self)
                 data = (d / name).read_bytes()
@@ -114,11 +115,11 @@ class T10S2BR6CCaptured(unittest.TestCase):
             self.doCleanups()   # the run's own primitive problems (Run) are the next one's no more
 
     def test_s2b_r6c_a_captured_runs_lifecycle_is_held_by_r4(self):
+        from test_m4measure_rebound import placed     # late: it takes its run from here
         run = Run(self, real=captured(self))
         run.bind()
-        source = run.read().source
-        control = tui_path.derive(run.report['journal'], run.report['driver']['journal'], source=source)
-        self.assertEqual(control.invalid, ())
+        control = placed(run.report['journal'], run.report['driver']['journal'])
+        self.assertEqual((control.invalid, outputs(control)), ((), outputs(run.read())))
         for half, kind, change, row in (
                 ('proxy', 'exit', {'status': 1}, 'proxy.exit'), ('proxy', 'swap_back', {'restored': False}, 'proxy.swap_back'),
                 ('driver', 'registered', {'pid': 1}, 'driver.registered'),
@@ -132,7 +133,7 @@ class T10S2BR6CCaptured(unittest.TestCase):
             with self.subTest(row=row):
                 logs = {'proxy': copy.deepcopy(run.report['journal']), 'driver': copy.deepcopy(run.report['driver']['journal'])}
                 next(x for x in logs[half] if x['kind'] == kind).update(change)
-                invalid(self, tui_path.derive(logs['proxy'], logs['driver'], source=source), f'R4 {row}: ')
+                invalid(self, placed(logs['proxy'], logs['driver']), f'R4 {row}: ')
 
 
 # The run's files (FILES), xz, base85.
