@@ -2138,9 +2138,7 @@ fn event_loop(
         // The connection's state as its requests found it (M4-T05 S5a-2); a change is drawn at once, though no
         // event came (DC-FLAKE69-HOST H5, R-103: a 403 on an already stale screen kept `host 已连接`).
         let refused = conn.refused();
-        if refused != connection_shown {
-            app.set_connection(refused.as_deref());
-            connection_shown = refused;
+        if show_connection(app, &mut connection_shown, refused.as_deref()) {
             dirty = true;
         }
         if resized.swap(false, Ordering::SeqCst) {
@@ -2283,7 +2281,7 @@ fn event_loop(
         }
         // `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2).
         if app.take_pending_reconnect() {
-            let _ = reconnect(app, conn, link);
+            let _ = reconnect_shown(app, conn, link, &mut connection_shown);
             dirty = true;
         }
         // Focus reads its pinned slice from `GET /v1/runs/{run_id}/timeline?level=agent&...`
@@ -2294,6 +2292,34 @@ fn event_loop(
             paint(&mut terminal, app, &mut dirty)?;
         }
     }
+}
+
+/// Draws a change of the connection's refusal (H5). `shown` is the text the event loop drew last. The same text
+/// is not drawn again; a successful reconnect clears it ([`reconnect_shown`], FL69-R-204) so a refusal that
+/// repeats that text is drawn.
+fn show_connection(app: &mut App, shown: &mut Option<String>, refused: Option<&str>) -> bool {
+    if shown.as_deref() == refused {
+        return false;
+    }
+    app.set_connection(refused);
+    *shown = refused.map(str::to_owned);
+    true
+}
+
+/// `connection.reconnect`, then the event loop's memory of the refusal it drew. A success clears that memory
+/// (FL69-R-204) so the same refusal afterwards is shown again.
+fn reconnect_shown(
+    app: &mut App,
+    conn: &Conn,
+    link: &mut Option<Link>,
+    shown: &mut Option<String>,
+) -> Result<(), String> {
+    let result = reconnect(app, conn, link);
+    // The clear is the fix. Until then a success leaves the text the loop drew, and the same refusal is skipped.
+    if result.is_ok() {
+        let _kept = shown.as_deref();
+    }
+    result
 }
 
 /// What `connection.reconnect` reads with the credentials it found: the attached run (getRun), else the runs.

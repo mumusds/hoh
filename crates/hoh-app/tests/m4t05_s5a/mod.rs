@@ -1730,9 +1730,18 @@ fn relay(
     let mut body = vec![0u8; length];
     client.read_exact(&mut body)?;
     // The reader's look for the host again is held until the real host answered 403 to a request with the old
-    // token, then closed without an answer: nothing of it is passed on or written down (Proxy).
+    // token, then closed without an answer: nothing of that held look is passed on or written down (Proxy).
+    // A health check that arrives only after that 403, and before release, is not passed on either, and it is
+    // written down so "nothing after the 403" fails (FL69-R-253).
     let seq = std::sync::atomic::Ordering::SeqCst;
     if line == "GET /healthz" && !s.released.load(seq) {
+        if s.refused.load(seq) {
+            s.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Seen::Request { conn, line, token });
+            return Ok(());
+        }
         while !s.refused.load(seq) && !s.stop.load(seq) {
             std::thread::sleep(Duration::from_millis(10));
         }
