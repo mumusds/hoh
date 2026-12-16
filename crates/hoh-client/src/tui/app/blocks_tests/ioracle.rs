@@ -247,3 +247,88 @@ fn ioracle_a_body_being_read_counts_its_bytes() {
         "{shown}"
     );
 }
+
+/// A 600,000-byte segment whose bytes are answered up to `allowed` only; a page beyond it waits (20 s at most).
+#[derive(Debug, Default)]
+struct Pages {
+    allowed: Mutex<u64>,
+    more: std::sync::Condvar,
+}
+
+impl Pages {
+    fn allow(&self, bytes: u64) {
+        *self.allowed.lock().expect("pages") = bytes;
+        self.more.notify_all();
+    }
+}
+
+impl SegmentFetch for Pages {
+    fn range(&self, _: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
+        let allowed = self.allowed.lock().expect("pages");
+        let (allowed, late) = self
+            .more
+            .wait_timeout_while(allowed, Duration::from_secs(20), |allowed| *allowed <= end)
+            .expect("pages");
+        drop(allowed);
+        if late.timed_out() {
+            return Err(failure(ReaderErrorKind::NotFound, "the page was held"));
+        }
+        Ok(vec![b'c'; (end - start + 1) as usize])
+    }
+}
+
+/// IORA-A-002: the poll that takes a page of a body being read says the frame changed, so its count is drawn; a poll
+/// while no page arrived says nothing changed, so a read in flight never redraws by itself.
+#[test]
+fn ioracle_a_poll_is_a_change_only_when_a_page_arrived() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _) = workspace(dir.path());
+    let pages = Arc::new(Pages::default());
+    app.blocks.set_fetch(pages.clone());
+    event(
+        &mut app,
+        5,
+        "public.tool_completed",
+        json!({"block_id": "blk-600k", "name": "bash", "stream": "text", "first_offset": 0, "complete": true,
+            "refs": [file("seg-1", "public_segment", "public text", 600_000)]}),
+    );
+    select_by_keys(&mut app, "blk-600k");
+    app.key(key(KeyCode::Enter));
+    let quiet = |app: &mut App, when: &str| {
+        for _ in 0..50 {
+            assert!(!app.poll_blocks(), "a change with no page: {when}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    one_row(&rows(&app, 40), "  读取中 0/600000 字节");
+    quiet(&mut app, "the first page is held");
+    // Pages of 256 KiB = 262,144 bytes: the second ends at 2 x 262,144 = 524,288, the third at 600,000.
+    for (arrived, want) in [
+        (262_144, Some("  读取中 262144/600000 字节")),
+        (524_288, Some("  读取中 524288/600000 字节")),
+        (600_000, None),
+    ] {
+        let before = rows(&app, 40);
+        pages.allow(arrived);
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let changed = app.poll_blocks();
+            let shown = rows(&app, 40);
+            if shown != before {
+                assert!(
+                    changed,
+                    "{arrived} bytes arrived and the poll says nothing changed:\n{}",
+                    shown.join("\n")
+                );
+                match want {
+                    Some(row) => one_row(&shown, row),
+                    None => assert!(shown.iter().any(|row| row.contains("cccc")), "{shown:?}"),
+                }
+                break;
+            }
+            assert!(Instant::now() < end, "{arrived} bytes never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        quiet(&mut app, "the next page is held, or the body is whole");
+    }
+}
