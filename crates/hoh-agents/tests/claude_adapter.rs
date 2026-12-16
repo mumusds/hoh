@@ -1349,6 +1349,11 @@ async fn claude_run_keeps_the_agents_own_cost_estimate_only_in_usage() -> R {
         assert_eq!(row.cost_usd, None, "a CLI estimate is not a priced cost");
         let mut expected = usage.as_object().cloned().unwrap_or_default();
         expected.insert("reported_cost_usd".to_owned(), serde_json::json!(0.25));
+        // Beside it the native block (DC-TOKACCT T8): a result without modelUsage prints no running total.
+        expected.insert(
+            "native".to_owned(),
+            json!({"id": "sid-1", "total_tokens": null, "total_cost_usd": null, "clean_exit": true}),
+        );
         assert_eq!(row.usage, Some(serde_json::Value::Object(expected)));
     }
     Ok(())
@@ -1369,7 +1374,12 @@ async fn claude_runner_mode_keeps_the_agents_own_cost_estimate_in_the_usage() ->
     assert_eq!(facts.state, AttemptState::Settled, "{facts:?}");
     assert_eq!(
         facts.usage,
-        Some(serde_json::json!({"input_tokens": 3, "reported_cost_usd": 0.25}))
+        Some(serde_json::json!({
+            "input_tokens": 3, "reported_cost_usd": 0.25,
+            // The native block for the store (DC-TOKACCT T8); a result without modelUsage prints no running total.
+            "native": {"id": "sid-1", "total_tokens": null, "total_cost_usd": null, "clean_exit": true,
+                       "baseline": "none"},
+        }))
     );
     Ok(())
 }

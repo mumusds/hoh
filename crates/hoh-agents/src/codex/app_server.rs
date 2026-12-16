@@ -233,7 +233,7 @@ struct Early {
 /// One `thread/tokenUsage/updated` total for this thread, in arrival order.
 struct UsageSample {
     turn: Option<String>,
-    total: f64,
+    total: u64,
 }
 
 /// Everything one App Server turn knows.
@@ -268,6 +268,10 @@ struct State<'a> {
     /// Totals seen for this thread, including a resumed thread's total from before this turn.
     /// A replayed early frame is noted twice; the baseline is the sample before this turn's first.
     usage_samples: Vec<UsageSample>,
+    /// A collab-agent item was seen: a sub-agent worked on a thread of its own (DC-TOKACCT T11).
+    sub_agents: bool,
+    /// Every thread a token usage was reported for; one besides this turn's is a sub-agent's (T11).
+    usage_threads: BTreeSet<String>,
     status: Option<String>,
     error: Option<Value>,
     reply: Option<String>,
@@ -658,6 +662,15 @@ impl State<'_> {
         seq: Option<u64>,
     ) -> Result<(), PersistError> {
         let params = &frame["params"];
+        self.sub_agents |= matches!(
+            params["item"]["type"].as_str(),
+            Some("collabAgentToolCall" | "subAgentActivity")
+        );
+        if method == "thread/tokenUsage/updated"
+            && let Some(thread) = params["threadId"].as_str()
+        {
+            self.usage_threads.insert(thread.to_owned());
+        }
         // Note before the early buffer. A resumed thread reports its previous total before this
         // turn's id is known, and that frame is not this turn's notification (DC-TOKACCT T2).
         if method == "thread/tokenUsage/updated"
@@ -718,8 +731,7 @@ impl State<'_> {
     fn note_usage_sample(&mut self, params: &Value) {
         let Some(total) = params
             .pointer("/tokenUsage/total/totalTokens")
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite())
+            .and_then(Value::as_u64)
         else {
             return;
         };
@@ -731,58 +743,57 @@ impl State<'_> {
 
     /// This attempt's consumption is max(total during this turn) minus the thread total before
     /// the turn. A fresh monotonic turn whose last total already is that value keeps the object
-    /// codex sent (M1T04R-19). A resumed thread with no total before the turn stays unknown.
-    /// A later rewrite that lowers the total does not (the max stands). A negative delta is unknown.
-    fn finish_usage(&mut self) {
+    /// codex sent (M1T04R-19); any other stores its own total alone, for the object's other counters
+    /// are the whole thread's. A resumed thread with no total before the turn stays unknown.
+    /// A later rewrite that lowers the total does not (the max stands). A negative delta is unknown, and so is a turn
+    /// with a sub-agent, whose thread is in no total of this one (DC-TOKACCT T11).
+    ///
+    /// The native block is for an exec turn that resumes the thread (docs/adr/ADR-022.md decision 15). It has no total
+    /// after a rewrite: the total the thread goes on from is then not the largest one.
+    fn finish_usage(&mut self, report: Option<&crate::process::ExitReport>) {
         let resumed = self.turn.launch.resume.is_some();
         let our = self.turn_id.as_deref();
-        let Some(first) = self
+        let alone = !self.sub_agents
+            && self
+                .usage_threads
+                .iter()
+                .all(|thread| Some(thread) == self.thread_id.as_ref());
+        let first = self
             .usage_samples
             .iter()
             .position(|sample| our.is_some() && sample.turn.as_deref() == our)
-        else {
-            if resumed {
-                self.usage = None;
-            }
-            return;
+            .filter(|_| alone);
+        let before = match first {
+            Some(0) if resumed => None,
+            Some(0) => Some(0),
+            Some(first) => Some(self.usage_samples[first - 1].total),
+            None => None,
         };
-        if first == 0 && resumed {
-            self.usage = None;
-            return;
-        }
-        let baseline = if first == 0 {
-            0.0
-        } else {
-            self.usage_samples[first - 1].total
-        };
-        let max = self.usage_samples[first..]
-            .iter()
-            .map(|sample| sample.total)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let delta = max - baseline;
-        if !baseline.is_finite() || !max.is_finite() || !delta.is_finite() || delta < 0.0 {
-            self.usage = None;
-            return;
-        }
-        let last_total = self
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.pointer("/total/totalTokens"))
-            .and_then(Value::as_f64);
+        let during = first.map_or(&[][..], |first| &self.usage_samples[first..]);
+        let max = during.iter().map(|sample| sample.total).max();
+        let last = during.last().map(|sample| sample.total);
+        let own = max
+            .zip(before)
+            .and_then(|(max, before)| max.checked_sub(before));
         // The last frame already carries this attempt's total. Leave the object untouched.
-        if baseline == 0.0 && last_total == Some(delta) {
-            return;
-        }
-        if let Some(total) = self
-            .usage
-            .as_mut()
-            .and_then(|usage| usage.get_mut("total"))
-            .and_then(Value::as_object_mut)
-        {
-            total.insert("totalTokens".to_owned(), json!(delta));
-            return;
-        }
-        self.usage = Some(json!({ "total": { "totalTokens": delta } }));
+        let whole = before == Some(0) && own.is_some() && last == own;
+        let usage = match own {
+            Some(_) if whole => self.usage.take(),
+            own => own.map(|own| json!({ "total": { "totalTokens": own } })),
+        };
+        self.usage = match &self.thread_id {
+            None => usage,
+            Some(thread) => {
+                let mut native =
+                    crate::claude::native_block(thread, max.filter(|_| max == last), report);
+                if !resumed {
+                    native["baseline"] = json!("none");
+                }
+                let mut usage = usage.unwrap_or_else(|| json!({}));
+                usage["native"] = native;
+                Some(usage)
+            }
+        };
     }
 
     /// A server request: the headless policy answers it at once; one not in the version's registry is also kept as an
@@ -1070,6 +1081,8 @@ impl<'a> State<'a> {
             model: None,
             usage: None,
             usage_samples: Vec::new(),
+            sub_agents: false,
+            usage_threads: BTreeSet::new(),
             status: None,
             error: None,
             reply: None,
@@ -1350,7 +1363,7 @@ impl<'a> State<'a> {
             )
             .await?;
         }
-        self.finish_usage();
+        self.finish_usage(report.as_ref());
         let recorded = self.take_recorded();
         Ok(Drove::Ended(Box::new(Driven {
             state,
@@ -2896,9 +2909,10 @@ mod toolstream_c2a {
             ),
         )
         .expect("resumed without a prior total");
-        assert!(
-            usage.is_none(),
-            "a resumed thread with no baseline stored the whole total {usage:?}"
+        assert_eq!(
+            usage,
+            Some(json!({"native": {"id": thread, "total_tokens": 713_484, "clean_exit": true}})),
+            "a resumed thread with no baseline has no consumption, only the thread's total for its next resume"
         );
     }
 

@@ -351,13 +351,15 @@ async fn test_024_01_a_recorded_turn_settles_in_handshake_order_with_one_unknown
         (AttemptState::Settled, Some("gpt-6-astra"))
     );
     // The token usage of the last thread/tokenUsage/updated is the attempt's (M1T04R-19).
-    let usage = case
+    let mut usage = case
         .frames
         .iter()
         .rev()
         .find(|f| f["method"] == "thread/tokenUsage/updated")
         .map(|f| f["params"]["tokenUsage"].clone())
         .ok_or("no token usage in the recording")?;
+    // Beside it the native block an exec turn that resumes the thread is reduced by (DC-TOKACCT T8): 14634 + 8.
+    usage["native"] = json!({"id": case.thread_id()?, "total_tokens": 14642, "clean_exit": true});
     assert_eq!(row.usage, Some(usage));
     let session = reader.session("S1")?.ok_or("no session")?;
     assert_eq!(session.native_id, Some(case.thread_id()?));
@@ -1829,7 +1831,7 @@ async fn an_exec_session_resumes_only_if_a_resumed_exec_turn_could_start() -> R 
     let resume_help = "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]\n  --json\n  --dangerously-bypass-approvals-and-sandbox\n  -m, --model <MODEL>\n";
     let json_only = "Usage: codex exec resume [SESSION_ID]\n  --json\n";
     // The usage of the recording's turn.completed, which the attempt row must hold.
-    let recorded_exec_usage = read(format!("{FIXTURES}/exec/stdout.jsonl"))?
+    let mut recorded_exec_usage = read(format!("{FIXTURES}/exec/stdout.jsonl"))?
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?
@@ -1837,6 +1839,9 @@ async fn an_exec_session_resumes_only_if_a_resumed_exec_turn_could_start() -> R 
         .find(|f| f["type"] == "turn.completed")
         .map(|f| f["usage"].clone())
         .ok_or("no turn.completed")?;
+    // Beside it the native block the thread's next resume is reduced by (DC-TOKACCT T8): 14634 + 8.
+    recorded_exec_usage["native"] =
+        json!({"id": EXEC_THREAD, "total_tokens": 14642, "clean_exit": true});
     let no_model = "Usage: codex exec resume [SESSION_ID]\n  --json\n  --dangerously-bypass-approvals-and-sandbox\n";
     let no_yolo = "Usage: codex exec resume [SESSION_ID]\n  --json\n  -m, --model <MODEL>\n";
     for (i, (help, yolo, resumable)) in [

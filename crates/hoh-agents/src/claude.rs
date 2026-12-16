@@ -510,7 +510,11 @@ pub async fn run(
             resolved_model: driven.model.clone(),
             failure_reason: failure.clone(),
             cancel_requested: Some(driven.cancelled),
-            usage: usage_for_attempt(&driven, turn.launch.resume.is_some()),
+            usage: usage_for_attempt(
+                &driven,
+                turn.launch.resume.as_deref(),
+                &attempt.agent_version,
+            ),
             ..AttemptFacts::default()
         },
         cancel,
@@ -537,28 +541,74 @@ pub async fn run(
     })
 }
 
-/// The attempt's usage. A fresh process stores its cumulative. A resumed session stores a marker
-/// the store reduces by earlier attempts on that native session (DC-TOKACCT T3, T5). With no
-/// cumulative on a resumed session the attempt stays unknown.
-fn usage_for_attempt(driven: &Driven, resumed: bool) -> Option<Value> {
-    if !resumed {
-        return usage_with_estimate(driven.usage.clone(), driven.cost);
-    }
-    let (Some(tokens), Some(session)) = (driven.session_tokens, driven.native_session.as_deref())
+/// The attempt's usage for the store (hoh-core `consult::bounds::reduce_attempt_usage`, DC-TOKACCT T8 to T10): what it
+/// used, and the native block its session's next resume is reduced by. A process that started its session (`resume`:
+/// none) used what it printed. One that resumed a session printed the session's running total, which the store reduces
+/// by the session's latest attempt; what it used is not known when its frames name another session than it was to
+/// resume, or when its Claude (`version`) restarted the totals at a resume. Frames that name no session, or two, leave
+/// nothing to reduce by: no block then, and no consumption of a resumed or a twice-named session.
+fn usage_for_attempt(driven: &Driven, resume: Option<&str>, version: &str) -> Option<Value> {
+    let own = || usage_with_estimate(driven.usage.clone(), driven.cost);
+    let Some(id) = driven
+        .account_session
+        .as_deref()
+        .filter(|_| !driven.two_sessions)
     else {
-        return None;
+        return own().filter(|_| resume.is_none() && !driven.two_sessions);
     };
-    if !tokens.is_finite() || tokens < 0.0 {
-        return None;
-    }
-    Some(json!({
-        "hoh_attempt_account": {
-            "kind": "claude",
-            "cumulative_tokens": tokens,
-            "cumulative_cost_usd": driven.session_cost,
-            "native_session": session,
+    let mut native = native_block(id, driven.session_tokens, driven.report.as_ref());
+    native["total_cost_usd"] = json!(driven.session_cost);
+    let mut usage = match resume {
+        None => {
+            native["baseline"] = json!("none");
+            own()
         }
-    }))
+        Some(_) if driven.refused_unused() => own(),
+        Some(resumed) => {
+            if resumed == id && keeps_totals_at_a_resume(version) {
+                native["baseline"] = json!("predecessor");
+            }
+            None
+        }
+    }
+    .unwrap_or_else(|| json!({}));
+    usage["native"] = native;
+    Some(usage)
+}
+
+/// The native block of an attempt's usage (DC-TOKACCT T8), for every adapter whose agent prints running totals of a
+/// session: `id`, the native session or thread the agent's own frames named; `tokens`, the running total it printed for
+/// it, unreduced; and whether its process exited by itself with status 0 after its last frame, unasked (Claude exits 0
+/// after a SIGINT too).
+pub(crate) fn native_block(
+    id: &str,
+    tokens: Option<u64>,
+    report: Option<&crate::process::ExitReport>,
+) -> Value {
+    let clean_exit = report.is_some_and(|r| {
+        r.cause == Cause::Exited
+            && r.steps.is_empty()
+            && r.status == Some(Termination::Code(0))
+            && r.stdout.eof
+            && r.stdout.error.is_none()
+    });
+    json!({"id": id, "total_tokens": tokens, "clean_exit": clean_exit})
+}
+
+/// Whether a resumed session's totals go on from its earlier ones: since Claude Code 2.1.277; before, they restarted at
+/// zero (DC-TOKACCT T10, BNTK-R-206). `version` is the first line of `claude --version`, `2.1.318 (Claude Code)`; one
+/// that is no such version is not known to.
+fn keeps_totals_at_a_resume(version: &str) -> bool {
+    let mut parts = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u64>);
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) if (major, minor, patch) >= (2, 1, 277)
+    )
 }
 
 /// Claude's estimate is diagnostic usage, never a priced attempt cost (ADR-020, M2T19R-64).
@@ -573,33 +623,23 @@ fn usage_with_estimate(usage: Option<Value>, cost: Option<f64>) -> Option<Value>
     }
 }
 
-/// `modelUsage` summed across models. Empty, all-zero or non-finite is not a cumulative.
+/// `modelUsage` summed across models. Empty, all-zero or not whole numbers is not a cumulative.
 /// `cacheCreationEphemeral5m` / `1h` are not added: they repeat cache creation.
-fn model_usage_tokens(frame: &Value) -> Option<f64> {
-    let models = frame.get("modelUsage")?.as_object()?;
-    if models.is_empty() {
-        return None;
-    }
-    let mut sum = 0.0;
-    let mut saw = false;
-    for model in models.values() {
+fn model_usage_tokens(frame: &Value) -> Option<u64> {
+    let mut sum = 0u64;
+    for model in frame.get("modelUsage")?.as_object()?.values() {
         for key in [
             "inputTokens",
             "outputTokens",
             "cacheReadInputTokens",
             "cacheCreationInputTokens",
         ] {
-            let Some(n) = model.get(key).and_then(Value::as_f64) else {
-                continue;
-            };
-            if !n.is_finite() {
-                return None;
+            if let Some(count) = model.get(key) {
+                sum = sum.checked_add(count.as_u64()?)?;
             }
-            sum += n;
-            saw = true;
         }
     }
-    (saw && sum > 0.0).then_some(sum)
+    (sum > 0).then_some(sum)
 }
 
 fn claude_usage_positive(usage: &Value) -> bool {
@@ -616,6 +656,21 @@ fn claude_usage_positive(usage: &Value) -> bool {
             .and_then(Value::as_f64)
             .is_some_and(|n| n.is_finite() && n > 0.0)
     })
+}
+
+/// Whether `frame` reports any use: tokens of a message, a stream event, a result or a subagent, or a cost.
+fn reports_use(frame: &Value) -> bool {
+    let event = &frame["event"];
+    [
+        &frame["usage"],
+        &frame["message"]["usage"],
+        &event["usage"],
+        &event["message"]["usage"],
+    ]
+    .into_iter()
+    .any(|usage| claude_usage_positive(usage) || usage["total_tokens"].as_f64() > Some(0.0))
+        || model_usage_tokens(frame).is_some()
+        || frame["total_cost_usd"].as_f64() > Some(0.0)
 }
 
 /// The process settings of `turn`: its escalation, its deadline, its raw logs and the frames over the limit it skips.
@@ -695,7 +750,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
     let attempt_id = attempt.attempt_id.clone();
     let observer = Observer::new(&attempt_id, turn.observe.clone());
     let gate = gate.clone();
-    let resumed = turn.launch.resume.is_some();
+    let (resume, version) = (turn.launch.resume.clone(), attempt.agent_version.clone());
     let ended = tokio::spawn(async move {
         // Nothing reaches the gate before it is opened; unopened, its input ends and the agent never runs.
         if opened.await.is_err() {
@@ -737,7 +792,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         {
             return observer.refused(refused);
         }
-        let usage = usage_for_attempt(&driven, resumed);
+        let usage = usage_for_attempt(&driven, resume.as_deref(), &version);
         Facts {
             state,
             failure,
@@ -780,9 +835,19 @@ struct Driven {
     usage: Option<Value>,
     cost: Option<f64>,
     /// Largest `modelUsage` sum in this process: the invocation's cumulative tokens.
-    session_tokens: Option<f64>,
+    session_tokens: Option<u64>,
     /// `total_cost_usd` of the frame that set [`Driven::session_tokens`].
     session_cost: Option<f64>,
+    /// The native session the `init` and `result` frames name, and whether they name two: then the totals are no one
+    /// session's.
+    account_session: Option<String>,
+    two_sessions: bool,
+    /// A frame reported a use ([`reports_use`]).
+    used: bool,
+    /// The main thread's last assistant frame was an error other than a rate limit.
+    failed_otherwise: bool,
+    /// `result` frames that are the error of a request the provider refused (DC-TOKACCT T12).
+    refusals: usize,
     diagnostics: usize,
     too_large: bool,
     /// Frames over the limit the reader skipped ([`SKIP`]), numbering their events.
@@ -905,6 +970,11 @@ impl Driven {
             cost: None,
             session_tokens: None,
             session_cost: None,
+            account_session: None,
+            two_sessions: false,
+            used: false,
+            failed_otherwise: false,
+            refusals: 0,
             diagnostics: 0,
             too_large: false,
             skipped: 0,
@@ -940,6 +1010,7 @@ impl Driven {
                 .await;
         };
         self.limit.see(&frame);
+        self.note_account(&frame);
         let key = known::claude_key(&frame);
         if !known::is_known(known::claude(), key.as_deref()) {
             self.unknown_records += 1;
@@ -990,6 +1061,36 @@ impl Driven {
         Ok(())
     }
 
+    /// What any frame says of the attempt's account beside its totals: the native session it ran on, whether anything
+    /// was used, and whether a `result` is the error of a request the provider refused, as [`Limit`] types it: the
+    /// turn's last main-thread assistant frame is a rate limit's error, or the turn has a rejected `rate_limit_event`
+    /// and that frame no other error.
+    fn note_account(&mut self, frame: &Value) {
+        self.used |= reports_use(frame);
+        let result = frame["type"] == "result";
+        if (result || (frame["type"] == "system" && frame["subtype"] == "init"))
+            && let Some(id) = frame["session_id"].as_str()
+        {
+            let first = self.account_session.get_or_insert_with(|| id.to_owned());
+            self.two_sessions |= first != id;
+        }
+        if frame["type"] == "assistant" && frame["parent_tool_use_id"].is_null() {
+            self.failed_otherwise = !frame["error"].is_null() && frame["error"] != "rate_limit";
+        }
+        let refused =
+            self.limit.last.is_some() || (self.limit.rejected.is_some() && !self.failed_otherwise);
+        if result && refused && frame["is_error"] == true {
+            self.refusals += 1;
+        }
+    }
+
+    /// The process did nothing but have its requests refused: every `result` is such an error and no frame reported a
+    /// use. That is a measured 0 (DC-TOKACCT T12): the wait for the limit's reset stays the answer, not a stop for an
+    /// unknown consumption.
+    fn refused_unused(&self) -> bool {
+        self.refusals > 0 && self.refusals == self.results && !self.used
+    }
+
     /// One `result`. `modelUsage` summed across models (input, output, cache read, cache
     /// creation; not the ephemeral cache fields, which repeat creation) is this process's
     /// cumulative. The largest sum counts, so a later all-zero error does not replace it and
@@ -1019,19 +1120,16 @@ impl Driven {
         }
     }
 
-    /// Store the cumulative as the Claude four-field shape `tokens` reads. Absent when no
-    /// `modelUsage` was seen: the fallback `result.usage` (or none) stays.
+    /// The process's own total in the totals-only shape `tokens` reads: the cumulative, or the 0 of refused requests.
+    /// With neither, the fallback `result.usage` (or none) stays.
     fn materialize_usage(&mut self) {
-        let Some(tokens) = self.session_tokens else {
-            return;
-        };
-        self.usage = Some(json!({
-            "input_tokens": tokens,
-            "output_tokens": 0,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
-        }));
-        self.cost = self.session_cost;
+        if let Some(tokens) = self.session_tokens {
+            self.usage = Some(json!({"total": {"totalTokens": tokens}}));
+            self.cost = self.session_cost;
+        } else if self.refused_unused() {
+            self.usage = Some(json!({"total": {"totalTokens": 0}}));
+            self.cost = Some(0.0);
+        }
     }
 
     fn verdict(&self) -> (AttemptState, Option<String>) {

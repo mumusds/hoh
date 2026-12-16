@@ -466,8 +466,8 @@ pub(super) fn move_attempt_with_task(
         details: None,
     })?;
     let f = &m.facts;
-    // A resumed Claude session or Codex exec thread stores a marker. Reduce it to this attempt's
-    // own delta before the row is written (DC-TOKACCT). An ordinary usage object passes through.
+    // The row holds the attempt's own consumption: an agent that resumed a native session prints the session's running
+    // total, reduced here by what the session's earlier attempts recorded (DC-TOKACCT).
     let reduced_usage = super::consult::reduce_attempt_usage(tx, &m.attempt_id, f.usage.as_ref())?;
     if m.from == AttemptState::Prepared && m.to == AttemptState::Starting {
         let at = instant(&m.attempt_id, "started_at", f.started_at.as_deref())?;
