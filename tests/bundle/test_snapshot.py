@@ -1834,6 +1834,833 @@ class Flake68Fix1(Base):
         self.assertTrue(self.wait_until(lambda:not alive(p.pid),limit=3.0))
         self.assertFalse(alive(p.pid))
 
+class Flake68Fix2(Base):
+    """DC-FLAKE68 Amendment 1 (A1-A6) & round-2 half A/B reds and locks (FL68-R-200..R-209, R-253, R-255, R-256)."""
+    _WORKER=(
+        'import os,sys,time\n'
+        'from pathlib import Path\n'
+        'mode=sys.argv[1];d=Path(sys.argv[2])\n'
+        'def pub(name,data):\n'
+        ' p=d/name;q=d/(name+".tmp");q.write_text(data);q.replace(p)\n'
+        'def ident(name):\n'
+        ' st=Path("/proc/self/stat").read_bytes().rsplit(b")",1)[1].split()\n'
+        ' pub(name,f"{os.getpid()} {int(st[19])} {os.getpgrp()} {os.getsid(0)}")\n'
+        'def wait(name,sec):\n'
+        ' end=time.monotonic()+sec\n'
+        ' while not (d/name).exists() and time.monotonic()<end:time.sleep(0.002)\n'
+        ' return (d/name).exists()\n'
+        'orig=os.getpgrp();ident("leader")\n'
+        'if mode=="join":\n'
+        ' if os.fork():\n'
+        '  if not wait("ready",5):os._exit(81)\n'
+        '  os._exit(0)\n'
+        ' for fd in (0,1,2):\n'
+        '  try:os.close(fd)\n'
+        '  except OSError:pass\n'
+        ' os.setpgid(0,0)\n'
+        ' ident("ready")\n'
+        ' if not wait("return-to-group",8):os._exit(82)\n'
+        ' try:os.setpgid(0,orig)\n'
+        ' except OSError as e:pub("join-error",str(e.errno))\n'
+        ' ident("joined")\n'
+        ' if wait("challenge",15):ident("answer")\n'
+        ' os._exit(0)\n'
+        'ident("ready")\n'
+        'if wait("challenge",15):ident("answer")\n'
+        'os._exit(0)\n'
+    )
+    def setUp(self):
+        super().setUp()
+        self._orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
+        self._orig_handlers={s:signal.getsignal(s) for s in snap.SHIELDED}
+        self.addCleanup(self._restore_signals)
+    def _restore_signals(self):
+        # Drain any left-over pending termination signal before restoring mask/handlers so a red failure never kills unittest.
+        signal.pthread_sigmask(signal.SIG_BLOCK,snap.SHIELDED)
+        while True:
+            try:info=signal.sigtimedwait(snap.SHIELDED,0)
+            except InterruptedError:continue
+            if info is None:break
+        for s,h in self._orig_handlers.items():signal.signal(s,h)
+        signal.pthread_sigmask(signal.SIG_SETMASK,self._orig_mask)
+    def _swapped_handlers(self) -> list[str]:
+        return [s.name for s,h in self._orig_handlers.items() if signal.getsignal(s)!=h]
+    @staticmethod
+    def _sigblk_self() -> int:
+        for line in Path('/proc/self/status').read_bytes().splitlines():
+            if line.startswith(b'SigBlk:'):return int(line.split()[1],16)
+        raise AssertionError('SigBlk missing from /proc/self/status')
+    @staticmethod
+    def _proc_stat(pid: int) -> tuple[int,int,int,str]|None:
+        """(start, pgid, sid, state) from /proc/<pid>/stat (bytes, FLAKE-52), or None if gone."""
+        try:
+            f=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()
+            return int(f[19]),int(f[2]),int(f[3]),f[0].decode('ascii','replace')
+        except (OSError,IndexError,ValueError):
+            return None
+    def _ended(self, pid: int, start: int) -> bool:
+        cur=self._proc_stat(pid)
+        return cur is None or cur[0]!=start or cur[3] in ('Z','X','x')
+    def _wait_until(self, cond, limit: float=4.0) -> bool:
+        end=time.monotonic()+limit
+        while not cond():
+            if time.monotonic()>=end:return False
+            time.sleep(0.01)
+        return True
+    def _atomic_ints(self, p: Path, limit: float=4.0) -> list[int]:
+        self.assertTrue(self._wait_until(p.exists,limit),f'{p.name} not written')
+        return [int(x) for x in p.read_text().split()]
+    def _kill_verified_pid(self, pid: int, start: int, sid: int|None=None, pgid: int|None=None) -> None:
+        if pid<=1:return
+        cur=self._proc_stat(pid)
+        if cur is None or cur[0]!=start:return
+        if sid is not None and cur[2]!=sid:return
+        if pgid is not None and cur[1]!=pgid:return
+        try:fd=os.pidfd_open(pid)
+        except ProcessLookupError:return
+        try:
+            again=self._proc_stat(pid)
+            if again is not None and again[0]==start:
+                with contextlib.suppress(ProcessLookupError):signal.pidfd_send_signal(fd,signal.SIGKILL)
+        finally:os.close(fd)
+    def _install_worker(self, stand: StandIn) -> None:
+        hook=f"a=sys.argv[1:]\nif len(a)==3 and a[0]=='fl68f2':\n sys.argv=[sys.argv[0],*a[1:]]\n exec({self._WORKER!r})\n"
+        stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n',hook,1))
+    def test_flake68_fix2_r200_emfile_during_selector_setup_kills_probe_group(self):
+        # FL68-R-200 / R-252 (A2): real EMFILE in selectors.DefaultSelector after real Popen must still kill the probe group.
+        import resource,selectors
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
+        d=self.base/'r200';d.mkdir();actual=[]
+        real_popen=subprocess.Popen;real_sel=selectors.DefaultSelector
+        def cleanup():
+            (d/'challenge').touch(exist_ok=True)
+            for p,st in actual:
+                if self._proc_stat(p.pid) is not None and self._proc_stat(p.pid)[0]==st:
+                    self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+            return p
+        def emfile_sel(*a,**k):
+            if actual:
+                self.assertTrue(self._wait_until((d/'ready').exists,4.0))
+                lim=resource.getrlimit(resource.RLIMIT_NOFILE)
+                try:
+                    resource.setrlimit(resource.RLIMIT_NOFILE,(0,lim[1]))
+                    return real_sel(*a,**k)
+                finally:resource.setrlimit(resource.RLIMIT_NOFILE,lim)
+            return real_sel(*a,**k)
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(snap.selectors,'DefaultSelector',side_effect=emfile_sel):
+            with self.assertRaises(OSError) as cm:
+                snap.probe_copy(c,'claude',['fl68f2','emfile',str(d)],stand.environ,task='fl68f2')
+        self.assertEqual(cm.exception.errno,errno.EMFILE)
+        self.assertEqual(len(actual),1)
+        rec=self._atomic_ints(d/'ready')
+        (d/'challenge').touch()
+        self.assertTrue(self._wait_until(lambda:self._ended(rec[0],rec[1]),4.0),'probe still running after challenge')
+        self.assertFalse((d/'answer').exists(),'R-200: probe survived EMFILE during selector setup and answered challenge')
+        with self.assertRaises(ProcessLookupError):os.killpg(actual[0][0].pid,0)
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_r201_setpgid_leave_and_rejoin_killed_via_pidfd_no_post_reap_killpg(self):
+        # FL68-R-201 (A3): a session member that leaves the pgid via setpgid(0,0) and rejoins before leader reap
+        # must be dead when probe_copy ends, and NO killing signal (sig != 0) may go to numeric P after reap.
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
+        d=self.base/'r201';d.mkdir();actual=[];killpg_events=[];triggered=[]
+        real_popen=subprocess.Popen;real_wait=subprocess.Popen.wait;real_killpg=os.killpg
+        def cleanup():
+            (d/'return-to-group').touch(exist_ok=True);(d/'challenge').touch(exist_ok=True)
+            if (d/'ready').exists():
+                cpid,cstart,_,csid=map(int,(d/'ready').read_text().split())
+                self._kill_verified_pid(cpid,cstart,sid=csid)
+            for p in actual:
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):actual.append(p)
+            return p
+        def spy_wait(obj,*a,**k):
+            if actual and obj is actual[-1] and not triggered:
+                triggered.append(1)
+                (d/'return-to-group').touch()
+                # Give a surviving child a brief window to rejoin before reap (if A3 already killed it, it won't write joined).
+                self._wait_until((d/'joined').exists,0.2)
+            return real_wait(obj,*a,**k)
+        def spy_killpg(pg,sig):
+            if actual and pg==actual[-1].pid:
+                killpg_events.append((int(sig),actual[-1].returncode))
+            return real_killpg(pg,sig)
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(real_popen,'wait',spy_wait),\
+             patch.object(os,'killpg',side_effect=spy_killpg):
+            try:snap.probe_copy(c,'claude',['fl68f2','join',str(d)],stand.environ,task='fl68f2')
+            except snap.MakeFailed:pass
+        self.assertEqual(len(actual),1)
+        leader=actual[0].pid;rec=self._atomic_ints(d/'ready')
+        self.assertEqual(rec[3],leader,'child must share session with probe leader')
+        self.assertNotEqual(rec[2],leader,'child left pgid via setpgid(0,0)')
+        (d/'return-to-group').touch(exist_ok=True);(d/'challenge').touch()
+        self.assertTrue(self._wait_until(lambda:self._ended(rec[0],rec[1]),4.0),'child did not end')
+        self.assertFalse((d/'answer').exists(),'R-201: setpgid leave/rejoin session member survived and answered challenge')
+        with self.assertRaises(ProcessLookupError):os.killpg(leader,0)
+        post_reap_kills=[(sig,rc) for sig,rc in killpg_events if rc is not None and sig!=0]
+        self.assertEqual(post_reap_kills,[],f'R-201/A3: killing signal sent to numeric P after reap: {killpg_events}')
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_r202_observe_finish_first_scan_emfile_still_kills_root_session(self):
+        # FL68-R-202 (A4): EMFILE on the first /proc scan inside _Trace.finish() must NOT skip killing the root session.
+        # Window-B stand-in style (no ptrace of our own).
+        import resource
+        stand,res=self.made();c=Path(res['path']);d=self.base/'r202';d.mkdir()
+        code='import os;os.close(1);os.close(2)\n'+self._WORKER
+        real_popen=subprocess.Popen;real_listdir=os.listdir
+        actual=[];armed=[];scans=[]
+        def cleanup():
+            (d/'challenge').touch(exist_ok=True)
+            for p,st in actual:
+                self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spawn(cmd,*a,**k):
+            if not k.get('start_new_session'):return real_popen(cmd,*a,**k)
+            k=dict(k);k.pop('preexec_fn',None)
+            p=real_popen([PY,'-c',code,'emfile',str(d)],*a,**k)
+            st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+            return p
+        def fake_run(tr,argv,*a):
+            self.assertTrue(self._wait_until((d/'ready').exists,4.0))
+            armed.append(1)
+        def listing(path='.'):
+            if armed and path=='/proc':
+                scans.append(len(scans)+1)
+                if len(scans)==1:
+                    lim=resource.getrlimit(resource.RLIMIT_NOFILE)
+                    try:
+                        resource.setrlimit(resource.RLIMIT_NOFILE,(0,lim[1]))
+                        return real_listdir(path)
+                    finally:resource.setrlimit(resource.RLIMIT_NOFILE,lim)
+            return real_listdir(path)
+        with patch.object(snap,'_child_subreaper',return_value=False),\
+             patch.object(snap.subprocess,'Popen',side_effect=spawn),\
+             patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+             patch.object(snap._Trace,'run',fake_run),\
+             patch.object(os,'listdir',side_effect=listing),\
+             patch.object(snap,'_ptrace',side_effect=AssertionError('unexpected ptrace')):
+            try:snap.observe_snapshot(c,stand.environ,task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+            except (OSError,snap.MakeFailed):pass
+        self.assertEqual(len(actual),1);self.assertGreaterEqual(len(scans),1)
+        rec=self._atomic_ints(d/'ready')
+        (d/'challenge').touch()
+        self.assertTrue(self._wait_until(lambda:self._ended(rec[0],rec[1]),4.0))
+        self.assertFalse((d/'answer').exists(),'R-202: observed root survived EMFILE on first _Trace.finish scan')
+        with self.assertRaises(ProcessLookupError):os.killpg(actual[0][0].pid,0)
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_r203_signal_at_cleanup_entry_removes_staging_and_keeps_first_signal(self):
+        # FL68-R-203 / R-250 (A1): real signal at the staging cleanup entry (single after probe fail, and double after
+        # E-probe SIGTERM) must remove staging, restore handlers & mask, and keep the first signal.
+        with self.subTest('single SIGHUP at staging cleanup entry after probe failure'):
+            want_bits=(1<<(int(signal.SIGTERM)-1))|(1<<(int(signal.SIGHUP)-1))|(1<<(int(signal.SIGINT)-1))
+            s=StandIn(self.base/'install-a',version_exit=17);root=self.base/'snaps-a'
+            hits=[];blk_in_cleanup=[]
+            if hasattr(snap,'_run_cleanup'):
+                real_rc=snap._run_cleanup
+                def hook_rc(fn):
+                    err=sys.exception()
+                    if not hits and isinstance(err,snap.MakeFailed) and not getattr(snap,'_SHIELD_DEPTH',0):
+                        hits.append('pre-retry');blk_in_cleanup.append(self._sigblk_self()&want_bits)
+                        os.kill(os.getpid(),signal.SIGHUP)
+                    return real_rc(fn)
+                cm_patch=patch.object(snap,'_run_cleanup',side_effect=hook_rc)
+            else:
+                real_cs=snap.cleanup_staging
+                def hook_cs(*a,**k):
+                    if not hits:
+                        hits.append('cleanup-entry');blk_in_cleanup.append(self._sigblk_self()&want_bits)
+                        os.kill(os.getpid(),signal.SIGHUP)
+                    return real_cs(*a,**k)
+                cm_patch=patch.object(snap,'cleanup_staging',side_effect=hook_cs)
+            with cm_patch:
+                with self.assertRaises((snap.MakeFailed,snap.Terminated)):
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(len(hits),1)
+            self.assertEqual(blk_in_cleanup,[want_bits],'A1: signal mask restored before staging cleanup')
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[],
+                             'R-203: staging survived signal at cleanup entry')
+            self.assertEqual(self._swapped_handlers(),[])
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+        with self.subTest('double signal: SIGTERM in E-probe cleanup then SIGHUP at staging cleanup entry'):
+            s=StandIn(self.base/'install-b');root=self.base/'snaps-b'
+            real_rm=snap._remove_owned_dir;hits=[]
+            def hook_rm(*a,**k):
+                val=real_rm(*a,**k)
+                if not hits:hits.append('term');os.kill(os.getpid(),signal.SIGTERM)
+                return val
+            if hasattr(snap,'_run_cleanup'):
+                real_rc=snap._run_cleanup
+                def hook_rc2(fn):
+                    err=sys.exception()
+                    if len(hits)==1 and isinstance(err,snap.Terminated) and not getattr(snap,'_SHIELD_DEPTH',0):
+                        hits.append('hup');os.kill(os.getpid(),signal.SIGHUP)
+                    return real_rc(fn)
+                cm_patch2=patch.object(snap,'_run_cleanup',side_effect=hook_rc2)
+            else:
+                real_cs=snap.cleanup_staging
+                def hook_cs2(*a,**k):
+                    if len(hits)==1:hits.append('hup');os.kill(os.getpid(),signal.SIGHUP)
+                    return real_cs(*a,**k)
+                cm_patch2=patch.object(snap,'cleanup_staging',side_effect=hook_cs2)
+            with patch.object(snap,'_remove_owned_dir',side_effect=hook_rm),cm_patch2:
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(hits,['term','hup'])
+            self.assertEqual(str(cm.exception),'SIGTERM','R-203/RV9: first signal SIGTERM must be raised, not SIGHUP')
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[],
+                             'R-203: staging survived double signal at cleanup entry')
+            self.assertEqual(self._swapped_handlers(),[])
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+    def test_flake68_fix2_r204_signal_after_mkdir_and_unknown_identity_after_create(self):
+        # FL68-R-204 (A1 + A2): (a) real SIGTERM right after os.mkdir('bin') before identity registration still removes
+        # staging cleanly; (b) non-signal OSError during identity read after create keeps entry as unknown-identity
+        # (refused by cleanup, reported, never silently leaked).
+        with self.subTest('real SIGTERM after mkdir before registration'):
+            s=StandIn(self.base/'install-a');root=self.base/'snaps-a'
+            real_mkdir=os.mkdir;hits=[]
+            def after_mkdir(name,*a,**k):
+                val=real_mkdir(name,*a,**k)
+                if not hits and name=='bin' and 'dir_fd' in k:
+                    p=Path(os.readlink(f'/proc/self/fd/{k["dir_fd"]}'))
+                    if p.parent==root/'.staging':
+                        hits.append(p.name);os.kill(os.getpid(),signal.SIGTERM)
+                return val
+            with patch.object(os,'mkdir',side_effect=after_mkdir):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(len(hits),1)
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[],
+                             'R-204: owned bin created before registration leaked staging')
+            self.assertEqual(self._swapped_handlers(),[])
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+        with self.subTest('non-signal OSError during identity read after mkdir is refused and reported'):
+            s=StandIn(self.base/'install-b');root=self.base/'snaps-b'
+            real_mkdir=os.mkdir;real_open=os.open;made_bin=[];failed_open=[]
+            def spy_mkdir(name,*a,**k):
+                val=real_mkdir(name,*a,**k)
+                if not made_bin and name=='bin' and 'dir_fd' in k:
+                    p=Path(os.readlink(f'/proc/self/fd/{k["dir_fd"]}'))
+                    if p.parent==root/'.staging':made_bin.append(p.name)
+                return val
+            def fail_open(name,*a,**k):
+                if made_bin and not failed_open and name=='bin' and 'dir_fd' in k:
+                    failed_open.append(1);raise OSError(errno.EIO,'injected identity read error')
+                return real_open(name,*a,**k)
+            with patch.object(os,'mkdir',side_effect=spy_mkdir),patch.object(os,'open',side_effect=fail_open):
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(len(failed_open),1)
+            msg=str(cm.exception)
+            self.assertIn('injected identity read error',msg)
+            self.assertIn('staging cleanup stopped',msg)
+            self.assertIn('bin',msg)
+            self.assertTrue(sorted(os.listdir(root/'.staging')),'unknown-identity entry must be refused, not silently deleted')
+    def test_flake68_fix2_r205_signal_during_handler_install_and_final_restore_restores_all(self):
+        # FL68-R-205 / R-251 (A1): real signal during handler install AND at final restore entry must restore every
+        # handler and caller mask, and raise the signal.
+        with self.subTest('signal during install_termination_handlers'):
+            s=StandIn(self.base/'install-a');root=self.base/'snaps-a'
+            real_sig=signal.signal;hits=[]
+            def swap(sig,h):
+                old=real_sig(sig,h)
+                if not hits and sig==signal.SIGTERM and 'install_termination_handlers' in getattr(h,'__qualname__',''):
+                    hits.append(sig.name);os.kill(os.getpid(),signal.SIGTERM)
+                return old
+            with patch.object(signal,'signal',side_effect=swap):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(hits,['SIGTERM'])
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertEqual(self._swapped_handlers(),[],'R-205: handlers left swapped after install signal')
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
+        with self.subTest('signal at final restore_handlers entry'):
+            caller_ran=[]
+            def caller_h(sig,frame):caller_ran.append(sig)
+            for _s in (signal.SIGTERM,signal.SIGHUP):signal.signal(_s,caller_h)
+            s=StandIn(self.base/'install-b');root=self.base/'snaps-b'
+            real_restore=snap.restore_handlers;hits=[];blk_in_restore=[]
+            want_bits=(1<<(int(signal.SIGTERM)-1))|(1<<(int(signal.SIGHUP)-1))|(1<<(int(signal.SIGINT)-1))
+            def before_restore(prev):
+                hits.append(1);blk_in_restore.append(self._sigblk_self()&want_bits)
+                os.kill(os.getpid(),signal.SIGHUP)
+                return real_restore(prev)
+            with patch.object(snap,'restore_handlers',side_effect=before_restore):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertTrue(hits)
+            self.assertEqual(str(cm.exception),'SIGHUP')
+            self.assertEqual(blk_in_restore,[want_bits],'A1: mask was restored before restore_handlers ran')
+            self.assertEqual(caller_ran,[],'A1: pending signal was not consumed before unblock and fired caller handler')
+            for _s in (signal.SIGTERM,signal.SIGHUP):self.assertIs(signal.getsignal(_s),caller_h,'R-205: handler left swapped')
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+    def test_flake68_fix2_r206_first_exception_kept_and_cleanup_result_never_discarded(self):
+        # FL68-R-206 (A1 + A5): (a) SIGTERM in _make_in + SIGHUP in final restore raises SIGTERM (first signal);
+        # (b) exception/signal during E-probe cleanup in make() and observe_snapshot() is never discarded.
+        with self.subTest('case 1: SIGTERM in main work then SIGHUP in restore raises SIGTERM'):
+            s=StandIn(self.base/'install-a');root=self.base/'snaps-a'
+            real_common_restore=snap._common_restore_handlers;hits=[]
+            def body(*a,**k):
+                hits.append('make');os.kill(os.getpid(),signal.SIGTERM)
+                # Under A1, blocked SIGTERM does not raise inside body; simulate check point / stop or return.
+                if hasattr(snap,'_check_interrupted'):snap._check_interrupted()
+            def restore(prev):
+                hits.append('restore')
+                if len(hits)==2:os.kill(os.getpid(),signal.SIGHUP)
+                return real_common_restore(prev)
+            with patch.object(snap,'_make_in',side_effect=body),\
+                 patch.object(snap,'_common_restore_handlers',side_effect=restore):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertEqual(str(cm.exception),'SIGTERM','R-206: first signal SIGTERM replaced by SIGHUP')
+            self.assertEqual(self._swapped_handlers(),[])
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask)
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
+        with self.subTest('case 2a: exception during E-probe cleanup in make is never discarded'):
+            s=StandIn(self.base/'install-b');root=self.base/'snaps-b'
+            real_rm=snap._remove_owned_dir;hits=[]
+            def interrupted(*a,**k):
+                hits.append(1)
+                if len(hits)==1:raise KeyboardInterrupt('first-interruption')
+                return real_rm(*a,**k)
+            with patch.object(snap,'_remove_owned_dir',side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt) as cm:
+                    snap.make(root,s.environ,task='fl68f2')
+            self.assertIn('first-interruption',str(cm.exception))
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
+        with self.subTest('case 2b: exception during E-probe cleanup in observe_snapshot is never discarded'):
+            stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+            real_popen=subprocess.Popen;real_rm=snap._remove_owned_dir;hits=[]
+            def spawn(cmd,*a,**k):
+                if k.get('start_new_session'):
+                    k=dict(k);k.pop('preexec_fn',None)
+                    return real_popen([PY,'-c','pass'],*a,**k)
+                return real_popen(cmd,*a,**k)
+            def interrupted(*a,**k):
+                hits.append(1)
+                if len(hits)==1:raise KeyboardInterrupt('observe-eprobe-int')
+                return real_rm(*a,**k)
+            with patch.object(snap,'_child_subreaper',return_value=False),\
+                 patch.object(snap.subprocess,'Popen',side_effect=spawn),\
+                 patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+                 patch.object(snap._Trace,'run',lambda tr,argv,*a:None),\
+                 patch.object(snap._Trace,'finish',lambda tr:(snap.terminate_group(tr.p,grace=0.2),None)[1]),\
+                 patch.object(snap,'_remove_owned_dir',side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt) as cm:
+                    snap.observe_snapshot(c,env,task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+            self.assertIn('observe-eprobe-int',str(cm.exception))
+    def test_flake68_fix2_r207_transient_oserror_after_fchmod_retries_and_removes_staging(self):
+        # FL68-R-207 (A4): transient OSError injected right after the tool's own fchmod in staging cleanup must retry,
+        # recognize the tool's own updated identity on the owner, and remove staging.
+        stand=StandIn(self.base/'install',version_exit=17)
+        real_fchmod=snap._fchmod_checked;real_cleanup=snap.cleanup_staging
+        in_cleanup=[];done=[]
+        def spy_cleanup(*a,**k):
+            in_cleanup.append(1)
+            try:return real_cleanup(*a,**k)
+            finally:in_cleanup.pop()
+        def fail_once_after_fchmod(*a,**k):
+            rv=real_fchmod(*a,**k)
+            if in_cleanup and not done:
+                done.append(a[1]);raise OSError(errno.EAGAIN,'transient after fchmod')
+            return rv
+        with patch.object(snap,'cleanup_staging',side_effect=spy_cleanup),\
+             patch.object(snap,'_fchmod_checked',side_effect=fail_once_after_fchmod):
+            with self.assertRaises(snap.MakeFailed) as cm:
+                snap.make(self.root,stand.environ,task='fl68f2')
+        self.assertEqual(len(done),1)
+        self.assertNotIn('changed after make created it',str(cm.exception))
+        self.assertEqual(self.staging_children(),[],'R-207: retried staging cleanup rejected its own fchmod and left staging')
+    def test_flake68_fix2_r208_no_killing_signal_to_pgid_after_leader_reap(self):
+        # FL68-R-208 (A3 + A4): after leader is reaped, retrying or continuing group empty proof must NEVER send a
+        # killing signal (SIGTERM/SIGKILL) to the numeric pgid P — only signal 0 is allowed to P after reap.
+        class Model:
+            pid=99999999;returncode=None
+            def wait(self,timeout=None):self.returncode=0;return 0
+        # Case 1: already-reaped leader passed to terminate_group must never get SIGKILL/SIGTERM.
+        m1=Model();m1.returncode=0;calls1=[]
+        def kp1(pg,sig):
+            calls1.append((int(sig),m1.returncode))
+            if sig==0:raise ProcessLookupError()
+        patches1=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp1)]
+        if hasattr(snap,'_scan_session_members'):
+            patches1.append(patch.object(snap,'_scan_session_members',return_value=([],True)))
+        if hasattr(snap,'_pgrp_other_members'):
+            patches1.append(patch.object(snap,'_pgrp_other_members',return_value=[]))
+        with contextlib.ExitStack() as st:
+            for p in patches1:st.enter_context(p)
+            snap.terminate_group(m1)
+        self.assertNotIn((int(signal.SIGKILL),0),calls1,f'R-208: SIGKILL sent after reap: {calls1}')
+        self.assertNotIn((int(signal.SIGTERM),0),calls1,f'R-208: SIGTERM sent after reap: {calls1}')
+        self.assertIn((0,0),calls1)
+        # Case 2: transient EAGAIN on post-reap killpg(P, 0) retries signal 0 without re-sending SIGKILL.
+        m2=Model();calls2=[];zero_tries=[0]
+        def kp2(pg,sig):
+            calls2.append((int(sig),m2.returncode))
+            if sig==0:
+                zero_tries[0]+=1
+                if zero_tries[0]==1:raise OSError(errno.EAGAIN,'transient killpg(0)')
+                raise ProcessLookupError()
+        patches2=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp2)]
+        if hasattr(snap,'_scan_session_members'):
+            patches2.append(patch.object(snap,'_scan_session_members',return_value=([],True)))
+        if hasattr(snap,'_pgrp_other_members'):
+            patches2.append(patch.object(snap,'_pgrp_other_members',return_value=[]))
+        with contextlib.ExitStack() as st:
+            for p in patches2:st.enter_context(p)
+            snap.terminate_group(m2)
+        self.assertEqual(zero_tries[0],2)
+        self.assertNotIn((int(signal.SIGKILL),0),calls2,f'R-208: SIGKILL sent after reap on retry: {calls2}')
+        self.assertIn((int(signal.SIGKILL),None),calls2)
+        self.assertIn((0,0),calls2)
+    def test_flake68_fix2_r209_observe_finish_proves_session_empty_after_root_reaped(self):
+        # FL68-R-209 (A3): even when _Trace has already reaped the root (root_reaped=True), _Trace.finish() must
+        # still scan the root's session (sid == root), kill any remaining member via pidfd, and NEVER signal the
+        # already-reaped root pid via os.kill or os.killpg.
+        stand,res=self.made();c=Path(res['path']);d=self.base/'r209';d.mkdir()
+        code='import os;os.close(1);os.close(2)\n'+self._WORKER
+        real_popen=subprocess.Popen;real_kill=os.kill;real_killpg=os.killpg
+        actual=[];signalled_root=[]
+        def cleanup():
+            (d/'return-to-group').touch(exist_ok=True);(d/'challenge').touch(exist_ok=True)
+            if (d/'ready').exists():
+                cpid,cstart,_,csid=map(int,(d/'ready').read_text().split())
+                self._kill_verified_pid(cpid,cstart,sid=csid)
+            for p in actual:
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spawn(cmd,*a,**k):
+            if not k.get('start_new_session'):return real_popen(cmd,*a,**k)
+            k=dict(k);k.pop('preexec_fn',None)
+            p=real_popen([PY,'-c',code,'join',str(d)],*a,**k)
+            actual.append(p);return p
+        def fake_run(tr,argv,*a):
+            # Wait for the setpgid child to report ready and the leader to exit, then reap the leader via tr.poll().
+            self.assertTrue(self._wait_until((d/'ready').exists,4.0))
+            self.assertTrue(self._wait_until(lambda:(tr.poll(),tr.root_reaped)[1],4.0),'leader was not reaped')
+            self.assertTrue(tr.root_reaped)
+        def spy_kill(pid,sig):
+            if actual and pid==actual[-1].pid:signalled_root.append(('kill',pid,int(sig)))
+            return real_kill(pid,sig)
+        def spy_killpg(pg,sig):
+            if actual and pg==actual[-1].pid:signalled_root.append(('killpg',pg,int(sig)))
+            return real_killpg(pg,sig)
+        with patch.object(snap,'_child_subreaper',return_value=False),\
+             patch.object(snap.subprocess,'Popen',side_effect=spawn),\
+             patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+             patch.object(snap._Trace,'run',fake_run),\
+             patch.object(snap.os,'kill',side_effect=spy_kill),\
+             patch.object(snap.os,'killpg',side_effect=spy_killpg),\
+             patch.object(snap,'_ptrace',side_effect=AssertionError('unexpected ptrace')):
+            snap.observe_snapshot(c,stand.environ,task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+        self.assertEqual(len(actual),1)
+        rec=self._atomic_ints(d/'ready')
+        self.assertEqual(rec[3],actual[0].pid,'child must share session with reaped root')
+        (d/'return-to-group').touch(exist_ok=True);(d/'challenge').touch()
+        self.assertTrue(self._wait_until(lambda:self._ended(rec[0],rec[1]),4.0))
+        self.assertFalse((d/'answer').exists(),'R-209: session member survived observe_snapshot after root was reaped')
+        self.assertEqual(signalled_root,[],f'reaped root must never be signalled again: {signalled_root}')
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_r253_run_probe_fails_when_pipe_held_past_reader_grace(self):
+        # FL68-R-253 (half B): when a setsid child still holds the probe's stdout open past READER_GRACE, run_probe
+        # must raise MakeFailed (never silently return OK with possibly truncated output).
+        stand=StandIn(self.base/'install');f_ident=self.base/'r253-esc';f_rel=self.base/'r253-rel'
+        child_code=(
+            f'import os,time\nfrom pathlib import Path\n'
+            f'st=Path("/proc/self/stat").read_bytes().rsplit(b")",1)[1].split()\n'
+            f'p=Path({str(f_ident)!r});q=p.with_suffix(".tmp");q.write_text(f"{{os.getpid()}} {{int(st[19])}} {{os.getpgrp()}} {{os.getsid(0)}}");q.replace(p)\n'
+            f'end=time.monotonic()+15\n'
+            f'while not Path({str(f_rel)!r}).exists() and time.monotonic()<end:time.sleep(0.01)\n'
+        )
+        hook=(
+            'a=sys.argv[1:]\n'
+            'if a==["--version"]:\n'
+            ' import subprocess,time\n'
+            f' subprocess.Popen([sys.executable,"-c",{child_code!r}],start_new_session=True)\n'
+            f' end=time.monotonic()+5\n'
+            f' while not os.path.exists({str(f_ident)!r}) and time.monotonic()<end:time.sleep(0.01)\n'
+        )
+        stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n',hook,1))
+        def cleanup():
+            f_rel.touch(exist_ok=True)
+            if f_ident.exists():
+                pid,st,pg,sd=map(int,f_ident.read_text().split())
+                if not self._wait_until(lambda:self._ended(pid,st),2.0):
+                    self._kill_verified_pid(pid,st,sid=sd,pgid=pg)
+                    self._wait_until(lambda:self._ended(pid,st),2.0)
+        self.addCleanup(cleanup)
+        with patch.object(snap,'READER_GRACE',0.4),patch.object(snap,'PROBE_TIMEOUT',8):
+            with self.assertRaises(snap.MakeFailed) as cm:
+                snap.make(self.root,stand.environ,task='fl68f2')
+        self.assertIn('still open',str(cm.exception))
+        self.assertIn('after every process of the probe was reaped',str(cm.exception))
+        self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_r255_eprobe_dir_reason_attached_to_any_exception(self):
+        # FL68-R-255 (A5): E-probe directory not-removed reason is attached to ANY in-flight exception (including
+        # subprocess.SubprocessError from a failed preexec_fn), in both _observe_once and run_probe.
+        stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+        real_popen=subprocess.Popen
+        for idx,(label,call) in enumerate((
+            ('observe_snapshot',lambda:snap.observe_snapshot(c,env,task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})),
+            ('probe_copy',lambda:snap.probe_copy(c,'claude',['--version'],env,task='fl68f2')),
+        )):
+            with self.subTest(label):
+                moved=self.base/f'r255-moved-{idx}'
+                def boom(*a,**k):
+                    if k.get('start_new_session'):
+                        os.rename(k['cwd'],moved)
+                        raise subprocess.SubprocessError('Exception occurred in preexec_fn.')
+                    return real_popen(*a,**k)
+                with patch.object(snap,'_child_subreaper',return_value=False),\
+                     patch.object(snap.subprocess,'Popen',side_effect=boom):
+                    with self.assertRaises(Exception) as cm:call()
+                text=str(cm.exception)+' '+str(getattr(cm.exception,'__notes__',[]))
+                self.assertIn('Exception occurred in preexec_fn.',text)
+                self.assertIn('E-probe directory not removed',text)
+                self.assertIn('is gone',text)
+    def test_flake68_fix2_r256_window_b_wait_phase_marker_ignores_terminate_group(self):
+        # FL68-R-256 (half B): stripping Window B's handshake and skipping the wait phase must make the Window-B test
+        # FAIL — terminate_group's _waitid_exited must never satisfy the wait_phase marker.
+        C=Flake68ProbeSignalWindows;orig=C.install_stubborn_probe
+        case=C('test_flake68_window_b_second_signal_before_terminate_shield_kills_probe_group')
+        real_popen=subprocess.Popen;real_wait=snap._waitid_exited
+        callers=[]
+        def no_handshake(inst,s,pidfile,*,send_sigterm,wait_ready=None):
+            return orig(inst,s,pidfile,send_sigterm=send_sigterm)
+        def gated_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                end=time.monotonic()+5
+                while time.monotonic()<end:
+                    # Wait until SIGTERM is pending (A1 mask) or recorded in shield closure (pre-A1) before wait loop runs.
+                    if signal.SIGTERM in signal.sigpending():break
+                    h=signal.getsignal(signal.SIGTERM)
+                    try:
+                        import inspect
+                        if inspect.getclosurevars(h).nonlocals.get('got'):break
+                    except TypeError:pass
+                    time.sleep(0.005)
+            return p
+        def spy_waitid(pid):
+            f=sys._getframe(1);names=[]
+            while f is not None and len(names)<12:names.append(f.f_code.co_name);f=f.f_back
+            callers.append('terminate_group' if 'terminate_group' in names else 'poll_loop')
+            return real_wait(pid)
+        with patch.object(C,'install_stubborn_probe',no_handshake),\
+             patch.object(snap,'_waitid_exited',side_effect=spy_waitid),\
+             patch.object(subprocess,'Popen',side_effect=gated_popen):
+            res=case.run()
+        self.assertNotIn('poll_loop',callers,f'schedule did not skip wait phase: {callers}')
+        self.assertFalse(res.wasSuccessful(),'R-256: wait_phase marker was falsely satisfied by terminate_group alone')
+    def test_flake68_fix2_a1_signal_mask_blocked_restored_child_reset_and_single_thread(self):
+        # DC-FLAKE68 A1/A6: (a) SigBlk contains TERM/HUP/INT during make, probe_copy and observe_snapshot;
+        # (b) caller's mask is restored exactly; (c) spawned probe has SigBlk == 0; (d) non-main thread or
+        # active_count() != 1 fails BEFORE creating anything.
+        want_bits=(1<<(int(signal.SIGTERM)-1))|(1<<(int(signal.SIGHUP)-1))|(1<<(int(signal.SIGINT)-1))
+        caller_mask=self._orig_mask|{signal.SIGUSR1}
+        signal.pthread_sigmask(signal.SIG_SETMASK,caller_mask)
+        stand=StandIn(self.base/'install')
+        child_mask_file=self.base/'child-sigblk'
+        hook=(
+            'a=sys.argv[1:]\n'
+            'if a==["--version"]:\n'
+            ' for _l in open("/proc/self/status","rb").read().splitlines():\n'
+            f'  if _l.startswith(b"SigBlk:"):open({str(child_mask_file)!r},"w").write(_l.split()[1].decode());break\n'
+        )
+        stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n',hook,1))
+        observed_masks:dict[str,int]={}
+        real_run_probe=snap.run_probe
+        def spy_run_probe(*a,**k):
+            observed_masks.setdefault('in_run_probe',self._sigblk_self())
+            return real_run_probe(*a,**k)
+        with patch.object(snap,'run_probe',side_effect=spy_run_probe):
+            r=snap.make(self.root,stand.environ,task='fl68f2')
+        c=Path(r['path'])
+        self.assertEqual(observed_masks.get('in_run_probe',0)&want_bits,want_bits,'A1: TERM/HUP/INT not blocked during make')
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),caller_mask,'A1: caller mask not restored exactly after make')
+        self.assertEqual(int(child_mask_file.read_text(),16),0,'A1: spawned probe did not have SigBlk: 0')
+        # probe_copy
+        observed_masks.clear();child_mask_file.unlink()
+        with patch.object(snap,'run_probe',side_effect=spy_run_probe):
+            snap.probe_copy(c,'claude',['--version'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f2')
+        self.assertEqual(observed_masks.get('in_run_probe',0)&want_bits,want_bits,'A1: TERM/HUP/INT not blocked during probe_copy')
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),caller_mask,'A1: caller mask not restored exactly after probe_copy')
+        self.assertEqual(int(child_mask_file.read_text(),16),0,'A1: probe_copy child did not have SigBlk: 0')
+        # observe_snapshot (Window-B stand-in, no ptrace)
+        observed_masks.clear();obs_child_mask=self.base/'obs-sigblk'
+        real_popen=subprocess.Popen
+        def obs_spawn(cmd,*a,**k):
+            if k.get('start_new_session'):
+                observed_masks['in_observe']=self._sigblk_self()
+                # Exercise the real _child_setup mask reset without PTRACE_TRACEME.
+                k=dict(k);k.pop('preexec_fn',None)
+                if hasattr(snap,'_child_setup'):k['preexec_fn']=snap._child_setup
+                code=(
+                    'for _l in open("/proc/self/status","rb").read().splitlines():\n'
+                    f' if _l.startswith(b"SigBlk:"):open({str(obs_child_mask)!r},"w").write(_l.split()[1].decode());break\n'
+                )
+                return real_popen([PY,'-c',code],*a,**k)
+            return real_popen(cmd,*a,**k)
+        with patch.object(snap,'_child_subreaper',return_value=False),\
+             patch.object(snap.subprocess,'Popen',side_effect=obs_spawn),\
+             patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+             patch.object(snap._Trace,'run',lambda tr,argv,*a:None),\
+             patch.object(snap._Trace,'finish',lambda tr:(snap.terminate_group(tr.p,grace=0.2),None)[1]):
+            snap.observe_snapshot(c,{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+        self.assertEqual(observed_masks.get('in_observe',0)&want_bits,want_bits,'A1: TERM/HUP/INT not blocked during observe_snapshot')
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),caller_mask,'A1: caller mask not restored exactly after observe_snapshot')
+        self.assertEqual(int(obs_child_mask.read_text(),16),0,'A1: observe child did not have SigBlk: 0')
+        # Single-thread / main-thread check: must fail BEFORE creating anything.
+        mt_root=self.base/'mt-root'
+        stop=threading.Event();th=threading.Thread(target=stop.wait,args=(60,),daemon=True);th.start()
+        try:
+            with self.assertRaises(snap.MakeFailed):snap.make(mt_root,stand.environ,task='fl68f2')
+            self.assertFalse(mt_root.exists(),'A1: make created directory despite extra live thread')
+            with self.assertRaises(snap.MakeFailed):
+                snap.probe_copy(c,'claude',['--version'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f2')
+            with self.assertRaises(snap.MakeFailed):
+                snap.observe_snapshot(c,{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+        finally:
+            stop.set();th.join(5)
+        # Off main thread check
+        worker_err=[]
+        def run_off_main():
+            try:snap.make(mt_root,stand.environ,task='fl68f2')
+            except BaseException as exc:worker_err.append(exc)
+        wt=threading.Thread(target=run_off_main);wt.start();wt.join(5)
+        self.assertEqual(len(worker_err),1);self.assertIsInstance(worker_err[0],snap.MakeFailed)
+        self.assertFalse(mt_root.exists(),'A1: make created directory when called off main thread')
+    def test_flake68_fix2_a1_promptness_in_wait_trace_and_copy_loops(self):
+        # DC-FLAKE68 A1/A6: a pending signal ends the wait loop, _Trace.run, and a copy loop promptly within
+        # PROBE_POLL + cleanup bound while signals stay blocked throughout.
+        want_bits=(1<<(int(signal.SIGTERM)-1))|(1<<(int(signal.SIGHUP)-1))|(1<<(int(signal.SIGINT)-1))
+        stand=StandIn(self.base/'install')
+        # Add 35 extra files in pi release tree for copy-loop promptness.
+        extra_dir=stand.pi_release/'bulk'
+        extra_dir.mkdir(parents=True,exist_ok=True)
+        for i in range(35):write(extra_dir/f'f{i:02d}.txt',f'payload-{i}\n')
+        # Subtest 1: copy loop promptness
+        with self.subTest('copy loop promptness'):
+            root_cp=self.base/'snaps-copy'
+            real_cf=snap.Staging.copy_file;seen=[];after_sig=[];blk_during=[]
+            def spy_cf(st,src,rel):
+                blk_during.append(self._sigblk_self()&want_bits)
+                if len(seen)==2:os.kill(os.getpid(),signal.SIGTERM)
+                elif len(seen)>2:after_sig.append(rel)
+                seen.append(rel)
+                return real_cf(st,src,rel)
+            t0=time.monotonic()
+            with patch.object(snap.Staging,'copy_file',spy_cf):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(root_cp,stand.environ,task='fl68f2')
+            elapsed=time.monotonic()-t0
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertTrue(blk_during and all(b==want_bits for b in blk_during),'A1: signals not blocked in copy loop')
+            self.assertLessEqual(len(after_sig),1,f'copy loop did not stop promptly after signal: {after_sig}')
+            self.assertLess(elapsed,3.0)
+            self.assertEqual(sorted(os.listdir(root_cp/'.staging')) if (root_cp/'.staging').exists() else [],[])
+        # Subtest 2: wait loop promptness
+        with self.subTest('wait loop promptness'):
+            c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
+            env={**stand.environ,'PATH':'/usr/bin:/bin'};real_popen=subprocess.Popen;sent=[];blk=[]
+            def spy_popen(cmd,*a,**k):
+                if k.get('start_new_session'):
+                    blk.append(self._sigblk_self()&want_bits)
+                    return real_popen([PY,'-c','import time;time.sleep(30)  # fl68f2-wait'],*a,**k)
+                return real_popen(cmd,*a,**k)
+            real_wait=snap._waitid_exited
+            def spy_wait(pid):
+                if not sent:sent.append(1);os.kill(os.getpid(),signal.SIGTERM)
+                return real_wait(pid)
+            t0=time.monotonic()
+            with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+                 patch.object(snap,'_waitid_exited',side_effect=spy_wait):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.probe_copy(c,'claude',['--version'],env,task='fl68f2')
+            elapsed=time.monotonic()-t0
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertEqual(blk,[want_bits])
+            self.assertLess(elapsed,4.0)
+            self.assertEqual(self.staging_children(),[])
+        # Subtest 3: _Trace.run promptness (real _Trace.run, stub tracee, no ptrace)
+        with self.subTest('_Trace.run promptness'):
+            c=Path(snap.make(self.root,stand.environ,task='fl68f2',now='2026-03-01')['path'])
+            env={**stand.environ,'PATH':'/usr/bin:/bin'};real_popen=subprocess.Popen;sent=[];blk=[]
+            def spy_popen(cmd,*a,**k):
+                if k.get('start_new_session'):
+                    blk.append(self._sigblk_self()&want_bits)
+                    k=dict(k);k.pop('preexec_fn',None)
+                    return real_popen([PY,'-c','import time;time.sleep(30)  # fl68f2-trace'],*a,**k)
+                return real_popen(cmd,*a,**k)
+            def spy_poll(tr,reaping=False):
+                if not sent:sent.append(1);os.kill(os.getpid(),signal.SIGTERM)
+                return False
+            t0=time.monotonic()
+            with patch.object(snap,'OBSERVE_TIMEOUT',8),\
+                 patch.object(snap,'_child_subreaper',return_value=False),\
+                 patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+                 patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+                 patch.object(snap._Trace,'poll',spy_poll),\
+                 patch.object(snap._Trace,'scan',lambda tr:set()),\
+                 patch.object(snap._Trace,'finish',lambda tr:(snap.terminate_group(tr.p,grace=0.2),None)[1]):
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.observe_snapshot(c,env,task='fl68f2',user_home=str(stand.home),probes={'claude':[['--version']]})
+            elapsed=time.monotonic()-t0
+            self.assertEqual(str(cm.exception),'SIGTERM')
+            self.assertEqual(blk,[want_bits])
+            self.assertLess(elapsed,3.0)
+            self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix2_a3_two_consecutive_empty_session_scans_required(self):
+        # DC-FLAKE68 A3/A6: both pre-reap and post-reap session scans must require TWO consecutive complete empty
+        # scans (kills mutant "a session scan that stops at one empty scan").
+        self.assertTrue(hasattr(snap,'_scan_session_members'),'A3: _scan_session_members missing')
+        stand=StandIn(self.base/'install')
+        c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
+        env={**stand.environ,'PATH':'/usr/bin:/bin'}
+        real_scan=snap._scan_session_members;real_wait=subprocess.Popen.wait;real_popen=subprocess.Popen
+        probes=[];pre_empty=[];post_empty=[];reaped=[False]
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):probes.append(p)
+            return p
+        def spy_wait(obj,*a,**k):
+            rv=real_wait(obj,*a,**k)
+            if probes and obj is probes[-1]:reaped[0]=True
+            return rv
+        def spy_scan(sid,exclude_pid=None):
+            members,complete=real_scan(sid,exclude_pid=exclude_pid)
+            if probes and sid==probes[-1].pid and complete and not members:
+                (post_empty if reaped[0] else pre_empty).append(exclude_pid)
+            return members,complete
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(real_popen,'wait',spy_wait),\
+             patch.object(snap,'_scan_session_members',side_effect=spy_scan):
+            rec,_=snap.probe_copy(c,'claude',['--version'],env,task='fl68f2')
+        self.assertEqual(rec['exit_code'],0)
+        self.assertGreaterEqual(len(pre_empty),2,f'A3: pre-reap scan stopped before 2 consecutive empty scans: {pre_empty}')
+        self.assertGreaterEqual(len(post_empty),2,f'A3: post-reap scan stopped before 2 consecutive empty scans: {post_empty}')
+
 class Verify(Base):
     def setUp(self):
         super().setUp();self.s,self.r=self.made();self.c=Path(self.r['path'])
