@@ -48,16 +48,18 @@ def ended(pid, start):
         fields = stat_fields(pid)
     except OSError:
         return True
-    return fields[0] == b'Z' or int(fields[19]) != start
+    return fields[0] in (b'Z', b'X') or int(fields[19]) != start
 
 
 def wait_until_ended(pid, start, timeout=5):
-    """Wait until `ended`. The value returned is a second read of `ended`, so a pid that moves
-    Z -> X between the two reads is reported still running (FLAKE-77)."""
+    """Wait until `ended`. The value returned is the loop's own result: a pid that moves
+    Z -> X is not read a second time (FLAKE-77)."""
     began = time.monotonic()
-    while not ended(pid, start) and time.monotonic() - began < timeout:
+    while time.monotonic() - began < timeout:
+        if ended(pid, start):
+            return True
         time.sleep(0.002)
-    return ended(pid, start)
+    return False
 
 
 def jsonl(path):

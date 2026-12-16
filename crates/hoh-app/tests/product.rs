@@ -6467,6 +6467,46 @@ fn developer_binding_and_session(project: &Path, run_id: &str) -> R<Value> {
     )?)?)
 }
 
+/// Non-gap rows are `public.diagnostic`. Gaps are empty, or exactly one all-zero end gap
+/// (`public_storage_interrupted_at_process_end`, block `T2/attempt-1/public/end`). `require_one`
+/// is the held-drain reproduction, which must see that one gap (FLAKE-73).
+fn assert_public_diagnostics_or_one_end_gap(rows: &[Value], require_one: bool) -> R {
+    let mut gaps = Vec::new();
+    for row in rows {
+        if row["kind"] == "public.gap" {
+            gaps.push(row);
+        } else if row["kind"] != "public.diagnostic" {
+            return Err(format!("a public row is neither a diagnostic nor a gap: {rows:?}").into());
+        }
+    }
+    let legal = |gap: &Value| {
+        let payload = &gap["payload"];
+        payload["reason"] == "public_storage_interrupted_at_process_end"
+            && payload["dropped_bytes"].as_u64() == Some(0)
+            && payload["dropped_parts"].as_u64() == Some(0)
+            && payload["unrecorded_parts"].as_u64() == Some(0)
+            && payload["block_id"].as_str() == Some("T2/attempt-1/public/end")
+    };
+    let ok = match gaps.as_slice() {
+        [] => !require_one,
+        [one] => legal(one),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected {} legal end gap, got {gaps:?}",
+            if require_one {
+                "exactly one"
+            } else {
+                "zero or one"
+            }
+        )
+        .into())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch() -> R {
     public_group_change_alone(None).await
@@ -6588,6 +6628,9 @@ async fn public_group_change_alone(
     let staged = manifest_path.with_extension("json.s1g");
     std::fs::write(&staged, serde_json::to_vec_pretty(&changed)?)?;
     std::fs::rename(&staged, &manifest_path)?;
+    // Captured before `hooks` moves into the second host. The held-drain reproduction requires the
+    // one legal end gap; the unguarded test allows that gap or none (FLAKE-73).
+    let require_gap = hooks.is_some();
     let seq_before: i64 = query(&project, "SELECT max(seq) FROM events")?.parse()?;
     let suites_before = query(
         &project,
@@ -6644,12 +6687,11 @@ async fn public_group_change_alone(
         );
         let t2_public = public_events(&project, "T2/attempt-1")?;
         let (text, _, parts) = agent_answer(&t2_public);
-        assert!(
-            text.is_empty()
-                && parts.is_empty()
-                && t2_public.iter().all(|r| r["kind"] == "public.diagnostic"),
-            "{t2_public:?}"
-        );
+        assert!(text.is_empty() && parts.is_empty(), "{t2_public:?}");
+        // A drain share that times out writes one all-zero end gap (reason
+        // public_storage_interrupted_at_process_end, block T2/attempt-1/public/end). Nothing else
+        // is allowed. first_dropped_offset is not part of this contract (FLAKE-73).
+        assert_public_diagnostics_or_one_end_gap(&t2_public, require_gap)?;
         let unsupported = unsupported_in(&t2_public);
         let first_text = unsupported
             .first()

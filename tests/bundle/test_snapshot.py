@@ -120,8 +120,8 @@ def live_thread(test: unittest.TestCase) -> None:
     test.addCleanup(lambda:(stop.set(),th.join(5)))
 
 def alive(pid: int) -> bool:
-    """A process that exists and is not a zombie."""
-    try:return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()[0]!=b'Z'
+    """A process that exists and is neither a zombie nor exit-dead (state Z or X, as rss_poll.py)."""
+    try:return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()[0] not in (b'Z', b'X')
     except (OSError,IndexError):return False
 
 def sigkill_gone_ok(pid: int) -> None:

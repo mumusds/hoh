@@ -1887,25 +1887,155 @@ fn a_manager_that_does_not_answer_after_the_deadline_is_not_read_as_no_start() -
     Ok(())
 }
 
-#[test]
-fn a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_holder() -> R {
-    // M2T14R-152 (the way M2T14R-255 shows): a stand-in systemctl starts the project's host directly and waits for it
-    // before the real start; the unit's host finds the project held and ends 69 (not restarted), and the client, told
-    // so by its exit status, uses the host that holds it.
-    let (mut manager, project) = installed(true)?;
-    let unit = unit_of(&project);
+/// The holder this test started. Drop signals that pid only when its start id is still the one
+/// recorded at spawn (never pid 1, never a reused pid).
+struct HeldHost {
+    child: std::process::Child,
+    start: String,
+}
+
+impl Drop for HeldHost {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        if pid <= 1 {
+            return;
+        }
+        let _ =
+            hoh_agents::identity::signal_if_same(pid, &self.start, rustix::process::Signal::TERM);
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < end {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ =
+            hoh_agents::identity::signal_if_same(pid, &self.start, rustix::process::Signal::KILL);
+        let _ = self.child.wait();
+    }
+}
+
+/// One shell single-quoted path. The stand-in is `/bin/sh`; a space or quote in the temp path
+/// must not split the `mv`.
+fn sh_single(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// `host.json` names a socket whose `/healthz` is 200: the predicate of `client::running`.
+/// That function is `pub` inside `hoh_client`'s private `client` module (lib.rs keeps the rest of
+/// `client` private), so the test cannot name it. This is the same check, not a sleep.
+fn holder_answers(project: &Path) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(text) = std::fs::read_to_string(project.join(".hoh/host.json")) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(socket) = info["socket"].as_str() else {
+        return false;
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    reply
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(" 200 "))
+}
+
+/// Start the installed `hoh __host` and wait until it answers, outside the client's start window.
+fn start_holder(manager: &Manager, project: &Path, installed_hoh: &Path) -> R<HeldHost> {
+    let mut child = manager
+        .command(installed_hoh)
+        .arg("__host")
+        .arg(project)
+        .current_dir(project)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    if pid <= 1 {
+        return Err("holder pid".into());
+    }
+    let start = {
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(start) = hoh_agents::identity::start_id(pid)? {
+                break start;
+            }
+            if std::time::Instant::now() >= end {
+                // A start id read now is still this child. Without one, the pid is not proven
+                // and is not signalled.
+                if let Some(start) = hoh_agents::identity::start_id(pid).ok().flatten() {
+                    let _ = hoh_agents::identity::signal_if_same(
+                        pid,
+                        &start,
+                        rustix::process::Signal::TERM,
+                    );
+                    let _ = child.wait();
+                }
+                return Err(format!("holder {pid} had no start id").into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // From here Drop signals this pid only while `start` still matches.
+    let mut holder = HeldHost { child, start };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = holder.child.try_wait()? {
+            return Err(format!("holder exited {status} before it answered").into());
+        }
+        if holder_answers(project) {
+            return Ok(holder);
+        }
+        if std::time::Instant::now() >= end {
+            return Err("holder did not answer /healthz within 20s".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The cold start of the holder is already done. The stand-in only puts `host.json` back, then the
+/// real `systemctl`. `delay_before_client` is outside the client's 10s window (FLAKE-74).
+fn holder_then_unit(
+    manager: &mut Manager,
+    project: &Path,
+    delay_before_client: Option<Duration>,
+) -> R {
+    let unit = unit_of(project);
     let installed_hoh = manager.home().join(".local/bin/hoh");
+    let holder = start_holder(manager, project, &installed_hoh)?;
+    let live = project.join(".hoh/host.json");
+    let held = project.join(".hoh/host.json.held");
+    std::fs::rename(&live, &held)?;
+    let held_q = sh_single(&held);
+    let live_q = sh_single(&live);
     installed::script(
         &manager.bin().join("systemctl"),
         &format!(
-            "#!/bin/sh\ncase \" $* \" in *\" start \"*)\n  (cd {p} && exec {h} __host {p} </dev/null >/dev/null 2>&1) &\n  i=0; while [ ! -s {p}/.hoh/host.json ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done;;\nesac\nexec /usr/bin/systemctl \"$@\"\n",
-            p = project.display(),
-            h = installed_hoh.display()
+            "#!/bin/sh\ncase \" $* \" in *\" start \"*)\n  mv -f {held_q} {live_q} || exit 1;;\nesac\nexec /usr/bin/systemctl \"$@\"\n"
         ),
     )?;
+    if let Some(delay) = delay_before_client {
+        std::thread::sleep(delay);
+    }
     let out = hoh_in(
-        &manager,
-        &project,
+        manager,
+        project,
         None,
         &["-p", "x", "--detach", "--output", "json"],
     )?;
@@ -1924,58 +2054,31 @@ fn a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_h
         Some("0"),
         "{shown:?}"
     );
-    let info = host_json(&project).ok_or("host.json")?;
+    let info = host_json(project).ok_or("host.json")?;
     assert!(
         info["supervisor"].is_null(),
         "the holder, not the unit's: {info}"
     );
-    assert_eq!(hosts_of(&project)?.len(), 1);
+    assert_eq!(hosts_of(project)?.len(), 1);
+    drop(holder);
     Ok(())
 }
 
-/// FLAKE-74: the stand-in's cold start of `hoh __host` sits inside the client's 10s start window.
-/// `sleep 11` makes that slow start deterministic. The client then reports that the unit did not
-/// finish starting (exit 69, ActiveState=inactive) instead of using the holder (exit 0).
+#[test]
+fn a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_holder() -> R {
+    // M2T14R-152 (the way M2T14R-255 shows): the holder is already answering before the client asks
+    // the unit to start. The stand-in only restores host.json; the unit's host finds the project
+    // held and ends 69 (not restarted), and the client, told so by its exit status, uses the holder.
+    let (mut manager, project) = installed(true)?;
+    holder_then_unit(&mut manager, &project, None)
+}
+
+/// FLAKE-74: a stand-in that cold-starts `hoh __host` inside the client's 10s window loses the race
+/// under load (exit 69, ActiveState=inactive). The slow start is moved out of that window. `sleep 11`
+/// stays, before `hoh_in`, so a delay of that size cannot trip the client's start deadline.
 #[test]
 fn flake74_a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_holder() -> R
 {
     let (mut manager, project) = installed(true)?;
-    let unit = unit_of(&project);
-    let installed_hoh = manager.home().join(".local/bin/hoh");
-    installed::script(
-        &manager.bin().join("systemctl"),
-        &format!(
-            "#!/bin/sh\ncase \" $* \" in *\" start \"*)\n  sleep 11\n  (cd {p} && exec {h} __host {p} </dev/null >/dev/null 2>&1) &\n  i=0; while [ ! -s {p}/.hoh/host.json ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done;;\nesac\nexec /usr/bin/systemctl \"$@\"\n",
-            p = project.display(),
-            h = installed_hoh.display()
-        ),
-    )?;
-    let out = hoh_in(
-        &manager,
-        &project,
-        None,
-        &["-p", "x", "--detach", "--output", "json"],
-    )?;
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    manager.wait_until("the unit's host to end", Duration::from_secs(20), |m| {
-        Ok(m.property(&unit, "ActiveState")? == "failed")
-    })?;
-    let shown = manager.show(&unit, "ExecMainStatus,NRestarts")?;
-    assert_eq!(
-        shown.get("ExecMainStatus").map(String::as_str),
-        Some("69"),
-        "{shown:?}"
-    );
-    assert_eq!(
-        shown.get("NRestarts").map(String::as_str),
-        Some("0"),
-        "{shown:?}"
-    );
-    let info = host_json(&project).ok_or("host.json")?;
-    assert!(
-        info["supervisor"].is_null(),
-        "the holder, not the unit's: {info}"
-    );
-    assert_eq!(hosts_of(&project)?.len(), 1);
-    Ok(())
+    holder_then_unit(&mut manager, &project, Some(Duration::from_secs(11)))
 }

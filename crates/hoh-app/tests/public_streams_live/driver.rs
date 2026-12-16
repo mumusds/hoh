@@ -4581,11 +4581,22 @@ mod tests {
         let hidden =
             observe::tests::nondumpable(&[(hoh_app::host::ATTEMPT_ENV, &marker)], dir.path());
         let mut shown = Command::new("/usr/bin/perl")
-            .args(["-e", "<STDIN>"])
+            .args(["-e", "$|=1; print \"ready\\n\"; <STDIN>"])
             .env(hoh_app::host::ATTEMPT_ENV, &marker)
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // An environ read before exec finishes is Ok(empty), which marked_scan treats as "not marked"
+        // (FLAKE-75). The hidden case already waits for `ready` (observe.rs). Do not retry an empty read.
+        {
+            use std::io::{BufRead as _, BufReader};
+            let mut ready = String::new();
+            BufReader::new(shown.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready, "ready\n", "the shown process did not finish exec");
+        }
         let (left, problems) = marked_scan(&project_id);
         let (hidden_pid, shown_pid) = (hidden.id(), shown.id());
         drop(hidden);
@@ -4607,7 +4618,8 @@ mod tests {
 
     /// FLAKE-75: `/proc/<pid>/environ` read before the child has finished exec is `Ok(empty)`.
     /// `marked_scan` treats that as "not marked", so the shown pid is absent from `left`.
-    /// `EmptyEnvironUntil` returns that empty read until `ready` is set. This scan does not wait.
+    /// `EmptyEnvironUntil` returns that empty read until `ready` is set. The scan runs only after
+    /// the child has printed `ready`, which is when exec has finished.
     struct EmptyEnvironUntil {
         pid: u32,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4650,6 +4662,15 @@ mod tests {
             pid,
             ready: ready.clone(),
         };
+        {
+            use std::io::{BufRead as _, BufReader};
+            let mut line = String::new();
+            BufReader::new(shown.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ready\n", "the shown process did not finish exec");
+        }
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
         let (left, problems) = marked_scan_by(&reads, &project_id);
         drop(shown.stdin.take());
         let _ = shown.wait();
