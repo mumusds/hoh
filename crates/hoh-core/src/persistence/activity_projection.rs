@@ -17,6 +17,11 @@
 //!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
 //! - [`ReadSql::ActivityLatestSessionModel`], once per binding: the newest attempt of its session,
 //!   bounded by LIMIT 1 on `attempts_session`; only the matching epoch supplies an id and model.
+//!   The lookup and the window share a read transaction. Only the event window is capped at
+//!   H: a committed PREPARED attempt can already own the binding before its first indexed
+//!   event. This can make a measurement unknown, never substitute another attempt's value.
+//!   Without a session match, the window supplies the newest attempt represented for this
+//!   role and epoch, by creation order rather than the order in which its facts arrived.
 //! - [`ReadSql::ActivityLatestRoundWaited`] and [`ReadSql::ActivityLatestRunWaiting`], once each: the roles of the tasks the
 //!   Run's latest `schedule.round` waited (rounds.rs:380-420) and its latest `run.waiting` lists
 //!   (retry.rs:822-829), each the newest event of its kind by `events_run_kind`, LIMIT 1.
@@ -37,7 +42,8 @@ use rusqlite::params;
 /// `window.len() == WINDOW` below is that flag.
 const WINDOW: usize = crate::verification::activity_view::WINDOW;
 
-/// Activity projection of `run_id` at `watermark`. `index` is the status `projection.ui` just read.
+/// Activity projection using facts through `watermark` and the transaction's current attempts.
+/// `index` is the status `projection.ui` just read.
 pub(super) fn load(
     conn: &dyn Reads,
     run_id: &str,
@@ -189,7 +195,7 @@ fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, Persis
 }
 
 // team::session_id is scoped to the run, role and epoch. Read identity alongside the
-// model at H, even for a terminal attempt or one whose start fell out of the window.
+// model in the same transaction, even for a terminal attempt or a start outside the window.
 fn latest_session_model(
     conn: &dyn Reads,
     session_id: &str,
