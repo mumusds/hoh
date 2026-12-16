@@ -1366,7 +1366,7 @@ const NS_OF_S: u64 = 1_000_000_000;
 /// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--capture-cap BYTES]
 /// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
 #[rustfmt::skip]
-const OPTIONS: [Opt; 16] = [
+const OPTIONS: [Opt; 17] = [
     Opt::required("dir", Takes::Text),
     Opt::required("project", Takes::Text),
     Opt::required("run", Takes::Text),
@@ -1380,7 +1380,7 @@ const OPTIONS: [Opt; 16] = [
     Opt::optional("plan", Takes::Text),
     Opt::optional("bound-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
     Opt::optional("settle-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
-    Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)),
+    Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)), Opt::optional("no-capture", Takes::Flag), // stub: taken, nothing changes
     // Amendment 3 C3 (R-1206): the test option only lowers the cap.
     Opt::optional("capture-cap", Takes::Number(tui_env::CAP as u64)),
     Opt::optional("pause-write-out", Takes::Text),

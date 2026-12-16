@@ -393,8 +393,13 @@ fn serve_hold(driver: &mut Driver) -> R {
 
 /// A complete run of [`plan`] in `echo`: exit 0.
 fn complete() -> R<Setup> {
+    complete_with(&[])
+}
+
+/// [`complete`] with `extra` options.
+fn complete_with(extra: &[&str]) -> R<Setup> {
     let s = Setup::new(TOKEN)?;
-    let mut driver = s.start("echo", Some(&plan()), &[])?;
+    let mut driver = s.start("echo", Some(&plan()), extra)?;
     driver.serve()?;
     serve_hold(&mut driver)?;
     let code = driver.exit()?;
@@ -3439,7 +3444,7 @@ fn t10s2b_r6b_fix3_r1751_the_releases_sibling_makes_a_driver_run() -> R {
     Ok(())
 }
 
-// ---- r6 phase C: the binding in the measure phase (A1.7) -----------------------------------------------------------
+// ---- r6 phase C: the binding in the measure phase (A1.7) and the perturbation arm (B7) -----------------------------
 
 /// A1.7, C12 on a real run: the built m4_measure replays the run and its report is bound with that build's sha256, the
 /// report's own and each sealed file's; what stood as replay.json before the replay is no source; the sealed copies
@@ -3519,5 +3524,142 @@ print(json.dumps(out))
         );
     }
     assert_eq!(got["after"], json!([]), "the files put back");
+    Ok(())
+}
+
+/// The files of a run that hold its calls or bytes, and what a replay or a refusal writes.
+const RECORDED: [&str; 9] = [
+    "driver-calls.jsonl",
+    "driver-pty.bin",
+    "proxy-calls.jsonl",
+    "proxy-c2h.bin",
+    "proxy-h2c.bin",
+    "replay.json",
+    "token-verdict.json",
+    "driver-invalid.json",
+    "proxy-invalid.json",
+];
+
+/// B7: `--no-capture`, the perturbation A/B's off arm, is an option of the command: the run ends as the other arm's (exit
+/// 0), with the same files but the recorded calls and bytes; `capture` is in both producers' begin lines and ready files
+/// in both arms. The live journals have the same kinds of line. Its replay is INVALID and publishes nothing, its binding is INVALID, and
+/// every converter refuses it.
+#[test]
+fn t10s2b_r6c_no_capture_keeps_the_live_journals_alone_and_is_no_observation() -> R {
+    let (on, off) = (complete()?, complete_with(&["--no-capture"])?);
+    let mut kinds = Vec::new();
+    for (arm, s) in [("on", &on), ("off", &off)] {
+        let d = s.d();
+        let mut mine = std::collections::BTreeSet::new();
+        for log in ["driver.jsonl", "proxy.jsonl"] {
+            let lines = parsed(&raw_lines(&d.join(log))?)?;
+            assert_eq!(lines[0]["capture"], json!(arm), "{log}: {}", lines[0]);
+            mine.extend(lines.iter().map(|l| format!("{log} {}", l["kind"])));
+        }
+        kinds.push(mine);
+        for ready in ["ready.json", "proxy-ready.json"] {
+            let ready: Value = serde_json::from_slice(&std::fs::read(d.join(ready))?)?;
+            assert_eq!(ready["capture"], json!(arm), "{ready}");
+        }
+    }
+    assert_eq!(kinds[0], kinds[1], "the arms' journals");
+    let kept: Vec<String> = names(&on.d())?
+        .into_iter()
+        .filter(|n| !RECORDED.contains(&n.as_str()))
+        .collect();
+    assert_eq!(names(&off.d())?, kept, "the off arm's files");
+    let (code, rep) = replay(&off.d())?;
+    assert_eq!(
+        (code, published(&rep)),
+        (1, Vec::new()),
+        "the off arm's replay"
+    );
+    for half in [&rep, &rep["driver"]] {
+        assert_eq!(half["verdict"]["valid"], json!(false), "{half}");
+    }
+    let got = python(
+        r##"
+m, said = bound(d, exe)
+out = {name: getattr(tui_path, name)(m) for name in ('attach_window', 'cache_facts', 'command_facts', 'detach_sample',
+                                                     'input_samples')}
+verdicts = [tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,))]
+print(json.dumps({'said': said, 'model': list(m.invalid), 'invalid': {k: v.get('invalid') for k, v in out.items()},
+                  'reasons': [v['reason'] for v in verdicts]}))
+"##,
+        &off.d(),
+    )?;
+    assert!(got["said"].to_string().contains("replay_exit"), "{got}");
+    for (name, why) in got["invalid"].as_object().ok_or("no converters")? {
+        assert!(
+            why.as_array().is_some_and(|w| !w.is_empty()),
+            "{name}: {got}"
+        );
+    }
+    assert_eq!(
+        got["reasons"],
+        json!(vec!["OBSERVATION_INVALID"; 3]),
+        "{got}"
+    );
+    Ok(())
+}
+
+/// B7: the arm is a fact of the begin line, not of the files that are there: a capture whose sealed begin line says
+/// `off` (its record and the live journal edited alike, so nothing else differs) is refused by the replay itself.
+#[test]
+fn t10s2b_r6c_a_capture_of_the_off_arm_is_refused_by_the_replay() -> R {
+    let s = complete()?;
+    for half in ["driver", "proxy"] {
+        let dir = s.path(&format!("off {half}"));
+        copy_dir(&s.d(), &dir)?;
+        assert_eq!(replay(&dir)?.0, 0, "the control");
+        for (file, on, off) in [
+            ("jsonl", r#""capture":"on""#, r#""capture":"off""#),
+            (
+                "calls.jsonl",
+                r#"\"capture\":\"on\""#,
+                r#"\"capture\":\"off\""#,
+            ),
+        ] {
+            let sep = if file == "jsonl" { '.' } else { '-' };
+            let path = dir.join(format!("{half}{sep}{file}"));
+            let text = std::fs::read_to_string(&path)?;
+            assert_eq!(text.matches(on).count(), 1, "{}", path.display());
+            std::fs::write(&path, text.replace(on, off))?;
+        }
+        let (code, rep) = replay(&dir)?;
+        assert_eq!((code, published(&rep)), (1, Vec::new()), "{half}");
+        let part = if half == "driver" {
+            &rep["driver"]
+        } else {
+            &rep
+        };
+        let why = part["verdict"].to_string();
+        assert!(why.contains("capture"), "{half}: {why}");
+    }
+    Ok(())
+}
+
+/// B7 with C1's proof: the off arm's journal is proved before its first byte as the other arm's files are: the host token
+/// in a registration, which the `registered` line carries, leaves token-verdict.json alone; it says that no capture was
+/// recorded.
+#[test]
+fn t10s2b_r6c_no_capture_proves_its_journal_before_it_is_written() -> R {
+    let s = Setup::new(TOKEN)?;
+    let plan = json!([{"size": "80x24", "steps": [typed("a"), key("backspace")]}]);
+    let mut driver = s.start("echo", Some(&plan), &["--no-capture"])?;
+    driver.serve_as(|_| json!(TOKEN))?;
+    let code = driver.exit()?;
+    let d = s.d();
+    assert_eq!((code, content(&d)), (1, Vec::new()), "{}", s.stderr());
+    let text = std::fs::read_to_string(d.join("token-verdict.json"))?;
+    assert!(!text.contains(TOKEN), "the verdict holds the token");
+    let v: Value = serde_json::from_str(&text)?;
+    assert_eq!(v["capture"]["recorded"], json!(false), "{v}");
+    assert!(
+        v["reasons"]
+            .as_array()
+            .is_some_and(|r| r.contains(&json!("token_elsewhere"))),
+        "{v}"
+    );
     Ok(())
 }
