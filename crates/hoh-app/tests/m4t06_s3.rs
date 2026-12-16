@@ -1571,17 +1571,36 @@ mod ctxhist {
         let (host, run) = setup(dir.path(), "claude").await?;
         let seq = sample_a(&host).await?;
         advance(&host, "a", Running, Settled).await?;
-        let settled = host
-            .store()
-            .reader()?
-            .events_after(seq, 1)?
-            .pop()
-            .ok_or("settled")?;
-        assert_eq!(settled.payload["to"], "SETTLED");
-        restamp(&host, settled.seq, B_TIME).await?;
+        const A_END: &str = "2026-12-03T01:10:00Z";
+        const B_START: &str = "2026-12-03T01:20:00Z";
+        const B_RUNNING: &str = "2026-12-03T01:21:00Z";
+        const B_TOOL: &str = "2026-12-03T01:30:00Z";
+
+        // Give the three commits distinct times. A start ends a wait but is
+        // not itself activity (M4T06S3-500). Only B's tool supplies B's time.
+        async fn stamp_move(host: &Host, after: i64, id: &str, to: &str, at: &str) -> R<i64> {
+            let reader = host.store().reader()?;
+            let event = reader
+                .events_after(after, 10)?
+                .into_iter()
+                .find(|e| e.kind == "attempt.moved")
+                .ok_or("missing move")?;
+            assert_eq!(event.payload["attempt_id"], id);
+            assert_eq!(event.payload["to"], to);
+            restamp(host, event.seq, at).await?;
+            let saved = reader.events_after(event.seq - 1, 1)?.pop().ok_or("move")?;
+            assert_eq!(saved.seq, event.seq);
+            assert_eq!(saved.created_at, at);
+            eprintln!("SQL seq={} {id} {to} at={at}", saved.seq);
+            Ok(event.seq)
+        }
+
+        let end = stamp_move(&host, seq, "a", "SETTLED", A_END).await?;
         start_b(&host, &run, "claude").await?;
+        let start = stamp_move(&host, end, "b", "STARTING", B_START).await?;
         let starting = Observation::collect(&host, dir.path(), &run).await?;
         advance(&host, "b", Starting, Running).await?;
+        stamp_move(&host, start, "b", "RUNNING", B_RUNNING).await?;
         let running = Observation::collect(&host, dir.path(), &run).await?;
         let h = running.snapshot["watermark"].as_i64().ok_or("H")?;
         history(
@@ -1593,27 +1612,53 @@ mod ctxhist {
             &persisted(&host, seq, "a", "public.activity", true)?,
         )
         .await?;
+        let tool_seq = write(&host, "b", &[tool("first")], B_TOOL).await?;
+        let started = persisted(&host, tool_seq, "b", "public.tool_started", true)?;
+        assert_eq!(started["block_id"], "b/public/claude/tool/first");
+        let tooling = Observation::collect(&host, dir.path(), &run).await?;
         assert!(host.shutdown().await);
         for (obs, state, reason) in [
             (starting, None, None),
             (running, Some("unknown"), Some("process_alive")),
         ] {
+            // Run-level Q3-A still points to the usage written while A was current.
+            assert_eq!(
+                obs.snapshot["projection"]["ui"]["last_activity"]["seq"],
+                seq
+            );
             for screen in &obs.screens {
                 assert!(!screen.contains("上下文 0%") && !screen.contains("上下文 25%"));
                 assert!(!screen.contains("费用 $0") && !screen.contains("费用 $1.25"));
             }
             obs.check(
                 json!([
-                    null, "no_usage", null, "no_usage", "row-b", state, reason, B_TIME
+                    null, "no_usage", null, "no_usage", "row-b", state, reason, "unknown"
                 ]),
                 &[
                     "模型 row-b",
+                    "最近活动 未知",
                     "上下文 未知（developer/claude，未提供用量）",
                     "费用 未知（developer/claude，未提供费用）",
                 ],
             )?;
         }
-        Ok(())
+        tooling.check(
+            json!([
+                null,
+                "no_usage",
+                null,
+                "no_usage",
+                "row-b",
+                "tool_running",
+                null,
+                B_TOOL
+            ]),
+            &[
+                "模型 row-b",
+                "活动 工具运行",
+                "最近活动 2026-12-03T01:30:00Z",
+            ],
+        )
     }
 
     // (d) As in host_role_activity_follows_committed_tool_and_compaction_facts,
