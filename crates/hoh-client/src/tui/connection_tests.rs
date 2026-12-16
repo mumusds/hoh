@@ -1929,6 +1929,28 @@ fn reply_bytes(status: &str, body: &Value) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Every event for `wait`, a notice as its text and anything else as `<kind>`, and whether the reader ended.
+fn notices(link: &Link, wait: Duration) -> (Vec<String>, bool) {
+    let mut said = Vec::new();
+    let end = Instant::now() + wait;
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && !left.is_zero()
+    {
+        match link.events.recv_timeout(left) {
+            Ok(got) => {
+                link.budget.release(&got);
+                match &got {
+                    Got::Unavailable(why) => said.push(why.clone()),
+                    other => said.push(format!("<{}>", kind(other))),
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return (said, true),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
+    (said, false)
+}
+
 /// The link's events for `wait`, each given back to the reader: how many were notices, and whether the reader
 /// ended (its channel closed) within the wait.
 fn collect(link: &Link, wait: Duration) -> (usize, bool) {
@@ -2482,7 +2504,9 @@ fn flake69_r105_a_link_dropped_while_its_reader_pauses_before_it_looks_again_ask
     assert_eq!(why.as_str(), "getRun unavailable");
     // The reader pauses 500 ms before it looks for the host again: the link is dropped within that pause.
     // The absence is the stub's next accept, capped so a reader that never connects still ends the test
-    // (FL69-R-251: not a fixed sleep that ignores an accept inside the window).
+    // (FL69-R-251: not a fixed sleep that ignores an accept inside the window). The accept itself must not
+    // grow either (FL69-R-301): the stub counts a request only after it has read it, so a widened gap between
+    // accept and that count used to leave (asked, health) at (1, 0) while a further connection had been taken.
     drop(link);
     let accepted = healthy.accepted();
     let bound = Instant::now() + Duration::from_millis(1500);
@@ -2490,6 +2514,12 @@ fn flake69_r105_a_link_dropped_while_its_reader_pauses_before_it_looks_again_ask
         std::thread::sleep(Duration::from_millis(20));
     }
     let (asked, health) = healthy.counts();
+    assert_eq!(
+        healthy.accepted(),
+        accepted,
+        "after the drop the reader accepted another connection ({accepted} then {})",
+        healthy.accepted()
+    );
     assert_eq!(
         (asked, health),
         (1, 0),
@@ -2734,8 +2764,10 @@ fn flake69_r200_after_db_busy_the_next_request_is_the_health_check() -> R {
     Ok(())
 }
 
-/// FL69-R-201 (H4): a project page that keeps answering 500 or 404 is said once per outage. A usable 200 is the
-/// only answer that ends the outage; every other answer of that page used to clear the flag, so 6 s said 12 lines.
+/// FL69-R-201 (H4): a project page that keeps answering 500 or 404 is said once per outage. The reader does not
+/// end on that answer and keeps asking (FL69-R-302). A usable 200 is the only answer that ends the outage; a 200
+/// whose watermark is 0 does not, so the next 500 is not said again (PM3). Every other answer of that page used
+/// to clear the flag, so 6 s said 12 lines.
 #[test]
 fn flake69_r201_a_project_page_answered_500_or_404_is_said_once() -> R {
     for (status, body) in [
@@ -2756,20 +2788,234 @@ fn flake69_r201_a_project_page_answered_500_or_404_is_said_once() -> R {
         let link = conn.resume("", true, 0);
         let end = Instant::now() + Duration::from_secs(6);
         let mut said = 0;
+        let mut ended = false;
         while Instant::now() < end {
-            if let Ok(got) = link.events.recv_timeout(Duration::from_millis(100)) {
+            match link.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(got) => {
+                    link.budget.release(&got);
+                    if matches!(got, Got::Unavailable(_)) {
+                        said += 1;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    ended = true;
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let (asked, health) = healthy.counts();
+        println!(
+            "R-201 project page {status}: asked {asked}, health {health}, said {said}, ended {ended} in 6 s"
+        );
+        assert_eq!(said, 1, "{status}: one notice per outage, not {said}");
+        assert!(
+            !ended,
+            "{status}: the reader ended; it keeps asking after the answer"
+        );
+        assert!(
+            asked >= 2,
+            "{status}: the reader stopped asking after the answer ({asked})"
+        );
+        drop(link);
+    }
+    // A 200 with watermark 0 sits between 500s. It is not a usable page, so the outage stays and the later 500
+    // is not a new notice (PM3 drops the watermark check and says again).
+    let (dir, project) = project()?;
+    let n = Arc::new(AtomicUsize::new(0));
+    let healthy = Healthy::start(dir.path().join("host.sock"), {
+        let n = n.clone();
+        move |_| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            Some(if i == 1 {
+                reply_bytes(
+                    "200 OK",
+                    &json!({"items": [], "next_cursor": null, "watermark": 0}),
+                )
+            } else {
+                reply_bytes(
+                    "500 Internal Server Error",
+                    &json!({"code": "ERROR", "message": "boom"}),
+                )
+            })
+        }
+    })?;
+    healthy.announce(&project)?;
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.resume("", true, 0);
+    let end = Instant::now() + Duration::from_secs(6);
+    let mut said = 0;
+    let mut ended = false;
+    while Instant::now() < end {
+        match link.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(got) => {
                 link.budget.release(&got);
                 if matches!(got, Got::Unavailable(_)) {
                     said += 1;
                 }
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                ended = true;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let (asked, health) = healthy.counts();
-        println!("R-201 project page {status}: asked {asked}, health {health}, said {said} in 6 s");
-        assert_eq!(said, 1, "{status}: one notice per outage, not {said}");
+    }
+    let (asked, health) = healthy.counts();
+    println!(
+        "R-201 watermark 0 between 500s: asked {asked}, health {health}, said {said}, ended {ended}"
+    );
+    assert_eq!(
+        said, 1,
+        "a 200 with watermark 0 does not end the outage (said {said})"
+    );
+    assert!(!ended, "the reader ended on the empty 200");
+    assert!(
+        asked >= 3,
+        "the reader did not ask again after the empty 200 ({asked})"
+    );
+    drop(link);
+    Ok(())
+}
+
+/// FL69-R-300 (H1 `Answered`): a window page answered 503 is one outage notice. The host found again then answers
+/// that same page 500, 404, or with a body the page cannot use (a 200 whose watermark is not positive). The reader
+/// ends, and the reason that ended it is said once even though the outage notice was already said. H4 bounds that
+/// notice, not this end (the other end branches send the same way). Before the fix the reason was swallowed and
+/// the screen kept only `GONE the host is stopping; retry with the next host`.
+#[test]
+fn flake69_r300_a_window_page_answered_500_after_a_503_ends_and_says_why() -> R {
+    let gone = reply_bytes(
+        "503 Service Unavailable",
+        &json!({
+            "code": "GONE",
+            "message": "the host is stopping; retry with the next host",
+            "retryable": true
+        }),
+    );
+    let cases = [
+        (
+            "500 Internal Server Error",
+            json!({"code": "ERROR", "message": "boom"}),
+            "ERROR events HTTP 500",
+        ),
+        (
+            "404 Not Found",
+            json!({"code": "ERROR", "message": "no such page"}),
+            "ERROR events HTTP 404",
+        ),
+        (
+            "200 OK",
+            json!({"items": [], "watermark": 0, "next_cursor": null}),
+            "GONE invalid Event page",
+        ),
+    ];
+    for (status, body, end_reason) in cases {
+        let (dir, project) = project()?;
+        let later = reply_bytes(status, &body);
+        let n = Arc::new(AtomicUsize::new(0));
+        let healthy = Healthy::start(dir.path().join("host.sock"), {
+            let gone = gone.clone();
+            move |_| {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                Some(if i == 0 { gone.clone() } else { later.clone() })
+            }
+        })?;
+        healthy.announce(&project)?;
+        let conn = Conn::new(&project, healthy.host());
+        let link = conn.bootstrap(&run_r(), false);
+        let (said, ended) = notices(&link, Duration::from_secs(4));
+        let seen = healthy.seen();
+        println!("R-300 {status}: said {said:?} ended {ended} seen {seen:?}");
+        assert!(
+            seen.len() >= 3
+                && seen[0].starts_with("GET /v1/runs/R/events?")
+                && seen[1] == "GET /healthz"
+                && seen[2].starts_with("GET /v1/runs/R/events?"),
+            "{status}: the host found again was not asked the same page: {seen:?}"
+        );
+        assert!(ended, "{status}: the reader ends on the route's answer");
+        let outage = said
+            .iter()
+            .filter(|why| why.starts_with("GONE the host is stopping"))
+            .count();
+        assert_eq!(
+            outage, 1,
+            "{status}: the outage notice stays one, not {said:?}"
+        );
+        assert!(
+            said.iter().any(|why| why == end_reason),
+            "{status}: the reader ended and the reason that ended it was never said: {said:?}"
+        );
         drop(link);
     }
     Ok(())
+}
+
+/// FL69-R-302 (probe P7, PM4): a window whose first page is 503 (said), then a usable 200 of the page found again,
+/// then a later 503 of that page. The usable 200 ends the outage before any stream opens, so the second 503 is
+/// said. A mutant that never clears the flag on a usable 200 leaves the second outage silent.
+#[test]
+fn flake69_r302_a_usable_page_ends_the_outage_before_the_stream_opens() -> R {
+    let busy = reply_bytes(
+        "503 Service Unavailable",
+        &json!({
+            "code": "GONE",
+            "message": "the host is stopping; retry with the next host",
+            "retryable": true
+        }),
+    );
+    let (dir, project) = project()?;
+    let n = Arc::new(AtomicUsize::new(0));
+    let healthy = Healthy::start(dir.path().join("host.sock"), move |line| {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        Some(if i == 0 || i == 2 {
+            busy.clone()
+        } else {
+            answer(line, Mode::Serve).0
+        })
+    })?;
+    healthy.announce(&project)?;
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.resume("R", false, 0);
+    let (said, _) = notices(&link, Duration::from_millis(2600));
+    let notices_said: Vec<_> = said.iter().filter(|s| !s.starts_with('<')).collect();
+    println!("R-302 P7 {said:?} seen {:?}", healthy.seen());
+    assert_eq!(
+        notices_said.len(),
+        2,
+        "a usable 200 ends the outage, so the later 503 is said: {said:?}"
+    );
+    assert!(
+        notices_said
+            .iter()
+            .all(|s| s.as_str() == "GONE the host is stopping; retry with the next host"),
+        "{said:?}"
+    );
+    drop(link);
+    Ok(())
+}
+
+/// FL69-R-302 (PM5): the event loop's reconnect goes through [`reconnect_shown`], which forgets the refusal it
+/// drew, so the same refusal afterwards is shown (FL69-R-204). `flake69_r204_...` calls that function itself and
+/// does not execute this site; replacing the call with [`reconnect`] leaves the memory and the loop skips the redraw.
+#[test]
+fn flake69_r302_the_event_loop_reconnects_through_reconnect_shown() {
+    let src = include_str!("../tui.rs");
+    let start = src.find("fn event_loop(").expect("event_loop");
+    let body = &src[start..];
+    let site = body
+        .find("if app.take_pending_reconnect()")
+        .expect("the event loop takes the palette reconnect");
+    let rest = &body[site..];
+    let end = rest
+        .find("take_pending_focus_read")
+        .expect("the focus read follows the reconnect");
+    let window = &rest[..end];
+    assert!(
+        window.contains("reconnect_shown(app, conn, link, &mut connection_shown)"),
+        "the event loop must forget the refusal it drew, not call reconnect alone: {window}"
+    );
 }
 
 /// FL69-R-204: a successful reconnect clears the refusal the event loop drew. The same refusal immediately
