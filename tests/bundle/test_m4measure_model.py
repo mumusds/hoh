@@ -8,6 +8,7 @@ else, and the reduced run protocol.
   Model fields, and an edit of a field changes only the outputs that name it.
 - R4: tui_rules.R4 covers exactly the lifecycle lines (schema.rs LINES' class D, stop and hangup of an unreleased driver);
   each row refuses its own edits by its name, and without the row nothing else says so.
+- R5: the docs view's tables (docs/m4-fixture-verification.md) are the code's.
 - r5 M4: one process in two runs of a round is refused, for each producer alone.
 Synthetic logs (test_m4measure_tui); the real runs are the Rust tests'."""
 import copy, dataclasses, dis, inspect, re, sys, types, unittest
@@ -17,7 +18,7 @@ from helpers import ROOT
 PKG = ROOT / 'scripts/product/m4measure'
 EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 sys.path.insert(0, str(PKG))
-import derive, tui_path, tui_rules  # noqa: E402
+import derive, tui_bind, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, outputs  # noqa: E402
 from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
@@ -519,6 +520,60 @@ class T10S2BR6CProtocol(unittest.TestCase):
         self.assertEqual((m.detach.enter, m.detach.commands, m.detach.send_input), (None, (), None))
         self.assertIn('S3-A', ' '.join(tui_path.detach_sample(m)['invalid']))
         self.assertEqual(tui_path.detach_verdict((m,)).get('reason'), 'SAMPLE_INVALID')
+
+
+DOCS = ROOT / 'docs/m4-fixture-verification.md'
+
+
+def table(header):
+    """The rows under the docs' table `header` (its first cell), each cell's backticked names and its text."""
+    lines = DOCS.read_text(encoding='utf-8').split('\n')
+    at = [i for i, line in enumerate(lines) if line.strip().startswith(f'| {header} |')]
+    assert len(at) == 1, (header, at)
+    rows = []
+    for line in lines[at[0] + 2:]:
+        if not line.strip().startswith('|'):
+            return rows
+        cells = [c.strip() for c in line.strip().strip('|').split(' | ')]
+        rows.append([(re.findall(r'`([^`]+)`', c), c) for c in cells])
+
+
+class T10S2BR6CDocs(unittest.TestCase):
+    """Item (5), R5: the docs view's three tables are the code's, and it says for each converter field why an ordering
+    that nothing checks cannot change it."""
+
+    def test_s2b_r6c_the_docs_name_every_row_of_r4(self):
+        rows = {names[0]: lines for (names, _), (lines, _), _ in table('R4 行（拒绝名）')}
+        self.assertEqual(rows, {rule.name: list(rule.lines) for rule in tui_rules.R4})
+
+    def test_s2b_r6c_the_docs_name_every_model_fields_source(self):
+        rows = {}
+        for (names, _), (_, class_), (of, _), (by, _) in table('模型字段'):
+            for name in names:
+                self.assertNotIn(name, rows)
+                rows[name] = (class_, set(of), set(by))
+        self.assertEqual(rows, {name: (f.class_, set(f.of), set(f.by)) for name, f in tui_rules.TRACE.items()})
+
+    def test_s2b_r6c_the_docs_give_every_converter_field_its_ordering_reason(self):
+        rows = {}
+        for (names, _), (fields, _), (_, why) in table('转换函数的输出'):
+            self.assertTrue(why, names)
+            for name in names:
+                self.assertNotIn(name, rows)
+                rows[name] = set(fields)
+        self.assertEqual(rows, {f'{converter}.{output}': set(fields) for converter, outputs in tui_rules.OUTPUTS.items()
+                                for output, fields in outputs.items()})
+
+    def test_s2b_r6c_the_docs_list_the_closed_reasons_and_the_calls_s2c_adds(self):
+        text = DOCS.read_text(encoding='utf-8')
+        self.assertIn('（' + '、'.join(f'`{r}`' for r in tui_bind.REASONS) + '）', text.replace('\n  ', ''))
+        for call in ("tui_bind.bind_run(evidence, d, 'tui-<path>-<k>', deadline, say)",
+                     "tui_path.read_run(evidence, 'tui-<path>-<k>')"):
+            self.assertIn(call, text)
+            self.assertIn(call, (ROOT / 'scripts/product/m4measure/tui_bind.py').read_text(encoding='utf-8'))
+        self.assertIn('`foreign_thread`', text)
+        # R-1656: the boundary the ADR names is the one there is.
+        self.assertNotIn('tui_path.evidence', (ROOT / 'docs/adr/ADR-042.md').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
