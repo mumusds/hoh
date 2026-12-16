@@ -1124,15 +1124,15 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "ActivityBindingWindow",
-        "SELECT w.seq, e.kind, e.payload_json, e.created_at, w.attempt_rowid, w.attempt_id, w.resolved_model FROM (SELECT i.seq, a.rowid AS attempt_rowid, a.attempt_id, a.resolved_model FROM ui_event_index i INDEXED BY ui_events_binding_seq LEFT JOIN attempts a ON a.attempt_id = i.attempt_id AND a.role_epoch = i.role_epoch WHERE i.generation = ?1 AND i.run_id = ?4 AND i.role = ?2 AND i.role_epoch = ?5 AND i.seq <= ?3 ORDER BY i.seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
+        "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT i.seq FROM ui_event_index i INDEXED BY ui_events_binding_seq WHERE i.generation = ?1 AND i.run_id = ?4 AND i.role = ?2 AND i.role_epoch = ?5 AND i.seq <= ?3 ORDER BY i.seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq",
     ),
     (
         "ActivityInFlight",
-        "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
+        "SELECT t.role, a.role_epoch, a.state, a.pid, a.resolved_model, a.attempt_id FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
     ),
     (
         "ActivityLatestSessionModel",
-        "SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM (SELECT rowid FROM attempts WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1) w JOIN attempts a ON a.rowid = w.rowid",
+        "WITH matched AS MATERIALIZED (SELECT w.role_epoch, w.resolved_model, w.attempt_id FROM (SELECT role_epoch, resolved_model, attempt_id FROM attempts WHERE session_id = ?4 ORDER BY rowid DESC LIMIT 1) w WHERE w.role_epoch = ?3) SELECT * FROM matched UNION ALL SELECT * FROM (SELECT a.role_epoch, a.resolved_model, a.attempt_id FROM attempt_bindings b JOIN attempts a ON a.attempt_id=b.attempt_id WHERE b.run_id=?1 AND b.role=?2 AND b.role_epoch=?3 ORDER BY b.seq DESC LIMIT 1) fallback WHERE NOT EXISTS (SELECT 1 FROM matched)",
     ),
     (
         "IssueCandidateOrder",

@@ -20,8 +20,9 @@
 //!   The lookup and the window share a read transaction. Only the event window is capped at
 //!   H: a committed PREPARED attempt can already own the binding before its first indexed
 //!   event. This can make a measurement unknown, never substitute another attempt's value.
-//!   Without a session match, the window supplies the newest attempt represented for this
-//!   role and epoch, by creation order rather than the order in which its facts arrived.
+//!   On a miss, the same statement takes the newest attempt of this Run, role and epoch
+//!   by `attempt_bindings.seq` (CR-064). The window supplies facts only. In-flight state
+//!   must belong to the selected attempt as well.
 //! - [`ReadSql::ActivityLatestRoundWaited`] and [`ReadSql::ActivityLatestRunWaiting`], once each: the roles of the tasks the
 //!   Run's latest `schedule.round` waited (rounds.rs:380-420) and its latest `run.waiting` lists
 //!   (retry.rs:822-829), each the newest event of its kind by `events_run_kind`, LIMIT 1.
@@ -56,20 +57,18 @@ pub(super) fn load(
     };
     let mut bindings = Vec::new();
     for member in team.members.iter().filter(|member| !member.removed) {
-        let (latest_attempt_id, resolved_model) = latest_session_model(
-            conn,
-            member.session_id.as_deref().unwrap_or(""),
-            member.role_epoch,
-        )?;
         bindings.push(BindingInput {
             role: member.role.clone(),
             role_epoch: member.role_epoch,
             agent: member.agent.clone(),
             session_id: member.session_id.clone(),
-            resolved_model: latest_attempt_id.map(|attempt_id| AttemptModel {
-                attempt_id,
-                model: resolved_model,
-            }),
+            resolved_model: latest_session_model(
+                conn,
+                run_id,
+                &member.role,
+                member.role_epoch,
+                member.session_id.as_deref(),
+            )?,
         });
     }
     let mut facts = Vec::new();
@@ -77,12 +76,8 @@ pub(super) fn load(
     // The oldest is the window's minimum seq, not its first row: it does not rest on the row order
     // the SQL returns (M4T06S3-403).
     let mut covered = Vec::new();
-    for binding in &mut bindings {
-        let (window, latest) = binding_window(conn, *generation, run_id, watermark, binding)?;
-        // The session lookup wins even if its attempt has no events at H.
-        if binding.resolved_model.is_none() {
-            binding.resolved_model = latest;
-        }
+    for binding in &bindings {
+        let window = binding_window(conn, *generation, run_id, watermark, binding)?;
         if window.len() == WINDOW
             && let Some(oldest) = window.iter().map(|fact| fact.seq).min()
         {
@@ -90,7 +85,7 @@ pub(super) fn load(
         }
         facts.extend(window);
     }
-    let attempts = in_flight(conn, run_id)?;
+    let attempts = in_flight(conn, run_id, &bindings)?;
     let mut marks = latest_marks(
         conn,
         ReadSql::ActivityLatestRoundWaited,
@@ -124,13 +119,8 @@ fn binding_window(
     run_id: &str,
     watermark: i64,
     binding: &BindingInput,
-) -> Result<(Vec<FactInput>, Option<AttemptModel>), PersistError> {
+) -> Result<Vec<FactInput>, PersistError> {
     let mut statement = conn.statement(ReadSql::ActivityBindingWindow)?;
-    // With no session match, use the newest attempt represented in this role/epoch
-    // window. A primary-key lookup per indexed row gives creation order even when
-    // the starts have fallen out of the window and an older attempt writes last.
-    let mut latest = None;
-    let mut newest = None;
     let rows = statement
         .query_map(
             params![
@@ -141,16 +131,6 @@ fn binding_window(
                 binding.role_epoch
             ],
             |row| {
-                if binding.resolved_model.is_none()
-                    && let Some(rowid) = row.get::<_, Option<i64>>(4)?
-                    && newest.is_none_or(|previous| rowid > previous)
-                {
-                    newest = Some(rowid);
-                    latest = Some(AttemptModel {
-                        attempt_id: row.get(5)?,
-                        model: row.get(6)?,
-                    });
-                }
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -175,49 +155,66 @@ fn binding_window(
             role_epoch: binding.role_epoch,
         });
     }
-    Ok((facts, latest))
+    Ok(facts)
 }
 
-fn in_flight(conn: &dyn Reads, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {
+fn in_flight(
+    conn: &dyn Reads,
+    run_id: &str,
+    bindings: &[BindingInput],
+) -> Result<Vec<AttemptInput>, PersistError> {
     let mut statement = conn.statement(ReadSql::ActivityInFlight)?;
     let rows = statement
         .query_map(params![run_id], |row| {
-            Ok(AttemptInput {
-                role: row.get(0)?,
-                role_epoch: row.get(1)?,
-                state: row.get(2)?,
-                pid: row.get(3)?,
-                resolved_model: row.get(4)?,
-            })
-        })
-        .map_err(sqlite_error)?;
-    rows.collect::<Result<_, _>>().map_err(sqlite_error)
-}
-
-// team::session_id is scoped to the run, role and epoch. Read identity alongside the
-// model in the same transaction, even for a terminal attempt or a start outside the window.
-fn latest_session_model(
-    conn: &dyn Reads,
-    session_id: &str,
-    role_epoch: i64,
-) -> Result<(Option<String>, Option<String>), PersistError> {
-    let mut statement = conn.statement(ReadSql::ActivityLatestSessionModel)?;
-    let mut rows = statement
-        .query_map(params![session_id], |row| {
+            let id: String = row.get(5)?;
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
+                id,
+                AttemptInput {
+                    role: row.get(0)?,
+                    role_epoch: row.get(1)?,
+                    state: row.get(2)?,
+                    pid: row.get(3)?,
+                    resolved_model: row.get(4)?,
+                },
             ))
         })
         .map_err(sqlite_error)?;
-    if let Some(row) = rows.next() {
-        let (epoch, model, id) = row.map_err(sqlite_error)?;
-        if epoch == role_epoch {
-            return Ok((Some(id), model));
+    let mut current = Vec::new();
+    for row in rows {
+        let (id, attempt) = row.map_err(sqlite_error)?;
+        if bindings.iter().any(|binding| {
+            binding.role == attempt.role
+                && binding.role_epoch == attempt.role_epoch
+                && binding
+                    .resolved_model
+                    .as_ref()
+                    .is_some_and(|owner| owner.attempt_id == id)
+        }) {
+            current.push(attempt);
         }
     }
-    Ok((None, None))
+    Ok(current)
+}
+
+// The session is scoped to the binding. Test the newest session row's epoch
+// before falling back. A match with a NULL model still owns the binding.
+fn latest_session_model(
+    conn: &dyn Reads,
+    run_id: &str,
+    role: &str,
+    role_epoch: i64,
+    session_id: Option<&str>,
+) -> Result<Option<AttemptModel>, PersistError> {
+    let mut statement = conn.statement(ReadSql::ActivityLatestSessionModel)?;
+    let mut rows = statement
+        .query_map(params![run_id, role, role_epoch, session_id], |row| {
+            Ok(AttemptModel {
+                attempt_id: row.get(2)?,
+                model: row.get(1)?,
+            })
+        })
+        .map_err(sqlite_error)?;
+    rows.next().transpose().map_err(sqlite_error)
 }
 
 fn latest_marks(
