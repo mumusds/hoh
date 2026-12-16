@@ -1941,18 +1941,23 @@ signal.sigtimedwait({{signal.SIGINT}}, 30)
     Ok(())
 }
 
-/// T8: a turn asked to resume one session whose frames name another is on a session whose earlier work is not known. The
-/// frames are the recorded `sigint-cancel` turn's, session fb49beec, 2 + 108 + 11269 + 5843 = 17222 tokens.
+/// T8: a turn asked to resume one session whose frames name another is unknown, also when an attempt ran on that other
+/// one before. The frames are the recorded `sigint-cancel` turn's, session fb49beec, 2 + 108 + 11269 + 5843 = 17222
+/// tokens, A0's too: reduced by A0 the turn would count 17222 - 17222 = 0.
 #[tokio::test]
 async fn a_resume_that_ran_on_another_session_is_unknown() -> R {
     let world = World::new()?;
+    let other = world.fake("other", &fixture("sigint-cancel")?, b"", 0)?;
+    world
+        .run(&world.attempt("A0").await?, &world.turn(&other, "logs/A0")?)
+        .await?;
+    assert_eq!(counted(&world, "A0")?, Some(17_222.0));
     let first = world.turn(
         &world.fake("first", &fixture("success")?, b"", 0)?,
         "logs/A1",
     )?;
     world.run(&world.attempt("A1").await?, &first).await?;
-    let elsewhere = world.fake("second", &fixture("sigint-cancel")?, b"", 0)?;
-    let second = resuming(&world, &elsewhere, "logs/A2")?;
+    let second = resuming(&world, &other, "logs/A2")?;
     world.run(&world.attempt("A2").await?, &second).await?;
     assert_eq!(counted(&world, "A2")?, None);
     assert_eq!(
