@@ -28,13 +28,13 @@ it at that moment (DC-S2B-FD; the same-user residual is ADR-045 decision 2).
 Exit codes: 0 done / OK; 1 failed / MODIFIED / refused; 3 BLOCKED / NOT_REGISTERED; 2 usage.
 """
 from __future__ import annotations
-import argparse,contextlib,errno,fcntl,functools,hashlib,json,os,platform,re,secrets,shutil,signal,stat,subprocess,sys,threading,time
+import argparse,contextlib,errno,fcntl,functools,hashlib,json,os,platform,re,secrets,selectors,shutil,signal,stat,subprocess,sys,threading,time
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 from pathlib import Path
 from typing import Callable,Iterable,Mapping
-from common import (ROOT,Terminated,flag_supported,install_interrupt_handlers,install_termination_handlers,restore_handlers,
-                    terminate_group,utcnow)
+from common import (ROOT,Terminated,flag_supported,install_interrupt_handlers,install_termination_handlers,
+                    restore_handlers as _common_restore_handlers,utcnow)
 from agent_task import PARENT_SESSION_VARS,REQUIRED
 
 TOOL='tools/agent_snapshot.py'
@@ -1036,18 +1036,95 @@ def eprobe_env(environ: Mapping[str,str], home: Path, c: Path) -> tuple[dict[str
     return env,sorted(removed)
 
 PROBE_POLL=0.05
+GROUP_EMPTY_TIMEOUT=5.0
+
+def _waitid_exited(pid: int) -> bool:
+    """Whether direct child `pid` has exited, without reaping it (True also on ECHILD if already reaped)."""
+    try:return os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None
+    except ChildProcessError:return True
+
+def _pgrp_other_members(pgid: int) -> list[int]:
+    """PIDs other than `pgid` currently in process group `pgid`, from /proc/<pid>/stat (bytes, FLAKE-52)."""
+    out:list[int]=[]
+    try:names=os.listdir('/proc')
+    except OSError:return out
+    for name in names:
+        if not name.isdigit():continue
+        pid=int(name)
+        if pid==pgid:continue
+        try:
+            data=Path(f'/proc/{name}/stat').read_bytes()
+            fields=data[data.rindex(b')')+2:].split()
+            if int(fields[2])==pgid:out.append(pid)
+        except (OSError,ValueError,IndexError):continue
+    return out
+
+def terminate_group(proc: subprocess.Popen, grace: float=2.0, empty_timeout: float|None=None) -> None:
+    """Terminate the owned probe process group and prove it empty before returning (DC-FLAKE68 S1).
+
+    The leader is never reaped until after SIGKILL and draining every other member of `pgid` while the zombie leader
+    still pins `pgid` (preventing PGID reuse). Once the leader is reaped, `os.killpg(pgid, 0)` must raise ESRCH within
+    `empty_timeout` s (on Linux an unreaped zombie leader keeps `killpg(pgid, 0)` returning 0 until reaped)."""
+    pgid=proc.pid;bound=GROUP_EMPTY_TIMEOUT if empty_timeout is None else empty_timeout
+    leader_exited=proc.returncode is not None or _waitid_exited(pgid)
+    if grace>0 and not leader_exited:
+        try:os.killpg(pgid,signal.SIGTERM)
+        except ProcessLookupError:pass
+        deadline=time.monotonic()+grace
+        while time.monotonic()<deadline:
+            if (proc.returncode is not None or _waitid_exited(pgid)) and not _pgrp_other_members(pgid):break
+            time.sleep(0.02)
+    # Leader stays unreaped until SIGKILL and non-leader drain finish, so `pgid` cannot be reused.
+    try:os.killpg(pgid,signal.SIGKILL)
+    except ProcessLookupError:pass
+    end=time.monotonic()+max(bound,0.05)
+    while True:
+        exited=proc.returncode is not None or _waitid_exited(pgid)
+        others=_pgrp_other_members(pgid)
+        if exited and not others:break
+        if time.monotonic()>=end:
+            if proc.returncode is None:proc.poll()
+            raise TimeoutError(f'process group {pgid} not empty after {bound} s (leader_exited={exited}, others={others})')
+        if others:
+            try:os.killpg(pgid,signal.SIGKILL)
+            except ProcessLookupError:pass
+        time.sleep(0.02)
+    if proc.returncode is None:proc.wait(timeout=max(end-time.monotonic(),1.0))
+    while True:
+        try:os.killpg(pgid,0)
+        except ProcessLookupError:return
+        if time.monotonic()>=end:
+            raise TimeoutError(f'process group {pgid} still present (killpg(0) != ESRCH) after {bound} s')
+        time.sleep(0.02)
+
+def restore_handlers(previous: dict) -> None:
+    """Restore saved signal handlers, retrying until every handler is restored (DC-FLAKE68 S2)."""
+    restored=False;exc:BaseException|None=None
+    while not restored:
+        try:_common_restore_handlers(previous);restored=True
+        except BaseException as e:
+            if isinstance(e,(ValueError,TypeError,OSError)):raise
+            if exc is None:exc=e
+    if exc is not None:raise exc
+
+def _with_signal_note(t: BaseException, reason: str) -> BaseException:
+    """Keep a signal as Terminated/KeyboardInterrupt with `reason` in both its message (S2B-R-402) and __notes__ (DC-FLAKE68 S4)."""
+    exc=type(t)(f'{str(t) or type(t).__name__}; {reason}')
+    for note in getattr(t,'__notes__',()):exc.add_note(note)
+    exc.add_note(reason)
+    return exc
 
 def _terminate_shielded(p: subprocess.Popen) -> None:
-    """terminate_group with SIGTERM/SIGHUP/SIGINT blocked: a second signal cannot cut its wait short and skip the
-    SIGKILL of the probe's group; it is delivered once the group is gone."""
-    with _shielded():terminate_group(p)
+    """terminate_group with SIGTERM/SIGHUP/SIGINT shielded and retried until done (DC-FLAKE68 S1, S2)."""
+    _,sig_exc=_run_cleanup(lambda:terminate_group(p))
+    if sig_exc is not None:raise sig_exc
 
 def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
     """argv[0] is a path relative to the copy C'; the process runs in its own empty E-probe directory, made through the
     pinned .staging fd inside the shielded cleanup scope and removed through it (S2B-R-302). From E-probe creation
-    through Popen, the short-timeout communicate poll loop, terminate_group and E-probe removal, SIGTERM/SIGHUP/SIGINT
-    are recorded rather than raised so no raising handler is active between spawn, wait and terminate_group (FLAKE-68)."""
-    home=None;problem=None;out=err=b'';rc=None
+    through Popen, the non-reaping waitid/selector poll loop, group termination until proved empty, and E-probe
+    removal, SIGTERM/SIGHUP/SIGINT are recorded rather than raised (FLAKE-68, DC-FLAKE68 S1-S4)."""
+    home=None;home_problem=None;group_problem=None;out=err=b'';rc=None
     try:
         with _shielded() as got:
             try:
@@ -1059,31 +1136,69 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
                 if not _same_object(st,home.ident):raise MakeFailed(f'E-probe directory {path} is not the directory make created')
                 env,_=eprobe_env(environ,path,c)
                 if got:return {}
-                with subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE,start_new_session=True) as p:
-                    deadline=time.monotonic()+PROBE_TIMEOUT;timed_out=False
+                p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE,start_new_session=True)
+                sel=selectors.DefaultSelector()
+                stdout_fd=p.stdout.fileno();stderr_fd=p.stderr.fileno()
+                os.set_blocking(stdout_fd,False);os.set_blocking(stderr_fd,False)
+                sel.register(p.stdout,selectors.EVENT_READ,stdout_fd)
+                sel.register(p.stderr,selectors.EVENT_READ,stderr_fd)
+                chunks:dict[int,list[bytes]]={stdout_fd:[],stderr_fd:[]}
+                def drain_ready(timeout: float) -> None:
+                    if not sel.get_map():
+                        if timeout>0:time.sleep(timeout)
+                        return
+                    for key,_ in sel.select(timeout=timeout):
+                        fd=key.data
+                        try:data=os.read(fd,65536)
+                        except BlockingIOError:continue
+                        if not data:sel.unregister(key.fileobj)
+                        else:chunks[fd].append(data)
+                deadline=time.monotonic()+PROBE_TIMEOUT;timed_out=False;exited=False
+                try:
                     try:
                         while True:
-                            if got:_terminate_shielded(p);break
+                            if got:break
+                            if _waitid_exited(p.pid):exited=True;break
                             remaining=deadline-time.monotonic()
-                            if remaining<=0:timed_out=True;_terminate_shielded(p);break
-                            try:
-                                out,err=p.communicate(timeout=min(PROBE_POLL,remaining))
-                                if got:_terminate_shielded(p)
-                                break
-                            except subprocess.TimeoutExpired:continue
-                    except BaseException:
-                        _terminate_shielded(p);raise
-                    if timed_out:raise MakeFailed(f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s')
-                    rc=p.returncode
+                            if remaining<=0:timed_out=True;break
+                            drain_ready(min(PROBE_POLL,remaining))
+                    finally:
+                        # S1 + S2: on EVERY exit path (normal return, timeout, signal, exception), keep leader unreaped
+                        # through SIGKILL and non-leader drain, then reap and prove killpg(pgid, 0) == ESRCH.
+                        try:_terminate_shielded(p)
+                        except TimeoutError as ge:group_problem=str(ge)
+                    if exited and not got and not timed_out and group_problem is None:
+                        drain_end=time.monotonic()+READER_GRACE
+                        while sel.get_map() and not got:
+                            rem=drain_end-time.monotonic()
+                            if rem<=0:break
+                            drain_ready(min(PROBE_POLL,rem))
+                        out=b''.join(chunks[stdout_fd]);err=b''.join(chunks[stderr_fd])
+                finally:
+                    sel.close()
+                    for f in (p.stdout,p.stderr):
+                        if f is not None:f.close()
+                if timed_out:
+                    msg=f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s'
+                    if group_problem:msg=f'{msg}; {group_problem}'
+                    raise MakeFailed(msg)
+                if group_problem and not got:raise MakeFailed(f'{" ".join(argv)}: {group_problem}')
+                rc=p.returncode
             finally:
                 if home is not None:
-                    try:problem=_remove_owned_dir(pins.staging_fd,home)  # still shielded: signal raised after dir is gone
+                    try:home_problem,_=_run_cleanup(lambda:_remove_owned_dir(pins.staging_fd,home))
                     finally:os.close(home.fd)
-    except (Terminated,KeyboardInterrupt) as t:  # the deferred signal carries why the directory stayed (S2B-R-402)
-        if problem:raise type(t)(f'{str(t) or type(t).__name__}; E-probe directory not removed: {problem}') from t
+    except (Terminated,KeyboardInterrupt) as t:  # S4: deferred signal stays its type with reasons as notes
+        reasons=[r for r in (group_problem,f'E-probe directory not removed: {home_problem}' if home_problem else None) if r]
+        if reasons:raise _with_signal_note(t,'; '.join(reasons)) from t
         raise
-    if problem:raise MakeFailed(f'E-probe directory not removed: {problem}')
+    except (MakeFailed,OSError) as e:  # S4 / R-101: non-signal failure names both reasons
+        reasons=[r for r in (group_problem if group_problem and group_problem not in str(e) else None,
+                             f'E-probe directory not removed: {home_problem}' if home_problem else None) if r]
+        if reasons:raise MakeFailed(f'{type(e).__name__}: {e}; {"; ".join(reasons)}') from e
+        raise
+    if home_problem:raise MakeFailed(f'E-probe directory not removed: {home_problem}')
     return {'argv':list(argv),'exit_code':rc,'exit_text':out.decode('utf-8','replace'),
             'stderr':err.decode('utf-8','replace'),'_stdout':out}
 
@@ -1332,29 +1447,84 @@ def cleanup_staging(pins: Pins, staging: Staging) -> str|None:
     except OSError as e:return f'{staging.path}: {e}'
 
 SHIELDED=(signal.SIGTERM,signal.SIGHUP,signal.SIGINT)
+_SHIELD_DEPTH=0
 
 @contextlib.contextmanager
 def _shielded():
-    """Defer SIGTERM/SIGHUP/SIGINT until the block is done: their handlers are swapped for a recorder, then restored,
-    and each recorded signal is raised again for them. Yields the list of received signals so a polling wait can
-    observe them without dropping the shield (FLAKE-68). Handler-level, so it holds whichever thread the kernel delivers
-    to (a signal mask covers the calling thread only); an ignored or non-Python disposition is left alone. A signal
-    that arrives while the handlers are being swapped or restored still has every swapped one restored (S2B-R-303)."""
+    """Defer SIGTERM/SIGHUP/SIGINT until the block is done, in two complete phases (DC-FLAKE68 S3).
+
+    Swap-in registers `previous[s] = signal.getsignal(s)` BEFORE calling `signal.signal(s, rec)` so an interruption
+    between swap and store still restores `s` (restoring an unswapped handler is harmless; R-100, R-152). Ignored or
+    non-Python dispositions are left alone. Yields the list of received signals so a polling wait can observe them
+    without dropping the shield (FLAKE-68).
+
+    Exit runs in two complete phases:
+    1. Restore phase (S2): every registered handler in `previous` is restored, retried until all are restored; the
+       first exception raised during restore is kept.
+    2. Replay phase: every recorded signal in `got` is replayed in order via `signal.raise_signal`. Any exception
+       raised by a replay is caught and kept (the first one), and remaining recorded signals still replay (under a
+       nested shield, the outer recorder records them all).
+
+    At the end, the first kept exception is raised: from the restore phase if any, else from the replay phase (R-151)."""
+    global _SHIELD_DEPTH
     got=[];previous={}
+    def rec(signum,frame):got.append(signum)
+    entered=False
     try:
         for s in SHIELDED:
             h=signal.getsignal(s)
-            if h is not None and h!=signal.SIG_IGN:previous[s]=signal.signal(s,lambda signum,frame:got.append(signum))
+            if h is not None and h!=signal.SIG_IGN:
+                previous[s]=h
+                signal.signal(s,rec)
+        _SHIELD_DEPTH+=1;entered=True
         yield got
     finally:
-        pending=list(previous.items());exc=None
-        while pending:
-            s,h=pending[0]
-            try:signal.signal(s,h);pending.pop(0)
+        if entered:_SHIELD_DEPTH-=1
+        restore_exc=None;restored=False
+        def restore_all():
+            nonlocal restore_exc,restored
+            while not restored:
+                try:
+                    for s,h in previous.items():signal.signal(s,h)
+                    restored=True
+                except BaseException as e:
+                    if isinstance(e,(ValueError,TypeError,OSError)):raise
+                    if restore_exc is None:restore_exc=e
+        while not restored:
+            try:restore_all()
+            except BaseException as e:
+                if isinstance(e,(ValueError,TypeError,OSError)):raise
+                if restore_exc is None:restore_exc=e
+        replay_exc=None;i=0
+        while i<len(got):
+            try:
+                while i<len(got):
+                    s=got[i];i+=1
+                    try:signal.raise_signal(s)
+                    except BaseException as e:
+                        if replay_exc is None:replay_exc=e
             except (Terminated,KeyboardInterrupt) as e:
-                if exc is None:exc=e
+                if replay_exc is None:replay_exc=e
+        exc=restore_exc if restore_exc is not None else replay_exc
         if exc is not None:raise exc
-        for s in got:signal.raise_signal(s)
+
+def _run_cleanup(fn: Callable):
+    """Run an idempotent cleanup `fn` inside `_shielded()`, retrying until it completes (DC-FLAKE68 S2).
+
+    When already inside an active `_shielded()`, runs directly without double-shielding (so signals record once into
+    the outer shield); if interrupted anyway or called unshielded, retries inside `_shielded()` until done, keeping
+    the first signal exception. Returns `(result, first_exc)`."""
+    done=False;result=None;first_exc=None
+    while not done:
+        try:
+            if _SHIELD_DEPTH>0 and first_exc is None:
+                if not done:result=fn();done=True
+            else:
+                with _shielded():
+                    if not done:result=fn();done=True
+        except (Terminated,KeyboardInterrupt) as exc:
+            if first_exc is None:first_exc=exc
+    return result,first_exc
 
 def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now: str|None=None) -> dict:
     """One call makes the whole snapshot of the three agents and Node; failure or a signal removes the staging
@@ -1369,23 +1539,29 @@ def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now:
         pins=_prepare_root(root,task)
         try:
             sources=resolve_all(environ);before=observe(environ)
-            staging=None
+            staging=None;in_flight=None
             try:
                 with _shielded():  # a signal right after the directory is made is raised inside the cleanup scope below
                     staging=Staging(pins,_mkdtemp_at(pins.staging_fd,f'{task}-{os.getpid()}-'))
                 return _make_in(staging,pins,environ,sources,before,task,made_at)
             except BaseException as e:
-                if staging is None or staging.placed:raise
-                problem=None
-                try:
-                    with _shielded():problem=cleanup_staging(pins,staging)
-                except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps the reason the cleanup stopped (S2B-R-303, -402)
-                    if problem:raise type(t)(f'{str(t) or type(t).__name__}; staging cleanup stopped: {problem}') from e
-                    raise
-                if problem:raise MakeFailed(f'{type(e).__name__}: {e}; staging cleanup stopped: {problem}') from e
-                raise
+                in_flight=e;raise
             finally:
-                if staging is not None:staging.close()
+                if staging is not None:
+                    try:
+                        if not staging.placed:
+                            problem,sig_exc=_run_cleanup(lambda:cleanup_staging(pins,staging))
+                            if sig_exc is not None:
+                                keep=in_flight if isinstance(in_flight,(Terminated,KeyboardInterrupt)) else sig_exc
+                                if problem:raise _with_signal_note(keep,f'staging cleanup stopped: {problem}') from in_flight
+                                if keep is not in_flight:raise keep from in_flight
+                            elif problem:
+                                if isinstance(in_flight,(Terminated,KeyboardInterrupt)):
+                                    raise _with_signal_note(in_flight,f'staging cleanup stopped: {problem}') from in_flight
+                                if in_flight is not None:
+                                    raise MakeFailed(f'{type(in_flight).__name__}: {in_flight}; staging cleanup stopped: {problem}') from in_flight
+                                raise MakeFailed(f'staging cleanup stopped: {problem}')
+                    finally:staging.close()
         finally:pins.close()
     finally:restore_handlers(previous)
 
@@ -1764,13 +1940,14 @@ class _Trace:
         and waits there for this thread -- and wait for every exit, the probe's orphans reaped, before anything else
         (the reader threads, the E-probe directory) is touched. None once none of the probe's processes is left, else
         what was left after REAP_TIMEOUT s."""
-        deadline=time.monotonic()+REAP_TIMEOUT
+        deadline=time.monotonic()+REAP_TIMEOUT;killed_group=False
         while True:
             self.scan()
             for tid in sorted(self.live):
                 try:os.kill(tid,signal.SIGKILL)
                 except OSError:pass
             if not self.root_reaped:
+                killed_group=True
                 try:os.killpg(self.root,signal.SIGKILL)
                 except OSError:pass
             for u in self.untraced.values():
@@ -1778,7 +1955,10 @@ class _Trace:
                 try:signal.pidfd_send_signal(u['fd'],signal.SIGKILL)
                 except OSError:pass
             self.poll(reaping=True);self._reap_orphans()
-            if not self.live and not self.scan() and not self.left and not self._running():return None
+            if not self.live and not self.scan() and not self.left and not self._running():
+                if not killed_group:return None
+                try:os.killpg(self.root,0)
+                except ProcessLookupError:return None
             if time.monotonic()>deadline:return f'tracees left {REAP_TIMEOUT} s after SIGKILL: {self.diagnosis()}'
             time.sleep(0.001)
 
@@ -1806,21 +1986,19 @@ class _Hashes:
         return self.seen[path]
 
 def _end(trace: _Trace, argv: list[str], e: BaseException|None) -> str|None:
-    """trace.finish(), signal-shielded: returns any residual problem; when called outside an outer shield a deferred
-    signal keeps what was left, and without a deferred signal a caller raises MakeFailed."""
-    problem=None
-    try:
-        with _shielded():problem=trace.finish()
-    except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps why processes are left
-        if problem:raise type(t)(f'{str(t) or type(t).__name__}; {problem}') from e
-        raise
+    """trace.finish(), signal-shielded and retried until done (DC-FLAKE68 S2): returns any residual problem; when
+    called outside an outer shield a deferred signal keeps what was left as a note."""
+    problem,sig_exc=_run_cleanup(trace.finish)
+    if sig_exc is not None:
+        if problem:raise _with_signal_note(sig_exc,problem) from e
+        raise sig_exc from e
     return problem
 
 def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, classes_of: Callable[[str],Classes]) -> dict:
     """One probe under observation, traced from its exec until it and every descendant have been reaped (see _Trace),
     this process a child subreaper meanwhile. From E-probe creation through Popen, PTRACE_SETOPTIONS, trace.run(),
     trace.finish(), reader cleanup and E-probe removal, SIGTERM/SIGHUP/SIGINT are recorded rather than raised so no
-    signal can skip trace.finish() and leak tracees or untraced descendants (S2B2-R-101, -350; FLAKE-68)."""
+    signal can skip trace.finish() and leak tracees or untraced descendants (S2B2-R-101, -350; FLAKE-68, DC-FLAKE68)."""
     home=None;home_problem=None;end_problem=None;procs={};out={'stdout':b'','stderr':b''};p=None;trace=None;readers=[];subreaper=None
     try:
         with _shielded() as got:
@@ -1868,11 +2046,14 @@ def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, clas
                                      'was reaped (held outside the trace)')
             finally:
                 if home is not None:
-                    try:home_problem=_remove_owned_dir(pins.staging_fd,home)
+                    try:home_problem,_=_run_cleanup(lambda:_remove_owned_dir(pins.staging_fd,home))
                     finally:os.close(home.fd)
-    except (Terminated,KeyboardInterrupt) as t:  # a deferred signal keeps why tracees or the directory stayed
+    except (Terminated,KeyboardInterrupt) as t:  # S4: deferred signal stays its type with reasons as notes
         reasons=[r for r in (end_problem,f'E-probe directory not removed: {home_problem}' if home_problem else None) if r]
-        if reasons:raise type(t)(f'{str(t) or type(t).__name__}; {"; ".join(reasons)}') from t
+        if reasons:raise _with_signal_note(t,'; '.join(reasons)) from t
+        raise
+    except (MakeFailed,OSError) as e:  # S4 / R-101: non-signal failure names both reasons
+        if home_problem:raise MakeFailed(f'{type(e).__name__}: {e}; E-probe directory not removed: {home_problem}') from e
         raise
     if home_problem:raise MakeFailed(f'E-probe directory not removed: {home_problem}')
     return {'exit_code':p.returncode,'samples':trace.stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
