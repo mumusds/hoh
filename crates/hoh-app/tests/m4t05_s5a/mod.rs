@@ -1573,11 +1573,17 @@ impl Proxy {
     fn start(root: &Path, old: &str) -> R<Proxy> {
         let new = host_token(root)?;
         assert_ne!(new, old, "the restarted host has a token of its own");
-        Self::forward(root, old, new)
+        Self::spawn(root, old, new, true)
     }
 
-    /// A request counter alone needs no host credentials.
+    /// A request counter alone needs no host credentials, and it holds nothing: every request, the client's own
+    /// health checks before it attaches included, is passed on from the start (FLAKE-79).
     fn forward(root: &Path, old: &str, new: String) -> R<Proxy> {
+        Self::spawn(root, old, new, false)
+    }
+
+    /// `hold`: the reader's look for the host again is held until the 403 (see [`Proxy`]), until [`Proxy::release`].
+    fn spawn(root: &Path, old: &str, new: String, hold: bool) -> R<Proxy> {
         use std::sync::atomic::Ordering;
         let socket = root.join(".hoh/host.sock");
         let upstream = root.join(".hoh/host-restarted.sock");
@@ -1588,7 +1594,7 @@ impl Proxy {
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(!hold));
         let (log_in, open_in, stop_in, old) =
             (log.clone(), open.clone(), stop.clone(), old.to_owned());
         let (refused_in, released_in) = (refused.clone(), released.clone());
