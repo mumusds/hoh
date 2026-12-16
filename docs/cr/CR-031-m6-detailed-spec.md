@@ -1,12 +1,12 @@
 # CR-031 · M6 的 6 项需求细化为 detailed，与 M6 实现任务的拆分
 
 ID：CR-031
-状态：APPROVED
-批准人：CTO 依 CR-003 D1 预授权批准（2026-11-22）：设计审查第 1 轮（Codex）FAIL、第 2 轮（Grok，修正差异）FAIL、第 3 轮（Codex，修正差异）PASS，第 3 轮的两条 medium 由第 4 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；C1 由所有者 2026-11-22 批准。批准不是应用：本 CR 在 M6-T01 领取时（M5-T04 之后）按当时的 main 重新核对后应用并 relock。各 C 项的决定状态只在“CTO 的问题与决定”的表中，取自 CTO 决定记录
-日期：2026-11-22（第 4 稿；第 1 稿为 `05b2ef6c`，第 2 稿为 `39386bf0`，第 3 稿为 `ce5260a9`，设计审查第 1–3 轮的处置见“审查记录”）
-基线：拟改受锁文件 `contracts/requirements.json`（REQ-058、059、060、061、065、066 由 outline 细化为 detailed，共 23 条 AC；REQ-018 增加一条决定：`[git]` 配置键）、`contracts/acceptance-scenarios.json`（这 6 项的 23 个场景）、`contracts/protocol.schema.json`（`$defs.ErrorCode` 增加 `WEB_ASSETS_UNAVAILABLE`）、`contracts/openapi.json`（增加 Web 外壳的两条路径 `/` 与 `/assets/{asset}`，`/v1/events` 的说明增加 cursor_ahead 一句，`components.responses.Forbidden` 的说明写明 403 的 `details.reason`）；不在锁内、随 CR 一起改：`contracts/development-tasks.json`（M6 实现任务的拆分）。不新增受锁契约，不新增 SQL 迁移。批准后 `python3 tools/gen_spec_views.py` 重新生成 docs/02 与 docs/18，`python3 tools/baseline.py relock --cr docs/cr/CR-031-m6-detailed-spec.md`；同一提交须把 `WEB_ASSETS_UNAVAILABLE` 加进 Rust 的 `ErrorCode` 枚举（`crates/hoh-core/src/protocol.rs`，protocol_roundtrip 要求与 schema 逐项相等）并运行完整的 `cargo test --workspace --locked`（docs/24 第 5 节）
+状态：DRAFT r2 (CR-031 APPROVED r1 2026-11-21; r2 pending CTO approval after independent review; OQ-M6-1 open for the owner)
+批准人：r2：待定。须先有一轮独立的非 Claude 增量审查 PASS，再由 CTO 依 CR-003 D1 批准；OQ-M6-1 由所有者决定，不在 CTO 的批准之内。r1：CTO 依 CR-003 D1 预授权批准（2026-11-22；批准提交 `a583141a` 的日期为 2026-11-21，两个日期都保留）：设计审查第 1 轮（Codex）FAIL、第 2 轮（Grok，修正差异）FAIL、第 3 轮（Codex，修正差异）PASS，第 3 轮的两条 medium 由第 4 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；C1 由所有者 2026-11-22 批准。批准不是应用：本 CR 在 M6-T01 领取时（M5-T04 之后）按当时的 main 重新核对后应用并 relock。各 C 项的决定状态只在“CTO 的问题与决定”的表中，取自 CTO 决定记录
+日期：2026-11-22（第 4 稿；第 1 稿为 `05b2ef6c`，第 2 稿为 `39386bf0`，第 3 稿为 `ce5260a9`，设计审查第 1–3 轮的处置见“审查记录”）；r2 增量：2026-12-16
+基线：拟改受锁文件 `contracts/requirements.json`（REQ-058、059、060、061、065、066 由 outline 细化为 detailed，共 27 条 AC，r1 为 23 条；REQ-018 增加一条决定：`[git]` 配置键）、`contracts/acceptance-scenarios.json`（这 6 项的 27 个场景，r1 为 23 个）、`contracts/protocol.schema.json`（`$defs.ErrorCode` 增加 `WEB_ASSETS_UNAVAILABLE`）、`contracts/openapi.json`（增加 Web 外壳的两条路径 `/` 与 `/assets/{asset}`，`/v1/events` 的说明增加 cursor_ahead 一句，`components.responses.Forbidden` 的说明写明 403 的 `details.reason`）；不在锁内、随 CR 一起改：`contracts/development-tasks.json`（M6 实现任务的拆分）。不新增受锁契约，不新增 SQL 迁移。批准后 `python3 tools/gen_spec_views.py` 重新生成 docs/02 与 docs/18，`python3 tools/baseline.py relock --cr docs/cr/CR-031-m6-detailed-spec.md`；同一提交须把 `WEB_ASSETS_UNAVAILABLE` 加进 Rust 的 `ErrorCode` 枚举（`crates/hoh-core/src/protocol.rs`，protocol_roundtrip 要求与 schema 逐项相等）并运行完整的 `cargo test --workspace --locked`（docs/24 第 5 节）。r2 输入基线：main `841d1cdb2`（锁 revision 44，31 个受锁文件；70 项需求、246 条 AC、51 项 detailed、73 个任务），加上已批准、尚未应用的 CR-030 r2（`prep/M5-T01-spec-r2` 的 `55f7aad8`；本文的 CR-030 r2 都指它）；r1 副本由 `a583141a` 逐字节带入，分支 `prep/M6-T01-spec-r2`。r2 另改的受锁内容见“r2 修订”与“应用时的步骤”
 
-本 CR 是 M6-T01（“细化 M6 需求为 detailed：每项 2–5 条可判定 AC 与场景，写 CR 并 relock 基线”）的 CR，**草稿，未批准、未应用**。M6-T01 依赖 M5-T04，尚未领取；本 CR 的提交不改任何受锁文件。下文第 3–7 节的片段由应用脚本从本文的 JSON 块直接取出，已在仓库之外的副本上应用并通过 `tools/validate_bundle.py` 与 bundle 自检（见“验证方式”）。本稿的输入：main `8d9ae599`（基线 revision 22，CR-026 已应用）、已批准未应用的 CR-028（`prep/M4-T01-spec` 的 `dde5109f`），以及仍在设计审查中的 CR-030 第 1 稿（M5，`prep/M5-T01-spec` 的 `6c0fc5b6`）。凡依赖 CR-028 或 CR-030 的地方都列在“对未应用规格的假设”中，M6-T01 领取时逐条重核；行号只作 `8d9ae599` 上的提示，以引文与函数名为锚。
+本 CR 是 M6-T01（“细化 M6 需求为 detailed：每项 2–5 条可判定 AC 与场景，写 CR 并 relock 基线”）的 CR，r1 已批准、未应用；**r2 是草稿，未批准、未应用**。M6-T01 依赖 M5-T04，尚未领取；本 CR 的提交不改任何受锁文件。下文第 3–7 节的片段由应用脚本从本文的 JSON 块直接取出，已在仓库之外的副本上应用并通过 `tools/validate_bundle.py` 与 bundle 自检（见“验证方式”）。本稿的输入：main `8d9ae599`（基线 revision 22，CR-026 已应用）、已批准未应用的 CR-028（`prep/M4-T01-spec` 的 `dde5109f`），以及仍在设计审查中的 CR-030 第 1 稿（M5，`prep/M5-T01-spec` 的 `6c0fc5b6`）。凡依赖 CR-028 或 CR-030 的地方都列在“对未应用规格的假设”中，M6-T01 领取时逐条重核；行号只作 `8d9ae599` 上的提示，以引文与函数名为锚。
 
 ## 背景
 
@@ -206,9 +206,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
 
 每项给出替换后的整个需求对象与它的全部场景。AC 与 TEST 的 id 按 validate_bundle 的规则依次编号；原有的 AC-xxx-01 保留 id，改写为可判定的内容（原文各项的覆盖见“不变的部分”）。id、category、priority、milestone、title、required_release、release_class、release_targets、summary 都不变。顺序按实现任务分组。
 
-#### REQ-058 Web GUI入口（3 条 AC；实现：M6-T02）
+#### REQ-058 Web GUI入口（5 条 AC；实现：M6-T02（AC-058-01、-02）与 M6-T07（AC-058-03、-04、-05））
 
-`contracts/requirements.json` 中 REQ-058 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-058-01；第 2 稿改写行为 1、2、5，失败模式与 AC-058-01，CR31D-06、-07；第 3 稿给失败模式与 AC-058-01 加上 403 的 details.reason，CR31D-53）：
+`contracts/requirements.json` 中 REQ-058 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-058-01；第 2 稿改写行为 1、2、5，失败模式与 AC-058-01，CR31D-06、-07；第 3 稿给失败模式与 AC-058-01 加上 403 的 details.reason，CR31D-53；r2 按 C28 改写行为 4 的 Settings 一句与它的决定，增加行为 7–10、失败模式与 AC-058-04、-05，给 AC-058-01..03 追加独立期望值，RF-005、-006、-007）：
 
 ```json
 {
@@ -228,16 +228,24 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "`hoh web [--project <目录>]` 是 Web 的唯一入口（CONTRACT 第 3 条）：按与 attach 相同的发现规则找到该项目正在运行的 host（.hoh/host.json 与 .hoh/host.sock），没有时按 ADR-023 的方式拉起（已安装时经 systemd --user unit）；已有 host 时绝不启动第二个 host，也不启动第二个调度或监督循环。它不创建 Run、Task、Attempt 或命令。成功时向 stdout 写恰一行地址 http://<规范 authority>/#token=<host.json 中的 token 原文>（规范 authority 由 [web] host 与实际端口按 REQ-061 行为 4 决定，缺省配置下为 127.0.0.1:<port>；token 只在 URL 片段中，片段不进请求行、host 日志或 Referer），退出码 0；有桌面环境（DISPLAY、WAYLAND_DISPLAY 或 BROWSER 非空）时另尝试打开浏览器，打开失败只在 stderr 说明，不改变退出码；没有桌面环境时不尝试（REQ-061）。host 不可用时与 attach 使用同一退出码（REQ-004 的客户端退出码表）。",
     "Web 外壳：host 在同一 loopback 源上提供构建产物：GET /（index.html）与 GET /assets/<文件名>（文件名带内容摘要）。外壳只含构建时的静态文件，不含任何项目数据，也不提交任何命令；它与 /v1 一样经 Host/Origin 校验，但不要求 X-HoH-Token（页面先加载，再从 URL 片段读出 token，C1）。外壳的响应带 Content-Security-Policy: default-src 'self'（没有内联脚本）、Referrer-Policy: no-referrer、X-Content-Type-Options: nosniff，index.html 另带 Cache-Control: no-store；/assets/ 的 Content-Type 取 web/manifest.json 为该文件记录的类型（.js 为 text/javascript; charset=utf-8，.css 为 text/css; charset=utf-8，.svg、.png、.woff2 为 image/svg+xml、image/png、font/woff2；构建遇到其他扩展名即失败），使模块脚本与样式表在 nosniff 下可被浏览器执行与应用。所有 /v1 请求（含 SSE）照旧要求 X-HoH-Token（openapi 的 localToken）。页面只把 token 留在内存中，读出后以 history.replaceState 从地址栏去掉片段，不写入 localStorage、sessionStorage、cookie、IndexedDB 或查询串；host 重启后的重新授权按 REQ-059 行为 7（同源 BroadcastChannel 交接，C21）。",
     "同一 Engine（docs/04）：页面的全部数据来自 host 的 /v1 读接口（getRun 的快照与 watermark H、M4 的分页与 /v1/timeline、tasks、acceptance、issues、evidence、team、specs、artifacts）与 SSE，不读 SQLite 或项目文件；写操作只经 POST /v1/commands 的类型化命令（与 TUI 同一 CommandService，docs/03），带 expected_revision 与 idempotency_key（REQ-060）。打开、浏览与切换页面不提交任何命令；关闭页面不暂停、不取消任何工作（CONTRACT 第 13 条）。",
-    "七个页面（docs/03）：Overview 显示 Run 状态、已生效模式与待生效模式、阶段/任务、n/m 已验收需求与 blocked/open/reopened，取 M4 的同一 getRun 投影，与 TUI 状态栏的四组相同；Specs 显示已批准修订号与规格摘要、REQ→AC 树与每条 AC 的 check、待批问题与批准入口；Team 显示职位→Agent、模型、epoch、会话、可用性与待生效变更；Timeline 显示项目、轮次、Agent 三级，取 M4 的 /v1/timeline，块以 block_id 为身份，正文按需取 artifact；Quality 显示当前候选每条 AC 的标签、Issue 的 open/reopened、证据与 artifact 下载；History 列出 Run（最新在前）；Settings 显示有效配置（只读），职位绑定的修改经 ConfigureTeam 在 checkpoint 生效并先显示差异，Prompt 各层与修订只读（C5）。",
+    "七个页面（docs/03）：Overview 显示 Run 状态、已生效模式与待生效模式、阶段/任务、n/m 已验收需求与 blocked/open/reopened，取 M4 的同一 getRun 投影，与 TUI 状态栏的四组相同；Specs 显示已批准修订号与规格摘要、REQ→AC 树与每条 AC 的 check、待批问题与批准入口；Team 显示职位→Agent、模型、epoch、会话、可用性与待生效变更；Timeline 显示项目、轮次、Agent 三级，取 M4 的 /v1/timeline，块以 block_id 为身份，正文按需取 artifact；Quality 显示当前候选每条 AC 的标签、Issue 的 open/reopened、证据与 artifact 下载；History 列出 Run（最新在前）；Settings 显示有效配置（只读），职位绑定的修改经 ConfigureTeam 在 checkpoint 生效并先显示差异，Prompt 各层与修订、安装资源的原文只读显示，project 层覆盖的编辑、合成预览与新修订在单独的编辑器中进行（C28，取代 C5 的编辑禁令）。",
     "web/ 是 React、TypeScript、Vite 工程（CONTRACT 第 2 条），package-lock.json 锁定依赖；API 客户端由 contracts/openapi.json 生成并提交，重新生成必须逐字节相同（docs/04）。build 检查执行 npm ci 与构建，缺少 web/ 使 build 失败（docs/11、docs/23）。构建产物 web/dist 带 manifest.json（hoh 版本、构建 commit、每个文件的 sha256 与 Content-Type），进入发布包的 hoh/web/（REQ-066）。",
-    "未知的事件 kind 显示为诊断块（保留 seq、kind 与公开摘要），不使页面崩溃（docs/07 §8）；Agent 产生的公开文本中的 HTML 与控制字符按文本显示，不作为标记或脚本执行。"
+    "未知的事件 kind 显示为诊断块（保留 seq、kind 与公开摘要），不使页面崩溃（docs/07 §8）；Agent 产生的公开文本中的 HTML 与控制字符按文本显示，不作为标记或脚本执行。",
+    "显示的事实各自独立（RF-006）：上下文占用、用量、费用、模型（请求的、实际解析的、待生效的）、历史、活动状态与时间各是一项，互不代替。占用只取当前 Attempt 的占用样本与上限，缺任一项即显示 unknown 与原因，不以累计用量计算；费用只显示 host 报告的值，部分已知时写明部分；迟到的旧 Attempt 事实只进入它自己的历史，不改变当前值；当前值、待生效值与历史值有不同的文字标签。页面不重新计算 host 已给出的事实，也不在 host 确认之前改变显示的状态。某页显示了其中一项，就按 CR-031 第 9 节的独立期望表断言它；不要求每页都有这些控件。",
+    "设置编辑（C28，与 TUI 的 /team、/model 是同一命令）：Web Settings 可修改任一职位的 Agent、模型、职责覆盖与有序 fallback，也可新增自定义职位（REQ-018）。提交之前显示改动前后的差异，取消不产生任何命令；提交经 ConfigureTeam，带团队 revision、idempotency_key 与 apply_at=checkpoint；非法改动整体被拒，团队 revision 与各 role_epoch 不变。",
+    "Prompt 编辑（C28、REQ-047）：单独的编辑器只改 project 层覆盖（设置页“恢复默认”的同一层）；builtin、global 与 run 层显示内容与来源，仍由用户的文件维护，安装的资源文件从不被修改。编辑器在保存前显示与上一修订的差异和合成预览；预览由 host 以与 Attempt 装箱相同的函数得出，只读，不写命令、事件或文件。保存与恢复默认都经 POST /v1/commands 的 RevisePrompt，带基准修订与基准摘要；成功恰产生一个新修订。运行中的 Attempt 继续使用它开始时的摘要，只有之后派发的 Attempt 使用新修订。基准过期（另一客户端已保存，或覆盖文件在 host 之外被改）时为 409 STALE_REVISION，页面显示当前修订、摘要与差异并保留草稿，不覆盖。",
+    "待生效交接（REQ-019）：从安排到 checkpoint、拒绝或恢复，Team 与 Overview 同时显示旧绑定（Agent、实际模型、Attempt、epoch）与待生效绑定，待生效的值不显示为当前。交接成功时恰变化一次，为新 Attempt 与 epoch+1；能力探测失败时保留旧绑定与旧 epoch 并显示原因。历史在重连前后都归属原来的 Attempt。"
   ],
   "failure_modes": [
     "已有 host 时再运行 hoh web 不起新 host：host.json 的 pid 与 host_epoch 不变，hoh __host 进程仍只有一个。",
     "Web 资产缺失、web/manifest.json 的版本或 commit 与二进制不同、或文件摘要不符：GET / 返回 503 WEB_ASSETS_UNAVAILABLE（details.reason 依次为 missing、mismatch、corrupt），hoh web 以 1 退出、stdout 为空并在 stderr 说明；/v1、TUI 与 hoh -p 不受影响。",
     "页面从未取得有效 token（片段缺失或错误）：/v1 返回 403 且 details.reason=bad_token，页面显示“请用 hoh web 给出的地址打开”，不重试、不猜测；此前有效的 token 被以 details.reason=bad_token 拒绝（host 已重启换了 token）：进入 REQ-059 行为 7 的重新授权，不清除投影与草稿（C25）。",
     "Host 不是规范 authority，或 Origin 既非缺省也非 http://<规范 authority>（含同机的其他 loopback 写法与经 DNS 重绑定的名字）：外壳与 /v1 都返回 403 且 details.reason=bad_authority（REQ-061 行为 4，C25）；页面不把它当作 host 重启，不进入重新授权，也不丢弃已持有的 token。",
-    "页面打开期间 host 重启：旧 token 失效，页面进入重连与重新授权（REQ-059 行为 3、7），保留草稿，不重复应用事件。"
+    "页面打开期间 host 重启：旧 token 失效，页面进入重连与重新授权（REQ-059 行为 3、7），保留草稿，不重复应用事件。",
+    "批准因来源被拒（403 SPEC_APPROVAL_NOT_USER，details.reason 为 marker、ancestor_marker、attempt_cgroup 或 origin_unknown）：页面显示该原因与“只能由用户在本机批准”的说明，没有新修订；不当作 token 或地址问题，不进入重新授权，不重试（C29）。",
+    "host 正在停止（503 GONE）、发现记录过期或 host 启动较慢：hoh web 在与 attach 相同的总期限内重新发现；/healthz 的响应不证明身份；期限到即以明确错误退出，不循环重启，不产生第二个 host。",
+    "项目根过长使 .hoh/host.sock 的路径超过现有的 107 字节上限：host 按现有规则拒绝启动并说明，hoh web 以与 attach 相同的退出码报告，不改变发现规则。",
+    "listSpecs 的规格来源不可读（SPEC_SOURCE_UNAVAILABLE）或索引重建中（503 DB_BUSY，details.reason=index_rebuilding）：页面显示原因与“重建中/不可用”，不显示为空、不显示为已批准。"
   ],
   "doc_refs": [
     "CONTRACT.md",
@@ -255,30 +263,44 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "acceptance": [
     {
       "id": "AC-058-01",
-      "given": "夹具 git 项目，产品 host 已为它运行（FakeAgent 世界），Run R 处于 PAUSED，有已批准修订、两条 Task 与若干事件；[web] 为缺省配置；环境中没有 DISPLAY、WAYLAND_DISPLAY 与 BROWSER",
+      "given": "夹具 git 项目，产品 host 已为它运行（FakeAgent 世界），Run R 处于 PAUSED，有已批准修订、两条 Task 与若干事件；[web] 为缺省配置；环境中没有 DISPLAY、WAYLAND_DISPLAY 与 BROWSER；启动 host 之前已手工写出本夹具的期望表（CR-031 第 9 节）",
       "when": "连续执行两次 hoh web，以 Chromium 与 Firefox 打开第一次给出的地址并浏览七个页面 60 s 后关闭，记录浏览器的网络日志与控制台；另以去掉 token 片段的地址打开一次，并以 Host: rebind.test:<port> 请求 GET / 与 GET /v1/runs 各一次",
-      "then": "两次都退出 0，stdout 各恰一行 http://127.0.0.1:<port>/#token=<token> 且相同；hoh __host 进程恰一个，host.json 的 pid 与 host_epoch 不变；浏览期间没有 POST，commands、tasks、attempts 行数与 R 的 revision 不变；关闭页面后 R 仍为 PAUSED；读出 token 后地址栏不含片段，localStorage、sessionStorage 与 cookie 中没有 token；无 token 时外壳可加载、/v1 返回 403 且 details.reason=bad_token、页面显示重新打开的提示；Host 为 rebind.test 时两个请求都 403 且 details.reason=bad_authority；外壳响应带 Content-Security-Policy: default-src 'self' 与 Referrer-Policy: no-referrer；页面加载的每个 /assets/ 响应为 200 且 Content-Type 等于 web/manifest.json 对该文件的记录（脚本为 text/javascript，样式为 text/css），带 nosniff；页面的根组件已渲染（data-testid=app-ready 可见），控制台没有脚本加载、MIME 或 CSP 违规的错误",
+      "then": "两次都退出 0，stdout 各恰一行 http://127.0.0.1:<port>/#token=<token> 且相同；hoh __host 进程恰一个，host.json 的 pid 与 host_epoch 不变；浏览期间没有 POST，commands、tasks、attempts 行数与 R 的 revision 不变；关闭页面后 R 仍为 PAUSED；读出 token 后地址栏不含片段，localStorage、sessionStorage 与 cookie 中没有 token；无 token 时外壳可加载、/v1 返回 403 且 details.reason=bad_token、页面显示重新打开的提示；Host 为 rebind.test 时两个请求都 403 且 details.reason=bad_authority；外壳响应带 Content-Security-Policy: default-src 'self' 与 Referrer-Policy: no-referrer；页面加载的每个 /assets/ 响应为 200 且 Content-Type 等于 web/manifest.json 对该文件的记录（脚本为 text/javascript，样式为 text/css），带 nosniff；页面的根组件已渲染（data-testid=app-ready 可见），控制台没有脚本加载、MIME 或 CSP 违规的错误；两种浏览器中 Overview 可见 R 的目标文字与状态、Team 可见 developer 一行的模型名，各等于期望表中本夹具专属的值，浏览七页之后重读仍相同；GET /v1/specs 与 GET /v1/capabilities 由真实 host 应答，缺 token 或 Host 不符时为 403 且响应不含项目数据",
       "test_id": "TEST-058-01"
     },
     {
       "id": "AC-058-02",
-      "given": "夹具项目的 Run R（FakeAgent 世界）：已批准修订 2（3 条 REQ、7 条 AC），候选 C 上 4 条 AC 为 PASS、1 条为 FAIL，一个 OPEN 与一个 REOPENED 的 Issue，六个职位中 developer 有待 checkpoint 生效的变更，项目、轮次、Agent 三级时间线都有块，一份证据 artifact；TUI 在 120×32 的 PTY 中附着 R",
-      "when": "R 暂停于固定的 watermark H 后，页面依次打开 Overview、Specs、Team、Timeline、Quality、History、Settings，读出每页以 data-testid 标注的事实，同时在同一 H 读取对应的 /v1 接口与 TUI 状态栏；在 Quality 中下载该 artifact",
-      "then": "每页的事实与同一 H 的 API 响应逐字段相等；Overview 的模式、待生效模式、n/m 与 blocked/open/reopened 与 TUI 状态栏的四组相同；Specs 的 REQ→AC 树与每条 AC 的 check 与规格索引一致；Team 显示 developer 的待生效变更；Timeline 三级的 block_id 与 /v1/timeline 相同且按 seq 递增；Quality 显示 4 条 PASS、1 条 FAIL、open=1、reopened=1；下载字节的 sha256 等于 artifact 的登记值；History 最新在前；Settings 的 Prompt 区没有可写控件",
+      "given": "夹具项目的 Run R（FakeAgent 世界）：已批准修订 2（3 条 REQ、7 条 AC），候选 C 上 4 条 AC 为 PASS、1 条为 FAIL，一个 OPEN 与一个 REOPENED 的 Issue，六个职位中 developer 有待 checkpoint 生效的变更，项目、轮次、Agent 三级时间线都有块，一份证据 artifact；TUI 在 120×32 的 PTY 中附着 R；候选 C 的另外 2 条 AC 没有观察；启动 host 之前已手工写出七页的期望表（CR-031 第 9 节），含两个职位与两个 epoch 的请求、实际解析与待生效模型，当前与历史 Attempt 的占用、用量、费用与最近活动，以及两个时间窗不重叠的 Run",
+      "when": "R 暂停于固定的 watermark H 后，页面依次打开 Overview、Specs、Team、Timeline、Quality、History、Settings，读出每页以 data-testid 标注的事实，同时在同一 H 读取对应的 /v1 接口与 TUI 状态栏；在 Quality 中下载该 artifact；另在 checkpoint 交接之后、以及令一次 checkpoint 的能力探测失败之后各读一次 Team；再注入旧 Attempt 的迟到事实并读一次各页",
+      "then": "每页的事实与同一 H 的 API 响应逐字段相等；Overview 的模式、待生效模式、n/m 与 blocked/open/reopened 与 TUI 状态栏的四组相同；Specs 的 REQ→AC 树与每条 AC 的 check 与规格索引一致；Team 显示 developer 的待生效变更；Timeline 三级的 block_id 与 /v1/timeline 相同且按 seq 递增；Quality 显示 4 条 PASS、1 条 FAIL、open=1、reopened=1；下载字节的 sha256 等于 artifact 的登记值；History 最新在前；Settings 的 Prompt 区只读显示各层原文与修订，安装资源的原文没有可写控件；以上每个可见文本与可访问名称先等于期望表的值，再与 API 比较，API 与页面都错时不能通过；Quality 的七条 AC 标签为 4 条 PASS、1 条 FAIL、2 条没有观察，没有一条多算为通过；占用与累计用量分开显示，占用按期望表的手算值，上限缺失时为 unknown 与原因；迟到的旧 Attempt 事实只出现在它的历史中，当前的模型、占用、费用、状态与最近活动不变；同一 H 的比较以前后两次 getRun 的水位相同为前提，之间有事件提交的读取作废重来，没有 H 参数的路由以它自己返回的 watermark 为准，不发明查询参数；listSpecs 跨两页时修订次序、已批准摘要、变更请求的基准与状态、REQ→AC→check 等于手工写出的 Git 夹具",
       "test_id": "TEST-058-02"
     },
     {
       "id": "AC-058-03",
-      "given": "两个同构的夹具项目 P1、P2（同一提交与同一 FakeAgent 脚本），各有一个 RUNNING 的 Run",
-      "when": "在 P1 用 TUI、在 P2 用 Web 页面依次完成同一组意图：切到 PLAN 模式、向 commander 发送输入“继续核对”、暂停、恢复、把 qa 职位改为 pi；记录页面发出的全部 HTTP 请求；随后在 web/ 中重新生成 API 客户端",
-      "then": "P1 与 P2 的 commands 行按顺序 kind 两两相同、payload 去掉 id、idempotency_key 与时间后相同，两个项目的事件 kind 序列相同；页面的请求只有外壳的 GET 与 openapi 声明的 /v1 操作，写请求只有 POST /v1/commands；重新生成的客户端与提交的文件逐字节相同",
+      "given": "两个同构的夹具项目 P1、P2（同一提交与同一 FakeAgent 脚本），各有一个 RUNNING 的 Run；两个项目的模式都为 BUILD，qa 的初始绑定显式设为 codex 与模型 m-old（不取缺省值，缺省的 qa 就是 pi）",
+      "when": "在 P1 用 TUI、在 P2 用 Web 页面依次完成同一组意图：切到 PLAN 模式、向 commander 发送输入“继续核对”、暂停、恢复、先取消一次、再把 qa 职位改为 pi 与模型 m-new；记录页面发出的全部 HTTP 请求；随后在 web/ 中重新生成 API 客户端；并对 openapi 的每个操作比较方法、路径与 host 实际注册的路由",
+      "then": "P1 与 P2 的 commands 行按顺序 kind 两两相同、payload 去掉 id、idempotency_key 与时间后相同，两个项目的事件 kind 序列相同；页面的请求只有外壳的 GET 与 openapi 声明的 /v1 操作，写请求只有 POST /v1/commands；重新生成的客户端与提交的文件逐字节相同；两端在提交前显示的差异、待生效状态与 checkpoint 之后 qa 的 Agent、模型和 role_epoch 各等于期望表，取消没有产生命令；openapi 声明的操作与 host 的路由一一对应（含 listSpecs 与 getCapabilities），删掉任一处理函数或把页面上的值换成另一职位的值都使本场景失败",
       "test_id": "TEST-058-03"
+    },
+    {
+      "id": "AC-058-04",
+      "given": "夹具项目的 Run R 为 RUNNING，团队 revision=t；developer 的 Attempt A1 运行中：配置模型 X、实际解析模型 Y、role_epoch=1，已有手工给定的占用、用量与费用帧；另一组相同夹具中，目标 Agent 在 checkpoint 的能力探测失败；期望表在启动 host 之前写出",
+      "when": "在 Web Settings 把 developer 改为另一 Agent 与模型 Z：先查看差异并取消一次，再确认；观察 Team 与 Overview，直到 A1 结束、checkpoint 交接、A2 开始并报告第一份用量；交接之前关闭页面的 SSE 一次并重连；失败的一组做同样的操作",
+      "then": "取消之后 commands 与 team_revisions 不变；确认后恰一条 ConfigureTeam 得到 202，团队 revision=t+1；交接之前页面同时显示当前绑定（Agent、Y、A1、epoch 1）与待生效的 Z，两者标签不同，A1 的实际绑定不变；交接恰一次，之后显示 A2、epoch 2 与 A2 实际解析的模型；A2 报告之前它的占用、用量与费用为 unknown 与原因，不沿用 A1 的值；A1 的事实仍可在它的历史中读到；重连前后显示相同；失败的一组保留旧绑定与 epoch 1 并显示失败原因，没有部分生效；每个可见值等于期望表",
+      "test_id": "TEST-058-04"
+    },
+    {
+      "id": "AC-058-05",
+      "given": "developer 契约有 project 层覆盖 O1（摘要 D1，修订 p）；developer 的 Attempt A1 运行中并记录 D1；cto 有一份基于旧内置版本、已标为漂移的覆盖；合成预览与差异的期望文本由人手写出；已记录安装目录中资源文件的 sha256",
+      "when": "在 Web Settings 打开 developer 的 Prompt，查看各层；在编辑器中把覆盖改为 O2，查看差异与合成预览，取消一次，再次编辑并保存；让 A1 结束并派发 A2；重新加载页面再打开编辑器，执行恢复默认并派发 A3；查看 cto 的漂移",
+      "then": "各层显示来源、路径与摘要；差异与预览逐行等于手写的期望；查看、预览与取消不产生命令、事件、修订或文件变化；保存恰产生一条 RevisePrompt 与一个父修订为 p、摘要为 D2 的新修订；A1 全程为 D1，A2 的覆盖链与 prompt_sha256 为 D2，且 A2 实际收到的 Prompt 含 O2 的标记文字；恢复默认之后 project 层覆盖不存在，A3 用 builtin；重新加载后编辑器显示同一修订与摘要；漂移的覆盖显示旧内置、新内置与覆盖的对照；安装目录中资源文件的 sha256 全程不变",
+      "test_id": "TEST-058-05"
     }
   ],
   "decisions": [
     "外壳（GET / 与 /assets/）不要求 token、仍校验 Host/Origin，/v1 全部要求 token：openapi 的 localToken 把 token 放在 URL 片段里，外壳必须先于 token 加载；外壳不含项目数据、不调用命令；token 从不进入 host 日志或 Referer（CR-031，C1，所有者 2026-11-22 批准）。",
     "Web 资产放在发布包与安装版本目录的 web/ 下，由 web/manifest.json 与二进制的版本、commit 核对，不嵌入二进制（workspace 不允许构建脚本，CR-031，C2）。",
-    "Web 的 Prompt 区只读：编辑仍按 REQ-047 的文件覆盖进行，不新增写命令（受锁的命令种类不变，CR-031，C5）。",
+    "各层原文、修订与安装资源在 Web 中只读；project 层覆盖经单独的编辑器、以唯一写入口的类型化命令 RevisePrompt 修改，不另开写接口（CR-031，C28，只取代 C5 的编辑禁令）。",
     "web-e2e 在 Chromium 上运行全部场景，在 Firefox 上运行 AC-058-01 与 AC-061-01；docs/12 只声明这两种测过的浏览器（CR-031，C4）。"
   ]
 }
@@ -293,7 +315,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-058",
     "acceptance_id": "AC-058-01",
     "check_id": "web-e2e",
-    "fixture": "临时 git 项目 + 由 hoh -p --detach 拉起的产品 host（FakeAgent）+ 已暂停的 Run R + Playwright（Chromium、Firefox），无桌面环境变量",
+    "fixture": "临时 git 项目 + 由 hoh -p --detach 拉起的产品 host（FakeAgent）+ 已暂停的 Run R + Playwright（Chromium、Firefox），无桌面环境变量；启动前写出的期望表（CR-031 第 9 节）",
     "steps": [
       "记录 host.json、进程表与 commands/tasks/attempts 行数",
       "运行 hoh web 两次并收集 stdout、stderr 与退出码",
@@ -311,7 +333,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "rebind.test 的两个请求 403 且 reason=bad_authority",
       "外壳的 CSP 与 Referrer-Policy 头",
       "/assets/ 的 Content-Type 与 manifest 一致且带 nosniff",
-      "app-ready 可见、控制台无加载/MIME/CSP 错误"
+      "app-ready 可见、控制台无加载/MIME/CSP 错误",
+      "两种浏览器中 R 的目标文字、状态与 developer 的模型名可见且等于期望表，浏览后不变",
+      "listSpecs 与 getCapabilities 由真实 host 应答，403 时不含项目数据"
     ],
     "observables": [
       "stdout/stderr 与退出码",
@@ -327,13 +351,16 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-058",
     "acceptance_id": "AC-058-02",
     "check_id": "web-e2e",
-    "fixture": "夹具项目（FakeAgent）达到给定状态后暂停于 watermark H + TUI 附着在 120×32 PTY + Playwright（Chromium）",
+    "fixture": "夹具项目（FakeAgent）达到给定状态后暂停于 watermark H + TUI 附着在 120×32 PTY + Playwright（Chromium）；启动前写出的七页期望表（CR-031 第 9 节）与独立制作的公开输入帧",
     "steps": [
       "暂停并记录 H",
       "依次打开七页并读出 data-testid 事实",
       "在同一 H 读取 getRun、specs、team、timeline、acceptance、issues、evidence、runs",
       "读取 TUI 状态栏",
-      "下载 artifact 并计算 sha256"
+      "下载 artifact 并计算 sha256",
+      "交接成功与能力探测失败之后各读一次 Team",
+      "注入旧 Attempt 的迟到事实后重读各页",
+      "跨两页读取 listSpecs 并与 Git 夹具比较"
     ],
     "pass_criteria": [
       "七页事实与 API 逐字段相等",
@@ -344,14 +371,22 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "Quality 计数 4/1、open=1、reopened=1",
       "artifact sha256 相等",
       "History 顺序",
-      "Prompt 区无写控件"
+      "Prompt 区只读显示各层与修订，安装资源的原文无写控件",
+      "七页的可见文本与可访问名称逐项等于期望表，再与 API 比较",
+      "七条 AC 为 4 PASS、1 FAIL、2 条没有观察",
+      "占用与累计用量分开，占用等于手算值，缺上限为 unknown",
+      "迟到的旧 Attempt 事实不改变当前值",
+      "同一 H 以前后水位相同为前提，混合读取作废",
+      "反例都变红：正确职位上的错误值、错误职位或隐藏元素中的正确值、API 与页面同错、缺一个子例"
     ],
     "observables": [
       "页面事实导出",
       "API 响应",
       "TUI 屏幕文本",
       "artifact 摘要",
-      "判定结果"
+      "判定结果",
+      "期望表与其 sha256",
+      "每格的输入、期望、API 值、可见文本与判定"
     ]
   },
   {
@@ -359,18 +394,22 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-058",
     "acceptance_id": "AC-058-03",
     "check_id": "web-e2e",
-    "fixture": "两个同构夹具项目 P1、P2（同一提交与 FakeAgent 脚本）+ P1 的 TUI（PTY）+ P2 的 Playwright 页面 + web/ 的客户端生成器",
+    "fixture": "两个同构夹具项目 P1、P2（同一提交与 FakeAgent 脚本）+ P1 的 TUI（PTY）+ P2 的 Playwright 页面 + web/ 的客户端生成器；qa 的初始绑定显式为 codex 与模型 m-old，模式为 BUILD；期望表",
     "steps": [
       "P1 在 TUI 中完成五个意图",
       "P2 在页面中完成同样五个意图并记录全部请求",
       "导出两个项目的 commands 与事件 kind 序列",
-      "重新生成 API 客户端并比较"
+      "重新生成 API 客户端并比较",
+      "比较 openapi 的操作与 host 注册的路由"
     ],
     "pass_criteria": [
       "commands 的 kind 序列与规范化 payload 两两相同",
       "事件 kind 序列相同",
       "页面请求只有外壳 GET 与 openapi 声明的 /v1 操作，写只有 POST /v1/commands",
-      "重新生成的客户端逐字节相同"
+      "重新生成的客户端逐字节相同",
+      "两端的差异、待生效与生效后的 Agent、模型、epoch 等于期望表，取消无命令",
+      "操作与路由一一对应，含 listSpecs 与 getCapabilities",
+      "删掉一个处理函数的变体变红"
     ],
     "observables": [
       "commands 导出",
@@ -379,13 +418,77 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "生成文件 diff",
       "判定结果"
     ]
+  },
+  {
+    "id": "TEST-058-04",
+    "requirement_id": "REQ-058",
+    "acceptance_id": "AC-058-04",
+    "check_id": "web-e2e",
+    "fixture": "产品 host（FakeAgent，可控的 checkpoint 与能力探测）+ Playwright（Chromium）+ 启动前写出的期望表；成功与探测失败两组",
+    "steps": [
+      "打开 Settings，查看差异后取消",
+      "再次修改并确认",
+      "交接之前读取 Team 与 Overview，关闭 SSE 并重连",
+      "A1 结束、交接、A2 开始，A2 报告前后各读一次",
+      "失败的一组重复以上步骤",
+      "导出 commands、team_revisions、attempts 与事件"
+    ],
+    "pass_criteria": [
+      "取消无命令、无修订",
+      "恰一条 ConfigureTeam，revision=t+1",
+      "交接前当前与待生效并列且标签不同，A1 不变",
+      "交接恰一次，A2、epoch 2 与实际解析模型",
+      "A2 报告前占用、用量与费用为 unknown 与原因",
+      "A1 的事实仍在历史中，重连前后相同",
+      "失败组保留旧绑定与 epoch 1 并显示原因"
+    ],
+    "observables": [
+      "页面状态时间线",
+      "期望表与逐格判定",
+      "表与事件导出",
+      "判定结果"
+    ]
+  },
+  {
+    "id": "TEST-058-05",
+    "requirement_id": "REQ-058",
+    "acceptance_id": "AC-058-05",
+    "check_id": "web-e2e",
+    "fixture": "产品 host（FakeAgent 记录收到的 Prompt）+ developer 的 project 层覆盖 O1 + 已漂移的 cto 覆盖 + Playwright（Chromium）+ 手写的差异与合成预览",
+    "steps": [
+      "查看各层、差异与预览后取消",
+      "编辑为 O2 并保存",
+      "结束 A1 并派发 A2",
+      "重新加载后重开编辑器",
+      "恢复默认并派发 A3",
+      "查看 cto 的漂移",
+      "导出 commands、prompt_revisions、attempts、覆盖文件与资源摘要"
+    ],
+    "pass_criteria": [
+      "差异与预览逐行等于手写期望",
+      "查看、预览与取消无命令、事件、修订与文件变化",
+      "保存恰一条 RevisePrompt、一个新修订，父修订为 p",
+      "A1 为 D1，A2 为 D2 且实际收到 O2 的标记文字",
+      "恢复默认后 A3 用 builtin",
+      "重新加载后修订与摘要相同",
+      "漂移显示三方对照",
+      "安装资源的 sha256 不变"
+    ],
+    "observables": [
+      "页面文本",
+      "FakeAgent 收到的 Prompt",
+      "表与文件摘要",
+      "判定结果"
+    ]
   }
 ]
 ```
 
-#### REQ-061 无障碍和远程体验（4 条 AC；实现：M6-T02（AC-061-01、-02、-04）与 M6-T03（AC-061-03））
+#### REQ-061 无障碍和远程体验（4 条 AC；实现：M6-T08（AC-061-01、-02、-04）与 M6-T03（AC-061-03））
 
-`contracts/requirements.json` 中 REQ-061 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-061-01；第 2 稿改写行为 4 并增加 AC-061-04，CR31D-07；第 3 稿给行为 4、失败模式、AC-061-03、-04 与决定加上 403 的 details.reason，CR31D-53）：
+`contracts/requirements.json` 中 REQ-061 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-061-01；第 2 稿改写行为 4 并增加 AC-061-04，CR31D-07；第 3 稿给行为 4、失败模式、AC-061-03、-04 与决定加上 403 的 details.reason，CR31D-53；r2 更正行为 4 的端口规则，给四条 AC 追加独立期望值，并把依赖转发批准的子句标为 OPEN — owner decision OQ-M6-1，RF-001、-006）。
+
+**OPEN — owner decision OQ-M6-1（r2，RF-001）。** r1 的 AC-061-03 要求经 SSH 转发的批准被判为 user。main 的 REQ-008 写明“同用户的服务或端口转发来的请求不被当作用户批准”，`host/origin.rs` 的 `service_or_proxy` 把 ssh、sshd 与 sshd-session 判为 `origin_unknown`（ADR-038），所以这一子句在现有规则下不可能成立。r2 不改 REQ-008，也不删去 r1 的子句：下面的 AC 同时写出 r1 原文（标 OPEN）与 lead 建议的写法（标 “PROPOSED, pending owner”）。**在所有者决定之前，建议的写法不满足 r1 的子句**，任何报告都不得把它记为 r1 子句已通过；带这两个标记的条文不能应用到 contracts/（见“应用时的步骤”第 0 步）：
 
 ```json
 {
@@ -405,13 +508,14 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "键盘：全部核心流程（在七个页面间导航、改模式、发送输入、暂停/恢复/取消、答复问题与批准规格、修改职位绑定、打开证据）只用键盘可以完成；焦点始终可见，顺序与视觉顺序一致，没有键盘陷阱；Esc 关闭对话框与抽屉等临时层而不取消工作（与 TUI 一致，docs/03）；每个交互元素有可访问名称；冲突、重连与重同步经 aria-live 区域播报。",
     "可达性基线：锁定版本的 axe-core 对七个页面的默认状态与打开的批准对话框检查 WCAG 2.1 A 与 AA 规则，违规为 0；状态不只用颜色表达（带文字）；遵从 prefers-reduced-motion。",
     "小视口：360×640、768×1024、1280×800 三种视口与 1280×800 下 200% 缩放时页面没有横向滚动（文档的 scrollWidth 不大于视口宽度）；核心动作可见，或在可由键盘打开的菜单中；长文本在块内换行或滚动，不撑破布局。",
-    "默认 loopback 与规范地址：[web] host 的取值 v（缺省 127.0.0.1；加载器只接受 localhost 与 loopback IP，REQ-018）决定三件事，三者一致（C20、C22；今天 host 不读这个键、恒绑 127.0.0.1）：(1) 绑定地址：IPv4 loopback 字面量绑定该地址；::1 只绑定 IPv6 的 ::1；localhost 绑定 127.0.0.1（固定映射，不经解析器或 hosts 文件）；端口为 [web] port，被占用时取空闲端口并写进 host.json（现有规则）。(2) 规范 authority：IPv4 为 <v>:<port>，::1 为 [::1]:<port>（IPv6 加方括号），localhost 为 localhost:<port>，<port> 为实际监听端口。(3) TCP 上 Host 必须逐字节等于规范 authority、Origin 缺省或等于 http://<规范 authority>，其他任何 authority（包括同机的其他 loopback 写法，例如配置为 ::1 时的 127.0.0.1:<port>）都 403 且 details.reason=bad_authority，token 缺失或错误的 403 为 details.reason=bad_token，两者都不符时为 bad_authority（C25）；hoh web 打印 http://<规范 authority>/#token=<token>。没有配置能让它监听非 loopback 地址；外部只能经 SSH 端口转发访问，且本地端口必须与远端端口相同（缺省配置下为 ssh -L <port>:127.0.0.1:<port> <vm>，docs/11），因为 Host 校验绑定的是规范 authority。",
+    "默认 loopback 与规范地址：[web] host 的取值 v（缺省 127.0.0.1；加载器只接受 localhost 与 loopback IP，REQ-018）决定三件事，三者一致（C20、C22；今天 host 不读这个键、恒绑 127.0.0.1）：(1) 绑定地址：IPv4 loopback 字面量绑定该地址；::1 只绑定 IPv6 的 ::1；localhost 绑定 127.0.0.1（固定映射，不经解析器或 hosts 文件）；端口为 [web] port；它等于缺省值 8787 且被占用时取空闲端口并写进 host.json，配置为其他值且被占用时 host 启动失败并说明（现有规则，r2 更正）。(2) 规范 authority：IPv4 为 <v>:<port>，::1 为 [::1]:<port>（IPv6 加方括号），localhost 为 localhost:<port>，<port> 为实际监听端口。(3) TCP 上 Host 必须逐字节等于规范 authority、Origin 缺省或等于 http://<规范 authority>，其他任何 authority（包括同机的其他 loopback 写法，例如配置为 ::1 时的 127.0.0.1:<port>）都 403 且 details.reason=bad_authority，token 缺失或错误的 403 为 details.reason=bad_token，两者都不符时为 bad_authority（C25）；hoh web 打印 http://<规范 authority>/#token=<token>。没有配置能让它监听非 loopback 地址；外部只能经 SSH 端口转发访问，且本地端口必须与远端端口相同（缺省配置下为 ssh -L <port>:127.0.0.1:<port> <vm>，docs/11），因为 Host 校验绑定的是规范 authority。",
     "没有桌面环境：hoh web 在 DISPLAY、WAYLAND_DISPLAY 与 BROWSER 都为空时只打印地址、不尝试启动浏览器并退出 0；docs/12 给出在没有桌面的 VM 上经 SSH 转发打开地址的步骤，这些步骤按 REQ-066 实跑。"
   ],
   "failure_modes": [
     "经转发访问时本地端口与远端不同：Host 校验返回 403 且 details.reason=bad_authority，页面据此提示必须用相同端口转发（不进入重新授权），docs/12 写明同一要求。",
     "有桌面但浏览器启动失败：stderr 说明，仍打印地址并退出 0。",
-    "窄屏下被收起的动作：仍可从菜单到达，不会消失。"
+    "窄屏下被收起的动作：仍可从菜单到达，不会消失。",
+    "第一次请求就用了错误的端口或 authority，外壳从未加载：403 的响应体除 details.reason=bad_authority 外，另有一句不含项目数据的可读提示，说明须用相同端口的转发或 hoh web 打印的地址；已加载的页面在之后的请求中得到同一原因时显示同一提示。host 从不向被拒的 authority 提供应用。"
   ],
   "doc_refs": [
     "docs/03-ux.md",
@@ -424,30 +528,30 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "acceptance": [
     {
       "id": "AC-061-01",
-      "given": "Run R 处于有待答问题、待批修订与证据的夹具状态；Chromium 与 Firefox",
-      "when": "只用键盘（Tab、Shift+Tab、Enter、Space、Esc、方向键）依次完成：在 Specs 批准修订、在 Overview 把模式改为 PLAN、发送输入、暂停并恢复、在 Settings 把 qa 改为 pi、在 Quality 打开一份证据；在七个页面默认状态与打开的批准对话框上运行 axe-core",
-      "then": "commands 依次新增 ApproveSpec、SetMode、SendInput、PauseRun、ResumeRun、ConfigureTeam 且都被接受，过程中没有鼠标事件；每次 Tab 后获得焦点的元素可见（outline 或 box-shadow 不为 none）并有可访问名称；Esc 关闭对话框前后 Run 的状态与 revision 不变；两种浏览器中 axe-core 的 WCAG 2.1 A/AA 违规都为 0",
+      "given": "Run R 处于有待答问题、待批修订与证据的夹具状态，模式为 BUILD，qa 的初始绑定显式为 codex（不取缺省值）；Chromium 与 Firefox",
+      "when": "只用键盘（Tab、Shift+Tab、Enter、Space、Esc、方向键）依次完成：在 Specs 批准修订、在 Overview 把模式改为 PLAN、发送输入、暂停并恢复、在 Settings 把 qa 改为 pi（先查看差异）、在 Quality 打开一份证据；在七个页面默认状态与打开的批准对话框上运行 axe-core；另在单独的 Run 中只用键盘编辑并预览一份 Prompt 覆盖后取消、再保存，答复一个问题，取消一个 Run，并在页面获得焦点时制造一次写入冲突与一次断线重连",
+      "then": "commands 依次新增 ApproveSpec、SetMode、SendInput、PauseRun、ResumeRun、ConfigureTeam 且都被接受，过程中没有鼠标事件；每次 Tab 后获得焦点的元素可见（outline 或 box-shadow 不为 none）并有可访问名称；Esc 关闭对话框前后 Run 的状态与 revision 不变；两种浏览器中 axe-core 的 WCAG 2.1 A/AA 违规都为 0；获得焦点的职位、修改后的模型、差异、团队 revision 与 checkpoint 状态以可访问名称读出并等于期望表；RevisePrompt、AnswerQuestion 与 CancelRun 各被接受一次，取消编辑不产生命令；冲突与重连各由 aria-live 区域播报一次；在列表中选择、筛选、翻页、调整窗口与重新加载之后，选中的项仍在屏幕上，或显示正确的空状态。【OPEN — owner decision OQ-M6-1：本条的批准在 host 所在机器的浏览器中以键盘完成，不经转发；它只在 host 判定来源为 user 时成立。测试设计须写明在冻结的检查规则下怎样取得真实的用户来源；去掉标记、更换父进程、伪造或由检查自身发起的批准成功都不算】",
       "test_id": "TEST-061-01"
     },
     {
       "id": "AC-061-02",
       "given": "同一夹具状态，时间线有 500 个块，其中一个块含 2 KB 不换行的字符串",
       "when": "以 360×640、768×1024、1280×800 三种视口与 1280×800 下 200% 缩放打开七个页面，并在 360×640 下只用键盘改模式与发送输入",
-      "then": "每种视口的每一页 document.scrollingElement.scrollWidth 不大于 window.innerWidth；Overview 的四组状态（模式、阶段/任务、n/m、blocked/open/reopened）在每种视口都可见；360×640 下两项动作经菜单完成且命令被接受；长字符串在块内换行或滚动",
+      "then": "每种视口的每一页 document.scrollingElement.scrollWidth 不大于 window.innerWidth；Overview 的四组状态（模式、阶段/任务、n/m、blocked/open/reopened）在每种视口都可见；360×640 下两项动作经菜单完成且命令被接受；长字符串在块内换行或滚动；四组状态与 developer 一行的模型、预算、最近活动和时间在每种设置下都能读到（可经滚动或菜单到达），并等于期望表；被裁切、只在屏幕外、属于另一职位或已过期的值都不算",
       "test_id": "TEST-061-02"
     },
     {
       "id": "AC-061-03",
       "given": "全新 Ubuntu 26.04 云镜像 VM（无桌面、qemu/KVM），已安装本候选的发布包，VM 中的夹具项目配置 [web] port=P（P 为宿主上空闲的端口）并有待批的规格修订；宿主可用密钥 ssh 到 VM，VM 的 PATH 中 xdg-open 是记录调用的垫片",
-      "when": "经非交互 ssh 在 VM 中执行 hoh web --project <夹具>；在 VM 中列出监听套接字；从宿主直接连接 VM 的网络地址:P；建立 ssh -N -L P:127.0.0.1:P 后在宿主用无头 Chromium 打开打印的地址，浏览 Overview、把模式改为 PLAN 并批准待批修订；再经 ssh -N -L Q:127.0.0.1:P（Q≠P）访问一次",
-      "then": "hoh web 退出 0，stdout 恰一行地址，xdg-open 垫片未被调用；TCP 监听只有 127.0.0.1:P，没有 0.0.0.0、:: 或 VM 的网络地址；直连被拒绝；经同端口转发页面可用，两个命令被接受，批准的来源判定为 user 且写入新修订；经 Q 转发时请求 403 且 details.reason=bad_authority，页面显示必须用相同端口转发的提示、不显示需要重新授权",
+      "when": "经非交互 ssh 在 VM 中执行 hoh web --project <夹具>；在 VM 中列出监听套接字；从宿主直接连接 VM 的网络地址:P；建立 ssh -N -L P:127.0.0.1:P 后在宿主用无头 Chromium 打开打印的地址，浏览 Overview、把模式改为 PLAN 并批准待批修订【OPEN — owner decision OQ-M6-1：“并批准待批修订”是 r1 原文】【PROPOSED, pending owner：在转发的页面上分别经 ApproveSpec、AnswerQuestion 答复 spec_approval 与 SendInput{REPLY, target_role: null} 三个入口批准，再重放其中一次；之后在同一 VM 上由可单独归属的真实用户路径（VM 内的浏览器，以键盘操作）批准同一提议，转发的页面保持打开】；再经 ssh -N -L Q:127.0.0.1:P（Q≠P）访问一次",
+      "then": "hoh web 退出 0，stdout 恰一行地址，xdg-open 垫片未被调用；TCP 监听只有 127.0.0.1:P，没有 0.0.0.0、:: 或 VM 的网络地址；直连被拒绝；经同端口转发页面可用，两个命令被接受，批准的来源判定为 user 且写入新修订【OPEN — owner decision OQ-M6-1：“两个命令被接受……写入新修订”是 r1 原文，在 main 的 REQ-008 下不成立】【PROPOSED, pending owner：转发的页面上 Overview 的 Run、阶段、生效与待生效模式等于期望表，模式命令被接受；三个入口的转发批准与重放都返回 403 SPEC_APPROVAL_NOT_USER 且 details.reason=origin_unknown，没有新修订、没有采用、没有验收变化，页面显示该原因且不进入重新授权；真实用户路径批准同一提议后恰写入预期的一个修订，转发的页面收敛到同一修订。每个拒绝来源（marker、ancestor_marker、attempt_cgroup、origin_unknown）各有一个对照；去掉标记、更换父进程、伪造或由检查自身发起的批准成功都不算。这一写法在所有者决定之前不满足 r1 的子句】；经 Q 转发时请求 403 且 details.reason=bad_authority，页面显示必须用相同端口转发的提示、不显示需要重新授权",
       "test_id": "TEST-061-03"
     },
     {
       "id": "AC-061-04",
       "given": "同一夹具项目依次以三种 [web] 配置启动产品 host：缺省（无 host 键）、host=\"::1\"、host=\"localhost\"；各配置的 port 为测试取得的空闲端口 P；Playwright（Chromium）",
       "when": "每种配置下运行 hoh web 并列出 host 进程的 TCP 监听套接字，用 Chromium 打开打印的地址并浏览 Overview；再以 Host 依次为 127.0.0.1:P、[::1]:P、localhost:P、127.0.0.2:P 与 rebind.test:P（Origin 与 Host 同名）请求 GET / 与 GET /v1/runs（带正确 token）；最后以规范 Host 带错误 token、以 rebind.test:P 带错误 token 各请求一次 GET /v1/runs",
-      "then": "三种配置打印的地址依次为 http://127.0.0.1:P/、http://[::1]:P/、http://localhost:P/（各带 #token= 片段）；监听套接字依次恰为 127.0.0.1:P、[::1]:P、127.0.0.1:P，没有 0.0.0.0 或 ::；每种配置下页面可用，Overview 显示 Run；Host 等于该配置的规范 authority 时 GET / 为 200、GET /v1/runs 为 200，其余四种 Host 的两个请求都 403 且 details.reason=bad_authority；带规范 Host 而 token 错误的 GET /v1/runs 为 403 且 details.reason=bad_token；Host 与 token 都不符的请求为 bad_authority",
+      "then": "三种配置打印的地址依次为 http://127.0.0.1:P/、http://[::1]:P/、http://localhost:P/（各带 #token= 片段）；监听套接字依次恰为 127.0.0.1:P、[::1]:P、127.0.0.1:P，没有 0.0.0.0 或 ::；每种配置下页面可用，Overview 显示 Run；Host 等于该配置的规范 authority 时 GET / 为 200、GET /v1/runs 为 200，其余四种 Host 的两个请求都 403 且 details.reason=bad_authority；带规范 Host 而 token 错误的 GET /v1/runs 为 403 且 details.reason=bad_token；Host 与 token 都不符的请求为 bad_authority；每种配置下 Overview 显示的正是本夹具的 Run、它的目标文字与一个事先写好的状态，换成另一项目的页面时本场景失败；配置缺省端口且它被占用时，打印的地址、监听与规范 authority 都用实际取得的端口；只有 Origin 不符时同样 403 且 details.reason=bad_authority",
       "test_id": "TEST-061-04"
     }
   ],
@@ -468,19 +572,25 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-061",
     "acceptance_id": "AC-061-01",
     "check_id": "web-e2e",
-    "fixture": "产品 host（FakeAgent）在有待答问题、待批修订与证据的状态 + Playwright（Chromium、Firefox）+ 锁定版本的 axe-core",
+    "fixture": "产品 host（FakeAgent）在有待答问题、待批修订与证据的状态 + Playwright（Chromium、Firefox）+ 锁定版本的 axe-core；期望表；另备 Prompt 覆盖、待答问题与可取消的 Run",
     "steps": [
       "只用键盘完成六项动作",
       "记录每次 Tab 后的焦点元素样式与可访问名称",
       "在对话框中按 Esc",
       "七页与对话框运行 axe-core",
-      "导出 commands"
+      "导出 commands",
+      "只用键盘编辑、预览、取消与保存一份 Prompt 覆盖，答复问题，取消一个 Run",
+      "制造一次写入冲突与一次断线重连并记录 aria-live 播报"
     ],
     "pass_criteria": [
       "六个命令依次被接受且无鼠标事件",
       "焦点可见且有可访问名称",
       "Esc 前后状态与 revision 不变",
-      "两浏览器 axe 违规为 0"
+      "两浏览器 axe 违规为 0",
+      "焦点职位、模型、差异、revision 与 checkpoint 状态的可访问名称等于期望表",
+      "冲突与重连各播报一次",
+      "选择、筛选、翻页、缩放窗口与重载后选中项仍可见或为正确的空状态",
+      "批准只在来源被判为 user 时计入（OPEN — owner decision OQ-M6-1）"
     ],
     "observables": [
       "键盘事件日志",
@@ -505,7 +615,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "无横向滚动",
       "四组状态可见",
       "两项动作经菜单完成且被接受",
-      "长字符串换行或块内滚动"
+      "长字符串换行或块内滚动",
+      "四组状态与模型、预算、活动、时间在每种设置下可读到且等于期望表；裁切、屏幕外、错职位或过期的值变红"
     ],
     "observables": [
       "尺寸读数",
@@ -519,20 +630,28 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-061",
     "acceptance_id": "AC-061-03",
     "check_id": "deployment",
-    "fixture": "全新 Ubuntu 26.04 云镜像 VM（qemu/KVM，cloud-init 只建非 root 用户与 ssh 密钥）+ 本候选的发布包 + VM 中的夹具项目 + xdg-open 垫片 + 宿主的无头 Chromium",
+    "fixture": "全新 Ubuntu 26.04 云镜像 VM（qemu/KVM，cloud-init 只建非 root 用户与 ssh 密钥）+ 本候选的发布包 + VM 中的夹具项目 + xdg-open 垫片 + 宿主的无头 Chromium；VM、镜像与 VM 内浏览器用 M5-T08 的设施；期望表",
     "steps": [
       "在 VM 中运行 hoh web",
       "列出 VM 的监听套接字",
       "从宿主直连 VM 地址:P",
       "同端口转发后在宿主打开地址并完成两项动作",
-      "以不同本地端口转发访问"
+      "以不同本地端口转发访问",
+      "（PROPOSED, pending owner）在转发的页面上经三个入口批准并重放一次",
+      "（PROPOSED, pending owner）在 VM 内的浏览器中以键盘批准同一提议，观察转发的页面",
+      "四个拒绝来源各跑一个对照"
     ],
     "pass_criteria": [
       "退出 0、一行地址、垫片未调用",
       "只监听 127.0.0.1:P",
       "直连被拒",
-      "转发后页面可用、两个命令被接受、批准来源为 user 并写入新修订",
-      "不同端口 403（bad_authority）并有同端口提示、无重新授权"
+      "转发后页面可用、两个命令被接受、批准来源为 user 并写入新修订（OPEN — owner decision OQ-M6-1；r1 原文）",
+      "不同端口 403（bad_authority）并有同端口提示、无重新授权",
+      "转发页面上的 Run、阶段、生效与待生效模式等于期望表",
+      "（PROPOSED, pending owner）转发的批准与重放都是 403 SPEC_APPROVAL_NOT_USER、origin_unknown，无修订、无采用、无验收变化、无重新授权",
+      "（PROPOSED, pending owner）真实用户路径恰写入预期的一个修订，转发页面收敛",
+      "四个拒绝来源的对照各得到对应的 reason",
+      "在所有者决定之前，PROPOSED 各项通过不等于 r1 子句通过"
     ],
     "observables": [
       "ssh 会话的 stdout/stderr 与退出码",
@@ -559,7 +678,10 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "三种配置打印的地址依次为 127.0.0.1、[::1]、localhost 的规范形式",
       "监听套接字依次恰为 127.0.0.1:P、[::1]:P、127.0.0.1:P",
       "页面可用",
-      "规范 authority 的两个请求 200，其余四种 Host 403 且 bad_authority，错误 token 为 bad_token，两者都不符为 bad_authority"
+      "规范 authority 的两个请求 200，其余四种 Host 403 且 bad_authority，错误 token 为 bad_token，两者都不符为 bad_authority",
+      "Overview 显示本夹具的 Run 与状态，另一项目的页面变红",
+      "缺省端口被占用时三处都用实际端口",
+      "只有 Origin 不符时 403 bad_authority"
     ],
     "observables": [
       "hoh web 的 stdout 与退出码",
@@ -574,7 +696,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
 
 #### REQ-059 事件重连（5 条 AC；实现：M6-T05）
 
-`contracts/requirements.json` 中 REQ-059 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-059-01；第 2 稿增加行为 7 与 AC-059-05，改写 AC-059-03、-04，CR31D-01、-04、-05；第 3 稿让行为 7 只认 bad_token，增加一条失败模式，AC-059-05 断言 reason 并增加子例 (d)，CR31D-53）：
+`contracts/requirements.json` 中 REQ-059 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-059-01；第 2 稿增加行为 7 与 AC-059-05，改写 AC-059-03、-04，CR31D-01、-04、-05；第 3 稿让行为 7 只认 bad_token，增加一条失败模式，AC-059-05 断言 reason 并增加子例 (d)，CR31D-53；r2 按 CR-062 与 main 的 host 行为补写启动、页错误、cursor_ahead 与超大单条事件的规则，project_id 改由本任务交付，RF-006、-007、-008）：
 
 ```json
 {
@@ -591,13 +713,14 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "spec_maturity": "detailed",
   "summary": "序号去重、replay/live交接无遗漏；过期cursor走snapshot resync",
   "behavior": [
-    "启动：页面先取 getRun 快照（watermark H），加载不超过 H 的最新一页时间线摘要，再以 after=H 订阅 SSE（M4 的读模型约定）；之后每条事件按 seq 应用。",
+    "启动：页面先取 getRun 快照（watermark H），加载不超过 H 的最新一页时间线摘要，再以 after=H 订阅 SSE（M4 的读模型约定）；之后每条事件按 seq 应用。有界启动（CR-062，与 TUI 同一约定）：首个稳定画面之前只取一次 getRun，得到 H0；在 H0 上倒序读取事件尾页，填满视窗或到驻留上界即停，再读同水位的输入首页，显示时按 seq 重排，然后订阅 after=H0；窗口已装入且流的 “: upto” 标记已应用才算稳定，此前保留“数据可能过期”的标记。",
     "事件存储：按 seq 去重（已应用的 seq 再到达不改变状态）、按 seq 递增应用；过滤造成的 seq 空隙不当作丢失；未知 kind 保留为诊断；投影是 (state, event)→state' 的纯函数，一次重放、分批重放与快照加增量得到逐字段相同的状态（docs/07 §8）。",
-    "断线与重连：SSE 结束或出错时页面立即显示“重连中，数据可能过期”与最后已应用的 seq，保留输入草稿、展开状态与锚点；按 1 s 起、加倍至 30 s 的退避（±20% 抖动）重连，以 Last-Event-ID=最后已应用的 seq 续接，补齐 (last, H'] 后接 live，补齐之前不清除标记（docs/03）。重连期间写命令照常提交（命令通道与 SSE 独立），结果以之后到达的事件为准。",
-    "游标失效时按快照重同步：SSE 以 409 CONFLICT 且 details.reason=cursor_ahead 拒绝游标（游标超过 host 已提交的水位，例如项目数据库被换成较早的副本），或以 410 CURSOR_EXPIRED 拒绝（v1 不删除事件，这一分支在产品中不可达，只以标明 stub 的注入响应覆盖页面的处理，CR-028），或分页游标以 410 CURSOR_EXPIRED 过期（M4 的派生索引 generation）：页面丢弃该视图的本地投影与缓存块，重新取快照与页，从新快照的 watermark 续接，并显示“已按快照重新同步”与原因；草稿保留；不把旧投影与新快照拼接。",
-    "host 端：SSE 的 after 或 Last-Event-ID 大于连接时已提交的水位 H 时返回 409 CONFLICT，details 为 {reason: \"cursor_ahead\", watermark: H}，什么也不推送（今天这样的游标被接受，之后 seq 不超过游标的新事件被跳过）；after 与 Last-Event-ID 矛盾的 409 与 410 的形状不变（ADR-016，CR-028）。",
-    "慢客户端：页面待应用的事件队列至多 2000 条且正文合计至多 4 MiB，超过即主动关闭 SSE、丢弃未应用的部分，并从最后已应用的 seq 续接（这是续接，不是快照重同步）；host 端每条 SSE 按页从数据库读取（ADR-016 决定 7），慢连接不在内存中缓冲无界数据，不阻塞 writer、命令或其他连接。",
-    "重新授权（C21）：host 每次启动换 token（M2 的现状）。页面此前有效的 token 被 /v1 以 403 且 details.reason=bad_token 拒绝时（只认这个原因；bad_authority 或没有该原因的 403 不触发重新授权，按 REQ-058 失败模式与 REQ-061 处理，C25），页面进入“需要重新授权”：停止以该 token 重试，保留投影、草稿、展开状态与锚点，显示“host 已重启：运行 hoh web 并在新标签页打开它给出的地址”。同源的新页面读出片段 token 并以它请求 getRun 成功后，经 BroadcastChannel(\"hoh-auth\") 发出 {project_id, token}；旧页面收到后先核对消息中的 project_id 与自己的相同，再以该 token 请求自己的 Run 的 getRun，成功且返回的 project_id 相同才采用该 token，然后按行为 3 以 Last-Event-ID 续接（游标超过新水位时按行为 4 重同步）；project_id 不同或 getRun 失败（例如 404）则不采用、不显示其数据。token 只在页面内存与这条同源通道中，不写入任何存储、URL 或日志。host 换了端口时新地址与旧页面不同源，旧页面收不到授权：它保持“需要重新授权/不可达”，继续按行为 3 的退避探测原地址，并提供“复制草稿”（只在用户操作时写入剪贴板）。有未提交的草稿时离开页面触发浏览器的离开确认。"
+    "断线与重连：SSE 结束或出错时页面立即显示“重连中，数据可能过期”与最后已应用的 seq，保留输入草稿、展开状态与锚点；按 1 s 起、加倍至 30 s 的退避（±20% 抖动）重连，以 Last-Event-ID=最后已应用的 seq 续接，补齐 (last, H'] 后接 live，补齐（“: upto” 已应用）之前不清除标记（docs/03）。“: upto” 之前的补齐超出驻留上界时，放弃该流、保持过期标记，重新取快照与尾页，较早的历史仍可分页读取；这与行为 6 稳定之后的队列溢出是两种情形。重连期间写命令照常提交（命令通道与 SSE 独立），结果以之后到达的事件为准。",
+    "游标失效时按快照重同步：SSE 以 409 CONFLICT 且 details.reason=cursor_ahead 拒绝游标（游标超过 host 已提交的水位，例如项目数据库被换成较早的副本），或以 410 CURSOR_EXPIRED 拒绝（v1 不删除事件，这一分支在产品中不可达，只以标明 stub 的注入响应覆盖页面的处理，CR-028），或分页游标以 410 CURSOR_EXPIRED 过期（M4 的派生索引 generation）：页面丢弃该视图的本地投影与缓存块，重新取快照与页，从新快照的 watermark 续接，并显示“已按快照重新同步”与原因；草稿保留；不把旧投影与新快照拼接。其他页错误不触发重同步：索引重建中为 503 DB_BUSY 且 details.reason=index_rebuilding，页面显示“重建中”并重试，不显示为空；非法参数、非法游标或未来水位在项目路径为 400 QUERY_INVALID、在 Run 路径为 404 BAD_REQUEST，按错误显示；host 单纯重启不使分页游标失效。",
+    "host 端：SSE 的 after 或 Last-Event-ID 大于连接时已提交的水位 H 时返回 409 CONFLICT，details 为 {reason: \"cursor_ahead\", watermark: H}，什么也不推送（今天这样的游标被接受，之后 seq 不超过游标的新事件被跳过）；比较在写出任何流字节之前进行，游标等于 H 时照常接受；after 与 Last-Event-ID 矛盾或不可解析的 409 先判；after 与 Last-Event-ID 矛盾的 409 与 410 的形状不变（ADR-016，CR-028）。",
+    "慢客户端：页面待应用的事件队列至多 2000 条且正文合计至多 4 MiB，超过即主动关闭 SSE、丢弃未应用的部分，并从最后已应用的 seq 续接（这是续接，不是快照重同步）；host 端每条 SSE 按页从数据库读取（ADR-016 决定 7），慢连接不在内存中缓冲无界数据，不阻塞 writer、命令或其他连接。单个事件自身的正文超过队列的字节上限时不整条入队：页面为它保留一个带 seq 与身份的“未载入”占位，经 listRunEvents 的 oversize 页或 artifact 的 Range 有界取回，续接游标照常越过它，不因它反复关闭连接。",
+    "重新授权（C21）：host 每次启动换 token（M2 的现状）。页面此前有效的 token 被 /v1 以 403 且 details.reason=bad_token 拒绝时（只认这个原因；bad_authority 或没有该原因的 403 不触发重新授权，按 REQ-058 失败模式与 REQ-061 处理，C25），页面进入“需要重新授权”：停止以该 token 重试，保留投影、草稿、展开状态与锚点，显示“host 已重启：运行 hoh web 并在新标签页打开它给出的地址”。同源的新页面读出片段 token 并以它请求 getRun 成功后，经 BroadcastChannel(\"hoh-auth\") 发出 {project_id, token}；旧页面收到后先核对消息中的 project_id 与自己的相同，再以该 token 请求自己的 Run 的 getRun，成功且返回的 projection.project_id 相同才采用该 token（project_id 由 host 从自己的项目身份写入，M6-T05 交付；缺少该字段按不相同处理，不同项目恰有相同 run_id 时同样不采用），然后按行为 3 以 Last-Event-ID 续接（游标超过新水位时按行为 4 重同步）；project_id 不同或 getRun 失败（例如 404）则不采用、不显示其数据。token 只在页面内存与这条同源通道中，不写入任何存储、URL 或日志。host 换了端口时（只发生在配置端口为缺省值 8787 且被占用时）新地址与旧页面不同源，旧页面收不到授权：它保持“需要重新授权/不可达”，继续按行为 3 的退避探测原地址，并提供“复制草稿”（只在用户操作时写入剪贴板）。有未提交的草稿时离开页面触发浏览器的离开确认。",
+    "重放与补齐不改变事实的归属（RF-006）：补齐期间到达的旧 Attempt、旧 epoch 或旧会话的用量、工具完成、摘要、费用与终态只进入它自己的历史；当前模型、占用、费用、活动状态与最近活动时间只由当前 Attempt 的事实决定；压缩完成之后到下一份占用样本之前，占用为 unknown。"
   ],
   "failure_modes": [
     "重连后服务端重发已应用的 seq：不重复显示、不重复计数。",
@@ -605,7 +728,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "断线期间提交的命令响应丢失：按 REQ-060 以同一 idempotency_key 重试，不当作新命令。",
     "事件 data 无法解析：页面停止跟随，显示该 SSE id 与诊断，不跳过（与 TUI 相同，ADR-031 决定 10），提示重新加载。",
     "重新授权收到另一项目的 token（同一端口上换成了另一项目的 host）：消息或 getRun 的 project_id 不同、或 getRun 失败，不采用，页面不显示其数据，保持需要重新授权。",
-    "此前有效的 token 得到 details.reason=bad_authority 的 403（例如用户改从另一个 loopback 写法或不同端口的转发打开）：不进入重新授权，保留并继续使用该 token，显示用规范地址或相同端口转发打开的提示。"
+    "此前有效的 token 得到 details.reason=bad_authority 的 403（例如用户改从另一个 loopback 写法或不同端口的转发打开）：不进入重新授权，保留并继续使用该 token，显示用规范地址或相同端口转发打开的提示。",
+    "以受支持的恢复（REQ-063，M5-T05）把库换回较早的备份：host_epoch 递增，旧 token 失效；页面重新授权后按行为 4 重同步，恢复之前较晚的活动、用量与费用不再出现，seq 被重新使用时也不沿用旧事件。"
   ],
   "doc_refs": [
     "docs/03-ux.md",
@@ -619,37 +743,37 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "acceptance": [
     {
       "id": "AC-059-01",
-      "given": "事件夹具 seq 1..200：run_id 过滤造成的空隙、3 个未知 kind、带 HTML 标记与控制字符的公开文本",
-      "when": "以三种方式送入页面的事件存储并比较规范化投影：一次顺序送入；以 7 条与 23 条为批并重复送入 seq 50..80；先送 1..100，再以 watermark=100 的快照替换后续送 101..200",
-      "then": "三种方式的投影逐字段相同；每个 seq 恰应用一次；空隙不产生丢失诊断；3 个未知 kind 各有一个保留 seq 的诊断块；HTML 标记与控制字符作为文本出现在 DOM 文本节点中、没有生成元素或执行脚本",
+      "given": "事件夹具 seq 1..200：run_id 过滤造成的空隙、3 个未知 kind、带 HTML 标记与控制字符的公开文本；另备一组交错的活动事实：两个职位、两个 epoch、迟到的旧 Attempt 用量与工具完成，期望行由人手写出",
+      "when": "以三种方式送入页面的事件存储并比较规范化投影：一次顺序送入；以 7 条与 23 条为批并重复送入 seq 50..80；先送 1..100，再以 watermark=100 的快照替换后续送 101..200；再让真实 host 以两种到达次序提交同一组活动事实，由 Chromium 显示",
+      "then": "三种方式的投影逐字段相同；每个 seq 恰应用一次；空隙不产生丢失诊断；3 个未知 kind 各有一个保留 seq 的诊断块；HTML 标记与控制字符作为文本出现在 DOM 文本节点中、没有生成元素或执行脚本；浏览器中每个边界处可见的行与值等于手写的期望，与到达次序无关，迟到的旧 Attempt 事实不改变当前行",
       "test_id": "TEST-059-01"
     },
     {
       "id": "AC-059-02",
       "given": "页面附着 RUNNING 的 Run，FakeAgent 每 50 ms 提交一条事件；debug 构建的 host 接缝可关闭全部 SSE 连接而不影响命令；另一个页面始终在线",
-      "when": "页面已应用到 seq=S 时关闭 SSE 并使其后 3 s 内的连接失败（其间 host 再提交约 60 条事件，用户在输入框中写入草稿“继续核对”），之后恢复并持续 20 s",
-      "then": "断开期间页面显示“重连中”与 S；第一次成功的重连带 Last-Event-ID=S；结束时页面已应用的 seq 集合等于该 Run 在页面附着后提交的事件 seq 集合（与 /v1/events 及数据库导出一致），无重复、无缺失、递增；两个页面的最终投影相同；草稿保留；标记在补齐后消失",
+      "when": "页面已应用到 seq=S 时关闭 SSE 并使其后 3 s 内的连接失败（其间 host 再提交约 60 条事件，用户在输入框中写入草稿“继续核对”），之后恢复并持续 20 s；断开期间另提交旧 Attempt 的一份用量与一个新 epoch 职位的活动",
+      "then": "断开期间页面显示“重连中”与 S；第一次成功的重连带 Last-Event-ID=S；结束时页面已应用的 seq 集合等于该 Run 在页面附着后提交的事件 seq 集合（与 /v1/events 及数据库导出一致），无重复、无缺失、递增；两个页面的最终投影相同；草稿保留；标记在补齐后消失；断开之前、断开期间（带过期标记）与补齐之后三处可见的模型、用量与最近活动时间各等于期望表，补齐过程中没有一刻把旧值显示为当前",
       "test_id": "TEST-059-02"
     },
     {
       "id": "AC-059-03",
-      "given": "Run R 运行到项目 seq=120 时暂停（静止：没有 Attempt 在运行，也没有客户端提交命令），停止 host 并离线复制项目数据库（含 WAL），再启动 host；恢复 R 运行到项目 seq 不小于 200 后再次暂停；页面已应用到 L（L≥200），输入框中有草稿“继续核对”；时间线页持有一个分页游标",
-      "when": "(a) 停止 host，用副本替换数据库文件，重启 host（它在提供 HTTP 前照常 reconcile，写入的恢复事件不被关闭）；页面显示需要重新授权后运行 hoh web 并在同一浏览器上下文的新标签页打开打印的地址；等旧页面续接后恢复 R 并让它提交 5 条事件；(b) 经 M4 的重建路径（debug 接缝）递增派生索引的 generation 后翻页；(c) 以标明 stub 的拦截使下一次 SSE 返回 410 CURSOR_EXPIRED{snapshot_watermark}",
-      "then": "(a) 记重启后 409 响应时的已提交水位为 H（夹具静止，H 等于 409 之后立即读出的数据库最大 seq），且 120≤H<L；旧页面以新 token 发出的 SSE 请求带 Last-Event-ID=L，得到 409 CONFLICT 且 details={reason: cursor_ahead, watermark: H}；页面丢弃旧投影，加载快照（watermark H'，H'≥H）并以 after=H' 续接，显示重同步与原因；之后页面的可见块与 H' 的快照加其后事件得到的投影逐字段相同，旧投影中 seq 大于 H 的块不再出现；恢复后的 5 条事件各显示一次；(b) 翻页得到 410 CURSOR_EXPIRED 与顶层 snapshot_watermark，页面重取快照与页后锚点块仍在视窗内；(c) 页面按 snapshot_watermark 重同步，该子例的证据标为 stub；三种情况草稿都保留",
+      "given": "Run R 运行到项目 seq=120 时暂停（静止：没有 Attempt 在运行，也没有客户端提交命令），停止 host 并离线复制项目数据库（含 WAL），再启动 host；恢复 R 运行到项目 seq 不小于 200 后再次暂停；页面已应用到 L（L≥200），输入框中有草稿“继续核对”；时间线页持有一个分页游标；恢复点前后的模型、用量、费用与活动由人手写成互不相同的值；另有 M5-T05 的受支持备份一份",
+      "when": "(a) 停止 host，用副本替换数据库文件，重启 host（它在提供 HTTP 前照常 reconcile，写入的恢复事件不被关闭）；页面显示需要重新授权后运行 hoh web 并在同一浏览器上下文的新标签页打开打印的地址；等旧页面续接后恢复 R 并让它提交 5 条事件；(b) 经 M4 的重建路径（debug 接缝）递增派生索引的 generation 后翻页；(c) 以标明 stub 的拦截使下一次 SSE 返回 410 CURSOR_EXPIRED{snapshot_watermark}；索引重建期间另读一次页面；(d) 在单独的一组中以 M5-T05 的维护动作恢复该备份并重新授权",
+      "then": "(a) 记重启后 409 响应时的已提交水位为 H（夹具静止，H 等于 409 之后立即读出的数据库最大 seq），且 120≤H<L；旧页面以新 token 发出的 SSE 请求带 Last-Event-ID=L，得到 409 CONFLICT 且 details={reason: cursor_ahead, watermark: H}；页面丢弃旧投影，加载快照（watermark H'，H'≥H）并以 after=H' 续接，显示重同步与原因；之后页面的可见块与 H' 的快照加其后事件得到的投影逐字段相同，旧投影中 seq 大于 H 的块不再出现；恢复后的 5 条事件各显示一次；(b) 翻页得到 410 CURSOR_EXPIRED 与顶层 snapshot_watermark，页面重取快照与页后锚点块仍在视窗内；(c) 页面按 snapshot_watermark 重同步，该子例的证据标为 stub；三种情况草稿都保留；(a)、(d) 中恢复点之后的旧活动、分析、用量与费用都不再显示，重新使用的 seq 显示新事件的值；(b) 重建期间得到 503 DB_BUSY 且 details.reason=index_rebuilding，页面显示“重建中”而不是空；(d) host_epoch 递增、旧 token 为 403 且 bad_token，重新授权后页面等于备份的期望状态，草稿保留；after 与 Last-Event-ID 两种形式的超前游标都得到 cursor_ahead，等于 H 的游标照常续接，两者矛盾时先得到原有的 409",
       "test_id": "TEST-059-03"
     },
     {
       "id": "AC-059-04",
       "given": "两个页面 A、B 附着同一 RUNNING 的 Run：A 以 web/ 的 e2e 构建加载（只有它带消费暂停接缝 holdApply/releaseApply，C24：暂停的只是把已收到的事件应用到投影，接收、排队、溢出关闭与续接仍是发布构建的同一代码），B 以发布构建加载；FakeAgent 脚本可按测试的指令提交给定条数与大小的事件",
-      "when": "(a) 条数界限：A 调用 holdApply，host 提交 2100 条正文约 200 B 的事件，A 第一次溢出后调用 releaseApply；(b) 字节界限：A 再调用 holdApply，host 提交 300 条正文约 16 KiB 的事件（合计约 4.7 MiB，少于 2000 条），A 第一次溢出后调用 releaseApply；(c) 双客户端：A 不暂停，host 在 30 s 内提交 5000 条小事件，期间每 5 s 从 B 提交一次 SendInput；每个子例在 releaseApply（(c) 为最后一条事件提交）后至多等待 30 s",
-      "then": "(a)、(b) 各至少发生一次溢出，且 (a) 的第一次溢出发生在待应用队列将超过 2000 条时、(b) 的第一次发生在将超过 4 MiB 时；每次溢出时 A 关闭当时的 SSE、丢弃未应用的部分，下一个 SSE 请求带 Last-Event-ID=溢出时最后已应用的 seq，期间没有 getRun 快照请求（是续接，不是快照重同步）；诊断面板记录的队列最大值不超过 2000 条且不超过 4 MiB；三个子例都在 30 s 期限内使 A 已应用的 seq 集合等于数据库中该 Run 的事件 seq 集合，无重复；(c) B 在每条事件提交后 2 s 内显示它，B 的每个 SendInput 在 1 s 内得到 202，A 是否溢出不作要求；全程 host 的 RSS 增量不超过 64 MiB",
+      "when": "(a) 条数界限：A 调用 holdApply，host 提交 2100 条正文约 200 B 的事件，A 第一次溢出后调用 releaseApply；(b) 字节界限：A 再调用 holdApply，host 提交 300 条正文约 16 KiB 的事件（合计约 4.7 MiB，少于 2000 条），A 第一次溢出后调用 releaseApply；(c) 双客户端：A 不暂停，host 在 30 s 内提交 5000 条小事件，期间每 5 s 从 B 提交一次 SendInput；每个子例在 releaseApply（(c) 为最后一条事件提交）后至多等待 30 s；(d) A 不暂停，host 提交一条正文约 5 MiB 的事件与其后的 10 条小事件",
+      "then": "(a)、(b) 各至少发生一次溢出，且 (a) 的第一次溢出发生在待应用队列将超过 2000 条时、(b) 的第一次发生在将超过 4 MiB 时；每次溢出时 A 关闭当时的 SSE、丢弃未应用的部分，下一个 SSE 请求带 Last-Event-ID=溢出时最后已应用的 seq，期间没有 getRun 快照请求（是续接，不是快照重同步）；诊断面板记录的队列最大值不超过 2000 条且不超过 4 MiB；三个子例都在 30 s 期限内使 A 已应用的 seq 集合等于数据库中该 Run 的事件 seq 集合，无重复；(c) B 在每条事件提交后 2 s 内显示它，B 的每个 SendInput 在 1 s 内得到 202，A 是否溢出不作要求；全程 host 的 RSS 增量不超过 64 MiB；(a)、(b) 溢出前后 A 上可见的用量等于期望表，补齐后最新职位的值正确；(c) 的 2 s 以外部时钟从已知的提交时刻量到 B 上指定的可见行；(d) 大事件显示为带 seq 的“未载入”占位，可有界取回且字节一致，其后 10 条事件都显示，没有因它重复关闭 SSE，队列仍不超过两种上限",
       "test_id": "TEST-059-04"
     },
     {
       "id": "AC-059-05",
-      "given": "产品 host 以缺省配置在端口 P 上为夹具项目 X 运行，另有项目 Y 的夹具（[web] port 也为 P）；页面 A（Chromium）由 X 的 hoh web 打开并附着 RUNNING 的 Run，已应用到 seq=S，输入框中有草稿“继续核对”",
+      "given": "产品 host 以缺省配置在端口 P 上为夹具项目 X 运行，另有项目 Y 的夹具（[web] port 也为 P）；页面 A（Chromium）由 X 的 hoh web 打开并附着 RUNNING 的 Run，已应用到 seq=S，输入框中有草稿“继续核对”；X 与 Y 的模型、费用与时间标记互不相同，且两个 Run 的 run_id 相同；(c) 以 P 为缺省端口 8787 为前提（配置为其他端口时被占用即启动失败），在 M5-T08 的 VM 中运行，或先核对 8787 空闲，不空闲时该子例为前提缺失，不通过，也不停止占用者",
       "when": "(a) 同址：停止并重启 X 的 host（仍在 P 上），A 显示需要重新授权后，在 X 中运行 hoh web 并在同一浏览器上下文的新标签页打开打印的地址；(b) 换项目：停止 X 的 host，在 P 上启动 Y 的 host，在 Y 中运行 hoh web 并在新标签页打开；然后停止 Y 的 host，按 (a) 回到 X；(c) 换地址：停止 X 的 host，测试占用 P（接受 TCP 连接后立即关闭），重启 X 的 host，在 X 中运行 hoh web 并在新标签页打开，在 A 上触发“复制草稿”；(d) 原因区分（先于 (a)，host 未重启、A 的 token 有效）：以标明 stub 的 Playwright 路由拦截使 A 的下一个 /v1 请求得到 403 FORBIDDEN 且 details.reason=bad_authority，之后撤去拦截",
-      "then": "每次重启后 host.json 的 token 与此前的都不同，旧 token 对新 host 的 /v1/runs 为 403；(a) 重启后 A 以旧 token 得到的第一个 403 的 details.reason=bad_token，A 在这个 403 之后显示需要重新授权，不再以旧 token 发请求，投影与草稿保留；新标签页打开后 A 采用新 token 并以 Last-Event-ID=它最后已应用的 seq 续接，最终 A 已应用的 seq 集合等于数据库中该 Run 的事件 seq 集合且无重复，草稿仍为“继续核对”；(b) Y 的授权消息带 Y 的 project_id，A 不采用（不以 Y 的 token 请求 X 的 Run 以外的任何数据），A 不显示 Y 的任何数据并保持需要重新授权；回到 X 后结果同 (a)；(c) hoh web 打印的地址的端口为 P2≠P；A 保持需要重新授权或不可达，复制得到的剪贴板文本为“继续核对”；P2 上的新页面可用；全程 token 不出现在任一页面的 localStorage、sessionStorage、cookie、IndexedDB、请求 URL 与 Referer 中，也不出现在 .hoh/ 下 host 的日志中；(d) A 不显示需要重新授权，显示用规范地址或相同端口转发打开的提示，撤去拦截后 A 的下一个 /v1 请求仍带原 token 且为 200，SSE 续接不缺 seq，该子例的证据标为 stub",
+      "then": "每次重启后 host.json 的 token 与此前的都不同，旧 token 对新 host 的 /v1/runs 为 403；(a) 重启后 A 以旧 token 得到的第一个 403 的 details.reason=bad_token，A 在这个 403 之后显示需要重新授权，不再以旧 token 发请求，投影与草稿保留；新标签页打开后 A 采用新 token 并以 Last-Event-ID=它最后已应用的 seq 续接，最终 A 已应用的 seq 集合等于数据库中该 Run 的事件 seq 集合且无重复，草稿仍为“继续核对”；(b) Y 的授权消息带 Y 的 project_id，A 不采用（不以 Y 的 token 请求 X 的 Run 以外的任何数据），A 不显示 Y 的任何数据并保持需要重新授权；回到 X 后结果同 (a)；(c) hoh web 打印的地址的端口为 P2≠P；A 保持需要重新授权或不可达，复制得到的剪贴板文本为“继续核对”；P2 上的新页面可用；全程 token 不出现在任一页面的 localStorage、sessionStorage、cookie、IndexedDB、请求 URL 与 Referer 中，也不出现在 .hoh/ 下 host 的日志中；(d) A 不显示需要重新授权，显示用规范地址或相同端口转发打开的提示，撤去拦截后 A 的下一个 /v1 请求仍带原 token 且为 200，SSE 续接不缺 seq，该子例的证据标为 stub；X 的页面上任何时刻都没有 Y 的模型、费用或时间标记，重新授权前的旧值带过期标记，重新授权后等于 X 的期望表；返回的 projection.project_id 缺失、不同或 getRun 为 404 时都不采用；截图、日志与证据文件中没有 token",
       "test_id": "TEST-059-05"
     }
   ],
@@ -670,7 +794,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-059",
     "acceptance_id": "AC-059-01",
     "check_id": "web-e2e",
-    "fixture": "页面事件存储模块（web/ 的单元测试，在 web-e2e 检查中运行）+ 固定事件夹具 seq 1..200",
+    "fixture": "页面事件存储模块（web/ 的单元测试，在 web-e2e 检查中运行）+ 固定事件夹具 seq 1..200；另有真实 host、Chromium 与手写期望行的活动事实夹具",
     "steps": [
       "顺序送入",
       "分批并重复送入 50..80",
@@ -682,7 +806,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "每个 seq 恰一次",
       "空隙无丢失诊断",
       "3 个未知 kind 各一个诊断块",
-      "HTML 与控制字符为文本、无脚本执行"
+      "HTML 与控制字符为文本、无脚本执行",
+      "真实 host 的两种到达次序下可见行等于手写期望",
+      "迟到的旧 Attempt 事实不改变当前行"
     ],
     "observables": [
       "规范化投影导出",
@@ -709,7 +835,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "首次重连带 Last-Event-ID=S",
       "seq 集合与数据库一致、无重复无缺失、递增",
       "两页投影相同",
-      "草稿保留、标记消失"
+      "草稿保留、标记消失",
+      "断开前、断开中与补齐后的模型、用量与最近活动等于期望表，旧值从不显示为当前"
     ],
     "observables": [
       "页面状态时间线",
@@ -724,7 +851,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-059",
     "acceptance_id": "AC-059-03",
     "check_id": "web-e2e",
-    "fixture": "产品 host + Playwright 页面（同一浏览器上下文）+ Run 在 seq=120 暂停时停机离线复制的数据库文件 + M4 派生索引重建的 debug 接缝 + 标明 stub 的 SSE 410 拦截",
+    "fixture": "产品 host + Playwright 页面（同一浏览器上下文）+ Run 在 seq=120 暂停时停机离线复制的数据库文件 + M4 派生索引重建的 debug 接缝 + 标明 stub 的 SSE 410 拦截；M5-T05 的受支持备份；恢复点前后各自的手写期望值",
     "steps": [
       "用副本替换数据库并重启 host",
       "运行 hoh web 并在新标签页打开以重新授权",
@@ -732,14 +859,21 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "恢复 R 并提交 5 条事件",
       "触发索引重建后翻页",
       "拦截 SSE 返回 410",
-      "检查草稿"
+      "检查草稿",
+      "重建期间读取页面",
+      "以 M5-T05 的维护动作恢复备份并重新授权",
+      "以 after 与 Last-Event-ID 各发一次超前、相等与矛盾的游标"
     ],
     "pass_criteria": [
       "120≤H<L，409 CONFLICT 且 details 为 cursor_ahead 与 watermark H",
       "页面以 H'≥H 的快照重同步，可见块与 H' 的投影一致，旧投影中 seq>H 的块不再出现，新事件各一次",
       "翻页 410 与顶层 snapshot_watermark，锚点仍在视窗",
       "stub 410 触发重同步且证据标为 stub",
-      "草稿保留"
+      "草稿保留",
+      "恢复点之后的旧值不再显示，重用的 seq 显示新值",
+      "重建期间 503 index_rebuilding 且页面不显示为空",
+      "恢复后 host_epoch 递增、重新授权后等于备份的期望状态",
+      "超前为 cursor_ahead、相等照常、矛盾先得到原有的 409"
     ],
     "observables": [
       "HTTP 状态与错误体",
@@ -760,7 +894,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "holdApply 后提交 2100 条小事件，第一次溢出后 releaseApply",
       "holdApply 后提交 300 条约 16 KiB 的事件，第一次溢出后 releaseApply",
       "A 不暂停，30 s 内提交 5000 条事件并每 5 s 从 B 发送输入",
-      "每个子例至多等待 30 s，导出队列读数、SSE 请求、已应用 seq、B 的显示时延与命令时延"
+      "每个子例至多等待 30 s，导出队列读数、SSE 请求、已应用 seq、B 的显示时延与命令时延",
+      "提交一条约 5 MiB 的事件与其后 10 条小事件"
     ],
     "pass_criteria": [
       "条数与字节两种界限各触发溢出，首次溢出发生在对应界限",
@@ -768,7 +903,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "A 的队列最大值不超过 2000 条与 4 MiB",
       "每个子例 30 s 内 A 的 seq 集合与数据库一致无重复",
       "B 的显示时延不超过 2 s，B 的 202 不超过 1 s",
-      "host RSS 增量不超过 64 MiB"
+      "host RSS 增量不超过 64 MiB",
+      "溢出前后可见用量等于期望表",
+      "超大事件为带 seq 的占位、可有界取回、不引起重复关闭，其后 10 条都显示"
     ],
     "observables": [
       "诊断面板读数",
@@ -784,7 +921,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-059",
     "acceptance_id": "AC-059-05",
     "check_id": "web-e2e",
-    "fixture": "两个夹具项目 X、Y（[web] port 都为 P）+ 产品 host + Playwright（Chromium，同一浏览器上下文、授予剪贴板权限）+ 占用端口的 TCP 监听器",
+    "fixture": "两个夹具项目 X、Y（[web] port 都为 P）+ 产品 host + Playwright（Chromium，同一浏览器上下文、授予剪贴板权限）+ 占用端口的 TCP 监听器；X 与 Y 的 run_id 相同而模型、费用、时间标记不同；P 为缺省端口 8787，使用前核对空闲",
     "steps": [
       "A 由 X 的 hoh web 打开并写入草稿",
       "(d) 以标明 stub 的拦截使 A 的一个 /v1 请求得到 403 bad_authority，再撤去拦截",
@@ -799,7 +936,10 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "同址时 A 重新授权后续接，seq 集合与数据库一致无重复，草稿保留",
       "另一项目的授权不被采用，A 不显示其数据",
       "换地址时打印 P2，A 保持需要重新授权并可复制草稿",
-      "token 不在存储、URL、Referer 与 host 日志中"
+      "token 不在存储、URL、Referer 与 host 日志中",
+      "X 的页面从不出现 Y 的标记值",
+      "projection.project_id 缺失、不同或 404 时不采用",
+      "证据与日志中没有 token"
     ],
     "observables": [
       "host.json 前后",
@@ -813,9 +953,9 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
 ]
 ```
 
-#### REQ-060 多客户端操作（3 条 AC；实现：M6-T05）
+#### REQ-060 多客户端操作（5 条 AC；实现：M6-T05（AC-060-01..03）与 M6-T07（AC-060-04、-05））
 
-`contracts/requirements.json` 中 REQ-060 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-060-01）：
+`contracts/requirements.json` 中 REQ-060 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-060-01；r2 分开“已证明过期”与“受理不明”两种重试，增加行为 6 与 AC-060-04、-05，并改正 AC-060-03 中以缺省值为改动的夹具，RF-005、-008）：
 
 ```json
 {
@@ -834,15 +974,18 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
   "behavior": [
     "多个 TUI 与 Web 客户端可以同时附着同一 host；每个项目只有一个 host 与一个数据库 writer（REQ-062），客户端只经 /v1 读写、不持有任何租约，客户端的数量、附着与关闭不影响执行（CONTRACT 第 13 条）。",
     "每个写命令带 expected_revision（Run 的 revision；ConfigureTeam 为团队配置的 revision）与 idempotency_key：revision 不符时返回 409 STALE_REVISION，current_revision 为存储中的值，什么也不写；ApproveSpec 的摘要不符为 409 SPEC_CONFLICT（CR-026）；同 key 同载荷的重放返回首次的 202 字节并带 Idempotent-Replayed: true，同 key 不同载荷为 409 KEY_REUSE（CR-003）。",
-    "Web 的冲突处理：依据所见内容的决定（SetMode、ConfigureTeam、ApproveSpec、AnswerQuestion）遇到 STALE_REVISION 或 SPEC_CONFLICT 时不自动重提，页面显示冲突与对方已生效的值（当前模式与待生效模式、团队配置的差异、两个摘要），由用户重新确认；与所见无关的控制（PauseRun、ResumeRun、CancelRun）按 ADR-031 决定 9 的规则重读 revision 并以新的 idempotency_key 重提，直到同一等待窗口结束（与 CLI 相同）。",
-    "响应丢失（连接在提交后断开或超时）时，Web 以同一 idempotency_key 与同一载荷重试至多 3 次（间隔 1 s、2 s、4 s），不生成新 key；得到 202（首次或重放）之前页面显示“提交中”，成功只显示一次。",
-    "各客户端由同一事件流收敛：一个客户端的写入只经已提交的事件反映到其他客户端，客户端不乐观地显示尚未被事件确认的结果（docs/05：UI 绝不能先显示事实成功）。"
+    "Web 的冲突处理：依据所见内容的决定（SetMode、ConfigureTeam、ApproveSpec、AnswerQuestion）遇到 STALE_REVISION 或 SPEC_CONFLICT 时不自动重提，页面显示冲突与对方已生效的值（当前模式与待生效模式、团队配置的差异、两个摘要），由用户重新确认；与所见无关的控制（PauseRun、ResumeRun、CancelRun）按 ADR-031 决定 9 的规则重读 revision 并以新的 idempotency_key 重提，直到同一等待窗口结束（与 CLI 相同）。SendInput 得到 409 STALE_REVISION 即已证明没有受理：重读 revision 后以新的 idempotency_key 提交（AC-010-02 的既有规则）；针对写者的输入若其代码来源已不成立（CANDIDATE_MISMATCH），不改写来源，由用户重新决定。Prompt 修订与团队配置同属依据所见内容的决定。",
+    "响应丢失（连接在提交后断开或超时）时，受理与否不明，Web 以同一 idempotency_key 与同一载荷重试至多 3 次（间隔 1 s、2 s、4 s），不生成新 key；得到 202（首次或重放）之前页面显示“提交中”，成功只显示一次。",
+    "各客户端由同一事件流收敛：一个客户端的写入只经已提交的事件反映到其他客户端，客户端不乐观地显示尚未被事件确认的结果（docs/05：UI 绝不能先显示事实成功）。",
+    "设置与 Prompt 的多客户端编辑（C28）：TUI 的 /team、/model 与设置页、Web 的 Settings 对同一意图产生同一种命令与同样的规范化载荷；各客户端显示当前、待生效与自己草稿三者，草稿在冲突后保留；运行中的 Attempt 不受任何一端的编辑影响，只有之后符合条件的 Attempt 使用获胜的修订；验收核对的是实际派发的 Attempt 与它收到的输入，不只看编辑器的响应。"
   ],
   "failure_modes": [
     "两个客户端以同一 revision 并发写：恰一个 202，另一个 409 STALE_REVISION，数据库中只有一次变更。",
     "重试时载荷被改动：409 KEY_REUSE，页面显示为错误，不改用新 key 自动提交。",
     "host 在提交之后、响应之前崩溃：重启后同 key 的重试得到首次的结果，不重复生效。",
-    "503 DB_BUSY、DB_FULL 或 STORAGE_LOW_SPACE（CR-028）：页面保留草稿并显示原因，只对 retryable=true 的提示重试。"
+    "503 DB_BUSY、DB_FULL 或 STORAGE_LOW_SPACE（CR-028）：页面保留草稿并显示原因，只对 retryable=true 的提示重试。",
+    "粘贴的多行文字、控制字符或未知的斜杠命令：不安排任何团队或 Prompt 修改，文字留在输入框中。",
+    "覆盖文件在 host 之外被改动后以旧基准保存：409 STALE_REVISION，不覆盖该文件，显示文件当前的摘要与差异。"
   ],
   "doc_refs": [
     "docs/03-ux.md",
@@ -857,27 +1000,42 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     {
       "id": "AC-060-01",
       "given": "Run R 为 RUNNING、模式 BUILD、revision r；TUI 在 PTY 中附着 R，Web 页面 A、B 附着 R",
-      "when": "TUI（/plan，切到 PLAN）与页面 A（选 AUTO）以同一 expected_revision=r 在同一时刻提交 SetMode，页面 B 只观看；随后页面 A 以已过期的 revision 提交 PauseRun",
-      "then": "两个 SetMode 中恰一个得到 202，另一个得到 409 STALE_REVISION 且 current_revision 为存储中的值；数据库中只有获胜方的一次模式变更事件；失败方不自动重提并显示冲突与当前的模式与待生效模式；TUI 与两个页面最终显示相同的模式与待生效状态；PauseRun 经重读后恰被接受一次（一个 run.pause_requested）；全程只有一个 hoh __host 进程",
+      "when": "TUI（/plan，切到 PLAN）与页面 A（选 AUTO）以同一 expected_revision=r 在同一时刻提交 SetMode，页面 B 只观看；随后页面 A 以已过期的 revision 提交 PauseRun；两个 SetMode 的获胜方另以先后提交各固定一次",
+      "then": "两个 SetMode 中恰一个得到 202，另一个得到 409 STALE_REVISION 且 current_revision 为存储中的值；数据库中只有获胜方的一次模式变更事件；失败方不自动重提并显示冲突与当前的模式与待生效模式；TUI 与两个页面最终显示相同的模式与待生效状态；PauseRun 经重读后恰被接受一次（一个 run.pause_requested）；全程只有一个 hoh __host 进程；两种获胜顺序下，TUI 与两个页面从提交到安全点显示的生效模式与待生效模式都等于期望表",
       "test_id": "TEST-060-01"
     },
     {
       "id": "AC-060-02",
       "given": "debug 构建的 host 的“提交后丢弃连接”接缝（ADR-016 决定 11 的 HostHooks）对页面的下一个命令生效；Run R 为 RUNNING",
       "when": "页面提交 SendInput“继续核对”，连接在提交后被丢弃，页面按规则重试；随后测试以同一 idempotency_key、不同的文本直接提交一次",
-      "then": "页面的重试带同一 idempotency_key 与同一载荷，得到 202、带 Idempotent-Replayed: true，响应正文与 commands.result_json 逐字节相同；commands 一行、input_queue 一行、该输入的接受事件一条；页面只显示一次成功；改了文本的提交返回 409 KEY_REUSE，数据库不变",
+      "then": "页面的重试带同一 idempotency_key 与同一载荷，得到 202、带 Idempotent-Replayed: true，响应正文与 commands.result_json 逐字节相同；commands 一行、input_queue 一行、该输入的接受事件一条；页面只显示一次成功；改了文本的提交返回 409 KEY_REUSE，数据库不变；该输入按 ID、职位与 epoch 依次显示 QUEUED、DELIVERED、APPLIED 或明确的拒绝原因，受理与完成是两种不同的显示；重放不增加用量或活动，也不改变最近活动时间；另一组中 SendInput 得到 409 STALE_REVISION 时以新 key 提交并恰被接受一次",
       "test_id": "TEST-060-02"
     },
     {
       "id": "AC-060-03",
-      "given": "团队配置 revision t；Run R 有待批的规格修订（spec_approval 问题，摘要 S2）；页面 A、B 都显示 Settings 与 Specs",
-      "when": "页面 B 先把 qa 改为 pi（ConfigureTeam，被接受）；页面 A 随后以 revision t 把 qa 改为 codex；用户在工作树中改一份规格 Markdown 并重新生成索引（摘要 S3）后，页面 A 以 S2 批准",
-      "then": "页面 A 的 ConfigureTeam 返回 409 STALE_REVISION 且 current_revision=t+1，页面显示当前绑定 qa→pi 与自己改动的差异，没有覆盖；批准返回 409 SPEC_CONFLICT 且 details 含 expected=S2 与 actual=S3，没有新修订，页面显示两个摘要并重新加载 Specs；team_revisions 只多了 B 的一行",
+      "given": "团队配置 revision t；Run R 有待批的规格修订（spec_approval 问题，摘要 S2）；页面 A、B 都显示 Settings 与 Specs；qa 的初始绑定显式为 claude（不取缺省值 pi）",
+      "when": "页面 B 先把 qa 改为 pi（ConfigureTeam，被接受）；页面 A 随后以 revision t 把 qa 改为 codex；用户在工作树中改一份规格 Markdown 并重新生成索引（摘要 S3）后，页面 A 以 S2 批准【OPEN — owner decision OQ-M6-1：该批准由本机的真实用户来源提交；来源先于摘要判定，来源不是 user 时得到的是 403 SPEC_APPROVAL_NOT_USER，不能以它代替本条的 409】",
+      "then": "页面 A 的 ConfigureTeam 返回 409 STALE_REVISION 且 current_revision=t+1，页面显示当前绑定 qa→pi 与自己改动的差异，没有覆盖；批准返回 409 SPEC_CONFLICT 且 details 含 expected=S2 与 actual=S3，没有新修订，页面显示两个摘要并重新加载 Specs；team_revisions 只多了 B 的一行；B 的改动在 checkpoint 之前只改变团队 revision，Run 中 qa 的生效绑定与 epoch 不变，之后才为 pi 与 epoch+1；两个页面显示的差异逐行等于手写的期望，A 的草稿保留",
       "test_id": "TEST-060-03"
+    },
+    {
+      "id": "AC-060-04",
+      "given": "Run R 为 RUNNING，各职位的初始绑定、模型与 fallback 显式设为非缺省值，团队 revision=t，developer 的 Attempt A1 运行中；TUI 在真实 PTY 中附着 R；另一客户端以 web/ 生成的 API 客户端提交与 Web Settings 相同的命令；差异与结果的期望表由人手写出",
+      "when": "在 TUI 中依次经 /team 与 /model 修改 developer 的 Agent、模型、职责覆盖与两级 fallback 的次序，并新增一个自定义职位：每项先看差异、取消一次、再提交；再提交三个非法改动（未注册的 Agent、删除 qa、未知的键）；两端以同一 revision 对 developer 提交不同的模型；粘贴一段多行文字并输入一个未知的斜杠命令；最后让 A1 结束并派发后继",
+      "then": "每项在 PTY 中显示的差异逐行等于期望表，取消不产生命令；每个合法改动恰一条 ConfigureTeam，团队 revision 各加一，规范化载荷与 Web 的同一意图相同，/team 与 /model 得到同一种命令；非法改动返回 400 并给出键路径，revision 与全部 epoch 不变；并发的一组恰一个 202，另一端 409 STALE_REVISION，显示当前 revision 与差异并保留草稿，不自动重提；A1 全程使用旧绑定，后继实际使用的 Agent、resolved_model、职责覆盖、fallback 次序与 epoch 等于获胜的配置；粘贴与未知命令没有安排任何修改",
+      "test_id": "TEST-060-04"
+    },
+    {
+      "id": "AC-060-05",
+      "given": "Web 页面 A 与 TUI 的设置编辑器（PTY）打开 developer 的同一份 project 层覆盖（修订 p、摘要 D1），developer 的 Attempt A1 运行中并记录它的模型与 D1；两份合成预览由人手写出",
+      "when": "两端各编辑并预览不同的内容，各取消一次，再编辑并同时保存；失败的一端重新打开编辑器；A 断开并重连一次；让 A1 结束并派发 A2；另一组中先在 host 之外改动覆盖文件，再以旧基准保存；再一组中后继的激活失败",
+      "then": "两份预览各等于手写的合成文本；恰一次保存被接受，另一端 409 STALE_REVISION，显示当前修订、摘要与差异，草稿仍在，没有静默覆盖；prompt_revisions 只多一行，命令恰接受一条；A1 保留旧模型与 D1，只有 A2 使用获胜的修订，以 A2 实际收到的输入与它的身份作证；重开与重连之后两端显示相同；在 host 之外改动过的文件没有被覆盖；激活失败时 role_epoch 不前进，旧绑定继续有效",
+      "test_id": "TEST-060-05"
     }
   ],
   "decisions": [
-    "过期写的重提规则按意图分两类：依据所见内容的决定不自动重提，控制命令按 ADR-031 决定 9 重读重提（CR-031，C17）；与 CR-028 中 TUI 对 SetMode 的 409 不自动重发一致。"
+    "过期写的重提规则按意图分两类：依据所见内容的决定不自动重提，控制命令按 ADR-031 决定 9 重读重提（CR-031，C17）；与 CR-028 中 TUI 对 SetMode 的 409 不自动重发一致；SendInput 的 409 按 AC-010-02 的既有规则处理（r2）。",
+    "AC-060-04 的 TUI 一侧在 tui-pty 检查中以真实 PTY 验收，浏览器一侧的配对证据是同一候选上的 TEST-058-03；两者缺一，M6-T04 不能把 AC-060-04 记为通过（CR-031 r2，RF-002、-005）。"
   ]
 }
 ```
@@ -905,7 +1063,8 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "失败方不重提并显示冲突",
       "三个客户端显示一致",
       "PauseRun 恰被接受一次",
-      "只有一个 host 进程"
+      "只有一个 host 进程",
+      "两种固定的获胜顺序下三个客户端的生效与待生效模式等于期望表"
     ],
     "observables": [
       "HTTP 响应",
@@ -934,7 +1093,10 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "202 带 Idempotent-Replayed 且正文与 result_json 相同",
       "各表恰一行、接受事件一条",
       "页面只显示一次成功",
-      "改载荷 409 KEY_REUSE 且数据库不变"
+      "改载荷 409 KEY_REUSE 且数据库不变",
+      "输入状态按 ID 依次显示，受理与完成分开",
+      "重放不改变用量与最近活动",
+      "409 STALE_REVISION 的输入以新 key 恰被接受一次"
     ],
     "observables": [
       "浏览器网络日志",
@@ -949,7 +1111,7 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
     "requirement_id": "REQ-060",
     "acceptance_id": "AC-060-03",
     "check_id": "web-e2e",
-    "fixture": "产品 host + 待批规格修订的夹具项目 + 两个 Playwright 页面",
+    "fixture": "产品 host + 待批规格修订的夹具项目 + 两个 Playwright 页面；qa 的初始绑定显式为 claude；手写的差异",
     "steps": [
       "页面 B 提交 ConfigureTeam",
       "页面 A 以旧 revision 提交 ConfigureTeam",
@@ -961,12 +1123,76 @@ An after or Last-Event-ID greater than H is 409 CONFLICT with details {reason: "
       "ConfigureTeam 409 STALE_REVISION 且 current_revision=t+1，页面显示差异",
       "批准 409 SPEC_CONFLICT 且含两个摘要，无新修订",
       "页面重新加载 Specs",
-      "team_revisions 只多一行"
+      "team_revisions 只多一行",
+      "checkpoint 之前 qa 的生效绑定不变，之后为 pi 与 epoch+1",
+      "两页的差异等于手写期望，A 的草稿保留",
+      "批准的来源为 user 时才得到 SPEC_CONFLICT（OPEN — owner decision OQ-M6-1）"
     ],
     "observables": [
       "HTTP 响应",
       "页面状态",
       "表导出",
+      "判定结果"
+    ]
+  },
+  {
+    "id": "TEST-060-04",
+    "requirement_id": "REQ-060",
+    "acceptance_id": "AC-060-04",
+    "check_id": "tui-pty",
+    "fixture": "产品 host（FakeAgent 记录实际启动的 Agent、模型与 Prompt）+ 真实 PTY 中的 TUI + web/ 生成的 API 客户端 + 显式的非缺省初始绑定 + 手写期望表；浏览器一侧的配对证据为同一候选的 TEST-058-03",
+    "steps": [
+      "经 /team 与 /model 依次修改五项，每项先取消再提交",
+      "提交三个非法改动",
+      "两端以同一 revision 提交不同模型",
+      "粘贴多行文字并输入未知斜杠命令",
+      "结束 A1 并派发后继",
+      "导出 commands、team_revisions、attempts 与 PTY 屏幕"
+    ],
+    "pass_criteria": [
+      "PTY 中的差异逐行等于期望表，取消无命令",
+      "每个合法改动一条 ConfigureTeam，载荷与 Web 的同一意图相同",
+      "非法改动 400 带键路径，revision 与 epoch 不变",
+      "并发恰一个 202、一个 409，草稿保留、不重提",
+      "A1 用旧绑定，后继的实际 Agent、模型、覆盖、fallback 与 epoch 等于获胜配置",
+      "粘贴与未知命令不安排修改"
+    ],
+    "observables": [
+      "PTY 屏幕与设备身份",
+      "命令与修订导出",
+      "FakeAgent 的启动记录",
+      "判定结果"
+    ]
+  },
+  {
+    "id": "TEST-060-05",
+    "requirement_id": "REQ-060",
+    "acceptance_id": "AC-060-05",
+    "check_id": "web-e2e",
+    "fixture": "产品 host（FakeAgent 记录收到的 Prompt）+ Playwright（Chromium）+ PTY 中的 TUI 设置编辑器 + 手写的两份合成预览 + 外部改动与激活失败两组",
+    "steps": [
+      "两端编辑、预览、取消",
+      "两端同时保存不同内容",
+      "失败一端重开编辑器，页面 A 断线重连",
+      "结束 A1 并派发 A2",
+      "在 host 之外改动文件后以旧基准保存",
+      "后继激活失败的一组",
+      "导出 commands、prompt_revisions、attempts 与文件摘要"
+    ],
+    "pass_criteria": [
+      "两份预览等于手写文本",
+      "恰一次保存被接受，另一端 409 并显示修订、摘要与差异，草稿保留",
+      "prompt_revisions 只多一行",
+      "A1 为旧模型与 D1，A2 实际收到获胜修订",
+      "重开与重连后两端相同",
+      "外部改动的文件未被覆盖",
+      "激活失败时 epoch 不前进"
+    ],
+    "observables": [
+      "页面与 PTY 文本",
+      "HTTP 响应",
+      "FakeAgent 收到的 Prompt",
+      "表与文件摘要",
       "判定结果"
     ]
   }
