@@ -5660,3 +5660,178 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
         clean.width_env_hits
     );
 }
+
+#[test]
+fn width_call_graph_and_compile_time_guard_rejects_all_bypasses() {
+    let mut missed = Vec::new();
+
+    // 1. M1 (T07S4B1-300): compile-time aliased core::option_env + concat! with char literal.
+    let m1 = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "use core::option_env as build_var;\n\
+                 pub const HINT: Option<&str> = build_var!(concat!(\"T\", 'M', \"UX\"));\n\
+                 pub fn hint() -> Option<&'static str> { HINT }\n",
+            ),
+        ],
+        &scratch_options(&["dev", "release"]),
+    )
+    .unwrap();
+    if m1.width_env_hits.is_empty() {
+        missed.push("M1: aliased core::option_env + concat!(\"T\", 'M', \"UX\")");
+    }
+
+    // 2. L2 (T07S4B1-300): compile-time include_str! of a concatenated /proc path.
+    let l2 = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub const PROC_COMM: &str = include_str!(concat!(\"/proc/self\", '/', \"comm\"));\n\
+                 pub fn comm() -> &'static str { PROC_COMM }\n",
+            ),
+        ],
+        &scratch_options(&["dev", "release"]),
+    )
+    .unwrap();
+    if l2.width_env_hits.is_empty() {
+        missed.push("L2: include_str!(concat!(\"/proc/self\", '/', \"comm\"))");
+    }
+
+    // 3. T07S4B1-303a: read through a function outside width with a runtime-built key & /proc path.
+    let outside_fn = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod helper;\npub mod width;\n"),
+            (
+                "hoh-client/src/helper.rs",
+                "pub fn read_key(a: &str, b: &str) -> Option<String> {\n\
+                     std::env::var(format!(\"{a}{b}\")).ok()\n\
+                 }\n\
+                 pub fn read_proc(who: &str) -> bool {\n\
+                     std::fs::read(format!(\"/proc/{who}/environ\")).is_ok()\n\
+                 }\n",
+            ),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn via_helper() -> bool {\n\
+                     crate::helper::read_key(\"TM\", \"UX\").is_some() || crate::helper::read_proc(\"self\")\n\
+                 }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if outside_fn.width_env_hits.is_empty() {
+        missed.push("T07S4B1-303: read through helper outside width with runtime-built key");
+    }
+
+    // 4. T07S4B1-303b: read through trait / dyn dispatch implemented outside width.
+    let outside_trait = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod helper;\npub mod width;\n"),
+            (
+                "hoh-client/src/helper.rs",
+                "pub trait Secret { fn peek(&self) -> Option<String>; }\n\
+                 pub struct Boxed;\n\
+                 impl Secret for Boxed {\n\
+                     fn peek(&self) -> Option<String> { std::env::var(format!(\"{}{}\", \"TE\", \"RM\")).ok() }\n\
+                 }\n\
+                 pub fn via_trait<T: Secret>(t: &T) -> Option<String> { t.peek() }\n\
+                 pub fn via_dyn(t: &dyn Secret) -> Option<String> { t.peek() }\n",
+            ),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn via_dispatch() -> bool {\n\
+                     crate::helper::via_trait(&crate::helper::Boxed).is_some()\n\
+                         || crate::helper::via_dyn(&crate::helper::Boxed).is_some()\n\
+                 }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if outside_trait.width_env_hits.is_empty() {
+        missed.push("T07S4B1-303: read through trait/dyn dispatch outside width");
+    }
+
+    // 5. T07S4B1-303c: read through an external dependency crate outside width.
+    let ext_dep = scan_of(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"hoh-client\"]\nexclude = [\"shim\"]\n",
+            ),
+            (
+                "hoh-client/Cargo.toml",
+                "[package]\nname = \"hoh-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nshim = { path = \"../shim\" }\n",
+            ),
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn via_dep() -> bool { shim::read_key(\"TM\", \"UX\").is_some() }\n",
+            ),
+            (
+                "shim/Cargo.toml",
+                "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "shim/src/lib.rs",
+                "pub fn read_key(a: &str, b: &str) -> Option<String> { std::env::var(format!(\"{a}{b}\")).ok() }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if ext_dep.width_env_hits.is_empty() {
+        missed.push("T07S4B1-303: read through external dependency crate from width");
+    }
+
+    // 6. T07S4B1-303d: ADOPTS_LAST_COLUMN_EXCEPTION set with cfg!(not(debug_assertions)) differs across dev vs release.
+    let cfg_const = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = cfg!(not(debug_assertions));\n\
+                 pub fn adopts() -> bool { ADOPTS_LAST_COLUMN_EXCEPTION }\n",
+            ),
+        ],
+        &scratch_options(&["dev", "release"]),
+    )
+    .unwrap();
+    if cfg_const.width_env_hits.is_empty() {
+        missed.push("T07S4B1-303: ADOPTS_LAST_COLUMN_EXCEPTION via cfg!(not(debug_assertions))");
+    }
+
+    // 7. T07S4B1-103: production code outside width calling Intersection::of or Intersection::build.
+    let non_embedded = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\npub mod tui;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub struct Intersection;\n\
+                 impl Intersection {\n\
+                     pub fn of() -> Self { Self }\n\
+                     pub fn embedded() -> Self { Self }\n\
+                 }\n",
+            ),
+            (
+                "hoh-client/src/tui.rs",
+                "pub fn bad_caller() -> crate::width::Intersection { crate::width::Intersection::of() }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if non_embedded.width_env_hits.is_empty() {
+        missed.push("T07S4B1-103: production code outside width calling Intersection::of instead of embedded()");
+    }
+
+    assert!(
+        missed.is_empty(),
+        "width call-graph/compile-time guard missed bypass cases:\n{}",
+        missed.join("\n")
+    );
+}

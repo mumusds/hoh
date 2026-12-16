@@ -1080,4 +1080,30 @@ mod tests {
         }
         assert!(total_items >= 4 * 158_821);
     }
+
+    #[test]
+    fn acceptance_pure_independent_classifier_imports_nothing_from_classify() {
+        let src = std::fs::read_to_string(
+            repo_root().join("crates/hoh-client/src/width/acceptance_pure.rs"),
+        )
+        .unwrap();
+        let mut forbidden = Vec::new();
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("use ") && trimmed.contains("classify") {
+                forbidden.push(format!("line {}: {trimmed}", idx + 1));
+            }
+        }
+        assert!(
+            forbidden.is_empty(),
+            "acceptance_pure.rs must not import anything from classify.rs (T07S4B1-301): {forbidden:?}"
+        );
+        assert!(
+            src.contains("mod independent {"),
+            "acceptance_pure.rs must isolate its independent classifier in `mod independent` with zero width/classify imports (T07S4B1-301)"
+        );
+    }
 }

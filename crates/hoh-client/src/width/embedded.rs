@@ -713,4 +713,48 @@ mod tests {
             "no-path-hint guard missed bypass cases: {missed:?}"
         );
     }
+
+    #[test]
+    fn width_source_guard_catches_r2_bypasses_and_pins_constant_and_build_visibility() {
+        let mut missed = Vec::new();
+        for (label, sample) in [
+            (
+                "L1 aliased core::option_env + concat! with char literal",
+                "use core::option_env as build_var;\npub const HINT: Option<&str> = build_var!(concat!(\"T\", 'M', \"UX\"));\n",
+            ),
+            (
+                "L2 include_str! of concatenated /proc/self/environ path",
+                "pub const PROC_ENV: &str = include_str!(concat!(\"/proc/self\", '/', \"environ\"));\n",
+            ),
+            (
+                "non-literal include_bytes! of concatenated fixture path",
+                "pub static T: &[u8] = include_bytes!(concat!(\"../../../../tests/fixtures/terminal-width/\", \"ubuntu-26.04-x86_64/direct.json\"));\n",
+            ),
+            (
+                "ADOPTS_LAST_COLUMN_EXCEPTION computed with cfg!(not(debug_assertions))",
+                "pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = cfg!(not(debug_assertions));\n",
+            ),
+            (
+                "ADOPTS_LAST_COLUMN_EXCEPTION gated with #[cfg_attr(...)]",
+                "#[cfg_attr(debug_assertions, allow(dead_code))]\npub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\n",
+            ),
+        ] {
+            if check_no_env_or_path_hints("synthetic.rs", sample).is_empty() {
+                missed.push(label);
+            }
+        }
+
+        let width_rs =
+            std::fs::read_to_string(repo_root().join("crates/hoh-client/src/width.rs")).unwrap();
+        let prod_width_rs = strip_test_modules_and_comments(&width_rs);
+        if prod_width_rs.contains("pub(crate) fn build<") || prod_width_rs.contains("pub fn build<")
+        {
+            missed.push("T07S4B1-103 Intersection::build::<B> must be private to width");
+        }
+
+        assert!(
+            missed.is_empty(),
+            "width source guard missed S4b-2 bypasses / invariants: {missed:?}"
+        );
+    }
 }
