@@ -1992,6 +1992,42 @@ class OwnCleanup(unittest.TestCase):
         self.assertTrue(g.proof['ok']);self.assertEqual(len(passes),3)
         events=[json.loads(x) for x in (d/'guardian.jsonl').read_text().splitlines()]
         self.assertEqual([e['pass'] for e in events if e['event']=='cleanup_unproven'],[1,2])
+    def test_flake68_fix2b_guardian_wait_cleanup_leaves_no_thread(self):
+        # DC-FLAKE68 Amendment 2 B2: guardian_wait's cleanup stops and joins its accept thread.
+        import socket
+        before=set(threading.enumerate())
+        d=tmpdir(self);said=[];self.guardian_wait(d,said)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as cli:
+            cli.connect(str(d/'g.sock'))
+        time.sleep(0.05)
+        self.doCleanups()
+        leaked=[t.name for t in threading.enumerate() if t not in before]
+        self.assertEqual(leaked,[],f'guardian_wait leaked threads: {leaked}')
+    def test_flake68_fix2b_guardian_wait_alive_thread_fails_cleanup_by_name(self):
+        # DC-FLAKE68 Amendment 2 B1: a guardian_wait accept thread still alive after join fails the test naming it.
+        import socket
+        from unittest import mock
+        before=set(threading.enumerate());gate=threading.Event();in_accept=threading.Event();real_socket=socket.socket
+        class StuckSock(real_socket):
+            def accept(self):
+                in_accept.set();gate.wait(5);raise OSError('test gate released')
+        d=tmpdir(self);said=[];captured=[];real_join=threading.Thread.join
+        with mock.patch.object(self,'addCleanup',lambda fn,*a,**kw:captured.append((fn,a,kw))):
+            with mock.patch.object(socket,'socket',StuckSock):
+                self.guardian_wait(d,said)
+        self.assertTrue(in_accept.wait(2),'guardian_wait serve thread did not enter accept')
+        (gw_fn,gw_args,gw_kw),=captured
+        try:
+            with mock.patch.object(threading.Thread,'join',lambda th,timeout=None:None):
+                with self.assertRaises(AssertionError) as cm:
+                    gw_fn(*gw_args,**gw_kw)
+            self.assertIn('serve',str(cm.exception))
+        finally:
+            gate.set()
+            for t in list(threading.enumerate()):
+                if t not in before:real_join(t,5)
+        leaked=[t.name for t in threading.enumerate() if t not in before]
+        self.assertEqual(leaked,[],f'guardian_wait alive-thread test leaked: {leaked}')
 
 class GuardianHello(unittest.TestCase):
     """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
@@ -10429,6 +10465,47 @@ class T10S1Deadlines(unittest.TestCase):
         answered=[s['end_ns'] for s in p.samples]
         self.assertTrue(answered)
         self.assertLessEqual(max(answered),int(b.end*1e9),(max(answered),b.end))
+    def test_flake68_fix2b_server_cleanup_leaves_no_thread(self):
+        # DC-FLAKE68 Amendment 2 B2: T10S1Deadlines.server's cleanup stops and joins its accept and handler threads.
+        import socket
+        before=set(threading.enumerate());entered=threading.Event()
+        def hold(conn,stop):
+            entered.set()
+            with conn:
+                conn.recv(65536);stop.wait(30)
+        host=self.server(hold)
+        with socket.create_connection(('127.0.0.1',host['port']),timeout=2) as cli:
+            cli.sendall(b'GET / HTTP/1.1\r\n\r\n')
+            self.assertTrue(entered.wait(2),'handler did not start')
+        time.sleep(0.05)
+        self.doCleanups()
+        leaked=[t.name for t in threading.enumerate() if t not in before]
+        self.assertEqual(leaked,[],f'T10S1Deadlines.server leaked threads: {leaked}')
+    def test_flake68_fix2b_server_alive_thread_fails_cleanup_by_name(self):
+        # DC-FLAKE68 Amendment 2 B1: a server thread still alive after join fails the test naming it.
+        import socket
+        from unittest import mock
+        before=set(threading.enumerate());gate=threading.Event();in_accept=threading.Event();real_socket=socket.socket
+        class StuckSock(real_socket):
+            def accept(self):
+                in_accept.set();gate.wait(5);raise OSError('test gate released')
+        captured=[];real_join=threading.Thread.join
+        with mock.patch.object(self,'addCleanup',lambda fn,*a,**kw:captured.append((fn,a,kw))):
+            with mock.patch.object(socket,'socket',StuckSock):
+                self.server(lambda conn,stop:None)
+        self.assertTrue(in_accept.wait(2),'server accept thread did not enter accept')
+        (srv_fn,srv_args,srv_kw),=captured
+        try:
+            with mock.patch.object(threading.Thread,'join',lambda th,timeout=None:None):
+                with self.assertRaises(AssertionError) as cm:
+                    srv_fn(*srv_args,**srv_kw)
+            self.assertIn('loop',str(cm.exception))
+        finally:
+            gate.set()
+            for t in list(threading.enumerate()):
+                if t not in before:real_join(t,5)
+        leaked=[t.name for t in threading.enumerate() if t not in before]
+        self.assertEqual(leaked,[],f'T10S1Deadlines.server alive-thread test leaked: {leaked}')
 
 # ---- M4-T10 S1 fix round 1: _ready and paging (T10S1-R-202). ----
 class T10S1ReadyFailures(unittest.TestCase):
