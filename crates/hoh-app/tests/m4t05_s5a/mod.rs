@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// IAUD-004/011's independent oracles reuse this fixture.
+mod ioracle;
 /// M4-T05 S5b-1's eight-kind PTY case reuses this fixture.
 mod s5b1_kinds;
 

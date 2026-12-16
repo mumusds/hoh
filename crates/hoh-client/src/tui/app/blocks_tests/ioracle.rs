@@ -1,0 +1,249 @@
+//! M4 independent oracles (IAUD-004, IAUD-011): the counts and byte lengths a block or the Timeline shows, read from
+//! the drawn buffer and compared with values worked out by hand from each test's own fixture. No expected value here
+//! comes from product code: every one is a constant with its derivation beside it (fixture, no host).
+use super::*;
+
+mod timeline;
+
+/// Wide enough that no line a test reads is wrapped.
+const WIDE: u16 = 200;
+
+/// One check execution's `evidence.recorded` of `C1` with `observations` and the artifact rows `artifacts`.
+fn check(
+    app: &mut App,
+    seq: i64,
+    evidence: &str,
+    observations: Vec<serde_json::Value>,
+    artifacts: serde_json::Value,
+) {
+    event(
+        app,
+        seq,
+        "evidence.recorded",
+        json!({"evidence_id": evidence, "record_id": evidence, "attempt_id": "A-rev", "check_id": "iora",
+            "candidate_id": "C1", "kind": "check", "outcome": "FAIL", "observations": observations,
+            "artifacts": artifacts}),
+    );
+}
+
+/// A registered text artifact row of `bytes` bytes.
+fn file(id: &str, kind: &str, name: &str, bytes: u64) -> serde_json::Value {
+    json!({"artifact_id": id, "sha256": format!("sha-{id}"), "path": format!("objects/{id}"), "bytes": bytes,
+        "mime": "text/plain; charset=utf-8", "kind": kind, "name": name, "text_kind": "text"})
+}
+
+/// The drawn rows, each without the blanks after its text.
+fn rows(app: &App, height: u16) -> Vec<String> {
+    draw(app, WIDE, height)
+        .into_iter()
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+/// `want` is exactly one whole drawn row.
+fn one_row(shown: &[String], want: &str) {
+    assert_eq!(
+        shown.iter().filter(|row| row.as_str() == want).count(),
+        1,
+        "one row is {want:?}:\n{}",
+        shown.join("\n")
+    );
+}
+
+/// Select `id` and open it; its reads answered.
+fn open(app: &mut App, id: &str) {
+    select_by_keys(app, id);
+    app.key(key(KeyCode::Enter));
+    read(app);
+}
+
+/// Every page the blocks ask for, answered: a poll takes one page of at most 256 KiB, and no body here has more than 16.
+fn read(app: &mut App) {
+    for _ in 0..32 {
+        app.poll_blocks();
+    }
+}
+
+/// `count` observations `TEST-901-01..`, the 8th, 16th and 24th FAIL, the others PASS.
+fn every_eighth_fails(count: usize) -> Vec<serde_json::Value> {
+    (1..=count)
+        .map(|n| {
+            json!({"test_id": format!("TEST-901-{n:02}"),
+                "status": if matches!(n, 8 | 16 | 24) { "FAIL" } else { "PASS" }})
+        })
+        .collect()
+}
+
+/// IAUD-004 (T5): a check's block names its body's file with that file's bytes, and each registered file with its own.
+#[test]
+fn ioracle_a_check_block_names_each_files_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("out-1", Ok(b"iora out\n".to_vec()));
+    fake.put("err-1", Ok(b"iora err 2\n".to_vec()));
+    let files = |out: u64| {
+        json!([
+            file("exec-1", "execution", "execution.json", 41),
+            file("out-1", "stdout", "stdout.log", out),
+            file("err-1", "stderr", "stderr.log", 11),
+            file("rep-1", "artifact", "report.txt", 7)
+        ])
+    };
+    let one = || vec![json!({"test_id": "TEST-901-01", "status": "PASS"})];
+    check(&mut app, 5, "E1", one(), files(9));
+    open(&mut app, "entity:test:E1");
+    let shown = rows(&app, 40);
+    // "iora out" is 8 bytes, its newline the 9th; the other files' lengths are the fixture's own (41, 11, 7).
+    one_row(&shown, "  正文 stdout.log（9 字节）");
+    one_row(
+        &shown,
+        "  引用 execution.json execution 41 字节 sha256 sha-exec-1",
+    );
+    one_row(&shown, "  引用 stdout.log stdout 9 字节 sha256 sha-out-1");
+    one_row(&shown, "  引用 stderr.log stderr 11 字节 sha256 sha-err-1");
+    one_row(&shown, "  引用 report.txt artifact 7 字节 sha256 sha-rep-1");
+    // An empty stdout.log: the body is stderr.log with its own bytes ("iora err 2" is 10, its newline the 11th), and
+    // stdout.log is still listed, with 0.
+    check(&mut app, 6, "E2", one(), files(0));
+    open(&mut app, "entity:test:E2");
+    let shown = rows(&app, 40);
+    one_row(&shown, "  正文 stderr.log（11 字节）");
+    one_row(&shown, "  引用 stdout.log stdout 0 字节 sha256 sha-out-1");
+}
+
+/// IAUD-004 (T4): the fullscreen check block says how many observations it does not show: those shown and those said
+/// to be left are the fixture's 25.
+#[test]
+fn ioracle_fullscreen_counts_the_observations_left_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("out-1", Ok(b"iora out\n".to_vec()));
+    let files = json!([file("out-1", "stdout", "stdout.log", 9)]);
+    check(&mut app, 5, "E1", every_eighth_fails(25), files);
+    open(&mut app, "entity:test:E1");
+    let listed = |shown: &[String]| {
+        shown
+            .iter()
+            .filter(|row| row.starts_with("  观测 TEST-901-"))
+            .count()
+    };
+    let folded = rows(&app, 48);
+    assert_eq!(listed(&folded), 25, "expanded, every one is listed");
+    assert!(!folded.join("\n").contains("其余"), "{folded:?}");
+    app.key(key(KeyCode::Char('f')));
+    let shown = rows(&app, 40);
+    // The 40-row terminal leaves the block 36 rows (a bar above, the focus line, the draft and the status bar below);
+    // a third of them are observations, 12. 25 - 12 = 13.
+    assert_eq!(listed(&shown), 12, "{}", shown.join("\n"));
+    one_row(&shown, "  观测 其余 13 条在展开视图中 · Esc 返回");
+}
+
+/// IAUD-004 (T4): the check block whose observation lines left the body ledger says how many they were.
+#[test]
+fn ioracle_observation_lines_out_of_memory_are_counted() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("out-1", Ok(b"iora out\n".to_vec()));
+    let files = json!([file("out-1", "stdout", "stdout.log", 9)]);
+    check(&mut app, 5, "E1", every_eighth_fails(17), files);
+    open(&mut app, "entity:test:E1");
+    one_row(&rows(&app, 60), "  观测 TEST-901-17 PASS");
+    // Two bodies that do not fit the 4 MiB ledger together (2 + 3 = 5 MiB): what is farthest from the selected block
+    // leaves first, and that is the check's, the first row.
+    for (seq, id, len) in [(6, "blk-2m", 2 * MIB), (7, "blk-3m", 3 * MIB)] {
+        fake.put(id, Ok(vec![b'm'; len]));
+        event(
+            &mut app,
+            seq,
+            "public.message",
+            json!({"block_id": id, "speaker": "assistant", "role": "developer", "stream": "text",
+                "first_offset": 0, "complete": true,
+                "refs": [file(id, "public_segment", "public text", len as u64)]}),
+        );
+        open(&mut app, id);
+    }
+    let shown = rows(&app, 60);
+    assert!(
+        !shown.iter().any(|row| row.starts_with("  观测 TEST-")),
+        "its lines left:\n{}",
+        shown.join("\n")
+    );
+    // The fixture's 17 observations: not their FAIL 2, PASS 15 or the bytes their lines took.
+    one_row(&shown, "  观测 17 条已让出内存 · Enter 重新读取");
+}
+
+/// IAUD-004 (T4): observation lines over the 1 MiB text bound are counted in the last line.
+#[test]
+fn ioracle_observation_lines_over_the_text_bound_are_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("out-1", Ok(b"iora out\n".to_vec()));
+    // One line is "观测 " (3 + 3 + 1 = 7 bytes), the id (2 + 65,521 = 65,523) and " PASS" (5): 65,535 bytes, with its
+    // newline 65,536 = 64 KiB. 1 MiB holds 16 of those (16 x 64 KiB, the last without its newline); 20 - 16 = 4.
+    let long = (1..=20)
+        .map(|n| json!({"test_id": format!("{n:02}{}", "x".repeat(65_521)), "status": "PASS"}))
+        .collect();
+    let files = json!([file("out-1", "stdout", "stdout.log", 9)]);
+    check(&mut app, 5, "E1", long, files);
+    open(&mut app, "entity:test:E1");
+    one_row(&rows(&app, 40), "  观测 另有 4 条未列出（文本上限 1 MiB）");
+}
+
+/// IAUD-004 (T5): a body over the cache bound names its whole length and the window shown, at its start and its end.
+#[test]
+fn ioracle_a_body_over_the_bound_names_its_length_and_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    // 5 MiB + 17 = 5 x 1,048,576 + 17 = 5,242,897 bytes, in two registered files (5,242,880 and 17).
+    fake.put("seg-1", Ok(vec![b'b'; 5_242_880]));
+    fake.put("seg-2", Ok(vec![b'e'; 17]));
+    event(
+        &mut app,
+        5,
+        "public.tool_completed",
+        json!({"block_id": "blk-5m", "name": "bash", "stream": "text", "first_offset": 0, "complete": true,
+            "refs": [file("seg-1", "public_segment", "public text", 5_242_880),
+                file("seg-2", "public_segment", "public text", 17)]}),
+    );
+    open(&mut app, "blk-5m");
+    let line = |window: &str| {
+        format!(
+            "  正文 5242897 字节，超过 4 MiB 缓存上限，按窗口读取（每页至多 256 KiB）：窗口 字节 {window} · PageUp/PageDown 翻页 · \
+             Home/End 首尾"
+        )
+    };
+    // 256 KiB = 262,144 bytes from the start.
+    one_row(&rows(&app, 40), &line("0..262144"));
+    app.key(key(KeyCode::End));
+    read(&mut app);
+    // The last 256 KiB: 5,242,897 - 262,144 = 4,980,753.
+    one_row(&rows(&app, 40), &line("4980753..5242897"));
+}
+
+/// IAUD-004 (T5): a body being read says how many of its bytes arrived.
+#[test]
+fn ioracle_a_body_being_read_counts_its_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("seg-1", Ok(vec![b'c'; 600_000]));
+    event(
+        &mut app,
+        5,
+        "public.tool_completed",
+        json!({"block_id": "blk-600k", "name": "bash", "stream": "text", "first_offset": 0, "complete": true,
+            "refs": [file("seg-1", "public_segment", "public text", 600_000)]}),
+    );
+    select_by_keys(&mut app, "blk-600k");
+    app.key(key(KeyCode::Enter));
+    // Pages of 256 KiB: 262,144 bytes after the first, 524,288 after the second; the third ends the body.
+    for received in [0, 262_144, 524_288] {
+        one_row(&rows(&app, 40), &format!("  读取中 {received}/600000 字节"));
+        app.poll_blocks();
+    }
+    let shown = rows(&app, 40).join("\n");
+    assert!(
+        !shown.contains("读取中") && shown.contains("cccc"),
+        "{shown}"
+    );
+}
