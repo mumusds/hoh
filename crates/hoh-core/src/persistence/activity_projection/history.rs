@@ -210,3 +210,40 @@ fn no_session_newer_attempt_outside_the_window_owns_the_binding() -> R {
     assert_eq!(row.state, None);
     Ok(())
 }
+
+// AC-014-04. A concurrent reader can keep running after a newer attempt
+// takes ownership. The old pid does not prove that the new attempt is alive.
+#[test]
+fn a_new_owner_without_a_pid_does_not_inherit_process_alive() -> R {
+    let view = projection_with(None, &[usage(true, 25, 1.25)], |db| {
+        db.execute_batch(
+            "UPDATE tasks SET state='RUNNING' WHERE task_id='t';
+             UPDATE attempts SET state='RUNNING',pid=42 WHERE attempt_id='a';
+             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+               VALUES ('b','t','PREPARED',1,1,1);",
+        )?;
+        Ok(())
+    })?;
+    let row = developer(&view)?;
+    assert_eq!((row.state.as_deref(), row.reason.as_deref()), (None, None));
+    assert_eq!(row.last_activity_at, "unknown");
+    Ok(())
+}
+
+// Session ownership has priority even when its model is still NULL.
+#[test]
+fn matching_session_wins_over_a_newer_unbound_attempt() -> R {
+    let view = projection_with(Some(1), &[usage(true, 25, 1.25)], |db| {
+        db.execute(
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,resolved_model)
+               VALUES ('c','t','RUNNING',1,1,1,'model-c')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let row = developer(&view)?;
+    assert_eq!(row.resolved_model, None);
+    assert_eq!(row.context_unknown_reason.as_deref(), Some("no_usage"));
+    assert_eq!(row.last_activity_at, "unknown");
+    Ok(())
+}
