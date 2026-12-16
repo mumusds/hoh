@@ -81,7 +81,7 @@ class Run:
     def seal(self, proxy, driver):
         parts = {}
         for name, journal, cap in (('proxy', proxy, tui_path.CAPTURE_CAP), ('driver', driver, tui_path.DRIVER_CAPTURE_CAP)):
-            text = [json.dumps(line, separators=(',', ':')) for line in journal]
+            text = [json.dumps(line, separators=(',', ':'), ensure_ascii=False) for line in journal]
             end = {'k': 'end', 'records': 9, 'lines': len(journal) - 1, 'cap': cap, 'cap_option': False,
                    'write_out_ns': 5, 'exit': text[-1]}
             calls, *others, log = SEALED[name]
@@ -178,9 +178,12 @@ class T10S2BR6CBinding(unittest.TestCase):
         (run.at / 'replay.json').write_text(json.dumps(run.report))
         invalid(self, run.read(), 'not bound')
         invalid(self, run.read('tui-none-1'), 'not bound')
-        # And the derivation takes no journals without the report they are from.
-        m = tui_path.derive(run.report['journal'], run.report['driver']['journal'])
-        invalid(self, m, 'not bound')
+        # And what the derivation makes of its journals alone is no model: every converter refuses it (C15).
+        got = tui_path.derive(run.report['journal'], run.report['driver']['journal'])
+        self.assertFalse(tui_path.sealed(got) and not got.invalid)
+        for name in CONVERTERS:
+            out = getattr(tui_path, name)(got)
+            self.assertTrue(out.get('invalid') or out.get('reason') == 'OBSERVATION_INVALID', (name, out))
 
     def test_s2b_r6c_a_stale_record_is_refused(self):
         # Bound by an earlier execution: its run identity is not this one's.
