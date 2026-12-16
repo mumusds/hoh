@@ -1387,7 +1387,10 @@ fn unavailable(got: &[Got]) -> String {
 /// DC-FLAKE69-HOST H2 (R-101): the reopen after a closed stream looks for the host first. The stopping host's 503
 /// answers the look's own health check, never a request of the reader's (before, the reopen was asked of it and its
 /// 503 was said as `暂不可用：SSE 503 GONE …`); the look finds the host that took the socket path, and the stream
-/// opens against it. An outage shorter than one look is not said (R-107: the lead's decision on this text is pending).
+/// opens against it. An outage shorter than one look is not said. Amendment 1 A3 accepted this H2 order.
+/// Amendment 2 keeps it: a 503 can still reach the reader on the stream's open, pinned by
+/// `flake69_r200_a_stream_open_answered_503_opens_against_the_next_host`, not by this test. H4 for an outage
+/// the reader sees is `flake69_r107_an_outage_the_reader_sees_is_said_once_and_once_more_after_the_host_answered`.
 #[test]
 fn flake69_a_stream_answered_503_opens_against_the_host_found_again() -> R {
     let (dir, project) = project()?;
