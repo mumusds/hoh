@@ -396,24 +396,88 @@ mod chain {
         None
     }
 
-    /// Read the exact `上下文 <value>` field from the named role's own activity row
-    /// (`活动 {role} epoch ... · 上下文 <value>`).
-    fn role_activity_line_context_value(lines: &[&str], role: &str) -> Option<String> {
+    /// A Focus title drawn by the client: `聚焦 ` at column 0, or after a two-space
+    /// pane pad. `聚焦 {role} · 历史` counts. `聚焦内容为空` has no space. A `选择聚焦 `
+    /// prompt does not end in two spaces, so it is not a title.
+    fn line_has_focus_title(line: &str) -> bool {
+        let trimmed = line.trim_end();
+        let Some(at) = trimmed.find("聚焦 ") else {
+            return false;
+        };
+        let prefix = &trimmed[..at];
+        prefix.is_empty() || prefix.ends_with("  ")
+    }
+
+    /// Rows whose text is allowed to carry an unfocused context reading.
+    ///
+    /// `TEAM_BAND_MIN_ROWS` is 30 (`crates/hoh-client/src/tui/app.rs:1318`); `plan_frame`
+    /// shows the team band only at that height (`app.rs:6932`) and splits the frame at
+    /// `app.rs:6946-6953` into top 1, team band, body, status_bar, editor 1, status 1.
+    /// The binding row is written by `statusline.rs:831` into that status_bar, which
+    /// sits directly above the editor (the second-to-last row). Walk upward from the
+    /// editor and stop at the first line that is not a statusline fact, so a body or
+    /// history copy stays outside the region.
+    ///
+    /// A shorter screen is a unit-test fragment, not a laid-out frame. The fragment
+    /// is the candidate text; `statusline_activity_context` is what admits a row.
+    fn activity_region_lines<'a>(lines: &'a [&str]) -> Vec<&'a str> {
+        const TEAM_BAND_MIN_ROWS: usize = 30;
+        if lines.len() < TEAM_BAND_MIN_ROWS {
+            return lines.to_vec();
+        }
+        let editor_at = lines.len().saturating_sub(2);
+        let mut region = Vec::new();
+        let mut row = editor_at;
+        while row > 0 {
+            row -= 1;
+            let trimmed = lines[row].trim_end();
+            if trimmed.is_empty() {
+                if region.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            if trimmed.starts_with("活动 ")
+                || trimmed.starts_with("费用 ")
+                || trimmed.starts_with("缺项 ")
+                || trimmed.starts_with("导出 ")
+            {
+                region.push(lines[row]);
+                continue;
+            }
+            break;
+        }
+        region.reverse();
+        region
+    }
+
+    /// Statusline binding row (`crates/hoh-client/src/tui/statusline.rs:831`):
+    /// `活动 {role} epoch {epoch} {agent}: {state} · ... · 上下文 {value}`,
+    /// optional ` · 分析：...` suffix (`statusline.rs:833-835`).
+    /// The line must start at column 0. The agent is one token. The value ends at
+    /// the next ` · `.
+    fn statusline_activity_context(lines: &[&str], role: &str) -> Option<String> {
         let prefix = format!("活动 {role} epoch ");
         for line in lines {
             let trimmed = line.trim_end();
-            let row = if trimmed.starts_with(&prefix) {
-                trimmed
-            } else if let Some(at) = trimmed.find(&prefix) {
-                if trimmed[..at].ends_with("  ") {
-                    &trimmed[at..]
-                } else {
-                    continue;
-                }
-            } else {
+            let Some(rest) = trimmed.strip_prefix(&prefix) else {
                 continue;
             };
-            let Some((_, after_ctx)) = row.split_once(" · 上下文 ") else {
+            let epoch_len = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+            if epoch_len == 0 {
+                continue;
+            }
+            let after_epoch = &rest[epoch_len..];
+            let Some(after_epoch) = after_epoch.strip_prefix(' ') else {
+                continue;
+            };
+            let Some((agent, after_agent)) = after_epoch.split_once(':') else {
+                continue;
+            };
+            if agent.is_empty() || agent.contains(' ') {
+                continue;
+            }
+            let Some((_, after_ctx)) = after_agent.split_once(" · 上下文 ") else {
                 continue;
             };
             let val = after_ctx
@@ -425,9 +489,12 @@ mod chain {
         None
     }
 
-    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 5 E4: bind the context field strictly to the named
-    /// role's own Focus panel header or activity row and require the exact `NN% (used/limit)` value
-    /// with exact left/right boundaries. Another role's row, history, or Focus body never passes.
+    /// CTXUSE-R-102 / CTXUSE-R-202 / Amendment 8 J7.
+    /// A focused screen is read only from that role's current Focus panel header.
+    /// Any other Focus title (including `聚焦 {role} · 历史`) with no current panel
+    /// for this role is a failure: history, another role's body, and analysis text
+    /// are not a fallback. An unfocused screen reads only a statusline binding row
+    /// inside the activity region.
     fn role_context_field(screen: &str, role: &str, exact: &str) -> Result<(), String> {
         let lines: Vec<&str> = screen.lines().collect();
         if let Some((row, col)) = find_focus_panel_header(&lines, role) {
@@ -443,7 +510,12 @@ mod chain {
                 "Focus panel for {role} shows `上下文 {actual}`, want `上下文 {exact}`:\n{screen}"
             ));
         }
-        if let Some(actual) = role_activity_line_context_value(&lines, role) {
+        if lines.iter().any(|line| line_has_focus_title(line)) {
+            return Err(format!(
+                "screen focuses a role but has no current Focus panel for {role}:\n{screen}"
+            ));
+        }
+        if let Some(actual) = statusline_activity_context(&activity_region_lines(&lines), role) {
             if actual == exact {
                 return Ok(());
             }
@@ -452,7 +524,7 @@ mod chain {
             ));
         }
         Err(format!(
-            "screen has no Focus panel or activity line for {role} carrying `上下文 {exact}`:\n{screen}"
+            "screen has no current Focus panel or statusline activity row for {role} carrying `上下文 {exact}`:\n{screen}"
         ))
     }
 
