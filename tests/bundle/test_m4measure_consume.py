@@ -30,7 +30,8 @@ def shipped(name):
 
 
 def half(cap):
-    begin = {'seq': 0, 'mono_ns': 1, 'kind': 'begin', 'capture_cap': cap, 'cap_option': False}
+    begin = {'seq': 0, 'mono_ns': 1, 'kind': 'begin', 'capture_cap': cap, 'cap_option': False,
+             'capture': 'on'}
     return {'verdict': {'valid': True, 'problems': [], 'divergences': [], 'journal_equal': True,
                         'journal_problems': []},
             'metamorphic': {'seed': 1, 'differences': []}, 'capture': {'cap': cap, 'cap_option': False},

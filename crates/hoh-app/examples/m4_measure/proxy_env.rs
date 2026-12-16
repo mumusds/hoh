@@ -127,15 +127,15 @@ pub enum HeadEnd {
 /// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
 /// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
 /// names the same lines.
-/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:707,
-///   `Requests::feed`; `decode` proxy.rs:567, `target` proxy.rs:643).
-/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:621): a command body (proxy.rs:811,
-///   `Requests::command`), an SSE event's data (proxy.rs:1022, `Response::body`), a JSON page (proxy.rs:1058,
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:711,
+///   `Requests::feed`; `decode` proxy.rs:571, `target` proxy.rs:647).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:625): a command body (proxy.rs:815,
+///   `Requests::command`), an SSE event's data (proxy.rs:1026, `Response::body`), a JSON page (proxy.rs:1062,
 ///   `Response::end`).
-/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:1002, `Response::body`;
-///   `Dechunk::feed` proxy.rs:472).
-/// - `Sse`: an SSE event's id and data field values (proxy.rs:1022, `Response::body`; parts.rs:222 `SseParser::feed`).
-/// - `Header`: the request's and the response's header values (proxy.rs:752, `Requests::feed`; proxy.rs:897,
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:1006, `Response::body`;
+///   `Dechunk::feed` proxy.rs:476).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:1026, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:756, `Requests::feed`; proxy.rs:901,
 ///   `Response::feed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -291,12 +291,19 @@ fn flags(f: Option<PollFlags>) -> String {
 
 // ---- the store ----------------------------------------------------------------------------------------------------
 
+/// The `begin` line's `capture` and each ready file's: the measured arm, and the perturbation arm (B7), which no consumer
+/// takes as an observation.
+pub const ARMS: [&str; 2] = ["on", "off"];
+
 /// The in-memory capture (A1.4): call records, the journal and each connection's two read streams (client to host,
 /// host to client), under one lock that also stamps (g: every call, j: every journal line; ns: CLOCK_MONOTONIC read
 /// under the lock).
 #[derive(Debug)]
 pub struct Store {
     inner: Mutex<Inner>,
+    /// B7: false in the perturbation arm (`--no-capture`): the calls are made and none is recorded; the journal alone is
+    /// kept.
+    capture: bool,
 }
 
 #[derive(Debug, Default)]
@@ -372,7 +379,19 @@ impl Store {
                 token: token.to_vec(),
                 ..Inner::default()
             }),
+            capture: true,
         }
+    }
+
+    /// The store of the perturbation arm (B7) when `off`: no call and no byte is recorded.
+    pub fn without_capture(mut self, off: bool) -> Store {
+        self.capture = !off;
+        self
+    }
+
+    /// The arm, as every output names it ([`ARMS`]).
+    pub fn arm(&self) -> &'static str {
+        ARMS[usize::from(!self.capture)]
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -384,6 +403,9 @@ impl Store {
     /// One call record of thread `conn` (None: the main thread) with its kind's fields `body` (`,"name":value...`):
     /// its stamp (g, ns).
     pub fn record(&self, conn: Option<u64>, kind: &str, body: &str) -> (u64, i64) {
+        if !self.capture {
+            return (0, parts::mono_ns());
+        }
         let mut inner = self.lock();
         let g = inner.g;
         inner.g += 1;
@@ -396,6 +418,9 @@ impl Store {
     /// A read record whose bytes go to the connection's stream `dir` (0: client to host, 1: host to client), `off`
     /// the stream's length before them.
     pub fn record_read(&self, conn: u64, dir: usize, body: &str, bytes: &[u8]) {
+        if !self.capture {
+            return;
+        }
         let mut inner = self.lock();
         let g = inner.g;
         inner.g += 1;
@@ -426,6 +451,10 @@ impl Store {
         inner.j += 1;
         let ns = parts::mono_ns();
         let text = journal_line(j, ns, kind, of, fields);
+        if !self.capture {
+            inner.keep(g, "", Some(&text), None);
+            return (j, ns);
+        }
         let sealed = if conn.is_none() {
             format!(",\"t\":{}", Value::String(text.clone()))
         } else {
@@ -534,7 +563,8 @@ impl Store {
             ..Masked::default()
         };
         let reasons = protocol_reasons(&inner.protocol);
-        write_verdict(dir, producer, &reasons, &masked, &inner, &inner.protocol)
+        let capture = (&*inner, self.capture);
+        write_verdict(dir, producer, &reasons, &masked, capture, &inner.protocol)
             .map_err(|e| e.to_string())
     }
 
@@ -1614,6 +1644,27 @@ fn prove(
     proof
 }
 
+/// The token verdict's reasons after a proof.
+fn token_reasons(inner: &Inner, masked: &Masked) -> Vec<Reason> {
+    let mut reasons = protocol_reasons(&inner.protocol);
+    for (reason, bad) in [
+        (
+            Reason::TokenElsewhere,
+            masked.elsewhere + masked.residual > 0,
+        ),
+        (Reason::TokenDecoded, masked.decoded > 0),
+        (Reason::TokenInvalid, masked.invalid > 0),
+        (Reason::TokenSetOverflow, masked.set_overflow),
+        (Reason::CaptureOverflow, inner.overflow.is_some()),
+        (Reason::TokenInUnparsedHead, masked.unparsed_heads > 0),
+    ] {
+        if bad {
+            reasons.push(reason);
+        }
+    }
+    reasons
+}
+
 /// Why a file before the write-out would have held the token (C7.4).
 const PROTOCOL_REASONS: [Reason; 2] = [Reason::TokenInPlan, Reason::TokenInProtocolFile];
 
@@ -1633,6 +1684,7 @@ struct Verdict {
     driver: bool,
     reasons: Vec<Reason>,
     masked: Masked,
+    recorded: bool,
     cap: u64,
     cap_option: bool,
     overflow: Option<u64>,
@@ -1651,7 +1703,8 @@ impl Verdict {
                        "decoded": m.decoded, "invalid": m.invalid, "unparsed_heads": m.unparsed_heads,
                        "residual": m.residual, "protocol": m.protocol},
             "set_overflow": m.set_overflow,
-            "capture": {"cap": self.cap, "cap_option": self.cap_option, "overflow": self.overflow},
+            "capture": {"recorded": self.recorded, "cap": self.cap, "cap_option": self.cap_option,
+                        "overflow": self.overflow},
             "hits": schema::values(&self.hits),
         });
         if self.driver {
@@ -1684,6 +1737,7 @@ impl Verdict {
                 protocol: count("protocol")?,
                 set_overflow: v["set_overflow"].as_bool()?,
             },
+            recorded: v["capture"]["recorded"].as_bool()?,
             cap: v["capture"]["cap"].as_u64()?,
             cap_option: v["capture"]["cap_option"].as_bool()?,
             overflow: v["capture"]["overflow"].as_u64(),
@@ -1700,7 +1754,7 @@ fn write_verdict(
     producer: Option<&str>,
     reasons: &[Reason],
     masked: &Masked,
-    inner: &Inner,
+    (inner, recorded): (&Inner, bool),
     hits: &[Diag],
 ) -> Result<(), Diag> {
     let path = dir.join(TOKEN_VERDICT);
@@ -1709,6 +1763,7 @@ fn write_verdict(
         driver: producer.is_some(),
         reasons: reasons.to_vec(),
         masked: *masked,
+        recorded,
         cap: inner.cap as u64,
         cap_option: inner.cap_option,
         overflow: inner.overflow,
@@ -1811,6 +1866,9 @@ pub fn write_out_as(
         guard.j = taken.j;
         (started, taken)
     };
+    if !store.capture {
+        return write_journal(output, store, token, dir, journal, (inner, exit_line));
+    }
     // C1.2: the final buffers, the streams joined in the files' layout before anything is masked (R-1202).
     let mut files: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let mut index = Vec::new();
@@ -1928,22 +1986,7 @@ pub fn write_out_as(
             }
         }
     }
-    let mut reasons = protocol_reasons(&inner.protocol);
-    for (reason, bad) in [
-        (
-            Reason::TokenElsewhere,
-            masked.elsewhere + masked.residual > 0,
-        ),
-        (Reason::TokenDecoded, masked.decoded > 0),
-        (Reason::TokenInvalid, masked.invalid > 0),
-        (Reason::TokenSetOverflow, masked.set_overflow),
-        (Reason::CaptureOverflow, inner.overflow.is_some()),
-        (Reason::TokenInUnparsedHead, masked.unparsed_heads > 0),
-    ] {
-        if bad {
-            reasons.push(reason);
-        }
-    }
+    let reasons = token_reasons(&inner, &masked);
     let mut out = WriteOut {
         masked,
         overflow: inner.overflow.is_some(),
@@ -1952,8 +1995,17 @@ pub fn write_out_as(
         ..WriteOut::default()
     };
     if !reasons.is_empty() {
-        out.errors
-            .extend(write_verdict(dir, output.producer, &reasons, &masked, &inner, &hits).err());
+        out.errors.extend(
+            write_verdict(
+                dir,
+                output.producer,
+                &reasons,
+                &masked,
+                (&inner, true),
+                &hits,
+            )
+            .err(),
+        );
         out.reasons = reasons;
         return out;
     }
@@ -2011,6 +2063,68 @@ pub fn write_out_as(
         }
     }
     out.exit = sealed.then_some(sealing.line);
+    out
+}
+
+/// The perturbation arm's write-out (B7, A1.8): no call was recorded, so there is nothing to replay and no capture, call
+/// record or report: the live journal alone, whose `begin` line says `capture: off` (every consumer refuses it). The same
+/// proof before its first byte: no value of K in the journal's or either exit line's bytes or decoded strings.
+fn write_journal(
+    output: &Output<'_>,
+    store: &Store,
+    token: &[u8],
+    dir: &Path,
+    journal: &Path,
+    (mut inner, exit_line): (Inner, &dyn Fn(Value) -> String),
+) -> WriteOut {
+    let lines = output.statuses.map(|s| exit_line(json!({ "status": s })));
+    let mut bytes = std::mem::take(&mut inner.journal);
+    let mut ends = lines.join("\n").into_bytes();
+    let proof = prove(
+        token,
+        &inner,
+        &BTreeMap::new(),
+        ["", "", "journal", "exit line"],
+        [&mut Vec::new(), &mut Vec::new(), &mut bytes, &mut ends],
+    );
+    let (mut masked, mut hits) = (proof.masked, inner.protocol.clone());
+    masked.protocol = hits.len() as u64;
+    hits.extend(proof.hits);
+    for k in &proof.known {
+        if let Some(at) = json_hit(&bytes, k) {
+            masked.decoded += 1;
+            let hit = Diag::new(Reason::TokenDecoded).word(Key::In, "journal");
+            hits.push(hit.index(Key::Offset, at).index(Key::Length, k.len()));
+        }
+    }
+    let reasons = token_reasons(&inner, &masked);
+    let mut out = WriteOut {
+        masked,
+        overflow: inner.overflow.is_some(),
+        late: store.lock().late,
+        status: output.statuses[1],
+        ..WriteOut::default()
+    };
+    if !reasons.is_empty() {
+        let written = write_verdict(
+            dir,
+            output.producer,
+            &reasons,
+            &masked,
+            (&inner, false),
+            &hits,
+        );
+        out.errors.extend(written.err());
+        out.reasons = reasons;
+        return out;
+    }
+    if let Err(e) = std::fs::write(journal, &bytes) {
+        out.errors.push(not_written(&file_name(journal), &e));
+        return out;
+    }
+    let of = usize::from(!(output.complete && out.late == 0));
+    out.status = output.statuses[of];
+    out.exit = lines.into_iter().nth(of);
     out
 }
 
@@ -2487,8 +2601,8 @@ mod tests {
             crate::tui_env::CAP
         };
         let store = Store::new(cap, false, TOKEN);
-        let begin = json!({"pid": 1, "start_time": 1, "boot_id": "b", "time_ns": "1", "capture_cap": cap,
-                           "cap_option": false});
+        let begin = json!({"pid": 1, "start_time": 1, "boot_id": "b", "time_ns": "1", "capture": store.arm(),
+                           "capture_cap": cap, "cap_option": false});
         store.line(None, "begin", None, begin);
         if half == Half::Proxy {
             store.line(None, "stop", None, json!({}));

@@ -207,10 +207,11 @@ pub(crate) struct Counts {
     uploads_truncated: AtomicU64,
 }
 
-/// `proxy --project P --log L --capture DIR --token-file T --ready F --parent PID [--no-report] [--capture-cap BYTES]
-/// [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output). `--no-report`: the
-/// driver's proxy, which writes no replay.json (C12.3).
-const OPTIONS: [Opt; 9] = [
+/// `proxy --project P --log L --capture DIR --token-file T --ready F --parent PID [--no-report] [--no-capture]
+/// [--capture-cap BYTES] [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
+/// `--no-report`: the driver's proxy, which writes no replay.json (C12.3). `--no-capture`: the perturbation arm (B7): the
+/// live journal alone, `capture: off` in every output, no observation.
+const OPTIONS: [Opt; 10] = [
     Opt::required("project", Takes::Text),
     Opt::required("log", Takes::Text),
     Opt::required("capture", Takes::Text),
@@ -218,6 +219,7 @@ const OPTIONS: [Opt; 9] = [
     Opt::required("ready", Takes::Text),
     Opt::required("parent", Takes::Number(i32::MAX as u64)),
     Opt::optional("no-report", Takes::Flag),
+    Opt::optional("no-capture", Takes::Flag),
     // Amendment 3 C3 (R-1206): the test option only lowers the cap.
     Opt::optional("capture-cap", Takes::Number(proxy_env::CAP as u64)),
     Opt::optional("pause-write-out", Takes::Text),
@@ -266,7 +268,8 @@ pub fn run(argv: &[String]) -> R<i32> {
     // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
     // (R-1703), never derived from a value.
     let cap_option = opts.given("capture-cap");
-    let store = Arc::new(Store::new(cap, cap_option, &token));
+    let off = opts.given("no-capture");
+    let store = Arc::new(Store::new(cap, cap_option, &token).without_capture(off));
     let (mut swap, listener) = Swap::bind(&project)?;
     listener.set_nonblocking(true)?;
     let me = identity(std::process::id())?;
@@ -276,14 +279,15 @@ pub fn run(argv: &[String]) -> R<i32> {
         "begin",
         None,
         json!({"pid": me["pid"], "start_time": me["start_time"], "boot_id": clock["boot_id"],
-               "time_ns": clock["time_ns"], "capture_cap": cap, "cap_option": cap_option}),
+               "time_ns": clock["time_ns"], "capture": store.arm(), "capture_cap": cap,
+               "cap_option": cap_option}),
     );
     // C7.4: proved before it is written; a hit ends the proxy here, its verdict the only file (the names exchanged
     // back when `swap` drops).
     if let Err(e) = store.write_proved(
         Path::new(opts.get("ready")?),
         &proxy_env::pretty(&json!({
-            "process": me, "clock": clock, "started_mono_ns": parts::mono_ns(),
+            "process": me, "clock": clock, "started_mono_ns": parts::mono_ns(), "capture": store.arm(),
             "socket": swap.host, "upstream": swap.side, "ours": [swap.ours.0, swap.ours.1],
             "theirs": [swap.theirs.0, swap.theirs.1]})),
     ) {

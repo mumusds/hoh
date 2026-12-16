@@ -1608,6 +1608,7 @@ class ProxyLog(Log):
         if kind == 'begin':
             fields.setdefault('capture_cap', tui_path.CAPTURE_CAP)
             fields.setdefault('cap_option', False)
+            fields.setdefault('capture', 'on')
         elif kind == 'response':
             fields.setdefault('framing', 'chunked')
             fields.setdefault('declared_len', None)
@@ -1703,7 +1704,7 @@ class DriverLog(Log):
         self.tui = tui or {'unit': 'hoh-m4-tui-x1-1', 'pid': 500 + k, 'start_time': 77 + k}
         self.bound, self.offset = bound, 0
         self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS,
-                 capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False)
+                 capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False, capture='on')
         self.add('plan', of=0, bound_ns=bound, settle_ns=300 * MS)
         self.proxy = self.add('proxy', 1050 * MS, of=0, pid=proxy[0], start_time=proxy[1])
         self.release = self.add('release', 1100 * MS, of=0)

@@ -637,8 +637,8 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   来源（`<project>/.hoh/host.json` 的 `token`，crates/hoh-client/src/client.rs）把被测 host 的令牌读进内存，只拿文件路径；不足
   16 字节或含非可打印 ASCII 即 `token_invalid`，不测量。RLIMIT_CORE 为 0；panic hook 只打印位置。
   - 已知集 K（C1.1）：host 的令牌，加上 relay 转发已解析的请求头（请求行到 CRLFCRLF）时收集的每个不同的非空 `X-HoH-Token`
-    值（任意长度与字节，proxy.rs:740 经 `Env::head` 交给 `Store::head`），所以 K 与捕获上限（R-1203）和值是否可用
-    （R-1252）无关；连接结束时被截断的头只收已结束的行（`Requests::cut`，proxy.rs:840）。正文里形如头的行不是头值，其中的
+    值（任意长度与字节，proxy.rs:744 经 `Env::head` 交给 `Store::head`），所以 K 与捕获上限（R-1203）和值是否可用
+    （R-1252）无关；连接结束时被截断的头只收已结束的行（`Requests::cut`，proxy.rs:844）。正文里形如头的行不是头值，其中的
     令牌是别处命中（R-1204）。上限 64 个值、每个至多 8 KiB，超出即 `token_set_overflow`。
   - 遮蔽（C1.2）：各连接的流先按输出布局拼成最终缓冲区（R-1202），然后在每个最终缓冲区（两个捕获文件、日志、调用记录）里把
     K 中所有值的所有出现范围（含重叠）的并集换成同长度的 `*`（与值的顺序无关，等价于最长者优先，R-1251）；B3 的头行遮蔽
@@ -650,11 +650,11 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
 
     | 解码器（`Decoder`） | 产出的值 | 调用处 |
     | --- | --- | --- |
-    | `Query` | 百分号解码后的整个请求目标，及每个解码后的查询键与值 | proxy.rs:707（`Requests::feed`；`decode` proxy.rs:567、`target` proxy.rs:643） |
-    | `Json` | 解析器读的 JSON 字符串（键与值）：命令正文、SSE 事件的 data、JSON 页 | proxy.rs:811（`Requests::command`）、proxy.rs:1022（`Response::body`）、proxy.rs:1058（`Response::end`）；`json_strings` proxy.rs:621 |
-    | `Body` | 响应解码后（去分块）的正文，每个响应一条流（片间带最长值长度减一的尾巴，跨片的出现计一次） | proxy.rs:1002（`Response::body`；`Dechunk::feed` proxy.rs:472） |
-    | `Sse` | SSE 事件的 `id` 与 `data` 字段值 | proxy.rs:1022（`Response::body`；`SseParser::feed` parts.rs:222） |
-    | `Header` | 请求头值、响应头值 | proxy.rs:752（`Requests::feed`）、proxy.rs:897（`Response::feed`） |
+    | `Query` | 百分号解码后的整个请求目标，及每个解码后的查询键与值 | proxy.rs:711（`Requests::feed`；`decode` proxy.rs:571、`target` proxy.rs:647） |
+    | `Json` | 解析器读的 JSON 字符串（键与值）：命令正文、SSE 事件的 data、JSON 页 | proxy.rs:815（`Requests::command`）、proxy.rs:1026（`Response::body`）、proxy.rs:1062（`Response::end`）；`json_strings` proxy.rs:625 |
+    | `Body` | 响应解码后（去分块）的正文，每个响应一条流（片间带最长值长度减一的尾巴，跨片的出现计一次） | proxy.rs:1006（`Response::body`；`Dechunk::feed` proxy.rs:476） |
+    | `Sse` | SSE 事件的 `id` 与 `data` 字段值 | proxy.rs:1026（`Response::body`；`SseParser::feed` parts.rs:222） |
+    | `Header` | 请求头值、响应头值 | proxy.rs:756（`Requests::feed`）、proxy.rs:901（`Response::feed`） |
 
   - 判定（C1.4）：下列任一非零或为真即 INVALID：头值之外的出现（原样 `token_elsewhere`，含 `residual`；解码后
     `token_decoded`）、额外头值不可用（`token_invalid`：短于 16 字节或非可打印 ASCII）、`token_set_overflow`、
@@ -682,9 +682,9 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   并指出记录的 `g`。实时日志按原始字节比较（修订 3 C2，取代先建表再比的合并）：只按 `\n` 切分，每行须恰以 `\n` 结束（无 `\r`、
   末行有换行，否则 `journal_framing`）；在建任何表之前先查物理顺序上的 seq 恰为 0..n-1（重复、缺口、换序即 `journal_seq`）；
   然后按每行的 `line` 记录：relay 的行须与重放在同一 seq 写的行逐字节相等（重放没写即 `unreplayed_line`，写了别的即
-  `line_differs`）；relay 之外的行只能是主线程的闭合种类列表 `proxy_replay::MAIN_KINDS`：`begin`（proxy.rs:274）、
-  `accept`（proxy.rs:308）、`stop`（proxy.rs:324）、`swap_back`（proxy.rs:339）按其
-  `line` 记录的种类与戳、无 `of`，`exit`（proxy.rs:358）只在最后且 seq 等于记录的行数，其余即 `foreign_line`（这些是廉价的
+  `line_differs`）；relay 之外的行只能是主线程的闭合种类列表 `proxy_replay::MAIN_KINDS`：`begin`（proxy.rs:277）、
+  `accept`（proxy.rs:312）、`stop`（proxy.rs:328）、`swap_back`（proxy.rs:343）按其
+  `line` 记录的种类与戳、无 `of`，`exit`（proxy.rs:362）只在最后且 seq 等于记录的行数，其余即 `foreign_line`（这些是廉价的
   提前拒绝，不是证明）；证明是修订 4 C5 的逐字节相等：生命期行须等于其 `line` 记录携带的字节 `t`（C5.1），`exit` 行须等于
   end 记录的 `exit`（C5.2），不等、记录没有 `t`、end 记录没有 `exit`、或日志最后一行不是它，即 `unrecorded_line`；重放写了或
   有记录而实时日志缺的行即 `missing_line`。只发布核对过的行，每行取自其封存来源的字节（relay 行取重放自己的行，生命期行取记录
@@ -852,9 +852,9 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   `cap_option` 取自解析器记下的“给过这个选项”，不看值。
 - 日志的比较与发布（C2、C5）与代理相同：`journal_framing`、`journal_seq`，重放段的行逐字节等于重放在同一 seq 写的行（否则
   `line_differs`、`unreplayed_line`、`missing_line`），段外的行只能是闭合的生命期种类 `tui_replay::MAIN_KINDS`（否则
-  `foreign_line`）：`begin`（tui.rs:1485）、`plan`（tui.rs:1491）、`proxy`（tui.rs:1624）、`tui_exit`（tui.rs:1650）、
-  `proxy_exit`（tui.rs:1661）、`exit`（tui.rs:1529），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1506）、`hangup`
-  （tui.rs:1507）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
+  `foreign_line`）：`begin`（tui.rs:1489）、`plan`（tui.rs:1495）、`proxy`（tui.rs:1632）、`tui_exit`（tui.rs:1658）、
+  `proxy_exit`（tui.rs:1669）、`exit`（tui.rs:1533），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1510）、`hangup`
+  （tui.rs:1511）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
   取自封存来源的字节。退出状态只算一次：封存的、日志里的与进程的退出码相同（0、1、信号 143）。
 - 记录流与 end 记录的封闭（修订 5 C7.1，修订 6 C9，两半共用 `proxy_replay::read_calls`）：记录流在第一条 `end` 记录处结束，其后的
   任何记录（第二条 `end` 也是）是 DIVERGENCE `after_end`（R-1501）；`g` 按物理次序为 0..n-1。

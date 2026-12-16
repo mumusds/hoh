@@ -2934,7 +2934,7 @@ def driver(proxy, k, enter, stable):
     attach_at = min(accepts) - 1 if accepts else t0
     tui = {'unit': f'hoh-m4-tui-synth-{k}.scope', 'pid': 2_100_000 + k, 'start_time': 1 + k}
     add('begin', t0, pid=2_000_000 + k, start_time=1 + k, boot_id=p0['boot_id'], time_ns=p0['time_ns'],
-        capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False)
+        capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False, capture='on')
     add('plan', t0, of=0, bound_ns=2000 * MS, settle_ns=300 * MS)
     proxy_line = add('proxy', t0, of=0, pid=p0['pid'], start_time=p0['start_time'])
     release = add('release', t0, of=0)
