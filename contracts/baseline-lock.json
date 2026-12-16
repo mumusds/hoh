@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 44,
+  "revision": 45,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "7c1500819cd478eb9d1a5db68b41a7d895411781e5cb92dcf551bfab303142db"
+    "lock_sha256": "1ae4b3b207b49da4ddd59b0a8b8413feb8ce8d1d6561237d03483a56e9c22d30"
   },
   "change_requests": [
     {
@@ -222,6 +222,11 @@
       "id": "CR-063",
       "path": "docs/cr/CR-063-evidence-text-kind.md",
       "sha256": "d81bacf273fca20153e9a18a8dce50c98acc9546d718b828a16cf16517fd8c06"
+    },
+    {
+      "id": "CR-064",
+      "path": "docs/cr/CR-064-attempt-bindings.md",
+      "sha256": "d49c2cdceae11dcf0534e47215316c70f4f1b918d10e21c4459c73ba0d855d88"
     }
   ],
   "files": {
@@ -249,6 +254,7 @@
     "contracts/sql/004_ui_query_identities.sql": "b1767c370846f7affd7423c35c8d99f749084835157a35c25fa869862eb9d2c6",
     "contracts/sql/005_ui_projection_read_paths.sql": "907fb6094335c9b5e8caf8181e2889effe0c9cb8d29840b9788b74a833187ee3",
     "contracts/sql/006_ui_binding_window.sql": "67e939011758e55ba233b70c220da600bcf650e1ff504002ed5ea5cbbd4296f6",
+    "contracts/sql/007_attempt_bindings.sql": "cc217629e9d95e58f6e54f9490ec04a329ecd98ab7bbba692b4f78475d2bba57",
     "contracts/test-result.schema.json": "9bffa29e3bd9ed19c6b40de93bc15394c87d55d43f668b4e0083b5b6a1f8ed51",
     "docs/10-acceptance.md": "ccd6309ba74af59c33401039f9a1d660a1fcf168cffaa029bf083732f989615d",
     "tools/baseline.py": "2a402141ba6e810eb85613947be508a1e066a27de2f736cd15ef5891bb9380c2",

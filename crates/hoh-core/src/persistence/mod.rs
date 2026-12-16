@@ -900,6 +900,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../../../../contracts/sql/006_ui_binding_window.sql"),
     ),
+    (
+        7,
+        include_str!("../../../../contracts/sql/007_attempt_bindings.sql"),
+    ),
 ];
 
 /// The values `CHECK(<column> IN (...))` allows for `table` in the schema this binary migrates to, in schema order;
