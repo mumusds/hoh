@@ -2237,4 +2237,12 @@ class Flake52ProcNameText(unittest.TestCase):
         self.assertEqual(proc_name_text_lines(f"open('/proc/self/{stat}')\nPath('/proc/self/task/7/{comm}').read_text()\n"),[])
         self.assertEqual(proc_name_text_lines(f"open(f'/proc/{{pid}}/{stat}')\nPath(f'/proc/{{pid}}/{comm}').read_text()\n"),[1,2])
 
+class Flake77ExitDead(unittest.TestCase):
+    def test_flake77_alive_treats_exit_dead_as_gone(self):
+        """State X is EXIT_DEAD, the same as a zombie: `alive` is false (rss_poll.py accepts Z and X)."""
+        line = b'1 (cmd) X 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 7\n'
+        with patch.object(Path, 'read_bytes', return_value=line):
+            self.assertFalse(alive(123), 'state X is exit-dead, the same as a zombie')
+
+
 if __name__=='__main__':unittest.main()

@@ -2001,3 +2001,28 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     drop(proxy);
     Ok(())
 }
+
+/// TEST-012-03: S5a's copied `Tui::fence` has the same shape as the keyboard fence (WINCH, then the
+/// debug-record mtime, no drain). FLAKE-70's stale frame is that shape. The oracle is bytes after
+/// SHOW_CURSOR, which the reader still holds while the record mtime has already changed.
+#[test]
+fn flake70_test_012_03_s5a_fence_waits_until_the_reader_drains() -> R {
+    let fixture = Fixture::new("mouse = false\n")?;
+    let mut tui = fixture.open("flake70-s5a")?;
+    let from = tui.pty.output().len();
+    let pause = tui
+        .pty
+        .pause_after_every(pty::SHOW_CURSOR, std::time::Duration::from_millis(600));
+    tui.key("甲".as_bytes())?;
+    let output = tui.pty.output();
+    let region = output.get(from..).unwrap_or_default();
+    let marker = pty::find(region, pty::SHOW_CURSOR, 0);
+    let past = marker.is_some_and(|at| at + pty::SHOW_CURSOR.len() < region.len());
+    assert!(
+        pause.hits() >= 1 && past,
+        "fence returned before the PTY reader drained the bytes after SHOW_CURSOR: hits={} region_len={} marker={marker:?}",
+        pause.hits(),
+        region.len(),
+    );
+    Ok(())
+}

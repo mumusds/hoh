@@ -1466,3 +1466,49 @@ pub(crate) fn fast_pair_retries_late_cr_on_fresh_client() -> R {
     assert_eq!(checked, [2]);
     Ok(())
 }
+
+/// FLAKE-70 / FLAKE-72: `Client::fence` returns on the draft mtime, which `paint_cycle` updates after
+/// `terminal.draw`. Ratatui writes the cell diff and SHOW_CURSOR, then the cursor-move bytes. A reader
+/// paused after SHOW_CURSOR still holds those bytes when the draft mtime changes, so `shown` / `screen_at`
+/// can read the previous frame ("读取中", a repeated palette row). The oracle is the bytes after the marker,
+/// not a label: the label is painted before SHOW_CURSOR and would pass on the stale split.
+fn assert_fence_drained_past_show_cursor(client: &mut Client, bytes: &[u8]) -> R {
+    let from = client.pty.output().len();
+    let pause = client
+        .pty
+        .pause_after_every(pty::SHOW_CURSOR, Duration::from_millis(600));
+    client.send(bytes)?;
+    let output = client.pty.output();
+    let region = output.get(from..).unwrap_or_default();
+    let marker = pty::find(region, pty::SHOW_CURSOR, 0);
+    let past = marker.is_some_and(|at| at + pty::SHOW_CURSOR.len() < region.len());
+    assert!(
+        pause.hits() >= 1 && past,
+        "fence returned before the PTY reader drained the bytes after SHOW_CURSOR: hits={} region_len={} marker={marker:?}",
+        pause.hits(),
+        region.len(),
+    );
+    Ok(())
+}
+
+/// TEST-016-01: the frame barrier used by the timeline ("读取中") must include the reader's tail.
+#[test]
+fn flake70_test_016_01_fence_returns_before_the_pty_reader_drains() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut client = fixture.open_s3a("flake70-fence")?;
+    assert_fence_drained_past_show_cursor(&mut client, "甲".as_bytes())?;
+    client.close()?;
+    Ok(())
+}
+
+/// TEST-016-01: the palette path (`Ctrl+P`, then Down) uses the same fence. A stale frame makes
+/// `palette_resume` treat one row's label as the end of the palette ("切换焦点" twice).
+#[test]
+fn flake72_test_016_01_palette_fence_returns_before_the_pty_reader_drains() -> R {
+    let fixture = Fixture::s3a()?;
+    let mut client = fixture.open_s3a("flake72-palette")?;
+    assert_fence_drained_past_show_cursor(&mut client, b"\x10")?;
+    assert_fence_drained_past_show_cursor(&mut client, b"\x1b[B")?;
+    client.close()?;
+    Ok(())
+}

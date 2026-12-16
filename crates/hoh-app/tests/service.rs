@@ -1932,3 +1932,50 @@ fn a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_h
     assert_eq!(hosts_of(&project)?.len(), 1);
     Ok(())
 }
+
+/// FLAKE-74: the stand-in's cold start of `hoh __host` sits inside the client's 10s start window.
+/// `sleep 11` makes that slow start deterministic. The client then reports that the unit did not
+/// finish starting (exit 69, ActiveState=inactive) instead of using the holder (exit 0).
+#[test]
+fn flake74_a_host_its_unit_starts_that_finds_the_project_held_makes_the_client_use_the_holder() -> R
+{
+    let (mut manager, project) = installed(true)?;
+    let unit = unit_of(&project);
+    let installed_hoh = manager.home().join(".local/bin/hoh");
+    installed::script(
+        &manager.bin().join("systemctl"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" start \"*)\n  sleep 11\n  (cd {p} && exec {h} __host {p} </dev/null >/dev/null 2>&1) &\n  i=0; while [ ! -s {p}/.hoh/host.json ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done;;\nesac\nexec /usr/bin/systemctl \"$@\"\n",
+            p = project.display(),
+            h = installed_hoh.display()
+        ),
+    )?;
+    let out = hoh_in(
+        &manager,
+        &project,
+        None,
+        &["-p", "x", "--detach", "--output", "json"],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    manager.wait_until("the unit's host to end", Duration::from_secs(20), |m| {
+        Ok(m.property(&unit, "ActiveState")? == "failed")
+    })?;
+    let shown = manager.show(&unit, "ExecMainStatus,NRestarts")?;
+    assert_eq!(
+        shown.get("ExecMainStatus").map(String::as_str),
+        Some("69"),
+        "{shown:?}"
+    );
+    assert_eq!(
+        shown.get("NRestarts").map(String::as_str),
+        Some("0"),
+        "{shown:?}"
+    );
+    let info = host_json(&project).ok_or("host.json")?;
+    assert!(
+        info["supervisor"].is_null(),
+        "the holder, not the unit's: {info}"
+    );
+    assert_eq!(hosts_of(&project)?.len(), 1);
+    Ok(())
+}

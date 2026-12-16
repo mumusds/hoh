@@ -7719,6 +7719,88 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
     Ok(())
 }
 
+/// FLAKE-71a: wait for `hold/worker-effect.reached`, then release `hold/worker-effect`.
+/// The red shape matches the inline test: a guessed 5s wait, and `Drop` does not remove the gate.
+/// Only [`WorkerEffectGuard::release`], after the reached file was seen, removes it. A wait that
+/// times out leaves the file, so the worker sits until `debug_hold`'s 30s limit.
+struct WorkerEffectGuard {
+    gate: std::path::PathBuf,
+    reached: bool,
+}
+
+impl WorkerEffectGuard {
+    fn wait(hold: &std::path::Path) -> Self {
+        let reached_path = hold.join("worker-effect.reached");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !reached_path.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self {
+            gate: hold.join("worker-effect"),
+            reached: reached_path.exists(),
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.reached
+    }
+
+    /// Called only by the debug-assertions integration test. A release build does not compile that
+    /// test, so the method is the same cfg: otherwise `-D dead_code` fires (FLAKE-71a).
+    #[cfg(debug_assertions)]
+    fn release(&mut self) -> R {
+        if self.reached {
+            match std::fs::remove_file(&self.gate) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkerEffectGuard {
+    fn drop(&mut self) {
+        // The hold file stays. A timed-out wait therefore leaves the worker blocked.
+        let _kept = &self.gate;
+    }
+}
+
+/// TEST-010-03: a `.reached` file that appears after the guessed 5s, and still inside the product's
+/// own client bound, must be observed, and the hold file must be gone afterwards even when the wait
+/// itself gave up. Both fail while the wait is 5s and `Drop` does not remove the gate.
+#[test]
+fn flake71a_test_010_03_a_reached_file_inside_the_product_bound_releases_the_hold() -> R {
+    let dir = tempfile::tempdir()?;
+    let hold = dir.path().join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("worker-effect"), b"1")?;
+    let reached = hold.join("worker-effect.reached");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        let _ = std::fs::write(&reached, b"1");
+    });
+    let guard = WorkerEffectGuard::wait(&hold);
+    let saw = guard.reached();
+    drop(guard);
+    if writer.join().is_err() {
+        return Err("the reached writer panicked".into());
+    }
+    let mut problems = Vec::new();
+    if !saw {
+        problems.push(
+            "a reached file that appears after the guessed 5s and within the product bound was missed"
+                .to_owned(),
+        );
+    }
+    if hold.join("worker-effect").exists() {
+        problems.push("the hold file survived the timed-out wait".to_owned());
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+    Ok(())
+}
+
 /// M4T02S4-302 (DC-M4T02S4b items 2 and 3). The first POST carries the bound id with a stale
 /// revision and is refused 409; the retry mints a new UUID and is accepted. Its echo, the 32 KiB
 /// body as a block reference, reaches the shell before the worker's 202 (the worker is held at
@@ -7754,13 +7836,9 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
     // The retry's echo, a block reference, is applied while the worker holds the 202. A build
     // without the hold applies the effect at once; then the pending phase cannot be observed
     // and that is a failed clause, like any other.
-    let reached = hold.join("worker-effect.reached");
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    while !reached.exists() && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut guard = WorkerEffectGuard::wait(&hold);
     let mut failures = Vec::new();
-    if reached.exists() {
+    if guard.reached() {
         std::thread::sleep(Duration::from_millis(300));
         let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
         let recorded = s4_recorded_draft(&a.draft);
@@ -7786,13 +7864,15 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
             ));
         }
         // Release the effect: the exchange binds to the retry's block.
-        std::fs::remove_file(hold.join("worker-effect"))?;
+        guard.release()?;
     } else {
         failures.push(
             "the worker's effect was not held: the echo-before-effect phase could not be observed"
                 .to_owned(),
         );
     }
+    // The guard ends before the screen wait. A timed-out wait must not leave the worker held.
+    drop(guard);
     let accepted = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
         s.contains("已接受") && !s.contains("提交中") && s4_recorded_draft(&a.draft)["draft"] == ""
     })?;
@@ -9816,11 +9896,10 @@ fn await_011_02_stalled_turn_held(world: &world::World, run: &str) -> R<String> 
     }
 }
 
-/// FLAKE-17: the passable join writes `iteration.completed`, `milestone_ready` and `release_request` in one
-/// observation. Each is a normal commander wake, and each allocates its own task and attempt once the previous
-/// turn has settled. Focus navigation is comparable only after those three turns are settled and nothing is pending.
-fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
-    let quiet = format!(
+/// The quiet predicate of [`await_011_02_supervision_settled`], one row `'1'` or `'0'`.
+/// Clause 5 counts distinct HANDLED fingerprints of the three prefixes and requires exactly 3.
+fn supervision_quiet_sql(run: &str) -> String {
+    format!(
         "SELECT CASE WHEN \
          (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= 1 \
          AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
@@ -9844,7 +9923,14 @@ fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
                   AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
                   AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
          THEN '1' ELSE '0' END"
-    );
+    )
+}
+
+/// FLAKE-17: the passable join writes `iteration.completed`, `milestone_ready` and `release_request` in one
+/// observation. Each is a normal commander wake, and each allocates its own task and attempt once the previous
+/// turn has settled. Focus navigation is comparable only after those three turns are settled and nothing is pending.
+fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
+    let quiet = supervision_quiet_sql(run);
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         if world.query(&quiet)? == "1" {
@@ -9869,6 +9955,70 @@ fn await_011_02_supervision_settled(world: &world::World, run: &str) -> R {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// TEST-011-02: two writer commits produce two `iteration.completed/<candidate>` fingerprints plus
+/// `milestone_ready/` and `release_request/`. Each prefix has a settled turn and every HANDLED trigger
+/// of those prefixes has a SETTLED turn, so the run is quiet. The `= 3` count says it is not.
+#[test]
+fn flake76_test_011_02_two_iteration_fingerprints_with_settled_turns_are_quiet() -> R {
+    let world = world::World::named("flake76q")?;
+    world.commit_project(&world::fixture_spec())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(world.init_store())?;
+    world.seed_spec()?;
+    world.exec(
+        "INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) \
+         VALUES ('flake76', :p, 'spec-world', 'RUNNING', 'AUTO', 1, '2026-12-16T00:00:00Z'); \
+         INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES \
+         (:p, 'f76-e1', 'flake76', 'iteration.completed', '{}', '2026-12-16T00:00:01Z'), \
+         (:p, 'f76-e2', 'flake76', 'iteration.completed', '{}', '2026-12-16T00:00:02Z'), \
+         (:p, 'f76-e3', 'flake76', 'milestone_ready', '{}', '2026-12-16T00:00:03Z'), \
+         (:p, 'f76-e4', 'flake76', 'release_request', '{}', '2026-12-16T00:00:04Z'); \
+         INSERT INTO supervisor_triggers(trigger_id, run_id, fingerprint, severity, event_seqs_json, \
+           first_seq, last_seq, due_at, state, created_at) \
+         SELECT 'tr-ic1', 'flake76', 'iteration.completed/c1', 'normal', '[1]', seq, seq, \
+           '2026-12-16T00:00:00Z', 'HANDLED', '2026-12-16T00:00:00Z' FROM events WHERE event_id='f76-e1'; \
+         INSERT INTO supervisor_triggers(trigger_id, run_id, fingerprint, severity, event_seqs_json, \
+           first_seq, last_seq, due_at, state, created_at) \
+         SELECT 'tr-ic2', 'flake76', 'iteration.completed/c2', 'normal', '[1]', seq, seq, \
+           '2026-12-16T00:00:00Z', 'HANDLED', '2026-12-16T00:00:00Z' FROM events WHERE event_id='f76-e2'; \
+         INSERT INTO supervisor_triggers(trigger_id, run_id, fingerprint, severity, event_seqs_json, \
+           first_seq, last_seq, due_at, state, created_at) \
+         SELECT 'tr-mr', 'flake76', 'milestone_ready/', 'normal', '[1]', seq, seq, \
+           '2026-12-16T00:00:00Z', 'HANDLED', '2026-12-16T00:00:00Z' FROM events WHERE event_id='f76-e3'; \
+         INSERT INTO supervisor_triggers(trigger_id, run_id, fingerprint, severity, event_seqs_json, \
+           first_seq, last_seq, due_at, state, created_at) \
+         SELECT 'tr-rr', 'flake76', 'release_request/', 'normal', '[1]', seq, seq, \
+           '2026-12-16T00:00:00Z', 'HANDLED', '2026-12-16T00:00:00Z' FROM events WHERE event_id='f76-e4'; \
+         INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq) VALUES \
+         ('tr-ic1/turn/1', 'flake76', 'spec-world', 'IMPLEMENTED', 'commander', 0, 1), \
+         ('tr-ic2/turn/1', 'flake76', 'spec-world', 'IMPLEMENTED', 'commander', 0, 2), \
+         ('tr-mr/turn/1', 'flake76', 'spec-world', 'IMPLEMENTED', 'commander', 0, 3), \
+         ('tr-rr/turn/1', 'flake76', 'spec-world', 'IMPLEMENTED', 'commander', 0, 4); \
+         INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision) VALUES \
+         ('tr-ic1/turn/1/a', 'tr-ic1/turn/1', 'SETTLED', 1, 1, 1), \
+         ('tr-ic2/turn/1/a', 'tr-ic2/turn/1', 'SETTLED', 1, 1, 1), \
+         ('tr-mr/turn/1/a', 'tr-mr/turn/1', 'SETTLED', 1, 1, 1), \
+         ('tr-rr/turn/1/a', 'tr-rr/turn/1', 'SETTLED', 1, 1, 1); \
+         INSERT INTO supervisor_cursor(run_id, last_handled_seq) \
+         SELECT 'flake76', coalesce(max(seq), 0) FROM events WHERE run_id='flake76';",
+    )?;
+    let distinct = world.query(
+        "SELECT count(DISTINCT fingerprint) FROM supervisor_triggers \
+         WHERE run_id='flake76' AND state='HANDLED' \
+         AND (fingerprint LIKE 'iteration.completed/%' \
+              OR fingerprint LIKE 'milestone_ready/%' \
+              OR fingerprint LIKE 'release_request/%')",
+    )?;
+    let got = world.query(&supervision_quiet_sql("flake76"))?;
+    assert_eq!(
+        got, "1",
+        "four settled fingerprints (distinct={distinct}) are not quiet under the '= 3' count: {got}"
+    );
+    Ok(())
 }
 
 /// AC-011-02 (S6): seven roles incl. `security_reviewer`, real `ROLE_BINDING_PENDING` refused

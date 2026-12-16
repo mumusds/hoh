@@ -1334,6 +1334,53 @@ pub fn merge_user_config_derived(
 pub(super) mod tests {
     use super::*;
 
+    /// A `/proc` seam whose `stat` and `environ` are the bytes given (FLAKE-77's X audit).
+    struct FixedProc {
+        stat: Vec<u8>,
+        environ: Vec<u8>,
+    }
+
+    impl Reads for FixedProc {
+        fn pids(&self) -> Result<Vec<u32>, String> {
+            Ok(vec![7])
+        }
+
+        fn read(&self, _pid: u32, file: &str) -> io::Result<Vec<u8>> {
+            Ok(match file {
+                "stat" => self.stat.clone(),
+                "environ" => self.environ.clone(),
+                _ => Vec::new(),
+            })
+        }
+
+        fn link(&self, _pid: u32, _link: &str) -> io::Result<PathBuf> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no link"))
+        }
+    }
+
+    /// State `X` (EXIT_DEAD) is gone, the same as `Z`: not alive, and an empty environ is not an
+    /// error. `alive_by` / `environ_by` currently treat only `Z` as dead.
+    #[test]
+    fn flake75_exit_dead_is_not_alive_and_an_empty_environ_is_gone() {
+        // After ") ": state, ppid, pgrp, session, tty, tpgid, flags, 12 more, starttime (index 19).
+        // 20 fields after ") ": index 6 is flags 0, index 19 is starttime 7.
+        let stat = b"7 (cmd) X 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 7\n".to_vec();
+        let reads = FixedProc {
+            stat,
+            environ: Vec::new(),
+        };
+        let alive = alive_by(&reads, 7, 7);
+        let env = environ_by(&reads, 7, 7);
+        assert_eq!(
+            (
+                alive.as_ref().ok().copied(),
+                env.as_ref().ok().map(|value| value.is_none()),
+            ),
+            (Some(false), Some(true)),
+            "state X is exit-dead like Z: alive={alive:?} environ={env:?}"
+        );
+    }
+
     /// S2D2-RCA-010: a deleted image is recorded as deleted, never hashed at whatever its path holds now.
     #[test]
     fn s2d1_010_a_deleted_image_is_not_hashed_at_its_paths_current_content() {

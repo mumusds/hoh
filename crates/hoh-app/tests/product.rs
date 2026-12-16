@@ -6469,6 +6469,44 @@ fn developer_binding_and_session(project: &Path, run_id: &str) -> R<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch() -> R {
+    public_group_change_alone(None).await
+}
+
+/// FLAKE-73: hold `T2/attempt-1`'s public drain and never release it, so the drain's own share
+/// (800 ms) times out. The product then writes one all-zero end gap
+/// (`public_storage_interrupted_at_process_end`, block `T2/attempt-1/public/end`). The strict
+/// "every row is public.diagnostic" assertion is the reproduction of the flake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flake73_test_027_04_a_held_drain_share_is_not_only_diagnostics() -> R {
+    public_group_change_alone(Some(std::sync::Arc::new(Flake73HeldDrain::default()))).await
+}
+
+#[derive(Debug)]
+struct Flake73HeldDrain {
+    gate: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for Flake73HeldDrain {
+    fn default() -> Self {
+        Self {
+            gate: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl hoh_app::host::HostHooks for Flake73HeldDrain {
+    fn public_drain_gate(&self, attempt: &str) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        if attempt == "T2/attempt-1" {
+            Some(self.gate.clone())
+        } else {
+            None
+        }
+    }
+}
+
+async fn public_group_change_alone(
+    hooks: Option<std::sync::Arc<dyn hoh_app::host::HostHooks>>,
+) -> R {
     // docs/adr/ADR-043.md decision 1 (CR049-206) and TEST-011-05's step "核心事实不变时仅改变公开组结果": a public group is
     // no session capability and no staffing fact. Host 1: codex A registered by the product's suite (its App Server
     // public group all PASS); the developer's session s1 granted at e1; a reviewer task R1 SETTLED with the recorded
@@ -6555,13 +6593,16 @@ async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch
         &project,
         "SELECT count(*) FROM events WHERE kind = 'compat.suite_opened'",
     )?;
-    let host = start_when_free(world.config_with(
+    let mut config = world.config_with(
         hoh_core::config::Config::default(),
         world.registry(),
         None,
         None,
-    ))
-    .await?;
+    );
+    if let Some(hooks) = hooks {
+        config.hooks = hooks;
+    }
+    let host = start_when_free(config).await?;
     let outcome = async {
         ready(&project, &run_id, &[("T2", "developer")])?;
         if let Err(e) = until(&project, &ended("T2/attempt-1"), "SETTLED/", limit).await {

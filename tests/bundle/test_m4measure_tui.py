@@ -51,6 +51,15 @@ def ended(pid, start):
     return fields[0] == b'Z' or int(fields[19]) != start
 
 
+def wait_until_ended(pid, start, timeout=5):
+    """Wait until `ended`. The value returned is a second read of `ended`, so a pid that moves
+    Z -> X between the two reads is reported still running (FLAKE-77)."""
+    began = time.monotonic()
+    while not ended(pid, start) and time.monotonic() - began < timeout:
+        time.sleep(0.002)
+    return ended(pid, start)
+
+
 def jsonl(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
 
@@ -273,14 +282,37 @@ class T10S2RssPoll(unittest.TestCase):
         self.assertEqual(json.loads(ready.read_text())['pid'], pid)
         starter.kill()
         starter.wait(10)
-        began = time.monotonic()
-        while not ended(pid, start) and time.monotonic() - began < 5:
-            time.sleep(0.002)
-        self.assertTrue(ended(pid, start), f'the sampler {pid} outlived its starter')
+        self.assertTrue(wait_until_ended(pid, start), f'the sampler {pid} outlived its starter')
         got = json.loads(facts.read_text())
         self.assertEqual((got['ended_by'], got['errors']), ('starter ended', []), got)
         self.assertGreaterEqual(got['ticks'], 1)
         self.assertEqual(len(jsonl(ticks)), got['ticks'])
+
+    def test_flake77_ended_accepts_exit_dead_and_does_not_reread(self):
+        """FLAKE-77: `ended` accepts X as rss_poll.py does, and the wait returns the loop's result
+        (one stat read). A second read that sees X after the loop saw Z reports the process alive."""
+        frames = []
+        for state in (b'Z', b'X'):
+            fields = [b'0'] * 20
+            fields[0] = state
+            fields[19] = b'7'
+            frames.append(fields)
+        calls = {'n': 0}
+
+        def fake(_pid):
+            i = calls['n']
+            calls['n'] = i + 1
+            if i >= len(frames):
+                raise AssertionError(f'stat_fields called {calls["n"]} times')
+            return frames[i]
+
+        with mock.patch(f'{__name__}.stat_fields', side_effect=fake):
+            ok = wait_until_ended(123, 7)
+        self.assertEqual(
+            (ok, calls['n']),
+            (True, 1),
+            'ended() must accept X and the wait must return the loop result without a second read',
+        )
 
     def test_s2_rss_poll_whose_starter_is_already_gone_samples_not(self):
         host, tui = self.standin(), self.standin()
