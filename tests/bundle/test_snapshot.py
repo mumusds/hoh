@@ -670,12 +670,18 @@ class Make(Base):
               ' os.kill(os.getppid(),signal.SIGTERM);time.sleep(0.5);os.kill(os.getppid(),signal.SIGTERM);time.sleep(15)\n')
         s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',code,1))
         self.addCleanup(self.kill_grandchild,pidfile)
-        start=time.monotonic()
-        with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
+        start=time.monotonic();tg={'entered':False,'finished':False};real_tg=snap.terminate_group
+        def spy_tg(p,*a,**k):
+            tg['entered']=True
+            try:return real_tg(p,*a,**k)
+            finally:tg['finished']=True
+        with patch.object(snap,'terminate_group',side_effect=spy_tg):
+            with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         elapsed=time.monotonic()-start;pid=int(pidfile.read_text())
         deadline=time.monotonic()+3
         while alive(pid) and time.monotonic()<deadline:time.sleep(0.05)
-        self.assertFalse(alive(pid),'the probe group survived make');self.assertLess(elapsed,10)
+        diag=f'elapsed={elapsed:.3f}s terminate_group_entered={tg["entered"]} terminate_group_finished={tg["finished"]} pid={pid} {proc_diag(pid)}'
+        self.assertFalse(alive(pid),f'the probe group survived make ({diag})');self.assertLess(elapsed,10,diag)
         self.assertEqual(self.staging_children(),[])
     def test_t11s2b_fix1_a_signal_at_the_rename_leaves_a_complete_read_only_snapshot(self):
         # S2B-R-104 (CASE-07): rename and the final root fchmod are one shielded step.
@@ -1131,6 +1137,10 @@ class Flake68ProbeSignalWindows(Base):
         end=time.monotonic()+10
         while not pidfile.exists() and time.monotonic()<end:time.sleep(0.01)
         self.assertTrue(pidfile.exists(),f'stand-in probe did not write {pidfile.name}')
+    def wait_dead(self, pid: int, limit: float=3.0) -> None:
+        """Wait briefly for a SIGKILLed grandchild (reparented to PID 1) to finish kernel do_exit()."""
+        deadline=time.monotonic()+limit
+        while alive(pid) and time.monotonic()<deadline:time.sleep(0.05)
     def test_flake68_window_a_signal_after_popen_kills_probe_group(self):
         # Window A (agent_snapshot.py:1054-1056): SIGTERM right after Popen returns, before try: communicate().
         live_thread(self)
@@ -1150,6 +1160,7 @@ class Flake68ProbeSignalWindows(Base):
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(len(injected),1,'window-A seam did not fire')
         pid=int(pidfile.read_text())
+        if tg:self.wait_dead(pid)
         self.assertFalse(alive(pid),f'the probe group survived make (window A; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
         self.assertTrue(tg,f'terminate_group never ran (window A; pid={pid} {proc_diag(pid)})')
         self.assertFalse(alive(roots[0]),f'the probe survived make (window A; pid={roots[0]} {proc_diag(roots[0])})')
@@ -1177,6 +1188,7 @@ class Flake68ProbeSignalWindows(Base):
             with self.assertRaises(snap.Terminated):snap.make(self.root,s.environ,task='t11s2b')
         self.assertEqual(len(injected),1,'window-B seam did not fire')
         pid=int(pidfile.read_text())
+        if tg:self.wait_dead(pid)
         self.assertFalse(alive(pid),f'the probe group survived make (window B; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
         self.assertTrue(tg,f'terminate_group never ran (window B; pid={pid} {proc_diag(pid)})')
         self.assertEqual(self.staging_children(),[])
@@ -1219,6 +1231,7 @@ class Flake68ProbeSignalWindows(Base):
                         snap.probe_copy(c,'claude',['flake68-hold',str(pidfile),mode],env,task='t11s2b')
                 self.assertEqual(len(injected),1,f'probe_copy window-{window} seam did not fire')
                 pid=int(pidfile.read_text())
+                if tg:self.wait_dead(pid)
                 self.assertFalse(alive(pid),f'the probe group survived probe_copy (window {window}; terminate_group={tg}; pid={pid} {proc_diag(pid)})')
                 self.assertTrue(tg,f'terminate_group never ran in probe_copy (window {window}; pid={pid} {proc_diag(pid)})')
                 self.assertEqual(self.staging_children(),[])
@@ -1256,9 +1269,35 @@ class Flake68ProbeSignalWindows(Base):
                     with self.assertRaises(snap.Terminated):
                         snap.observe_snapshot(c,env,task='t11s2b',user_home=str(s.home),probes={'claude':[['--version']]})
                 self.assertEqual(len(injected),1,f'observe Window-B seam did not fire ({case})')
+                if finished:self.wait_dead(roots[0])
                 self.assertFalse(alive(roots[0]),f'the observed probe survived observe_snapshot ({case}; finished={finished}; pid={roots[0]} {proc_diag(roots[0])})')
                 self.assertEqual(finished,[roots[0]],f'trace.finish never ran ({case})')
                 self.assertEqual(self.staging_children(),[])
+    def test_flake68_probe_timeout_bounds_probe_and_kills_group(self):
+        # PROBE_TIMEOUT still bounds the probe, kills its process group and keeps MakeFailed's message unchanged.
+        s=StandIn(self.base/'install');pidfile=self.base/'gc-timeout.pid'
+        self.install_stubborn_probe(s,pidfile,send_sigterm=False)
+        roots=[];tg=[];real_popen=subprocess.Popen;real_tg=snap.terminate_group
+        self.addCleanup(self.kill_group_and_reap,roots,pidfile)
+        def popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):roots.append(p.pid)
+            return p
+        def spy_tg(p,*a,**k):
+            tg.append(p.pid);return real_tg(p,*a,**k)
+        start=time.monotonic()
+        with patch.object(snap,'PROBE_TIMEOUT',0.2),\
+             patch.object(snap.subprocess,'Popen',side_effect=popen),\
+             patch.object(snap,'terminate_group',side_effect=spy_tg):
+            with self.assertRaises(snap.MakeFailed) as cm:snap.make(self.root,s.environ,task='t11s2b')
+        elapsed=time.monotonic()-start
+        self.assertIn('bin/claude --version did not exit within 0.2 s',str(cm.exception))
+        self.assertLess(elapsed,8)
+        pid=int(pidfile.read_text())
+        if tg:self.wait_dead(pid)
+        self.assertTrue(tg,f'terminate_group never ran on timeout (pid={pid} {proc_diag(pid)})')
+        self.assertFalse(alive(pid),f'the probe group survived timeout (terminate_group={tg}; pid={pid} {proc_diag(pid)})')
+        self.assertEqual(self.staging_children(),[])
 
 class Verify(Base):
     def setUp(self):
