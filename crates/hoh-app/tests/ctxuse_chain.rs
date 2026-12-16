@@ -1489,4 +1489,233 @@ mod chain {
         assert!(runtime.block_on(host.shutdown()));
         outcome
     }
+
+    /// CTXUSE-R-303 / Amendment 8 J7. The right value 71% (89/125) sits only in a history Focus
+    /// panel, a history column, another role's body, or analysis text after two spaces. Each
+    /// screen also carries a wrong current value. The reading on 1ad86d466 accepts the right
+    /// value from those decoys (history-displays.txt, displays.txt, own_history.log).
+    #[test]
+    fn ctxuse_j7_terminal_reading_rejects_history_and_body_decoys() {
+        let right = "71% (89/125)";
+        let history_panel = "\
+聚焦 developer · 历史
+上下文 171% (89/125)
+费用 $0.38
+块 1
+活动 developer epoch 1 · 上下文 71% (89/125)
+";
+        let history_column = "\
+#23  活动 developer epoch 1 claude · 上下文 71% (89/125)
+聚焦 developer · 历史
+上下文 171% (89/125)
+";
+        let other_body = "\
+聚焦 qa
+上下文 29% (37/125)
+费用 $0.38
+块 1
+活动 developer epoch 1 claude · 上下文 71% (89/125)
+";
+        let analysis = "\
+上下文 29% (37/125)
+活动 qa epoch 2 pi · 分析：x  活动 developer epoch 1 claude · 上下文 71% (89/125)
+";
+        let mut accepted = Vec::new();
+        for (label, screen) in [
+            ("history_focus_panel", history_panel),
+            ("history_column", history_column),
+            ("other_role_body", other_body),
+            ("analysis_two_spaces", analysis),
+        ] {
+            if role_context_field(screen, "developer", right).is_ok() {
+                accepted.push(label);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "terminal reading accepted a decoy value: {accepted:?}"
+        );
+        assert!(
+            role_context_field(
+                "聚焦 developer\n上下文 71% (89/125)\n费用 $0.38\n",
+                "developer",
+                right
+            )
+            .is_ok(),
+            "a current Focus header must still match"
+        );
+        assert!(
+            role_context_field(
+                "活动 developer epoch 1 claude: 运行中 · 上下文 71% (89/125)\n",
+                "developer",
+                right
+            )
+            .is_ok(),
+            "an unfocused statusline activity row must still match"
+        );
+    }
+
+    /// Amendment 8 J6c lock: the reviewer's eight real-host chain cases (chain-probe.rs).
+    /// SQL, getRun over HTTP, the first PTY attach and a reconnect. Percents are hand literals
+    /// from derivation.md (29, 71, 150), not a division performed here.
+    #[test]
+    fn ctxuse_j6c_eight_host_chain_cases_sql_http_pty_and_reconnect() -> R {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "public_streams_live/judge/fix3_hand_cases.json"
+        ))?;
+        let host_cases = [
+            (
+                "R200",
+                json!({"used": 89, "limit": 125, "percent": 71}),
+                "71% (89/125)",
+            ),
+            (
+                "R203",
+                json!({"used": 37, "limit": 125, "percent": 29}),
+                "29% (37/125)",
+            ),
+            ("G1", Value::Null, "未知（developer/claude，缺已用量）"),
+            (
+                "G2_foreign",
+                Value::Null,
+                "未知（developer/claude，缺已用量）",
+            ),
+            (
+                "G5_extra",
+                Value::Null,
+                "未知（developer/claude，缺已用量）",
+            ),
+            (
+                "absent_to_named",
+                json!({"used": 89, "limit": 125, "percent": 71}),
+                "71% (89/125)",
+            ),
+            ("R205", Value::Null, "未知（developer/claude，缺已用量）"),
+            (
+                "uncapped",
+                json!({"used": 188, "limit": 125, "percent": 150}),
+                "150% (188/125)",
+            ),
+        ];
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let mut bad = Vec::new();
+        for (label, http_ctx, screen_text) in host_cases {
+            let row = rows
+                .iter()
+                .find(|row| row["case"] == label)
+                .ok_or_else(|| format!("missing hand case {label}"))
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            let frames = row["frames"]
+                .as_array()
+                .ok_or_else(|| format!("{label}: frames"))
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            let dir = tmp_dir("j6c")?;
+            let home = tmp_dir("j6ch")?;
+            let host = runtime.block_on(start_host(dir.path()))?;
+            let outcome = (|| -> R {
+                let run = runtime.block_on(start_run(&host, "j6c"))?;
+                let db = dir.path().join(".hoh/state.db");
+                let sha = "e".repeat(64);
+                seed_sql(
+                    &db,
+                    &format!(
+                        "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-j6c','{}','{sha}',1);\
+                         UPDATE runs SET spec_id='spec-j6c' WHERE run_id='{run}';",
+                        host.project_id
+                    ),
+                )?;
+                runtime.block_on(prepare_role(
+                    &host,
+                    &run,
+                    "task-j6c",
+                    "att-j6c",
+                    "developer",
+                    "claude",
+                    1,
+                ))?;
+                seed_sql(
+                    &db,
+                    "UPDATE attempts SET state='RUNNING', pid=4904, started_at='2026-12-15T00:00:00Z' \
+                     WHERE attempt_id='att-j6c';",
+                )?;
+                let mut norm =
+                    admitted_normalizer(Mode::Claude, "claude-stream-json-v1", "2.1.346")?;
+                runtime.block_on(record_frames(&host, &mut norm, "att-j6c", 1, 1, frames))?;
+                let payload = latest_usage_payload_sql(&db, "att-j6c")?;
+                let want_usage = json!({
+                    "input_tokens": 271,
+                    "output_tokens": 19,
+                    "total_tokens": null,
+                    "cost_usd": 0.375,
+                    "context_used": row["expected"],
+                    "context_limit": 125,
+                });
+                if payload["usage"] != want_usage {
+                    bad.push(format!(
+                        "{label} SQL usage: got {} want {want_usage}",
+                        payload["usage"]
+                    ));
+                }
+                let (status, http) =
+                    runtime.block_on(http_req(&host, "GET", &format!("/v1/runs/{run}"), None))?;
+                assert_eq!(status, 200, "{label} getRun");
+                let dev = binding(&http, "developer")?;
+                if dev["context"] != http_ctx {
+                    bad.push(format!(
+                        "{label} HTTP context: got {} want {http_ctx}",
+                        dev["context"]
+                    ));
+                }
+                if http_ctx.is_null() && dev["context_unknown_reason"] != "missing_used" {
+                    bad.push(format!(
+                        "{label} HTTP context_unknown_reason: got {}",
+                        dev["context_unknown_reason"]
+                    ));
+                }
+                if dev["resolved_model"] != "m" || payload["model"] != "m" {
+                    bad.push(format!(
+                        "{label} model: http {} sql {}",
+                        dev["resolved_model"], payload["model"]
+                    ));
+                }
+                for pass in ["first", "reconnect"] {
+                    let mut term = Pty::new(ROWS, COLS)?;
+                    let child = spawn_in(&term, dir.path(), home.path(), &["attach", &run], &[])?;
+                    let got = (|| -> R<String> {
+                        let _ = pty::screen_until(&term, ROWS, COLS, WAIT, |screen| {
+                            screen.contains("host 已连接")
+                        })?;
+                        let _ = pty::focus_role(&mut term, ROWS, COLS, "developer")?;
+                        wait_focus_context(&term, |screen| {
+                            screen.contains("聚焦 developer") && screen.contains("费用 $")
+                        })
+                    })();
+                    close_pty(child);
+                    match got {
+                        Ok(screen) => {
+                            if let Err(why) = role_context_field(&screen, "developer", screen_text)
+                            {
+                                bad.push(format!("{label} PTY {pass}: {why}"));
+                            }
+                        }
+                        Err(why) => bad.push(format!("{label} PTY {pass}: {why}")),
+                    }
+                }
+                Ok(())
+            })();
+            assert!(runtime.block_on(host.shutdown()));
+            if let Err(why) = outcome {
+                bad.push(format!("{label} host: {why}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "J6c host chain mismatches:\n{}",
+            bad.join("\n---\n")
+        );
+        Ok(())
+    }
 }

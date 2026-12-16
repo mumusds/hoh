@@ -451,3 +451,17 @@ pub fn require_result_usage(
         )),
     }
 }
+
+/// Amendment 8 J2: the judge's own closed member list, one entry per frame kind it reviews.
+/// The red list is empty on purpose: the drift test must fail until each kind is filled from
+/// the recorded frames. Callers compare it; this function does not read a fixture.
+pub fn closed_frame_shapes() -> BTreeMap<&'static str, Value> {
+    [
+        ("system/init", json!({})),
+        ("system/compact_boundary", json!({})),
+        ("assistant", json!({})),
+        ("result/*", json!({})),
+    ]
+    .into_iter()
+    .collect()
+}
