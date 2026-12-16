@@ -2088,6 +2088,35 @@ mod tests {
             }
         }
 
+        // E-F2: a superseded terminal must not displace a run or task mark,
+        // even when the retry payload names the attempt that prompted it.
+        #[test]
+        fn starts_keep_only_qualifying_activity_times() {
+            let retry = fact(
+                1,
+                "task.retry_scheduled",
+                json!({"attempt_id":"a"}),
+                "retry",
+            );
+            for (facts, marks, expected) in [
+                (vec![], vec![], "unknown"),
+                (vec![retry], vec![], "retry"),
+                (vec![], vec![mark(1, Wait::Service, "paced")], "paced"),
+            ] {
+                let mut facts = facts;
+                facts.push(movement(2, "a", "SETTLED"));
+                for (seq, state) in [(3, "STARTING"), (4, "RUNNING")] {
+                    facts.push(movement(seq, "b", state));
+                    let view = project_with(&[developer()], &[attempt(state)], &facts, &marks);
+                    assert_eq!(
+                        row(&view, "developer").last_activity_at,
+                        expected,
+                        "{state}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn new_attempt_has_no_sample() {
             let facts = [
