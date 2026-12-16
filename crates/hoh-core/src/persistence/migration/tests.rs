@@ -1199,3 +1199,83 @@ fn cr064_failed_007_restores_006_and_can_retry() -> R {
     assert_eq!(migrate(&db, MIGRATIONS)?, 7);
     assert_attempt_bindings(&db)
 }
+
+// AC-014-01/03 / CR-066. REPLACE fires INSERT on tasks. A second
+// attempt on another task makes losing A's original position observable.
+fn replace_task_role(recursive: bool) -> R {
+    let db = populated()?;
+    migrate(&db, MIGRATIONS)?;
+    db.pragma_update(None, "recursive_triggers", recursive)?;
+    fk_on(&db)?;
+    db.execute(
+        "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+           VALUES ('b','t0','SETTLED',2,1,1)",
+        [],
+    )?;
+    assert_attempt_bindings(&db)?;
+    let seq = || {
+        db.query_row(
+            "SELECT seq FROM attempt_bindings WHERE attempt_id='a'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let before = seq()?;
+    db.execute(
+        "REPLACE INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+           VALUES ('t','r','s','READY','reviewer',8)",
+        [],
+    )?;
+    assert_attempt_bindings(&db)?;
+    assert_eq!(seq()?, before);
+    Ok(())
+}
+
+#[test]
+fn cr066_replace_task_recursive_on_preserves_seq() -> R {
+    replace_task_role(true)
+}
+
+#[test]
+fn cr066_replace_task_recursive_off_preserves_seq() -> R {
+    replace_task_role(false)
+}
+
+// AC-014-01/03. Exercise writes possible with foreign keys disabled in
+// a migration. The two orphan rows must be admitted in creation order.
+#[test]
+fn cr066_late_task_admits_its_attempts_in_order() -> R {
+    let db = populated()?;
+    migrate(&db, MIGRATIONS)?;
+    db.pragma_update(None, "foreign_keys", false)?;
+    db.execute(
+        "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+           VALUES ('z','late','SETTLED',2,1,1),('b','late','RUNNING',3,1,1)",
+        [],
+    )?;
+    assert_attempt_bindings(&db)?;
+    db.execute(
+        "INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+           VALUES ('late','r','s','RUNNING','reviewer',9)",
+        [],
+    )?;
+    assert_attempt_bindings(&db)
+}
+
+#[test]
+fn cr066_attempt_returning_from_a_missing_task_is_readmitted() -> R {
+    let db = populated()?;
+    migrate(&db, MIGRATIONS)?;
+    db.pragma_update(None, "foreign_keys", false)?;
+    for task in ["missing", "t"] {
+        assert_eq!(
+            db.execute(
+                "UPDATE attempts SET task_id=?1 WHERE attempt_id='a'",
+                [task]
+            )?,
+            1
+        );
+        assert_attempt_bindings(&db)?;
+    }
+    Ok(())
+}

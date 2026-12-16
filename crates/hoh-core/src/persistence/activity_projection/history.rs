@@ -247,3 +247,82 @@ fn matching_session_wins_over_a_newer_unbound_attempt() -> R {
     assert_eq!(row.last_activity_at, "unknown");
     Ok(())
 }
+
+// AC-014-04 / CTXHIST-R-300. A still runs when the round waits a third
+// task. B owns the binding, so its terminal move is the last activity.
+#[test]
+fn test_014_04_running_peer_excludes_the_queue_and_its_time() -> R {
+    let start = (
+        "attempt.moved",
+        json!({"attempt_id":"a","from":"STARTING","to":"RUNNING"}),
+    );
+    let view = projection_with(None, &[start], |db| {
+        db.execute_batch(
+            r#"UPDATE tasks SET state='RUNNING' WHERE task_id='t';
+               UPDATE attempts SET state='RUNNING',pid=42,resolved_model='row-a' WHERE attempt_id='a';
+               UPDATE events SET created_at='2026-12-03T00:40:00Z' WHERE event_id='e0';
+               INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+                 VALUES ('t2','r','s','ACCEPTED','developer',2),('t3','r','s','READY','developer',3);
+               INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,resolved_model)
+                 VALUES ('b','t2','SETTLED',1,1,1,'row-b');
+               INSERT INTO events(project_id,run_id,event_id,kind,payload_json,created_at)
+                 VALUES ('p','r','end-b','attempt.moved','{"attempt_id":"b","from":"RUNNING","to":"SETTLED"}','2026-12-03T00:50:00Z'),
+                        ('p','r','round','schedule.round','{"waited":["t3"]}','2026-12-03T00:55:00Z');
+               INSERT INTO ui_event_index(generation,seq,run_id,attempt_id,role,role_epoch,kind)
+                 SELECT generation,seq,'r','b','developer',1,kind FROM ui_index_generations,events
+                   WHERE active=1 AND event_id='end-b';
+               INSERT INTO ui_event_index(generation,seq,run_id,kind)
+                 SELECT generation,seq,'r',kind FROM ui_index_generations,events
+                   WHERE active=1 AND event_id='round';
+               UPDATE ui_index_generations SET indexed_through=(SELECT max(seq) FROM events),
+                 target_watermark=(SELECT max(seq) FROM events) WHERE active=1;"#,
+        )?;
+        Ok(())
+    })?;
+    let row = developer(&view)?;
+    assert_eq!(row.resolved_model.as_deref(), Some("row-b"));
+    assert_eq!(
+        (row.state.as_deref(), row.last_activity_at.as_str()),
+        (Some("idle"), "2026-12-03T00:50:00Z")
+    );
+    Ok(())
+}
+
+// AC-014-01/03 / CTXHIST-R-301. The newest session row belongs to X.
+// The fallback must still find A's own model and 25/100 measurement.
+fn foreign_session(run: &str, role: &str) -> R {
+    let view = projection_with(None, &vec![usage(true, 25, 1.25); 256], |db| {
+        db.execute_batch(
+            "UPDATE role_bindings SET session_id='sd' WHERE run_id='r' AND role='developer';
+             UPDATE attempts SET session_id='sd' WHERE attempt_id='a';
+             INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at)
+               VALUES ('r2','p','s','RUNNING','BUILD','2026-12-03T00:00:00Z');",
+        )?;
+        db.execute(
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+               VALUES ('tx',?1,'s','ACCEPTED',?2,2)",
+            params![run, role],
+        )?;
+        db.execute(
+            "INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision,resolved_model)
+               VALUES ('x','tx','sd','RUNNING',1,1,1,'model-x')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let row = developer(&view)?;
+    assert_eq!(row.resolved_model.as_deref(), Some("model-a"));
+    assert_eq!(measurement(&view)?, (25, 100, 25, 1.25));
+    assert_eq!(row.last_activity_at, "2026-12-03T00:30:00Z");
+    Ok(())
+}
+
+#[test]
+fn test_014_03_session_of_another_run_is_excluded() -> R {
+    foreign_session("r2", "developer")
+}
+
+#[test]
+fn test_014_03_session_of_another_role_is_excluded() -> R {
+    foreign_session("r", "qa")
+}
