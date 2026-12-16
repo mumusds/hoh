@@ -445,6 +445,20 @@ impl Pty {
     }
 }
 
+/// `bytes` hold no UTF-8 U+FFFD. The vt100 parser behind [`screen`] drops that character, so a snapshot
+/// can show a cut that a real terminal draws as a replacement glyph. U+FFFD is the three bytes EF BF BD.
+pub fn has_no_replacement(bytes: &[u8]) -> R {
+    // U+FFFD in the U+0800..=U+FFFF form 1110xxxx 10xxxxxx 10xxxxxx is 1110_1111 10_111111 10_111101.
+    const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
+    match bytes
+        .windows(REPLACEMENT.len())
+        .position(|window| window == REPLACEMENT)
+    {
+        Some(at) => Err(format!("U+FFFD at byte {at}").into()),
+        None => Ok(()),
+    }
+}
+
 /// Text without escape sequences (CSI, OSC and two-byte ones) and whitespace.
 pub fn squash(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);

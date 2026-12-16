@@ -354,8 +354,73 @@ fn ioracle_pty_a_public_gap_is_a_timeline_row_with_its_reason() -> R {
     Ok(())
 }
 
+/// The bytes of one ECMA-48 escape starting at `at` (ESC), and the index just after it.
+fn skip_escape(bytes: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    if i >= bytes.len() {
+        return i;
+    }
+    match bytes[i] {
+        b'[' => {
+            i += 1;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            i.saturating_add(1).min(bytes.len())
+        }
+        b']' => {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == 0x07 {
+                    return i + 1;
+                }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            i
+        }
+        _ => i + 1,
+    }
+}
+
+/// U+2026 (E2 80 A6) occurs in `raw` with `tail` as the nearest text before it. Escapes, ASCII
+/// controls and ASCII whitespace between the two are the terminal's own framing of a wrapped row.
+fn mark_follows(raw: &[u8], tail: &[u8]) -> bool {
+    // U+2026 in the U+0800..=U+FFFF form 1110xxxx 10xxxxxx 10xxxxxx is 1110_0010 10_000000 10_100110.
+    const MARK: [u8; 3] = [0xE2, 0x80, 0xA6];
+    let mut recent = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x1b {
+            i = skip_escape(raw, i);
+            continue;
+        }
+        if raw[i].is_ascii_whitespace() || raw[i].is_ascii_control() {
+            i += 1;
+            continue;
+        }
+        if raw[i..].starts_with(&MARK) {
+            if recent.ends_with(tail) {
+                return true;
+            }
+            i += MARK.len();
+            recent.clear();
+            continue;
+        }
+        recent.push(raw[i]);
+        if recent.len() > tail.len() {
+            recent.drain(..recent.len() - tail.len());
+        }
+        i += 1;
+    }
+    false
+}
+
 /// CR-065 (IAUD-005): a Timeline row whose summary was cut at 512 bytes ends with `…`; the whole text stays in the
-/// message's own block in the Workspace.
+/// message's own block in the Workspace. From the Timeline's opening the raw bytes the host wrote (not the vt100
+/// snapshot, which drops U+FFFD) contain that mark for each cut summary and no U+FFFD.
 #[test]
 fn ioracle_pty_a_cut_timeline_summary_ends_with_a_mark() -> R {
     let fixture = Fixture::new("mouse = false\n")?;
@@ -386,6 +451,7 @@ fn ioracle_pty_a_cut_timeline_summary_ends_with_a_mark() -> R {
     for _ in 0..30 {
         tui.key(DOWN)?;
     }
+    let opened = tui.pty.output().len();
     tui.key(b"\r")?;
     tui.screen_until("the Timeline", |s| s.contains("> #"))?;
     tui.key(b"a")?;
@@ -395,6 +461,21 @@ fn ioracle_pty_a_cut_timeline_summary_ends_with_a_mark() -> R {
             && s.contains(&format!("#{cjk_seq} public.message"))
             && s.contains('汉')
     })?;
+    // Raw bytes from the Timeline's opening. U+FFFD is EF BF BD; the mark U+2026 is E2 80 A6, once per cut summary.
+    let raw = &tui.pty.output()[opened..];
+    let replacement = pty::has_no_replacement(raw);
+    assert!(
+        replacement.is_ok(),
+        "U+FFFD in the raw terminal bytes from the Timeline's opening: {replacement:?}"
+    );
+    assert!(
+        mark_follows(raw, b"q"),
+        "U+2026 for the 600-byte cut summary"
+    );
+    assert!(
+        mark_follows(raw, "汉".as_bytes()),
+        "U+2026 for the 300-character cut summary"
+    );
     // One summary as drawn: the rest of its first row and the rows it wraps into, which hold its own characters only.
     let text = |seq: i64, own: [char; 3]| -> R<String> {
         let shown = rows(&list);
