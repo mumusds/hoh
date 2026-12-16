@@ -4,6 +4,9 @@
 //! Deliberately not named `test_015_*`: `test_015_01_*` is reserved for S4b-2 step 2 once the
 //! full TUI draw-path wiring, guard, and four-path PTY proofs land.
 
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+
 /// Completely independent per-case classifier and CR-048 decision-2 oracle derived solely from
 /// CR-028 §4 rule 2 and CR-048 decisions 1-2 text (T07S4B1-104, T07S4B1-301).
 ///
@@ -26,7 +29,7 @@ mod independent {
     const GRID_LEN: usize = (ROWS as usize) * (COLUMNS as usize);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum PathKind {
+    pub enum PathKind {
         Direct,
         Ssh,
         Tmux,
@@ -34,18 +37,18 @@ mod independent {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    pub(super) struct SnapCell(u16, u16, Vec<i64>, bool, bool);
+    pub struct SnapCell(u16, u16, Vec<i64>, bool, bool);
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct SnapScreen {
+    pub struct SnapScreen {
         cursor: [u16; 2],
         cells: Vec<SnapCell>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct SnapPane {
+    pub struct SnapPane {
         origin: [u16; 2],
         cursor: [u16; 2],
         rows: Vec<Vec<i64>>,
@@ -53,7 +56,7 @@ mod independent {
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct SnapStage {
+    pub struct SnapStage {
         outer: SnapScreen,
         pane: Option<SnapPane>,
         dsr: Option<[u16; 2]>,
@@ -61,7 +64,7 @@ mod independent {
 
     #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct SnapCase {
+    pub struct SnapCase {
         start: [u16; 2],
         copies: u16,
         before_ruler: SnapStage,
@@ -69,17 +72,17 @@ mod independent {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(super) enum IndepCaseResult {
+    pub enum IndepCaseResult {
         Safe(u16),
         Unsafe(Vec<String>),
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(super) struct IndepCaseResults {
-        pub(super) start: IndepCaseResult,
-        pub(super) non_zero: IndepCaseResult,
-        pub(super) concatenation: IndepCaseResult,
-        pub(super) last_column: IndepCaseResult,
+    pub struct IndepCaseResults {
+        pub start: IndepCaseResult,
+        pub non_zero: IndepCaseResult,
+        pub concatenation: IndepCaseResult,
+        pub last_column: IndepCaseResult,
     }
 
     impl IndepCaseResults {
@@ -106,7 +109,7 @@ mod independent {
                 || matches!(self.last_column, IndepCaseResult::Unsafe(_))
         }
 
-        pub(super) fn union_reasons(&self) -> BTreeSet<String> {
+        pub fn union_reasons(&self) -> BTreeSet<String> {
             let mut union = BTreeSet::new();
             for case in [
                 &self.start,
@@ -125,21 +128,21 @@ mod independent {
     }
 
     /// Raw committed table read directly from JSON without calling `PathTable` or `classify.rs`.
-    pub(super) struct RawCommittedTable {
-        pub(super) path: PathKind,
-        pub(super) observations: Vec<RawObservation>,
-        pub(super) ranges: Vec<(u32, u32, usize)>,
-        pub(super) sequences: BTreeMap<Vec<u32>, usize>,
+    pub struct RawCommittedTable {
+        pub path: PathKind,
+        pub observations: Vec<RawObservation>,
+        pub ranges: Vec<(u32, u32, usize)>,
+        pub sequences: BTreeMap<Vec<u32>, usize>,
     }
 
-    pub(super) struct RawObservation {
-        pub(super) cells: Option<u16>,
-        pub(super) unsafe_reasons: BTreeSet<String>,
-        pub(super) cases: Vec<SnapCase>,
+    pub struct RawObservation {
+        pub cells: Option<u16>,
+        pub unsafe_reasons: BTreeSet<String>,
+        pub cases: Vec<SnapCase>,
     }
 
     impl RawCommittedTable {
-        pub(super) fn from_json_bytes(bytes: &[u8]) -> Self {
+        pub fn from_json_bytes(bytes: &[u8]) -> Self {
             let value: Value = serde_json::from_slice(bytes).unwrap();
             let path = match value["path"].as_str().unwrap() {
                 "direct" => PathKind::Direct,
@@ -311,6 +314,22 @@ mod independent {
         Some(out)
     }
 
+    fn grid_has_unpaired_continuation(grid: &[Option<&SnapCell>; GRID_LEN]) -> bool {
+        grid.iter().enumerate().any(|(idx, slot)| {
+            let Some(cell) = slot else {
+                return false;
+            };
+            if !cell.4 {
+                return false;
+            }
+            let col = idx % usize::from(COLUMNS);
+            if col == 0 {
+                return true;
+            }
+            !grid[idx - 1].is_some_and(|prev| prev.3 && !prev.4)
+        })
+    }
+
     fn grid_segment(
         grid: &[Option<&SnapCell>; GRID_LEN],
         start: i32,
@@ -342,7 +361,7 @@ mod independent {
 
     /// Independent per-case evaluation of CR-028 §4 rule 2 predicates directly from raw case
     /// snapshots, without importing anything from `classify.rs` (T07S4B1-104, T07S4B1-301).
-    pub(super) fn classify_four_cases(
+    pub fn classify_four_cases(
         path: PathKind,
         cases: &[SnapCase],
         item: &[u32],
@@ -506,6 +525,12 @@ mod independent {
             {
                 reasons.insert("ruler-changes-input-cells".to_owned());
             }
+            // Same pairing rule as classify.rs, computed on this grid (T07S4B2-R-153).
+            if grid_has_unpaired_continuation(&before_grid)
+                || grid_has_unpaired_continuation(&after_grid)
+            {
+                reasons.insert("unpaired-continuation".to_owned());
+            }
 
             let case_result = if reasons.is_empty() && span > 0 {
                 IndepCaseResult::Safe(u16::try_from(span).ok()?)
@@ -534,7 +559,7 @@ mod independent {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum IndependentVerdict {
+    pub enum IndependentVerdict {
         Rule3Safe(u16),
         Decision2Eligible(u16),
         Fallback,
@@ -542,7 +567,7 @@ mod independent {
 
     /// Independent statement of CR-028 §4 rule 3 + CR-048 decision 2 computed directly from raw
     /// committed JSON snapshots without importing anything from `classify.rs` or `width.rs`.
-    pub(super) fn verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVerdict {
+    pub fn verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVerdict {
         if raw_tables.is_empty() {
             return IndependentVerdict::Fallback;
         }
@@ -599,10 +624,19 @@ mod independent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::{
+    use hoh_client::width::{
         ADOPTS_LAST_COLUMN_EXCEPTION, CaseResult, CaseResults, Cell, Drawn, FALLBACK_ASCII,
-        Intersection, Measure, PATHS, PathTable, Placed, Range, embedded, fallback,
+        Intersection, Measure, PATHS, PathTable, Placed, Range, embedded,
     };
+
+    /// CR-028 §4 rule 4, from the code points: `<U+XXXX U+YYYY>`, uppercase, at least four digits.
+    fn reversible_ascii(cluster: &str) -> String {
+        let parts: Vec<String> = cluster
+            .chars()
+            .map(|c| format!("U+{:04X}", u32::from(c)))
+            .collect();
+        format!("<{}>", parts.join(" "))
+    }
     use super::independent::{
         self, IndepCaseResult, IndepCaseResults, IndependentVerdict, RawCommittedTable,
     };
@@ -782,7 +816,7 @@ mod tests {
                         cluster: cluster.as_str(),
                         span,
                     },
-                    None => Drawn::Fallback(fallback(cluster)),
+                    None => Drawn::Fallback(reversible_ascii(cluster)),
                 };
                 let got_drawn = ix.draw(cluster);
                 if got_drawn != want_drawn {
@@ -960,7 +994,15 @@ mod tests {
             for ch in FALLBACK_ASCII.chars() {
                 let s = ch.to_string();
                 let cases = table.case_results(&s);
-                if cases != Some(CaseResults::all_safe(1)) {
+                let safe_one = matches!(
+                    &cases,
+                    Some(got)
+                        if got.start == CaseResult::Safe(1)
+                            && got.non_zero == CaseResult::Safe(1)
+                            && got.concatenation == CaseResult::Safe(1)
+                            && got.last_column == CaseResult::Safe(1)
+                );
+                if !safe_one {
                     failures.push(format!(
                         "{}/{:?}: fallback char {ch:?} had per-case results {cases:?}",
                         table.platform, table.path
@@ -1109,7 +1151,7 @@ mod tests {
                     }
                 })
                 .collect();
-            assert_eq!(rendered, fallback(cluster));
+            assert_eq!(rendered, reversible_ascii(cluster));
         };
 
         let embedded_prod = Intersection::embedded().unwrap();
@@ -1214,10 +1256,9 @@ mod tests {
 
     #[test]
     fn acceptance_pure_independent_classifier_imports_nothing_from_classify() {
-        let src = std::fs::read_to_string(
-            repo_root().join("crates/hoh-client/src/width/acceptance_pure.rs"),
-        )
-        .unwrap();
+        let src =
+            std::fs::read_to_string(repo_root().join("crates/hoh-client/tests/width_oracle.rs"))
+                .unwrap();
         let mut forbidden = Vec::new();
         for (idx, line) in src.lines().enumerate() {
             let trimmed = line.trim();
@@ -1230,12 +1271,12 @@ mod tests {
         }
         assert!(
             forbidden.is_empty(),
-            "acceptance_pure.rs must not import anything from classify.rs (T07S4B1-301): {forbidden:?}"
+            "width_oracle.rs must not import anything from classify.rs (T07S4B1-301): {forbidden:?}"
         );
         // Verify `mod independent` itself imports nothing from `super::` or `crate::width`.
-        let start = src.find("mod independent {").expect(
-            "acceptance_pure.rs must isolate its independent classifier in `mod independent`",
-        );
+        let start = src
+            .find("mod independent {")
+            .expect("width_oracle.rs must isolate its independent classifier in `mod independent`");
         let end = src[start..]
             .find("\n#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {")
             .map(|rel| start + rel)
@@ -1410,15 +1451,88 @@ mod tests {
     }
 
     #[test]
-    fn test_t07s4b2_r154_compile_boundary_does_not_hold() {
-        let src = std::fs::read_to_string(
-            repo_root().join("crates/hoh-client/src/width/acceptance_pure.rs"),
+    fn test_t07s4b2_i5_independent_classifier_cannot_name_classify() {
+        let root = repo_root();
+        let oracle_path = root.join("crates/hoh-client/tests/width_oracle.rs");
+        let oracle = std::fs::read_to_string(&oracle_path).unwrap();
+        assert!(
+            oracle_path.starts_with(root.join("crates/hoh-client/tests")),
+            "the independent classifier must live under crates/hoh-client/tests"
+        );
+        assert!(
+            oracle.contains("mod independent {"),
+            "width_oracle.rs must isolate the classifier in mod independent"
+        );
+        // Pieces, so this file does not itself contain either forbidden path.
+        let crate_path = ["crate::", "width::", "classify::", "decode"].concat();
+        let public_path = ["hoh_client::", "width::", "classify::", "decode"].concat();
+        assert!(
+            !oracle.contains(&crate_path),
+            "oracle source names the library-internal classify path"
+        );
+        assert!(
+            !oracle.contains(&public_path),
+            "oracle source names the public classify path"
+        );
+        assert!(
+            !root
+                .join("crates/hoh-client/src/width/acceptance_pure.rs")
+                .exists(),
+            "the classifier must not remain inside the library crate"
+        );
+        let width_rs =
+            std::fs::read_to_string(root.join("crates/hoh-client/src/width.rs")).unwrap();
+        assert!(!width_rs.contains("mod independent"));
+        assert!(!width_rs.contains("acceptance_pure"));
+        let src_width = root.join("crates/hoh-client/src/width");
+        for entry in std::fs::read_dir(&src_width).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !text.contains("mod independent {"),
+                "library file {} still holds the independent classifier",
+                path.display()
+            );
+        }
+        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s4b2f1-i5-boundary");
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        reject_unresolved(&scratch, "crate_path.rs", &crate_path);
+        reject_unresolved(&scratch, "public_path.rs", &public_path);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// `path` is a fully qualified decode call. In a crate that is not `hoh_client`, both the
+    /// `crate::` spelling and the public spelling fail to resolve, and the error names that path.
+    fn reject_unresolved(dir: &Path, file_name: &str, path: &str) {
+        let src = dir.join(file_name);
+        std::fs::write(
+            &src,
+            format!("pub fn probe() {{\n    let _ = {path}(&[] as &[i64], &[] as &[u32]);\n}}\n"),
         )
         .unwrap();
-        let inside_library = src.contains("mod independent {");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| panic!("RUSTC is unset"));
+        let output = std::process::Command::new(rustc)
+            .arg("--edition=2024")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("-o")
+            .arg(dir.join(format!("{file_name}.rmeta")))
+            .arg(&src)
+            .output()
+            .unwrap_or_else(|_| panic!("rustc failed to start"));
         assert!(
-            !inside_library,
-            "compile boundary does not hold: independent classifier still lives in the hoh_client crate where crate::width::classify::decode resolves"
+            !output.status.success(),
+            "injected call compiled, status {:?}",
+            output.status.code()
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(path),
+            "compiler error did not name the injected path"
         );
     }
 }
