@@ -183,6 +183,7 @@ class T10S2BR6CBinding(unittest.TestCase):
         self.assertFalse(tui_path.sealed(got))
         for name in CONVERTERS:
             out = getattr(tui_path, name)(got)
+            self.assertTrue(out.get('invalid') or out.get('reason') == 'OBSERVATION_INVALID', (name, out))
             self.assertIn("not the derivation's", ' '.join(out.get('invalid') or out.get('error') or []), (name, out))
 
     def test_s2b_r6c_a_stale_record_is_refused(self):

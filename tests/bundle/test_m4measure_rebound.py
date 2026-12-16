@@ -291,6 +291,7 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
                 self.assertFalse(tui_path.sealed(m), 'a forged model is taken as sealed')
                 for name in CONVERTERS:
                     out = getattr(tui_path, name)(m)
+                    self.assertTrue(out.get('invalid') or out.get('reason') == 'OBSERVATION_INVALID', (name, out))
                     self.assertIn("not the derivation's", ' '.join(out.get('invalid') or out.get('error') or []), name)
                 self.assertEqual(tui_path.detach_verdict((m,))['reason'], 'OBSERVATION_INVALID')
         self.assertEqual(seen, 12)
