@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// filter: mark this line explicitly. The id is bounded by the protocol,
 /// and the reader admits only its fixed set of 15 refusal keys. JSON
 /// escapes control characters even in a derived attempt id.
+/// Drive errors and missing exit reports skip this callback (hoh-agents/src/codex.rs:977-984).
 pub(super) fn reread(attempt: &str, report: &hoh_agents::process::StreamReport) {
     if report.reread_granted == 0 && report.reread_refused == 0 {
         return;
