@@ -111,3 +111,152 @@ for length in [1048576, 1048577]:
     );
     Ok(())
 }
+
+// As in m4_setup.rs, the fixture CTO invokes this binary solely for spec-index.
+// A clean cargo test has no prebuilt m4_measure example.
+#[test]
+fn test_012_01_seventh_role_and_eight_product_blocks() -> R {
+    if std::env::var_os("HOH_T05_SPEC_INDEX").is_some() {
+        let sources = ["docs/spec/m4.md", "docs/spec/spec.md"]
+            .into_iter()
+            .map(|path| {
+                Ok(hoh_core::specindex::Source {
+                    path: path.to_owned(),
+                    bytes: std::fs::read(path)?,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let index = hoh_core::specindex::generate_index(&sources)?;
+        std::fs::write(hoh_core::specindex::PATH, index.bytes())?;
+        return Ok(());
+    }
+
+    let out = tempfile::Builder::new().prefix("s5b3-blocks-").tempdir()?;
+    let run = Command::new("python3")
+        .args(["-B", "-c", r#"
+from pathlib import Path
+import json, shlex, sys, uuid
+sys.path.insert(0, '../../scripts/product/m4measure')
+import owned, private, setup, t05_setup
+
+exe, test, out = map(Path, sys.argv[1:])
+index = out / 'index'
+index.write_text('#!/bin/sh\n[ "$1" = spec-index ] || exit 2\n'
+                 'HOH_T05_SPEC_INDEX=1 exec ' + shlex.quote(str(test)) +
+                 ' --exact t05::test_012_01_seventh_role_and_eight_product_blocks\n')
+index.chmod(0o755)
+registrations = []
+p = private.Private(out, uuid.uuid4().hex[:16], register=registrations.append)
+try:
+    p.start()
+    p.start_slice()
+    with owned.Owned('t05-blocks') as ledger:
+        chain = t05_setup.Blocks(p, exe, index, ledger=ledger)
+        chain.host_duty = ledger.register('host', 't05-blocks', stop=chain.stop_host, ended=chain.host_ended)
+        try:
+            run = chain.build(out / 'expected')
+            assert chain.runs == [chain.runs[0], run] and chain.runs[0] != run
+            assert chain.snapshot(chain.runs[0])['state'] == 'CANCELLED'
+            roles = {m['role']: m['agent'] for m in chain.get(f'/v1/runs/{run}/team')['items']}
+            tasks = [t for t in chain.tasks(run) if t['role'] == 't05reader']
+            facts = dict(run_id=run, roles=roles, readers=len(tasks),
+                         read_only=len(tasks) == 1 and tasks[0]['writer'] is False,
+                         candidates=[e['payload']['candidate_id'] for e in chain.matching('candidate.frozen', run)])
+            replies = chain.fixture_rows('t05-result.jsonl')
+            if len(replies) == 1 and len(tasks) == 1:
+                reply = replies[0]
+                assert reply['run_id'] == run and reply['task_id'] == tasks[0]['task_id']
+                assert reply['role'] == 't05reader' and reply['status'] == 'COMPLETED'
+                facts['result'] = reply['attempt_id']
+                facts['states'] = [e['payload']['to'] for e in chain.matching('attempt.moved', run)
+                                   if e['payload']['attempt_id'] == reply['attempt_id']]
+            print(json.dumps(facts))
+        except setup.StepFailed as error:
+            print('failed setup step', error.step, file=sys.stderr)
+            raise SystemExit(1) from None
+        except private.SetupError as error:
+            print('setup failure', error.reason, file=sys.stderr)
+            raise SystemExit(1) from None
+        finally:
+            errors = chain.cancel_runs()
+            chain.close()
+            assert not errors, 'cancellation failed'
+    assert owned.all_ended(ledger.rows())
+finally:
+    assert not p.close()['problems'], 'private manager cleanup failed'
+"#])
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(std::env::current_exe()?)
+        .arg(out.path())
+        .output()?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let facts: Value = serde_json::from_slice(&run.stdout)?;
+    println!("t05-blocks product+synthetic {facts}");
+    let dir = out.path().join("expected");
+    let kinds = [
+        "message", "task", "tool", "diff", "test", "evidence", "decision", "handoff",
+    ];
+    let missing = kinds
+        .iter()
+        .filter(|kind| !dir.join(format!("{kind}.json")).is_file())
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "missing independently checked block records: {missing:?}"
+    );
+    let roles = facts["roles"].as_object().ok_or("team")?;
+    assert_eq!(roles.len(), 7);
+    assert_eq!(roles.values().filter(|a| *a == "claude").count(), 6);
+    assert_eq!(roles["t05reader"], "codex");
+    assert_eq!(facts["readers"], 1);
+    assert_eq!(facts["read_only"], true);
+    assert!(facts["result"].is_string());
+    assert_eq!(
+        facts["states"].as_array().ok_or("states")?.last(),
+        Some(&Value::from("SETTLED"))
+    );
+    assert!(
+        facts["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "RUNNING")
+    );
+    assert_eq!(facts["candidates"].as_array().ok_or("candidates")?.len(), 1);
+    let mut ids = std::collections::BTreeSet::new();
+    for kind in kinds {
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(format!("{kind}.json")))?)?;
+        let body = std::fs::read(dir.join(format!("{kind}.txt")))?;
+        assert_eq!(record["kind"], kind);
+        assert_eq!(record["run_id"], facts["run_id"]);
+        assert_eq!(record["candidate_id"], facts["candidates"][0]);
+        assert!(ids.insert(record["block_id"].as_str().ok_or("block id")?.to_owned()));
+        assert!(record["seq"].as_u64().is_some_and(|n| n > 0));
+        assert_eq!(record["sha256"], sha256_hex(&body));
+        assert_eq!(record["bytes"], body.len());
+        let marker = record["X"].as_str().ok_or("marker")?;
+        assert_eq!(marker.len(), 24);
+        let text = std::str::from_utf8(&body)?;
+        let hits = text
+            .match_indices(marker)
+            .map(|(pos, _)| pos)
+            .collect::<Vec<_>>();
+        assert_eq!(hits.len(), 2, "{kind}");
+        assert_eq!(record["x1"], hits[0]);
+        assert_eq!(record["x2"], hits[1]);
+        if matches!(kind, "message" | "test" | "tool") {
+            assert_eq!(hits, [0, body.len() - marker.len()]);
+        }
+        if kind == "tool" {
+            assert_eq!(body.len(), 20_971_520);
+            assert_eq!(record["attempt_id"], facts["result"]);
+        }
+        println!("{kind} {} {:?} {}", body.len(), hits, record["sha256"]);
+    }
+    Ok(())
+}
