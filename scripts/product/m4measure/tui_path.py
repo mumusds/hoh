@@ -26,11 +26,12 @@ Here:
 - The evidence is two append-only logs of primitive observations (DC-T10S2B-OBS r4 P1): the proxy's journal and
   the driver's, each line one observation at one CLOCK_MONOTONIC instant (`seq`, `mono_ns`, its
   kind's fields, `of` to the earlier line it belongs to), no stored duration, end, total, count or summary. GRAMMAR
-  declares every kind; `load` checks only the generic invariants; `derive` places every line in ONE pass per log and
-  compares the two logs on the shared clock and boot (P2), giving an immutable `Model` (P3) or OBSERVATION_INVALID
-  naming the line's seq. Every converter takes only the model: `attach_window` (the Q6 attach window), `cache_facts`
-  and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7), `detach_sample` and `detach_verdict`
-  (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
+  declares every kind; `load` checks only the generic invariants; `derive` holds the lifecycle lines and the two logs'
+  shared clock and boot to R4's table (tui_rules.R4) and places every line of the sections in ONE pass per log
+  (P2), giving a sealed `Model` (P3, r5 M5; each field's producer lines in tui_rules.TRACE) or OBSERVATION_INVALID
+  naming the row or the line's seq. Every converter takes only the model: `attach_window` (the Q6 attach window),
+  `cache_facts` and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7), `detach_sample` and
+  `detach_verdict` (tui_judge.detach_clause on the tuple of the round's models), `input_samples` and `input_verdict`
   (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
 - Both producers' facts come from the REPLAY journals (DC-T10S2B-OBS r6 A1.1), never from a live log: `read_proxy` and
@@ -38,9 +39,17 @@ Here:
   section over their recorded calls, and refuse it unless the directory holds none of REFUSALS (a run that is not
   whole, C12.3), the report's `sources` are exactly the sealed files there, each with the digest it has now (C12.2), the
   replay is valid (no divergence, the live journal equal to the replay's, the metamorphic check clean, no capture
-  overflow, no token outside its header), the write-outs' primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each capture cap is
-  the production one; the derivation checks B4's relations (proxy_checks.relation_problems). The model's full rebuild
-  from replay.json with its digest binding (A1.7) is phase C.
+  overflow, no token outside its header), the report's own journal and capture are the sealed files' (R-1851), the
+  write-outs' primitive invariants hold (proxy_checks, A1.2 and B5 b; driver_checks, A1.2, B5 a and b, C3) and each
+  capture cap is the production one; the derivation checks B4's relations (proxy_checks.relation_problems).
+- A run's model has one way in (A1.7): tui_bind.bind_run judges the run with those two readers in the measure phase and
+  binds its report, and `read_run` builds the model from the bound replay.json alone (derive.bound_replay).
+
+An observation is VALID iff A1.2's invariants hold, the replay consumed every record without divergence, the live journals
+are the replay's, A1.3's checks pass, R4 accepts the lifecycle, and the report is bound. Guaranteed then: every number a
+converter reports is the output of the producers' own code on the recorded inputs at the recorded clock values. Not checked:
+in the sections nothing (they are re-executed), outside them all but R4's rows (R5; docs/m4-fixture-verification.md says for
+each converter field why an unchecked ordering cannot change it).
 """
 from __future__ import annotations
 
@@ -48,7 +57,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, replace
 from pathlib import Path
 
 import driver_checks
@@ -56,8 +65,9 @@ import judge
 import private
 import proxy_checks
 import tui_judge
+import tui_rules
 from deadline import Deadline
-from derive import Unbound, bound_replay, result  # noqa: F401 (phase C's names)
+from derive import Unbound, bound_replay, result
 from private import SetupError
 from proc import alive_as, cgroup_of, parent, start_time, stat_fields, write_json
 
@@ -587,7 +597,10 @@ class Attach:
 @dataclass(frozen=True)
 class Detach:
     """The detach's instants from the driver's log (S3-A writes them): the Enter, the TUI's exit, the restore, the
-    lock window; None where the log has none."""
+    lock window; None where the log has none. With all of them, the commands of the sample (r5 M6: selected here, the
+    look-back window is the derivation's alone): `commands` every (name, command_id) whose attempt overlaps
+    [Enter - 1 s, the sample's end], `send_input` the SendInput in flight at the Enter (an attempt spanning it, no
+    response by then): (command_id, its first attempt's start, its first response head or None)."""
     enter: int | None
     exit: int | None
     restore: int | None
@@ -596,20 +609,33 @@ class Detach:
     commands: tuple = ()
     send_input: tuple | None = None
 
+    def whole(self) -> bool:
+        return None not in (self.enter, self.exit, self.restore, self.lock_from, self.lock_until)
 
-# Phase C's names on the old behaviour (the red commit's stub): no seal, no binding, a run read from a directory.
+
 @dataclass(frozen=True)
 class Source:
+    """What the model's journals are from (A1.7): the sha256 of the bound replay.json, of the measured m4_measure that
+    wrote it, and of each sealed file it was made from."""
     replay_sha256: str
     executable_sha256: str
-    captures: tuple
+    captures: tuple           # ((name, sha256), ...)
+
+
+_SEAL = object()              # the derivation's private token: what builds a Model
+_DERIVED = set()              # the digest of every model the derivation built
 
 
 @dataclass(frozen=True)
 class Model:
     """One TUI run derived from its two logs (P2, P3), built only by `derive`: `invalid` says why it is
-    OBSERVATION_INVALID (then it holds no fact), else every value the converters use."""
+    OBSERVATION_INVALID (then it holds no fact), else every value the converters use, each traced to its producer's
+    lines by tui_rules.TRACE. Sealed (r5 M5): the constructor refuses without the derivation's token, and a converter
+    takes only a model whose content is one the derivation built (`sealed`): a replaced, rebuilt or mutated one is
+    OBSERVATION_INVALID."""
+    seal: InitVar[object]
     invalid: tuple = ()
+    source: Source | None = None       # the bound report (A1.7)
     driver: tuple | None = None        # (pid, start_time): the outer timer
     tui: tuple | None = None           # the registered TUI, the one the driver published and spawned (R-503, R-509)
     proxy: tuple | None = None         # the proxy, as both logs name it
@@ -620,22 +646,31 @@ class Model:
     sent: tuple = ()                   # ((size, (id, ...)), ...) in phase order
     samples: tuple = ()                # ((size, (Sample, ...)), ...)
     detach: Detach | None = None
-    source: Source | None = None
+
+    def __post_init__(self, seal):
+        if seal is not _SEAL:
+            raise TypeError('a Model is built only by the derivation (tui_path.derive)')
 
 
-_SEAL = None
+def _digest(m: Model) -> str:
+    """The sha256 of the model's canonical serialization: every value of every nested record, with its type."""
+    return hashlib.sha256(repr(m).encode('utf-8', 'backslashreplace')).hexdigest()
 
 
 def _model(**facts) -> Model:
-    return Model(**facts)
+    m = Model(_SEAL, **facts)
+    _DERIVED.add(_digest(m))
+    return m
 
 
 def _invalid(*why) -> Model:
-    return Model(invalid=why)
+    """An invalid observation (C11): a new model with its reasons alone, never a valid one with facts taken away."""
+    return _model(invalid=tuple(str(w)[:300] for w in why)[:10])
 
 
 def sealed(m) -> bool:
-    return isinstance(m, Model)
+    """`m` is a model the derivation built, as it built it."""
+    return isinstance(m, Model) and _digest(m) in _DERIVED
 
 
 def _fields(line: Line) -> dict:
@@ -651,7 +686,6 @@ class _Proxy:
         self.conns, self.requests, self.responses = {}, {}, {}
         self.events = []
         self.stopped = None
-        self.restored = None
 
     def bad(self, line: Line, why: str):
         raise Unplaced(f'proxy line {line.seq} ({line.kind}): {why}')
@@ -668,8 +702,6 @@ class _Proxy:
         for line in self.lines:
             getattr(self, 'on_' + line.kind)(line)
         for seq, c in self.conns.items():
-            if c['connect'] is None or c['end'] is None:
-                raise Unplaced(f'proxy line {seq} (accept): its relay never connected or never ended')
             claimed = sum(self.requests[r]['length'] or 0 for r in c['requests'])
             if any(self.requests[r]['length'] is None for r in c['requests']) or claimed != c['read']:
                 raise Unplaced(f'proxy line {seq} (accept): {c["read"]} accepted byte(s), {claimed} in complete '
@@ -677,20 +709,15 @@ class _Proxy:
             if c['written'] != c['read']:
                 raise Unplaced(f'proxy line {seq} (accept): {c["read"] - c["written"]} accepted byte(s) never '
                                'written to the host (E2)')
-        if self.restored is not True:
-            raise Unplaced('proxy: the socket names were not exchanged back')
         relations = proxy_checks.relation_problems(
             [dict(line.fields, seq=line.seq, kind=line.kind, of=line.of) for line in self.lines])
         if relations:
             raise Unplaced(f'proxy: {relations[0]}')
 
     def on_begin(self, line):
-        self.identity = (line['pid'], line['start_time'])
-        self.boot = (line['boot_id'], line['time_ns'])
+        pass
 
     def on_accept(self, line):
-        if self.stopped is not None:
-            self.bad(line, 'after the stop')
         self.conns[line.seq] = {'connect': None, 'end': None, 'read': 0, 'written': 0, 'writes': [], 'requests': [],
                                 'client_eof': None, 'client_close': None, 'host_shut': None, 'host_eof': None,
                                 'client_shut': None}
@@ -847,18 +874,13 @@ class _Proxy:
         c['end'] = line.seq
 
     def on_stop(self, line):
-        if self.stopped is not None:
-            self.bad(line, 'a second stop')
         self.stopped = line.seq
 
     def on_swap_back(self, line):
-        if self.restored is not None or self.stopped is None:
-            self.bad(line, 'the names exchanged back twice or before the stop')
-        self.restored = line['restored']
+        pass
 
     def on_exit(self, line):
-        if line['status'] != 0:
-            self.bad(line, f'the proxy exited {line["status"]}')
+        pass
 
     def request_end(self, seq: int) -> tuple[int, str]:
         """P4: the body's end; else the earliest instant at which no response can still be awaited, after the
@@ -960,7 +982,6 @@ class _Driver:
         self.once(line)
 
     def on_release(self, line):
-        self.need(line, 'plan', 'proxy')
         self.once(line)
 
     def on_phase(self, line):
@@ -983,16 +1004,11 @@ class _Driver:
 
     def on_tui(self, line):
         self.need(line, 'attach')
-        if self.one['child']['pid'] != line['pid']:
-            self.bad(line, 'the TUI published is not the child spawned (R-503)')
         if self.settles.get(self.one['attach'].seq) is None:
             self.bad(line, 'published before the first screen settled')
         self.once(line)
 
     def on_registered(self, line):
-        tui = self.one['tui']
-        if (line['unit'], line['pid'], line['start_time']) != (tui['unit'], tui['pid'], tui['start_time']):
-            self.bad(line, 'the registered TUI is not the one published (R-509)')
         self.once(line)
 
     def on_input(self, line):
@@ -1112,21 +1128,14 @@ class _Driver:
 
     def on_proxy_exit(self, line):
         self.once(line)
-        if (line['exit'], line['killed']) != (0, False):
-            self.bad(line, 'the proxy did not exit 0 on its stop')
 
     def on_stop(self, line):
-        self.bad(line, f'the driver stopped: {line["why"][:120]}')
+        self.once(line)
 
     def on_exit(self, line):
-        if line['status'] != 0:
-            self.bad(line, f'the driver exited {line["status"]}')
-        self.need(line, 'registered', 'hangup', 'tui_exit', 'proxy_exit')
+        self.need(line, 'registered')
         if self.awaiting is not None or self.phases[-1][0].seq not in self.settles:
             self.bad(line, 'an input or a phase still open at the exit')
-        last = self.lines[line.seq - 1]
-        if last.kind != 'proxy_exit':
-            self.bad(line, 'the exit not right after the proxy\'s')
 
     def model(self):
         attach = self.one['attach']
@@ -1164,51 +1173,65 @@ class _Driver:
                     sent=tuple(sent), samples=tuple(samples), detach=detach)
 
 
-def derive(proxy_raw: list, driver_raw: list, refused=(), source=None) -> Model:
+def _at_detach(requests: tuple, dt: Detach) -> Detach:
+    """`dt` with the detach sample's commands (Detach), when the log has every instant of it."""
+    if not dt.whole():
+        return dt
+    end = max(dt.exit, dt.restore)
+    mine = sorted((r for r in requests if r.command is not None), key=lambda r: (r.start, r.seq))
+    near = [r.command for r in mine if r.end >= dt.enter - DETACH_LOOKBACK_NS and r.start <= end]
+    send = None
+    for cid in dict.fromkeys(r.command[1] for r in mine if r.command[0] == 'SendInput'):
+        tries = [r for r in mine if r.command[1] == cid]
+        first = min((r.head for r in tries if r.head is not None), default=None)
+        if any(r.start <= dt.enter <= r.end for r in tries) and (first is None or first > dt.enter):
+            send = (cid, tries[0].start, first)
+    return replace(dt, commands=tuple(dict.fromkeys(near)), send_input=send)
+
+
+def derive(proxy_raw: list, driver_raw: list, refused=(), source: Source | None = None) -> Model:
     """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (their replay journals) through
-    `load`'s generic invariants, then ONE pass each that places every line, then the cross-log comparisons on the
-    shared CLOCK_MONOTONIC and boot: both logs on one boot and time namespace (run.boot: every verdict); the proxy
-    the driver started is the one that wrote the proxy log (run.proxy: every verdict); the proxy's lines within the
-    driver's proxy-start and proxy-exit lines (run.window: every verdict); the getRun watermark read by a getRun
-    request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID naming
-    the seq, and the model holds no fact. Never an exception. `refused`: the problems `read_proxy` and `read_driver`
-    found in the replay and the write-outs (each makes the model invalid)."""
+    `load`'s generic invariants, then R4's table over the lifecycle lines and both logs (tui_rules.R4: one boot and time
+    namespace, the proxy log the driver's proxy's and inside its window, three processes, the start and end orders, the
+    exits), then ONE pass each that places every line of the sections and reads its facts; the getRun watermark read by a
+    getRun request that started in the attach window (attach.head_seq: cache_verdict). Any problem: OBSERVATION_INVALID
+    naming the first broken row and the first line each pass refuses, and the model holds no fact. Never an exception.
+    `refused`: the problems the reader found (each makes the model invalid). `source`: the bound replay.json the logs are
+    from (`read_run`); logs from anywhere else are no observation (A1.7)."""
     if refused:
-        return Model(invalid=tuple(str(p)[:300] for p in refused)[:10])
+        return _invalid(*refused)
+    if not isinstance(source, Source):
+        return _invalid('replay.json: not bound: these journals are no run\'s (A1.7)')
+    found = []
     try:
         plines, problems = load(proxy_raw, 'proxy')
         dlines, more = load(driver_raw, 'driver')
         if problems or more:
-            return Model(invalid=(problems + more)[:10])
-        p = _Proxy(plines)
-        p.run()
+            return _invalid(*problems, *more)
+        broken = tui_rules.protocol(tui_rules.Logs(plines, dlines))
+        found += [broken] if broken else []
+        p, d = _Proxy(plines), _Driver(dlines)
+        for one in (p, d):
+            try:
+                one.run()
+            except Unplaced as exc:
+                found.append(str(exc))
+        if found:
+            return _invalid(*found)
         requests, events = p.model()
-        d = _Driver(dlines)
-        d.run()
         run = d.model()
-        if run['boot'] != p.boot:
-            raise Unplaced('run.boot: the proxy and the driver are not on one boot and time namespace')
-        if run['proxy'] != p.identity:
-            raise Unplaced("run.proxy: the proxy log is not the driver's proxy's")
-        if not (d.one['begin'].mono_ns <= plines[0].mono_ns and plines[-1].mono_ns <= d.one['proxy_exit'].mono_ns):
-            raise Unplaced("run.window: the proxy log lies outside the driver's start and its proxy's exit")
-        early = [line.seq for line in plines if line.kind == 'accept' and line.mono_ns < d.one['attach'].mono_ns]
-        if early:
-            raise Unplaced(f'run.window: proxy line {early[0]} (accept): a connection before the TUI was spawned')
-        if run['driver'] in (run['tui'], run['proxy']) or run['tui'] == run['proxy']:
-            raise Unplaced('run.identity: the driver, its TUI and its proxy are not three processes')
         start, first, read, stable, child = run['attach']
         runs = [r for r in requests if r.kind == 'run' and start <= r.start <= stable and r.status == 200]
         head_seq = runs[0].watermark if runs else None
         attach = Attach(start=start, first_screen=first, first_screen_read=read, stable=stable, child_pid=child,
                         head_seq=head_seq)
-        return Model(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
-                     requests=requests, events=events, sent=run['sent'], samples=run['samples'],
-                     detach=run['detach'])
+        return _model(source=source, driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'],
+                      attach=attach, requests=requests, events=events, sent=run['sent'], samples=run['samples'],
+                      detach=_at_detach(requests, run['detach']))
     except Unplaced as exc:
-        return Model(invalid=(str(exc)[:300],))
+        return _invalid(*found, str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
-        return Model(invalid=(f'the logs did not derive: {type(exc).__name__}',))
+        return _invalid(*found, f'the logs did not derive: {type(exc).__name__}')
 
 
 def _said(diagnostic) -> str:
@@ -1219,18 +1242,29 @@ def _said(diagnostic) -> str:
     return ' '.join([str(diagnostic.get('reason')), *more])[:200]
 
 
+VALID = {'valid': True, 'problems': [], 'divergences': [], 'journal_equal': True, 'journal_problems': []}
+
+
+def _same(a, b) -> bool:
+    """One JSON value: of the same types too (Python's True equals 1, its 1 equals 1.0)."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 def _refusals(part: dict) -> list:
-    """Why one half of a replay (its verdict, its metamorphic result) is not valid, in its own words."""
+    """Why one half of a replay (its verdict, its metamorphic result) is not valid, in its own words: valid is exactly
+    the verdict a replay without any diagnostic writes (proxy_replay.rs `judged`)."""
     verdict, metamorphic = part['verdict'], part.get('metamorphic')
-    if verdict.get('valid') is True:
-        return []
-    problems = [f'replay: {_said(p)}' for p in (verdict.get('problems') or []) + (verdict.get('divergences') or [])]
+    problems = [f'replay: {_said(p)}' for key in ('problems', 'divergences') for p in _listed(verdict, key)]
     if verdict.get('journal_equal') is not True:
         problems.append('replay: the live journal is not the replay\'s')
-        problems += [f'replay: {_said(p)}' for p in (verdict.get('journal_problems') or [])[:5]]
-    if (metamorphic or {}).get('differences'):
+        problems += [f'replay: {_said(p)}' for p in _listed(verdict, 'journal_problems')[:5]]
+    if not isinstance(metamorphic, dict) or metamorphic.get('differences') != []:
         problems.append('replay: the metamorphic check found a difference')
-    return problems or ['replay: not valid']
+    return problems or ([] if _same(verdict, VALID) else ['replay: not valid'])
+
+
+def _listed(part: dict, key: str) -> list:
+    return part[key] if isinstance(part.get(key), list) else []
 
 
 def _cap_problems(journal: list, end, cap: int) -> list:
@@ -1282,6 +1316,46 @@ def _binding(d: Path, replay: dict, half: str) -> list:
     return problems
 
 
+def _part(replay, half: str) -> tuple:
+    """`half`'s object of a replay.json when its replay was valid and it holds a journal, else None; the problems."""
+    if not isinstance(replay, dict):
+        return None, ['replay.json: no verdict or journal']
+    whose, part = ('', replay) if half == 'proxy' else (f'{half} ', replay.get(half))
+    if not isinstance(part, dict) or not isinstance(part.get('verdict'), dict):
+        return None, [f'replay.json: no {whose}verdict or journal']
+    refused = _refusals(part)
+    if not refused and not isinstance(part.get('journal'), list):
+        refused = [f'replay.json: no {whose}verdict or journal']
+    return (None if refused else part), refused
+
+
+def _published(d: Path, part: dict, half: str) -> list:
+    """R-1851: what the report publishes is the sealed files' (C7.5, C12.4): its journal line for line the sealed
+    journal's, its `capture` the fields of the call records' end record. The report's own digest is bound after this
+    (A1.7, tui_bind); here an edit of it between the replay and the binding is seen. No fact is read from the live
+    journal: it can only refuse."""
+    calls, _, _, journal = SEALED[half]
+    try:
+        live = [json.loads(line) for line in (d / journal).read_bytes().splitlines()]
+        end = json.loads((d / calls).read_bytes().splitlines()[-1])
+    except (OSError, ValueError, IndexError) as exc:
+        return [f'replay.json: the sealed files are not read: {type(exc).__name__}']
+    problems = []
+    if not _same(part['journal'], live):
+        problems.append(f'replay.json: its journal is not {journal} (R-1851)')
+    capture = part.get('capture')
+    if not isinstance(capture, dict) or not isinstance(end, dict) or not _within(capture, end):
+        problems.append(f'replay.json: its capture is not the end record of {calls} (R-1851)')
+    return problems
+
+
+def _within(a, b) -> bool:
+    """Every field of `a`, at any depth of objects, is `b`'s."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(k in b and _within(v, b[k]) for k, v in a.items())
+    return _same(a, b)
+
+
 def _half(d: Path, half: str) -> tuple:
     """`half`'s object of D/replay.json when it may be used, else None; the problems found."""
     problems = _markers(d)
@@ -1289,16 +1363,9 @@ def _half(d: Path, half: str) -> tuple:
         replay = json.loads((d / 'replay.json').read_text())
     except (OSError, ValueError) as exc:
         return None, problems + [f'replay.json: {type(exc).__name__}']
-    if not isinstance(replay, dict):
-        return None, problems + ['replay.json: no verdict or journal']
-    whose, part = ('', replay) if half == 'proxy' else (f'{half} ', replay.get(half))
-    if not isinstance(part, dict) or not isinstance(part.get('verdict'), dict):
-        return None, problems + [f'replay.json: no {whose}verdict or journal']
-    refused = _refusals(part)
-    if not refused:
-        refused = _binding(d, replay, half)
-        if not isinstance(part.get('journal'), list):
-            refused.append(f'replay.json: no {whose}verdict or journal')
+    part, refused = _part(replay, half)
+    if part is not None:
+        refused = _binding(d, replay, half) or _published(d, part, half)
     return (None if problems or refused else part), problems + refused
 
 
@@ -1334,23 +1401,50 @@ def read_driver(d: Path) -> tuple[list, list]:
                                                                       DRIVER_CAPTURE_CAP)]
 
 
+REPORT = {'proxy': ('schema', 'verdict', 'metamorphic', 'capture', 'journal', 'driver', 'sources'),
+          'driver': ('schema', 'verdict', 'metamorphic', 'capture', 'journal')}
+SCHEMAS = {'proxy': 'm4_measure.proxy_replay/1', 'driver': 'm4_measure.driver_replay/1'}
+
+
 def read_run(evidence: Path, name: str) -> Model:
-    """A run's model from its directory: the proxy's and the driver's journals as the replay wrote them (`read_proxy`,
-    `read_driver`); a problem of either makes the model invalid."""
-    d = Path(evidence) / 'm4' / name
-    (proxy, refused), (driver, more) = read_proxy(d), read_driver(d)
-    return derive(proxy, driver, refused=refused + more)
+    """The model of the TUI run bound as `name` (tui_bind.bind_run), and the only way to a run's model: both halves'
+    journals from the bound replay.json alone (`derive.bound_replay`, A1.7: never a directory's, never a live log). A
+    record or a report that does not bind (another execution's, another build's, edited, incomplete) makes the model
+    invalid. Never an exception."""
+    try:
+        report, record = bound_replay(evidence, name)
+    except Unbound as exc:
+        return _invalid(f'replay.json: {exc}')
+    named = [s['name'] for s in record['captures']]
+    refused = [] if sorted(named) == sorted(SEALED['proxy'] + SEALED['driver']) else [
+        'sources: not both halves\' sealed files, each once']
+    journals = {}
+    for half, cap in (('proxy', CAPTURE_CAP), ('driver', DRIVER_CAPTURE_CAP)):
+        part, problems = _part(report, half)
+        if part is not None:
+            if set(part) != set(REPORT[half]) or part['schema'] != SCHEMAS[half]:
+                problems = [f'replay.json: not the fields of a valid {SCHEMAS[half]}']
+            problems = problems + _cap_problems(part['journal'], part.get('capture'), cap)
+            journals[half] = part['journal']
+        refused += problems if half == 'proxy' else [f'driver {p}' for p in problems]
+    source = Source(replay_sha256=record['replay_sha256'], executable_sha256=record['executable_sha256'],
+                    captures=tuple((s['name'], s['sha256']) for s in record['captures']))
+    return derive(journals.get('proxy'), journals.get('driver'), refused=refused, source=source)
 
 
 # -- the converters: each takes only the derived Model (P3) -----------------------------------------------------------
-def _why(m: Model, what: str) -> list:
-    return list(m.invalid) or [what]
+def _why(m: Model) -> list:
+    """Why no converter may use `m`: it is not the model the derivation built, or an invalid one; else nothing."""
+    if not sealed(m):
+        return ["model: not the derivation's, as it built it"]
+    return list(m.invalid)
 
 
 def attach_window(m: Model) -> dict:
     """The Q6 attach window, {start_mono_ns, first_screen_mono_ns, stable_mono_ns, head_seq}, or {invalid}."""
-    if m.invalid or m.attach is None:
-        return {'invalid': _why(m, 'no attach window')}
+    why = _why(m)
+    if why:
+        return {'invalid': why}
     a = m.attach
     return {'start_mono_ns': a.start, 'first_screen_mono_ns': a.first_screen, 'stable_mono_ns': a.stable,
             'head_seq': a.head_seq}
@@ -1360,8 +1454,10 @@ def cache_facts(m: Model) -> dict:
     """tui_judge.cache_clause's facts: each request from its start to its end (P4), its kind, limit, items, range and
     body bytes; each event's seq and the public text it carried; the attach window with the getRun watermark. Invalid:
     `requests` starts with a malformed entry (cache_clause returns OBSERVATION_INVALID) and `invalid` says why."""
-    if m.invalid or m.attach is None or m.attach.head_seq is None:
-        why = _why(m, 'no getRun watermark in the attach window')
+    why = _why(m)
+    if not why and m.attach.head_seq is None:
+        why = ['no getRun watermark in the attach window']
+    if why:
         return {'requests': [{'kind': None, 'invalid': why}], 'attach': {}, 'sse_frames': [], 'invalid': why}
     requests = [{'kind': r.kind, 'start_mono_ns': r.start, 'headers_mono_ns': r.head, 'end_mono_ns': r.end,
                  'ended_by': r.ended_by, 'bytes': r.bytes, 'limit': r.limit, 'items': r.items,
@@ -1380,10 +1476,6 @@ def cache_verdict(m: Model) -> dict:
     return tui_judge.cache_clause(facts)
 
 
-def _commands(m: Model) -> list:
-    return sorted((r for r in m.requests if r.command is not None), key=lambda r: (r.start, r.seq))
-
-
 def _attempt(r: Request) -> dict:
     return {'name': r.command[0], 'command_id': r.command[1], 'start_mono_ns': r.start, 'response_mono_ns': r.head,
             'end_mono_ns': r.end, 'status': r.status, 'ended_by': r.ended_by, 'upload_done_mono_ns': r.upload_done}
@@ -1393,9 +1485,10 @@ def command_facts(m: Model) -> dict:
     """The commands the TUI sent through the proxy, per attempt (O7, R-304): name, id, start, response head (null:
     none came), end (P4), status, how it ended, the upload's completion; `by_id` groups the attempts of one id;
     `commands` each distinct (name, command_id) in start order. Invalid: no command, `invalid` says why."""
-    if m.invalid:
-        return {'commands': [], 'attempts': [], 'by_id': {}, 'invalid': _why(m, 'no run')}
-    requests = _commands(m)
+    why = _why(m)
+    if why:
+        return {'commands': [], 'attempts': [], 'by_id': {}, 'invalid': why}
+    requests = sorted((r for r in m.requests if r.command is not None), key=lambda r: (r.start, r.seq))
     groups = {}
     for r in requests:
         groups.setdefault(r.command[1], []).append(r)
@@ -1408,48 +1501,41 @@ def command_facts(m: Model) -> dict:
 
 def detach_sample(m: Model) -> dict:
     """One tui_judge.detach_clause sample from its run's model alone (R-312, R-402, R-503): its id (the run's driver),
-    its TUI (the registered one, which the derivation bound to the child spawned and the identity published), the
-    Enter, the TUI's exit, the restore and the lock window from the driver's log, `commands` every command whose
-    attempt overlaps [Enter - 1 s, the sample's end] and `send_input` the SendInput in flight at the Enter (an attempt
-    spanning it, no response by then). A run without these, or an invalid one, gives a sample without its times
-    (`invalid` says why): the judge refuses it."""
-    if m.invalid or m.detach is None:
-        return {'id': None, 'invalid': _why(m, 'no run')}
+    its TUI (the registered one, which R4 binds to the child spawned and the identity published), the Enter, the TUI's
+    exit, the restore and the lock window from the driver's log, and the model's `commands` and `send_input` of that
+    window (Detach). A run without these instants (S3-A writes them, A1.10), or an invalid one, gives a sample without
+    its times (`invalid` says why): the judge refuses it."""
+    why = _why(m)
+    if not why and not m.detach.whole():
+        why = ["detach: the driver's log has no Enter, restore or lock window (S3-A)"]
+    if why:
+        return {'id': None, 'invalid': why}
     dt = m.detach
-    if None in (dt.enter, dt.exit, dt.restore, dt.lock_from, dt.lock_until):
-        return {'id': None, 'invalid': ["detach: the driver's log has no Enter, restore or lock window (S3-A)"]}
-    end = max(dt.exit, dt.restore)
-    commands, send = [], None
-    requests = _commands(m)
-    for r in requests:
-        c = {'name': r.command[0], 'command_id': r.command[1]}
-        if r.end >= dt.enter - DETACH_LOOKBACK_NS and r.start <= end and c not in commands:
-            commands.append(c)
-    for cid in dict.fromkeys(r.command[1] for r in requests if r.command[0] == 'SendInput'):
-        mine = [r for r in requests if r.command[1] == cid]
-        responses = [r.head for r in mine if r.head is not None]
-        first = min(responses) if responses else None
-        if any(r.start <= dt.enter <= r.end for r in mine) and (first is None or first > dt.enter):
-            send = {'command_id': cid, 'start_mono_ns': mine[0].start, 'response_mono_ns': first}
+    send = None if dt.send_input is None else dict(zip(('command_id', 'start_mono_ns', 'response_mono_ns'),
+                                                       dt.send_input))
     return {'id': f'{m.boot[0]}/{m.driver[0]}/{m.driver[1]}', 'tui': {'pid': m.tui[0], 'start_time': m.tui[1]},
             'enter_mono_ns': dt.enter, 'exit_mono_ns': dt.exit, 'restore_mono_ns': dt.restore,
             'lock': {'held_from_mono_ns': dt.lock_from, 'held_until_mono_ns': dt.lock_until},
-            'send_input': send, 'commands': commands}
+            'send_input': send, 'commands': [{'name': name, 'command_id': cid} for name, cid in dt.commands]}
 
 
 def detach_verdict(runs: tuple) -> dict:
     """tui_judge.detach_clause on the round: `runs` the five runs' models; each sample built here from its own model
     (no sample travels apart from its run, R-402, R-503). OBSERVATION_INVALID when `runs` is not a tuple of models,
-    a run is invalid or two runs share a driver or a TUI. The round's clocks are each run's (driver, proxy and lock
+    a run is invalid, or one process is a producer of two runs (r5 M4: a driver, a TUI or a proxy repeated, on one
+    boot): checked before any other field is read. The round's clocks are each run's (driver, proxy and lock
     poller: the lock window is in the driver's log), so a run on another boot fails CLOCK_IDENTITY; the readers are
     the first run's timer and renderer, no load agent."""
     if not isinstance(runs, tuple) or not runs or any(not isinstance(m, Model) for m in runs):
         return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: a tuple of the runs\' models'])
-    problems = [f'detach.runs: run {k}: ' + '; '.join(m.invalid)[:200] for k, m in enumerate(runs) if m.invalid]
-    for k, m in enumerate(runs):
-        for j in range(k):
-            if runs[j].driver == m.driver or runs[j].tui == m.tui:
-                problems.append(f'detach.runs: runs {j} and {k} are not two runs')
+    problems = [f'detach.runs: run {k}: ' + '; '.join(why)[:200] for k, why in enumerate(map(_why, runs)) if why]
+    if not problems:
+        seen = {}
+        for k, m in enumerate(runs):
+            for role, process in (('driver', m.driver), ('TUI', m.tui), ('proxy', m.proxy)):
+                j = seen.setdefault((m.boot[0], *process), k)
+                if j != k:
+                    problems.append(f'detach.runs: runs {j} and {k} are not two runs: one {role}')
     if problems:
         return result('FAIL', 'OBSERVATION_INVALID', error=problems[:10])
     clock = {'boot_id': runs[0].boot[0], 'time_ns': runs[0].boot[1]}
@@ -1465,8 +1551,9 @@ def input_samples(m: Model) -> dict:
     """judge.terminal_p95's inputs from the model: every size's confirmed samples (their fields as the judge and
     tui_judge.start_identity read them, the timer and start reader the driver), its sent ids, the timer and the
     renderer; or {invalid}."""
-    if m.invalid:
-        return {'samples': [], 'sent': {}, 'timer': None, 'renderer': None, 'invalid': _why(m, 'no run')}
+    why = _why(m)
+    if why:
+        return {'samples': [], 'sent': {}, 'timer': None, 'renderer': None, 'invalid': why}
     timer = {'pid': m.driver[0], 'start_time': m.driver[1]}
     samples = [{'kind': 'input', 'size': s.size, 'id': s.id, 'start_mono_ns': s.start, 'visible_mono_ns': s.visible,
                 'latency_ns': s.visible - s.start, 'read_mono_ns': s.read, 'frame_index': s.frame_index,
