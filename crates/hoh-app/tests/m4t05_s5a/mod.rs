@@ -1554,10 +1554,18 @@ enum Seen {
 /// The 403 fixture's counting proxy: the restarted host's socket moved aside, the proxy bound at `.hoh/host.sock`
 /// (where `host.json` says the host is), so every request of the client passes it. It writes down each request when
 /// it has read it and each answer's status when the host gave it, then passes the bytes on.
+///
+/// FLAKE-69 fix1b (Amendment 1 A2, mechanism 2): a health check, the reader's look for the host again, is held
+/// (neither passed on nor written down) while no 403 was answered yet, so that the look cannot hand the client the
+/// restarted host's token before a request of the client's own, sent with the old token, was answered 403 by the
+/// real host. Once one was, the held connection is closed without an answer: nothing of that look reaches the host
+/// (the test asserts it), and the reader, whose connection is stale from then on, never looks again. From the test's
+/// reconnect step on ([`Proxy::release`]) every request is passed on.
 struct Proxy {
     log: Arc<std::sync::Mutex<Vec<Seen>>>,
     open: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    released: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1579,19 +1587,29 @@ impl Proxy {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let open = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (log_in, open_in, stop_in, old) =
             (log.clone(), open.clone(), stop.clone(), old.to_owned());
+        let (refused_in, released_in) = (refused.clone(), released.clone());
         let thread = std::thread::spawn(move || {
             let mut conn = 0usize;
             while !stop_in.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client, _)) => {
                         conn += 1;
-                        let (log, open, upstream) =
-                            (log_in.clone(), open_in.clone(), upstream.clone());
-                        let (old, new) = (old.clone(), new.clone());
+                        let shared = Shared {
+                            log: log_in.clone(),
+                            open: open_in.clone(),
+                            upstream: upstream.clone(),
+                            old: old.clone(),
+                            new: new.clone(),
+                            stop: stop_in.clone(),
+                            refused: refused_in.clone(),
+                            released: released_in.clone(),
+                        };
                         std::thread::spawn(move || {
-                            let _ = relay(conn, client, &upstream, &log, &open, &old, &new);
+                            let _ = relay(conn, client, &shared);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1605,8 +1623,15 @@ impl Proxy {
             log,
             open,
             stop,
+            released,
             thread: Some(thread),
         })
+    }
+
+    /// The test's reconnect step begins: from now on every request, the health check included, is passed on.
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn log(&self) -> Vec<Seen> {
@@ -1645,16 +1670,25 @@ impl Drop for Proxy {
     }
 }
 
+/// What every connection through the proxy shares: the log, the open streams, the host's socket, the two tokens, and
+/// the proxy's flags.
+struct Shared {
+    log: Arc<std::sync::Mutex<Vec<Seen>>>,
+    open: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    upstream: PathBuf,
+    old: String,
+    new: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::atomic::AtomicBool>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// One connection through the proxy: the request head (and a body by Content-Length) read and written down, sent to
 /// the host, the answer's status line written down, everything after it copied back until the host closes.
 fn relay(
     conn: usize,
     mut client: std::os::unix::net::UnixStream,
-    upstream: &Path,
-    log: &std::sync::Mutex<Vec<Seen>>,
-    open: &std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>,
-    old: &str,
-    new: &str,
+    s: &Shared,
 ) -> std::io::Result<()> {
     use std::io::{BufRead as _, Read as _, Write as _};
     client.set_nonblocking(false)?;
@@ -1680,9 +1714,9 @@ fn relay(
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("x-hoh-token") {
                 let value = value.trim();
-                token = if value == old {
+                token = if value == s.old {
                     Token::Old
-                } else if value == new {
+                } else if value == s.new {
                     Token::New
                 } else {
                     Token::Other
@@ -1695,12 +1729,23 @@ fn relay(
     }
     let mut body = vec![0u8; length];
     client.read_exact(&mut body)?;
-    log.lock()
+    // The reader's look for the host again is held until the real host answered 403 to a request with the old
+    // token, then closed without an answer: nothing of it is passed on or written down (Proxy).
+    let seq = std::sync::atomic::Ordering::SeqCst;
+    if line == "GET /healthz" && !s.released.load(seq) {
+        while !s.refused.load(seq) && !s.stop.load(seq) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return Ok(());
+    }
+    s.log
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(Seen::Request { conn, line, token });
-    let mut host = std::os::unix::net::UnixStream::connect(upstream)?;
+    let mut host = std::os::unix::net::UnixStream::connect(&s.upstream)?;
     {
-        let mut open = open
+        let mut open = s
+            .open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         open.push(client.try_clone()?);
@@ -1716,9 +1761,13 @@ fn relay(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    log.lock()
+    s.log
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(Seen::Answer { conn, status });
+    if status == 403 {
+        s.refused.store(true, seq);
+    }
     client.write_all(status_line.as_bytes())?;
     std::io::copy(&mut answer, &mut client)?;
     Ok(())
@@ -1774,8 +1823,10 @@ fn stopped(pid: u32) -> R {
 
 /// AC-012-03, the 403 clause (lead ruling Q2; fixture 独立认证403变体): the attached client stopped, its host stopped
 /// and started again on the same socket path with another token while the client keeps the old one, a counting proxy
-/// in front of the new host, the client continued. The stream's next open is answered 403: the whole connection is
-/// stale. The draft, its cursor and the anchors are as they were (the S4 201 proof, before any error text); the status
+/// in front of the new host, the client continued. The trigger (FLAKE-69 fix1b, Amendment 1 A2): the proxy holds the
+/// reader's look for the host again, so the connection still holds the old credentials when the selected block's
+/// read goes out with the old token; the restarted host's own authentication answers it 403, and the whole
+/// connection is stale. The draft, its cursor and the anchors are as they were (the S4 201 proof, before any error text); the status
 /// names 认证失效 and stale. While stale, no key sends a request: a block's segment read, the evidence block's
 /// resolution, the Task drawer and Enter on the draft are stopped in the client, the stream does not open again and
 /// `host.json` is not read again. `connection.reconnect` (the palette) reads the credentials again, takes the getRun
@@ -1795,11 +1846,21 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     // The stop is delivered asynchronously: the host is restarted only once every thread of hoh is stopped, so its
     // stream reader cannot meet the restart's missing socket and find the new host before the proxy (S5AF2-R-203).
     stopped(tui.hoh()?.0.id())?;
+    // The project is this test's from here (FLAKE-67, REQ-010): a client whose look finds no host must not hold it
+    // while starting one.
+    let project_lock = std::fs::File::open(fixture.root())?;
+    rustix::fs::flock(
+        &project_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
     let proxy = fixture
         .restart()
         .and_then(|()| Proxy::start(&fixture.root(), &old));
     pty::signal(tui.hoh()?, Signal::CONT)?;
     let proxy = proxy?;
+    // The trigger: the reader's look is held by the proxy, the connection's host is still the one read before the
+    // restart, and the selected block's read carries the old token to the real host, which answers 403.
+    tui.key(b"\r")?;
     proxy.until("the first 403", |log| {
         log.iter()
             .any(|seen| matches!(seen, Seen::Answer { status: 403, .. }))
@@ -1812,6 +1873,8 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
             .is_some_and(|top| top.contains("host 认证失效"))
             && s.contains("认证失效 stale")
     })?;
+    // The trigger left the block expanded; it is closed, so that the read below is one attempted while stale.
+    tui.esc(0)?;
     // While stale: the selected block's segment read, the evidence block's resolution, the Task drawer, Enter on the
     // draft. Each is stopped in the client and says why; the draft stays.
     tui.key(b"\r")?;
@@ -1868,8 +1931,9 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         }),
         "before it only the old token, refused: {stale:?}"
     );
-    // connection.reconnect: the palette row just before Timeline.
+    // connection.reconnect: the palette row just before Timeline. From here the proxy passes every request on.
     let mark = stale.len();
+    proxy.release();
     palette_before_last(&mut tui)?;
     tui.screen_until("reconnected", |s| {
         s.contains("已重新连接")

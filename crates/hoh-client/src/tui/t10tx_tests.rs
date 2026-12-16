@@ -12,12 +12,33 @@ pub(super) struct Peer {
     root: tempfile::TempDir,
     pub(super) listener: UnixListener,
     pub(super) conn: Conn,
+    /// Whether `root/.hoh/host.json` names this peer (FLAKE-69 fix1b, Amendment 1 A1; DC-FLAKE69-HOST H3): the
+    /// reader's look for the host again after a 503 or a closed stream then finds the same host at once, its health
+    /// check answered by [`Peer::accept`], and asks it again.
+    found_again: bool,
 }
 
 impl Peer {
     pub(super) fn new() -> R<Self> {
+        Self::start(false)
+    }
+
+    /// A peer that is also the host `host.json` names, so that a reader's look finds it again.
+    pub(super) fn found_again() -> R<Self> {
+        Self::start(true)
+    }
+
+    fn start(found_again: bool) -> R<Self> {
         let root = tempfile::Builder::new().prefix("t10c-feed-").tempdir()?;
         let socket = root.path().join("stub");
+        if found_again {
+            std::fs::create_dir_all(root.path().join(".hoh"))?;
+            std::fs::write(
+                root.path().join(".hoh/host.json"),
+                json!({"pid": std::process::id(), "socket": socket, "token": "fixture"})
+                    .to_string(),
+            )?;
+        }
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
         let conn = Conn::new(
@@ -32,10 +53,23 @@ impl Peer {
             root,
             listener,
             conn,
+            found_again,
         })
     }
 
     pub(super) fn accept(&self) -> R<(UnixStream, String)> {
+        loop {
+            let (mut socket, path) = self.take()?;
+            if !(self.found_again && path == "/healthz") {
+                return Ok((socket, path));
+            }
+            // The look for the host again: the peer is the host `host.json` names, so it answers the health check
+            // and goes on waiting for the request the test asks of it.
+            reply(&mut socket, 200, json!({"status": "ok"}))?;
+        }
+    }
+
+    fn take(&self) -> R<(UnixStream, String)> {
         let begin = Instant::now();
         let mut socket = loop {
             match self.listener.accept() {
@@ -87,7 +121,7 @@ fn event(seq: i64, n: usize) -> String {
 
 #[test]
 fn t10tx_first_reconnect_resumes_after_the_snapshot() -> R {
-    let peer = Peer::new()?;
+    let peer = Peer::found_again()?;
     let link = peer.conn.resume("R", false, 61);
     let (mut s, path) = peer.accept()?;
     assert_eq!(path, "/v1/events?run_id=R&after=61");
@@ -342,7 +376,7 @@ fn t10tx_403_410_and_old_generation_reads_share_one_gate() -> R {
     }
     assert!(peer.listener.accept().is_err());
     for status in [503, 410] {
-        let peer = Peer::new()?;
+        let peer = Peer::found_again()?;
         let mut app =
             App::new("p".into(), history::History::load(peer.root.path())).with_global_root(None);
         app.attach("R", "RUNNING");
@@ -475,7 +509,8 @@ fn slow_page_live_burst() -> R {
 }
 
 fn history_generation_races() -> R {
-    let peer = Peer::new()?;
+    // The stream's reopen after a close looks for the host first (DC-FLAKE69-HOST H2): the peer is the host found.
+    let peer = Peer::found_again()?;
     let link = peer.conn.resume("R", false, 10);
     let (mut s, _) = peer.accept()?;
     start(&mut s)?;
