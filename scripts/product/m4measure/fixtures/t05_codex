@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""The dedicated 0.174.0 Tool turn. No exec fallback and no command execution."""
+import json
+from pathlib import Path
+import shutil
+import sys
+
+
+def deliver(params):
+    prompt = '\n'.join(piece.get('text', '') for piece in params['input'])
+    fields = {}
+    for line in prompt.split('\n#### 本次 Attempt', 1)[1].splitlines()[1:]:
+        if line.startswith('#'):
+            break
+        if line.startswith('- ') and '：' in line:
+            name, value = line[2:].split('：', 1)
+            fields[name.split('（', 1)[0].strip()] = value.strip()
+    if fields['role'] != 't05reader' or fields['task_id'] != fields['run_id'] + '-tool':
+        raise SystemExit('unexpected t05 role or task')
+    result = dict(schema_version='1.0', run_id=fields['run_id'], task_id=fields['task_id'],
+                  attempt_id=fields['attempt_id'], role='t05reader', role_epoch=int(fields['role_epoch']),
+                  status='COMPLETED', summary='scripted Tool20MiB turn', candidate_id=None,
+                  evidence=[], issues=[], next_action='read public output')
+    line = json.dumps(result) + '\n'
+    with Path(fields['输出文件']).open('a') as output:
+        output.write(line)
+    with (root / 't05-result.jsonl').open('x') as record:
+        record.write(line)
+
+
+def serve():
+    # Only the three replies need id remapping. Copy notifications (including line 27) byte for byte.
+    replies = {1: 'initialize', 4: 'thread/start', 8: 'turn/start'}
+    with (root / 'tool.jsonl').open('rb') as wire:
+        for n, raw in enumerate(wire, 1):
+            if n in replies:
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    if request.get('method') == 'initialized':
+                        continue
+                    if request.get('method') != replies[n]:
+                        raise SystemExit('unexpected t05 app-server request')
+                    break
+                else:
+                    raise SystemExit('missing t05 app-server request')
+                response = json.loads(raw)
+                response['id'] = request['id']
+                raw = (json.dumps(response) + '\n').encode()
+                if n == 8:
+                    turn = request['params']
+            if n == 65:
+                deliver(turn)
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+    # Remain available until the client closes its end, as the native server does.
+    for _ in sys.stdin:
+        pass
+
+
+root, source = map(Path, sys.argv[1:3])
+args = sys.argv[3:]
+if args == ['--version']:
+    print('codex-cli 0.174.0')
+elif args in (['--help'], ['exec', '--help'], ['app-server', '--help']):
+    name = 'help.txt' if len(args) == 1 else 'help-' + args[0] + '.txt'
+    print((source / name).read_text(), end='')
+elif args[:3] == ['app-server', 'generate-json-schema', '--out']:
+    shutil.copytree(source / 'app-server-schema', args[3], dirs_exist_ok=True)
+elif args[:1] == ['app-server']:
+    serve()
+else:
+    sys.exit(2)

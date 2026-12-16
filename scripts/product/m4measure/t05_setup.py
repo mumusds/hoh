@@ -1,13 +1,319 @@
-"""T05 product preparation, a separate scope project using the M4 setup chain."""
+"""Build the dedicated t05-blocks release project via the product (ADR-042, Q7).
+
+The caller owns the scope, its host duty and final cancellation, as for setup.Chain.
+Only the seven-role project has these launchers. The two SSE load paths are unchanged.
+"""
+import hashlib
+import http.client
+import json
 from pathlib import Path
+import re
+import shlex
+from urllib.parse import quote
+
+from deadline import Deadline
 import setup
+from setup import check
+
+HERE = Path(__file__).resolve().parent / 'fixtures'
+ROUND = 't05-blocks'
+CHECK = """import json, os, sys
+from pathlib import Path
+x = sys.argv[1]
+if x != sys.argv[-1] or Path('t05-work.txt').read_text() != x + '\\n' + ''.join(
+        f'diff · {i:04} public text\\n' for i in range(200)) + x + '\\n':
+    raise SystemExit('unexpected work file')
+print(x + '\\n' + ''.join(f'test · {i:04} public text\\n' for i in range(200)) + x, end='')
+result = dict(schema_version='1.0', test_id='TEST-901-01', name='t05 fixture work', status='PASS')
+(Path(os.environ['HOH_EVIDENCE_DIR']) / 'test-results.jsonl').write_text(json.dumps(result) + '\\n')
+"""
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def one(step, rows):
+    rows = list(rows)
+    check(step, len(rows) == 1, 'expected one matching row')
+    return rows[0]
+
+
+def artifact(payload, kind):
+    return one(kind, (a for a in payload['artifacts'] if a['kind'] == kind))
+
+
+def public_lines(kind, x):
+    return '\n'.join([x, *[f'{kind} · {i:04} public text' for i in range(200)], x])
+
+
+def pretty(value):
+    # serde_json's default object order on the public JSON, independently of the TUI.
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode()
 
 
 class Blocks(setup.Chain):
     def __init__(self, priv, hoh: Path, m4_measure: Path, *, ledger):
         super().__init__(priv, 'scope', hoh, m4_measure, m4_measure, ledger=ledger)
+        self.base = priv.root / ROUND
+        self.project, self.agent = self.base / 'p', self.base / 'agent'
+        self.bin, self.fwd = self.base / 'bin', self.base / 'fwd'
+        self.record.update(path=ROUND, mode='component', gate=False)
+        self.seed = digest(priv.exec_id.encode('ascii'))
+        self.x = 'HOH-T20-' + digest(self.seed.encode('ascii'))[:16]
+
+    def p_client_number(self):
+        return 200 + self.clients
+
+    def _launcher(self, name, *args):
+        path = self.bin / name
+        path.write_text('#!/bin/sh\nexec python3 -B ' + shlex.join([str(a) for a in args]) + ' "$@"\n')
+        path.chmod(0o755)
+
+    def prepare(self):
+        super().prepare()
+        (self.agent / 'marker').write_text(self.x)
+        self._launcher('claude', HERE / 't05_claude.py', setup.PKG / 'fixtures/claude',
+                       self.agent, setup.RECORDINGS, self.m4_measure, 'load')
+        (self.project / 'tests/work.py').write_text(CHECK)
+        self.argv = ['python3', 'tests/work.py', self.x, *[str(i) for i in range(100)], self.x]
+        entry = dict(mode='product', artifacts=['test-results.jsonl'], timeout_seconds=60, argv=self.argv)
+        plan = dict(schema_version='1.0', plan_id=ROUND, checks={'m4-check': entry})
+        (self.project / 'tests/check-plan.json').write_text(json.dumps(plan))
+        self.git('add', 'tests')
+        self.git('commit', '-qm', 't05 work check')
+        self.initial = self.git('rev-parse', 'HEAD').strip()
+
+    def _configure(self, run, bindings):
+        rev = self.snapshot(run)['projection']['team_revision']
+        key = f't05-team-{rev}'
+        command = dict(schema_version='1.0', command_id=key, idempotency_key=key,
+                       run_id=None, expected_revision=rev, kind='ConfigureTeam',
+                       payload=dict(bindings=bindings, apply_at='checkpoint'))
+        status, answer = self.http('POST', '/v1/commands', command)
+        self.http_log.append(dict(request=command, status=status, response=answer))
+        check('ConfigureTeam', status == 202, status)
+        return answer
+
+    def _await(self, what, observe):
+        def read():
+            check(what, not self.event_error, 'SSE lost')
+            return observe()
+        got = Deadline.after(80).wait(read, 0.05)
+        check(what, got.ok, 'deadline')
+        return got.value
 
     def build(self, expected: Path) -> str:
         self.prepare()
-        proven = self.prove()
-        return self.load(proven['approved'])
+        proof = self.prove()
+        wire = self.agent / 'tool.jsonl'
+        self.command(['python3', '-B', HERE / 'tool20.py', '--out', wire,
+                      '--seed', self.seed, '--bytes', '20971520'])
+        with wire.open('rb') as stream:
+            self.record['tool_input'] = dict(seed=self.seed, sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
+        self._launcher('codex', HERE / 't05_codex', self.agent,
+                       setup.REPO / 'tests/fixtures/protocol/codex/0.174.0')
+        self._configure(proof['draft'], {
+            't05reader': dict(agent='codex', prompt='builtin:reviewer'),
+            'cto': dict(model=self.x + '-before')})
+        run = self.cli(10, 'm4 load t05-blocks')['run_id']
+        self.load_run = run
+        team = self.get(f'/v1/runs/{run}/team')['items']
+        bindings = {r['role']: r['agent'] for r in team}
+        check('team', len(team) == 7 and bindings == {**dict.fromkeys(setup.ROLES, 'claude'), 't05reader': 'codex'},
+              'unexpected bindings')
+        self._await('adoption', lambda: self.matching('spec.changed', run))
+        adoption = self.matching('spec.changed', run)[0]['payload']
+        check('adoption', adoption['cause'] == 'adopted'
+              and adoption['spec_id'] == proof['approved'][0]['payload']['spec_id'], 'wrong specification')
+        self._await('readiness', lambda: self.matching('readiness.passed', run))
+        self._await('C1', lambda: self.matching('candidate.frozen', run))
+        result = one('reader', self._await('reader', lambda: self.fixture_rows('t05-result.jsonl')))
+        appender = one('appender', self._await('appender', lambda: self.fixture_rows('t05-append.jsonl')))
+        reader = one('reader binding', (r for r in team if r['role'] == 't05reader'))
+        check('TaskResult', result['role'] == 't05reader' and result['role_epoch'] == reader['role_epoch']
+              and result['run_id'] == run and result['task_id'] == run + '-tool'
+              and result['status'] == 'COMPLETED', 'wrong reader receipt')
+        attempt = result['attempt_id']
+        self._await('settled', lambda: [e for e in self.matching('attempt.moved', run)
+                    if e['payload']['attempt_id'] == attempt and e['payload']['to'] == 'SETTLED'])
+        self._await('appender message', lambda: [e for e in self.matching('public.message', run)
+                    if e['payload']['attempt_id'] == appender['attempt_id']
+                    and e['payload'].get('text') == 't05 appender ready' and e['payload']['complete']])
+        self._configure(run, {'cto': dict(model='after-' + self.x)})
+        self._await('handoff', lambda: self.matching('handoff.prepared', run))
+        snapshot = self.snapshot(run)
+        self.caught_up(10, snapshot, 'block preparation')
+        self.watermark = snapshot['watermark']
+        frozen = one('C1', self.matching('candidate.frozen', run))
+        check('appender', appender['run_id'] == run and any(
+            e['payload']['attempt_id'] == appender['attempt_id'] and e['payload']['to'] == 'RUNNING'
+            for e in self.matching('attempt.moved', run)), 'appender not running')
+        self.c1 = frozen['payload']['candidate_id']
+        self.expected, self.records = expected, {}
+        # A partial directory is never reused. Publish the manifest in self.record only after all eight reads.
+        expected.mkdir(parents=True, exist_ok=False)
+        self._work(frozen)
+        self._checks()
+        self._structured()
+        self._tool(wire, attempt)
+        check('block set', len({r['sha256'] for r in self.records.values()}) == 8
+              and len({r['block_id'] for r in self.records.values()}) == 8, 'missing or reused body')
+        self.record.update(candidate_id=self.c1, run_id=run, watermark=self.watermark, blocks=self.records,
+                           appender=appender, reader=result)
+        return run
+
+    def _artifact(self, ref):
+        """Read immutable public bytes by id. A descriptor or a generator digest alone is insufficient."""
+        size = ref['bytes']
+        check('artifact size', 0 < size <= 262144, 'not a fixture page')
+        path = '/v1/artifacts/' + quote(ref['artifact_id'], safe='')
+        deadline = Deadline.after(10)
+        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=deadline.remaining())
+        try:
+            conn.request('GET', path, headers={'X-HoH-Token': self.info['token']})
+            response = conn.getresponse()
+            check('artifact response', response.status == 200, response.status)
+            data = deadline.call(lambda: response.read(size + 1))
+            check('artifact read', data.ok and len(data.value) == size
+                  and digest(data.value) == ref['sha256'], 'size, digest or time')
+            return data.value
+        finally:
+            conn.close()
+
+    def _record(self, kind, event, raw, *, block_id=None, **source):
+        # Offsets are in the original public UTF-8. Search one byte past each hit, including overlaps.
+        raw.decode('utf-8')
+        marker = self.x.encode('ascii')
+        hits = [m.start() for m in re.finditer(b'(?=' + re.escape(marker) + b')', raw)]
+        check(kind, len(hits) == 2, 'marker count')
+        if kind in ('message', 'test', 'tool'):
+            check(kind, hits == [0, len(raw) - len(marker)], 'marker boundaries')
+        seq = event['seq']
+        check(kind, event['run_id'] == self.load_run and 0 < seq <= self.watermark, 'event identity')
+        if block_id is None:
+            block_id = f"event:{event['project_id']}:{seq}:0"
+        record = dict(kind=kind, exec_id=self.p.exec_id, project_id=event['project_id'],
+                      run_id=self.load_run, candidate_id=self.c1, watermark=self.watermark,
+                      block_id=block_id, seq=seq, event_id=event['event_id'], X=self.x, x1=hits[0], x2=hits[1],
+                      bytes=len(raw), sha256=digest(raw), **source)
+        with (self.expected / (kind + '.txt')).open('xb') as body:
+            body.write(raw)
+        with (self.expected / (kind + '.json')).open('x', encoding='utf-8') as meta:
+            json.dump(record, meta, sort_keys=True)
+        self.records[kind] = record
+
+    def _tool(self, wire, attempt):
+        run = self.load_run
+        task = one('reader', (t for t in self.tasks(run) if t['role'] == 't05reader'))
+        check('reader', task['writer'] is False and task['task_id'] == run + '-tool'
+              and task['state'] == 'IMPLEMENTED', 'not a completed reader')
+        start = one('tool start', self.matching('public.tool_started', run))
+        block = start['payload']['block_id']
+        check('tool start', start['payload']['attempt_id'] == attempt
+              and start['payload']['stream'] == 'input', 'wrong attempt or stream')
+        events = self.matching('public.tool_completed', run)
+        check('tool count', len(events) == 80 and not any(
+            e['payload'].get('attempt_id') == attempt or e['payload'].get('block_id') == block
+            for e in self.matching('public.gap', run)), 'expected 80 parts and no gap')
+        with wire.open('rb') as frames:
+            line = next(line for n, line in enumerate(frames, 1) if n == 27)
+        raw = json.loads(line)['params']['item']['aggregatedOutput'].encode('utf-8')
+        check('tool size', len(raw) == 20 << 20, 'wrong size')
+        artifacts = []
+        for i, event in enumerate(events):
+            part = event['payload']
+            pos = i * 262144
+            check('tool continuity', part['attempt_id'] == attempt and part['block_id'] == block
+                  and part['stream'] == 'output' and part['first_offset'] == pos and part['part'] == i + 1
+                  and part['complete'] is (i == 79) and not part.get('text') and not part['redacted'],
+                  'block, stream, part or offset')
+            ref = one('tool ref', part['refs'])
+            check('tool bytes', part['sha256'] == ref['sha256']
+                  and self._artifact(ref) == raw[pos:pos + 262144], 'wire/part mismatch')
+            artifacts.append(ref['artifact_id'])
+        self._record('tool', events[-1], raw, block_id=block, attempt_id=attempt, artifact_ids=artifacts,
+                     first_seq=events[0]['seq'], start_seq=start['seq'])
+
+    def _work(self, frozen):
+        run = self.load_run
+        msg = one('message', (e for e in self.matching('public.message', run)
+                              if e['payload']['role'] == 'developer' and self.x in e['payload'].get('text', '')))
+        data = msg['payload']
+        check('message', data['text'] == public_lines('message', self.x) and data['complete']
+              and data['first_offset'] == 0 and not data.get('refs')
+              and data['sha256'] == digest(data['text'].encode()), 'not one complete message')
+        self._record('message', msg, data['text'].encode(), block_id=data['block_id'], attempt_id=data['attempt_id'])
+        candidate = frozen['payload']
+        base, head = candidate['diff_base'], candidate['git_commit']
+        check('C1 commit', head == self.git('rev-parse', 'HEAD').strip()
+              and base == self.git('rev-parse', 'HEAD^').strip(), 'unexpected commit range')
+        patch = self.git('diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', base, head)
+        ref = artifact(candidate, 'candidate_diff')
+        added = ''.join(line[1:] for line in patch.splitlines(keepends=True)
+                        if line.startswith('+') and not line.startswith('+++'))
+        check('diff', patch.startswith('diff --git a/t05-work.txt b/t05-work.txt\n')
+              and added == public_lines('diff', self.x) + '\n' and self._artifact(ref) == patch.encode(),
+              'wrong change or frozen diff')
+        self._record('diff', frozen, patch.encode(), block_id='entity:diff:' + self.c1,
+                     artifact_id=ref['artifact_id'], diff_base=base, commit=head)
+
+    def _checks(self):
+        # QA and Review both execute m4-check. Bind the QA execution, never the first matching filename.
+        run = self.load_run
+        qa = one('QA', (r for r in self.fixture_rows('checks.jsonl') if r['role'] == 'qa' and r['exit'] == 0))
+        event = one('QA event', (e for e in self.matching('evidence.recorded', run)
+                                 if e['payload']['attempt_id'] == qa['attempt_id']))
+        payload = event['payload']
+        eid = payload['evidence_id']
+        page = self.get(f'/v1/runs/{run}/evidence?limit=500')
+        item = one('QA evidence', (r for r in page['items'] if r['evidence_id'] == eid))
+        for source in (payload, item):
+            check('QA identity', source['candidate_id'] == self.c1 and source['kind'] == 'check'
+                  and source['check_id'] == 'm4-check' and source['outcome'] == 'PASS'
+                  and source['attempt_id'] == qa['attempt_id'], 'wrong execution')
+        execution, output = artifact(payload, 'execution'), artifact(payload, 'stdout')
+        check('execution', all(item['artifact'][k] == execution[k] for k in ('artifact_id', 'bytes', 'sha256'))
+              and execution['name'] == 'execution.json' and output['name'] == 'stdout.log'
+              and output['artifact_id'] != execution['artifact_id'], 'wrong artifacts')
+        raw = self._artifact(execution)
+        record = json.loads(raw)
+        check('record', record['candidate_id'] == self.c1 and record['record_id'] == payload['record_id']
+              and record['check_id'] == 'm4-check' and record['command'] == self.argv
+              and record['producer_attempt_id'] == qa['attempt_id'] and record['source_unchanged']
+              and record['exit_code'] == 0 and record['stdout']['sha256'] == output['sha256'], 'wrong record')
+        stdout = public_lines('test', self.x).encode()
+        check('stdout', self._artifact(output) == stdout, 'unexpected check output')
+        self._record('test', event, stdout, block_id='entity:test:' + eid, evidence_id=eid,
+                     attempt_id=qa['attempt_id'], artifact_id=output['artifact_id'])
+        self._record('evidence', event, raw, evidence_id=eid, attempt_id=qa['attempt_id'],
+                     artifact_id=execution['artifact_id'])
+
+    def _structured(self):
+        run = self.load_run
+        target, dependency = run + '-target', run + '-' + self.x
+        task = one('target', (t for t in self.tasks(run) if t['task_id'] == target))
+        check('task', not task['lease_holder'] and not task['lease'] and not task['writer']
+              and task['dependencies'] == task['depends_on'] and dependency in task['dependencies'],
+              'task lease or aliases')
+        plan = one('plan', self.matching('plan.imported', run))
+        one('imported target', (t for t in plan['payload']['tasks'] if t['task_id'] == target))
+        self._record('task', plan, pretty(task), block_id='entity:task:' + target, task_id=target)
+
+        decision = one('decision', (e for e in self.matching('decision.applied', run)
+                                   if e['payload']['decision_id'] == plan['payload']['decision_id']))
+        payload = decision['payload']
+        tasks = payload['payload']['plan']['tasks']
+        check('decision', payload['kind'] == 'create_tasks' and tasks[0]['task_id'] == dependency
+              and tasks[-1]['task_id'] == target and dependency in tasks[-1]['depends_on'], 'plan mismatch')
+        self._record('decision', decision, pretty(payload), decision_id=payload['decision_id'])
+
+        handoff = one('handoff', self.matching('handoff.prepared', run))
+        data = handoff['payload']
+        old, new = data['from'], data['to']
+        cto = one('cto', (r for r in self.get(f'/v1/runs/{run}/team')['items'] if r['role'] == 'cto'))
+        check('handoff', data['role'] == 'cto' and old['agent'] == new['agent'] == cto['agent'] == 'claude'
+              and old['role_epoch'] + 1 == data['role_epoch'] == new['role_epoch'] == cto['role_epoch']
+              and old['model'] == self.x + '-before' and new['model'] == cto['model'] == 'after-' + self.x,
+              'checkpoint binding not applied')
+        self._record('handoff', handoff, pretty(data), role_epoch=data['role_epoch'])
