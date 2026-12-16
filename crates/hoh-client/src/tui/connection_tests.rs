@@ -1770,12 +1770,14 @@ fn flake69_a_stream_that_got_no_answer_opens_against_the_host_found_again() -> R
     Ok(())
 }
 
-/// A host of the test's own whose health check answers 200 and whose every other request `answer` decides: the
-/// bytes written, or `None` to close the connection without an answer. Every request is counted.
+/// A host of the test's own whose health check answers 200 while it is live ([`Healthy::set_live`]; a host that is
+/// not found, as a stopping one, answers 503 GONE) and whose every other request `answer` decides: the bytes
+/// written, or `None` to close the connection without an answer. Every request is counted.
 struct Healthy {
     socket: PathBuf,
     asked: Arc<AtomicUsize>,
     health: Arc<AtomicUsize>,
+    live: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1792,7 +1794,9 @@ impl Healthy {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
         );
-        let (asked_in, health_in, stop_in) = (asked.clone(), health.clone(), stop.clone());
+        let live = Arc::new(AtomicBool::new(true));
+        let (asked_in, health_in, stop_in, live_in) =
+            (asked.clone(), health.clone(), stop.clone(), live.clone());
         let thread = std::thread::spawn(move || {
             while !stop_in.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -1804,8 +1808,15 @@ impl Healthy {
                         };
                         if line == "GET /healthz" {
                             health_in.fetch_add(1, Ordering::SeqCst);
-                            let _ =
-                                stream.write_all(&reply_bytes("200 OK", &json!({"status": "ok"})));
+                            let reply = if live_in.load(Ordering::SeqCst) {
+                                reply_bytes("200 OK", &json!({"status": "ok"}))
+                            } else {
+                                reply_bytes(
+                                    "503 Service Unavailable",
+                                    &json!({"code": "GONE", "message": "the host is stopping; retry with the next host", "retryable": true}),
+                                )
+                            };
+                            let _ = stream.write_all(&reply);
                         } else {
                             asked_in.fetch_add(1, Ordering::SeqCst);
                             if let Some(bytes) = answer(&line) {
@@ -1824,9 +1835,15 @@ impl Healthy {
             socket,
             asked,
             health,
+            live,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// Whether the health check answers 200: a host `host.json` names that a look finds again, or does not.
+    fn set_live(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
     }
 
     fn host(&self) -> HostInfo {
@@ -2436,5 +2453,101 @@ fn flake69_r105_a_link_dropped_while_its_reader_pauses_before_it_looks_again_ask
         "after the drop the reader looked for the host again (its health check was asked {health} time(s)) or \
          read the snapshot again ({asked} times)"
     );
+    Ok(())
+}
+
+/// FL69-R-107 (DC-FLAKE69-HOST H4; Amendment 1 A3): an outage the reader sees is said once. The window's page gets no
+/// answer and the host is not found again (its health check 503, as a stopping host's) three times: one `暂不可用`.
+/// Found again, the page is asked three times more without an answer: still the one. Then the host answers (the
+/// window, the stream's open): the outage ends. A new outage the reader sees, the stream's open answered 503
+/// `DB_BUSY` by the live host, is said once more, and asked three times more: no more. Two lines in all. Before the
+/// fix every retry without an answer was said again (N7: 26 lines in 6 s) and so was every 503 of the stream's open.
+#[test]
+fn flake69_r107_an_outage_the_reader_sees_is_said_once_and_once_more_after_the_host_answered() -> R
+{
+    // What the host answers: 0 nothing; 1 everything, its stream `: upto 5` then closed; 2 as 1, but the stream's
+    // open 503 DB_BUSY (a live host's: Amendment 1 A1, a Gone like any other).
+    const NOTHING: u8 = 0;
+    const EVERYTHING: u8 = 1;
+    const BUSY_STREAM: u8 = 2;
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(NOTHING));
+    let fifties = Arc::new(AtomicUsize::new(0));
+    let busy = reply_bytes(
+        "503 Service Unavailable",
+        &json!({"code": "DB_BUSY", "message": "the index is rebuilding", "retryable": true,
+                 "details": {"reason": "index_rebuilding"}}),
+    );
+    let (dir, project) = project()?;
+    let healthy = Healthy::start(dir.path().join("host.sock"), {
+        let (phase, fifties) = (phase.clone(), fifties.clone());
+        move |line: &str| {
+            if phase.load(Ordering::SeqCst) == NOTHING {
+                return None;
+            }
+            if line.starts_with("GET /v1/events") && phase.load(Ordering::SeqCst) == BUSY_STREAM {
+                fifties.fetch_add(1, Ordering::SeqCst);
+                return Some(busy.clone());
+            }
+            let (bytes, _) = answer(line, Mode::Serve);
+            Some(bytes)
+        }
+    })?;
+    healthy.announce(&project)?;
+    healthy.set_live(false);
+    let conn = Conn::new(&project, healthy.host());
+    let link = conn.bootstrap(&run_r(), false);
+    // A look that fails fast: the project is this test's (a client starting a host would hold it) and cannot be
+    // opened, so `ensure` says why at once.
+    let project_lock = start_lock(&project)?;
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o111),
+    )?;
+    // Outage 1, seen: the page has no answer and three looks fail.
+    until("three failed looks", || healthy.counts().1 >= 3)?;
+    let (said, ended) = collect(&link, Duration::from_millis(300));
+    assert!(!ended, "the reader ended during its outage");
+    assert_eq!(
+        said,
+        1,
+        "a look that fails is said once (the health check was asked {} times)",
+        healthy.counts().1
+    );
+    // Found again (the same host, live now): the page is asked three times more, without an answer.
+    healthy.set_live(true);
+    until("the page asked three times more", || healthy.counts().0 > 3)?;
+    let (more, ended) = collect(&link, Duration::from_millis(300));
+    assert!(!ended, "the reader ended while its page had no answer");
+    assert_eq!(
+        more,
+        0,
+        "the page's retries are not said again (asked {} times)",
+        healthy.counts().0
+    );
+    // A success: the host answers the page (the window) and the stream's open (up), and the outage ends. The stub
+    // closes the stream at once (`: upto 5` is the applied watermark already): the reader looks and opens it again.
+    phase.store(EVERYTHING, Ordering::SeqCst);
+    expect(&link, Duration::from_secs(10), &["window", "up"])?;
+    let (more, _) = collect(&link, Duration::from_millis(300));
+    assert_eq!(more, 0, "a host that answered is no outage");
+    // Outage 2, seen: the live host answers the stream's open 503, three times more after the first.
+    phase.store(BUSY_STREAM, Ordering::SeqCst);
+    until("the stream's open answered 503 four times", || {
+        fifties.load(Ordering::SeqCst) >= 4
+    })?;
+    let (again, ended) = collect(&link, Duration::from_millis(300));
+    assert!(!ended, "the reader ended during the outage of its stream");
+    assert_eq!(
+        again,
+        1,
+        "a new outage after a success is said once more, not {again} (the stream's open was answered 503 {} times)",
+        fifties.load(Ordering::SeqCst)
+    );
+    std::fs::set_permissions(
+        &project,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    drop(project_lock);
+    drop(link);
     Ok(())
 }
