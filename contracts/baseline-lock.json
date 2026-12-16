@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 43,
+  "revision": 44,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "e898e60717978e706b2be2c13eeff623f5ee137ad819fa84fe796de657cf260f"
+    "lock_sha256": "7c1500819cd478eb9d1a5db68b41a7d895411781e5cb92dcf551bfab303142db"
   },
   "change_requests": [
     {
@@ -217,6 +217,11 @@
       "id": "CR-062",
       "path": "docs/cr/CR-062-bounded-attach.md",
       "sha256": "173e8f7a91ab816ba709eb34d77463877e552e6678cce89f6d93c78e477e559a"
+    },
+    {
+      "id": "CR-063",
+      "path": "docs/cr/CR-063-evidence-text-kind.md",
+      "sha256": "d81bacf273fca20153e9a18a8dce50c98acc9546d718b828a16cf16517fd8c06"
     }
   ],
   "files": {
@@ -230,7 +235,7 @@
     "contracts/independent-report.schema.json": "5d241c3689e29d9512402f1606701e2c555888eefcec681fafd64a5a709b1615",
     "contracts/live-session.schema.json": "06ee125373701d6569477be0396e6e11e6b28b7f89903a020f0f241e3ce32793",
     "contracts/native-attempt.schema.json": "34fce4de57f4dcf79a9023d66f546ef75f96a0bbccd569c982e8a4c300a25220",
-    "contracts/openapi.json": "c8e59871f92250d7609bf1e75110701bd1e738244ad2ab3b31bc6533c3504995",
+    "contracts/openapi.json": "7dde4824a288591cc21413a001807c8049d3c5f00e5e8615be2626bfdbdced45",
     "contracts/protocol.schema.json": "b26d86f5687bd9adf65c0121d3f3f8a4eaf0a183b0ec4bcc144371e4bfd37447",
     "contracts/release-policy.json": "e54581614356ad310351994a6cdb94bfe5a170f8c9d06d852d92c3e9bbb03204",
     "contracts/release.schema.json": "c482028ebde16055ed00c4e3c2d1a86b27114fae447669c3dab17d1a5eb43ab7",
