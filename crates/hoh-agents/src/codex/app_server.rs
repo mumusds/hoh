@@ -230,10 +230,124 @@ struct Early {
     seq: Option<u64>,
 }
 
-/// One `thread/tokenUsage/updated` total for this thread, in arrival order.
-struct UsageSample {
-    turn: Option<String>,
-    total: u64,
+mod thread_total {
+    //! What a turn added to its thread's running total, and whether that total was set anew in it (DC-TOKACCT T18, T19).
+    //!
+    //! Codex keeps two running quantities of a thread in its thread total: `totalTokens`, and the components, of which
+    //! input and output sum to the same number (cached input is inside the input, reasoning inside the output) until a
+    //! rewrite. A rewrite is every path that changes the thread total other than by adding one call's usage: it sets
+    //! `totalTokens` to the model's context window and every component to 0, so afterwards the two differ by that window.
+    //! The components' sum is the scale consumption is counted in, for `codex exec` prints nothing else.
+    //!
+    //! Every path that writes the thread total or sends it again, from the Codex sources at the tags rust-v0.166.0 and
+    //! rust-v0.177.3 (paths below codex-rs/core/src, lines of the latter), and what this module makes of it:
+    //!
+    //! | path | notification | here | test (`toolstream_c2a`) |
+    //! |---|---|---|---|
+    //! | a model call (session/mod.rs:6295-6329) | total and components grow alike | counted | `a_resumed_app_server_turn_stores_its_own_total_and_the_threads` |
+    //! | a request over the context window (session/turn.rs:2364, session/mod.rs:6449, protocol/src/protocol.rs:2701), the main turn's or a local compaction's (compact.rs:388), also one after the turn's answer (session/turn.rs:954) | total: the window, components 0; `last`: what the total grew by, or 0, components 0 | rewrite, by the total's shape, and by the growth, when the window is not the total before | `a_rewrite_alone_in_a_resumed_turn_is_unknown`, `a_context_window_rewrite_leaves_the_turn_unknown` |
+    //! | the same again, the thread at the same window | total unchanged or lower, components 0 | rewrite, by the total's shape | `a_second_rewrite_to_the_same_window_is_unknown` |
+    //! | calls after a rewrite | total and components grow alike | unknown, the turn has a rewrite | `components_that_regrow_past_the_baseline_after_a_rewrite_are_unknown` |
+    //! | a rewrite whose notification was not seen, then a call | the difference of the two is not the baseline's | rewrite, by the growth | `a_first_total_off_its_baseline_is_unknown` |
+    //! | an installed compaction (session/mod.rs:6366) | total unchanged; `last`: an estimate, components 0 | taken for a rewrite, by `last`'s shape: the compaction's own call may be in no thread total (compact_remote_v2.rs:516) | `a_turn_with_a_compaction_is_unknown` |
+    //! | rate limits (session/turn.rs:3909) | the same numbers again | nothing added; right after a rewritten turn it looks like a second rewrite | `a_total_sent_again_adds_nothing` |
+    //! | resume, fork: the last total of the rollout (session/mod.rs:1981-2030) | sent before the turn under the earlier turn's id | the baseline, itself no rewrite of this turn | `a_turn_after_a_rewritten_one_counts_its_own_work` |
+    //! | the same with no total to restore | none | no baseline: the turn is unknown | `a_resumed_codex_thread_without_a_baseline_is_unknown` |
+    //! | a sub-agent's or a reviewer's thread | another thread id | not here: `finish_usage` (T11) | `a_turn_with_a_sub_agent_is_unknown` |
+    //!
+    //! A rollback writes no total. A rewrite makes a number unknown, never smaller. What `codex exec` prints of these
+    //! paths is with `exec_usage` (exec.rs).
+    use serde_json::Value;
+
+    /// A thread total.
+    #[derive(Clone, Copy)]
+    pub(super) struct Total {
+        /// Input and output together.
+        pub(super) components: u64,
+        /// `totalTokens`.
+        pub(super) all: u64,
+    }
+
+    impl Total {
+        /// `None` where a number is missing.
+        fn of(breakdown: &Value) -> Option<Total> {
+            let input = breakdown["inputTokens"].as_u64()?;
+            Some(Total {
+                components: input.checked_add(breakdown["outputTokens"].as_u64()?)?,
+                all: breakdown["totalTokens"].as_u64()?,
+            })
+        }
+
+        /// The shape of a rewrite: a total without components.
+        fn set(self) -> bool {
+            self.components == 0 && self.all > 0
+        }
+
+        /// What calls added since `before`: the same to the total and to its components. `None` after a rewrite.
+        fn since(self, before: Total) -> Option<u64> {
+            let added = self.components.checked_sub(before.components)?;
+            (self.all.checked_sub(before.all) == Some(added)).then_some(added)
+        }
+    }
+
+    /// One `thread/tokenUsage/updated` of the thread.
+    pub(super) struct Sample {
+        turn: Option<String>,
+        /// Its thread total; none where a number is missing.
+        total: Option<Total>,
+        /// It shows calls only, no rewrite: neither the total nor `last` has that shape.
+        calls: bool,
+    }
+
+    impl Sample {
+        pub(super) fn of(params: &Value) -> Sample {
+            let [total, last] =
+                ["total", "last"].map(|which| Total::of(&params["tokenUsage"][which]));
+            Sample {
+                turn: params["turnId"].as_str().map(str::to_owned),
+                total,
+                calls: [total, last]
+                    .iter()
+                    .all(|seen| seen.is_some_and(|seen| !seen.set())),
+            }
+        }
+    }
+
+    /// Of the thread's notifications `samples`, in the order they came: what the calls of `turn` added, and the thread
+    /// total at its end. The sample before the turn's first is the baseline; a thread that was not `resumed` had 0, and
+    /// with neither only the end is known. Each notification of the turn is compared with the one before it, the first
+    /// with the baseline, so a rewrite shows without a normal notification before it; then neither is known, and neither
+    /// with a notification that lacks a number, for what came between its neighbours is not known.
+    pub(super) fn of_turn(
+        samples: &[Sample],
+        turn: &str,
+        resumed: bool,
+    ) -> (Option<u64>, Option<Total>) {
+        let Some(first) = samples
+            .iter()
+            .position(|sample| sample.turn.as_deref() == Some(turn))
+        else {
+            return (None, None);
+        };
+        let nothing = Total {
+            components: 0,
+            all: 0,
+        };
+        let before = match first {
+            0 => (!resumed).then_some(nothing),
+            first => samples[first - 1].total,
+        };
+        let mut end = before;
+        for sample in &samples[first..] {
+            let rewritten = |now: Total| end.is_some_and(|end| now.since(end).is_none());
+            match sample.total {
+                Some(now) if sample.calls && !rewritten(now) => end = Some(now),
+                _ => return (None, None),
+            }
+        }
+        let own = end.zip(before).and_then(|(end, before)| end.since(before));
+        (own, end)
+    }
 }
 
 /// Everything one App Server turn knows.
@@ -265,9 +379,8 @@ struct State<'a> {
     thread_result: Option<Value>,
     model: Option<String>,
     usage: Option<Value>,
-    /// Totals seen for this thread, including a resumed thread's total from before this turn.
-    /// A replayed early frame is noted twice; the baseline is the sample before this turn's first.
-    usage_samples: Vec<UsageSample>,
+    /// The thread's total as each notification told it, a resumed thread's from before this turn first.
+    usage_samples: Vec<thread_total::Sample>,
     /// A collab-agent item was seen: a sub-agent worked on a thread of its own (DC-TOKACCT T11).
     sub_agents: bool,
     /// Every thread a token usage was reported for; one besides this turn's is a sub-agent's (T11).
@@ -671,13 +784,13 @@ impl State<'_> {
         {
             self.usage_threads.insert(thread.to_owned());
         }
-        // Note before the early buffer. A resumed thread reports its previous total before this
-        // turn's id is known, and that frame is not this turn's notification (DC-TOKACCT T2).
+        // A resumed thread's earlier total too, which is not this turn's notification (DC-TOKACCT T2). What comes before
+        // the turn's id is known waits in `early` and is noted when it is replayed: each notification once.
         if method == "thread/tokenUsage/updated"
-            && self.thread_id.is_some()
+            && self.turn_id.is_some()
             && params["threadId"].as_str() == self.thread_id.as_deref()
         {
-            self.note_usage_sample(params);
+            self.usage_samples.push(thread_total::Sample::of(params));
         }
         if let Some((thread, turn)) = scope_of(method, params) {
             let this_thread = self.thread_id.is_some() && thread == self.thread_id;
@@ -728,55 +841,25 @@ impl State<'_> {
         Ok(())
     }
 
-    fn note_usage_sample(&mut self, params: &Value) {
-        let Some(total) = params
-            .pointer("/tokenUsage/total/totalTokens")
-            .and_then(Value::as_u64)
-        else {
-            return;
-        };
-        self.usage_samples.push(UsageSample {
-            turn: params["turnId"].as_str().map(str::to_owned),
-            total,
-        });
-    }
-
-    /// This attempt's consumption is max(total during this turn) minus the thread total before
-    /// the turn. A fresh monotonic turn whose last total already is that value keeps the object
-    /// codex sent (M1T04R-19); any other stores its own total alone, for the object's other counters
-    /// are the whole thread's. A resumed thread with no total before the turn stays unknown.
-    /// A later rewrite that lowers the total does not (the max stands). A negative delta is unknown, and so is a turn
-    /// with a sub-agent, whose thread is in no total of this one (DC-TOKACCT T11).
+    /// The attempt's usage for the store (hoh-core `consult::bounds::reduce_attempt_usage`): what this turn added to the
+    /// thread, unknown where [`thread_total::of_turn`] cannot tell and with a sub-agent, whose thread is in no total of
+    /// this one (DC-TOKACCT T11). Where that is all the thread has used, the object codex sent stays as it is (M1T04R-19);
+    /// its other counters are the whole thread's, so any other turn stores its own total alone.
     ///
-    /// The native block is for an exec turn that resumes the thread (docs/adr/ADR-022.md decision 15). It has no total
-    /// after a rewrite: the total the thread goes on from is then not the largest one.
+    /// The native block is for an exec turn that resumes the thread (docs/adr/ADR-022.md decision 15): the components'
+    /// sum, the one total both transports print (T18), and beside it the thread's `totalTokens`, which nothing subtracts.
     fn finish_usage(&mut self, report: Option<&crate::process::ExitReport>) {
         let resumed = self.turn.launch.resume.is_some();
-        let our = self.turn_id.as_deref();
         let alone = !self.sub_agents
             && self
                 .usage_threads
                 .iter()
                 .all(|thread| Some(thread) == self.thread_id.as_ref());
-        let first = self
-            .usage_samples
-            .iter()
-            .position(|sample| our.is_some() && sample.turn.as_deref() == our)
-            .filter(|_| alone);
-        let before = match first {
-            Some(0) if resumed => None,
-            Some(0) => Some(0),
-            Some(first) => Some(self.usage_samples[first - 1].total),
-            None => None,
+        let (own, end) = match self.turn_id.as_deref().filter(|_| alone) {
+            Some(turn) => thread_total::of_turn(&self.usage_samples, turn, resumed),
+            None => (None, None),
         };
-        let during = first.map_or(&[][..], |first| &self.usage_samples[first..]);
-        let max = during.iter().map(|sample| sample.total).max();
-        let last = during.last().map(|sample| sample.total);
-        let own = max
-            .zip(before)
-            .and_then(|(max, before)| max.checked_sub(before));
-        // The last frame already carries this attempt's total. Leave the object untouched.
-        let whole = before == Some(0) && own.is_some() && last == own;
+        let whole = own.is_some() && own == end.map(|end| end.all);
         let usage = match own {
             Some(_) if whole => self.usage.take(),
             own => own.map(|own| json!({ "total": { "totalTokens": own } })),
@@ -784,8 +867,10 @@ impl State<'_> {
         self.usage = match &self.thread_id {
             None => usage,
             Some(thread) => {
+                let sum = end.map(|end| end.components);
                 let mut native =
-                    crate::claude::native_block(thread, max.filter(|_| max == last), report);
+                    crate::claude::native_block(thread, super::exec::SCALE, sum, report);
+                native["codex_thread_total"] = json!(end.map(|end| end.all));
                 if !resumed {
                     native["baseline"] = json!("none");
                 }
@@ -3025,6 +3110,28 @@ mod toolstream_c2a {
         assert_eq!(
             usage,
             Some(json!({"total": {"totalTokens": 14_672}, "native": native}))
+        );
+    }
+
+    /// T19. New rate limits send the thread's numbers again (codex rust-v0.177.3 session/turn.rs:3909): 14642 restored, then
+    /// in the turn 29314 twice, the same call's `last` beside both: 29314 - 14642 = 14672, once.
+    #[test]
+    fn a_total_sent_again_adds_nothing() {
+        let thread = "thread-limits";
+        let again = usage_line(thread, "turn-2", [29_314; 2], [14_672; 2]);
+        let usage = drove_lines(
+            Some(thread),
+            &handshake(
+                thread,
+                "turn-2",
+                Some(token_line(thread, "turn-1", 14_642)),
+                &[again.clone(), again],
+            ),
+        )
+        .expect("a turn");
+        assert_eq!(
+            usage,
+            Some(json!({"total": {"totalTokens": 14_672}, "native": block(thread, Some(29_314))}))
         );
     }
 

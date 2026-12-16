@@ -545,8 +545,9 @@ pub async fn run(
 /// used, and the native block its session's next resume is reduced by. A process that started its session (`resume`:
 /// none) used what it printed. One that resumed a session printed the session's running total, which the store reduces
 /// by the session's latest attempt; what it used is not known when its frames name another session than it was to
-/// resume, or when its Claude (`version`) restarted the totals at a resume. Frames that name no session, or two, leave
-/// nothing to reduce by: no block then, and no consumption of a resumed or a twice-named session.
+/// resume, or when its Claude (`version`) restarted the totals at a resume, and that is asked first: a process whose
+/// requests were refused is no measured 0 either then (T22). Frames that name no session, or two, leave nothing to
+/// reduce by: no block then, and no consumption of a resumed or a twice-named session.
 fn usage_for_attempt(driven: &Driven, resume: Option<&str>, version: &str) -> Option<Value> {
     let own = || usage_with_estimate(driven.usage.clone(), driven.cost);
     let Some(id) = driven
@@ -556,18 +557,17 @@ fn usage_for_attempt(driven: &Driven, resume: Option<&str>, version: &str) -> Op
     else {
         return own().filter(|_| resume.is_none() && !driven.two_sessions);
     };
-    let mut native = native_block(id, driven.session_tokens, driven.report.as_ref());
+    let mut native = native_block(id, SCALE, driven.session_tokens, driven.report.as_ref());
     native["total_cost_usd"] = json!(driven.session_cost);
     let mut usage = match resume {
         None => {
             native["baseline"] = json!("none");
             own()
         }
+        Some(resumed) if resumed != id || !keeps_totals_at_a_resume(version) => None,
         Some(_) if driven.refused_unused() => own(),
-        Some(resumed) => {
-            if resumed == id && keeps_totals_at_a_resume(version) {
-                native["baseline"] = json!("predecessor");
-            }
+        Some(_) => {
+            native["baseline"] = json!("predecessor");
             None
         }
     }
@@ -576,12 +576,16 @@ fn usage_for_attempt(driven: &Driven, resume: Option<&str>, version: &str) -> Op
     Some(usage)
 }
 
+/// The scale of Claude's running totals (DC-TOKACCT T18): `modelUsage` summed across the models ([`model_usage_tokens`]).
+const SCALE: &str = "claude_model_usage";
+
 /// The native block of an attempt's usage (DC-TOKACCT T8), for every adapter whose agent prints running totals of a
 /// session: `id`, the native session or thread the agent's own frames named; `tokens`, the running total it printed for
-/// it, unreduced; and whether its process exited by itself with status 0 after its last frame, unasked (Claude exits 0
-/// after a SIGINT too).
+/// it, unreduced, and what that total counts, its `scale`, for only totals of one scale are subtracted (T18); and
+/// whether its process exited by itself with status 0 after its last frame, unasked (Claude exits 0 after a SIGINT too).
 pub(crate) fn native_block(
     id: &str,
+    scale: &str,
     tokens: Option<u64>,
     report: Option<&crate::process::ExitReport>,
 ) -> Value {
@@ -592,7 +596,7 @@ pub(crate) fn native_block(
             && r.stdout.eof
             && r.stdout.error.is_none()
     });
-    json!({"id": id, "total_tokens": tokens, "clean_exit": clean_exit})
+    json!({"id": id, "scale": scale, "total_tokens": tokens, "clean_exit": clean_exit})
 }
 
 /// Whether a resumed session's totals go on from its earlier ones: since Claude Code 2.1.277; before, they restarted at
@@ -844,7 +848,9 @@ struct Driven {
     two_sessions: bool,
     /// A frame reported a use ([`reports_use`]).
     used: bool,
-    /// The main thread's last assistant frame was an error other than a rate limit.
+    /// What the frames since the last `result` said of a rate or usage limit: the evidence for the next one (T21).
+    evidence: Limit,
+    /// The main thread's last assistant frame since the last `result` was an error other than a rate limit.
     failed_otherwise: bool,
     /// `result` frames that are the error of a request the provider refused (DC-TOKACCT T12).
     refusals: usize,
@@ -985,6 +991,7 @@ impl Driven {
             results: 0,
             unknown_records: 0,
             limit: Limit::default(),
+            evidence: Limit::default(),
         }
     }
 
@@ -1064,7 +1071,8 @@ impl Driven {
     /// What any frame says of the attempt's account beside its totals: the native session it ran on, whether anything
     /// was used, and whether a `result` is the error of a request the provider refused, as [`Limit`] types it: the
     /// turn's last main-thread assistant frame is a rate limit's error, or the turn has a rejected `rate_limit_event`
-    /// and that frame no other error.
+    /// and that frame no other error. The turn is what came since the `result` before: a refusal types the one result
+    /// it came before, not a later failure of something else (T21).
     fn note_account(&mut self, frame: &Value) {
         self.used |= reports_use(frame);
         let result = frame["type"] == "result";
@@ -1077,16 +1085,20 @@ impl Driven {
         if frame["type"] == "assistant" && frame["parent_tool_use_id"].is_null() {
             self.failed_otherwise = !frame["error"].is_null() && frame["error"] != "rate_limit";
         }
-        let refused =
-            self.limit.last.is_some() || (self.limit.rejected.is_some() && !self.failed_otherwise);
-        if result && refused && frame["is_error"] == true {
-            self.refusals += 1;
+        self.evidence.see(frame);
+        if result {
+            let refused = self.evidence.last.is_some()
+                || (self.evidence.rejected.is_some() && !self.failed_otherwise);
+            self.refusals += usize::from(refused && frame["is_error"] == true);
+            self.evidence.last = None;
+            self.evidence.rejected = None;
+            self.failed_otherwise = false;
         }
     }
 
-    /// The process did nothing but have its requests refused: every `result` is such an error and no frame reported a
-    /// use. That is a measured 0 (DC-TOKACCT T12): the wait for the limit's reset stays the answer, not a stop for an
-    /// unknown consumption.
+    /// The process did nothing but have its requests refused: every `result` is such an error, each by its own evidence,
+    /// and no frame of the process reported a use. That is a measured 0 (DC-TOKACCT T12): the wait for the limit's reset
+    /// stays the answer, not a stop for an unknown consumption.
     fn refused_unused(&self) -> bool {
         self.refusals > 0 && self.refusals == self.results && !self.used
     }

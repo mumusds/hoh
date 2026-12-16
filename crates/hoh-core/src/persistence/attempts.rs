@@ -468,7 +468,7 @@ pub(super) fn move_attempt_with_task(
     let f = &m.facts;
     // The row holds the attempt's own consumption: an agent that resumed a native session prints the session's running
     // total, reduced here by what the session's earlier attempts recorded, or left out where they do not tell
-    // (DC-TOKACCT T8, T9, T14 to T17: `consult::bounds::baseline`).
+    // (DC-TOKACCT T8, T9, T14 to T20: `consult::bounds::baseline`).
     let reduced_usage = super::consult::reduce_attempt_usage(tx, &m.attempt_id, f.usage.as_ref())?;
     if m.from == AttemptState::Prepared && m.to == AttemptState::Starting {
         let at = instant(&m.attempt_id, "started_at", f.started_at.as_deref())?;

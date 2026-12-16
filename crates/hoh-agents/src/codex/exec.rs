@@ -511,12 +511,27 @@ pub(super) async fn drive(
     Ok(driven)
 }
 
+/// The scale both Codex transports count a thread in (DC-TOKACCT T18): input and output of the thread total together.
+/// Exec prints no other, for its usage is the thread total's components without `totalTokens` (codex rust-v0.166.0,
+/// codex-rs/exec/src/event_processor_with_jsonl_output.rs:118-129; rust-v0.177.3, :125-136), and they agree with that
+/// one until the thread total is rewritten (app_server.rs, `thread_total`).
+pub(super) const SCALE: &str = "codex_components";
+
 /// An exec turn's usage for the store (hoh-core `consult::bounds::reduce_attempt_usage`, DC-TOKACCT T8): `usage` is the
 /// thread's running total, `thread` the thread it ran on. A fresh turn (`resume`: none) used that total, kept as codex
 /// printed it; a resumed one's, which includes the thread's earlier work, is left to the store to reduce, unless it ran
-/// on another thread than it was to resume. With a sub-agent (T11) the total is not the main thread's to tell: exec
-/// prints the last one any thread reported (codex rust-v0.177.3, codex-rs/exec/src/
-/// event_processor_with_jsonl_output.rs). Zeros are what it prints when none was reported, no measured 0.
+/// on another thread than it was to resume. With a sub-agent (T11) the total does not hold all of the turn's work: exec
+/// prints the main thread's (codex rust-v0.177.3, codex-rs/exec/src/lib.rs:2135-2137).
+///
+/// A rewrite of the thread total (T19; the paths are in app_server.rs, `thread_total`) sets the components to 0 and ends
+/// the turn, so exec never prints components that grew again after one (rust-v0.177.3, codex-rs/):
+/// - a request over the context window, the turn's or a local compaction's before its answer (core/src/session/turn.rs:
+///   2364, :304): `error` and `turn.failed`, with no usage (exec/src/event_processor_with_jsonl_output.rs:584);
+/// - a local compaction after the answer (turn.rs:954): `turn.completed` with components 0, as it prints also when no
+///   total was reported (event_processor_with_jsonl_output.rs:127), so zeros are no measured 0.
+///
+/// Both leave no total here: the turn is unknown, and no baseline. A compaction that succeeded shows in nothing exec
+/// prints.
 fn exec_usage(
     usage: Option<Value>,
     thread: Option<&str>,
@@ -537,7 +552,7 @@ fn exec_usage(
     let Some(thread) = thread else {
         return own;
     };
-    let mut native = crate::claude::native_block(thread, total, report);
+    let mut native = crate::claude::native_block(thread, SCALE, total, report);
     match resume {
         None => native["baseline"] = json!("none"),
         Some(resumed) if resumed == thread => native["baseline"] = json!("predecessor"),
