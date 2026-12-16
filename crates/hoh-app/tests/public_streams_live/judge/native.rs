@@ -2645,4 +2645,178 @@ mod ctxuse_tests {
             "hand reuse position of the agentMessage start is 1"
         );
     }
+
+    /// CTXUSE-R-406 / Amendment 9 J10. Reuse positions are the reviewer's hand from extra.log:
+    /// A starts at 0 and completes at 2, 1 is B's first frame, 3 and 5 repeat A's start and
+    /// complete, 4 and 6 are different reasoning starts on the completed id A, 7 is C's first
+    /// frame. Hand reuse of `item/started/reasoning` is [4, 6]: first 4, last 6, count 2.
+    /// A claimed gap at 7 is not a reuse. docs/m4-native-public-streams.md (DC-S2BP-REUSE):
+    /// once an id's own item/completed has been processed, a later non-verbatim frame with that
+    /// id is reuse; an exact duplicate of an already-processed item/started or item/completed
+    /// is a repeat, not a gap.
+    #[test]
+    fn ctxuse_r406_j10_reuse_compares_first_last_count_and_gap_set() {
+        use super::super::{parts_locate_frames_by, seq_follows_raw_order_by};
+        let started = json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "t",
+                "turnId": "r",
+                "item": {"id": "A", "type": "agentMessage", "phase": "final_answer", "text": ""}
+            }
+        });
+        let done = json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "t",
+                "turnId": "r",
+                "item": {"id": "A", "type": "agentMessage", "phase": "final_answer", "text": "done"}
+            }
+        });
+        let reason = |id: &str, text: &str| {
+            json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "r",
+                    "item": {"id": id, "type": "reasoning", "summary": [text], "content": []}
+                }
+            })
+        };
+        let frames = [
+            started.clone(),
+            reason("B", "new"),
+            done.clone(),
+            started,
+            reason("A", "one"),
+            done,
+            reason("A", "two"),
+            reason("C", "new"),
+        ];
+        let raw = frames
+            .iter()
+            .map(|frame| format!("{frame}\n"))
+            .collect::<String>();
+        let granted = ["codex-app-server-v2"];
+        let block = "D/public/codex-app-server/diagnostic/final_answer_item_id_reused/item/started/reasoning";
+        let diag = |seq: u64, offset: u64, suffix: &str| {
+            Part::of(
+                seq,
+                "public.diagnostic",
+                &json!({
+                    "attempt_id": "D",
+                    "native_stream": "codex-app-server",
+                    "block_id": block,
+                    "native_item_id": format!(
+                        "diagnostic/final_answer_item_id_reused/item/started/reasoning/{suffix}"
+                    ),
+                    "received_offset": offset,
+                    "activity": "final_answer_item_id_reused",
+                }),
+                String::new(),
+            )
+        };
+        let gap = |offset: u64| {
+            Part::of(
+                2,
+                "public.gap",
+                &json!({
+                    "attempt_id": "D",
+                    "native_stream": "codex-app-server",
+                    "received_offset": offset,
+                    "activity": "final_answer_item_id_reused",
+                    "native_item_id": format!("gap/{offset}/final_answer_item_id_reused"),
+                }),
+                String::new(),
+            )
+        };
+        let mut bad = Vec::new();
+        struct ReuseRow {
+            tag: &'static str,
+            first: u64,
+            last: u64,
+            suffix: &'static str,
+            extra: Option<u64>,
+            accept: bool,
+        }
+        let rows = [
+            ReuseRow {
+                tag: "good",
+                first: 4,
+                last: 6,
+                suffix: "summary/2",
+                extra: None,
+                accept: true,
+            },
+            ReuseRow {
+                tag: "wrong_count",
+                first: 4,
+                last: 6,
+                suffix: "summary/3",
+                extra: None,
+                accept: false,
+            },
+            ReuseRow {
+                tag: "wrong_last",
+                first: 4,
+                last: 4,
+                suffix: "summary/2",
+                extra: None,
+                accept: false,
+            },
+            ReuseRow {
+                tag: "wrong_first",
+                first: 1,
+                last: 6,
+                suffix: "summary/2",
+                extra: None,
+                accept: false,
+            },
+            ReuseRow {
+                tag: "spurious_gap",
+                first: 4,
+                last: 7,
+                suffix: "summary/3",
+                extra: Some(7),
+                accept: false,
+            },
+            // first/last/count are the hand triple, plus a gap that is not a reuse.
+            ReuseRow {
+                tag: "gap_beside_hand",
+                first: 4,
+                last: 6,
+                suffix: "summary/2",
+                extra: Some(7),
+                accept: false,
+            },
+        ];
+        for ReuseRow {
+            tag,
+            first,
+            last,
+            suffix,
+            extra,
+            accept,
+        } in rows
+        {
+            let mut parts = vec![diag(1, first, "first")];
+            if let Some(offset) = extra {
+                parts.push(gap(offset));
+            }
+            parts.push(diag(3, last, suffix));
+            let identity = parts_locate_frames_by(&parts, &granted, |_| raw.as_bytes());
+            let order = seq_follows_raw_order_by(&parts, &granted, |_| raw.as_bytes());
+            let got = identity.is_ok() && order.is_ok();
+            if got != accept {
+                bad.push(format!(
+                    "{tag} first={first} last={last} gap={extra:?} want={accept} identity={identity:?} order={order:?}"
+                ));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "reuse decisions (extra.log [4, 6]):\n{}",
+            bad.join("\n")
+        );
+    }
 }
