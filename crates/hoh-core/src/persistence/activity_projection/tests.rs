@@ -345,11 +345,16 @@ fn m4t06s3_105_latest_attempt_search_is_bounded_on_session_miss() -> R {
             let searches: Vec<_> = plan
                 .iter()
                 .map(|r| r.2.as_str())
-                .filter(|line| line.starts_with("SEARCH b ") || line.starts_with("SEARCH a "))
+                .filter(|line| {
+                    line.starts_with("SEARCH s ")
+                        || line.starts_with("SEARCH b ")
+                        || line.starts_with("SEARCH a ")
+                })
                 .collect();
             assert_eq!(
                 searches,
                 [
+                    "SEARCH s USING INDEX sqlite_autoindex_attempt_bindings_1 (attempt_id=?)",
                     "SEARCH b USING INDEX attempt_bindings_binding (run_id=? AND role=? AND role_epoch=?)",
                     "SEARCH a USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)",
                 ],

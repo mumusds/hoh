@@ -2233,7 +2233,8 @@ async fn cr044_nonempty_evidence_first_open_component() -> R {
     let elapsed = started.elapsed();
     let reader = store.reader()?;
     let (version, count, integrity):(i64,i64,String) = reader.with(|db| Ok((db.pragma_query_value(None,"user_version",|r|r.get(0))?,db.query_row("SELECT count(*) FROM evidence INDEXED BY evidence_candidate_outcome WHERE candidate_id='c' AND outcome='PASS'",[],|r|r.get(0))?,db.query_row("PRAGMA integrity_check",[],|r|r.get(0))?)))?;
-    assert_eq!((version, count, integrity.as_str()), (7, 20_000, "ok"));
+    let latest = MIGRATIONS.last().ok_or("no migrations")?.0;
+    assert_eq!((version, count, integrity.as_str()), (latest, 20_000, "ok"));
     println!(
         "CR044_COMPONENT {{\"mode\":\"product\",\"fixture\":\"synthetic authority rows\",\"events\":0,\"evidence\":20000,\"store_open_seconds\":{},\"db_bytes_before\":{},\"db_bytes_after\":{},\"wal_bytes_after\":{}}}",
         elapsed.as_secs_f64(),

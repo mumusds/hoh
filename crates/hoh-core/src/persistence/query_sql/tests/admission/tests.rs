@@ -1,7 +1,7 @@
 //! ADR-044 G2 part 2 (DC-TYPED-REG, DC-CR046-TYPED S1): every text of the two getRun registers, as it executes, is
 //! admitted by SQLite's compiled program, fail closed. Pre-checks on the text (cheap, not the decision): no NUL
 //! (§13 item 1), SELECT or WITH after ASCII whitespace only, no leading comment (DCT-RR2-401), one statement,
-//! `readonly()`. The decision is the EXPLAIN program of the bundled SQLite on a store migrated to 001-006: every opcode
+//! `readonly()`. The decision is the EXPLAIN program of the bundled SQLite on a store migrated to 001-007: every opcode
 //! is in READ_ONLY, or a conditional opcode whose condition holds (Transaction only as a read of main; a write only
 //! into a transient table this program opened itself; VOpen only of json_each or json_tree, by object; a function only
 //! from FUNCTIONS). Any other opcode, one a later SQLite adds included, refuses the text. The tables are the TCB's
@@ -719,7 +719,7 @@ const OPCODES: [&str; 191] = [
     "Abortable",
 ];
 
-/// A store migrated to 001-006, empty.
+/// A store migrated to 001-007, empty.
 fn migrated() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS).unwrap();
