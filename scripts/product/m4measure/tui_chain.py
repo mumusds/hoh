@@ -80,14 +80,15 @@ def _partnered(path: Path, st: os.stat_result) -> bool:
 
 
 def _blocks(path: Path, binary: bool = False):
-    """The file's bytes, block by block, through a descriptor of the very file `whole` accepted."""
+    """The file's bytes, block by block, through a descriptor of the very file `whole` accepted, with the names it had then
+    (R-3A-2101)."""
     st = whole(path, binary)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             now = os.fstat(fd)
-            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-                raise Refused(f'{Path(path).name}: another file now')
+            if (now.st_dev, now.st_ino, now.st_nlink) != (st.st_dev, st.st_ino, st.st_nlink):
+                raise Refused(f'{Path(path).name}: another file, or another number of hard links, now')
             while block := os.read(fd, BLOCK):
                 yield block
         finally:
