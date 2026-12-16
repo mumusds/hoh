@@ -1826,4 +1826,251 @@ mod ctxuse_tests {
             "judge must reject Claude usage missing context_used"
         );
     }
+
+    fn claude_lines(lines: &[Value]) -> String {
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn claude_activity(offset: u64, item: &str, activity: &str, usage: Option<Value>) -> Part {
+        let mut payload = json!({
+            "native_stream": "claude",
+            "native_item_id": item,
+            "received_offset": offset,
+            "activity": activity,
+        });
+        if let Some(usage) = usage {
+            payload["usage"] = usage;
+        }
+        Part::of(1, "public.activity", &payload, String::new())
+    }
+
+    /// Judge-shaped usage. Hand numbers only: the caller passes the derived sample, not a product call.
+    fn claude_usage(input: u64, output: u64, context_used: Option<u64>, limit: u64) -> Value {
+        json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "total_tokens": null,
+            "cost_usd": null,
+            "context_used": context_used,
+            "context_limit": limit,
+        })
+    }
+
+    fn refuses(raw: &str, wrong: Part) -> bool {
+        raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[wrong]).is_err()
+    }
+
+    /// CTXUSE-R-101: A (2+3+35=40), compaction, A' same message id. Persisted 40 must be refused.
+    /// The hand sample after the boundary is unknown. Limit stays 100.
+    #[test]
+    fn ctxuse_r101_judge_refuses_replayed_message_after_compact() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-j-init","session_id":"sess-j"}),
+            json!({
+                "type":"assistant","uuid":"u-j-a","session_id":"sess-j","parent_tool_use_id":null,
+                "message":{"id":"msg-a","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":35,"output_tokens":1}}
+            }),
+            json!({"type":"system","subtype":"compact_boundary","uuid":"u-j-c","session_id":"sess-j"}),
+            json!({
+                "type":"assistant","uuid":"u-j-a2","session_id":"sess-j","parent_tool_use_id":null,
+                "message":{"id":"msg-a","model":"claude-opus-5-5","content":[{"type":"text","text":"a2"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":35,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-j-r","session_id":"sess-j","is_error":false,
+                "usage":{"input_tokens":9,"output_tokens":1},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let compact = claude_activity(2, "u-j-c", "compaction_completed", None);
+        let wrong = claude_activity(4, "u-j-r", "usage", Some(claude_usage(9, 1, Some(40), 100)));
+        let right = claude_activity(4, "u-j-r", "usage", Some(claude_usage(9, 1, None, 100)));
+        assert!(
+            raw_usage_holds(
+                "claude-stream-json-v1",
+                raw.as_bytes(),
+                &[compact.clone(), wrong]
+            )
+            .is_err(),
+            "judge must refuse persisted context_used 40 for a message id replayed after compact"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[compact, right]),
+            Ok(()),
+            "judge must accept context_used null for that replay"
+        );
+    }
+
+    /// CTXUSE-R-101 / R-104: init session differs from the assistant. Persisted 40 must be refused.
+    #[test]
+    fn ctxuse_r101_judge_refuses_init_session_conflict() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-id-init","session_id":"sess-init"}),
+            json!({
+                "type":"assistant","uuid":"u-id-a","session_id":"sess-asst","parent_tool_use_id":null,
+                "message":{"id":"msg-id","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":35,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-id-r","is_error":false,
+                "usage":{"input_tokens":9,"output_tokens":1},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let wrong = claude_activity(
+            2,
+            "u-id-r",
+            "usage",
+            Some(claude_usage(9, 1, Some(40), 100)),
+        );
+        let right = claude_activity(2, "u-id-r", "usage", Some(claude_usage(9, 1, None, 100)));
+        assert!(
+            refuses(&raw, wrong),
+            "judge must refuse persisted 40 when init sess-init conflicts with assistant sess-asst"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[right]),
+            Ok(()),
+            "judge must accept context_used null for that identity conflict"
+        );
+    }
+
+    /// CTXUSE-R-101: current 140+10+0 = 150, window 100. A capped persisted 100 must be refused.
+    #[test]
+    fn ctxuse_r101_judge_refuses_capped_value() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-cap-init","session_id":"sess-cap"}),
+            json!({
+                "type":"assistant","uuid":"u-cap-a","session_id":"sess-cap","parent_tool_use_id":null,
+                "message":{"id":"msg-cap","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":140,"cache_creation_input_tokens":10,"cache_read_input_tokens":0,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-cap-r","session_id":"sess-cap","is_error":false,
+                "usage":{"input_tokens":230,"output_tokens":0},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let wrong = claude_activity(
+            2,
+            "u-cap-r",
+            "usage",
+            Some(claude_usage(230, 0, Some(100), 100)),
+        );
+        let right = claude_activity(
+            2,
+            "u-cap-r",
+            "usage",
+            Some(claude_usage(230, 0, Some(150), 100)),
+        );
+        assert!(
+            refuses(&raw, wrong),
+            "judge must refuse persisted context_used 100 when the hand sample is 150"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[right]),
+            Ok(()),
+            "judge must accept context_used 150 over window 100"
+        );
+    }
+
+    /// CTXUSE-R-101: persisted context_used equal to the result's accounting input must be refused.
+    /// Hand sample is 2+3+35 = 40. Accounting input is 230.
+    #[test]
+    fn ctxuse_r101_judge_refuses_accounting_value() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-ac-init","session_id":"sess-ac"}),
+            json!({
+                "type":"assistant","uuid":"u-ac-a","session_id":"sess-ac","parent_tool_use_id":null,
+                "message":{"id":"msg-ac","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":35,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-ac-r","session_id":"sess-ac","is_error":false,
+                "usage":{"input_tokens":230,"output_tokens":30},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let wrong = claude_activity(
+            2,
+            "u-ac-r",
+            "usage",
+            Some(claude_usage(230, 30, Some(230), 100)),
+        );
+        let right = claude_activity(
+            2,
+            "u-ac-r",
+            "usage",
+            Some(claude_usage(230, 30, Some(40), 100)),
+        );
+        assert!(
+            refuses(&raw, wrong),
+            "judge must refuse persisted context_used 230 (the accounting input)"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[right]),
+            Ok(()),
+            "judge must accept the hand sample 40"
+        );
+    }
+
+    /// CTXUSE-R-101 / R-107: absent cache_read is not zero. Persisted 5 (2+3+0) must be refused.
+    #[test]
+    fn ctxuse_r101_judge_refuses_zero_filled_missing_cache_read() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-z-init","session_id":"sess-z"}),
+            json!({
+                "type":"assistant","uuid":"u-z-a","session_id":"sess-z","parent_tool_use_id":null,
+                "message":{"id":"msg-z","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-z-r","session_id":"sess-z","is_error":false,
+                "usage":{"input_tokens":9,"output_tokens":1},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let wrong = claude_activity(2, "u-z-r", "usage", Some(claude_usage(9, 1, Some(5), 100)));
+        let right = claude_activity(2, "u-z-r", "usage", Some(claude_usage(9, 1, None, 100)));
+        assert!(
+            refuses(&raw, wrong),
+            "judge must refuse zero-filled context_used 5 when cache_read is absent"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[right]),
+            Ok(()),
+            "judge must accept context_used null when cache_read is absent"
+        );
+    }
+
+    /// CTXUSE-R-101 / R-107: a missing parent_tool_use_id key is not a main-loop sample.
+    /// Persisted 40 (2+3+35) must be refused.
+    #[test]
+    fn ctxuse_r101_judge_refuses_missing_parent_key() {
+        let raw = claude_lines(&[
+            json!({"type":"system","subtype":"init","uuid":"u-p-init","session_id":"sess-p"}),
+            json!({
+                "type":"assistant","uuid":"u-p-a","session_id":"sess-p",
+                "message":{"id":"msg-p","model":"claude-opus-5-5","content":[{"type":"text","text":"a"}],
+                    "usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":35,"output_tokens":1}}
+            }),
+            json!({
+                "type":"result","subtype":"success","uuid":"u-p-r","session_id":"sess-p","is_error":false,
+                "usage":{"input_tokens":9,"output_tokens":1},
+                "modelUsage":{"claude-opus-5-5":{"canonicalModel":"claude-opus-5-5","contextWindow":100}}
+            }),
+        ]);
+        let wrong = claude_activity(2, "u-p-r", "usage", Some(claude_usage(9, 1, Some(40), 100)));
+        let right = claude_activity(2, "u-p-r", "usage", Some(claude_usage(9, 1, None, 100)));
+        assert!(
+            refuses(&raw, wrong),
+            "judge must refuse persisted 40 when parent_tool_use_id is absent"
+        );
+        assert_eq!(
+            raw_usage_holds("claude-stream-json-v1", raw.as_bytes(), &[right]),
+            Ok(()),
+            "judge must accept context_used null when parent_tool_use_id is absent"
+        );
+    }
 }

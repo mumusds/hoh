@@ -332,6 +332,51 @@ mod chain {
         }
     }
 
+    /// CTXUSE-R-102: the named role's context field is the whole `上下文 {exact}` token.
+    /// A digit immediately before the percent (`上下文 112% …`) is not `12% …`.
+    fn role_context_field(screen: &str, role: &str, exact: &str) -> Result<(), String> {
+        let names_role = screen.lines().any(|line| {
+            line.contains(&format!("聚焦 {role}")) || line.contains(&format!("活动 {role}"))
+        });
+        if !names_role {
+            return Err(format!("screen does not name {role}:\n{screen}"));
+        }
+        let field = format!("上下文 {exact}");
+        let Some(at) = screen.find(&field) else {
+            return Err(format!("missing whole field `{field}`:\n{screen}"));
+        };
+        let bytes = screen.as_bytes();
+        let prev_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
+        let end = at + field.len();
+        let next_ok = end == bytes.len() || bytes[end].is_ascii_whitespace();
+        let pct = at + "上下文 ".len();
+        let digit_before = pct > 0 && bytes[pct - 1].is_ascii_digit();
+        if prev_ok && next_ok && !digit_before {
+            Ok(())
+        } else {
+            Err(format!(
+                "field `{field}` is not a whole token (left boundary fails):\n{screen}"
+            ))
+        }
+    }
+
+    #[test]
+    fn ctxuse_r102_context_field_rejects_prefixed_percent() {
+        let prefixed = "聚焦 reviewer\n上下文 112% (31506/258400)\n";
+        assert!(
+            role_context_field(prefixed, "reviewer", "12% (31506/258400)").is_err(),
+            "a leading digit must not satisfy 12%"
+        );
+        let exact = "聚焦 reviewer\n上下文 12% (31506/258400)\n";
+        assert!(role_context_field(exact, "reviewer", "12% (31506/258400)").is_ok());
+        let activity = "活动 reviewer epoch 1 codex: 运行中 · 上下文 15% (39714/258400)\n";
+        assert!(role_context_field(activity, "reviewer", "15% (39714/258400)").is_ok());
+        let activity_bad = "活动 reviewer epoch 1 codex: 运行中 · 上下文 115% (39714/258400)\n";
+        assert!(role_context_field(activity_bad, "reviewer", "15% (39714/258400)").is_err());
+        let claude_bad = "聚焦 developer\n上下文 14% (40606/1000000)\n";
+        assert!(role_context_field(claude_bad, "developer", "4% (40606/1000000)").is_err());
+    }
+
     fn close_pty(mut child: pty::Hoh) {
         let _ = signal(&child, Signal::TERM);
         let _ = exit_within(&mut child, Duration::from_secs(5));
@@ -438,10 +483,8 @@ mod chain {
             let screen9 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 reviewer") && s.contains("/258400)")
             })?;
-            if !screen9.contains("12% (31506/258400)") {
-                mismatches.push(format!(
-                    "frame9 PTY Focus missing '12% (31506/258400)':\n{screen9}"
-                ));
+            if let Err(why) = role_context_field(&screen9, "reviewer", "12% (31506/258400)") {
+                mismatches.push(format!("frame9 PTY: {why}"));
             }
 
             // Hand-built Codex app-server frame 13: total.inputTokens=397490, last.totalTokens=39714, window=258400 -> 15%
@@ -505,10 +548,8 @@ mod chain {
                 s.contains("聚焦 reviewer")
                     && (s.contains("39714/258400)") || s.contains("397490/258400)"))
             })?;
-            if !screen13.contains("15% (39714/258400)") {
-                mismatches.push(format!(
-                    "frame13 PTY Focus missing '15% (39714/258400)':\n{screen13}"
-                ));
+            if let Err(why) = role_context_field(&screen13, "reviewer", "15% (39714/258400)") {
+                mismatches.push(format!("frame13 PTY: {why}"));
             }
             close_pty(child1);
 
@@ -520,10 +561,8 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 reviewer") && s.contains("/258400)")
             })?;
-            if !reconn.contains("15% (39714/258400)") {
-                mismatches.push(format!(
-                    "reconnect PTY Focus missing '15% (39714/258400)':\n{reconn}"
-                ));
+            if let Err(why) = role_context_field(&reconn, "reviewer", "15% (39714/258400)") {
+                mismatches.push(format!("reconnect PTY: {why}"));
             }
             close_pty(child2);
 
@@ -713,10 +752,8 @@ mod chain {
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("/1000000)")
             })?;
-            if !screen1.contains("4% (40606/1000000)") {
-                mismatches.push(format!(
-                    "claude PTY Focus missing '4% (40606/1000000)':\n{screen1}"
-                ));
+            if let Err(why) = role_context_field(&screen1, "developer", "4% (40606/1000000)") {
+                mismatches.push(format!("claude PTY: {why}"));
             }
             close_pty(child1);
 
@@ -727,16 +764,158 @@ mod chain {
             let reconn = wait_focus_context(&pty2, |s| {
                 s.contains("聚焦 developer") && s.contains("/1000000)")
             })?;
-            if !reconn.contains("4% (40606/1000000)") {
-                mismatches.push(format!(
-                    "claude reconnect PTY Focus missing '4% (40606/1000000)':\n{reconn}"
-                ));
+            if let Err(why) = role_context_field(&reconn, "developer", "4% (40606/1000000)") {
+                mismatches.push(format!("claude reconnect PTY: {why}"));
             }
             close_pty(child2);
 
             assert!(
                 mismatches.is_empty(),
                 "Claude chain mismatches:\n{}",
+                mismatches.join("\n---\n")
+            );
+            Ok(())
+        })();
+        assert!(runtime.block_on(host.shutdown()));
+        outcome
+    }
+
+    /// CTXUSE-R-103: current 140+10+0 = 150, window 100, percent 150*100/100 = 150.
+    /// Accounting input 200 + output 30 = 230 must not be the occupancy.
+    /// Checked at SQL, HTTP, first PTY attach and reconnect. The field is the whole
+    /// `上下文 150% (150/100)`, so a capped `100%` or a prefixed digit fails.
+    #[test]
+    fn ctxuse_r103_over_window_150_of_100_sql_http_and_both_pty_attaches() -> R {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let dir = tmp_dir("over")?;
+        let home = tmp_dir("over-home")?;
+        let host = runtime.block_on(start_host(dir.path()))?;
+        let outcome = (|| -> R {
+            let run = runtime.block_on(start_run(&host, "ctxuse-over"))?;
+            let db = dir.path().join(".hoh/state.db");
+            let sha = "c".repeat(64);
+            seed_sql(
+                &db,
+                &format!(
+                    "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-ctx-over','{}','{sha}',1);\
+                     UPDATE runs SET spec_id='spec-ctx-over' WHERE run_id='{run}';",
+                    host.project_id
+                ),
+            )?;
+            runtime.block_on(prepare_role(
+                &host,
+                &run,
+                "task-over",
+                "att-over",
+                "developer",
+                "claude",
+                1,
+            ))?;
+            seed_sql(
+                &db,
+                "UPDATE attempts SET state='RUNNING', pid=4903, started_at='2026-12-15T00:00:00Z' \
+                 WHERE attempt_id='att-over';",
+            )?;
+            let mut norm = admitted_normalizer(Mode::Claude, "claude-stream-json-v1", "2.1.346")?;
+            let frames = [
+                json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "uuid": "u-over-init",
+                    "session_id": "sess-over"
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "u-over-a",
+                    "session_id": "sess-over",
+                    "parent_tool_use_id": null,
+                    "message": {
+                        "id": "msg-over",
+                        "model": "claude-opus-5-5",
+                        "role": "assistant",
+                        "type": "message",
+                        "content": [{"type": "text", "text": "over"}],
+                        "usage": {
+                            "input_tokens": 140,
+                            "cache_creation_input_tokens": 10,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 1
+                        }
+                    }
+                }),
+                json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "uuid": "u-over-r",
+                    "session_id": "sess-over",
+                    "is_error": false,
+                    "usage": {"input_tokens": 200, "output_tokens": 30},
+                    "modelUsage": {
+                        "claude-opus-5-5": {
+                            "canonicalModel": "claude-opus-5-5",
+                            "contextWindow": 100
+                        }
+                    }
+                }),
+            ];
+            let seqs =
+                runtime.block_on(record_frames(&host, &mut norm, "att-over", 1, 1, &frames))?;
+            assert!(!seqs.is_empty(), "over-window frames must persist");
+            let mut mismatches = Vec::new();
+            let sql_u = latest_usage_payload_sql(&db, "att-over")?;
+            if sql_u["usage"].get("context_used") != Some(&json!(150)) {
+                mismatches.push(format!(
+                    "over SQL context_used: got {:?}, want 150",
+                    sql_u["usage"].get("context_used")
+                ));
+            }
+            if sql_u["usage"]["input_tokens"] != json!(200)
+                || sql_u["usage"]["output_tokens"] != json!(30)
+            {
+                mismatches.push(format!(
+                    "over SQL accounting: got input {} output {}, want 200 and 30 (sum 230, not occupancy)",
+                    sql_u["usage"]["input_tokens"], sql_u["usage"]["output_tokens"]
+                ));
+            }
+            let (st, http) =
+                runtime.block_on(http_req(&host, "GET", &format!("/v1/runs/{run}"), None))?;
+            assert_eq!(st, 200);
+            let dev = binding(&http, "developer")?;
+            let want_ctx = json!({"used": 150, "limit": 100, "percent": 150});
+            if dev["context"] != want_ctx {
+                mismatches.push(format!(
+                    "over HTTP developer.context: got {}, want {want_ctx}",
+                    dev["context"]
+                ));
+            }
+            let mut pty1 = Pty::new(ROWS, COLS)?;
+            let child1 = spawn_in(&pty1, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty1, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty1, ROWS, COLS, "developer")?;
+            let screen1 = wait_focus_context(&pty1, |s| {
+                s.contains("聚焦 developer") && s.contains("(150/100)")
+            })?;
+            if let Err(why) = role_context_field(&screen1, "developer", "150% (150/100)") {
+                mismatches.push(format!("over first attach: {why}"));
+            }
+            close_pty(child1);
+            let mut pty2 = Pty::new(ROWS, COLS)?;
+            let child2 = spawn_in(&pty2, dir.path(), home.path(), &["attach", &run], &[])?;
+            let _ = pty::screen_until(&pty2, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            let _ = pty::focus_role(&mut pty2, ROWS, COLS, "developer")?;
+            let reconn = wait_focus_context(&pty2, |s| {
+                s.contains("聚焦 developer") && s.contains("(150/100)")
+            })?;
+            if let Err(why) = role_context_field(&reconn, "developer", "150% (150/100)") {
+                mismatches.push(format!("over reconnect: {why}"));
+            }
+            close_pty(child2);
+            assert!(
+                mismatches.is_empty(),
+                "over-window chain mismatches:\n{}",
                 mismatches.join("\n---\n")
             );
             Ok(())

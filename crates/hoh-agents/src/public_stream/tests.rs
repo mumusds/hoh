@@ -3053,9 +3053,14 @@ fn ctxuse_codex_app_server_swap_pair_decouples_occupancy_from_cumulative() {
         2,
     );
     let u_b = p_b.iter().find_map(|p| p.usage.as_ref()).expect("usage B");
-    assert_eq!(u_a.input_tokens, u_b.input_tokens);
-    assert_eq!(u_a.output_tokens, u_b.output_tokens);
-    assert_eq!(u_a.total_tokens, u_b.total_tokens);
+    // CTXUSE-R-105: hand accounting, not the other frame's product output.
+    // input 300000, output 5000, total 300000+5000 = 305000.
+    assert_eq!(u_a.input_tokens, Some(300_000));
+    assert_eq!(u_a.output_tokens, Some(5_000));
+    assert_eq!(u_a.total_tokens, Some(305_000));
+    assert_eq!(u_b.input_tokens, Some(300_000));
+    assert_eq!(u_b.output_tokens, Some(5_000));
+    assert_eq!(u_b.total_tokens, Some(305_000));
     let row_a = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_a).unwrap());
     let row_b = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_b).unwrap());
     assert_eq!(
@@ -3086,8 +3091,13 @@ fn ctxuse_codex_app_server_swap_pair_decouples_occupancy_from_cumulative() {
         2,
     );
     let u_d = p_d.iter().find_map(|p| p.usage.as_ref()).expect("usage D");
+    // Hand accounting: 100000+1000 = 101000, and 397490+5598 = 403088.
     assert_eq!(u_c.input_tokens, Some(100_000));
+    assert_eq!(u_c.output_tokens, Some(1_000));
+    assert_eq!(u_c.total_tokens, Some(101_000));
     assert_eq!(u_d.input_tokens, Some(397_490));
+    assert_eq!(u_d.output_tokens, Some(5_598));
+    assert_eq!(u_d.total_tokens, Some(403_088));
     let row_c = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_c).unwrap());
     let row_d = ctxuse_project_usage("reviewer", "codex", serde_json::to_value(u_d).unwrap());
     let want = Some(ContextUse {
@@ -3725,5 +3735,411 @@ fn ctxuse_claude_trailing_subagent_frame_does_not_overwrite_context_used() {
         u.context_used,
         Some(40_606),
         "trailing sub-agent frame must not overwrite main-loop context_used"
+    );
+}
+
+/// Hand constants for CTXUSE-R-100 / R-104 / R-107. Never computed by the product:
+/// A = 2+3+35 = 40, B = 2+3+65 = 70, C = 2+3+90 = 95, window = 100.
+fn ctxuse_fix1_init(uuid: &str, session: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "init",
+        "uuid": uuid,
+        "session_id": session
+    })
+}
+
+fn ctxuse_fix1_assistant(
+    uuid: &str,
+    session: &str,
+    msg_id: &str,
+    cache_read: u64,
+    parent_null: bool,
+) -> Value {
+    let mut frame = json!({
+        "type": "assistant",
+        "uuid": uuid,
+        "session_id": session,
+        "message": {
+            "id": msg_id,
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "type": "message",
+            "content": [{"type": "text", "text": "x"}],
+            "usage": {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": cache_read,
+                "output_tokens": 1
+            }
+        }
+    });
+    if parent_null {
+        frame["parent_tool_use_id"] = Value::Null;
+    }
+    frame
+}
+
+fn ctxuse_fix1_compact(uuid: &str, session: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": uuid,
+        "session_id": session
+    })
+}
+
+fn ctxuse_fix1_result(uuid: &str, session: Option<&str>, window: u64) -> Value {
+    let mut frame = json!({
+        "type": "result",
+        "subtype": "success",
+        "uuid": uuid,
+        "is_error": false,
+        "usage": {"input_tokens": 9, "output_tokens": 1},
+        "modelUsage": {
+            "claude-opus-5-5": {"canonicalModel": "claude-opus-5-5", "contextWindow": window}
+        }
+    });
+    if let Some(session) = session {
+        frame["session_id"] = json!(session);
+    }
+    frame
+}
+
+fn ctxuse_fix1_context(frames: &[Value]) -> Option<u64> {
+    let mut n = admitted(Mode::Claude, "2.1.346");
+    let mut last = None;
+    for (i, frame) in frames.iter().enumerate() {
+        for part in n.feed(frame, i as u64 + 1) {
+            if part.activity.as_deref() == Some("usage") {
+                last = part.usage.and_then(|u| u.context_used);
+            }
+        }
+    }
+    last
+}
+
+/// CTXUSE-R-100 order 1: A, then compaction, then A' (same message id, new uuid) is unknown.
+/// A replay must not become the sample after the boundary.
+#[test]
+fn ctxuse_r100_replay_after_compact_is_unknown() {
+    let session = "sess-r100";
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r100-init", session),
+        ctxuse_fix1_assistant("u-r100-a", session, "msg-a", 35, true),
+        ctxuse_fix1_compact("u-r100-c", session),
+        ctxuse_fix1_assistant("u-r100-a2", session, "msg-a", 35, true),
+        ctxuse_fix1_result("u-r100-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "A then compaction then A' must stay unknown, not resurrect 40"
+    );
+}
+
+/// CTXUSE-R-100 order 2: A, compaction, B, then A' keeps B. Hand: B = 2+3+65 = 70.
+#[test]
+fn ctxuse_r100_later_message_survives_replay_of_earlier_id() {
+    let session = "sess-r100";
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r100b-init", session),
+        ctxuse_fix1_assistant("u-r100b-a", session, "msg-a", 35, true),
+        ctxuse_fix1_compact("u-r100b-c", session),
+        ctxuse_fix1_assistant("u-r100b-b", session, "msg-b", 65, true),
+        ctxuse_fix1_assistant("u-r100b-a2", session, "msg-a", 35, true),
+        ctxuse_fix1_result("u-r100b-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got,
+        Some(70),
+        "post-boundary B must stay 70 when A' is replayed"
+    );
+}
+
+/// CTXUSE-R-100 order 3: A, B, A' without a boundary keeps B (already the pre-boundary rule).
+#[test]
+fn ctxuse_r100_replay_without_compact_keeps_later_message() {
+    let session = "sess-r100";
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r100c-init", session),
+        ctxuse_fix1_assistant("u-r100c-a", session, "msg-a", 35, true),
+        ctxuse_fix1_assistant("u-r100c-b", session, "msg-b", 65, true),
+        ctxuse_fix1_assistant("u-r100c-a2", session, "msg-a", 35, true),
+        ctxuse_fix1_result("u-r100c-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got,
+        Some(70),
+        "A then B then A' without compaction stays 70"
+    );
+}
+
+/// CTXUSE-R-100 legal post-boundary call: a new message id after compaction is the sample.
+/// Hand: C = 2+3+90 = 95.
+#[test]
+fn ctxuse_r100_new_message_after_compact_is_sampled() {
+    let session = "sess-r100";
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r100d-init", session),
+        ctxuse_fix1_assistant("u-r100d-a", session, "msg-a", 35, true),
+        ctxuse_fix1_compact("u-r100d-c", session),
+        ctxuse_fix1_assistant("u-r100d-cmsg", session, "msg-c", 90, true),
+        ctxuse_fix1_result("u-r100d-r", Some(session), 100),
+    ]);
+    assert_eq!(got, Some(95), "a new message id after compaction is 95");
+}
+
+/// CTXUSE-R-104: init session A conflicts with assistant session B when result has no session.
+/// Hand sample would be 2+3+35 = 40; a missing result side must not waive the init conflict.
+#[test]
+fn ctxuse_r104_init_conflicts_when_result_session_is_missing() {
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r104-init", "sess-init"),
+        ctxuse_fix1_assistant("u-r104-a", "sess-asst", "msg-r104", 35, true),
+        ctxuse_fix1_result("u-r104-r", None, 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "init sess-init vs assistant sess-asst is a conflict even with no result session"
+    );
+}
+
+/// CTXUSE-R-104: result session equal to the assistant does not waive a conflict with init.
+#[test]
+fn ctxuse_r104_init_conflicts_when_result_matches_assistant() {
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r104b-init", "sess-init"),
+        ctxuse_fix1_assistant("u-r104b-a", "sess-asst", "msg-r104b", 35, true),
+        ctxuse_fix1_result("u-r104b-r", Some("sess-asst"), 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "init sess-init vs assistant and result sess-asst is still a conflict"
+    );
+}
+
+/// CTXUSE-R-104 lock: a missing result side does not invent a conflict when init agrees.
+#[test]
+fn ctxuse_r104_missing_result_session_keeps_an_agreeing_init() {
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r104c-init", "sess-ok"),
+        ctxuse_fix1_assistant("u-r104c-a", "sess-ok", "msg-r104c", 35, true),
+        ctxuse_fix1_result("u-r104c-r", None, 100),
+    ]);
+    assert_eq!(
+        got,
+        Some(40),
+        "agreeing init with no result session stays 40"
+    );
+}
+
+/// CTXUSE-R-104: two init frames that disagree make the sample unknown.
+#[test]
+fn ctxuse_r104_disagreeing_inits_are_unknown() {
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r104d-init1", "sess-one"),
+        ctxuse_fix1_init("u-r104d-init2", "sess-two"),
+        ctxuse_fix1_assistant("u-r104d-a", "sess-one", "msg-r104d", 35, true),
+        ctxuse_fix1_result("u-r104d-r", Some("sess-one"), 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "two disagreeing init sessions must drop the sample"
+    );
+}
+
+/// CTXUSE-R-104 lock: a missing init does not invent a conflict, and a repeated init does not either.
+#[test]
+fn ctxuse_r104_missing_or_repeated_init_does_not_invent_a_conflict() {
+    let missing = ctxuse_fix1_context(&[
+        ctxuse_fix1_assistant("u-r104e-a", "sess-ok", "msg-r104e", 35, true),
+        ctxuse_fix1_result("u-r104e-r", Some("sess-ok"), 100),
+    ]);
+    assert_eq!(
+        missing,
+        Some(40),
+        "no init and agreeing assistant/result stays 40"
+    );
+    let repeated = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r104f-init1", "sess-ok"),
+        ctxuse_fix1_init("u-r104f-init2", "sess-ok"),
+        ctxuse_fix1_assistant("u-r104f-a", "sess-ok", "msg-r104f", 35, true),
+        ctxuse_fix1_result("u-r104f-r", Some("sess-ok"), 100),
+    ]);
+    assert_eq!(repeated, Some(40), "the same init twice is not a conflict");
+}
+
+/// CTXUSE-R-107: 2+3+u64::MAX does not fit. The sample is unknown, never u64::MAX.
+#[test]
+fn ctxuse_r107_overflow_is_unknown_not_saturated() {
+    let session = "sess-r107";
+    let mut assistant = ctxuse_fix1_assistant("u-r107-a", session, "msg-r107", 0, true);
+    assistant["message"]["usage"]["cache_read_input_tokens"] = json!(u64::MAX);
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107-init", session),
+        assistant,
+        ctxuse_fix1_result("u-r107-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "a sum that does not fit must not publish u64::MAX"
+    );
+}
+
+/// CTXUSE-R-107: an absent cache_read is not zero. 2+3+0 = 5 would be the zero-fill.
+#[test]
+fn ctxuse_r107_missing_cache_read_is_unknown() {
+    let session = "sess-r107b";
+    let mut assistant = ctxuse_fix1_assistant("u-r107b-a", session, "msg-r107b", 0, true);
+    assistant["message"]["usage"]
+        .as_object_mut()
+        .expect("usage")
+        .remove("cache_read_input_tokens");
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107b-init", session),
+        assistant,
+        ctxuse_fix1_result("u-r107b-r", Some(session), 100),
+    ]);
+    assert_eq!(got, None, "absent cache_read must not zero-fill to 5");
+}
+
+/// CTXUSE-R-107: a missing parent_tool_use_id key is not JSON null, so it is not a main-loop sample.
+/// Hand if it were wrongly accepted: 2+3+35 = 40.
+#[test]
+fn ctxuse_r107_missing_parent_key_is_not_a_main_loop_sample() {
+    let session = "sess-r107c";
+    let assistant = ctxuse_fix1_assistant("u-r107c-a", session, "msg-r107c", 35, false);
+    assert!(assistant.get("parent_tool_use_id").is_none());
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107c-init", session),
+        assistant,
+        ctxuse_fix1_result("u-r107c-r", Some(session), 100),
+    ]);
+    assert_eq!(got, None, "absent parent_tool_use_id must not publish 40");
+}
+
+/// CTXUSE-R-107 lock: an explicit zero is a real zero. Hand: 2+3+0 = 5.
+#[test]
+fn ctxuse_r107_explicit_zero_cache_read_is_summed() {
+    let session = "sess-r107d";
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107d-init", session),
+        ctxuse_fix1_assistant("u-r107d-a", session, "msg-r107d", 0, true),
+        ctxuse_fix1_result("u-r107d-r", Some(session), 100),
+    ]);
+    assert_eq!(got, Some(5), "explicit cache_read 0 sums to 5");
+}
+
+/// CTXUSE-R-107: the first block that has input_tokens consumes the id even when a cache field
+/// is absent, so a later block of that id cannot repair it into a sample.
+#[test]
+fn ctxuse_r107_later_block_cannot_repair_a_missing_field() {
+    let session = "sess-r107e";
+    let mut broken = ctxuse_fix1_assistant("u-r107e-a", session, "msg-repair", 0, true);
+    broken["message"]["usage"]
+        .as_object_mut()
+        .expect("usage")
+        .remove("cache_read_input_tokens");
+    let repaired = ctxuse_fix1_assistant("u-r107e-a2", session, "msg-repair", 35, true);
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107e-init", session),
+        broken,
+        repaired,
+        ctxuse_fix1_result("u-r107e-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got, None,
+        "a later block must not repair an id already seen"
+    );
+}
+
+/// CTXUSE-R-107: a frame with the parent key absent does not consume the id. A later frame with
+/// explicit null and the same id is the sample. Hand: 2+3+65 = 70, not the earlier 2+3+35 = 40.
+#[test]
+fn ctxuse_r107_missing_parent_does_not_consume_the_message_id() {
+    let session = "sess-r107f";
+    let absent = ctxuse_fix1_assistant("u-r107f-a", session, "msg-parent", 35, false);
+    let main = ctxuse_fix1_assistant("u-r107f-b", session, "msg-parent", 65, true);
+    let got = ctxuse_fix1_context(&[
+        ctxuse_fix1_init("u-r107f-init", session),
+        absent,
+        main,
+        ctxuse_fix1_result("u-r107f-r", Some(session), 100),
+    ]);
+    assert_eq!(
+        got,
+        Some(70),
+        "the later explicit-null frame is the sample, 70"
+    );
+}
+
+/// CTXUSE-R-106 red: `admission` shows the version and grants the first family.
+/// v1 recording: last.totalTokens 14642, total.inputTokens 14634, total.outputTokens 8, window 258400.
+/// v2 recording: 14867 then 14974; inputs 14817 then 29764; outputs 50 then 77; window 258400.
+fn ctxuse_r106_replay(family_id: &str, version: &str, rel: &str) -> Vec<PublicUsage> {
+    let grant = admission(Mode::CodexAppServer, version).grant(Mode::CodexAppServer.transport());
+    assert_eq!(
+        grant.granted().map(|g| g.family_id.as_str()),
+        Some(family_id),
+        "CTXUSE-R-106: version {version} is shown and never compared; want family {family_id}"
+    );
+    let mut n = Normalizer::admitted(&grant);
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let text = std::fs::read_to_string(format!("{root}/{rel}")).expect(rel);
+    let mut out = Vec::new();
+    for (i, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let frame: Value = serde_json::from_str(line).expect("json frame");
+        for part in n.feed(&frame, i as u64 + 1) {
+            if part.activity.as_deref() == Some("usage")
+                && let Some(usage) = part.usage
+            {
+                out.push(usage);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn ctxuse_r106_explicit_v1_and_v2_families_replay_their_own_recordings() {
+    let v2 = ctxuse_r106_replay(
+        "codex-app-server-v2",
+        "0.177.3",
+        "tests/fixtures/protocol/codex/0.177.3/app-server-read-file-success/stdout.jsonl",
+    );
+    assert_eq!(v2.len(), 2);
+    assert_eq!(
+        (
+            v2[0].input_tokens,
+            v2[0].output_tokens,
+            v2[0].context_used,
+            v2[0].context_limit
+        ),
+        (Some(14_817), Some(50), Some(14_867), Some(258_400))
+    );
+    assert_eq!(
+        (
+            v2[1].input_tokens,
+            v2[1].output_tokens,
+            v2[1].context_used,
+            v2[1].context_limit
+        ),
+        (Some(29_764), Some(77), Some(14_974), Some(258_400))
+    );
+
+    let v1 = ctxuse_r106_replay(
+        "codex-app-server-v1",
+        "0.166.0",
+        "tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl",
+    );
+    assert_eq!(v1.len(), 1);
+    assert_eq!(
+        (
+            v1[0].input_tokens,
+            v1[0].output_tokens,
+            v1[0].context_used,
+            v1[0].context_limit
+        ),
+        (Some(14_634), Some(8), Some(14_642), Some(258_400))
     );
 }

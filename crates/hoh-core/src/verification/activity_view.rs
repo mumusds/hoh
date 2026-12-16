@@ -895,6 +895,30 @@ mod tests {
         assert!(row(&no_limit, "developer").context.is_none());
     }
 
+    /// CTXUSE-R-103: a current occupancy over the window is not capped.
+    /// Hand: used 150, limit 100, 150*100/100 = 150. Accounting input 230 must not be read.
+    #[test]
+    fn context_percent_over_window_is_not_capped() {
+        let over = project(
+            &[binding("developer", 1)],
+            &[],
+            &[fact(
+                1,
+                "public.activity",
+                json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 230, "context_used": 150, "context_limit": 100, "cost_usd": 0.1}}),
+                "tu",
+            )],
+        );
+        assert_eq!(
+            row(&over, "developer").context,
+            Some(ContextUse {
+                used: 150,
+                limit: 100,
+                percent: 150
+            })
+        );
+    }
+
     /// Kills applying epoch 1's tokens to epoch 2, and summing the two costs.
     #[test]
     fn a_new_epoch_does_not_keep_the_old_usage() {
