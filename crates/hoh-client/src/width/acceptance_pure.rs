@@ -1,59 +1,151 @@
 //! Pure renderer tests for the non-TUI then-clauses of AC-015-01 (CR-028 §4 rules 3 and 4,
 //! CR-048 decisions 1-3 and test obligation CR048-001).
 //!
-//! Deliberately not named `test_015_*`: `test_015_01_*` is reserved for S4b-2 once the full
-//! TUI draw-path wiring, guard, and four-path PTY proofs land.
+//! Deliberately not named `test_015_*`: `test_015_01_*` is reserved for S4b-2 step 2 once the
+//! full TUI draw-path wiring, guard, and four-path PTY proofs land.
 
+/// Completely independent per-case classifier and CR-048 decision-2 oracle derived solely from
+/// CR-028 §4 rule 2 and CR-048 decisions 1-2 text (T07S4B1-104, T07S4B1-301).
+///
+/// Imports NOTHING from `classify.rs` or any other `width` module (`decode`, `text`,
+/// `CaseResult`, `CaseResults`, `PathTable`, `Intersection`, and snapshot structs are all
+/// defined and implemented locally from scratch).
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
-    use super::super::classify::{
-        CANONICAL_CASES, COLUMNS, Case, CaseResult, Cell as SnapCell, ROWS, RULER, Screen, Stage,
-        decode, text as item_text,
-    };
-    use super::super::{
-        ADOPTS_LAST_COLUMN_EXCEPTION, CaseResults, Cell, Drawn, FALLBACK_ASCII, Intersection,
-        Measure, PATHS, PathTable, Placed, Range, TerminalPath, embedded, fallback,
-    };
+mod independent {
+    use serde::Deserialize;
     use serde_json::Value;
-    use sha2::{Digest, Sha256};
+    use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::{Path, PathBuf};
-    use unicode_segmentation::UnicodeSegmentation;
 
-    fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .find(|p| {
-                p.join("Cargo.lock").is_file() && p.join("tests/fixtures/terminal-width").is_dir()
+    const ROWS: u16 = 8;
+    const COLUMNS: u16 = 128;
+    const RULER: &str = "0123456789";
+    const CANONICAL_CASES: [([u16; 2], u16); 4] =
+        [([1, 0], 1), ([1, 5], 1), ([1, 5], 2), ([1, COLUMNS - 1], 1)];
+    const GRID_LEN: usize = (ROWS as usize) * (COLUMNS as usize);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PathKind {
+        Direct,
+        Ssh,
+        Tmux,
+        SshTmux,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    pub(super) struct SnapCell(u16, u16, Vec<i64>, bool, bool);
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SnapScreen {
+        cursor: [u16; 2],
+        cells: Vec<SnapCell>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SnapPane {
+        origin: [u16; 2],
+        cursor: [u16; 2],
+        rows: Vec<Vec<i64>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SnapStage {
+        outer: SnapScreen,
+        pane: Option<SnapPane>,
+        dsr: Option<[u16; 2]>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SnapCase {
+        start: [u16; 2],
+        copies: u16,
+        before_ruler: SnapStage,
+        after_ruler: SnapStage,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum IndepCaseResult {
+        Safe(u16),
+        Unsafe(Vec<String>),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct IndepCaseResults {
+        pub(super) start: IndepCaseResult,
+        pub(super) non_zero: IndepCaseResult,
+        pub(super) concatenation: IndepCaseResult,
+        pub(super) last_column: IndepCaseResult,
+    }
+
+    impl IndepCaseResults {
+        fn is_well_formed(&self) -> bool {
+            [
+                &self.start,
+                &self.non_zero,
+                &self.concatenation,
+                &self.last_column,
+            ]
+            .into_iter()
+            .all(|case| match case {
+                IndepCaseResult::Safe(n) => *n > 0,
+                IndepCaseResult::Unsafe(reasons) => {
+                    !reasons.is_empty() && reasons.iter().all(|r| !r.is_empty())
+                }
             })
-            .unwrap()
-            .to_path_buf()
+        }
+
+        fn has_any_unsafe(&self) -> bool {
+            matches!(self.start, IndepCaseResult::Unsafe(_))
+                || matches!(self.non_zero, IndepCaseResult::Unsafe(_))
+                || matches!(self.concatenation, IndepCaseResult::Unsafe(_))
+                || matches!(self.last_column, IndepCaseResult::Unsafe(_))
+        }
+
+        pub(super) fn union_reasons(&self) -> BTreeSet<String> {
+            let mut union = BTreeSet::new();
+            for case in [
+                &self.start,
+                &self.non_zero,
+                &self.concatenation,
+                &self.last_column,
+            ] {
+                if let IndepCaseResult::Unsafe(reasons) = case {
+                    for reason in reasons {
+                        union.insert(reason.clone());
+                    }
+                }
+            }
+            union
+        }
     }
 
-    /// Raw committed table read directly from JSON, without using `PathTable::from_measurements_json`
-    /// or `Intersection` (CR-048 decision 1).
-    struct RawCommittedTable {
-        path: TerminalPath,
-        observations: Vec<RawObservation>,
-        ranges: Vec<(u32, u32, usize)>,
-        sequences: BTreeMap<Vec<u32>, usize>,
+    /// Raw committed table read directly from JSON without calling `PathTable` or `classify.rs`.
+    pub(super) struct RawCommittedTable {
+        pub(super) path: PathKind,
+        pub(super) observations: Vec<RawObservation>,
+        pub(super) ranges: Vec<(u32, u32, usize)>,
+        pub(super) sequences: BTreeMap<Vec<u32>, usize>,
     }
 
-    struct RawObservation {
-        cells: Option<u16>,
-        unsafe_reasons: BTreeSet<String>,
-        cases: Vec<Case>,
+    pub(super) struct RawObservation {
+        pub(super) cells: Option<u16>,
+        pub(super) unsafe_reasons: BTreeSet<String>,
+        pub(super) cases: Vec<SnapCase>,
     }
 
     impl RawCommittedTable {
-        fn from_json_bytes(bytes: &[u8]) -> Self {
+        pub(super) fn from_json_bytes(bytes: &[u8]) -> Self {
             let value: Value = serde_json::from_slice(bytes).unwrap();
             let path = match value["path"].as_str().unwrap() {
-                "direct" => TerminalPath::Direct,
-                "ssh" => TerminalPath::Ssh,
-                "tmux" => TerminalPath::Tmux,
-                "ssh-tmux" => TerminalPath::SshTmux,
+                "direct" => PathKind::Direct,
+                "ssh" => PathKind::Ssh,
+                "tmux" => PathKind::Tmux,
+                "ssh-tmux" => PathKind::SshTmux,
                 other => panic!("unknown path in committed table: {other}"),
             };
             let observations = value["observations"]
@@ -119,33 +211,38 @@ mod tests {
         }
     }
 
-    fn load_all_raw_committed_tables() -> Vec<RawCommittedTable> {
-        let fixtures = repo_root().join("tests/fixtures/terminal-width");
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
-                .unwrap();
-        let mut tables = Vec::new();
-        for platform in manifest["measurements"].as_object().unwrap().keys() {
-            for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
-                let bytes =
-                    std::fs::read(fixtures.join(platform).join(format!("{path}.json"))).unwrap();
-                tables.push(RawCommittedTable::from_json_bytes(&bytes));
-            }
+    fn decode_tokens(tokens: &[i64], item: &[u32]) -> Option<String> {
+        let mut out = String::with_capacity(tokens.len());
+        for &tok in tokens {
+            let cp = if tok < 0 {
+                let idx = usize::try_from(-tok - 1).ok()?;
+                *item.get(idx)?
+            } else {
+                u32::try_from(tok).ok()?
+            };
+            out.push(char::from_u32(cp)?);
         }
-        assert!(!tables.is_empty());
-        tables
+        Some(out)
+    }
+
+    fn scalars_to_text(item: &[u32]) -> Option<String> {
+        let mut out = String::with_capacity(item.len());
+        for &cp in item {
+            out.push(char::from_u32(cp)?);
+        }
+        Some(out)
     }
 
     fn snap_pos(cursor: [u16; 2]) -> i32 {
         i32::from(cursor[0]) * i32::from(COLUMNS) + i32::from(cursor[1])
     }
 
-    fn snap_local(stage: &Stage) -> std::borrow::Cow<'_, Stage> {
+    fn snap_local(stage: &SnapStage) -> Cow<'_, SnapStage> {
         let Some(pane) = &stage.pane else {
-            return std::borrow::Cow::Borrowed(stage);
+            return Cow::Borrowed(stage);
         };
         if pane.origin == [0, 0] {
-            return std::borrow::Cow::Borrowed(stage);
+            return Cow::Borrowed(stage);
         }
         let mut local = stage.clone();
         local.outer.cursor = [
@@ -166,10 +263,10 @@ mod tests {
         if let Some(pane) = &mut local.pane {
             pane.origin = [0, 0];
         }
-        std::borrow::Cow::Owned(local)
+        Cow::Owned(local)
     }
 
-    fn snap_logical_cursor(stage: &Stage) -> [u16; 2] {
+    fn snap_logical_cursor(stage: &SnapStage) -> [u16; 2] {
         stage.pane.as_ref().map_or(stage.outer.cursor, |pane| {
             [
                 pane.cursor[0] + pane.origin[0],
@@ -178,9 +275,7 @@ mod tests {
         })
     }
 
-    const GRID_LEN: usize = (ROWS as usize) * (COLUMNS as usize);
-
-    fn index_screen(screen: &Screen, origin: [u16; 2]) -> [Option<&SnapCell>; GRID_LEN] {
+    fn index_screen(screen: &SnapScreen, origin: [u16; 2]) -> [Option<&SnapCell>; GRID_LEN] {
         let mut grid = [None; GRID_LEN];
         for cell in &screen.cells {
             let Some(row) = cell.0.checked_sub(origin[0]) else {
@@ -209,7 +304,7 @@ mod tests {
         for col in 0..usize::from(COLUMNS) {
             match grid[base + col] {
                 Some(cell) if cell.4 => {}
-                Some(cell) => out.push_str(&decode(&cell.2, item).ok()?),
+                Some(cell) => out.push_str(&decode_tokens(&cell.2, item)?),
                 None => out.push(' '),
             }
         }
@@ -229,7 +324,7 @@ mod tests {
                 .and_then(|idx| grid.get(idx).copied().flatten());
             match cell {
                 Some(c) if c.4 => {}
-                Some(c) => out.push_str(&decode(&c.2, item).ok()?),
+                Some(c) => out.push_str(&decode_tokens(&c.2, item)?),
                 None => {
                     let wrapped_wide = at % i32::from(COLUMNS) == i32::from(COLUMNS) - 1
                         && usize::try_from(at + 1)
@@ -246,13 +341,12 @@ mod tests {
     }
 
     /// Independent per-case evaluation of CR-028 §4 rule 2 predicates directly from raw case
-    /// snapshots, without calling `classify_cases()` (T07S4B1-104: ensures per-case attribution
-    /// bugs such as swapping concatenation and last-column results cannot hide behind shared code).
-    fn independent_classify_cases(
-        path: TerminalPath,
-        cases: &[Case],
+    /// snapshots, without importing anything from `classify.rs` (T07S4B1-104, T07S4B1-301).
+    pub(super) fn classify_four_cases(
+        path: PathKind,
+        cases: &[SnapCase],
         item: &[u32],
-    ) -> Option<(Option<u16>, CaseResults)> {
+    ) -> Option<(Option<u16>, IndepCaseResults)> {
         if cases.len() != CANONICAL_CASES.len()
             || cases
                 .iter()
@@ -262,9 +356,9 @@ mod tests {
             return None;
         }
         let (need_pane, need_dsr) = match path {
-            TerminalPath::Direct => (false, false),
-            TerminalPath::Ssh => (false, true),
-            TerminalPath::Tmux | TerminalPath::SshTmux => (true, true),
+            PathKind::Direct => (false, false),
+            PathKind::Ssh => (false, true),
+            PathKind::Tmux | PathKind::SshTmux => (true, true),
         };
         if !cases.iter().all(|c| {
             [&c.before_ruler, &c.after_ruler]
@@ -276,7 +370,7 @@ mod tests {
 
         let first_local = snap_local(&cases[0].before_ruler);
         let span = snap_pos(first_local.outer.cursor) - snap_pos(cases[0].start);
-        let original = item_text(item).ok()?;
+        let original = scalars_to_text(item)?;
         let mut results = Vec::with_capacity(4);
 
         for (index, case) in cases.iter().enumerate() {
@@ -307,7 +401,7 @@ mod tests {
                     let grid = index_screen(&stage.outer, pane.origin);
                     for (row, captured) in pane.rows.iter().enumerate() {
                         let line = grid_row_line(&grid, row, item)?;
-                        let expected = decode(captured, item).ok()?;
+                        let expected = decode_tokens(captured, item)?;
                         if line.trim_end_matches(' ') != expected.trim_end_matches(' ') {
                             reasons.insert("layer-cells-disagree".to_owned());
                         }
@@ -334,12 +428,18 @@ mod tests {
                     usize::from(case.start[0]) * usize::from(COLUMNS) + usize::from(case.start[1]);
                 let at_start = before_grid.get(start_idx).copied().flatten();
                 let next_row_idx = usize::from(case.start[0] + 1) * usize::from(COLUMNS);
-                let wrapped_wide = at_start.is_none()
+                let wrapped_wide = span >= 2
+                    && at_start.is_none()
                     && before_grid
                         .get(next_row_idx)
                         .copied()
                         .flatten()
-                        .is_some_and(|c| c.3);
+                        .is_some_and(|c| c.3)
+                    && before_grid
+                        .get(next_row_idx + 1)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|c| c.4);
                 if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide)
                 {
                     reasons.insert("last-column-span-drift".to_owned());
@@ -364,7 +464,7 @@ mod tests {
                             && at == start_pos - 1
                             && !c.3
                             && !c.4
-                            && decode(&c.2, item).is_ok_and(|v| v == "L"))
+                            && decode_tokens(&c.2, item).is_some_and(|v| v == "L"))
                 }) {
                     reasons.insert("occupied-cells-before-start".to_owned());
                 }
@@ -384,7 +484,8 @@ mod tests {
                     .ok()
                     .and_then(|idx| after_grid.get(idx).copied().flatten());
                 if !found.is_some_and(|c| {
-                    !c.3 && !c.4 && decode(&c.2, item).is_ok_and(|v| v == expected.to_string())
+                    !c.3 && !c.4
+                        && decode_tokens(&c.2, item).is_some_and(|v| v == expected.to_string())
                 }) {
                     reasons.insert("ruler-cell-position-drift".to_owned());
                 }
@@ -393,7 +494,7 @@ mod tests {
                 let left_idx = usize::from(case.start[0]) * usize::from(COLUMNS)
                     + usize::from(case.start[1] - 1);
                 let left = before_grid.get(left_idx).copied().flatten();
-                if !left.is_some_and(|c| decode(&c.2, item).is_ok_and(|v| v == "L")) {
+                if !left.is_some_and(|c| decode_tokens(&c.2, item).is_some_and(|v| v == "L")) {
                     reasons.insert("left-neighbour-changed".to_owned());
                 }
             }
@@ -407,15 +508,15 @@ mod tests {
             }
 
             let case_result = if reasons.is_empty() && span > 0 {
-                CaseResult::Safe(u16::try_from(span).ok()?)
+                IndepCaseResult::Safe(u16::try_from(span).ok()?)
             } else {
-                CaseResult::Unsafe(reasons.into_iter().collect())
+                IndepCaseResult::Unsafe(reasons.into_iter().collect())
             };
             results.push(case_result);
         }
 
         let mut iter = results.into_iter();
-        let case_results = CaseResults {
+        let case_results = IndepCaseResults {
             start: iter.next()?,
             non_zero: iter.next()?,
             concatenation: iter.next()?,
@@ -432,17 +533,16 @@ mod tests {
         Some((cells, case_results))
     }
 
-    /// Independent statement of CR-028 §4 rule 3 + CR-048 decision 2 computed directly from raw
-    /// committed JSON snapshots without calling `Intersection`, `PathTable::from_measurements_json`,
-    /// or `classify_cases` (CR-048 decision 1, T07S4B1-104).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum IndependentVerdict {
+    pub(super) enum IndependentVerdict {
         Rule3Safe(u16),
         Decision2Eligible(u16),
         Fallback,
     }
 
-    fn independent_verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVerdict {
+    /// Independent statement of CR-028 §4 rule 3 + CR-048 decision 2 computed directly from raw
+    /// committed JSON snapshots without importing anything from `classify.rs` or `width.rs`.
+    pub(super) fn verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVerdict {
         if raw_tables.is_empty() {
             return IndependentVerdict::Fallback;
         }
@@ -453,30 +553,28 @@ mod tests {
             let Some(obs) = table.observation_for(item) else {
                 return IndependentVerdict::Fallback;
             };
-            let Some((cells, case_results)) =
-                independent_classify_cases(table.path, &obs.cases, item)
+            let Some((cells, case_results)) = classify_four_cases(table.path, &obs.cases, item)
             else {
                 return IndependentVerdict::Fallback;
             };
             if case_results.union_reasons() != obs.unsafe_reasons || cells != obs.cells {
                 return IndependentVerdict::Fallback;
             }
-            // Start, non-zero start, and concatenation must carry no unsafe reason in any table.
-            let CaseResult::Safe(s0) = case_results.start else {
+            let IndepCaseResult::Safe(s0) = case_results.start else {
                 return IndependentVerdict::Fallback;
             };
-            let CaseResult::Safe(s1) = case_results.non_zero else {
+            let IndepCaseResult::Safe(s1) = case_results.non_zero else {
                 return IndependentVerdict::Fallback;
             };
-            let CaseResult::Safe(s2) = case_results.concatenation else {
+            let IndepCaseResult::Safe(s2) = case_results.concatenation else {
                 return IndependentVerdict::Fallback;
             };
             if s0 == 0 || s1 != s0 || s2 != s0 {
                 return IndependentVerdict::Fallback;
             }
             match &case_results.last_column {
-                CaseResult::Safe(s3) if *s3 == s0 => {}
-                CaseResult::Unsafe(reasons) if !reasons.is_empty() => {
+                IndepCaseResult::Safe(s3) if *s3 == s0 => {}
+                IndepCaseResult::Unsafe(reasons) if !reasons.is_empty() => {
                     any_last_col_unsafe = true;
                 }
                 _ => return IndependentVerdict::Fallback,
@@ -496,6 +594,50 @@ mod tests {
             IndependentVerdict::Fallback
         }
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::{
+        ADOPTS_LAST_COLUMN_EXCEPTION, CaseResult, CaseResults, Cell, Drawn, FALLBACK_ASCII,
+        Intersection, Measure, PATHS, PathTable, Placed, Range, embedded, fallback,
+    };
+    use super::independent::{
+        self, IndepCaseResult, IndepCaseResults, IndependentVerdict, RawCommittedTable,
+    };
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|p| {
+                p.join("Cargo.lock").is_file() && p.join("tests/fixtures/terminal-width").is_dir()
+            })
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn load_all_raw_committed_tables() -> Vec<RawCommittedTable> {
+        let fixtures = repo_root().join("tests/fixtures/terminal-width");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
+                .unwrap();
+        let mut tables = Vec::new();
+        for platform in manifest["measurements"].as_object().unwrap().keys() {
+            for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                let bytes =
+                    std::fs::read(fixtures.join(platform).join(format!("{path}.json"))).unwrap();
+                tables.push(RawCommittedTable::from_json_bytes(&bytes));
+            }
+        }
+        assert!(!tables.is_empty());
+        tables
+    }
 
     fn expected_cells(verdict: IndependentVerdict, adopt_exception: bool) -> Option<u16> {
         match verdict {
@@ -503,6 +645,21 @@ mod tests {
             IndependentVerdict::Decision2Eligible(n) if adopt_exception => Some(n),
             IndependentVerdict::Decision2Eligible(_) | IndependentVerdict::Fallback => None,
         }
+    }
+
+    fn case_result_matches(got: &CaseResult, expected: &IndepCaseResult) -> bool {
+        match (got, expected) {
+            (CaseResult::Safe(a), IndepCaseResult::Safe(b)) => a == b,
+            (CaseResult::Unsafe(a), IndepCaseResult::Unsafe(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn case_results_match(got: &CaseResults, expected: &IndepCaseResults) -> bool {
+        case_result_matches(&got.start, &expected.start)
+            && case_result_matches(&got.non_zero, &expected.non_zero)
+            && case_result_matches(&got.concatenation, &expected.concatenation)
+            && case_result_matches(&got.last_column, &expected.last_column)
     }
 
     #[test]
@@ -514,8 +671,6 @@ mod tests {
         .unwrap();
         let raw_tables = load_all_raw_committed_tables();
 
-        // Gather all 65 named clusters from corpus.json plus skin-tone modifiers and all committed
-        // skin-tone modifier sequences (U+1F3FB..=U+1F3FF).
         let mut clusters: BTreeMap<Vec<u32>, String> = BTreeMap::new();
         for group in corpus["named_clusters"].as_array().unwrap() {
             for entry in group["clusters"].as_array().unwrap() {
@@ -535,9 +690,6 @@ mod tests {
             "corpus.json must hold all 65 named clusters"
         );
 
-        // Add all 5 isolated skin-tone modifiers, thumb + each skin tone, and every skin-tone
-        // modifier sequence present in the committed tables so consistent skin-tone clusters are
-        // covered completely without a hand-written safe list.
         for tone in 0x1F3FBu32..=0x1F3FFu32 {
             clusters.insert(vec![tone], char::from_u32(tone).unwrap().to_string());
             let thumb_tone = vec![0x1F44D, tone];
@@ -554,7 +706,6 @@ mod tests {
             }
         }
 
-        // Confirm every AC-015-01 named cluster is in the tested set (no hand-written expected class).
         for required in [
             "中",
             "文",
@@ -599,7 +750,7 @@ mod tests {
         let mut saw_fallback = 0usize;
 
         for (item, cluster) in &clusters {
-            let verdict = independent_verdict(item, &raw_tables);
+            let verdict = independent::verdict(item, &raw_tables);
             match verdict {
                 IndependentVerdict::Rule3Safe(_) => saw_rule3_safe += 1,
                 IndependentVerdict::Decision2Eligible(_) => saw_decision2_eligible += 1,
@@ -655,8 +806,6 @@ mod tests {
             clusters.len(),
             failures.join("\n")
         );
-        // Ensure all three verdict buckets were non-empty in the tested set so the exception branch
-        // and fallback branch are genuinely exercised.
         assert!(saw_rule3_safe > 0);
         assert!(saw_decision2_eligible > 0);
         assert!(saw_fallback > 0);
@@ -687,10 +836,6 @@ mod tests {
                 .collect();
             seen_glyphs.insert(g.to_owned());
 
-            // Documented non-drawn over-approximation exclusion (ui_glyph_inventory.rs:152-153):
-            // U+FEFF (UTF-8 BOM, General Category Cf) appears solely in `hoh-core` BOM-stripping and
-            // rejection predicates (`persistence/mod.rs:1120`, `unit.rs:46`, `skills.rs:414`), never
-            // in UI text or borders.
             if g == "\u{feff}" {
                 if sources != ["literal:hoh-core"] {
                     failures.push(format!(
@@ -702,16 +847,16 @@ mod tests {
             }
 
             match x.cells(g) {
-            Some(span) if span >= 1 => {
-                if x.draw(g) != (Drawn::Itself { cluster: g, span }) {
-                    failures.push(format!("UI glyph {g:?} not drawn as-is"));
+                Some(span) if span >= 1 => {
+                    if x.draw(g) != (Drawn::Itself { cluster: g, span }) {
+                        failures.push(format!("UI glyph {g:?} not drawn as-is"));
+                    }
                 }
+                other => failures.push(format!(
+                    "UI glyph {g:?} ({:?}, sources={sources:?}) not in safe intersection: {other:?}",
+                    entry["code_points"]
+                )),
             }
-            other => failures.push(format!(
-                "UI glyph {g:?} ({:?}, sources={sources:?}) not in safe intersection: {other:?}",
-                entry["code_points"]
-            )),
-        }
         }
 
         for required in ["↑", "↓", "┌", "┐", "└", "┘", "─", "│"] {
@@ -743,7 +888,6 @@ mod tests {
             .collect();
         let text = String::from_utf8(bytes).unwrap();
 
-        // Locate the `## 默认 Workspace` section anchor and read its first body paragraph directly.
         let mut lines = text.lines();
         let found = lines.any(|line| line.trim() == "## 默认 Workspace");
         assert!(found, "docs/03-ux.md missing `## 默认 Workspace` heading");
@@ -758,7 +902,6 @@ mod tests {
         let x = Intersection::embedded().unwrap();
         let mut failures = Vec::new();
 
-        // Check first paragraph at 80, 120, and 180 columns via Intersection::layout.
         for width in [80usize, 120, 180] {
             let rows = x.layout(first_paragraph, width);
             for (row_idx, row) in rows.iter().enumerate() {
@@ -779,7 +922,6 @@ mod tests {
             }
         }
 
-        // Check every grapheme cluster across the entire docs/03-ux.md document.
         for (line_no, line) in text.lines().enumerate() {
             for g in line.graphemes(true) {
                 if let Drawn::Fallback(fb) = x.draw(g) {
@@ -845,7 +987,6 @@ mod tests {
             );
 
             for width in [s, s + 1, s + 5, 80, 120, 180] {
-                // 1. Start at column C - s: cluster ends in the exact last column (C - 1); 'Z' starts row 1.
                 let prefix_len = width - s;
                 let line_fit = format!("{}{cluster}Z", "a".repeat(prefix_len));
                 let rows = ix.layout(&line_fit, width);
@@ -891,7 +1032,6 @@ mod tests {
                     "{label} C={width} at C-s: trailing marker must start row 1"
                 );
 
-                // 2. Start at column C - s + 1: whole cluster moves to row 1 col 0; row 0 has none of it.
                 let prefix_over = width - s + 1;
                 let line_wrap = format!("{}{cluster}Z", "a".repeat(prefix_over));
                 let rows = ix.layout(&line_wrap, width);
@@ -956,7 +1096,6 @@ mod tests {
                 }
             }
 
-            // 3. Width C = s - 1 (narrower than span): cluster falls back to ASCII wrapped within C.
             let narrow = s - 1;
             let rows = ix.layout(cluster, narrow);
             assert!(rows.iter().all(|r| r.len() <= narrow));
@@ -978,7 +1117,6 @@ mod tests {
         check_boundary(embedded_prod, "🙂", 2, "embedded emoji s=2");
         check_boundary(embedded_prod, "✅", 2, "embedded check s=2");
 
-        // Pick a real span-4 safe sequence dynamically from the embedded tables (no hand-written list).
         let span4_seq = embedded::load_embedded_tables()
             .unwrap()
             .into_iter()
@@ -990,11 +1128,9 @@ mod tests {
             .unwrap();
         check_boundary(embedded_prod, &span4_seq, 4, "embedded span-4 sequence");
 
-        // Also test a CR-048 decision-2 eligible cluster under adopt=true.
         let embedded_opt_b = Intersection::embedded_with::<true>().unwrap();
         check_boundary(&embedded_opt_b, "✈\u{fe0f}", 2, "embedded<true> VS16 s=2");
 
-        // And a synthetic span-8 cluster (s > 4).
         let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
         let synth_tables: Vec<PathTable> = PATHS
             .iter()
@@ -1015,9 +1151,6 @@ mod tests {
 
     #[test]
     fn loader_per_case_results_match_independent_classification_for_every_committed_item() {
-        // Exhaustively verify all 4 x 158,821 committed items: the loader's per-case results must
-        // match direct independent per-case classification of every snapshot, and every kept
-        // CaseResults' union_reasons() must equal the table's merged unsafe_reasons (T07S4B1-104).
         let fixtures = repo_root().join("tests/fixtures/terminal-width");
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
@@ -1039,18 +1172,17 @@ mod tests {
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
                         let (cells, expected) =
-                            independent_classify_cases(raw.path, &obs.cases, &[cp]).unwrap();
+                            independent::classify_four_cases(raw.path, &obs.cases, &[cp]).unwrap();
                         assert_eq!(cells, obs.cells, "{platform}/{path_name} U+{cp:04X}: cells");
                         assert_eq!(
                             expected.union_reasons(),
                             obs.unsafe_reasons,
                             "{platform}/{path_name} U+{cp:04X}: union_reasons"
                         );
-                        let got = loaded.case_results(s);
-                        assert_eq!(
-                            got,
-                            Some(expected),
-                            "{platform}/{path_name} U+{cp:04X}: loader per-case mismatch"
+                        let got = loaded.case_results(s).unwrap();
+                        assert!(
+                            case_results_match(&got, &expected),
+                            "{platform}/{path_name} U+{cp:04X}: loader per-case mismatch: got={got:?}, independent={expected:?}"
                         );
                         count += 1;
                     }
@@ -1059,18 +1191,17 @@ mod tests {
                     let obs = &raw.observations[obs_idx];
                     let text: String = seq.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
                     let (cells, expected) =
-                        independent_classify_cases(raw.path, &obs.cases, seq).unwrap();
+                        independent::classify_four_cases(raw.path, &obs.cases, seq).unwrap();
                     assert_eq!(cells, obs.cells, "{platform}/{path_name} {seq:04X?}: cells");
                     assert_eq!(
                         expected.union_reasons(),
                         obs.unsafe_reasons,
                         "{platform}/{path_name} {seq:04X?}: union_reasons"
                     );
-                    let got = loaded.case_results(&text);
-                    assert_eq!(
-                        got,
-                        Some(expected),
-                        "{platform}/{path_name} {seq:04X?}: loader per-case mismatch"
+                    let got = loaded.case_results(&text).unwrap();
+                    assert!(
+                        case_results_match(&got, &expected),
+                        "{platform}/{path_name} {seq:04X?}: loader per-case mismatch: got={got:?}, independent={expected:?}"
                     );
                     count += 1;
                 }
@@ -1101,9 +1232,34 @@ mod tests {
             forbidden.is_empty(),
             "acceptance_pure.rs must not import anything from classify.rs (T07S4B1-301): {forbidden:?}"
         );
+        // Verify `mod independent` itself imports nothing from `super::` or `crate::width`.
+        let start = src.find("mod independent {").expect(
+            "acceptance_pure.rs must isolate its independent classifier in `mod independent`",
+        );
+        let end = src[start..]
+            .find("\n#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {")
+            .map(|rel| start + rel)
+            .expect("mod tests section after mod independent");
+        let indep_src = &src[start..end];
+        let mut indep_bad = Vec::new();
+        for (idx, line) in indep_src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("use ")
+                && (trimmed.contains("super::")
+                    || trimmed.contains("crate::width")
+                    || trimmed.contains("classify")
+                    || trimmed.contains("CaseResult")
+                    || trimmed.contains("CaseResults"))
+            {
+                indep_bad.push(format!("independent line {}: {trimmed}", idx + 1));
+            }
+        }
         assert!(
-            src.contains("mod independent {"),
-            "acceptance_pure.rs must isolate its independent classifier in `mod independent` with zero width/classify imports (T07S4B1-301)"
+            indep_bad.is_empty(),
+            "mod independent must import nothing from width/classify.rs: {indep_bad:?}"
         );
     }
 }

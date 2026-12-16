@@ -1586,11 +1586,36 @@ struct Scan {
     refused: BTreeMap<String, String>,
     /// Production MIR bodies belonging to `hoh-client`'s `width` module (recursively).
     width_bodies: BTreeSet<String>,
-    /// Forbidden runtime environment/path-hint accesses found in `hoh-client::width` MIR (T07S4B1-102).
+    /// Profiles for which `hoh-client` compiler `dep-info` was checked (T07S4B1-300).
+    width_dep_profiles: BTreeSet<String>,
+    /// Evaluated MIR value of `width::ADOPTS_LAST_COLUMN_EXCEPTION` per profile (`dev`, `release`).
+    width_adopts_values: BTreeMap<String, bool>,
+    /// Per-profile MIR body graph for call-graph reachability and non-embedded Intersection checks.
+    mir_bodies: BTreeMap<String, Vec<MirBody>>,
+    /// Forbidden runtime/compile-time environment, path-hint, external-crate, constant, or
+    /// non-embedded Intersection accesses found by the width guard (T07S4B1-102, 103, 300, 303).
     width_env_hits: BTreeSet<(String, String)>,
     /// How long each profile's builds and reads took.
     times: Vec<(&'static str, std::time::Duration)>,
 }
+
+/// Summary of one MIR body used to build the workspace call graph for the width guard.
+#[derive(Debug, Clone)]
+struct MirBody {
+    package: String,
+    krate: String,
+    name: String,
+    runs: Vec<Vec<String>>,
+    trait_calls: Vec<(Vec<String>, String)>,
+    forbidden_literals: Vec<String>,
+}
+
+/// Compile-time environment variables allowed in `hoh-client` `dep-info` (`crates/hoh-client/src/help.rs`).
+const ALLOWED_HOH_CLIENT_ENV_DEPS: &[&str] = &["CARGO_PKG_VERSION", "HOH_BUILD_COMMIT"];
+
+/// Pure external crates allowed to be reachable from `hoh-client::width` in MIR (fail-closed allowlist).
+const ALLOWED_WIDTH_EXTERNAL_CRATES: &[&str] =
+    &["serde", "serde_core", "serde_json", "unicode_segmentation"];
 
 fn is_width_body(package: &str, name: &str) -> bool {
     package == "hoh-client"
@@ -1605,11 +1630,21 @@ fn forbidden_width_path(segs: &[String]) -> bool {
     matches!(
         heads.as_slice(),
         ["std", "env", ..]
+            | ["core", "env", ..]
             | ["std", "fs", ..]
             | ["std", "process", ..]
+            | ["std", "os", ..]
+            | ["std", "net", ..]
+            | ["std", "ffi", ..]
+            | ["std", "sys", ..]
             | ["rustix", ..]
             | ["libc", ..]
+            | ["nix", ..]
     )
+}
+
+fn is_serde_derive_reexport(segs: &[String]) -> bool {
+    segs.windows(2).any(|w| w[0] == "_" && w[1] == "_serde")
 }
 
 fn forbidden_width_hint_str(s: &str) -> bool {
@@ -1626,6 +1661,383 @@ fn forbidden_width_hint_str(s: &str) -> bool {
             | "LANG"
     ) || s.starts_with("SSH_")
         || s.contains("/proc/self/environ")
+        || s.contains("/proc/")
+}
+
+fn extract_trait_calls(t: &[Tok]) -> Vec<(Vec<String>, String)> {
+    let mut out = Vec::new();
+    for k in 0..t.len() {
+        let Some(end) = angle_end(t, k) else {
+            continue;
+        };
+        if t.get(end + 1) != Some(&Tok::Colons) {
+            continue;
+        }
+        let Some(method) = ident(t.get(end + 2)) else {
+            continue;
+        };
+        let inner = &t[k + 1..end];
+        if ident(inner.first()) == Some("impl") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let split = inner.iter().position(|token| {
+            match token {
+                Tok::Lt => depth += 1,
+                Tok::Gt => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && ident(Some(token)) == Some("as")
+        });
+        if let Some(split) = split {
+            let trait_ty = &inner[split + 1..];
+            if let Some(trait_path) = runs(trait_ty).into_iter().find(|r| r.at == 0) {
+                out.push((trait_path.segs, method.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn extract_const_bool(header: &str, lines: &[Vec<Tok>]) -> Option<bool> {
+    if let Some(rhs) = header.split_once(" = const ").map(|(_, r)| r.trim()) {
+        if rhs == "false;" {
+            return Some(false);
+        }
+        if rhs == "true;" {
+            return Some(true);
+        }
+    }
+    for t in lines {
+        if ident(t.first()) == Some("_0")
+            && t.get(1) == Some(&Tok::P('='))
+            && ident(t.get(2)) == Some("const")
+        {
+            match ident(t.get(3)) {
+                Some("false") => return Some(false),
+                Some("true") => return Some(true),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Parse rustc `--emit=dep-info=<file>` for `hoh-client` and enforce:
+/// 1. Every `# env-dep:<NAME>` (variable name only; values are never stored or printed) is in
+///    `ALLOWED_HOH_CLIENT_ENV_DEPS`. Immune to aliasing, `concat!`, char literals, and macros.
+/// 2. Every file dependency is either a `.rs` source under `hoh-client`'s `src/`,
+///    `config/plugins.json`, or a committed fixture under `tests/fixtures/terminal-width/`.
+fn check_hoh_client_dep_info(
+    dep_path: &Path,
+    ws_root: &Path,
+    profile: &str,
+    scan: &mut Scan,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(dep_path)
+        .map_err(|e| format!("reading dep-info {}: {e}", dep_path.display()))?;
+    scan.width_dep_profiles.insert(profile.to_owned());
+    let place = format!("hoh-client ({profile}) dep-info");
+    let root_norm = normal(ws_root);
+    let prod_src = root_norm.join("crates/hoh-client/src");
+    let scratch_src = root_norm.join("hoh-client/src");
+    let plugins_cfg = root_norm.join("config/plugins.json");
+    let width_fixtures = root_norm.join("tests/fixtures/terminal-width");
+    let mut checked_files = BTreeSet::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# env-dep:") {
+            // Strip any `=<value>` suffix immediately so env var VALUES are never retained or logged.
+            let var_name = rest.split('=').next().unwrap_or(rest).trim();
+            if !var_name.is_empty() && !ALLOWED_HOH_CLIENT_ENV_DEPS.contains(&var_name) {
+                scan.width_env_hits
+                    .insert((place.clone(), format!("compile-time env-dep {var_name}")));
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((_, rhs)) = trimmed.split_once(": ") else {
+            continue;
+        };
+        // Split Makefile-escaped paths (`\ ` inside a path).
+        let mut cur = String::new();
+        let mut chars = rhs.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && chars.peek() == Some(&' ') {
+                cur.push(' ');
+                chars.next();
+            } else if ch.is_ascii_whitespace() {
+                if !cur.is_empty() {
+                    checked_files.insert(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            checked_files.insert(cur);
+        }
+    }
+
+    for raw in checked_files {
+        let p = Path::new(&raw);
+        let abs = if p.is_absolute() {
+            normal(p)
+        } else {
+            normal(&root_norm.join(p))
+        };
+        let is_client_rs = abs.extension().is_some_and(|e| e == "rs")
+            && (abs.starts_with(&prod_src) || abs.starts_with(&scratch_src));
+        let is_allowed_data = abs == plugins_cfg || abs.starts_with(&width_fixtures);
+        if !is_client_rs && !is_allowed_data {
+            scan.width_env_hits.insert((
+                place.clone(),
+                format!("compile-time file-dep {}", abs.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Split an `<impl at ...>::method` MIR body name into `(module_prefix, method_name)` if it is
+/// an impl method body.
+fn split_impl_body(name: &str) -> Option<(&str, &str)> {
+    let (prefix_raw, rest) = name.split_once("<impl at ")?;
+    let (_, after_impl) = rest.split_once(">::")?;
+    // Ignore nested closures/promoted items inside the method (handled via parent-child edges).
+    if after_impl.contains("::") {
+        return None;
+    }
+    let prefix = prefix_raw.strip_suffix("::").unwrap_or(prefix_raw);
+    Some((prefix, after_impl))
+}
+
+/// Call-graph reachability and production-surface check over the MIR of one profile:
+/// 1. Starting from every `hoh-client::width::*` MIR body, follow intra-crate calls, inherent
+///    impl calls, trait/dyn calls, nested closures/promoted items, and cross-workspace-crate calls.
+/// 2. Refuse any reachable forbidden std/OS path, forbidden path-hint literal, or unallowed
+///    external dependency crate (fail-closed allowlist).
+/// 3. Refuse any production body outside `hoh-client::width::*` calling `Intersection::build`,
+///    `Intersection::of`, or internal `embedded::*` builders (production reaches `Intersection`
+///    only through `Intersection::embedded()`, T07S4B1-103).
+fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
+    let Some(bodies) = scan.mir_bodies.get(profile).cloned() else {
+        return;
+    };
+    let member_krates: BTreeSet<String> = ws.targets.iter().map(|t| t.krate.clone()).collect();
+    let mut by_exact: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut children_of: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut impl_by_mod_method: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    let mut impl_by_method: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+    for (idx, b) in bodies.iter().enumerate() {
+        by_exact
+            .entry((b.krate.clone(), b.name.clone()))
+            .or_default()
+            .push(idx);
+        if let Some((parent, _)) = b.name.rsplit_once("::") {
+            children_of
+                .entry((b.krate.clone(), parent.to_owned()))
+                .or_default()
+                .push(idx);
+        }
+        if let Some((prefix, method)) = split_impl_body(&b.name) {
+            impl_by_mod_method
+                .entry((b.krate.clone(), prefix.to_owned(), method.to_owned()))
+                .or_default()
+                .push(idx);
+            impl_by_method
+                .entry(method.to_owned())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    // Check 3 (T07S4B1-103): production code outside `hoh-client::width` may reach `Intersection`
+    // ONLY through `Intersection::embedded()`, never `Intersection::build` or `Intersection::of`.
+    for b in &bodies {
+        if is_width_body(&b.package, &b.name) {
+            continue;
+        }
+        let place = format!("{} ({profile}) {}", b.package, b.name);
+        for segs in &b.runs {
+            let n = segs.len();
+            let non_embedded_ix = n >= 2
+                && segs[n - 2] == "Intersection"
+                && matches!(segs[n - 1].as_str(), "build" | "of")
+                && (n == 2
+                    || segs[..n - 2]
+                        .iter()
+                        .any(|s| s == "width" || s == "hoh_client"));
+            let internal_embedded = n >= 2
+                && segs[n - 2] == "embedded"
+                && matches!(segs[n - 1].as_str(), "build_intersection" | "intersection")
+                && (b.package == "hoh-client"
+                    || segs[..n - 2]
+                        .iter()
+                        .any(|s| s == "width" || s == "hoh_client"));
+            if non_embedded_ix || internal_embedded {
+                scan.width_env_hits.insert((
+                    place.clone(),
+                    format!("non-embedded Intersection access {}", segs.join("::")),
+                ));
+            }
+        }
+    }
+
+    // Checks 1 & 2: BFS reachability from every `hoh-client::width::*` body.
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut via: BTreeMap<usize, String> = BTreeMap::new();
+
+    for (idx, b) in bodies.iter().enumerate() {
+        if is_width_body(&b.package, &b.name) && visited.insert(idx) {
+            via.insert(idx, b.name.clone());
+            queue.push_back(idx);
+        }
+    }
+
+    let enqueue = |target: usize,
+                   chain: &str,
+                   visited: &mut BTreeSet<usize>,
+                   via: &mut BTreeMap<usize, String>,
+                   queue: &mut std::collections::VecDeque<usize>,
+                   bodies: &[MirBody]| {
+        if visited.insert(target) {
+            let tb = &bodies[target];
+            via.insert(target, format!("{chain} -> {}::{}", tb.krate, tb.name));
+            queue.push_back(target);
+        }
+    };
+
+    while let Some(idx) = queue.pop_front() {
+        let b = &bodies[idx];
+        let chain = via.get(&idx).cloned().unwrap_or_else(|| b.name.clone());
+        let place = format!("{} ({profile}) {}", b.package, b.name);
+
+        // Nested closures, promoted constants, and inline consts belong to this body.
+        if let Some(kids) = children_of.get(&(b.krate.clone(), b.name.clone())) {
+            for &kid in kids {
+                enqueue(kid, &chain, &mut visited, &mut via, &mut queue, &bodies);
+            }
+        }
+
+        // Forbidden literals in any reachable body.
+        for lit in &b.forbidden_literals {
+            scan.width_env_hits
+                .insert((place.clone(), format!("reachable({chain}) {lit}")));
+        }
+
+        // Direct path references & calls.
+        for segs in &b.runs {
+            if segs.is_empty() || is_serde_derive_reexport(segs) {
+                continue;
+            }
+            if forbidden_width_path(segs) {
+                scan.width_env_hits.insert((
+                    place.clone(),
+                    format!("reachable({chain}) path {}", segs.join("::")),
+                ));
+                continue;
+            }
+            let head = segs[0].as_str();
+            if matches!(head, "std" | "core" | "alloc")
+                || ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&head)
+            {
+                continue;
+            }
+            if member_krates.contains(head) && segs.len() >= 2 {
+                // Cross-workspace-crate call (e.g. `hoh_core::helper::read_key`).
+                let target_krate = head.to_owned();
+                let target_name = segs[1..].join("::");
+                if let Some(targets) = by_exact.get(&(target_krate.clone(), target_name)) {
+                    for &t in targets {
+                        enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                    }
+                }
+                if segs.len() >= 3 {
+                    let mod_prefix = segs[1..segs.len() - 2].join("::");
+                    let method = segs[segs.len() - 1].clone();
+                    if let Some(targets) =
+                        impl_by_mod_method.get(&(target_krate, mod_prefix, method))
+                    {
+                        for &t in targets {
+                            enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                        }
+                    }
+                }
+                continue;
+            }
+            if ws.crates.contains(head) && !member_krates.contains(head) {
+                // External dependency crate outside the pure width allowlist: fail closed.
+                scan.width_env_hits.insert((
+                    place.clone(),
+                    format!("reachable({chain}) external-crate {}", segs.join("::")),
+                ));
+                continue;
+            }
+            // Intra-crate path inside `b.krate`.
+            let local_name = segs.join("::");
+            if let Some(targets) = by_exact.get(&(b.krate.clone(), local_name)) {
+                for &t in targets {
+                    enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                }
+            }
+            if segs.len() >= 2 {
+                let mod_prefix = segs[..segs.len() - 2].join("::");
+                let method = segs[segs.len() - 1].clone();
+                if let Some(targets) =
+                    impl_by_mod_method.get(&(b.krate.clone(), mod_prefix, method))
+                {
+                    for &t in targets {
+                        enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                    }
+                }
+            }
+        }
+
+        // Trait and `dyn Trait` dispatch edges (`<T as Trait>::method`).
+        for (trait_segs, method) in &b.trait_calls {
+            if trait_segs.is_empty() || is_serde_derive_reexport(trait_segs) {
+                continue;
+            }
+            let head = trait_segs[0].as_str();
+            if matches!(head, "std" | "core" | "alloc")
+                || ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&head)
+            {
+                continue;
+            }
+            if ws.crates.contains(head) && !member_krates.contains(head) {
+                scan.width_env_hits.insert((
+                    place.clone(),
+                    format!(
+                        "reachable({chain}) external-trait {}::{method}",
+                        trait_segs.join("::")
+                    ),
+                ));
+                continue;
+            }
+            // Workspace trait: soundly enqueue every workspace impl of `method` plus any default method.
+            if let Some(targets) = impl_by_method.get(method) {
+                for &t in targets {
+                    enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                }
+            }
+            let (def_krate, def_prefix) = if member_krates.contains(head) && trait_segs.len() >= 2 {
+                (head.to_owned(), trait_segs[1..].join("::"))
+            } else {
+                (b.krate.clone(), trait_segs.join("::"))
+            };
+            if let Some(targets) = by_exact.get(&(def_krate, format!("{def_prefix}::{method}"))) {
+                for &t in targets {
+                    enqueue(t, &chain, &mut visited, &mut via, &mut queue, &bodies);
+                }
+            }
+        }
+    }
 }
 
 /// The first token of a body line rustc prints, other than an assignment to a place.
@@ -1842,7 +2254,23 @@ impl Reader<'_> {
         let check_width_no_env = !self.by_body && is_width_body(self.package, &name);
         if check_width_no_env {
             self.scan.width_bodies.insert(name.clone());
+            if name == "width::ADOPTS_LAST_COLUMN_EXCEPTION" {
+                if let Some(val) = extract_const_bool(header, lines) {
+                    self.scan
+                        .width_adopts_values
+                        .insert(self.profile.to_owned(), val);
+                } else {
+                    self.scan.width_env_hits.insert((
+                        place.clone(),
+                        "ADOPTS_LAST_COLUMN_EXCEPTION is not a plain bool constant in MIR"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
+        let mut body_runs: Vec<Vec<String>> = Vec::new();
+        let mut body_trait_calls: Vec<(Vec<String>, String)> = Vec::new();
+        let mut body_forbidden_literals: Vec<String> = Vec::new();
         // Every ratatui path, by line and first token; the BorderType ones may be consumed by a border_type call.
         let mut mentions: Vec<(usize, usize, Option<String>)> = Vec::new();
         let mut calls: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -1861,7 +2289,13 @@ impl Reader<'_> {
                 }
                 _ => {}
             }
+            if !self.by_body {
+                body_trait_calls.extend(extract_trait_calls(t));
+            }
             for r in runs(t) {
+                if !self.by_body && r.segs.len() >= 2 {
+                    body_runs.push(r.segs.clone());
+                }
                 if check_width_no_env && forbidden_width_path(&r.segs) {
                     self.scan
                         .width_env_hits
@@ -1893,21 +2327,24 @@ impl Reader<'_> {
                     Item::BorderTypeOther => mentions.push((l, r.at, None)),
                 }
             }
-            if check_width_no_env {
+            if !self.by_body {
                 for tok in t {
                     match tok {
                         Tok::Text(s) if forbidden_width_hint_str(s) => {
-                            self.scan
-                                .width_env_hits
-                                .insert((place.clone(), format!("literal {s:?}")));
+                            let msg = format!("literal {s:?}");
+                            body_forbidden_literals.push(msg.clone());
+                            if check_width_no_env {
+                                self.scan.width_env_hits.insert((place.clone(), msg));
+                            }
                         }
                         Tok::Bytes(b)
                             if std::str::from_utf8(b).is_ok_and(forbidden_width_hint_str) =>
                         {
-                            self.scan.width_env_hits.insert((
-                                place.clone(),
-                                format!("bytes {:?}", String::from_utf8_lossy(b)),
-                            ));
+                            let msg = format!("bytes {:?}", String::from_utf8_lossy(b));
+                            body_forbidden_literals.push(msg.clone());
+                            if check_width_no_env {
+                                self.scan.width_env_hits.insert((place.clone(), msg));
+                            }
                         }
                         _ => {}
                     }
@@ -1918,6 +2355,20 @@ impl Reader<'_> {
                     .computed
                     .insert((self.package.to_owned(), name.clone(), what.to_owned()));
             }
+        }
+        if !self.by_body {
+            self.scan
+                .mir_bodies
+                .entry(self.profile.to_owned())
+                .or_default()
+                .push(MirBody {
+                    package: self.package.to_owned(),
+                    krate: self.package.replace('-', "_"),
+                    name,
+                    runs: body_runs,
+                    trait_calls: body_trait_calls,
+                    forbidden_literals: body_forbidden_literals,
+                });
         }
         // A variant run that is the whole right-hand side of a line `_N = [const] PATH;`.
         let variant_rhs = |l: usize| -> Option<(usize, String)> {
@@ -2620,6 +3071,14 @@ fn read_hir(
                             o.span, o.names
                         ));
                     }
+                    if o.names.iter().any(|n| n == "_serde")
+                        && o.names.first().map(String::as_str) != Some("serde")
+                    {
+                        return Err(format!(
+                            "{place}: {}: an extern crate aliased to _serde that is not serde ({:?})",
+                            o.span, o.names
+                        ));
+                    }
                 } else if public && !ratatui.is_empty() {
                     return Err(format!(
                         "{place}: {}: a re-export of ratatui: other code would print the item under this crate's path",
@@ -2810,8 +3269,13 @@ fn scan_into(
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for t in &ws.targets {
             let file = dir.join(format!("{}-{}.mir", t.package, t.select.join("-")));
+            let dep_file = dir.join(format!("{}-{}.d", t.package, t.select.join("-")));
             let args = [
-                format!("--emit=mir={}", file.display()),
+                format!(
+                    "--emit=mir={},dep-info={}",
+                    file.display(),
+                    dep_file.display()
+                ),
                 "-Ztrim-diagnostic-paths=false".to_owned(),
                 "-Zinline-mir=no".to_owned(),
                 "-Zno-codegen".to_owned(),
@@ -2825,6 +3289,9 @@ fn scan_into(
                 cargo_rustc(ws, tc, opts, bootstrap, t, profile, &args),
                 &what,
             )?;
+            if t.package == "hoh-client" {
+                check_hoh_client_dep_info(&dep_file, &ws.root, profile, &mut s)?;
+            }
             let mut r = Reader {
                 package: &t.package,
                 family: &prefixes,
@@ -2841,6 +3308,7 @@ fn scan_into(
             };
             read_mir(&file, &mut r)?;
         }
+        analyze_width_call_graph(profile, ws, &mut s);
         for t in ws.targets.iter().filter(|t| t.reaches) {
             let place = format!("{} {} ({profile})", t.package, t.select.join(" "));
             let stderr = dir.join(format!("{}-{}.hir-stderr", t.package, t.select.join("-")));
@@ -2887,6 +3355,18 @@ fn scan_into(
             *s.guard.entry("hir use or extern crate item").or_default() += items;
         }
         s.times.push((profile, start.elapsed()));
+    }
+    if s.width_adopts_values.len() >= 2 {
+        let distinct: BTreeSet<bool> = s.width_adopts_values.values().copied().collect();
+        if distinct.len() > 1 {
+            s.width_env_hits.insert((
+                "hoh-client (dev/release) width::ADOPTS_LAST_COLUMN_EXCEPTION".to_owned(),
+                format!(
+                    "ADOPTS_LAST_COLUMN_EXCEPTION differs across profiles: {:?}",
+                    s.width_adopts_values
+                ),
+            ));
+        }
     }
     if !s.refused.is_empty() {
         let all: Vec<String> = s
@@ -5544,8 +6024,25 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
         "expected production MIR bodies under hoh-client::width::"
     );
     assert!(
+        s.width_dep_profiles.contains("dev") && s.width_dep_profiles.contains("release"),
+        "expected hoh-client dep-info checked in both dev and release, got {:?}",
+        s.width_dep_profiles
+    );
+    assert_eq!(
+        s.width_adopts_values.get("dev"),
+        Some(&false),
+        "expected ADOPTS_LAST_COLUMN_EXCEPTION == false in dev MIR: {:?}",
+        s.width_adopts_values
+    );
+    assert_eq!(
+        s.width_adopts_values.get("release"),
+        Some(&false),
+        "expected ADOPTS_LAST_COLUMN_EXCEPTION == false in release MIR: {:?}",
+        s.width_adopts_values
+    );
+    assert!(
         s.width_env_hits.is_empty(),
-        "production hoh-client::width::* MIR must not access env/fs/process or path hints:\n{:?}",
+        "production hoh-client::width::* MIR/dep-info/call-graph must not access env/fs/process, unallowed crates, non-fixture includes, or non-embedded Intersection:\n{:?}",
         s.width_env_hits
     );
 
@@ -5829,9 +6326,91 @@ fn width_call_graph_and_compile_time_guard_rejects_all_bypasses() {
         missed.push("T07S4B1-103: production code outside width calling Intersection::of instead of embedded()");
     }
 
+    // 8. T07S4B1-303e: read through a helper in another workspace crate (`hoh-core`) with a runtime-built key.
+    let cross_crate = scan_of(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"hoh-core\", \"hoh-client\"]\n",
+            ),
+            (
+                "hoh-core/Cargo.toml",
+                "[package]\nname = \"hoh-core\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "hoh-core/src/lib.rs",
+                "pub fn read_key(a: &str, b: &str) -> Option<String> { std::env::var(format!(\"{a}{b}\")).ok() }\n",
+            ),
+            (
+                "hoh-client/Cargo.toml",
+                "[package]\nname = \"hoh-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nhoh-core = { path = \"../hoh-core\" }\n",
+            ),
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn via_core() -> bool { hoh_core::read_key(\"TM\", \"UX\").is_some() }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if cross_crate.width_env_hits.is_empty() {
+        missed.push("T07S4B1-303: cross-workspace-crate helper in hoh-core reading env with runtime-built key");
+    }
+
+    // 9. std::env re-exported under an alias outside width and called from width.
+    let reexport = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod reexp;\npub mod width;\n"),
+            (
+                "hoh-client/src/reexp.rs",
+                "pub use std::env::var_os as lookup;\n",
+            ),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn via_reexport() -> bool { crate::reexp::lookup(\"X\").is_some() }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    if reexport.width_env_hits.is_empty() {
+        missed.push("std::env::var_os re-export under alias called from width");
+    }
+
     assert!(
         missed.is_empty(),
         "width call-graph/compile-time guard missed bypass cases:\n{}",
         missed.join("\n")
     );
+
+    // Positive control: clean width module with literal ADOPTS_LAST_COLUMN_EXCEPTION in both
+    // profiles and production tui reaching Intersection ONLY via `Intersection::embedded()`.
+    let clean_prod = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\npub mod tui;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\n\
+                 pub struct Intersection;\n\
+                 impl Intersection {\n\
+                     fn build<const ADOPT: bool>() -> Self { Self }\n\
+                     pub fn embedded() -> Self { Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>() }\n\
+                 }\n",
+            ),
+            (
+                "hoh-client/src/tui.rs",
+                "pub fn ok_caller() -> crate::width::Intersection { crate::width::Intersection::embedded() }\n",
+            ),
+        ],
+        &scratch_options(&["dev", "release"]),
+    )
+    .unwrap();
+    assert!(
+        clean_prod.width_env_hits.is_empty(),
+        "clean width + Intersection::embedded() produced unexpected hits: {:?}",
+        clean_prod.width_env_hits
+    );
+    assert_eq!(clean_prod.width_adopts_values.get("dev"), Some(&false));
+    assert_eq!(clean_prod.width_adopts_values.get("release"), Some(&false));
 }

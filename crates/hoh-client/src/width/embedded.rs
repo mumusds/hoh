@@ -480,8 +480,9 @@ mod tests {
             || val.contains("/proc/self/environ")
     }
 
-    /// Evaluate `concat!("a", "b", ...)` invocations over plain string literals so split hint
-    /// literals like `concat!("TM", "UX")` cannot bypass the source check.
+    /// Evaluate `concat!(...)` invocations over string AND char literals so split hint literals
+    /// like `concat!("TM", "UX")`, `concat!("T", 'M', "UX")`, or
+    /// `concat!("/proc/self", '/', "environ")` cannot bypass the source check (T07S4B1-300).
     fn extract_concat_strings(source: &str) -> Vec<String> {
         let mut results = Vec::new();
         let bytes = source.as_bytes();
@@ -502,9 +503,24 @@ mod tests {
             while i < bytes.len() && depth > 0 {
                 if bytes[i] == b'"' {
                     let end = skip_quoted_string(source, i);
-                    // Unescape basic string contents between quotes.
                     let inner = &source[i + 1..end.saturating_sub(1)];
                     joined.push_str(inner);
+                    i = end;
+                } else if let Some(end) = skip_char_literal(source, i) {
+                    let lit = &source[i..end];
+                    let inner = lit.strip_prefix('b').unwrap_or(lit);
+                    if let Some(body) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                    {
+                        match body {
+                            "\\'" => joined.push('\''),
+                            "\\\"" => joined.push('"'),
+                            "\\\\" => joined.push('\\'),
+                            "\\n" => joined.push('\n'),
+                            "\\r" => joined.push('\r'),
+                            "\\t" => joined.push('\t'),
+                            _ => joined.push_str(body),
+                        }
+                    }
                     i = end;
                 } else if bytes[i] == b'(' {
                     depth += 1;
@@ -585,16 +601,18 @@ mod tests {
                 hits.push(format!("{rel_path}: forbidden path/env hint {pat}"));
             }
         }
-        // Catch braced/aliased `use std::{env as host, ...}` / `use std::{fs, ...}` / `use std::{process, ...}`.
+        // Catch braced/aliased `use std::{env as host, ...}`, `use core::option_env as ...`,
+        // `use std::fs`, `use std::process`, `use core::env`, etc.
         for stmt in prod.split(';') {
             let idents = ident_tokens_outside_literals(stmt);
             if let Some(use_pos) = idents.iter().position(|&t| t == "use") {
                 let tail = &idents[use_pos + 1..];
-                if tail.first() == Some(&"std") {
-                    for &forbidden_mod in &["env", "fs", "process"] {
+                if matches!(tail.first(), Some(&"std" | &"core")) {
+                    for &forbidden_mod in &["env", "option_env", "fs", "process"] {
                         if tail[1..].contains(&forbidden_mod) {
                             hits.push(format!(
-                                "{rel_path}: forbidden std::{forbidden_mod} import in `{}`",
+                                "{rel_path}: forbidden {}::{forbidden_mod} import in `{}`",
+                                tail[0],
                                 stmt.trim()
                             ));
                         }
@@ -602,7 +620,7 @@ mod tests {
                 }
             }
         }
-        // Catch `concat!("TM", "UX")` and similar split runtime hint strings.
+        // Catch `concat!("TM", "UX")`, `concat!("T", 'M', "UX")`, `concat!("/proc/self", '/', "environ")`.
         for joined in extract_concat_strings(&prod) {
             if is_forbidden_hint_value(&joined) {
                 hits.push(format!(
@@ -610,7 +628,149 @@ mod tests {
                 ));
             }
         }
+        // Every `include_bytes!`/`include_str!`/`include!` in production width code MUST take a
+        // single plain string literal pointing under `tests/fixtures/terminal-width/` (T07S4B1-300).
+        check_include_macros_literal_fixtures(rel_path, &prod, &mut hits);
+        // `ADOPTS_LAST_COLUMN_EXCEPTION` must be a plain boolean literal (`false` or `true`),
+        // with no `cfg!` expression and no `#[cfg(...)]`/`#[cfg_attr(...)]` attribute (T07S4B1-303).
+        check_adopts_constant_literal(rel_path, &prod, &mut hits);
         hits
+    }
+
+    fn check_include_macros_literal_fixtures(rel_path: &str, prod: &str, hits: &mut Vec<String>) {
+        let bytes = prod.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i < n {
+            if let Some(next) = skip_raw_string(bytes, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i = skip_quoted_string(prod, i);
+                continue;
+            }
+            if let Some(next) = skip_char_literal(prod, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &prod[start..i];
+                if matches!(word, "include_bytes" | "include_str" | "include") {
+                    let mut j = i;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'!' {
+                        j += 1;
+                        while j < n && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < n && matches!(bytes[j], b'(' | b'[' | b'{') {
+                            let (open, close) = match bytes[j] {
+                                b'(' => (b'(', b')'),
+                                b'[' => (b'[', b']'),
+                                _ => (b'{', b'}'),
+                            };
+                            let arg_start = j + 1;
+                            j += 1;
+                            let mut depth = 1usize;
+                            while j < n && depth > 0 {
+                                if let Some(next) = skip_raw_string(bytes, j) {
+                                    j = next;
+                                } else if bytes[j] == b'"' {
+                                    j = skip_quoted_string(prod, j);
+                                } else if let Some(next) = skip_char_literal(prod, j) {
+                                    j = next;
+                                } else if bytes[j] == open {
+                                    depth += 1;
+                                    j += 1;
+                                } else if bytes[j] == close {
+                                    depth -= 1;
+                                    j += 1;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            let arg = prod[arg_start..j.saturating_sub(1)].trim();
+                            let is_plain_fixture_lit = word == "include_bytes"
+                                && arg.starts_with('"')
+                                && skip_quoted_string(arg, 0) == arg.len()
+                                && {
+                                    let inner = &arg[1..arg.len() - 1];
+                                    inner.contains("tests/fixtures/terminal-width/")
+                                        && !inner.starts_with('/')
+                                        && !inner.contains("/proc/")
+                                };
+                            if !is_plain_fixture_lit {
+                                hits.push(format!(
+                                    "{rel_path}: {word}! must use a plain literal fixture path under tests/fixtures/terminal-width/, got `{arg}`"
+                                ));
+                            }
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn check_adopts_constant_literal(rel_path: &str, prod: &str, hits: &mut Vec<String>) {
+        let mut search = 0;
+        let mut decl_count = 0usize;
+        while let Some(rel) = prod[search..].find("ADOPTS_LAST_COLUMN_EXCEPTION") {
+            let at = search + rel;
+            let after = at + "ADOPTS_LAST_COLUMN_EXCEPTION".len();
+            search = after;
+            // Only inspect `const ADOPTS_LAST_COLUMN_EXCEPTION` declarations.
+            let prefix = prod[..at].trim_end();
+            if !prefix.ends_with("const") {
+                continue;
+            }
+            decl_count += 1;
+            // Check immediately preceding attributes (after last `;` or `{` or `}`).
+            let item_start = prefix.rfind([';', '{', '}']).map_or(0, |pos| pos + 1);
+            let header = &prod[item_start..at];
+            if header.contains("#[cfg") || header.contains("#[cfg_attr") {
+                hits.push(format!(
+                    "{rel_path}: ADOPTS_LAST_COLUMN_EXCEPTION must not carry #[cfg] or #[cfg_attr]"
+                ));
+            }
+            // Extract initializer between `=` and `;`.
+            let rest = &prod[after..];
+            let Some(semi) = rest.find(';') else {
+                hits.push(format!(
+                    "{rel_path}: unterminated ADOPTS_LAST_COLUMN_EXCEPTION declaration"
+                ));
+                continue;
+            };
+            let decl_tail = &rest[..semi];
+            let Some((_, rhs)) = decl_tail.split_once('=') else {
+                hits.push(format!(
+                    "{rel_path}: ADOPTS_LAST_COLUMN_EXCEPTION missing initializer"
+                ));
+                continue;
+            };
+            let rhs = rhs.trim();
+            if rhs != "false" && rhs != "true" {
+                hits.push(format!(
+                    "{rel_path}: ADOPTS_LAST_COLUMN_EXCEPTION must be a literal `false` or `true`, got `{rhs}`"
+                ));
+            }
+        }
+        if decl_count > 1 {
+            hits.push(format!(
+                "{rel_path}: ADOPTS_LAST_COLUMN_EXCEPTION declared {decl_count} times (must be once)"
+            ));
+        }
     }
 
     fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {

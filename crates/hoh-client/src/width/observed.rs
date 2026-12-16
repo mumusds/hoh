@@ -944,4 +944,279 @@ mod tests {
             );
         }
     }
+
+    /// Build four valid span-1 measurement cases for a synthetic table, allowing callers to
+    /// customize the item cell token, left-neighbour token, and optional tmux pane/DSR layer.
+    fn synthetic_span1_cases(
+        item_token: i64,
+        left_token: i64,
+        pane_item_token: Option<i64>,
+    ) -> Value {
+        let ruler_tokens: Vec<i64> = RULER.chars().map(|c| i64::from(u32::from(c))).collect();
+        let make_pane = |cells: &[Value], cursor: [u16; 2]| -> Value {
+            let Some(ptok) = pane_item_token else {
+                return Value::Null;
+            };
+            let mut rows: Vec<Vec<i64>> = vec![Vec::new(); 8];
+            let mut grid = vec![vec![i64::from(b' '); 128]; 8];
+            for cell in cells {
+                let row = cell[0].as_u64().unwrap() as usize;
+                let col = cell[1].as_u64().unwrap() as usize;
+                let toks = cell[2].as_array().unwrap();
+                let mut tok = toks[0].as_i64().unwrap();
+                if tok == item_token
+                    && (row == 1 && (col == 0 || col == 5 || col == 6 || col == 127))
+                {
+                    tok = ptok;
+                }
+                grid[row][col] = tok;
+            }
+            for (r, row_cells) in grid.into_iter().enumerate() {
+                let end = row_cells
+                    .iter()
+                    .rposition(|&t| t != i64::from(b' '))
+                    .map_or(0, |idx| idx + 1);
+                rows[r] = row_cells[..end].to_vec();
+            }
+            json!({"origin": [0, 0], "cursor": cursor, "rows": rows})
+        };
+        let make_stage = |cursor: [u16; 2], cells: Vec<Value>| -> Value {
+            let pane = make_pane(&cells, cursor);
+            let dsr = if pane_item_token.is_some() {
+                json!(cursor)
+            } else {
+                Value::Null
+            };
+            json!({
+                "outer": { "cursor": cursor, "cells": cells },
+                "pane": pane,
+                "dsr": dsr,
+            })
+        };
+        struct CaseSpec {
+            start: [u16; 2],
+            copies: u16,
+            before_cur: [u16; 2],
+            after_cur: [u16; 2],
+            before_cells: Vec<Value>,
+            ruler_at: (u16, u16),
+        }
+        let mut cases = Vec::with_capacity(4);
+        let specs = [
+            CaseSpec {
+                start: [1, 0],
+                copies: 1,
+                before_cur: [1, 1],
+                after_cur: [1, 11],
+                before_cells: vec![json!([1, 0, [item_token], false, false])],
+                ruler_at: (1, 1),
+            },
+            CaseSpec {
+                start: [1, 5],
+                copies: 1,
+                before_cur: [1, 6],
+                after_cur: [1, 16],
+                before_cells: vec![
+                    json!([1, 4, [left_token], false, false]),
+                    json!([1, 5, [item_token], false, false]),
+                ],
+                ruler_at: (1, 6),
+            },
+            CaseSpec {
+                start: [1, 5],
+                copies: 2,
+                before_cur: [1, 7],
+                after_cur: [1, 17],
+                before_cells: vec![
+                    json!([1, 4, [left_token], false, false]),
+                    json!([1, 5, [item_token], false, false]),
+                    json!([1, 6, [item_token], false, false]),
+                ],
+                ruler_at: (1, 7),
+            },
+            CaseSpec {
+                start: [1, 127],
+                copies: 1,
+                before_cur: [1, 128],
+                after_cur: [2, 10],
+                before_cells: vec![
+                    json!([1, 126, [left_token], false, false]),
+                    json!([1, 127, [item_token], false, false]),
+                ],
+                ruler_at: (2, 0),
+            },
+        ];
+        for CaseSpec {
+            start,
+            copies,
+            before_cur,
+            after_cur,
+            before_cells,
+            ruler_at: (r_row, r_col),
+        } in specs
+        {
+            let mut after_cells = before_cells.clone();
+            for (off, &rtok) in ruler_tokens.iter().enumerate() {
+                after_cells.push(json!([r_row, r_col + off as u16, [rtok], false, false]));
+            }
+            cases.push(json!({
+                "start": start,
+                "copies": copies,
+                "before_ruler": make_stage(before_cur, before_cells),
+                "after_ruler": make_stage(after_cur, after_cells),
+            }));
+        }
+        Value::Array(cases)
+    }
+
+    #[test]
+    fn safe_observation_whose_declared_cells_disagree_with_classified_span_falls_back_to_unsafe() {
+        // LEAD-LOW-19 105: kills mutant E (`classified_cells != table_cells` removed in
+        // `finalize_case_results`). The observation claims Safe(2) with empty `unsafe_reasons`,
+        // while its four valid case snapshots actually measure Safe(1) with empty reasons.
+        let cases = synthetic_span1_cases(-1, i64::from(b'L'), None);
+        let mismatched = json!({
+            "schema_version": "1.0",
+            "platform": "synthetic-mutant-e",
+            "path": "direct",
+            "repetitions": 2,
+            "raw_file": "raw/direct.jsonl.gz",
+            "raw_key": "hex code points",
+            "observations": [{
+                "cells": 2,
+                "unsafe_reasons": [],
+                "cases": cases,
+            }],
+            "ranges": [{"first": 0x41, "last": 0x41, "observation": 0}],
+            "sequences": [],
+        });
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        assert_eq!(
+            loaded.case_results("A"),
+            None,
+            "declared cells=2 vs classified span=1 must keep no per-case result"
+        );
+        assert_eq!(
+            expand(&loaded.ranges).unwrap(),
+            vec![('A', Measure::Unsafe)],
+            "declared cells=2 vs classified span=1 must downgrade to Measure::Unsafe"
+        );
+
+        // Positive control: the exact same snapshots with declared cells=1 load as Cells(1).
+        let mut matching = mismatched;
+        matching["observations"][0]["cells"] = json!(1);
+        let loaded_ok =
+            PathTable::from_measurements_json(&serde_json::to_vec(&matching).unwrap()).unwrap();
+        assert_eq!(loaded_ok.case_results("A"), Some(CaseResults::all_safe(1)));
+        assert_eq!(
+            expand(&loaded_ok.ranges).unwrap(),
+            vec![('A', Measure::Cells(1))]
+        );
+    }
+
+    #[test]
+    fn range_with_literal_outer_scalar_token_splits_at_sensitive_scalar() {
+        // LEAD-LOW-19 105: kills mutant F (dropping positive scalar tokens from `outer.cells`
+        // when building `PreparedObservation::sensitive`) and also kills mutant F2.
+        // Range 'A'..='C' (0x41..=0x43) shares one observation whose outer cells store the
+        // positive literal scalar 0x42 ('B') instead of `-1`. Only 'B' satisfies
+        // `input-not-preserved-in-cells`; 'A' and 'C' must be Measure::Unsafe.
+        let cases = synthetic_span1_cases(i64::from(b'B'), i64::from(b'L'), None);
+        let table_json = json!({
+            "schema_version": "1.0",
+            "platform": "synthetic-mutant-f",
+            "path": "direct",
+            "repetitions": 2,
+            "raw_file": "raw/direct.jsonl.gz",
+            "raw_key": "hex code points",
+            "observations": [{
+                "cells": 1,
+                "unsafe_reasons": [],
+                "cases": cases,
+            }],
+            "ranges": [{"first": 0x41, "last": 0x43, "observation": 0}],
+            "sequences": [],
+        });
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&table_json).unwrap()).unwrap();
+        assert_eq!(
+            expand(&loaded.ranges).unwrap(),
+            vec![
+                ('A', Measure::Unsafe),
+                ('B', Measure::Cells(1)),
+                ('C', Measure::Unsafe),
+            ],
+            "positive literal outer token 'B' must split range 0x41..=0x43 so 'B' classifies as Cells(1)"
+        );
+        assert_eq!(loaded.case_results("A"), None);
+        assert_eq!(loaded.case_results("B"), Some(CaseResults::all_safe(1)));
+        assert_eq!(loaded.case_results("C"), None);
+    }
+
+    #[test]
+    fn range_with_builtin_sensitive_scalar_and_pane_token_splits_accurately() {
+        // LEAD-LOW-19 105: kills mutant F2 (omitting sensitive-scalar range splitting) even via
+        // the built-in sensitive scalar 'L', and kills dropping positive `pane.rows` tokens.
+        // Part 1: range 'K'..='M' (0x4B..=0x4D) uses `-1` for the left-neighbour cell at (1, 4).
+        // Only 'L' (0x4C) decodes the left neighbour as "L" and classifies Safe(1).
+        let cases_l = synthetic_span1_cases(-1, -1, None);
+        let table_l = json!({
+            "schema_version": "1.0",
+            "platform": "synthetic-mutant-f2",
+            "path": "direct",
+            "repetitions": 2,
+            "raw_file": "raw/direct.jsonl.gz",
+            "raw_key": "hex code points",
+            "observations": [{
+                "cells": 1,
+                "unsafe_reasons": [],
+                "cases": cases_l,
+            }],
+            "ranges": [{"first": 0x4B, "last": 0x4D, "observation": 0}],
+            "sequences": [],
+        });
+        let loaded_l =
+            PathTable::from_measurements_json(&serde_json::to_vec(&table_l).unwrap()).unwrap();
+        assert_eq!(
+            expand(&loaded_l.ranges).unwrap(),
+            vec![
+                ('K', Measure::Unsafe),
+                ('L', Measure::Cells(1)),
+                ('M', Measure::Unsafe),
+            ],
+            "built-in sensitive scalar 'L' must split range 0x4B..=0x4D"
+        );
+
+        // Part 2: synthetic tmux table where `outer.cells` uses `-1` while `pane.rows` stores
+        // the positive literal scalar 0x42 ('B'). Only 'B' matches `pane.rows` without
+        // `layer-cells-disagree`.
+        let cases_pane = synthetic_span1_cases(-1, i64::from(b'L'), Some(i64::from(b'B')));
+        let table_pane = json!({
+            "schema_version": "1.0",
+            "platform": "synthetic-mutant-f-pane",
+            "path": "tmux",
+            "repetitions": 2,
+            "raw_file": "raw/tmux.jsonl.gz",
+            "raw_key": "hex code points",
+            "observations": [{
+                "cells": 1,
+                "unsafe_reasons": [],
+                "cases": cases_pane,
+            }],
+            "ranges": [{"first": 0x41, "last": 0x43, "observation": 0}],
+            "sequences": [],
+        });
+        let loaded_pane =
+            PathTable::from_measurements_json(&serde_json::to_vec(&table_pane).unwrap()).unwrap();
+        assert_eq!(
+            expand(&loaded_pane.ranges).unwrap(),
+            vec![
+                ('A', Measure::Unsafe),
+                ('B', Measure::Cells(1)),
+                ('C', Measure::Unsafe),
+            ],
+            "positive literal pane.rows token 'B' must split range 0x41..=0x43"
+        );
+    }
 }
