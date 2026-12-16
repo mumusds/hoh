@@ -1879,7 +1879,8 @@ def is_invalid(test, m, *words):
 
 
 PINNED_GRAMMAR = {
-    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option'], ()),
+    'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option',
+                         'capture'], ()),
               'accept': ([], ()),
               'connect': ([], ('accept',)), 'connect_failed': (['why'], ('accept',)),
               'client_read': (['offset'], ('accept',)), 'host_write': (['offset'], ('accept',)),
@@ -1897,7 +1898,8 @@ PINNED_GRAMMAR = {
               'relay_end': (['client_read', 'host_written', 'host_read', 'client_written', 'unfinished_response',
                              'unfinished_request'], ('accept',)), 'stop': ([], ()),
               'swap_back': (['restored'], ()), 'exit': (['status'], ())},
-    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option'], ()),
+    'driver': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option',
+                         'capture'], ()),
                'plan': (['bound_ns', 'settle_ns'], ('begin',)), 'proxy': (['pid', 'start_time'], ('begin',)),
                'release': ([], ('begin',)), 'phase': (['size'], ('begin',)), 'attach': ([], ('release',)),
                'child': (['pid'], ('attach',)), 'tui': (['unit', 'pid', 'start_time'], ('child',)),

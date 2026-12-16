@@ -454,6 +454,8 @@ class T10S2BR6CProtocol(unittest.TestCase):
         yield 'driver.exit', 'a failure', p, edit(d, 'exit', status=1)
         yield 'driver.exit', 'not after the proxy\'s', p, insert(d, nth(d, 'proxy_exit')['seq'], {'kind': 'lock_free', 'of': nth(
             d, 'lock_held')['seq']})
+        yield 'run.capture', 'the proxy without its capture', edit(p, 'begin', capture='off'), d
+        yield 'run.capture', 'the driver without its capture', p, edit(d, 'begin', capture='off')
         yield 'run.boot', 'another boot', edit(p, 'begin', boot_id=boot), d
         yield 'run.boot', 'another time namespace', edit(p, 'begin', time_ns='time:[1]'), d
         yield 'run.proxy', 'another proxy', edit(p, 'begin', pid=999), d
@@ -493,6 +495,21 @@ class T10S2BR6CProtocol(unittest.TestCase):
                     self.assertFalse(' '.join(model(proxy, driver).invalid).startswith(f'R4 {name}'))
         self.assertEqual(seen, {rule.name for rule in tui_rules.R4})
         self.assertEqual(model(*valid_run()).invalid, ())
+
+    def test_s2b_r6c_capture_off_is_refused_by_every_converter(self):
+        # B7: the perturbation A/B's flag, in both producers' begin lines: no converter takes such a run.
+        for producer, (proxy, driver) in {
+                'proxy': (edit(valid_run()[0], 'begin', capture='off'), valid_run()[1]),
+                'driver': (valid_run()[0], edit(valid_run()[1], 'begin', capture='off'))}.items():
+            m = model(proxy, driver)
+            with self.subTest(off=producer):
+                self.assertEqual(m, tui_path._invalid(*m.invalid))
+                self.assertEqual(m.invalid, (f'R4 run.capture: {producer} line 0 (begin): capture=off: the perturbation '
+                                             'A/B\'s arm, never acceptance (B7)',))
+                for name in ('attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'):
+                    self.assertEqual(getattr(tui_path, name)(m)['invalid'], list(m.invalid), name)
+                for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,))):
+                    self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'))
 
     def test_s2b_r6c_the_detachs_kinds_stay_reserved(self):
         # A1.10: an S2-B run has none of S3-A's lines: its model is valid, its detach sample refused by name.

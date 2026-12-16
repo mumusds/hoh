@@ -76,6 +76,7 @@ fn example() -> R<PathBuf> {
                     "m4_measure",
                     "--message-format=json-render-diagnostics",
                 ])
+                .args((!cfg!(debug_assertions)).then_some("--release"))
                 .current_dir(repository())
                 .stdin(Stdio::null())
                 .output()
@@ -107,14 +108,15 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The orchestration (argv: mode root exe hoh repo plan extra action). It prints one JSON line: the readbacks, the
 /// holds it served, the proofs after the driver's exit and after the teardown. The driver's records stay in
-/// `<root>/d`.
+/// `<root>/d`. The plan null: the driver's default one. The action `watch` is an arm of the perturbation A/B: the run
+/// watched (tui_perturb.Watch), its time bound longer.
 const COMPONENT: &str = r##"
 import json, os, secrets, signal, subprocess, sys, termios, time
 from pathlib import Path
 mode, root, exe, hoh, repo = sys.argv[1:6]
 plan, extra, action = json.loads(sys.argv[6]), json.loads(sys.argv[7]), sys.argv[8]
 sys.path.insert(0, os.path.join(repo, 'scripts/product/m4measure'))
-import lifecycle, owned, private, tui_path
+import lifecycle, owned, private, tui_path, tui_perturb
 from private import SetupError
 from proc import alive_as, start_time
 root = Path(root)
@@ -165,7 +167,9 @@ try:
     p.start_slice()
     d = root / 'd'
     d.mkdir()
-    (d / 'plan.json').write_text(json.dumps(plan))
+    if plan is not None:
+        (d / 'plan.json').write_text(json.dumps(plan))
+        extra = ['--plan', str(d / 'plan.json'), *extra]
     unit = private.tui_unit(p.exec_id, 1)
     # The driver refuses a repeated option (C13.1): a test's own --hoh is given in the place of the measured one.
     launched, extra = hoh, list(extra)
@@ -175,7 +179,7 @@ try:
         del extra[at:at + 2]
     argv = tui_path.driver_argv(exe=exe, d=d, project=project, run=run, hoh=launched, unit=unit, slice_name=p.slice,
                                 no_expansion=bool(p.no_expansion()),
-                                extra=('--plan', d / 'plan.json', *extra))
+                                extra=extra)
     ledger = owned.Owned('t10s2b-' + mode)
     tui_path.scope_duty(p, ledger, unit)
     rec = p.launcher('tui', argv, project, d, owner=ledger)
@@ -184,6 +188,11 @@ try:
     driver = ready['ready']['driver']
     out.update(ready=ready['ready'], driver_readback=ready['driver'], proxy_readback=ready['proxy'],
                tui_unit=unit, slice=p.records['slice'])
+    watch = None
+    if action == 'watch':
+        watch = tui_perturb.Watch(Path('/sys/fs/cgroup' + p.records['slice']['ControlGroup']),
+                                  {k: (v['pid'], v['start_time']) for k, v in (('driver', driver), ('proxy', ready['proxy']))})
+        watch.start()
     (d / 'release').write_text(json.dumps({'released_mono_ns': mono()}))
     def stop_driver(why, sig=signal.SIGTERM):
         name = 'sigkill' if sig == signal.SIGKILL else 'sigterm'
@@ -201,7 +210,7 @@ try:
         stop_driver('readback')
     pts = ready['ready']['pty']['path']
     served = set()
-    end = time.monotonic() + 120
+    end = time.monotonic() + (600 if watch else 120)
     while not exit_file.exists() and time.monotonic() < end:
         for f in sorted(d.glob('hold-*.json')):
             k = f.name[len('hold-'):-len('.json')]
@@ -235,6 +244,8 @@ try:
             out['holds'].append({'k': k, 'id': info['id'], 'on_mono_ns': on, 'released_mono_ns': released})
         time.sleep(0.02)
     out['driver_exit'] = exit_file.read_text().strip() if exit_file.exists() else None
+    if watch:
+        out['watch'] = watch.result()
     proxy = ready['proxy']
     if action == 'sigkill':
         # No teardown of the driver's own: the proxy ends by PR_SET_PDEATHSIG, the TUI by the master's close.
@@ -901,6 +912,113 @@ fn t10s2b_r6c_every_field_of_a_real_runs_report_and_record_is_held() -> R {
         (&report["edits"], &report["edits"]),
         "{got}"
     );
+    Ok(())
+}
+
+/// The perturbation A/B's reading (after [`BOUND`]; argv: repo arms inputs exe): the facts of each arm (tui_perturb.facts),
+/// the verdict over them; for each on arm the model of its bound replay, whose converter must give the same p95 from the
+/// same samples, and for each off arm the refusals of its binding.
+const PERTURB: &str = r##"
+import judge, tui_perturb
+arms, inputs, exe = json.loads(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+facts, wrong = [], []
+for k, arm in enumerate(arms):
+    d = Path(arm['dir'])
+    f = tui_perturb.facts(d, arm['capture'], arm['watch'], inputs)
+    m, said = bound(d, exe)
+    converted = tui_path.input_samples(m)
+    if arm['capture'] == 'off':
+        if not (m.invalid and converted['invalid'] and tui_path.input_verdict(m)['reason'] == 'OBSERVATION_INVALID'):
+            wrong.append(f'arm {k}: capture=off was taken as an observation')
+    else:
+        if m.invalid:
+            wrong.append(f'arm {k}: {list(m.invalid)} {said}')
+        for size, mine in f['sizes'].items():
+            p95 = judge.p95([s['latency_ns'] for s in converted['samples'] if s['size'] == size] or [0])
+            if p95 != mine['p95_ns']:
+                wrong.append(f'arm {k}: {size}: the converter gives {p95}, the live journal {mine["p95_ns"]}')
+        ends = {p: json.loads((d / f'{p}-calls.jsonl').read_bytes().splitlines()[-1]) for p in ('proxy', 'driver')}
+        f['recorded_write_out_ns'] = {p: end['write_out_ns'] for p, end in ends.items()}
+        f['records'] = {p: end['records'] for p, end in ends.items()}
+    facts.append(f)
+print(json.dumps({'arms': facts, 'wrong': wrong, 'verdict': tui_perturb.verdict(facts, len(arms) // 2)}))
+"##;
+
+/// B7, A1.8: `pairs` pairs of arms in the order ABABAB, each arm one run of the driver's default plan (both sizes,
+/// `inputs` inputs each) without an event load (S2-C's): the arms' facts and the verdict, printed, and written under
+/// `HOH_M4T10_RECORD` when it is set.
+fn perturbation(pairs: usize, inputs: usize) -> R<Value> {
+    let count = inputs.to_string();
+    let mut runs = Vec::new();
+    for k in 0..pairs {
+        for capture in ["on", "off"] {
+            let mut extra = vec!["--inputs", count.as_str()];
+            extra.extend((capture == "off").then_some("--no-capture"));
+            let mode = format!("ab{}{capture}", k + 1);
+            let run = component(&mode, &Value::Null, &extra, "watch")?;
+            assert_eq!(run.out["driver_exit"], "0", "{mode}: {}", run.out);
+            assert_all_ended(&run);
+            runs.push((capture, run));
+        }
+    }
+    let arms: Vec<Value> = runs
+        .iter()
+        .map(
+            |(capture, run)| json!({"dir": run.dir, "capture": capture, "watch": run.out["watch"]}),
+        )
+        .collect();
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(format!("{BOUND}{PERTURB}"))
+        .arg(repository())
+        .arg(json!(arms).to_string())
+        .arg(&count)
+        .arg(example()?)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&out.stdout)?;
+    println!("perturbation: {got}");
+    if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+        std::fs::write(
+            Path::new(&record).join(format!("perturbation-{inputs}.json")),
+            serde_json::to_vec_pretty(&got)?,
+        )?;
+    }
+    assert_eq!(got["wrong"], json!([]), "{got}");
+    Ok(got)
+}
+
+/// B7's harness on one short pair: both arms end whole and are read by one reader, the on arm's numbers are its
+/// converter's, the off arm is refused as an observation. Its numbers are no A/B (20 inputs a size): no bound is held.
+#[test]
+fn t10s2b_r6c_both_arms_of_the_perturbation_run_and_only_one_is_an_observation() -> R {
+    let got = perturbation(1, 20)?;
+    for arm in [&got["arms"][0], &got["arms"][1]] {
+        for size in ["80x24", "180x40"] {
+            assert!(int(&arm["sizes"][size]["inputs"]) >= 20, "{arm}");
+        }
+        for producer in ["driver", "proxy"] {
+            assert!(int(&arm["write_out_ns"][producer]) > 0, "{arm}");
+            assert!(int(&arm["rss_peak_bytes"][producer]) > 0, "{arm}");
+        }
+        assert!(int(&arm["memory_peak_bytes"]) > 0, "{arm}");
+    }
+    Ok(())
+}
+
+/// B7, A1.8: the A/B of S2-B's scenario: ABABAB, at least 1000 inputs a size. Run once, alone, in the release profile
+/// (`cargo test --release -- --ignored`); outside a bound it fails with the numbers, and they are the lead's to rule on.
+#[test]
+#[ignore = "the perturbation A/B of the instrument (B7): six runs of 2000 inputs, alone on the machine, once"]
+fn t10s2b_r6c_b7_the_capture_is_within_its_perturbation_bounds() -> R {
+    let got = perturbation(3, 1000)?;
+    assert_eq!(got["verdict"]["status"], "WITHIN", "{}", got["verdict"]);
     Ok(())
 }
 
