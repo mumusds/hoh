@@ -2600,9 +2600,7 @@ async fn a_turn_that_resumes_the_second_native_session_counts_only_its_own_token
     turn_ends_with_usage(&store, &path, turn, true, "n2", spent).await?;
     let third = dispatch_next(&store, &path, &context, "T3", 4).await?;
     assert_eq!(resumed(&third)?.as_deref(), Some("n2"));
-    // `hoh_attempt_account` is what the adapters of 596c25a98 hand over for this turn; it goes with the fix.
     let spent = json!({
-        "hoh_attempt_account": {"kind": "claude", "cumulative_tokens": 9_000_000, "native_session": "n2"},
         "native": {"id": "n2", "total_tokens": 9_000_000, "clean_exit": true, "baseline": "predecessor"},
     });
     let turn = (third.attempt_id.as_str(), 20);

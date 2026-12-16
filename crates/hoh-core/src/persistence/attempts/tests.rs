@@ -606,18 +606,6 @@ async fn running(store: &Store, id: &str, task: &str) -> R {
     Ok(())
 }
 
-fn claude_tokens(usage: &Value) -> f64 {
-    [
-        "input_tokens",
-        "output_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .iter()
-    .map(|key| usage.get(*key).and_then(Value::as_f64).unwrap_or(0.0))
-    .sum()
-}
-
 /// T3 / T5 / BNTK-R-100 resume and R-105. Run 5 masked frames, session a262a7.
 /// A1 modelUsage is 2+20+12001+10023 = 22046, total_cost_usd 0.0829922 (a fresh attempt, so that
 /// is its consumption). A2 modelUsage is 6+40+34025+10070 = 44141 and total_cost_usd 0.088189,
@@ -639,11 +627,10 @@ async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() ->
         .move_attempt(settle(
             "A1",
             json!({
-                "input_tokens": 22046,
-                "output_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "reported_cost_usd": 0.0829922
+                "total": {"totalTokens": 22046},
+                "reported_cost_usd": 0.0829922,
+                "native": {"id": "a262a7", "total_tokens": 22046, "total_cost_usd": 0.0829922,
+                           "clean_exit": true, "baseline": "none"}
             }),
         ))
         .await?;
@@ -652,12 +639,8 @@ async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() ->
         .move_attempt(settle(
             "A2",
             json!({
-                "hoh_attempt_account": {
-                    "kind": "claude",
-                    "cumulative_tokens": 44141,
-                    "cumulative_cost_usd": 0.088189,
-                    "native_session": "a262a7"
-                }
+                "native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+                           "clean_exit": true, "baseline": "predecessor"}
             }),
         ))
         .await?;
@@ -666,12 +649,12 @@ async fn a_resumed_claude_session_stores_only_this_attempts_tokens_and_cost() ->
         .usage
         .ok_or("resumed session cumulative was stored whole or dropped")?;
     assert!(
-        usage.get("hoh_attempt_account").is_none(),
-        "the session cumulative marker was persisted: {usage}"
+        usage["native"].get("baseline").is_none(),
+        "the marker for the store was persisted: {usage}"
     );
     assert_eq!(
-        claude_tokens(&usage),
-        22095.0,
+        usage["total"],
+        json!({"totalTokens": 22095}),
         "44141 - 22046 = 22095; stored {usage}"
     );
     let cost = usage["reported_cost_usd"].as_f64().unwrap_or(-1.0);
@@ -699,20 +682,11 @@ async fn a_resumed_exec_thread_stores_only_its_own_delta() -> R {
     store.upsert_session(session(Some("thread-live"))).await?;
     running(&store, "A1", "T1").await?;
     store
-        .move_attempt(settle("A1", json!({"total": {"totalTokens": 324744}})))
+        .move_attempt(settle("A1", fresh("thread-live", 324_744)))
         .await?;
     running(&store, "A2", "T2").await?;
     store
-        .move_attempt(settle(
-            "A2",
-            json!({
-                "hoh_attempt_account": {
-                    "kind": "codex-exec",
-                    "cumulative_tokens": 713484,
-                    "native_session": "thread-live"
-                }
-            }),
-        ))
+        .move_attempt(settle("A2", resumed("thread-live", 713_484)))
         .await?;
     let row = store.reader()?.attempt("A2")?.ok_or("no attempt")?;
     let usage = row
@@ -750,21 +724,21 @@ async fn a_resumed_attempt_with_no_baseline_stays_unknown() -> R {
         .move_attempt(settle(
             "A1",
             json!({
-                "hoh_attempt_account": {
-                    "kind": "claude",
-                    "cumulative_tokens": 44141,
-                    "cumulative_cost_usd": 0.088189,
-                    "native_session": "a262a7"
-                }
+                "native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+                           "clean_exit": true, "baseline": "predecessor"}
             }),
         ))
         .await?;
     let row = store.reader()?.attempt("A1")?.ok_or("no attempt")?;
-    assert!(
-        row.usage.is_none(),
-        "no baseline, but stored {:?}",
-        row.usage
+    assert_eq!(
+        row.usage,
+        Some(
+            json!({"native": {"id": "a262a7", "total_tokens": 44141, "total_cost_usd": 0.088189,
+                               "clean_exit": true}})
+        ),
+        "no baseline: the row holds no consumption, only what the session's next resume is reduced by"
     );
+    assert_eq!(counted(&path, "T1")?, None);
     Ok(())
 }
 
@@ -780,11 +754,8 @@ fn fresh(id: &str, total: u64) -> Value {
 }
 
 /// The same of an attempt that resumed `id`: `total` includes the session's earlier work, and the store reduces it.
-/// `hoh_attempt_account` is what the adapters of 596c25a98 hand over for the same turn, so that this red measures that
-/// store's baseline and not an input it does not know; it goes with the fix.
 fn resumed(id: &str, total: u64) -> Value {
     json!({
-        "hoh_attempt_account": {"kind": "claude", "cumulative_tokens": total, "native_session": id},
         "native": {"id": id, "total_tokens": total, "clean_exit": true, "baseline": "predecessor"},
     })
 }
@@ -959,7 +930,6 @@ async fn the_recorded_cancel_success_and_resume_count_the_resumed_turn() -> R {
     store.upsert_session(session(Some(SUCCESS))).await?;
     running(&store, "A3", "T3").await?;
     let mut resume = resumed(SUCCESS, 34_215);
-    resume["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.081591);
     resume["native"]["total_cost_usd"] = json!(0.081591);
     store.move_attempt(settle("A3", resume)).await?;
     assert_eq!(counted(&path, "T3")?, Some(17_129.0), "34215 - 17086");
@@ -1213,7 +1183,6 @@ async fn an_attempts_row_holds_its_own_total_and_the_native_block() -> R {
     first["reported_cost_usd"] = json!(0.5);
     first["native"]["total_cost_usd"] = json!(0.5);
     let mut second = resumed("n", 4_000);
-    second["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.75);
     second["native"]["total_cost_usd"] = json!(0.75);
     one_after_another(&store, "n", [first, second, resumed("m", 7_000)]).await?;
     let stored = |id: &str| -> R<Option<Value>> {
@@ -1255,7 +1224,6 @@ async fn a_cost_without_a_usable_baseline_is_left_out() -> R {
             first["native"]["total_cost_usd"] = json!(cost);
         }
         let mut second = resumed("n", 4_000);
-        second["hoh_attempt_account"]["cumulative_cost_usd"] = json!(0.5);
         second["native"]["total_cost_usd"] = json!(0.5);
         one_after_another(&store, "n", [first, second, resumed("n", 4_000)]).await?;
         assert_eq!(counted(&path, "T2")?, Some(3_000.0), "{before:?}");

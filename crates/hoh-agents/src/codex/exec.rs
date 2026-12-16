@@ -206,6 +206,8 @@ pub(super) struct Seen {
     unknown: usize,
     diagnostics: usize,
     errors: usize,
+    /// A collab-agent tool call was seen: a sub-agent worked on a thread of its own (DC-TOKACCT T11).
+    sub_agents: bool,
 }
 
 impl Seen {
@@ -231,6 +233,7 @@ impl Seen {
                 .await;
         };
         let kind = frame["type"].as_str().unwrap_or_default();
+        self.sub_agents |= frame["item"]["type"] == "collab_tool_call";
         match kind {
             "thread.started" => {
                 self.thread_id = frame["thread_id"].as_str().map(str::to_owned);
@@ -494,43 +497,55 @@ pub(super) async fn drive(
         };
         seen.on_line(recorder, id, &line).await?;
     };
+    let sub_agents = seen.sub_agents;
     let mut driven = seen
         .conclude(recorder, id, cancelled, fed.as_ref(), report)
         .await?;
-    // A resumed exec has no earlier total in this process. The flat usage is the thread total.
-    // The store subtracts earlier attempts on this native thread (DC-TOKACCT T2).
-    if turn.launch.resume.is_some() {
-        driven.usage = exec_attempt_usage(
-            driven.usage.take(),
-            driven
-                .thread_id
-                .as_deref()
-                .or(turn.launch.resume.as_deref()),
-        );
-    }
+    driven.usage = exec_usage(
+        driven.usage.take(),
+        driven.thread_id.as_deref(),
+        turn.launch.resume.as_deref(),
+        sub_agents,
+        driven.report.as_ref(),
+    );
     Ok(driven)
 }
 
-/// Marker for a resumed exec turn. `cached_input_tokens` is already inside `input_tokens`.
-fn exec_attempt_usage(usage: Option<Value>, native_session: Option<&str>) -> Option<Value> {
-    let usage = usage?;
-    let native = native_session?;
+/// An exec turn's usage for the store (hoh-core `consult::bounds::reduce_attempt_usage`, DC-TOKACCT T8): `usage` is the
+/// thread's running total, `thread` the thread it ran on. A fresh turn (`resume`: none) used that total, kept as codex
+/// printed it; a resumed one's, which includes the thread's earlier work, is left to the store to reduce, unless it ran
+/// on another thread than it was to resume. With a sub-agent (T11) the total is not the main thread's to tell: exec
+/// prints the last one any thread reported (codex rust-v0.177.3, codex-rs/exec/src/
+/// event_processor_with_jsonl_output.rs). Zeros are what it prints when none was reported, no measured 0.
+fn exec_usage(
+    usage: Option<Value>,
+    thread: Option<&str>,
+    resume: Option<&str>,
+    sub_agents: bool,
+    report: Option<&crate::process::ExitReport>,
+) -> Option<Value> {
+    // `cached_input_tokens` is already inside `input_tokens`.
     let total = usage
-        .pointer("/total/totalTokens")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            let input = usage.get("input_tokens")?.as_f64()?;
-            let output = usage.get("output_tokens")?.as_f64()?;
-            Some(input + output)
+        .as_ref()
+        .filter(|_| !sub_agents)
+        .and_then(|usage| {
+            let input = usage["input_tokens"].as_u64()?;
+            input.checked_add(usage["output_tokens"].as_u64()?)
         })
-        .filter(|n| n.is_finite() && *n >= 0.0)?;
-    Some(json!({
-        "hoh_attempt_account": {
-            "kind": "codex-exec",
-            "cumulative_tokens": total,
-            "native_session": native,
-        }
-    }))
+        .filter(|total| *total > 0);
+    let own = usage.filter(|_| total.is_some() && resume.is_none());
+    let Some(thread) = thread else {
+        return own;
+    };
+    let mut native = crate::claude::native_block(thread, total, report);
+    match resume {
+        None => native["baseline"] = json!("none"),
+        Some(resumed) if resumed == thread => native["baseline"] = json!("predecessor"),
+        Some(_) => {}
+    }
+    let mut usage = own.unwrap_or_else(|| json!({}));
+    usage["native"] = native;
+    Some(usage)
 }
 
 /// Replay `bytes` (exec's stdout, with the host's cancel where [`crate::adapter::REPLAY_CANCEL`] stands) through this
@@ -619,7 +634,7 @@ mod tests {
 
     /// 0.166.0 `turn.completed` usage is flat: input_tokens + output_tokens is the thread total.
     /// cached_input_tokens is already inside input, so 14634 + 8 = 14642, not 14634 + 14000 + 8.
-    /// A resumed turn stores that total as a marker; it does not count the whole thread.
+    /// A resumed turn hands that total to the store to reduce; it does not count the whole thread.
     #[test]
     fn a_resumed_exec_marks_the_thread_total_for_the_store_to_reduce() {
         let usage = json!({
@@ -627,13 +642,18 @@ mod tests {
             "cached_input_tokens": 14000,
             "output_tokens": 8
         });
-        let marked = exec_attempt_usage(Some(usage), Some("thread-1")).expect("marker");
-        let account = &marked["hoh_attempt_account"];
-        assert_eq!(account["kind"].as_str(), Some("codex-exec"));
-        assert_eq!(account["native_session"].as_str(), Some("thread-1"));
+        let marked = exec_usage(
+            Some(usage),
+            Some("thread-1"),
+            Some("thread-1"),
+            false,
+            Some(&crate::adapter::replayed_exit()),
+        );
         assert_eq!(
-            account["cumulative_tokens"].as_f64(),
-            Some(14_642.0),
+            marked,
+            Some(json!({"native": {
+                "id": "thread-1", "total_tokens": 14_642, "clean_exit": true, "baseline": "predecessor"
+            }})),
             "14634 + 8 = 14642; cached input is not added again"
         );
     }

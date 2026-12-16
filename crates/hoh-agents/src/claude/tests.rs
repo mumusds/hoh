@@ -771,9 +771,13 @@ fn frames(values: &[Value]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Sum of the Claude usage fields `tokens()` counts. The expected constants below are derived in
-/// the comments, not by calling this on the adapter's output before the assertion.
+/// The tokens `tokens()` (hoh-core `consult::bounds`) counts of a usage: the totals-only shape, or Claude's four fields.
+/// The expected constants below are derived in the comments, not by calling this on the adapter's output before the
+/// assertion.
 fn claude_fields(usage: &Value) -> f64 {
+    if let Some(total) = usage.pointer("/total/totalTokens") {
+        return total.as_f64().unwrap_or(-1.0);
+    }
     [
         "input_tokens",
         "output_tokens",
@@ -900,59 +904,36 @@ fn a_result_with_no_cumulative_usage_stays_unknown() {
     );
 }
 
-/// T3. Run 5 A2, resumed session a262a7. modelUsage is 6+40+34025+10070 = 44141 and
-/// total_cost_usd is 0.088189, both including the earlier attempt. result.usage is one turn:
-/// 4+47+22024+20 = 22095. The adapter marks the session cumulative for the store to reduce.
+/// T3, BNTK-R-207. The recorded `resume` of claude 2.1.318, verbatim: modelUsage is 6 + 30 + 24675 + 9504 = 34215 and
+/// total_cost_usd 0.081591, both including the first turn. The adapter hands the session's totals to the store to reduce;
+/// a fresh process with the same frames used them all.
 #[test]
 fn a_resumed_claude_session_marks_the_session_cumulative() {
-    let bytes = frames(&[
-        json!({"type": "system", "subtype": "init", "session_id": "a262a7", "model": "m"}),
-        json!({"type": "result", "subtype": "success", "is_error": false, "result": "two",
-        "session_id": "a262a7", "total_cost_usd": 0.088189,
-        "usage": {"input_tokens": 4, "output_tokens": 47,
-                  "cache_creation_input_tokens": 20,
-                  "cache_read_input_tokens": 22024},
-        "modelUsage": {"claude": {
-            "inputTokens": 6, "outputTokens": 40,
-            "cacheReadInputTokens": 34025, "cacheCreationInputTokens": 10070
-        }}}),
-    ]);
-    let (driven, _) = judged(&bytes).expect("judged");
-    let marked = super::usage_for_attempt(&driven, true).expect("marker");
-    let account = &marked["hoh_attempt_account"];
-    assert_eq!(account["kind"].as_str(), Some("claude"));
-    assert_eq!(account["native_session"].as_str(), Some("a262a7"));
+    const SESSION: &str = "45cc4ead-f19d-499e-bc42-a8a5074d49c0";
+    let bytes =
+        include_bytes!("../../../../tests/fixtures/protocol/claude/2.1.318/resume/stdout.jsonl");
+    let (driven, _) = judged(bytes).expect("judged");
+    let native = |baseline: &str| {
+        json!({"id": SESSION, "total_tokens": 34_215, "total_cost_usd": 0.081591, "clean_exit": true,
+               "baseline": baseline})
+    };
     assert_eq!(
-        account["cumulative_tokens"].as_f64(),
-        Some(44_141.0),
-        "6+40+34025+10070 = 44141; the one turn is 4+47+22024+20 = 22095"
+        super::usage_for_attempt(&driven, Some(SESSION), "2.1.318"),
+        Some(json!({"native": native("predecessor")}))
     );
-    let cost = account["cumulative_cost_usd"].as_f64().unwrap_or(-1.0);
-    assert!(
-        (cost - 0.088189).abs() < 1e-12,
-        "the marker keeps total_cost_usd 0.088189, stored {cost}"
-    );
-    let fresh = super::usage_for_attempt(&driven, false).expect("fresh");
     assert_eq!(
-        claude_fields(&fresh),
-        44_141.0,
-        "a fresh process stores the cumulative {fresh}, not the last turn 22095"
+        super::usage_for_attempt(&driven, None, "2.1.318"),
+        Some(json!({
+            "total": {"totalTokens": 34_215}, "reported_cost_usd": 0.081591, "native": native("none"),
+        }))
     );
 }
 
 // DC-TOKACCT Amendment 1 (BNTK-R-203, R-205, R-207).
 
-/// The tokens `consult::bounds::tokens` (hoh-core) reads from a stored usage object: the totals-only shape, or Claude's
-/// four fields.
+/// What `tokens()` reads of a process's usage (`None`: unknown).
 fn counted(usage: Option<&Value>) -> Option<f64> {
-    let usage = usage?;
-    usage
-        .pointer("/total/totalTokens")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            usage.get("input_tokens")?;
-            Some(claude_fields(usage))
-        })
+    usage.map(claude_fields)
 }
 
 /// The stdout of a recorded provider fault, `<claude version>/<case>`.
