@@ -2001,7 +2001,7 @@ class Flake68Fix2(Base):
         stand=StandIn(self.base/'install');self._install_worker(stand)
         c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
         d=self.base/'r201';d.mkdir();actual=[];killpg_events=[];triggered=[]
-        real_popen=subprocess.Popen;real_wait=subprocess.Popen.wait;real_killpg=os.killpg
+        real_popen=subprocess.Popen;real_wait=os.waitpid;real_killpg=os.killpg
         def cleanup():
             (d/'return-to-group').touch(exist_ok=True);(d/'challenge').touch(exist_ok=True)
             if (d/'ready').exists():
@@ -2016,23 +2016,23 @@ class Flake68Fix2(Base):
             p=real_popen(*a,**k)
             if k.get('start_new_session'):actual.append(p)
             return p
-        def spy_wait(obj,*a,**k):
-            if actual and obj is actual[-1] and not triggered:
+        def spy_wait(pid,flags):
+            if actual and pid==actual[-1].pid and not triggered:
                 triggered.append(1)
                 (d/'return-to-group').touch()
                 # Give a surviving child a brief window to rejoin before reap (if A3 already killed it, it won't write joined).
                 self._wait_until((d/'joined').exists,0.2)
-            return real_wait(obj,*a,**k)
+            return real_wait(pid,flags)
         def spy_killpg(pg,sig):
             if actual and pg==actual[-1].pid:
                 killpg_events.append((int(sig),actual[-1].returncode))
             return real_killpg(pg,sig)
         with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
-             patch.object(real_popen,'wait',spy_wait),\
+             patch.object(os,'waitpid',spy_wait),\
              patch.object(os,'killpg',side_effect=spy_killpg):
             try:snap.probe_copy(c,'claude',['fl68f2','join',str(d)],stand.environ,task='fl68f2')
             except snap.MakeFailed:pass
-        self.assertEqual(len(actual),1)
+        self.assertEqual(len(actual),1);self.assertEqual(triggered,[1],'the reap did not go through waitpid')
         leader=actual[0].pid;rec=self._atomic_ints(d/'ready')
         self.assertEqual(rec[3],leader,'child must share session with probe leader')
         self.assertNotEqual(rec[2],leader,'child left pgid via setpgid(0,0)')
@@ -2324,13 +2324,13 @@ class Flake68Fix2(Base):
         # killing signal (SIGTERM/SIGKILL) to the numeric pgid P — only signal 0 is allowed to P after reap.
         class Model:
             pid=99999999;returncode=None
-            def wait(self,timeout=None):self.returncode=0;return 0
+            def wait(self,timeout=None):raise AssertionError('Popen.wait is no proof of a reap (DC-FLAKE68 D2)')
         # Case 1: already-reaped leader passed to terminate_group must never get SIGKILL/SIGTERM.
         m1=Model();m1.returncode=0;calls1=[]
         def kp1(pg,sig):
             calls1.append((int(sig),m1.returncode))
             if sig==0:raise ProcessLookupError()
-        patches1=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp1)]
+        patches1=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp1),patch.object(os,'waitpid',return_value=(m1.pid,0))]
         if hasattr(snap,'_scan_session_members'):
             patches1.append(patch.object(snap,'_scan_session_members',return_value=([],True)))
         if hasattr(snap,'_pgrp_other_members'):
@@ -2349,7 +2349,7 @@ class Flake68Fix2(Base):
                 zero_tries[0]+=1
                 if zero_tries[0]==1:raise OSError(errno.EAGAIN,'transient killpg(0)')
                 raise ProcessLookupError()
-        patches2=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp2)]
+        patches2=[patch.object(snap,'_waitid_exited',return_value=True),patch.object(os,'killpg',side_effect=kp2),patch.object(os,'waitpid',return_value=(m2.pid,0))]
         if hasattr(snap,'_scan_session_members'):
             patches2.append(patch.object(snap,'_scan_session_members',return_value=([],True)))
         if hasattr(snap,'_pgrp_other_members'):
@@ -2670,15 +2670,15 @@ class Flake68Fix2(Base):
         stand=StandIn(self.base/'install')
         c=Path(snap.make(self.root,stand.environ,task='fl68f2')['path'])
         env={**stand.environ,'PATH':'/usr/bin:/bin'}
-        real_scan=snap._scan_session_members;real_wait=subprocess.Popen.wait;real_popen=subprocess.Popen
+        real_scan=snap._scan_session_members;real_wait=os.waitpid;real_popen=subprocess.Popen
         probes=[];pre_empty=[];post_empty=[];reaped=[False]
         def spy_popen(*a,**k):
             p=real_popen(*a,**k)
             if k.get('start_new_session'):probes.append(p)
             return p
-        def spy_wait(obj,*a,**k):
-            rv=real_wait(obj,*a,**k)
-            if probes and obj is probes[-1]:reaped[0]=True
+        def spy_wait(pid,flags):
+            rv=real_wait(pid,flags)
+            if probes and pid==probes[-1].pid and rv[0]==pid:reaped[0]=True
             return rv
         def spy_scan(sid,exclude_pid=None):
             members,complete=real_scan(sid,exclude_pid=exclude_pid)
@@ -2686,10 +2686,10 @@ class Flake68Fix2(Base):
                 (post_empty if reaped[0] else pre_empty).append(exclude_pid)
             return members,complete
         with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
-             patch.object(real_popen,'wait',spy_wait),\
+             patch.object(os,'waitpid',spy_wait),\
              patch.object(snap,'_scan_session_members',side_effect=spy_scan):
             rec,_=snap.probe_copy(c,'claude',['--version'],env,task='fl68f2')
-        self.assertEqual(rec['exit_code'],0)
+        self.assertEqual(rec['exit_code'],0);self.assertEqual(reaped,[True],'the reap did not go through waitpid')
         self.assertGreaterEqual(len(pre_empty),2,f'A3: pre-reap scan stopped before 2 consecutive empty scans: {pre_empty}')
         self.assertGreaterEqual(len(post_empty),2,f'A3: post-reap scan stopped before 2 consecutive empty scans: {post_empty}')
 
@@ -2856,8 +2856,9 @@ class Flake68Fix3(Base):
         self.assertEqual(self.staging_children(),[])
 
     def test_flake68_fix3_r351_proc_stat_eio_not_treated_as_gone(self):
-        # FL68-R-351 (critical, C2): EIO reading one member's /proc/<pid>/stat is 'unknown', NEVER 'gone';
-        # scan is incomplete so probe_copy MUST fail naming the unknown pid and EIO rather than returning OK.
+        # FL68-R-351 (critical, C2, restated by Amendment 4 D1): an error reading one member's /proc/<pid>/stat is
+        # 'unknown', NEVER 'gone'. A persistent EIO (injected; the kernel does not produce it) MUST fail naming the pid and
+        # EIO, and nothing is signalled unverified; EAGAIN for a while (the kernel can) MUST leave no member that answers.
         stand=StandIn(self.base/'install');self._install_worker(stand)
         c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
         d=self.base/'r351';d.mkdir();actual=[];reads=[];real_popen=subprocess.Popen;real_rb=Path.read_bytes
@@ -2877,12 +2878,18 @@ class Flake68Fix3(Base):
             if k.get('start_new_session'):
                 st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
             return p
+        fault=[errno.EIO];signalled=[];real_send=signal.pidfd_send_signal
         def read_bytes(path):
-            if path.name=='stat' and (d/'ready').exists() and path.parent.name==(d/'ready').read_text().split()[0] and sys._getframe(1).f_code.co_name=='_read_proc_stat':
-                reads.append(str(path));raise OSError(errno.EIO,'r351-stat-eio')
+            names=(sys._getframe(1).f_code.co_name,sys._getframe(2).f_code.co_name)
+            if path.name=='stat' and (d/'ready').exists() and path.parent.name==(d/'ready').read_text().split()[0] and '_read_proc_stat' in names:
+                if fault[0]==errno.EIO or len(reads)<8:reads.append(str(path));raise OSError(fault[0],'r351-stat-eio')
             return real_rb(path)
+        def send(fd,sig,*a):
+            if sig:signalled.append(Path(f'/proc/self/fdinfo/{fd}').read_text().split('Pid:')[1].split()[0])
+            return real_send(fd,sig,*a)
         with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
              patch.object(Path,'read_bytes',read_bytes),\
+             patch.object(signal,'pidfd_send_signal',send),\
              patch.object(snap,'GROUP_EMPTY_TIMEOUT',0.4):
             with self.assertRaises(snap.MakeFailed) as cm:
                 snap.probe_copy(c,'claude',['fl68f3','setpgid',str(d)],stand.environ,task='fl68f3')
@@ -2891,10 +2898,19 @@ class Flake68Fix3(Base):
         text=self._exc_text(cm.exception)
         self.assertIn(str(mrec[0]),text,'R-351/C2: unknown pid must be named in failure')
         self.assertTrue('r351-stat-eio' in text or str(errno.EIO) in text or 'Input/output error' in text,text)
+        self.assertNotIn(str(mrec[0]),signalled,'D1: a member whose stat cannot be read is never signalled')
         # C5: leader must still be reaped even on not-proved path.
         p,lstart=actual[0]
         lst=self._proc_stat(p.pid)
         self.assertTrue(lst is None or lst[0]!=lstart,'C5: leader must be reaped even on not-proved failure')
+        # The kernel-producible case: eight EAGAIN reads, then none. Round 3's assertion: nobody answers after the call.
+        cleanup();d=self.base/'r351-eagain';d.mkdir();actual.clear();reads.clear();fault[0]=errno.EAGAIN
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(Path,'read_bytes',read_bytes):
+            rec,_=snap.probe_copy(c,'claude',['fl68f3','setpgid',str(d)],stand.environ,task='fl68f3')
+        self.assertEqual((rec['exit_code'],len(reads)),(0,8))
+        self._atomic_ints(d/'ready');(d/'challenge').touch();time.sleep(0.15)
+        self.assertFalse((d/'answer').exists(),'R-351: a session member answered a challenge given after probe_copy')
 
     def test_flake68_fix3_r352_sigchld_ign_refused_and_lost_leader_no_killpg(self):
         # FL68-R-352 (high, C3): (a) SIGCHLD=SIG_IGN refused at entry before creating/spawning anything;
@@ -3190,7 +3206,7 @@ class Flake68Fix3(Base):
         # terminate_group MUST raise TimeoutError.
         class Model:
             pid=99999999;returncode=None
-            def wait(self,timeout=None):self.returncode=0;return 0
+            def wait(self,timeout=None):raise AssertionError('Popen.wait is no proof of a reap (DC-FLAKE68 D2)')
         m=Model();calls=[];clock=[0.0]
         def scan(sid,exclude_pid=None):
             calls.append(('scan',exclude_pid));clock[0]+=5.01;return [],True
@@ -3200,6 +3216,7 @@ class Flake68Fix3(Base):
         with patch.object(snap,'_waitid_exited',return_value=True),\
              patch.object(snap,'_scan_session_members',side_effect=scan),\
              patch.object(os,'killpg',side_effect=kp),\
+             patch.object(os,'waitpid',return_value=(m.pid,0)),\
              patch.object(time,'monotonic',side_effect=lambda:clock[0]):
             with self.assertRaises(TimeoutError):
                 snap.terminate_group(m)
@@ -3221,6 +3238,7 @@ class Flake68Fix3(Base):
             with patch.object(os,'kill',lambda p,sig:events.append(('kill',int(sig)))),\
                  patch.object(os,'killpg',side_effect=kp),\
                  patch.object(os,'waitpid',side_effect=wait),\
+                 patch.object(snap,'_waitid_exited',return_value=True),\
                  patch.object(snap,'_processes',return_value={}),\
                  patch.object(snap,'_scan_session_members',side_effect=scan):
                 res=tr.finish()
@@ -3958,6 +3976,29 @@ class Flake68Fix4(Base):
             with self.assertRaises(snap.MakeFailed) as cm:snap.probe_copy(c,'claude',['--version'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f4')
         self.assertEqual(events,['outside reap'],'a signal by number after the leader was reaped outside');self.assertIn('lost',str(cm.exception))
         self.assertEqual(self.staging_children(),[])
+    def test_flake68_fix4_d2_a_probe_whose_owner_cannot_be_made_is_still_ended(self):
+        # D1/D2: a failure between the start of a probe and the making of its owner left the probe running after the call.
+        stand,c=self._flock_snapshot();d=self.base/'no-owner';d.mkdir();spawned=[];planted=[];real_popen=subprocess.Popen;real_owner=snap._ProbeSession
+        def spawn(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                spawned.append(p)
+                for i in range(2):self._atomic_ints(d/f'member{i}',8.0)
+            return p
+        def owner(*a,**k):
+            if not planted:planted.append(1);raise RuntimeError('planted: no owner')
+            return real_owner(*a,**k)
+        def end():
+            (d/'challenge').touch()
+            for p in spawned:
+                p.wait(timeout=10)
+                for f in (p.stdout,p.stderr):f.close()
+        self.addCleanup(end)
+        with patch.object(snap.subprocess,'Popen',side_effect=spawn),patch.object(snap,'_ProbeSession',side_effect=owner):
+            with self.assertRaises(Exception) as cm:snap.probe_copy(c,'claude',['fl68f4',str(d),'2'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f4')
+        reaped=spawned[0].returncode is not None;(d/'challenge').touch();time.sleep(0.2)
+        self.assertIn('planted: no owner',self._exc_text(cm.exception))
+        self.assertEqual([i for i in range(2) if (d/f'answer{i}').exists()],[],'a member answered after the call');self.assertTrue(reaped,'the leader is left')
     def test_flake68_fix4_r406_persistent_wait_error_still_reaps_the_leader(self):
         # FL68-R-406 (high, D2): waitpid on the leader keeps failing with EIO: a consuming waitid reaps it, and the error
         # is reported. fcaf4c070 leaves a zombie.
@@ -5225,6 +5266,7 @@ class ObserveFix3(Base):
         record=lambda how:lambda *a:signalled.append((how,*a))  # nothing is sent: the tids here are made up
         class P:pid=100;returncode=None
         with patch.object(snap.os,'waitpid',side_effect=waitpid),patch.object(snap,'_ptrace',side_effect=ptrace),\
+             patch.object(snap.os,'waitid',return_value=None),\
              patch.object(snap,'_tracer_of',side_effect=lambda tid:tracer if tid in (100,101) else 77 if tid==foreign else None),\
              patch.object(snap._Trace,'scan',lambda self:set()),patch.object(snap,'REAP_TIMEOUT',0.05),\
              patch.object(snap.os,'kill',side_effect=record('kill')),patch.object(snap.os,'killpg',side_effect=record('killpg')),\
