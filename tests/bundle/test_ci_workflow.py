@@ -1430,11 +1430,13 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
     if not isinstance(product_timeout, int) or not (1 <= product_timeout <= 15):
         raise ContractViolation(f'`product` aggregator timeout-minutes must be 1..15, got {product_timeout!r}')
 
-    # FLAKE-41: passing bundle jobs took 13-18 min on the hosted runner (2026-12) and two were cancelled at 20; the
-    # job limit is a guard against a hung job, so it keeps headroom and stays bounded.
+    # FLAKE-41, FLAKE-90: the job limit is a guard against a hung job, not an acceptance limit, so it keeps headroom
+    # over the longest passing job and stays bounded. Passing bundle jobs took 13-19 min (2026-12-10..12, cancelled at
+    # 20), then 20-30 min (48 jobs of 12 main runs, 2026-12-15..17, cancelled at 30): at least 1.5x and at most 3x the
+    # longest passing job.
     bundle_timeout = jobs['bundle'].get('timeout-minutes')
-    if not isinstance(bundle_timeout, int) or not (30 <= bundle_timeout <= 45):
-        raise ContractViolation(f'`bundle` job timeout-minutes must be 30..45 (FLAKE-41), got {bundle_timeout!r}')
+    if type(bundle_timeout) is not int or not (45 <= bundle_timeout <= 90):
+        raise ContractViolation(f'`bundle` job timeout-minutes must be 45..90 (FLAKE-90), got {bundle_timeout!r}')
 
     app_timeout = jobs['product-app'].get('timeout-minutes')
     if not isinstance(app_timeout, int) or app_timeout < 100:
@@ -1955,14 +1957,20 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         with self.assertRaises(ContractViolation):
             check_timeouts_and_rerun_doc_comment(self._clone(), text_without_url)
 
-    def test_mutant_flake41_bundle_job_timeout_outside_30_to_45(self):
-        for timeout in (None, 20, 29, 46, '30'):
+    def test_mutant_flake90_bundle_job_timeout_outside_45_to_90(self):
+        # FLAKE-90 replaces FLAKE-41's 30..45 (lead ruling DC-FLAKE90): 30, the old value, is now refused.
+        for timeout in (None, 20, 29, 30, 44, 91, '60', True, 60.0, 45.5):
             doc = self._clone()
             if timeout is None:
                 doc['jobs']['bundle'].pop('timeout-minutes', None)
             else:
                 doc['jobs']['bundle']['timeout-minutes'] = timeout
             with self.subTest(timeout=timeout), self.assertRaises(ContractViolation):
+                check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+        for timeout in (45, 60, 90):  # FLAKE41-R-101: the bounds themselves are accepted
+            doc = self._clone()
+            doc['jobs']['bundle']['timeout-minutes'] = timeout
+            with self.subTest(timeout=timeout):
                 check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
 
     def test_mutant_ci_apt_hang_installation_step_without_or_with_a_long_timeout(self):
