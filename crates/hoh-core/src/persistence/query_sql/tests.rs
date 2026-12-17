@@ -527,6 +527,695 @@ fn registered_statement(value: &str, route_bindings: &[String], forwarded: bool)
 }
 
 fn unregistered_in(file: &str, source: &str) -> bool {
+    legacy_unregistered_in(file, source) || additional_connection_escape(source)
+}
+
+/// Pure addition beside main's unmodified `legacy_unregistered_in` (DC-LOW20-GUARD r3,
+/// LOW20-R-202, LOW20-R-303, LOW20-R-500). Never narrows or post-processes any finding of main's.
+/// Tracks:
+/// - `&'a (mut)? (rusqlite::)?Connection`, `&'a dyn RouteReads`, local `type` aliases of them,
+///   and raw identifiers (`r#match`),
+/// - alias propagation through `let` patterns, declare-then-assign (`c = conn`), `if let` /
+///   `while let` (including block RHS `{ (conn, ok) }`), `match` (including block scrutinee
+///   `match { conn }`), `for pat in expr`, and closure combinators / immediately-invoked closures,
+/// - escapes via forbidden methods, external callees, or local helpers whose parameters are generic
+///   (`fn pick<T>(x: T) -> T`) or whose return type can carry a connection/type alias.
+fn additional_connection_escape(source: &str) -> bool {
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum T {
+        Word(String),
+        Lifetime(String),
+        Punct(char),
+    }
+
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let code = call_chain::code_only(source);
+    let bytes = code.as_bytes();
+    let mut toks: Vec<T> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && bytes.get(i + 2).is_some_and(|b| is_id(*b))
+        {
+            let mut k = i + 2;
+            while k < bytes.len() && is_id(bytes[k]) {
+                k += 1;
+            }
+            toks.push(T::Word(code[i + 2..k].to_owned()));
+            i = k;
+        } else if c == b'\''
+            && bytes.get(i + 1).is_some_and(|b| is_id(*b))
+            && bytes.get(i + 2) != Some(&b'\'')
+        {
+            let mut k = i + 1;
+            while k < bytes.len() && is_id(bytes[k]) {
+                k += 1;
+            }
+            if bytes.get(k) != Some(&b'\'') {
+                toks.push(T::Lifetime(code[i..k].to_owned()));
+                i = k;
+            } else {
+                i = k + 1;
+            }
+        } else if is_id(c) {
+            let mut k = i;
+            while k < bytes.len() && is_id(bytes[k]) {
+                k += 1;
+            }
+            toks.push(T::Word(code[i..k].to_owned()));
+            i = k;
+        } else {
+            toks.push(T::Punct(c as char));
+            i += 1;
+        }
+    }
+
+    let group_end = |open: usize| -> Option<usize> {
+        let (o, cl) = match toks.get(open) {
+            Some(T::Punct('(')) => ('(', ')'),
+            Some(T::Punct('[')) => ('[', ']'),
+            Some(T::Punct('{')) => ('{', '}'),
+            Some(T::Punct('<')) => ('<', '>'),
+            _ => return None,
+        };
+        let mut depth = 0usize;
+        for (j, tok) in toks.iter().enumerate().skip(open) {
+            if *tok == T::Punct(o) {
+                depth += 1;
+            } else if *tok == T::Punct(cl) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        None
+    };
+
+    // Find local type aliases mentioning Connection or RouteReads (e.g. `type Db<'a> = &'a Connection;`).
+    let mut type_aliases: BTreeSet<String> = BTreeSet::new();
+    for (idx, tok) in toks.iter().enumerate() {
+        if *tok != T::Word("type".into()) {
+            continue;
+        }
+        let Some(T::Word(name)) = toks.get(idx + 1) else {
+            continue;
+        };
+        let semi = (idx + 2..toks.len())
+            .find(|&j| toks[j] == T::Punct(';'))
+            .unwrap_or(toks.len());
+        if toks[idx + 2..semi]
+            .iter()
+            .any(|t| matches!(t, T::Word(w) if w == "Connection" || w == "RouteReads"))
+        {
+            type_aliases.insert(name.clone());
+        }
+    }
+
+    // Check if a type slice starting at `start` is `&'a? (mut)? (rusqlite::)?Connection`,
+    // `&'a? dyn RouteReads`, or one of `type_aliases`.
+    let is_conn_type = |slice: &[T]| -> bool {
+        let mut k = 0;
+        if slice.get(k) == Some(&T::Punct('&')) {
+            k += 1;
+            if matches!(slice.get(k), Some(T::Lifetime(_))) {
+                k += 1;
+            }
+            if slice.get(k) == Some(&T::Word("mut".into())) {
+                k += 1;
+            }
+        }
+        if slice.get(k) == Some(&T::Word("dyn".into())) {
+            k += 1;
+        }
+        while slice.get(k + 1) == Some(&T::Punct(':')) && slice.get(k + 2) == Some(&T::Punct(':')) {
+            k += 3;
+        }
+        matches!(
+            slice.get(k),
+            Some(T::Word(w)) if w == "Connection" || w == "RouteReads" || type_aliases.contains(w)
+        )
+    };
+
+    // Inspect local `fn` declarations in `source`: record safe local callees (those that do NOT
+    // have a generic type parameter in their signature and do NOT return Connection/RouteReads/alias).
+    let mut unsafe_local_fns: BTreeSet<String> = BTreeSet::new();
+    let mut local_fns: BTreeSet<String> = BTreeSet::new();
+    for (idx, tok) in toks.iter().enumerate() {
+        if *tok != T::Word("fn".into()) {
+            continue;
+        }
+        let Some(T::Word(name)) = toks.get(idx + 1) else {
+            continue;
+        };
+        local_fns.insert(name.clone());
+        let mut cursor = idx + 2;
+        let mut type_params: BTreeSet<String> = BTreeSet::new();
+        if toks.get(cursor) == Some(&T::Punct('<'))
+            && let Some(end) = group_end(cursor)
+        {
+            let mut j = cursor + 1;
+            while j < end {
+                if let T::Word(w) = &toks[j]
+                    && (j == cursor + 1 || toks[j - 1] == T::Punct(','))
+                    && w != "const"
+                {
+                    type_params.insert(w.clone());
+                }
+                j += 1;
+            }
+            cursor = end + 1;
+        }
+        let Some(params_end) = (toks.get(cursor) == Some(&T::Punct('(')))
+            .then(|| group_end(cursor))
+            .flatten()
+        else {
+            continue;
+        };
+        let body_start = (params_end + 1..toks.len())
+            .find(|&j| matches!(toks[j], T::Punct('{') | T::Punct(';')))
+            .unwrap_or(toks.len());
+        let ret_slice = &toks[params_end + 1..body_start];
+        let returns_conn = ret_slice.iter().any(|t| {
+            matches!(t, T::Word(w) if w == "Connection"
+                || w == "RouteReads"
+                || type_aliases.contains(w)
+                || type_params.contains(w))
+        });
+        let param_slice = &toks[cursor + 1..params_end];
+        let has_generic_param = !type_params.is_empty()
+            && param_slice
+                .iter()
+                .any(|t| matches!(t, T::Word(w) if type_params.contains(w)));
+        if returns_conn || has_generic_param {
+            unsafe_local_fns.insert(name.clone());
+        }
+    }
+
+    // Local functions from the scanned route files (mirrors legacy `connection_escapes`), minus
+    // any unsafe generic/connection-returning local functions in `source`.
+    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
+    let mut safe_local: BTreeSet<String> = [
+        include_str!("../input_page.rs"),
+        include_str!("../timeline.rs"),
+        include_str!("../evidence_page.rs"),
+        include_str!("../ui_task.rs"),
+        include_str!("../ui_projection.rs"),
+        include_str!("../pages.rs"),
+        include_str!("../ui/baseline.rs"),
+    ]
+    .into_iter()
+    .flat_map(|s| {
+        definitions
+            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
+            .map(|c| c[1].to_owned())
+    })
+    .collect();
+    for f in &local_fns {
+        if !unsafe_local_fns.contains(f) {
+            safe_local.insert(f.clone());
+        }
+    }
+
+    // Helper: extract bound identifiers from a pattern slice.
+    let extract_pat_idents = |pat: &[T], out: &mut BTreeSet<String>| {
+        for (j, tok) in pat.iter().enumerate() {
+            let T::Word(w) = tok else {
+                continue;
+            };
+            if matches!(
+                w.as_str(),
+                "_" | "mut" | "ref" | "true" | "false" | "Some" | "None" | "Ok" | "Err"
+            ) {
+                continue;
+            }
+            if w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            // Skip path segments (`Foo::Bar`) and struct field labels (`field: pat`).
+            if matches!(pat.get(j + 1), Some(T::Punct(':'))) {
+                continue;
+            }
+            if j > 0 && pat[j - 1] == T::Punct(':') {
+                continue;
+            }
+            // Skip tuple-struct/variant constructors like `MyStruct(c)`.
+            if matches!(pat.get(j + 1), Some(T::Punct('(' | '{'))) {
+                continue;
+            }
+            out.insert(w.clone());
+        }
+    };
+
+    let mentions_any = |slice: &[T], set: &BTreeSet<String>| -> bool {
+        slice
+            .iter()
+            .any(|t| matches!(t, T::Word(w) if set.contains(w)))
+    };
+
+    // Helper: scan an expression after `=` / `match` / `in` up to the `{` opening the body.
+    // A `{...}` group immediately at the start of the expression (e.g. `= { (conn, ok) } { ... }`
+    // or `match { conn } { ... }`) is consumed as part of the expression.
+    let expr_end_before_body = |start: usize| -> usize {
+        let mut j = start;
+        let mut expect_expr = true;
+        while j < toks.len() {
+            match &toks[j] {
+                T::Punct('{') if expect_expr => {
+                    if let Some(end) = group_end(j) {
+                        j = end + 1;
+                        expect_expr = false;
+                        continue;
+                    }
+                    break;
+                }
+                T::Punct('{') => break,
+                T::Punct('(' | '[') => {
+                    if let Some(end) = group_end(j) {
+                        j = end + 1;
+                        expect_expr = false;
+                        continue;
+                    }
+                    break;
+                }
+                T::Punct(';') => break,
+                T::Punct('=' | '&' | '|' | ',' | '+' | '-' | '*' | '/' | '!' | '<' | '>') => {
+                    expect_expr = true;
+                    j += 1;
+                }
+                _ => {
+                    expect_expr = false;
+                    j += 1;
+                }
+            }
+        }
+        j
+    };
+
+    // 1. Seed connection bindings from typed parameters / `let x: <conn_type>`.
+    let mut conns: BTreeSet<String> = BTreeSet::new();
+    for idx in 0..toks.len() {
+        if let T::Word(name) = &toks[idx]
+            && toks.get(idx + 1) == Some(&T::Punct(':'))
+            && toks.get(idx + 2) != Some(&T::Punct(':'))
+            && (idx == 0 || toks[idx - 1] != T::Punct(':'))
+            && name != "_"
+        {
+            let ty_end = (idx + 2..toks.len())
+                .find(|&j| matches!(toks[j], T::Punct(',' | ')' | '=' | ';')))
+                .unwrap_or(toks.len());
+            if is_conn_type(&toks[idx + 2..ty_end]) {
+                conns.insert(name.clone());
+            }
+        }
+    }
+    if conns.is_empty() {
+        return false;
+    }
+
+    // 2. Fixed-point propagation of connection bindings across all alias forms.
+    const CLOSURE_COMBINATORS: &[&str] = &[
+        "for_each",
+        "try_for_each",
+        "map",
+        "and_then",
+        "inspect",
+        "filter",
+        "filter_map",
+        "flat_map",
+        "fold",
+        "try_fold",
+        "any",
+        "all",
+    ];
+    let is_query_producer = |slice: &[T]| -> bool {
+        slice.windows(2).any(|w| {
+            matches!(
+                (&w[0], &w[1]),
+                (T::Word(f), T::Punct('('))
+                    if matches!(
+                        f.as_str(),
+                        "stmt"
+                            | "registered"
+                            | "read_row"
+                            | "read_row_optional"
+                            | "registered_row"
+                            | "registered_row_optional"
+                            | "query_row"
+                            | "query_map"
+                            | "query"
+                            | "query_and_then"
+                            | "query_row_and_then"
+                            | "status_counted"
+                            | "serving_at"
+                            | "tail_hidden_counted"
+                            | "ui_task_in"
+                            | "ui_task_in_counted"
+                    ) || (safe_local.contains(f) && !unsafe_local_fns.contains(f))
+            )
+        })
+    };
+
+    loop {
+        let before = conns.len();
+        let mut idx = 0;
+        while idx < toks.len() {
+            match &toks[idx] {
+                // `if let <pat> = <rhs> {` and `while let <pat> = <rhs> {`
+                T::Word(w)
+                    if (w == "if" || w == "while")
+                        && toks.get(idx + 1) == Some(&T::Word("let".into())) =>
+                {
+                    if let Some(eq) = (idx + 2..toks.len()).find(|&j| toks[j] == T::Punct('=')) {
+                        let rhs_end = expr_end_before_body(eq + 1);
+                        let rhs = &toks[eq + 1..rhs_end];
+                        if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
+                            extract_pat_idents(&toks[idx + 2..eq], &mut conns);
+                        }
+                    }
+                    idx += 2;
+                    continue;
+                }
+                // `let <pat> [: <ty>] = <rhs>;`
+                T::Word(w) if w == "let" => {
+                    let mut depth = 0usize;
+                    let mut eq = None;
+                    let mut semi = toks.len();
+                    for j in idx + 1..toks.len() {
+                        match toks[j] {
+                            T::Punct('(' | '[' | '{') => depth += 1,
+                            T::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                            T::Punct('=')
+                                if depth == 0
+                                    && eq.is_none()
+                                    && toks.get(j + 1) != Some(&T::Punct('=')) =>
+                            {
+                                eq = Some(j);
+                            }
+                            T::Punct(';') if depth == 0 => {
+                                semi = j;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(eq) = eq {
+                        let rhs = &toks[eq + 1..semi];
+                        let pat_end = (idx + 1..eq)
+                            .find(|&j| {
+                                toks[j] == T::Punct(':') && toks.get(j + 1) != Some(&T::Punct(':'))
+                            })
+                            .unwrap_or(eq);
+                        if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
+                            // Do not taint a variable bound to a safe local helper's non-conn result
+                            // (e.g. `let active = status_counted(conn, stats)?;`).
+                            let starts_with_safe_call = matches!(
+                                (rhs.first(), rhs.get(1)),
+                                (Some(T::Word(f)), Some(T::Punct('(')))
+                                    if safe_local.contains(f)
+                                        && !unsafe_local_fns.contains(f)
+                            );
+                            if !starts_with_safe_call {
+                                extract_pat_idents(&toks[idx + 1..pat_end], &mut conns);
+                            }
+                        }
+                    }
+                }
+                // `match <scrutinee> { <pat> => ... }`
+                T::Word(w) if w == "match" => {
+                    let body_open = expr_end_before_body(idx + 1);
+                    let scrutinee = &toks[idx + 1..body_open];
+                    if mentions_any(scrutinee, &conns)
+                        && !is_query_producer(scrutinee)
+                        && toks.get(body_open) == Some(&T::Punct('{'))
+                        && let Some(body_close) = group_end(body_open)
+                    {
+                        let mut arm_start = body_open + 1;
+                        let mut j = body_open + 1;
+                        while j < body_close {
+                            if matches!(toks[j], T::Punct('(' | '[' | '{'))
+                                && let Some(end) = group_end(j)
+                            {
+                                j = end + 1;
+                                continue;
+                            }
+                            if toks[j] == T::Punct('=') && toks.get(j + 1) == Some(&T::Punct('>')) {
+                                let pat_end = (arm_start..j)
+                                    .find(|&p| toks[p] == T::Word("if".into()))
+                                    .unwrap_or(j);
+                                extract_pat_idents(&toks[arm_start..pat_end], &mut conns);
+                                // Advance past the arm's RHS expression.
+                                let mut k = j + 2;
+                                while k < body_close {
+                                    if matches!(toks[k], T::Punct('(' | '[' | '{'))
+                                        && let Some(end) = group_end(k)
+                                    {
+                                        let is_brace = toks[k] == T::Punct('{');
+                                        k = end + 1;
+                                        if is_brace {
+                                            if toks.get(k) == Some(&T::Punct(',')) {
+                                                k += 1;
+                                            }
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if toks[k] == T::Punct(',') {
+                                        k += 1;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                arm_start = k;
+                                j = k;
+                                continue;
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+                // `for <pat> in <iter> {`
+                T::Word(w) if w == "for" => {
+                    if let Some(in_at) = (idx + 1..toks.len())
+                        .find(|&j| toks[j] == T::Word("in".into()) || toks[j] == T::Punct('{'))
+                        && toks[in_at] == T::Word("in".into())
+                    {
+                        let iter_end = expr_end_before_body(in_at + 1);
+                        let iter_expr = &toks[in_at + 1..iter_end];
+                        if mentions_any(iter_expr, &conns) && !is_query_producer(iter_expr) {
+                            extract_pat_idents(&toks[idx + 1..in_at], &mut conns);
+                        }
+                    }
+                }
+                // Declare-then-assign: `<ident> = <rhs>;`
+                T::Word(lhs)
+                    if toks.get(idx + 1) == Some(&T::Punct('='))
+                        && toks.get(idx + 2) != Some(&T::Punct('='))
+                        && toks.get(idx + 2) != Some(&T::Punct('>'))
+                        && (idx == 0
+                            || !matches!(
+                                toks[idx - 1],
+                                T::Word(ref p) if p == "let" || p == "const" || p == "static" || p == "type"
+                            ))
+                        && (idx == 0 || !matches!(toks[idx - 1], T::Punct('.' | ':'))) =>
+                {
+                    let mut depth = 0usize;
+                    let mut semi = toks.len();
+                    for (j, tok) in toks.iter().enumerate().skip(idx + 2) {
+                        match tok {
+                            T::Punct('(' | '[' | '{') => depth += 1,
+                            T::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                            T::Punct(';') if depth == 0 => {
+                                semi = j;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let rhs = &toks[idx + 2..semi];
+                    if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
+                        conns.insert(lhs.clone());
+                    }
+                }
+                // Closure combinator: `<expr>.for_each(|c| ...)` / `.map(|c| ...)` on a conn receiver.
+                T::Punct('.') => {
+                    if let Some(T::Word(method)) = toks.get(idx + 1)
+                        && CLOSURE_COMBINATORS.contains(&method.as_str())
+                        && toks.get(idx + 2) == Some(&T::Punct('('))
+                        && let Some(call_end) = group_end(idx + 2)
+                    {
+                        // Walk backwards to the start of the receiver chain.
+                        let mut recv_start = idx;
+                        let mut depth = 0usize;
+                        while recv_start > 0 {
+                            let prev = &toks[recv_start - 1];
+                            match prev {
+                                T::Punct(')' | ']' | '}') => depth += 1,
+                                T::Punct('(' | '[' | '{') => {
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    depth -= 1;
+                                }
+                                T::Punct(';' | '=' | ',') if depth == 0 => break,
+                                T::Word(w)
+                                    if depth == 0
+                                        && matches!(w.as_str(), "let" | "return" | "in") =>
+                                {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            recv_start -= 1;
+                        }
+                        let recv = &toks[recv_start..idx];
+                        if mentions_any(recv, &conns) && !is_query_producer(recv) {
+                            // Find `|<params>|` inside the combinator's argument list.
+                            if let Some(bar1) =
+                                (idx + 3..call_end).find(|&j| toks[j] == T::Punct('|'))
+                                && let Some(bar2) =
+                                    (bar1 + 1..call_end).find(|&j| toks[j] == T::Punct('|'))
+                            {
+                                extract_pat_idents(&toks[bar1 + 1..bar2], &mut conns);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if conns.len() == before {
+            break;
+        }
+    }
+
+    // 3. Check for forbidden methods or disallowed callees on every binding in `conns`.
+    let allowed_method = |m: &str| {
+        matches!(
+            m,
+            "is_autocommit" | "unchecked_transaction" | "execute_batch" | "registered" | "deref"
+        )
+    };
+    let allowed_callee = |name: &str| -> bool {
+        matches!(
+            name,
+            "stmt"
+                | "super::query_sql::stmt"
+                | "drop"
+                | "stats.registered_row"
+                | "stats.registered_row_optional"
+                | "stats.read_row"
+                | "stats.read_row_optional"
+                | "super::ui::status_counted"
+                | "super::ui::serving_at"
+                | "super::ui::tail_hidden_counted"
+                | "super::ui_task::ui_task_in"
+                | "super::ui_task::ui_task_in_counted"
+                | "status_counted"
+        ) || (!name.contains([':', '.']) && safe_local.contains(name))
+    };
+
+    for idx in 0..toks.len() {
+        // Method call `<conn>.<method>(`
+        if let T::Word(recv) = &toks[idx]
+            && conns.contains(recv)
+            && toks.get(idx + 1) == Some(&T::Punct('.'))
+            && let Some(T::Word(method)) = toks.get(idx + 2)
+            && toks.get(idx + 3) == Some(&T::Punct('('))
+            && !allowed_method(method)
+        {
+            eprintln!("additional_connection_escape: forbidden method {recv}.{method}");
+            return true;
+        }
+        // Function or path call `<callee>(<args>)`
+        if toks[idx] == T::Punct('(')
+            && idx > 0
+            && matches!(toks[idx - 1], T::Word(_))
+            && let Some(close) = group_end(idx)
+        {
+            // Collect qualified callee path backwards (including `::` and `.`).
+            let mut start = idx - 1;
+            while start >= 2 {
+                if toks[start - 1] == T::Punct('.') && matches!(toks[start - 2], T::Word(_)) {
+                    start -= 2;
+                } else if start >= 3
+                    && toks[start - 1] == T::Punct(':')
+                    && toks[start - 2] == T::Punct(':')
+                    && matches!(toks[start - 3], T::Word(_))
+                {
+                    start -= 3;
+                } else {
+                    break;
+                }
+            }
+            // Skip `fn name(` declarations and struct/method definitions.
+            if start > 0 && toks[start - 1] == T::Word("fn".into()) {
+                continue;
+            }
+            let callee: String = toks[start..idx]
+                .iter()
+                .map(|t| match t {
+                    T::Word(w) => w.as_str(),
+                    T::Punct(':') => ":",
+                    T::Punct('.') => ".",
+                    _ => "",
+                })
+                .collect();
+            if callee.is_empty() || matches!(callee.as_str(), "if" | "while" | "match" | "return") {
+                continue;
+            }
+            // Check whether any top-level argument passes a conn binding directly or via an
+            // unsafe/generic wrapper call.
+            let args = &toks[idx + 1..close];
+            if !mentions_any(args, &conns) {
+                continue;
+            }
+            // Split top-level args at depth-0 commas.
+            let mut arg_start = 0usize;
+            let mut depth = 0usize;
+            let mut passes_conn = false;
+            for (k, tok) in args.iter().enumerate() {
+                match tok {
+                    T::Punct('(' | '[' | '{') => depth += 1,
+                    T::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                    T::Punct(',') if depth == 0 => {
+                        let a = &args[arg_start..k];
+                        if mentions_any(a, &conns) && !is_query_producer(a) {
+                            passes_conn = true;
+                        }
+                        arg_start = k + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if arg_start < args.len() {
+                let a = &args[arg_start..];
+                if mentions_any(a, &conns) && !is_query_producer(a) {
+                    passes_conn = true;
+                }
+            }
+            if passes_conn && !allowed_callee(&callee) {
+                // Skip method calls like `conn.is_autocommit()` (their receiver is the conn, not arg)
+                // and skip `Some(conn)` / `Ok(conn)` when they are only matched into a binding
+                // (Wait: `Some(conn)` IS already flagged by legacy `connection_escapes` too!).
+                // Skip `assert!` / `debug_assert!` macros (followed by `!`, which won't reach here
+                // because `toks[idx - 1]` would be `Punct('!')`).
+                eprintln!("additional_connection_escape: disallowed callee {callee}");
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn legacy_unregistered_in(file: &str, source: &str) -> bool {
     if forbidden_connection_method(source) || connection_escapes(source) {
         return true;
     }
