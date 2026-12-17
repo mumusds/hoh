@@ -1,12 +1,12 @@
 # CR-031 · M6 的 6 项需求细化为 detailed，与 M6 实现任务的拆分
 
 ID：CR-031
-状态：DRAFT r2 (CR-031 APPROVED r1 2026-11-21; r2 pending CTO approval after independent review; OQ-M6-1 open for the owner)
-批准人：r2：待定。须先有一轮独立的非 Claude 增量审查 PASS，再由 CTO 依 CR-003 D1 批准；OQ-M6-1 由所有者决定，不在 CTO 的批准之内。r1：CTO 依 CR-003 D1 预授权批准（2026-11-22；批准提交 `a583141a` 的日期为 2026-11-21，两个日期都保留）：设计审查第 1 轮（Codex）FAIL、第 2 轮（Grok，修正差异）FAIL、第 3 轮（Codex，修正差异）PASS，第 3 轮的两条 medium 由第 4 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；C1 由所有者 2026-11-22 批准。批准不是应用：本 CR 在 M6-T01 领取时（M5-T04 之后）按当时的 main 重新核对后应用并 relock。各 C 项的决定状态只在“CTO 的问题与决定”的表中，取自 CTO 决定记录
+状态：APPROVED r2（2026-12-17，CTO 依 CR-003 D1；OQ-M6-1 除外，仍待所有者决定；r1 已于 2026-11-21 批准）；尚未应用：应用步骤第 0 步须先有所有者对 OQ-M6-1 的决定，M6-T01 领取时按当时的 main 重新核对后应用并 relock
+批准人：r2：CTO 依 CR-003 D1 批准（2026-12-17）。独立的非 Claude 增量审查（Pi）PASS，其 medium CR031R2-R-100 与 low R-101、R-102 由 fix 1 修正并经 lead 核对（审查收敛规则：PASS 轮中的 medium 由 lead 核对，不另开一轮）；审查记录 `reports/reviews/M6-T01-CR-031-r2.md`。OQ-M6-1 由所有者决定，不在 CTO 的批准之内。r1：CTO 依 CR-003 D1 预授权批准（2026-11-22；批准提交 `a583141a` 的日期为 2026-11-21，两个日期都保留）：设计审查第 1 轮（Codex）FAIL、第 2 轮（Grok，修正差异）FAIL、第 3 轮（Codex，修正差异）PASS，第 3 轮的两条 medium 由第 4 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；C1 由所有者 2026-11-22 批准。批准不是应用：本 CR 在 M6-T01 领取时（M5-T04 之后）按当时的 main 重新核对后应用并 relock。各 C 项的决定状态只在“CTO 的问题与决定”的表中，取自 CTO 决定记录
 日期：2026-11-22（第 4 稿；第 1 稿为 `05b2ef6c`，第 2 稿为 `39386bf0`，第 3 稿为 `ce5260a9`，设计审查第 1–3 轮的处置见“审查记录”）；r2 增量：2026-12-16
 基线：拟改受锁文件 `contracts/requirements.json`（REQ-058、059、060、061、065、066 由 outline 细化为 detailed，共 27 条 AC，r1 为 23 条；REQ-018 增加一条决定：`[git]` 配置键）、`contracts/acceptance-scenarios.json`（这 6 项的 27 个场景，r1 为 23 个）、`contracts/protocol.schema.json`（`$defs.ErrorCode` 增加 `WEB_ASSETS_UNAVAILABLE`）、`contracts/openapi.json`（增加 Web 外壳的两条路径 `/` 与 `/assets/{asset}`，`/v1/events` 的说明增加 cursor_ahead 一句，`components.responses.Forbidden` 的说明写明 403 的 `details.reason`）；不在锁内、随 CR 一起改：`contracts/development-tasks.json`（M6 实现任务的拆分）。不新增受锁契约，不新增 SQL 迁移。批准后 `python3 tools/gen_spec_views.py` 重新生成 docs/02 与 docs/18，`python3 tools/baseline.py relock --cr docs/cr/CR-031-m6-detailed-spec.md`；同一提交须把 `WEB_ASSETS_UNAVAILABLE` 加进 Rust 的 `ErrorCode` 枚举（`crates/hoh-core/src/protocol.rs`，protocol_roundtrip 要求与 schema 逐项相等）并运行完整的 `cargo test --workspace --locked`（docs/24 第 5 节）。r2 输入基线：main `841d1cdb2`（锁 revision 44，31 个受锁文件；70 项需求、246 条 AC、51 项 detailed、73 个任务），加上已批准、尚未应用的 CR-030 r2（`prep/M5-T01-spec-r2` 的 `55f7aad8`；本文的 CR-030 r2 都指它）；r1 副本由 `a583141a` 逐字节带入，分支 `prep/M6-T01-spec-r2`。r2 另改的受锁内容见“r2 修订”与“应用时的步骤”
 
-本 CR 是 M6-T01（“细化 M6 需求为 detailed：每项 2–5 条可判定 AC 与场景，写 CR 并 relock 基线”）的 CR，r1 已批准、未应用；**r2 是草稿，未批准、未应用**。M6-T01 依赖 M5-T04，尚未领取；本 CR 的提交不改任何受锁文件。下文第 3–7 节的片段由应用脚本从本文的 JSON 块直接取出，已在仓库之外的副本上应用并通过 `tools/validate_bundle.py`（r1 的副本另过 bundle 自检；r2 的结果见“验证方式”）。r1 的输入（历史；r2 的输入见上面的“r2 输入基线”）：main `8d9ae599`（基线 revision 22，CR-026 已应用）、已批准未应用的 CR-028（`prep/M4-T01-spec` 的 `dde5109f`），以及仍在设计审查中的 CR-030 第 1 稿（M5，`prep/M5-T01-spec` 的 `6c0fc5b6`）。凡依赖 CR-028 或 CR-030 的地方都列在“对未应用规格的假设”中，M6-T01 领取时逐条重核；行号只作 `8d9ae599` 上的提示，以引文与函数名为锚。
+本 CR 是 M6-T01（“细化 M6 需求为 detailed：每项 2–5 条可判定 AC 与场景，写 CR 并 relock 基线”）的 CR，r1 已批准、未应用；**r2 已由 CTO 批准（OQ-M6-1 除外），未应用**。M6-T01 依赖 M5-T04，尚未领取；本 CR 的提交不改任何受锁文件。下文第 3–7 节的片段由应用脚本从本文的 JSON 块直接取出，已在仓库之外的副本上应用并通过 `tools/validate_bundle.py`（r1 的副本另过 bundle 自检；r2 的结果见“验证方式”）。r1 的输入（历史；r2 的输入见上面的“r2 输入基线”）：main `8d9ae599`（基线 revision 22，CR-026 已应用）、已批准未应用的 CR-028（`prep/M4-T01-spec` 的 `dde5109f`），以及仍在设计审查中的 CR-030 第 1 稿（M5，`prep/M5-T01-spec` 的 `6c0fc5b6`）。凡依赖 CR-028 或 CR-030 的地方都列在“对未应用规格的假设”中，M6-T01 领取时逐条重核；行号只作 `8d9ae599` 上的提示，以引文与函数名为锚。
 
 ## r2 修订（2026-12-16）
 
@@ -2289,7 +2289,7 @@ r2 的增量：新增四条 AC、收窄 C25、重排任务、承接发布证据�
 
 ### r2 的审查
 
-尚未进行。需要一次独立的非 Claude 差异审查（作者是 Claude 会话），对象是 r2 相对 r1 的改动及其引用；按 docs/19 收敛，至多 4 轮。PASS 之后由 CTO 依 CR-003 D1 批准，OQ-M6-1 除外。审查结论记入 `reports/reviews/`，不写进已锁定的 CR。以下三轮是 r1 的历史记录，不能作为 r2 的审查依据。
+一轮独立的非 Claude 差异审查（Pi，2026-12-17，对象 `9b04077c6`）PASS：medium CR031R2-R-100，low R-101、R-102；作者的十处不确定逐条有判断。fix 1（Claude 会话）修正这三条，lead 核对 fix 1 的差异并在仓库外的副本上重演应用（CR-030 r2 再 CR-031 r2、relock revision 45、validate_bundle PASS 301/66/84、闭包 29 行 172 处 0 处不符）后，由 CTO 依 CR-003 D1 批准，OQ-M6-1 除外。审查记录 `reports/reviews/M6-T01-CR-031-r2.md`。以下三轮是 r1 的历史记录，不能作为 r2 的审查依据。
 
 ### 第 1 轮（设计审查，第 1 稿）
 
