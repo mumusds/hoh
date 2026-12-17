@@ -1896,6 +1896,9 @@ class Flake68Fix2(Base):
     def setUp(self):
         super().setUp()
         self._orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
+        self._saved_handlers={s:signal.getsignal(s) for s in snap.SHIELDED}
+        if signal.getsignal(signal.SIGINT)==signal.SIG_IGN:
+            signal.signal(signal.SIGINT,signal.default_int_handler)
         self._orig_handlers={s:signal.getsignal(s) for s in snap.SHIELDED}
         self.addCleanup(self._restore_signals)
     def _restore_signals(self):
@@ -1905,7 +1908,7 @@ class Flake68Fix2(Base):
             try:info=signal.sigtimedwait(snap.SHIELDED,0)
             except InterruptedError:continue
             if info is None:break
-        for s,h in self._orig_handlers.items():signal.signal(s,h)
+        for s,h in self._saved_handlers.items():signal.signal(s,h)
         signal.pthread_sigmask(signal.SIG_SETMASK,self._orig_mask)
     def _swapped_handlers(self) -> list[str]:
         return [s.name for s,h in self._orig_handlers.items() if signal.getsignal(s)!=h]
@@ -3610,6 +3613,9 @@ class Flake68Fix3(Base):
                 stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n','a=sys.argv[1:]\n'+rec('probe'),1))
                 root=self.base/f'c14-snaps-{idx}'
                 with patch.dict(os.environ,{'PATH':f'{fake}:'+os.environ['PATH']}):
+                    # Also exercise real _git directly outside _masked_entry (when SIGHUP=SIG_IGN is NOT replaced
+                    # by install_termination_handlers), verifying _child_setup resets SIGHUP to SIG_DFL (kills C3).
+                    snap.root_problems(root)
                     r=snap.make(root,stand.environ,task='fl68f3')
                     c=Path(r['path'])
                     env={**stand.environ,'PATH':'/usr/bin:/bin'}
