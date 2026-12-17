@@ -761,6 +761,9 @@ fn input_to(
                 "Run 未恢复：使它停下的预算或期限仍耗尽（{}）；本版本没有提高预算或期限的入口，续做剩余需求请新建 Run",
                 crate::prompt::stop_of(&f)
             )),
+            Err(f) if f.is_unknown() => sent
+                .said
+                .push(format!("ResumeRun 未能确认：{}", f.message)),
             Err(f) => sent
                 .said
                 .push(format!("ResumeRun 未受理：{}：{}", f.code, f.message)),
@@ -1114,9 +1117,12 @@ fn refusal_mark(failure: &Failure) -> &'static str {
     }
 }
 
-/// SendInput refusal. `STORAGE_LOW_SPACE` names the three byte counts and is not a generic 503.
+/// SendInput refusal. `STORAGE_LOW_SPACE` names the three byte counts and is not a generic 503; an
+/// unknown result is said as the one of a worker that panicked (ADR-041 decision 41), no refusal.
 fn input_refusal(failure: &Failure) -> String {
-    if failure.status == Some(503) && failure.code == "STORAGE_LOW_SPACE" {
+    if failure.is_unknown() {
+        format!("输入{}", failure.message)
+    } else if failure.status == Some(503) && failure.code == "STORAGE_LOW_SPACE" {
         let available = failure.details["available_bytes"].as_u64().unwrap_or(0);
         let required = failure.details["required_bytes"].as_u64().unwrap_or(0);
         let min_free = failure.details["min_free_bytes"].as_u64().unwrap_or(0);
@@ -1158,6 +1164,9 @@ fn control_line(port: &impl Port, run_id: &str, kind: &str) -> String {
                     failure.code,
                     failure.message
                 );
+            }
+            Err(failure) if failure.is_unknown() => {
+                return format!("{kind} 未能确认：{}", failure.message);
             }
             Err(failure) => {
                 return format!(
@@ -1365,6 +1374,9 @@ fn set_mode(
                 exchange_id,
                 Outcome::answer(format!("SetMode {mode} 已受理")),
             );
+        }
+        Err(f) if f.is_unknown() => {
+            app.outcome(exchange_id, Outcome::error("未能确认", f.message));
         }
         Err(f) => app.outcome(
             exchange_id,
@@ -1735,7 +1747,9 @@ fn apply_start(
             );
         }
         Err(f) => {
-            let line = if f.status == Some(503) {
+            let line = if f.is_unknown() {
+                format!("输入{}", f.message)
+            } else if f.status == Some(503) {
                 format!("未提交：未接受：{}：{}", f.code, f.message)
             } else {
                 format!("未提交：{}：{}", f.code, f.message)
@@ -2907,6 +2921,9 @@ fn answer_question(
             exchange_id,
             Outcome::answer(format!("已答复 {question_id}：{choice}")),
         ),
+        Err(f) if f.is_unknown() => {
+            app.outcome(exchange_id, Outcome::error("未能确认", f.message));
+        }
         Err(f) => app.outcome(
             exchange_id,
             Outcome::error(
