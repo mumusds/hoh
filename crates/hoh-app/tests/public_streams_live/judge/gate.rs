@@ -21,6 +21,8 @@ use super::{
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+mod pi;
+
 macro_rules! family_table {
     ($family:literal) => {
         LazyLock::new(|| {
