@@ -489,6 +489,27 @@ struct Reveal {
     noticed: Option<String>,
 }
 
+impl Reveal {
+    /// Move just far enough to keep a visible selection with its expansion.
+    /// Use the measured rows, without following an offscreen selection.
+    fn expansion_offset(&self, app: &App, doc: usize, from_end: usize) -> Option<usize> {
+        if app.view != View::Workspace || app.timeline_active() || from_end == 0 {
+            return None;
+        }
+        let id = &app.blocks.anchor()?.block_id;
+        if !app.blocks.is_expanded(id) {
+            return None;
+        }
+        let (first, last) = self.owners.bounds(id)?;
+        let end = doc.saturating_sub(from_end);
+        if (end.saturating_sub(self.room)..end).contains(&first) && last >= end {
+            Some(doc - (last + 1).min(first + self.room))
+        } else {
+            None
+        }
+    }
+}
+
 impl Laid {
     fn empty(scroll_max: usize, page: usize, doc_len: usize) -> Self {
         Self {
@@ -860,20 +881,13 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     if main && app.timeline_active() {
         (laid.reveal.from_end, inside) = app.reconcile_timeline(&laid.reveal, doc_len, &mut blocks);
     } else if main
-        && from_end > 0
-        && app.view == View::Workspace
-        && let Some(anchor) = app.blocks.anchor()
-        && app.blocks.is_expanded(&anchor.block_id)
-        && let Some((first, last)) = laid.reveal.owners.bounds(&anchor.block_id)
+        && growth > 0
+        && let Some(offset) = laid.reveal.expansion_offset(app, doc_len, from_end)
     {
-        // Keep a visible heading with its expansion on open, load and page
-        // return. Use this frame's measured rows and keep the parent scroll
-        // for fold. A selection outside the page must not pull it back.
-        let end = doc_len - from_end;
-        if (end.saturating_sub(room)..end).contains(&first) && last >= end {
-            laid.reveal.pinned_parent = Some(from_end + question_overflow);
-            laid.reveal.from_end = doc_len - (last + 1).min(first + room);
-        }
+        // Open and load grow the document inside the pinned page. Keep the
+        // original position for fold. Explicit paging owns its own offset.
+        laid.reveal.pinned_parent = Some(from_end + question_overflow);
+        laid.reveal.from_end = offset;
     }
     let end = doc_len.saturating_sub(laid.reveal.from_end);
     let start = end.saturating_sub(room);
@@ -4901,7 +4915,20 @@ impl App {
         } else {
             (next.min(max), false)
         };
-        self.body_scroll = next;
+        // Returning from below may land on just the heading. A full page
+        // can overlap the previous one by less than a page, but must never
+        // skip rows going down or pull us away from the top or a history gap.
+        self.body_scroll = if older && !at_gap && next < max && next.saturating_sub(current) == page
+        {
+            let frame = self.frame_body.borrow();
+            let overflow = frame.reveal.question_overflow;
+            frame
+                .reveal
+                .expansion_offset(self, doc, next.saturating_sub(overflow))
+                .map_or(next, |offset| offset + overflow)
+        } else {
+            next
+        };
         self.scroll_doc = doc;
         let near_edge = if older {
             max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
