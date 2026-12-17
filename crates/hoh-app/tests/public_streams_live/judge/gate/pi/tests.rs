@@ -1,5 +1,5 @@
 //! DC-LIVESHAPE L7: the judge's pi table against its citations and against the product's table.
-use super::super::{super::native::Family, type_ok};
+use super::super::{super::native::Family, attempt, type_ok};
 use super::{REVIEWS, ROWS, Row, rows, table, tagged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -243,4 +243,69 @@ fn s2b5_l7_the_gate_reads_the_judges_own_pi_table() {
         "the gate's pi table is not the judge's own: it has {:?}",
         gate.as_object().map(|t| t.keys().collect::<Vec<_>>())
     );
+}
+
+/// The first failed assistant `message_start` of pi against a provider that answers 429.
+const FAILED_START: &str = "_provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl:9";
+
+fn raw(frames: &[&Value]) -> Vec<u8> {
+    frames
+        .iter()
+        .flat_map(|frame| format!("{frame}\n").into_bytes())
+        .collect()
+}
+
+/// DC-LIVESHAPE L8: every committed pi recording is in G, the provider faults included.
+#[test]
+fn s2b5_l8_every_committed_pi_recording_is_in_g() {
+    let mut cases: Vec<(&str, Vec<&Value>)> = Vec::new();
+    for (line, frame) in RECORDED.iter() {
+        let (file, _) = line.rsplit_once(':').expect("a line number");
+        match cases.last_mut() {
+            Some((last, frames)) if *last == file => frames.push(frame),
+            _ => cases.push((file, vec![frame])),
+        }
+    }
+    assert!(
+        cases
+            .iter()
+            .any(|(file, _)| file.starts_with("_provider-faults/")),
+        "no provider-fault recording"
+    );
+    let refused: Vec<_> = cases
+        .iter()
+        .filter_map(|(file, frames)| {
+            let why = attempt(Family::Pi, &raw(frames)).err()?;
+            Some(format!("{file}: {why}"))
+        })
+        .collect();
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// L8: what a failed response adds to `message_start` is in G as recorded, and nothing beside it.
+#[test]
+fn s2b5_l8_a_failed_message_start_is_in_g_and_an_unknown_member_beside_it_is_not() {
+    const ADDED: [&str; 3] = ["durationMs", "errorMessage", "thinkingLevel"];
+    let (_, frame) = RECORDED
+        .iter()
+        .find(|(line, _)| line == FAILED_START)
+        .expect(FAILED_START);
+    assert!(
+        frame["type"] == "message_start" && frame["message"]["role"] == "assistant",
+        "{frame}"
+    );
+    for name in ADDED {
+        assert!(frame["message"].get(name).is_some(), "{name}: {frame}");
+    }
+    let judged = |frame: &Value| attempt(Family::Pi, &raw(&[frame])).map(|frames| frames.len());
+    assert_eq!(judged(frame), Ok(1));
+    let outside = Err("non-conformant message_start, 1".to_owned());
+    let mut beside = frame.clone();
+    beside["message"]["hoh_unknown"] = serde_json::json!(1);
+    assert_eq!(judged(&beside), outside, "a fourth member");
+    for name in ADDED {
+        let mut envelope = frame.clone();
+        envelope[name] = frame["message"][name].clone();
+        assert_eq!(judged(&envelope), outside, "{name} outside the message");
+    }
 }

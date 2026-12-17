@@ -4957,3 +4957,164 @@ fn test_011_05_s2b5_an_unknown_member_beside_the_reviewed_ones_is_still_unreview
         );
     }
 }
+
+/// M4-T11 S2-b5 fix 1b (DC-LIVESHAPE L8): pi against a provider that answers 429 (record_faults.py), under
+/// tests/fixtures/protocol/. Its line 9 is the first failed assistant `message_start`.
+const S2B5_PI_FAULT: &str = "_provider-faults/pi/1.8.0/rpc-fault-429-retry-after";
+
+/// What an assistant `message_start` carries only after a provider error. The recordings send the failed message whole
+/// twice: the `message_end` right after it holds the same object.
+const S2B5_FAULT_MEMBERS: [&str; 3] = ["errorMessage", "durationMs", "thinkingLevel"];
+
+/// Every committed pi recording, the provider faults included: `(version, <path under tests/fixtures/protocol>)`.
+fn s2b5_pi_cases() -> Vec<(String, String)> {
+    let root = format!(
+        "{}/../../tests/fixtures/protocol",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dirs = |path: &str| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(format!("{root}/{path}"))
+            .expect(path)
+            .map(|e| e.expect("a fixture"))
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().into_string().expect("UTF-8"))
+            .collect();
+        names.sort();
+        names
+    };
+    let mut cases = Vec::new();
+    for base in ["pi", "_provider-faults/pi"] {
+        for version in dirs(base) {
+            for case in dirs(&format!("{base}/{version}")) {
+                cases.push((version.clone(), format!("{base}/{version}/{case}")));
+            }
+        }
+    }
+    cases
+}
+
+/// The frames of `case` by line offset.
+fn s2b5_frames(case: &str) -> Vec<(u64, serde_json::Value)> {
+    let path = format!(
+        "{}/../../tests/fixtures/protocol/{case}/stdout.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(path)
+        .expect(case)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(n, l)| (n as u64, serde_json::from_str(l).expect("a JSON frame")))
+        .collect()
+}
+
+/// Whether `frame` is the assistant `message_start` of a failed response.
+fn s2b5_failed_start(frame: &serde_json::Value) -> bool {
+    frame["type"] == "message_start"
+        && frame["message"]["role"] == "assistant"
+        && frame["message"].get("errorMessage").is_some()
+}
+
+#[test]
+fn test_011_05_s2b5_fix1b_a_recorded_failed_message_start_is_no_unreviewed_shape() {
+    // S2B5F1-D-001: the frame as pi wrote it, alone. It is reviewed and projects nothing.
+    let (at, frame) = s2b5_frames(S2B5_PI_FAULT).swap_remove(8);
+    assert!(s2b5_failed_start(&frame), "{S2B5_PI_FAULT} line 9: {frame}");
+    for name in S2B5_FAULT_MEMBERS {
+        assert!(frame["message"].get(name).is_some(), "{name}: {frame}");
+    }
+    let parts = s1e_run(&mut admitted(Mode::Pi, "1.8.0"), &[(at, frame)]);
+    let unreviewed: Vec<_> = s1e_unreviewed(&parts).iter().map(|p| &p.text).collect();
+    assert!(unreviewed.is_empty(), "{unreviewed:?}");
+    assert!(
+        parts.len() == 1
+            && parts[0].kind == PublicKind::Diagnostic
+            && parts[0].activity.as_deref() == Some("private_or_unmapped_native_frame")
+            && parts[0].text.is_empty(),
+        "{parts:?}"
+    );
+}
+
+#[test]
+fn test_011_05_s2b5_fix1b_every_committed_pi_recording_publishes_no_unreviewed_shape() {
+    // L8: every committed pi recording, the provider faults included, passes the reviewed keys. The error of a failed
+    // response is published once, from its message_end; the copy its message_start carries changes no part.
+    let cases = s2b5_pi_cases();
+    let unreviewed: Vec<_> = cases
+        .iter()
+        .flat_map(|(version, case)| {
+            let parts = s1e_run(&mut admitted(Mode::Pi, version), &s2b5_frames(case));
+            s1e_unreviewed(&parts)
+                .iter()
+                .map(|p| format!("{case} line {}: {}", p.received_offset + 1, p.text))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        unreviewed.is_empty(),
+        "unreviewed_native_shape:\n{}",
+        unreviewed.join("\n")
+    );
+    let mut failed = 0;
+    for (version, case) in &cases {
+        let frames = s2b5_frames(case);
+        let mut bare = frames.clone();
+        for (at, frame) in bare.iter_mut().filter(|(_, f)| s2b5_failed_start(f)) {
+            let end = &frames[*at as usize + 1].1;
+            assert_eq!(end["type"], "message_end", "{case} line {}", *at + 2);
+            assert_eq!(end["message"], frame["message"], "{case} line {}", *at + 1);
+            let message = frame["message"].as_object_mut().expect("a message");
+            for name in S2B5_FAULT_MEMBERS {
+                message.remove(name);
+            }
+            failed += 1;
+        }
+        let ends: Vec<_> = frames
+            .iter()
+            .filter(|(_, f)| f["type"] == "message_end")
+            .filter_map(|(at, f)| Some((*at, redact(f["message"]["errorMessage"].as_str()?).0)))
+            .collect();
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(Mode::Pi, version), &frames);
+            let errors: Vec<_> = parts
+                .iter()
+                .filter(|p| p.activity.as_deref() == Some("error"))
+                .filter(|p| frames[p.received_offset as usize].1["type"] != "response")
+                .map(|p| (p.received_offset, p.text.clone()))
+                .collect();
+            assert_eq!(errors, ends, "{case}");
+            assert_eq!(
+                serde_json::to_value(&parts).expect("parts"),
+                serde_json::to_value(s1e_run(&mut new(Mode::Pi, version), &bare)).expect("parts"),
+                "{case}: a reviewed_ignored member changed a public part"
+            );
+        }
+    }
+    assert!(failed > 0, "no recording has a failed message_start");
+}
+
+#[test]
+fn test_011_05_s2b5_fix1b_an_unknown_member_beside_the_fault_members_is_still_unreviewed() {
+    // Reviewing the three opens nothing: a fourth member beside them is the one finding, and so is each of the three
+    // outside the message.
+    let (at, frame) = s2b5_frames(S2B5_PI_FAULT).swap_remove(8);
+    assert!(s2b5_failed_start(&frame), "{frame}");
+    let mut beside = frame.clone();
+    beside["message"]["hoh_unreviewed_s2b5"] = json!(1);
+    let mut mutants = vec![(beside, "hoh_unreviewed_s2b5")];
+    for name in S2B5_FAULT_MEMBERS {
+        let mut outside = frame.clone();
+        outside[name] = frame["message"][name].clone();
+        mutants.push((outside, name));
+    }
+    for (mutant, name) in mutants {
+        let parts = s1e_run(&mut admitted(Mode::Pi, "1.8.0"), &[(at, mutant)]);
+        let found: Vec<_> = s1e_unreviewed(&parts).iter().map(|p| &p.text).collect();
+        assert_eq!(found.len(), 1, "{name}: {parts:?}");
+        assert!(
+            found[0].matches("key outside the reviewed set").count() == 1
+                && found[0].contains(&format!("\"{name}\": key outside the reviewed set")),
+            "{name}: {found:?}"
+        );
+    }
+}
