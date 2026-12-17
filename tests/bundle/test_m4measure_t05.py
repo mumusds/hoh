@@ -213,6 +213,63 @@ class T05(unittest.TestCase):
 
         return records, receipts, before
 
+    def test_012_01_only_the_ordered_appender_messages_in_the_barrier_window(self):
+        with tempfile.TemporaryDirectory(prefix='s5b3-barrier-') as tmp:
+            project = Path(tmp)
+            copies = self.copies(project)
+            model = proxy()
+            driver = journal_of(model)
+            window = judge.Barrier(first=100, last=108, run_id='L', attempt_id='appender')
+
+            def verify(events, barrier=window):
+                return judge.copy_and_commands(model, project, *copies, driver=driver, run_id='L',
+                                               candidate_id='C1', events=events, barrier=barrier,
+                                               last_recheck_ns=LAST_CHECK)
+
+            def message(n):
+                payload = dict(attempt_id='appender', block_id=f'block-{n}', text=f't05 appended block {n}')
+                return dict(kind='public.message', run_id='L', seq=100 + n, attempt_id='appender', payload=payload)
+
+            def changed(**fields):
+                return [dict(rows[0], payload=dict(rows[0]['payload'], **fields)), *rows[1:]]
+
+            rows = [message(n) for n in range(1, 9)]
+            self.passed(verify(rows))
+            activity = dict(kind='public.activity', run_id='L', seq=100)
+            diagnostic = dict(activity, kind='public.diagnostic', seq=109)
+            outside = [dict(message(1), seq=99, attempt_id='other'), activity, diagnostic]
+            self.passed(verify([*outside[:2], *rows, outside[2]]))
+            self.passed(verify(outside, None))
+            self.failed(verify([dict(activity, kind='command.rejected'), *rows]), 'UNEXPECTED_EVENT')
+            self.failed(verify([*rows, dict(diagnostic, run_id='other')]), 'UNEXPECTED_EVENT')
+
+            longer = replace(window, last=109)
+            reordered = [dict(rows[1], seq=101), dict(rows[0], seq=102), *rows[2:]]
+            extra = [*rows[:3], dict(activity, seq=104), *(dict(e, seq=e['seq'] + 1) for e in rows[3:])]
+            for why, events, bounds in [
+                    ('extra activity', extra, longer),
+                    ('activity in place', [dict(activity, seq=101), *rows[1:]], window),
+                    ('diagnostic in place', [dict(diagnostic, seq=101), *rows[1:]], window),
+                    ('ninth message', [*rows, message(9)], longer),
+                    ('wrong barrier order', reordered, window),
+                    ('unordered records', rows[::-1], window),
+                    ('duplicate block', changed(block_id='block-8'), window),
+                    ('empty block', changed(block_id=''), window),
+                    ('wrong text', changed(text='t05 appended block 01'), window),
+                    ('wrong attempt', [dict(changed(attempt_id='other')[0], attempt_id='other'), *rows[1:]], window),
+                    ('wrong envelope', [dict(rows[0], attempt_id='other'), *rows[1:]], window),
+                    ('wrong payload', changed(attempt_id='other'), window),
+                    ('wrong run', [dict(rows[0], run_id='other'), *rows[1:]], window),
+                    ('wrong designated run', rows, replace(window, run_id='other')),
+                    ('missing designated attempt', rows, replace(window, attempt_id='')),
+                    ('missing payload', [dict(rows[0], payload=None), *rows[1:]], window),
+                    ('gap', rows[1:], window),
+                    ('empty', [], window),
+                    ('boolean', [dict(rows[0], seq=True), *rows[1:]], window),
+                    ('unbound', rows, replace(window, first=100.0))]:
+                with self.subTest(why=why):
+                    self.failed(verify(events, bounds), 'UNEXPECTED_EVENT')
+
     def test_012_01_copy_candidate_text_and_no_commands(self):
         with tempfile.TemporaryDirectory(prefix='s5b3-copy-') as tmp:
             project = Path(tmp)

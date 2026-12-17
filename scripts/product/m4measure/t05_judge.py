@@ -255,11 +255,20 @@ def _window(model, last_recheck_ns, route_error, driver, teardown):
     return tuple(reads), None
 
 
+@dataclass(frozen=True)
+class Barrier:
+    """Pre-release and final watermarks, plus the designated attempt from the preparation record."""
+    first: int
+    last: int
+    run_id: str
+    attempt_id: str
+
+
 def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events,
-                      last_recheck_ns, driver, teardown=None):
+                      last_recheck_ns, driver, teardown=None, barrier=None):
     checked = _export_and_commands(model, project, records, receipts, before, run_id=run_id,
                                    candidate_id=candidate_id, events=events, last_recheck_ns=last_recheck_ns,
-                                   driver=driver, teardown=teardown)
+                                   driver=driver, teardown=teardown, barrier=barrier)
     if checked['status'] != 'PASS':
         return checked
     # Require a confirmed frame of this very block for each receipt. A
@@ -279,7 +288,7 @@ def copy_and_commands(model, project, records, receipts, before, *, run_id, cand
 
 
 def _export_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events,
-                         last_recheck_ns, driver, teardown=None):
+                         last_recheck_ns, driver, teardown=None, barrier=None):
     """Byte and command subclause, also exercised by the writer-only DR5 fixture."""
     _, reason = _window(model, last_recheck_ns, 'COMMAND_ATTEMPT', driver, teardown)
     if reason:
