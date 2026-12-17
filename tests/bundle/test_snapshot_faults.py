@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast,contextlib,ctypes,errno,os,re,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
+import helpers  # noqa: F401  -- puts tools/ on sys.path first, so this module also runs on its own
 import agent_snapshot as snap
 from test_snapshot import StandIn,make_writable,scratch_parent
 
