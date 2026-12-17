@@ -1420,3 +1420,51 @@ fn s5b2_fix1_a_new_search_drops_the_answer_of_the_one_it_replaced() {
     });
     assert_eq!(blocks.match_offset(), Some(x1 as u64));
 }
+
+#[test]
+fn test_012_01_scan_esc_leaves_one_layer_in_expansion_and_fullscreen() {
+    use ActionLayer::{Expand, Fullscreen, Search};
+
+    let store = Arc::new(Store::default());
+    let edge = 3 * MIB - 3;
+    let body = marked(5 * MIB, edge);
+    let mut blocks = Blocks::new(store.clone());
+    add(&mut blocks, &store, &segmented(&store, 1, "big", &body));
+    blocks.select("big");
+    for full in [false, true] {
+        blocks.open();
+        let mut expected = vec![Expand];
+        if full {
+            blocks.full();
+            expected.push(Fullscreen);
+        }
+        blocks.search_for(MARK);
+        settle(&mut blocks, "first hit", |b| {
+            b.match_offset() == Some(0) && b.slots() == 0
+        });
+        expected.push(Search);
+        assert_eq!(blocks.layers(), expected, "first hit, fullscreen={full}");
+        blocks.next_match(true);
+        settle(&mut blocks, "hit across a segment edge", |b| {
+            b.match_offset() == Some(edge as u64) && b.slots() == 0
+        });
+        assert_eq!(blocks.layers(), expected, "continued search");
+        let anchor = blocks.anchor().cloned();
+        let window = window_of(&blocks, "big", &body).0;
+        assert!(blocks.back());
+        expected.pop();
+        assert_eq!(blocks.layers(), expected);
+        assert_eq!(blocks.match_offset(), None);
+        assert_eq!(blocks.anchor(), anchor.as_ref());
+        assert_eq!(window_of(&blocks, "big", &body).0, window);
+        assert!(blocks.is_expanded("big"));
+        if full {
+            assert_eq!(blocks.fullscreen(), Some("big"));
+            assert!(blocks.back());
+            assert_eq!(blocks.layers(), [Expand]);
+        }
+        assert!(blocks.back());
+        assert!(blocks.layers().is_empty());
+        assert!(!blocks.is_expanded("big"));
+    }
+}
