@@ -42,7 +42,7 @@
   "machine": "x86_64",
   "measurer": {
     "sources_sha256": {
-      "crates/hoh-client/src/width/classify.rs": "77649c1f71a14da106a86d5adac8d0b02e77dee3d198e97cdfe5ca1fe7877617",
+      "crates/hoh-client/src/width/classify.rs": "b72e00f55591a38c47746a05ee469cdf0c58fd5af80f30cbc9ce226be38b92a3",
       "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
       "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
       "tools/terminal-width/examples/measure/main.rs": "be31147c118033e280c9150db02be99aa2cf2e431109c5f9ec8de288b2236a4b",
