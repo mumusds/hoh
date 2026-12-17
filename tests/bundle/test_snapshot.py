@@ -5225,7 +5225,7 @@ class ObserveFix3(Base):
             except OSError:return
             try:
                 if os.readlink(f'/proc/{int(pidfile.read_text())}/exe').startswith(str(self.base)+'/'):
-                    signal.pidfd_send_signal(fd,signal.SIGKILL)
+                    signal.pidfd_send_signal(fd,signal.SIGKILL);os.waitpid(int(pidfile.read_text()),0)  # an orphan, so our child
             except OSError:pass
             finally:os.close(fd)
         self.addCleanup(cleanup)
