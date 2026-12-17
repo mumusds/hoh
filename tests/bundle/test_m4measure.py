@@ -1597,9 +1597,10 @@ class Exclusive(unittest.TestCase):
 
 def alive(pid,start):
     # FLK-20: a zombie has ended (it cannot run and holds no cgroup membership); reaping it is its parent's or the
-    # subreaper's job, which under load can lag the cleanup's proof by a moment. Only a running process is alive.
+    # subreaper's job, which under load can lag the cleanup's proof by a moment. Only a running process is alive; X is
+    # the zombie that is being reaped right now (FLA-R-104).
     try:
-        f=proc.stat_fields(pid);return f[19]==start and f[0]!='Z'
+        f=proc.stat_fields(pid);return f[19]==start and f[0] not in ('Z','X')
     except (OSError,IndexError):return False
 
 class ExitDeadFrames(unittest.TestCase):
@@ -1615,6 +1616,18 @@ class ExitDeadFrames(unittest.TestCase):
             frame=f'123 (a ) name) {state} {"0 "*18}{start} 0\n'.encode()
             with self.subTest(state=state,start=start),mock.patch('builtins.open',mock.mock_open(read_data=frame)):
                 self.assertIs(T10S1ChildPoll.ended(123,'7'),want)
+
+def guardian_said(state):
+    """FLAKE-84: what a guardian left in its state directory, for the failure's message: the last 2000 characters at most
+    of its output (a traceback), its log and its cleanup's record, which go with the test's directory. No value of an
+    environment variable (8 characters or more) is in it, each has its variable's name instead."""
+    values=sorted(((v,k) for k,v in os.environ.items() if len(v)>=8),key=lambda x:-len(x[0]));said=''
+    for name in ('guardian.out','guardian.jsonl','cleanup.json'):
+        try:text=(state/name).read_text(errors='replace') or '(empty)'
+        except OSError:text='(absent)'
+        for value,key in values:text=text.replace(value,f'<${key}>')
+        said+=f'\n--- {name}: {text[-2000:]}'
+    return said
 
 def proc_state(pid,start):
     """The /proc state letter of the process (pid, start); None once that process is gone (no pid, or another start)."""
@@ -4670,8 +4683,9 @@ class IntegrationDispatch(unittest.TestCase):
 
     def measurements(self,d,ev,p):
         """A wrapped run that failed (exit 1) after it wrote its measurements: their record."""
-        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
+        said=p.stdout+p.stderr+guardian_said(d/'wrapper/guardian')
+        self.assertEqual(p.returncode,1,said)
+        self.assertTrue((ev/'m4-measurements.json').is_file(),said)
         return json.loads((ev/'m4-measurements.json').read_text())
 
     def test_flake84_a_guardian_that_died_is_said_with_its_own_files(self):
@@ -4713,6 +4727,17 @@ def cmd_release(a):
         for name in ('guardian.out','guardian.jsonl','cleanup.json'):self.assertIn(f'--- {name}',said)
         self.assertIn('"phase_start"',said,'the last lines of guardian.jsonl')
         self.assertIn('cleanup.json: (absent)',said,'a killed guardian proves no cleanup')
+
+    def test_flake84_the_guardians_files_are_said_by_their_end_without_environment_values(self):
+        from unittest import mock
+        d=tmpdir(self);(d/'cleanup.json').write_text('')
+        (d/'guardian.out').write_text('the first line\n'+'x'*5000+'\nvalue-never-said\nOSError: the last line\n')
+        with mock.patch.dict(os.environ,{'HOH_FLAKE84_PROBE':'value-never-said'}):said=guardian_said(d)
+        self.assertIn('OSError: the last line',said);self.assertNotIn('the first line',said)
+        self.assertFalse('value-never-said' in said,'an environment variable\'s value is said')
+        self.assertIn('<$HOH_FLAKE84_PROBE>',said)
+        self.assertIn('--- guardian.jsonl: (absent)',said);self.assertIn('--- cleanup.json: (empty)',said)
+        self.assertLess(len(said),2200)
 
     def test_unwrapped_debug_only_is_78_and_failure_is_1(self):
         for failure in (False,True):
@@ -4761,9 +4786,7 @@ def cmd_release(a):
         p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
                          '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                          env=env,capture_output=True,text=True,timeout=45)
-        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
-        summary=json.loads((ev/'m4-measurements.json').read_text())
+        summary=self.measurements(d,ev,p)
         self.assertEqual(summary['phases'][1]['status'],'FAIL')
         self.assertTrue(all(p['reason']=='PHASE_FAILED_EARLIER' for p in summary['phases'][2:]))
         self.assertTrue(summary['subcases']['teardown']['record']['ok'])
@@ -4849,9 +4872,7 @@ def cmd_release(a):
         p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
                          '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                          env=env,capture_output=True,text=True,timeout=90)
-        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
-        records={r['phase']:r for r in json.loads((ev/'m4-measurements.json').read_text())['phases']}
+        records={r['phase']:r for r in self.measurements(d,ev,p)['phases']}
         self.assertEqual(records['fixture_verify']['status'],'PASS',records)
         backfill=records['backfill']
         self.assertEqual((backfill['status'],backfill['reason']),('FAIL','BACKFILL_FACILITY'),backfill)
@@ -4888,9 +4909,7 @@ def cmd_release(a):
         p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
                          '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                          env=env,capture_output=True,text=True,timeout=120)
-        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
-        records={r['phase']:r for r in json.loads((ev/'m4-measurements.json').read_text())['phases']}
+        records={r['phase']:r for r in self.measurements(d,ev,p)['phases']}
         self.assertEqual((records['release_build']['status'],records['release_build']['reason']),('FAIL','PHASE_TIMEOUT'),
                          records['release_build'])
         for phase in ('fixture_verify','backfill','measure'):
@@ -10048,14 +10067,14 @@ class T10S1ChildPoll(unittest.TestCase):
              'time.sleep(120)\n')
     @staticmethod
     def ended(pid,start):
-        """The process `pid` with the start time `start` ended: gone, a zombie (its new parent's to reap), or its pid is
-        another process's."""
+        """The process `pid` with the start time `start` ended: gone, a zombie (its new parent's to reap, X while it
+        does), or its pid is another process's."""
         try:
             with open(f'/proc/{pid}/stat','rb') as f:stat=f.read()
         except OSError:
             return True
         fields=stat[stat.rindex(b')')+1:].split()
-        return fields[0]==b'Z' or fields[19].decode()!=start
+        return fields[0] in (b'Z',b'X') or fields[19].decode()!=start
     def end_poller(self,pid,start,out):
         """The cleanup of a poller this test's helper started: ended by its read identity (pid, start time) and its own
         command line (the out path of this test's directory), never by a name."""

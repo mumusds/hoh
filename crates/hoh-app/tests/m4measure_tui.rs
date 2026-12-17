@@ -440,8 +440,44 @@ fn ended(log: &[Value]) -> (Option<String>, Option<i64>) {
 
 /// The driver of `run` ended by itself with 0: `driver`, its journal, holds no stop and that exit.
 #[track_caller]
-fn assert_ended_well(_run: &Run, driver: &[Value]) {
-    assert_eq!(ended(driver), (None, Some(0)), "{driver:?}");
+fn assert_ended_well(run: &Run, driver: &[Value]) {
+    assert_eq!(
+        ended(driver),
+        (None, Some(0)),
+        "{driver:?}\n{}",
+        driver_said(&run.out, &run.dir)
+    );
+}
+
+/// What the driver left for the failure of a run that should have ended well (FLAKE-81): its exit, and the last 2000
+/// characters at most of its stderr and of its refused write-out's record, which go with the run's directory. No value
+/// of an environment variable is in it, each has its variable's name instead.
+fn driver_said(out: &Value, dir: &Path) -> String {
+    let mut said = format!("driver exit: {}", out["driver_exit"]);
+    for name in ["driver.stderr", "driver-invalid.json"] {
+        let text = match std::fs::read(dir.join(name)) {
+            Err(_) => "(absent)".to_owned(),
+            Ok(bytes) if bytes.is_empty() => "(empty)".to_owned(),
+            Ok(bytes) => without_env_values(&String::from_utf8_lossy(&bytes)),
+        };
+        let skip = text.chars().count().saturating_sub(2000);
+        let tail: String = text.chars().skip(skip).collect();
+        said.push_str(&format!("\n--- {name}, its end: {tail}"));
+    }
+    said
+}
+
+/// `text` with the value of every environment variable (8 characters or more) replaced by the variable's name, the
+/// longest first.
+fn without_env_values(text: &str) -> String {
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(_, value)| value.len() >= 8)
+        .collect();
+    vars.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    vars.iter().fold(text.to_owned(), |text, (name, value)| {
+        text.replace(value.as_str(), &format!("<${name}>"))
+    })
 }
 
 /// FLAKE-81: the driver exited 1 and left no journal, so `ended` was (None, None) and nothing else was said: why was
@@ -473,6 +509,36 @@ fn flake81_a_driver_that_left_no_journal_is_said_with_its_own_files() -> R {
     ] {
         assert!(said.contains(want), "no {want:?} in:\n{said}");
     }
+    Ok(())
+}
+
+/// FLAKE-81: the driver's files are said by their end only, an absent one as absent, an environment variable's value by
+/// the variable's name.
+#[test]
+fn flake81_the_drivers_files_are_said_by_their_end_without_environment_values() -> R {
+    let dir = tempfile::tempdir()?;
+    let (name, value) = std::env::vars()
+        .find(|(_, value)| value.len() >= 8)
+        .ok_or("no environment variable to look for")?;
+    std::fs::write(
+        dir.path().join("driver.stderr"),
+        format!(
+            "the first line\n{}\n{value}\nthe last line\n",
+            "x".repeat(5000)
+        ),
+    )?;
+    let said = driver_said(&json!({"driver_exit": "1"}), dir.path());
+    for want in [
+        "driver exit: \"1\"",
+        "the last line",
+        "--- driver-invalid.json, its end: (absent)",
+    ] {
+        assert!(said.contains(want), "no {want:?}");
+    }
+    assert!(!said.contains("the first line"), "the whole file is said");
+    assert!(said.chars().count() < 2200, "{}", said.chars().count());
+    // Not the value in the message: it names the variable.
+    assert!(!said.contains(&value), "the value of {name} is said");
     Ok(())
 }
 

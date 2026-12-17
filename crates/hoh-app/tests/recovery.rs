@@ -4559,7 +4559,7 @@ const GROUP_PROBE: &str = "import os, signal, sys, time\n\
     got = []\n\
     signal.signal(signal.SIGTERM, lambda *_: got.append('term'))\n\
     def lives():\n    try:\n        st = open('/proc/%d/stat' % member).read().rsplit(') ', 1)[1].split()\n    \
-    except OSError:\n        return False\n    return st[19] == start and st[0] != 'Z'\n\
+    except OSError:\n        return False\n    return st[19] == start and st[0] not in ('Z', 'X')\n\
     with open(out, 'w') as f:\n    f.write('in %d\\n' % os.getpgid(0))\n\
     end = time.monotonic() + 60\n\
     while lives() and time.monotonic() < end:\n    time.sleep(0.01)\n\

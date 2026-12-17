@@ -6869,11 +6869,16 @@ fn start_fault_host(
 #[cfg(debug_assertions)]
 fn s4_db_full_never_shown(
     screen: &str,
-    _elapsed: Duration,
-    _command_log: &Path,
-    _host_err: &Path,
+    elapsed: Duration,
+    command_log: &Path,
+    host_err: &Path,
 ) -> String {
-    format!("DB_FULL was never shown:\n{screen}")
+    format!(
+        "DB_FULL was never shown in {elapsed:?}:\n{screen}\n--- the command log's end:\n{}\n\
+         --- host-start.err's end:\n{}",
+        s4_tail(command_log),
+        s4_tail(host_err)
+    )
 }
 
 /// AC-010-03 G4/W5/W6/T7/T9/T10. Fault injection, not a live full disk: `io_fault_shim` fails
@@ -7746,9 +7751,11 @@ struct WorkerEffectGuard {
 
 #[cfg(debug_assertions)]
 impl WorkerEffectGuard {
-    /// Wait for the worker to reach its hold.
+    /// Wait for the worker to reach its hold, at most as long as the product may take to get there:
+    /// getRun, the POST answered 409, getRun and the POST answered 202, each ended by the client's
+    /// own bound ([`hoh_client::HostInfo::WAIT`]).
     fn wait(hold: &Path) -> Self {
-        Self::wait_for(hold, Duration::from_secs(5))
+        Self::wait_for(hold, 4 * hoh_client::HostInfo::WAIT)
     }
 
     fn wait_for(hold: &Path, bound: Duration) -> Self {
@@ -7767,18 +7774,40 @@ impl WorkerEffectGuard {
         self.reached
     }
 
-    /// Let the worker go on.
-    fn release(self) {
-        if self.reached {
-            let _ = std::fs::remove_file(&self.gate);
-        }
+    /// Let the worker go on (the drop does it).
+    fn release(self) {}
+}
+
+#[cfg(debug_assertions)]
+impl Drop for WorkerEffectGuard {
+    /// On every way out, a wait that gave up too: the worker would stay in its hold for 30 s.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.gate);
     }
 }
 
 /// What the wait for the 202 of [`WorkerEffectGuard`]'s test says when it gave up.
 #[cfg(debug_assertions)]
-fn s4_unaccepted(error: &str, _failures: &[String], _reached: bool, _log: &Path) -> String {
-    error.to_owned()
+fn s4_unaccepted(error: &str, failures: &[String], reached: bool, log: &Path) -> String {
+    format!(
+        "{error}\nclauses that failed before: {failures:#?}\nworker-effect reached: {reached}\n\
+         SendInputs: {:#?}",
+        s4_sends(log)
+    )
+}
+
+/// The last 2000 characters of `file`, for a failure's message.
+#[cfg(debug_assertions)]
+fn s4_tail(file: &Path) -> String {
+    match std::fs::read(file) {
+        Err(_) => "(absent)".to_owned(),
+        Ok(bytes) if bytes.is_empty() => "(empty)".to_owned(),
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let skip = text.chars().count().saturating_sub(2000);
+            text.chars().skip(skip).collect()
+        }
+    }
 }
 
 /// TEST-010-03 (FLAKE-71a): the worker may reach its hold any time within the product's own client

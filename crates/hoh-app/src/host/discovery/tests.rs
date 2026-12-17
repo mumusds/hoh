@@ -57,10 +57,10 @@ fn gone(pid: u32) -> bool {
     }
 }
 
-/// Whether /proc/<pid>/stat's text `stat` is an ended process's.
+/// Whether /proc/<pid>/stat's text `stat` is an ended process's: a zombie, or one just being reaped (state X).
 fn ended(stat: &str) -> bool {
     stat.rsplit_once(") ")
-        .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X']))
 }
 
 #[test]
