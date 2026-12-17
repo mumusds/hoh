@@ -425,7 +425,7 @@ impl ReadSql {
                 "WITH roles(run_id, role) AS (\
                SELECT ?1, 'commander' \
                UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (\
-                 SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 \
+                 SELECT json_extract(payload_json, '$.task_id') FROM events INDEXED BY events_kind_seq WHERE project_id = ?2 \
                    AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) \
              SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role \
                WHERE b.session_id IS NOT NULL \

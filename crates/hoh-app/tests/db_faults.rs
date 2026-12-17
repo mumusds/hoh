@@ -1226,7 +1226,7 @@ fn migration_a_database_of_a_newer_binary_is_refused_with_78_naming_both_version
 -> R {
     let (project, _) = made()?;
     python(
-        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA user_version = 8'); c.commit()",
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA user_version = 9'); c.commit()",
         &[project.db().as_os_str()],
     )?;
     let before = project.dump()?;
@@ -1235,7 +1235,7 @@ fn migration_a_database_of_a_newer_binary_is_refused_with_78_naming_both_version
         assert_eq!(out.status.code(), Some(78), "{}", text(&out));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("database schema version 8 is newer than this binary supports (7)"),
+            stderr.contains("database schema version 9 is newer than this binary supports (8)"),
             "{stderr}"
         );
         assert_eq!(project.dump()?, before);

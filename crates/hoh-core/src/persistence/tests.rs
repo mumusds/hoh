@@ -114,7 +114,7 @@ async fn opening_creates_a_migrated_database_with_verified_settings() -> R {
             )?,
         ))
     })?;
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert!(tables >= 30, "{tables} tables");
     // CR044-108: the real Store is ready immediately, without a Host or a backfill tick.
     let status = reader.ui_index_status()?;
@@ -151,13 +151,13 @@ async fn reopening_keeps_the_schema_and_a_newer_one_is_refused() -> R {
     let applied: i64 = store
         .reader()?
         .with(|c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0)))?;
-    assert_eq!(applied, 7, "each migration ran once");
+    assert_eq!(applied, 8, "each migration ran once");
     drop(store);
-    Connection::open(&path)?.pragma_update(None, "user_version", 8)?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 9)?;
     match Store::open(&path, test_options()) {
         Err(PersistError::SchemaTooNew {
-            found: 8,
-            supported: 7,
+            found: 9,
+            supported: 8,
         }) => Ok(()),
         other => Err(format!("{other:?}").into()),
     }
