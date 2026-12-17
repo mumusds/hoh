@@ -347,6 +347,8 @@ impl Client {
             label: label.to_owned(),
             status_file: launched.status_file,
             supervision: launched.supervision,
+            steps: Vec::new(),
+            barriers: 0,
         };
         let needle = if cols >= 100 {
             format!("run {run}")
@@ -381,6 +383,9 @@ pub(super) struct Client {
     label: String,
     status_file: Option<PathBuf>,
     supervision: Option<transport::Supervision>,
+    /// What [`Client::deliver`] sent and how many frame barriers began, for a barrier's timeout (FLAKE-87).
+    steps: Vec<String>,
+    barriers: usize,
 }
 
 impl Drop for Client {
@@ -465,6 +470,8 @@ impl Client {
         self.pty
             .send(bytes)
             .map_err(|e| format!("deliver write: {e}"))?;
+        let step: String = String::from_utf8_lossy(bytes).chars().take(40).collect();
+        self.steps.push(format!("{step:?}"));
         // The delivery table says how many bytes arrive: wait for exactly that many (more is an
         // error), else for a non-empty queue that stays put for 30 ms (T07S3B-R-211).
         let queued = match transport::expected_len(bytes) {
@@ -498,6 +505,12 @@ impl Client {
         let before = std::fs::metadata(&self.draft)
             .and_then(|m| m.modified())
             .ok();
+        self.barriers += 1;
+        let draft = self.draft_file();
+        let output = self
+            .pty
+            .len_probe()
+            .load(std::sync::atomic::Ordering::SeqCst);
         self.same_process()
             .map_err(|e| format!("fence identity: {e}"))?;
         if !hoh_agents::identity::signal_if_same(
@@ -518,7 +531,7 @@ impl Client {
                 break;
             }
             if Instant::now() >= end {
-                return Err("S1 frame barrier timeout".into());
+                return Err(self.barrier_timeout(&draft, output).into());
             }
             std::thread::yield_now();
         }
@@ -527,6 +540,46 @@ impl Client {
         // bytes that follow SHOW_CURSOR (FLAKE-70, FLAKE-72).
         self.pty.drained(WAIT)?;
         Ok(())
+    }
+
+    /// The draft file's mtime (since the epoch) and size.
+    fn draft_file(&self) -> String {
+        match std::fs::metadata(&self.draft) {
+            Ok(m) => format!(
+                "mtime {:?}, {} bytes",
+                m.modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()),
+                m.len()
+            ),
+            Err(e) => format!("none ({e})"),
+        }
+    }
+
+    /// What a frame barrier says when no frame came (FLAKE-87): its number, the last keys delivered, the draft file
+    /// before the barrier (`draft`) and now, and the frames drawn before the barrier's `output` offset and since, by
+    /// the SHOW_CURSOR each one ends with.
+    fn barrier_timeout(&self, draft: &str, output: usize) -> String {
+        let drawn = self.pty.output();
+        let (before, since) = drawn.split_at(output.min(drawn.len()));
+        let frames = |bytes: &[u8]| {
+            bytes
+                .windows(pty::SHOW_CURSOR.len())
+                .filter(|window| *window == pty::SHOW_CURSOR)
+                .count()
+        };
+        format!(
+            "S1 frame barrier timeout: {}: barrier {} since the client opened, {} key steps delivered, the last [{}]; \
+             draft file before: {draft}; now: {}; frames before: {}, since: {} ({} bytes)",
+            self.label,
+            self.barriers,
+            self.steps.len(),
+            self.steps[self.steps.len().saturating_sub(12)..].join(", "),
+            self.draft_file(),
+            frames(before),
+            frames(since),
+            since.len(),
+        )
     }
 
     pub(super) fn draft(&self) -> R<String> {
