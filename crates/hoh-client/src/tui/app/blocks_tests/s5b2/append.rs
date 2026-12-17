@@ -1,0 +1,154 @@
+//! AC-012-01 / TEST-012-01. The Tool copy window across the Dialogue cut, without a host or clock.
+use super::*;
+
+const WIDTH: u16 = 240;
+const HEIGHT: u16 = 48;
+
+fn opened(dir: &std::path::Path, past_label: usize) -> (App, Vec<String>) {
+    let (mut app, _) = workspace(dir);
+    let store = Arc::new(Store::default());
+    app.blocks.set_fetch(store.clone());
+    for i in 0..50 {
+        app.note_row(format!("earlier {i}"));
+    }
+    let body = format!("X first\nsecond\n{}", "text\n".repeat(MIB));
+    app.event(&segmented(&store, 1, "tool", &body));
+    app.bump_anchor();
+    app.key(key(KeyCode::Tab));
+    app.blocks.select("tool");
+    app.blocks.open();
+    app.poll_blocks();
+    app.blocks.search_for("X");
+    app.poll_blocks();
+    assert_eq!(app.blocks.match_offset(), Some(0));
+    app.blocks.copy();
+    let jobs = app.blocks.take_jobs();
+    assert_eq!(jobs.len(), 1);
+    app.block_job_done(jobs[0].copied(vec![
+        "copied to file tool.txt".into(),
+        "sha256 digest".into(),
+        format!("bytes {}", body.len()),
+    ]));
+    let expansion = app.blocks.rows("tool", ROOM);
+    assert!(expansion[0].contains("展开 tool tool"));
+    assert!(expansion[1].contains("窗口 字节"));
+    assert!(expansion[2].contains("X first"));
+    assert!(expansion[expansion.len() - 4].contains("搜索 X"));
+    assert!(expansion.last().unwrap().contains("bytes "));
+    // One Prefix (the parent anchor), one event label, then the expansion. Each
+    // following notice takes one row. No frame has been installed yet.
+    assert!(app.anchor_line().is_some());
+    let room = app.plan_frame(Rect::new(0, 0, WIDTH, HEIGHT)).reveal.room;
+    for i in 0..room - 2 - expansion.len() + past_label {
+        app.note_row(format!("later {i}"));
+    }
+    (app, expansion)
+}
+
+#[test]
+fn s5b3_scrolled_append_keeps_the_tool_window_on_the_same_rows() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, expansion) = opened(dir.path(), 0);
+    app.body_scroll = 5;
+    app.scroll_doc = app.plan_frame(Rect::new(0, 0, WIDTH, HEIGHT)).doc_len;
+    let initial = draw(&app, WIDTH, HEIGHT);
+    let title = initial
+        .iter()
+        .position(|r| r.contains("展开 tool tool"))
+        .unwrap();
+    let rows = title..title + expansion.len();
+    assert!(initial[title - 2].contains(&app.anchor_line().unwrap()));
+    assert!(initial[title - 1].contains("#1 public.tool_completed"));
+    for (line, expected) in initial[rows.clone()].iter().zip(&expansion) {
+        assert_eq!(line.trim_end(), expected.trim_end());
+    }
+    let mut moved = Vec::new();
+    for n in 1..=expansion.len() + 2 {
+        app.note_row(format!("append {n}"));
+        let screen = draw(&app, WIDTH, HEIGHT);
+        let anchor = app.anchor_line().unwrap();
+        assert!(
+            !screen[rows.clone()]
+                .iter()
+                .any(|line| line.contains(&anchor)),
+            "append {n}: Prefix inside the expanded Tool window"
+        );
+        assert_eq!(screen[rows.clone()], initial[rows.clone()], "append {n}");
+        if screen[title - 2] != initial[title - 2] {
+            moved.push(n);
+        }
+        bounded(&app.blocks, "append");
+    }
+    assert!(moved.is_empty(), "parent moved on appends {moved:?}");
+}
+
+#[test]
+fn s5b3_follow_bands_never_split_an_open_tool() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, expansion) = opened(dir.path(), 2);
+    // Keep the Tool expanded but leave list focus. The document follows new rows.
+    app.leave_body_focus();
+    assert!(!app.stack.contains(&Layer::Body));
+    let screen = draw(&app, WIDTH, HEIGHT);
+    let frame = app.frame_body.borrow();
+    assert_eq!(frame.reveal.from_end, 0);
+    assert!(
+        screen
+            .iter()
+            .any(|line| line.contains(&app.anchor_line().unwrap()))
+    );
+    // Inspect the whole document through the hit map. Its top edge can
+    // legitimately clip an expansion, but no band may cut through one.
+    let positions: Vec<_> = frame
+        .reveal
+        .owners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| (id.as_deref() == Some("tool")).then_some(i))
+        .collect();
+    assert_eq!(positions.len(), 1 + expansion.len());
+    assert!(
+        positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "follow split the Tool at the Prefix: {positions:?}"
+    );
+    drop(frame);
+    app.note_row("new tail".into());
+    let next = draw(&app, WIDTH, HEIGHT);
+    assert_eq!(app.frame_body.borrow().reveal.from_end, 0);
+    assert!(next.iter().any(|r| r.contains("new tail")));
+}
+
+#[test]
+fn s5b3_list_selection_at_the_tail_pins_the_page_until_scrolled() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = opened(dir.path(), 0);
+    app.blocks.fold();
+    let initial = draw(&app, WIDTH, HEIGHT);
+    assert_eq!(app.body_scroll, 0);
+    assert_eq!(selected(&app).as_deref(), Some("tool"));
+    assert!(
+        initial
+            .iter()
+            .any(|r| r.contains("#1 public.tool_completed"))
+    );
+    for n in 1..=3 {
+        app.note_row(format!("append {n}"));
+        let screen = draw(&app, WIDTH, HEIGHT);
+        assert_eq!(app.frame_body.borrow().reveal.from_end, n, "append {n}");
+        assert_eq!(screen, initial, "selection at append {n}");
+    }
+    app.scroll_body(false);
+    let tail = draw(&app, WIDTH, HEIGHT);
+    assert!(tail.iter().any(|row| row.contains("append 3")));
+    assert!(
+        tail.iter()
+            .any(|row| row.contains(&app.anchor_line().unwrap()))
+    );
+    app.leave_body_focus();
+    app.note_row("following".into());
+    assert!(
+        draw(&app, WIDTH, HEIGHT)
+            .iter()
+            .any(|row| row.contains("following"))
+    );
+}
