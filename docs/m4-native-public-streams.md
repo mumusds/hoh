@@ -808,6 +808,7 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | --- | --- | --- | --- |
 | claude assistant 信封的 `thinking_display`（字符串）、`thinking_duration_ms`（整数） | claude 7 | 产品表 reviewed_ignored；评审方封闭列表加这两个成员，`gate.rs` `ignored_member` 固定类型 | 只出现在 thinking 块的帧上：请求里的 `thinking.display` 取值，以及该块流式输出用了多少毫秒；thinking 块本身就不投影。2.1.333 可执行文件里的类型定义与说明与此一致（2.1.346 是字节码，只有名字） |
 | pi `message_end` 中 toolResult 的 `details` | pi 85 | 产品表 reviewed_ignored；评审方在自己的 pi 字面表（`judge/gate/pi.rs`，L7）里单独判定，引 pi 85；该表不读产品族表，每行引显示它的录制行，没有录制的行引接纳它的审查记录，漂移测试要求两表相同 | pi-ai 1.10.0 `dist/types.d.ts` 的 `ToolResultMessage.details`（可选，类型由工具决定）。它是 `tool_execution_end.result.details` 在消息历史里的副本，投影仍只读后者的 `fullOutputError` |
+| pi 失败回复的 assistant `message_start` 中的 `errorMessage`（字符串）、`durationMs`（整数）、`thinkingLevel`（字符串） | `_provider-faults/pi/1.8.0/rpc-fault-429-retry-after` 9 | 产品表与评审方 `gate/pi.rs` 分别判为 reviewed_ignored | 回复还没开始流式输出就失败时，pi-agent-core `dist/agent-loop.js`（1.8.0 与 1.10.0 逐字节相同）直接用最终消息的副本发 `message_start`，紧跟的 `message_end`（第 10 行）内容相同；错误文本只从 `message_end` 读取，若在 `message_start` 也读就会发布两次。另两个成员在 `message_end` 早已是 reviewed_ignored。pi-ai 的 `AssistantMessage` 把三者都列为可选，两个版本的定义相同 |
 | claude `system/thinking_tokens` | claude 3、4、5… | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | 流式输出时对当前回复思考量的估计（`estimated_tokens` 及增量），不是 API 用量样本，也不是上下文占用；用量样本是 assistant 的 `message.usage` 与 result 的 `usage`，忽略它不会漏掉用量 |
 | claude `system/background_tasks_changed` | claude 11、17 | 同上 | 后台任务列表，无用量 |
 | claude `system/task_updated` | claude 15 | 同上 | 后台任务的状态变化，无用量 |
@@ -822,6 +823,11 @@ system 子类型、toolResult 里 `details` 旁的未知成员，都有各自的
 **与正式运行原始流的核对。** 第 5、6 次正式运行的 claude 与 pi 原始流（只读，未复制）按更新后的表逐帧核对，没有其他未评审的形状。
 其中 pi 的 `details` 内容是 `piSetupExitCode`，它不在 pi 1.10.0 包内；录制里的内容是截断信息（`fullOutputPath`、`truncation`）。
 `details` 整体不读取内容，两者判定相同。
+
+**故障模式（DC-LIVESHAPE L8）。** 供应商报错后的重试也是正式运行会遇到的模式，所以 `_provider-faults/` 下的录制同样算准入依据。
+pi 1.5.0、1.6.0、1.8.0 的故障录制共有 42 个失败的 `message_start`，三个成员的类型处处一致，每个都与下一帧 `message_end` 的
+`message` 完全相同。两侧各有一个测试逐帧核对已提交的全部 pi 录制：产品不发布 `unreviewed_native_shape`，评审方全部接受；同一帧里
+多一个未知成员，或把三者放到 `message` 之外，仍被拒绝。
 
 ## M4-T05 C2b 工具输出重读
 

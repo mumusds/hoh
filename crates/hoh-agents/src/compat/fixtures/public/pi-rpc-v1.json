@@ -5,7 +5,8 @@
   "tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl",
   "tests/fixtures/protocol/pi/1.6.0/rpc-invalid-model/stdout.jsonl",
   "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
-  "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl"
+  "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
+  "tests/fixtures/protocol/_provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl"
  ],
  "cases": {
   "message": {
@@ -882,6 +883,19 @@
      },
      "timestamp": 1
     }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "model": "fake-model",
+     "stopReason": "error",
+     "timestamp": 1,
+     "errorMessage": "429 rate limited",
+     "durationMs": 13,
+     "thinkingLevel": "off"
+    }
    }
   ],
   "reject": [
@@ -946,6 +960,20 @@
      },
      "timestamp": 1,
      "x_extra": 1
+    }
+   },
+   {
+    "type": "message_start",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "model": "fake-model",
+     "stopReason": "error",
+     "timestamp": 1,
+     "errorMessage": "429 rate limited",
+     "durationMs": 13,
+     "thinkingLevel": "off",
+     "x_start": 1
     }
    }
   ]

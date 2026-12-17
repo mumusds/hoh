@@ -62,9 +62,12 @@ member          message_start/message[role=assistant]/role                      
 member          message_start/message[role=assistant]/responseId                   string        S1-c
 ignored         message_start/message[role=assistant]/api                          string        pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/content                      array         pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
+ignored         message_start/message[role=assistant]/durationMs                   integer       _provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl:9
+ignored         message_start/message[role=assistant]/errorMessage                 string        _provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/model                        string        pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/provider                     string        pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/stopReason                   string        pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
+ignored         message_start/message[role=assistant]/thinkingLevel                string        _provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/timestamp                    integer       pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
 ignored         message_start/message[role=assistant]/usage                        object        pi/1.10.0/rpc-read-file-success/stdout.jsonl:9
 

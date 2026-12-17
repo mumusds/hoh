@@ -870,9 +870,13 @@
       {
        "path": "tests/fixtures/protocol/pi/1.8.0/rpc-read-file-success/stdout.jsonl",
        "sha256": "119569de46ae1aebfcd8eb810bc285826e4238759b7a1b14a1e97df43cb3d70c"
+      },
+      {
+       "path": "tests/fixtures/protocol/_provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl",
+       "sha256": "2935ba6602aec777c92c13bdb61b5b4660c56dc6ac63194601e2a1cac3148b2c"
       }
      ],
-     "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of rpc-read-file-success has members 1.6.1's or 1.6.0's recordings already have or the table already reviews: the assistant thinking content block (thinking, thinkingSignature) and thinking_* message events are reviewed as never projected, the assistant message_end's durationMs, rawStopReason, thinkingLevel and usage reasoning are reviewed_ignored, the system message has 1.6.1's top-level members (its reviewed_ignored sections and toolsAdded hold fewer entries); so no new member to decide. pi-agent-core dist/types.d.ts is byte-identical (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d), docs/rpc.md, docs/json.md and docs/rpc-extension-ui.md are byte-identical to 1.6.1's (npm tarballs); dist/core/agent-session.d.ts (9aac1437... -> 20a47452...) adds only tree navigation and private prompt helpers, pi-ai dist/types.d.ts (e1cdc7dd... -> c45636137...) adds image API names and request options (not stream members) and an optional Usage.imageOutput (image output tokens, a subset of output like reasoning: reviewed_ignored in the assistant message_end's usage; not in this recording); known-frames equal 1.6.1's (26 keys, same sources); --help adds only --agent-dir (a launch option for the config directory, which HoH sets through PI_CODING_AGENT_DIR)"
+     "evidence": "M4-T11 S2-b3 (agent snapshot snap-20261205-ac36c23c147a, live, first attempt): every frame of rpc-read-file-success has members 1.6.1's or 1.6.0's recordings already have or the table already reviews: the assistant thinking content block (thinking, thinkingSignature) and thinking_* message events are reviewed as never projected, the assistant message_end's durationMs, rawStopReason, thinkingLevel and usage reasoning are reviewed_ignored, the system message has 1.6.1's top-level members (its reviewed_ignored sections and toolsAdded hold fewer entries); so no new member to decide. pi-agent-core dist/types.d.ts is byte-identical (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d), docs/rpc.md, docs/json.md and docs/rpc-extension-ui.md are byte-identical to 1.6.1's (npm tarballs); dist/core/agent-session.d.ts (9aac1437... -> 20a47452...) adds only tree navigation and private prompt helpers, pi-ai dist/types.d.ts (e1cdc7dd... -> c45636137...) adds image API names and request options (not stream members) and an optional Usage.imageOutput (image output tokens, a subset of output like reasoning: reviewed_ignored in the assistant message_end's usage; not in this recording); known-frames equal 1.6.1's (26 keys, same sources); --help adds only --agent-dir (a launch option for the config directory, which HoH sets through PI_CODING_AGENT_DIR); M4-T11 S2-b5 fix 1b (DC-LIVESHAPE L8): the provider-fault recording rpc-fault-429-retry-after (the same snapshot, real CLI against a fake provider answering 429, record_faults.py; its own provenance.json beside it): the failed response's assistant message_start carries errorMessage, durationMs and thinkingLevel (line 9), the message_end after it the same object (line 10); reviewed_ignored at message_start: message_end's errorMessage stays the one read"
     },
     {
      "version": "1.10.0",
@@ -986,7 +990,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "fcb8ad7182f801eafc4901729bc16c9d59fe5f89627a3021bb731f3f4c9c220e"
+    "sha256": "e42067624b6834bc7a903151fd77e2d395b74437b5400987b41e557c479a2f3f"
    },
    "public_derived_from": [
     {
@@ -1004,11 +1008,15 @@
     {
      "path": "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
      "sha256": "83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4"
+    },
+    {
+     "path": "tests/fixtures/protocol/_provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl",
+     "sha256": "2935ba6602aec777c92c13bdb61b5b4660c56dc6ac63194601e2a1cac3148b2c"
     }
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "c9a7d03c4aa24c7589ba8e80f8f5eaed1c24a7d16d9beb363cc837cb03b1081a"
+    "sha256": "7b412bdbcba86052f32dca5f671984e85234aa18357ff696127fc2396407f891"
    },
    "selection": {
     "kind": "active"
