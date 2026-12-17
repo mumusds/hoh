@@ -263,6 +263,39 @@ class Barrier:
     run_id: str
     attempt_id: str
 
+    def _matches_window(self, run_id, events):
+        # The caller supplies both watermarks independently of the observed events.
+        # Never sort, filter out an intervening event, or infer the sender from row one.
+        if (type(self.first) is not int or self.first < 0 or type(self.last) is not int
+                or self.last != self.first + len(KINDS) or self.run_id != run_id
+                or not isinstance(self.attempt_id, str) or not self.attempt_id.strip()):
+            return False
+        blocks = set()
+        for event in events:
+            seq = event.get('seq')
+            if type(seq) is not int:
+                return False
+            if seq <= self.first:
+                if blocks:
+                    return False
+                continue
+            if seq > self.last:
+                if len(blocks) != len(KINDS):
+                    return False
+                continue
+            n = len(blocks) + 1
+            payload = event.get('payload')
+            if (seq != self.first + n or event['kind'] != 'public.message'
+                    or event.get('attempt_id') != self.attempt_id or not isinstance(payload, dict)
+                    or payload.get('attempt_id') != self.attempt_id
+                    or payload.get('text') != f't05 appended block {n}'):
+                return False
+            block = payload.get('block_id')
+            if not isinstance(block, str) or not block.strip() or block in blocks:
+                return False
+            blocks.add(block)
+        return len(blocks) == len(KINDS)
+
 
 def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events,
                       last_recheck_ns, driver, teardown=None, barrier=None):
@@ -296,6 +329,8 @@ def _export_and_commands(model, project, records, receipts, before, *, run_id, c
     if not isinstance(events, (list, tuple)) or any(
             not isinstance(e, dict) or e.get('run_id') != run_id
             or e.get('kind') not in ('public.message', 'public.activity', 'public.diagnostic') for e in events):
+        return _result('UNEXPECTED_EVENT')
+    if barrier is not None and (type(barrier) is not Barrier or not barrier._matches_window(run_id, events)):
         return _result('UNEXPECTED_EVENT')
     try:
         names = _names(records)
