@@ -475,3 +475,10 @@ impl ObjectScan {
         self.candidates.is_empty()
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod mark_tests;
+/// The resolver before the mark was compacted (IDLERSS-01): what `mark_tests` compares with.
+#[cfg(all(test, debug_assertions))]
+#[allow(dead_code)]
+mod reference;

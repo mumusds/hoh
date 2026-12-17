@@ -3523,6 +3523,8 @@ impl Reader {
 }
 
 #[cfg(test)]
+mod reader_cache_tests;
+#[cfg(test)]
 mod tests;
 
 pub use inputs::routing::{InputOutcome, InputRouted, InputRouting};
