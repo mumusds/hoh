@@ -2671,3 +2671,73 @@ async fn a_blocked_capability_verifier_is_dispatched_once_its_rebound_session_ha
     );
     Ok(())
 }
+
+/// CR-067 decision 2: `turn_recorded` reads its staffing series by event id, without `events_kind_seq` and with it. By
+/// kind it would read every `team.binding_blocked` of the project, inside the writer's transaction.
+#[cfg(debug_assertions)]
+#[test]
+fn s2cp07b_turn_recorded_searches_its_series_without_and_with_the_kind_index() -> R {
+    use crate::persistence::{MIGRATIONS, get_run_trace, migrate};
+    let mut wrong = Vec::new();
+    for kind_index in [false, true] {
+        let mut conn = Connection::open_in_memory()?;
+        let sink = get_run_trace::install(&mut conn)?;
+        migrate(&conn, &MIGRATIONS[..7])?;
+        if kind_index {
+            conn.execute_batch(include_str!(
+                "../../../../../contracts/sql/008_events_kind_index.sql"
+            ))?;
+        }
+        conn.execute_batch(
+            "INSERT INTO projects(project_id, repo_path, created_at) VALUES ('p', '/repo', 'now');
+             INSERT INTO events(project_id, event_id, kind, payload_json, created_at) VALUES
+               ('p', 'S/1', 'team.binding_blocked', json_object('cause', 'turn', 'attempt_id', 'A'), 'now'),
+               ('p', 'S/2', 'team.binding_blocked', json_object('cause', 'start', 'attempt_id', 'B'), 'now'),
+               ('p', 'S1/1', 'team.binding_blocked', json_object('cause', 'turn', 'attempt_id', 'C'), 'now');",
+        )?;
+        let observer = get_run_trace::observe("s2cp07b-turn-recorded");
+        let recording = sink.record(0, "s2cp07b-turn-recorded");
+        assert!(super::turn_recorded(&conn, "S", "A")?);
+        drop(recording);
+        let statements: Vec<String> = observer
+            .take()
+            .into_iter()
+            .flat_map(|trace| trace.statements)
+            .collect();
+        let [sql] = &statements[..] else {
+            return Err(format!("expected one statement: {statements:?}").into());
+        };
+        // Another cause, and another series beside it.
+        assert!(!super::turn_recorded(&conn, "S", "B")?);
+        assert!(!super::turn_recorded(&conn, "S", "C")?);
+        for qpsg in [false, true] {
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+                qpsg,
+            )?;
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(
+                    rusqlite::params![
+                        None::<String>,
+                        None::<String>,
+                        None::<String>,
+                        None::<String>
+                    ],
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            println!("S2CP07B_PLAN kind_index={kind_index} qpsg={qpsg} turn_recorded: {plan:?}");
+            let reads: Vec<&String> = plan.iter().filter(|line| line.contains("events")).collect();
+            if reads
+                != [
+                    "SEARCH events USING INDEX sqlite_autoindex_events_1 (event_id>? AND event_id<?)",
+                ]
+            {
+                wrong.push(format!("kind_index={kind_index} qpsg={qpsg}: {plan:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

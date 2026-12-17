@@ -8,6 +8,8 @@ use super::super::read_sql::ReadSql;
 use crate::ids::child_id;
 use crate::persistence::{MIGRATIONS, PersistError, baseline, consult, migrate, readiness};
 
+mod tests_kind_index;
+
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Unrelated events of the small store; the big one has 16 times as many.
@@ -162,8 +164,9 @@ fn event_scans(plan: &[String]) -> Vec<&String> {
         .collect()
 }
 
-/// The closed list of Slice A and the plan line each statement must show (study 5.1 red 1). Slice B grows it to every
-/// `ReadSql` variant. It stands beside the register because read_sql.rs is ADR-044 D2's whole-file template.
+/// The closed list of Slice A and the plan line each statement must show (study 5.1 red 1). Every `ReadSql` variant has
+/// its plan in `tests_kind_index::PLANS`. Both lists stand beside the register because read_sql.rs is ADR-044 D2's
+/// whole-file template.
 const READ_PLANS: &[(&str, &[&str])] = &[
     (
         "SpecQuestions",
@@ -330,7 +333,7 @@ fn s2cp07a_the_callers_read_what_they_read_before() -> R {
     assert_eq!(
         words(ReadSql::BaselineUnsettled.sql()),
         words(OLD_BASELINE_UNSETTLED),
-        "the control loop's project-wide read stays until Slice B"
+        "the control loop's project-wide read keeps its text"
     );
     Ok(())
 }
@@ -370,6 +373,7 @@ mod traced {
     use super::*;
     use crate::persistence::get_run_trace::{self, Sink};
     use crate::persistence::pages::QueryStats;
+    use crate::persistence::spec_review;
     use crate::persistence::writer::{self, Change, Commit, Ctx, StateCas};
     use crate::protocol::TaskState;
     use std::collections::{BTreeMap, BTreeSet};
@@ -495,9 +499,6 @@ mod traced {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
-    /// The judgement's statements that still scan `events`: no index of theirs exists before Slice B (CR-067), which
-    /// empties this list.
-    const SLICE_B: [&str; 3] = ["SpecAuthors", "SpecIdentities", "SpecReviewOpened"];
     /// The judgement's statements that scan a specification table (its key leads with the requirement's or the
     /// criterion's id): their work is the project's specification rows', not the events'.
     const SPECIFICATION_ROWS: [&str; 2] = ["RevisionCriteria", "RevisionRequirements"];
@@ -528,12 +529,12 @@ mod traced {
     }
 
     #[test]
-    fn s2cp07a_the_settle_judgement_reads_events_by_index_except_slice_bs() -> R {
-        for (run, spec, slice_b) in [
+    fn s2cp07a_the_settle_judgement_reads_events_by_index() -> R {
+        for (run, spec) in [
             // With a review report: every read of the judgement.
-            ("R", "s1", &SLICE_B[..]),
+            ("R", "s1"),
             // Without one: the judgement stops at the report.
-            ("R2", "s2", &["SpecReviewOpened"][..]),
+            ("R2", "s2"),
         ] {
             let work = settle_work(run, spec)?;
             let grown = growing(run, &work);
@@ -545,10 +546,10 @@ mod traced {
             };
             assert_eq!(
                 grown,
-                set(slice_b),
+                set(&[]),
                 "{run}: the statements whose work grows with the unrelated events"
             );
-            let expected = &set(slice_b) | &set(&SPECIFICATION_ROWS);
+            let expected = set(&SPECIFICATION_ROWS);
             assert_eq!(
                 scanning(|s| s.0.fullscan_steps),
                 expected,
@@ -560,9 +561,84 @@ mod traced {
                 "{run}: full scans at 16N"
             );
         }
-        // The readiness reads this slice rewrote are in the judgement of a reported specification.
+        // The readiness reads slice A rewrote, and those CR-067's index serves, are in the judgement of a reported
+        // specification.
         let reads = settle_work("R", "s1")?;
-        assert!(reads.contains_key("SpecQuestions") && reads.contains_key("SpecReviewRun"));
+        for name in [
+            "SpecQuestions",
+            "SpecReviewRun",
+            "SpecReviewOpened",
+            "SpecIdentities",
+            "SpecAuthors",
+        ] {
+            assert!(reads.contains_key(name), "{name}");
+        }
+        Ok(())
+    }
+
+    /// CR-067 decision 4: whether a run's specification review is due. R2's is, so both of its searches of `events` run to
+    /// their end: no CURRENT report of s2, and no opened review of it with a task that has not ended.
+    #[test]
+    fn s2cp07b_the_review_due_read_does_not_grow_with_the_events() -> R {
+        let mut work = Work::new();
+        for (big, unrelated) in [(false, N), (true, 16 * N)] {
+            let (conn, sink) = traced_world(unrelated)?;
+            assert_eq!(spec_review::due(&conn, "R")?, None, "R's review reported");
+            let (due, statements) = record(&sink, "s2cp07b-due", || {
+                Ok(spec_review::due(&conn, "R2")?.map(|due| due.spec_id))
+            })?;
+            assert_eq!(due.as_deref(), Some("s2"));
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let args = [text("R2"), text(spec_review::REPORTED), text(OPENED)];
+            let stats = measure(&conn, &statements[0], &args)?;
+            let entry = work.entry("SpecReviewDue".to_owned()).or_default();
+            if big {
+                entry.1 = stats
+            } else {
+                entry.0 = stats
+            }
+        }
+        assert_eq!(growing("due(R2)", &work), set(&[]), "grows with the events");
+        for (name, (small, big)) in &work {
+            assert_eq!(
+                (small.fullscan_steps, big.fullscan_steps),
+                (0, 0),
+                "{name}: full scans"
+            );
+        }
+        Ok(())
+    }
+
+    /// CR-067 decision 4: the consult lookups stay on their run's index at the product's schemas 7 and 8, so they name no
+    /// index (naming the kind index would lose `run_id`).
+    #[test]
+    fn s2cp07b_the_consult_lookups_search_their_run_at_schemas_7_and_8() -> R {
+        let (conn, sink) = traced_world(0)?;
+        let ((), lookups) = record(&sink, "s2cp07b-consult", || {
+            assert!(consult::is_child(&conn, "D")? && consult::finished(&conn, "D")?);
+            Ok(())
+        })?;
+        assert_eq!(lookups.len(), 2, "{lookups:?}");
+        let mut wrong = Vec::new();
+        for version in [7, 8] {
+            let conn = tests_kind_index::product_schema(version)?;
+            for qpsg in [false, true] {
+                for (name, sql) in ["ConsultChild", "ConsultFinished"].iter().zip(&lookups) {
+                    let found = tests_kind_index::reads(&conn, qpsg, sql)?;
+                    println!("S2CP07B_PLAN schema={version} qpsg={qpsg} {name}: {found:?}");
+                    if found
+                        != [
+                            "SCAN CONSTANT ROW",
+                            "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=?)",
+                            "SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (task_id=?)",
+                        ]
+                    {
+                        wrong.push(format!("schema {version} qpsg={qpsg} {name}: {found:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 

@@ -1045,6 +1045,125 @@ fn test_064_01_cr052_006_adds_the_binding_index_and_a_failed_006_restores_005() 
     Ok(())
 }
 
+/// The schema's tables, indexes and triggers, by type and name.
+fn schema_objects(conn: &Connection) -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
+    conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+}
+
+/// CR-067: migration 8 only adds `events_kind_seq` on `events(kind, seq)`. A failed 008 restores the 007 database (rows,
+/// schema, version); the real one adds exactly that index, keeps every table's rows, and a 007 binary is refused
+/// afterwards.
+#[test]
+fn test_064_01_cr067_008_adds_the_kind_index_and_a_failed_008_restores_007() -> R {
+    let Some(&(8, sql)) = MIGRATIONS.get(7) else {
+        return Err("the product has no migration 8".into());
+    };
+    assert_eq!(
+        sql,
+        include_str!("../../../../../contracts/sql/008_events_kind_index.sql")
+    );
+    let conn = populated()?;
+    assert_eq!(migrate(&conn, &MIGRATIONS[..7])?, 7);
+    let (v7, v7_objects) = (snapshot(&conn)?, schema_objects(&conn)?);
+    // Inject after the index and both version writes.
+    let broken = format!("{sql}\nSELECT cr067_injected_missing_function();");
+    let mut migrations = MIGRATIONS[..7].to_vec();
+    migrations.push((8, &broken));
+    let err = migrate(&conn, &migrations).unwrap_err();
+    assert!(
+        err.to_string().contains("cr067_injected_missing_function"),
+        "{err}"
+    );
+    assert_eq!(user_version(&conn)?, 7);
+    assert_eq!(snapshot(&conn)?, v7, "a failed 008 restores 007");
+    assert_eq!(schema_objects(&conn)?, v7_objects);
+    fk_on(&conn)?;
+    assert_eq!(migrate(&conn, &MIGRATIONS[..8])?, 8);
+    // Only schema_migrations gains its row 8; every other table keeps its rows.
+    let mut v8 = snapshot(&conn)?;
+    let mut rows = v8
+        .remove("schema_migrations")
+        .ok_or("no schema_migrations")?
+        .1;
+    let eight = rows.pop().ok_or("no migration row")?;
+    assert_eq!(eight.first(), Some(&Value::Integer(8)), "{eight:?}");
+    let mut before = v7.clone();
+    let earlier = before
+        .remove("schema_migrations")
+        .ok_or("no schema_migrations")?
+        .1;
+    assert_eq!(rows, earlier, "migrations 1..7 stay recorded");
+    assert_eq!(v8, before, "008 changes no other table");
+    let v8_objects = schema_objects(&conn)?;
+    let added: Vec<_> = v8_objects
+        .iter()
+        .filter(|object| !v7_objects.contains(object))
+        .collect();
+    assert_eq!(
+        added,
+        [&(
+            "index".to_owned(),
+            "events_kind_seq".to_owned(),
+            Some("CREATE INDEX events_kind_seq ON events(kind,seq)".to_owned())
+        )]
+    );
+    assert_eq!(
+        v8_objects.len(),
+        v7_objects.len() + 1,
+        "008 drops or changes no object"
+    );
+    assert_eq!(migrate(&conn, &MIGRATIONS[..8])?, 8, "reopen runs nothing");
+    assert!(matches!(
+        migrate(&conn, &MIGRATIONS[..7]),
+        Err(PersistError::SchemaTooNew {
+            found: 8,
+            supported: 7
+        })
+    ));
+    fk_on(&conn)?;
+    Ok(())
+}
+
+/// CR-067, migration and reopen safety: a disk without room for the index (SQLITE_FULL while 008 builds it, through
+/// `max_page_count`) leaves the 007 database as it was, on this connection and reopened; with room it migrates.
+#[test]
+fn test_064_01_cr067_008_without_room_restores_007() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL")?;
+    assert_eq!(migrate(&conn, &MIGRATIONS[..7])?, 7);
+    conn.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/project','now');
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+         INSERT INTO events(project_id,event_id,kind,payload_json,created_at)
+         SELECT 'p', 'e' || i, 'adapter.item', '{}', 'now' FROM n;",
+    )?;
+    let (v7, v7_objects) = (snapshot(&conn)?, schema_objects(&conn)?);
+    let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))?;
+    match migrate(&conn, MIGRATIONS) {
+        Err(PersistError::Migration { version: 8, detail })
+            if detail.contains("database or disk is full") => {}
+        other => return Err(format!("008 without room: {other:?}").into()),
+    }
+    fk_on(&conn)?;
+    assert_eq!(user_version(&conn)?, 7);
+    assert_eq!(snapshot(&conn)?, v7, "008 without room restores 007");
+    assert_eq!(schema_objects(&conn)?, v7_objects);
+    drop(conn);
+    // The limit is the connection's, so a new one has room.
+    let conn = Connection::open(&path)?;
+    assert_eq!(user_version(&conn)?, 7);
+    assert_eq!(snapshot(&conn)?, v7, "reopened");
+    assert_eq!(schema_objects(&conn)?, v7_objects);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
+    fk_on(&conn)?;
+    Ok(())
+}
+
 /// CR-064: compare every column and the order independently of the mirror.
 /// The ordering of the authority here is the insertion order before VACUUM.
 fn assert_attempt_bindings(db: &Connection) -> R {
