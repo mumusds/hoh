@@ -1448,6 +1448,20 @@ async fn test_011_05_s2bp_fix2_r304_a_kept_registration_goes_once_the_end_that_w
         1,
         "a rolled-back end keeps it"
     );
+    // S2BP-R-502: an unrelated commit between the rolled-back end and the retry must not consume
+    // read marks left behind by the failed end (kills mutant MC3: forget_reads emptied).
+    assert!(
+        store
+            .record_public(&attempt, epoch, part("unrelated-between-retries", 0, 1))
+            .await?
+            .is_some(),
+        "unrelated commit between failed end and retry must commit"
+    );
+    assert_eq!(
+        store.unwritten_public(&attempt).len(),
+        1,
+        "an unrelated commit after a rolled-back end must keep the registration"
+    );
     assert!(store.runner_finished(&attempt, ending).await?);
     assert!(
         store.unwritten_public(&attempt).is_empty(),
@@ -2179,13 +2193,10 @@ fn group_path_sql() -> R<Vec<String>> {
         include_str!("../writer.rs"),
         "insert",
     )?));
-    // C5SSE-R-400: also EXPLAIN hold::stopped (called by writer::insert).
+    // C5SSE-R-400 / LOW17-R-153: also EXPLAIN hold::stopped (called by writer::insert), sharing its exact SQL.
     // `ui::insert_live` runs registered `StmtId` statements only, whose plans are covered by
     // `query_sql::tests::registered_query_plans_use_declared_identity_and_range_searches`.
-    texts.push(format!(
-        "SELECT state FROM main.runs WHERE run_id = ?1 AND {}",
-        super::super::hold::not_held("?1")
-    ));
+    texts.push(super::super::hold::stopped_query());
     for id in [
         crate::persistence::query_sql::StmtId::UiIndexSchemaReady,
         crate::persistence::query_sql::StmtId::GenerationCreate,
@@ -3147,6 +3158,11 @@ fn test_064_05_low17_r153_group_path_sql_matches_hold_stopped() -> R {
         hold_queries[0].starts_with("SELECT state FROM main.runs WHERE run_id = ?1 AND EXISTS("),
         "LOW17-R-153: group_path_sql must EXPLAIN hold::stopped (AND EXISTS), got: {}",
         hold_queries[0]
+    );
+    assert_eq!(
+        hold_queries[0],
+        &super::super::hold::stopped_query(),
+        "LOW17-R-153: group_path_sql must share hold::stopped_query()"
     );
     Ok(())
 }

@@ -806,22 +806,33 @@ pub(super) fn withheld(
     if registrations.is_empty() {
         return Ok(());
     }
+    let mut ended: std::collections::HashSet<String> = {
+        // S2BP-R-305: load already-ended blocks (gap with `reason` or complete part) once per
+        // attempt end instead of scanning `public_native_parts` once per registration.
+        let mut statement = tx
+            .prepare(
+                "SELECT p.block_id FROM public_native_parts p JOIN events e ON e.seq=p.created_seq \
+                 WHERE p.attempt_id=?1 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
+                 OR json_extract(e.payload_json,'$.complete')=1)",
+            )
+            .map_err(sqlite_error)?;
+        let rows = statement
+            .query_map(params![attempt], |r| r.get::<_, String>(0))
+            .map_err(sqlite_error)?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(sqlite_error)?);
+        }
+        out
+    };
     let mut id = identity(tx, attempt)?.ok_or_else(|| {
         PersistError::IntegrityViolation("withheld public answer has no attempt".into())
     })?;
     id.current = false;
     for (stream, block, _, registration) in registrations {
         // A gap is the one part with a `reason` (the gap builder's); a complete part reads `complete` true.
-        let ended: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM public_native_parts p JOIN events e ON e.seq=p.created_seq \
-                 WHERE p.attempt_id=?1 AND p.block_id=?2 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
-                 OR json_extract(e.payload_json,'$.complete')=1))",
-                params![attempt, block],
-                |r| r.get(0),
-            )
-            .map_err(sqlite_error)?;
-        if ended {
+        // Recording `block` here also keeps a duplicate registration for the same block from emitting a second gap.
+        if !ended.insert(block.clone()) {
             continue;
         }
         let native = registration["native_item_id"].as_str().unwrap_or_default();

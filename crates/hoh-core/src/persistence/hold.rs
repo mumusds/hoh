@@ -95,17 +95,18 @@ pub(super) fn of_run(alias: &str, run: &str) -> String {
     )
 }
 
+/// The exact SQL statement executed by [`stopped`], shared with the history-cost EXPLAIN guard (LOW17-R-153).
+pub(super) fn stopped_query() -> String {
+    format!(
+        "SELECT state FROM main.runs WHERE run_id = ?1 AND {}",
+        stopped_sql("?1")
+    )
+}
+
 /// The state run `run` stopped in, when it is stopped (none for a run not stopped, or not there).
 pub(super) fn stopped(conn: &Connection, run: &str) -> Result<Option<RunState>, PersistError> {
     let state: Option<String> = conn
-        .query_row(
-            &format!(
-                "SELECT state FROM main.runs WHERE run_id = ?1 AND {}",
-                stopped_sql("?1")
-            ),
-            params![run],
-            |r| r.get(0),
-        )
+        .query_row(&stopped_query(), params![run], |r| r.get(0))
         .optional()
         .map_err(sqlite_error)?;
     state
