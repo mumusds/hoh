@@ -2690,6 +2690,977 @@ class Flake68Fix2(Base):
         self.assertGreaterEqual(len(pre_empty),2,f'A3: pre-reap scan stopped before 2 consecutive empty scans: {pre_empty}')
         self.assertGreaterEqual(len(post_empty),2,f'A3: post-reap scan stopped before 2 consecutive empty scans: {post_empty}')
 
+class Flake68Fix3(Base):
+    """DC-FLAKE68 Amendment 3 (C1-C14) reds and locks for round-3 findings (FL68-R-300..R-306, R-350..R-360)."""
+    _WORKER=(
+        'import ctypes,os,signal,sys,threading,time\n'
+        'from pathlib import Path\n'
+        'mode=sys.argv[1];d=Path(sys.argv[2])\n'
+        'def pub(name,data):\n'
+        ' p=d/name;q=d/(name+".tmp");q.write_text(data);q.replace(p)\n'
+        'def ident(name):\n'
+        ' st=Path("/proc/self/stat").read_bytes().rsplit(b")",1)[1].split()\n'
+        ' pub(name,f"{os.getpid()} {int(st[19])} {os.getpgrp()} {os.getsid(0)}")\n'
+        'def wait(name,sec):\n'
+        ' end=time.monotonic()+sec\n'
+        ' while not (d/name).exists() and time.monotonic()<end:time.sleep(0.002)\n'
+        ' return (d/name).exists()\n'
+        'orig=os.getpgrp();ident("leader")\n'
+        'if mode=="auto":\n'
+        ' os._exit(0)\n'
+        'if mode=="ignore-term":\n'
+        ' signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+        ' ident("ready")\n'
+        ' if wait("challenge",12):ident("answer")\n'
+        ' os._exit(0)\n'
+        'if os.fork():\n'
+        ' if not wait("ready",5):os._exit(81)\n'
+        ' os._exit(0)\n'
+        'for fd in (0,1,2):\n'
+        ' try:os.close(fd)\n'
+        ' except OSError:pass\n'
+        'os.setpgid(0,0)\n'
+        'def respond():\n'
+        ' if mode=="zthread":\n'
+        '  stop=time.monotonic()+4\n'
+        '  while Path("/proc/self/stat").read_bytes().rsplit(b")",1)[1].split()[0]!=b"Z":\n'
+        '   if time.monotonic()>stop:os._exit(82)\n'
+        '   time.sleep(0.002)\n'
+        '  pub("tid",str(threading.get_native_id()))\n'
+        ' ident("ready")\n'
+        ' if wait("challenge",15):ident("answer")\n'
+        ' os._exit(0)\n'
+        'if mode=="zthread":\n'
+        ' th=threading.Thread(target=respond);th.start()\n'
+        ' ctypes.CDLL(None).pthread_exit(None)\n'
+        'else:respond()\n'
+    )
+    def setUp(self):
+        super().setUp()
+        self._orig_mask=signal.pthread_sigmask(signal.SIG_BLOCK,())
+        self._orig_handlers={s:signal.getsignal(s) for s in (*snap.SHIELDED,signal.SIGCHLD)}
+        self.addCleanup(self._restore_signals)
+    def _restore_signals(self):
+        signal.pthread_sigmask(signal.SIG_BLOCK,snap.SHIELDED)
+        while True:
+            try:info=signal.sigtimedwait(snap.SHIELDED,0)
+            except InterruptedError:continue
+            if info is None:break
+        for s,h in self._orig_handlers.items():signal.signal(s,h)
+        signal.pthread_sigmask(signal.SIG_SETMASK,self._orig_mask)
+    def _swapped_handlers(self) -> list[str]:
+        return [s.name for s,h in self._orig_handlers.items() if s in snap.SHIELDED and signal.getsignal(s)!=h]
+    @staticmethod
+    def _sigblk_self() -> int:
+        for line in Path('/proc/self/status').read_bytes().splitlines():
+            if line.startswith(b'SigBlk:'):return int(line.split()[1],16)
+        raise AssertionError('SigBlk missing from /proc/self/status')
+    @staticmethod
+    def _proc_stat(pid: int) -> tuple[int,int,int,str]|None:
+        try:
+            f=Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()
+            return int(f[19]),int(f[2]),int(f[3]),f[0].decode('ascii','replace')
+        except (OSError,IndexError,ValueError):
+            return None
+    @staticmethod
+    def _live_session_tasks(sid: int) -> list[tuple[int,int,str]]:
+        out=[]
+        for n in os.listdir('/proc'):
+            if not n.isdigit():continue
+            try:tids=os.listdir(f'/proc/{n}/task')
+            except OSError:continue
+            for t in tids:
+                if not t.isdigit():continue
+                try:f=Path(f'/proc/{n}/task/{t}/stat').read_bytes().rsplit(b')',1)[1].split()
+                except (OSError,IndexError,ValueError):continue
+                if int(f[3])==sid and f[0] not in (b'Z',b'X',b'x'):
+                    out.append((int(n),int(t),f[0].decode('ascii','replace')))
+        return out
+    @staticmethod
+    def _exc_text(exc: BaseException) -> str:
+        parts=[];cur:BaseException|None=exc
+        while cur is not None and len(parts)<8:
+            parts.append(f'{type(cur).__name__}: {cur}')
+            for note in getattr(cur,'__notes__',()):parts.append(str(note))
+            cur=cur.__cause__ or cur.__context__
+        return ' | '.join(parts)
+    def _wait_until(self, cond, limit: float=4.0) -> bool:
+        end=time.monotonic()+limit
+        while not cond():
+            if time.monotonic()>=end:return False
+            time.sleep(0.01)
+        return True
+    def _atomic_ints(self, p: Path, limit: float=4.0) -> list[int]:
+        self.assertTrue(self._wait_until(p.exists,limit),f'{p.name} not written')
+        return [int(x) for x in p.read_text().split()]
+    def _kill_verified_pid(self, pid: int, start: int, sid: int|None=None, pgid: int|None=None) -> None:
+        if pid<=1:return
+        cur=self._proc_stat(pid)
+        if cur is None or cur[0]!=start:return
+        if sid is not None and cur[2]!=sid:return
+        if pgid is not None and cur[1]!=pgid:return
+        try:fd=os.pidfd_open(pid)
+        except ProcessLookupError:return
+        try:
+            again=self._proc_stat(pid)
+            if again is not None and again[0]==start:
+                with contextlib.suppress(ProcessLookupError):signal.pidfd_send_signal(fd,signal.SIGKILL)
+        finally:os.close(fd)
+    def _install_worker(self, stand: StandIn) -> None:
+        hook=f"a=sys.argv[1:]\nif len(a)==3 and a[0]=='fl68f3':\n sys.argv=[sys.argv[0],*a[1:]]\n exec({self._WORKER!r})\n"
+        stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n',hook,1))
+    def _install_hook(self, stand: StandIn, body: str) -> None:
+        hook="a=sys.argv[1:]\nif a[:1]==['fl68f3']:\n"+''.join(' '+l+'\n' for l in body.splitlines())
+        stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n',hook,1))
+
+    def test_flake68_fix3_r350_z_main_thread_live_worker_killed_no_injection(self):
+        # FL68-R-350 (critical, C1): a same-session setpgid member whose main thread called pthread_exit (stat 'Z')
+        # while its worker thread stays alive MUST be killed via verified pidfd with NO fault injection, and leader reaped.
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
+        d=self.base/'r350';d.mkdir();actual=[];real_popen=subprocess.Popen
+        def cleanup():
+            (d/'challenge').touch(exist_ok=True)
+            if (d/'ready').exists():
+                cpid,cstart,_,csid=map(int,(d/'ready').read_text().split())
+                self._kill_verified_pid(cpid,cstart,sid=csid)
+            for p,st in actual:
+                self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+            return p
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen):
+            rec,_=snap.probe_copy(c,'claude',['fl68f3','zthread',str(d)],stand.environ,task='fl68f3')
+        self.assertEqual(rec['exit_code'],0)
+        self.assertEqual(len(actual),1)
+        p,lstart=actual[0]
+        mrec=self._atomic_ints(d/'ready')
+        self.assertEqual(mrec[3],p.pid,'worker must share session with leader')
+        self.assertNotEqual(mrec[2],p.pid,'worker left pgid via setpgid(0,0)')
+        (d/'challenge').touch()
+        time.sleep(0.15)
+        self.assertFalse((d/'answer').exists(),'R-350: Z-main-thread worker answered challenge after probe_copy')
+        self.assertEqual(self._live_session_tasks(p.pid),[],'R-350: live task remained in session')
+        lst=self._proc_stat(p.pid)
+        self.assertTrue(lst is None or lst[0]!=lstart,'R-350: leader was left unreaped')
+        self.assertIsNotNone(p.returncode)
+        self.assertEqual(self.staging_children(),[])
+
+    def test_flake68_fix3_r351_proc_stat_eio_not_treated_as_gone(self):
+        # FL68-R-351 (critical, C2): EIO reading one member's /proc/<pid>/stat is 'unknown', NEVER 'gone';
+        # scan is incomplete so probe_copy MUST fail naming the unknown pid and EIO rather than returning OK.
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
+        d=self.base/'r351';d.mkdir();actual=[];reads=[];real_popen=subprocess.Popen;real_rb=Path.read_bytes
+        def cleanup():
+            (d/'challenge').touch(exist_ok=True)
+            if (d/'ready').exists():
+                cpid,cstart,_,csid=map(int,(d/'ready').read_text().split())
+                self._kill_verified_pid(cpid,cstart,sid=csid)
+            for p,st in actual:
+                self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+            return p
+        def read_bytes(path):
+            if path.name=='stat' and (d/'ready').exists() and path.parent.name==(d/'ready').read_text().split()[0] and sys._getframe(1).f_code.co_name=='_read_proc_stat':
+                reads.append(str(path));raise OSError(errno.EIO,'r351-stat-eio')
+            return real_rb(path)
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(Path,'read_bytes',read_bytes),\
+             patch.object(snap,'GROUP_EMPTY_TIMEOUT',0.4):
+            with self.assertRaises(snap.MakeFailed) as cm:
+                snap.probe_copy(c,'claude',['fl68f3','setpgid',str(d)],stand.environ,task='fl68f3')
+        self.assertGreaterEqual(len(reads),1)
+        mrec=self._atomic_ints(d/'ready')
+        text=self._exc_text(cm.exception)
+        self.assertIn(str(mrec[0]),text,'R-351/C2: unknown pid must be named in failure')
+        self.assertTrue('r351-stat-eio' in text or str(errno.EIO) in text or 'Input/output error' in text,text)
+        # C5: leader must still be reaped even on not-proved path.
+        p,lstart=actual[0]
+        lst=self._proc_stat(p.pid)
+        self.assertTrue(lst is None or lst[0]!=lstart,'C5: leader must be reaped even on not-proved failure')
+
+    def test_flake68_fix3_r352_sigchld_ign_refused_and_lost_leader_no_killpg(self):
+        # FL68-R-352 (high, C3): (a) SIGCHLD=SIG_IGN refused at entry before creating/spawning anything;
+        # (b) simulated LOST leader (ECHILD) sends NO killpg of any kind after LOST, drains via pidfds, and fails naming LOST.
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
+        with self.subTest('SIGCHLD=SIG_IGN refused at entry'):
+            mt_root=self.base/'sigchld-root';spawned=[]
+            real_popen=subprocess.Popen
+            def no_spawn(*a,**k):spawned.append(a);return real_popen(*a,**k)
+            old_chld=signal.signal(signal.SIGCHLD,signal.SIG_IGN)
+            try:
+                with patch.object(snap.subprocess,'Popen',side_effect=no_spawn):
+                    with self.assertRaises(snap.MakeFailed) as cm1:snap.make(mt_root,stand.environ,task='fl68f3')
+                    with self.assertRaises(snap.MakeFailed) as cm2:
+                        snap.probe_copy(c,'claude',['fl68f3','auto',str(self.base)],stand.environ,task='fl68f3')
+                    with self.assertRaises(snap.MakeFailed) as cm3:
+                        snap.observe_snapshot(c,stand.environ,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+            finally:signal.signal(signal.SIGCHLD,old_chld)
+            self.assertFalse(mt_root.exists(),'C3: make created directory despite SIGCHLD=SIG_IGN')
+            self.assertEqual(spawned,[],'C3: probe spawned despite SIGCHLD=SIG_IGN')
+            for cm in (cm1,cm2,cm3):self.assertIn('SIGCHLD',str(cm.exception))
+        with self.subTest('simulated LOST leader sends no killpg after LOST and drains via pidfds'):
+            d=self.base/'r352-lost';d.mkdir();actual=[];killpg_after_lost=[];lost_at=[];real_popen=subprocess.Popen
+            real_killpg=os.killpg;real_waitid=os.waitid
+            def cleanup():
+                (d/'challenge').touch(exist_ok=True)
+                if (d/'ready').exists():
+                    cpid,cstart,_,csid=map(int,(d/'ready').read_text().split())
+                    self._kill_verified_pid(cpid,cstart,sid=csid)
+                for p,st in actual:
+                    self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                    with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                    for f in (p.stdout,p.stderr):
+                        if f:f.close()
+            self.addCleanup(cleanup)
+            def spy_popen(*a,**k):
+                p=real_popen(*a,**k)
+                if k.get('start_new_session'):
+                    st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+                return p
+            def lost_waitid(idtype,pid,opts):
+                res=real_waitid(idtype,pid,opts)
+                if actual and pid==actual[-1][0].pid and res is not None:
+                    # Simulate kernel SA_NOCLDWAIT auto-reap: reap the exited leader outside tool and raise ECHILD.
+                    if not lost_at:
+                        with contextlib.suppress(ChildProcessError):os.waitpid(pid,os.WNOHANG)
+                        lost_at.append(pid)
+                    raise ChildProcessError(errno.ECHILD,'simulated SA_NOCLDWAIT auto-reap')
+                return res
+            def spy_killpg(pg,sig):
+                if lost_at and pg==lost_at[0]:
+                    killpg_after_lost.append((pg,int(sig)))
+                    if sig:raise ProcessLookupError()
+                return real_killpg(pg,sig)
+            with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+                 patch.object(os,'waitid',side_effect=lost_waitid),\
+                 patch.object(os,'killpg',side_effect=spy_killpg):
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.probe_copy(c,'claude',['fl68f3','setpgid',str(d)],stand.environ,task='fl68f3')
+            self.assertTrue(lost_at,'LOST injection did not fire')
+            self.assertEqual(killpg_after_lost,[],f'R-352/C3: killpg sent after LOST: {killpg_after_lost}')
+            mrec=self._atomic_ints(d/'ready')
+            (d/'challenge').touch();time.sleep(0.15)
+            self.assertFalse((d/'answer').exists(),'C3: session member survived LOST leader drain')
+            text=self._exc_text(cm.exception).lower()
+            self.assertTrue('lost' in text or 'echild' in text,text)
+
+    def test_flake68_fix3_r353_term_grace_does_not_exhaust_sigkill_retry_window(self):
+        # FL68-R-353 (high, C5): a probe ignoring SIGTERM exhausts the TERM grace window; a single transient EAGAIN
+        # on the first SIGKILL must still be retried in its own step window and kill the probe.
+        stand=StandIn(self.base/'install');self._install_worker(stand)
+        c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
+        d=self.base/'r353';d.mkdir();actual=[];sent=[];rec=[];real_popen=subprocess.Popen;real_kp=os.killpg
+        def cleanup():
+            (d/'challenge').touch(exist_ok=True)
+            for p,st in actual:
+                self._kill_verified_pid(p.pid,st,pgid=p.pid)
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.addCleanup(cleanup)
+        def spy_popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):
+                st=self._proc_stat(p.pid);self.assertIsNotNone(st);actual.append((p,st[0]))
+                rec.extend(self._atomic_ints(d/'ready'))
+            return p
+        def spy_kp(pg,sig):
+            if actual and pg==actual[-1][0].pid:
+                sent.append(int(sig))
+                if sig==signal.SIGKILL and sent.count(int(signal.SIGKILL))==1:
+                    raise OSError(errno.EAGAIN,'r353-first-sigkill-eagain')
+            return real_kp(pg,sig)
+        with patch.object(snap.subprocess,'Popen',side_effect=spy_popen),\
+             patch.object(os,'killpg',side_effect=spy_kp),\
+             patch.object(snap,'PROBE_TIMEOUT',0.15):
+            with self.assertRaises(snap.MakeFailed) as cm:
+                snap.probe_copy(c,'claude',['fl68f3','ignore-term',str(d)],stand.environ,task='fl68f3')
+        self.assertIn('did not exit within',str(cm.exception))
+        self.assertGreaterEqual(sent.count(int(signal.SIGKILL)),2,f'R-353: SIGKILL was not retried: {sent}')
+        (d/'challenge').touch();time.sleep(0.15)
+        self.assertFalse((d/'answer').exists(),'R-353: leader survived transient SIGKILL EAGAIN and answered challenge')
+        self.assertEqual(self._live_session_tasks(actual[0][0].pid),[])
+        self.assertEqual(self.staging_children(),[])
+
+    def test_flake68_fix3_r354_identity_refresh_eagain_after_fchmod_and_unlink(self):
+        # FL68-R-354 (high, C6): (a) EAGAIN on fstat right after own fchmod retries on held fd and removes staging;
+        # (b) EAGAIN on parent fstat right after own unlink + EINTR on next open retries and removes staging;
+        # (c) permanent EIO on fstat after own fchmod reports refresh failure (never 'changed after make created it').
+        with self.subTest('EAGAIN on fstat after fchmod'):
+            stand=StandIn(self.base/'install-a',version_exit=17);root=self.base/'snaps-a'
+            real_cs=snap.cleanup_staging;real_chmod=os.fchmod;real_fstat=os.fstat
+            in_cs=[];pending=[];hits=[]
+            def cs(*a,**k):in_cs.append(1);return real_cs(*a,**k)
+            def ch(fd,*a,**k):
+                r=real_chmod(fd,*a,**k)
+                if in_cs and not hits:pending.append(fd)
+                return r
+            def fs(fd):
+                if pending and fd==pending[0] and not hits:
+                    hits.append(fd);raise OSError(errno.EAGAIN,'r354-fstat-after-fchmod')
+                return real_fstat(fd)
+            with patch.object(snap,'cleanup_staging',cs),patch.object(os,'fchmod',ch),patch.object(os,'fstat',fs):
+                with self.assertRaises(snap.MakeFailed) as cm:snap.make(root,stand.environ,task='fl68f3')
+            self.assertEqual(len(hits),1)
+            self.assertNotIn('changed after make created it',str(cm.exception))
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
+        with self.subTest('EAGAIN on parent fstat after unlink then EINTR on next open'):
+            stand=StandIn(self.base/'install-b',version_exit=17);root=self.base/'snaps-b'
+            real_cs=snap.cleanup_staging;real_unlink=os.unlink;real_fstat=os.fstat;real_open=os.open
+            actions=[];pending=[]
+            def cs(*a,**k):actions.append('cs');return real_cs(*a,**k)
+            def ul(*a,**k):
+                r=real_unlink(*a,**k)
+                if actions==['cs']:actions.append('unlink');pending.append(k['dir_fd'])
+                return r
+            def fs(fd):
+                if pending and fd==pending[0]:
+                    pending.clear();actions.append('fstat-eagain');raise OSError(errno.EAGAIN,'r354-fstat-after-unlink')
+                return real_fstat(fd)
+            def op(*a,**k):
+                if actions and actions[-1]=='fstat-eagain':
+                    actions.append('open-eintr');raise OSError(errno.EINTR,'r354-next-open')
+                return real_open(*a,**k)
+            with patch.object(snap,'cleanup_staging',cs),patch.object(os,'unlink',ul),patch.object(os,'fstat',fs),patch.object(os,'open',op):
+                with self.assertRaises(snap.MakeFailed) as cm:snap.make(root,stand.environ,task='fl68f3')
+            self.assertEqual(len(actions),4,actions)
+            self.assertNotIn('changed after make created it',str(cm.exception))
+            self.assertEqual(sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else [],[])
+        with self.subTest('permanent EIO on fstat after fchmod reports refresh failure, not outside change'):
+            stand=StandIn(self.base/'install-c',version_exit=17);root=self.base/'snaps-c'
+            real_cs=snap.cleanup_staging;real_chmod=os.fchmod;real_fstat=os.fstat
+            in_cs=[];target_fd=[];hits=[]
+            def cs(*a,**k):in_cs.append(1);return real_cs(*a,**k)
+            def ch(fd,*a,**k):
+                r=real_chmod(fd,*a,**k)
+                if in_cs and not target_fd:target_fd.append(fd)
+                return r
+            def fs(fd):
+                if target_fd and fd==target_fd[0]:
+                    hits.append(fd);raise OSError(errno.EIO,'r354-perm-fstat-eio')
+                return real_fstat(fd)
+            with patch.object(snap,'cleanup_staging',cs),patch.object(os,'fchmod',ch),patch.object(os,'fstat',fs):
+                with self.assertRaises(snap.MakeFailed) as cm:snap.make(root,stand.environ,task='fl68f3')
+            self.assertGreaterEqual(len(hits),1)
+            text=self._exc_text(cm.exception)
+            self.assertIn('r354-perm-fstat-eio',text)
+            self.assertNotIn('changed after make created it',text)
+
+    def test_flake68_fix3_r355_trace_finish_permanent_scan_eio_and_subreaper_emfile(self):
+        # FL68-R-355 (high, C6): (a) permanent EIO on first trace.finish scan is NEVER cleared by later success;
+        # (b) transient EMFILE on subreaper restore retries and succeeds; permanent/exhausted failure is reported.
+        stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+        real_popen=subprocess.Popen;real_scan=snap._Trace.scan
+        for mode in ('scan-eio','subreaper-transient-then-ok','subreaper-emfile-exhausted'):
+            with self.subTest(mode):
+                scans=[];armed=[];ps=[]
+                def start(cmd,*a,**k):
+                    if not k.get('start_new_session'):return real_popen(cmd,*a,**k)
+                    k=dict(k);k.pop('preexec_fn',None)
+                    p=real_popen([PY,'-c','import time;time.sleep(4)'],*a,**k);ps.append(p);return p
+                def scan_fn(tr):
+                    scans.append(len(scans)+1)
+                    if mode=='scan-eio' and len(scans)==1:raise OSError(errno.EIO,'r355-first-scan-eio')
+                    return real_scan(tr)
+                def sub_fn(on):
+                    armed.append(on)
+                    if not on:
+                        if mode=='subreaper-transient-then-ok' and armed.count(False)==1:
+                            raise OSError(errno.EMFILE,'r355-transient-emfile')
+                        if mode=='subreaper-emfile-exhausted':
+                            raise OSError(errno.EMFILE,'r355-exhausted-emfile')
+                    return False
+                try:
+                    with patch.object(snap,'_child_subreaper',side_effect=sub_fn),\
+                         patch.object(snap.subprocess,'Popen',side_effect=start),\
+                         patch.object(snap._Trace,'begin',lambda tr,a:None),\
+                         patch.object(snap._Trace,'run',lambda tr,a,*rest:None),\
+                         patch.object(snap._Trace,'scan',scan_fn),\
+                         patch.object(snap,'CLEANUP_RETRY_BOUND',0.15),\
+                         patch.object(snap,'_ptrace',side_effect=AssertionError('no tracer')):
+                        if mode=='subreaper-transient-then-ok':
+                            r=snap.observe_snapshot(c,env,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+                            self.assertIn(r['status'],('PASS','FAIL','BLOCKED'))
+                            self.assertGreaterEqual(armed.count(False),2,'R-355: transient EMFILE on subreaper restore not retried')
+                        else:
+                            with self.assertRaises(snap.MakeFailed) as cm:
+                                snap.observe_snapshot(c,env,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+                            want='r355-first-scan-eio' if mode=='scan-eio' else 'r355-exhausted-emfile'
+                            self.assertIn(want,self._exc_text(cm.exception))
+                finally:
+                    for p in ps:
+                        with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                        for f in (p.stdout,p.stderr):
+                            if f:f.close()
+                self.assertEqual(self.staging_children(),[])
+
+    def test_flake68_fix3_r356_r305_typeerror_inside_trace_poll_not_swallowed(self):
+        # FL68-R-356 / R-305 (high, C6): real TypeError inside _Trace.poll during _Trace.run must NOT be swallowed
+        # or cause trace.run to re-execute.
+        stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+        real_popen=subprocess.Popen;real_poll=snap._Trace.poll;ps=[];events=[]
+        def start(cmd,*a,**k):
+            if not k.get('start_new_session'):return real_popen(cmd,*a,**k)
+            k=dict(k);k.pop('preexec_fn',None)
+            p=real_popen([PY,'-c','pass'],*a,**k);ps.append(p);return p
+        def fail_poll(tr,*a,**k):
+            if not k.get('reaping'):
+                events.append('non-reaping-poll')
+                if len(events)==1:raise TypeError('r356-poll-typeerror')
+            return real_poll(tr,*a,**k)
+        try:
+            with patch.object(snap,'_child_subreaper',return_value=False),\
+                 patch.object(snap.subprocess,'Popen',side_effect=start),\
+                 patch.object(snap._Trace,'begin',lambda tr,a:None),\
+                 patch.object(snap._Trace,'poll',fail_poll),\
+                 patch.object(snap,'_ptrace',side_effect=AssertionError('no tracer')):
+                with self.assertRaises(TypeError) as cm:
+                    snap.observe_snapshot(c,env,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+        finally:
+            for p in ps:
+                with contextlib.suppress(OSError,subprocess.TimeoutExpired):p.wait(timeout=5)
+                for f in (p.stdout,p.stderr):
+                    if f:f.close()
+        self.assertIn('r356-poll-typeerror',str(cm.exception))
+        self.assertEqual(events,['non-reaping-poll'],'R-356: trace.run re-executed after TypeError')
+        self.assertEqual(self.staging_children(),[])
+
+    def test_flake68_fix3_r357_preexec_failure_plus_eprobe_close_eio_keeps_both(self):
+        # FL68-R-357 (high, C6/A5): real preexec_fn failure plus EIO on closing E-probe home.fd must keep BOTH
+        # reasons in probe_copy and in main(['probe', ...]) JSON output.
+        stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+        real_popen=subprocess.Popen;real_rm=snap._remove_owned_dir;real_close=os.close
+        for via_cli in (False,True):
+            with self.subTest(via_cli=via_cli):
+                closing=[]
+                def spawn(*a,**k):
+                    if k.get('start_new_session'):
+                        def fail_preexec():raise RuntimeError('r357-preexec-boom')
+                        k=dict(k);k['preexec_fn']=fail_preexec
+                    return real_popen(*a,**k)
+                def rm_home(fd,owned):
+                    out=real_rm(fd,owned);closing.append(owned.fd);return out
+                def fail_close(fd):
+                    real_close(fd)
+                    if closing and fd==closing[0]:
+                        closing.clear();raise OSError(errno.EIO,'r357-home-close-eio')
+                if via_cli:
+                    buf=io.StringIO()
+                    with patch.object(snap.subprocess,'Popen',side_effect=spawn),\
+                         patch.object(snap,'_remove_owned_dir',side_effect=rm_home),\
+                         patch.object(os,'close',side_effect=fail_close),\
+                         contextlib.redirect_stdout(buf):
+                        rc=snap.main(['probe',str(c),'claude','--','--version'])
+                    payload=json.loads(buf.getvalue())
+                    self.assertEqual(rc,1)
+                    self.assertIn('r357-home-close-eio',payload['reason'])
+                    self.assertIn('preexec_fn',payload['reason'])
+                else:
+                    with patch.object(snap.subprocess,'Popen',side_effect=spawn),\
+                         patch.object(snap,'_remove_owned_dir',side_effect=rm_home),\
+                         patch.object(os,'close',side_effect=fail_close):
+                        with self.assertRaises(snap.MakeFailed) as cm:
+                            snap.probe_copy(c,'claude',['--version'],env,task='fl68f3')
+                    text=self._exc_text(cm.exception)
+                    self.assertIn('r357-home-close-eio',text)
+                    self.assertIn('preexec_fn',text)
+                self.assertEqual(self.staging_children(),[])
+
+    def test_flake68_fix3_r358_deadline_after_one_empty_scan_is_not_proof(self):
+        # FL68-R-358 (medium, C4): reaching the deadline after only 1 complete empty scan is NEVER proof;
+        # terminate_group MUST raise TimeoutError.
+        class Model:
+            pid=99999999;returncode=None
+            def wait(self,timeout=None):self.returncode=0;return 0
+        m=Model();calls=[];clock=[0.0]
+        def scan(sid,exclude_pid=None):
+            calls.append(('scan',exclude_pid));clock[0]+=5.01;return [],True
+        def kp(g,sig):
+            calls.append(('killpg',int(sig)))
+            if sig==0:raise ProcessLookupError()
+        with patch.object(snap,'_waitid_exited',return_value=True),\
+             patch.object(snap,'_scan_session_members',side_effect=scan),\
+             patch.object(os,'killpg',side_effect=kp),\
+             patch.object(time,'monotonic',side_effect=lambda:clock[0]):
+            with self.assertRaises(TimeoutError):
+                snap.terminate_group(m)
+        # C5: leader must still be reaped even on not-proved path.
+        self.assertEqual(m.returncode,0,'C5: leader must be reaped even when pre-reap drain was not proved')
+
+    def test_flake68_fix3_r359_observe_unreaped_root_pre_reap_drain_and_group_bound(self):
+        # FL68-R-359 (medium, C7): (a) unreaped root at _Trace.finish runs >= 2 pre-reap session scans before reaping
+        # the root and >= 2 post-reap scans after; (b) session drain uses GROUP_EMPTY_TIMEOUT, separate from REAP_TIMEOUT.
+        with self.subTest('pre-reap session drain before root reap'):
+            class Model:
+                pid=99999999;returncode=None
+            tr=snap._Trace(Model(),lambda _:None);events=[]
+            def wait(pid,flags):events.append('reap');return pid,9
+            def scan(sid,exclude_pid=None):events.append('post' if tr.root_reaped else 'pre');return [],True
+            def kp(g,sig):
+                events.append(('killpg',int(sig)))
+                if sig==0:raise ProcessLookupError()
+            with patch.object(os,'kill',lambda p,sig:events.append(('kill',int(sig)))),\
+                 patch.object(os,'killpg',side_effect=kp),\
+                 patch.object(os,'waitpid',side_effect=wait),\
+                 patch.object(snap,'_processes',return_value={}),\
+                 patch.object(snap,'_scan_session_members',side_effect=scan):
+                res=tr.finish()
+            self.assertIsNone(res,f'unexpected finish error: {res}; events={events}')
+            self.assertIn('reap',events)
+            reap_idx=events.index('reap')
+            self.assertGreaterEqual(events[:reap_idx].count('pre'),2,f'R-359: expected >=2 pre-reap scans before reap: {events}')
+            self.assertGreaterEqual(events[reap_idx+1:].count('post'),2,f'R-359: expected >=2 post-reap scans after reap: {events}')
+        with self.subTest('session drain uses GROUP_EMPTY_TIMEOUT not REAP_TIMEOUT'):
+            class Model2:
+                pid=99999999;returncode=0
+            tr2=snap._Trace(Model2(),lambda _:None);tr2.root_reaped=True;tr2.live.clear()
+            stuck=[{'pid':99999998,'state':'S','ppid':1,'pgid':99999998,'sid':99999999,'flags':0,'start':123}]
+            t0=time.monotonic()
+            with patch.object(snap,'GROUP_EMPTY_TIMEOUT',0.15),\
+                 patch.object(snap,'REAP_TIMEOUT',10.0),\
+                 patch.object(snap,'_processes',return_value={}),\
+                 patch.object(snap,'_scan_session_members',return_value=(stuck,True)),\
+                 patch.object(snap,'_kill_session_member',return_value=(True,None)):
+                res=tr2.finish()
+            elapsed=time.monotonic()-t0
+            self.assertIsNotNone(res)
+            self.assertLess(elapsed,2.5,f'R-359/C7: finish used REAP_TIMEOUT instead of GROUP_EMPTY_TIMEOUT ({elapsed:.2f}s)')
+
+    def test_flake68_fix3_r360_c1_untraced_z_entry_present_in_running_and_signalled(self):
+        # FL68-R-360 under C1: a known untraced entry whose leader thread stat shows 'Z' (may still have live worker
+        # threads) MUST NOT be skipped by _Trace._running() and MUST still receive verified pidfd SIGKILL while matching
+        # start time; a recycled pid (different start time) must NOT be signalled.
+        class Model:
+            pid=99999999;returncode=0
+        tr=snap._Trace(Model(),lambda _:None);tr.root_reaped=True;tr.live.clear()
+        tr.untraced[99999998]={'pid':99999998,'ppid':1,'fd':88888888,'start':42,'exes':[],'argv':[]}
+        tr.untraced[99999997]={'pid':99999997,'ppid':1,'fd':88888887,'start':99,'exes':[],'argv':[]}
+        signals=[]
+        def fake_stat(pid):
+            if pid==99999998:return {'pid':99999998,'state':'Z','ppid':1,'pgid':99999998,'sid':99999999,'flags':0,'start':42}
+            if pid==99999997:return {'pid':99999997,'state':'S','ppid':1,'pgid':99999997,'sid':1,'flags':0,'start':555}
+            return None
+        with patch.object(snap,'_read_proc_stat',side_effect=fake_stat),\
+             patch.object(snap,'_stat',side_effect=lambda p:fake_stat(int(p.split('/')[2])) if '/proc/' in p else None),\
+             patch.object(snap,'_processes',return_value={}),\
+             patch.object(snap,'_scan_session_members',return_value=([],True)),\
+             patch.object(snap,'GROUP_EMPTY_TIMEOUT',0.15),\
+             patch.object(signal,'pidfd_send_signal',side_effect=lambda fd,sig:signals.append((fd,int(sig)))):
+            self.assertIn(99999998,tr._running(),'C1: Z-main-thread untraced entry must not be skipped as dead')
+            self.assertNotIn(99999997,tr._running(),'C1: recycled pid must not be reported running')
+            res=tr.finish()
+        self.assertIsNotNone(res)
+        self.assertIn((88888888,int(signal.SIGKILL)),signals,'C1: Z-main-thread untraced entry must get pidfd SIGKILL')
+        self.assertNotIn((88888887,int(signal.SIGKILL)),signals,'C1: recycled pid must never be signalled')
+
+    def test_flake68_fix3_r300_c9_entry_sig_block_race_never_leaks_mask(self):
+        # FL68-R-300 (high, C9, P1/P1b): (a) deterministic exception raised by pthread_sigmask(SIG_BLOCK, non_empty)
+        # AFTER blocking takes effect MUST restore caller's exact mask; (b) bounded real-signal stress test (2 s).
+        with self.subTest('deterministic SIG_BLOCK raise restores caller mask'):
+            real_mask=signal.pthread_sigmask;fired=[]
+            def race_mask(how,sigs):
+                old=real_mask(how,sigs)
+                if how==signal.SIG_BLOCK and sigs and not fired:
+                    fired.append(1);raise snap.Terminated('SIGTERM')
+                return old
+            with patch.object(signal,'pthread_sigmask',side_effect=race_mask):
+                with self.assertRaises(snap.Terminated):
+                    snap.probe_copy(Path('/nonexistent/not-a-snapshot'),'claude',[],{'PATH':'/usr/bin:/bin'})
+            self.assertEqual(fired,[1])
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK,()),self._orig_mask,
+                             'R-300/C9: caller signal mask was left blocked after entry SIG_BLOCK raised')
+        with self.subTest('bounded real-signal entry stress'):
+            armed=[False];ran=[]
+            def h(sig,frame):
+                ran.append(signal.Signals(sig).name)
+                if armed[0]:armed[0]=False;raise snap.Terminated(signal.Signals(sig).name)
+            for s in (signal.SIGTERM,signal.SIGHUP):signal.signal(s,h)
+            code=('import os,random,signal,sys,time\np=int(sys.argv[1]);end=time.monotonic()+10\n'
+                  'while os.getppid()==p and time.monotonic()<end:\n os.kill(p,signal.SIGTERM);time.sleep(random.uniform(0.00002,0.0004))\n')
+            sender=subprocess.Popen([PY,'-c',code,str(os.getpid())])
+            def stop_sender():
+                if sender.poll() is None:
+                    fd=os.pidfd_open(sender.pid)
+                    try:
+                        with contextlib.suppress(ProcessLookupError):signal.pidfd_send_signal(fd,signal.SIGKILL)
+                    finally:os.close(fd)
+                sender.wait(timeout=5)
+            self.addCleanup(stop_sender)
+            bad=[];end=time.monotonic()+2.0;env={'PATH':'/usr/bin:/bin'}
+            while time.monotonic()<end and not bad:
+                try:
+                    armed[0]=True
+                    try:snap.probe_copy(Path('/nonexistent/not-a-snapshot'),'claude',[],env)
+                    except (snap.Blocked,snap.MakeFailed):pass
+                    armed[0]=False
+                except snap.Terminated:
+                    armed[0]=False
+                left=signal.pthread_sigmask(signal.SIG_BLOCK,())^self._orig_mask
+                if left:bad.append(sorted(signal.Signals(x).name for x in left))
+            stop_sender()
+            self.assertEqual(bad,[],f'R-300/C9: real-signal stress leaked blocked signals: {bad}')
+            ran.clear();os.kill(os.getpid(),signal.SIGHUP);time.sleep(0.02)
+            self.assertIn('SIGHUP',ran,'R-300/P1b: caller no longer receives SIGHUP')
+
+    def test_flake68_fix3_r301_c11_work_failure_ranks_before_cleanup_signal(self):
+        # FL68-R-301 (high, C11, P2): work failure (PROBE_TIMEOUT, pipe_held, group_problem) ranks BEFORE a signal
+        # recorded later during cleanup; the signal is attached as a note.
+        with self.subTest('PROBE_TIMEOUT before SIGTERM during group cleanup'):
+            stand=StandIn(self.base/'install-a');ready=self.base/'r301-ready'
+            self._install_hook(stand,
+                'import signal,time\np=os.getppid()\n'
+                'def h(*_):\n os.kill(p,signal.SIGTERM);time.sleep(0.2);os._exit(0)\n'
+                f'signal.signal(signal.SIGTERM,h);open({str(ready)!r},"w").close()\ntime.sleep(60)')
+            c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
+            with patch.object(snap,'PROBE_TIMEOUT',0.4):
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.probe_copy(c,'claude',['fl68f3'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f3')
+            self.assertTrue(ready.exists())
+            text=self._exc_text(cm.exception)
+            self.assertIn('did not exit within',text,'R-301/C11: PROBE_TIMEOUT reason lost')
+            self.assertIn('SIGTERM',text,'R-301/C11: cleanup signal note lost')
+        with self.subTest('pipe_held in run_probe before late SIGTERM'):
+            stand=StandIn(self.base/'install-b');f_ident=self.base/'r301-esc';f_rel=self.base/'r301-rel'
+            child_code=(
+                f'import os,time\nfrom pathlib import Path\n'
+                f'st=Path("/proc/self/stat").read_bytes().rsplit(b")",1)[1].split()\n'
+                f'p=Path({str(f_ident)!r});q=p.with_suffix(".tmp");q.write_text(f"{{os.getpid()}} {{int(st[19])}} {{os.getpgrp()}} {{os.getsid(0)}}");q.replace(p)\n'
+                f'end=time.monotonic()+12\nwhile not Path({str(f_rel)!r}).exists() and time.monotonic()<end:time.sleep(0.01)\n'
+            )
+            self._install_hook(stand,
+                'import subprocess,time\n'
+                f'subprocess.Popen([sys.executable,"-c",{child_code!r}],start_new_session=True)\n'
+                f'end=time.monotonic()+5\nwhile not os.path.exists({str(f_ident)!r}) and time.monotonic()<end:time.sleep(0.01)\n'
+                'os._exit(0)')
+            c=Path(snap.make(self.root,stand.environ,task='fl68f3',now='2026-04-01')['path'])
+            def cleanup_esc():
+                f_rel.touch(exist_ok=True)
+                if f_ident.exists():
+                    pid,st,pg,sd=map(int,f_ident.read_text().split())
+                    self._kill_verified_pid(pid,st,sid=sd,pgid=pg)
+            self.addCleanup(cleanup_esc)
+            import selectors
+            real_sel_cls=selectors.DefaultSelector;sent=[]
+            class TermOnCloseSelector(real_sel_cls):
+                def close(self):
+                    if not sent:sent.append(1);os.kill(os.getpid(),signal.SIGTERM)
+                    return super().close()
+            with patch.object(snap,'READER_GRACE',0.3),patch.object(snap.selectors,'DefaultSelector',TermOnCloseSelector):
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.probe_copy(c,'claude',['fl68f3'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f3')
+            self.assertEqual(sent,[1])
+            text=self._exc_text(cm.exception)
+            self.assertIn('still open',text,'R-301/C11: pipe_held reason lost to cleanup signal')
+            self.assertIn('SIGTERM',text)
+        with self.subTest('pipe_held in _observe_once before late SIGTERM'):
+            import selectors
+            stand,res=self.made();c=Path(res['path']);env={**stand.environ,'PATH':'/usr/bin:/bin'}
+            held=[];real_popen=subprocess.Popen;real_sel_cls=selectors.DefaultSelector;sent=[]
+            self.addCleanup(lambda:[os.close(fd) for fd in held])
+            class TermOnCloseSelectorObs(real_sel_cls):
+                def close(self):
+                    if not sent:sent.append(1);os.kill(os.getpid(),signal.SIGTERM)
+                    return super().close()
+            def spawn_no_ptrace(cmd,*a,**k):
+                if k.get('start_new_session'):
+                    k=dict(k);k.pop('preexec_fn',None)
+                    p=real_popen([PY,'-c','pass'],*a,**k)
+                    held.append(os.open(f'/proc/{p.pid}/fd/1',os.O_WRONLY|os.O_CLOEXEC))
+                    return p
+                return real_popen(cmd,*a,**k)
+            with patch.object(snap,'READER_GRACE',0.3),\
+                 patch.object(snap,'_child_subreaper',return_value=False),\
+                 patch.object(snap.subprocess,'Popen',side_effect=spawn_no_ptrace),\
+                 patch.object(snap._Trace,'begin',lambda tr,a:None),\
+                 patch.object(snap._Trace,'run',lambda tr,a,*rest:None),\
+                 patch.object(snap.selectors,'DefaultSelector',TermOnCloseSelectorObs):
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.observe_snapshot(c,env,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+            self.assertEqual(sent,[1])
+            text=self._exc_text(cm.exception)
+            self.assertIn('still open',text,'R-301/C11: observe pipe_held lost to cleanup signal')
+            self.assertIn('SIGTERM',text)
+
+    def test_flake68_fix3_r302_c10_ignored_sigint_stays_ignored_in_make_and_cli(self):
+        # FL68-R-302 (high, C10, P3/P3b): caller SIGINT=SIG_IGN is NOT blocked, NOT consumed, NOT raised,
+        # and background CLI `make &` completes with rc=0.
+        with self.subTest('in-process make with SIGINT=SIG_IGN'):
+            signal.signal(signal.SIGINT,signal.SIG_IGN)
+            stand=StandIn(self.base/'install-a');sent=self.base/'r302-sent';seen_blk=[]
+            stand.claude_bin.write_text(stand.claude_bin.read_text().replace(
+                'a=sys.argv[1:]\n',
+                f'a=sys.argv[1:]\nif a==["--version"]:\n import signal;os.kill(os.getppid(),signal.SIGINT);open({str(sent)!r},"w").close()\n',1))
+            real_rp=snap.run_probe
+            def spy_rp(*a,**k):seen_blk.append(self._sigblk_self());return real_rp(*a,**k)
+            with patch.object(snap,'run_probe',side_effect=spy_rp):
+                try:
+                    r=snap.make(self.base/'snaps-a',stand.environ,task='fl68f3')
+                except KeyboardInterrupt as exc:
+                    self.fail(f'R-302/C10: ignored SIGINT raised KeyboardInterrupt: {exc!r}')
+            self.assertTrue(sent.exists())
+            self.assertEqual(r['status'],'OK')
+            int_bit=1<<(int(signal.SIGINT)-1)
+            self.assertTrue(seen_blk and all((b&int_bit)==0 for b in seen_blk),f'C10: SIGINT was blocked despite SIG_IGN: {seen_blk}')
+        with self.subTest('CLI background job inherits SIGINT=SIG_IGN'):
+            stand=StandIn(self.base/'install-b');sent=self.base/'r302-cli-sent'
+            stand.claude_bin.write_text(stand.claude_bin.read_text().replace(
+                'a=sys.argv[1:]\n',
+                f'a=sys.argv[1:]\nif a==["--version"]:\n import signal;os.kill(os.getppid(),signal.SIGINT);open({str(sent)!r},"w").close()\n',1))
+            env={k:v for k,v in os.environ.items() if not k.startswith('HOH_')}|stand.environ|{'PYTHONDONTWRITEBYTECODE':'1','PATH':stand.environ['PATH']}
+            for k in ('NODE_OPTIONS','LD_PRELOAD'):env.pop(k,None)
+            p=subprocess.run(['bash','-c','"$0" "$@" & wait $!; echo rc=$?',PY,str(Path(snap.__file__)),
+                              'make','--root',str(self.base/'cli-snaps'),'--task','fl68f3'],
+                             capture_output=True,text=True,env=env,timeout=120)
+            self.assertTrue(sent.exists())
+            self.assertIn('rc=0',p.stdout,f'R-302/P3b: background make failed: stdout={p.stdout[-300:]} stderr={p.stderr[-300:]}')
+
+    def test_flake68_fix3_r303_c12_outcome_fixed_before_unmask_survives_late_signal(self):
+        # FL68-R-303 (high, C12, P6/P6a/P6b): outcome is computed BEFORE unmasking; a signal delivered on unmask
+        # is attached as a note to a failure outcome, or propagates if the outcome was success.
+        def mine(sig,frame):raise snap.Terminated(signal.Signals(sig).name)
+        for s in (signal.SIGTERM,signal.SIGHUP):signal.signal(s,mine)
+        def inject_after_last_drain(stack,sig):
+            real_stw=signal.sigtimedwait;sent=[]
+            def stw(*a):
+                r=real_stw(*a)
+                if r is None and not sent and sys._getframe(2).f_code.co_name=='_finish' and signal.getsignal(signal.SIGTERM) is mine:
+                    sent.append(1);os.kill(os.getpid(),sig)
+                return r
+            stack.enter_context(patch.object(signal,'sigtimedwait',stw))
+            return sent
+        with self.subTest('P6a: staging cleanup reason survives late SIGHUP on unmask'):
+            stand=StandIn(self.base/'install-a')
+            def body(staging,*a,**k):
+                staging.created_unknown.add('planted');raise snap.MakeFailed('r303-probe-fail')
+            with contextlib.ExitStack() as st:
+                st.enter_context(patch.object(snap,'_make_in',side_effect=body))
+                sent=inject_after_last_drain(st,signal.SIGHUP)
+                with self.assertRaises(snap.MakeFailed) as cm:
+                    snap.make(self.base/'snaps-a',stand.environ,task='fl68f3')
+            self.assertEqual(sent,[1])
+            text=self._exc_text(cm.exception)
+            self.assertIn('staging cleanup stopped',text,'R-303/C12: staging cleanup reason lost to late SIGHUP')
+            self.assertIn('SIGHUP',text)
+        with self.subTest('P6b: first recorded SIGTERM survives late SIGHUP on unmask'):
+            stand=StandIn(self.base/'install-b')
+            def body(*a,**k):os.kill(os.getpid(),signal.SIGTERM);snap._check_interrupted()
+            with contextlib.ExitStack() as st:
+                st.enter_context(patch.object(snap,'_make_in',side_effect=body))
+                sent=inject_after_last_drain(st,signal.SIGHUP)
+                with self.assertRaises(snap.Terminated) as cm:
+                    snap.make(self.base/'snaps-b',stand.environ,task='fl68f3')
+            self.assertEqual(sent,[1])
+            self.assertTrue(str(cm.exception).startswith('SIGTERM'),f'R-303/C12: SIGTERM replaced by late SIGHUP: {cm.exception}')
+            self.assertIn('SIGHUP',self._exc_text(cm.exception))
+        with self.subTest('success outcome propagates late SIGHUP on unmask'):
+            with contextlib.ExitStack() as st:
+                sent=inject_after_last_drain(st,signal.SIGHUP)
+                with self.assertRaises(snap.Terminated) as cm:
+                    with snap._masked_entry():pass
+            self.assertEqual(sent,[1])
+            self.assertEqual(str(cm.exception),'SIGHUP')
+        with self.subTest('bounded real-signal exit stress (P6)'):
+            armed=[False]
+            def h(sig,frame):
+                if armed[0]:armed[0]=False;raise snap.Terminated(signal.Signals(sig).name)
+            for s in (signal.SIGTERM,signal.SIGHUP):signal.signal(s,h)
+            code=('import os,random,signal,sys,time\np=int(sys.argv[1]);end=time.monotonic()+10\n'
+                  'while os.getppid()==p and time.monotonic()<end:\n os.kill(p,signal.SIGHUP);time.sleep(random.uniform(0.00002,0.0004))\n')
+            sender=subprocess.Popen([PY,'-c',code,str(os.getpid())])
+            def stop_sender():
+                if sender.poll() is None:
+                    fd=os.pidfd_open(sender.pid)
+                    try:
+                        with contextlib.suppress(ProcessLookupError):signal.pidfd_send_signal(fd,signal.SIGKILL)
+                    finally:os.close(fd)
+                sender.wait(timeout=5)
+            self.addCleanup(stop_sender)
+            bad=[];end=time.monotonic()+2.0
+            while time.monotonic()<end and not bad:
+                first=None
+                try:
+                    armed[0]=True
+                    with snap._masked_entry() as sess:
+                        os.kill(os.getpid(),signal.SIGTERM);sess.poll();first=sess.signals[0].name
+                        sess.record_cleanup('E-probe directory not removed: r303-injected')
+                    armed[0]=False
+                except snap.Terminated as e:
+                    armed[0]=False
+                    if first is not None and (not str(e).startswith(first) or 'r303-injected' not in str(e)):
+                        bad.append((first,self._exc_text(e)))
+                armed[0]=False
+                signal.pthread_sigmask(signal.SIG_SETMASK,self._orig_mask)
+            stop_sender()
+            self.assertEqual(bad,[],f'R-303/C12: late signal replaced first signal or cleanup reason: {bad}')
+
+    def test_flake68_fix3_r304_c13_mkdtemp_and_ctime_probe_register_unknown_on_emfile(self):
+        # FL68-R-304 (medium, C13, P4a-e): _mkdtemp_at (staging and E-probe, open and umask EMFILE) and ctime_probe
+        # register "created, identity unknown" right after create; cleanup refuses unknown identity and names it.
+        import resource
+        lim=resource.getrlimit(resource.RLIMIT_NOFILE)
+        for idx,(staging,where) in enumerate(((True,'open'),(True,'umask'),(False,'open'),(False,'umask'))):
+            with self.subTest(staging=staging,where=where):
+                stand=StandIn(self.base/f'install-{idx}');root=self.base/f'snaps-{idx}'
+                made=[];done=[];real_mkdir=os.mkdir;real_open=os.open;real_umask=snap._umask
+                pat=re.compile(r'^fl68f3-\d+-[a-z0-9_]{8}$' if staging else r'^fl68f3-[a-z0-9_]{8}$')
+                def mkdir(name,*a,**k):
+                    r=real_mkdir(name,*a,**k)
+                    if not made and isinstance(name,str) and pat.match(name) and 'dir_fd' in k:made.append(name)
+                    return r
+                def low(fn,*a,**k):
+                    done.append(1);resource.setrlimit(resource.RLIMIT_NOFILE,(0,lim[1]))
+                    try:return fn(*a,**k)
+                    finally:resource.setrlimit(resource.RLIMIT_NOFILE,lim)
+                def open_(name,*a,**k):
+                    if made and not done and where=='open' and name==made[0]:return low(real_open,name,*a,**k)
+                    return real_open(name,*a,**k)
+                def umask():
+                    if made and not done and where=='umask':return low(real_umask)
+                    return real_umask()
+                with patch.object(os,'mkdir',mkdir),patch.object(os,'open',open_),patch.object(snap,'_umask',umask):
+                    with self.assertRaises(Exception) as cm:snap.make(root,stand.environ,task='fl68f3')
+                self.assertTrue(made and done)
+                left=sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else []
+                self.assertIn(made[0],left,'C13: unknown-identity directory must be refused, not silently deleted')
+                text=self._exc_text(cm.exception)
+                self.assertIn(made[0],text,f'R-304/C13: leftover {made[0]} not named: {text}')
+                self.assertTrue('not removed' in text or 'unknown' in text,text)
+        with self.subTest('ctime_probe EMFILE on remove_entry open'):
+            stand=StandIn(self.base/'install-ctime1');root=self.base/'snaps-ctime1'
+            real_open=os.open;done=[]
+            def open_ct(name,flags,*a,**k):
+                if not done and isinstance(name,str) and '-ctime-' in name and flags==snap.OPEN_ENTRY:
+                    done.append(name);resource.setrlimit(resource.RLIMIT_NOFILE,(0,lim[1]))
+                    try:return real_open(name,flags,*a,**k)
+                    finally:resource.setrlimit(resource.RLIMIT_NOFILE,lim)
+                return real_open(name,flags,*a,**k)
+            err=None
+            with patch.object(os,'open',open_ct):
+                try:snap.make(root,stand.environ,task='fl68f3')
+                except Exception as e:err=e
+            self.assertTrue(done)
+            left=sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else []
+            if left:
+                self.assertIsNotNone(err)
+                text=self._exc_text(err)
+                self.assertIn(done[0],text);self.assertIn('not removed',text)
+        with self.subTest('ctime_probe EIO on fstat after O_CREAT registers unknown'):
+            stand=StandIn(self.base/'install-ctime2');root=self.base/'snaps-ctime2'
+            real_open=os.open;real_fstat=os.fstat;ct_fd=[];done=[]
+            def open_ct2(name,flags,*a,**k):
+                fd=real_open(name,flags,*a,**k)
+                if not ct_fd and isinstance(name,str) and '-ctime-' in name and (flags&os.O_CREAT):
+                    ct_fd.append((fd,name))
+                return fd
+            def fstat_ct2(fd):
+                if ct_fd and fd==ct_fd[0][0] and not done:
+                    done.append(ct_fd[0][1]);raise OSError(errno.EIO,'r304-ctime-fstat-eio')
+                return real_fstat(fd)
+            with patch.object(os,'open',open_ct2),patch.object(os,'fstat',fstat_ct2):
+                with self.assertRaises(Exception) as cm:snap.make(root,stand.environ,task='fl68f3')
+            self.assertTrue(done)
+            left=sorted(os.listdir(root/'.staging')) if (root/'.staging').exists() else []
+            self.assertIn(done[0],left)
+            text=self._exc_text(cm.exception)
+            self.assertIn(done[0],text);self.assertTrue('not removed' in text or 'unknown' in text,text)
+
+    def test_flake68_fix3_r306_c14_real_traceme_git_child_masks_and_multi_signal_exit(self):
+        # FL68-R-306 (medium, C10/C14): (a) real _git, run_probe and _traceme (with _LIBC.ptrace stubbed to 0, no
+        # real ptrace) across all 4 (SIGINT x SIGHUP) entry dispositions asserting exact SigBlk and SigIgn;
+        # (b) 3 signals pending at exit (kills C8); (c) SIGHUP=SIG_IGN and SIGHUP=SIG_DFL drain before restore (kills C4).
+        import shutil
+        term_bit=1<<(int(signal.SIGTERM)-1);hup_bit=1<<(int(signal.SIGHUP)-1);int_bit=1<<(int(signal.SIGINT)-1)
+        git_real=shutil.which('git');self.assertIsNotNone(git_real)
+        real_libc=snap._libc()
+        class NoPtraceLibc:
+            def prctl(self,*a):return real_libc.prctl(*a)
+            def ptrace(self,*a):return 0
+        for idx,(int_disp,hup_disp) in enumerate((
+            (signal.default_int_handler,signal.SIG_DFL),
+            (signal.default_int_handler,signal.SIG_IGN),
+            (signal.SIG_IGN,signal.SIG_DFL),
+            (signal.SIG_IGN,signal.SIG_IGN),
+        )):
+            int_ign=(int_disp is signal.SIG_IGN)
+            with self.subTest(sigint_ign=int_ign,sighup_ign=(hup_disp is signal.SIG_IGN)):
+                signal.signal(signal.SIGINT,int_disp);signal.signal(signal.SIGHUP,hup_disp)
+                log=self.base/f'c14-children-{idx}';fake=self.base/f'c14-fakebin-{idx}';fake.mkdir()
+                rec=lambda who:(
+                    'with open("/proc/self/status","rb") as _s:_t=_s.read().decode()\n'
+                    f'with open({str(log)!r},"a") as _o:_o.write({who!r}+" "+" ".join(l.replace("\\t","") for l in _t.splitlines() if l.startswith(("SigBlk","SigIgn")))+"\\n")\n'
+                )
+                write(fake/'git','import os,sys\n'+rec('git')+f'os.execv({git_real!r},[{git_real!r}]+sys.argv[1:])\n',0o755,f'#!{PY}')
+                stand=StandIn(self.base/f'c14-install-{idx}')
+                stand.claude_bin.write_text(stand.claude_bin.read_text().replace('a=sys.argv[1:]\n','a=sys.argv[1:]\n'+rec('probe'),1))
+                root=self.base/f'c14-snaps-{idx}'
+                with patch.dict(os.environ,{'PATH':f'{fake}:'+os.environ['PATH']}):
+                    r=snap.make(root,stand.environ,task='fl68f3')
+                    c=Path(r['path'])
+                    env={**stand.environ,'PATH':'/usr/bin:/bin'}
+                    snap.probe_copy(c,'claude',['--version'],env,task='fl68f3')
+                    # Exercise the REAL _traceme preexec_fn in observe_snapshot with only _LIBC.ptrace stubbed to 0!
+                    real_popen=subprocess.Popen
+                    def obs_spawn(cmd,*a,**k):
+                        if k.get('start_new_session'):
+                            # Keep the real preexec_fn (_traceme)! Replace only the argv script so it logs as 'traceme'.
+                            code=rec('traceme')
+                            return real_popen([PY,'-c',code],*a,**k)
+                        return real_popen(cmd,*a,**k)
+                    with patch.object(snap,'_LIBC',NoPtraceLibc()),\
+                         patch.object(snap,'_libc',return_value=NoPtraceLibc()),\
+                         patch.object(snap,'_child_subreaper',return_value=False),\
+                         patch.object(snap.subprocess,'Popen',side_effect=obs_spawn),\
+                         patch.object(snap._Trace,'begin',lambda tr,argv:None),\
+                         patch.object(snap._Trace,'run',lambda tr,argv,*rest:self.assertTrue(
+                             self._wait_until(lambda:log.exists() and 'traceme ' in log.read_text(),4.0))),\
+                         patch.object(snap._Trace,'finish',lambda tr:(snap.terminate_group(tr.p,grace=0.2),None)[1]):
+                        snap.observe_snapshot(c,env,task='fl68f3',user_home=str(stand.home),probes={'claude':[['--version']]})
+                lines=sorted(set(log.read_text().splitlines()))
+                for who in ('git','probe','traceme'):
+                    self.assertTrue(any(l.startswith(who+' ') for l in lines),f'missing {who} in {lines}')
+                for l in lines:
+                    vals={k:int(v,16) for k,v in re.findall(r'(SigBlk|SigIgn):([0-9a-f]+)',l)}
+                    self.assertEqual(vals['SigBlk'],0,f'C14: non-zero SigBlk in {l}')
+                    self.assertEqual(vals['SigIgn']&(term_bit|hup_bit),0,f'C10/C14: TERM/HUP ignored in child: {l}')
+                    want_int=int_bit if int_ign else 0
+                    self.assertEqual(vals['SigIgn']&int_bit,want_int,f'C10/C14: SIGINT SigIgn mismatch in {l}')
+        with self.subTest('three signals pending at exit (kills C8)'):
+            ran=[]
+            def caller_h(sig,frame):ran.append(signal.Signals(sig).name)
+            for s in snap.SHIELDED:signal.signal(s,caller_h)
+            with self.assertRaises((snap.Terminated,KeyboardInterrupt)) as cm:
+                with snap._masked_entry():
+                    for s in snap.SHIELDED:os.kill(os.getpid(),s)
+            self.assertEqual(ran,[],f'C14/C8: unconsumed signal fired caller handler: {ran}')
+            text=self._exc_text(cm.exception)
+            for name in ('SIGHUP','SIGINT','SIGTERM'):
+                self.assertTrue(name in text or (name=='SIGINT' and isinstance(cm.exception,KeyboardInterrupt)),text)
+        with self.subTest('SIGHUP drained before handler restore under SIG_IGN and SIG_DFL (kills C4)'):
+            for hup_disp in (signal.SIG_IGN,signal.SIG_DFL):
+                signal.signal(signal.SIGINT,signal.default_int_handler)
+                signal.signal(signal.SIGHUP,hup_disp)
+                with self.assertRaises(snap.Terminated) as cm:
+                    with snap._masked_entry():
+                        os.kill(os.getpid(),signal.SIGHUP)
+                self.assertEqual(str(cm.exception),'SIGHUP')
+                self.assertIs(signal.getsignal(signal.SIGHUP),hup_disp)
+
 class Verify(Base):
     def setUp(self):
         super().setUp();self.s,self.r=self.made();self.c=Path(self.r['path'])
