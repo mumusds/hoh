@@ -1099,6 +1099,91 @@ fn test_013_04_low12_insert_row_cannot_be_renamed() -> R {
     Ok(())
 }
 
+/// LOW12-R-100: turbofish construction `InsertRow::<'static> { ... }` (and `InsertRow::<_> { ... }`)
+/// must be recognised by `has_struct_literal` and refused by `scan_event_write_guard`.
+#[test]
+fn test_013_04_low12_r100_turbofish_struct_literal_refused() -> R {
+    for sample in [
+        "InsertRow::<'static> { kind: value }",
+        "InsertRow::<_> { kind: value }",
+        "self::InsertRow::<'static> { kind: value }",
+    ] {
+        assert!(
+            has_struct_literal(sample, "InsertRow"),
+            "LOW12-R-100: has_struct_literal missed turbofish form: {sample}"
+        );
+    }
+    assert!(
+        !has_struct_literal("struct InsertRow<'a> { kind: u8 }", "InsertRow"),
+        "struct declaration must not be mistaken for a literal"
+    );
+    assert!(
+        !has_struct_literal("impl<'a> InsertRow<'a> {}", "InsertRow"),
+        "impl header must not be mistaken for a literal"
+    );
+    let base = product_sources()?;
+    assert!(scan_event_write_guard(&base).is_empty());
+    let mut sources = base;
+    sources
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs")?
+        .1
+        .push_str("\nfn bypass() { InsertRow::<'static> { kind: value }; }\n");
+    assert!(
+        !scan_event_write_guard(&sources).is_empty(),
+        "LOW12-R-100: scan_event_write_guard accepted turbofish InsertRow::<'static> construction"
+    );
+    Ok(())
+}
+
+/// LOW12-R-101: the SQL text check in `scan_event_write_guard` must refuse backslash-escaped
+/// quoted table names (`"INSERT INTO \"events\"..."`, `main.\"events\"`) and `concat!`-split SQL.
+#[test]
+fn test_013_04_low12_r101_escaped_quotes_and_concat_insert_refused() -> R {
+    let base = product_sources()?;
+    assert!(scan_event_write_guard(&base).is_empty());
+    let mut missed = Vec::new();
+    for (name, snippet) in [
+        (
+            "escaped_quoted_events",
+            "const SQL: &str = \"INSERT INTO \\\"events\\\"(project_id) VALUES (?1)\";",
+        ),
+        (
+            "escaped_qualified_events",
+            "const SQL: &str = \"INSERT INTO main.\\\"events\\\"(project_id) VALUES (?1)\";",
+        ),
+        (
+            "escaped_both_quoted",
+            "const SQL: &str = \"INSERT INTO \\\"main\\\".\\\"events\\\"(project_id) VALUES (?1)\";",
+        ),
+        (
+            "concat_split_plain",
+            "const SQL: &str = concat!(\"INSERT INTO \", \"events(project_id) VALUES (?1)\");",
+        ),
+        (
+            "concat_split_escaped_qualified",
+            "const SQL: &str = concat!(\"INSERT \", \"INTO \", \"main.\\\"events\\\"(project_id) VALUES (?1)\");",
+        ),
+    ] {
+        let mut sources = base.clone();
+        sources
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+            .ok_or("writer.rs")?
+            .1
+            .push_str(&format!("\n{snippet}\n"));
+        if scan_event_write_guard(&sources).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "LOW12-R-101: scan_event_write_guard accepted escaped/concat INSERT forms: {missed:?}"
+    );
+    Ok(())
+}
+
 fn low12_registry_edit(base: &[(PathBuf, String)], from: &str, to: &str) -> Vec<(PathBuf, String)> {
     let mut sources = base.to_vec();
     let (_, kinds) = sources

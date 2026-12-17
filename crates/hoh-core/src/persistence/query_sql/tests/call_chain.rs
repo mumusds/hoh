@@ -96,7 +96,7 @@ fn block_end(code: &str, open: usize) -> usize {
 }
 
 /// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain.
-fn without_test_items(code: &str) -> String {
+pub(super) fn without_test_items(code: &str) -> String {
     let mut code = code.to_owned();
     while let Some(at) = code.find("#[cfg(test)]") {
         let after = at + "#[cfg(test)]".len();
@@ -3669,6 +3669,121 @@ fn guard_testmod_call_chain_walker_returns_the_classifier_error_and_reads_its_pr
         got,
         crate::source_tree::product_files(&src)?,
         "call_chain reads a different crate set than the classifier"
+    );
+    Ok(())
+}
+
+/// LOW13-OOS-1: a brace-less `#[cfg(test)]` match arm ends at its depth-0 comma and must not
+/// swallow the following braced product arm; a `#[cfg(test)]` item with commas in its `where`
+/// clause or generics is still blanked as one item.
+#[test]
+fn low13_oos1_cfg_test_match_arm_does_not_swallow_next_product_arm() {
+    let braceless_arm = r#"
+fn prod(x: u8, conn: &Connection) {
+    match x {
+        #[cfg(test)]
+        0 => 1,
+        1 => {
+            let _ = conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0));
+        }
+        _ => {}
+    }
+}
+"#;
+    let cleaned = without_test_items(&code_only(braceless_arm));
+    assert!(
+        cleaned.contains("query_row"),
+        "LOW13-OOS-1: without_test_items swallowed the next braced product arm:\n{cleaned}"
+    );
+    let braced_arm = r#"
+fn prod(x: u8, conn: &Connection) {
+    match x {
+        #[cfg(test)]
+        0 => {
+            let _ = conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0));
+        },
+        1 => {
+            let _ = conn.execute("DELETE FROM events", []);
+        }
+        _ => {}
+    }
+}
+"#;
+    let cleaned_braced = without_test_items(&code_only(braced_arm));
+    assert!(
+        !cleaned_braced.contains("query_row"),
+        "braced #[cfg(test)] match arm must stay blanked:\n{cleaned_braced}"
+    );
+    assert!(
+        cleaned_braced.contains("execute"),
+        "product arm after braced #[cfg(test)] arm must stay:\n{cleaned_braced}"
+    );
+    let generic_fn = r#"
+#[cfg(test)]
+fn helper<A, B>(conn: &Connection)
+where
+    A: Clone,
+    B: Copy,
+{
+    let _ = conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0));
+}
+fn prod(conn: &Connection) {
+    let _ = conn.execute("DELETE FROM events", []);
+}
+"#;
+    let cleaned_generic = without_test_items(&code_only(generic_fn));
+    assert!(
+        !cleaned_generic.contains("query_row"),
+        "generic #[cfg(test)] fn with where commas must stay blanked:\n{cleaned_generic}"
+    );
+    assert!(
+        cleaned_generic.contains("execute"),
+        "product fn after generic #[cfg(test)] fn must stay:\n{cleaned_generic}"
+    );
+}
+
+/// TS3G6-R-102: G6's Connection::open* matcher must also refuse UFCS `<Connection>::open*`,
+/// `use ... Connection as Alias` / `type Alias = Connection` opens, and `Self::open*` inside an
+/// `impl ... for Connection` block.
+#[test]
+fn ts3g6_r102_g6_refuses_ufcs_self_and_aliased_connection_open() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    assert!(connection_open_problems(&baseline)?.is_empty());
+    let mut missed = Vec::new();
+    for (case, code) in [
+        ("ufcs", "fn extra() { <Connection>::open(path); }"),
+        (
+            "ufcs_qualified",
+            "fn extra() { <rusqlite::Connection>::open_with_flags(path, flags); }",
+        ),
+        (
+            "use_alias",
+            "use rusqlite::Connection as Db;\nfn extra() { Db::open(path); }",
+        ),
+        (
+            "type_alias",
+            "type Db = rusqlite::Connection;\nfn extra() { Db::open_in_memory(); }",
+        ),
+        (
+            "self_open",
+            "trait OpenExt { fn sneaky(); }\nimpl OpenExt for rusqlite::Connection { fn sneaky() { let _ = Self::open_in_memory(); } }",
+        ),
+    ] {
+        let mut mutant = baseline.clone();
+        mutant
+            .get_mut(Path::new("ui_projection.rs"))
+            .ok_or("ui_projection source")?
+            .push_str(&format!("\n{code}\n"));
+        let wrong = connection_open_problems(&mutant)?;
+        println!("TS3G6-R-102 {case}: {wrong:?}");
+        if wrong.is_empty() {
+            missed.push(case);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "TS3G6-R-102: G6 accepted Connection::open forms: {missed:?}"
     );
     Ok(())
 }
