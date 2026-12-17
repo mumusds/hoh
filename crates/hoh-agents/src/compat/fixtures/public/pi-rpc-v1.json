@@ -4,7 +4,8 @@
  "derived_from": [
   "tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl",
   "tests/fixtures/protocol/pi/1.6.0/rpc-invalid-model/stdout.jsonl",
-  "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl"
+  "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
+  "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl"
  ],
  "cases": {
   "message": {
@@ -862,6 +863,25 @@
       }
      }
     }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c",
+     "toolName": "bash",
+     "isError": false,
+     "content": [],
+     "details": {
+      "truncation": {
+       "truncated": true
+      },
+      "any_tool_field": [
+       1
+      ]
+     },
+     "timestamp": 1
+    }
    }
   ],
   "reject": [
@@ -906,6 +926,26 @@
      "contentIndex": 0,
      "delta": "x",
      "x_more": 1
+    }
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c",
+     "toolName": "bash",
+     "isError": false,
+     "content": [],
+     "details": {
+      "truncation": {
+       "truncated": true
+      },
+      "any_tool_field": [
+       1
+      ]
+     },
+     "timestamp": 1,
+     "x_extra": 1
     }
    }
   ]

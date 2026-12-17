@@ -42,10 +42,20 @@ static PI: LazyLock<Value> = family_table!("pi-rpc-v1");
 // Claude recordings, stdout.jsonl: 2.1.317/max-turns-error:3,
 // 2.1.317/sigint-cancel:4-5, 2.1.346/read-file-success:2. The other two
 // ignored types are explicitly reviewed (claude-stream-json-v1:7-8).
+// DC-LIVESHAPE L3, 2.1.346/thinking-background-success, stdout.jsonl:
+// system/thinking_tokens :3, system/background_tasks_changed :11,
+// system/task_updated :15. thinking_tokens is a running estimate of the current
+// response's thinking output while it streams (estimated_tokens and its
+// delta), never an API usage sample and never context occupancy: the samples
+// are the assistant frames' message.usage and the result's usage (J2), so
+// ignoring it hides no usage. The other two list background tasks' states.
 const CLAUDE_IGNORED: &[&str] = &[
     "rate_limit_event",
     "system/task_started",
     "system/task_notification",
+    "system/task_updated",
+    "system/background_tasks_changed",
+    "system/thinking_tokens",
     "system/commands_changed",
     "keep_alive",
     "stream_event",
@@ -103,6 +113,7 @@ fn type_ok(spec: &str, v: &Value) -> bool {
 // The family reviews name these ignored usage members, but do not give
 // them scalar types. Pin those types independently from stdout.jsonl in
 // codex/0.166.0/app-server-interrupt:31 and claude/2.1.317/max-turns-error:2,5.
+// The thinking frame's two members: claude/2.1.346/thinking-background-success:7.
 fn ignored_member(key: &str, v: &Value) -> bool {
     match key {
         "cacheWriteInputTokens"
@@ -120,9 +131,10 @@ fn ignored_member(key: &str, v: &Value) -> bool {
         | "maxOutputTokens"
         | "thinkingTokens"
         | "webSearchRequests"
+        | "thinking_duration_ms"
         | "emittedAtMs" => type_ok("integer", v),
         "costUSD" => v.is_number(),
-        "threadId" | "turnId" | "session_id" | "costBasis" => v.is_string(),
+        "threadId" | "turnId" | "session_id" | "costBasis" | "thinking_display" => v.is_string(),
         _ => true,
     }
 }

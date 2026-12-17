@@ -76,19 +76,23 @@
      "role": "joined",
      "provenance": {
       "path": "tests/fixtures/protocol/claude/2.1.346/provenance.json",
-      "sha256": "9f0beac575d2652d1828841d283bbd8dd13beb53e31895bccbd2e53bdffbc977"
+      "sha256": "7c5e73be87cb60da17aefd7a555e7c9cb53c19731016c2ab76c65ee094482126"
      },
      "known_frames": {
       "path": "tests/fixtures/protocol/claude/2.1.346/known-frames.json",
-      "sha256": "f75e5729a41aa21dca7921a74a865b1341b447c5ef09e4ec8e3f8cb618862935"
+      "sha256": "ab3a40a7a25e508cf03c96b59420638c32d531031c657405a3027701a933a629"
      },
      "recordings": [
       {
        "path": "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
        "sha256": "3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f"
+      },
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+       "sha256": "e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9"
       }
      ],
-     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every projected object of read-file-success has 2.1.333's members but the assistant envelope's wire_tool_inputs (a map from a tool_use id to that call's input, here equal to message.content's tool_use input; reviewed_ignored, never projected, its contents never read; the projection keeps reading message.content's tool_use input); result.usage.iterations now holds objects (reviewed_ignored as a whole since S1-c); system/init and system/commands_changed are never projected. --help adds --allow-account-switch (resume with another account, --print only) and the accept-program command (neither used by HoH). The executable (sha256 b76dfbed...0d06) is Bun bytecode: the known-frames rule finds none of its type:\"system\",subtype:\"...\" literals (83 in 2.1.333's), so its registry holds the six recorded keys only; the family classifies by the union with 2.1.318's and 2.1.333's (98 keys)"
+     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every projected object of read-file-success has 2.1.333's members but the assistant envelope's wire_tool_inputs (a map from a tool_use id to that call's input, here equal to message.content's tool_use input; reviewed_ignored, never projected, its contents never read; the projection keeps reading message.content's tool_use input); result.usage.iterations now holds objects (reviewed_ignored as a whole since S1-c); system/init and system/commands_changed are never projected. --help adds --allow-account-switch (resume with another account, --print only) and the accept-program command (neither used by HoH). The executable (sha256 b76dfbed...0d06) is Bun bytecode: the known-frames rule finds none of its type:\"system\",subtype:\"...\" literals (83 in 2.1.333's), so its registry holds the six recorded keys only; the family classifies by the union with 2.1.318's and 2.1.333's (98 keys); M4-T11 S2-b5 (same snapshot, live, added with record.py --add-cases): thinking-background-success, the shapes the formal run 6 met: the assistant envelope's thinking_display (string) and thinking_duration_ms (integer) on a thinking block's frame (line 7; reviewed_ignored, never projected) and system/thinking_tokens (line 3), system/background_tasks_changed (line 11) and system/task_updated (line 15), never projected; known-frames.json gains the recorded kinds"
     }
    ],
    "known_frames": [
@@ -163,7 +167,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "9aab57fbe6e496b413f753410195167462a9aae18ad5940c4da4e242bb416d6d"
+    "sha256": "aca831b1e493afef60dd59391e8548863f0ba23c0e48de22402e505a6d8d1d8e"
    },
    "public_derived_from": [
     {
@@ -181,11 +185,15 @@
     {
      "path": "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
      "sha256": "3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f"
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+     "sha256": "e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9"
     }
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "864e14f3252271789635644ad10388a384520f2808138fbee4e98884898f9eaa"
+    "sha256": "7e804d0ae41a8713447d423a4ba269961f4ecee0c275180f3aaf30e42b057255"
    },
    "selection": {
     "kind": "active"
@@ -871,19 +879,23 @@
      "role": "joined",
      "provenance": {
       "path": "tests/fixtures/protocol/pi/1.10.0/provenance.json",
-      "sha256": "d02097ef590b18467c03ed02d4475537ce528d35ad2b720a2f19612e735270c9"
+      "sha256": "4a0dfe573d548558ec0f68ddab8f6e82b7920dbc63a5ae76155347f6e643d458"
      },
      "known_frames": {
       "path": "tests/fixtures/protocol/pi/1.10.0/known-frames.json",
-      "sha256": "584dce1879606aaee9740813a3f80d64343052c95c42fcd6e5efcc35fc0b2c67"
+      "sha256": "a0d65ec76bd25b8ed112bf8cc825faa8947ccf5b497a35ef5bed97855d53e88f"
      },
      "recordings": [
       {
        "path": "tests/fixtures/protocol/pi/1.10.0/rpc-read-file-success/stdout.jsonl",
        "sha256": "82c2e27d96ae0d34b21cd45fe5bfb2e84489ae529d9f2ae16eff036e8fc716f5"
+      },
+      {
+       "path": "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
+       "sha256": "83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4"
       }
      ],
-     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every frame of rpc-read-file-success has members 1.8.0's recording already has or the table already reviews: the system message's sections gains model (sections is reviewed_ignored as a whole), agent_end is never projected; so no new member to decide. Type sources against 1.8.0's (C' copies): pi-agent-core dist/types.d.ts byte-identical (dbdda5a3...), docs/rpc.md, docs/json.md, docs/rpc-extension-ui.md, docs/rpc-commands.md and docs/cli.md byte-identical; dist/core/agent-session.d.ts (20a47452... -> c3827999...) adds two private members (_promptModel, _currentBaseSystemPromptOptions) and rewords one comment; pi-ai dist/types.d.ts (c4563613... -> 00a1cb4f...) adds the API name google-interactions and its request options, the provider name google-ai-ultra and Model.rank/label (model-list metadata, read only in the get_state response's data, reviewed_ignored as a whole), none a stream member; known-frames equal 1.8.0's (26 keys, same sources); --help equal to 1.8.0's"
+     "evidence": "M4-T11 S2-b4 (agent snapshot C'' snap-20261214-42be009140b6, live, first attempt): every frame of rpc-read-file-success has members 1.8.0's recording already has or the table already reviews: the system message's sections gains model (sections is reviewed_ignored as a whole), agent_end is never projected; so no new member to decide. Type sources against 1.8.0's (C' copies): pi-agent-core dist/types.d.ts byte-identical (dbdda5a3...), docs/rpc.md, docs/json.md, docs/rpc-extension-ui.md, docs/rpc-commands.md and docs/cli.md byte-identical; dist/core/agent-session.d.ts (20a47452... -> c3827999...) adds two private members (_promptModel, _currentBaseSystemPromptOptions) and rewords one comment; pi-ai dist/types.d.ts (c4563613... -> 00a1cb4f...) adds the API name google-interactions and its request options, the provider name google-ai-ultra and Model.rank/label (model-list metadata, read only in the get_state response's data, reviewed_ignored as a whole), none a stream member; known-frames equal 1.8.0's (26 keys, same sources); --help equal to 1.8.0's; M4-T11 S2-b5 (same snapshot, live, added with record.py --add-cases): rpc-tool-details-success, a bash result longer than the tool keeps: the toolResult message_end carries details (line 85; pi-ai dist/types.d.ts ToolResultMessage.details, optional; reviewed_ignored: tool_execution_end's result.details stays the one read)"
     }
    ],
    "known_frames": [
@@ -974,7 +986,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "24171897f07d4f15f22565d637ae5ad97b1a75c3758fb2e674f2f7eb37ec5cf3"
+    "sha256": "fcb8ad7182f801eafc4901729bc16c9d59fe5f89627a3021bb731f3f4c9c220e"
    },
    "public_derived_from": [
     {
@@ -988,11 +1000,15 @@
     {
      "path": "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
      "sha256": "91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44"
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
+     "sha256": "83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4"
     }
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "05a8dbcdbf07527cb602feee390c6c9dc75a17408283fda7811f37bb140dada7"
+    "sha256": "c9a7d03c4aa24c7589ba8e80f8f5eaed1c24a7d16d9beb363cc837cb03b1081a"
    },
    "selection": {
     "kind": "active"
