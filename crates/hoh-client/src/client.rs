@@ -24,6 +24,12 @@ pub struct HostInfo {
     pub token: String,
 }
 
+impl HostInfo {
+    /// [`WAIT`], for the integration tests that wait for a client's requests to end: they can name this type, this module
+    /// they cannot, and a bound of their own guess was shorter than the product's (FLAKE-71a).
+    pub const WAIT: Duration = WAIT;
+}
+
 /// Debug without the bearer token (M4T05S3-203): other types print a `HostInfo` in their own Debug.
 impl std::fmt::Debug for HostInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
