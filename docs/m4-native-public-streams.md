@@ -793,8 +793,9 @@ help 变化在回合之前拒绝。已录制的文件逐字节不变，只有 `k
 `provenance.json`（原成员全部保留，`recorded_cases` 追加新 case，`additions` 追加本次运行自己的测量）改写。认证处理、启动方式、
 命名空间与清理都不变。细节见 `tests/fixtures/protocol/README.md`。
 
-**录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次两次 `record.py`（先 pi，后 claude；以 `PATH=/usr/bin:/bin` 和 S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效，用了
-2 个 live 回合，无重试（预算 4 回合、至多 3 次重试）；录制器在录制前后各验证一次 C''，均为 OK。两个版本原有的 case 逐字节不变。
+**录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次两次 `record.py`（先 pi，后 claude；以 `PATH=/usr/bin:/bin` 和
+S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效，用了 2 个 live 回合，无重试（预算 4 回合、至多 3 次重试）；录制器在录制
+前后各验证一次 C''，均为 OK。两个版本原有的 case 逐字节不变。
 
 | 录制（`tests/fixtures/protocol/…/stdout.jsonl`） | 帧数 | SHA-256 | 认证 / 实际模型 |
 | --- | --- | --- | --- |
