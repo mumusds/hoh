@@ -152,3 +152,44 @@ fn s5b3_list_selection_at_the_tail_pins_the_page_until_scrolled() {
             .any(|row| row.contains("following"))
     );
 }
+
+#[test]
+fn s5b3_append_does_not_reveal_an_already_clipped_tool() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = opened(dir.path(), 0);
+    let page = app.plan_frame(Rect::new(0, 0, WIDTH, HEIGHT));
+    let first = page.reveal.owners.bounds("tool").expect("Tool label").0;
+    app.scroll_doc = page.doc_len;
+    app.body_scroll = page.doc_len - first - 2;
+    let clipped = draw(&app, WIDTH, HEIGHT);
+    assert!(clipped.iter().any(|r| r.contains("展开 tool tool")));
+    assert!(!clipped.iter().any(|r| r.contains("窗口 字节")));
+    app.note_row("newer".into());
+    let after = draw(&app, WIDTH, HEIGHT);
+    assert!(
+        !after.iter().any(|r| r.contains("窗口 字节")),
+        "append revealed an unchanged expansion"
+    );
+    assert_eq!(after, clipped);
+}
+
+#[test]
+fn s5b3_append_stays_after_a_pageable_summarized_exchange() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = workspace(dir.path());
+    app.note_row("first notice".into());
+    app.open_exchange(&"long exchange ".repeat(1_000));
+    let page = app.plan_frame(Rect::new(0, 0, WIDTH, HEIGHT));
+    assert!(page.scroll_max > 0);
+    app.body_scroll = page.scroll_max;
+    app.scroll_doc = page.doc_len;
+    let first = draw(&app, WIDTH, HEIGHT);
+    assert!(first.iter().any(|s| s.contains("first notice")));
+    app.note_row("newer".into());
+    let after = draw(&app, WIDTH, HEIGHT);
+    assert!(
+        !after.iter().any(|s| s.contains("newer")),
+        "append preceded the exchange"
+    );
+    assert_eq!(after, first);
+}
