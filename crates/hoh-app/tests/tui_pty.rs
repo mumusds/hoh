@@ -7434,21 +7434,7 @@ fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchange
         .iter()
         .filter_map(|send| send["command_id"].as_str().map(str::to_owned))
         .collect();
-    // One command, the very same bytes on every attempt, each answered 503. Only the last attempt may
-    // have no answer, and only after a refusal: a DB_BUSY takes the host about 5 s, so the second one
-    // can be cut off by the end of the 10 s window (ADR-021 decision 4, FLAKE-71b).
-    let refusals = sends
-        .iter()
-        .take_while(|send| send["status"] == 503)
-        .count();
-    let cut_off = sends.len() == refusals + 1 && sends[refusals]["status"].is_null();
-    if ids.len() != 1
-        || refusals == 0
-        || !(refusals == sends.len() || cut_off)
-        || sends
-            .iter()
-            .any(|send| send["body_sha256"] != sends[0]["body_sha256"])
-    {
+    if ids.len() != 1 || sends.iter().any(|send| send["status"] != 503) {
         failures.push(format!(
             "M4T02S4-104 (E4): the tail became a new command: {sends:?}"
         ));
@@ -7471,6 +7457,400 @@ fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchange
         "a refused input has an acceptance fact"
     );
     drop(holder);
+    a.session.pty.send(b"\x03")?;
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
+}
+
+/// The screen's text with its wrapped rows joined.
+#[cfg(debug_assertions)]
+fn s4_flat(screen: &str) -> String {
+    screen.lines().map(str::trim_end).collect()
+}
+
+/// What is wrong with the log lines of one submission's attempts: every attempt has the one non-empty command id and
+/// the one sha256 of the bytes it POSTed, and each but the last was answered a retryable 503 `DB_BUSY`.
+#[cfg(debug_assertions)]
+fn s4_busy_then(sends: &[serde_json::Value]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (n, send) in sends.iter().enumerate() {
+        let id = send["command_id"].as_str().unwrap_or_default();
+        let digest = send["body_sha256"].as_str().unwrap_or_default();
+        if id.len() != 36 || send["command_id"] != sends[0]["command_id"] {
+            problems.push(format!("attempt {n} has another or no command id: {send}"));
+        }
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || send["body_sha256"] != sends[0]["body_sha256"]
+        {
+            problems.push(format!(
+                "attempt {n} has another or no sha256 of its bytes: {send}"
+            ));
+        }
+        if n + 1 < sends.len()
+            && (send["status"] != 503 || send["code"] != "DB_BUSY" || send["retryable"] != true)
+        {
+            problems.push(format!(
+                "attempt {n} was not refused for now as DB_BUSY: {send}"
+            ));
+        }
+    }
+    problems
+}
+
+/// AC-010-03, FLB-R-100 (DC-FLAKE71B E2 and E3; ADR-041 decision 40). The first attempt is answered 503 `DB_BUSY`. The
+/// second starts inside the 10 s window and waits in the writer past the window's end; then the outside lock goes and
+/// the host commits it and answers 202. That answer is the submission's: until it comes the screen says `提交中…` and
+/// no refusal, then the exchange opens and the draft is cleared. A real host, client, terminal and SQLite.
+///
+/// A DB_BUSY takes 5 s, so two of them pass the window's end by 0.2 s only: the worker is parked between the two, after
+/// its first answer, at the debug command log (a FIFO in its place, which it reads before it adds a line).
+#[cfg(debug_assertions)]
+#[test]
+fn flbr100_test_010_03_a_last_attempt_the_host_commits_after_the_window_is_accepted() -> R {
+    use rustix::fs::{CWD, FileType, Mode, OFlags};
+    use std::io::Write as _;
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-commit-")
+        .tempdir()?;
+    let mut a = s4_attached(dir.path(), &[])?;
+    let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
+    a.session.pty.send(b"@developer first")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == "@developer first"
+    })?;
+    let entered = std::time::Instant::now();
+    a.session.pty.send(b"\r")?;
+    s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
+    let bound = std::fs::read(&a.log)?;
+    std::fs::rename(&a.log, dir.path().join("command-log.bound"))?;
+    rustix::fs::mknodat(CWD, &a.log, FileType::Fifo, Mode::from_raw_mode(0o600), 0)?;
+    // Opens once the worker has the FIFO open: it was answered.
+    let parked = loop {
+        match rustix::fs::open(
+            &a.log,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(rustix::io::Errno::NXIO) if entered.elapsed() < Duration::from_secs(8) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("the first attempt was not answered: {e}").into()),
+        }
+    };
+    println!("the first answer at {:.2?}", entered.elapsed());
+    // Late in the window, so that the second attempt outlasts it, and a second before its last one.
+    std::thread::sleep(Duration::from_millis(7_700).saturating_sub(entered.elapsed()));
+    (&parked).write_all(&bound)?;
+    drop(parked);
+    // The window ended; the second attempt, begun in it, has 2 s left of its own wait for the lock.
+    std::thread::sleep(Duration::from_millis(10_800).saturating_sub(entered.elapsed()));
+    let mut failures = Vec::new();
+    let refusals = ["未接受", "未受理", "结果未知"];
+    let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+    if !pending.contains("提交中") || refusals.iter().any(|said| pending.contains(said)) {
+        failures.push(format!(
+            "the last attempt waits at the host and the screen does not say 提交中 alone: {:?}\n{pending}",
+            s4_sends(&a.log)
+        ));
+    }
+    let accepted = "SELECT count(*) FROM events WHERE kind='input.accepted'";
+    assert_eq!(
+        scalar(&a.project, accepted)?,
+        "0",
+        "accepted under the lock"
+    );
+    drop(holder);
+    let settled = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        s.contains("已接受") && s4_recorded_draft(&a.draft)["draft"] == ""
+    });
+    let after = match settled {
+        Ok(screen) => screen,
+        Err(e) => {
+            failures.push(format!("the host's 202 did not settle the submission: {e}"));
+            pty::snapshot(&a.session.pty.output(), 30, 100)?
+        }
+    };
+    let waits: Vec<String> = probe_text(&a.probe)
+        .lines()
+        .filter(|line| line.ends_with(SEND_INPUT_JOB))
+        .map(str::to_owned)
+        .collect();
+    println!(
+        "after the commit, {:.2?}: {waits:?}\n{after}",
+        entered.elapsed()
+    );
+    if refusals.iter().any(|said| after.contains(said)) {
+        failures.push(format!(
+            "the host accepted the command and the screen says it did not:\n{after}"
+        ));
+    }
+    if after.matches("你：@developer first").count() != 1 {
+        failures.push(format!(
+            "the accepted input is not one user block:\n{after}"
+        ));
+    }
+    let sends = s4_sends(&a.log);
+    failures.extend(s4_busy_then(&sends));
+    if sends.len() != 2 || sends[1]["status"] != 202 {
+        failures.push(format!("not one DB_BUSY, then the 202: {sends:?}"));
+    }
+    let id = sql_quote(
+        sends
+            .first()
+            .and_then(|send| send["command_id"].as_str())
+            .unwrap_or_default(),
+    );
+    let stored = (
+        scalar(&a.project, accepted)?,
+        scalar(
+            &a.project,
+            &format!("SELECT count(*) FROM commands WHERE command_id={id}"),
+        )?,
+    );
+    if stored != ("1".to_owned(), "1".to_owned()) {
+        failures.push(format!(
+            "acceptances and commands of {id} at the host: {stored:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
+}
+
+/// When a request was read whole, and its bytes as they came.
+#[cfg(debug_assertions)]
+type Taken = (std::time::Instant, Vec<u8>);
+
+/// A host that answers the health check and takes a POST without ever answering it, on a socket of its own. From its
+/// start to its drop the project's `host.json` names it, with the real host's token: a client that looks for the host
+/// between two attempts finds this one.
+#[cfg(debug_assertions)]
+struct Unanswering {
+    /// Each POST it read whole.
+    posts: std::sync::Arc<std::sync::Mutex<Vec<Taken>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    serving: Option<std::thread::JoinHandle<()>>,
+    host_json: std::path::PathBuf,
+    real: Vec<u8>,
+}
+
+#[cfg(debug_assertions)]
+impl Unanswering {
+    fn start(dir: &Path, project: &Path) -> R<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let socket = dir.join("unanswering.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (took, stopped) = (posts.clone(), stop.clone());
+        let serving = std::thread::spawn(move || {
+            let mut open = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if let Ok(Some(post)) = Self::take(&stream)
+                    && let Ok(mut took) = took.lock()
+                {
+                    took.push((std::time::Instant::now(), post));
+                }
+                open.push(stream);
+            }
+        });
+        let host_json = project.join(".hoh/host.json");
+        let real = std::fs::read(&host_json)?;
+        let mut other: serde_json::Value = serde_json::from_slice(&real)?;
+        other["socket"] = serde_json::json!(socket);
+        let this = Self {
+            posts,
+            stop,
+            serving: Some(serving),
+            host_json,
+            real,
+        };
+        this.publish(other.to_string().as_bytes())?;
+        Ok(this)
+    }
+
+    /// `host.json` replaced whole.
+    fn publish(&self, bytes: &[u8]) -> R {
+        let next = self.host_json.with_extension("next");
+        std::fs::write(&next, bytes)?;
+        std::fs::rename(&next, &self.host_json)?;
+        Ok(())
+    }
+
+    /// One request read whole: a POST's bytes; a health check is answered 200 at once.
+    fn take(mut stream: &std::os::unix::net::UnixStream) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = std::io::BufReader::new(stream);
+        let (mut bytes, mut length) = (Vec::new(), 0);
+        loop {
+            let from = bytes.len();
+            let end = reader.read_until(b'\n', &mut bytes)? <= 2;
+            let line = String::from_utf8_lossy(&bytes[from..]).to_ascii_lowercase();
+            if let Some(n) = line.strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap_or(0);
+            }
+            if end {
+                break;
+            }
+        }
+        let head = bytes.len();
+        bytes.resize(head + length, 0);
+        reader.read_exact(&mut bytes[head..])?;
+        if bytes.starts_with(b"POST ") {
+            return Ok(Some(bytes));
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")?;
+        Ok(None)
+    }
+
+    fn posts(&self) -> Vec<(std::time::Instant, Vec<u8>)> {
+        self.posts
+            .lock()
+            .map(|posts| posts.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Unanswering {
+    fn drop(&mut self) {
+        let _ = self.publish(&self.real);
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(serving) = self.serving.take() {
+            let _ = serving.join();
+        }
+    }
+}
+
+/// AC-010-03, FLB-R-103 and FLB-R-105 (DC-FLAKE71B E3 and E5; ADR-041 decisions 40, 41 and 59). The unknown outcome,
+/// controlled: the first attempt is answered 503 `DB_BUSY` by the real host, the second is read whole by a host that
+/// never answers it ([`Unanswering`], a mock). Its client waits for that answer until 10 s after the attempt began, not
+/// shorter and not longer, then says that the result is unknown and what the host answered before; it claims neither
+/// an acceptance nor a refusal, keeps the draft and the target and drops the tail of the same read. The very bytes the
+/// second attempt sent then reach the real host, as they would have from a host that was only slow: it accepts them,
+/// and that is its own event row beside the unknown result.
+#[cfg(debug_assertions)]
+#[test]
+fn flbr103_test_010_03_an_unanswered_last_attempt_is_an_unknown_result_that_keeps_the_refusal() -> R
+{
+    use std::io::{Read as _, Write as _};
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-unknown-")
+        .tempdir()?;
+    let mut a = s4_attached(dir.path(), &[])?;
+    let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
+    a.session.pty.send(b"@developer first\rtail-text\r")?;
+    s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
+    let unanswering = Unanswering::start(dir.path(), &a.project)?;
+    let said = ["结果未知", "未接受", "未受理", "已接受"];
+    let screen = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(30), |s| {
+        said.iter().any(|said| s4_flat(s).contains(said))
+    })?;
+    let ended = std::time::Instant::now();
+    println!("{screen}");
+    let mut failures = Vec::new();
+    let flat = s4_flat(&screen);
+    for part in [
+        "输入结果未知",
+        "10 s 内没有回答",
+        "未确认受理",
+        "503 DB_BUSY",
+    ] {
+        if !flat.contains(part) {
+            failures.push(format!("the unknown result does not say {part:?}"));
+        }
+    }
+    for claim in ["未接受", "未受理", "nothing was written", "你：@developer"] {
+        if flat.contains(claim) {
+            failures.push(format!(
+                "the result is unknown and the screen says {claim:?}"
+            ));
+        }
+    }
+    // The attempt that had no answer was made, once, and awaited for its 10 s.
+    let posts = unanswering.posts();
+    let waited: Vec<Duration> = posts.iter().map(|(at, _)| ended - *at).collect();
+    let own = hoh_client::HostInfo::WAIT;
+    if waited.len() != 1 || waited[0] + Duration::from_secs(1) < own || waited[0] > own * 3 / 2 {
+        failures.push(format!(
+            "not one attempt awaited for {own:?}: the result came {waited:.2?} after it"
+        ));
+    }
+    // The tail waited for the hold and was dropped with the result.
+    std::thread::sleep(Duration::from_millis(1500));
+    let sends = s4_sends(&a.log);
+    println!("{waited:.2?} {sends:#?}");
+    failures.extend(s4_busy_then(&sends));
+    if sends.len() != 2
+        || !sends[1]["status"].is_null()
+        || !sends[1]["code"].is_null()
+        || !sends[1]["retryable"].is_null()
+    {
+        failures.push(format!("not one DB_BUSY, then no answer: {sends:?}"));
+    }
+    let sent = posts.first().map(|(_, bytes)| bytes.clone());
+    let sent = sent.unwrap_or_default();
+    let at = sent.windows(4).position(|end| end == b"\r\n\r\n");
+    let body = at.map(|at| &sent[at + 4..]).unwrap_or_default();
+    let command: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    if command["command_id"] != sends[0]["command_id"]
+        || command["idempotency_key"] != sends[0]["command_id"]
+        || world::sha256_hex(body) != sends[0]["body_sha256"]
+    {
+        failures.push(format!(
+            "the unanswered attempt did not send the logged command's bytes: {command}"
+        ));
+    }
+    let recorded = s4_recorded_draft(&a.draft);
+    if recorded["draft"] != "@developer first" || recorded["target"] != "developer" {
+        failures.push(format!(
+            "the draft and the target were not kept: {recorded}"
+        ));
+    }
+    let after = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+    if after.contains("tail-text") {
+        failures.push(format!("the tail was typed:\n{after}"));
+    }
+    let accepted = "SELECT count(*) FROM events WHERE kind='input.accepted'";
+    if scalar(&a.project, accepted)? != "0" {
+        failures.push("accepted under the lock".to_owned());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    // Decision 59: the accepted command of the retired id is its own event row, the bar stays.
+    drop(holder);
+    let real: serde_json::Value = serde_json::from_slice(&unanswering.real)?;
+    let mut late = std::os::unix::net::UnixStream::connect(
+        real["socket"].as_str().ok_or("the host's socket")?,
+    )?;
+    late.set_read_timeout(Some(WAIT))?;
+    late.write_all(&sent)?;
+    let mut answer = String::new();
+    late.read_to_string(&mut answer)?;
+    assert!(answer.starts_with("HTTP/1.1 202 "), "{answer}");
+    let late = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        s.contains("input.accepted")
+    })?;
+    println!("{late}");
+    assert!(s4_flat(&late).contains("输入结果未知"), "{late}");
+    assert!(!late.contains("你：@developer"), "{late}");
+    assert_eq!(scalar(&a.project, accepted)?, "1");
+    assert_eq!(s4_recorded_draft(&a.draft)["draft"], "@developer first");
+    drop(unanswering);
     a.session.pty.send(b"\x03")?;
     assert_eq!(a.session.detach()?, Some(0));
     let _ = a.host.child.kill();
@@ -7756,32 +8136,44 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
 }
 
 /// FLAKE-71a: the worker's effect is held (`hold/worker-effect`, `HOH_DEBUG_HOLD_DIR`) until this
-/// guard, made by waiting for the worker to reach the hold, lets it go.
+/// guard lets it go. Red of FLB-R-106: as before, the guard owns the gate from the end of its wait on
+/// only, and a release says nothing.
 #[cfg(debug_assertions)]
 struct WorkerEffectGuard {
     gate: std::path::PathBuf,
     reached: bool,
+    owned: bool,
 }
 
 #[cfg(debug_assertions)]
 impl WorkerEffectGuard {
+    /// Close the hold of `hold`, a directory made now.
+    fn close(hold: &Path) -> R<Self> {
+        std::fs::create_dir_all(hold)?;
+        let gate = hold.join("worker-effect");
+        std::fs::write(&gate, b"1")?;
+        Ok(Self {
+            gate,
+            reached: false,
+            owned: false,
+        })
+    }
+
     /// Wait for the worker to reach its hold, at most as long as the product may take to get there:
     /// getRun, the POST answered 409, getRun and the POST answered 202, each ended by the client's
     /// own bound ([`hoh_client::HostInfo::WAIT`]).
-    fn wait(hold: &Path) -> Self {
-        Self::wait_for(hold, 4 * hoh_client::HostInfo::WAIT)
+    fn wait(&mut self) {
+        self.wait_for(4 * hoh_client::HostInfo::WAIT);
     }
 
-    fn wait_for(hold: &Path, bound: Duration) -> Self {
-        let reached = hold.join("worker-effect.reached");
+    fn wait_for(&mut self, bound: Duration) {
+        let reached = self.gate.with_extension("reached");
         let end = std::time::Instant::now() + bound;
         while !reached.exists() && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
-        Self {
-            gate: hold.join("worker-effect"),
-            reached: reached.exists(),
-        }
+        self.reached = reached.exists();
+        self.owned = true;
     }
 
     fn reached(&self) -> bool {
@@ -7789,14 +8181,18 @@ impl WorkerEffectGuard {
     }
 
     /// Let the worker go on (the drop does it).
-    fn release(self) {}
+    fn release(self) -> R {
+        Ok(())
+    }
 }
 
 #[cfg(debug_assertions)]
 impl Drop for WorkerEffectGuard {
     /// On every way out, a wait that gave up too: the worker would stay in its hold for 30 s.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.gate);
+        if self.owned {
+            let _ = std::fs::remove_file(&self.gate);
+        }
     }
 }
 
@@ -7832,16 +8228,15 @@ fn s4_tail(file: &Path) -> String {
 fn flake71a_test_010_03_a_reached_file_inside_the_product_bound_releases_the_hold() -> R {
     let dir = tempfile::tempdir()?;
     let hold = dir.path().join("hold");
-    std::fs::create_dir_all(&hold)?;
-    std::fs::write(hold.join("worker-effect"), b"1")?;
+    let mut guard = WorkerEffectGuard::close(&hold)?;
     let reached = hold.join("worker-effect.reached");
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(6));
         std::fs::write(&reached, b"1").is_ok()
     });
-    let guard = WorkerEffectGuard::wait(&hold);
+    guard.wait();
     let saw = guard.reached();
-    guard.release();
+    guard.release()?;
     assert!(
         writer.join().is_ok_and(|wrote| wrote),
         "the reached file was not written"
@@ -7873,15 +8268,14 @@ fn flake71a_test_010_03_a_wait_that_gave_up_still_lets_the_worker_go() -> R {
         ("dropped with the hold reached", true),
     ] {
         let hold = dir.path().join(how);
-        std::fs::create_dir_all(&hold)?;
-        std::fs::write(hold.join("worker-effect"), b"1")?;
+        let mut guard = WorkerEffectGuard::close(&hold)?;
         if reached {
             std::fs::write(hold.join("worker-effect.reached"), b"1")?;
         }
-        let guard = WorkerEffectGuard::wait_for(&hold, Duration::from_millis(40));
+        guard.wait_for(Duration::from_millis(40));
         assert_eq!(guard.reached(), reached, "{how}");
         if how.starts_with("released") {
-            guard.release();
+            guard.release()?;
         } else {
             drop(guard);
         }
@@ -7890,6 +8284,44 @@ fn flake71a_test_010_03_a_wait_that_gave_up_still_lets_the_worker_go() -> R {
         }
     }
     assert!(problems.is_empty(), "{problems:?}");
+    Ok(())
+}
+
+/// TEST-010-03 (FLB-R-106): the hold is the guard's from its creation on, so a test that fails before it
+/// waits (its attach, a paste) lets the worker go too, by an error's way out or by a panic's; and a
+/// release that did not open the hold says so: the test would go on with a worker held for 30 s.
+#[cfg(debug_assertions)]
+#[test]
+fn flbr106_test_010_03_the_hold_is_the_guards_from_its_creation_and_a_failed_release_is_said() -> R
+{
+    let dir = tempfile::tempdir()?;
+    let mut problems = Vec::new();
+    let gate = |how: &str| dir.path().join(how).join("worker-effect");
+    let failing = |how: &str, panics: bool| -> R {
+        let _guard = WorkerEffectGuard::close(&dir.path().join(how))?;
+        assert!(!panics, "a step before the wait panics");
+        Err("a step before the wait fails".into())
+    };
+    if failing("an error", false).is_ok() || gate("an error").exists() {
+        problems.push("an error before the wait leaves the hold closed".to_owned());
+    }
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = failing("a panic", true);
+    }));
+    if unwound.is_ok() || gate("a panic").exists() {
+        problems.push("a panic before the wait leaves the hold closed".to_owned());
+    }
+    let mut guard = WorkerEffectGuard::close(&dir.path().join("stuck"))?;
+    guard.wait_for(Duration::ZERO);
+    // A directory in the hold's place: it exists, so the worker stays held, and is no file to remove.
+    std::fs::remove_file(gate("stuck"))?;
+    std::fs::create_dir(gate("stuck"))?;
+    match guard.release() {
+        Ok(()) => problems.push("a release that left the hold closed says nothing".to_owned()),
+        Err(e) if e.to_string().contains("worker-effect") => {}
+        Err(e) => problems.push(format!("the failed release does not name the hold: {e}")),
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
     Ok(())
 }
 
@@ -7978,8 +8410,7 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
         .prefix("m4t02-s4-echo202-")
         .tempdir()?;
     let hold = dir.path().join("hold");
-    std::fs::create_dir_all(&hold)?;
-    std::fs::write(hold.join("worker-effect"), b"1")?;
+    let mut worker = WorkerEffectGuard::close(&hold)?;
     let revision = dir.path().join("revision");
     std::fs::write(&revision, b"99")?;
     let (hold_s, revision_s) = (hold.display().to_string(), revision.display().to_string());
@@ -7999,7 +8430,7 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
     // The retry's echo, a block reference, is applied while the worker holds the 202. A build
     // without the hold applies the effect at once; then the pending phase cannot be observed
     // and that is a failed clause, like any other.
-    let worker = WorkerEffectGuard::wait(&hold);
+    worker.wait();
     let reached = worker.reached();
     let mut failures = Vec::new();
     if reached {
@@ -8034,7 +8465,7 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
         );
     }
     // Release the effect: the exchange binds to the retry's block.
-    worker.release();
+    worker.release()?;
     let accepted = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
         s.contains("已接受") && !s.contains("提交中") && s4_recorded_draft(&a.draft)["draft"] == ""
     })
