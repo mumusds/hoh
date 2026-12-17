@@ -103,6 +103,7 @@ pub(in crate::persistence) enum ReadSql {
     StatusSpecTaskRequirements,
     StatusCandidateAcRows,
     BudgetAmounts,
+    BaselineUnsettledOfRun,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +123,7 @@ pub(in crate::persistence) enum RouteSql {
 }
 
 impl ReadSql {
-    pub(in crate::persistence) const ALL: [ReadSql; 98] = [
+    pub(in crate::persistence) const ALL: [ReadSql; 99] = [
         ReadSql::ActiveRoles,
         ReadSql::H,
         ReadSql::SnapshotRunSpec,
@@ -221,6 +222,7 @@ impl ReadSql {
         ReadSql::StatusSpecTaskRequirements,
         ReadSql::StatusCandidateAcRows,
         ReadSql::BudgetAmounts,
+        ReadSql::BaselineUnsettledOfRun,
     ];
 
     pub(in crate::persistence) const fn sql(self) -> &'static str {
@@ -441,8 +443,7 @@ impl ReadSql {
                  AND json_extract(e.payload_json, '$.native_id') IS NOT NULL"
             }
             ReadSql::SpecQuestions => {
-                "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 \
-             ORDER BY seq DESC LIMIT 1"
+                "SELECT payload_json FROM events WHERE event_id = ?1 AND kind = ?2"
             }
             ReadSql::RunSpecId => "SELECT spec_id FROM runs WHERE run_id = ?1",
             ReadSql::ReadinessRevision => "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
@@ -472,8 +473,7 @@ impl ReadSql {
             }
             ReadSql::ReviewSpecDigest => "SELECT sha256 FROM specs WHERE spec_id = ?1",
             ReadSql::SpecReviewRun => {
-                "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 \
-             AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1"
+                "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE event_id = ?1 AND kind = ?2"
             }
             ReadSql::IndexedRequirements => {
                 "SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id"
@@ -617,6 +617,14 @@ impl ReadSql {
             }
             ReadSql::BudgetAmounts => {
                 "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind"
+            }
+            ReadSql::BaselineUnsettledOfRun => {
+                "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), \
+           json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), \
+           json_extract(e.payload_json, '$.log') FROM events e \
+         WHERE e.run_id = ?1 AND e.kind = ?2 \
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?3 AND x.run_id = e.run_id \
+             AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq"
             }
         }
     }

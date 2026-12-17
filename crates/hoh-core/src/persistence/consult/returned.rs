@@ -404,6 +404,14 @@ fn require_terminal(conn: &Connection, task: &str, has_result: bool) -> Result<(
 
 /// Run alongside the open-question audit in the same read snapshot, including other runs and closed waits.
 pub(in super::super) fn check_terminals(conn: &Connection) -> Result<(), PersistError> {
+    // `is_child` and `finished` search the events of their task's run only (DC-S2CP07 R3).
+    let outside: Option<String> = conn.query_row("SELECT e.event_id FROM events e LEFT JOIN tasks t ON t.task_id=json_extract(e.payload_json,'$.task_id') WHERE e.kind IN ('task.consult','task.consult_finished') AND (e.run_id IS NULL OR t.run_id<>e.run_id) LIMIT 1", [], |r| r.get(0)).optional().map_err(sqlite_error)?;
+    if let Some(event) = outside {
+        return Err(PersistError::IntegrityViolation(format!(
+            "consult event {event} is outside its task's run"
+        )));
+    }
+
     let open_terminal: Option<String> = conn.query_row("SELECT t.task_id FROM tasks t JOIN events c ON c.kind='task.consult' AND json_extract(c.payload_json,'$.task_id')=t.task_id WHERE t.state IN ('IMPLEMENTED','ACCEPTED','CANCELLED') AND NOT EXISTS(SELECT 1 FROM events f WHERE f.kind='task.consult_finished' AND json_extract(f.payload_json,'$.task_id')=t.task_id) LIMIT 1", [], |r| r.get(0)).optional().map_err(sqlite_error)?;
     if let Some(task) = open_terminal {
         return Err(PersistError::IntegrityViolation(format!(

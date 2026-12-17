@@ -68,7 +68,10 @@ pub(super) fn spec_questions(
 ) -> Result<Vec<SpecQuestion>, PersistError> {
     let payload: Option<String> = conn
         .statement(ReadSql::SpecQuestions)?
-        .query_row(params![OPEN_QUESTIONS, spec_id], |r| r.get(0))
+        .query_row(
+            params![child_id(spec_id, "open_questions"), OPEN_QUESTIONS],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(sqlite_error)?;
     let Some(payload) = payload else {
@@ -273,7 +276,10 @@ pub(super) fn review(conn: &dyn Reads, spec_id: &str) -> Result<ReviewView, Pers
     let opened_run: Option<String> = conn
         .statement(ReadSql::SpecReviewRun)?
         .query_row(
-            params![super::spec_review::OPENED, p["review_id"].as_str()],
+            params![
+                p["review_id"].as_str().map(|id| child_id(id, "opened")),
+                super::spec_review::OPENED
+            ],
             |r| r.get(0),
         )
         .optional()

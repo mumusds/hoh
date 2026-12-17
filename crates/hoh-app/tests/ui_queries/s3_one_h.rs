@@ -1011,7 +1011,7 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "SpecQuestions",
-        "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY seq DESC LIMIT 1",
+        "SELECT payload_json FROM events WHERE event_id = ?1 AND kind = ?2",
     ),
     ("RunSpecId", "SELECT spec_id FROM runs WHERE run_id = ?1"),
     (
@@ -1048,7 +1048,7 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "SpecReviewRun",
-        "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
+        "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE event_id = ?1 AND kind = ?2",
     ),
     (
         "IndexedRequirements",
@@ -1197,6 +1197,10 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     (
         "BudgetAmounts",
         "SELECT kind,limit_value,used_value,reserved_value,price_known FROM budgets WHERE scope_kind=?1 AND scope_id=?2 ORDER BY kind",
+    ),
+    (
+        "BaselineUnsettledOfRun",
+        "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), json_extract(e.payload_json, '$.log') FROM events e WHERE e.run_id = ?1 AND e.kind = ?2 AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?3 AND x.run_id = e.run_id AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq",
     ),
     (
         "Watermark",
@@ -1453,7 +1457,7 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     ("baseline.rs uncommitted", "BaselineTestEvent"),
     ("closing.rs row_of_evidence", "BaselineTestEvent"),
     ("baseline.rs tests_asked", "BaselineTestsAsked"),
-    ("baseline.rs unsettled", "BaselineUnsettled"),
+    ("baseline.rs unsettled", "BaselineUnsettledOfRun"),
     ("blockers.rs load", "ClaimsSnapshot"),
     ("blockers.rs load", "ClaimsRunState"),
     ("blockers.rs recorded", "ClaimsRunState"),
