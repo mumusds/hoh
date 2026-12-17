@@ -501,6 +501,9 @@ fn run_profile(staged: &Staged, release: bool) -> Result<(), String> {
     if release {
         command.arg("--release");
     }
+    // The member also builds bin `width_digest`. Extra rustc arguments apply to one
+    // target; T1/T2/T3 read the library's mir and dep-info (T07S4B2-R-208).
+    command.arg("--lib");
     command.arg("--");
     command.arg("--emit=mir,dep-info").arg("-D").arg("warnings");
     command.env("CARGO_TARGET_DIR", &staged.target);
