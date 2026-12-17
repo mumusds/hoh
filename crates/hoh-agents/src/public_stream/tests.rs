@@ -4798,3 +4798,161 @@ fn ctxuse_r106_explicit_v1_and_v2_families_replay_their_own_recordings() {
         (Some(14_634), Some(8), Some(14_642), Some(258_400))
     );
 }
+
+/// M4-T11 S2-b5 (DC-LIVESHAPE L1): the live turns on the agent snapshot C'' that think, run a shell command in the
+/// background (claude) and get a tool result with details (pi), as the formal live profile's turns do.
+const S2B5_RECORDINGS: [(Mode, &str, &str); 2] = [
+    (
+        Mode::Claude,
+        "2.1.346",
+        "claude/2.1.346/thinking-background-success",
+    ),
+    (Mode::Pi, "1.10.0", "pi/1.10.0/rpc-tool-details-success"),
+];
+
+/// The frames of a recorded case by line offset, and its task's content (meta.json `file_content`).
+fn s2b5_recording(case: &str) -> (Vec<(u64, serde_json::Value)>, String) {
+    let dir = format!(
+        "{}/../../tests/fixtures/protocol/{case}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read_to_string(format!("{dir}/stdout.jsonl")).expect(case);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}/meta.json")).expect(case))
+            .expect("meta.json");
+    let frames = raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(n, l)| (n as u64, serde_json::from_str(l).expect("a JSON frame")))
+        .collect();
+    (
+        frames,
+        meta["file_content"]
+            .as_str()
+            .expect("file_content")
+            .to_owned(),
+    )
+}
+
+/// The object of `frame` that carries the members S2-b5 reviews, if it carries any.
+fn s2b5_bearer(mode: Mode, frame: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+    if mode == Mode::Pi {
+        let message = frame
+            .get_mut("message")
+            .filter(|m| m["role"] == "toolResult" && m.get("details").is_some())?;
+        return Some(message);
+    }
+    (frame["type"] == "assistant"
+        && (frame.get("thinking_display").is_some() || frame.get("thinking_duration_ms").is_some()))
+    .then_some(frame)
+}
+
+#[test]
+fn test_011_05_s2b5_the_live_turn_recordings_publish_no_unreviewed_shape() {
+    // T11S2D6-01, T11S2D6-02: every frame of the two live turns passes the reviewed keys, the answer is published
+    // whole, and no member is projected on the way: the parts are those of the same stream without it.
+    let unreviewed: Vec<_> = S2B5_RECORDINGS
+        .iter()
+        .flat_map(|&(mode, version, case)| {
+            let parts = s1e_run(&mut admitted(mode, version), &s2b5_recording(case).0);
+            s1e_unreviewed(&parts)
+                .iter()
+                .map(|p| format!("{case} line {}: {}", p.received_offset + 1, p.text))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        unreviewed.is_empty(),
+        "unreviewed_native_shape:\n{}",
+        unreviewed.join("\n")
+    );
+    for (mode, version, case) in S2B5_RECORDINGS {
+        let (frames, content) = s2b5_recording(case);
+        let mut bare = frames.clone();
+        let mut bearers = 0;
+        for (_, frame) in &mut bare {
+            if let Some(object) = s2b5_bearer(mode, frame) {
+                let object = object.as_object_mut().expect("an object");
+                for name in ["thinking_display", "thinking_duration_ms", "details"] {
+                    object.remove(name);
+                }
+                bearers += 1;
+            }
+        }
+        assert!(bearers > 0, "{case}: no frame carries the reviewed members");
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(mode, version), &frames);
+            assert!(s1e_unreviewed(&parts).is_empty(), "{case}: {parts:?}");
+            assert!(
+                parts.iter().all(|p| p.kind != PublicKind::Gap),
+                "{case}: {parts:?}"
+            );
+            assert!(
+                parts.iter().any(|p| p.kind == PublicKind::Message
+                    && p.speaker.as_deref() == Some("assistant")
+                    && p.complete
+                    && p.text.contains(&content)),
+                "{case}: the answer is not published"
+            );
+            assert_eq!(
+                serde_json::to_value(&parts).expect("parts"),
+                serde_json::to_value(s1e_run(&mut new(mode, version), &bare)).expect("parts"),
+                "{case}: a reviewed_ignored member changed a public part"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2b5_the_system_status_kinds_publish_no_part_of_their_own() {
+    // T11S2D6-03: the stream without its thinking_tokens, background_tasks_changed and task_updated frames publishes
+    // the same parts but the unmapped-frame diagnostics: none of the three is a usage, a time or a state for the user.
+    let (mode, version, case) = S2B5_RECORDINGS[0];
+    let (frames, _) = s2b5_recording(case);
+    let public = |frames: &[(u64, serde_json::Value)]| {
+        let mut parts = s1e_run(&mut admitted(mode, version), frames);
+        parts.retain(|p| p.kind != PublicKind::Diagnostic);
+        serde_json::to_value(parts).expect("parts")
+    };
+    let kinds = [
+        "thinking_tokens",
+        "background_tasks_changed",
+        "task_updated",
+    ];
+    for kind in kinds {
+        assert!(
+            frames.iter().any(|(_, f)| f["subtype"] == kind),
+            "{case}: no system/{kind}"
+        );
+    }
+    let mut without = frames.clone();
+    without.retain(|(_, f)| !kinds.iter().any(|k| f["subtype"] == *k));
+    assert_eq!(public(&frames), public(&without));
+}
+
+#[test]
+fn test_011_05_s2b5_an_unknown_member_beside_the_reviewed_ones_is_still_unreviewed() {
+    // DC-LIVESHAPE L4 (c): reviewing the recorded members opens nothing. One more member beside them is the one finding.
+    for (mode, version, case) in S2B5_RECORDINGS {
+        let (mut frames, _) = s2b5_recording(case);
+        let (at, object) = frames
+            .iter_mut()
+            .find_map(|(at, f)| s2b5_bearer(mode, f).map(|o| (*at, o)))
+            .expect("a frame with the reviewed members");
+        object["hoh_unreviewed_s2b5"] = json!(1);
+        let parts = s1e_run(&mut admitted(mode, version), &frames);
+        let found: Vec<_> = s1e_unreviewed(&parts)
+            .iter()
+            .map(|p| (p.received_offset, p.text.clone()))
+            .collect();
+        assert_eq!(found.len(), 1, "{case}: {found:?}");
+        assert_eq!(found[0].0, at, "{case}: {found:?}");
+        assert!(
+            found[0].1.contains("hoh_unreviewed_s2b5")
+                && !found[0].1.contains("thinking_d")
+                && !found[0].1.contains("details"),
+            "{case}: {found:?}"
+        );
+    }
+}

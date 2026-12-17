@@ -27,6 +27,12 @@
    ]
   },
   {
+   "key": "system/background_tasks_changed",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
    "key": "system/commands_changed",
    "sources": [
     "recorded"
@@ -34,6 +40,30 @@
   },
   {
    "key": "system/init",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/task_notification",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/task_started",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/task_updated",
+   "sources": [
+    "recorded"
+   ]
+  },
+  {
+   "key": "system/thinking_tokens",
    "sources": [
     "recorded"
    ]
