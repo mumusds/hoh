@@ -130,6 +130,9 @@ pub(super) enum StmtId {
     IterationRangeClose,
     AttemptRoleFacts,
     SessionKnown,
+
+    SpecReviewDue,
+    DraftRevisionInput,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -164,6 +167,7 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths.extend(identities::paths());
     paths.extend(readers::paths());
     paths.extend(fixed_paths());
+    paths.extend(kind_paths());
     paths.extend(event_paths(false));
     paths.extend(event_paths(true));
     paths.extend(timeline_paths(false));
@@ -346,6 +350,61 @@ fn fixed_paths() -> Vec<AccessPath> {
         AccessPath { id: StmtId::TailKind, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind=?2 AND i.effective=1 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq DESC LIMIT 1".into(), purpose: "Latest effective lifecycle fact for one run/kind", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; seq <= H; LIMIT 1" },
         AccessPath { id: StmtId::TailResumed, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind='run.resumed' AND i.effective=1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq ASC LIMIT 4".into(), purpose: "Effective run resume following incomplete", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq>? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; incomplete < seq <= H; LIMIT 4" },
         AccessPath { id: StmtId::TailReconcile, sql: "SELECT payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind='reconcile.run' AND seq<?2 ORDER BY seq DESC LIMIT 1".into(), purpose: "Reconciled resume predecessor", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)"], bound: "seq < resume <= H, LIMIT 1 for exact run/kind" },
+    ]
+}
+
+// CR-067 decision 4: the hot inline reads of `events` by kind, on migration 8's index by name: a store without it
+// refuses them at prepare instead of scanning its history.
+fn kind_paths() -> Vec<AccessPath> {
+    vec![
+        AccessPath {
+            id: StmtId::SpecReviewDue,
+            sql: "SELECT r.project_id, s.spec_id, s.revision, s.sha256 FROM runs r JOIN specs s ON s.spec_id = r.spec_id \
+                 WHERE r.run_id = ?1 AND r.state IN ('SPECIFYING', 'READY', 'RUNNING', 'VERIFYING') \
+                 AND NOT EXISTS(SELECT 1 FROM events e INDEXED BY events_kind_seq WHERE e.kind = ?2 \
+                   AND json_extract(e.payload_json, '$.spec_id') = s.spec_id \
+                   AND json_extract(e.payload_json, '$.state') = 'CURRENT') \
+                 AND NOT EXISTS(SELECT 1 FROM events e INDEXED BY events_kind_seq \
+                   JOIN tasks t ON t.task_id = json_extract(e.payload_json, '$.task_id') \
+                   WHERE e.kind = ?3 AND json_extract(e.payload_json, '$.spec_id') = s.spec_id \
+                   AND t.state NOT IN ('ACCEPTED', 'CANCELLED'))"
+                .into(),
+            purpose: "The specification review due in one run",
+            indexes: &[
+                "sqlite_autoindex_runs_1",
+                "sqlite_autoindex_specs_1",
+                "events_kind_seq",
+                "sqlite_autoindex_tasks_1",
+            ],
+            equality_keys: &["run_id", "spec_id", "kind", "task_id"],
+            searches: &[
+                "SEARCH r USING INDEX sqlite_autoindex_runs_1 (run_id=?)",
+                "SEARCH s USING INDEX sqlite_autoindex_specs_1 (spec_id=?)",
+                "SEARCH e USING INDEX events_kind_seq (kind=?)",
+                "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)",
+            ],
+            bound: "One run and its specification; the store's review reports and openings, one task each",
+        },
+        AccessPath {
+            id: StmtId::DraftRevisionInput,
+            sql: "SELECT i.input_id,i.payload_json FROM input_queue i JOIN events e INDEXED BY events_kind_seq \
+                 ON json_extract(e.payload_json,'$.input_id')=i.input_id \
+                 WHERE i.run_id=?1 AND ?3='PLAN' AND i.kind='STEER' AND i.state<>'REJECTED' AND i.target_role IS NULL \
+                 AND e.kind='input.queued' AND e.seq>?2 AND e.seq>(SELECT coalesce(max(seq),0) FROM events WHERE run_id=?1 AND kind='question.answered') \
+                 AND e.seq>(SELECT coalesce(max(seq),0) FROM events WHERE run_id=?1 AND kind='run.mode_changed' AND json_extract(payload_json,'$.to')='PLAN' AND json_extract(payload_json,'$.from')<>'PLAN') \
+                 ORDER BY e.seq DESC LIMIT 1"
+                .into(),
+            purpose: "The latest untargeted PLAN steer since the run's last draft request",
+            indexes: &["events_kind_seq", "events_run_kind", "sqlite_autoindex_input_queue_1"],
+            equality_keys: &["kind", "run_id", "input_id"],
+            searches: &[
+                "SEARCH e USING INDEX events_kind_seq (kind=? AND seq>?)",
+                "SEARCH events USING COVERING INDEX events_run_kind (run_id=? AND kind=?)",
+                "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=?)",
+                "SEARCH i USING INDEX sqlite_autoindex_input_queue_1 (input_id=?)",
+            ],
+            bound: "The store's queued inputs after the last request, newest first; LIMIT 1",
+        },
     ]
 }
 

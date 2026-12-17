@@ -5,6 +5,7 @@
 //! `spec_review.reported` event, CURRENT or REJECTED. No `independent_reports` row, no round, no candidate.
 
 use super::query_sql::read_sql::ReadSql;
+use super::query_sql::{StmtId, stmt};
 use super::read_handle::Reads;
 use super::runner::ArtifactRow;
 use super::writer::{self, Commit, Intent, NewEvent};
@@ -48,17 +49,8 @@ pub(super) fn due(
     conn: &rusqlite::Connection,
     run_id: &str,
 ) -> Result<Option<ReviewDue>, PersistError> {
-    conn.query_row(
-        "SELECT r.project_id, s.spec_id, s.revision, s.sha256 FROM runs r JOIN specs s ON s.spec_id = r.spec_id \
-         WHERE r.run_id = ?1 AND r.state IN ('SPECIFYING', 'READY', 'RUNNING', 'VERIFYING') \
-         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.kind = ?2 \
-           AND json_extract(e.payload_json, '$.spec_id') = s.spec_id \
-           AND json_extract(e.payload_json, '$.state') = 'CURRENT') \
-         AND NOT EXISTS(SELECT 1 FROM events e JOIN tasks t ON t.task_id = json_extract(e.payload_json, '$.task_id') \
-           WHERE e.kind = ?3 AND json_extract(e.payload_json, '$.spec_id') = s.spec_id \
-           AND t.state NOT IN ('ACCEPTED', 'CANCELLED'))",
-        params![run_id, REPORTED, OPENED],
-        |r| {
+    stmt(conn, StmtId::SpecReviewDue)?
+        .query_row(params![run_id, REPORTED, OPENED], |r| {
             Ok(ReviewDue {
                 run_id: run_id.to_owned(),
                 project_id: r.get(0)?,
@@ -66,10 +58,9 @@ pub(super) fn due(
                 spec_revision: r.get(2)?,
                 spec_sha256: r.get(3)?,
             })
-        },
-    )
-    .optional()
-    .map_err(sqlite_error)
+        })
+        .optional()
+        .map_err(sqlite_error)
 }
 
 /// Open the review due in run `run_id` for revision `spec_id` at its commit `git_commit`, one transaction: due again

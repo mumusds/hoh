@@ -20,7 +20,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
             )?;
         }
         let before = snapshot(&conn)?;
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
         let after = snapshot(&conn)?;
         for table in [
             "events",
@@ -55,7 +55,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
             );
         }
         assert_eq!(conn.query_row("SELECT access_version,index_ready,active,target_watermark FROM ui_index_generations ORDER BY generation DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?)))?, (5,0,0,1));
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
         assert_eq!(
             snapshot(&conn)?,
             after,
@@ -64,7 +64,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
         assert!(matches!(
             migrate(&conn, &MIGRATIONS[..3]),
             Err(PersistError::SchemaTooNew {
-                found: 7,
+                found: 8,
                 supported: 3
             })
         ));
@@ -83,7 +83,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
 #[test]
 fn test_064_01_cr044_empty_database_ready_without_host() -> R {
     let conn = Connection::open_in_memory()?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
     assert_eq!(conn.query_row("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?, (1,5,0,0,1,1));
     Ok(())
 }
@@ -114,7 +114,7 @@ fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
     assert_eq!(user_version(&conn)?, 4);
     assert_eq!(snapshot(&conn)?, before);
     fk_on(&conn)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
     assert_eq!(snapshot(&conn)?, v4, "a failed 005 restores 004");
     fk_on(&conn)?;
     // The real upgrade.
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -256,7 +256,7 @@ fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
     assert!(matches!(
         migrate(&conn, &MIGRATIONS[..4]),
         Err(PersistError::SchemaTooNew {
-            found: 7,
+            found: 8,
             supported: 4
         })
     ));
@@ -883,8 +883,8 @@ fn test_013_05_kill_during_migration_003_rolls_back_to_version_2() -> R {
     );
     // M4T03I2-202: the rolled-back chain then continues through 004 and CR-046's 005 (the fixture's
     // task and event survive it).
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 7);
-    assert_eq!(user_version(&conn)?, 7);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 8);
+    assert_eq!(user_version(&conn)?, 8);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
@@ -1240,19 +1240,19 @@ fn cr064_upgrade_002_through_006_backfills_attempts_in_creation_order() -> R {
                VALUES ('z','t0','SETTLED',1,1,1),('b','t','RUNNING',2,1,1);",
         )?;
         let before = snapshot(&db)?;
-        assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+        assert_eq!(migrate(&db, MIGRATIONS)?, 8);
         fk_on(&db)?;
         assert_attempt_bindings(&db)?;
         let after = snapshot(&db)?;
         for table in ["attempts", "tasks", "events"] {
             assert_eq!(after[table], before[table], "from {old}: {table}");
         }
-        assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+        assert_eq!(migrate(&db, MIGRATIONS)?, 8);
         assert_eq!(snapshot(&db)?, after, "second open from {old}");
         assert!(matches!(
             migrate(&db, &MIGRATIONS[..6]),
             Err(PersistError::SchemaTooNew {
-                found: 7,
+                found: 8,
                 supported: 6
             })
         ));
@@ -1266,15 +1266,15 @@ fn cr064_empty_database_reopens_at_007() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("empty.db");
     let db = Connection::open(&path)?;
-    assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+    assert_eq!(migrate(&db, MIGRATIONS)?, 8);
     assert_attempt_bindings(&db)?;
     let empty = snapshot(&db)?;
     assert!(empty["attempt_bindings"].1.is_empty());
-    assert_eq!(empty["schema_migrations"].1.len(), 7);
+    assert_eq!(empty["schema_migrations"].1.len(), 8);
     drop(db);
     let reopened = Connection::open(path)?;
-    assert_eq!(user_version(&reopened)?, 7);
-    assert_eq!(migrate(&reopened, MIGRATIONS)?, 7);
+    assert_eq!(user_version(&reopened)?, 8);
+    assert_eq!(migrate(&reopened, MIGRATIONS)?, 8);
     assert_eq!(snapshot(&reopened)?, empty);
     Ok(())
 }
@@ -1296,7 +1296,7 @@ fn cr064_failed_007_restores_006_and_can_retry() -> R {
             .collect::<rusqlite::Result<Vec<_>>>()
     };
     let original = schema()?;
-    assert_eq!(MIGRATIONS.last().map(|m| m.0), Some(7));
+    assert_eq!(MIGRATIONS.last().map(|m| m.0), Some(8));
     // Inject after backfill, trigger creation and both version writes.
     let broken = format!(
         "{}\nSELECT cr064_injected_missing_function();",
@@ -1315,7 +1315,7 @@ fn cr064_failed_007_restores_006_and_can_retry() -> R {
     assert_eq!(user_version(&db)?, 6);
     assert_eq!(schema()?, original);
     assert_eq!(snapshot(&db)?, before);
-    assert_eq!(migrate(&db, MIGRATIONS)?, 7);
+    assert_eq!(migrate(&db, MIGRATIONS)?, 8);
     assert_attempt_bindings(&db)
 }
 

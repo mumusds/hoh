@@ -726,10 +726,12 @@ struct TurnRow {
 }
 
 /// Whether attempt `attempt_id`'s turn already wrote its `team.binding_blocked{cause: "turn"}` in staffing series
-/// `stem`.
+/// `stem`. The series is read by event id, named here: by kind it would read every `team.binding_blocked` of the
+/// project (CR-067 decision 2).
 fn turn_recorded(tx: &Connection, stem: &str, attempt_id: &str) -> Result<bool, PersistError> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE event_id >= ?1 AND event_id < ?2 AND kind = ?3 \
+        "SELECT EXISTS(SELECT 1 FROM events INDEXED BY sqlite_autoindex_events_1 \
+         WHERE event_id >= ?1 AND event_id < ?2 AND kind = ?3 \
          AND json_extract(payload_json, '$.cause') = 'turn' \
          AND json_extract(payload_json, '$.attempt_id') = ?4)",
         params![
