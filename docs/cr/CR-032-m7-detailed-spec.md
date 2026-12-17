@@ -35,7 +35,7 @@ r2 是 r1 之上的增量。它不缩小范围，不降低门禁，不改 CONTRA
 | CR032R2-R-101（修正 1） | 写明 ADR-042 已记录的事实（测量的构建不带 `HOH_BUILD_COMMIT`，摘要与归档不同）；正式测量之前先统一构建输入，身份链 A=B=M=P 成立才可测量；没有默认回退，链不能成立即 BLOCKED，放宽由所有者决定 | 共同约定 4；L7；AC-068-01、-069-01 与其场景；REQ-068 的行为与失败模式；M7-T05 | `docs/adr/ADR-042.md` 503–522、2644–2645 行；`scripts/product/build.sh`、`build-commit.sh`、`bundle.sh`；`m4measure/fixture/build.py` 38–47 行、`release.py` 77–107 行、`backfill.py` 615 行、`measure.py` 96–98 行 |
 | CR032R2-R-102（修正 1） | 核对分两个阶段：独立会话在交报告之前核对原始事实、期望表与断言清单；V 的正式 traceability 封存之后由 M7-T04 比较真实导出、封存记录与门禁输出；可选的封存后核对另作一份记录 | 共同约定 9；“独立期望值与显示断言”；TEST-069-01；M7-T04 | CR-030 r2 共同约定 7；`scripts/product/independent.py` 86–90 行 |
 | CR032R2-R-103（修正 1） | 十一个 started 用例写明状态与原因，进入两条 AC 与两个场景，各为必需单元格；两项时长都核对；不改门禁 | 共同约定 14 的用例表；AC-069-01、-04 与其场景 | `tools/release_gate.py` 90–95、156–158 行；`contracts/execution.schema.json`；CR-038；ADR-027 开头的更正；`verification/acceptance.rs` 的 `check_label`；用现有门禁与 traceability 对前九例各跑一次，结果一致 |
-| CR032R2-R-104（修正 1） | 遗留清单重写：补 S2D3-RCA-003..006、FLAKE-79、FL79-R-102、FLAKE-80、FLAKE-62、CI-SPLIT，IORA-A-004 补任务与断言；每行有处置、提交主题、正式候选与任务 | “遗留清单与独立审计的回归清单” | main 的提交记录；`m4-low-backlog-lead.md`；PR #294 为 OPEN |
+| CR032R2-R-104（修正 1） | 遗留清单重写：补 S2D3-RCA-003..006、FLAKE-79、FL79-R-102、FLAKE-80、FLAKE-62、CI-SPLIT，IORA-A-004 补任务与断言；每行有处置、提交主题、正式候选与任务 | “遗留清单与独立审计的回归清单” | main 的提交记录；`m4-low-backlog-lead.md`；PR #294 在修正期间合并，FLAKE-80 一行按合并后的状态写 |
 | CR032R2-R-105（修正 1） | 三种发布历史分开：没有结论后的重验、未解决的 FAIL 仍阻断、返工的新候选通过；三次读取各有水位；被测的 HoH 与隔离项目的发布夹具分开 | AC-069-05、TEST-069-05 | CR-030 r2 共同约定 7 的“历史不能洗白”与 TEST-056-02 |
 | CR032R2-R-106（修正 1） | 测得的 0 按完整的 `refused_unused` 条件写，另列四种反例；远程压缩只写统计边界 | “独立期望值与显示断言”第 2 类；遗留清单 | ADR-037 咨询用量第 3–6 条 |
 | CR032R2-R-107（修正 1） | REQ-065 的检查归属改正（065-02 在 recovery）；Web 慢客户端限值归 TEST-059-04；写明 29 行只指 M6-T04 | 移交表 H02、H05；REQ-068 行为；M7-T04 | CR-031 r2 的场景 JSON 与 REQ 对照表；用脚本数得 29、42、59 |
@@ -1313,7 +1313,7 @@ r2：任务与依赖不变；M7-T02 增加 AC-069-05，各 done_when 追加 r2 �
 
 ## 遗留清单与独立审计的回归清单（r2，应改 3）
 
-状态于 2026-12-17T05:14Z 重读，取自 main `8fff6bc71` 的提交、主会话的跟踪记录与 `.hoh-dev/m4-low-backlog-lead.md`。处置一栏依次说明发现、复现、修复、合并与验收：“合并”指已在 main 上，“验收”指在正式候选上通过所属检查，没有一项因为合并就算验收。提交一栏写主题；已在 main 上的另写哈希，只在分支上的不写哈希，因为 rebase 合并会改写它。正式候选一栏在 M7-T04 冻结最终候选之前都是“未绑定”。M7-T01 领取时按届时状态更新；更新状态不能代替这里写明的任务与断言。
+状态于 2026-12-17T06:07Z 重读，取自 main `196e88d26` 的提交（比 r2 的输入基线 `8fff6bc71` 只多 PR #294 的测试改动与审查记录，受锁文件没有变化）、主会话的跟踪记录与 `.hoh-dev/m4-low-backlog-lead.md`。处置一栏依次说明发现、复现、修复、合并与验收：“合并”指已在 main 上，“验收”指在正式候选上通过所属检查，没有一项因为合并就算验收。提交一栏写主题；已在 main 上的另写哈希，只在分支上的不写哈希，因为 rebase 合并会改写它。正式候选一栏在 M7-T04 冻结最终候选之前都是“未绑定”。M7-T01 领取时按届时状态更新；更新状态不能代替这里写明的任务与断言。
 
 | 项 | 处置 | 提交 | 正式候选 | M7 的任务、检查与断言 |
 |---|---|---|---|---|
@@ -1338,8 +1338,8 @@ r2：任务与依赖不变；M7-T02 增加 AC-069-05，各 done_when 追加 r2 �
 | FLAKE-69 host 停止后 TUI 找不到它（产品缺陷，REQ-005） | 已发现、已复现、已修复、已合并（PR #291）；未验收 | `312174225` `M4: FLAKE-69 fix3: an end reason is said inside an outage, and the outage flag is cleared only by a usable 200 (FL69-R-300..R-303) (REQ-005)` | 未绑定 | M7-T03（soak）：用外部时钟独立计时就绪与重连 |
 | FLAKE-79（重新定性：分支上的测试缺陷，不是负载抖动） | 已发现、已复现、已修复、已合并（PR #291）；未验收 | `511f95280` `M4: FLAKE-79: the request-counting proxy holds nothing, so test_012_02's client finds its host before the 10 s budget (REQ-005, REQ-012)` | 未绑定 | M7-T04（tui-pty）复收；保留重新定性的记录，不当作产品缺陷或负载抖动 |
 | FL79-R-102 挂起的 host 约两倍等待后才报告 | 已发现，是未决的产品问题；未复现、未修复、未合并、未验收 | 尚无提交 | 未绑定 | M7-T03（soak）：host 挂起而不应答时，用外部时钟量从开始等待到报告的时长，与消息所写的 10 s 比较；结论先按 ADR-021 与 REQ-005 核对 |
-| FLAKE-80（IORA-A-003）单次读屏早于重绘；同类 FLAKE-78、82、83 | 已发现；归抖动修复包 B，按代码推断由包 A 的栅栏排空覆盖，尚待包 B 证明（在 `8fff6bc71` 上失败、在包 A 上通过）；包 A 未合并（PR #294），本项未证明、未验收 | 分支 `task/M4-flakefix-a`：`M4: flakefix-a: drain the fence, allow one legal end gap, start the holder first, handshake environ, settle by prefix (FLAKE-70, FLAKE-72, FLAKE-73, FLAKE-74, FLAKE-75, FLAKE-76, FLAKE-77) (REQ-016, REQ-012, REQ-027, REQ-005, REQ-011)`；包 B 尚无提交 | 未绑定 | M7-T04（tui-pty）：重绘的回归，每次按键之后以有界的等待读屏，并保留首次失败 |
-| FLAKE-81、84 驱动或守护进程退出而证据已删 | 已发现；触发原因未知，未复现、未修复；包 B 只补失败时的诊断 | 尚无提交 | 未绑定 | M7-T05（integration）：失败时须留下驱动日志与退出原因；另一次运行成功不抹掉失败 |
+| FLAKE-80（IORA-A-003）单次读屏早于重绘；同类 FLAKE-78、82、83 | 已发现；归抖动修复包 B，按代码推断由包 A 的栅栏排空覆盖，尚待包 B 证明（在包 A 合并之前的 `8fff6bc71` 上失败、在包 A 上通过）；包 A 已合并（PR #294），但它的提交没有认领本项；本项未证明、未验收 | 包 A：`de3db438f` `M4: flakefix-a: drain the fence, allow one legal end gap, start the holder first, handshake environ, settle by prefix (FLAKE-70, FLAKE-72, FLAKE-73, FLAKE-74, FLAKE-75, FLAKE-76, FLAKE-77) (REQ-016, REQ-012, REQ-027, REQ-005, REQ-011)`；包 B 对本项的证明尚无提交 | 未绑定 | M7-T04（tui-pty）：重绘的回归，每次按键之后以有界的等待读屏，并保留首次失败 |
+| FLAKE-81、84 驱动或守护进程退出而证据已删 | 已发现；触发原因未知，未复现、未修复；包 B 只补失败时的诊断，目前只有失败测试，未合并 | 分支 `task/M4-flakefix-b`：`M4: flakefix-b red: a late retry without an answer outlives the 10 s window and loses DB_FULL, the hold guard misses a worker inside the product's bound and keeps the hold, failures say nothing of their own files, X is taken as alive (FLAKE-71a, FLAKE-71b, FLAKE-81, FLAKE-84, FLA-R-104) (REQ-010, REQ-064)` | 未绑定 | M7-T05（integration）：失败时须留下驱动日志与退出原因；另一次运行成功不抹掉失败 |
 | S4B2S1-OUT-01 终端表的再生成测试 | 已发现、已复现；未修复、未合并 | 尚无提交 | 未绑定 | M7-T02 写双平台驱动之前由原 owner 收口，并接入自动检查 |
 | COMMON-TERMGROUP（`tools/common.py` 受锁） | 已发现；待确认；未修复、未合并 | 尚无提交 | 未绑定 | 须有单独批准的 CR；在最终冻结之前 |
 | M4-OPENAPI-SPECS、CR062-OBS-1 | 已发现、已复现；由 M6-T02 实现，未合并、未验收 | 尚无提交 | 未绑定 | M7-T02（web-e2e）、M7-T04：Specs 与 Quality 背后的证据 |
