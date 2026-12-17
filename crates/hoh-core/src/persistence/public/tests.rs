@@ -3019,3 +3019,134 @@ async fn test_011_05_writer_checks_gap_in_the_transaction_instead_of_rejecting_p
     assert!(errors.is_empty(), "{errors:?}");
     Ok(())
 }
+
+/// S2BP-R-305: `public::withheld` must load ended blocks in one pass rather than scanning
+/// `public_native_parts` once per withheld registration inside the attempt-end write transaction,
+/// while preserving identical gap semantics (already-complete, already-gapped, duplicate
+/// registration on the same block, unended, and idempotent re-run).
+#[cfg(debug_assertions)]
+#[test]
+fn test_011_05_s2bp_r305_withheld_reads_ended_blocks_once() -> R {
+    let (_dir, _store, path) = open_attempt()?;
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let ctx = crate::persistence::writer::Ctx::quiet();
+
+    // Seed 20 blocks (21 withheld registrations, with m07 registered twice under distinct offsets):
+    // - m00..m03: completed with a complete public.message (no withheld gap)
+    // - m04..m06: already have a public.gap (no second gap)
+    // - m07: two withheld registrations for the same block_id (exactly 1 withheld gap)
+    // - m08..m19: 12 unended registrations (1 withheld gap each -> 13 new withheld gaps total)
+    for i in 0..20usize {
+        let id = format!("m{i:02}");
+        super::native(&mut conn, "a", 1, &registration(&id, i as u64), &ctx)?;
+    }
+    super::native(&mut conn, "a", 1, &registration("m07", 70), &ctx)?;
+    for i in 0..4usize {
+        let id = format!("m{i:02}");
+        let mut msg = part(&format!("complete-{id}"), 0, 0);
+        msg.native_stream = "codex-app-server".into();
+        msg.block_key = format!("message/{id}");
+        msg.complete = true;
+        msg.text = format!("final answer {id}");
+        super::native(&mut conn, "a", 1, &msg, &ctx)?;
+    }
+    for i in 4..7usize {
+        let id = format!("m{i:02}");
+        let mut g = part(&format!("prior-gap-{id}"), 0, 0);
+        g.native_stream = "codex-app-server".into();
+        g.block_key = format!("message/{id}");
+        g.kind = PublicKind::Gap;
+        g.speaker = None;
+        g.text = String::new();
+        g.activity = Some("prior_gap".into());
+        super::native(&mut conn, "a", 1, &g, &ctx)?;
+    }
+
+    let trace_key = format!("s2bp-r305-{}", std::process::id());
+    let sink = super::super::get_run_trace::install(&mut conn)?;
+    let guard = super::super::get_run_trace::observe(&trace_key);
+    {
+        let recording = sink.record(0, &trace_key);
+        let tx = conn.transaction()?;
+        super::withheld(&tx, "a", &ctx)?;
+        tx.commit()?;
+        drop(recording);
+    }
+    let traces = guard.take();
+    assert_eq!(traces.len(), 1, "expected one recorded trace");
+    let selects: Vec<&String> = traces[0]
+        .statements
+        .iter()
+        .filter(|sql| {
+            let upper = sql.trim_start().to_ascii_uppercase();
+            upper.starts_with("SELECT ") && sql.contains("public_native_parts")
+        })
+        .collect();
+    assert!(
+        selects.len() <= 2,
+        "S2BP-R-305: withheld scanned public_native_parts {} times for 21 registrations (expected <= 2): {selects:?}",
+        selects.len()
+    );
+
+    let withheld_gaps = |c: &Connection, id: &str| -> rusqlite::Result<i64> {
+        let block_id = PublicPart::block_id("a", "codex-app-server", &format!("message/{id}"));
+        c.query_row(
+            "SELECT count(*) FROM events WHERE kind='public.gap' \
+             AND json_extract(payload_json,'$.reason')=?1 \
+             AND json_extract(payload_json,'$.block_id')=?2",
+            rusqlite::params![crate::public_output::WITHHELD, block_id],
+            |r| r.get(0),
+        )
+    };
+    for i in 0..7usize {
+        let id = format!("m{i:02}");
+        assert_eq!(
+            withheld_gaps(&conn, &id)?,
+            0,
+            "{id}: already ended block must get 0 withheld gaps"
+        );
+    }
+    for i in 7..20usize {
+        let id = format!("m{i:02}");
+        assert_eq!(
+            withheld_gaps(&conn, &id)?,
+            1,
+            "{id}: unended block must get exactly 1 withheld gap"
+        );
+    }
+    // Idempotent second call emits no duplicate gap.
+    {
+        let tx = conn.transaction()?;
+        super::withheld(&tx, "a", &ctx)?;
+        tx.commit()?;
+    }
+    for i in 7..20usize {
+        let id = format!("m{i:02}");
+        assert_eq!(withheld_gaps(&conn, &id)?, 1, "{id}: idempotent re-run");
+    }
+    Ok(())
+}
+
+/// LOW17-R-153: `group_path_sql` must EXPLAIN the exact `hold::stopped` statement (`AND EXISTS(...)`)
+/// rather than a hand-copied inverted `hold::not_held` (`AND NOT EXISTS(...)`).
+#[cfg(debug_assertions)]
+#[test]
+fn test_064_05_low17_r153_group_path_sql_matches_hold_stopped() -> R {
+    let texts = group_path_sql()?;
+    let hold_queries: Vec<&String> = texts
+        .iter()
+        .filter(|sql| sql.starts_with("SELECT state FROM main.runs WHERE run_id = ?1 AND "))
+        .collect();
+    assert_eq!(
+        hold_queries.len(),
+        1,
+        "expected one hold::stopped statement in group_path_sql: {hold_queries:?}"
+    );
+    assert!(
+        hold_queries[0].starts_with("SELECT state FROM main.runs WHERE run_id = ?1 AND EXISTS("),
+        "LOW17-R-153: group_path_sql must EXPLAIN hold::stopped (AND EXISTS), got: {}",
+        hold_queries[0]
+    );
+    Ok(())
+}
