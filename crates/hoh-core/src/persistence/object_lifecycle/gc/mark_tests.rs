@@ -480,6 +480,78 @@ async fn idlerss_01_unreadable_roots_are_diagnosed_as_before() -> R {
     Ok(())
 }
 
+// IDLERSS-R-100: a path the walk never looked up may protect any object, and the closure cannot name which. Its
+// diagnostic alone keeps them: no object is offered, deleted or dropped from the index, not even one no root names.
+#[tokio::test]
+async fn idlerss_r100_a_path_not_looked_up_stops_the_collection() -> R {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let (store, _) = every_root(root).await?;
+    let reader = store.reader()?;
+    // The paths are looked up before two roots are there: a row of an owner table and an event. Each names its object
+    // by a path other than the object's own, and by nothing else.
+    let mut paths = roots::ArtifactPaths::default();
+    paths.refresh(&reader.conn, 0)?;
+    let (row_path, event_path) = (".hoh/unseen-row.log", ".hoh/unseen-event.log");
+    let row = put(&store, root, "named by a row's path", &[row_path]).await?;
+    let event = put(&store, root, "named by an event's path", &[event_path]).await?;
+    Connection::open(root.join(".hoh/state.db"))?.execute(
+        "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,raw_log_path) \
+         VALUES('unseen-row','gc-task','RUNNING',1,1,0,?1)",
+        [row_path],
+    )?;
+    let ended = json!({"log":event_path});
+    record(
+        &store,
+        vec![("unseen-event", Kind::RunBaselineProcessEnded, ended)],
+    )
+    .await?;
+    // A collection that looks every path up keeps both objects for these roots, and lets go what no root names.
+    let whole = store.collect_objects(root, Duration::ZERO).await?;
+    assert_eq!(whole.diagnostics, Vec::<String>::new());
+    let before = table(&reader.conn)?;
+    for (kind, id, sha) in [
+        ("active_attempt", "unseen-row", &row),
+        ("run.baseline_process_ended", "unseen-event", &event),
+    ] {
+        let reference = (kind.into(), id.into(), sha.clone());
+        assert!(before.contains_key(&reference), "{reference:?}");
+    }
+    let orphan = put(&store, root, "no root names this either", &[]).await?;
+    assert_eq!(
+        candidates(&marked(&store, root)?.files.candidates),
+        BTreeSet::from([orphan.clone()])
+    );
+
+    let project = same_project(&reader.conn, root)?;
+    let closure = roots::resolve(&reader.conn, &project, &paths)?;
+    let unseen = [
+        format!("object root active_attempt/unseen-row: path {row_path} was not looked up"),
+        format!(
+            "object root run.baseline_process_ended/unseen-event: path {event_path} was not looked up"
+        ),
+    ];
+    assert_eq!(closure.diagnostics, unseen);
+    let (grace, now) = (Duration::ZERO, SystemTime::now());
+    let files = discover(&reader.conn, &project, &closure, grace, now, &NoFaults)?;
+    assert_eq!(candidates(&files.candidates), BTreeSet::new());
+    let mark = Mark {
+        closure,
+        watermark: watermark(&reader.conn)?,
+        files,
+        paths,
+    };
+    let scan = store.writer.object_gc_scan(project, grace, mark).await?;
+    let swept = store.object_gc_sweep(scan).await?;
+    assert_eq!(swept.collected, Vec::<String>::new());
+    for sha in [&row, &event, &orphan] {
+        assert!(root.join(objects::relative_path(sha)).is_file(), "{sha}");
+    }
+    assert_eq!(table(&reader.conn)?, before);
+    assert_eq!(swept.diagnostics, unseen);
+    Ok(())
+}
+
 /// I2 on real history: `HOH_IDLERSS_COPY` is a private, writable copy of a reference fixture's project (never the
 /// fixture itself). Its history names every object, most of them from an attempt and again from a handoff package: the
 /// test first empties every second `attempt.artifacts` event and lets an eighth of the handoffs carry one same package.
