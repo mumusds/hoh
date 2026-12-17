@@ -498,6 +498,7 @@ struct PageOrder {
     prefix: usize,
     inputs: usize,
     extra: usize,
+    next_row: u64,
     /// A list selection can pin the page even at zero scroll. A page key
     /// records a new scroll_doc, ending that pin when it reaches the tail.
     selected_tail: Option<usize>,
@@ -903,7 +904,10 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             if doc_scroll > 0 || pinned {
                 split = old.split;
             }
-            if pinned {
+            // At the tail only a new transcript row pins the window. Loading
+            // content or adding a copy receipt inside the selected block must
+            // still reveal its bottom, including when it exceeds the room.
+            if pinned && (frame.reveal.from_end > 0 || old.next_row != app.next_row) {
                 // Keep the painted end through growth AND shrinkage. A
                 // fold must undo the offset added by the preceding open.
                 offset = frame
@@ -913,8 +917,9 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 growth = doc_len.saturating_sub(frame.doc_len);
             }
         }
+        // Timeline uses its own marker and chrome, without list expansions.
+        split.align(&prefix_index, notices);
     }
-    split.align(&prefix_index, notices);
     let from_end = offset.saturating_add(growth).min(max_from_end);
     let mut laid = Laid::empty(
         max_from_end.saturating_add(question_overflow),
@@ -931,6 +936,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             prefix: p,
             inputs: i,
             extra,
+            next_row: app.next_row,
             selected_tail,
         }),
         before_dialogue: split.older[0] + split.older[1],
