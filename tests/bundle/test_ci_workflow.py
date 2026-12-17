@@ -39,7 +39,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = 'fb26c28b2ae8453595f1d426cde8d6a8477dcf236e020b553d1dbe0c5a1b178c'
+WORKFLOW_SHA256 = '29920a276cb6be8149e4e5d2aa7c3fcdce375c934649209b6be045ee79028b20'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -1431,9 +1431,9 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
         raise ContractViolation(f'`product` aggregator timeout-minutes must be 1..15, got {product_timeout!r}')
 
     # FLAKE-41, FLAKE-90: the job limit is a guard against a hung job, not an acceptance limit, so it keeps headroom
-    # over the longest passing job and stays bounded. Passing bundle jobs took 13-19 min (2026-12-10..12, cancelled at
-    # 20), then 20-30 min (48 jobs of 12 main runs, 2026-12-15..17, cancelled at 30): at least 1.5x and at most 3x the
-    # longest passing job.
+    # over the longest passing job and stays bounded. Passing bundle jobs took 13-24 min (146 jobs of 38 main runs,
+    # 2026-12-10..12, cancelled at 20), then 20-30 min (48 jobs of the last 12 main runs to 2026-12-17, cancelled at
+    # 30): at least 1.5x and at most 3x the longest passing job.
     bundle_timeout = jobs['bundle'].get('timeout-minutes')
     if type(bundle_timeout) is not int or not (45 <= bundle_timeout <= 90):
         raise ContractViolation(f'`bundle` job timeout-minutes must be 45..90 (FLAKE-90), got {bundle_timeout!r}')
