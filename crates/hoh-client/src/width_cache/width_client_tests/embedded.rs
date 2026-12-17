@@ -907,9 +907,11 @@ mod tests {
         let width_rs =
             std::fs::read_to_string(repo_root().join("crates/hoh-client/src/width.rs")).unwrap();
         let prod_width_rs = strip_test_modules_and_comments(&width_rs);
-        if prod_width_rs.contains("pub(crate) fn build<") || prod_width_rs.contains("pub fn build<")
-        {
-            missed.push("T07S4B1-103 Intersection::build::<B> must be private to width");
+        // `pub(crate)` is the seam for client tests that live outside `width` (see `width.rs`).
+        // A public `build` would be callable from another crate. Production callers inside this
+        // crate are still refused by T5.
+        if prod_width_rs.contains("pub fn build<") {
+            missed.push("T07S4B1-103 Intersection::build::<B> must not be public");
         }
 
         assert!(

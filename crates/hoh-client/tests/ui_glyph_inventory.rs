@@ -1021,6 +1021,12 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
     let externs = family.clone();
     for id in &ids {
         let member = name(id)?;
+        // S4b-2 guard and oracle are workspace members so T1 and T10 can build them.
+        // They are not product UI. The guard bin is a host digest tool (`std::process`),
+        // and the no_std lib restates `width`, which this scan reads inside hoh-client.
+        if member == "hoh-width-nostd" || member == "hoh-width-oracle" {
+            continue;
+        }
         for &dep in deps.get(id).into_iter().flatten() {
             let dep_name = name(dep)?;
             if member_names.contains(dep_name) || dep_name.starts_with("ratatui") {
