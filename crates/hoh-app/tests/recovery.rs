@@ -4567,6 +4567,44 @@ const GROUP_PROBE: &str = "import os, signal, sys, time\n\
     with open(out, 'a') as f:\n    f.write('left %s\\n' % (','.join(got) or 'nothing'))\n\
     time.sleep(120)\n";
 
+/// FLA-R-104: state X is EXIT_DEAD, the last moment of a reap (Z -> X -> gone): the member [`GROUP_PROBE`] waits for has
+/// ended then, as a zombie has. The probe runs whole, each read of the member's stat the one frame given; it says at
+/// its first 10 ms step that the member still lives, or leaves the group and comes to its last wait.
+#[test]
+fn flar104_the_group_probe_takes_exit_dead_as_ended() -> R {
+    const FRAMES: &str = "import builtins, io, os, sys, time\n\
+        state, start, probe = sys.argv[1], sys.argv[2], sys.argv[3]\n\
+        frame = '7 (member) ' + ' '.join([state] + ['0'] * 18 + [start]) + '\\n'\n\
+        real = builtins.open\n\
+        builtins.open = lambda p, *a: io.StringIO(frame) if str(p) == '/proc/7/stat' else real(p, *a)\n\
+        os.setpgid = lambda *_: None\n\
+        def step(s):\n    print('lives' if s < 1 else 'ended')\n    sys.exit(0)\n\
+        time.sleep = step\n\
+        sys.argv = ['probe', '7', '41', os.devnull]\n\
+        exec(probe)\n";
+    let mut wrong = Vec::new();
+    for (state, start, want) in [
+        ("X", "41", "ended"),
+        ("Z", "41", "ended"),
+        ("S", "41", "lives"),
+        ("S", "42", "ended"),
+    ] {
+        let out = std::process::Command::new("python3")
+            .args(["-c", FRAMES, state, start, GROUP_PROBE])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if said.trim() != want {
+            wrong.push(format!(
+                "state {state}, start {start}: {said:?}, not {want}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// AC-042-02's world at time `t` (whole seconds): run R WAITING_EXTERNAL (to resume RUNNING), its task T1 READY after
 /// three failed attempts with its retry at t+200 s; 7 iterations and 1234 s used of the run's budget.
 fn waiting_world(t: std::time::SystemTime) -> String {

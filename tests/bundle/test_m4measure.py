@@ -1602,6 +1602,20 @@ def alive(pid,start):
         f=proc.stat_fields(pid);return f[19]==start and f[0]!='Z'
     except (OSError,IndexError):return False
 
+class ExitDeadFrames(unittest.TestCase):
+    """FLA-R-104: state X is EXIT_DEAD, the last moment of a reap (Z -> X -> gone): that process has ended, as a zombie has."""
+    def test_flar104_alive_takes_exit_dead_as_ended(self):
+        from unittest import mock
+        for state,start,want in (('X','7',False),('Z','7',False),('S','7',True),('S','8',False)):
+            with self.subTest(state=state,start=start),mock.patch.object(proc,'stat_fields',return_value=[state]+['0']*18+[start]):
+                self.assertIs(alive(123,'7'),want)
+    def test_flar104_the_child_poll_tests_ended_takes_exit_dead_as_ended(self):
+        from unittest import mock
+        for state,start,want in (('X','7',True),('Z','7',True),('S','7',False),('S','8',True)):
+            frame=f'123 (a ) name) {state} {"0 "*18}{start} 0\n'.encode()
+            with self.subTest(state=state,start=start),mock.patch('builtins.open',mock.mock_open(read_data=frame)):
+                self.assertIs(T10S1ChildPoll.ended(123,'7'),want)
+
 def proc_state(pid,start):
     """The /proc state letter of the process (pid, start); None once that process is gone (no pid, or another start)."""
     try:
@@ -4653,6 +4667,52 @@ class IntegrationDispatch(unittest.TestCase):
              'fixture':'a'*64,'fixture_root':str(d/'missing-fixture')}
         frozen=d/'environment.json';frozen.write_text(json.dumps({'m4_reference':ref}))
         return d,product,ev,env,frozen,ref
+
+    def measurements(self,d,ev,p):
+        """A wrapped run that failed (exit 1) after it wrote its measurements: their record."""
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
+        return json.loads((ev/'m4-measurements.json').read_text())
+
+    def test_flake84_a_guardian_that_died_is_said_with_its_own_files(self):
+        # FLAKE-84: the guardian's service ended while release_build ran, so the wrapper ended the workload and no
+        # m4-measurements.json came; why it ended was only in its state directory, gone with the test's. The failure
+        # here is forced: release_build is a stub that waits, the guardian is SIGKILLed by its unit (as M4T03A-100).
+        d,product,ev,env,frozen,_ref=self.fixture()
+        main=product/'m4measure/__main__.py'
+        source=main.read_text()
+        self.assertIn('def cmd_release(',source)
+        stub='''
+_real_release = cmd_release
+def cmd_release(a):
+    if a.phase == 'release_build':
+        import time
+        time.sleep(60)
+    return _real_release(a)
+'''
+        main.write_text(source.replace("if __name__ == '__main__':",stub+"\nif __name__ == '__main__':"))
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        exec_id=f't{os.getpid()}-{time.monotonic_ns()}';state=d/'wrapper/guardian'
+        p=subprocess.Popen(CLI+['exclusive','--exec-id',exec_id,'--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                           '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                           env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        def building():
+            try:events=[json.loads(l) for l in (state/'guardian.jsonl').read_text().splitlines()]
+            except (OSError,ValueError):return False
+            return any((e['event'],e.get('phase'))==('phase_start','release_build') for e in events)
+        wait_for(building,60,'release_build started')
+        k=subprocess.run(['systemctl','--user','kill','-s','KILL',f'hoh-m4-guardian-{exec_id}.service'],
+                         capture_output=True,text=True,timeout=15)
+        self.assertEqual(k.returncode,0,k.stderr)
+        out,err=p.communicate(timeout=90)
+        with self.assertRaises(AssertionError) as failed:
+            self.measurements(d,ev,subprocess.CompletedProcess(p.args,p.returncode,out,err))
+        said=str(failed.exception)
+        self.assertIn('guardian_died',said)
+        for name in ('guardian.out','guardian.jsonl','cleanup.json'):self.assertIn(f'--- {name}',said)
+        self.assertIn('"phase_start"',said,'the last lines of guardian.jsonl')
+        self.assertIn('cleanup.json: (absent)',said,'a killed guardian proves no cleanup')
 
     def test_unwrapped_debug_only_is_78_and_failure_is_1(self):
         for failure in (False,True):

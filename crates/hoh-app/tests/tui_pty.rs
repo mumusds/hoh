@@ -6865,6 +6865,17 @@ fn start_fault_host(
     Ok(host)
 }
 
+/// What the DB_FULL case says when the refusal never came on screen.
+#[cfg(debug_assertions)]
+fn s4_db_full_never_shown(
+    screen: &str,
+    _elapsed: Duration,
+    _command_log: &Path,
+    _host_err: &Path,
+) -> String {
+    format!("DB_FULL was never shown:\n{screen}")
+}
+
 /// AC-010-03 G4/W5/W6/T7/T9/T10. Fault injection, not a live full disk: `io_fault_shim` fails
 /// `state.db-wal` sync with EDQUOT (122) and `F7_IO_STATE` keeps the later room probe out of
 /// space. Object preflight still has room. `DB_FULL` is retried with the same command id inside
@@ -6948,7 +6959,13 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         );
         kept += 1;
         if started.elapsed() > Duration::from_secs(20) {
-            return Err(format!("DB_FULL was never shown:\n{screen}").into());
+            return Err(s4_db_full_never_shown(
+                &screen,
+                started.elapsed(),
+                &command_log,
+                &home.join("host-start.err"),
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_millis(500));
     };
@@ -7719,6 +7736,191 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
     Ok(())
 }
 
+/// FLAKE-71a: the worker's effect is held (`hold/worker-effect`, `HOH_DEBUG_HOLD_DIR`) until this
+/// guard, made by waiting for the worker to reach the hold, lets it go.
+#[cfg(debug_assertions)]
+struct WorkerEffectGuard {
+    gate: std::path::PathBuf,
+    reached: bool,
+}
+
+#[cfg(debug_assertions)]
+impl WorkerEffectGuard {
+    /// Wait for the worker to reach its hold.
+    fn wait(hold: &Path) -> Self {
+        Self::wait_for(hold, Duration::from_secs(5))
+    }
+
+    fn wait_for(hold: &Path, bound: Duration) -> Self {
+        let reached = hold.join("worker-effect.reached");
+        let end = std::time::Instant::now() + bound;
+        while !reached.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self {
+            gate: hold.join("worker-effect"),
+            reached: reached.exists(),
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.reached
+    }
+
+    /// Let the worker go on.
+    fn release(self) {
+        if self.reached {
+            let _ = std::fs::remove_file(&self.gate);
+        }
+    }
+}
+
+/// What the wait for the 202 of [`WorkerEffectGuard`]'s test says when it gave up.
+#[cfg(debug_assertions)]
+fn s4_unaccepted(error: &str, _failures: &[String], _reached: bool, _log: &Path) -> String {
+    error.to_owned()
+}
+
+/// TEST-010-03 (FLAKE-71a): the worker may reach its hold any time within the product's own client
+/// bound, so a `.reached` file that appears after a guessed 5 s must be seen, and the hold file must
+/// be gone afterwards.
+#[cfg(debug_assertions)]
+#[test]
+fn flake71a_test_010_03_a_reached_file_inside_the_product_bound_releases_the_hold() -> R {
+    let dir = tempfile::tempdir()?;
+    let hold = dir.path().join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("worker-effect"), b"1")?;
+    let reached = hold.join("worker-effect.reached");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        std::fs::write(&reached, b"1").is_ok()
+    });
+    let guard = WorkerEffectGuard::wait(&hold);
+    let saw = guard.reached();
+    guard.release();
+    assert!(
+        writer.join().is_ok_and(|wrote| wrote),
+        "the reached file was not written"
+    );
+    let mut problems = Vec::new();
+    if !saw {
+        problems.push(
+            "a reached file that appears after the guessed 5s and within the product bound was missed",
+        );
+    }
+    if hold.join("worker-effect").exists() {
+        problems.push("the hold file survived the timed-out wait");
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+    Ok(())
+}
+
+/// TEST-010-03 (FLAKE-71a): the hold is let go however the test goes on: released after a wait that
+/// gave up, or the guard dropped by an early return. A hold left closed keeps the worker for
+/// `debug_hold`'s 30 s, longer than the test then waits for the 202.
+#[cfg(debug_assertions)]
+#[test]
+fn flake71a_test_010_03_a_wait_that_gave_up_still_lets_the_worker_go() -> R {
+    let dir = tempfile::tempdir()?;
+    let mut problems = Vec::new();
+    for (how, reached) in [
+        ("released after a wait that gave up", false),
+        ("dropped after a wait that gave up", false),
+        ("dropped with the hold reached", true),
+    ] {
+        let hold = dir.path().join(how);
+        std::fs::create_dir_all(&hold)?;
+        std::fs::write(hold.join("worker-effect"), b"1")?;
+        if reached {
+            std::fs::write(hold.join("worker-effect.reached"), b"1")?;
+        }
+        let guard = WorkerEffectGuard::wait_for(&hold, Duration::from_millis(40));
+        assert_eq!(guard.reached(), reached, "{how}");
+        if how.starts_with("released") {
+            guard.release();
+        } else {
+            drop(guard);
+        }
+        if hold.join("worker-effect").exists() {
+            problems.push(format!("{how}: the hold file stays"));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+    Ok(())
+}
+
+/// TEST-010-03 (FLAKE-71a, FLAKE-71b): what the two waits say when they give up names what happened
+/// at the client and the host: the clauses that failed before, whether the hold was reached, each
+/// POST with its answer, the elapsed time and the host's last words, the last 2000
+/// characters of a file at most.
+#[cfg(debug_assertions)]
+#[test]
+fn flake71_test_010_03_the_waits_that_give_up_say_what_was_sent_and_answered() -> R {
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("command-log");
+    std::fs::write(
+        &log,
+        "{\"bound\":\"id-1\"}\n\
+         {\"kind\":\"SendInput\",\"command_id\":\"id-1\",\"status\":503,\"code\":\"DB_FULL\"}\n\
+         {\"kind\":\"SendInput\",\"command_id\":\"id-1\",\"status\":null,\"code\":null}\n",
+    )?;
+    let err = dir.path().join("host-start.err");
+    std::fs::write(
+        &err,
+        format!("the first line\n{}\nthe last line\n", "x".repeat(5000)),
+    )?;
+    let unaccepted = s4_unaccepted(
+        "the screen was not as wanted",
+        &["the hold was not reached".to_owned()],
+        false,
+        &log,
+    );
+    let never =
+        s4_db_full_never_shown("the last screen", Duration::from_millis(22_090), &log, &err);
+    let mut problems = Vec::new();
+    for (what, said, wanted) in [
+        (
+            "unaccepted",
+            &unaccepted,
+            vec![
+                "the screen was not as wanted",
+                "the hold was not reached",
+                "worker-effect reached: false",
+                "\"DB_FULL\"",
+                "id-1",
+            ],
+        ),
+        (
+            "never shown",
+            &never,
+            vec![
+                "DB_FULL was never shown",
+                "the last screen",
+                "22.09s",
+                "\"code\":\"DB_FULL\"",
+                "\"status\":null",
+                "the last line",
+            ],
+        ),
+    ] {
+        for want in wanted {
+            if !said.contains(want) {
+                problems.push(format!("{what}: no {want:?}"));
+            }
+        }
+    }
+    if never.contains("the first line") {
+        problems.push("never shown: the host's whole stderr".to_owned());
+    }
+    let absent = s4_db_full_never_shown("s", WAIT, &dir.path().join("no"), &dir.path().join("no"));
+    if absent.matches("(absent)").count() != 2 {
+        problems.push(format!("never shown: an absent file is not said: {absent}"));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
 /// M4T02S4-302 (DC-M4T02S4b items 2 and 3). The first POST carries the bound id with a stale
 /// revision and is refused 409; the retry mints a new UUID and is accepted. Its echo, the 32 KiB
 /// body as a block reference, reaches the shell before the worker's 202 (the worker is held at
@@ -7754,13 +7956,10 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
     // The retry's echo, a block reference, is applied while the worker holds the 202. A build
     // without the hold applies the effect at once; then the pending phase cannot be observed
     // and that is a failed clause, like any other.
-    let reached = hold.join("worker-effect.reached");
-    let end = std::time::Instant::now() + Duration::from_secs(5);
-    while !reached.exists() && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let worker = WorkerEffectGuard::wait(&hold);
+    let reached = worker.reached();
     let mut failures = Vec::new();
-    if reached.exists() {
+    if reached {
         std::thread::sleep(Duration::from_millis(300));
         let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
         let recorded = s4_recorded_draft(&a.draft);
@@ -7785,17 +7984,18 @@ fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_b
                 "while pending, the echo is not exactly one host fact:\n{pending}"
             ));
         }
-        // Release the effect: the exchange binds to the retry's block.
-        std::fs::remove_file(hold.join("worker-effect"))?;
     } else {
         failures.push(
             "the worker's effect was not held: the echo-before-effect phase could not be observed"
                 .to_owned(),
         );
     }
+    // Release the effect: the exchange binds to the retry's block.
+    worker.release();
     let accepted = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
         s.contains("已接受") && !s.contains("提交中") && s4_recorded_draft(&a.draft)["draft"] == ""
-    })?;
+    })
+    .map_err(|e| s4_unaccepted(&e.to_string(), &failures, reached, &a.log))?;
     std::thread::sleep(Duration::from_millis(300));
     if accepted.contains("块引用") {
         failures.push(format!(
