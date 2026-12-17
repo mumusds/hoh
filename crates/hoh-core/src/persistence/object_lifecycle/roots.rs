@@ -1,19 +1,89 @@
 //! Explicit authoritative-root resolvers (CR-028 §5). A failure prevents the entire sweep.
 use super::*;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroI64;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub(super) type Reference = (String, String, String, Option<String>);
-type DocumentKey = (String, String, String, Parser);
+// The mark holds the whole reference history at once, and glibc keeps most of what it frees (IDLERSS-01): its sets
+// hold a sha256 as its 32 bytes, an owner as its number in one table of names, an artifact as its rowid (the product
+// never deletes a registration), and no text per reference.
+type Digest = [u8; 32];
+type Rowid = NonZeroI64;
+type DocumentKey = (u32, Digest, Parser);
 type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+/// One object a root names, ordered by owner, then object, then the registration it is named through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Reference {
+    owner: u32,
+    digest: Digest,
+    pub artifact: Option<Rowid>,
+}
+impl Reference {
+    pub(super) fn sha256(&self) -> String {
+        text(&self.digest)
+    }
+    pub(super) fn same_object(&self, other: &Reference) -> bool {
+        self.digest == other.digest
+    }
+}
+
+/// The bytes of a lower-case sha256, as `objects::object_path` takes one.
+fn digest(sha256: &str) -> Option<Digest> {
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = Digest::default();
+    if sha256.len() != 2 * bytes.len() {
+        return None;
+    }
+    for (byte, [high, low]) in bytes.iter_mut().zip(sha256.as_bytes().as_chunks().0) {
+        *byte = nibble(*high)? << 4 | nibble(*low)?;
+    }
+    Some(bytes)
+}
+
+/// The lower-case sha256 of these bytes.
+fn text(digest: &Digest) -> String {
+    const HEX: &str = "0123456789abcdef";
+    let digits = digest.iter().flat_map(|b| [b >> 4, b & 15]);
+    let digits = digits.map(usize::from).map(|n| &HEX[n..=n]);
+    digits.collect()
+}
+
+fn rowid(rowid: i64) -> Result<Rowid, PersistError> {
+    Rowid::new(rowid).ok_or_else(|| PersistError::IntegrityViolation("artifact rowid 0".into()))
+}
+
+/// Each owner's kind and id once, numbered as they come.
+#[derive(Debug, Default, Clone)]
+struct Owners {
+    numbers: BTreeMap<String, HashMap<Box<str>, u32>>,
+    count: u32,
+}
+impl Owners {
+    fn number(&mut self, kind: &str, id: &str) -> u32 {
+        if let Some(number) = self.numbers.get(kind).and_then(|ids| ids.get(id)) {
+            return *number;
+        }
+        let number = self.count;
+        self.count += 1;
+        let ids = self.numbers.entry(kind.into()).or_default();
+        ids.insert(id.into(), number);
+        number
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Closure {
-    pub refs: BTreeSet<Reference>,
+    owners: Owners,
+    refs: BTreeSet<Reference>,
     pub diagnostics: Vec<String>,
-    pub hashes: HashSet<String>,
+    hashes: HashSet<Digest>,
     documents: HashMap<DocumentKey, FileIdentity>,
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -26,29 +96,88 @@ enum Parser {
     Context,
     Index,
 }
-/// Per-collection path lookup. Registration is append-only; refresh reads only its new rowid tail.
-/// The locked schema has no path-only index, so one scan replaces a scan for every path root.
+/// The registrations of the paths the walk looks up, and of no other path: they are read before the walk, which
+/// refuses a path missing here. The locked schema has no path-only index, so one scan of the table serves them all.
+/// Registration is append-only: a refresh reads only the new rowid tail, unless a root committed since the last scan
+/// looks up a path for the first time; then it reads the table again.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ArtifactPaths {
-    rows: HashMap<String, Vec<(String, String)>>,
+    rows: HashMap<String, Vec<(String, Rowid)>>,
     through: i64,
 }
+/// The owner tables that name an object by its path.
+const PATH_ROOTS: [(&str, &str); 3] = [
+    (
+        "candidate",
+        "SELECT candidate_id,source_path FROM candidates",
+    ),
+    (
+        "active_attempt",
+        "SELECT attempt_id,raw_log_path FROM attempts WHERE state IN ('PREPARED','STARTING','RUNNING','UNKNOWN_EFFECT') AND raw_log_path IS NOT NULL",
+    ),
+    (
+        "prompt_history",
+        "SELECT revision_id,path FROM prompt_revisions",
+    ),
+];
 impl ArtifactPaths {
-    pub(super) fn refresh(&mut self, conn: &Connection) -> Result<usize, PersistError> {
+    /// Makes room for every path a walk of the events after `after` looks up; whether one was new.
+    fn look_up(&mut self, conn: &Connection, after: i64) -> Result<bool, PersistError> {
+        let known = self.rows.len();
+        for (_, sql) in PATH_ROOTS {
+            for (_, path) in query(conn, sql, [])? {
+                self.rows.entry(path).or_default();
+            }
+        }
         let mut statement = conn
             .prepare(
-                "SELECT rowid,path,sha256,artifact_id FROM artifacts WHERE rowid>?1 ORDER BY rowid",
+                "SELECT kind,payload_json FROM events WHERE seq>?1 AND kind IN ('run.baseline_process','run.baseline_process_ended','run.baseline_tests','bridge.rejected')",
             )
+            .map_err(sqlite_error)?;
+        let mut rows = statement.query([after]).map_err(sqlite_error)?;
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            let kind: String = row.get(0).map_err(sqlite_error)?;
+            let raw: String = row.get(1).map_err(sqlite_error)?;
+            // The walk diagnoses a payload it cannot read; it looks nothing up in one.
+            let payload: Value = serde_json::from_str(&raw).unwrap_or_default();
+            let mut path = |named: Option<&Value>| {
+                if let Some(path) = named.and_then(Value::as_str) {
+                    self.rows.entry(path.into()).or_default();
+                }
+            };
+            match kind.as_str() {
+                "bridge.rejected" => path(payload.get("evidence")),
+                "run.baseline_tests" => {
+                    let commands = payload.get("commands").and_then(Value::as_array);
+                    commands
+                        .into_iter()
+                        .flatten()
+                        .for_each(|command| path(command.get("log")));
+                }
+                _ => path(payload.get("log")),
+            }
+        }
+        Ok(self.rows.len() > known)
+    }
+    /// Before the walk of the events after `after`; returns the registrations it read.
+    pub(super) fn refresh(&mut self, conn: &Connection, after: i64) -> Result<usize, PersistError> {
+        if self.look_up(conn, after)? {
+            self.rows.values_mut().for_each(Vec::clear);
+            self.through = 0;
+        }
+        let mut statement = conn
+            .prepare("SELECT rowid,path,sha256 FROM artifacts WHERE rowid>?1 ORDER BY rowid")
             .map_err(sqlite_error)?;
         let mut rows = statement.query([self.through]).map_err(sqlite_error)?;
         let mut visited = 0;
         while let Some(row) = rows.next().map_err(sqlite_error)? {
-            let rowid = row.get(0).map_err(sqlite_error)?;
-            let path = row.get(1).map_err(sqlite_error)?;
-            let sha = row.get(2).map_err(sqlite_error)?;
-            let artifact = row.get(3).map_err(sqlite_error)?;
-            self.rows.entry(path).or_default().push((sha, artifact));
-            self.through = rowid;
+            self.through = row.get(0).map_err(sqlite_error)?;
+            let path = row.get_ref(1).map_err(sqlite_error)?;
+            let path = path.as_str().map_err(|e| sqlite_error(e.into()))?;
+            if let Some(registered) = self.rows.get_mut(path) {
+                let sha = row.get(2).map_err(sqlite_error)?;
+                registered.push((sha, rowid(self.through)?));
+            }
             visited += 1;
         }
         Ok(visited)
@@ -57,9 +186,10 @@ impl ArtifactPaths {
 struct Resolver<'a> {
     conn: &'a Connection,
     root: &'a Path,
-    closure: Closure,
-    visited: HashSet<(String, String, String, Parser)>,
-    known: Option<&'a Closure>,
+    closure: &'a mut Closure,
+    visited: HashSet<DocumentKey>,
+    /// The closure is an earlier mark's: what it already holds is known.
+    after_mark: bool,
     paths: &'a ArtifactPaths,
     /// Documents parsed because they appeared or changed after the mark (M4T03S4-202).
     resolved_after_mark: usize,
@@ -69,19 +199,24 @@ struct Resolver<'a> {
 const RESOLVE_AFTER_MARK_BOUND: usize = 64;
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
-        self.closure
-            .diagnostics
-            .push(format!("object root {kind}/{id}: {why}"));
+        let line = format!("object root {kind}/{id}: {why}");
+        // The refresh walks the authority tables again: a root diagnosed at the mark is the same diagnosis.
+        if !(self.after_mark && self.closure.diagnostics.contains(&line)) {
+            self.closure.diagnostics.push(line);
+        }
     }
-    fn hash(&mut self, kind: &str, id: &str, sha: &str, artifact: Option<String>) {
-        if crate::objects::object_path(self.root, sha).is_err() {
+    fn hash(&mut self, kind: &str, id: &str, sha: &str, artifact: Option<Rowid>) {
+        let Some(digest) = digest(sha) else {
             self.diagnostic(kind, id, "invalid sha256");
             return;
-        }
-        self.closure.hashes.insert(sha.into());
-        self.closure
-            .refs
-            .insert((kind.into(), id.into(), sha.into(), artifact));
+        };
+        self.closure.hashes.insert(digest);
+        let owner = self.closure.owners.number(kind, id);
+        self.closure.refs.insert(Reference {
+            owner,
+            digest,
+            artifact,
+        });
     }
     fn artifact(
         &mut self,
@@ -93,16 +228,23 @@ impl Resolver<'_> {
         let row = self
             .conn
             .query_row(
-                "SELECT sha256,path FROM artifacts WHERE artifact_id=?1",
+                "SELECT sha256,path,rowid FROM artifacts WHERE artifact_id=?1",
                 [artifact],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(sqlite_error)?;
         match row {
-            Some((sha, path)) => {
+            Some((sha, path, registered)) => {
+                let registered = rowid(registered)?;
                 if parser == Some(Parser::Handoff) && !self.root.join(&path).exists() {
-                    self.hash(kind, id, &sha, Some(artifact.into()));
+                    self.hash(kind, id, &sha, Some(registered));
                     let mut statement=self.conn.prepare("SELECT payload_json FROM outbox WHERE json_extract(payload_json,'$.kind')='session.start'").map_err(sqlite_error)?;
                     let bodies = statement
                         .query_map([], |row| row.get::<_, String>(0))
@@ -121,7 +263,7 @@ impl Resolver<'_> {
                     }
                 }
 
-                self.hash(kind, id, &sha, Some(artifact.into()));
+                self.hash(kind, id, &sha, Some(registered));
                 if let Some(parser) = parser {
                     self.object(kind, id, &sha, Some(&path), parser);
                 }
@@ -137,12 +279,10 @@ impl Resolver<'_> {
         path: &str,
         parser: Option<Parser>,
     ) -> Result<(), PersistError> {
-        let rows = self
-            .paths
-            .rows
-            .get(path)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let Some(rows) = self.paths.rows.get(path) else {
+            self.diagnostic(kind, id, format!("path {path} was not looked up"));
+            return Ok(());
+        };
         if rows.is_empty() {
             // A persisted path outside the managed tree is protected by the GC's path boundary.
             if let Some(sha) = path.rsplit('/').next()
@@ -158,7 +298,7 @@ impl Resolver<'_> {
             }
         }
         for (sha, artifact) in rows {
-            self.hash(kind, id, sha, Some(artifact.clone()));
+            self.hash(kind, id, sha, Some(*artifact));
             if let Some(parser) = parser {
                 self.object(kind, id, sha, Some(path), parser);
             }
@@ -182,12 +322,14 @@ impl Resolver<'_> {
         let artifact = self
             .conn
             .query_row(
-                "SELECT artifact_id FROM artifacts WHERE sha256=?1 AND path=?2",
+                "SELECT rowid FROM artifacts WHERE sha256=?1 AND path=?2",
                 params![sha, path],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(sqlite_error)?;
+            .map_err(sqlite_error)?
+            .map(rowid)
+            .transpose()?;
         self.hash(kind, id, sha, artifact);
         if let Some(parser) = parser {
             self.object(kind, id, sha, Some(path), parser);
@@ -239,15 +381,13 @@ impl Resolver<'_> {
         Ok(())
     }
     fn object(&mut self, kind: &str, id: &str, sha: &str, path: Option<&str>, parser: Parser) {
-        if crate::objects::object_path(self.root, sha).is_err() {
+        let Some(digest) = digest(sha) else {
             self.diagnostic(kind, id, "invalid manifest sha256");
             return;
-        }
+        };
         self.hash(kind, id, sha, None);
-        if !self
-            .visited
-            .insert((kind.into(), id.into(), sha.into(), parser))
-        {
+        let key = (self.closure.owners.number(kind, id), digest, parser);
+        if !self.visited.insert(key) {
             return;
         }
         // Manifests are structured metadata, bounded independently of opaque body objects.
@@ -271,9 +411,8 @@ impl Resolver<'_> {
                 metadata.ctime(),
                 metadata.ctime_nsec(),
             );
-            let key = (kind.to_owned(), id.to_owned(), sha.to_owned(), parser);
-            if let Some(known) = self.known {
-                if known.documents.get(&key) == Some(&identity) {
+            if self.after_mark {
+                if self.closure.documents.get(&key) == Some(&identity) {
                     return Ok(None);
                 }
                 // Appeared or changed after the mark: resolve it now, bounded as at the mark, so one late root does
@@ -464,19 +603,43 @@ fn query<P: rusqlite::Params>(
         .map_err(sqlite_error)
 }
 
+/// Every reference of the owner tables and the event history.
+pub(super) fn resolve(
+    conn: &Connection,
+    root: &Path,
+    paths: &ArtifactPaths,
+) -> Result<Closure, PersistError> {
+    let mut closure = Closure::default();
+    walk(conn, root, 0, &mut closure, false, paths)?;
+    Ok(closure)
+}
+
+/// Adds to a mark's `closure` what the owner tables and the events after `after` name now. After an error the closure
+/// is not whole: the caller drops it with its collection.
 pub(super) fn resolve_after(
     conn: &Connection,
     root: &Path,
     after: i64,
-    known: Option<&Closure>,
+    closure: &mut Closure,
     paths: &ArtifactPaths,
-) -> Result<Closure, PersistError> {
+) -> Result<(), PersistError> {
+    walk(conn, root, after, closure, true, paths)
+}
+
+fn walk(
+    conn: &Connection,
+    root: &Path,
+    after: i64,
+    closure: &mut Closure,
+    after_mark: bool,
+    paths: &ArtifactPaths,
+) -> Result<(), PersistError> {
     let mut r = Resolver {
         conn,
         root,
-        closure: Closure::default(),
+        closure,
         visited: HashSet::new(),
-        known,
+        after_mark,
         paths,
         resolved_after_mark: 0,
     };
@@ -511,20 +674,7 @@ pub(super) fn resolve_after(
             r.artifact(kind, &id, &a, parser)?;
         }
     }
-    for (kind, sql) in [
-        (
-            "candidate",
-            "SELECT candidate_id,source_path FROM candidates",
-        ),
-        (
-            "active_attempt",
-            "SELECT attempt_id,raw_log_path FROM attempts WHERE state IN ('PREPARED','STARTING','RUNNING','UNKNOWN_EFFECT') AND raw_log_path IS NOT NULL",
-        ),
-        (
-            "prompt_history",
-            "SELECT revision_id,path FROM prompt_revisions",
-        ),
-    ] {
+    for (kind, sql) in PATH_ROOTS {
         for (id, path) in query(conn, sql, [])? {
             r.path(
                 kind,
@@ -563,8 +713,7 @@ pub(super) fn resolve_after(
     for (id, sha) in query(conn, "SELECT release_id,manifest_sha256 FROM releases", [])? {
         r.object("release", &id, &sha, None, Parser::Release);
     }
-    events(&mut r, after)?;
-    Ok(r.closure)
+    events(&mut r, after)
 }
 
 fn events(r: &mut Resolver<'_>, after: i64) -> Result<(), PersistError> {
@@ -749,27 +898,52 @@ fn events(r: &mut Resolver<'_>, after: i64) -> Result<(), PersistError> {
 }
 
 impl Closure {
-    pub(super) fn extend(&mut self, other: Closure) {
-        self.refs.extend(other.refs);
-        self.hashes.extend(other.hashes);
-        // The refresh walks the authority tables again: a root diagnosed at the mark is the same diagnosis.
-        for diagnostic in other.diagnostics {
-            if !self.diagnostics.contains(&diagnostic) {
-                self.diagnostics.push(diagnostic);
-            }
-        }
-        self.documents.extend(other.documents);
+    /// Whether a root names the object; what is no sha256 is never let go.
+    pub(super) fn names(&self, sha256: &str) -> bool {
+        digest(sha256).is_none_or(|digest| self.hashes.contains(&digest))
+    }
+    /// Every owner (kind, id) with its references, the owners by name and each one's references by object.
+    pub(super) fn owned(&self) -> impl Iterator<Item = (&str, &str, Vec<Reference>)> {
+        self.owners.numbers.iter().flat_map(move |(kind, ids)| {
+            let mut ids = ids.iter().collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.into_iter().map(move |(id, number)| {
+                let first = Reference {
+                    owner: *number,
+                    digest: Digest::default(),
+                    artifact: None,
+                };
+                let refs = self.refs.range(first..);
+                let refs = refs.take_while(|r| r.owner == *number).copied().collect();
+                (kind.as_str(), id.as_ref(), refs)
+            })
+        })
     }
 }
+
+/// Owner kind, owner id, sha256 and artifact id of one reference.
+#[cfg(all(test, debug_assertions))]
+type Fact = (String, String, String, Option<String>);
 
 #[cfg(all(test, debug_assertions))]
 impl Closure {
     /// Each reference as its texts (IDLERSS-01).
-    pub(super) fn facts(&self, _conn: &Connection) -> Result<BTreeSet<Reference>, PersistError> {
-        Ok(self.refs.clone())
+    pub(super) fn facts(&self, conn: &Connection) -> Result<BTreeSet<Fact>, PersistError> {
+        let mut facts = BTreeSet::new();
+        for (kind, id, refs) in self.owned() {
+            for r in refs {
+                let artifact = r
+                    .artifact
+                    .map(|rowid| super::gc::artifact_id(conn, rowid))
+                    .transpose()?;
+                facts.insert((kind.into(), id.into(), r.sha256(), artifact));
+            }
+        }
+        assert_eq!(facts.len(), self.refs.len());
+        Ok(facts)
     }
     /// Each object a root keeps, as its text.
     pub(super) fn kept(&self) -> BTreeSet<String> {
-        self.hashes.iter().cloned().collect()
+        self.hashes.iter().map(text).collect()
     }
 }

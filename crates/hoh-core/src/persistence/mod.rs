@@ -829,6 +829,12 @@ fn configure(conn: &Connection, options: &Options, writer: bool) -> Result<(), P
         .map_err(sqlite_error)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(sqlite_error)?;
+    if !writer {
+        // 256 KiB of pages, not SQLite's 2 MiB: what a closed reader frees stays in its thread's malloc arena
+        // (IDLERSS-02), and the host opens readers on every tick, on any of its blocking threads.
+        conn.pragma_update(None, "cache_size", -256)
+            .map_err(sqlite_error)?;
+    }
     verify_pragmas(conn, options.busy_timeout)
 }
 

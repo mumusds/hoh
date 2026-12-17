@@ -61,24 +61,36 @@ fn stored(conn: &Connection, sha: &str, path: &str, size: u64) -> Result<bool, P
     )
     .map_err(sqlite_error)
 }
-fn referenced(closure: &roots::Closure, sha: &str) -> bool {
-    closure.hashes.contains(sha)
-}
 fn index(conn: &Connection, closure: &roots::Closure) -> Result<(), PersistError> {
     if closure.diagnostics.is_empty() {
         conn.execute("DELETE FROM ui_object_references", [])
             .map_err(sqlite_error)?;
     }
-    index_rows(conn, closure.refs.iter())
-}
-fn index_rows<'a>(
-    conn: &Connection,
-    rows: impl Iterator<Item = &'a roots::Reference>,
-) -> Result<(), PersistError> {
-    for (kind, id, sha, artifact) in rows {
-        conn.execute("INSERT INTO ui_object_references(owner_kind,owner_id,object_sha256,artifact_id) VALUES(?1,?2,?3,?4) ON CONFLICT(owner_kind,owner_id,object_sha256) DO UPDATE SET artifact_id=coalesce(excluded.artifact_id,ui_object_references.artifact_id)",params![kind,id,sha,artifact]).map_err(sqlite_error)?;
+    let mut row = conn
+        .prepare("INSERT INTO ui_object_references(owner_kind,owner_id,object_sha256,artifact_id) VALUES(?1,?2,?3,?4) ON CONFLICT(owner_kind,owner_id,object_sha256) DO UPDATE SET artifact_id=coalesce(excluded.artifact_id,ui_object_references.artifact_id)")
+        .map_err(sqlite_error)?;
+    for (kind, id, refs) in closure.owned() {
+        for object in refs.chunk_by(roots::Reference::same_object) {
+            // An owner can name one object through several registrations: the row names the last by id.
+            let mut artifact = None;
+            for rowid in object.iter().filter_map(|r| r.artifact) {
+                artifact = artifact.max(Some(artifact_id(conn, rowid)?));
+            }
+            let sha = object[0].sha256();
+            row.execute(params![kind, id, sha, artifact])
+                .map_err(sqlite_error)?;
+        }
     }
     Ok(())
+}
+/// The id of a registration the mark holds by its rowid; one that is gone fails the collection.
+pub(super) fn artifact_id(
+    conn: &Connection,
+    rowid: std::num::NonZeroI64,
+) -> Result<String, PersistError> {
+    conn.prepare_cached("SELECT artifact_id FROM artifacts WHERE rowid=?1")
+        .and_then(|mut named| named.query_row([rowid.get()], |r| r.get(0)))
+        .map_err(sqlite_error)
 }
 fn staged(name: &str, inside_staging: bool) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -217,7 +229,7 @@ fn discover(
                 let sha = if objects::object_path(project, &name).is_ok()
                     && path == objects::relative_path(&name)
                 {
-                    if referenced(closure, &name) || pins.count(&name) > 0 {
+                    if closure.names(&name) || pins.count(&name) > 0 {
                         continue;
                     }
                     if !stored(conn, &name, &path, m.len())? {
@@ -296,8 +308,8 @@ pub(super) fn mark(
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
     let mut paths = roots::ArtifactPaths::default();
-    hooks.object_gc_artifact_scan(paths.refresh(&tx)?);
-    let closure = roots::resolve_after(&tx, &root, 0, None, &paths)?;
+    hooks.object_gc_artifact_scan(paths.refresh(&tx, 0)?);
+    let closure = roots::resolve(&tx, &root, &paths)?;
     let files = discover(&tx, &root, &closure, grace, now, hooks)?;
     // This is a read snapshot, not a writer transaction; ending it needs no commit or writer lifecycle hook.
     drop(tx);
@@ -315,10 +327,8 @@ fn refresh(
     ctx: &writer::Ctx<'_>,
 ) -> Result<(), PersistError> {
     ctx.object_gc_refreshed();
-    ctx.object_gc_artifact_scan(mark.paths.refresh(conn)?);
-    let changed =
-        roots::resolve_after(conn, root, mark.watermark, Some(&mark.closure), &mark.paths)?;
-    mark.closure.extend(changed);
+    ctx.object_gc_artifact_scan(mark.paths.refresh(conn, mark.watermark)?);
+    roots::resolve_after(conn, root, mark.watermark, &mut mark.closure, &mark.paths)?;
     mark.watermark = conn
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -402,7 +412,7 @@ pub(in crate::persistence) fn sweep(
                 continue;
             }
             if let Some(sha) = &entry.sha
-                && (referenced(closure, sha) || !stored(&tx, sha, &entry.path, entry.size)?)
+                && (closure.names(sha) || !stored(&tx, sha, &entry.path, entry.size)?)
             {
                 continue;
             }
