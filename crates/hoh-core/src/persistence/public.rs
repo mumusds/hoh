@@ -808,11 +808,14 @@ pub(super) fn withheld(
     }
     let mut ended: std::collections::HashSet<String> = {
         // S2BP-R-305: load already-ended blocks (gap with `reason` or complete part) once per
-        // attempt end instead of scanning `public_native_parts` once per registration.
+        // attempt end instead of scanning `public_native_parts` once per registration; only the
+        // blocks with a registration, so no other part's event JSON is read (PK3A-R-103).
         let mut statement = tx
             .prepare(
                 "SELECT p.block_id FROM public_native_parts p JOIN events e ON e.seq=p.created_seq \
-                 WHERE p.attempt_id=?1 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
+                 WHERE p.attempt_id=?1 AND p.block_id IN (SELECT r.block_id FROM public_native_parts r \
+                 WHERE r.attempt_id=?1 AND substr(r.native_item_id,1,9)='withheld/') \
+                 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
                  OR json_extract(e.payload_json,'$.complete')=1)",
             )
             .map_err(sqlite_error)?;

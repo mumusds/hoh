@@ -151,50 +151,40 @@ fn first_word_after_attrs(code: &[u8], mut at: usize) -> &[u8] {
     &code[at..end]
 }
 
+/// Where what a `cfg` attribute ending at `after` in `code` (already `code_only`) annotates ends: an item or statement
+/// after its depth-0 `;` or block, a list element also after its depth-0 comma or before the delimiter that closes its
+/// list. The one boundary rule of `without_test_items` and of G6's own filter (LOW13-OOS-1, PK3A-R-102).
+fn annotated_end(code: &str, after: usize) -> usize {
+    let bytes = code.as_bytes();
+    let word = first_word_after_attrs(bytes, after);
+    let element = !CFG_TEST_ITEM_STARTS
+        .iter()
+        .any(|item| item.as_bytes() == word);
+    let mut nesting = 0usize;
+    for (pos, byte) in bytes.iter().enumerate().skip(after) {
+        match byte {
+            b'(' | b'[' | b'{' => nesting += 1,
+            // The enclosing list or block ends before any comma (a trailing parameter or field).
+            b')' | b']' | b'}' if nesting == 0 => return pos,
+            b')' | b']' | b'}' => {
+                nesting -= 1;
+                if *byte == b'}' && nesting == 0 {
+                    return pos + 1;
+                }
+            }
+            b';' if nesting == 0 => return pos + 1,
+            b',' if element && nesting == 0 => return pos + 1,
+            _ => {}
+        }
+    }
+    bytes.len()
+}
+
 /// Blank every `#[cfg(test)]` item so test-only helpers never enter the chain.
 pub(super) fn without_test_items(code: &str) -> String {
     let mut code = code.to_owned();
     while let Some(at) = code.find("#[cfg(test)]") {
-        let after = at + "#[cfg(test)]".len();
-        let bytes = code.as_bytes();
-        let word = first_word_after_attrs(bytes, after);
-        let element = !CFG_TEST_ITEM_STARTS
-            .iter()
-            .any(|item| item.as_bytes() == word);
-        let mut pos = after;
-        let mut nesting = Vec::new();
-        let mut end = bytes.len();
-        while pos < bytes.len() {
-            match bytes[pos] {
-                b'(' | b'[' | b'{' => {
-                    nesting.push(bytes[pos]);
-                    pos += 1;
-                }
-                b')' | b']' | b'}' => {
-                    if nesting.is_empty() {
-                        // Enclosing list/block ended before any comma (e.g. trailing parameter/field).
-                        end = pos;
-                        break;
-                    }
-                    let b = bytes[pos];
-                    nesting.pop();
-                    pos += 1;
-                    if b == b'}' && nesting.is_empty() {
-                        end = pos;
-                        break;
-                    }
-                }
-                b';' if nesting.is_empty() => {
-                    end = pos + 1;
-                    break;
-                }
-                b',' if element && nesting.is_empty() => {
-                    end = pos + 1;
-                    break;
-                }
-                _ => pos += 1,
-            }
-        }
+        let end = annotated_end(&code, at + "#[cfg(test)]".len());
         // Keep byte offsets: every byte of the item becomes a space, newlines stay.
         let filler: String = code[at..end]
             .chars()
@@ -2938,14 +2928,7 @@ fn g6_production_sources(src: &Sources) -> R<Sources> {
             }
             let whole = found.get(0).expect("cfg match");
             let after = whole.end();
-            let semi = code[after..].find(';').map(|n| after + n);
-            let brace = code[after..].find('{').map(|n| after + n);
-            let end = match (semi, brace) {
-                (Some(s), Some(b)) if s < b => s + 1,
-                (_, Some(b)) => block_end(&code, b),
-                (Some(s), None) => s + 1,
-                (None, None) => code.len(),
-            };
+            let end = annotated_end(&code, after);
             if let Some(decl) = module.captures(&code[after..end]) {
                 let mut child = base.clone();
                 for (from, to, name) in &inline {
@@ -2965,10 +2948,10 @@ fn g6_production_sources(src: &Sources) -> R<Sources> {
             // item's `;` or `}`. Blanking that byte lets a `#[cfg(debug_assertions)]`
             // stacked on this test-only item read as the next item's own gate. `;` is
             // not a brace, so the length, `Item.at` and every brace depth stay put.
-            // Only this G6 filter writes it. `without_test_items` is unchanged, so the
-            // other guards still read the text they read before.
-            if (semi.is_some() || brace.is_some()) && end > whole.start() && bytes[end - 1] == b' '
-            {
+            // A list element ends at a comma or at its list's closing delimiter: no item
+            // follows it directly, so it needs none. Only this G6 filter writes the
+            // terminator; `without_test_items` blanks to the same end and writes none.
+            if matches!(code.as_bytes()[end - 1], b';' | b'}') {
                 bytes[end - 1] = b';';
             }
         }
@@ -3104,12 +3087,19 @@ fn g6_debug_only(code: &str, at: usize) -> R<bool> {
     Ok(gates.iter().any(|gate| gate == "debug_assertions"))
 }
 
-/// TS3G6-R-102: match `Connection::open*`, UFCS `<Connection>::open*`, `<rusqlite::Connection>::open*`,
-/// and `<Connection as Trait>::open*`.
+/// The one spelling G6 counts: a plain `Connection::open*`.
 fn g6_open_regex() -> R<regex::Regex> {
-    Ok(regex::Regex::new(
-        r"\bConnection\b(?:\s+as\s+[^>]*)?\s*(?:>\s*)?::\s*open\w*\b",
-    )?)
+    Ok(regex::Regex::new(r"\bConnection\s*::\s*open\w*\b")?)
+}
+
+/// TS3G6-R-102: an opening through a qualified path, `<Connection>::open*`, `<rusqlite::Connection>::open*` or
+/// `<Connection as Trait>::open*`. What follows `as` is one trait path, closed by the path's own `>`: it never runs on
+/// into the next expression or statement (PK3A-R-100).
+fn g6_qualified_open_regex(name: &str) -> R<regex::Regex> {
+    Ok(regex::Regex::new(&format!(
+        r"\b{}(?:\s+as\s+[^;,<>(){{}}]+(?:<[^;(){{}}]*>)?)?\s*>\s*::\s*open\w*\b",
+        regex::escape(name)
+    ))?)
 }
 
 /// G6: a global text tripwire. No call-chain reachability is consulted; deliberate aliases remain R1.
@@ -3176,14 +3166,21 @@ fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
             problems.push(format!("G6: opening site changed: {key:?}"));
         }
     }
-    // TS3G6-R-102: pure addition catching `use ... Connection as Alias` / `type Alias = ... Connection`
-    // opens and `Self::open*` inside an `impl ... Connection` block.
+    // TS3G6-R-102: pure addition to the count above, which reads the plain spelling only, so nothing it refuses passes
+    // here (PK3A-R-100): opens through a qualified path (refused in an allowed site too), through `use ... Connection as
+    // Alias` / `type Alias = ... Connection`, and `Self::open*` inside an `impl ... Connection` block.
+    let qualified = g6_qualified_open_regex("Connection")?;
     let use_alias_re = regex::Regex::new(r"\bConnection\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")?;
     let type_alias_re =
         regex::Regex::new(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\b[^;=]*=[^;]*\bConnection\b")?;
     let self_open_re = regex::Regex::new(r"\bSelf\s*::\s*open\w*\b")?;
     let conn_word_re = regex::Regex::new(r"\bConnection\b")?;
     for (file, code) in &codes {
+        if qualified.is_match(code) {
+            problems.push(format!(
+                "G6: Connection::open* through a qualified path in {file}"
+            ));
+        }
         let mut aliases: BTreeSet<String> = BTreeSet::new();
         for cap in use_alias_re.captures_iter(code) {
             if &cap[1] != "_" {
@@ -3194,11 +3191,9 @@ fn connection_open_problems(src: &Sources) -> R<Vec<String>> {
             aliases.insert(cap[1].to_owned());
         }
         for alias in &aliases {
-            let alias_open = regex::Regex::new(&format!(
-                r"\b{}\b(?:\s+as\s+[^>]*)?\s*(?:>\s*)?::\s*open\w*\b",
-                regex::escape(alias)
-            ))?;
-            if alias_open.is_match(code) {
+            let alias_open =
+                regex::Regex::new(&format!(r"\b{}\s*::\s*open\w*\b", regex::escape(alias)))?;
+            if alias_open.is_match(code) || g6_qualified_open_regex(alias)?.is_match(code) {
                 problems.push(format!(
                     "G6: Connection::open* through alias {alias} in {file}"
                 ));

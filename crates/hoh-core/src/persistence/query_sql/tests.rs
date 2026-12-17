@@ -854,32 +854,72 @@ fn additional_connection_escape(source: &str) -> bool {
         "any",
         "all",
     ];
+    // Calls that take a connection and give none back: a statement's, a row's or a local helper's result.
+    let gives_no_connection = |f: &str| -> bool {
+        matches!(
+            f,
+            "stmt"
+                | "registered"
+                | "read_row"
+                | "read_row_optional"
+                | "registered_row"
+                | "registered_row_optional"
+                | "query_row"
+                | "query_map"
+                | "query"
+                | "query_and_then"
+                | "query_row_and_then"
+                | "status_counted"
+                | "serving_at"
+                | "tail_hidden_counted"
+                | "ui_task_in"
+                | "ui_task_in_counted"
+        ) || (safe_local.contains(f) && !unsafe_local_fns.contains(f))
+    };
     let is_query_producer = |slice: &[T]| -> bool {
         slice.windows(2).any(|w| {
             matches!(
                 (&w[0], &w[1]),
                 (T::Word(f), T::Punct('('))
-                    if matches!(
-                        f.as_str(),
-                        "stmt"
-                            | "registered"
-                            | "read_row"
-                            | "read_row_optional"
-                            | "registered_row"
-                            | "registered_row_optional"
-                            | "query_row"
-                            | "query_map"
-                            | "query"
-                            | "query_and_then"
-                            | "query_row_and_then"
-                            | "status_counted"
-                            | "serving_at"
-                            | "tail_hidden_counted"
-                            | "ui_task_in"
-                            | "ui_task_in_counted"
-                    ) || (safe_local.contains(f) && !unsafe_local_fns.contains(f))
+                    if gives_no_connection(f)
             )
         })
+    };
+    // PK3A-R-101: does `value` name a connection beside those calls? Each call is reduced to its name: it takes its
+    // argument group and, as a method, its receiver (`db.registered(..)`), and nothing else, so in
+    // `(conn, ready(conn))` the first `conn` stays.
+    let beside_those_calls = |value: &[T], conns: &BTreeSet<String>| -> bool {
+        let mut rest: Vec<&T> = Vec::new();
+        let mut toks = value.iter().peekable();
+        while let Some(tok) = toks.next() {
+            if matches!(tok, T::Word(f) if gives_no_connection(f))
+                && toks.peek() == Some(&&T::Punct('('))
+            {
+                while let [.., T::Word(_), T::Punct('.')] = rest[..] {
+                    rest.truncate(rest.len() - 2);
+                }
+                let mut depth = 0usize;
+                for inner in toks.by_ref() {
+                    match inner {
+                        T::Punct('(') => depth += 1,
+                        T::Punct(')') => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            rest.push(tok);
+        }
+        rest.iter()
+            .any(|t| matches!(t, T::Word(w) if conns.contains(w)))
+    };
+    // A scanned `slice` carries a connection when it names one and holds none of those calls, or when its `value` (the
+    // part of it that is the bound value itself) names one beside them.
+    let carries_connection = |slice: &[T], value: &[T], conns: &BTreeSet<String>| -> bool {
+        mentions_any(slice, conns)
+            && (!is_query_producer(slice) || beside_those_calls(value, conns))
     };
 
     loop {
@@ -895,7 +935,7 @@ fn additional_connection_escape(source: &str) -> bool {
                     if let Some(eq) = (idx + 2..toks.len()).find(|&j| toks[j] == T::Punct('=')) {
                         let rhs_end = expr_end_before_body(eq + 1);
                         let rhs = &toks[eq + 1..rhs_end];
-                        if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
+                        if carries_connection(rhs, rhs, &conns) {
                             extract_pat_idents(&toks[idx + 2..eq], &mut conns);
                         }
                     }
@@ -932,18 +972,15 @@ fn additional_connection_escape(source: &str) -> bool {
                                 toks[j] == T::Punct(':') && toks.get(j + 1) != Some(&T::Punct(':'))
                             })
                             .unwrap_or(eq);
-                        if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
-                            // Do not taint a variable bound to a safe local helper's non-conn result
-                            // (e.g. `let active = status_counted(conn, stats)?;`).
-                            let starts_with_safe_call = matches!(
-                                (rhs.first(), rhs.get(1)),
-                                (Some(T::Word(f)), Some(T::Punct('(')))
-                                    if safe_local.contains(f)
-                                        && !unsafe_local_fns.contains(f)
-                            );
-                            if !starts_with_safe_call {
-                                extract_pat_idents(&toks[idx + 1..pat_end], &mut conns);
-                            }
+                        // In a condition (`.. && let <pat> = <value> {`) the value ends before the body.
+                        let value_end = if idx > 0 && toks[idx - 1] == T::Punct('&') {
+                            expr_end_before_body(eq + 1)
+                        } else {
+                            semi
+                        };
+                        // Not a variable bound to a helper's result (`let active = status_counted(conn, stats)?;`).
+                        if carries_connection(rhs, &toks[eq + 1..value_end], &conns) {
+                            extract_pat_idents(&toks[idx + 1..pat_end], &mut conns);
                         }
                     }
                 }
@@ -951,8 +988,7 @@ fn additional_connection_escape(source: &str) -> bool {
                 T::Word(w) if w == "match" => {
                     let body_open = expr_end_before_body(idx + 1);
                     let scrutinee = &toks[idx + 1..body_open];
-                    if mentions_any(scrutinee, &conns)
-                        && !is_query_producer(scrutinee)
+                    if carries_connection(scrutinee, scrutinee, &conns)
                         && toks.get(body_open) == Some(&T::Punct('{'))
                         && let Some(body_close) = group_end(body_open)
                     {
@@ -1008,7 +1044,7 @@ fn additional_connection_escape(source: &str) -> bool {
                     {
                         let iter_end = expr_end_before_body(in_at + 1);
                         let iter_expr = &toks[in_at + 1..iter_end];
-                        if mentions_any(iter_expr, &conns) && !is_query_producer(iter_expr) {
+                        if carries_connection(iter_expr, iter_expr, &conns) {
                             extract_pat_idents(&toks[idx + 1..in_at], &mut conns);
                         }
                     }
@@ -1027,10 +1063,15 @@ fn additional_connection_escape(source: &str) -> bool {
                 {
                     let mut depth = 0usize;
                     let mut semi = toks.len();
+                    // The value itself ends with the group it stands in (`#[serde(rename = ..)]`, a block's tail).
+                    let mut value_end = None;
                     for (j, tok) in toks.iter().enumerate().skip(idx + 2) {
                         match tok {
                             T::Punct('(' | '[' | '{') => depth += 1,
-                            T::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                            T::Punct(')' | ']' | '}') if depth == 0 => {
+                                value_end.get_or_insert(j);
+                            }
+                            T::Punct(')' | ']' | '}') => depth -= 1,
                             T::Punct(';') if depth == 0 => {
                                 semi = j;
                                 break;
@@ -1039,7 +1080,8 @@ fn additional_connection_escape(source: &str) -> bool {
                         }
                     }
                     let rhs = &toks[idx + 2..semi];
-                    if mentions_any(rhs, &conns) && !is_query_producer(rhs) {
+                    let value = &toks[idx + 2..value_end.unwrap_or(semi)];
+                    if carries_connection(rhs, value, &conns) {
                         conns.insert(lhs.clone());
                     }
                 }
@@ -1075,7 +1117,7 @@ fn additional_connection_escape(source: &str) -> bool {
                             recv_start -= 1;
                         }
                         let recv = &toks[recv_start..idx];
-                        if mentions_any(recv, &conns) && !is_query_producer(recv) {
+                        if carries_connection(recv, recv, &conns) {
                             // Find `|<params>|` inside the combinator's argument list.
                             if let Some(bar1) =
                                 (idx + 3..call_end).find(|&j| toks[j] == T::Punct('|'))
@@ -1187,7 +1229,7 @@ fn additional_connection_escape(source: &str) -> bool {
                     T::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
                     T::Punct(',') if depth == 0 => {
                         let a = &args[arg_start..k];
-                        if mentions_any(a, &conns) && !is_query_producer(a) {
+                        if carries_connection(a, a, &conns) {
                             passes_conn = true;
                         }
                         arg_start = k + 1;
@@ -1197,7 +1239,7 @@ fn additional_connection_escape(source: &str) -> bool {
             }
             if arg_start < args.len() {
                 let a = &args[arg_start..];
-                if mentions_any(a, &conns) && !is_query_producer(a) {
+                if carries_connection(a, a, &conns) {
                     passes_conn = true;
                 }
             }
