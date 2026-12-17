@@ -360,3 +360,41 @@ finally:
 fn test_012_01_eight_kinds_product_pty_retained_bounds_and_draft() -> R {
     super::m4t05_s5b::matrix::product()
 }
+
+#[test]
+fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
+    let exe = super::m4t05_s5b::matrix::example()?;
+    // A closed option: accepted once and diagnosed as a duplicate the second time.
+    let duplicate = Command::new(&exe)
+        .args([
+            "tui",
+            "--scenario",
+            "t05-blocks",
+            "--scenario",
+            "t05-blocks",
+        ])
+        .output()?;
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(duplicate.stderr)?.trim(),
+        "m4_measure: usage error: --scenario is given twice"
+    );
+
+    let root = tempfile::Builder::new().prefix("s5b3-driver-").tempdir()?;
+    let status = Command::new("python3")
+        .args(["-B", "-c"])
+        .arg(format!(
+            "{}{}",
+            super::m4measure_bound::BOUND,
+            include_str!("../m4t05_s5b/driver_chain.py")
+        ))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .arg(root.path())
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(std::env::current_exe()?)
+        .arg(exe)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    assert!(status.success(), "T05 driver component failed {status}");
+    Ok(())
+}

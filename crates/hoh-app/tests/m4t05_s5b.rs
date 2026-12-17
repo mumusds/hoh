@@ -10,6 +10,7 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod m4measure_bound;
 mod m4t05_s5b {
     pub(super) mod matrix;
 }
