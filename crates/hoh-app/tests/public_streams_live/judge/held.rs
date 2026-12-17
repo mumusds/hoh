@@ -1027,7 +1027,11 @@ fn low19_fix1_s03_a_block_tainted_by_an_unreviewed_gap_counts_both_reused_deltas
         vec![2, 3]
     );
     assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
-    assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
+    // Amendment 15 N2: unreviewedExtra is outside G (K2, M1).
+    assert_eq!(
+        judged(&parts, &raw, &[V2]),
+        ["usage: non-conformant item/completed, 2"]
+    );
 }
 
 /// LOW19-R-100 (a) with an id that is no safe discriminant: the completion's `unreviewed_native_shape` gap goes to the

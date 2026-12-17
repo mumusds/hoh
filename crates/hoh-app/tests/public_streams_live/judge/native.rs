@@ -1,7 +1,7 @@
 //! DC-S2C-JUDGE: the independent, closed native frame table. Only parsed JSON fields are read here.
 //! A native frame can locate several items (Claude content); the end belongs to those items, never every open tool.
 use super::Part;
-use hoh_agents::frame::Frame as Read;
+pub(super) use hoh_agents::frame::Frame as Read;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,11 +128,25 @@ pub fn frames(family: Family, raw: &[u8]) -> Vec<(u64, Read)> {
     let mut out = Vec::new();
     let mut receive_offset = 0u64;
     // The reader ends at the stream's end or after a refused frame (`TooLarge`), as the product's does.
-    while let Ok(Some(frame)) = ready(reader.next()) {
-        out.push((receive_offset, frame));
+    loop {
+        match ready(reader.next()) {
+            Ok(Some(frame)) => out.push((receive_offset, frame)),
+            Ok(None) => break,
+            Err(e) => panic!("in-memory frame reader failed at offset {receive_offset}: {e}"),
+        }
         receive_offset += 1;
     }
     out
+}
+
+/// Amendment 15 N1. Only a complete JSON Line can supply a G value or
+/// an item identity. Keep the reader's offset and original params bytes
+/// together (DC-S2BP-REUSE-DUP), even across holes in the sequence.
+pub(super) fn complete_frames(reads: &[(u64, Read)]) -> impl Iterator<Item = (u64, &[u8], Value)> {
+    reads.iter().filter_map(|(at, read)| {
+        let Read::Line(line) = read else { return None };
+        Some((*at, line.as_slice(), serde_json::from_slice(line).ok()?))
+    })
 }
 
 /// `future` polled to its end on this thread: the frame reader over bytes in memory never waits for input (its
@@ -220,7 +234,7 @@ impl Frame {
 pub struct Log {
     pub family: Family,
     pub frames: Vec<Frame>,
-    reuse: super::reuse::Obligations,
+    pub(super) reuse: super::reuse::Obligations,
     /// DC-T05-TOOLSTREAM BR-12: the B' blocks of the parts the table was built with ([`Log::with_parts`]); none in
     /// [`Log::new`]'s table, which judges every part by the rules below alone.
     pub reread: super::reread::Blocks,
@@ -344,8 +358,9 @@ impl Log {
     /// frames the normaliser is fed (a JSON line, reduced or not) mapped by the table, the others unread with the
     /// reason of the product's gap.
     pub fn new(family: Family, raw: &[u8]) -> Self {
+        let reads = frames(family, raw);
         let reuse = if family == Family::CodexHeld {
-            super::reuse::Obligations::scan(raw)
+            super::reuse::Obligations::scan(&reads)
         } else {
             Default::default()
         };
@@ -353,7 +368,7 @@ impl Log {
         let mut pi_message = None;
         let mut seen = BTreeSet::new();
         let mut named = BTreeSet::new();
-        for (offset, read) in frames(family, raw) {
+        for (offset, read) in reads {
             let (line, reduced) = match &read {
                 Read::Line(line) => (line, false),
                 Read::Reduced { line, .. } => (line, true),
@@ -369,6 +384,18 @@ impl Log {
             {
                 let previous_pi = pi_message.clone();
                 let mut mapped = frame(family, &v, offset, &mut pi_message);
+                // A reduced line still describes the diagnostic kind and
+                // gap destination (S2C4-R-100). It cannot establish an id,
+                // suppress a later item, or contribute an activity.
+                if reduced {
+                    mapped.reduced = true;
+                    mapped.activity = None;
+                    mapped.unmapped_activity = true;
+                    mapped.names = None;
+                    mapped.opens = None;
+                    mapped_frames.push(mapped);
+                    continue;
+                }
                 if mapped
                     .dedup_key
                     .as_ref()
@@ -389,7 +416,6 @@ impl Log {
                 {
                     mapped.opens = None;
                 }
-                mapped.reduced = reduced;
                 mapped_frames.push(mapped);
             }
         }
@@ -400,10 +426,56 @@ impl Log {
             reread: Default::default(),
         }
     }
-    /// The last frame the normaliser judged (fed as JSON): the one the product flushes held text on at the stream's
-    /// end (public_stream.rs `flush_held_tails`, at the last received offset it was fed).
-    fn last_judged(&self) -> Option<&Frame> {
-        self.frames.iter().rev().find(|f| f.unread.is_none())
+    /// Amendment 15 N1, ADR-045 DC-S2C-FRAMES. A reader fault owes
+    /// exactly one gap of its own kind, independent of shape diagnostics
+    /// or reuse. Only a verified B' block substitutes for a reduction
+    /// gap (BR-12.4 item 6). A committed cancel bounds the settled prefix.
+    pub(super) fn transport_gaps(&self, parts: &[&Part], below: u64) -> Result<(), String> {
+        let mut expected = Vec::new();
+        for f in self.frames.iter().take_while(|f| f.offset < below) {
+            if f.reduced {
+                if !self.reread.substituted().any(|(at, _)| at == f.offset) {
+                    expected.push((f.offset, REDUCED));
+                }
+            } else if let Some(reason) = f.unread {
+                expected.push((f.offset, reason));
+            }
+        }
+        let mut actual = Vec::new();
+        for p in parts {
+            let reason = p.activity.as_deref();
+            let named = p
+                .native_item_id
+                .strip_prefix("gap/")
+                .and_then(|id| id.split('/').nth(1));
+            if !matches!(reason, Some(INVALID | UNREAD | REDUCED))
+                && !matches!(named, Some(INVALID | UNREAD | REDUCED))
+            {
+                continue;
+            }
+            let at = p.received_offset.ok_or("transport gap without offset")?;
+            let reason = reason.ok_or("transport gap without reason")?;
+            if p.kind != "public.gap" || p.native_item_id != format!("gap/{at}/{reason}") {
+                return Err(format!("inconsistent transport gap at {at}"));
+            }
+            if at < below {
+                actual.push((at, reason));
+            }
+        }
+        actual.sort_unstable();
+        if actual != expected {
+            return Err(format!(
+                "transport gaps: expected {expected:?}, got {actual:?}"
+            ));
+        }
+        Ok(())
+    }
+    /// S2C4-R-100 still maps reduced lines for diagnostics. Only complete
+    /// frames supply native items, ends or text outside the B' branch.
+    fn item_frames(&self) -> impl DoubleEndedIterator<Item = &Frame> {
+        self.frames
+            .iter()
+            .filter(|f| f.unread.is_none() && !f.reduced)
     }
     pub fn at(&self, offset: u64) -> Option<&Frame> {
         self.frames.iter().find(|f| f.offset == offset)
@@ -416,6 +488,9 @@ impl Log {
         let Some(f) = self.at(at) else {
             return Vec::new();
         };
+        if f.reduced {
+            return Vec::new();
+        }
         let id = base_id(&p.native_item_id);
         let direct: Vec<_> = f
             .items
@@ -432,7 +507,10 @@ impl Log {
         }
         if p.kind == "public.message"
             && !p.complete
-            && self.last_judged().is_some_and(|f| f.offset == at)
+            && self
+                .item_frames()
+                .next_back()
+                .is_some_and(|f| f.offset == at)
         {
             // The product flushes held text on the final received frame, with its raw block key and text offset.
             if let Some(tail) = id.strip_prefix("tail/")
@@ -440,14 +518,12 @@ impl Log {
                 && decimal(first) == Some(p.first_offset)
                 && p.part == 0
                 && !self
-                    .frames
-                    .iter()
+                    .item_frames()
                     .flat_map(|f| &f.items)
                     .any(|i| i.key == block && i.kind == "public.message" && i.end)
             {
                 return self
-                    .frames
-                    .iter()
+                    .item_frames()
                     .flat_map(|f| &f.items)
                     .filter(|i| i.kind == "public.message" && i.key == block)
                     .collect();
@@ -701,8 +777,7 @@ impl Log {
                 .is_some_and(|count| count > 1);
         }
         let own = self.located(p);
-        self.frames
-            .iter()
+        self.item_frames()
             .filter(|f| Some(f.offset) >= p.received_offset)
             .any(|f| {
                 f.items.iter().any(|end| {
@@ -722,8 +797,7 @@ impl Log {
             }
             let mut deltas = String::new();
             for i in self
-                .frames
-                .iter()
+                .item_frames()
                 .flat_map(|f| &f.items)
                 .filter(|i| i.key == source.key && i.kind == "public.message")
             {
