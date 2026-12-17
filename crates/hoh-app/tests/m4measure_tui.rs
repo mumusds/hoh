@@ -450,8 +450,9 @@ fn assert_ended_well(run: &Run, driver: &[Value]) {
 }
 
 /// What the driver left for the failure of a run that should have ended well (FLAKE-81): its exit, and the last 2000
-/// characters at most of its stderr and of its refused write-out's record, which go with the run's directory. No value
-/// of an environment variable is in it, each has its variable's name instead.
+/// characters at most of its stderr and of its refused write-out's record, which go with the run's directory. Every
+/// value of an environment variable of 8 characters or more in it is replaced by its variable's name; a shorter one is
+/// said as it is ([`without_env_values`]).
 fn driver_said(out: &Value, dir: &Path) -> String {
     let mut said = format!("driver exit: {}", out["driver_exit"]);
     for name in ["driver.stderr", "driver-invalid.json"] {
@@ -509,6 +510,7 @@ fn flake81_a_driver_that_left_no_journal_is_said_with_its_own_files() -> R {
     ] {
         assert!(said.contains(want), "no {want:?} in:\n{said}");
     }
+    assert_all_ended(&run);
     Ok(())
 }
 
@@ -517,7 +519,8 @@ fn flake81_a_driver_that_left_no_journal_is_said_with_its_own_files() -> R {
 #[test]
 fn flake81_the_drivers_files_are_said_by_their_end_without_environment_values() -> R {
     let dir = tempfile::tempdir()?;
-    let (name, value) = std::env::vars()
+    let (name, value) = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .find(|(_, value)| value.len() >= 8)
         .ok_or("no environment variable to look for")?;
     std::fs::write(

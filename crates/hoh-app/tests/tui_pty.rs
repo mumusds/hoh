@@ -8136,13 +8136,11 @@ fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target(
 }
 
 /// FLAKE-71a: the worker's effect is held (`hold/worker-effect`, `HOH_DEBUG_HOLD_DIR`) until this
-/// guard lets it go. Red of FLB-R-106: as before, the guard owns the gate from the end of its wait on
-/// only, and a release says nothing.
+/// guard lets it go: on every way out of the test from the hold's creation on (FLB-R-106).
 #[cfg(debug_assertions)]
 struct WorkerEffectGuard {
     gate: std::path::PathBuf,
     reached: bool,
-    owned: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -8155,15 +8153,15 @@ impl WorkerEffectGuard {
         Ok(Self {
             gate,
             reached: false,
-            owned: false,
         })
     }
 
-    /// Wait for the worker to reach its hold, at most as long as the product may take to get there:
-    /// getRun, the POST answered 409, getRun and the POST answered 202, each ended by the client's
-    /// own bound ([`hoh_client::HostInfo::WAIT`]).
+    /// Wait for the worker to reach its hold, at most as long as the product may take to get there
+    /// from a host that answers: getRun, the submission answered 409, getRun and the submission
+    /// answered 202. A getRun is bounded by [`hoh_client::HostInfo::WAIT`], a submission by twice as
+    /// much, its window and its last attempt (DC-FLAKE71B E4).
     fn wait(&mut self) {
-        self.wait_for(4 * hoh_client::HostInfo::WAIT);
+        self.wait_for(6 * hoh_client::HostInfo::WAIT);
     }
 
     fn wait_for(&mut self, bound: Duration) {
@@ -8173,26 +8171,25 @@ impl WorkerEffectGuard {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.reached = reached.exists();
-        self.owned = true;
     }
 
     fn reached(&self) -> bool {
         self.reached
     }
 
-    /// Let the worker go on (the drop does it).
+    /// Let the worker go on, or why it stays held.
     fn release(self) -> R {
-        Ok(())
+        std::fs::remove_file(&self.gate)
+            .map_err(|e| format!("the hold {} was not opened: {e}", self.gate.display()).into())
     }
 }
 
 #[cfg(debug_assertions)]
 impl Drop for WorkerEffectGuard {
-    /// On every way out, a wait that gave up too: the worker would stay in its hold for 30 s.
+    /// On every way out, a wait that gave up too: the worker would stay in its hold for 30 s. After
+    /// a release the hold is gone already.
     fn drop(&mut self) {
-        if self.owned {
-            let _ = std::fs::remove_file(&self.gate);
-        }
+        let _ = std::fs::remove_file(&self.gate);
     }
 }
 
