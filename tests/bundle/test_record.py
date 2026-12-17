@@ -203,6 +203,27 @@ def pi_turn(reply=CONTENT,is_error=False,output=CONTENT,stop='stop',aborted=Fals
             {'type':'message_end','message':{'role':'assistant','content':[{'type':'thinking','thinking':'x'},{'type':'text','text':reply}],'stopReason':stop}},
             {'type':'agent_end'},{'type':'agent_settled','aborted':aborted}]
 
+def background_turn()->list[dict]:
+    """A hand-made thinking-background-success stream (M4-T11 S2-b5)."""
+    return [{'type':'system','subtype':'init','session_id':'s','model':'m'},
+            {'type':'system','subtype':'thinking_tokens','estimated_tokens':50,'estimated_tokens_delta':50,'session_id':'s'},
+            {'type':'assistant','thinking_display':'updates','thinking_duration_ms':812,'message':{'content':[{'type':'thinking','thinking':'','signature':'x'}]}},
+            {'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1','name':'Bash','input':{'command':f'sleep 3; cat {NAME}','run_in_background':True}}]}},
+            {'type':'system','subtype':'background_tasks_changed','tasks':[{'task_id':'b1','task_type':'local_bash','description':'d'}]},
+            {'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'t1','content':'Command running in background with ID: b1'}]}},
+            {'type':'system','subtype':'task_updated','task_id':'b1','patch':{'status':'completed'}},
+            {'type':'system','subtype':'background_tasks_changed','tasks':[]},
+            {'type':'assistant','message':{'content':[{'type':'text','text':'343 '+CONTENT}]}},
+            {'type':'result','subtype':'success','is_error':False,'result':'343 '+CONTENT,'session_id':'s'}]
+
+def details_turn()->list[dict]:
+    """A hand-made rpc-tool-details-success stream (M4-T11 S2-b5): pi's bash sets details when it truncates its output."""
+    shown=[{'type':'text','text':'.\n.\n'+CONTENT+'\n\n[Showing lines 102-2101 of 2101. Full output: /t/pi-bash-1.log]'}]
+    fs=pi_turn();details={'truncation':{'truncated':True,'truncatedBy':'lines','totalLines':2101},'fullOutputPath':'/t/pi-bash-1.log'}
+    fs[4]={'type':'tool_execution_start','toolCallId':'c1','toolName':'bash','args':{'command':f'cat {NAME}'}}
+    fs[5]={'type':'tool_execution_end','toolCallId':'c1','toolName':'bash','isError':False,'result':{'content':shown,'details':details}}
+    return fs[:6]+[{'type':'message_end','message':{'role':'toolResult','toolCallId':'c1','toolName':'bash','content':shown,'details':details,'isError':False}}]+fs[6:]
+
 class ReadFileCases(unittest.TestCase):
     """M4-T11 S1-b (docs/adr/ADR-043.md): one read-only file-tool turn per transport, selected with --cases."""
     def check(self,agent,case,fs,meta,sent=(),rc=0):return record.VALIDATORS[(agent,case)](fs,rc,meta,list(sent),{})
@@ -308,6 +329,52 @@ class ReadFileCases(unittest.TestCase):
             self.assertEqual((d/name).read_text(),content+'\n');self.assertGreaterEqual(len(content),32)
             for agent in ('claude','codex','pi'):
                 p=record.read_file_prompt(agent,name);self.assertIn(name,p);self.assertNotIn(content,p)
+    def test_s2b5_claude_thinking_background(self):
+        c='thinking-background-success';meta=read_meta('claude',prompt=record.thinking_background_prompt(NAME))
+        self.assertEqual(self.check('claude',c,background_turn(),meta),[])
+        def edited(change)->list[dict]:
+            fs=copy.deepcopy(background_turn());change(fs);return fs
+        def drop(subtype):return [f for f in background_turn() if f.get('subtype')!=subtype]
+        bad={'no thinking_display':edited(lambda fs:fs[2].pop('thinking_display')),
+             'a thinking_duration_ms that is no integer':edited(lambda fs:fs[2].update(thinking_duration_ms='812')),
+             'the members on a frame without a thinking block':edited(lambda fs:fs[2]['message'].update(content=[{'type':'text','text':'x'}])),
+             'no thinking_tokens':drop('thinking_tokens'),'no background_tasks_changed':drop('background_tasks_changed'),'no task_updated':drop('task_updated'),
+             'background_tasks_changed never lists a task':edited(lambda fs:fs[4].update(tasks=[])),
+             'the command in the foreground':edited(lambda fs:fs[3]['message']['content'][0]['input'].pop('run_in_background')),
+             'another file in the background':edited(lambda fs:fs[3]['message']['content'][0]['input'].update(command='cat other.txt')),
+             'the reply without the count':edited(lambda fs:fs[-1].update(result=CONTENT)),
+             'the reply without the content':edited(lambda fs:fs[-1].update(result='343 other')),
+             'a failed result':edited(lambda fs:fs[-1].update(subtype='error_during_execution',is_error=True)),
+             'no init':background_turn()[1:]}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('claude',c,fs,meta),why)
+        self.assertTrue(self.check('claude',c,background_turn(),meta,rc=1))
+        self.assertTrue(any('prompt' in p for p in self.check('claude',c,background_turn(),meta|{'prompt':f'{meta["prompt"]} {CONTENT}'})))
+    def test_s2b5_pi_tool_details(self):
+        c='rpc-tool-details-success';meta=read_meta('pi',prompt=record.tool_details_prompt(NAME))
+        self.assertEqual(self.check('pi',c,details_turn(),meta,PI_SENT),[])
+        def edited(change)->list[dict]:
+            fs=copy.deepcopy(details_turn());change(fs);return fs
+        bad={'no details on the toolResult':edited(lambda fs:fs[6]['message'].pop('details')),
+             'details that are no object':edited(lambda fs:fs[6]['message'].update(details='truncated')),
+             'the toolResult of another call':edited(lambda fs:fs[6]['message'].update(toolCallId='c9')),
+             'the read tool instead of bash':edited(lambda fs:fs[4].update(toolName='read')),
+             'a command without the file':edited(lambda fs:fs[4].update(args={'command':'seq 3000'})),
+             'the tool failed':edited(lambda fs:fs[5].update(isError=True)),
+             'the output lacks the content':edited(lambda fs:fs[5].update(result={'content':[{'type':'text','text':'.'}]})),
+             'another final reply':edited(lambda fs:fs[7]['message'].update(content=[{'type':'text','text':'other'}])),
+             'an aborted settle':edited(lambda fs:fs[-1].update(aborted=True)),
+             'a rejected prompt':edited(lambda fs:fs[1].update(success=False))}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('pi',c,fs,meta,PI_SENT),why)
+    def test_s2b5_the_new_cases_tasks_keep_the_content_out_of_the_prompt(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);d=Path(t.name)
+        name,content=record.long_file_task(d);lines=(d/name).read_text().split('\n')
+        self.assertEqual((lines[-2:],len(lines)-1>2000),([content,''],True));self.assertEqual({len(x) for x in lines[:-2]},{1})
+        for prompt in (record.tool_details_prompt(name),record.thinking_background_prompt(name)):
+            self.assertIn(name,prompt);self.assertNotIn(content,prompt)
+        self.assertEqual(record.selection(['claude','pi'],['thinking-background-success','rpc-tool-details-success']),
+                         {'claude':['thinking-background-success'],'pi':['rpc-tool-details-success']})
     def test_claude_children_run_with_the_updater_disabled(self):
         env=record.claude_case_env({'PATH':'/usr/bin','DISABLE_AUTOUPDATER':'0'})
         self.assertEqual((env['DISABLE_AUTOUPDATER'],env['DISABLE_UPDATES'],env['PATH']),('1','1','/usr/bin'))
@@ -706,6 +773,110 @@ class SnapshotInput(unittest.TestCase):
         self.assertGreaterEqual(len(scope),3,scope);self.assertIn(p.p.pid,scope)
         self.assertEqual(holders(scope),[],scope)
         p.terminate();self.assertEqual(lock_state(self.lock()),'held')
+    # M4-T11 S2-b5 (DC-LIVESHAPE L1): --add-cases records new case directories into a version directory recorded from the
+    # same snapshot and extends its provenance; nothing already recorded changes, and what it cannot extend it refuses
+    # before a child is started.
+    FIRST,ADDED='exec-read-file-success','app-server-read-file-success'
+    def saved(self,case,valid=True,after=lambda:None):
+        def run(rec,launch):
+            d=rec.dir/case;d.mkdir();(d/'stdout.jsonl').write_text(json.dumps({'method':f'hoh/{case}'})+'\n')
+            (d/'meta.json').write_text(json.dumps({'valid':valid}))
+            if not valid:rec.problems[case]=['invalid']
+            after();return {'seen':case}
+        return run
+    def recorded(self)->Path:
+        """root/codex/0.171.0 recorded with --cases: FIRST only."""
+        self.use();root=self.base/'protocol';root.mkdir()
+        with patch.object(record,'run',self.fake_run()),patch.object(record,'REPO',self.base),patch.dict(record.CASES,{('codex',self.FIRST):self.saved(self.FIRST)}):
+            return record.record_cases('codex',[self.FIRST],root)
+    def add(self,final:Path,case=None,run=None,fake=None):
+        case=case or self.ADDED
+        with patch.object(record,'run',fake or self.fake_run()),patch.object(record,'REPO',self.base),patch.dict(record.CASES,{('codex',case):run or self.saved(case)}):
+            return record.record_cases('codex',[case],final.parents[1],add=True)
+    @staticmethod
+    def tree(d:Path)->dict[str,bytes]:
+        return {str(f.relative_to(d)):f.read_bytes() for f in sorted(d.rglob('*')) if f.is_file()}
+    def test_s2b5_an_added_case_extends_the_version_and_rewrites_nothing_recorded(self):
+        final=self.recorded();old=self.tree(final);prov=json.loads(old['provenance.json'])
+        self.assertEqual(self.add(final),final)
+        new=self.tree(final);self.assertEqual([p.name for p in final.parent.iterdir()],['0.171.0'])
+        self.assertEqual({k for k in old if new.get(k)!=old[k]},{'provenance.json','known-frames.json'})
+        self.assertEqual(set(new)-set(old),{f'{self.ADDED}/stdout.jsonl',f'{self.ADDED}/meta.json'})
+        got=json.loads(new['provenance.json'])
+        self.assertEqual({k:v for k,v in got.items() if k not in ('recorded_cases','additions')},{k:v for k,v in prov.items() if k!='recorded_cases'})
+        self.assertEqual(got['recorded_cases'],[self.FIRST,self.ADDED]);self.assertEqual(len(got['additions']),1)
+        block=got['additions'][0]
+        self.assertEqual((block['recorded_cases'],block['selection'],block['observed']),([self.ADDED],f'--add-cases {self.ADDED}',{self.ADDED:{'seen':self.ADDED}}))
+        self.assertEqual(block['identity_before'],prov['identity_before']);self.assertEqual(block['identity_after'],block['identity_before'])
+        self.assertEqual(block['help_files'],prov['help_files']);self.assertEqual(block['auth'],'AUTHENTICATED');self.assertIn('launch',block)
+        self.assertEqual(block['auth_status']['state'],'AUTHENTICATED')  # this run's check; the file keeps the first run's
+        self.assertLessEqual(prov['recorded_at'],block['recording_started_at'])
+        def keys(raw:bytes)->dict:return {k['key']:set(k['sources']) for k in json.loads(raw)['app_server']['notifications']}
+        before,after=keys(old['known-frames.json']),keys(new['known-frames.json'])
+        self.assertEqual(after,before|{f'hoh/{self.ADDED}':{'recorded'}})
+        record.write_manifest(final.parents[1])
+        entry=json.loads((final.parents[1]/'compat-manifest.json').read_text())['agents']['codex']['0.171.0']
+        self.assertEqual(sorted(entry['cases']),sorted([self.FIRST,self.ADDED]))
+    def test_s2b5_what_add_cases_cannot_extend_is_refused_before_anything_starts(self):
+        final=self.recorded();root=final.parents[1];old=self.tree(final);prov=json.loads(old['provenance.json']);started=AssertionError('something was started')
+        def refused(why,needle,case=self.ADDED,snapshot=True):
+            with self.subTest(why),patch.object(record,'run',side_effect=started),patch.object(record,'Proc',side_effect=started),patch.object(record,'REPO',self.base),\
+                 patch.object(record,'SNAPSHOT',record.SNAPSHOT if snapshot else None):
+                with self.assertRaises(record.RecordingFailed) as cm:record.record_cases('codex',[case],root,add=True)
+                self.assertIn(needle,str(cm.exception));self.assertNotIn('something was started',str(cm.exception))
+            self.assertEqual([p.name for p in final.parent.iterdir()],[final.name] if final.exists() else [])
+        refused('an existing case','already',case=self.FIRST)
+        refused('no agent snapshot','agent snapshot',snapshot=False)
+        (final/self.ADDED).mkdir();refused('an unlisted directory of that name','already');(final/self.ADDED).rmdir()
+        def with_prov(p):(final/'provenance.json').write_text(p if isinstance(p,str) else json.dumps(p))
+        for field in ('snapshot_id','closure_sha256','snapshot_json_sha256'):
+            with_prov(prov|{'agent_snapshot':prov['agent_snapshot']|{field:'0'*64}});refused(f'another {field}',field)
+        with_prov({k:v for k,v in prov.items() if k!='agent_snapshot'});refused('a provenance that binds no snapshot','snapshot_id')
+        with_prov(prov|{'identity_before':prov['identity_before']|{'launcher_sha256':'0'*64}});refused('another launcher','launcher_sha256')
+        with_prov('{');refused('an unreadable provenance','provenance.json')
+        (final/'provenance.json').unlink();refused('no provenance','provenance.json')
+        (final/'provenance.json').write_bytes(old['provenance.json']);self.assertEqual(self.tree(final),old)
+        shutil.rmtree(final);refused('no version directory','--cases')
+    def test_s2b5_a_failed_add_leaves_the_published_version_as_it_was(self):
+        final=self.recorded();old=self.tree(final);plain=self.fake_run()
+        def other_help(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+            out=plain(argv,stdin,cwd,timeout,env,descendant_grace);return (b'another usage\n',*out[1:]) if '--help' in argv else out
+        def no_turn(rec,launch):raise AssertionError('a turn was started')
+        for why,needle,args in (('an invalid case','invalid',{'run':self.saved(self.ADDED,valid=False)}),('another help','help',{'run':no_turn,'fake':other_help})):
+            with self.subTest(why):
+                with self.assertRaises(record.RecordingFailed) as cm:self.add(final,**args)
+                self.assertIn(needle,str(cm.exception));self.assertNotIn('a turn was started',str(cm.exception));self.assertEqual(self.tree(final),old)
+                self.assertEqual([p.name for p in final.parent.iterdir()],['0.171.0'])
+        # The published directory changed while the case ran: what was read at the start is not what would be replaced.
+        f=final/self.FIRST/'stdout.jsonl'
+        with self.assertRaises(record.RecordingFailed) as cm:self.add(final,run=self.saved(self.ADDED,after=lambda:f.write_text('{}\n')))
+        self.assertIn('changed',str(cm.exception));self.assertEqual(self.tree(final),old|{f'{self.FIRST}/stdout.jsonl':b'{}\n'})
+        f.write_bytes(old[f'{self.FIRST}/stdout.jsonl'])
+        with self.assertRaises(record.RecordingFailed) as cm:self.add(final,run=self.saved(self.ADDED,after=self.modify))  # last: it changes the C'
+        self.assertIn('changed',str(cm.exception));self.assertEqual(self.tree(final),old)
+    def test_s2b5_the_command_line_takes_add_cases_only_with_a_snapshot_and_without_cases(self):
+        started=AssertionError('something was started');calls=[]
+        with patch.dict(os.environ,{},clear=False),patch.object(record,'require_scopes'),patch.object(record,'write_manifest'):
+            os.environ.pop('HOH_AGENT_SNAPSHOT',None)
+            with patch.object(record,'record_cases',side_effect=lambda *a,**k:calls.append((a,k)) or Path('x')):
+                self.assertEqual(self.main('--agents','codex','--add-cases',self.ADDED,'--agent-snapshot',str(self.c)),0)
+            with patch.object(record,'record_cases',side_effect=started):
+                for argv in (('--add-cases',self.ADDED),('--add-cases',self.ADDED,'--cases',self.ADDED,'--agent-snapshot',str(self.c)),
+                             ('--add-cases','no-such-case','--agent-snapshot',str(self.c))):
+                    with self.subTest(argv=argv),self.assertRaises(SystemExit):self.main('--agents','codex',*argv)
+        self.assertEqual(calls,[(('codex',[self.ADDED],record.HERE),{'add':True})])
+    def test_s2b5_an_added_pi_case_child_joins_the_recorded_cases_children(self):
+        def children(task,cases):
+            return [{'argv':['n','e',*a],'mounts':{f'/{task}/pi-agent/auth.json':'ro'}} for a in (['--version'],['--help'],['auth','check'],*[['--mode','rpc',c] for c in cases],['--help'],['--version'])]
+        prov={'recorded_cases':['a'],'auth':'A','launch':{'executed':['n','e'],'children':children('one',['a'])},'observed':{'a':1}}
+        block={'recorded_cases':['b'],'launch':{'executed':['n','e'],'children':children('two',['b'])},'observed':{'b':2}};kept=copy.deepcopy((prov,block))
+        got=record.extended_provenance(prov,block);self.assertEqual((prov,block),kept)
+        self.assertEqual([c['argv'][2:] for c in got['launch']['children']],[['--version'],['--help'],['auth','check'],['--mode','rpc','a'],['--mode','rpc','b'],['--help'],['--version']])
+        self.assertEqual([c for c in got['launch']['children'] if c!=block['launch']['children'][3]],prov['launch']['children'])
+        self.assertEqual((got['recorded_cases'],got['additions'],got['observed'],got['auth']),(['a','b'],[block],{'a':1},'A'))
+        again=record.extended_provenance(got,{'recorded_cases':['c'],'launch':{'children':children('three',['c'])}})
+        self.assertEqual((again['recorded_cases'],[c['argv'][-1] for c in again['launch']['children'][3:6]],len(again['additions'])),(['a','b','c'],['a','b','c'],2))
+        with self.assertRaises(record.RecordingFailed):record.extended_provenance(prov,block|{'launch':{'children':children('two',[])}})
     # S2B3-R-101: on a snapshot the C' is bound read-only in Pi's namespace too (as record_faults.py binds it), and each
     # child reports it among its watched mounts; S1-b's auth.json and ~/.pi binds are unchanged.
     def test_s2b3_fix1_101_pi_s_namespace_binds_the_snapshot_read_only(self):
