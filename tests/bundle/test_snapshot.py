@@ -4822,7 +4822,8 @@ class ElfStandIn(StandIn):
     PR_GET_PDEATHSIG to <file> ('pdeathsig:<file>'), exit_group while a thread creates threads ('lost-clone'), or make a
     child with clone3(CLONE_UNTRACED) that writes its pid to <file> and sleeps 30 s holding stdout ('untraced-hold:<file>')
     or closes stdio and execs the ELF outside every class, which writes its pid and sleeps ('untraced-escape:<file>'),
-    and exit 0 once <file> is there."""
+    and exit 0 once <file> is there. 'untraced-wait:<file>' is 'untraced-hold' whose maker exits 0 only once <file>.go is
+    there too; 'untraced-setsid:<file>' the same with the child in a session of its own."""
     def __init__(self, base: Path, *, codex_mode='execve', pi_help_runs=None, **kw):
         super().__init__(base,**kw);py,version=elf_interpreter()
         def elf(dst: Path, extra: bytes=b''):
@@ -4884,9 +4885,11 @@ class ElfStandIn(StandIn):
               '   fd=os.open("/dev/null",os.O_RDWR)\n'
               '   for n in (0,1,2):os.dup2(fd,n)\n'
               '   os.execv(outside,[outside,"-c",hold,pidfile])\n'
+              '  if kind=="untraced-setsid":os.setsid()\n'
               '  sys.argv=["-c",pidfile];exec(hold);os._exit(0)\n'
               ' if pid<0:sys.exit(5)\n'
               ' while not os.path.exists(pidfile):time.sleep(0.01)\n'
+              ' while kind in ("untraced-wait","untraced-setsid") and not os.path.exists(pidfile+".go"):time.sleep(0.01)\n'
               ' print("pi --mode --session-dir --no-extensions",flush=True);os._exit(0)\n'
               'print("pi --mode --session-dir --no-extensions")\n',0o755,'#!/usr/bin/env node')
 
@@ -5214,7 +5217,7 @@ class ObserveFix3(Base):
     # S2B2-R-350: a child made with clone3(CLONE_UNTRACED) gets no fork/clone stop and is not traced; the scans find
     # it as the probe's process not traced by this thread: the probe FAILs and it is killed (and reaped: the observer
     # is a child subreaper, so the orphan is its child) before observe returns.
-    def untraced(self, kind: str) -> tuple[ElfStandIn,dict,int,float]:
+    def untraced_standin(self, kind: str) -> tuple[ElfStandIn,Path,dict,Path]:
         s,c,env=self.standin();pidfile=self.base/f'{kind}.pid';s.mode.write_text(f'{kind}:{pidfile}')
         def cleanup():  # an observer that leaves it running: killed here through a pidfd, once its exe shows it is ours
             if not pidfile.exists():return
@@ -5226,6 +5229,9 @@ class ObserveFix3(Base):
             except OSError:pass
             finally:os.close(fd)
         self.addCleanup(cleanup)
+        return s,c,env,pidfile
+    def untraced(self, kind: str) -> tuple[ElfStandIn,dict,int,float]:
+        s,c,env,pidfile=self.untraced_standin(kind)
         t=time.monotonic();o=self.observe(s,c,env,{'pi':[['--help']]});took=time.monotonic()-t
         return s,self.probe(o,'pi','--help')|{'overall':o['status']},int(pidfile.read_text()),took
     def assert_untraced_failed_and_gone(self, x: dict, pid: int, took: float) -> list[dict]:
@@ -5318,6 +5324,98 @@ class ObserveFix3(Base):
         took=time.monotonic()-t
         self.assertIn('held outside the trace',str(cm.exception));self.assertEqual(len(held),1)
         self.assertLess(took,4,'one grace period for both readers together');self.assertEqual(self.staging_children(),[])
+
+class Flake68Fix4b(Base):
+    """FL68-F4-LEAD-2 (DC-FLAKE68 Amendment 4 D1, D4): a /proc scan meets an untraced process no pidfd can be opened on
+    while the probe's root still runs. The stand-in's root does not exit before that pin was refused, so the order is
+    fixed by the test and not by the machine's load."""
+    standin=ObserveFix1.standin;spawned=ObserveFix1.spawned;untraced_standin=ObserveFix3.untraced_standin
+    def refused(self, kind: str, then, *, bound: float=0.5) -> tuple[snap.MakeFailed,int,list]:
+        """observe of the stand-in `kind` with every pidfd_open refused (ENOSYS); then(pid, pidfile) runs at the first
+        refusal. What observe raised, the untraced process's pid and every signal sent by number (signal 0 left out). `bound`
+        is the session's time to be empty: short where the process stays and all of it is waited out."""
+        s,c,env,pidfile=self.untraced_standin(kind);pinned=[];sent=[]
+        def refuse(pid,flags=0):
+            pinned.append(pid)
+            if len(pinned)==1:then(pid,pidfile)
+            raise OSError(errno.ENOSYS,'Function not implemented')
+        def by_number(how,real):
+            def send(number,sig):
+                if sig:sent.append((how,number,signal.Signals(sig).name))
+                return real(number,sig)
+            return send
+        with patch.object(snap.os,'pidfd_open',side_effect=refuse),patch.object(snap,'GROUP_EMPTY_TIMEOUT',bound),\
+             patch.object(snap,'_sys_kill',side_effect=by_number('kill',os.kill)),\
+             patch.object(snap,'_sys_killpg',side_effect=by_number('killpg',os.killpg)):
+            with self.assertRaises(snap.MakeFailed) as cm:
+                snap.observe_snapshot(c,env,task='t11s2b2',user_home=str(s.home),probes={'pi':[['--help']]})
+        pid=int(pidfile.read_text());self.assertEqual(set(pinned),{pid});self.assertEqual(self.staging_children(),[])
+        return cm.exception,pid,sent
+    def named(self, message: str) -> list[dict]:
+        """The untraced entries of every diagnosis in `message`."""
+        out=[];at=message.find('[{')
+        while at>=0:
+            found,end=json.JSONDecoder().raw_decode(message,at);out+=[e for e in found if e.get('untraced')];at=message.find('[{',end)
+        return out
+    def test_flake68_fix4b_lead2_a_pin_refused_while_the_root_runs_names_the_process_left_running(self):
+        # The root exits by itself right after the refused pin, so the process is the same one, left running, as in
+        # test_s2b2_fix3_an_untraced_descendant_no_pidfd_pins_...: never signalled, and named as untraced with its exe
+        # and the reason. Ending the run at the refusal killed the root's group and the process with it.
+        e,pid,sent=self.refused('untraced-wait',lambda pid,pidfile:Path(f'{pidfile}.go').touch());left=self.named(str(e))
+        self.assertEqual((alive(pid),sent,sorted({x['tid'] for x in left})),(True,[],[pid]),str(e))
+        self.assertEqual(left[0]['exes'],[os.readlink(f'/proc/{pid}/exe')])
+        self.assertIn('pidfd_open: Function not implemented: not signalled',left[0]['last_stop'])
+        self.assertIn(f'pidfd_open failed: errno={errno.ENOSYS} (Function not implemented) for pid {pid}',str(e))
+    def test_flake68_fix4b_lead2_a_signal_after_a_refused_pin_keeps_the_failure_and_the_group_ends(self):
+        # The refused pin has failed the run before the signal came (C11). The root still runs: its group, which the
+        # unreaped root pins, is ended by number, and the process that no pidfd pins with it; nothing is left to name.
+        e,pid,sent=self.refused('untraced-wait',lambda pid,pidfile:os.kill(os.getpid(),signal.SIGTERM),bound=5.0)
+        self.assertIsNone(proc_stat(pid),'ended with the group of the unreaped root and reaped')
+        self.assertIn(f'pidfd_open failed: errno={errno.ENOSYS} (Function not implemented) for pid {pid}',str(e))
+        self.assertIn('SIGTERM',' '.join([str(e),*getattr(e,'__notes__',())]))
+        self.assertTrue(any(x[0]=='killpg' for x in sent),sent);self.assertNotIn(pid,[x[1] for x in sent])
+        self.assertEqual(self.named(str(e)),[])
+    def test_flake68_fix4b_lead2_a_later_permanent_error_ranks_after_the_refused_pin_and_the_process_is_named(self):
+        # The process left the root's session, so nothing ends it. Its stat fails once (EIO) in the scan after the refused
+        # pin, with the root running: that ends the run. The first error stays first (D4), the root is ended, the process
+        # is not taken for gone (D1), is named with its exe and the reason, and is not signalled.
+        armed=[];reads=[];real=snap._sys_proc_read
+        def read(path):
+            if armed and path==f'/proc/{armed[0]}/stat':
+                reads.append(path)  # 1: the pin's own second look at the process, 2: the next scan
+                if len(reads)==2:raise OSError(errno.EIO,'Input/output error')
+            return real(path)
+        with patch.object(snap,'_sys_proc_read',side_effect=read):e,pid,sent=self.refused('untraced-setsid',lambda pid,pidfile:armed.append(pid))
+        text=str(e);first=f'pidfd_open failed: errno={errno.ENOSYS} (Function not implemented) for pid {pid}'
+        later=f'stat failed: errno={errno.EIO} (Input/output error) for pid {pid}'
+        self.assertIn(first,text);self.assertIn(later,text);self.assertLess(text.index(first),text.index(later),text)
+        left=self.named(text);self.assertEqual((alive(pid),sorted({x['tid'] for x in left})),(True,[pid]),text)
+        self.assertEqual(left[0]['exes'],[os.readlink(f'/proc/{pid}/exe')])
+        self.assertIn('pidfd_open: Function not implemented: not signalled',left[0]['last_stop']);self.assertNotIn(pid,[x[1] for x in sent])
+    def test_flake68_fix4b_lead2_an_error_reading_the_roots_start_never_hides_an_untraced_process(self):
+        # An orphan is the probe's by the root's start time. The one read of it, right after the spawn, fails once: EMFILE
+        # is retried and the process found as ever; EIO fails the call by name. Passed over, the process was nobody's
+        # and the probe PASSed. No scan comes before the root has gone, the order of a busy machine.
+        for err in (errno.EMFILE,errno.EIO):
+            with self.subTest(errno.errorcode[err]):
+                home=self.base;self.addCleanup(setattr,self,'base',home)
+                self.base=home/errno.errorcode[err];self.base.mkdir();self.root=self.base/'snaps'
+                s,c,env,pidfile=self.untraced_standin('untraced-escape');roots=self.spawned();hits=[];real=snap._sys_proc_read
+                def read(path):
+                    if roots and path==f'/proc/{roots[0]}/stat' and not hits:
+                        hits.append(path);raise OSError(err,os.strerror(err))
+                    return real(path)
+                o=failure=None
+                with patch.object(snap,'_sys_proc_read',side_effect=read),patch.object(snap,'SCAN_EVERY',float('inf')):
+                    try:o=snap.observe_snapshot(c,env,task='t11s2b2',user_home=str(s.home),probes={'pi':[['--help']]})
+                    except snap.MakeFailed as e:failure=str(e)
+                pid=int(pidfile.read_text());self.assertEqual(len(hits),1)
+                self.assertIsNone(proc_stat(pid),'killed and reaped before observe ended');self.assertEqual(self.staging_children(),[])
+                if err==errno.EIO:
+                    self.assertIn(f'stat failed: errno={err} ({os.strerror(err)}) for pid {roots[0]}',str(failure),o and o['status']);continue
+                self.assertIsNone(failure)
+                self.assertEqual([(x['status'],[(f['reason'],f['pid']) for f in x['failures']]) for x in o['probes']],
+                                 [('FAIL',[('untraced_descendant',pid)])])
 
 class Flake51CleanupKill(unittest.TestCase):
     """FLAKE-51: a cleanup checks alive() and then sends SIGKILL; the process can exit in between (T10 client run 2's
