@@ -481,6 +481,47 @@ fn test_027_01_s2b5_the_accept_probes_cover_the_live_turn_members() {
 }
 
 #[test]
+fn test_027_01_s2b5_fix1b_the_pi_accept_probes_cover_the_failed_message_start() {
+    // As S2B3-R-200: each member a failed response's message_start adds (DC-LIVESHAPE L8, S2B5F1-D-001) is probed by
+    // the family's own fixture, and the family declares the recording that shows it. mapping_revision stays.
+    const FAULT: &str =
+        "tests/fixtures/protocol/_provider-faults/pi/1.8.0/rpc-fault-429-retry-after/stdout.jsonl";
+    let family = built().family("pi-rpc-v1").expect("pi-rpc-v1");
+    let fixture: PublicFixture =
+        serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("fixture");
+    let (truth, why) = reviewed_keys_case(&keys_of("pi-rpc-v1"), &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    let table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    let mut unprobed = Vec::new();
+    for name in ["durationMs", "errorMessage", "thinkingLevel"] {
+        let mut without = table.clone();
+        without
+            .pointer_mut(
+                "/frames/message_start/objects/message/variants/assistant/reviewed_ignored",
+            )
+            .and_then(Value::as_array_mut)
+            .expect("a reviewed_ignored list")
+            .retain(|v| v != name);
+        let without =
+            keys::Table::parse(&serde_json::to_vec(&without).expect("JSON")).expect("keys");
+        let (truth, why) = reviewed_keys_case(&without, &fixture);
+        if truth != Truth::No || !why.contains("accept probe") {
+            unprobed.push(name);
+        }
+    }
+    assert!(unprobed.is_empty(), "no accept probe needs {unprobed:?}");
+    assert!(
+        family
+            .reference_versions
+            .iter()
+            .any(|r| r.version == "1.8.0" && r.recordings.iter().any(|f| f.path == FAULT)),
+        "pi-rpc-v1 declares {FAULT}"
+    );
+    assert_eq!(family.mapping_revision, 3);
+}
+
+#[test]
 fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
     // S2B3-R-200: the reviewed_ignored member S2-b3 added (pi-ai 1.8.0 Usage.imageOutput) is probed by the family's own
     // fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the table lost it. Adding only
