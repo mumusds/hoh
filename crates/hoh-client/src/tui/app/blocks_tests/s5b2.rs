@@ -1468,3 +1468,5 @@ fn test_012_01_scan_esc_leaves_one_layer_in_expansion_and_fullscreen() {
         assert!(!blocks.is_expanded("big"));
     }
 }
+
+mod wake;

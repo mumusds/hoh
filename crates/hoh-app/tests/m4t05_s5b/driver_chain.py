@@ -1,4 +1,4 @@
-# After m4measure_bound::BOUND. Real debug host, TUI, driver and replay, scripted native roles.
+# After m4measure_bound::BOUND. Real product host, TUI, driver and replay, scripted native roles.
 import copy
 import json
 import os
@@ -14,9 +14,15 @@ import owned
 import private
 import proc
 import setup
+import t05_round
 import t05_setup
 import tui_bind
 import tui_path
+
+# S5B3-K4-01: also run this two-opening PTY probe with the release product
+# and driver. This is a functional regression, never an 800-opening sample.
+assert sys.argv[6] in ('debug', 'release')
+release = sys.argv[6] == 'release'
 
 
 def only(rows, kind):
@@ -57,11 +63,14 @@ def matrix(model, rows, plan):
     inputs = observed(rows)
     assert len(samples) == len(inputs)
     opened, copies = [], []
+    assert sum(s.expected == 'K4 n tool' for s in samples) == 1, 'one K4 n tool sample'
     for sample, (sent, read, frame) in zip(samples, inputs):
         assert (sample.start, sample.read, sample.visible) == (sent['mono_ns'], read, frame['mono_ns'])
         assert sample.start <= read < sample.visible
         if sample.expected == 'K4 n tool':
             print('K4 n tool ns', sample.visible - sample.start, flush=True)
+            if release:
+                assert sample.visible - sample.start <= 2_000_000_000, 'K4 n tool first visible effect'
         else:
             assert sample.visible - sample.start <= 2_000_000_000, 'ordinary input deadline'
         if sample.expected.startswith('t05-first/'):
@@ -143,7 +152,7 @@ def run_case(chain, p, root, hoh, exe, expected, case, number):
                                 scenario='t05-blocks', expectations=plan)
     # Same debug functional wait as matrix.rs for scanning 20 MiB. No timing result from
     # this two-opening component is a release sample. Keep the ordinary input bound below.
-    if case == 'normal':
+    if case == 'normal' and not release:
         argv += ['--bound-ms', '12000']
     if case == 'timeout':
         argv += ['--first-screen-s', '0']
@@ -188,7 +197,8 @@ def run_case(chain, p, root, hoh, exe, expected, case, number):
         group = p.records['slice']['ControlGroup'].rstrip('/') + '/' + unit + '.scope'
         assert not private.subtree_pids(group), 'TUI scope still populated'
         model, said = bound(d, str(exe))
-        assert not said, f'{case} replay refused'
+        assert not said, (f'{case} replay refused', said, tui_path.read_driver(d)[1][:5],
+                          tui_path.read_proxy(d)[1][:5])
         rows, errors = tui_path.read_driver(d)
         proxy, problems = tui_path.read_proxy(d)
         assert not errors and not problems
@@ -210,6 +220,11 @@ def run_case(chain, p, root, hoh, exe, expected, case, number):
             assert '(header and first line only)' in stops[0], 'wrong body must be visible'
             assert rows[only(rows, 'timeout')['of']]['key'] == 'double_click', ('body predicate', stops)
         else:
+            for timeout in (r for r in rows if r['kind'] == 'timeout'):
+                sent = rows[timeout['of']]
+                if release and sent.get('expected') == 'K4 n tool':
+                    elapsed = timeout['mono_ns'] - sent['mono_ns']
+                    raise AssertionError(f'K4 n tool: no x2 frame within 2 s (timeout at {elapsed} ns)')
             assert status == 0 and not stops, ('normal driver stop', stops)
             assert next_barrier == len(barriers)
             matrix(model, rows, plan)
@@ -234,6 +249,8 @@ def component(root, hoh, test, exe):
             chain.host_duty = ledger.register('host', 't05-blocks', stop=chain.stop_host, ended=chain.host_ended)
             try:
                 run = chain.build(root / 'expected')
+                if release:
+                    assert Deadline.after(60).wait(lambda: t05_round._preparation_settled(chain, run)).ok
                 snapshot = chain.snapshot(run)
                 chain.caught_up(10, snapshot, 'driver')
                 plan = chain.driver_plan(snapshot['watermark'], openings=2)
@@ -260,6 +277,6 @@ def component(root, hoh, test, exe):
 
 
 try:
-    component(*map(Path, sys.argv[2:]))
+    component(*map(Path, sys.argv[2:6]))
 except (setup.StepFailed, private.SetupError) as error:
     raise AssertionError(getattr(error, 'step', None) or getattr(error, 'reason', None)) from None

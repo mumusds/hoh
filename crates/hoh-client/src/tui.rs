@@ -2190,7 +2190,7 @@ fn event_loop(
                 }
                 Ok(())
             },
-            |timeout| wait(&stdin, timeout),
+            |timeout| wait(&stdin, timeout, Some(&block_queue)),
         )?;
         let idle = match woke {
             Wait::Input => {
@@ -2651,7 +2651,11 @@ enum Wait {
 
 /// Wait up to `timeout` for input on the terminal (stdin, which bare `hoh` requires to be one), without reading
 /// anything. A hung-up terminal (its window or connection closed) is an error.
-fn wait(stdin: &Stdin, timeout: Duration) -> std::io::Result<Wait> {
+fn wait(
+    stdin: &impl std::os::fd::AsFd,
+    timeout: Duration,
+    _blocks: Option<&block_queue::BlockQueue>,
+) -> std::io::Result<Wait> {
     let mut fds = [PollFd::new(stdin, PollFlags::IN)];
     let limit = Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
@@ -2758,7 +2762,7 @@ fn trace_command(kind: &str) {
 
 /// Stdin already has a byte. Used to leave an event batch before the next synchronous getRun.
 fn stdin_ready(stdin: &Stdin) -> bool {
-    matches!(wait(stdin, Duration::ZERO), Ok(Wait::Input))
+    matches!(wait(stdin, Duration::ZERO, None), Ok(Wait::Input))
 }
 
 fn debug_frame_path() -> Option<std::path::PathBuf> {
