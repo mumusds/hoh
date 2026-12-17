@@ -118,8 +118,34 @@ pub fn seq_follows_raw_order_by<'a>(
     granted: &[&str],
     raw: impl Fn(&Part) -> &'a [u8],
 ) -> Result<(), String> {
-    if granted.contains(&REREAD_FAMILY) {
-        reuse::check(parts, &raw)?;
+    // M2 and N1 compare whole streams, even if every part of one
+    // granted stream is missing. The driver resolves raw by native_stream.
+    let mut seen = std::collections::BTreeSet::new();
+    for name in granted
+        .iter()
+        .copied()
+        .chain(parts.iter().map(|p| p.native_stream.as_str()))
+    {
+        let Some(family) = native::Family::of(judged_family(name, granted)) else {
+            continue;
+        };
+        let stream = family.stream();
+        if !seen.insert(stream) {
+            continue;
+        }
+        let own: Vec<_> = parts.iter().filter(|p| p.native_stream == stream).collect();
+        let selector = Part::of(
+            0,
+            "",
+            &serde_json::json!({"native_stream":stream}),
+            String::new(),
+        );
+        let log =
+            native::Log::with_parts(family, raw(own.first().copied().unwrap_or(&selector)), &own);
+        log.transport_gaps(&own, u64::MAX)?;
+        if family == native::Family::CodexHeld {
+            reuse::check(&own, &log.reuse)?;
+        }
     }
     let mut sorted: Vec<&Part> = parts
         .iter()
@@ -605,7 +631,9 @@ pub fn native_end_by(parts: &[Part], granted: &[&str], part: &Part, raw: &[u8]) 
 /// Mapped usage is checked field for field against the parsed raw numbers. The same closed table supplies
 /// identity, completion, text and mapped/unmapped status; unknown frames cannot supply activity or usage.
 pub fn raw_usage_holds(family: &str, raw: &[u8], parts: &[Part]) -> Result<(), String> {
-    raw_usage_split(family, raw, parts, parts, u64::MAX)
+    // This predicate also accepts a projection of just the usage parts.
+    // The whole attempt's gaps are checked in seq_follows_raw_order_by.
+    usage_check(family, raw, parts, None)
 }
 
 /// [`raw_usage_holds`] with its two directions apart (S2C3-R-100): every activity or usage part of `judged` names a
@@ -618,6 +646,15 @@ pub fn raw_usage_split(
     required: &[Part],
     below: u64,
 ) -> Result<(), String> {
+    usage_check(family, raw, judged, Some((required, below)))
+}
+
+fn usage_check(
+    family: &str,
+    raw: &[u8],
+    judged: &[Part],
+    cancel: Option<(&[Part], u64)>,
+) -> Result<(), String> {
     let family = native::Family::of(family).ok_or_else(|| "unknown native family".to_owned())?;
     let frames = gate::attempt(family, raw)?;
     let claude_expected = if family == native::Family::Claude {
@@ -625,7 +662,16 @@ pub fn raw_usage_split(
     } else {
         None
     };
-    let log = native::Log::new(family, raw);
+    let (required, below) = cancel.unwrap_or((judged, u64::MAX));
+    // The dedicated cancel turn has no seq_order check (driver::cancel_raw_usage).
+    let log = if cancel.is_some() {
+        let stream: Vec<_> = required.iter().collect();
+        let log = native::Log::with_parts(family, raw, &stream);
+        log.transport_gaps(&stream, below)?;
+        log
+    } else {
+        native::Log::new(family, raw)
+    };
     let parts = judged;
     for p in parts
         .iter()
@@ -680,11 +726,11 @@ pub fn raw_usage_split(
                         .clone(),
                 )
             } else {
-                let (_, value) = frames
-                    .get(f.offset as usize)
-                    .filter(|(at, _)| *at == f.offset)
-                    .ok_or_else(|| format!("no validated usage frame at {}", f.offset))?;
-                Some(native::usage(family, value)?)
+                // N1: transport faults leave holes in the validated offsets.
+                let index = frames
+                    .binary_search_by_key(&f.offset, |(at, _)| *at)
+                    .map_err(|_| format!("no validated usage frame at {}", f.offset))?;
+                Some(native::usage(family, &frames[index].1)?)
             };
             for p in persisted {
                 if p.activity.as_ref() != Some(activity) || p.usage != expected_usage {

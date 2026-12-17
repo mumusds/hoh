@@ -3,10 +3,9 @@
 //! processed start/completion repeated verbatim. A message crossing another
 //! item class (either direction) and a withheld restart of a streaming message
 //! are reuses too. No normalized frame, summary or gap decides what happened.
-use super::native::Family;
+use super::native::{self, Family, Read};
 use super::{Part, gate, persisted_block};
 use serde::de::IgnoredAny;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const REASON: &str = "final_answer_item_id_reused";
@@ -65,17 +64,11 @@ fn block(ty: &str, id: &str) -> Option<String> {
 }
 
 impl Obligations {
-    pub(super) fn scan(raw: &[u8]) -> Self {
+    pub(super) fn scan(reads: &[(u64, Read)]) -> Self {
         let mut reuse = Self::default();
         let mut ids = BTreeMap::<String, History>::new();
         let mut tainted = BTreeSet::<String>::new();
-        for (index, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
-            if !line.ends_with(b"\n") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
+        for (at, line, v) in native::complete_frames(reads) {
             let Some(method) = v["method"].as_str() else {
                 continue;
             };
@@ -111,7 +104,6 @@ impl Obligations {
             );
             let crossed = history.message.is_some_and(|prior| prior != message);
             let restart = history.streaming && start && message && !streams;
-            let at = index as u64;
             if history.completed || crossed || restart {
                 history.completed |= restart;
                 let kind = if delta {
@@ -214,22 +206,11 @@ struct Fact {
     part_kind: String,
 }
 
-pub(super) fn check<'a>(parts: &[Part], raw: &impl Fn(&Part) -> &'a [u8]) -> Result<(), String> {
-    // The driver resolves a log by native_stream. Query it even if the entire
-    // diagnostic group, or every part of this stream, has disappeared.
-    let selector = Part::of(
-        0,
-        "",
-        &serde_json::json!({"native_stream":STREAM}),
-        String::new(),
-    );
-    let source = parts
-        .iter()
-        .find(|p| p.native_stream == STREAM)
-        .unwrap_or(&selector);
-    let expected = Obligations::scan(raw(source)).expected(&source.attempt_id);
+pub(super) fn check(parts: &[&Part], obligations: &Obligations) -> Result<(), String> {
+    let attempt = parts.first().map_or("", |p| p.attempt_id.as_str());
+    let expected = obligations.expected(attempt);
     let mut actual = Vec::new();
-    for p in parts.iter().filter(|p| p.native_stream == STREAM) {
+    for p in parts {
         let diagnostic = p
             .native_item_id
             .starts_with(&format!("diagnostic/{REASON}/"));
@@ -244,7 +225,7 @@ pub(super) fn check<'a>(parts: &[Part], raw: &impl Fn(&Part) -> &'a [u8]) -> Res
             }
             continue;
         }
-        if p.attempt_id != source.attempt_id {
+        if p.attempt_id != attempt {
             return Err("reuse: wrong attempt".into());
         }
         actual.push(Fact {

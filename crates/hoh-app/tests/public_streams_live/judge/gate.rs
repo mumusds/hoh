@@ -14,7 +14,10 @@
 //! nested variants. No catch-all method, system subtype or unknown discriminator.
 //! Reviewed opaque payloads are not projected. Counter types in ignored
 //! members are pinned by recordings too (see ignored_member). Declared bag children have string type, other bag keys are free.
-use super::{claude_context, native::Family};
+use super::{
+    claude_context,
+    native::{self, Family},
+};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
@@ -285,18 +288,13 @@ fn validate(family: Family, v: &Value, offset: u64) -> Result<(), String> {
     if valid { Ok(()) } else { Err(failure()) }
 }
 
-/// Original wire order, including frames a transport filter would reduce or skip.
-/// Only complete native JSON frames can contribute to a context sample.
+/// M1 visits every complete JSON frame before any deduplication. N1
+/// transport faults are checked against the stream's gaps, not against G.
 pub(super) fn attempt(family: Family, raw: &[u8]) -> Result<Vec<(u64, Value)>, String> {
     let mut frames = Vec::new();
-    for (index, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
-        let offset = index as u64;
-        let v: Value = serde_json::from_slice(line)
-            .map_err(|_| format!("non-conformant invalid_native_frame, {}", index + 1))?;
+    for (offset, _, v) in native::complete_frames(&native::frames(family, raw)) {
         validate(family, &v, offset)?;
-        if line.ends_with(b"\n") {
-            frames.push((offset, v));
-        }
+        frames.push((offset, v));
     }
     if family == Family::Claude && !frames.iter().any(|(_, v)| kind(family, v) == "system/init") {
         return Err("non-conformant system/init, 1".into());
