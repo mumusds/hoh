@@ -6,9 +6,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from helpers import ROOT
-from test_m4measure_tui import DriverLog, ProxyLog, MS, S
+from test_m4measure_tui import DriverLog, ProxyLog, MS, S, derived
 
 sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
 import tui_path
@@ -20,22 +21,39 @@ DEBUG = ('test_012_01_parametric_block_producer_markers_and_frame_bounds',
          'test_012_01_t05_driver_captures_replays_and_restores_socket')
 
 
-def logs():
+# C15: even synthetic logs go through the captured, bound directory and read_run.
+# Keep the actual input to that binding for the judge's journal digest comparison.
+JOURNALS = {}
+
+
+def placed(proxy, driver):
+    model = derived(proxy, driver)
+    if not model.invalid:
+        JOURNALS[model.source.replay_sha256] = driver
+    return model
+
+
+def journal_of(m):
+    return [] if m.invalid else JOURNALS[m.source.replay_sha256]
+
+
+def logs(watermark=5):
     # Log helpers only serialize hand-placed lines (including the r6 relay totals).
     d, p = DriverLog(), ProxyLog()
     d.attach()
     c = p.conn(1250 * MS)
     r = p.request(c, '/v1/runs/L')
-    p.response(r, 1260 * MS, body=40, watermark=5)
+    p.response(r, 1260 * MS, body=40, watermark=watermark)
     p.close(c, 1270 * MS)
     return p, d
 
 
 def finish(p, d, open_conns=()):
     d.end_phase(d.t + 400 * MS)
-    p.end(max(p.t, d.t) + MS, open_conns=open_conns)
+    d.exit_at = d.t + 2 * MS
+    p.end(max(p.t, d.exit_at) + MS, open_conns=open_conns)
     d.finish(p.t)
-    return tui_path.derive(p.lines, d.lines)
+    return placed(p.lines, d.lines)
 
 
 def openings(*, slow=5, count=100, extra=0, retract=False, unseen=False, fractional=False):
@@ -75,8 +93,9 @@ LAST_CHECK = 3020 * MS
 
 
 def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
-          limit=500, route='tasks', artifact='tool-part', extra=(), burst_at=None):
-    p, d = logs()
+          limit=500, route='tasks', artifact='tool-part', extra=(), burst_at=None,
+          watermark=5, page_status=200, command_status=202, delayed=0, copies=True, wrong_copy=None):
+    p, d = logs(watermark)
     # A body, descriptor and extra page. Releasing the body on headers would hide a peak of three.
     a, b, c = [p.conn(2 * S) for _ in range(3)]
     first = p.request(a, '/v1/artifacts/' + artifact, rng=[17, 16 + span])
@@ -87,7 +106,7 @@ def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
     path = '/v1/artifacts/tool-part/search' if route == 'search' else '/v1/runs/L/' + route
     third = p.request(c, path + '?limit=100', (2003 if tie else 2004) * MS)
     p.response(second, 2005 * MS, body=1234, items=5)
-    p.response(third, 2006 * MS, body=200, items=10)
+    p.response(third, 2006 * MS, status=page_status, body=200, items=10)
     for conn in (b, c):
         p.close(conn)
     if not unfinished:
@@ -100,7 +119,14 @@ def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
             p.response(r, status=post, body=10)
         p.close(conn)
     # The final check is at 3020 ms. The driver exits at 3422 ms.
-    d.key('char', '> draft', 3 * S)
+    if copies:
+        for j, kind in enumerate(KINDS):
+            raw = f'X {kind} 正文 X'.encode() + (b'\n' if kind == 'diff' else b'')
+            sha = hashlib.sha256(raw).hexdigest()
+            target = 'other' if kind == wrong_copy else 'id-' + kind
+            d.key('copy', f't05-copy/{kind}/{len(raw)}/{sha}/{target}', (2500 + 50 * j) * MS)
+    i = d.key('char', '> draft', 3 * S, check=False)
+    d.add('check', d.t + delayed, of=i, ok=True)
     if burst_at is not None:
         pending = []
         for _ in range(3):
@@ -112,7 +138,8 @@ def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
     for at, method, path, command in extra:
         conn = p.conn(at)
         r = p.request(conn, path, method=method, command=command)
-        p.response(r, status=202 if command else 200, body=10)
+        if command_status is not None:
+            p.response(r, status=command_status if command else 200, body=10)
         p.close(conn)
     return finish(p, d, (a,) if unfinished else ())
 
@@ -158,9 +185,10 @@ class T05(unittest.TestCase):
         # with matching sent/confirmed lists and an intact opening plan.
         (size, ids), = model.sent
         (_, samples), = model.samples
-        duplicate = replace(model, sent=((size, (ids[0], *ids)),),
-                            samples=((size, (replace(samples[0], input='enter', expected='navigation'), *samples)),))
-        self.failed(judge.first_screens(duplicate, plan), 'SAMPLE_LOST')
+        repeated = replace(samples[0], input='enter', expected='navigation')
+        with self.assertRaises((TypeError, ValueError)):
+            replace(model, sent=((size, (ids[0], *ids)),), samples=((size, (repeated, *samples)),))
+        self.failed(judge._openings([ids[0], *ids], [repeated, *samples], plan), 'SAMPLE_LOST')
         for incorrect in [plan[:-1], plan + plan[:1], [dict(plan[0], kind='tool'), *plan[1:]],
                           [dict(plan[0], block_id='different'), *plan[1:]]]:
             self.failed(judge.first_screens(model, incorrect))
@@ -178,7 +206,8 @@ class T05(unittest.TestCase):
                 identity.update(evidence_id='e1', artifact_id=kind + '-artifact')
             records[kind] = dict(identity, raw=raw)
             receipts[kind] = dict(identity, path=str(exports / (sha + '.txt')))
-        before = judge.before_copy(project, records)
+        with patch('time.monotonic_ns', return_value=2200 * MS):
+            before = judge.before_copy(project, records)
         for k, r in receipts.items():
             Path(r['path']).write_bytes(records[k]['raw'])
 
@@ -191,7 +220,8 @@ class T05(unittest.TestCase):
             exports = project / '.hoh/exports'
 
             def verify(m=None, events=(), start=before):
-                return judge.copy_and_commands(m or proxy(), project, records, receipts, start,
+                m = m or proxy()
+                return judge.copy_and_commands(m, project, records, receipts, start, driver=journal_of(m),
                                                run_id='L', candidate_id='C1', events=events,
                                                last_recheck_ns=LAST_CHECK)
 
@@ -268,9 +298,15 @@ class T05(unittest.TestCase):
         def journal(name):
             return [json.loads(line) for line in (folder / name).read_bytes().splitlines()]
 
+        # The old writers had no 'capture' bit. Keep their exact bytes and
+        # require the Phase C grammar to refuse both, then use a fresh DR5.
+        old = placed(journal('proxy.jsonl'), journal('driver.jsonl'))
+        for half in ('proxy', 'driver'):
+            self.assertTrue(any(half in issue and 'capture' in issue for issue in old.invalid))
+        folder = folder.with_name('t05-attach-r6c')
         driver = journal('driver.jsonl')
         last = max(row['mono_ns'] for row in driver if row['kind'] == 'check' and row['ok'])
-        model = tui_path.derive(journal('proxy.jsonl'), driver)
+        model = placed(journal('proxy.jsonl'), driver)
         self.assertFalse(model.invalid, model.invalid)
         paths = {r.path for r in model.requests if r.method == 'GET'}
         run, = [r.path.split('/')[-1] for r in model.requests if r.kind == 'run']
@@ -280,9 +316,10 @@ class T05(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='s5b3-dr5-') as tmp:
             project = Path(tmp)
             copies = self.copies(project, run)
-            self.passed(judge.copy_and_commands(model, project, *copies, run_id=run, candidate_id='C1',
-                                                events=[], last_recheck_ns=last))
-        self.failed(judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'],
+            args = dict(run_id=run, candidate_id='C1', events=[], driver=driver, last_recheck_ns=last)
+            self.passed(judge._export_and_commands(model, project, *copies, **args))
+            self.failed(judge.copy_and_commands(model, project, *copies, **args), 'COPY_FRAME')
+        self.failed(judge.pages_and_debug(model, debug(), owners(), driver=journal_of(model), tool_artifacts=['tool-part'],
                                           last_recheck_ns=last),
                     'CACHE_UNOBSERVED')
 
@@ -292,29 +329,44 @@ class T05(unittest.TestCase):
         project = Path(tmp.name)
         copies = self.copies(project)
 
-        def check(model, command_reason=None, page_reason=None, *, end=LAST_CHECK):
+        def check(model, command_reason=None, page_reason=None, *, end=LAST_CHECK, teardown=None):
             self.assertFalse(model.invalid, model.invalid)
             self.assertEqual(model.detach.exit, 3422 * MS)
             copied = judge.copy_and_commands(model, project, *copies, run_id='L', candidate_id='C1',
-                                             events=[], last_recheck_ns=end)
+                                             events=[], driver=journal_of(model), last_recheck_ns=end, teardown=teardown)
             if command_reason:
                 self.failed(copied, command_reason)
             else:
                 self.passed(copied)
                 self.assertEqual(copied['commands'], 0)
-            result = judge.pages_and_debug(model, debug(), owners(), tool_artifacts=['tool-part'], last_recheck_ns=end)
+            result = judge.pages_and_debug(model, debug(), owners(), driver=journal_of(model),
+                                           tool_artifacts=['tool-part'], last_recheck_ns=end, teardown=teardown)
             if page_reason:
                 self.failed(result, page_reason)
             else:
                 self.passed(result)
                 self.assertEqual(result['peak'], 2)
 
-        for end in (None, True, LAST_CHECK - 1, 3422 * MS, 3500 * MS):
+        for end in (None, True, float(LAST_CHECK), LAST_CHECK - 1, 3422 * MS, 3500 * MS):
             with self.subTest(end=end):
                 check(proxy(), 'OBSERVATION_INVALID', 'OBSERVATION_INVALID', end=end)
         cancel = (3500 * MS, 'POST', '/v1/commands', ('CancelRun', 'c1'))
+        target = dict(kind='CancelRun', command_id='c1', run_id='L')
+        answer = dict(command_id='c1', run_id='L', status='ACCEPTED')
+        receipt = dict(request=target, response=answer, status=202)
+        for bad in (None, dict(receipt, request=dict(target, run_id='other')),
+                    dict(receipt, request=dict(target, command_id='other')),
+                    dict(receipt, response=dict(answer, run_id='other')),
+                    dict(receipt, status=403), dict(receipt, response=None),
+                    dict(receipt, response=dict(answer, command_id='other')),
+                    dict(receipt, response=dict(answer, status='REJECTED'))):
+            check(proxy(extra=[cancel]), 'COMMAND_ATTEMPT', 'UNEXPECTED_ROUTE', teardown=bad)
+        for status in (403, 409, None):
+            with self.subTest(cancel_status=status):
+                check(proxy(extra=[cancel], command_status=status), 'COMMAND_ATTEMPT', 'UNEXPECTED_ROUTE',
+                      teardown=receipt)
         with self.subTest('cancel only after exit'):
-            check(proxy(extra=[cancel]))
+            check(proxy(extra=[cancel]), teardown=receipt)
         with self.subTest('overlap after final check'):
             check(proxy(burst_at=LAST_CHECK + 1))
         with self.subTest('inclusive final instant'):
@@ -324,12 +376,70 @@ class T05(unittest.TestCase):
                 [cancel, cancel], [(*cancel[:3], ('SendInput', 'c1'))],
                 [(3500 * MS, 'GET', '/undeclared', None)], [(3500 * MS, 'POST', '/v1/runs/L/tasks', None)]]:
             with self.subTest(extra=extra):
-                check(proxy(extra=extra), 'COMMAND_ATTEMPT', 'UNEXPECTED_ROUTE')
+                check(proxy(extra=extra), 'COMMAND_ATTEMPT', 'UNEXPECTED_ROUTE', teardown=receipt)
+        check(proxy(watermark=None), 'OBSERVATION_INVALID', 'OBSERVATION_INVALID')
+
+    def test_012_01_replay_check_clock_comes_from_read_driver(self):
+        from test_m4measure_captured import captured
+        d = captured(self)
+        lines, problems = tui_path.read_driver(d)
+        self.assertEqual(problems, [])
+        journal, end = judge.replay_check(d)
+        self.assertEqual(journal, lines)
+        self.assertEqual(end, [row['mono_ns'] for row in lines if row['kind'] == 'check' and row['ok']][-1])
+        with patch.object(tui_path, 'read_driver', return_value=(lines, ['capture invalid'])):
+            with self.assertRaises(ValueError):
+                judge.replay_check(d)
+        with patch.object(tui_path, 'read_driver', return_value=([dict(kind='check', ok=False, mono_ns=end)], [])):
+            with self.assertRaises(ValueError):
+                judge.replay_check(d)
+
+    def test_012_01_recheck_is_the_last_successful_check_of_this_replay(self):
+        def pages(m, end, journal=None):
+            return judge.pages_and_debug(m, debug(), owners(), driver=journal_of(m) if journal is None else journal,
+                                         tool_artifacts=['tool-part'], last_recheck_ns=end)
+
+        # The last frame is unchanged. Three requests overlap before its true recheck.
+        end = LAST_CHECK + 40 * MS
+        m = proxy(burst_at=LAST_CHECK + MS, delayed=40 * MS)
+        self.assertFalse(m.invalid, m.invalid)
+        self.assertEqual(m.samples[0][1][-1].visible, LAST_CHECK)
+        self.failed(pages(m, LAST_CHECK), 'OBSERVATION_INVALID')
+        self.failed(pages(m, end), 'CACHE_IN_FLIGHT')
+        self.failed(pages(m, end + 1), 'OBSERVATION_INVALID')
+        self.failed(pages(m, LAST_CHECK, journal_of(proxy())), 'OBSERVATION_INVALID')
+        same_end = proxy(delayed=40 * MS, wrong_copy='tool')
+        self.failed(pages(m, end, journal_of(same_end)), 'OBSERVATION_INVALID')
+        self.failed(pages(m, end, []), 'OBSERVATION_INVALID')
+        self.failed(pages(proxy(watermark=None), LAST_CHECK), 'OBSERVATION_INVALID')
+        # An intact run cannot have a check before stable. Test the lower
+        # bound on the actual attach and detach facts without forging a Model.
+        self.assertTrue(judge._within(m.attach, m.detach, m.attach.stable))
+        self.assertFalse(judge._within(m.attach, m.detach, m.attach.stable - 1))
+        self.assertFalse(judge._within(m.attach, m.detach, float(end)))
+        self.failed(pages(proxy(page_status=404), LAST_CHECK), 'PAGE_RESPONSE')
+
+    def test_012_01_receipts_require_the_confirmed_target_and_prior_absence(self):
+        with tempfile.TemporaryDirectory(prefix='s5b3-copy-phase-') as tmp:
+            project = Path(tmp)
+            records, receipts, before = self.copies(project)
+
+            def check(m, start):
+                return judge.copy_and_commands(m, project, records, receipts, start, driver=journal_of(m),
+                                               run_id='L', candidate_id='C1', events=[], last_recheck_ns=LAST_CHECK)
+
+            self.passed(check(proxy(), before))
+            self.failed(check(proxy(copies=False), before), 'COPY_FRAME')
+            self.failed(check(proxy(wrong_copy='tool'), before), 'COPY_FRAME')
+            self.assertEqual(before.at, 2200 * MS)
+            for instant in (True, float(before.at), 2500 * MS, 2500 * MS + 1):
+                self.failed(check(proxy(), replace(before, at=instant)), 'COPY_START')
 
     def test_012_01_proxy_pages_and_debug_rows_are_both_required(self):
         def evaluate(model, rows=None, samples=None):
             return judge.pages_and_debug(model, debug() if rows is None else rows,
-                                         owners() if samples is None else samples, tool_artifacts=['tool-part'],
+                                         owners() if samples is None else samples, driver=journal_of(model),
+                                         tool_artifacts=['tool-part'],
                                          last_recheck_ns=LAST_CHECK)
         model = proxy()
         self.assertFalse(model.invalid, model.invalid)
@@ -354,7 +464,7 @@ class T05(unittest.TestCase):
             self.failed(evaluate(model, rows[:i] + rows[i+1:]))
         self.failed(evaluate(model, debug() + debug()[:1]))
         self.failed(evaluate(model, samples=[]))
-        for i, bound in [(0, 1000), (1, 4194304), (3, 1000), (55, 2)]:
+        for i, bound in [(0, 1000), (1, 4194304), (3, 1000), (30, 4194304), (31, 2), (55, 2)]:
             sample = owners()
             sample[0]['peak'][i] = bound + 1
             self.failed(evaluate(model, samples=sample))

@@ -246,6 +246,8 @@ try:
                                                  for t in tasks], chain._structured)
             rejected('decision', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
                      lambda row: row['payload']['plan']['tasks'][1].update(title='WRONG')), chain._structured)
+            rejected('decision', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
+                     lambda row: row.update(decided_at='1970-01-01T00:00:00Z')), chain._structured)
             rejected('handoff', 'matching', corrupt('handoff.prepared', lambda p: p['role'] == 'cto',
                      lambda row: row.update(candidate_id='CAND-wrong', spec_revision=99)), chain._structured)
             assert not failures, failures
@@ -352,4 +354,9 @@ finally:
         println!("{kind} {} {:?} {}", body.len(), hits, record["sha256"]);
     }
     Ok(())
+}
+
+#[test]
+fn test_012_01_eight_kinds_product_pty_retained_bounds_and_draft() -> R {
+    super::m4t05_s5b::matrix::product()
 }

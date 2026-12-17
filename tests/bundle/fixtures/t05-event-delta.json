@@ -1,0 +1,30 @@
+{
+  "mode": "debug product PTY with scripted agents",
+  "gate": false,
+  "first": 483,
+  "last": 491,
+  "kinds": {
+    "public.message": 8
+  },
+  "order": [
+    "public.message",
+    "public.message",
+    "public.message",
+    "public.message",
+    "public.message",
+    "public.message",
+    "public.message",
+    "public.message"
+  ],
+  "appended": [
+    "t05 appended block 1",
+    "t05 appended block 2",
+    "t05 appended block 3",
+    "t05 appended block 4",
+    "t05 appended block 5",
+    "t05 appended block 6",
+    "t05 appended block 7",
+    "t05 appended block 8"
+  ],
+  "blocks": 8
+}
