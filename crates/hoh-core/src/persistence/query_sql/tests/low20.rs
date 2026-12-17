@@ -431,3 +431,200 @@ fn low20_escape_sample_table_through_main_unmodified_guards() {
         );
     }
 }
+
+/// LOW20-R-202 & LOW20-R-303: guard shapes that main missed (block RHS in if-let/while-let/match,
+/// for-in array, declare-then-assign, closure combinator parameter, raw identifier alias, generic
+/// identity `pick(conn)`, and `&'a Connection` parameter) must be refused without relying on
+/// `.prepare(`.
+#[test]
+fn low20_r202_r303_additional_escape_shapes_are_refused() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "n6_if_let_block_rhs",
+            "fn bad(conn: &Connection, ok: bool) { if let (c, true) = { (conn, ok) } { external::hidden_query(c); } }",
+        ),
+        (
+            "n12_while_let_block_rhs",
+            "fn bad(conn: &Connection, ok: bool) { while let (c, true) = { (conn, ok) } { external::hidden_query(c); break; } }",
+        ),
+        (
+            "n7_match_block_scrutinee",
+            "fn bad(conn: &Connection) { match { conn } { c => { external::hidden_query(c); } } }",
+        ),
+        (
+            "n8_for_in_array",
+            "fn bad(conn: &Connection) { for c in [conn, conn] { external::hidden_query(c); } }",
+        ),
+        (
+            "n9_declare_then_assign",
+            "fn bad(conn: &Connection) { let c; c = conn; external::hidden_query(c); }",
+        ),
+        (
+            "n10_closure_param_for_each",
+            "fn bad(conn: &Connection) { [conn].into_iter().for_each(|c| { external::hidden_query(c); }); }",
+        ),
+        (
+            "n11_raw_ident_alias",
+            "fn bad(conn: &Connection) { let r#match = conn; external::hidden_query(r#match); }",
+        ),
+        (
+            "v1_generic_identity_direct",
+            "fn pick<T>(x: T) -> T { x }\nfn bad(conn: &Connection) { external::hidden_query(pick(conn)); }",
+        ),
+        (
+            "v1_generic_identity_let",
+            "fn pick<T>(x: T) -> T { x }\nfn bad(conn: &Connection) { let c = pick(conn); external::hidden_query(c); }",
+        ),
+        (
+            "v10_lifetime_connection_param",
+            "fn bad<'a>(conn: &'a Connection) { external::hidden_query(conn); }",
+        ),
+        (
+            "v10_lifetime_connection_method",
+            "fn bad<'a>(conn: &'a Connection) { let _ = conn.changes(); }",
+        ),
+    ];
+    let mut missed = Vec::new();
+    for &(name, src) in cases {
+        if !super::unregistered(src) {
+            missed.push(name);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "LOW20-R-202/R-303: guard accepted escape shapes: {missed:?}"
+    );
+}
+
+/// LOW20-R-500: exercise original non-`.prepare(` alias/escape forms (so alias propagation itself
+/// is tested rather than the `.prepare(` substring rule), and route the `o1..o9` / `w1..w3`
+/// `#[cfg(test)]` rows through `call_chain::without_test_items` before checking `unregistered`.
+#[test]
+fn low20_r500_original_alias_and_cfg_test_erasure_samples() {
+    let alias_cases: &[(&str, &str)] = &[
+        (
+            "r1_captured_closure",
+            "fn bad(conn: &Connection) { let f = || external::hidden_query(conn); f(); }",
+        ),
+        (
+            "r1_shadow_alias",
+            "fn bad(conn: &Connection) { let c = conn; external::hidden_query(c); }",
+        ),
+        (
+            "r1_if_let_ctor",
+            "fn bad(conn: &Connection) { if let Some(c) = Some(conn) { external::hidden_query(c); } }",
+        ),
+        (
+            "r1_match_pair",
+            "fn bad(conn: &Connection) { match (conn, 1) { (c, _) => { external::hidden_query(c); } } }",
+        ),
+        (
+            "r1_match_parentheses",
+            "fn bad(conn: &Connection) { match (conn) { c => { external::hidden_query(c); } } }",
+        ),
+        (
+            "r1_reborrow",
+            "fn bad(conn: &Connection) { let c = &*conn; external::hidden_query(c); }",
+        ),
+        (
+            "r1_uppercase_let",
+            "fn bad(conn: &Connection) { let C = conn; external::hidden_query(C); }",
+        ),
+        (
+            "n1_closure_paren_return",
+            "fn bad(conn: &Connection) { let f = |c: &Connection| -> () { external::hidden_query(c); }; f(conn); }",
+        ),
+        (
+            "n2_alias_return_type",
+            "type Db<'a> = &'a Connection;\nfn helper<'a>(conn: Db<'a>) -> Db<'a> { conn }\nfn bad(conn: &Connection) { external::hidden_query(helper(conn)); }",
+        ),
+        (
+            "n3_nested_generic_return",
+            "fn helper<'a>(conn: &'a Connection) -> Option<Result<&'a Connection, ()>> { Some(Ok(conn)) }\nfn bad(conn: &Connection) { external::hidden_query(helper(conn).unwrap().unwrap()); }",
+        ),
+        (
+            "n5_raw_c_string_hides_alias",
+            "fn bad(conn: &Connection) { let _ = cr#\"a\"#; let c = conn; external::hidden_query(c); }",
+        ),
+        (
+            "n14_closure_paren_return_mid",
+            "fn bad(conn: &Connection) { (|c: &Connection| -> () { external::hidden_query(c); })(conn); }",
+        ),
+    ];
+    let mut missed = Vec::new();
+    for &(name, src) in alias_cases {
+        if !super::unregistered(src) {
+            missed.push(name);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "LOW20-R-500: non-.prepare alias/escape samples accepted: {missed:?}"
+    );
+
+    let cfg_cases: &[(&str, &str)] = &[
+        (
+            "o1_test_const_shift",
+            "#[cfg(test)]\nconst SHIFT: u32 = 1 << 3;\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o2_test_const_lt",
+            "#[cfg(test)]\nconst SMALL: bool = 1 < 2;\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o3_test_stmt_assert_lt",
+            "fn prod(n: u32, conn: &Connection) {\n    #[cfg(test)]\n    assert!(n < 10);\n    external::hidden_query(conn);\n}\n",
+        ),
+        (
+            "o4_test_const_le",
+            "#[cfg(test)]\nconst LE: bool = 1 <= 2;\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o5_s7_const_generic_block",
+            "#[cfg(test)] fn t() -> Foo<{ 2 }> {}\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o6_generic_return_balanced",
+            "#[cfg(test)] fn t() -> Option<Vec<u8>> { None }\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o7_test_static_shift_then_macro",
+            "#[cfg(test)]\nstatic S: u32 = 1 << 2;\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "o8_test_let_lt_in_fn",
+            "fn prod(conn: &Connection) {\n    #[cfg(test)]\n    let _b = 1 < 2;\n    external::hidden_query(conn);\n}\n",
+        ),
+        (
+            "o9_test_const_gt_then_lt",
+            "#[cfg(test)]\nconst C: bool = (3 > 2) && (1 < 2);\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "w1_test_struct_field_array",
+            "struct S {\n    #[cfg(test)]\n    pad: [u8; 4],\n}\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "w2_test_enum_variant_array",
+            "enum E {\n    #[cfg(test)]\n    Pad([u8; 4]),\n    Live,\n}\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "w3_test_fn_param_array",
+            "fn f(#[cfg(test)] pad: [u8; 4]) {}\nfn prod(conn: &Connection) { external::hidden_query(conn); }\n",
+        ),
+        (
+            "low13_oos1_braceless_match_arm",
+            "fn prod(x: u8, conn: &Connection) {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        1 => { external::hidden_query(conn); }\n        _ => {}\n    }\n}\n",
+        ),
+    ];
+    let mut missed_cfg = Vec::new();
+    for &(name, src) in cfg_cases {
+        let stripped = super::call_chain::without_test_items(&super::call_chain::code_only(src));
+        if !stripped.contains("hidden_query") || !super::unregistered(&stripped) {
+            missed_cfg.push(name);
+        }
+    }
+    assert!(
+        missed_cfg.is_empty(),
+        "LOW20-R-500: cfg(test)-stripped rows missed: {missed_cfg:?}"
+    );
+}
