@@ -3355,10 +3355,13 @@ pub(crate) mod tests {
 
     /// TEST-010-03, FLB-R-102 (DC-FLAKE71B E2): a signal does not end an attempt in its connect. A socket with a send
     /// timeout is not waited for again after one (signal(7)): a handler's, as of a terminal that is resized, or a stop and
-    /// a continue, as here, which interrupts every thread. The connect goes on to its own deadline, and no further.
+    /// a continue, as here, which interrupts every thread. The connect goes on to its own deadline, and no further: it is
+    /// interrupted until it returns, so one that waits its whole time again after each signal does not end in time
+    /// (FLB-R-200).
     #[test]
     fn flbr102_test_010_03_a_connect_that_is_interrupted_keeps_its_deadline() -> R {
-        const BOUND: Duration = Duration::from_secs(2);
+        // More than MARGIN: a connect that counts only half of the time it already took is out of time as well.
+        const BOUND: Duration = Duration::from_secs(3);
         const CONNECTING: &str = "connecting to a listener whose backlog is full";
         if std::env::var_os(ALONE).is_some() {
             let (_dir, listener, host) = mock_host(Knows::Plain)?;
@@ -3392,16 +3395,28 @@ pub(crate) mod tests {
                 return Err(format!("the connect did not begin: {}", child.wait()?).into());
             }
         }
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(200));
+        // Until the child has ended. A connect that goes on after all it may take has failed: the signals stop, so that it
+        // ends and says how long it took, and one that goes on for as long again is killed.
+        let limit = BOUND + MARGIN + Duration::from_secs(1);
+        let (began, mut interruptions) = (Instant::now(), 0);
+        while child.try_wait()?.is_none() {
             // The child is not reaped, so its id is its own. A stop that could not be sent leaves nothing to continue.
-            rustix::process::kill_process(pid, rustix::process::Signal::STOP)?;
-            std::thread::sleep(Duration::from_millis(20));
-            rustix::process::kill_process(pid, rustix::process::Signal::CONT)?;
+            if began.elapsed() < limit {
+                rustix::process::kill_process(pid, rustix::process::Signal::STOP)?;
+                std::thread::sleep(Duration::from_millis(20));
+                rustix::process::kill_process(pid, rustix::process::Signal::CONT)?;
+                interruptions += 1;
+            } else if began.elapsed() >= limit * 2 {
+                child.kill()?;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
         let mut rest = String::new();
         said.read_to_string(&mut rest)?;
-        println!("{rest}");
+        println!(
+            "{interruptions} interruptions in {:.2?}: {rest}",
+            began.elapsed()
+        );
         let ran = child.wait_with_output()?;
         assert!(
             ran.status.success() && rest.contains("1 passed"),
