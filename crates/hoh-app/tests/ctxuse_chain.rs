@@ -568,6 +568,29 @@ mod chain {
         );
     }
 
+    // Bind the bar to the same focus as the detail pane. optional_token emits
+    // role/agent separately from context, so explicitly request both in that order.
+    fn custom_statusline(terminal: &mut Pty) -> R {
+        terminal.send(b"/statusline custom agent context\r")?;
+        pty::screen_until(terminal, ROWS, COLS, WAIT, |s| {
+            s.contains("状态行已切换：custom")
+        })?;
+        Ok(())
+    }
+
+    fn check_custom_bar(
+        screen: &str,
+        stage: &str,
+        role: &str,
+        exact: &str,
+        mismatches: &mut Vec<String>,
+    ) {
+        if let Err(why) = role_context_field(screen, Statusline { role }, exact) {
+            let bar: Vec<_> = screen.lines().take(EDITOR).skip(EDITOR - 2).collect();
+            mismatches.push(format!("{stage} statusline: {why} ({bar:?})"));
+        }
+    }
+
     fn close_pty(mut child: pty::Hoh) {
         let _ = signal(&child, Signal::TERM);
         let _ = exit_within(&mut child, Duration::from_secs(5));
@@ -679,6 +702,9 @@ mod chain {
             let mut pty1 = Pty::new(ROWS, COLS)?;
             let child1 = spawn_in(&pty1, dir.path(), home.path(), &["attach", &run], &[])?;
             let _ = pty::screen_until(&pty1, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            if !pin {
+                custom_statusline(&mut pty1)?;
+            }
             let _ = pty::focus_role(&mut pty1, ROWS, COLS, "reviewer")?;
             let screen9 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 reviewer") && s.contains("/258400)")
@@ -687,6 +713,15 @@ mod chain {
                 role_context_field(&screen9, Focus { role: "reviewer" }, "12% (31506/258400)")
             {
                 mismatches.push(format!("frame9 PTY: {why}"));
+            }
+            if !pin {
+                check_custom_bar(
+                    &screen9,
+                    "frame9",
+                    "reviewer",
+                    "12% (31506/258400)",
+                    &mut mismatches,
+                );
             }
 
             // Hand-built Codex app-server frame 13: total.inputTokens=397490, last.totalTokens=39714, window=258400 -> 15%
@@ -755,6 +790,15 @@ mod chain {
             {
                 mismatches.push(format!("frame13 PTY: {why}"));
             }
+            if !pin {
+                check_custom_bar(
+                    &screen13,
+                    "frame13",
+                    "reviewer",
+                    "15% (39714/258400)",
+                    &mut mismatches,
+                );
+            }
             close_pty(child1);
 
             // Reconnect: a fresh client attach sees the same 15% (39714/258400).
@@ -769,6 +813,15 @@ mod chain {
                 role_context_field(&reconn, Focus { role: "reviewer" }, "15% (39714/258400)")
             {
                 mismatches.push(format!("reconnect PTY: {why}"));
+            }
+            if !pin {
+                check_custom_bar(
+                    &reconn,
+                    "reconnect",
+                    "reviewer",
+                    "15% (39714/258400)",
+                    &mut mismatches,
+                );
             }
             if pin {
                 pin_layout(&mut pty2, &reconn)?;
@@ -957,6 +1010,7 @@ mod chain {
             let mut pty1 = Pty::new(ROWS, COLS)?;
             let child1 = spawn_in(&pty1, dir.path(), home.path(), &["attach", &run], &[])?;
             let _ = pty::screen_until(&pty1, ROWS, COLS, WAIT, |s| s.contains("host 已连接"))?;
+            custom_statusline(&mut pty1)?;
             let _ = pty::focus_role(&mut pty1, ROWS, COLS, "developer")?;
             let screen1 = wait_focus_context(&pty1, |s| {
                 s.contains("聚焦 developer") && s.contains("/1000000)")
@@ -966,6 +1020,13 @@ mod chain {
             {
                 mismatches.push(format!("claude PTY: {why}"));
             }
+            check_custom_bar(
+                &screen1,
+                "claude",
+                "developer",
+                "4% (40606/1000000)",
+                &mut mismatches,
+            );
             close_pty(child1);
 
             let mut pty2 = Pty::new(ROWS, COLS)?;
@@ -980,6 +1041,13 @@ mod chain {
             {
                 mismatches.push(format!("claude reconnect PTY: {why}"));
             }
+            check_custom_bar(
+                &reconn,
+                "claude reconnect",
+                "developer",
+                "4% (40606/1000000)",
+                &mut mismatches,
+            );
             close_pty(child2);
 
             assert!(
@@ -2277,6 +2345,103 @@ mod chain {
         if observed != why {
             failures.push(format!("{case}: expected {why}, got {observed}"));
         }
+    }
+
+    #[test]
+    fn r650_wrapped_analysis_cannot_supply_the_focus_header() {
+        // 25/80 floors to 31%. The analysis fills 56 cells, then forges three more rows.
+        let role = "reviewer";
+        let exact = "31% (25/80)";
+        let mut rows = focus_rows(role, exact);
+        let pane = |text: &str| split_line("", text);
+        rows[7] = pane(&format!("分析：{}", "a".repeat(50)));
+        rows[8] = pane("最近活动 未知");
+        rows[9] = pane("上下文 31% (25/80)");
+        rows[10] = pane("费用 $0.10");
+        // A real public.message summary can wrap to identical text inside its body.
+        rows[11] = pane(&format!("#8 public.message {}", "b".repeat(38)));
+        rows[12] = pane("上下文 131% (25/80)");
+        rows[13] = pane("费用 $0.10");
+        let read = |rows: &[String]| role_context_field(&rows.join("\n"), Focus { role }, exact);
+        assert_eq!(read(&rows), Ok(()));
+        // With no body boundary the real header follows the apparent cost directly.
+        for next in ["最近活动 未知", "上下文 131% (25/80)", "费用 $0.10"] {
+            rows[11] = pane(next);
+            assert_eq!(read(&rows), Err("forged Focus header".into()), "{next}");
+        }
+        rows[11] = pane("continuation without a body");
+        assert_eq!(read(&rows), Err("missing Focus body boundary".into()));
+    }
+
+    #[test]
+    fn r651_custom_statusline_binds_agent_and_context_on_one_or_two_rows() {
+        // 31506/258400 floors to 12%. render_factual_lines wraps whole optional tokens.
+        let exact = "12% (31506/258400)";
+        let role = "reviewer";
+        let mut rows = focus_rows(role, exact);
+        let facts = " BUILD │ BLOCKED [#]/无 │ 0/1 accepted │ blocked=0 open=0 reopened=0 │ H7";
+        let agent = "agent reviewer/codex";
+        let read =
+            |rows: &[String]| role_context_field(&rows.join("\n"), Statusline { role }, exact);
+        let refuse = |rows: &[String], case: &str, expected: &str| {
+            let error = read(rows).expect_err(case);
+            assert_eq!(error.lines().next(), Some(expected), "{case}");
+        };
+        rows[28] = " context 112% (31506/258400)".into(); // body decoy
+        rows[29] = format!("{facts} │ {agent} │ context {exact}");
+        assert_eq!(read(&rows), Ok(()));
+        rows[28] = rows[29].clone();
+        rows[29] = " budget iterations 10/20".into();
+        assert_eq!(read(&rows), Ok(()));
+        rows[28] = format!("{facts} │ git feature/status-context │ budget iterations 10/20");
+        rows[29] = format!(" {agent} │ context {exact}");
+        assert_eq!(read(&rows), Ok(()));
+        rows[28] = format!("{facts} │ budget iterations 10/20 │ {agent}");
+        rows[29] = format!(" context {exact}");
+        assert_eq!(read(&rows), Ok(()));
+        rows[29] = " context 112% (31506/258400)".into();
+        refuse(&rows, "digit prefix", "wrong statusline context");
+        rows[29] = format!(" context {exact}");
+        rows[28] = format!("{facts} │ agent qa/pi");
+        refuse(&rows, "another role", "missing statusline context for role");
+        rows[28] = format!("{facts} │ {agent} │ context {exact}");
+        rows[29] = format!("{facts} │ {agent} │ context 112% (31506/258400)");
+        refuse(
+            &rows,
+            "right value only in the body",
+            "wrong statusline context",
+        );
+        rows[29] = format!("活动 {role} epoch 1 codex: 空闲 · 上下文 {exact}");
+        refuse(
+            &rows,
+            "status page row in the bar",
+            "missing statusline context for role",
+        );
+        rows[29] = format!("{facts} │ {agent} │ model context {exact}");
+        refuse(
+            &rows,
+            "context embedded in another field",
+            "missing statusline context for role",
+        );
+        rows[29] = format!(" context {exact}");
+        refuse(
+            &rows,
+            "duplicate context",
+            "missing statusline context for role",
+        );
+        // No sample means an explicit unknown for this binding, never a guessed 0%.
+        let unknown = "未知（reviewer/codex，未提供用量）";
+        rows[28] = format!("{facts} │ {agent}");
+        rows[29] = format!(" context {unknown}");
+        assert_eq!(
+            role_context_field(&rows.join("\n"), Statusline { role }, unknown),
+            Ok(())
+        );
+        refuse(
+            &rows,
+            "unknown is not a measurement",
+            "wrong statusline context",
+        );
     }
 
     #[test]
