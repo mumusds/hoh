@@ -1,8 +1,8 @@
 # CR-032 · M7 跨天稳定性、性能、交付真实性与维护规格细化
 
 ID：CR-032
-状态：DRAFT r2 (CR-032 APPROVED r1 2026-11-21/22; r2 pending CTO approval after independent review; OQ-M7-1/2 open for the owner; OQ-M7-3 conditional)
-批准人：r2：尚无（独立差异审查第 1 轮为 FAIL，修正 1 须再经非 Claude 的第 2 轮审查通过，才由 CTO 依 CR-003 D1 批准；OQ-M7-1、OQ-M7-2、OQ-M7-3 由所有者决定，不在 CTO 的批准之内）。r1：CTO 依 CR-003 D1 预授权批准（2026-11-22；批准提交 `4f5a7c56` 的日期为 2026-11-21，两个日期都保留）：设计审查第 1 轮（Grok）FAIL，第 2 轮（Claude，修正差异）PASS，其两条 medium 与四条 low 由第 3 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；D1–D9 已采纳。批准不是应用：本 CR 在 M7-T01 领取时（M6-T04 之后）按当时的 main 与已应用的 M4–M6 规格重新核对后应用并 relock
+状态：APPROVED r2（2026-12-17，CTO 依 CR-003 D1；OQ-M7-1、OQ-M7-2、OQ-M7-3 除外，仍待所有者决定；r1 已于 2026-11-21/22 批准）；尚未应用：M7-T01 领取时（M6-T04 之后）按当时的 main 与已应用的 M4–M6 规格重新核对后应用并 relock，所有者对 OQ-M7-1..3 的决定在应用之前
+批准人：r2：CTO 依 CR-003 D1 批准（2026-12-17）。独立的非 Claude 差异审查共三轮（都是新的 Codex 会话）：第 1 轮 FAIL，修正 1；第 2 轮 FAIL，修正 2；第 3 轮（修正 2 的差异）PASS，无任何发现；审查记录 `reports/reviews/M7-T01-CR-032-r2.md`。OQ-M7-1、OQ-M7-2、OQ-M7-3 由所有者决定，不在 CTO 的批准之内。r1：CTO 依 CR-003 D1 预授权批准（2026-11-22；批准提交 `4f5a7c56` 的日期为 2026-11-21，两个日期都保留）：设计审查第 1 轮（Grok）FAIL，第 2 轮（Claude，修正差异）PASS，其两条 medium 与四条 low 由第 3 稿修正并经 CTO 核对（审查收敛规则，所有者 2026-11-21）；D1–D9 已采纳。批准不是应用：本 CR 在 M7-T01 领取时（M6-T04 之后）按当时的 main 与已应用的 M4–M6 规格重新核对后应用并 relock
 日期：2026-11-22（第 3 稿；按第 2 轮修复 diff 审查与 CTO 决定修订）；r2 增量：2026-12-17
 输入基线：`303a81a03899f0baf1889f1ece3516f419148db8`（第 2 稿；受锁基线仍为 `8d9ae599d30982fd431b950dec229786cdc15379` 的 revision 22），分支 `prep/M7-T01-spec`。以上是 r1 的输入（历史）。r2 输入基线：main `8fff6bc71`（锁 revision 44，31 个受锁文件；70 项需求、51 项 detailed、246 条 AC、73 个任务），加上已批准、尚未应用的 CR-030 r2（`prep/M5-T01-spec-r2` 的 `55f7aad8`）与 CR-031 r2（`prep/M6-T01-spec-r2` 的 `53838ae4`；OQ-M6-1 仍待所有者）；本文的“CR-030 r2”“CR-031 r2”都指这两个提交。r1 副本由 `4f5a7c56` 逐字节带入（提交 `9d3975a5`），分支 `prep/M7-T01-spec-r2`
 适用任务：M7-T01 的规格准备；正式应用仍依赖 M6-T04，未领取或推进全局任务
@@ -1414,7 +1414,11 @@ CR-031 C1由**所有者于2026-11-22批准**，来源同上及本次委派：静
 
 **修正 1。** lead 于 2026-12-17T05:12:54Z 裁定十一条全部修正，并确认与补充 OQ-M7-3 的 PROPOSED 文字（裁定文件的 “Review round 1” 一节）。修正由新的 Claude 会话写成，逐条落点见“r2 修订”表中标有“修正 1”的行。没有改变 AC、场景与任务的数量。
 
-**第 2 轮：尚未进行。** 由新的非 Claude 会话审查修正 1 的差异、它的引用链与回归，按 docs/19 的上限（4 轮）收敛；通过之后由 CTO 依 CR-003 D1 批准，OQ-M7-1、OQ-M7-2、OQ-M7-3 不在批准之内。请审查者特别看两处：S10、S11 是检查级的结论，交付报告的检查级一列由 M7-T02 交付；AC-069-05 的三个 Run 与三个阶段。r1 第 2 轮留下的两项范围外 backlog 已由 r2 收口（应改 1）。
+**第 2 轮：FAIL（2026-12-17）。** 新的 Codex 会话审查修正 1 的差异（`39bdf5f3..6036b7be`）、它的引用链与回归：R-100..R-103、R-105..R-110 已修正，R-104 未完全修正；1 条 high（R-200，COMMON-TERMGROUP 一行没有承接任务）、2 条 medium（R-201 FLAKE-81/84 的状态落后、R-202 取消边界不明）、1 条 low（R-203 FLAKE-62 的证据归属）；修正 1 的四处不确定都被接受；机械检查通过。报告 `.hoh-dev/m7-planning/cr032r2-review2-codex-final.txt`。
+
+**修正 2。** lead 裁定四条全部修正（裁定文件的 “Review round 2” 一节），由新的 Claude 会话写成（`5340db47`，+10/−6 行），逐条落点见“r2 修订”表中标有“修正 2”的行；FLAKE-80 的状态字样随之更新。计数不变。
+
+**第 3 轮：PASS（2026-12-17）。** 新的 Codex 会话审查修正 2 的差异（`6036b7be..5340db47`）：R-200..R-203 均已修正，没有新的 critical、high、medium 或 low，也没有范围外 backlog；顺序应用、relock（revision 47）、validate、闭包（17 行、78 处引用、0 处不符，三个反例被拒）与 kit 自测（2267 项 OK）均通过。报告 `.hoh-dev/m7-planning/cr032r2-review3-codex-final.txt`。随后由 CTO 依 CR-003 D1 批准 r2，OQ-M7-1、OQ-M7-2、OQ-M7-3 不在批准之内。r1 第 2 轮留下的两项范围外 backlog 已由 r2 收口（应改 1）。
 
 “r1 的记录”一节的两轮是历史，不能作为 r2 的审查依据。
 
@@ -1521,6 +1525,6 @@ r1 的应用说明（历史）：正式应用依次：确认M6-T04与所有能�
 
 ## 交付边界与续作
 
-纯文档草案按`resources/skills/tdd/SKILL.md`无需生产红绿循环；这里的机械检查是**自测，非验收**。17条AC（r2；r1 为16条）对应的产品测试、72h soak、三Agent live、两平台升级、最终v1 release_gate均NOT_RUN；第1轮独立设计审查为FAIL，第2轮对第2稿修复diff为PASS，第3稿由主会话核对修复diff，不再开审查轮次；不报告产品COMPLETED，也不把草案提交当M7-T01正式完成。 r2：上述审查轮次属于 r1；r2 的差异审查第 1 轮为 FAIL，修正 1 等待第 2 轮，批准与应用都在其后。
+纯文档草案按`resources/skills/tdd/SKILL.md`无需生产红绿循环；这里的机械检查是**自测，非验收**。17条AC（r2；r1 为16条）对应的产品测试、72h soak、三Agent live、两平台升级、最终v1 release_gate均NOT_RUN；第1轮独立设计审查为FAIL，第2轮对第2稿修复diff为PASS，第3稿由主会话核对修复diff，不再开审查轮次；不报告产品COMPLETED，也不把草案提交当M7-T01正式完成。 r2：上述审查轮次属于 r1；r2 的差异审查第 1、2 轮为 FAIL，第 3 轮 PASS，CTO 已于 2026-12-17 依 CR-003 D1 批准 r2（OQ-M7-1..3 除外）；应用在 M7-T01 领取时。
 
 本次委派没有Runtime身份头/run_id/attempt_id/role_epoch、TaskResult输出文件与指定诊断目录，因此不编造TaskResult或candidate_id。唯一写权限来自本次输入；起始工作树干净。诊断保留在主仓库`/home/ai/dev/hoh/.hoh-dev/evidence/m7-spec-d3/`，只提交本CR，不推送、不relock真实树、不改全局PROGRESS/taskboard。下一步由主会话核对本次修复diff和机械验证，按轮次上限收口；M6-T04后按最终前序规格/主分支复核接口、任务闭包及deployment计划时限，再正式应用。
