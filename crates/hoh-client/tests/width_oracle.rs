@@ -71,8 +71,11 @@ mod tests {
     fn case_result_matches(got: &CaseResult, expected: &IndepCaseResult) -> bool {
         match (got, expected) {
             (CaseResult::Safe(a), IndepCaseResult::Safe(b)) => a == b,
-            // Red: length only. Equal size and different content compares equal (T14, R-256).
-            (CaseResult::Unsafe(a), IndepCaseResult::Unsafe(b)) => a.len() == b.len(),
+            (CaseResult::Unsafe(a), IndepCaseResult::Unsafe(b)) => {
+                let left: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+                let right: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+                left == right
+            }
             _ => false,
         }
     }

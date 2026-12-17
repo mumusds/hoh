@@ -349,6 +349,41 @@ fn grid_segment(
     Some(out)
 }
 
+/// Coordinates and continuation pairing of the raw cells, before a grid is built (T13, R-254).
+///
+/// A cell that does not land in the 8x128 pane, a duplicate coordinate, or a continuation
+/// with no wide head on its left is refused. The committed snapshots have none of these.
+fn raw_cells_refused(cells: &[SnapCell], origin: [u16; 2]) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut local = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let Some(row) = cell.0.checked_sub(origin[0]) else {
+            return true;
+        };
+        let Some(col) = cell.1.checked_sub(origin[1]) else {
+            return true;
+        };
+        if row >= ROWS || col >= COLUMNS {
+            return true;
+        }
+        if !seen.insert((row, col)) {
+            return true;
+        }
+        local.push((row, col, cell.3, cell.4));
+    }
+    local.iter().any(|&(row, col, _, cont)| {
+        if !cont {
+            return false;
+        }
+        if col == 0 {
+            return true;
+        }
+        !local.iter().any(|&(prev_row, prev_col, wide, prev_cont)| {
+            prev_row == row && prev_col + 1 == col && wide && !prev_cont
+        })
+    })
+}
+
 /// Independent per-case evaluation of CR-028 §4 rule 2 predicates directly from raw case
 /// snapshots, without importing anything from `classify.rs` (T07S4B1-104, T07S4B1-301).
 pub fn classify_four_cases(
@@ -384,6 +419,16 @@ pub fn classify_four_cases(
 
     for (index, case) in cases.iter().enumerate() {
         let mut reasons = BTreeSet::new();
+        for stage in [&case.before_ruler, &case.after_ruler] {
+            let origin = stage
+                .pane
+                .as_ref()
+                .map(|pane| pane.origin)
+                .unwrap_or([0, 0]);
+            if raw_cells_refused(&stage.outer.cells, origin) {
+                reasons.insert("unpaired-continuation".to_owned());
+            }
+        }
         if index == 0 && span <= 0 {
             reasons.insert("zero-or-negative-span".to_owned());
         }
