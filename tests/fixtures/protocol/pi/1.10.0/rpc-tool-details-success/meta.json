@@ -1,0 +1,108 @@
+{
+  "agent": "pi",
+  "cli_version": "1.10.0",
+  "case": "rpc-tool-details-success",
+  "argv": [
+    "<node>",
+    "<pi-coding-agent>/dist/bundle/cli.js",
+    "--mode",
+    "rpc",
+    "--session-dir",
+    "<temp>/pi-sessions",
+    "--tools",
+    "bash",
+    "--no-mcp",
+    "--no-extensions",
+    "--provider",
+    "zai-coding-cn",
+    "--model",
+    "glm-5.4",
+    "--thinking",
+    "max"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-17T16:16:51.204809+00:00",
+  "mode": "live",
+  "notes": "get_state, then one prompt: print a file of 2101 lines with the bash tool, whose truncated result carries details, and reply with its task-unique last line, until agent_settled; pi's package entry run directly in a private mount namespace (see provenance.json launch)",
+  "file_name": "hoh-read-8647b190.txt",
+  "file_content": "HOH-S1B-2cb81c826500f8a95bc5fa2de14b15c8",
+  "prompt": "Use the bash tool to run exactly `cat hoh-read-8647b190.txt`, once. Then reply with the exact content of the last line of that file and nothing else. Do not modify any file.",
+  "observed": {
+    "session_id": "01a284ca-a483-70a1-9d09-8e98d8c2476b",
+    "requested_model": "glm-5.4",
+    "thinking_level": "max",
+    "resolved_provider": "zai-coding-cn",
+    "resolved_model": "glm-5.4",
+    "response_id": "20261218001646c70821a12a004fa0",
+    "usage": [
+      {
+        "input": 838,
+        "output": 71,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "reasoning": 45,
+        "totalTokens": 909,
+        "cost": {
+          "input": 0.0011732,
+          "output": 0.00031240000000000006,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0.0014856,
+          "totalFromProvider": false
+        }
+      },
+      {
+        "input": 2999,
+        "output": 96,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "reasoning": 68,
+        "totalTokens": 3095,
+        "cost": {
+          "input": 0.004198599999999999,
+          "output": 0.0004224,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0.004620999999999999,
+          "totalFromProvider": false
+        }
+      }
+    ],
+    "native_retries": 0
+  },
+  "final_entry_environ": {
+    "pid": 540180,
+    "exe": "/home/ai/dev/hoh-agent-snapshots/snap-20261214-42be009140b6/node/bin/node",
+    "env_names": [
+      "DBUS_SESSION_BUS_ADDRESS",
+      "HOME",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "LANG",
+      "LOGNAME",
+      "NODE_USE_ENV_PROXY",
+      "NO_PROXY",
+      "PATH",
+      "PI_CODING_AGENT_DIR",
+      "PI_OFFLINE",
+      "PI_SKIP_VERSION_CHECK",
+      "PI_TELEMETRY",
+      "PYTHONDONTWRITEBYTECODE",
+      "SHELL",
+      "TERM",
+      "TMPDIR",
+      "USER",
+      "XDG_RUNTIME_DIR",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy"
+    ],
+    "PI_MANAGED_INSTALL_ROOT_in_env": false,
+    "in_case_cgroup": true
+  },
+  "namespace_wrapper": "sudo -n unshare --mount --propagation private -- sh -c <bind mounts; setpriv --no-new-privs> -- python3 -I -c <helper> -- <node> <entry>",
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}

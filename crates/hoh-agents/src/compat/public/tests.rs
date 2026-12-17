@@ -383,6 +383,103 @@ fn test_027_01_s2b4_the_claude_accept_probes_cover_wire_tool_inputs() {
     assert_eq!(family.mapping_revision, 3);
 }
 
+/// M4-T11 S2-b5 (DC-LIVESHAPE L1): the families' live recordings whose turns think, run a background command and get a
+/// tool result with details.
+const S2B5: [(&str, &str); 2] = [
+    (
+        "claude-stream-json-v1",
+        "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+    ),
+    (
+        "pi-rpc-v1",
+        "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
+    ),
+];
+
+#[test]
+fn test_027_01_s2b5_the_live_turn_recordings_pass_and_an_unreviewed_member_in_them_is_a_finding() {
+    // As S2-b4: every frame is reviewed key by key by its family's table, which declares the recording, and the same
+    // frame with one member no table reviews is a finding.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut found = Vec::new();
+    for (id, path) in S2B5 {
+        let keys = keys_of(id);
+        let text = std::fs::read_to_string(format!("{root}/{path}")).expect(path);
+        let mut checked = 0;
+        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+            let frame: Value = serde_json::from_str(line).expect("a JSON frame");
+            found.extend(keys.check(&frame).into_iter().map(|f| (id, n + 1, f)));
+            if keys.frame_spec_of(&frame).is_some() {
+                let mut mutant = frame.clone();
+                mutant["hoh_unreviewed_s2b5"] = json!(1);
+                assert!(
+                    keys.check(&mutant).iter().any(|f| matches!(f,
+                        keys::Finding::Unreviewed { key, .. } if key == "hoh_unreviewed_s2b5")),
+                    "{id} line {}",
+                    n + 1
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{id}: no projected frame in {path}");
+    }
+    assert!(found.is_empty(), "{found:?}");
+    for (id, path) in S2B5 {
+        assert!(
+            built()
+                .family(id)
+                .expect(id)
+                .reference_versions
+                .iter()
+                .flat_map(|r| &r.recordings)
+                .any(|r| r.path == path),
+            "{id} declares {path}"
+        );
+    }
+}
+
+#[test]
+fn test_027_01_s2b5_the_accept_probes_cover_the_live_turn_members() {
+    // As S2B3-R-200: each reviewed_ignored member S2-b5 adds is probed by its family's own fixture, so the suite's
+    // reviewed_keys case -- not only a unit test -- fails if the table lost it. mapping_revision stays.
+    for (id, at, names) in [
+        (
+            "claude-stream-json-v1",
+            "/frames/assistant/reviewed_ignored",
+            &["thinking_display", "thinking_duration_ms"][..],
+        ),
+        (
+            "pi-rpc-v1",
+            "/frames/message_end/objects/message/variants/toolResult/reviewed_ignored",
+            &["details"][..],
+        ),
+    ] {
+        let family = built().family(id).expect(id);
+        let fixture: PublicFixture =
+            serde_json::from_slice(resolve(&family.public_fixture).expect("fixture"))
+                .expect("fixture");
+        let (truth, why) = reviewed_keys_case(&keys_of(id), &fixture);
+        assert_eq!(truth, Truth::Yes, "{id}: {why}");
+        let table: Value =
+            serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+        for name in names {
+            let mut without = table.clone();
+            let list = without
+                .pointer_mut(at)
+                .and_then(Value::as_array_mut)
+                .expect("a reviewed_ignored list");
+            assert!(list.iter().any(|v| v == name), "{id}: {name} not reviewed");
+            list.retain(|v| v != name);
+            let without =
+                keys::Table::parse(&serde_json::to_vec(&without).expect("JSON")).expect("keys");
+            let (truth, why) = reviewed_keys_case(&without, &fixture);
+            assert_eq!(truth, Truth::No, "{id} without {name}: {why}");
+            assert!(why.contains("accept probe"), "{why}");
+        }
+        assert_eq!(family.mapping_revision, 3, "{id}");
+    }
+}
+
 #[test]
 fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
     // S2B3-R-200: the reviewed_ignored member S2-b3 added (pi-ai 1.8.0 Usage.imageOutput) is probed by the family's own

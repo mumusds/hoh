@@ -244,6 +244,76 @@ fn ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways() {
         missing.is_empty(),
         "recorded frames missing from the judge list: {missing:?}"
     );
+    s2b5_recorded_shapes_match_the_judge_list(&mine["assistant"], &fixture);
+}
+
+/// DC-LIVESHAPE L3: the judge's two thinking members and three status kinds are what the live recording on C'' shows,
+/// and its list of ignored kinds is closed: these nine, each in the protocol review too.
+fn s2b5_recorded_shapes_match_the_judge_list(assistant: &Value, review: &Value) {
+    let ignored = &super::gate::table(super::native::Family::Claude)["unprojected"];
+    let names = |v: &Value| -> std::collections::BTreeSet<String> {
+        v.as_array()
+            .expect("a list")
+            .iter()
+            .map(|v| v.as_str().expect("a name").to_owned())
+            .collect()
+    };
+    let want = [
+        "keep_alive",
+        "rate_limit_event",
+        "stream_event",
+        "system/background_tasks_changed",
+        "system/commands_changed",
+        "system/task_notification",
+        "system/task_started",
+        "system/task_updated",
+        "system/thinking_tokens",
+    ];
+    assert_eq!(names(ignored), want.map(str::to_owned).into());
+    assert!(names(ignored).is_subset(&names(&review["unprojected"])));
+
+    let raw = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+    ))
+    .expect("the live recording");
+    let frames: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a JSON frame"))
+        .collect();
+    for kind in &want[3..] {
+        let Some(subtype) = kind.strip_prefix("system/") else {
+            continue;
+        };
+        if ["commands_changed", "task_notification", "task_started"].contains(&subtype) {
+            continue; // cited from other recordings (gate.rs CLAUDE_IGNORED)
+        }
+        assert!(
+            frames.iter().any(|f| f["subtype"] == subtype),
+            "the recording has no system/{subtype}"
+        );
+    }
+    let mut recorded = std::collections::BTreeSet::new();
+    for f in frames.iter().filter(|f| f["type"] == "assistant") {
+        recorded.extend(f.as_object().expect("a frame").keys().cloned());
+    }
+    let listed: std::collections::BTreeSet<String> = assistant["mapped"]
+        .as_object()
+        .expect("mapped")
+        .keys()
+        .cloned()
+        .chain(names(&assistant["reviewed_ignored"]))
+        .collect();
+    assert_eq!(
+        recorded.difference(&listed).collect::<Vec<_>>(),
+        Vec::<&String>::new(),
+        "recorded assistant members missing from the judge list"
+    );
+    for member in ["thinking_display", "thinking_duration_ms"] {
+        assert!(
+            recorded.contains(member) && listed.contains(member),
+            "{member}: not both recorded and listed"
+        );
+    }
 }
 
 /// Amendment 8 J5: a shape-clean init that does not name session_id is a configuration no

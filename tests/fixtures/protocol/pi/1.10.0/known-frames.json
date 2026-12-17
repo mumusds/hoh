@@ -158,6 +158,7 @@
   {
    "key": "tool_execution_update",
    "sources": [
+    "recorded",
     "docs"
    ]
   },

@@ -568,6 +568,50 @@ class LegacyPi(unittest.TestCase):
         self.assertIn('--cases rpc-read-file-success',str(cm.exception));self.assertIn('nothing staged yet',str(cm.exception))
         self.assertFalse((d/'protocol/pi').exists())
 
+class CommittedAdditions(unittest.TestCase):
+    """M4-T11 S2-b5: the committed versions extended with --add-cases, each block held to the version it extends: the
+    same snapshot, implementation and help, its cases listed after the earlier ones, valid and recorded in its run."""
+    P=ROOT/'tests/fixtures/protocol'
+    WANT={'claude/2.1.346':['thinking-background-success'],'pi/1.10.0':['rpc-tool-details-success']}
+    def failures(self,version,prov,block)->list[str]:
+        import hashlib
+        out,d,agent=[],self.P/version,version.split('/')[0]
+        def expect(ok,why):
+            if not ok:out.append(why)
+        expect(block['identity_before']==block['identity_after']==prov['identity_before'],'identity')
+        expect(block['identity_before'].get('agent_snapshot')==prov['agent_snapshot'],'agent_snapshot')
+        expect(block['help_files']==prov['help_files'] and all(h['sha256_before']==h['sha256_after']==hashlib.sha256((d/n).read_bytes()).hexdigest() for n,h in block['help_files'].items()),'help')
+        expect(prov['recorded_at']<block['recording_started_at']<block['recorded_at'],'times')
+        expect(block['selection']=='--add-cases '+','.join(block['recorded_cases']) and block['auth'].startswith('AUTHENTICATED'),'selection or auth')
+        for case in block['recorded_cases']:
+            m=json.loads((d/case/'meta.json').read_text());fs=record.frames((d/case/'stdout.jsonl').read_bytes())
+            sent=record.sent_messages((d/case/'stdin.txt').read_bytes()) if agent=='pi' else []
+            expect(m['valid'] is True and record.VALIDATORS[(agent,case)](fs,m['exit_code'],m,sent,{})==[],f'{case} is not valid')
+            expect(block['recording_started_at']<m['recorded_at']<block['recorded_at'] and m['observed'].items()<=block['observed'][case].items(),f'{case} is not of this run')
+        for n,c in enumerate(block['launch'].get('children') or []):
+            expect(record.pi_isolation_problems(c,1000,list(c['mounts']),1000)==[] and len(c['mounts'])==3,f'child {n}')
+        expect(('children' in block['launch'])==(agent=='pi'),'children')
+        return out
+    def committed(self)->dict[str,dict]:
+        return {'/'.join(f.parts[-3:-1]):p for f in sorted(self.P.glob('*/*/provenance.json')) if 'additions' in (p:=json.loads(f.read_text()))}
+    def test_s2b5_the_committed_additions_hold_together(self):
+        got=self.committed();self.assertEqual({v:[b['recorded_cases'] for b in p['additions']] for v,p in got.items()},{v:[c] for v,c in self.WANT.items()})
+        for version,prov in got.items():
+            block=prov['additions'][0]
+            with self.subTest(version):
+                self.assertEqual(self.failures(version,prov,block),[])
+                self.assertEqual(prov['recorded_cases'][-len(block['recorded_cases']):],block['recorded_cases'])
+            for why,change in (('another implementation',lambda b:b['identity_after'].update(implementation_sha256='0'*64)),
+                               ('another snapshot',lambda b:[b[k]['agent_snapshot'].update(closure_sha256='0'*64) for k in ('identity_before','identity_after')]),
+                               ('another help',lambda b:[h.update(sha256_after='0'*64) for h in b['help_files'].values()]),
+                               ('an earlier run',lambda b:b.update(recording_started_at='2026-01-01T00:00:00+00:00')),
+                               ('another case\'s observation',lambda b:b['observed'].update({c:{} for c in b['recorded_cases']}))):
+                with self.subTest(version,mutant=why):
+                    b=copy.deepcopy(block);change(b);self.assertTrue(self.failures(version,prov,b))
+    def test_s2b5_the_recorded_kinds_are_in_the_registry(self):
+        keys={e['key']:e['sources'] for e in json.loads((self.P/'claude/2.1.346/known-frames.json').read_text())['frames']}
+        for kind in record.BACKGROUND_KINDS:self.assertIn('recorded',keys.get(f'system/{kind}',[]),kind)
+
 class SnapshotInput(unittest.TestCase):
     """ADR-045 S2-b3: `record.py --cases ... --agent-snapshot <C'>` (or HOH_AGENT_SNAPSHOT) runs only the copies in a
     registered agent snapshot, resolved exactly as record_faults.py resolves them (one Snapshot class): verify OK first,
@@ -833,6 +877,7 @@ class SnapshotInput(unittest.TestCase):
             with_prov(prov|{'agent_snapshot':prov['agent_snapshot']|{field:'0'*64}});refused(f'another {field}',field)
         with_prov({k:v for k,v in prov.items() if k!='agent_snapshot'});refused('a provenance that binds no snapshot','snapshot_id')
         with_prov(prov|{'identity_before':prov['identity_before']|{'launcher_sha256':'0'*64}});refused('another launcher','launcher_sha256')
+        with_prov(prov|{'recorded_cases':[self.FIRST,self.ADDED]});refused('a listed case without its directory','already')
         with_prov('{');refused('an unreadable provenance','provenance.json')
         (final/'provenance.json').unlink();refused('no provenance','provenance.json')
         (final/'provenance.json').write_bytes(old['provenance.json']);self.assertEqual(self.tree(final),old)
@@ -848,12 +893,22 @@ class SnapshotInput(unittest.TestCase):
                 self.assertIn(needle,str(cm.exception));self.assertNotIn('a turn was started',str(cm.exception));self.assertEqual(self.tree(final),old)
                 self.assertEqual([p.name for p in final.parent.iterdir()],['0.171.0'])
         # The published directory changed while the case ran: what was read at the start is not what would be replaced.
-        f=final/self.FIRST/'stdout.jsonl'
-        with self.assertRaises(record.RecordingFailed) as cm:self.add(final,run=self.saved(self.ADDED,after=lambda:f.write_text('{}\n')))
-        self.assertIn('changed',str(cm.exception));self.assertEqual(self.tree(final),old|{f'{self.FIRST}/stdout.jsonl':b'{}\n'})
-        f.write_bytes(old[f'{self.FIRST}/stdout.jsonl'])
+        for name in (f'{self.FIRST}/stdout.jsonl','provenance.json','known-frames.json','a-new-file'):
+            with self.subTest(changed_meanwhile=name):
+                with self.assertRaises(record.RecordingFailed) as cm:self.add(final,run=self.saved(self.ADDED,after=lambda:(final/name).write_text('{}\n')))
+                self.assertIn('changed during the recording',str(cm.exception));self.assertEqual(self.tree(final),old|{name:b'{}\n'})
+            if name in old:(final/name).write_bytes(old[name])
+            else:(final/name).unlink()
         with self.assertRaises(record.RecordingFailed) as cm:self.add(final,run=self.saved(self.ADDED,after=self.modify))  # last: it changes the C'
-        self.assertIn('changed',str(cm.exception));self.assertEqual(self.tree(final),old)
+        self.assertIn('MODIFIED',str(cm.exception));self.assertEqual(self.tree(final),old)
+    def test_s2b5_an_add_that_would_lose_a_recorded_registry_key_or_source_fails(self):
+        final=self.recorded();f=final/'known-frames.json';kept=f.read_bytes()
+        for why,change in (('a key this recorder no longer derives',lambda d:d['app_server']['notifications'].append({'key':'hoh/other','sources':['recorded']})),
+                           ('a source it no longer finds',lambda d:d['exec'][0]['sources'].append('hoh-other'))):
+            with self.subTest(why):
+                d=json.loads(kept);change(d);f.write_text(json.dumps(d));old=self.tree(final)
+                with self.assertRaises(record.RecordingFailed) as cm:self.add(final)
+                self.assertIn('registry lost',str(cm.exception));self.assertEqual(self.tree(final),old)
     def test_s2b5_the_command_line_takes_add_cases_only_with_a_snapshot_and_without_cases(self):
         started=AssertionError('something was started');calls=[]
         with patch.dict(os.environ,{},clear=False),patch.object(record,'require_scopes'),patch.object(record,'write_manifest'):

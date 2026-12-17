@@ -178,7 +178,7 @@ fn family(mode: Mode) -> &'static str {
 /// Amendment 12 K2. `claude/2.1.318/unauthenticated/stdout.jsonl` line 2 is a recorded
 /// assistant whose members `error` (string) and `is_api_error_message` (bool) are outside the
 /// J2 table, so the frame is outside G. Both coalesce modes are exactly
-/// `non-conformant assistant, 2`. ERROR refuses every value. The other 38 recordings stay
+/// `non-conformant assistant, 2`. ERROR refuses every value. The other 40 recordings stay
 /// accepted. The J2 table is not extended (backlog PROTO-CLAUDE-APIERR).
 #[test]
 fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
@@ -257,7 +257,7 @@ fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
     }
     used.sort();
     println!("recordings ({}):\n{}", used.len(), used.join("\n"));
-    assert_eq!(used.len(), 39, "one outside-G recording and 38 accepted");
+    assert_eq!(used.len(), 41, "one outside-G recording and 40 accepted");
     assert!(
         used.iter()
             .any(|p| p == "claude/2.1.318/unauthenticated/stdout.jsonl"),
@@ -869,5 +869,158 @@ fn fix3_synthetic_identity_decimals_are_canonical_m31_r452() {
     for (kind, id, activity, raw, accepted) in cases {
         let got = parts_locate_frames(&[part(kind, id, activity)], raw);
         assert_eq!(got.is_ok(), accepted, "{id}: {got:?}");
+    }
+}
+
+/// DC-LIVESHAPE L1: the live turns on the agent snapshot C'' whose shapes the formal run 6 met and no recording showed.
+const S2B5_CLAUDE: &str = "claude/2.1.346/thinking-background-success/stdout.jsonl";
+const S2B5_PI: &str = "pi/1.10.0/rpc-tool-details-success/stdout.jsonl";
+
+fn s2b5_lines(path: &str) -> Vec<Value> {
+    String::from_utf8(recording(path))
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON frame"))
+        .collect()
+}
+
+fn s2b5_raw(frames: &[Value]) -> Vec<u8> {
+    frames
+        .iter()
+        .flat_map(|f| format!("{f}\n").into_bytes())
+        .collect()
+}
+
+/// DC-LIVESHAPE L4 (b): the whole recordings are in G. The message lists every refused frame, as
+/// [`gate::attempt`] names only the first.
+#[test]
+fn s2b5_the_live_turn_recordings_are_in_g() {
+    let mut refused = Vec::new();
+    for (family, path) in [
+        (native::Family::Claude, S2B5_CLAUDE),
+        (native::Family::Pi, S2B5_PI),
+    ] {
+        let frames = s2b5_lines(path);
+        if let Err(why) = gate::attempt(family, &recording(path)) {
+            let all: Vec<_> = frames
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| gate::reviewed(family, f) != Some(true))
+                .map(|(n, f)| {
+                    let name = [&f["type"], &f["subtype"]].map(|v| v.as_str().unwrap_or(""));
+                    format!("{}:{}", name.join("/"), n + 1)
+                })
+                .collect();
+            refused.push(format!("{path}: {why}; refused frames {all:?}"));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// DC-LIVESHAPE L4 (c): what S2-b5 admits is the recorded members with their types and the recorded kinds, nothing
+/// beside them. Each recording is in G as it is; one change puts the changed frame outside, named by kind and line.
+#[test]
+fn s2b5_an_unrecorded_shape_beside_the_recorded_ones_stays_outside_g() {
+    /// What changes, the stream and its recording, the frame to change, the kind named and the change.
+    type Case<'a> = (
+        &'a str,
+        native::Family,
+        &'a str,
+        &'a dyn Fn(&Value) -> bool,
+        &'a str,
+        fn(&mut Value),
+    );
+    let thinking = |f: &Value| {
+        f["type"] == "assistant"
+            && f["thinking_display"].is_string()
+            && f["thinking_duration_ms"].is_i64()
+            && f["message"]["content"][0]["type"] == "thinking"
+    };
+    let estimate = |f: &Value| f["subtype"] == "thinking_tokens";
+    let details = |f: &Value| {
+        f["type"] == "message_end"
+            && f["message"]["role"] == "toolResult"
+            && f["message"]["details"].is_object()
+    };
+    let cases: [Case<'_>; 8] = [
+        (
+            "a third unknown envelope member on a thinking frame",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &thinking,
+            "assistant",
+            |f| f["thinking_hoh_unknown"] = json!(1),
+        ),
+        (
+            "a string thinking_duration_ms",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &thinking,
+            "assistant",
+            |f| f["thinking_duration_ms"] = json!("812"),
+        ),
+        (
+            "a fractional thinking_duration_ms",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &thinking,
+            "assistant",
+            |f| f["thinking_duration_ms"] = json!(812.5),
+        ),
+        (
+            "a thinking_display that is no string",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &thinking,
+            "assistant",
+            |f| f["thinking_display"] = json!({"mode": "updates"}),
+        ),
+        (
+            "a null thinking_display",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &thinking,
+            "assistant",
+            |f| f["thinking_display"] = json!(null),
+        ),
+        (
+            "an unknown system subtype",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &estimate,
+            "system/hoh_unknown",
+            |f| f["subtype"] = json!("hoh_unknown"),
+        ),
+        (
+            "a kind that only starts like a reviewed one",
+            native::Family::Claude,
+            S2B5_CLAUDE,
+            &estimate,
+            "system/thinking_tokens_hoh",
+            |f| f["subtype"] = json!("thinking_tokens_hoh"),
+        ),
+        (
+            "an unknown member beside toolResult details",
+            native::Family::Pi,
+            S2B5_PI,
+            &details,
+            "message_end",
+            |f| f["message"]["hoh_unknown"] = json!(1),
+        ),
+    ];
+    for (name, family, path, find, kind, change) in cases {
+        let mut frames = s2b5_lines(path);
+        assert_eq!(
+            gate::attempt(family, &s2b5_raw(&frames)).map(|f| f.len()),
+            Ok(frames.len()),
+            "{name}: the recording itself"
+        );
+        let at = frames.iter().position(find).expect(name);
+        change(&mut frames[at]);
+        assert_eq!(
+            gate::attempt(family, &s2b5_raw(&frames)).err(),
+            Some(format!("non-conformant {kind}, {}", at + 1)),
+            "{name}"
+        );
     }
 }
