@@ -1293,6 +1293,7 @@ mod admission;
 mod call_chain;
 mod completeness;
 mod low20;
+mod tests_kind_scans;
 mod typed;
 
 // Run cache checks through the real per-connection configuration on a private WAL database.
