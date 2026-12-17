@@ -393,6 +393,11 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
         .arg(env!("CARGO_BIN_EXE_hoh"))
         .arg(std::env::current_exe()?)
         .arg(exe)
+        .arg(if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        })
         .stdin(std::process::Stdio::null())
         .status()?;
     assert!(status.success(), "T05 driver component failed {status}");
