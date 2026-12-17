@@ -781,6 +781,47 @@ node hash 不符）都使检查变红；claude case 的 `meta.json` 改由快照
 `crates/hoh-agents/src/known.rs` 文档注释中的已接纳版本列表与 `docs/m4-native-public-stream-sources.json` 的 family_candidate
 未更新（不在本切片范围，报告给 lead）。
 
+## S2-b5：live 回合才有的形状（DC-LIVESHAPE；自测，非验收）
+
+正式运行第 6 次的 publicstreams 失败（T11S2D6-01..03）：live 回合会思考、在后台跑命令、得到带 `details` 的工具结果，而准入录制
+都是只读文件的小回合，从没出现过这些形状。产品因此发布 `unreviewed_native_shape`，评审方判 `non-conformant`。本切片在同一快照
+C'' 上补录两个回合，再按录制逐成员判定；没有放宽评审规则，也没有改变任何投影、`/v1` 或 AC。
+
+**录制器的增补模式。** `record.py --add-cases <case> --agent-snapshot <C''>` 把新 case 录进已有的版本目录。启动任何进程之前先
+拒绝：未录制的版本、provenance 不绑定同一快照（`snapshot_id`、`closure_sha256`、`snapshot_json_sha256`）、实现不同、case 已存在；
+help 变化在回合之前拒绝。已录制的文件逐字节不变，只有 `known-frames.json`（对全部 case 重新推导，丢键或丢来源即失败）和
+`provenance.json`（原成员全部保留，`recorded_cases` 追加新 case，`additions` 追加本次运行自己的测量）改写。认证处理、启动方式、
+命名空间与清理都不变。细节见 `tests/fixtures/protocol/README.md`。
+
+**录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次两次 `record.py`（先 pi，后 claude；以 `PATH=/usr/bin:/bin` 和 S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效，用了
+2 个 live 回合，无重试（预算 4 回合、至多 3 次重试）；录制器在录制前后各验证一次 C''，均为 OK。两个版本原有的 case 逐字节不变。
+
+| 录制（`tests/fixtures/protocol/…/stdout.jsonl`） | 帧数 | SHA-256 | 认证 / 实际模型 |
+| --- | --- | --- | --- |
+| `claude/2.1.346/thinking-background-success` | 24 | `e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9` | AUTHENTICATED (live turn recorded)；`claude-opus-5-5` |
+| `pi/1.10.0/rpc-tool-details-success` | 190 | `83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4` | AUTHENTICATED (api_key, read-only check)；`zai-coding-cn` / `glm-5.4`，thinking `max` |
+
+**逐成员判定。** 没有改变公开展示语义的成员，没有 STOPPED 的成员或帧。
+
+| 形状 | 录制行 | 判定 | 依据 |
+| --- | --- | --- | --- |
+| claude assistant 信封的 `thinking_display`（字符串）、`thinking_duration_ms`（整数） | claude 7 | 产品表 reviewed_ignored；评审方封闭列表加这两个成员，`gate.rs` `ignored_member` 固定类型 | 只出现在 thinking 块的帧上：请求里的 `thinking.display` 取值，以及该块流式输出用了多少毫秒；thinking 块本身就不投影。2.1.333 可执行文件里的类型定义与说明与此一致（2.1.346 是字节码，只有名字） |
+| pi `message_end` 中 toolResult 的 `details` | pi 85 | 产品表 reviewed_ignored；评审方读同一张族表 | pi-ai 1.10.0 `dist/types.d.ts` 的 `ToolResultMessage.details`（可选，类型由工具决定）。它是 `tool_execution_end.result.details` 在消息历史里的副本，投影仍只读后者的 `fullOutputError` |
+| claude `system/thinking_tokens` | claude 3、4、5… | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | 流式输出时对当前回复思考量的估计（`estimated_tokens` 及增量），不是 API 用量样本，也不是上下文占用；用量样本是 assistant 的 `message.usage` 与 result 的 `usage`，忽略它不会漏掉用量 |
+| claude `system/background_tasks_changed` | claude 11、17 | 同上 | 后台任务列表，无用量 |
+| claude `system/task_updated` | claude 15 | 同上 | 后台任务的状态变化，无用量 |
+
+只增加 reviewed_ignored 成员，映射修订不变（两族都是 3）；`SUITE_SET_SHA256` 由嵌入文件重新计算。按 S2B3-R-200，两族的公开
+fixture 各加一条带新成员的 accept 探针和一条旁边多一个未知成员的 reject 探针。`known-frames.json`：claude 2.1.346 增加录制到的
+5 个 system kind，pi 1.10.0 只是一个已有键多了 `recorded` 来源。
+
+**仍然拒绝的形状。** 思考帧上的第三个未知成员、字符串或小数的 `thinking_duration_ms`、非字符串的 `thinking_display`、未知的
+system 子类型、toolResult 里 `details` 旁的未知成员，都有各自的反例测试。`CLAUDE_IGNORED` 的九个名字由漂移测试逐一固定。
+
+**与正式运行原始流的核对。** 第 5、6 次正式运行的 claude 与 pi 原始流（只读，未复制）按更新后的表逐帧核对，没有其他未评审的形状。
+其中 pi 的 `details` 内容是 `piSetupExitCode`，它不在 pi 1.10.0 包内；录制里的内容是截断信息（`fullOutputPath`、`truncation`）。
+`details` 整体不读取内容，两者判定相同。
+
 ## M4-T05 C2b 工具输出重读
 
 `codex-app-server-v2` 映射修订 2 启用 `reduced_output_reread`，适用于该族通过公开组准入的实现（包括参考版本 0.174.0 和已加入的 0.177.3）。修订、受审键、schema 快照、公开 fixture 和重读实现均进入套件摘要，原 manifest 需重新验证。App Server v1、exec、Claude 和 Pi 不启用。所有族的缩减帧在没有产生重读任务时都保留 `native_frame_reduced`，该帧返回的部件一律不完整。
