@@ -3260,6 +3260,143 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Set in the process of its own that [`alone`] starts, to the case it runs.
+    const ALONE: &str = "HOH_CLIENT_TESTS_ALONE";
+
+    /// This test binary running `test` alone, for `case`: the other tests make and end threads beside a test, and a
+    /// process that is stopped stops them all.
+    fn alone(test: &str, case: &str) -> std::io::Result<std::process::Child> {
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(ALONE, case)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+    }
+
+    /// The threads of this process by id, each with its name.
+    fn threads() -> std::io::Result<std::collections::BTreeMap<String, String>> {
+        std::fs::read_dir("/proc/self/task")?
+            .map(|task| {
+                let task = task?;
+                let name = std::fs::read_to_string(task.path().join("comm"))?;
+                let id = task.file_name().to_string_lossy().into_owned();
+                Ok((id, name.trim_end().to_owned()))
+            })
+            .collect()
+    }
+
+    /// TEST-010-03, FLB-R-102 (DC-FLAKE71B E2): an attempt whose time ran out in its connect leaves nothing behind. The
+    /// listener's backlog stays full and the listener stays there, so whatever waits for it goes on waiting; the attempt
+    /// has returned within its bound, and the process has the threads it had before.
+    #[test]
+    fn flbr102_test_010_03_a_connect_out_of_time_leaves_no_thread_behind() -> R {
+        let Ok(case) = std::env::var(ALONE) else {
+            let test =
+                "client::tests::flbr102_test_010_03_a_connect_out_of_time_leaves_no_thread_behind";
+            let cases = ["Plain", "Shell"].map(|case| (case, alone(test, case)));
+            let mut problems = Vec::new();
+            for (case, child) in cases {
+                let ran = child?.wait_with_output()?;
+                let said = String::from_utf8_lossy(&ran.stdout);
+                println!("{said}");
+                if !ran.status.success() || !said.contains("1 passed") {
+                    let why = String::from_utf8_lossy(&ran.stderr);
+                    problems.push(format!("{case}: {}: {why}", ran.status));
+                }
+            }
+            assert!(problems.is_empty(), "{}", problems.join("\n"));
+            return Ok(());
+        };
+        let knows = if case == "Shell" {
+            Knows::Shell
+        } else {
+            Knows::Plain
+        };
+        let (dir, listener, host) = mock_host(knows)?;
+        rustix::net::listen(&listener, 0)?;
+        let _waiting = UnixStream::connect(&host.socket)?;
+        let before = threads()?;
+        let started = Instant::now();
+        let got = submit_text(dir.path(), &host, knows, "same");
+        let elapsed = started.elapsed();
+        let after = threads()?;
+        println!("{knows:?}: {elapsed:.2?}, threads before {before:?}, after {after:?}");
+        assert!(
+            elapsed >= WAIT && elapsed < WAIT + MARGIN,
+            "{knows:?}: the attempt took {elapsed:?}, it has {WAIT:?}"
+        );
+        assert!(
+            matches!(&got, Err(f) if f.code == "GONE" && f.details.is_null()),
+            "{knows:?}: {got:?}"
+        );
+        assert_eq!(
+            after, before,
+            "{knows:?}: the threads after the attempt are not those before it"
+        );
+        Ok(())
+    }
+
+    /// TEST-010-03, FLB-R-102 (DC-FLAKE71B E2): a signal does not end an attempt in its connect. A socket with a send
+    /// timeout is not waited for again after one (signal(7)): a handler's, as of a terminal that is resized, or a stop and
+    /// a continue, as here, which interrupts every thread. The connect goes on to its own deadline, and no further.
+    #[test]
+    fn flbr102_test_010_03_a_connect_that_is_interrupted_keeps_its_deadline() -> R {
+        const BOUND: Duration = Duration::from_secs(2);
+        const CONNECTING: &str = "connecting to a listener whose backlog is full";
+        if std::env::var_os(ALONE).is_some() {
+            let (_dir, listener, host) = mock_host(Knows::Plain)?;
+            rustix::net::listen(&listener, 0)?;
+            let _waiting = UnixStream::connect(&host.socket)?;
+            println!("{CONNECTING}");
+            let started = Instant::now();
+            let got = connect(&host, BOUND);
+            let elapsed = started.elapsed();
+            println!("{elapsed:.2?}: {got:?}");
+            assert!(
+                matches!(&got, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
+                "after {elapsed:?}: {got:?}"
+            );
+            assert!(
+                elapsed >= BOUND && elapsed < BOUND + MARGIN,
+                "the connect took {elapsed:?}, it has {BOUND:?}"
+            );
+            return Ok(());
+        }
+        let mut child = alone(
+            "client::tests::flbr102_test_010_03_a_connect_that_is_interrupted_keeps_its_deadline",
+            "interrupted",
+        )?;
+        let pid = rustix::process::Pid::from_child(&child);
+        let mut said = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        let mut line = String::new();
+        while !line.contains(CONNECTING) {
+            line.clear();
+            if said.read_line(&mut line)? == 0 {
+                return Err(format!("the connect did not begin: {}", child.wait()?).into());
+            }
+        }
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(200));
+            // The child is not reaped, so its id is its own. A stop that could not be sent leaves nothing to continue.
+            rustix::process::kill_process(pid, rustix::process::Signal::STOP)?;
+            std::thread::sleep(Duration::from_millis(20));
+            rustix::process::kill_process(pid, rustix::process::Signal::CONT)?;
+        }
+        let mut rest = String::new();
+        said.read_to_string(&mut rest)?;
+        println!("{rest}");
+        let ran = child.wait_with_output()?;
+        assert!(
+            ran.status.success() && rest.contains("1 passed"),
+            "{}: {}",
+            ran.status,
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        Ok(())
+    }
+
     /// TEST-010-03, FLB-R-104 (DC-FLAKE71B E1): the resend to a host found again after a 403 (ADR-021 decision 4) starts by
     /// the rule of every attempt. Here the 403 comes 9.3 s after the submission began: what is left of the window is less
     /// than an attempt may start with, so nothing is sent again and the 403 is the refusal.
