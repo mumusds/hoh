@@ -807,7 +807,7 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | 形状 | 录制行 | 判定 | 依据 |
 | --- | --- | --- | --- |
 | claude assistant 信封的 `thinking_display`（字符串）、`thinking_duration_ms`（整数） | claude 7 | 产品表 reviewed_ignored；评审方封闭列表加这两个成员，`gate.rs` `ignored_member` 固定类型 | 只出现在 thinking 块的帧上：请求里的 `thinking.display` 取值，以及该块流式输出用了多少毫秒；thinking 块本身就不投影。2.1.333 可执行文件里的类型定义与说明与此一致（2.1.346 是字节码，只有名字） |
-| pi `message_end` 中 toolResult 的 `details` | pi 85 | 产品表 reviewed_ignored；评审方读同一张族表 | pi-ai 1.10.0 `dist/types.d.ts` 的 `ToolResultMessage.details`（可选，类型由工具决定）。它是 `tool_execution_end.result.details` 在消息历史里的副本，投影仍只读后者的 `fullOutputError` |
+| pi `message_end` 中 toolResult 的 `details` | pi 85 | 产品表 reviewed_ignored；评审方在自己的 pi 字面表（`judge/gate/pi.rs`，L7）里单独判定，引 pi 85；该表不读产品族表，每行引显示它的录制行，没有录制的行引接纳它的审查记录，漂移测试要求两表相同 | pi-ai 1.10.0 `dist/types.d.ts` 的 `ToolResultMessage.details`（可选，类型由工具决定）。它是 `tool_execution_end.result.details` 在消息历史里的副本，投影仍只读后者的 `fullOutputError` |
 | claude `system/thinking_tokens` | claude 3、4、5… | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | 流式输出时对当前回复思考量的估计（`estimated_tokens` 及增量），不是 API 用量样本，也不是上下文占用；用量样本是 assistant 的 `message.usage` 与 result 的 `usage`，忽略它不会漏掉用量 |
 | claude `system/background_tasks_changed` | claude 11、17 | 同上 | 后台任务列表，无用量 |
 | claude `system/task_updated` | claude 15 | 同上 | 后台任务的状态变化，无用量 |
