@@ -4681,52 +4681,130 @@ class IntegrationDispatch(unittest.TestCase):
         frozen=d/'environment.json';frozen.write_text(json.dumps({'m4_reference':ref}))
         return d,product,ev,env,frozen,ref
 
+    def said(self,d,p):
+        """What a failure about the wrapped run `p` says: its output and its guardian's own files (FLAKE-84)."""
+        return p.stdout+p.stderr+guardian_said(d/'wrapper/guardian')
+
     def measurements(self,d,ev,p):
         """A wrapped run that failed (exit 1) after it wrote its measurements: their record."""
-        said=p.stdout+p.stderr+guardian_said(d/'wrapper/guardian')
+        said=self.said(d,p)
         self.assertEqual(p.returncode,1,said)
         self.assertTrue((ev/'m4-measurements.json').is_file(),said)
         return json.loads((ev/'m4-measurements.json').read_text())
 
-    def test_flake84_a_guardian_that_died_is_said_with_its_own_files(self):
-        # FLAKE-84: the guardian's service ended while release_build ran, so the wrapper ended the workload and no
-        # m4-measurements.json came; why it ended was only in its state directory, gone with the test's. The failure
-        # here is forced: release_build is a stub that waits, the guardian is SIGKILLed by its unit (as M4T03A-100).
-        d,product,ev,env,frozen,_ref=self.fixture()
+    def guardian_killed(self,cut):
+        """A wrapped run whose guardian is SIGKILLed by its unit while release_build, here a stub that waits, runs (as
+        M4T03A-100). FLFB1b-1: the workload has two endings, and timing chose between them. The wrapper's own cleanup
+        sends it SIGTERM twice at once, through its pidfd and again as a member of its scope (lifecycle.cleanup, steps 1
+        and 2). At the first bash starts cargo-tests.sh's EXIT trap; a second one inside the trap ends bash there, before
+        the collect that writes m4-measurements.json; but two that bash had not handled yet are one pending signal, and
+        the trap runs to its end. Here the test chooses: the wrapper waits at its cleanup's barrier, the test sends the
+        SIGTERM that starts the trap, and the barrier opens when the trap is at its collect, which does not write (`cut`),
+        or has ended. Returns the fixture's directory, the evidence directory, the exec id and the finished run."""
+        d,product,ev,env,frozen,ref=self.fixture()
+        ref['phase_limits']['release_build']=900;frozen.write_text(json.dumps({'m4_reference':ref}))  # no PHASE_TIMEOUT here
+        building,collecting,barrier=d/'building',d/'collecting',d/'barrier'
         main=product/'m4measure/__main__.py'
         source=main.read_text()
-        self.assertIn('def cmd_release(',source)
-        stub='''
+        self.assertIn('def cmd_release(',source);self.assertIn('def cmd_collect(',source)
+        stub=f'''
 _real_release = cmd_release
 def cmd_release(a):
     if a.phase == 'release_build':
         import time
-        time.sleep(60)
+        Path({str(building)!r}).touch()
+        time.sleep(600)
     return _real_release(a)
+'''
+        if cut:stub+=f'''
+def cmd_collect(a):
+    import time
+    Path({str(collecting)!r}).touch()
+    time.sleep(600)
+    return 1
 '''
         main.write_text(source.replace("if __name__ == '__main__':",stub+"\nif __name__ == '__main__':"))
         ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
         exec_id=f't{os.getpid()}-{time.monotonic_ns()}';state=d/'wrapper/guardian'
+        unit=f'hoh-m4-guardian-{exec_id}.service'
         p=subprocess.Popen(CLI+['exclusive','--exec-id',exec_id,'--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                           '--barrier',str(barrier),
                            '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
                            env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
-        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
-        def building():
+        def end():  # a failed test's run: cancelled, with its own cleanup, else killed
+            if p.poll() is not None:return
+            barrier.touch();p.terminate()
+            try:p.communicate(timeout=60)
+            except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.communicate()
+        self.addCleanup(end)
+        def started():
             try:events=[json.loads(l) for l in (state/'guardian.jsonl').read_text().splitlines()]
             except (OSError,ValueError):return False
             return any((e['event'],e.get('phase'))==('phase_start','release_build') for e in events)
-        wait_for(building,60,'release_build started')
-        k=subprocess.run(['systemctl','--user','kill','-s','KILL',f'hoh-m4-guardian-{exec_id}.service'],
-                         capture_output=True,text=True,timeout=15)
+        def workload():
+            try:return json.loads((d/'wrapper/wrapper.json').read_text()).get('workload')
+            except (OSError,ValueError):return None
+        wait_for(started,60,'release_build started')
+        wait_for(lambda:building.exists() and workload(),60,'the stub runs, the wrapper recorded its workload')
+        work=workload();bash=lifecycle.pidfd_for(work['pid'],work['start'])
+        self.assertIsNotNone(bash,work);self.addCleanup(os.close,bash)
+        k=subprocess.run(['systemctl','--user','kill','-s','KILL',unit],capture_output=True,text=True,timeout=15)
         self.assertEqual(k.returncode,0,k.stderr)
+        wait_for(lambda:unit_state(unit) in ('inactive','failed',''),10,'the guardian died')
+        self.assertEqual(lifecycle.send(bash,signal.SIGTERM),'signalled')
+        if cut:wait_for(collecting.exists,60,'the EXIT trap reached its collect')
+        else:wait_for(lambda:lifecycle.ended(bash),60,'the EXIT trap ran to its end')
+        self.assertIsNone(p.poll(),'the wrapper waits at the barrier');barrier.touch()
         out,err=p.communicate(timeout=90)
-        with self.assertRaises(AssertionError) as failed:
-            self.measurements(d,ev,subprocess.CompletedProcess(p.args,p.returncode,out,err))
-        said=str(failed.exception)
+        return d,ev,exec_id,subprocess.CompletedProcess(p.args,p.returncode,out,err)
+
+    def says_the_guardian_died(self,d,exec_id,p,said):
+        """What a guardian's death leaves whatever the workload's ending: exit 1, the wrapper's record of it, the cleanup
+        proven by the wrapper, and a failure text with the death and the guardian's own files."""
+        rec=json.loads((d/'wrapper/wrapper.json').read_text())
+        self.assertEqual((p.returncode,rec['exec_id'],rec['exit'],rec['result'],rec['reason'],rec['cleanup']['by'],rec['proof_ok']),
+                         (1,exec_id,1,'FAIL','guardian_died','wrapper',True),rec)
         self.assertIn('guardian_died',said)
         for name in ('guardian.out','guardian.jsonl','cleanup.json'):self.assertIn(f'--- {name}',said)
-        self.assertIn('"phase_start"',said,'the last lines of guardian.jsonl')
+        # The guardian logs registrations and first sights after phase_start, as many as come before it is killed: that
+        # line may be before the 2000 characters said, so the log has it and the text has the log's very end.
+        log=(d/'wrapper/guardian/guardian.jsonl').read_text()
+        events=[json.loads(l) for l in log.splitlines(True) if l.endswith('\n')]  # a SIGKILL may cut the last line
+        self.assertIn(('phase_start','release_build'),[(e['event'],e.get('phase')) for e in events])
+        self.assertIn(log.rstrip()[-60:],said,'the last lines of guardian.jsonl')
+        self.assertTrue(said.endswith(guardian_said(d/'wrapper/guardian')),said)
         self.assertIn('cleanup.json: (absent)',said,'a killed guardian proves no cleanup')
+
+    def test_flake84_a_guardian_that_died_is_said_with_its_own_files(self):
+        # FLAKE-84: the guardian's service ended while release_build ran, so the wrapper ended the workload and no
+        # m4-measurements.json came; why it ended was only in its state directory, gone with the test's. The failure
+        # here is forced, and so is that ending: the workload is ended inside its EXIT trap, before the collect writes.
+        d,ev,exec_id,p=self.guardian_killed(cut=True)
+        self.assertFalse((ev/'m4-measurements.json').exists())
+        with self.assertRaises(AssertionError) as failed:
+            self.measurements(d,ev,p)
+        self.says_the_guardian_died(d,exec_id,p,str(failed.exception))
+
+    def test_flake84_the_measurements_after_a_guardian_died_hold_no_proof(self):
+        # FLFB1b-1, the other ending: the EXIT trap ran to its end, so the measurements are there. ADR-042 decision 4:
+        # the teardown's proof and the final verdict are the guardian's answers (steps 2 and 3), a missing one is a FAIL
+        # (steps 3 and 5), and the sealed file names its run by the exec id alone (step 5), under which wrapper.json says
+        # the death.
+        import derive
+        d,ev,exec_id,p=self.guardian_killed(cut=False)
+        summary=self.measurements(d,ev,p)
+        self.says_the_guardian_died(d,exec_id,p,self.said(d,p))
+        self.assertEqual(summary['post_seal'],{'exec_id':exec_id})
+        self.assertEqual({'teardown','admission'}&set(summary['subcases']),set(),'a dead guardian proves nothing')
+        self.assertEqual([summary['window_end_mono']]+[summary['totals'][k] for k in ('work_seconds','teardown_seconds')],[None]*3)
+        self.assertEqual([(x['phase'],x['status']) for x in summary['phases']],
+                         [('debug_integration','PASS')]+[(x,'not_executed') for x in phases.PHASES[1:]])
+        rows=[r for r in map(json.loads,(ev/'test-results.jsonl').read_text().splitlines()) if r['name'].startswith('m4_measure::')]
+        for tid in derive.REQUIRED:
+            failed={json.loads(r['detail'])['reason'] for r in rows if (r['test_id'],r['status'])==(tid,'FAIL')}
+            self.assertLessEqual({'CLEANUP_UNPROVEN','ADMISSION_UNPROVEN'},failed,tid)
+        self.assertNotIn('PASS',{r['status'] for r in rows})
+        self.assertEqual(json.loads((ev/'m4/derive.json').read_text())['exit'],1)
 
     def test_flake84_the_guardians_files_are_said_by_their_end_without_environment_values(self):
         from unittest import mock
