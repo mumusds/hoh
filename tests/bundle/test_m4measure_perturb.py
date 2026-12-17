@@ -100,5 +100,53 @@ class T10S2BR6CPerturb(unittest.TestCase):
         self.assertLess(got['ended_mono_ns']['driver'], got['ended_mono_ns']['proxy'])
 
 
+class T05Perturb(unittest.TestCase):
+    def arm(self, capture, **options):
+        from test_m4measure_t05 import block_logs
+        p, d, _ = block_logs(**options)
+        with tempfile.TemporaryDirectory(prefix='t05-perturb-') as parent:
+            for name, rows in [('proxy', p), ('driver', d)]:
+                rows[0]['capture'] = capture
+                (Path(parent) / (name + '.jsonl')).write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            watch = dict(ended_mono_ns={'proxy': nth(p, 'swap_back')['mono_ns'] + MS,
+                                        'driver': nth(d, 'proxy_exit')['mono_ns'] + 2 * MS},
+                         memory_peak_bytes=100, rss_peak_bytes={'proxy': 20, 'driver': 30}, loadavg={})
+            return tui_perturb.facts(Path(parent), capture, watch, 100)
+
+    def test_012_01_t05_perturbation_never_pools_kinds_or_pairs(self):
+        from copy import deepcopy
+        from test_m4measure_t05 import KINDS
+
+        try:
+            pair = [self.arm(arm) for arm in ('on', 'off')]
+        except tui_perturb.Unusable as exc:
+            self.fail(f'complete T05 arm with 100 openings per kind refused: {exc}')
+        self.assertEqual(dict(pair[0], capture='off'), pair[1])
+        self.assertEqual(set(pair[0]['kinds']), set(KINDS))
+        for row in pair[0]['kinds'].values():
+            self.assertEqual((row['inputs'], row['p95_ns']), (100, 10 * MS))
+        self.assertEqual(pair[0]['write_out_ns'], {'proxy': MS, 'driver': 2 * MS})
+        for diff, rate, outside in [(50 * MS, 95, False), (-50 * MS, 95, False),
+                                    (50 * MS + 1, 100, True), (-50 * MS - 1, 100, True), (0, 94.999, True)]:
+            arms = [deepcopy(a) for a in pair * 3]
+            for i, (p95, speed) in enumerate([(60 * MS + diff, rate), (60 * MS, 100)]):
+                arms[2+i]['kinds']['tool'].update(p95_ns=p95, rate_per_s=speed)
+            got = tui_perturb.verdict(arms)
+            self.assertEqual(got['status'], 'OUTSIDE' if outside else 'WITHIN')
+            self.assertEqual([(r['pair'], r['kind']) for r in got['rows']
+                              if not (r['p95_within'] and r['rate_within'])], [(2, 'tool')] if outside else [])
+            self.assertEqual(len(got['rows']), 24)
+        for bad in [pair * 2, pair[::-1] * 3, pair * 3 + pair[:1]]:
+            with self.assertRaises(tui_perturb.Unusable):
+                tui_perturb.verdict(bad)
+        for field in ('kinds', 'rss_peak_bytes'):
+            bad = deepcopy(pair)
+            bad[0][field].pop(next(iter(bad[0][field])))
+            with self.assertRaises(tui_perturb.Unusable):
+                tui_perturb.verdict(bad * 3)
+        with self.assertRaises(tui_perturb.Unusable):
+            self.arm('off', omit='diff')
+
+
 if __name__ == '__main__':
     unittest.main()

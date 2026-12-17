@@ -440,3 +440,11 @@ def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, dr
     if not _owners_ok(owners):
         return _result('DEBUG_OWNERS')
     return _result(peak=peak, debug_rows=len(DEBUG), paints=len(owners))
+
+
+def release(model, expectations):
+    """Map §3's expected openings to the closed driver input stream."""
+    sent = [s for _, samples in model.samples for s in samples if s.expected.startswith('t05-first/')]
+    targets = [dict(kind=b['kind'], block_id=b['block_id'], sha256=b['sha256'], ordinal=n)
+               for b in expectations['blocks'] for n in range(1, expectations['openings'] + 1)]
+    return first_screens(model, [dict(row, id=s.id) for row, s in zip(targets, sent)])
