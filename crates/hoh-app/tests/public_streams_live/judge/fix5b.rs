@@ -150,3 +150,68 @@ fn n1b_reduction_cannot_supply_an_item_or_seed_reuse() {
     assert_eq!((identity.is_ok(), order), (false, Ok(())));
     assert!(seq_follows_raw_order_by(&[], &[HELD], |_| raw.as_bytes()).is_err());
 }
+
+// Amendment 16 P1, DC-S2BP-REUSE. Reduction at 0 still completes L.
+// Its sole reuse at 1 owes a first diagnostic and the delta's message/L gap.
+fn reduced_then_delta_parts() -> [Part; 3] {
+    let reuse = "final_answer_item_id_reused";
+    let part = |seq, kind, block: &str, name: String| {
+        Part::of(
+            seq,
+            kind,
+            &json!({"attempt_id":"D","native_stream":"codex-app-server","received_offset":1,
+                "activity":reuse,"block_id":format!("D/public/codex-app-server/{block}"),
+                "native_item_id":name}),
+            String::new(),
+        )
+    };
+    let mut reduction = gap("codex-app-server", 0, REDUCED);
+    reduction.attempt_id = "D".into();
+    reduction.block_id = "D/public/codex-app-server/gap/0".into();
+    let diagnostic = format!("diagnostic/{reuse}/item/agentMessage/delta");
+    [
+        reduction,
+        part(
+            2,
+            "public.diagnostic",
+            &diagnostic,
+            format!("{diagnostic}/first"),
+        ),
+        part(
+            3,
+            "public.gap",
+            "message/L",
+            format!("gap/1/{reuse}/message/L"),
+        ),
+    ]
+}
+
+#[test]
+fn r600_ownj_c_reduced_completion_makes_the_next_delta_reuse() {
+    // Keep the recorded item-first prefix. Only aggregatedOutput exceeds 1 MiB.
+    let raw = format!(
+        r#"{{"method":"item/completed","params":{{"item":{{"type":"commandExecution","id":"L","command":"ls","cwd":"/w","status":"completed","aggregatedOutput":"{}","exitCode":0}},"threadId":"t","turnId":"r"}}}}
+{{"method":"item/agentMessage/delta","params":{{"threadId":"t","turnId":"r","itemId":"L","delta":"x"}}}}
+"#,
+        "x".repeat(OVER_LIMIT)
+    );
+    let check = |parts: &[Part]| seq_follows_raw_order_by(parts, &[HELD], |_| raw.as_bytes());
+    let parts = reduced_then_delta_parts();
+    assert_eq!(check(&parts), Ok(()));
+    assert!(check(&parts[..1]).is_err(), "lost both reuse parts");
+    for omitted in 0..parts.len() {
+        let mut missing = parts.to_vec();
+        missing.remove(omitted);
+        assert!(check(&missing).is_err(), "lost part {omitted}");
+    }
+}
+
+#[test]
+fn r601_j5_reason_follows_kind_and_physical_line() {
+    // The blank consumes line 1. The init on line 2 lacks the session needed to decide J5.
+    let raw = b"\n{\"type\":\"system\",\"subtype\":\"init\",\"uuid\":\"i\"}\n";
+    assert_eq!(
+        raw_usage_holds("claude-stream-json-v1", raw, &[]),
+        Err("non-conformant system/init, 2 (J5: init names no session_id)".into())
+    );
+}
