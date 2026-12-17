@@ -1,0 +1,2333 @@
+//! Width's boundary, drawn by the compiler (T1–T5).
+//!
+//! The standalone crate is built in a private target directory so this test does not take the
+//! workspace target lock. Failure text names the rule, the file and the item, and does not print
+//! environment-variable values.
+
+#![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_methods)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Scratch lives on the worktree filesystem. `/tmp` is a small tmpfs and cannot hold a
+/// private hoh-client target directory.
+fn scratch_root() -> PathBuf {
+    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix2b/tmp")
+}
+
+/// Refresh the guard mirror after editing `crates/hoh-client/src/width*`.
+/// The identity test prints this command and never file content (T1', T8).
+const MIRROR_COPY: &str = "cp crates/hoh-client/src/width.rs tools/width-nostd/src/width.rs && cp -a crates/hoh-client/src/width/. tools/width-nostd/src/width/";
+
+fn width_sources(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join("crates/hoh-client/src/width.rs")];
+    let dir = root.join("crates/hoh-client/src/width");
+    let mut extra = Vec::new();
+    collect_rs(&dir, &mut extra);
+    extra.sort();
+    files.extend(extra);
+    files
+}
+
+fn mirror_sources(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join("tools/width-nostd/src/width.rs")];
+    let dir = root.join("tools/width-nostd/src/width");
+    let mut extra = Vec::new();
+    collect_rs(&dir, &mut extra);
+    extra.sort();
+    files.extend(extra);
+    files
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn tables(root: &Path) -> [PathBuf; 4] {
+    let base = root.join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64");
+    [
+        base.join("direct.json"),
+        base.join("ssh.json"),
+        base.join("tmux.json"),
+        base.join("ssh-tmux.json"),
+    ]
+}
+
+/// Tokens of Rust source. Comments, string literals and character literals are not tokens.
+/// Lifetimes (`'static`) are skipped, so the identifier `static` is only the item keyword.
+fn tokenize(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut index = 0;
+    let mut tokens = Vec::new();
+    while index < bytes.len() {
+        if let Some(next) = skip_trivia_or_literal(src, index) {
+            index = next;
+            continue;
+        }
+        let byte = bytes[index];
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            tokens.push(src[start..index].to_owned());
+            continue;
+        }
+        let ch = src[index..].chars().next().unwrap_or('\u{FFFD}');
+        let len = ch.len_utf8();
+        tokens.push(src[index..index + len].to_owned());
+        index += len;
+    }
+    tokens
+}
+
+fn skip_trivia_or_literal(src: &str, index: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if index >= bytes.len() {
+        return None;
+    }
+    if bytes[index].is_ascii_whitespace() {
+        return Some(index + 1);
+    }
+    if bytes[index] == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+        let mut next = index + 2;
+        while next < bytes.len() && bytes[next] != b'\n' {
+            next += 1;
+        }
+        return Some(next);
+    }
+    if bytes[index] == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+        let mut next = index + 2;
+        while next + 1 < bytes.len() && !(bytes[next] == b'*' && bytes[next + 1] == b'/') {
+            next += 1;
+        }
+        return Some((next + 2).min(bytes.len()));
+    }
+    if bytes[index] == b'\'' {
+        return Some(skip_lifetime_or_char(src, index));
+    }
+    skip_string(src, index)
+}
+
+fn skip_lifetime_or_char(src: &str, index: usize) -> usize {
+    let bytes = src.as_bytes();
+    let next = index + 1;
+    if next >= bytes.len() {
+        return bytes.len();
+    }
+    // '\n', '\'', '\\' — a character literal, never a lifetime.
+    if bytes[next] == b'\\' {
+        let mut end = next + 2;
+        while end < bytes.len() && bytes[end] != b'\'' {
+            end += 1;
+        }
+        return (end + 1).min(bytes.len());
+    }
+    // '中' and 'a' are character literals: one scalar, then a closing quote.
+    // 'static is a lifetime: an identifier and no closing quote.
+    let Some(ch) = src[next..].chars().next() else {
+        return bytes.len();
+    };
+    let after = next + ch.len_utf8();
+    if bytes.get(after) == Some(&b'\'') {
+        return after + 1;
+    }
+    if ch.is_ascii_alphabetic() || ch == '_' {
+        let mut end = after;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        return end;
+    }
+    after
+}
+
+fn skip_string(src: &str, index: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut cursor = index;
+    if bytes.get(cursor) == Some(&b'b') || bytes.get(cursor) == Some(&b'c') {
+        cursor += 1;
+    }
+    let raw = bytes.get(cursor) == Some(&b'r');
+    if raw {
+        cursor += 1;
+    }
+    if !raw && bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    let mut hashes = 0;
+    if raw {
+        while bytes.get(cursor) == Some(&b'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'"') {
+            return None;
+        }
+    }
+    cursor += 1;
+    if raw {
+        let closer = format!("\"{}", "#".repeat(hashes));
+        let rest = src.get(cursor..)?;
+        let at = rest.find(&closer)?;
+        return Some(cursor + at + closer.len());
+    }
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            cursor += 2;
+            continue;
+        }
+        if bytes[cursor] == b'"' {
+            return Some(cursor + 1);
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+const FORBIDDEN_TOKENS: &[&str] = &[
+    "cfg",
+    "cfg_attr",
+    "cfg_select",
+    "debug_assertions",
+    "overflow_checks",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+];
+
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "mod",
+    "impl",
+    "trait",
+    "type",
+    "const",
+    "static",
+    "use",
+    "union",
+    "extern",
+    "async",
+    "unsafe",
+    "macro_rules",
+];
+
+fn is_item_keyword(token: &str) -> bool {
+    ITEM_KEYWORDS.contains(&token)
+}
+
+/// `#[cfg(test)]` immediately before an item. Returns the index of `cfg` when the pattern matches.
+fn accepted_cfg_test(tokens: &[String], hash_at: usize) -> Option<usize> {
+    let pattern = ["#", "[", "cfg", "(", "test", ")", "]"];
+    let window = tokens.get(hash_at..hash_at + pattern.len())?;
+    if window
+        .iter()
+        .map(String::as_str)
+        .zip(pattern)
+        .any(|(got, want)| got != want)
+    {
+        return None;
+    }
+    let mut cursor = hash_at + pattern.len();
+    loop {
+        if tokens.get(cursor).map(String::as_str) == Some("#")
+            && tokens.get(cursor + 1).map(String::as_str) == Some("[")
+        {
+            cursor += 2;
+            let mut depth = 1;
+            while cursor < tokens.len() && depth > 0 {
+                match tokens[cursor].as_str() {
+                    "[" => depth += 1,
+                    "]" => depth -= 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if tokens.get(cursor).map(String::as_str) == Some("pub") {
+        cursor += 1;
+        if tokens.get(cursor).map(String::as_str) == Some("(") {
+            let mut depth = 0;
+            while cursor < tokens.len() {
+                match tokens[cursor].as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        cursor += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+        }
+    }
+    if tokens
+        .get(cursor)
+        .is_some_and(|token| is_item_keyword(token))
+    {
+        Some(hash_at + 2)
+    } else {
+        None
+    }
+}
+
+fn token_violations(file: &str, src: &str) -> Vec<String> {
+    let tokens = tokenize(src);
+    let mut accepted = vec![false; tokens.len()];
+    let mut index = 0;
+    while index < tokens.len() {
+        if let Some(cfg_at) = accepted_cfg_test(&tokens, index) {
+            accepted[cfg_at] = true;
+        }
+        index += 1;
+    }
+    let mut hits = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if accepted[index] || !FORBIDDEN_TOKENS.contains(&token.as_str()) {
+            continue;
+        }
+        let item = tokens
+            .iter()
+            .skip(index)
+            .find(|token| is_item_keyword(token))
+            .map_or("unknown", String::as_str);
+        hits.push(format!("rule=T4 file={file} item={item}"));
+    }
+    hits
+}
+
+fn static_items(file: &str, src: &str) -> Vec<String> {
+    tokenize(src)
+        .into_iter()
+        .filter(|token| token == "static")
+        .map(|_| format!("rule=T1 file={file} item=static"))
+        .collect()
+}
+
+/// Mark every token of a `#[cfg(test)]` item, including its body.
+fn mark_cfg_test_items(tokens: &[String]) -> Vec<bool> {
+    let mut skipped = vec![false; tokens.len()];
+    let mut index = 0;
+    while index < tokens.len() {
+        if accepted_cfg_test(tokens, index).is_some() {
+            let mut cursor = index;
+            let mut seen_item = false;
+            let mut depth = 0i32;
+            let mut started = false;
+            while cursor < tokens.len() {
+                let token = tokens[cursor].as_str();
+                if !seen_item && is_item_keyword(token) {
+                    seen_item = true;
+                }
+                if seen_item && token == "{" {
+                    started = true;
+                    depth += 1;
+                } else if started && token == "}" {
+                    depth -= 1;
+                    if depth == 0 {
+                        for slot in &mut skipped[index..=cursor] {
+                            *slot = true;
+                        }
+                        index = cursor;
+                        break;
+                    }
+                } else if seen_item && !started && token == ";" {
+                    for slot in &mut skipped[index..=cursor] {
+                        *slot = true;
+                    }
+                    index = cursor;
+                    break;
+                }
+                cursor += 1;
+            }
+        }
+        index += 1;
+    }
+    skipped
+}
+
+/// T5 on width's own production source: one builder, instantiated with
+/// `ADOPTS_LAST_COLUMN_EXCEPTION` (or by forwarding that const parameter).
+/// `#[cfg(test)]` items are not production. A `const` parameter is not a second entry;
+/// another `const` item, `true`, `false`, or a const block is.
+fn const_generic_production_violations(file: &str, src: &str) -> Vec<String> {
+    let tokens = tokenize(src);
+    let skipped = mark_cfg_test_items(&tokens);
+    let mut consts = BTreeSet::new();
+    let mut depth = 0i32;
+    let mut angle = 0i32;
+    for (cursor, token) in tokens.iter().enumerate() {
+        if skipped[cursor] {
+            continue;
+        }
+        match token.as_str() {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            "<" => angle += 1,
+            // `->` is `-` then `>`. A closer only counts while a `<` is open.
+            ">" if angle > 0 => angle -= 1,
+            "const" if depth == 0 && angle == 0 => {
+                if let Some(name) = tokens.get(cursor + 1).map(String::as_str) {
+                    let ident = name
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                        && name
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                    if ident {
+                        consts.insert(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    let mut item = "unknown".to_owned();
+    let mut cursor = 0;
+    while cursor < tokens.len() {
+        if skipped[cursor] {
+            cursor += 1;
+            continue;
+        }
+        if tokens[cursor].as_str() == "fn"
+            && let Some(name) = tokens.get(cursor + 1).map(String::as_str)
+            && name
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        {
+            item = name.to_owned();
+        }
+        let turbofish = tokens.get(cursor).map(String::as_str) == Some(":")
+            && tokens.get(cursor + 1).map(String::as_str) == Some(":")
+            && tokens.get(cursor + 2).map(String::as_str) == Some("<");
+        if turbofish && let Some(arg) = tokens.get(cursor + 3).map(String::as_str) {
+            let other_const = consts.contains(arg) && arg != "ADOPTS_LAST_COLUMN_EXCEPTION";
+            if arg == "true" || arg == "false" || arg == "{" || other_const {
+                hits.push(format!("rule=T5 file={file} item={item}"));
+            }
+        }
+        cursor += 1;
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+fn cargo_program() -> std::ffi::OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"))
+}
+
+#[derive(Debug)]
+struct Staged {
+    /// Package directory that holds `src/width.rs` (the workspace member, or a private copy).
+    package: PathBuf,
+    manifest: PathBuf,
+    target: PathBuf,
+    /// Removed on drop. Never the repository.
+    scratch: PathBuf,
+    /// Workspace member build (`--locked -p hoh-width-nostd`).
+    locked: bool,
+}
+
+fn stage_guard(root: &Path) -> Result<Staged, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let scratch = scratch_root().join(format!("s4b2f2b-guard-{stamp}"));
+    let target = scratch.join("target");
+    fs::create_dir_all(&target).map_err(|err| err.to_string())?;
+    Ok(Staged {
+        package: root.join("tools/width-nostd"),
+        manifest: root.join("Cargo.toml"),
+        target,
+        scratch,
+        locked: true,
+    })
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.scratch);
+    }
+}
+
+fn run_profile(staged: &Staged, release: bool) -> Result<(), String> {
+    let mut command = Command::new("timeout");
+    command.arg("180").arg(cargo_program()).arg("rustc");
+    command.arg("--offline");
+    if staged.locked {
+        command.arg("--locked").arg("-p").arg("hoh-width-nostd");
+    }
+    command.arg("--manifest-path").arg(&staged.manifest);
+    if release {
+        command.arg("--release");
+    }
+    command.arg("--");
+    command.arg("--emit=mir,dep-info").arg("-D").arg("warnings");
+    command.env("CARGO_TARGET_DIR", &staged.target);
+    command.env("CARGO_TERM_COLOR", "never");
+    command.current_dir(staged.manifest.parent().unwrap_or(&staged.package));
+    let output = command
+        .output()
+        .map_err(|err| format!("rule=T1 file=cargo item=spawn {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr
+        .lines()
+        .find(|line| line.contains("error[E") || line.contains("error:"))
+        .unwrap_or("build failed");
+    let profile = if release { "release" } else { "dev" };
+    Err(format!("rule=T1 file=width item={profile} {first}"))
+}
+
+/// The guard crate's own artifact, not a dependency's (`memchr-*.d` is not width).
+fn newest_guard_artifact(dir: &Path, extension: &str) -> Result<PathBuf, String> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("rule=T2 file={extension} item={err}"))?;
+    for entry in entries {
+        let path = entry.map_err(|err| err.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(extension) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or("");
+        if !name.starts_with("hoh_width_nostd-") {
+            continue;
+        }
+        let modified = path
+            .metadata()
+            .map_err(|err| err.to_string())?
+            .modified()
+            .map_err(|err| err.to_string())?;
+        if best.as_ref().is_none_or(|(time, _)| modified >= *time) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+        .ok_or_else(|| format!("rule=T2 file={extension} item=hoh_width_nostd"))
+}
+
+fn dep_files(staged: &Staged, release: bool) -> Result<Vec<PathBuf>, String> {
+    let profile = if release { "release" } else { "debug" };
+    let deps = staged.target.join(profile).join("deps");
+    let dep_info = newest_guard_artifact(&deps, "d")?;
+    let text = fs::read_to_string(&dep_info).map_err(|err| err.to_string())?;
+    if text.lines().any(|line| line.starts_with("# env-dep:")) {
+        return Err("rule=T2 file=dep-info item=env-dep".to_owned());
+    }
+    let mut paths = Vec::new();
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_end_matches(':').trim_end_matches('\\');
+        if cleaned.is_empty() {
+            continue;
+        }
+        let raw = PathBuf::from(cleaned);
+        let path = if raw.is_absolute() {
+            raw
+        } else {
+            staged
+                .manifest
+                .parent()
+                .unwrap_or(&staged.package)
+                .join(raw)
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let full = path.canonicalize().map_err(|err| err.to_string())?;
+        // `repo_root()` keeps `..`, so compare canonical paths. Build products
+        // (.rlib, .rmeta, the .d itself) live under the private target.
+        let target_root = staged
+            .target
+            .canonicalize()
+            .unwrap_or_else(|_| staged.target.clone());
+        if full.starts_with(&target_root) {
+            continue;
+        }
+        if !paths.contains(&full) {
+            paths.push(full);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn assert_dep_info(root: &Path, staged: &Staged, release: bool) -> Result<(), String> {
+    let got = dep_files(staged, release)?;
+    let mut expect = vec![
+        root.join("tools/width-nostd/src/lib.rs")
+            .canonicalize()
+            .map_err(|err| err.to_string())?,
+    ];
+    expect.extend(
+        mirror_sources(root)
+            .into_iter()
+            .map(|path| path.canonicalize())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())?,
+    );
+    for table in tables(root) {
+        expect.push(table.canonicalize().map_err(|err| err.to_string())?);
+    }
+    expect.sort();
+    expect.dedup();
+    if got != expect {
+        let label = |path: &Path| {
+            let name = path.file_name().map_or("?", |n| n.to_str().unwrap_or("?"));
+            let parent = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map_or("?", |n| n.to_str().unwrap_or("?"));
+            format!("{parent}/{name}")
+        };
+        let got_l: Vec<_> = got.iter().map(|p| label(p)).collect();
+        let expect_l: Vec<_> = expect.iter().map(|p| label(p)).collect();
+        return Err(format!(
+            "rule=T2 file=dep-info item=files got={got_l:?} expect={expect_l:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn mir_text(staged: &Staged, release: bool) -> Result<String, String> {
+    let profile = if release { "release" } else { "debug" };
+    let deps = staged.target.join(profile).join("deps");
+    let path = newest_guard_artifact(&deps, "mir")
+        .map_err(|_| format!("rule=T3 file={profile} item=mir"))?;
+    fs::read_to_string(path).map_err(|err| err.to_string())
+}
+
+fn builtin_types() -> BTreeSet<String> {
+    [
+        "str",
+        "char",
+        "bool",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "usize",
+        "f32",
+        "f64",
+        "String",
+        "Vec",
+        "BTreeMap",
+        "BTreeSet",
+        "Result",
+        "Option",
+        "Value",
+        "Map",
+        "Cow",
+        "Arc",
+        "Box",
+        "Arguments",
+        "Formatter",
+        "Debug",
+        "Display",
+        "Write",
+        "Error",
+        "Path",
+        "PathBuf",
+        "OsString",
+        "OsStr",
+        "Duration",
+        "SystemTime",
+        "Instant",
+        // Release MIR inlines `xs[..]` as `<RangeFull as SliceIndex<_>>::index`.
+        // Those are concrete `core::ops` types, not a type parameter.
+        "Range",
+        "RangeFull",
+        "RangeFrom",
+        "RangeTo",
+        "RangeInclusive",
+        "RangeToInclusive",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn concrete_types(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut names = builtin_types();
+    for path in width_sources(root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        names.extend(module_level_names(&text));
+    }
+    Ok(names)
+}
+
+/// `<Ident as Trait>` subjects. A concrete type is `Chars<'_>` or `std::slice::Iter`, which this
+/// does not return. A type parameter is a bare ident (`<I as Iterator>`, `<P as Fn>`).
+fn bare_trait_subjects(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    let mut names = Vec::new();
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start && line[end..].starts_with(" as ") {
+                names.push(&line[start..end]);
+            }
+        }
+        index += 1;
+    }
+    names
+}
+
+fn mir_violations(mir: &str) -> Vec<String> {
+    mir_violations_against(mir, &builtin_types())
+}
+
+fn mir_violations_of_width(root: &Path, mir: &str) -> Result<Vec<String>, String> {
+    Ok(mir_violations_against(mir, &concrete_types(root)?))
+}
+
+fn mir_violations_against(mir: &str, concrete: &BTreeSet<String>) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut current = String::new();
+    let mut generics: Vec<String> = Vec::new();
+    let mut in_width = false;
+    for line in mir.lines() {
+        if !line.starts_with(' ') && line.starts_with("fn ") {
+            current = line.to_owned();
+            // `fn encode(...)` does not repeat the source path. The path is on a
+            // closure or an impl header. This MIR belongs to the width crate, so a
+            // bare header is a width item. A dependency names its own crate.
+            let dependency = line.contains("unicode_segmentation")
+                || line.contains("serde_core")
+                || line.contains("serde_json")
+                || line.contains("/registry/")
+                || line.contains("memchr");
+            in_width = !dependency;
+            generics = header_generics(line);
+            if in_width && line.contains("fn(") {
+                hits.push(format!("rule=T3 file=mir item={}", item_name(line)));
+            }
+            // `impl Trait` arguments are type parameters (`fn f(probe: impl Fn() -> bool)`).
+            // A derived impl header is `fn name::<impl at file.rs:1:1>`, which is not one.
+            if in_width && (line.contains(": impl ") || line.contains("-> impl ")) {
+                hits.push(format!("rule=T3 file=mir item={}", item_name(line)));
+            }
+            continue;
+        }
+        if !in_width {
+            continue;
+        }
+        let item = item_name(&current);
+        // `format!` reifies `dyn fmt::Debug`. Any other trait object is a callback (T3).
+        if line.contains("dyn ") && !line.contains("fmt::") {
+            hits.push(format!("rule=T3 file=mir item={item}"));
+        }
+        // Release MIR reifies `format!` and `Debug` as function pointers, and turns a
+        // concrete comparison closure into `fn(...) {<Concrete as Trait>::method}`. Those are
+        // not a callback parameter. A bare `fn(...)` value still fails.
+        let compiler_reify = line.contains("Formatter")
+            || line.contains("format::")
+            || line.contains("{closure@")
+            || line.contains("{<")
+            || line.contains("char::methods");
+        if line.contains("fn(") && !compiler_reify {
+            hits.push(format!("rule=T3 file=mir item={item}"));
+        }
+        for generic in &generics {
+            let needle = format!("<{generic} as ");
+            if line.contains(&needle) {
+                hits.push(format!("rule=T3 file=mir item={item}"));
+            }
+        }
+        for subject in bare_trait_subjects(line) {
+            if !concrete.contains(subject) {
+                hits.push(format!("rule=T3 file=mir item={item}"));
+            }
+        }
+        // `<impl Fn() -> bool as Fn<()>>::call`. An inherent impl stays `::<impl str>`.
+        let mut search = 0;
+        while let Some(offset) = line[search..].find("<impl ") {
+            let at = search + offset;
+            let after_colon = at > 0 && line.as_bytes()[at - 1] == b':';
+            if !after_colon && line.contains(" as ") {
+                hits.push(format!("rule=T3 file=mir item={item}"));
+                break;
+            }
+            search = at + 6;
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+fn header_generics(header: &str) -> Vec<String> {
+    let Some(start) = header.find("::<") else {
+        return Vec::new();
+    };
+    let rest = &header[start + 3..];
+    let Some(end) = rest.find(">(").or_else(|| rest.find('>')) else {
+        return Vec::new();
+    };
+    rest[..end]
+        .split(',')
+        .map(|part| part.trim().trim_matches('{').trim_matches('}').to_owned())
+        .filter(|part| {
+            part.chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+        })
+        .collect()
+}
+
+/// The function's own name. A signature may contain `::` after the name
+/// (`eq(_1: &classify::Cell)`), so the name is the last `::` segment of the
+/// text before `(`, not a split of the whole line.
+fn item_name(header: &str) -> &str {
+    let head = header.split('(').next().unwrap_or(header).trim();
+    let tail = if let Some(index) = head.rfind("::") {
+        head[index + 2..].trim()
+    } else {
+        head.trim_start_matches("fn ").trim()
+    };
+    let tail = tail
+        .strip_prefix('{')
+        .unwrap_or(tail)
+        .strip_suffix('}')
+        .unwrap_or(tail)
+        .trim();
+    if tail.is_empty() { "unknown" } else { tail }
+}
+
+#[test]
+fn test_015_t3_item_name_is_the_function_not_the_signature_tail() {
+    assert_eq!(
+        item_name("fn t3_iter_plant(_1: I) -> Option<u8> {"),
+        "t3_iter_plant"
+    );
+    assert_eq!(
+        item_name(
+            "fn classify::<impl at width/classify.rs:81:24: 81:33>::eq(_1: &classify::Cell, _2: &classify::Cell) -> bool {"
+        ),
+        "eq"
+    );
+    assert_eq!(
+        item_name(
+            "fn classify_cases::{closure#3}(_1: &mut {closure@width/classify.rs:270:23: 270:29}, _2: &&classify::Cell) -> bool {"
+        ),
+        "closure#3"
+    );
+    assert_eq!(
+        item_name(
+            "fn observed::<impl at width/observed.rs:469:1: 469:15>::from_measurements_json(_1: &[u8]) -> Result<PathTable, TableError> {"
+        ),
+        "from_measurements_json"
+    );
+}
+
+#[test]
+fn test_015_t3_impl_trait_argument_is_a_type_parameter() {
+    let closure = "\
+fn v1(_1: impl Fn() -> bool) -> bool {
+    _0 = <impl Fn() -> bool as Fn<()>>::call(move _2, const ()) -> [return: bb1, unwind: bb3];
+}
+";
+    let hits = mir_violations(closure);
+    assert!(hits.iter().any(|hit| hit.contains("rule=T3")), "{hits:?}");
+    let iterator = "\
+fn n7(_1: impl Iterator<Item = bool>) -> bool {
+    _2 = <impl Iterator<Item = bool> as Iterator>::next(move _3) -> [return: bb1, unwind: bb4];
+}
+";
+    let hits = mir_violations(iterator);
+    assert!(hits.iter().any(|hit| hit.contains("rule=T3")), "{hits:?}");
+    let inherent = "\
+fn to_owned() {
+    scope 1 (inlined alloc::str::<impl ToOwned for str>::to_owned) {
+        _0 = <u8 as Clone>::clone(copy _1) -> bb1;
+    }
+}
+";
+    let hits = mir_violations(inherent);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn test_015_t4_token_rule_accepts_only_cfg_test_on_an_item() {
+    let ok = token_violations("sample.rs", "#[cfg(test)]\npub(crate) fn kept() {}\n");
+    assert!(ok.is_empty(), "{ok:?}");
+    let crate_root = token_violations("sample.rs", "#![cfg(test)]\nfn kept() {}\n");
+    assert!(
+        crate_root.iter().any(|hit| hit.contains("rule=T4")),
+        "{crate_root:?}"
+    );
+    let variant = token_violations("sample.rs", "enum E { #[cfg(test)] Hidden, Shown }\n");
+    assert!(
+        variant.iter().any(|hit| hit.contains("rule=T4")),
+        "{variant:?}"
+    );
+    let other = token_violations("sample.rs", "#[cfg(debug_assertions)]\nfn kept() {}\n");
+    assert!(other.iter().any(|hit| hit.contains("rule=T4")), "{other:?}");
+    let hidden = token_violations("sample.rs", "pub fn f() { debug_assert!(true); }\n");
+    assert!(
+        hidden.iter().any(|hit| hit.contains("rule=T4")),
+        "{hidden:?}"
+    );
+    let inside_string = token_violations("sample.rs", "pub fn f() -> &'static str { \"cfg\" }\n");
+    assert!(inside_string.is_empty(), "{inside_string:?}");
+}
+
+#[test]
+fn test_015_t4_committed_width_sources_use_only_cfg_test() -> Result<(), String> {
+    let root = repo_root();
+    for path in width_sources(&root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let hits = token_violations(&file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_t1_width_defines_no_static_item() -> Result<(), String> {
+    let root = repo_root();
+    for path in width_sources(&root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let hits = static_items(&file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_t5_embedded_with_is_not_a_width_item() -> Result<(), String> {
+    let root = repo_root();
+    for path in width_sources(&root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        if tokenize(&text).iter().any(|token| token == "embedded_with") {
+            return Err(format!("rule=T5 file={file} item=embedded_with"));
+        }
+        let hits = const_generic_production_violations(&file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    // B1: a runtime choice through a const item that is not the one builder.
+    // Tokens and statics stay clean, so only T5 names this shape.
+    let b1 = "\
+pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;
+fn build_intersection<const B: bool>() -> bool { B }
+const YES: bool = true;
+fn pick<const B: bool>() -> bool { build_intersection::<B>() }
+pub fn f(wide: bool) -> bool {
+    if wide { pick::<YES>() } else { pick::<ADOPTS_LAST_COLUMN_EXCEPTION>() }
+}
+";
+    if !token_violations("b1.rs", b1).is_empty() || !static_items("b1.rs", b1).is_empty() {
+        return Err("rule=T5 file=b1.rs item=f".to_owned());
+    }
+    let hits = const_generic_production_violations("b1.rs", b1);
+    if hits.iter().any(|hit| hit == "rule=T5 file=b1.rs item=f") {
+        Ok(())
+    } else {
+        Err("rule=T5 file=b1.rs item=f".to_owned())
+    }
+}
+
+#[test]
+fn test_015_t1_t2_t3_standalone_build_dev_and_release() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let staged = stage_guard(&root)?;
+    for release in [false, true] {
+        run_profile(&staged, release)?;
+        assert_dep_info(&root, &staged, release)?;
+        let mir = mir_text(&staged, release)?;
+        let hits = mir_violations_of_width(&root, &mir)?;
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+/// Where a MIR item lives. `Unattributed` is default-deny for a `width::` reference (T5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    Width,
+    Cache,
+    Serde,
+    Outside,
+    Unattributed,
+}
+
+fn file_place(path: &Path) -> Place {
+    let text = path.to_string_lossy();
+    if text.ends_with("/width_cache.rs") {
+        return Place::Cache;
+    }
+    if text.ends_with("/width_serde.rs") {
+        return Place::Serde;
+    }
+    if text.ends_with("/width.rs") || text.contains("/width/") {
+        return Place::Width;
+    }
+    Place::Outside
+}
+
+fn following_ident(src: &str, index: &mut usize) -> Option<String> {
+    let bytes = src.as_bytes();
+    while *index < bytes.len() {
+        if let Some(next) = skip_trivia_or_literal(src, *index) {
+            *index = next;
+            continue;
+        }
+        break;
+    }
+    if *index >= bytes.len() {
+        return None;
+    }
+    let byte = bytes[*index];
+    if !(byte.is_ascii_alphabetic() || byte == b'_') {
+        return None;
+    }
+    let start = *index;
+    *index += 1;
+    while *index < bytes.len() && (bytes[*index].is_ascii_alphanumeric() || bytes[*index] == b'_') {
+        *index += 1;
+    }
+    Some(src[start..*index].to_owned())
+}
+
+/// Module-level item names. Methods and `mod tests` bodies are not names of a bare MIR header.
+fn module_level_names(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut index = 0;
+    let mut depth: i32 = 0;
+    let mut names = Vec::new();
+    while index < bytes.len() {
+        if let Some(next) = skip_trivia_or_literal(src, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                index += 1;
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if depth == 0
+                    && matches!(
+                        &src[start..index],
+                        "fn" | "const" | "static" | "struct" | "enum" | "type" | "trait"
+                    )
+                    && let Some(name) = following_ident(src, &mut index)
+                {
+                    names.push(name);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    names
+}
+
+fn item_index(root: &Path) -> Result<BTreeMap<String, Place>, String> {
+    let src = root.join("crates/hoh-client/src");
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    let mut index = BTreeMap::new();
+    for path in files {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let place = file_place(&path);
+        for name in module_level_names(&text) {
+            index
+                .entry(name)
+                .and_modify(|old| {
+                    if *old != place {
+                        *old = Place::Unattributed;
+                    }
+                })
+                .or_insert(place);
+        }
+    }
+    Ok(index)
+}
+
+fn def_path(header: &str) -> &str {
+    let rest = header.trim_start();
+    let rest = rest
+        .strip_prefix("fn ")
+        .or_else(|| rest.strip_prefix("const "))
+        .or_else(|| rest.strip_prefix("static "))
+        .unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        if bytes[end] == b'(' {
+            break;
+        }
+        if bytes[end] == b':' {
+            let next_is_colon = end + 1 < bytes.len() && bytes[end + 1] == b':';
+            let prev_is_colon = end > 0 && bytes[end - 1] == b':';
+            if next_is_colon || prev_is_colon {
+                end += 1;
+                continue;
+            }
+            break;
+        }
+        end += 1;
+    }
+    rest[..end].trim()
+}
+
+fn is_mir_header(line: &str) -> bool {
+    !line.starts_with(' ')
+        && (line.starts_with("fn ") || line.starts_with("const ") || line.starts_with("static "))
+}
+
+fn header_place(header: &str, index: &BTreeMap<String, Place>) -> Place {
+    if header.contains("/src/width.rs") || header.contains("/src/width/") {
+        return Place::Width;
+    }
+    if header.contains("/src/width_cache.rs") {
+        return Place::Cache;
+    }
+    if header.contains("/src/width_serde.rs") {
+        return Place::Serde;
+    }
+    if header.contains("/src/") {
+        return Place::Outside;
+    }
+    let path = def_path(header);
+    if path.starts_with("width::")
+        || path.starts_with("classify::")
+        || path.starts_with("embedded::")
+        || path.starts_with("observed::")
+    {
+        return Place::Width;
+    }
+    if path.starts_with("width_cache::") {
+        return Place::Cache;
+    }
+    if path.starts_with("width_serde::") {
+        return Place::Serde;
+    }
+    let owner = path
+        .split("::")
+        .next()
+        .unwrap_or(path)
+        .split('{')
+        .next()
+        .unwrap_or(path)
+        .split('[')
+        .next()
+        .unwrap_or(path);
+    if let Some(place) = index.get(owner).copied()
+        && place != Place::Unattributed
+        && place != Place::Outside
+    {
+        return place;
+    }
+    if path.contains("::") {
+        return Place::Outside;
+    }
+    index.get(owner).copied().unwrap_or(Place::Unattributed)
+}
+
+fn item_label(header: &str) -> String {
+    // `fn path::<impl at file.rs:1:1>::name` — a span colon is not the end of the item name.
+    let head = header.split('(').next().unwrap_or(header);
+    if let Some(at) = head.rfind(">::") {
+        return leading_ident(&head[at + 3..])
+            .unwrap_or("unknown")
+            .to_owned();
+    }
+    let path = def_path(header);
+    let last = path.rsplit("::").next().unwrap_or(path);
+    let last = last.split('{').next().unwrap_or(last).trim();
+    if last.is_empty() {
+        "unknown".to_owned()
+    } else {
+        last.to_owned()
+    }
+}
+
+fn name_allowed(place: Place, name: &str) -> bool {
+    if matches!(
+        name,
+        "of" | "build" | "expand" | "compress" | "build_intersection"
+    ) {
+        return false;
+    }
+    match place {
+        Place::Width => true,
+        Place::Cache => matches!(
+            name,
+            "build_production_intersection" | "Intersection" | "TableError" | "embedded"
+        ),
+        Place::Serde => matches!(
+            name,
+            "Cell" | "Screen" | "Pane" | "Stage" | "Case" | "Observation"
+        ),
+        Place::Outside | Place::Unattributed => {
+            matches!(
+                name,
+                "build_production_intersection"
+                    | "Intersection"
+                    | "cells"
+                    | "columns"
+                    | "draw"
+                    | "layout"
+                    | "fallback"
+                    | "TableError"
+                    | "Drawn"
+                    | "Placed"
+                    | "Cell"
+                    | "Measure"
+                    | "CaseResult"
+                    | "CaseResults"
+            ) || name.starts_with("last_column_")
+        }
+    }
+}
+
+fn leading_ident(text: &str) -> Option<&str> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for ch in chars {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(&text[..end])
+}
+
+fn width_path_names(line: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("width::") {
+        let mut after = &rest[at + 7..];
+        loop {
+            if let Some(stripped) = after
+                .strip_prefix("classify::")
+                .or_else(|| after.strip_prefix("embedded::"))
+                .or_else(|| after.strip_prefix("observed::"))
+            {
+                after = stripped;
+                continue;
+            }
+            break;
+        }
+        if let Some(name) = leading_ident(after) {
+            names.push(name);
+            let more = &after[name.len()..];
+            if let Some(rest2) = more.strip_prefix("::")
+                && let Some(name2) = leading_ident(rest2)
+            {
+                names.push(name2);
+            }
+        }
+        rest = &rest[at + 7..];
+    }
+    names
+}
+
+fn bare_callees(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    let mut names = Vec::new();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let preceded_by_colon = start > 0 && bytes[start - 1] == b':';
+            if !preceded_by_colon && index < bytes.len() && bytes[index] == b'(' {
+                names.push(&line[start..index]);
+            }
+            continue;
+        }
+        index += 1;
+    }
+    names
+}
+
+fn width_const_generic(line: &str) -> bool {
+    let mut flagged = line.contains("::<true>") || line.contains("::<false>");
+    let mut rest = line;
+    while let Some(at) = rest.find("::<{") {
+        let after = &rest[at + 4..];
+        if !after.starts_with("closure") {
+            flagged = true;
+            break;
+        }
+        rest = &rest[at + 4..];
+    }
+    if !flagged {
+        return false;
+    }
+    line.contains("width::")
+        || line.contains("build_intersection")
+        || line.contains("::build::<")
+        || line.contains("::of::<")
+        || line.contains("::expand::<")
+        || line.contains("::compress::<")
+}
+
+fn line_violation(
+    place: Place,
+    item: &str,
+    line: &str,
+    index: &BTreeMap<String, Place>,
+) -> Option<String> {
+    let hit = || format!("rule=T5 file=mir item={item}");
+    if place == Place::Unattributed && line.contains("width::") {
+        return Some(hit());
+    }
+    for name in width_path_names(line) {
+        if !name_allowed(place, name) {
+            return Some(hit());
+        }
+    }
+    for callee in bare_callees(line) {
+        let unique_width = index.get(callee).copied() == Some(Place::Width);
+        let refused = matches!(
+            callee,
+            "of" | "build" | "expand" | "compress" | "build_intersection"
+        );
+        if (unique_width || refused) && !name_allowed(place, callee) {
+            return Some(hit());
+        }
+    }
+    if width_const_generic(line) {
+        return Some(hit());
+    }
+    None
+}
+
+fn production_violations(mir: &str, index: &BTreeMap<String, Place>) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut place = Place::Unattributed;
+    let mut item = String::from("unknown");
+    for line in mir.lines() {
+        if is_mir_header(line) {
+            place = header_place(line, index);
+            item = item_label(line);
+        }
+        if place == Place::Width {
+            continue;
+        }
+        if let Some(hit) = line_violation(place, &item, line, index) {
+            hits.push(hit);
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let meta = fs::symlink_metadata(from).map_err(|err| err.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("rule=T1 file={} item=symlink", from.display()));
+    }
+    fs::copy(from, to).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|err| err.to_string())?;
+    let entries = fs::read_dir(from).map_err(|err| err.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let src = entry.path();
+        let dest = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src).map_err(|err| err.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("rule=T1 file={} item=symlink", src.display()));
+        }
+        if meta.is_dir() {
+            copy_tree(&src, &dest)?;
+        } else if meta.is_file() {
+            fs::copy(&src, &dest).map_err(|err| err.to_string())?;
+        } else {
+            return Err(format!("rule=T1 file={} item=kind", src.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Private crate at the same depth as the guard, so `include_bytes!` paths resolve.
+/// `tests/` is a symlink inside the scratch directory only, never in the repository.
+fn stage_plant(root: &Path, append: &str) -> Result<Staged, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let scratch = scratch_root().join(format!("s4b2f2b-plant-{stamp}"));
+    let package = scratch.join("tools/width-nostd");
+    if let Err(err) = fs::create_dir_all(package.join("src")) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(err.to_string());
+    }
+    let width_rs = root.join("crates/hoh-client/src/width.rs");
+    let mut text = fs::read_to_string(&width_rs).map_err(|err| err.to_string())?;
+    text.push_str(append);
+    if let Err(err) = fs::write(package.join("src/width.rs"), text) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(err.to_string());
+    }
+    if let Err(err) = copy_tree(
+        &root.join("crates/hoh-client/src/width"),
+        &package.join("src/width"),
+    ) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(err);
+    }
+    let template = fs::read_to_string(root.join("tools/width-nostd/src/lib.rs"))
+        .map_err(|err| err.to_string())?;
+    if let Err(err) = fs::write(package.join("src/lib.rs"), template) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(err.to_string());
+    }
+    if let Err(err) = symlink(root.join("tests"), scratch.join("tests")) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(format!("rule=T1 file=plant item=link {err}"));
+    }
+    let manifest_text = "\
+[workspace]\n\n[package]\nname = \"hoh-width-nostd\"\nversion = \"0.0.0\"\n\
+edition = \"2024\"\nrust-version = \"1.99\"\nlicense = \"MIT\"\npublish = false\n\n\
+[lib]\npath = \"src/lib.rs\"\ntest = false\ndoctest = false\n\n\
+[dependencies]\n\
+serde = { version = \"1.0.229\", default-features = false, features = [\"derive\", \"alloc\"] }\n\
+serde_json = { version = \"1.0.154\", default-features = false, features = [\"alloc\"] }\n\
+unicode-segmentation = \"1.13.3\"\n";
+    let manifest = package.join("Cargo.toml");
+    if let Err(err) = fs::write(&manifest, manifest_text) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(err.to_string());
+    }
+    Ok(Staged {
+        package,
+        manifest,
+        target: scratch.join("target"),
+        scratch,
+        locked: false,
+    })
+}
+
+fn emit_client_mir(root: &Path, target: &Path, mir: &Path) -> Result<(), String> {
+    let mut command = Command::new("timeout");
+    command
+        .arg("900")
+        .arg(cargo_program())
+        .arg("rustc")
+        .arg("--offline")
+        .arg("--locked")
+        .arg("-p")
+        .arg("hoh-client")
+        .arg("--lib")
+        .arg("--")
+        .arg(format!("--emit=mir={}", mir.display()));
+    command.env("CARGO_TARGET_DIR", target);
+    command.env("CARGO_TERM_COLOR", "never");
+    command.current_dir(root);
+    let output = command
+        .output()
+        .map_err(|err| format!("rule=T5 file=cargo item=spawn {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stderr
+        .lines()
+        .find(|line| line.contains("error"))
+        .unwrap_or("build failed");
+    Err(format!("rule=T5 file=hoh-client item=mir {first}"))
+}
+
+#[derive(Debug)]
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(label: &str) -> Result<Scratch, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let dir = scratch_root().join(format!("s4b2f2-{label}-{stamp}"));
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    Ok(Scratch(dir))
+}
+
+#[test]
+fn test_015_t5_only_t5_catches_intersection_of_outside_width() {
+    let index = BTreeMap::new();
+    let of_call = "\
+fn tui::<impl at crates/hoh-client/src/tui/app.rs:1:1: 1:2>::render() {\n\
+    _1 = width::Intersection::of(move _2, move _3) -> bb0;\n\
+}\n";
+    let hits = production_violations(of_call, &index);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=render")),
+        "{hits:?}"
+    );
+    let cells = "\
+fn tui::<impl at crates/hoh-client/src/tui/app.rs:1:1: 1:2>::render() {\n\
+    _1 = width::Intersection::cells(copy _1, copy _2) -> bb0;\n\
+}\n";
+    assert!(production_violations(cells, &index).is_empty());
+    let other_of = "\
+fn artifact::<impl at crates/hoh-client/src/artifact.rs:1:1: 1:2>::go() {\n\
+    _1 = Admission::of(copy _2) -> bb0;\n\
+}\n";
+    assert!(production_violations(other_of, &index).is_empty());
+    let unattributed = "\
+fn mystery() {\n\
+    _1 = width::fallback(copy _2) -> bb0;\n\
+}\n";
+    let denied = production_violations(unattributed, &index);
+    assert!(
+        denied
+            .iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=mystery")),
+        "{denied:?}"
+    );
+    let generic = "\
+fn width_cache::<impl at crates/hoh-client/src/width_cache.rs:1:1: 1:2>::embedded() {\n\
+    _1 = width::Intersection::build::<true>(move _2) -> bb0;\n\
+}\n";
+    let choice = production_violations(generic, &index);
+    assert!(
+        choice
+            .iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=embedded")),
+        "{choice:?}"
+    );
+    assert!(
+        mir_violations(of_call).is_empty(),
+        "T3 must not be what catches Intersection::of"
+    );
+}
+
+#[test]
+fn test_015_t1_only_t1_catches_std_in_width() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let append = "\npub fn t1_std_plant() {\n    let _ = std::env::args();\n}\n";
+    let staged = stage_plant(&root, append)?;
+    let planted =
+        fs::read_to_string(staged.package.join("src/width.rs")).map_err(|err| err.to_string())?;
+    if !token_violations("width.rs", &planted).is_empty() {
+        return Err("rule=T1 file=width item=plant".to_owned());
+    }
+    match run_profile(&staged, false) {
+        Ok(()) => Err("rule=T1 file=width item=plant".to_owned()),
+        Err(err) if err.contains("rule=T1") && err.contains("std") => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[test]
+fn test_015_t2_only_t2_catches_an_extra_file() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let append = "\npub const T2_PLANT: &[u8] = include_bytes!(\"plant.bin\");\n";
+    let staged = stage_plant(&root, append)?;
+    fs::write(staged.package.join("src/plant.bin"), b"plant").map_err(|err| err.to_string())?;
+    let planted =
+        fs::read_to_string(staged.package.join("src/width.rs")).map_err(|err| err.to_string())?;
+    if !token_violations("width.rs", &planted).is_empty() {
+        return Err("rule=T2 file=width item=plant".to_owned());
+    }
+    run_profile(&staged, false)?;
+    let mir = mir_text(&staged, false)?;
+    let mir_hits = mir_violations_of_width(&root, &mir)?;
+    if !mir_hits.is_empty() {
+        return Err(mir_hits.join("\n"));
+    }
+    let files = dep_files(&staged, false)?;
+    let found = files
+        .iter()
+        .any(|path| path.file_name().and_then(|name| name.to_str()) == Some("plant.bin"));
+    if found {
+        Ok(())
+    } else {
+        Err("rule=T2 file=dep-info item=plant".to_owned())
+    }
+}
+
+#[test]
+fn test_015_t3_only_t3_catches_a_generic_iterator() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let append = "\npub fn t3_iter_plant<I: core::iter::Iterator<Item = u8>>(mut it: I) -> Option<u8> {\n    it.next()\n}\n";
+    let staged = stage_plant(&root, append)?;
+    let planted =
+        fs::read_to_string(staged.package.join("src/width.rs")).map_err(|err| err.to_string())?;
+    if !token_violations("width.rs", &planted).is_empty() {
+        return Err("rule=T3 file=width item=plant".to_owned());
+    }
+    run_profile(&staged, false)?;
+    let files = dep_files(&staged, false)?;
+    if files
+        .iter()
+        .any(|path| path.file_name().and_then(|name| name.to_str()) == Some("plant.bin"))
+    {
+        return Err("rule=T3 file=dep-info item=plant".to_owned());
+    }
+    let mir = mir_text(&staged, false)?;
+    let hits = mir_violations_of_width(&root, &mir)?;
+    if hits.iter().any(|hit| hit.contains("rule=T3")) {
+        Ok(())
+    } else {
+        Err("rule=T3 file=mir item=t3_iter_plant".to_owned())
+    }
+}
+
+#[test]
+fn test_015_t4_only_t4_catches_cfg_debug_assertions() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let append = "\n#[cfg(debug_assertions)]\npub fn t4_cfg_plant() -> u8 {\n    1\n}\n";
+    let staged = stage_plant(&root, append)?;
+    let planted =
+        fs::read_to_string(staged.package.join("src/width.rs")).map_err(|err| err.to_string())?;
+    let tokens = token_violations("width.rs", &planted);
+    if !tokens.iter().any(|hit| hit.contains("rule=T4")) {
+        return Err("rule=T4 file=width item=t4_cfg_plant".to_owned());
+    }
+    run_profile(&staged, false)?;
+    let mir = mir_text(&staged, false)?;
+    let hits = mir_violations_of_width(&root, &mir)?;
+    if hits.is_empty() {
+        Ok(())
+    } else {
+        Err(hits.join("\n"))
+    }
+}
+
+#[test]
+fn test_015_t5_client_production_names_are_allowlisted() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let scratch = scratch("client")?;
+    let mir_path = scratch.0.join("client.mir");
+    let target = scratch.0.join("target");
+    emit_client_mir(&root, &target, &mir_path)?;
+    let mir = fs::read_to_string(&mir_path).map_err(|err| err.to_string())?;
+    let index = item_index(&root)?;
+    let hits = production_violations(&mir, &index);
+    if hits.is_empty() {
+        Ok(())
+    } else {
+        Err(hits.join("\n"))
+    }
+}
+
+fn digest_bin(root: &Path, target: &Path, release: bool) -> Result<PathBuf, String> {
+    let mut command = Command::new("timeout");
+    command
+        .arg("240")
+        .arg(cargo_program())
+        .arg("build")
+        .arg("--offline")
+        .arg("--locked")
+        .arg("-p")
+        .arg("hoh-width-nostd")
+        .arg("--bin")
+        .arg("width_digest");
+    if release {
+        command.arg("--release");
+    }
+    command.env("CARGO_TARGET_DIR", target);
+    command.env("CARGO_TERM_COLOR", "never");
+    command.current_dir(root);
+    let output = command
+        .output()
+        .map_err(|err| format!("rule=T6 file=cargo item=spawn {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr
+            .lines()
+            .find(|line| line.contains("error"))
+            .unwrap_or("build failed");
+        return Err(format!("rule=T6 file=width_digest item=build {first}"));
+    }
+    let profile = if release { "release" } else { "debug" };
+    Ok(target.join(profile).join("width_digest"))
+}
+
+fn payload_digest(bin: &Path, corpus: &Path) -> Result<String, String> {
+    let output = Command::new("timeout")
+        .arg("180")
+        .arg(bin)
+        .arg(corpus)
+        .output()
+        .map_err(|err| format!("rule=T6 file=width_digest item=spawn {err}"))?;
+    if !output.status.success() {
+        return Err("rule=T6 file=width_digest item=run".to_owned());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&output.stdout);
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(hex)
+}
+
+#[test]
+fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let scratch = scratch("digest")?;
+    let target = scratch.0.join("target");
+    let dev = digest_bin(&root, &target, false)?;
+    let release = digest_bin(&root, &target, true)?;
+    let corpus = root.join("tests/fixtures/terminal-width/corpus.json");
+    let dev_hash = payload_digest(&dev, &corpus)?;
+    let release_hash = payload_digest(&release, &corpus)?;
+    if dev_hash == release_hash {
+        Ok(())
+    } else {
+        Err(format!(
+            "rule=T6 file=width_digest item=profile dev={dev_hash} release={release_hash}"
+        ))
+    }
+}
+
+struct CampaignTarget(PathBuf);
+
+impl Drop for CampaignTarget {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct CaseDir(PathBuf);
+
+impl Drop for CaseDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rustc_code(stderr: &str) -> String {
+    for line in stderr.lines() {
+        if let Some(at) = line.find("error[E") {
+            let digits: String = line[at + 7..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                return format!("E{digits}");
+            }
+        }
+    }
+    if stderr.lines().any(|line| line.contains("error")) {
+        "error".to_owned()
+    } else {
+        "build".to_owned()
+    }
+}
+
+fn write_case_mount(
+    dir: &Path,
+    files: &serde_json::Map<String, serde_json::Value>,
+) -> Result<PathBuf, String> {
+    let mount = dir.join("mount");
+    fs::create_dir_all(&mount).map_err(|err| err.to_string())?;
+    for (path, value) in files {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        let Some(rel) = path.strip_prefix("hoh-client/src/") else {
+            continue;
+        };
+        if rel == "lib.rs" || rel.is_empty() {
+            continue;
+        }
+        let dest = mount.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        fs::write(&dest, text).map_err(|err| err.to_string())?;
+    }
+    let width_path = mount.join("width.rs");
+    let width = fs::read_to_string(&width_path).unwrap_or_default();
+    if (width.contains("include_str") || width.contains("include_bytes"))
+        && !mount.join("lib.rs").exists()
+    {
+        fs::write(mount.join("lib.rs"), b"\n").map_err(|err| err.to_string())?;
+    }
+    Ok(mount)
+}
+
+fn campaign_build(dir: &Path, mount: &Path, target: &Path) -> Result<std::process::Output, String> {
+    let src = dir.join("src");
+    fs::create_dir_all(&src).map_err(|err| err.to_string())?;
+    let width_rs = mount.join("width.rs");
+    if width_rs.is_file() {
+        fs::copy(&width_rs, src.join("width.rs")).map_err(|err| err.to_string())?;
+    } else {
+        fs::write(src.join("width.rs"), b"\n").map_err(|err| err.to_string())?;
+    }
+    let width_dir = mount.join("width");
+    if width_dir.is_dir() {
+        copy_tree(&width_dir, &src.join("width"))?;
+    }
+    let lib = "#![no_std]\n#![forbid(unsafe_code)]\nextern crate alloc;\n\npub mod width;\n";
+    fs::write(src.join("lib.rs"), lib).map_err(|err| err.to_string())?;
+    let manifest = "\
+[workspace]\n\n[package]\nname = \"hoh-width-nostd\"\nversion = \"0.0.0\"\n\
+edition = \"2024\"\nrust-version = \"1.99\"\nlicense = \"MIT\"\npublish = false\n\n\
+[lib]\npath = \"src/lib.rs\"\ntest = false\ndoctest = false\n\n\
+[dependencies]\n\
+serde = { version = \"1.0.229\", default-features = false, features = [\"derive\", \"alloc\"] }\n\
+serde_json = { version = \"1.0.154\", default-features = false, features = [\"alloc\"] }\n\
+unicode-segmentation = \"1.13.3\"\n";
+    fs::write(dir.join("Cargo.toml"), manifest).map_err(|err| err.to_string())?;
+    let output = Command::new("timeout")
+        .arg("180")
+        .arg(cargo_program())
+        .args(["rustc", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .args(["--", "--emit=mir,dep-info", "-D", "warnings"])
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_TERM_COLOR", "never")
+        .current_dir(dir)
+        .output()
+        .map_err(|err| format!("rule=T7 file=cargo item=spawn {err}"))?;
+    Ok(output)
+}
+
+fn push_source_rules(path: &Path, rules: &mut Vec<String>) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("width.rs");
+    if !static_items(file, &text).is_empty() {
+        rules.push("T1".to_owned());
+    }
+    if !token_violations(file, &text).is_empty() {
+        rules.push("T4".to_owned());
+    }
+    let embedded_with = tokenize(&text).iter().any(|token| token == "embedded_with");
+    if embedded_with || !const_generic_production_violations(file, &text).is_empty() {
+        rules.push("T5".to_owned());
+    }
+    Ok(())
+}
+
+fn dep_info_facts(target: &Path) -> Result<(Vec<PathBuf>, bool), String> {
+    let deps_dir = target.join("debug/deps");
+    let mut paths = Vec::new();
+    let mut env_dep = false;
+    let dep_info = newest_guard_artifact(&deps_dir, "d")?;
+    {
+        let path = dep_info;
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        if text.lines().any(|line| line.starts_with("# env-dep:")) {
+            env_dep = true;
+        }
+        for raw in text.split_whitespace() {
+            let cleaned = raw.trim_end_matches(':').trim_end_matches('\\');
+            if !cleaned.starts_with('/') {
+                continue;
+            }
+            let candidate = PathBuf::from(cleaned);
+            if !candidate.is_file() {
+                continue;
+            }
+            let full = candidate.canonicalize().unwrap_or(candidate);
+            let target_root = target
+                .canonicalize()
+                .unwrap_or_else(|_| target.to_path_buf());
+            if full.starts_with(&target_root) {
+                continue;
+            }
+            let rendered = full.to_string_lossy();
+            if rendered.contains("/registry/src/") || rendered.contains("/.cargo/") {
+                continue;
+            }
+            if !paths.contains(&full) {
+                paths.push(full);
+            }
+        }
+    }
+    paths.sort();
+    Ok((paths, env_dep))
+}
+
+fn campaign_rules(
+    mount: &Path,
+    dir: &Path,
+    target: &Path,
+    built: bool,
+) -> Result<Vec<String>, String> {
+    let mut rules = Vec::new();
+    let width_rs = mount.join("width.rs");
+    if width_rs.is_file() {
+        push_source_rules(&width_rs, &mut rules)?;
+    }
+    let width_dir = mount.join("width");
+    if width_dir.is_dir() {
+        for path in walk_rs(&width_dir)? {
+            push_source_rules(&path, &mut rules)?;
+        }
+    }
+    if !built {
+        return Ok(rules);
+    }
+    let (deps, env_dep) = dep_info_facts(target)?;
+    let dir_full = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let src = dir_full.join("src");
+    let width_root = src.join("width");
+    let mut extra = false;
+    for path in &deps {
+        let under_width = path.starts_with(&width_root) || path == &src.join("width.rs");
+        let guard_lib = path == &src.join("lib.rs");
+        if under_width {
+            push_source_rules(path, &mut rules)?;
+        }
+        if !under_width && !guard_lib {
+            extra = true;
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                push_source_rules(path, &mut rules)?;
+            }
+        }
+    }
+    if extra || env_dep {
+        rules.push("T2".to_owned());
+    }
+    if let Ok(mir) = mir_only(target) {
+        let mut names = builtin_types();
+        if let Ok(text) = fs::read_to_string(&width_rs) {
+            names.extend(module_level_names(&text));
+        }
+        for path in walk_rs(&width_dir).unwrap_or_default() {
+            if let Ok(text) = fs::read_to_string(&path) {
+                names.extend(module_level_names(&text));
+            }
+        }
+        if !mir_violations_against(&mir, &names).is_empty() {
+            rules.push("T3".to_owned());
+        }
+    }
+    Ok(rules)
+}
+
+fn walk_rs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current).map_err(|err| err.to_string())? {
+            let path = entry.map_err(|err| err.to_string())?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn mir_only(target: &Path) -> Result<String, String> {
+    let deps = target.join("debug/deps");
+    let path = newest_guard_artifact(&deps, "mir")?;
+    fs::read_to_string(path).map_err(|err| err.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MirrorFile {
+    Missing,
+    Symlink,
+    File,
+}
+
+fn mirror_file(path: &Path) -> Result<MirrorFile, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(MirrorFile::Symlink),
+        Ok(meta) if meta.is_file() => Ok(MirrorFile::File),
+        Ok(_) => Err(format!("kind {}; copy: {MIRROR_COPY}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(MirrorFile::Missing),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn mirror_rel_files(src: &Path) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    match mirror_file(&src.join("width.rs"))? {
+        MirrorFile::Missing => {}
+        _ => {
+            out.insert("width.rs".to_owned());
+        }
+    }
+    let width = src.join("width");
+    match fs::symlink_metadata(&width) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "symlink tools-or-product/width; copy: {MIRROR_COPY}"
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("kind width; copy: {MIRROR_COPY}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut stack = vec![width];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|err| err.to_string())? {
+            let path = entry.map_err(|err| err.to_string())?.path();
+            let rel = path
+                .strip_prefix(src)
+                .map_err(|err| err.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+            if meta.file_type().is_symlink() || meta.is_file() {
+                out.insert(rel);
+            } else if meta.is_dir() {
+                stack.push(path);
+            } else {
+                return Err(format!("kind {rel}; copy: {MIRROR_COPY}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn path_depth(root: &Path, rel: &str) -> Result<usize, String> {
+    let path = root.join(rel);
+    let root_c = root.canonicalize().map_err(|err| err.to_string())?;
+    let path_c = path
+        .canonicalize()
+        .map_err(|_| format!("missing {rel}; copy: {MIRROR_COPY}"))?;
+    let relative = path_c
+        .strip_prefix(&root_c)
+        .map_err(|_| format!("depth {rel}; copy: {MIRROR_COPY}"))?;
+    Ok(relative.components().count())
+}
+
+/// Same relative set, same bytes, same depth. The error names one path and the copy
+/// command, and does not include file bytes (T1', T8).
+fn check_mirror(root: &Path) -> Result<(), String> {
+    let product_dir = "crates/hoh-client/src/width";
+    let mirror_dir = "tools/width-nostd/src/width";
+    let product_depth = path_depth(root, product_dir)?;
+    let guard_depth = path_depth(root, mirror_dir)?;
+    if product_depth != guard_depth {
+        return Err(format!(
+            "depth {product_dir}={product_depth} {mirror_dir}={guard_depth}; copy: {MIRROR_COPY}"
+        ));
+    }
+    let product = root.join("crates/hoh-client/src");
+    let mirror = root.join("tools/width-nostd/src");
+    let mut rels = mirror_rel_files(&product)?;
+    rels.extend(mirror_rel_files(&mirror)?);
+    for rel in rels {
+        let product_path = product.join(&rel);
+        let mirror_path = mirror.join(&rel);
+        match (mirror_file(&product_path)?, mirror_file(&mirror_path)?) {
+            (MirrorFile::Missing, MirrorFile::Missing) => {}
+            (MirrorFile::Missing, _) => {
+                return Err(format!(
+                    "extra tools/width-nostd/src/{rel}; copy: {MIRROR_COPY}"
+                ));
+            }
+            (_, MirrorFile::Missing) => {
+                return Err(format!(
+                    "missing crates/hoh-client/src/{rel}; copy: {MIRROR_COPY}"
+                ));
+            }
+            (MirrorFile::Symlink, _) | (_, MirrorFile::Symlink) => {
+                return Err(format!(
+                    "symlink crates/hoh-client/src/{rel}; copy: {MIRROR_COPY}"
+                ));
+            }
+            (MirrorFile::File, MirrorFile::File) => {
+                let left = fs::read(&product_path).map_err(|err| err.to_string())?;
+                let right = fs::read(&mirror_path).map_err(|err| err.to_string())?;
+                if left != right {
+                    return Err(format!(
+                        "differs crates/hoh-client/src/{rel}; copy: {MIRROR_COPY}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct PrivateRepo(PathBuf);
+
+impl Drop for PrivateRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private_repo_copy(label: &str) -> Result<PrivateRepo, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let root = scratch_root().join(format!("s4b2f2b-mirror-{label}-{stamp}"));
+    let real = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let pairs = [
+        (
+            real.join("crates/hoh-client/src/width.rs"),
+            root.join("crates/hoh-client/src/width.rs"),
+        ),
+        (
+            real.join("tools/width-nostd/src/width.rs"),
+            root.join("tools/width-nostd/src/width.rs"),
+        ),
+    ];
+    for (from, to) in pairs {
+        copy_file(&from, &to)?;
+    }
+    copy_tree(
+        &real.join("crates/hoh-client/src/width"),
+        &root.join("crates/hoh-client/src/width"),
+    )?;
+    copy_tree(
+        &real.join("tools/width-nostd/src/width"),
+        &root.join("tools/width-nostd/src/width"),
+    )?;
+    Ok(PrivateRepo(root))
+}
+
+#[test]
+fn test_015_t1_mirror_is_byte_identical() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    check_mirror(&root)
+}
+
+#[test]
+fn test_015_t7_mirror_one_byte_is_rejected() -> Result<(), String> {
+    let owned = private_repo_copy("byte")?;
+    let path = owned.0.join("tools/width-nostd/src/width.rs");
+    let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
+    let index = bytes
+        .len()
+        .checked_sub(1)
+        .ok_or("rule=T1 file=width.rs item=empty")?;
+    bytes[index] ^= 0x01;
+    fs::write(&path, &bytes).map_err(|err| err.to_string())?;
+    let err = check_mirror(&owned.0).map_or_else(|err| err, |_| "passed".to_owned());
+    if !err.starts_with("differs crates/hoh-client/src/width.rs; copy: ")
+        || !err.contains(MIRROR_COPY)
+    {
+        return Err(err);
+    }
+    if err.contains("The pure functions") {
+        return Err("rule=T8 file=width.rs item=content".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_t7_mirror_extra_file_is_rejected() -> Result<(), String> {
+    let owned = private_repo_copy("extra")?;
+    let path = owned.0.join("tools/width-nostd/src/width/t7_extra.rs");
+    fs::write(&path, b"fn t7_extra() {}\n").map_err(|err| err.to_string())?;
+    let err = check_mirror(&owned.0).map_or_else(|err| err, |_| "passed".to_owned());
+    if !err.starts_with("extra tools/width-nostd/src/width/t7_extra.rs; copy: ")
+        || !err.contains(MIRROR_COPY)
+    {
+        return Err(err);
+    }
+    if err.contains("fn t7_extra") {
+        return Err("rule=T8 file=t7_extra.rs item=content".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_t7_mirror_missing_file_is_rejected() -> Result<(), String> {
+    let owned = private_repo_copy("missing")?;
+    let path = owned.0.join("tools/width-nostd/src/width/classify.rs");
+    fs::remove_file(&path).map_err(|err| err.to_string())?;
+    let err = check_mirror(&owned.0).map_or_else(|err| err, |_| "passed".to_owned());
+    if !err.starts_with("missing crates/hoh-client/src/width/classify.rs; copy: ")
+        || !err.contains(MIRROR_COPY)
+    {
+        return Err(err);
+    }
+    if err.contains("fn classify") {
+        return Err("rule=T8 file=classify.rs item=content".to_owned());
+    }
+    Ok(())
+}
+
+/// T7. Ignored until a slot sets `HOH_T7_CASES` (one json object of review cases)
+/// and `HOH_T7_OUT` (the table path). A clean control stays clean. Every other case
+/// must be caught. Compiler stderr is written beside the table; the table names the rule.
+#[test]
+#[ignore = "T7 campaign"]
+fn test_015_t7_review_cases() -> Result<(), String> {
+    let cases_path = std::env::var_os("HOH_T7_CASES").ok_or("rule=T7 file=cases item=unset")?;
+    let out_path = std::env::var_os("HOH_T7_OUT").ok_or("rule=T7 file=out item=unset")?;
+    let bytes = fs::read(&cases_path).map_err(|err| err.to_string())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+    let cases = value.as_object().ok_or("rule=T7 file=cases item=object")?;
+    let mut names: Vec<&String> = cases.keys().collect();
+    names.sort();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let shared = CampaignTarget(scratch_root().join(format!("s4b2f2-campaign-{stamp}")));
+    fs::create_dir_all(&shared.0).map_err(|err| err.to_string())?;
+    let log_dir = PathBuf::from(&out_path).with_extension("d");
+    fs::create_dir_all(&log_dir).map_err(|err| err.to_string())?;
+    let mut rows = Vec::new();
+    let mut survived = 0u32;
+    for name in names {
+        let Some(files) = cases.get(name).and_then(|value| value.as_object()) else {
+            return Err("rule=T7 file=cases item=shape".to_owned());
+        };
+        let safe: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let case = CaseDir(scratch_root().join(format!("s4b2f2-case-{stamp}-{safe}")));
+        fs::create_dir_all(&case.0).map_err(|err| err.to_string())?;
+        let mount = write_case_mount(&case.0, files)?;
+        let output = campaign_build(&case.0, &mount, &shared.0)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        fs::write(log_dir.join(format!("{safe}.log")), stderr.as_bytes())
+            .map_err(|err| err.to_string())?;
+        let built = output.status.success();
+        let mut rules = campaign_rules(&mount, &case.0, &shared.0, built)?;
+        if !built {
+            rules.push(format!("T1:{}", rustc_code(&stderr)));
+        }
+        rules.sort();
+        rules.dedup();
+        let verdict = if rules.is_empty() {
+            "CLEAN".to_owned()
+        } else {
+            rules.join("+")
+        };
+        if verdict == "CLEAN" && !name.contains("clean") {
+            survived += 1;
+        }
+        rows.push(format!("{name}\t{verdict}"));
+    }
+    fs::write(&out_path, rows.join("\n") + "\n").map_err(|err| err.to_string())?;
+    if survived == 0 {
+        Ok(())
+    } else {
+        Err(format!("rule=T7 file=campaign item=survived {survived}"))
+    }
+}

@@ -7,620 +7,6 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
-/// Completely independent per-case classifier and CR-048 decision-2 oracle derived solely from
-/// CR-028 §4 rule 2 and CR-048 decisions 1-2 text (T07S4B1-104, T07S4B1-301).
-///
-/// Imports NOTHING from `classify.rs` or any other `width` module (`decode`, `text`,
-/// `CaseResult`, `CaseResults`, `PathTable`, `Intersection`, and snapshot structs are all
-/// defined and implemented locally from scratch).
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod independent {
-    use serde::Deserialize;
-    use serde_json::Value;
-    use std::borrow::Cow;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    const ROWS: u16 = 8;
-    const COLUMNS: u16 = 128;
-    const RULER: &str = "0123456789";
-    const CANONICAL_CASES: [([u16; 2], u16); 4] =
-        [([1, 0], 1), ([1, 5], 1), ([1, 5], 2), ([1, COLUMNS - 1], 1)];
-    const GRID_LEN: usize = (ROWS as usize) * (COLUMNS as usize);
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum PathKind {
-        Direct,
-        Ssh,
-        Tmux,
-        SshTmux,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    pub struct SnapCell(u16, u16, Vec<i64>, bool, bool);
-
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct SnapScreen {
-        cursor: [u16; 2],
-        cells: Vec<SnapCell>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct SnapPane {
-        origin: [u16; 2],
-        cursor: [u16; 2],
-        rows: Vec<Vec<i64>>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct SnapStage {
-        outer: SnapScreen,
-        pane: Option<SnapPane>,
-        dsr: Option<[u16; 2]>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct SnapCase {
-        start: [u16; 2],
-        copies: u16,
-        before_ruler: SnapStage,
-        after_ruler: SnapStage,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum IndepCaseResult {
-        Safe(u16),
-        Unsafe(Vec<String>),
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct IndepCaseResults {
-        pub start: IndepCaseResult,
-        pub non_zero: IndepCaseResult,
-        pub concatenation: IndepCaseResult,
-        pub last_column: IndepCaseResult,
-    }
-
-    impl IndepCaseResults {
-        fn is_well_formed(&self) -> bool {
-            [
-                &self.start,
-                &self.non_zero,
-                &self.concatenation,
-                &self.last_column,
-            ]
-            .into_iter()
-            .all(|case| match case {
-                IndepCaseResult::Safe(n) => *n > 0,
-                IndepCaseResult::Unsafe(reasons) => {
-                    !reasons.is_empty() && reasons.iter().all(|r| !r.is_empty())
-                }
-            })
-        }
-
-        fn has_any_unsafe(&self) -> bool {
-            matches!(self.start, IndepCaseResult::Unsafe(_))
-                || matches!(self.non_zero, IndepCaseResult::Unsafe(_))
-                || matches!(self.concatenation, IndepCaseResult::Unsafe(_))
-                || matches!(self.last_column, IndepCaseResult::Unsafe(_))
-        }
-
-        pub fn union_reasons(&self) -> BTreeSet<String> {
-            let mut union = BTreeSet::new();
-            for case in [
-                &self.start,
-                &self.non_zero,
-                &self.concatenation,
-                &self.last_column,
-            ] {
-                if let IndepCaseResult::Unsafe(reasons) = case {
-                    for reason in reasons {
-                        union.insert(reason.clone());
-                    }
-                }
-            }
-            union
-        }
-    }
-
-    /// Raw committed table read directly from JSON without calling `PathTable` or `classify.rs`.
-    pub struct RawCommittedTable {
-        pub path: PathKind,
-        pub observations: Vec<RawObservation>,
-        pub ranges: Vec<(u32, u32, usize)>,
-        pub sequences: BTreeMap<Vec<u32>, usize>,
-    }
-
-    pub struct RawObservation {
-        pub cells: Option<u16>,
-        pub unsafe_reasons: BTreeSet<String>,
-        pub cases: Vec<SnapCase>,
-    }
-
-    impl RawCommittedTable {
-        pub fn from_json_bytes(bytes: &[u8]) -> Self {
-            let value: Value = serde_json::from_slice(bytes).unwrap();
-            let path = match value["path"].as_str().unwrap() {
-                "direct" => PathKind::Direct,
-                "ssh" => PathKind::Ssh,
-                "tmux" => PathKind::Tmux,
-                "ssh-tmux" => PathKind::SshTmux,
-                other => panic!("unknown path in committed table: {other}"),
-            };
-            let observations = value["observations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|o| RawObservation {
-                    cells: o["cells"].as_u64().map(|n| u16::try_from(n).unwrap()),
-                    unsafe_reasons: o["unsafe_reasons"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|s| s.as_str().unwrap().to_owned())
-                        .collect(),
-                    cases: serde_json::from_value(o["cases"].clone()).unwrap(),
-                })
-                .collect();
-            let ranges = value["ranges"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| {
-                    (
-                        u32::try_from(r["first"].as_u64().unwrap()).unwrap(),
-                        u32::try_from(r["last"].as_u64().unwrap()).unwrap(),
-                        usize::try_from(r["observation"].as_u64().unwrap()).unwrap(),
-                    )
-                })
-                .collect();
-            let sequences = value["sequences"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| {
-                    let item = s["item"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|cp| u32::try_from(cp.as_u64().unwrap()).unwrap())
-                        .collect();
-                    let obs = usize::try_from(s["observation"].as_u64().unwrap()).unwrap();
-                    (item, obs)
-                })
-                .collect();
-            Self {
-                path,
-                observations,
-                ranges,
-                sequences,
-            }
-        }
-
-        fn observation_for(&self, item: &[u32]) -> Option<&RawObservation> {
-            let idx = match item {
-                [cp] => {
-                    let pos = self.ranges.partition_point(|r| r.1 < *cp);
-                    self.ranges.get(pos).filter(|r| r.0 <= *cp).map(|r| r.2)?
-                }
-                seq if seq.len() >= 2 => *self.sequences.get(seq)?,
-                _ => return None,
-            };
-            self.observations.get(idx)
-        }
-    }
-
-    fn decode_tokens(tokens: &[i64], item: &[u32]) -> Option<String> {
-        let mut out = String::with_capacity(tokens.len());
-        for &tok in tokens {
-            let cp = if tok < 0 {
-                let idx = usize::try_from(-tok - 1).ok()?;
-                *item.get(idx)?
-            } else {
-                u32::try_from(tok).ok()?
-            };
-            out.push(char::from_u32(cp)?);
-        }
-        Some(out)
-    }
-
-    fn scalars_to_text(item: &[u32]) -> Option<String> {
-        let mut out = String::with_capacity(item.len());
-        for &cp in item {
-            out.push(char::from_u32(cp)?);
-        }
-        Some(out)
-    }
-
-    fn snap_pos(cursor: [u16; 2]) -> i32 {
-        i32::from(cursor[0]) * i32::from(COLUMNS) + i32::from(cursor[1])
-    }
-
-    fn snap_local(stage: &SnapStage) -> Cow<'_, SnapStage> {
-        let Some(pane) = &stage.pane else {
-            return Cow::Borrowed(stage);
-        };
-        if pane.origin == [0, 0] {
-            return Cow::Borrowed(stage);
-        }
-        let mut local = stage.clone();
-        local.outer.cursor = [
-            stage.outer.cursor[0].saturating_sub(pane.origin[0]),
-            stage.outer.cursor[1].saturating_sub(pane.origin[1]),
-        ];
-        local.outer.cells.retain_mut(|cell| {
-            let Some(row) = cell.0.checked_sub(pane.origin[0]) else {
-                return false;
-            };
-            let Some(col) = cell.1.checked_sub(pane.origin[1]) else {
-                return false;
-            };
-            cell.0 = row;
-            cell.1 = col;
-            row < ROWS && col < COLUMNS
-        });
-        if let Some(pane) = &mut local.pane {
-            pane.origin = [0, 0];
-        }
-        Cow::Owned(local)
-    }
-
-    fn snap_logical_cursor(stage: &SnapStage) -> [u16; 2] {
-        stage.pane.as_ref().map_or(stage.outer.cursor, |pane| {
-            [
-                pane.cursor[0] + pane.origin[0],
-                pane.cursor[1] + pane.origin[1],
-            ]
-        })
-    }
-
-    fn index_screen(screen: &SnapScreen, origin: [u16; 2]) -> [Option<&SnapCell>; GRID_LEN] {
-        let mut grid = [None; GRID_LEN];
-        for cell in &screen.cells {
-            let Some(row) = cell.0.checked_sub(origin[0]) else {
-                continue;
-            };
-            let Some(col) = cell.1.checked_sub(origin[1]) else {
-                continue;
-            };
-            if row < ROWS && col < COLUMNS {
-                let idx = usize::from(row) * usize::from(COLUMNS) + usize::from(col);
-                if grid[idx].is_none() {
-                    grid[idx] = Some(cell);
-                }
-            }
-        }
-        grid
-    }
-
-    fn grid_row_line(
-        grid: &[Option<&SnapCell>; GRID_LEN],
-        row: usize,
-        item: &[u32],
-    ) -> Option<String> {
-        let mut out = String::new();
-        let base = row * usize::from(COLUMNS);
-        for col in 0..usize::from(COLUMNS) {
-            match grid[base + col] {
-                Some(cell) if cell.4 => {}
-                Some(cell) => out.push_str(&decode_tokens(&cell.2, item)?),
-                None => out.push(' '),
-            }
-        }
-        Some(out)
-    }
-
-    fn grid_has_unpaired_continuation(grid: &[Option<&SnapCell>; GRID_LEN]) -> bool {
-        grid.iter().enumerate().any(|(idx, slot)| {
-            let Some(cell) = slot else {
-                return false;
-            };
-            if !cell.4 {
-                return false;
-            }
-            let col = idx % usize::from(COLUMNS);
-            if col == 0 {
-                return true;
-            }
-            !grid[idx - 1].is_some_and(|prev| prev.3 && !prev.4)
-        })
-    }
-
-    fn grid_segment(
-        grid: &[Option<&SnapCell>; GRID_LEN],
-        start: i32,
-        end: i32,
-        item: &[u32],
-    ) -> Option<String> {
-        let mut out = String::new();
-        for at in start..end {
-            let cell = usize::try_from(at)
-                .ok()
-                .and_then(|idx| grid.get(idx).copied().flatten());
-            match cell {
-                Some(c) if c.4 => {}
-                Some(c) => out.push_str(&decode_tokens(&c.2, item)?),
-                None => {
-                    let wrapped_wide = at % i32::from(COLUMNS) == i32::from(COLUMNS) - 1
-                        && usize::try_from(at + 1)
-                            .ok()
-                            .and_then(|idx| grid.get(idx).copied().flatten())
-                            .is_some_and(|c| c.3);
-                    if !wrapped_wide {
-                        out.push(' ');
-                    }
-                }
-            }
-        }
-        Some(out)
-    }
-
-    /// Independent per-case evaluation of CR-028 §4 rule 2 predicates directly from raw case
-    /// snapshots, without importing anything from `classify.rs` (T07S4B1-104, T07S4B1-301).
-    pub fn classify_four_cases(
-        path: PathKind,
-        cases: &[SnapCase],
-        item: &[u32],
-    ) -> Option<(Option<u16>, IndepCaseResults)> {
-        if cases.len() != CANONICAL_CASES.len()
-            || cases
-                .iter()
-                .zip(CANONICAL_CASES)
-                .any(|(c, (start, copies))| c.start != start || c.copies != copies)
-        {
-            return None;
-        }
-        let (need_pane, need_dsr) = match path {
-            PathKind::Direct => (false, false),
-            PathKind::Ssh => (false, true),
-            PathKind::Tmux | PathKind::SshTmux => (true, true),
-        };
-        if !cases.iter().all(|c| {
-            [&c.before_ruler, &c.after_ruler]
-                .into_iter()
-                .all(|s| (!need_pane || s.pane.is_some()) && (!need_dsr || s.dsr.is_some()))
-        }) {
-            return None;
-        }
-
-        let first_local = snap_local(&cases[0].before_ruler);
-        let span = snap_pos(first_local.outer.cursor) - snap_pos(cases[0].start);
-        let original = scalars_to_text(item)?;
-        let mut results = Vec::with_capacity(4);
-
-        for (index, case) in cases.iter().enumerate() {
-            let mut reasons = BTreeSet::new();
-            if index == 0 && span <= 0 {
-                reasons.insert("zero-or-negative-span".to_owned());
-            }
-            for stage in [&case.before_ruler, &case.after_ruler] {
-                if let Some(pane) = &stage.pane {
-                    let absolute = [
-                        pane.cursor[0] + pane.origin[0],
-                        pane.cursor[1] + pane.origin[1],
-                    ];
-                    let visible = |cursor: [u16; 2]| {
-                        [
-                            cursor[0],
-                            cursor[1].min(pane.origin[1].saturating_add(COLUMNS - 1)),
-                        ]
-                    };
-                    if visible(stage.outer.cursor) != visible(absolute)
-                        || stage.dsr != Some(pane.cursor)
-                    {
-                        reasons.insert("layer-cursors-disagree".to_owned());
-                    }
-                    if pane.rows.len() != usize::from(ROWS) {
-                        reasons.insert("layer-cells-disagree".to_owned());
-                    }
-                    let grid = index_screen(&stage.outer, pane.origin);
-                    for (row, captured) in pane.rows.iter().enumerate() {
-                        let line = grid_row_line(&grid, row, item)?;
-                        let expected = decode_tokens(captured, item)?;
-                        if line.trim_end_matches(' ') != expected.trim_end_matches(' ') {
-                            reasons.insert("layer-cells-disagree".to_owned());
-                        }
-                    }
-                } else if stage.dsr.is_some_and(|dsr| dsr != stage.outer.cursor) {
-                    reasons.insert("dsr-cursor-disagrees".to_owned());
-                }
-            }
-            let before = snap_local(&case.before_ruler);
-            let after = snap_local(&case.after_ruler);
-            let before_grid = index_screen(&before.outer, [0, 0]);
-            let after_grid = index_screen(&after.outer, [0, 0]);
-            let start_pos = snap_pos(case.start);
-            let end = snap_pos(snap_logical_cursor(&before));
-            let after_end = snap_pos(snap_logical_cursor(&after));
-            let delta = end - start_pos;
-
-            if index < 3 {
-                if delta != span * i32::from(case.copies) {
-                    reasons.insert("neighbour-dependent-span".to_owned());
-                }
-            } else {
-                let start_idx =
-                    usize::from(case.start[0]) * usize::from(COLUMNS) + usize::from(case.start[1]);
-                let at_start = before_grid.get(start_idx).copied().flatten();
-                let next_row_idx = usize::from(case.start[0] + 1) * usize::from(COLUMNS);
-                let wrapped_wide = span >= 2
-                    && at_start.is_none()
-                    && before_grid
-                        .get(next_row_idx)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|c| c.3)
-                    && before_grid
-                        .get(next_row_idx + 1)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|c| c.4);
-                if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide)
-                {
-                    reasons.insert("last-column-span-drift".to_owned());
-                }
-            }
-            if after_end - end != RULER.len() as i32 {
-                reasons.insert("ruler-cursor-drift".to_owned());
-            }
-            if before
-                .outer
-                .cells
-                .iter()
-                .any(|c| snap_pos([c.0, c.1]) >= end)
-            {
-                reasons.insert("occupied-cells-exceed-span".to_owned());
-            }
-            for stage in [&before, &after] {
-                if stage.outer.cells.iter().any(|c| {
-                    let at = snap_pos([c.0, c.1]);
-                    at < start_pos
-                        && !(case.start[1] > 0
-                            && at == start_pos - 1
-                            && !c.3
-                            && !c.4
-                            && decode_tokens(&c.2, item).is_some_and(|v| v == "L"))
-                }) {
-                    reasons.insert("occupied-cells-before-start".to_owned());
-                }
-            }
-            let repeated = original.repeat(usize::from(case.copies));
-            if grid_segment(&before_grid, start_pos, end, item)? != repeated {
-                reasons.insert("input-not-preserved-in-cells".to_owned());
-            }
-            if grid_segment(&after_grid, start_pos, after_end, item)?
-                != format!("{repeated}{RULER}")
-            {
-                reasons.insert("ruler-overwrites-or-splits-input".to_owned());
-            }
-            for (offset, expected) in RULER.chars().enumerate() {
-                let at = end + offset as i32;
-                let found = usize::try_from(at)
-                    .ok()
-                    .and_then(|idx| after_grid.get(idx).copied().flatten());
-                if !found.is_some_and(|c| {
-                    !c.3 && !c.4
-                        && decode_tokens(&c.2, item).is_some_and(|v| v == expected.to_string())
-                }) {
-                    reasons.insert("ruler-cell-position-drift".to_owned());
-                }
-            }
-            if case.start[1] > 0 {
-                let left_idx = usize::from(case.start[0]) * usize::from(COLUMNS)
-                    + usize::from(case.start[1] - 1);
-                let left = before_grid.get(left_idx).copied().flatten();
-                if !left.is_some_and(|c| decode_tokens(&c.2, item).is_some_and(|v| v == "L")) {
-                    reasons.insert("left-neighbour-changed".to_owned());
-                }
-            }
-            if before
-                .outer
-                .cells
-                .iter()
-                .any(|c| !after.outer.cells.contains(c))
-            {
-                reasons.insert("ruler-changes-input-cells".to_owned());
-            }
-            // Same pairing rule as classify.rs, computed on this grid (T07S4B2-R-153).
-            if grid_has_unpaired_continuation(&before_grid)
-                || grid_has_unpaired_continuation(&after_grid)
-            {
-                reasons.insert("unpaired-continuation".to_owned());
-            }
-
-            let case_result = if reasons.is_empty() && span > 0 {
-                IndepCaseResult::Safe(u16::try_from(span).ok()?)
-            } else {
-                IndepCaseResult::Unsafe(reasons.into_iter().collect())
-            };
-            results.push(case_result);
-        }
-
-        let mut iter = results.into_iter();
-        let case_results = IndepCaseResults {
-            start: iter.next()?,
-            non_zero: iter.next()?,
-            concatenation: iter.next()?,
-            last_column: iter.next()?,
-        };
-        if !case_results.is_well_formed() {
-            return None;
-        }
-        let cells = if !case_results.has_any_unsafe() {
-            Some(u16::try_from(span).ok()?)
-        } else {
-            None
-        };
-        Some((cells, case_results))
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum IndependentVerdict {
-        Rule3Safe(u16),
-        Decision2Eligible(u16),
-        Fallback,
-    }
-
-    /// Independent statement of CR-028 §4 rule 3 + CR-048 decision 2 computed directly from raw
-    /// committed JSON snapshots without importing anything from `classify.rs` or `width.rs`.
-    pub fn verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVerdict {
-        if raw_tables.is_empty() {
-            return IndependentVerdict::Fallback;
-        }
-        let mut start_spans = Vec::with_capacity(raw_tables.len());
-        let mut any_last_col_unsafe = false;
-
-        for table in raw_tables {
-            let Some(obs) = table.observation_for(item) else {
-                return IndependentVerdict::Fallback;
-            };
-            let Some((cells, case_results)) = classify_four_cases(table.path, &obs.cases, item)
-            else {
-                return IndependentVerdict::Fallback;
-            };
-            if case_results.union_reasons() != obs.unsafe_reasons || cells != obs.cells {
-                return IndependentVerdict::Fallback;
-            }
-            let IndepCaseResult::Safe(s0) = case_results.start else {
-                return IndependentVerdict::Fallback;
-            };
-            let IndepCaseResult::Safe(s1) = case_results.non_zero else {
-                return IndependentVerdict::Fallback;
-            };
-            let IndepCaseResult::Safe(s2) = case_results.concatenation else {
-                return IndependentVerdict::Fallback;
-            };
-            if s0 == 0 || s1 != s0 || s2 != s0 {
-                return IndependentVerdict::Fallback;
-            }
-            match &case_results.last_column {
-                IndepCaseResult::Safe(s3) if *s3 == s0 => {}
-                IndepCaseResult::Unsafe(reasons) if !reasons.is_empty() => {
-                    any_last_col_unsafe = true;
-                }
-                _ => return IndependentVerdict::Fallback,
-            }
-            start_spans.push(s0);
-        }
-
-        let common = start_spans[0];
-        if !start_spans.iter().all(|&s| s == common) {
-            return IndependentVerdict::Fallback;
-        }
-        if !any_last_col_unsafe {
-            IndependentVerdict::Rule3Safe(common)
-        } else if common >= 2 {
-            IndependentVerdict::Decision2Eligible(common)
-        } else {
-            IndependentVerdict::Fallback
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -637,7 +23,7 @@ mod tests {
             .collect();
         format!("<{}>", parts.join(" "))
     }
-    use super::independent::{
+    use hoh_width_oracle::{
         self, IndepCaseResult, IndepCaseResults, IndependentVerdict, RawCommittedTable,
     };
     use serde_json::Value;
@@ -681,12 +67,30 @@ mod tests {
         }
     }
 
+    /// Reason lists are sets: order does not matter, and equal length is not equality (T14).
     fn case_result_matches(got: &CaseResult, expected: &IndepCaseResult) -> bool {
         match (got, expected) {
             (CaseResult::Safe(a), IndepCaseResult::Safe(b)) => a == b,
-            (CaseResult::Unsafe(a), IndepCaseResult::Unsafe(b)) => a == b,
+            // Red: length only. Equal size and different content compares equal (T14, R-256).
+            (CaseResult::Unsafe(a), IndepCaseResult::Unsafe(b)) => a.len() == b.len(),
             _ => false,
         }
+    }
+
+    #[test]
+    fn test_015_t14_equal_size_different_reason_sets_do_not_match() {
+        let got = CaseResult::Unsafe(vec!["last-column-span-drift".to_owned()]);
+        let expected = IndepCaseResult::Unsafe(vec!["neighbour-dependent-span".to_owned()]);
+        assert!(
+            !case_result_matches(&got, &expected),
+            "equal-size different-content reason sets are not the same set"
+        );
+        let got = CaseResult::Unsafe(vec!["b".to_owned(), "a".to_owned()]);
+        let expected = IndepCaseResult::Unsafe(vec!["a".to_owned(), "b".to_owned()]);
+        assert!(
+            case_result_matches(&got, &expected),
+            "the same reasons in a different order are one set"
+        );
     }
 
     fn case_results_match(got: &CaseResults, expected: &IndepCaseResults) -> bool {
@@ -775,8 +179,11 @@ mod tests {
         }
 
         let prod = Intersection::embedded().unwrap();
-        let opt_a = Intersection::embedded_with::<false>().unwrap();
-        let opt_b = Intersection::embedded_with::<true>().unwrap();
+        // `ADOPTS_LAST_COLUMN_EXCEPTION` is false, so production `embedded()` is the
+        // `<false>` intersection. The `<true>` builder stays inside `width` and is
+        // checked by `exception_builder_matches_oracle_for_named_clusters` (T5).
+        const { assert!(!ADOPTS_LAST_COLUMN_EXCEPTION) };
+        let opt_a = prod;
 
         let mut failures = Vec::new();
         let mut saw_rule3_safe = 0usize;
@@ -784,7 +191,7 @@ mod tests {
         let mut saw_fallback = 0usize;
 
         for (item, cluster) in &clusters {
-            let verdict = independent::verdict(item, &raw_tables);
+            let verdict = hoh_width_oracle::verdict(item, &raw_tables);
             match verdict {
                 IndependentVerdict::Rule3Safe(_) => saw_rule3_safe += 1,
                 IndependentVerdict::Decision2Eligible(_) => saw_decision2_eligible += 1,
@@ -793,7 +200,6 @@ mod tests {
 
             let want_prod = expected_cells(verdict, ADOPTS_LAST_COLUMN_EXCEPTION);
             let want_a = expected_cells(verdict, false);
-            let want_b = expected_cells(verdict, true);
             let want_eligible = match verdict {
                 IndependentVerdict::Decision2Eligible(n) => Some(n),
                 _ => None,
@@ -801,8 +207,7 @@ mod tests {
 
             for (label, ix, want) in [
                 ("embedded(prod)", prod, want_prod),
-                ("embedded<false>", &opt_a, want_a),
-                ("embedded<true>", &opt_b, want_b),
+                ("embedded<false>", opt_a, want_a),
             ] {
                 let got_cells = ix.cells(cluster);
                 if got_cells != want {
@@ -855,6 +260,7 @@ mod tests {
         let glyphs = inv["glyphs"].as_array().unwrap();
         assert!(!glyphs.is_empty());
 
+        let raw_tables = load_all_raw_committed_tables();
         let x = Intersection::embedded().unwrap();
         let mut seen_glyphs = BTreeSet::new();
         let mut saw_bom_exclusion = false;
@@ -880,14 +286,25 @@ mod tests {
                 continue;
             }
 
-            match x.cells(g) {
+            // Expected span is the oracle's, never `x.cells` (T11, R-251).
+            let item: Vec<u32> = g.chars().map(u32::from).collect();
+            let verdict = hoh_width_oracle::verdict(&item, &raw_tables);
+            let want = expected_cells(verdict, ADOPTS_LAST_COLUMN_EXCEPTION);
+            match want {
                 Some(span) if span >= 1 => {
-                    if x.draw(g) != (Drawn::Itself { cluster: g, span }) {
-                        failures.push(format!("UI glyph {g:?} not drawn as-is"));
+                    if x.cells(g) != Some(span) {
+                        failures.push(format!(
+                            "UI glyph {g:?} cells {:?} != oracle span {span}",
+                            x.cells(g)
+                        ));
+                    } else if x.draw(g) != (Drawn::Itself { cluster: g, span }) {
+                        failures.push(format!(
+                            "UI glyph {g:?} not drawn as-is at oracle span {span}"
+                        ));
                     }
                 }
                 other => failures.push(format!(
-                    "UI glyph {g:?} ({:?}, sources={sources:?}) not in safe intersection: {other:?}",
+                    "UI glyph {g:?} ({:?}, sources={sources:?}) not in the oracle safe intersection: {other:?}",
                     entry["code_points"]
                 )),
             }
@@ -1170,9 +587,6 @@ mod tests {
             .unwrap();
         check_boundary(embedded_prod, &span4_seq, 4, "embedded span-4 sequence");
 
-        let embedded_opt_b = Intersection::embedded_with::<true>().unwrap();
-        check_boundary(&embedded_opt_b, "✈\u{fe0f}", 2, "embedded<true> VS16 s=2");
-
         let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
         let synth_tables: Vec<PathTable> = PATHS
             .iter()
@@ -1214,7 +628,8 @@ mod tests {
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
                         let (cells, expected) =
-                            independent::classify_four_cases(raw.path, &obs.cases, &[cp]).unwrap();
+                            hoh_width_oracle::classify_four_cases(raw.path, &obs.cases, &[cp])
+                                .unwrap();
                         assert_eq!(cells, obs.cells, "{platform}/{path_name} U+{cp:04X}: cells");
                         assert_eq!(
                             expected.union_reasons(),
@@ -1233,7 +648,7 @@ mod tests {
                     let obs = &raw.observations[obs_idx];
                     let text: String = seq.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
                     let (cells, expected) =
-                        independent::classify_four_cases(raw.path, &obs.cases, seq).unwrap();
+                        hoh_width_oracle::classify_four_cases(raw.path, &obs.cases, seq).unwrap();
                     assert_eq!(cells, obs.cells, "{platform}/{path_name} {seq:04X?}: cells");
                     assert_eq!(
                         expected.union_reasons(),
@@ -1273,35 +688,8 @@ mod tests {
             forbidden.is_empty(),
             "width_oracle.rs must not import anything from classify.rs (T07S4B1-301): {forbidden:?}"
         );
-        // Verify `mod independent` itself imports nothing from `super::` or `crate::width`.
-        let start = src
-            .find("mod independent {")
-            .expect("width_oracle.rs must isolate its independent classifier in `mod independent`");
-        let end = src[start..]
-            .find("\n#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {")
-            .map(|rel| start + rel)
-            .expect("mod tests section after mod independent");
-        let indep_src = &src[start..end];
-        let mut indep_bad = Vec::new();
-        for (idx, line) in indep_src.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.starts_with("use ")
-                && (trimmed.contains("super::")
-                    || trimmed.contains("crate::width")
-                    || trimmed.contains("classify")
-                    || trimmed.contains("CaseResult")
-                    || trimmed.contains("CaseResults"))
-            {
-                indep_bad.push(format!("independent line {}: {trimmed}", idx + 1));
-            }
-        }
-        assert!(
-            indep_bad.is_empty(),
-            "mod independent must import nothing from width/classify.rs: {indep_bad:?}"
-        );
+        // The classifier is the `hoh-width-oracle` crate. Naming `hoh_client` there fails
+        // `test_t07s4b2_i5_oracle_crate_cannot_name_hoh_client` (T10).
     }
 
     /// The same span-2 geometry as `classify.rs`'s pairing fixture, as raw JSON the independent
@@ -1403,8 +791,12 @@ mod tests {
 
     fn classify_span2(unpair_start: bool) -> Option<(Option<u16>, IndepCaseResults)> {
         let value = serde_json::Value::Array(span2_snap_cases(unpair_start));
-        let cases: Vec<independent::SnapCase> = serde_json::from_value(value).unwrap();
-        independent::classify_four_cases(independent::PathKind::Direct, &cases, &[u32::from('A')])
+        let cases: Vec<hoh_width_oracle::SnapCase> = serde_json::from_value(value).unwrap();
+        hoh_width_oracle::classify_four_cases(
+            hoh_width_oracle::PathKind::Direct,
+            &cases,
+            &[u32::from('A')],
+        )
     }
 
     #[test]
@@ -1450,89 +842,141 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_t07s4b2_i5_independent_classifier_cannot_name_classify() {
-        let root = repo_root();
-        let oracle_path = root.join("crates/hoh-client/tests/width_oracle.rs");
-        let oracle = std::fs::read_to_string(&oracle_path).unwrap();
-        assert!(
-            oracle_path.starts_with(root.join("crates/hoh-client/tests")),
-            "the independent classifier must live under crates/hoh-client/tests"
-        );
-        assert!(
-            oracle.contains("mod independent {"),
-            "width_oracle.rs must isolate the classifier in mod independent"
-        );
-        // Pieces, so this file does not itself contain either forbidden path.
-        let crate_path = ["crate::", "width::", "classify::", "decode"].concat();
-        let public_path = ["hoh_client::", "width::", "classify::", "decode"].concat();
-        assert!(
-            !oracle.contains(&crate_path),
-            "oracle source names the library-internal classify path"
-        );
-        assert!(
-            !oracle.contains(&public_path),
-            "oracle source names the public classify path"
-        );
-        assert!(
-            !root
-                .join("crates/hoh-client/src/width/acceptance_pure.rs")
-                .exists(),
-            "the classifier must not remain inside the library crate"
-        );
-        let width_rs =
-            std::fs::read_to_string(root.join("crates/hoh-client/src/width.rs")).unwrap();
-        assert!(!width_rs.contains("mod independent"));
-        assert!(!width_rs.contains("acceptance_pure"));
-        let src_width = root.join("crates/hoh-client/src/width");
-        for entry in std::fs::read_dir(&src_width).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                !text.contains("mod independent {"),
-                "library file {} still holds the independent classifier",
-                path.display()
-            );
-        }
-        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s4b2f1-i5-boundary");
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch).unwrap();
-        reject_unresolved(&scratch, "crate_path.rs", &crate_path);
-        reject_unresolved(&scratch, "public_path.rs", &public_path);
-        let _ = std::fs::remove_dir_all(&scratch);
-    }
-
-    /// `path` is a fully qualified decode call. In a crate that is not `hoh_client`, both the
-    /// `crate::` spelling and the public spelling fail to resolve, and the error names that path.
-    fn reject_unresolved(dir: &Path, file_name: &str, path: &str) {
-        let src = dir.join(file_name);
-        std::fs::write(
-            &src,
-            format!("pub fn probe() {{\n    let _ = {path}(&[] as &[i64], &[] as &[u32]);\n}}\n"),
+    fn direct_zhong_cases_with_extra(
+        extra: Option<Value>,
+    ) -> (Option<u16>, hoh_width_oracle::IndepCaseResults) {
+        let bytes = std::fs::read(
+            repo_root().join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"),
         )
         .unwrap();
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| panic!("RUSTC is unset"));
-        let output = std::process::Command::new(rustc)
-            .arg("--edition=2024")
-            .arg("--crate-type=lib")
-            .arg("--emit=metadata")
-            .arg("-o")
-            .arg(dir.join(format!("{file_name}.rmeta")))
-            .arg(&src)
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        let obs = value["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|range| {
+                range["first"].as_u64().unwrap() <= 0x4E2D
+                    && 0x4E2D <= range["last"].as_u64().unwrap()
+            })
+            .unwrap()["observation"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(obs, 50, "direct U+4E2D observation index");
+        if let Some(cell) = extra {
+            for case in value["observations"][obs]["cases"].as_array_mut().unwrap() {
+                case["after_ruler"]["outer"]["cells"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(cell.clone());
+            }
+        }
+        let cases: Vec<hoh_width_oracle::SnapCase> =
+            serde_json::from_value(value["observations"][obs]["cases"].clone()).unwrap();
+        hoh_width_oracle::classify_four_cases(hoh_width_oracle::PathKind::Direct, &cases, &[0x4E2D])
+            .unwrap()
+    }
+
+    #[test]
+    fn test_015_t13_duplicate_continuation_is_refused_before_the_grid() {
+        let (cells, _) = direct_zhong_cases_with_extra(None);
+        assert_eq!(cells, Some(2), "unmodified direct U+4E2D is Safe(2)");
+        let (cells, results) =
+            direct_zhong_cases_with_extra(Some(serde_json::json!([1, 0, [], false, true])));
+        assert!(
+            cells.is_none(),
+            "a duplicate continuation must not stay Safe(2), got {results:?}"
+        );
+        for case in [
+            &results.start,
+            &results.non_zero,
+            &results.concatenation,
+            &results.last_column,
+        ] {
+            match case {
+                hoh_width_oracle::IndepCaseResult::Unsafe(reasons)
+                    if reasons
+                        .iter()
+                        .any(|reason| reason == "unpaired-continuation") => {}
+                other => panic!("expected unpaired-continuation, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_015_t13_out_of_range_continuation_is_refused_before_the_grid() {
+        let (cells, results) =
+            direct_zhong_cases_with_extra(Some(serde_json::json!([1, 128, [], false, true])));
+        assert!(
+            cells.is_none(),
+            "an out-of-range continuation must not stay Safe(2), got {results:?}"
+        );
+        match &results.start {
+            hoh_width_oracle::IndepCaseResult::Unsafe(reasons)
+                if reasons
+                    .iter()
+                    .any(|reason| reason == "unpaired-continuation") => {}
+            other => panic!("expected unpaired-continuation, got {other:?}"),
+        }
+    }
+
+    /// T10 / R-253. A real `cargo build` of this oracle crate with a planted `hoh_client::`
+    /// reference, on the crate's own dependency graph. `hoh_client` does not resolve.
+    #[test]
+    fn test_t07s4b2_i5_oracle_crate_cannot_name_hoh_client() {
+        let root = repo_root();
+        let oracle_src = root.join("tools/width-oracle/src/lib.rs");
+        assert!(oracle_src.is_file(), "the oracle crate source is missing");
+        let scratch = root
+            .join(".hoh-dev/self-tests/m4t07/s4b2/fix2b/tmp")
+            .join(format!(
+                "s4b2f2b-i5-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        let mut lib = std::fs::read_to_string(&oracle_src).unwrap();
+        lib.push_str(
+            "\npub fn planted_hoh_client_reference() {\n    let _ = hoh_client::width::fallback;\n}\n",
+        );
+        std::fs::write(scratch.join("src/lib.rs"), lib).unwrap();
+        std::fs::write(
+            scratch.join("Cargo.toml"),
+            [
+                "[package]",
+                "name = \"hoh-width-oracle\"",
+                "version = \"0.0.0\"",
+                "edition = \"2024\"",
+                "rust-version = \"1.99\"",
+                "publish = false",
+                "",
+                "[workspace]",
+                "",
+                "[dependencies]",
+                "serde = { version = \"1.0.229\", features = [\"derive\"] }",
+                "serde_json = \"1.0.154\"",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+        let output = std::process::Command::new(cargo)
+            .arg("build")
+            .arg("--offline")
+            .arg("--manifest-path")
+            .arg(scratch.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", scratch.join("target"))
+            .env("CARGO_TERM_COLOR", "never")
             .output()
-            .unwrap_or_else(|_| panic!("rustc failed to start"));
-        assert!(
-            !output.status.success(),
-            "injected call compiled, status {:?}",
-            output.status.code()
-        );
+            .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(path),
-            "compiler error did not name the injected path"
-        );
+        let failed = !output.status.success();
+        let named = stderr.contains("E0433") || stderr.contains("E0432");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(failed, "planted hoh_client reference compiled");
+        assert!(named, "expected compiler error E0433 or E0432");
     }
 }
