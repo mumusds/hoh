@@ -572,3 +572,245 @@ class Preparation(unittest.TestCase):
                 with self.assertRaises(t05_setup.setup.StepFailed) as error:
                     check('handoff', False, detail)
                 self.assertEqual(getattr(error.exception, 'public_detail', None), public)
+
+
+def block_logs(*, slow=0, changed=None, omit=None):
+    """A hand-written §3 journal. One completed input per action, no product rendering code."""
+    p, d = logs()
+    d.size = '240x120'
+    d.lines[d.phase_line]['size'] = d.size
+    for line in d.lines:
+        if line['kind'] == 'frame':
+            line['size'] = d.size
+    targets = []
+    def send(key, label, latency=10 * MS):
+        d.key(key, 'wrong' if changed == label else label, d.t + (410 * MS if key == 'double_click' else MS), latency)
+    send('draft', 'draft')
+    send('anchor', 'anchor')
+    for kind in KINDS:
+        sha = hashlib.sha256(kind.encode()).hexdigest()
+        identity = 'block-' + kind
+        size = 20 << 20 if kind == 'tool' else 400
+        targets.append(dict(kind=kind, block_id=identity, seq=3, sha256=sha, bytes=size, x1=0, x2=size-1))
+        if kind == omit:
+            continue
+        send('list', 'list')
+        send('click', 'neighbor')
+        send('click', 'M1')
+        for i in range(1, 101):
+            if i == 2:
+                send('wheel', 'M3 down')
+                send('wheel', 'M3 up')
+                send('fold', 'M3 fold')
+                send('arrow', 'leave')
+                send('arrow', 'return ' + kind)
+            elif i > 2:
+                send('fold', 'fold')
+            latency = 500 * MS + 1 if kind == 'tool' and i <= slow else 10 * MS
+            send('double_click' if i == 1 else 'enter', f't05-first/{kind}/{i}/{sha}/{identity}', latency)
+        for key, label in [('page', 'K2 down'), ('page', 'K2 up'), ('edge', 'K2 end'), ('edge', 'K2 home'),
+                           ('full', 'K2 full'), ('edge', 'K2 physical tail'), ('edge', 'K2 full home'),
+                           ('escape', 'K2 back'), ('search', 'K3 prompt'), ('query', 'K3 query'),
+                           ('enter', 'K3 ' + kind), ('match', 'K4 n ' + kind), ('match', 'K4 N ' + kind),
+                           ('full', 'K5 full'), ('escape', 'K5 back'), ('copy', f't05-copy/{kind}/{size}/{sha}/{identity}'),
+                           ('escape', 'K7 search'), ('escape', 'K7 expand'), ('escape', 'K7 list')]:
+            send(key, label)
+    d.end_phase(d.t + 400 * MS)
+    d.exit_at = d.t + 2 * MS
+    p.end(d.exit_at + MS)
+    d.finish(p.t)
+    return p.lines, d.lines, dict(scenario='t05-blocks', blocks=targets, openings=100, run_id='L',
+                                  candidate_id='C1', watermark=5, marker='X', project_id='P')
+
+
+class Release(unittest.TestCase):
+    """The existing binding helper uses a stand-in replayer. The ignored release test uses the actual executables."""
+
+    def component(self):
+        from test_m4measure_bound import Run
+        import collect
+
+        proxy, driver, plan = block_logs()
+        run = Run(self, logs=(proxy, driver))
+        plan['exec_id'] = collect.begin(run.ev)['exec_id']
+        (run.d / 'driver-plan.json').write_text(json.dumps(plan))
+        run.report['sources'] = run.sources()
+        binding = run.bind('t05-replay')
+        self.assertTrue(binding['valid'], run.said)
+        model = run.read('t05-replay')
+        self.assertFalse(model.invalid)
+        groups = []
+        for sample in model.samples[0][1][2:]:
+            if sample.expected == 'list':
+                groups.append(dict(kind=KINDS[len(groups)], actions=[], samples=[], p95_ns=10 * MS))
+            groups[-1]['actions'].append(vars(sample))
+            if sample.expected.startswith('t05-first/'):
+                groups[-1]['samples'].append(sample.id)
+        record = dict(gate=False, mode='component', status='PASS', reason=None, driver_exit=0, expectations=plan,
+                      groups=groups, replay_sha256=binding['replay_sha256'],
+                      resources=[dict(kind=k, ended=True) for k in ('host', 'scope', 'service')])
+        self.assertEqual([len(g['samples']) for g in groups], [100] * 8)
+        return run.ev, record
+
+    def derive(self, ev, *, mismatch=False, fail=False, missing=False, corrupt=False, noise=False, dry=False):
+        import os
+        import collect, derive, reference
+
+        hard = dict.fromkeys(reference.HARD_KEYS, 1)
+        spec = dict(fixture='a' * 64, old_schema_producer=reference.pin_values(), fixture_root=str(ev),
+                    phase_limits={'fixture_verify': 40}, hard_match=hard, profile_id='mock')
+        ref = reference.compare(spec, dict(hard, cpu_model=2) if mismatch else hard)
+        if corrupt:
+            ref['mismatches'] = []
+        if not missing:
+            collect.subrecord(ev, 'reference', dict(ref, mode='component', gate=False), [])
+        verdict = dict(status='NOISE', classes=['observation_gap']) if noise else dict(status='CLEAN')
+        for name, body in [('teardown', {}), ('admission', dict(verdict=verdict))]:
+            collect.subrecord(ev, name, dict(body, ok=True, mode='component', gate=False), [])
+        if dry:
+            collect.bound_json(ev, ev / 'm4/phases/measure.json', dict(phase='measure', dry_run=True))
+        rows = [derive.row(tid, name, 'PASS') for tid, req in derive.REQUIRED.items() for name in req['debug']]
+        if fail:
+            rows.append(derive.row('TEST-012-01', 'debug::error', 'FAIL', 'EARLIER'))
+        results = ev / 'test-results.jsonl'
+        results.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        with patch.dict(os.environ, {'HOH_M4_LOCKS': 'component'}):
+            code = collect.derive_files(ev, lambda _: None)
+        return code, [r for r in map(json.loads, results.read_text().splitlines()) if r['test_id'] == 'TEST-012-01']
+
+    def test_012_01_record_only_then_required_and_replay_binding(self):
+        """Q12 component half. Enabling eight required rows plus three debug obligations is S5b-4 (§4.3.2)."""
+        import collect, derive
+
+        ev, rec = self.component()
+        path = collect.subrecord(ev, 't05', rec, [])
+        self.assertEqual(collect.read_subcases(ev)['t05']['record'], rec)
+        self.assertIsNone(derive.REQUIRED['TEST-012-01']['release'])
+        _, rows = self.derive(ev)
+        self.assertEqual([(r['status'], json.loads(r['detail'])['reason']) for r in rows],
+                         [('SKIPPED', 'NOT_DELIVERED')])
+        replay = ev / 'm4/t05-replay/record.json'
+        for file, case in [(path, 'promoted'), (path, 'wrong exec'), (path, 'changed digest'),
+                           (path, 'resource'), (replay, 'duplicate path'), (replay, 'other execution')]:
+            original = file.read_bytes()
+            with self.subTest(case=case):
+                changed = json.loads(original)
+                r = changed['record']
+                if case == 'promoted':
+                    r.update(mode='gate', gate=True)
+                elif case == 'wrong exec':
+                    r['expectations']['exec_id'] += '-other'
+                elif case == 'changed digest':
+                    r['replay_sha256'] = '0' * 64
+                elif case == 'resource':
+                    r['resources'][0]['ended'] = None
+                elif case == 'duplicate path':
+                    changed['files'].append(changed['files'][0])
+                else:
+                    changed['run']['exec_id'] += '-other'
+                file.write_text(json.dumps(changed))
+                try:
+                    with self.assertRaises(collect.CollectError):
+                        collect.read_subcases(ev)
+                finally:
+                    file.write_bytes(original)
+
+    def test_012_01_serial_measure_owns_the_round_and_propagates_unproven_stop(self):
+        import collect, measure
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for ended in (True, False):
+            with self.subTest(ended=ended), tempfile.TemporaryDirectory(prefix='t05-measure-') as directory:
+                ev = Path(directory)
+                collect.begin(ev)
+                builds = dict(candidate=dict(binaries={k: dict(path=k) for k in ('hoh', 'm4_measure')}),
+                              helper=dict(binary='helper'))
+                collect.bound_json(ev, ev / 'm4/builds.json', dict(builds=builds))
+                sentinel = collect.subrecord(ev, 'tui', dict(mode='component', gate=False), [])
+                original = sentinel.read_bytes()
+                order = []
+                class Chain:
+                    def __init__(self, p, path, *args, **kw):
+                        self.path = path
+                    def run_load(self):
+                        order.append(self.path)
+                        return dict(status='PASS')
+                    def stop_host(self):
+                        order.append(self.path + ' stop')
+                        return dict(ok=True)
+                    def host_ended(self):
+                        return True
+
+                def round_run(ev, priv, hoh, exe, helper, ledger, say):
+                    order.append('t05')
+                    ledger.register('host', 'T05', stop=lambda: order.append('t05 stop'), ended=lambda: ended)
+                    return dict(gate=False, mode='component', status='FAIL', reason='DRIVER_EXIT', driver_exit=1)
+                priv = Mock(records={})
+                with patch.object(measure.private, 'Private', return_value=priv), patch.object(measure.disk, 'on_disk'), \
+                        patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
+                        patch.object(measure.setup, 'Chain', Chain), \
+                        patch.object(measure, 't05_round', SimpleNamespace(run=round_run), create=True):
+                    code = measure.run(ev, lambda _: None, False)
+                self.assertEqual(order, ['service', 'service stop', 'scope', 'scope stop', 't05', 't05 stop'])
+                self.assertEqual(code, 1)
+                sub = collect.read_subcases(ev)
+                self.assertEqual(sub['t05']['record']['reason'], 'DRIVER_EXIT' if ended else 'PATH_STOP')
+                self.assertEqual(sub['t05']['record']['driver_exit'], 1)
+                self.assertEqual(sentinel.read_bytes(), original)
+                for path in ('service', 'scope'):
+                    self.assertEqual(collect.read_bound(ev, ev / f'm4/sse/{path}.json')['rows'], [])
+
+    def test_012_01_eight_kinds_mouse_keyboard_search_copy_and_first_screen_p95(self):
+        for changes, reason in [({}, None), ({'omit': 'test'}, 'ACTION_MATRIX'),
+                                ({'changed': 'M1'}, 'ACTION_MATRIX'), ({'changed': 'M3 down'}, 'ACTION_MATRIX'),
+                                ({'changed': 'K4 N tool'}, 'ACTION_MATRIX'),
+                                ({'changed': 'K7 list'}, 'ACTION_MATRIX'), ({'slow': 6}, 'FIRST_SCREEN_P95')]:
+            with self.subTest(changes=changes):
+                proxy, driver, plan = block_logs(**changes)
+                model = derived(proxy, driver)
+                self.assertFalse(model.invalid)
+                result = judge.release(model, plan)
+                self.assertEqual(result.get('reason'), reason)
+                if reason is None:
+                    self.assertEqual(result['status'], 'PASS')
+                    self.assertEqual([g['kind'] for g in result.get('groups', [])], list(KINDS))
+                    self.assertEqual(result['k4_tool_ns'], 10 * MS)
+                    for group in result['groups']:
+                        self.assertEqual(group['p95_ns'], 10 * MS)
+                        self.assertEqual(len(group['samples']), 100)
+                        self.assertEqual(group['actions'][-1]['expected'], 'K7 list')
+
+    def test_012_01_reference_mismatch_skipped_78_preserves_failure(self):
+        import admission, collect
+
+        # First exercise the missing per-kind projection, not the generic merge's existing exit 78.
+        for options, expected, code in [
+                (dict(mismatch=True), 'REFERENCE_ENV_MISMATCH', 78),
+                (dict(mismatch=True, fail=True), 'REFERENCE_ENV_MISMATCH', 1),
+                (dict(mismatch=True, corrupt=True), 'REFERENCE_INCOMPLETE', 1),
+                (dict(missing=True), 'REFERENCE_INCOMPLETE', 1),
+                (dict(mismatch=True, capture_failed=True), 'DRIVER_EXIT', 1),
+                (dict(noise=True), 'MEASUREMENT_NOISE', 78),
+                (dict(mismatch=True, dry=True), 'DRY_RUN_LIMITS', 78)]:
+            with self.subTest(options=options):
+                ev, rec = self.component()
+                if options.pop('capture_failed', False):
+                    rec.update(status='FAIL', reason='DRIVER_EXIT', driver_exit=1)
+                collect.subrecord(ev, 't05', rec, [])
+                rc, rows = self.derive(ev, **options)
+                blocks = [r for r in rows if '_blocks_' in r['name']]
+                self.assertEqual([r['name'] for r in blocks],
+                                 [f'm4_measure::test_012_01_blocks_{k}[t05-blocks]' for k in KINDS])
+                self.assertEqual(rc, code)
+                self.assertFalse(any(r['status'] == 'PASS' for r in rows))
+                for row in blocks:
+                    self.assertEqual(row['status'], 'FAIL' if expected in ('REFERENCE_INCOMPLETE', 'DRIVER_EXIT')
+                                     else 'SKIPPED')
+                    self.assertEqual(json.loads(row['detail'])['reason'], expected)
+                if options.get('fail'):
+                    self.assertTrue(any(r['name'] == 'debug::error' and r['status'] == 'FAIL' for r in rows))
+                if rc == 78:
+                    busy, status = admission.merge(blocks, ['TEST-012-01'], busy={'lock': 'slot'})
+                    self.assertEqual(status, 78)
+                    self.assertTrue(all(json.loads(r['detail'])['reason'] == 'MEASUREMENT_BUSY' for r in busy))
