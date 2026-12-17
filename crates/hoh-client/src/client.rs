@@ -136,7 +136,8 @@ fn host_json(project: &Path) -> Option<HostInfo> {
 /// timeout (socket(7), `SO_SNDTIMEO`), which std cannot set before it connects: the socket is made here. With a timeout
 /// set a signal ends the wait too, whatever its handler's flags (signal(7)), and leaves the socket unconnected: the
 /// connect is made again for what is left of the time. Like a read's or a write's, such a wait ends up to an eighth
-/// late: the kernel rounds long ones up.
+/// late: the kernel rounds long ones up. That is at most about 0.5 s after E2's deadline of [`WAIT`], and counts as
+/// E4's scheduling (DC-FLAKE71B).
 fn connect(host: &HostInfo, timeout: Duration) -> std::io::Result<UnixStream> {
     let deadline = Instant::now() + timeout;
     let address = net::SocketAddrUnix::new(&host.socket)?;
