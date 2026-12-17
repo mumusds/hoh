@@ -761,3 +761,15 @@ impl Closure {
         self.documents.extend(other.documents);
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+impl Closure {
+    /// Each reference as its texts (IDLERSS-01).
+    pub(super) fn facts(&self, _conn: &Connection) -> Result<BTreeSet<Reference>, PersistError> {
+        Ok(self.refs.clone())
+    }
+    /// Each object a root keeps, as its text.
+    pub(super) fn kept(&self) -> BTreeSet<String> {
+        self.hashes.iter().cloned().collect()
+    }
+}
