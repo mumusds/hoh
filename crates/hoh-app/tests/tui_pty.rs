@@ -7434,7 +7434,21 @@ fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchange
         .iter()
         .filter_map(|send| send["command_id"].as_str().map(str::to_owned))
         .collect();
-    if ids.len() != 1 || sends.iter().any(|send| send["status"] != 503) {
+    // One command, the very same bytes on every attempt, each answered 503. Only the last attempt may
+    // have no answer, and only after a refusal: a DB_BUSY takes the host about 5 s, so the second one
+    // can be cut off by the end of the 10 s window (ADR-021 decision 4, FLAKE-71b).
+    let refusals = sends
+        .iter()
+        .take_while(|send| send["status"] == 503)
+        .count();
+    let cut_off = sends.len() == refusals + 1 && sends[refusals]["status"].is_null();
+    if ids.len() != 1
+        || refusals == 0
+        || !(refusals == sends.len() || cut_off)
+        || sends
+            .iter()
+            .any(|send| send["body_sha256"] != sends[0]["body_sha256"])
+    {
         failures.push(format!(
             "M4T02S4-104 (E4): the tail became a new command: {sends:?}"
         ));

@@ -15,6 +15,12 @@ pub const WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 /// How often a client starting a host as its unit asks the manager whether the unit ended.
 const LOOK: Duration = Duration::from_millis(200);
+/// How long a client waits before it submits a command again ([`submit_with`]).
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
+/// What must be left of the window for another attempt to start ([`submit_with`]). One started later would be cut off by
+/// the window's end before a host that answers as usual had answered it: the client would say the refusal before it
+/// while what came of the last copy is unknown.
+const RETRY_FLOOR: Duration = Duration::from_secs(1);
 
 /// What a client needs of a running host (its `host.json`).
 #[derive(Clone, PartialEq, Eq)]
@@ -102,6 +108,25 @@ fn connect(host: &HostInfo, timeout: Duration) -> std::io::Result<UnixStream> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
+}
+
+/// Write all of `bytes` to `stream`, every blocking write ending by `deadline`: the socket's own timeout bounds one
+/// write only, so a host that reads a part of a large body and stops would get it once more for the rest.
+fn write_by(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left.max(Duration::from_millis(1))))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The request's bytes: HTTP/1.1, the token, `Connection: close`, then `extra` headers.
@@ -378,13 +403,20 @@ fn request_until(
     if method == "GET" {
         transport(&format!("GET {path}"));
     }
-    stream.write_all(&request(host, method, path, body, None, &[]))?;
+    let bytes = request(host, method, path, body, None, &[]);
+    if method == "GET" {
+        stream.write_all(&bytes)?;
+    } else {
+        write_by(&mut stream, &bytes, deadline)?;
+    }
     let mut reader = BufReader::new(stream);
     let mut bounded = ByDeadline {
         reader: &mut reader,
         deadline,
     };
-    let reader: &mut dyn BufRead = if page.is_some() || path.contains("/events?") {
+    // A command's answer is read by the deadline too: it is the end of its retry window (ADR-021 decision 4).
+    let reader: &mut dyn BufRead = if page.is_some() || path.contains("/events?") || method != "GET"
+    {
         &mut bounded
     } else {
         bounded.reader
@@ -413,12 +445,22 @@ fn request_until(
 
 /// Whether `host` answers its health check.
 fn healthy(host: &HostInfo) -> bool {
-    call(host, "GET", "/healthz", None).is_ok_and(|r| r.status == 200)
+    healthy_by(host, Instant::now() + WAIT)
+}
+
+/// Whether `host` answers its health check by `deadline`.
+fn healthy_by(host: &HostInfo, deadline: Instant) -> bool {
+    request_until(host, "GET", "/healthz", None, deadline).is_ok_and(|r| r.status == 200)
 }
 
 /// The host of `project` if one answers.
 pub fn running(project: &Path) -> Option<HostInfo> {
     host_json(project).filter(healthy)
+}
+
+/// The host of `project` if one answers by `deadline`.
+fn running_by(project: &Path, deadline: Instant) -> Option<HostInfo> {
+    host_json(project).filter(|host| healthy_by(host, deadline))
 }
 
 /// The project's host: the one that answers, or one started now in its own session and waited for (REQ-005
@@ -1167,6 +1209,11 @@ pub fn refusal_exit(status: u16, code: &str, details: &Value) -> u8 {
 /// Submit a command (its body with a fresh id and key) and retry the very same bytes while the host is unreachable,
 /// answers a retryable 503 or no longer knows the token (a host started again), within 10 s (ADR-021 decision 4): the
 /// accepted body, or why not.
+///
+/// The 10 s are one window for all of it ([`WAIT`]; FLAKE-71b): an attempt still without an answer at its end, its
+/// body's write and the health check between two attempts too, is cut off there. The last retryable 503 then stands,
+/// and its message says that the last retry was not answered; `GONE` when there was none, or when no host is reachable
+/// any more.
 pub fn submit(project: &Path, host: &HostInfo, command: Value) -> Result<Value, Failure> {
     submit_with(project, host, command, true)
 }
@@ -1202,8 +1249,10 @@ fn submit_with(
     let body = command.to_string().into_bytes();
     let end = Instant::now() + WAIT;
     let mut host = host.clone();
+    // The last answer that refused the command for now.
+    let mut answered: Option<Failure> = None;
     loop {
-        let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
+        let refused = match request_until(&host, "POST", "/v1/commands", Some(&body), end) {
             Ok(reply) if reply.status == 202 => {
                 debug_log_command(&command, &body, Some(202), None, None);
                 return Ok(reply.json());
@@ -1233,7 +1282,7 @@ fn submit_with(
                 // A host started again meanwhile does not know the token this client read: the very same bytes go to
                 // the one that answers now (M2T06R-04).
                 if reply.status == 403 && again_after_403 {
-                    match running(project) {
+                    match running_by(project, end) {
                         Some(again) if again != host && Instant::now() < end => {
                             host = again;
                             continue;
@@ -1246,6 +1295,7 @@ fn submit_with(
                 {
                     return Err(failure);
                 }
+                answered = Some(failure.clone());
                 failure
             }
             Err(e) if crate::connection::is_stale(&e) => {
@@ -1254,15 +1304,35 @@ fn submit_with(
             }
             Err(e) => {
                 debug_log_command(&command, &body, None, None, None);
+                // The window's end cut this attempt off: its socket's timeouts are what was left of the window.
+                let cut = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+                if cut && let Some(answered) = answered {
+                    return Err(Failure {
+                        message: format!(
+                            "{}; the last retry was not answered within the {} s window",
+                            answered.message,
+                            WAIT.as_secs()
+                        ),
+                        ..answered
+                    });
+                }
                 Failure::unreachable(format!("the host did not answer: {e}"))
             }
         };
-        if Instant::now() >= end {
-            return Err(refused);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        if let Some(again) = running(project) {
+        let left = || end.saturating_duration_since(Instant::now());
+        std::thread::sleep(RETRY_PAUSE.min(left()));
+        if left() >= RETRY_FLOOR
+            && let Some(again) = running_by(project, end)
+        {
             host = again;
+        }
+        // The health check may have taken the rest of the window.
+        if left() < RETRY_FLOOR {
+            std::thread::sleep(left());
+            return Err(refused);
         }
     }
 }
