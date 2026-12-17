@@ -2922,6 +2922,109 @@ fn answer_question(
 }
 
 #[cfg(test)]
+mod unknown_result {
+    use super::{App, Conn, Failure, HostInfo, Outcome, Port, Value, json};
+
+    /// Why the last attempt's outcome is unknown, as `client::submit` says it.
+    const WHY: &str =
+        "结果未知：最后一次重试 10 s 内没有回答，未确认受理；此前 host 答 503 DB_BUSY";
+
+    fn unknown() -> Failure {
+        Failure {
+            details: json!({"status": 503, "code": "DB_BUSY", "details": {"reason": "DB_BUSY"}}),
+            ..Failure::unreachable(WHY)
+        }
+    }
+
+    /// A host whose run is in this state; it accepts so many commands, then the last attempt of one is not answered.
+    struct Unanswered(&'static str, std::cell::Cell<u8>);
+
+    impl Port for Unanswered {
+        fn run(&self) -> Result<Option<Value>, Failure> {
+            Ok(Some(
+                json!({"run_id": "R", "state": self.0, "revision": 1, "projection": {}}),
+            ))
+        }
+
+        fn submit(&self, _: Value) -> Result<Value, Failure> {
+            match self.1.get() {
+                0 => Err(unknown()),
+                left => {
+                    self.1.set(left - 1);
+                    Ok(json!({"command_id": "c", "revision": 2}))
+                }
+            }
+        }
+    }
+
+    /// DC-FLAKE71B E3 and E6 (ADR-041 decisions 40 and 41): a command whose last attempt had no answer is said as the
+    /// unknown result of a worker that panicked is, with the host's earlier answer, by whatever sent it; never as one the
+    /// host did not accept.
+    #[test]
+    fn flbr100_test_010_03_every_command_says_an_unknown_result_as_decision_41_does()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut problems = Vec::new();
+        let mut check = |what: &str, said: &str, want: String| {
+            if said != want {
+                problems.push(format!("{what}: {said:?}, not {want:?}"));
+            }
+        };
+        let running = |accepts| Unanswered("RUNNING", std::cell::Cell::new(accepts));
+        check(
+            "an input",
+            &super::input(&running(0), "R", "x").said.join("；"),
+            format!("输入{WHY}"),
+        );
+        let stopped = Unanswered("INCOMPLETE", std::cell::Cell::new(1));
+        check(
+            "the resume after an input",
+            &super::input(&stopped, "R", "x").said.join("；"),
+            format!("ResumeRun 未能确认：{WHY}"),
+        );
+        check(
+            "a pause",
+            &super::control_line(&running(0), "R", "PauseRun"),
+            format!("PauseRun 未能确认：{WHY}"),
+        );
+        let dir = tempfile::tempdir()?;
+        let host = HostInfo {
+            pid: 1,
+            socket: dir.path().join("none"),
+            token: "t".to_owned(),
+        };
+        let conn = Conn::new(dir.path(), host);
+        // The other handlers record the failure on their submission's exchange: what each draws is what the unknown
+        // result of a panicked worker, `未能确认` and its line, draws there.
+        let drawn = |record: &dyn Fn(&mut App, &str)| {
+            let mut app = App::open(dir.path());
+            let id = app.open_control("某条命令");
+            record(&mut app, &id);
+            super::tests::screen(&app, 200, 30).join("\n")
+        };
+        let as_decision_41 = drawn(&|app, id| app.outcome(id, Outcome::error("未能确认", WHY)));
+        check(
+            "a mode",
+            &drawn(&|app, id| super::set_mode(app, &conn, id, "AUTO", Some(Err(unknown())), None)),
+            as_decision_41.clone(),
+        );
+        check(
+            "an answer",
+            &drawn(&|app, id| {
+                super::answer_question(app, &conn, id, "q", "a", Some(Err(unknown())), None);
+            }),
+            as_decision_41,
+        );
+        check(
+            "a new run",
+            &drawn(&|app, id| super::apply_start(app, &conn, &mut None, id, Err(unknown()))),
+            drawn(&|app, id| app.outcome(id, super::said_outcome(format!("输入{WHY}")))),
+        );
+        assert!(problems.is_empty(), "{problems:#?}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod debug_hooks_guard {
     /// CTO decision Q4: every `HOH_DEBUG_` hook in production `hoh-client` source (the TUI's
     /// `HOH_DEBUG_TUI_*` family, the host's `HOH_DEBUG_WRITER_WAIT`, and the hold points'
