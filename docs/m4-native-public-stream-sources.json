@@ -2431,5 +2431,61 @@
     "path": "tests/fixtures/protocol/pi/1.8.0/known-frames.json",
     "sha256": "68cea852bb7b850f8652b58dace7aad2be745dbe02ba264a01bb5a3c45e90330",
     "source": "versioned compat frame catalog (not a live recording)"
+  },
+  {
+    "agent": "claude",
+    "version": "2.1.346",
+    "path": "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
+    "sha256": "3437d7a036fdedc56d6320f59ae99aea609e5031c8c4430f1d800a3cc1213a1f",
+    "source": "recorded"
+  },
+  {
+    "agent": "claude",
+    "version": "2.1.346",
+    "path": "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+    "sha256": "e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9",
+    "source": "recorded"
+  },
+  {
+    "agent": "claude",
+    "version": "2.1.346",
+    "path": "tests/fixtures/protocol/claude/2.1.346/known-frames.json",
+    "sha256": "ab3a40a7a25e508cf03c96b59420638c32d531031c657405a3027701a933a629",
+    "source": "versioned compat frame catalog (not a live recording)"
+  },
+  {
+    "agent": "codex",
+    "version": "0.177.3",
+    "path": "tests/fixtures/protocol/codex/0.177.3/app-server-read-file-success/stdout.jsonl",
+    "sha256": "8109df5bdde9c61cb20c0053e0c02c229f5361226d2959d1d7cb08285f10a355",
+    "source": "recorded"
+  },
+  {
+    "agent": "codex",
+    "version": "0.177.3",
+    "path": "tests/fixtures/protocol/codex/0.177.3/known-frames.json",
+    "sha256": "7a0dab85d71af807d5059cffe194a0f8cf305cdc234f445e1393eb1206ba69b7",
+    "source": "versioned compat frame catalog (not a live recording)"
+  },
+  {
+    "agent": "pi",
+    "version": "1.10.0",
+    "path": "tests/fixtures/protocol/pi/1.10.0/rpc-read-file-success/stdout.jsonl",
+    "sha256": "82c2e27d96ae0d34b21cd45fe5bfb2e84489ae529d9f2ae16eff036e8fc716f5",
+    "source": "recorded"
+  },
+  {
+    "agent": "pi",
+    "version": "1.10.0",
+    "path": "tests/fixtures/protocol/pi/1.10.0/rpc-tool-details-success/stdout.jsonl",
+    "sha256": "83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4",
+    "source": "recorded"
+  },
+  {
+    "agent": "pi",
+    "version": "1.10.0",
+    "path": "tests/fixtures/protocol/pi/1.10.0/known-frames.json",
+    "sha256": "a0d65ec76bd25b8ed112bf8cc825faa8947ccf5b497a35ef5bed97855d53e88f",
+    "source": "versioned compat frame catalog (not a live recording)"
   }
 ]

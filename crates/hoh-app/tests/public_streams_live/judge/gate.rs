@@ -1,6 +1,7 @@
 //! Amendment 14 M1. The usage domain G. This module reads the wire, never a
 //! normalizer verdict. Validation finishes for the attempt before evaluation starts.
-//! Paths below are under tests/fixtures/protocol/families, file reviewed-keys.json.
+//! Line numbers below are in tests/fixtures/protocol/families/<family>/reviewed-keys.json. Only the codex tables are
+//! read from there; the claude and pi tables are the judge's own (J2; DC-LIVESHAPE L7).
 //!
 //! | family | mapped rows (including descendants) | explicitly ignored kinds |
 //! | --- | --- | --- |
@@ -8,7 +9,7 @@
 //! | codex-app-server-v1 | :34-81 started/completed, delta, usage, error, shared item :82-99 | :7-32 unprojected + responses |
 //! | codex-app-server-v2 | :104-272 same five, shared item :273-523 | :7-102 unprojected + responses |
 //! | codex-exec-v1 | :9-32 item.started/completed, turn.completed/failed, error | :7 item.updated, thread.started, turn.started |
-//! | pi-rpc-v1 | :12-74 message_update/start/end, tool_execution_start/end, response, compaction_start/end, auto_retry_start/end | :7-10 unprojected |
+//! | pi-rpc-v1 | gate/pi.rs, each row with the recorded line that shows it | its ignored-frame and ignored-variant rows |
 //!
 //! Each family's literal unprojected array is its exhaustive ignore list, including
 //! nested variants. No catch-all method, system subtype or unknown discriminator.
@@ -39,7 +40,7 @@ macro_rules! family_table {
 static APP: LazyLock<Value> = family_table!("codex-app-server-v1");
 static HELD: LazyLock<Value> = family_table!("codex-app-server-v2");
 static EXEC: LazyLock<Value> = family_table!("codex-exec-v1");
-static PI: LazyLock<Value> = family_table!("pi-rpc-v1");
+static PI: LazyLock<Value> = LazyLock::new(pi::table);
 
 // Claude recordings, stdout.jsonl: 2.1.317/max-turns-error:3,
 // 2.1.317/sigint-cancel:4-5, 2.1.346/read-file-success:2. The other two
