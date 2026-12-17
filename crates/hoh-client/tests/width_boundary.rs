@@ -1612,6 +1612,94 @@ fn width_cache::<impl at crates/hoh-client/src/width_cache.rs:1:1: 1:2>::embedde
         mir_violations(of_call).is_empty(),
         "T3 must not be what catches Intersection::of"
     );
+    let seam = "\
+fn tui::<impl at crates/hoh-client/src/tui/app.rs:1:1: 1:2>::render() {\n\
+    _1 = width::Intersection::build_for_client_tests(move _2) -> bb0;\n\
+}\n";
+    let seam_hits = production_violations(seam, &index);
+    assert!(
+        seam_hits
+            .iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=render")),
+        "production MIR naming the client-test seam was not refused: {seam_hits:?}"
+    );
+}
+
+/// The client-test seam exists only inside `#[cfg(test)]`, and the production library
+/// (this integration test's dependency, built without `cfg(test)`) cannot name it.
+#[test]
+fn test_015_t5_client_test_seam_is_not_a_production_item() -> Result<(), String> {
+    let root = repo_root();
+    let text = fs::read_to_string(root.join("crates/hoh-client/src/width.rs"))
+        .map_err(|err| err.to_string())?;
+    let tokens = tokenize(&text);
+    let skipped = mark_cfg_test_items(&tokens);
+    let mut seen = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        if token == "build_for_client_tests" {
+            seen += 1;
+            if !skipped[index] {
+                return Err("rule=T5 file=width.rs item=build_for_client_tests".to_owned());
+            }
+        }
+    }
+    if seen == 0 {
+        return Err("rule=T5 file=width.rs item=build_for_client_tests missing".to_owned());
+    }
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let deps = exe
+        .parent()
+        .ok_or("rule=T5 file=deps item=missing")?
+        .to_path_buf();
+    let mut rlib = None;
+    for entry in fs::read_dir(&deps).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("libhoh_client-") && name.ends_with(".rlib") {
+            rlib = Some(entry.path());
+        }
+    }
+    let rlib = rlib.ok_or("rule=T5 file=rlib item=missing")?;
+    let owned = scratch("seam")?;
+    let probe = owned.0.join("probe.rs");
+    fs::write(
+        &probe,
+        "fn probe() {\n    let _ = hoh_client::width::Intersection::build_for_client_tests::<false>;\n}\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let output = Command::new("rustc")
+        .arg("--edition")
+        .arg("2024")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--extern")
+        .arg(format!("hoh_client={}", rlib.display()))
+        .arg("-L")
+        .arg(format!("dependency={}", deps.display()))
+        .arg("--out-dir")
+        .arg(&owned.0)
+        .arg(&probe)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .map_err(|err| format!("rule=T5 file=rustc item=spawn {err}"))?;
+    if output.status.success() {
+        return Err("rule=T5 file=probe item=build_for_client_tests compiled".to_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let named = stderr.contains("build_for_client_tests");
+    let missing =
+        stderr.contains("E0425") || stderr.contains("E0599") || stderr.contains("not found");
+    if named && missing {
+        return Ok(());
+    }
+    let first = stderr
+        .lines()
+        .find(|line| line.contains("error"))
+        .unwrap_or("rustc failed");
+    Err(format!(
+        "rule=T5 file=probe item=build_for_client_tests {first}"
+    ))
 }
 
 #[test]
