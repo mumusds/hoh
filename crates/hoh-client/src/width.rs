@@ -255,9 +255,9 @@ impl Intersection {
         Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>(platforms, tables)
     }
 
-    // `pub(crate)` so the client tests outside this module can instantiate both constants.
-    // Production code outside `width` still must not (T5); those calls are not in this module.
-    pub(crate) fn build<const ADOPT_LAST_COLUMN: bool>(
+    // Private to this module. Client tests outside `width` call `build_for_client_tests`,
+    // which is compiled only for `cfg(test)`.
+    fn build<const ADOPT_LAST_COLUMN: bool>(
         platforms: &[&str],
         tables: &[PathTable],
     ) -> Result<Self, TableError> {
@@ -318,6 +318,16 @@ impl Intersection {
             last_column_eligible_ranges,
             last_column_eligible_sequences,
         })
+    }
+
+    /// Client tests outside `width` instantiate both const values through this name.
+    /// Absent from production builds (`cfg(test)`), so production code cannot name it (T5).
+    #[cfg(test)]
+    pub(crate) fn build_for_client_tests<const ADOPT_LAST_COLUMN: bool>(
+        platforms: &[&str],
+        tables: &[PathTable],
+    ) -> Result<Self, TableError> {
+        Self::build::<ADOPT_LAST_COLUMN>(platforms, tables)
     }
 
     /// The span of `cluster` if it qualifies for the CR-048 decision-2 last-column exception

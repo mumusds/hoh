@@ -874,6 +874,17 @@ mod tests {
         );
     }
 
+    /// T07S4B1-103 on production source (comments and `#[cfg(test)]` items already stripped).
+    /// Same two arms and the same message as before ab1e2f06b.
+    fn build_visibility_miss(prod_width_rs: &str) -> Option<&'static str> {
+        if prod_width_rs.contains("pub(crate) fn build<") || prod_width_rs.contains("pub fn build<")
+        {
+            Some("T07S4B1-103 Intersection::build::<B> must be private to width")
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn width_source_guard_catches_r2_bypasses_and_pins_constant_and_build_visibility() {
         let mut missed = Vec::new();
@@ -907,16 +918,62 @@ mod tests {
         let width_rs =
             std::fs::read_to_string(repo_root().join("crates/hoh-client/src/width.rs")).unwrap();
         let prod_width_rs = strip_test_modules_and_comments(&width_rs);
-        // `pub(crate)` is the seam for client tests that live outside `width` (see `width.rs`).
-        // A public `build` would be callable from another crate. Production callers inside this
-        // crate are still refused by T5.
-        if prod_width_rs.contains("pub fn build<") {
-            missed.push("T07S4B1-103 Intersection::build::<B> must not be public");
+        if let Some(message) = build_visibility_miss(&prod_width_rs) {
+            missed.push(message);
         }
 
         assert!(
             missed.is_empty(),
             "width source guard missed S4b-2 bypasses / invariants: {missed:?}"
+        );
+    }
+
+    /// Private copies only. The worktree file is read, not modified.
+    /// A planted `pub(crate) fn build<` is the same refusal as `pub fn build<`.
+    /// A `#[cfg(test)]` wrapper under another name is not production source.
+    #[test]
+    fn test_t07s4b1_103_planted_pub_crate_build_is_refused() {
+        let message = "T07S4B1-103 Intersection::build::<B> must be private to width";
+        let planted_crate = "\
+impl Intersection {\n\
+    pub(crate) fn build<const ADOPT_LAST_COLUMN: bool>() {}\n\
+}\n";
+        let miss = build_visibility_miss(&strip_test_modules_and_comments(planted_crate));
+        assert!(
+            miss == Some(message),
+            "planted pub(crate) fn build< on a private copy was not refused (got {miss:?})"
+        );
+        let planted_pub = "pub fn build<const ADOPT_LAST_COLUMN: bool>() {}\n";
+        let miss_pub = build_visibility_miss(&strip_test_modules_and_comments(planted_pub));
+        assert!(
+            miss_pub == Some(message),
+            "planted pub fn build< on a private copy was not refused (got {miss_pub:?})"
+        );
+        let private_fn = "fn build<const ADOPT_LAST_COLUMN: bool>() {}\n";
+        assert_eq!(
+            build_visibility_miss(&strip_test_modules_and_comments(private_fn)),
+            None
+        );
+        let seam = "\
+#[cfg(test)]\n\
+pub(crate) fn build_for_client_tests<const ADOPT_LAST_COLUMN: bool>() {\n\
+    let _ = Self::build::<ADOPT_LAST_COLUMN>;\n\
+}\n\
+fn build<const ADOPT_LAST_COLUMN: bool>() {}\n";
+        let prod_seam = strip_test_modules_and_comments(seam);
+        assert!(
+            !prod_seam.contains("build_for_client_tests"),
+            "cfg(test) seam stayed in production source: {prod_seam}"
+        );
+        assert_eq!(build_visibility_miss(&prod_seam), None);
+
+        let width_rs =
+            std::fs::read_to_string(repo_root().join("crates/hoh-client/src/width.rs")).unwrap();
+        let prod_width = strip_test_modules_and_comments(&width_rs);
+        assert_eq!(build_visibility_miss(&prod_width), None);
+        assert!(
+            !prod_width.contains("build_for_client_tests"),
+            "client-test seam is visible in production width.rs"
         );
     }
 

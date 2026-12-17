@@ -843,8 +843,8 @@ mod tests {
             }
         }
 
-        let opt_a = Intersection::build::<false>(&[A, B], &tables).unwrap();
-        let opt_b = Intersection::build::<true>(&[A, B], &tables).unwrap();
+        let opt_a = Intersection::build_for_client_tests::<false>(&[A, B], &tables).unwrap();
+        let opt_b = Intersection::build_for_client_tests::<true>(&[A, B], &tables).unwrap();
         let prod = Intersection::of(&[A, B], &tables).unwrap();
 
         const {
@@ -945,8 +945,8 @@ mod tests {
             .map(|b| PathTable::from_measurements_json(b).unwrap())
             .collect();
         let platforms = ["ubuntu-26.04-x86_64"];
-        let opt_a = Intersection::build::<false>(&platforms, &tables).unwrap();
-        let opt_b = Intersection::build::<true>(&platforms, &tables).unwrap();
+        let opt_a = Intersection::build_for_client_tests::<false>(&platforms, &tables).unwrap();
+        let opt_b = Intersection::build_for_client_tests::<true>(&platforms, &tables).unwrap();
 
         // Last-column-only unsafe span-2 cluster: eligible under both, drawn as-is only when adopted.
         assert_eq!(opt_a.last_column_eligible_cells("✈\u{fe0f}"), Some(2));
@@ -1036,8 +1036,8 @@ mod tests {
             }
         }
 
-        let opt_a = Intersection::build::<false>(&[A, B], &tables).unwrap();
-        let opt_b = Intersection::build::<true>(&[A, B], &tables).unwrap();
+        let opt_a = Intersection::build_for_client_tests::<false>(&[A, B], &tables).unwrap();
+        let opt_b = Intersection::build_for_client_tests::<true>(&[A, B], &tables).unwrap();
 
         for cluster in [seq_smaller_nz, seq_smaller_cc, "\u{3403}", "\u{3404}"] {
             assert_eq!(

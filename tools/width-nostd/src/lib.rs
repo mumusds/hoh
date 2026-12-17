@@ -13,3 +13,11 @@ pub mod width;
 pub fn production_intersection() -> Result<width::Intersection, width::TableError> {
     width::embedded::build_production_intersection()
 }
+
+/// The mirrored seam is `#[cfg(test)]` and has callers only in `hoh-client`.
+/// This names it so a `cfg(test)` check of this crate does not report it unused.
+#[cfg(test)]
+#[test]
+fn client_test_seam_is_named_only_here() {
+    let _ = width::Intersection::build_for_client_tests::<false>;
+}
