@@ -1724,7 +1724,7 @@ fn g1_std_denial(segs: &[String]) -> Option<String> {
         .any(|pair| pair[0] == "time" && matches!(pair[1].as_str(), "SystemTime" | "Instant"));
     let module = segs.get(1).map(String::as_str).unwrap_or("");
     if tail || clock || !WIDTH_STD_MODULES.contains(&module) {
-        Some(format!("rule=G1 path {}", segs.join("::")))
+        Some(format!("path {}", segs.join("::")))
     } else {
         None
     }
@@ -2540,20 +2540,26 @@ impl Reader<'_> {
                 for tok in t {
                     match tok {
                         Tok::Text(s) if forbidden_width_hint_str(s) => {
-                            let msg = format!("rule=G6 literal-hit len={}", s.chars().count());
-                            body_forbidden_literals.push(msg.clone());
+                            // Direct hit is the 3972da49c text (`literal "TMUX"`). The call-graph
+                            // copy names the rule and the length and does not repeat the characters.
+                            let direct = format!("literal \"{s}\"");
+                            let summarized =
+                                format!("rule=G6 literal-hit len={}", s.chars().count());
+                            body_forbidden_literals.push(summarized);
                             if check_width_no_env {
-                                self.scan.width_env_hits.insert((place.clone(), msg));
+                                self.scan.width_env_hits.insert((place.clone(), direct));
                             }
                         }
                         Tok::Bytes(b)
                             if std::str::from_utf8(b).is_ok_and(forbidden_width_hint_str) =>
                         {
                             let text = String::from_utf8_lossy(b);
-                            let msg = format!("rule=G6 literal-hit len={}", text.chars().count());
-                            body_forbidden_literals.push(msg.clone());
+                            let direct = format!("literal \"{text}\"");
+                            let summarized =
+                                format!("rule=G6 literal-hit len={}", text.chars().count());
+                            body_forbidden_literals.push(summarized);
                             if check_width_no_env {
-                                self.scan.width_env_hits.insert((place.clone(), msg));
+                                self.scan.width_env_hits.insert((place.clone(), direct));
                             }
                         }
                         _ => {}
@@ -6320,20 +6326,28 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
     assert!(
         mut_j_reasons
             .iter()
-            .any(|w| w.contains("rule=G1") && w.contains("path std::env::")),
+            .any(|w| w.starts_with("path std::env::")),
         "MIR guard missed aliased std::env::var_os in mutJ: {mut_j_reasons:?}"
     );
     assert!(
-        mut_j_reasons
-            .iter()
-            .any(|w| w.ends_with("len=4") && !w.contains("TMUX")),
-        "MIR guard missed concat!(\"TM\",\"UX\") length in mutJ: {mut_j_reasons:?}"
+        mut_j_reasons.contains("literal \"TMUX\""),
+        "MIR guard missed concat!(\"TM\",\"UX\") in mutJ: {mut_j_reasons:?}"
+    );
+    assert!(
+        mut_j_reasons.contains("literal \"TMUX_PANE\""),
+        "MIR guard missed \"TMUX_PANE\" in mutJ: {mut_j_reasons:?}"
     );
     assert!(
         mut_j_reasons
             .iter()
-            .any(|w| w.ends_with("len=9") && !w.contains("TMUX_PANE")),
-        "MIR guard missed TMUX_PANE length in mutJ: {mut_j_reasons:?}"
+            .any(|w| w.starts_with("reachable(") && w.contains("path std::env::")),
+        "call-graph diagnostic missed aliased std::env in mutJ: {mut_j_reasons:?}"
+    );
+    assert!(
+        mut_j_reasons
+            .iter()
+            .any(|w| { w.starts_with("reachable(") && w.contains("len=4") && !w.contains("TMUX") }),
+        "call-graph diagnostic echoed a hint literal in mutJ: {mut_j_reasons:?}"
     );
 
     // 3. Negative proof B: deeply nested submodule reading /proc/self/environ, std::env::consts::OS,
@@ -6361,26 +6375,30 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
     assert!(
         nested_reasons
             .iter()
-            .any(|w| w.contains("rule=G1") && w.contains("path std::fs::")),
+            .any(|w| w.starts_with("path std::fs::")),
         "MIR guard missed std::fs::read in nested module: {nested_reasons:?}"
     );
     assert!(
-        nested_reasons
-            .iter()
-            .any(|w| w.ends_with("len=18") && !w.contains("/proc")),
-        "MIR guard missed /proc/self/environ length: {nested_reasons:?}"
+        nested_reasons.contains("literal \"/proc/self/environ\""),
+        "MIR guard missed /proc/self/environ literal: {nested_reasons:?}"
     );
     assert!(
         nested_reasons
             .iter()
-            .any(|w| w.contains("rule=G1") && w.contains("path std::env::")),
+            .any(|w| w.starts_with("path std::env::")),
         "MIR guard missed std::env::consts::OS in nested module: {nested_reasons:?}"
     );
     assert!(
         nested_reasons
             .iter()
-            .any(|w| w.contains("rule=G1") && w.contains("path std::process::")),
+            .any(|w| w.starts_with("path std::process::")),
         "MIR guard missed std::process::Command in nested module: {nested_reasons:?}"
+    );
+    assert!(
+        nested_reasons
+            .iter()
+            .any(|w| w.starts_with("reachable(") && w.contains("path std::fs::")),
+        "call-graph diagnostic missed std::fs in nested module: {nested_reasons:?}"
     );
 
     // 4. Positive proof: #[cfg(test)] with char literal '{' and std::env::var is not compiled
@@ -6783,11 +6801,15 @@ fn test_t07s4b2_g5_std_tail_denies_net_ffi_os() {
         &scratch_options(&["dev"]),
     )
     .unwrap();
-    let text = hit_text(&scan);
-    for needle in ["std::net::", "std::ffi::", "std::os::"] {
+    let reasons: BTreeSet<&str> = scan
+        .width_env_hits
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
+    for needle in ["path std::net::", "path std::ffi::", "path std::os::"] {
         assert!(
-            text.contains("rule=G1") && text.contains(needle),
-            "missing {needle} in {text}"
+            reasons.iter().any(|w| w.starts_with(needle)),
+            "missing {needle} in {reasons:?}"
         );
     }
 }
@@ -6934,7 +6956,19 @@ fn test_t07s4b2_g6_literal_hit_names_length_only() {
         &scratch_options(&["dev"]),
     )
     .unwrap();
-    let text = hit_text(&scan);
-    assert!(text.contains("rule=G6") && text.contains("len=4"), "{text}");
-    assert!(!text.contains("TMUX"), "literal content leaked: {text}");
+    let reasons: BTreeSet<&str> = scan
+        .width_env_hits
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
+    assert!(
+        reasons.contains("literal \"TMUX\""),
+        "direct literal was not restored: {reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|w| { w.starts_with("reachable(") && w.contains("len=4") && !w.contains("TMUX") }),
+        "call-graph diagnostic echoed the hint: {reasons:?}"
+    );
 }
