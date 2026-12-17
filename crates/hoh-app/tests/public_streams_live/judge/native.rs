@@ -385,8 +385,8 @@ impl Log {
                 let previous_pi = pi_message.clone();
                 let mut mapped = frame(family, &v, offset, &mut pi_message);
                 // A reduced line still describes the diagnostic kind and
-                // gap destination (S2C4-R-100). It cannot establish an id,
-                // suppress a later item, or contribute an activity.
+                // gap destination (S2C4-R-100). Only reuse::Obligations
+                // tracks its id (P1). It supplies no public item or activity.
                 if reduced {
                     mapped.reduced = true;
                     mapped.activity = None;

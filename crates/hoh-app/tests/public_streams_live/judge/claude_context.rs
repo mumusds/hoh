@@ -16,7 +16,7 @@
 //! | 5. Unknown when the first block is incomplete, the sum overflows, the message id is missing, the block is outside the closed list, or the block's session differs from the own session. A later block of the same message does not repair it. A conflicting replay clears the current sample. | `evaluate_main` | `ctxuse_r101_judge_refuses_zero_filled_missing_cache_read`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `R205`, `overflow`, `noid`, `new_unmeasurable`, `refused_newest`, `refused_repair`, `replayed_foreign`, `G1` |
 //! | 6. A compaction boundary clears only the current sample. An unreviewed boundary is still a boundary. | `evaluate_main` | `ctxuse_r101_judge_refuses_replayed_message_after_compact`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G2_boundary` |
 //! | J2. Each frame kind has this module's closed member list, which is G's member and type table. `tool_use.input` keys `command`, `file_path` and `path` are strings when present. The drift test still compares the JSON both ways. | `gate::conforms`, `closed_frame_shapes` | `ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways` |
-//! | J5. A configuration no rule decides is an error, never a number and never a default unknown. Init with no `session_id` key, a `parent_tool_use_id` that is neither null nor a string, and an unreviewed result stay `undecided`. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
+//! | J5. A configuration no rule decides is an error, never a number and never a default unknown. Init with no `session_id` key, a `parent_tool_use_id` that is neither null nor a string, and an unreviewed result carry a J5 reason after the kind and line. | `parent_class`, `session_prefix`, `derive_claude_results` | `ctxuse_j5_undecided_init_without_session_is_an_error` |
 //! | J9. The judge decides only inside G. Any other frame in the attempt is `non-conformant <kind>, <line>`. A real frame outside G (an unrecorded shape, or a member the product's protocol review has not reviewed) fails the live check closed; it is caught, never judged. | `gate::attempt` | `ctxuse_r400_j9_round4_claude_cases_are_in_g_or_error`; `fix2_judge_accepts_every_real_recording_through_product_normalizer_p4` |
 //!
 //! Domain G (Amendment 14). C = tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json.
@@ -154,6 +154,7 @@ enum SessionOwned {
 
 enum ParsedEvent {
     Init {
+        offset: u64,
         session: SessionOwned,
     },
     Compact,
@@ -277,12 +278,16 @@ fn parse_single_model_window(obj: &Map<String, Value>) -> Option<SingleModelWind
     })
 }
 
-fn parent_class(obj: &Map<String, Value>) -> Result<ParentClass, String> {
+fn parent_class(obj: &Map<String, Value>, offset: u64) -> Result<ParentClass, String> {
     match obj.get(KEY_PARENT_TOOL_USE_ID) {
         None => Ok(ParentClass::NotMain),
         Some(Value::Null) => Ok(ParentClass::Main),
         Some(Value::String(_)) => Ok(ParentClass::NotMain),
-        Some(_) => Err("undecided: parent_tool_use_id is neither null nor a string".to_owned()),
+        Some(_) => Err(super::gate::j5(
+            "assistant",
+            offset,
+            super::gate::PARENT_TYPE,
+        )),
     }
 }
 
@@ -306,7 +311,7 @@ fn parse_events(frames: &[(u64, Value)]) -> Result<Vec<ParsedEvent>, String> {
             TYPE_SYSTEM => match obj.get(KEY_SUBTYPE).and_then(Value::as_str) {
                 Some(SUBTYPE_INIT) => {
                     let session = own_session_slot(read_session_slot(obj));
-                    events.push(ParsedEvent::Init { session });
+                    events.push(ParsedEvent::Init { offset, session });
                 }
                 Some(SUBTYPE_COMPACT_BOUNDARY) => {
                     events.push(ParsedEvent::Compact);
@@ -314,7 +319,7 @@ fn parse_events(frames: &[(u64, Value)]) -> Result<Vec<ParsedEvent>, String> {
                 _ => {}
             },
             TYPE_ASSISTANT => {
-                if parent_class(obj)? == ParentClass::NotMain {
+                if parent_class(obj, offset)? == ParentClass::NotMain {
                     continue;
                 }
                 let session = own_session_slot(read_session_slot(obj));
@@ -356,7 +361,7 @@ fn session_prefix(prior: &[ParsedEvent]) -> Result<(bool, Option<String>, bool),
     let mut established: Option<String> = None;
     let mut saw_init = false;
     for ev in prior {
-        let ParsedEvent::Init { session } = ev else {
+        let ParsedEvent::Init { offset, session } = ev else {
             continue;
         };
         saw_init = true;
@@ -369,7 +374,11 @@ fn session_prefix(prior: &[ParsedEvent]) -> Result<(bool, Option<String>, bool),
                 }
             }
             SessionOwned::Absent => {
-                return Err("undecided: init names no session_id".to_owned());
+                return Err(super::gate::j5(
+                    "system/init",
+                    *offset,
+                    super::gate::INIT_SESSION,
+                ));
             }
             SessionOwned::Malformed => poison = true,
         }

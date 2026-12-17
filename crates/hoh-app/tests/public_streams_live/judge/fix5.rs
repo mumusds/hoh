@@ -81,9 +81,9 @@ fn r505_window_type_keeps_line_and_j5_reason() {
     let raw = [init, p, end];
     for used in [json!(29), json!(48), Value::Null] {
         let why = claude_usage(&raw, used).expect_err("non-G result");
-        assert!(
-            why.starts_with("non-conformant result, 3") && why.contains("undecided"),
-            "{why}"
+        assert_eq!(
+            why,
+            "non-conformant result, 3 (J5: result is outside the closed member list)"
         );
     }
 }

@@ -250,6 +250,13 @@ pub(super) fn reviewed(family: Family, v: &Value) -> Option<bool> {
     Some(conforms(t, shape, v))
 }
 
+pub(super) const INIT_SESSION: &str = "init names no session_id";
+pub(super) const PARENT_TYPE: &str = "parent_tool_use_id is neither null nor a string";
+
+pub(super) fn j5(kind: &str, offset: u64, reason: &str) -> String {
+    format!("non-conformant {kind}, {} (J5: {reason})", offset + 1)
+}
+
 fn validate(family: Family, v: &Value, offset: u64) -> Result<(), String> {
     let k = kind(family, v);
     let failure = || format!("non-conformant {k}, {}", offset + 1);
@@ -268,12 +275,12 @@ fn validate(family: Family, v: &Value, offset: u64) -> Result<(), String> {
     if family == Family::Claude {
         let named = v["session_id"].as_str().is_some_and(|s| !s.is_empty());
         let reason = match k.as_str() {
-            "system/init" if valid && !named => Some("init names no session_id"),
+            "system/init" if valid && !named => Some(INIT_SESSION),
             "assistant"
                 if v.get("parent_tool_use_id")
                     .is_some_and(|p| !p.is_null() && !p.is_string()) =>
             {
-                Some("parent_tool_use_id is neither null nor a string")
+                Some(PARENT_TYPE)
             }
             "assistant" if v.get("parent_tool_use_id") == Some(&Value::Null) && !named => {
                 return Err(failure());
@@ -282,7 +289,7 @@ fn validate(family: Family, v: &Value, offset: u64) -> Result<(), String> {
             _ => None,
         };
         if let Some(reason) = reason {
-            return Err(format!("{} (undecided: {reason})", failure()));
+            return Err(j5(&k, offset, reason));
         }
     }
     if valid { Ok(()) } else { Err(failure()) }
