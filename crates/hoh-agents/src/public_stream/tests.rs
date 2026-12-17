@@ -4838,10 +4838,11 @@ fn s2b5_recording(case: &str) -> (Vec<(u64, serde_json::Value)>, String) {
 /// The object of `frame` that carries the members S2-b5 reviews, if it carries any.
 fn s2b5_bearer(mode: Mode, frame: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
     if mode == Mode::Pi {
-        let message = frame
-            .get_mut("message")
-            .filter(|m| m["role"] == "toolResult" && m.get("details").is_some())?;
-        return Some(message);
+        // message_start carries the same toolResult but is never projected, whatever it holds.
+        return (frame["type"] == "message_end"
+            && frame["message"]["role"] == "toolResult"
+            && frame["message"].get("details").is_some())
+        .then(|| &mut frame["message"]);
     }
     (frame["type"] == "assistant"
         && (frame.get("thinking_display").is_some() || frame.get("thinking_duration_ms").is_some()))
