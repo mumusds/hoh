@@ -35,6 +35,8 @@ FAULT_MATRIX_WRAPPERS:tuple[dict,...]=(
 )
 
 FAULT_MODES:tuple[str,...]=('first_transient','nth_transient','permanent_eio')
+# What each cell really did, by cell name: 'injected' faults, those of them 'before_probe' (no probe had started yet).
+CELL_LOG:dict[str,dict]={}
 ENTRIES:tuple[str,...]=('make','probe_copy','observe_snapshot')
 
 # Lifetime/cleanup functions that must route the C8 syscalls through the listed wrappers (AST-verified).
@@ -303,7 +305,7 @@ class TestSnapshotFaultMatrix(unittest.TestCase):
         tracked_pids:set[int]=set()
         killpg_log:list[tuple[int,int,bool]]=[]  # (pgid, sig, leader_reaped_at_call)
         reaped_pids:set[int]=set()
-        inj_count=[0];call_count=[0]
+        inj_count=[0];call_count=[0];log=CELL_LOG[f'{wname}_{fault_mode}_{entry}']={'injected':0,'before_probe':0}
         real_popen=subprocess.Popen;real_killpg=os.killpg;real_wait=subprocess.Popen.wait
         real_waitpid=os.waitpid;real_close=os.close
 
@@ -340,6 +342,11 @@ class TestSnapshotFaultMatrix(unittest.TestCase):
             armed[0]=False  # arm at cleanup_staging entry so Nth transient tests staging cleanup retry!
 
         def should_inject() -> int|None:
+            err=next_fault()
+            if err is not None:log['injected']+=1;log['before_probe']+=not actual_procs
+            return err
+
+        def next_fault() -> int|None:
             if not armed[0]:return None
             call_count[0]+=1
             c=call_count[0]
@@ -544,5 +551,72 @@ for _row in FAULT_MATRIX_WRAPPERS:
         for _entry in ENTRIES:
             _fn=_make_cell_method(_row,_mode,_entry)
             setattr(TestSnapshotFaultMatrix,_fn.__name__,_fn)
+
+# ---------------------------------------------------------------- what the matrix itself proves (DC-FLAKE68 D5)
+
+# Calls that end, reap, watch or remove what the tool owns: each runs inside a _sys_* wrapper, so a matrix row faults it.
+LIFETIME_CALLS:frozenset[str]=frozenset({'os.waitid','os.waitpid','os.wait','os.wait3','os.wait4','os.killpg','os.kill','os.pidfd_open','signal.pidfd_send_signal',
+    'os.fstat','os.fchmod','os.unlink','os.remove','os.rmdir','os.removedirs','os.close','os.closerange','shutil.rmtree'})
+# Every other os, signal, shutil and fcntl name the tool calls, with why no row faults it. A name in neither table fails.
+OTHER_CALLS:dict[str,str]={
+    'os.open':'opens or creates: a failure is the failure of the work, or is retried by the cleanup step that opened',
+    'os.mkdir':'creates (test_flake68_fix3_r304 and C13 cover the failure after it)','os.symlink':'creates (C13)','os.rename':'places the finished copy',
+    'os.stat':'lookup by name below a pinned fd','os.lstat':'lookup by name of the source or the argument','os.listdir':'lists a pinned directory fd; the /proc listing has its wrapper',
+    'os.readlink':'reads a link below a pinned fd, or /proc/<pid>/exe as evidence (None when unreadable)','os.read':'data of an owned fd','os.write':'data of an owned fd',
+    'os.lseek':'data of an owned fd','os.fsync':'durability of the finished copy','os.set_blocking':'pipe set-up before the wait loop',
+    'os.geteuid':'cannot fail','os.getuid':'cannot fail','os.getpid':'cannot fail','os.getppid':'cannot fail','os.strerror':'cannot fail',
+    'os.waitstatus_to_exitcode':'no system call','os.WIFEXITED':'no system call','os.WIFSIGNALED':'no system call','os.WIFSTOPPED':'no system call','os.WSTOPSIG':'no system call',
+    'os._exit':'in the forked child only',
+    'signal.signal':'handlers of this process','signal.getsignal':'handlers of this process','signal.pthread_sigmask':'C9/C12 tests','signal.sigpending':'A1 tests',
+    'signal.sigtimedwait':'A1 tests','signal.Signals':'no system call','shutil.which':'lookup on PATH','fcntl.flock':'snapshot lock (S2B2-R-104 tests)',
+}
+# Lifetime calls that stay outside a wrapper: (function, call) -> reason. An entry that matches nothing fails too.
+BARE_EXCEPTIONS:dict[tuple[str,str],str]={}
+
+def tool_calls() -> list[tuple[str,str,int]]:
+    """(enclosing function, dotted call, line) of every call of a name in os, signal, shutil or fcntl in the tool."""
+    out=[]
+    def visit(node: ast.AST, where: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner=child.name if isinstance(child,(ast.FunctionDef,ast.ClassDef)) and (where=='<module>' or isinstance(node,ast.ClassDef)) else where
+            if isinstance(node,ast.ClassDef) and isinstance(child,ast.FunctionDef):inner=f'{node.name}.{child.name}'
+            if isinstance(child,ast.Call) and isinstance(child.func,ast.Attribute):
+                base=child.func.value
+                if isinstance(base,ast.Name) and base.id in ('os','signal','shutil','fcntl'):out.append((where,f'{base.id}.{child.func.attr}',child.lineno))
+            visit(child,inner)
+    visit(ast.parse(Path(snap.__file__).read_text(encoding='utf-8')),'<module>');return out
+
+def run_cells(names: list[str]) -> tuple[unittest.TestResult,dict[str,dict]]:
+    """The named matrix cells run here, with what each recorded in CELL_LOG."""
+    result=unittest.TestResult()
+    unittest.TestSuite([TestSnapshotFaultMatrix(f'test_matrix_{n}') for n in names]).run(result)
+    return result,{n:dict(CELL_LOG.get(n,{})) for n in names}
+
+class TestMatrixProof(unittest.TestCase):
+    """FL68-R-412 and FL68-R-454 (DC-FLAKE68 D5): the matrix covers what it says it covers."""
+    def test_flake68_fix4_r454_every_lifetime_call_is_in_a_wrapper_or_a_listed_exception(self):
+        calls=tool_calls()
+        named={c for _,c,_ in calls}
+        self.assertEqual(sorted(named-LIFETIME_CALLS-OTHER_CALLS.keys()),[],'calls in neither table')
+        self.assertEqual(sorted(OTHER_CALLS.keys()-named),[],'table entries the tool no longer calls')
+        bare=[(w,c,l) for w,c,l in calls if c in LIFETIME_CALLS and not w.startswith('_sys_')]
+        self.assertEqual([f'{w}:{l} {c}' for w,c,l in bare if (w,c) not in BARE_EXCEPTIONS],[],f'R-454: {len(bare)} lifetime calls outside the wrappers')
+        self.assertEqual(sorted(set(BARE_EXCEPTIONS)-{(w,c) for w,c,_ in bare}),[],'exceptions that match no call')
+    def test_flake68_fix4_r412_nth_transient_wait_cells_inject_two_faults(self):
+        # FL68-R-412 (high): the wait row's N-th fault was never reached: one successful call ends the reap.
+        names=[f'wait_waitpid_nth_transient_{e}' for e in ENTRIES];result,log=run_cells(names)
+        self.assertTrue(result.wasSuccessful(),result.failures+result.errors);self.assertEqual({n:log[n]['injected'] for n in names},{n:2 for n in names})
+    def test_flake68_fix4_r454_faults_are_injected_after_the_probe_started(self):
+        names=[f'{w}_first_transient_{e}' for w in ('fstat','fchmod','proc_read','close') for e in ENTRIES];result,log=run_cells(names)
+        self.assertTrue(result.wasSuccessful(),result.failures+result.errors)
+        self.assertEqual({n:r for n,r in log.items() if r['injected']!=1 or r['before_probe']},{},'R-454: (cell: what it recorded)')
+    def test_flake68_fix4_r454_oracle_sees_a_lost_original_failure(self):
+        # A tool that keeps only the cleanup's reasons must turn a cell with a failed probe red.
+        real=snap._attach_cleanup_outcome
+        def lossy(in_flight,session):
+            if in_flight is None or not session.cleanup_errors:return real(in_flight,session)
+            return snap.MakeFailed('; '.join(session.cleanup_errors))
+        with patch.object(snap,'_attach_cleanup_outcome',lossy):result,_=run_cells(['unlink_permanent_eio_make'])
+        self.assertEqual(len(result.failures),1,'R-454: the cell passed although the probe failure (exited 17) was lost')
 
 if __name__=='__main__':unittest.main()
