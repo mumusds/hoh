@@ -13,6 +13,7 @@ use crate::block_action::{
 use crate::tui::app::blocks::{Blocks, Room};
 use sha2::Digest as _;
 
+mod append;
 mod fix2;
 mod fix3;
 mod fix4;
