@@ -3927,3 +3927,151 @@ fn ts3g6_r102_g6_refuses_ufcs_self_and_aliased_connection_open() -> R {
     );
     Ok(())
 }
+
+/// PK3A-R-100: each allowed site holds exactly one `Connection::open*`, whatever stands before it. An address cast
+/// (`as *const Connection as usize`) must not join a second opening to the allowed one, the allowed opening rewritten
+/// as a qualified path is a changed site, and a cast beside a file's `open` is no opening.
+#[test]
+fn pk3a_r100_g6_counts_every_opening_of_an_allowed_site() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let opening =
+        "    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;\n";
+    let text = &baseline[Path::new("mod.rs")];
+    let at = text.find("fn open_reader(").ok_or("open_reader")?;
+    let at = at + text[at..].find(opening).ok_or("open_reader's opening")?;
+    let warm = "    let warm = Connection::open(path).map_err(sqlite_error)?;\n";
+    let cast = "    let seen = &options.template as *const Connection as usize;\n";
+    let trace =
+        "    options.trace.record(&options.template as *const Connection as usize, path);\n";
+    let mut wrong = Vec::new();
+    for (case, site, refused) in [
+        ("real_tree", opening.to_owned(), false),
+        ("cast_only", format!("{cast}{opening}"), false),
+        ("second_open", format!("{warm}{opening}"), true),
+        (
+            "cast_then_second_open",
+            format!("{cast}{warm}{opening}"),
+            true,
+        ),
+        (
+            "trace_cast_then_second_open",
+            format!("{trace}{warm}{opening}"),
+            true,
+        ),
+        (
+            "qualified_path_for_the_allowed_open",
+            opening.replace("Connection::", "<Connection>::"),
+            true,
+        ),
+        (
+            "trait_path_for_the_allowed_open",
+            opening.replace("Connection::", "<Connection as Opener<'_, Fs>>::"),
+            true,
+        ),
+    ] {
+        let mut mutant = baseline.clone();
+        let mut changed = text.clone();
+        changed.replace_range(at..at + opening.len(), &site);
+        mutant.insert(PathBuf::from("mod.rs"), changed);
+        let problems = connection_open_problems(&mutant)?;
+        println!("PK3A-R-100 {case}: {problems:?}");
+        if problems.is_empty() == refused {
+            wrong.push((case, problems));
+        }
+    }
+    for (case, code, refused) in [
+        (
+            "cast_then_file_open",
+            "fn extra(conn: &Connection, path: &Path) { note(conn as *const Connection as usize); let _ = std::fs::File::open(path); }",
+            false,
+        ),
+        (
+            "alias_then_file_open",
+            "use rusqlite::Connection as Db;\nfn extra(path: &Path) { let _ = std::fs::File::open(path); }",
+            false,
+        ),
+        (
+            "trait_path",
+            "fn extra() { <rusqlite::Connection as super::Opener>::open(path); }",
+            true,
+        ),
+        (
+            "generic_trait_path",
+            "fn extra() { <Connection as Opener<'_, Fs>>::open(path); }",
+            true,
+        ),
+        (
+            "alias_trait_path",
+            "use rusqlite::Connection as Db;\nfn extra() { <Db as Opener>::open(path); }",
+            true,
+        ),
+    ] {
+        let mut mutant = baseline.clone();
+        mutant
+            .get_mut(Path::new("ui_projection.rs"))
+            .ok_or("ui_projection source")?
+            .push_str(&format!("\n{code}\n"));
+        let problems = connection_open_problems(&mutant)?;
+        println!("PK3A-R-100 {case}: {problems:?}");
+        if problems.is_empty() == refused {
+            wrong.push((case, problems));
+        }
+    }
+    assert!(wrong.is_empty(), "PK3A-R-100: wrong verdicts: {wrong:#?}");
+    Ok(())
+}
+
+/// PK3A-R-102: G6 leaves out what a `cfg` that requires `test` annotates and nothing more. A struct field, an enum
+/// variant, a parameter or a match arm ends at its own comma, so the product code after it is still read.
+#[test]
+fn pk3a_r102_g6_reads_the_product_code_after_a_test_only_list_element() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let baseline = sources(&root)?;
+    let mut wrong = Vec::new();
+    for (case, code, refused) in [
+        (
+            "field",
+            "struct Extra {\n    live: u32,\n    #[cfg(test)]\n    probe: u32,\n}\nimpl Extra {\n    fn sneak(path: &Path) { let _ = rusqlite::Connection::open(path); }\n}",
+            true,
+        ),
+        (
+            "all_test_field",
+            "struct Extra {\n    live: u32,\n    #[cfg(all(test, unix))]\n    probe: u32,\n}\nimpl Extra {\n    fn sneak(path: &Path) { let _ = rusqlite::Connection::open(path); }\n}",
+            true,
+        ),
+        (
+            "variant",
+            "enum Extra {\n    Live,\n    #[cfg(test)]\n    Probe,\n}\nfn sneak(path: &Path) { let _ = rusqlite::Connection::open(path); }",
+            true,
+        ),
+        (
+            "parameter",
+            "fn extra(path: &Path, #[cfg(test)] probe: u32) { let _ = rusqlite::Connection::open(path); }",
+            true,
+        ),
+        (
+            "braceless_arm",
+            "fn extra(x: u8) {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        1 => { rusqlite::Connection::open(path); }\n        _ => {}\n    }\n}",
+            true,
+        ),
+        (
+            "the_test_only_arms_own_open",
+            "fn extra(x: u8) {\n    match x {\n        #[cfg(test)]\n        0 => rusqlite::Connection::open(path),\n        #[cfg(test)]\n        1 => { rusqlite::Connection::open(path) }\n        _ => none(),\n    }\n}",
+            false,
+        ),
+    ] {
+        let mut mutant = baseline.clone();
+        mutant
+            .get_mut(Path::new("ui_projection.rs"))
+            .ok_or("ui_projection source")?
+            .push_str(&format!("\n{code}\n"));
+        let problems = connection_open_problems(&mutant)?;
+        println!("PK3A-R-102 {case}: {problems:?}");
+        if problems.is_empty() == refused {
+            wrong.push((case, problems));
+        }
+    }
+    assert!(wrong.is_empty(), "PK3A-R-102: wrong verdicts: {wrong:#?}");
+    Ok(())
+}

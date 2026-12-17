@@ -628,3 +628,122 @@ fn low20_r500_original_alias_and_cfg_test_erasure_samples() {
         "LOW20-R-500: cfg(test)-stripped rows missed: {missed_cfg:?}"
     );
 }
+
+/// PK3A-R-101: a call that takes the connection and gives none back (a registered statement, a local helper) explains
+/// its own argument only. The connection named beside it in the same value still makes the bound name a connection.
+#[test]
+fn pk3a_r101_a_safe_call_does_not_hide_the_connection_beside_it() {
+    let ready = "fn ready(conn: &Connection) -> bool { conn.is_autocommit() }\n";
+    let size = "fn size(n: i64) -> i64 { n }\n";
+    let cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "n6_if_let_tuple",
+            ready,
+            "fn bad(conn: &Connection) { if let (c, true) = (conn, ready(conn)) { external::hidden_query(c); } }",
+            true,
+        ),
+        (
+            "n6_if_let_block",
+            ready,
+            "fn bad(conn: &Connection) { if let (c, true) = { (conn, ready(conn)) } { external::hidden_query(c); } }",
+            true,
+        ),
+        (
+            "n12_while_let_block",
+            ready,
+            "fn bad(conn: &Connection) { while let (c, true) = { (conn, ready(conn)) } { external::hidden_query(c); } }",
+            true,
+        ),
+        (
+            "n7_match_tuple",
+            ready,
+            "fn bad(conn: &Connection) { match (conn, ready(conn)) { (c, true) => { external::hidden_query(c); } _ => {} } }",
+            true,
+        ),
+        (
+            "n8_for_in_array",
+            size,
+            "fn bad(conn: &Connection) { for (c, n) in [(conn, size(1)), (conn, size(2))] { external::hidden_query(c); } }",
+            true,
+        ),
+        (
+            "n9_assign_block",
+            ready,
+            "fn bad(conn: &Connection) { let c; c = { ready(conn); conn }; external::hidden_query(c); }",
+            true,
+        ),
+        (
+            "n10_closure_param",
+            ready,
+            "fn bad(conn: &Connection) { [(conn, ready(conn))].into_iter().for_each(|(c, _)| { external::hidden_query(c); }); }",
+            true,
+        ),
+        (
+            "let_if_condition",
+            ready,
+            "fn bad(conn: &Connection, other: &Connection) { let c = if ready(conn) { conn } else { other }; external::hidden_query(c); }",
+            true,
+        ),
+        (
+            "let_tuple_with_a_registered_statement",
+            "",
+            "fn bad(conn: &Connection) { let (c, s) = (conn, stmt(conn, StmtId::Watermark)?); external::hidden_query(c); }",
+            true,
+        ),
+        (
+            "argument_beside_the_safe_call",
+            ready,
+            "fn bad(conn: &Connection) { external::hidden_query((conn, ready(conn))); }",
+            true,
+        ),
+        (
+            "let_chain_value",
+            ready,
+            "fn bad(conn: &Connection, on: bool) { if on && let (c, true) = (conn, ready(conn)) { external::hidden_query(c); } }",
+            true,
+        ),
+        (
+            "ok_let_chain_body",
+            ready,
+            "fn ok(conn: &Connection, key: Option<i64>, on: bool) { if on && let Some(k) = key { if ready(conn) && conn.is_autocommit() { note::seen(k); } } }",
+            false,
+        ),
+        (
+            "ok_attribute_argument",
+            ready,
+            "#[derive(Serialize)] struct Row { #[serde(rename = \"a\")] a: i64 }\nfn ok(conn: &Connection) { if conn.is_autocommit() { note::seen(ready(conn)); } }",
+            false,
+        ),
+        (
+            "ok_safe_call_value",
+            ready,
+            "fn ok(conn: &Connection) { let on = ready(conn); note::seen(on, ready(conn)); }",
+            false,
+        ),
+        (
+            "ok_statement_value",
+            "",
+            "fn ok(conn: &Connection) { let n: i64 = stmt(conn, StmtId::Watermark)?.query_row([], |r| r.get(0))?; note::seen(n); }",
+            false,
+        ),
+        (
+            "ok_route_statement_value",
+            "",
+            "fn ok(db: &dyn RouteReads) { let n: i64 = db.registered(RouteSql::ServingGeneration)?.query_row([], |r| r.get(0))?; note::seen(n); }",
+            false,
+        ),
+        (
+            "ok_counted_read_value",
+            "",
+            "fn ok(db: &dyn RouteReads, stats: &mut QueryStats) { let n: i64 = stats.read_row(db, RouteSql::ServingGeneration, [], |r| r.get(0))?; note::seen(n); }",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for &(name, helper, src, refused) in cases {
+        if super::unregistered(&format!("{helper}{src}")) != refused {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "PK3A-R-101: wrong verdicts: {wrong:?}");
+}

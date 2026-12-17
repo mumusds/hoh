@@ -3166,3 +3166,171 @@ fn test_064_05_low17_r153_group_path_sql_matches_hold_stopped() -> R {
     );
     Ok(())
 }
+
+/// PK3A-R-103: an attempt's end reads the events of the blocks it has a registration on, not the attempt's whole
+/// history. Counted, not timed: the statement the end ran (its text from the connection's own trace) does the same
+/// work (`QueryStats::vm_steps`) when the events of every other block are gone.
+#[cfg(debug_assertions)]
+#[test]
+fn test_011_05_pk3a_r103_the_end_reads_only_the_registered_blocks_events() -> R {
+    use crate::persistence::pages::QueryStats;
+    use std::collections::BTreeSet;
+    let (_dir, _store, path) = open_attempt()?;
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let ctx = crate::persistence::writer::Ctx::quiet();
+    write_history(&mut conn, &ctx, 0, 100)?;
+    for (id, offset) in [("open", 1), ("whole", 2), ("open", 3)] {
+        super::native(&mut conn, "a", 1, &registration(id, offset), &ctx)?;
+    }
+    let mut whole = part("whole-answer", 0, 0);
+    whole.native_stream = "codex-app-server".into();
+    whole.block_key = "message/whole".into();
+    whole.complete = true;
+    whole.text = "final answer".into();
+    super::native(&mut conn, "a", 1, &whole, &ctx)?;
+
+    let key = format!("pk3a-r103-{}", std::process::id());
+    let sink = super::super::get_run_trace::install(&mut conn)?;
+    let guard = super::super::get_run_trace::observe(&key);
+    {
+        let recording = sink.record(0, &key);
+        let tx = conn.transaction()?;
+        super::withheld(&tx, "a", &ctx)?;
+        tx.rollback()?;
+        drop(recording);
+    }
+    let sql = guard
+        .take()
+        .into_iter()
+        .flat_map(|trace| trace.statements)
+        .find(|sql| sql.starts_with("SELECT p.block_id FROM public_native_parts p JOIN events e "))
+        .ok_or("withheld ran no scan of the ended blocks")?;
+    let read = |conn: &Connection| -> R<(BTreeSet<String>, QueryStats)> {
+        let mut stats = QueryStats::default();
+        let mut statement = conn.prepare(&sql)?;
+        let ended = statement
+            .query_map(["a"], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        stats.record_stmt(&statement);
+        Ok((ended, stats))
+    };
+    // A temporary `events` stands before the table for the same text: first every event, then the registered blocks'.
+    conn.execute_batch(
+        "CREATE TEMP TABLE events(seq INTEGER PRIMARY KEY,payload_json TEXT NOT NULL); \
+         INSERT INTO temp.events SELECT seq,payload_json FROM main.events;",
+    )?;
+    let (ended, all) = read(&conn)?;
+    let others = conn.execute(
+        "DELETE FROM temp.events WHERE seq NOT IN (SELECT p.created_seq FROM public_native_parts p WHERE p.block_id IN \
+         (SELECT r.block_id FROM public_native_parts r WHERE substr(r.native_item_id,1,9)='withheld/'))",
+        [],
+    )?;
+    assert!(others >= 100, "the history's events go: {others}");
+    let (alone, registered) = read(&conn)?;
+    let block = PublicPart::block_id("a", "codex-app-server", "message/whole");
+    assert!(ended.contains(&block), "the published block has ended");
+    assert_eq!(ended, alone, "the registered blocks decide the result");
+    assert_eq!(
+        all.vm_steps, registered.vm_steps,
+        "PK3A-R-103: the end also reads the events of blocks without a registration: {all:?} against {registered:?}"
+    );
+    Ok(())
+}
+
+/// S2BP-R-305, PK3A-R-103: on random registries `withheld` writes, in order, exactly the gaps main's query per
+/// registration asked for (its text below): duplicate registrations, blocks completed or gapped before or after their
+/// registration, texts that look like a fact, echoes, and a repeated end.
+#[cfg(debug_assertions)]
+#[test]
+fn test_011_05_pk3a_r103_the_end_writes_the_gaps_of_a_query_per_registration() -> R {
+    type Gaps = Vec<(String, String)>;
+    const PER_REGISTRATION: &str = "SELECT EXISTS(SELECT 1 FROM public_native_parts p JOIN events e ON e.seq=p.created_seq \
+         WHERE p.attempt_id=?1 AND p.block_id=?2 AND (json_extract(e.payload_json,'$.reason') IS NOT NULL \
+         OR json_extract(e.payload_json,'$.complete')=1))";
+    let (_dir, _store, path) = open_attempt()?;
+    let mut conn = Connection::open(&path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    let ctx = crate::persistence::writer::Ctx::quiet();
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let (mut gaps, mut ended, mut duplicates) = (0, 0, 0);
+    for trial in 0..60 {
+        let attempt = format!("x{trial}");
+        conn.execute(
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES(?1,'r','s','RUNNING','developer',2)",
+            [&attempt],
+        )?;
+        conn.execute(
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES(?1,?1,'RUNNING',1,1,1)",
+            [&attempt],
+        )?;
+        let blocks = 1 + next(8);
+        for op in 0..5 + next(30) {
+            let id = format!("m{}", next(blocks));
+            let mut fact = part(&format!("fact-{op}"), 0, 0);
+            fact.text = "{\"reason\":\"x\",\"complete\":true}".into();
+            match next(7) {
+                0..=2 => fact = registration(&id, op),
+                3 => fact.complete = true,
+                4 => {
+                    fact.kind = PublicKind::Gap;
+                    fact.speaker = None;
+                    fact.text = String::new();
+                    fact.activity = Some("prior_gap".into());
+                }
+                5 => fact.input_id = Some(format!("input-{op}")),
+                _ => {}
+            }
+            fact.native_stream =
+                ["codex-app-server", "codex-exec"][usize::from(next(4) == 0)].into();
+            fact.block_key = format!("message/{id}");
+            super::native(&mut conn, &attempt, 1, &fact, &ctx)?;
+        }
+        let registered: Gaps = conn
+            .prepare(
+                "SELECT block_id,native_item_id FROM public_native_parts WHERE attempt_id=?1 \
+                 AND substr(native_item_id,1,9)='withheld/' ORDER BY created_seq",
+            )?
+            .query_map([&attempt], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut expected: Gaps = Vec::new();
+        for (block, native) in registered {
+            let over: bool = conn.query_row(PER_REGISTRATION, [&attempt, &block], |r| r.get(0))?;
+            if over {
+                ended += 1;
+            } else if expected.iter().any(|(gapped, _)| *gapped == block) {
+                duplicates += 1;
+            } else {
+                expected.push((block, format!("{native}/gap")));
+            }
+        }
+        let before: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        let tx = conn.transaction()?;
+        super::withheld(&tx, &attempt, &ctx)?;
+        super::withheld(&tx, &attempt, &ctx)?;
+        tx.commit()?;
+        let written: Gaps = conn
+            .prepare(
+                "SELECT block_id,native_item_id FROM public_native_parts WHERE created_seq>?1 ORDER BY created_seq",
+            )?
+            .query_map([before], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(written, expected, "trial {trial}");
+        gaps += written.len();
+    }
+    println!(
+        "PK3A-R-103 gaps={gaps} registrations_on_ended_blocks={ended} duplicates={duplicates}"
+    );
+    assert!(
+        gaps > 50 && ended > 50 && duplicates > 20,
+        "the registries cover each case: gaps={gaps} ended={ended} duplicates={duplicates}"
+    );
+    Ok(())
+}
