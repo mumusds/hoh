@@ -6,7 +6,10 @@
 //! request in flight (ADR-041 S4: a late answer goes to a dropped channel). A job is handed over with the block-state
 //! generation it belongs to (rule 2): [`BlockQueue::drop_older`] drops the queued jobs of an older one.
 
+use rustix::event::{EventfdFlags, eventfd};
+use rustix::io::{Errno, retry_on_intr};
 use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Worker threads at most: S2's bound of reads in flight.
@@ -22,12 +25,15 @@ struct State {
     /// Jobs of a generation below this one are not run.
     floor: u64,
     closed: bool,
+    wake_error: Option<Errno>,
 }
 
 /// A handle on the content blocks' job queue; clones share it.
 #[derive(Clone, Default)]
 pub(crate) struct BlockQueue {
     state: Arc<Mutex<State>>,
+    /// Only the event loop's queue has a poller. The counter holds no answers or job identities.
+    wake: Option<Arc<OwnedFd>>,
 }
 
 impl std::fmt::Debug for BlockQueue {
@@ -45,6 +51,32 @@ impl std::fmt::Debug for BlockQueue {
 impl BlockQueue {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// One nonblocking, coalescing signal shared by the loop and all its block jobs.
+    pub(crate) fn waking() -> std::io::Result<Self> {
+        let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        Ok(Self {
+            wake: Some(Arc::new(fd)),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn wake_fd(&self) -> std::io::Result<Option<&OwnedFd>> {
+        if let Some(error) = self.lock().wake_error {
+            return Err(error.into());
+        }
+        Ok(self.wake.as_deref())
+    }
+
+    fn notify(&self) {
+        if let Some(fd) = self.wake.as_deref()
+            && let Err(error) = retry_on_intr(|| rustix::io::write(fd, &1_u64.to_ne_bytes()))
+            && error != Errno::AGAIN
+        {
+            // A full counter is already readable. Report any other failure on the next wait.
+            self.lock().wake_error = Some(error);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -110,6 +142,9 @@ impl BlockQueue {
             // A job that panics ends only itself: its answer's sender is dropped, which its receiver reads as no
             // answer, and the worker goes on.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            // Publish (or drop) the sender first. A wake between the loop's last try_recv
+            // and its poll must remain readable until that loop comes back for the answer.
+            self.notify();
         }
     }
 }

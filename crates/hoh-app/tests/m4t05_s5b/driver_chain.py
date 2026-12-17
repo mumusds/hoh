@@ -220,6 +220,13 @@ def run_case(chain, p, root, hoh, exe, expected, case, number):
             assert '(header and first line only)' in stops[0], 'wrong body must be visible'
             assert rows[only(rows, 'timeout')['of']]['key'] == 'double_click', ('body predicate', stops)
         else:
+            if stops:
+                print('normal barriers released', next_barrier, flush=True)
+                for outcome in (r for r in rows if r['kind'] == 'outcome' and r['status'] == 'seen'):
+                    frame = rows[outcome['of']]
+                    sent = rows[frame['of']]
+                    if sent.get('expected') == 'K4 n tool':
+                        print('K4 n tool before stop ns', frame['mono_ns'] - sent['mono_ns'], flush=True)
             for timeout in (r for r in rows if r['kind'] == 'timeout'):
                 sent = rows[timeout['of']]
                 if release and sent.get('expected') == 'K4 n tool':
