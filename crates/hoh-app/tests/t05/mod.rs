@@ -398,3 +398,33 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
     assert!(status.success(), "T05 driver component failed {status}");
     Ok(())
 }
+
+fn release_diagnostic(mode: &str) -> R {
+    if cfg!(debug_assertions) {
+        return Err("requires the release profile".into());
+    }
+    let root = tempfile::Builder::new().prefix("s5b3s3c-").tempdir()?;
+    let status = Command::new("python3")
+        .args(["-B", "tests/m4t05_s5b/release_chain.py"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg(root.path())
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(super::m4t05_s5b::matrix::example()?)
+        .arg(mode)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    assert!(status.success(), "T05 {mode} diagnostic failed {status}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Q12: complete release component, including 800 openings and the 20 MiB search"]
+fn t05_release_record_only() -> R {
+    release_diagnostic("release")
+}
+
+#[test]
+#[ignore = "Q13: three release pairs of the entire T05 scenario, once in a dedicated slot"]
+fn t05_b7_the_capture_is_within_its_perturbation_bounds() -> R {
+    release_diagnostic("ababab")
+}

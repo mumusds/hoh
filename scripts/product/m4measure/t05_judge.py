@@ -391,7 +391,7 @@ def _owners_ok(samples):
     return last[0] > 0 and last[1] > 0
 
 
-def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, driver, teardown=None):
+def proxy_pages(model, *, tool_artifacts, last_recheck_ns, driver, teardown=None):
     """Reapply S2-B's Range, length, descriptor and attach bounds, then include other read pages."""
     window, reason = _window(model, last_recheck_ns, 'UNEXPECTED_ROUTE', driver, teardown)
     if reason:
@@ -431,6 +431,15 @@ def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, dr
         return _result('CACHE_IN_FLIGHT', peak=peak)
     if not tool_seen:
         return _result('TOOL_UNOBSERVED')
+    return _result(peak=peak)
+
+
+def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, driver, teardown=None):
+    """The debug half remains a conjunction with all release proxy checks."""
+    pages = proxy_pages(model, tool_artifacts=tool_artifacts, last_recheck_ns=last_recheck_ns,
+                        driver=driver, teardown=teardown)
+    if pages['status'] != 'PASS':
+        return pages
     if not isinstance(debug, (list, tuple)) or any(not isinstance(r, dict) for r in debug):
         return _result('DEBUG_ROWS')
     for name in DEBUG:
@@ -439,12 +448,111 @@ def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, dr
             return _result('DEBUG_ROWS', name=name)
     if not _owners_ok(owners):
         return _result('DEBUG_OWNERS')
-    return _result(peak=peak, debug_rows=len(DEBUG), paints=len(owners))
+    return _result(peak=pages['peak'], debug_rows=len(DEBUG), paints=len(owners))
+
+
+def action_groups(samples, plan):
+    """Consume the complete §3 script in order. Only reveal gestures and
+    the extra fullscreen tail trip vary with the viewport. Both arms use
+    the same grammar, but only release() accepts a sealed observation.
+    """
+    pos = 0
+
+    def take(key, expected):
+        nonlocal pos
+        sample = samples[pos]
+        if (sample.input != key or sample.expected != expected
+                or not 0 <= sample.start <= sample.read <= sample.visible <= sample.start + 2_000_000_000):
+            raise ValueError('missing, wrong or late action')
+        pos += 1
+        return sample
+
+    def reveal():
+        while pos < len(samples) and samples[pos].input == 'scroll':
+            label = samples[pos].expected
+            if label not in ('reveal', 'history'):
+                raise ValueError('unknown scroll')
+            take('scroll', label)
+
+    if (plan['scenario'] != 't05-blocks' or plan['openings'] != 100
+            or tuple(b['kind'] for b in plan['blocks']) != KINDS):
+        raise ValueError('not the eight-kind release plan')
+    take('draft', 'draft')
+    take('anchor', 'anchor')
+    groups = []
+    for b in plan['blocks']:
+        start = pos
+        k, sha, block = b['kind'], b['sha256'], b['block_id']
+        if (not SHA.fullmatch(sha) or not block or not 0 <= b['x1'] < b['x2'] < b['bytes']
+                or b['x1'] + len(plan['marker'].encode()) > b['x2']):
+            raise ValueError('block target')
+        take('list', 'list')
+        reveal()
+        take('click', 'neighbor')
+        chosen = take('click', 'M1')
+        first = take('double_click', f't05-first/{k}/1/{sha}/{block}')
+        if first.start - chosen.visible <= 400_000_000:
+            raise ValueError('M1 paired with M2')
+        openings = [first]
+        take('wheel', 'M3 down')
+        take('wheel', 'M3 up')
+        take('fold', 'M3 fold')
+        take('arrow', 'leave')
+        take('arrow', f'return {k}')
+        for n in range(2, 101):
+            if n > 2:
+                take('fold', 'fold')
+            openings.append(take('enter', f't05-first/{k}/{n}/{sha}/{block}'))
+        take('page', 'K2 down')
+        take('page', 'K2 up')
+        take('edge', 'K2 end')
+        take('edge', 'K2 home')
+        take('full', 'K2 full')
+        if samples[pos].input == 'edge':
+            take('edge', 'K2 physical tail')
+            take('edge', 'K2 full home')
+        take('escape', 'K2 back')
+        take('search', 'K3 prompt')
+        take('query', 'K3 query')
+        take('enter', f'K3 {k}')
+        take('match', f'K4 n {k}')
+        take('match', f'K4 N {k}')
+        take('full', 'K5 full')
+        take('escape', 'K5 back')
+        take('copy', f"t05-copy/{k}/{b['bytes']}/{sha}/{block}")
+        reveal()
+        take('escape', 'K7 search')
+        take('escape', 'K7 expand')
+        reveal()
+        take('escape', 'K7 list')
+        groups.append((k, samples[start:pos], openings))
+    if pos != len(samples):
+        raise ValueError('extra actions')
+    return groups
 
 
 def release(model, expectations):
-    """Map §3's expected openings to the closed driver input stream."""
-    sent = [s for _, samples in model.samples for s in samples if s.expected.startswith('t05-first/')]
-    targets = [dict(kind=b['kind'], block_id=b['block_id'], sha256=b['sha256'], ordinal=n)
-               for b in expectations['blocks'] for n in range(1, expectations['openings'] + 1)]
-    return first_screens(model, [dict(row, id=s.id) for row, s in zip(targets, sent)])
+    """Q10, Q12. The 800 opening clocks and the functionality must both hold."""
+    if (not tui_path.sealed(model) or model.invalid or model.attach is None
+            or model.attach.head_seq != expectations.get('watermark')
+            or tuple(size for size, _ in model.samples) != ('240x120',)):
+        return _result('OBSERVATION_INVALID')
+    # The release driver restores the socket before Chain.submit cancels.
+    # No command, including a rejected one, belongs to this PTY capture.
+    if not model.requests or any(not _read_only(r) for r in model.requests):
+        return _result('COMMAND_ATTEMPT')
+    try:
+        groups = action_groups(model.samples[0][1], expectations)
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError):
+        return _result('ACTION_MATRIX')
+    targets = [dict(kind=k, block_id=b['block_id'], sha256=b['sha256'], ordinal=n, id=s.id)
+               for b, (k, _, samples) in zip(expectations['blocks'], groups)
+               for n, s in enumerate(samples, 1)]
+    first = first_screens(model, targets)
+    if 'kinds' not in first:
+        return first
+    first['groups'] = [dict(kind=k, actions=[vars(s).copy() for s in actions], samples=[s.id for s in samples],
+                            p95_ns=first['kinds'][k]['p95_ns']) for k, actions, samples in groups]
+    first['k4_tool_ns'] = next(s.visible - s.start for _, actions, _ in groups for s in actions
+                               if s.expected == 'K4 n tool')
+    return first

@@ -574,9 +574,19 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(getattr(error.exception, 'public_detail', None), public)
 
 
-def block_logs(*, slow=0, changed=None, omit=None):
+def block_body(kind):
+    size = 20 << 20 if kind == 'tool' else 400
+    return b'X' + kind.encode().ljust(size - 2, b'.') + b'X'
+
+
+def block_logs(*, slow=0, changed=None, omit=None, post=False):
     """A hand-written §3 journal. One completed input per action, no product rendering code."""
     p, d = logs()
+    if post:
+        c = p.conn(2 * S)
+        r = p.request(c, '/v1/commands', method='POST', command=('SendInput', 'denied'))
+        p.response(r, status=403, body=10)
+        p.close(c)
     d.size = '240x120'
     d.lines[d.phase_line]['size'] = d.size
     for line in d.lines:
@@ -584,11 +594,12 @@ def block_logs(*, slow=0, changed=None, omit=None):
             line['size'] = d.size
     targets = []
     def send(key, label, latency=10 * MS):
-        d.key(key, 'wrong' if changed == label else label, d.t + (410 * MS if key == 'double_click' else MS), latency)
+        wrong = changed == label or (changed == 'wrong copy' and label.startswith('t05-copy/evidence/'))
+        d.key(key, 'wrong' if wrong else label, d.t + (410 * MS if key == 'double_click' else MS), latency)
     send('draft', 'draft')
     send('anchor', 'anchor')
     for kind in KINDS:
-        sha = hashlib.sha256(kind.encode()).hexdigest()
+        sha = hashlib.sha256(block_body(kind)).hexdigest()
         identity = 'block-' + kind
         size = 20 << 20 if kind == 'tool' else 400
         targets.append(dict(kind=kind, block_id=identity, seq=3, sha256=sha, bytes=size, x1=0, x2=size-1))
@@ -647,8 +658,26 @@ class Release(unittest.TestCase):
             if sample.expected.startswith('t05-first/'):
                 groups[-1]['samples'].append(sample.id)
         record = dict(gate=False, mode='component', status='PASS', reason=None, driver_exit=0, expectations=plan,
-                      groups=groups, replay_sha256=binding['replay_sha256'],
-                      resources=[dict(kind=k, ended=True) for k in ('host', 'scope', 'service')])
+                      groups=groups, replay_sha256=binding['replay_sha256'], replay_reasons=[], cancel_errors=0,
+                      missing_barriers=[], barrier_ok=True, ctty=dict(ctty_is_slave=True), matrix_reason=None,
+                      copies=dict(status='PASS', copies=8, commands=0), proxy=dict(status='PASS', peak=1),
+                      resources=[dict(kind=k, ended=True, stop=dict(ok=True)) for k in ('host', 'scope', 'unit')])
+        expected = run.ev / 'm4/t05/expected'
+        expected.mkdir(parents=True)
+        record['blocks'] = {}
+        for b in plan['blocks']:
+            k = b['kind']
+            source = dict(b, exec_id=plan['exec_id'], candidate_id='C1', run_id='L', project_id='P', X='X')
+            record['blocks'][k] = source
+            (expected / (k + '.txt')).write_bytes(block_body(k))
+            (expected / (k + '.json')).write_text(json.dumps(source))
+        events = [dict(kind='public.message', run_id='L', seq=5+n, attempt_id='A',
+                       payload=dict(attempt_id='A', block_id=f'b{n}', text=f't05 appended block {n}'))
+                  for n in range(1, 9)]
+        record.update(appender=dict(attempt_id='A', run_id='L'), events=events, k4_tool_ns=10*MS,
+                      barrier=dict(first=5, last=13, run_id='L', attempt_id='A'),
+                      cancel=dict(request=dict(kind='CancelRun', run_id='L', command_id='end'), status=202,
+                                  response=dict(status='ACCEPTED', run_id='L', command_id='end')))
         self.assertEqual([len(g['samples']) for g in groups], [100] * 8)
         return run.ev, record
 
@@ -660,7 +689,11 @@ class Release(unittest.TestCase):
         spec = dict(fixture='a' * 64, old_schema_producer=reference.pin_values(), fixture_root=str(ev),
                     phase_limits={'fixture_verify': 40}, hard_match=hard, profile_id='mock')
         ref = reference.compare(spec, dict(hard, cpu_model=2) if mismatch else hard)
-        if corrupt:
+        if corrupt == 'absent observation':
+            observed = dict(hard)
+            observed.pop('cpu_model')
+            ref = reference.compare(spec, observed)
+        elif corrupt:
             ref['mismatches'] = []
         if not missing:
             collect.subrecord(ev, 'reference', dict(ref, mode='component', gate=False), [])
@@ -683,7 +716,7 @@ class Release(unittest.TestCase):
         import collect, derive
 
         ev, rec = self.component()
-        path = collect.subrecord(ev, 't05', rec, [])
+        path = collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
         self.assertEqual(collect.read_subcases(ev)['t05']['record'], rec)
         self.assertIsNone(derive.REQUIRED['TEST-012-01']['release'])
         _, rows = self.derive(ev)
@@ -691,7 +724,10 @@ class Release(unittest.TestCase):
                          [('SKIPPED', 'NOT_DELIVERED')])
         replay = ev / 'm4/t05-replay/record.json'
         for file, case in [(path, 'promoted'), (path, 'wrong exec'), (path, 'changed digest'),
-                           (path, 'resource'), (replay, 'duplicate path'), (replay, 'other execution')]:
+                           (path, 'resource'), (path, 'missing body'), (path, 'wrong sender'),
+                           (path, 'other cancel'), (path, 'changed group'), (path, 'failed proxy'),
+                           (path, 'missing copy'), (path, 'missing barrier'), (path, 'ctty'),
+                           (replay, 'duplicate path'), (replay, 'other execution')]:
             original = file.read_bytes()
             with self.subTest(case=case):
                 changed = json.loads(original)
@@ -704,6 +740,22 @@ class Release(unittest.TestCase):
                     r['replay_sha256'] = '0' * 64
                 elif case == 'resource':
                     r['resources'][0]['ended'] = None
+                elif case == 'missing body':
+                    changed['files'].pop()
+                elif case == 'wrong sender':
+                    r['appender']['attempt_id'] = 'B'
+                elif case == 'other cancel':
+                    r['cancel']['request']['run_id'] = 'other'
+                elif case == 'failed proxy':
+                    r['proxy']['status'] = 'FAIL'
+                elif case == 'missing copy':
+                    r['copies']['copies'] -= 1
+                elif case == 'missing barrier':
+                    r['missing_barriers'] = [8]
+                elif case == 'ctty':
+                    r['ctty']['ctty_is_slave'] = False
+                elif case == 'changed group':
+                    r['groups'][1]['actions'][2]['expected'] = 'not M1'
                 elif case == 'duplicate path':
                     changed['files'].append(changed['files'][0])
                 else:
@@ -744,7 +796,10 @@ class Release(unittest.TestCase):
 
                 def round_run(ev, priv, hoh, exe, helper, ledger, say):
                     order.append('t05')
-                    ledger.register('host', 'T05', stop=lambda: order.append('t05 stop'), ended=lambda: ended)
+                    def stop():
+                        order.append('t05 stop')
+                        return dict(ok=True)
+                    ledger.register('host', 'T05', stop=stop, ended=lambda: ended)
                     return dict(gate=False, mode='component', status='FAIL', reason='DRIVER_EXIT', driver_exit=1)
                 priv = Mock(records={})
                 with patch.object(measure.private, 'Private', return_value=priv), patch.object(measure.disk, 'on_disk'), \
@@ -765,13 +820,16 @@ class Release(unittest.TestCase):
         for changes, reason in [({}, None), ({'omit': 'test'}, 'ACTION_MATRIX'),
                                 ({'changed': 'M1'}, 'ACTION_MATRIX'), ({'changed': 'M3 down'}, 'ACTION_MATRIX'),
                                 ({'changed': 'K4 N tool'}, 'ACTION_MATRIX'),
-                                ({'changed': 'K7 list'}, 'ACTION_MATRIX'), ({'slow': 6}, 'FIRST_SCREEN_P95')]:
+                                ({'changed': 'K7 list'}, 'ACTION_MATRIX'), ({'changed': 'wrong copy'}, 'ACTION_MATRIX'),
+                                ({'post': True}, 'COMMAND_ATTEMPT'), ({'slow': 6}, 'FIRST_SCREEN_P95')]:
             with self.subTest(changes=changes):
                 proxy, driver, plan = block_logs(**changes)
                 model = derived(proxy, driver)
                 self.assertFalse(model.invalid)
                 result = judge.release(model, plan)
                 self.assertEqual(result.get('reason'), reason)
+                if reason is not None:
+                    self.assertEqual(result['status'], 'FAIL')
                 if reason is None:
                     self.assertEqual(result['status'], 'PASS')
                     self.assertEqual([g['kind'] for g in result.get('groups', [])], list(KINDS))
@@ -789,16 +847,17 @@ class Release(unittest.TestCase):
                 (dict(mismatch=True), 'REFERENCE_ENV_MISMATCH', 78),
                 (dict(mismatch=True, fail=True), 'REFERENCE_ENV_MISMATCH', 1),
                 (dict(mismatch=True, corrupt=True), 'REFERENCE_INCOMPLETE', 1),
+                (dict(corrupt='absent observation'), 'REFERENCE_INCOMPLETE', 1),
                 (dict(missing=True), 'REFERENCE_INCOMPLETE', 1),
                 (dict(mismatch=True, capture_failed=True), 'DRIVER_EXIT', 1),
                 (dict(noise=True), 'MEASUREMENT_NOISE', 78),
                 (dict(mismatch=True, dry=True), 'DRY_RUN_LIMITS', 78)]:
             with self.subTest(options=options):
                 ev, rec = self.component()
-                if options.pop('capture_failed', False):
+                if options.get('capture_failed'):
                     rec.update(status='FAIL', reason='DRIVER_EXIT', driver_exit=1)
-                collect.subrecord(ev, 't05', rec, [])
-                rc, rows = self.derive(ev, **options)
+                collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
+                rc, rows = self.derive(ev, **{k: v for k, v in options.items() if k != 'capture_failed'})
                 blocks = [r for r in rows if '_blocks_' in r['name']]
                 self.assertEqual([r['name'] for r in blocks],
                                  [f'm4_measure::test_012_01_blocks_{k}[t05-blocks]' for k in KINDS])
@@ -814,3 +873,41 @@ class Release(unittest.TestCase):
                     busy, status = admission.merge(blocks, ['TEST-012-01'], busy={'lock': 'slot'})
                     self.assertEqual(status, 78)
                     self.assertTrue(all(json.loads(r['detail'])['reason'] == 'MEASUREMENT_BUSY' for r in busy))
+
+    def test_012_01_preparation_turns_settle_before_the_release_watermark(self):
+        """Handoff alone is too early. Every verification wake has its own settlement."""
+        from unittest.mock import Mock
+        import t05_round
+
+        class PlanReached(Exception):
+            pass
+
+        def row(number, kind, **payload):
+            return dict(seq=number, kind=kind, payload=payload, run_id='L')
+
+        events = [row(11, 'iteration.completed'), row(12, 'milestone_ready'), row(13, 'release_request'),
+                  row(20, 'handoff.delivered')]
+        later = []
+        for n in range(1, 4):
+            attempt, wake = f'a{n}', f'w{n}'
+            later.extend([row(20+n*4, 'supervisor.woken', wake=wake, event_seqs=[10+n]),
+                          row(21+n*4, 'supervisor.allocated', wake=wake, attempt_id=attempt),
+                          row(22+n*4, 'attempt.moved', attempt_id=attempt, to='SETTLED'),
+                          row(23+n*4, 'supervisor.horizon', seq=20+n*4)])
+        chain = Mock(load_run='L', events=events, event_error=None)
+        chain.build.return_value = 'L'
+        chain.matching.side_effect = lambda k, run: [e for e in events if e['kind'] == k and e['run_id'] == run]
+        chain.snapshot.side_effect = lambda run: dict(watermark=events[-1]['seq'])
+        chain.driver_plan.side_effect = PlanReached
+
+        def wait(observed):
+            for event in later:
+                self.assertFalse(observed(), event['seq'])
+                events.append(event)
+            self.assertTrue(observed())
+            return Mock(ok=True)
+        with patch.object(t05_round.Deadline, 'after') as after, self.assertRaises(PlanReached):
+            after.return_value.wait.side_effect = wait
+            t05_round._scenario(Path('unused'), chain, {}, None, None, None)
+        chain.driver_plan.assert_called_once_with(35)
+        chain.caught_up.assert_called_once_with(10, {'watermark': 35}, 'before T05')

@@ -118,7 +118,23 @@ def read_subcases(evidence: Path) -> dict:
         rec['record_path'] = relative(evidence, rec_path)
         rec['record_sha256'] = sha256_file(rec_path)
         subcases[rec['subcase']] = rec
+    if 't05' in subcases:
+        import t05_round
+        t05_round.validate(evidence, subcases['t05'])
     return subcases
+
+
+def t05_record(evidence: Path, record: dict, resources: list) -> None:
+    """One component, after the ledger closes. No driver claims and no SSE sample names."""
+    from owned import all_ended
+    record['resources'] = resources
+    if not resources or not all_ended(resources):
+        record.update(status='FAIL', reason='PATH_STOP', cause=record.get('reason'))
+    elif any((row.get('stop') or {}).get('ok') is not True for row in resources if row['kind'] == 'host'):
+        record.update(status='FAIL', reason='HOST_STOP', cause=record.get('reason'))
+    directory = evidence / 'm4/t05/expected'
+    files = sorted(directory.iterdir()) if directory.exists() else []
+    subrecord(evidence, 't05', record, files)
 
 
 def checked_file(evidence: Path, ref: dict) -> Path:
@@ -254,7 +270,8 @@ def derive_files(evidence: Path, say) -> int:
         raise CollectError('release results already derived: no rerun or imported results')
     sub = lambda name: subcases.get(name, {}).get('record')
     rows, code = derive.derive(debug, release, wrapped='HOH_M4_LOCKS' in os.environ, phases=phases,
-                              reference=sub('reference'), teardown=sub('teardown'), admission_record=sub('admission'))
+                              reference=sub('reference'), teardown=sub('teardown'), admission_record=sub('admission'),
+                              t05=sub('t05'))
     for p in phases:
         if p.get('status') == 'FAIL' and (p['phase'] != 'debug_integration' or p.get('reason')):
             say(f'PHASE_FAILED phase={p["phase"]} reason={p.get("reason")}')
