@@ -347,9 +347,10 @@ class Blocks(setup.Chain):
         expected = dict(decision_id=decision_id, causation_id=proposal['causation_id'],
                         output_id=proposal['attempt_id'] + '/output/' + str(index),
                         kind='create_tasks', payload=proposal['payload'])
-        # The clock is assigned at runtime. All other fields come from the sender.
+        # The sender does not choose the clock. Bind it to this event's envelope.
         payload = decision['payload']
-        expected['decided_at'] = payload['decided_at']
+        check('decision', isinstance(decision.get('at'), str) and decision['at'], 'missing decision time')
+        expected['decided_at'] = decision['at']
         tasks = proposal['payload']['plan']['tasks']
         target, dependency = run + '-target', run + '-' + self.x
         check('decision', tasks[0]['task_id'] == dependency and tasks[-1]['task_id'] == target

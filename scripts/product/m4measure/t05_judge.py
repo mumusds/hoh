@@ -5,13 +5,14 @@ release rows. The scenario must confirm each expected predicate by a complete fr
 and check_chain before the replay model can contain its Sample.
 """
 from contextlib import contextmanager, ExitStack
-from dataclasses import replace
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import time
 from urllib.parse import unquote
 
 from judge import p95
@@ -31,10 +32,14 @@ def _result(reason=None, **facts):
 
 def first_screens(model, plan):
     """Bind only openings to the per-kind plan. Every input, even navigation, must survive confirmation."""
-    if model.invalid or model.attach is None:
+    if not tui_path.sealed(model) or model.invalid or model.attach is None:
         return _result('OBSERVATION_INVALID')
     sent = [i for _, ids in model.sent for i in ids]
     confirmed = [s for _, samples in model.samples for s in samples]
+    return _openings(sent, confirmed, plan)
+
+
+def _openings(sent, confirmed, plan):
     if sent != [s.id for s in confirmed] or len(sent) != len(set(sent)):
         return _result('SAMPLE_LOST', sample_lost=len(set(sent) - {s.id for s in confirmed}))
     opened = [s for s in confirmed if s.expected.startswith('t05-first/')]
@@ -107,7 +112,13 @@ def _names(records):
     return names
 
 
-def before_copy(project: Path, records: dict):
+@dataclass(frozen=True)
+class BeforeCopy:
+    paths: tuple[tuple[str, Path], ...]
+    at: int
+
+
+def before_copy(project: Path, records: dict) -> BeforeCopy:
     """Call before sending any copy key. Refuse existing files, including dangling symlinks."""
     names = _names(records)
     with _exports(project, allow_missing=True) as directory:
@@ -118,7 +129,8 @@ def before_copy(project: Path, records: dict):
                 except FileNotFoundError:
                     continue
                 raise ValueError('preexisting export')
-    return {k: project / '.hoh/exports' / name for k, name in names.items()}
+    paths = tuple((k, project / '.hoh/exports' / name) for k, name in names.items())
+    return BeforeCopy(paths, time.monotonic_ns())
 
 
 def _copied(directory, name, raw):
@@ -159,37 +171,117 @@ def _read_only(r):
             and any(route.fullmatch(r.path) for route in _READS))
 
 
-def _window(model, last_recheck_ns, route_error):
-    """The scenario supplies the replayed final append check, distinct from TUI exit.
+def _last_check(driver):
+    if type(driver) is list:
+        for row in reversed(driver):
+            if type(row) is not dict:
+                break
+            if row.get('kind') == 'check' and row.get('ok') is True:
+                if type(row.get('mono_ns')) is int:
+                    return row['mono_ns']
+                break
+    raise ValueError('missing successful replay check')
 
-    Bind both clauses to the same inclusive interval. If the proxy also observed
-    teardown, only a single CancelRun after tui_exit can be outside the GET set.
-    The caller separately verifies that cancellation took effect.
+
+def replay_check(d: Path):
+    """Take the clock only from read_driver on the replay, never a live log."""
+    driver, problems = tui_path.read_driver(d)
+    if problems:
+        raise ValueError('invalid replay')
+    return driver, _last_check(driver)
+
+
+def _within(attach, detach, at):
+    return (type(at) is int and detach is not None and detach.exit is not None
+            and attach.stable <= at < detach.exit)
+
+
+def _same_driver(model, driver, last_recheck_ns):
+    # C16: the producer's compact journal must be the same one read_run bound.
+    # Checking the time alone would admit a different journal with the same end.
+    try:
+        if last_recheck_ns != _last_check(driver):
+            return False
+        digest = hashlib.sha256()
+        for line in driver:
+            digest.update(json.dumps(line, separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+        return digest.hexdigest() == dict(model.source.captures).get('driver.jsonl')
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def cancelled(row, run_id, command_id):
+    """Check the actual Chain.submit request and acceptance, including both identities."""
+    try:
+        request, response = row['request'], row['response']
+        return (bool(run_id and command_id) and request['kind'] == 'CancelRun'
+                and request['run_id'] == response['run_id'] == run_id
+                and request['command_id'] == response['command_id'] == command_id
+                and row['status'] == 202 and response['status'] == 'ACCEPTED')
+    except (TypeError, KeyError):
+        return False
+
+
+def _window(model, last_recheck_ns, route_error, driver, teardown):
+    """Return a subset of the sealed requests, leaving the Model and converters intact.
+
+    The proxy names a command by name and id only. A proxied cancellation
+    additionally needs Chain.submit's request and answer, matched to the
+    attach getRun and the observed id. A post-restore cancel is checked by
+    the fixture itself, outside the PTY.
     """
-    if (model.invalid or model.attach is None or model.attach.head_seq is None
-            or model.detach is None or model.detach.exit is None or type(last_recheck_ns) is not int
-            or not model.attach.stable <= last_recheck_ns < model.detach.exit
+    if (not tui_path.sealed(model) or model.invalid or model.attach is None or model.attach.head_seq is None
+            or not _within(model.attach, model.detach, last_recheck_ns)
+            or not _same_driver(model, driver, last_recheck_ns)
             or any(s.visible > last_recheck_ns for _, samples in model.samples for s in samples)):
         return None, 'OBSERVATION_INVALID'
+    run_id = next((unquote(r.path.split('/')[-1]) for r in model.requests if r.kind == 'run'
+                   and model.attach.start <= r.start <= model.attach.stable and r.status == 200), None)
     reads = []
-    cancelled = False
+    saw_cancel = False
     for r in model.requests:
         if _read_only(r):
             if model.attach.start <= r.start <= last_recheck_ns:
                 reads.append(r)
-        elif (not cancelled and r.start > model.detach.exit and r.kind == 'command'
-              and r.method == 'POST' and r.path == '/v1/commands' and r.command and r.command[0] == 'CancelRun'):
-            cancelled = True
+        elif (not saw_cancel and r.start > model.detach.exit and r.kind == 'command'
+              and r.method == 'POST' and r.path == '/v1/commands' and r.command and r.command[0] == 'CancelRun'
+              and r.status == 202 and r.head is not None and r.ended_by == 'body' and r.bytes > 0
+              and cancelled(teardown, run_id, r.command[1])):
+            saw_cancel = True
         else:
             return None, route_error
     if not reads:
         return None, 'OBSERVATION_INVALID'
-    return replace(model, requests=tuple(reads)), None
+    return tuple(reads), None
 
 
-def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events, last_recheck_ns):
-    """The window excludes preparation and cancellation. Events are its public replay delta."""
-    _, reason = _window(model, last_recheck_ns, 'COMMAND_ATTEMPT')
+def copy_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events,
+                      last_recheck_ns, driver, teardown=None):
+    checked = _export_and_commands(model, project, records, receipts, before, run_id=run_id,
+                                   candidate_id=candidate_id, events=events, last_recheck_ns=last_recheck_ns,
+                                   driver=driver, teardown=teardown)
+    if checked['status'] != 'PASS':
+        return checked
+    # Require a confirmed frame of this very block for each receipt. A
+    # navigation sample or a status remembered from another block cannot pay.
+    copies = [s for _, samples in model.samples for s in samples
+              if s.input == 'copy' or s.expected.startswith('t05-copy/')]
+    if len(copies) != len(KINDS):
+        return _result('COPY_FRAME')
+    for kind, sample in zip(KINDS, copies):
+        rec = records[kind]
+        expected = f"t05-copy/{kind}/{rec['bytes']}/{rec['sha256']}/{rec['block_id']}"
+        if sample.input != 'copy' or sample.expected != expected:
+            return _result('COPY_FRAME', kind=kind)
+    if type(before.at) is not int or before.at < 0 or before.at >= copies[0].start:
+        return _result('COPY_START')
+    return checked
+
+
+def _export_and_commands(model, project, records, receipts, before, *, run_id, candidate_id, events,
+                         last_recheck_ns, driver, teardown=None):
+    """Byte and command subclause, also exercised by the writer-only DR5 fixture."""
+    _, reason = _window(model, last_recheck_ns, 'COMMAND_ATTEMPT', driver, teardown)
     if reason:
         return _result(reason)
     if not isinstance(events, (list, tuple)) or any(
@@ -198,7 +290,10 @@ def copy_and_commands(model, project, records, receipts, before, *, run_id, cand
         return _result('UNEXPECTED_EVENT')
     try:
         names = _names(records)
-        if not run_id or not candidate_id or set(receipts) != set(KINDS) or set(before) != set(KINDS):
+        if type(before) is not BeforeCopy or len(before.paths) != len(KINDS):
+            return _result('COPY_SET')
+        paths = dict(before.paths)
+        if not run_id or not candidate_id or set(receipts) != set(KINDS) or set(paths) != set(KINDS):
             return _result('COPY_SET')
         if (records['test']['evidence_id'] != records['evidence']['evidence_id']
                 or records['test']['artifact_id'] == records['evidence']['artifact_id']
@@ -212,7 +307,7 @@ def copy_and_commands(model, project, records, receipts, before, *, run_id, cand
                 if kind in ('test', 'evidence'):
                     fields += ['artifact_id', 'evidence_id']
                 if (type(rec['seq']) is not int or rec['seq'] < 1 or type(rec['bytes']) is not int
-                        or before[kind] != path or receipt['path'] != str(path) or rec['kind'] != kind
+                        or paths[kind] != path or receipt['path'] != str(path) or rec['kind'] != kind
                         or rec['run_id'] != run_id or rec['candidate_id'] != candidate_id
                         or any(not rec[f] or type(rec[f]) is not type(receipt[f]) or rec[f] != receipt[f]
                                for f in fields)):
@@ -252,19 +347,25 @@ def _owners_ok(samples):
     return last[0] > 0 and last[1] > 0
 
 
-def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns):
+def pages_and_debug(model, debug, owners, *, tool_artifacts, last_recheck_ns, driver, teardown=None):
     """Reapply S2-B's Range, length, descriptor and attach bounds, then include other read pages."""
-    window, reason = _window(model, last_recheck_ns, 'UNEXPECTED_ROUTE')
+    window, reason = _window(model, last_recheck_ns, 'UNEXPECTED_ROUTE', driver, teardown)
     if reason:
         return _result(reason)
-    cache = tui_path.cache_verdict(window)
+    facts = tui_path.cache_facts(model)
+    if facts['invalid'] or len(facts['requests']) != len(model.requests):
+        return _result('OBSERVATION_INVALID')
+    # C15: slice only the public conversion. Keep its attach and SSE facts.
+    allowed = set(window)
+    pages = [fact for r, fact in zip(model.requests, facts['requests']) if r in allowed]
+    cache = tui_judge.cache_clause(dict(facts, requests=pages))
     if cache.get('status') != 'PASS':
         return _result(cache.get('reason') or 'CACHE_INVALID')
     if not isinstance(tool_artifacts, (list, tuple)) or not tool_artifacts:
         return _result('TOOL_UNOBSERVED')
     tool_seen = False
     edges = []
-    for r in window.requests:
+    for r in window:
         if r.kind not in tui_judge.PAGE_KINDS and not any(route.fullmatch(r.path) for route in _PAGES):
             continue
         if r.kind == 'body':
