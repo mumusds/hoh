@@ -1,0 +1,23 @@
+[package]
+name = "hoh-width-nostd"
+description = "Standalone no_std build of the width module (M4-T07 S4b-2 T1). Not a product crate."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# The digest binary is declared below. Auto-discovery would also register it, and Cargo rejects the duplicate.
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+unicode-segmentation = "1.13.3"
+
+[lints]
+workspace = true

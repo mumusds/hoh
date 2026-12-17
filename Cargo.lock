@@ -568,6 +568,7 @@ dependencies = [
  "hoh-agents",
  "hoh-app",
  "hoh-core",
+ "hoh-width-oracle",
  "httparse",
  "memchr",
  "proptest",
@@ -613,6 +614,23 @@ dependencies = [
  "sha2",
  "signal-hook",
  "vt100",
+]
+
+[[package]]
+name = "hoh-width-nostd"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "hoh-width-oracle"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
