@@ -2,6 +2,7 @@
 //! decisions 9-12): find the project's host or start one in its own session and wait for it, then talk HTTP/1.1 to it
 //! over its Unix socket.
 
+use rustix::{io::Errno, net};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::os::unix::net::UnixStream;
@@ -131,20 +132,33 @@ fn host_json(project: &Path) -> Option<HostInfo> {
 
 /// Open a connection to `host` within `timeout`, with read and write timeouts of as much.
 ///
-/// A connect waits while the listener's backlog is full, and std has no bound for that on a Unix socket: it runs on a
-/// thread of its own, which is left behind when the time is up (FLB-R-102). The thread ends once the listener has room
-/// or is gone; nothing was sent on its connection, which is closed at once.
+/// A connect waits while the listener's backlog is full (FLB-R-102). The kernel ends that wait by the socket's send
+/// timeout (socket(7), `SO_SNDTIMEO`), which std cannot set before it connects: the socket is made here. With a timeout
+/// set a signal ends the wait too, whatever its handler's flags (signal(7)), and leaves the socket unconnected: the
+/// connect is made again for what is left of the time. Like a read's or a write's, such a wait ends up to an eighth
+/// late: the kernel rounds long ones up.
 fn connect(host: &HostInfo, timeout: Duration) -> std::io::Result<UnixStream> {
-    let (give, take) = std::sync::mpsc::sync_channel(1);
-    let socket = host.socket.clone();
-    std::thread::Builder::new()
-        .name("hoh-connect".to_owned())
-        .spawn(move || {
-            let _ = give.send(UnixStream::connect(socket));
-        })?;
-    let stream = take
-        .recv_timeout(timeout)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    let deadline = Instant::now() + timeout;
+    let address = net::SocketAddrUnix::new(&host.socket)?;
+    let stream = UnixStream::from(net::socket_with(
+        net::AddressFamily::UNIX,
+        net::SocketType::STREAM,
+        net::SocketFlags::CLOEXEC,
+        None,
+    )?);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left.max(Duration::from_millis(1))))?;
+        match net::connect(&stream, &address) {
+            Ok(()) => break,
+            // The send timeout or a signal: the deadline says which.
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
