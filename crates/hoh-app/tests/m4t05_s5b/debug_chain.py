@@ -107,7 +107,7 @@ def run(root, hoh, test, example):
                 before = t05_judge.before_copy(chain.project, chain.records)
                 with counted(example, chain.project, root / 'capture') as counts:
                     print(json.dumps(dict(project=str(chain.project), run=load, agent=str(chain.agent),
-                                          first=first, exec_id=p.exec_id, before_copy=getattr(before, 'at', None))), flush=True)
+                                          first=first, exec_id=p.exec_id, before_copy=before.at)), flush=True)
                     if not select.select([sys.stdin], [], [], 900)[0]:
                         raise AssertionError('missing PTY close')
                     success = sys.stdin.readline() == 'closed\n'
@@ -134,6 +134,7 @@ def run(root, hoh, test, example):
                 assert not errors, 'cancellation failed'
             [cancel] = chain.http_log[n:]
             request, answer = cancel['request'], cancel['response']
+            assert t05_judge.cancelled(cancel, load, request['command_id'])
             assert request['kind'] == 'CancelRun' and request['run_id'] == load
             assert cancel['status'] == 202 and answer['status'] == 'ACCEPTED'
             assert answer['run_id'] == load and answer['command_id'] == request['command_id']
