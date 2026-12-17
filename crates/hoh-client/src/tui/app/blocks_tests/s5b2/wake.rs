@@ -10,7 +10,7 @@ fn s5b3_queued_next_match_needs_no_idle_ticks() {
     let store = Arc::new(Store::gated());
     store.give(2 * N);
     assert!(!store.immediate());
-    let queue = BlockQueue::new();
+    let queue = BlockQueue::waking().expect("queue wake");
     let mut blocks = Blocks::new(store.clone());
     blocks.set_queue(queue.clone());
     let body = format!("X{}X", "a".repeat(N * MIB - 2));
@@ -53,6 +53,13 @@ fn s5b3_queued_next_match_needs_no_idle_ticks() {
     assert_eq!(base + text.len() as u64, last + 1);
     assert!(text.ends_with('X'));
     assert_eq!(ticks, 0, "{N} parts, {ticks} idle ticks to x2");
+    assert!(
+        matches!(
+            tui::wait(&terminal, Duration::ZERO, Some(&queue)),
+            Ok(tui::Wait::Idle)
+        ),
+        "a consumed wake cannot cause a spin"
+    );
 }
 
 #[test]
@@ -120,7 +127,85 @@ fn s5b3_open_tool_at_bottom_shows_the_first_window() {
                 .any(|pair| pair[0].trim() == "tool head" && pair[1].trim() == "second row"),
         "loaded Tool opened at the bottom has no visible first window"
     );
+    // A repaint keeps the window and the requested fold recovers the exact parent page.
+    assert_eq!(draw(&app, 240, 32), rows);
+    app.key(key(KeyCode::Char(' ')));
+    assert!(!app.blocks.is_expanded("tool"));
+    let folded = draw(&app, 240, 32);
+    assert!(folded[row].contains("#40 public.tool_completed"));
+    app.key(key(KeyCode::Enter));
+    let reopened = draw(&app, 240, 32).join("\n");
+    assert!(reopened.contains("tool head") && reopened.contains("second row"));
+    // A wheel outside the selection must move one page from what was painted,
+    // even when the parent page is still pinned for a possible fold.
+    let (from_end, page) = {
+        let frame = app.frame_body.borrow();
+        (frame.reveal.from_end, frame.page)
+    };
+    assert_ne!(
+        app.hit(4, 5),
+        super::super::super::click::Target::Block("tool".into())
+    );
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        row: 5,
+        ..mouse
+    });
+    draw(&app, 240, 32);
+    assert_eq!(
+        app.frame_body.borrow().reveal.from_end,
+        from_end.saturating_sub(page),
+        "wheel from the visible page"
+    );
+    // The return from the tail can land on that same heading with no
+    // document growth. The already loaded first window must be visible then too.
+    let (doc, first) = {
+        let frame = app.frame_body.borrow();
+        (
+            frame.doc_len,
+            frame.reveal.owners.bounds("tool").expect("tool").0,
+        )
+    };
+    app.scroll_doc = doc;
+    app.body_scroll = doc - first - 2 - page;
+    let below = draw(&app, 240, 32);
+    assert!(!below.join("\n").contains("展开 tool tool"));
+    app.scroll_body(true);
+    let returned = draw(&app, 240, 32).join("\n");
+    assert!(returned.contains("展开 tool tool"));
+    assert!(
+        returned.contains("tool head") && returned.contains("second row"),
+        "return clipped at the heading"
+    );
     assert_eq!(kept(&app), before);
     assert!(app.take_requests().is_empty());
     bounded(&app.blocks, "open");
+}
+
+#[test]
+fn s5b3_block_wakes_coalesce_without_consuming_keyboard_input() {
+    use std::io::{Read as _, Write as _};
+    let (mut terminal, mut peer) = std::os::unix::net::UnixStream::pair().expect("terminal");
+    let queue = BlockQueue::waking().expect("queue wake");
+    let (tx, rx) = std::sync::mpsc::channel();
+    for id in 0..2 {
+        let answer = tx.clone();
+        queue.submit(0, Box::new(move || answer.send(id).expect("answer")));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while queue.workers() != 0 {
+        assert!(Instant::now() < deadline, "workers did not finish");
+        std::thread::yield_now();
+    }
+    peer.write_all(b"n").expect("key");
+    let poll = |term: &_| tui::wait(term, Duration::ZERO, Some(&queue)).expect("poll");
+    assert!(matches!(poll(&terminal), tui::Wait::Input));
+    let mut key = [0];
+    terminal.read_exact(&mut key).expect("key still pending");
+    assert_eq!(&key, b"n");
+    assert!(matches!(poll(&terminal), tui::Wait::Blocks));
+    assert!(matches!(poll(&terminal), tui::Wait::Idle));
+    let mut replies: Vec<_> = rx.try_iter().collect();
+    replies.sort_unstable();
+    assert_eq!(replies, [0, 1]);
 }

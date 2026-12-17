@@ -477,6 +477,8 @@ struct Reveal {
     /// Rows of the document the window shows, and how far above the document's end that window ends.
     room: usize,
     from_end: usize,
+    /// Original offset when this frame revealed a clipped expansion.
+    pinned_parent: Option<usize>,
     /// Question rows above the window, consumed by a scroll before the document.
     question_overflow: usize,
     /// Rows above the dialogue (e.g. older input states) are not part
@@ -857,6 +859,21 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     let mut inside = None;
     if main && app.timeline_active() {
         (laid.reveal.from_end, inside) = app.reconcile_timeline(&laid.reveal, doc_len, &mut blocks);
+    } else if main
+        && from_end > 0
+        && app.view == View::Workspace
+        && let Some(anchor) = app.blocks.anchor()
+        && app.blocks.is_expanded(&anchor.block_id)
+        && let Some((first, last)) = laid.reveal.owners.bounds(&anchor.block_id)
+    {
+        // Keep a visible heading with its expansion on open, load and page
+        // return. Use this frame's measured rows and keep the parent scroll
+        // for fold. A selection outside the page must not pull it back.
+        let end = doc_len - from_end;
+        if (end.saturating_sub(room)..end).contains(&first) && last >= end {
+            laid.reveal.pinned_parent = Some(from_end + question_overflow);
+            laid.reveal.from_end = doc_len - (last + 1).min(first + room);
+        }
     }
     let end = doc_len.saturating_sub(laid.reveal.from_end);
     let start = end.saturating_sub(room);
@@ -4859,7 +4876,6 @@ impl App {
         let leading = frame.reveal.before_dialogue;
         let max = frame.scroll_max;
         let doc = frame.doc_len;
-        drop(frame);
         // Keys can repeat before the next draw, so the step accumulates on the stored offset.
         // Lines appended since that offset was recorded are added first; otherwise a page already
         // reached slides back toward the new tail.
@@ -4868,7 +4884,13 @@ impl App {
         } else {
             doc.saturating_sub(self.scroll_doc)
         };
-        let current = self.body_scroll.saturating_add(growth).min(max);
+        let mut current = self.body_scroll.saturating_add(growth).min(max);
+        // Only the first scroll from the pinned parent adopts the visible
+        // window. Repeated keys before the next draw accumulate as usual.
+        if frame.reveal.pinned_parent == Some(current) {
+            current = frame.reveal.from_end + frame.reveal.question_overflow;
+        }
+        drop(frame);
         let next = if older {
             current.saturating_add(page)
         } else {

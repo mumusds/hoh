@@ -2058,7 +2058,8 @@ fn event_loop(
     app.set_block_fetch(Arc::new(block_fetch(conn)));
     let (block_done, block_results) = std::sync::mpsc::channel::<app::blocks::JobDone>();
     // One queue for every block job, two workers at most; closed when this loop returns, never joined (ADR-041 S4).
-    let block_queue = block_queue::BlockQueue::new();
+    let block_queue = block_queue::BlockQueue::waking()?;
+    let mut wait_until = None;
     let _close_blocks = block_queue::CloseOnDrop(block_queue.clone());
     let (usage_done, usage_results) = std::sync::mpsc::channel::<app::ExportsUsageResult>();
     app.set_block_queue(block_queue.clone());
@@ -2190,8 +2191,18 @@ fn event_loop(
                 }
                 Ok(())
             },
-            |timeout| wait(&stdin, timeout, Some(&block_queue)),
+            |timeout| {
+                // A block wake is neither input nor an idle timeout. Keep the original
+                // deadline across redraws, including the lone Esc and split UTF-8 waits.
+                let now = std::time::Instant::now();
+                let until = wait_until.get_or_insert(now + timeout);
+                let left = timeout.min(until.saturating_duration_since(now));
+                wait(&stdin, left, (!left.is_zero()).then_some(&block_queue))
+            },
         )?;
+        if matches!(woke, Wait::Input | Wait::Idle) {
+            wait_until = None;
+        }
         let idle = match woke {
             Wait::Input => {
                 // A signal that came while the loop drew (a held terminal blocks the write) ends it before it reads
@@ -2212,7 +2223,7 @@ fn event_loop(
                 false
             }
             Wait::Idle => true,
-            Wait::Interrupted => continue,
+            Wait::Interrupted | Wait::Blocks => continue,
         };
         match handle(
             app,
@@ -2645,23 +2656,38 @@ enum Wait {
     Input,
     /// Nothing came within the time.
     Idle,
+    /// The queue finished work. Pump its answers before waiting again.
+    Blocks,
     /// A signal came: its flag is to be looked at.
     Interrupted,
 }
 
-/// Wait up to `timeout` for input on the terminal (stdin, which bare `hoh` requires to be one), without reading
-/// anything. A hung-up terminal (its window or connection closed) is an error.
+/// Wait for terminal input or a block completion. A hung-up terminal is an error.
+/// Never read the terminal here. The nonblocking stdin probe subscribes only to stdin.
 fn wait(
     stdin: &impl std::os::fd::AsFd,
     timeout: Duration,
-    _blocks: Option<&block_queue::BlockQueue>,
+    blocks: Option<&block_queue::BlockQueue>,
 ) -> std::io::Result<Wait> {
-    let mut fds = [PollFd::new(stdin, PollFlags::IN)];
+    let wake = blocks
+        .map(block_queue::BlockQueue::wake_fd)
+        .transpose()?
+        .flatten();
+    let input = PollFd::new(stdin, PollFlags::IN);
+    let mut only;
+    let mut both;
+    let fds: &mut [_] = if let Some(fd) = wake {
+        both = [input, PollFd::new(fd, PollFlags::IN)];
+        &mut both
+    } else {
+        only = [input];
+        &mut only
+    };
     let limit = Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: i64::from(timeout.subsec_nanos()),
     };
-    match rustix::event::poll(&mut fds, Some(&limit)) {
+    match rustix::event::poll(fds, Some(&limit)) {
         Ok(0) => Ok(Wait::Idle),
         Ok(_)
             if fds[0]
@@ -2670,7 +2696,14 @@ fn wait(
         {
             Err(hangup())
         }
-        Ok(_) => Ok(Wait::Input),
+        Ok(_) if fds[0].revents().contains(PollFlags::IN) => Ok(Wait::Input),
+        Ok(_) => {
+            // There is one reader. One eventfd read clears all completions up to
+            // this point. Later completions stay readable for the following wait.
+            let fd = wake.ok_or_else(hangup)?;
+            rustix::io::retry_on_intr(|| rustix::io::read(fd, &mut [0_u8; 8]))?;
+            Ok(Wait::Blocks)
+        }
         Err(rustix::io::Errno::INTR) => Ok(Wait::Interrupted),
         Err(e) => Err(e.into()),
     }
