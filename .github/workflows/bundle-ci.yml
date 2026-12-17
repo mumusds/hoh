@@ -8,9 +8,10 @@ permissions:
 jobs:
   bundle:
     runs-on: ubuntu-24.04
-    # A guard against a hung job, not an acceptance limit: every test still runs and must pass. Passing bundle jobs
-    # took 13-18 min on the hosted runner in 2026-12 and two were cancelled at 20 (FLAKE-41).
-    timeout-minutes: 30
+    # A guard against a hung job, not an acceptance limit: every test still runs under its own rules. Passing bundle
+    # jobs took 13-19 min on the hosted runner (2026-12-10..12; cancelled at 20, FLAKE-41), then 20-30 min
+    # (2026-12-15..17; cancelled at 30, FLAKE-90). The workflow contract keeps it within 1.5x..3x of the longest.
+    timeout-minutes: 60
     strategy:
       matrix:
         python-version: ['3.11', '3.12', '3.13', '3.14']
