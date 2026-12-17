@@ -1932,13 +1932,29 @@ class OwnCleanup(unittest.TestCase):
     def guardian_wait(self,d,said):
         # A guardian that is alive and busy with a proof that never holds: it takes the request and never answers.
         import socket,threading,wrapper
-        srv=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);srv.bind(str(d/'g.sock'));srv.listen(4);held=[]
+        srv=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);srv.bind(str(d/'g.sock'));srv.listen(4);held=[];stop=threading.Event()
         def serve():
             try:
-                while True:held.append(srv.accept()[0])
+                while not stop.is_set():
+                    c=srv.accept()[0]
+                    if stop.is_set():
+                        try:c.close()
+                        except OSError:pass
+                        return
+                    held.append(c)
             except OSError:pass
-        threading.Thread(target=serve,daemon=True).start()
-        self.addCleanup(lambda:[c.close() for c in held+[srv]])
+        t=threading.Thread(target=serve,daemon=True);t.start()
+        def close():
+            stop.set()
+            try:srv.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+            srv.close()
+            t.join(5)
+            for c in list(held):
+                try:c.close()
+                except OSError:pass
+            if t.is_alive():self.fail(f'guardian_wait accept thread still alive after join: {t.name}')
+        self.addCleanup(close)
         r=wrapper.Run.__new__(wrapper.Run)
         r.deadlines={'proof_s':0.5,'cleanup_mono':time.monotonic()+2.5};r.out=d;r.say=said.append;r.rec={}
         r.sock=d/'g.sock';r.state=d/'guardian';r.guardian_alive=lambda:True
@@ -10380,15 +10396,32 @@ class T10S1Deadlines(unittest.TestCase):
     ledger=T10S1Probe.ledger
     def server(self,handler):
         import socket
-        srv=socket.socket();srv.bind(('127.0.0.1',0));srv.listen(8);stop=threading.Event()
+        srv=socket.socket();srv.bind(('127.0.0.1',0));srv.listen(8);stop=threading.Event();workers=[];conns=[]
         def loop():
             while not stop.is_set():
                 try:conn,_=srv.accept()
                 except OSError:return
-                threading.Thread(target=handler,args=(conn,stop),daemon=True).start()
+                if stop.is_set():
+                    try:conn.close()
+                    except OSError:pass
+                    return
+                conns.append(conn)
+                w=threading.Thread(target=handler,args=(conn,stop),daemon=True);workers.append(w);w.start()
         t=threading.Thread(target=loop,daemon=True);t.start()
         def close():
-            stop.set();srv.close();t.join(5)
+            stop.set()
+            try:srv.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+            srv.close()
+            t.join(5)
+            for c in list(conns):
+                try:c.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+                try:c.close()
+                except OSError:pass
+            for w in list(workers):w.join(5)
+            alive=[th.name for th in [t]+list(workers) if th.is_alive()]
+            if alive:self.fail(f'T10S1Deadlines.server threads still alive after join: {alive}')
         self.addCleanup(close)
         return {'port':srv.getsockname()[1],'token':'t'}
     def test_s1_a_dribbling_answer_never_outlives_the_part_bound(self):
