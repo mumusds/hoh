@@ -193,3 +193,54 @@ fn s5b3_append_stays_after_a_pageable_summarized_exchange() {
     );
     assert_eq!(after, first);
 }
+
+#[test]
+fn s5b3_selected_tail_growth_keeps_the_copy_receipt_visible() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = workspace(dir.path());
+    let store = Arc::new(Store::default());
+    app.blocks.set_fetch(store.clone());
+    for i in 0..30 {
+        app.note_row(format!("earlier {i}"));
+    }
+    let body = "text\n".repeat(40);
+    app.event(&segmented(&store, 1, "tool", &body));
+    app.key(key(KeyCode::Tab));
+    app.blocks.select("tool");
+    let paint = |app: &App| draw(app, WIDTH, 12);
+    let folded = paint(&app);
+    assert!(
+        folded
+            .iter()
+            .any(|s| s.contains("#1 public.tool_completed"))
+    );
+    assert_eq!(app.frame_body.borrow().reveal.from_end, 0);
+
+    // Install each intermediate frame. The block grows past the bottom of
+    // the old page, but no new transcript row has arrived.
+    app.blocks.open();
+    paint(&app);
+    app.poll_blocks();
+    paint(&app);
+    app.blocks.copy();
+    let jobs = app.blocks.take_jobs();
+    assert_eq!(jobs.len(), 1);
+    let receipt = [
+        "copied to file tool.txt".to_owned(),
+        "sha256 digest".to_owned(),
+        format!("bytes {}", body.len()),
+    ];
+    app.block_job_done(jobs[0].copied(receipt.to_vec()));
+    let screen = paint(&app);
+    assert_eq!(selected(&app).as_deref(), Some("tool"));
+    assert!(
+        screen.windows(receipt.len()).any(|rows| rows
+            .iter()
+            .zip(&receipt)
+            .all(|(row, expected)| row.trim() == expected)),
+        "selected tail lost its copy receipt at offset {}",
+        app.frame_body.borrow().reveal.from_end
+    );
+    assert_eq!(app.frame_body.borrow().reveal.from_end, 0);
+    assert_eq!(paint(&app), screen);
+}
