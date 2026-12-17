@@ -16,7 +16,7 @@ const WAIT: Duration = Duration::from_secs(12);
 
 // Like m4measure_tui::example: cargo test does not build examples. Ask
 // cargo for the artifact from this workspace, including in clean builds.
-fn example() -> R<PathBuf> {
+pub(crate) fn example() -> R<PathBuf> {
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",
