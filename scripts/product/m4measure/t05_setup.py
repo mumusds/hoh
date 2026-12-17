@@ -189,6 +189,33 @@ class Blocks(setup.Chain):
                            appender=appender, reader=result)
         return run
 
+    def driver_plan(self, watermark, *, openings=100):
+        """Only public expectations. The driver owns all actions, coordinates, clocks and predicates."""
+        check('plan', type(watermark) is int and watermark >= self.watermark
+              and type(openings) is int and openings in (2, 100), 'invalid barrier or opening count')
+        targets = []
+        for kind in ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff'):
+            r = self.records[kind]
+            raw = (self.expected / (kind + '.txt')).read_bytes()
+            check('plan', r['exec_id'] == self.p.exec_id and r['run_id'] == self.load_run
+                  and r['candidate_id'] == self.c1 and r['kind'] == kind and r['X'] == self.x
+                  and r['project_id'] == self.records['message']['project_id']
+                  and digest(raw) == r['sha256'] and len(raw) == r['bytes'], 'unbound block')
+            def lines(data):
+                return data.decode('utf-8').splitlines()
+            # The head, interior and physical tail are independent of the two search contexts.
+            head = lines(raw[:262144])
+            suffix = raw.rfind(b'\n', 0, r['x2']) + 1
+            targets.append(dict(kind=kind, block_id=r['block_id'], seq=r['seq'], sha256=r['sha256'],
+                                entity=r['task_id'] if kind == 'task' else r['evidence_id'] if kind == 'test' else '',
+                                bytes=len(raw), head=head[:2], interior=head[2:128],
+                                tail=lines(raw[suffix:]), last=lines(raw[-262144:])[-2:],
+                                x1=r['x1'], x2=r['x2'], first_hit=lines(raw[r['x1']:r['x1']+262144])[:2],
+                                last_hit=lines(raw[r['x2']:])[:2]))
+        return dict(scenario=ROUND, exec_id=self.p.exec_id, run_id=self.load_run, project=str(self.project),
+                    project_id=self.records['message']['project_id'], candidate_id=self.c1, watermark=watermark,
+                    marker=self.x, openings=openings, blocks=targets)
+
     def _artifact(self, ref):
         """Read immutable public bytes by id. A descriptor or a generator digest alone is insufficient."""
         size = ref['bytes']

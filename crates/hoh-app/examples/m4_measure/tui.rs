@@ -865,9 +865,9 @@ impl<'e, E: Env> Section<'e, E> {
         if digest(&raw) != self.start.plan_sha256 || raw.len() as u64 != self.start.plan_len {
             return Err("the plan file is not the one the release started from".into());
         }
-        let phases = parse_plan(&serde_json::from_slice(&raw)?)?;
-        validate_plan(&phases)?;
-        let first = phases.first().ok_or("an empty plan")?.size;
+        let value = serde_json::from_slice(&raw)?;
+        let program = Program::parse(&raw, &value)?;
+        let first = program.first()?;
         if first != self.start.size {
             return Err("the plan's first size is not the terminal's".into());
         }
@@ -880,7 +880,7 @@ impl<'e, E: Env> Section<'e, E> {
         let registered = registration(&object)
             .ok_or("the registration is not exactly a unit, a pid and a start time")?;
         self.env.line("registered", Some(published), registered);
-        self.plan(&phases)
+        program.execute(self)
     }
 
     /// A file the orchestrator writes into D: its JSON value.
@@ -1204,11 +1204,11 @@ impl<'e, E: Env> Section<'e, E> {
 
     /// The input's `input` line, just before its write (its start): the phase's, its key, the expected state, whether
     /// the draft after it is one line. Frames are its until its outcome.
-    fn input_line(&mut self, key: &str, predicate: &Predicate, single_line: bool) -> (u64, i64) {
+    fn input_line(&mut self, key: &str, expected: String, single_line: bool) -> (u64, i64) {
         let (seq, start) = self.env.line(
             "input",
             self.phase_line,
-            json!({"key": key, "expected": predicate.text(), "single_line": single_line}),
+            json!({"key": key, "expected": expected, "single_line": single_line}),
         );
         self.awaiting = Some(seq);
         (seq, start)
@@ -1255,9 +1255,9 @@ impl<'e, E: Env> Section<'e, E> {
         let k = id.replace('/', "-");
         self.drain();
         self.check_chain(id)?;
-        let mut expected = self.draft.clone();
-        expected.apply(&step.key);
-        let predicate = step.key.predicate(&expected);
+        let mut draft = self.draft.clone();
+        draft.apply(&step.key);
+        let predicate = step.key.predicate(&draft);
         if predicate.holds(&self.screen) {
             return Err(Stop::Invalid(format!(
                 "the expected state is on screen before the input ({id})"
@@ -1271,10 +1271,10 @@ impl<'e, E: Env> Section<'e, E> {
         if step.double {
             bytes.extend(step.key.bytes());
         }
-        let (input, start) = self.input_line(step.key.name(), &predicate, expected.single_line());
+        let (input, at) = self.input_line(step.key.name(), predicate.text(), draft.single_line());
         self.write_input(&bytes)?;
-        let outcome = self.outcome(input, start, &predicate)?;
-        self.draft = expected;
+        let outcome = self.outcome(input, at, &predicate)?;
+        self.draft = draft;
         self.expect = Some(Expect {
             line: input,
             id: id.to_owned(),
@@ -1301,7 +1301,7 @@ impl<'e, E: Env> Section<'e, E> {
         if let Some(ms) = phase.resize_hold_ms {
             self.hold(id, &k, ms)?;
         }
-        let (input, start) = self.input_line("resize", &predicate, self.draft.single_line());
+        let (input, start) = self.input_line("resize", predicate.text(), self.draft.single_line());
         self.env.set_winsize(phase.size, self.parsed)?;
         self.screen.resize(phase.size)?;
         let outcome = self.outcome(input, start, &predicate)?;
@@ -1363,12 +1363,12 @@ const NS_OF_MS: u64 = 1_000_000;
 const NS_OF_S: u64 = 1_000_000_000;
 
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
-/// [--inputs N] [--submits] [--plan F] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--no-capture]
+/// [--inputs N] [--submits] [--plan F] [--scenario t05-blocks] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--no-capture]
 /// [--capture-cap BYTES] [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
 /// `--no-capture`: the perturbation arm (B7), its proxy's too: the live journals alone, `capture: off` in every output, no
 /// observation.
 #[rustfmt::skip]
-const OPTIONS: [Opt; 17] = [
+const OPTIONS: [Opt; 18] = [
     Opt::required("dir", Takes::Text),
     Opt::required("project", Takes::Text),
     Opt::required("run", Takes::Text),
@@ -1379,7 +1379,7 @@ const OPTIONS: [Opt; 17] = [
     Opt::optional("sizes", Takes::Text),
     Opt::optional("inputs", Takes::Number(INPUTS_MAX)),
     Opt::optional("submits", Takes::Flag),
-    Opt::optional("plan", Takes::Text),
+    Opt::optional("plan", Takes::Text), Opt::optional("scenario", Takes::Text),
     Opt::optional("bound-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
     Opt::optional("settle-ms", Takes::Number(STAMP_MAX / NS_OF_MS)),
     Opt::optional("first-screen-s", Takes::Number(STAMP_MAX / NS_OF_S)),
@@ -1455,9 +1455,9 @@ pub fn run(argv: &[String]) -> R<i32> {
     if plan_holds(&token, &plan, &value) {
         return refuse("the plan holds the host's token");
     }
-    let phases = parse_plan(&value)?;
-    validate_plan(&phases)?;
-    if plan_types(&token, &phases) {
+    let program = Program::parse(&plan, &value)?;
+    program.validate_options(&opts, &project)?;
+    if program.types(&token) {
         return refuse("the plan types the host's token");
     }
     // Each at most STAMP_MAX by its option's row.
@@ -1470,7 +1470,7 @@ pub fn run(argv: &[String]) -> R<i32> {
         bound_ns: duration("bound-ms", 2000, NS_OF_MS)?,
         settle_ns: duration("settle-ms", 300, NS_OF_MS)?,
         first_screen_ns: duration("first-screen-s", 60, NS_OF_S)?,
-        size: phases.first().ok_or("an empty plan")?.size,
+        size: program.first()?,
     };
     if let Err(e) = store.write_proved(&dir.join(tui_env::PLAN), &plan) {
         store.refuse(&dir, Some("driver"))?;
@@ -1720,6 +1720,55 @@ fn end_child(child: &mut Child, seconds: i64) -> Value {
                 return json!({"exit": status.and_then(|s| s.code()), "signal": status.and_then(|s| s.signal()),
                               "killed": true});
             }
+        }
+    }
+}
+
+mod t05;
+
+/// The same tagged plan is parsed at admission and from the digest-bound bytes on replay.
+/// The original editor plan remains an array. Only the named scenario takes an object.
+enum Program {
+    Editor(Vec<Phase>),
+    Blocks(Box<t05::Plan>),
+}
+
+impl Program {
+    fn parse(raw: &[u8], value: &Value) -> R<Self> {
+        if value.is_object() {
+            return Ok(Self::Blocks(Box::new(t05::Plan::parse(raw)?)));
+        }
+        let phases = parse_plan(value)?;
+        validate_plan(&phases)?;
+        Ok(Self::Editor(phases))
+    }
+
+    fn first(&self) -> R<Size> {
+        match self {
+            Self::Editor(p) => Ok(p.first().ok_or("an empty plan")?.size),
+            Self::Blocks(_) => Ok(t05::SIZE),
+        }
+    }
+
+    fn validate_options(&self, opts: &Opts, project: &Path) -> R {
+        match self {
+            Self::Editor(_) if !opts.given("scenario") => Ok(()),
+            Self::Editor(_) => Err("scenario requires a matching plan".into()),
+            Self::Blocks(plan) => plan.validate_options(opts, project),
+        }
+    }
+
+    fn types(&self, token: &[u8]) -> bool {
+        match self {
+            Self::Editor(p) => plan_types(token, p),
+            Self::Blocks(plan) => plan.types(token),
+        }
+    }
+
+    fn execute<E: Env>(self, section: &mut Section<'_, E>) -> R {
+        match self {
+            Self::Editor(p) => section.plan(&p),
+            Self::Blocks(plan) => plan.execute(section),
         }
     }
 }

@@ -102,7 +102,18 @@ def scope_duty(p, ledger, unit: str):
 
 
 def driver_argv(*, exe, d: Path, project: Path, run: str, hoh, unit: str, slice_name: str, no_expansion: bool,
-                extra: tuple = ()) -> list[str]:
+                extra: tuple = (), scenario=None, expectations=None) -> list[str]:
+    if scenario is not None or expectations is not None:
+        if (scenario != 't05-blocks' or not isinstance(expectations, dict)
+                or expectations.get('scenario') != scenario or expectations.get('run_id') != run
+                or expectations.get('project') != str(project) or tuple(extra) not in ((), ('--no-capture',))):
+            raise ValueError('invalid T05 scenario binding')
+        plan = d / 'expectations.json'
+        with plan.open('x', encoding='utf-8') as f:
+            json.dump(expectations, f, sort_keys=True)
+        extra = ('--scenario', scenario, '--plan', plan, *extra)
+    elif '--scenario' in extra:
+        raise ValueError('a scenario requires bound expectations')
     return [str(exe), 'tui', '--dir', str(d), '--project', str(project), '--run', run, '--hoh', str(hoh),
             '--tui-unit', unit, '--slice', slice_name, *(['--no-expansion'] if no_expansion else []), *map(str, extra)]
 
