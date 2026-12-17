@@ -2773,9 +2773,12 @@ fn compare_and_set(
             if matches!(to, TaskState::Pending | TaskState::Ready) && blocked {
                 return Err(illegal(from.as_str(), to.as_str(), unresolved()));
             }
+            // Coupled to `consult::move_task` (DC-S2CP07 R3): its None is the proof, made in this transaction of the
+            // store's single writer, that the task is no consult child, so the write below does not test it again. A
+            // write that does not come after that None, or comes in another transaction, must test it itself.
             if let Some(revision) = super::consult::move_task(tx, cas, to, ctx)? { return Ok(revision); }
             tx.execute(
-                "UPDATE tasks SET state = ?1, revision = revision + 1 WHERE task_id = ?2 AND revision = ?3 AND state = ?4 AND NOT EXISTS(SELECT 1 FROM events WHERE kind='task.consult' AND json_extract(payload_json,'$.task_id')=?2)",
+                "UPDATE tasks SET state = ?1, revision = revision + 1 WHERE task_id = ?2 AND revision = ?3 AND state = ?4",
                 params![to.as_str(), cas.id, revision, state],
             )
         }

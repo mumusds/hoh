@@ -262,7 +262,7 @@ async fn test_031_03_nonblocking_question_listed_in_the_projection() -> R {
         "INSERT INTO acceptance_criteria(ac_id, requirement_id, spec_id, body, check_id) VALUES \
          ('AC-B1-01', 'REQ-B1', 's1', 'then', 'unit');
          INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES
-          ('p1', 'ev-q', 'R', 'spec.open_questions', json_object('spec_id', 's1', 'spec_revision', 1, 'questions',
+          ('p1', 's1/open_questions', 'R', 'spec.open_questions', json_object('spec_id', 's1', 'spec_revision', 1, 'questions',
             json_array(json_object('id', 'Q-color', 'text', '颜色', 'blocking', json('false'), 'path', 'docs/spec/a.md',
              'line', 13))), '2026-11-22T00:00:00Z');",
     )?;

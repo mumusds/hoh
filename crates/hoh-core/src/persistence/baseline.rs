@@ -421,26 +421,39 @@ const OWNS_NOT: [&str; 7] = [
     "PAUSED",
 ];
 
-/// The baseline processes of project `project_id` (or of run `run_id` only) not known to have ended, oldest first.
+/// The baseline processes of project `project_id` (or of run `run_id` only) not known to have ended, oldest first. One
+/// run's are found through its own events; only the control loop's project-wide settle reads the whole history.
 pub(super) fn unsettled(
     conn: &dyn Reads,
     project_id: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<Vec<BaselineProcess>, PersistError> {
-    conn.statement(ReadSql::BaselineUnsettled)?
-        .query_map(params![PROCESS_KIND, project_id, run_id, ENDED_KIND], |r| {
-            Ok(BaselineProcess {
-                run_id: r.get(0)?,
-                process_id: r.get(1)?,
-                pid: r.get(2)?,
-                boot_id: r.get(3)?,
-                process_start_id: r.get(4)?,
-                log: r.get(5)?,
-            })
+    let process = |r: &rusqlite::Row<'_>| {
+        Ok(BaselineProcess {
+            run_id: r.get(0)?,
+            process_id: r.get(1)?,
+            pid: r.get(2)?,
+            boot_id: r.get(3)?,
+            process_start_id: r.get(4)?,
+            log: r.get(5)?,
         })
-        .map_err(sqlite_error)?
-        .collect::<Result<_, _>>()
-        .map_err(sqlite_error)
+    };
+    match (project_id, run_id) {
+        (None, Some(run)) => conn
+            .statement(ReadSql::BaselineUnsettledOfRun)?
+            .query_map(params![run, PROCESS_KIND, ENDED_KIND], process)
+            .map_err(sqlite_error)?
+            .collect::<Result<_, _>>(),
+        _ => conn
+            .statement(ReadSql::BaselineUnsettled)?
+            .query_map(
+                params![PROCESS_KIND, project_id, run_id, ENDED_KIND],
+                process,
+            )
+            .map_err(sqlite_error)?
+            .collect::<Result<_, _>>(),
+    }
+    .map_err(sqlite_error)
 }
 
 /// Whether run `run_id`'s baseline tests question was asked or answered.

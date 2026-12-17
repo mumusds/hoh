@@ -1,5 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The registered variants getRun does not run, each with its reason. The list is closed: it is exactly this entry
+/// ([`problems`]), so a variant that leaves getRun's inventories is a failure and not a new line here.
+pub(crate) const NOT_RUN_BY_GET_RUN: &[(&str, &str)] = &[(
+    "BaselineUnsettled",
+    "the control loop's project-wide settle reads it (DC-S2CP07 study 3.2)",
+)];
+
 /// ADR-044 D6 / CR-053 section 4: names, exclusivity and the independent text snapshot.
 /// This function only compares its inputs; neither a source parser nor a trace provides its inventory.
 pub(crate) fn registry_problems(
@@ -9,6 +16,27 @@ pub(crate) fn registry_problems(
     outside: &[(&str, &str)],
     conditional: &[(&str, &str, &str)],
     snapshot: &[(&str, &str)],
+) -> Vec<String> {
+    problems(
+        names,
+        lookup,
+        inventory,
+        outside,
+        conditional,
+        snapshot,
+        NOT_RUN_BY_GET_RUN,
+    )
+}
+
+/// [`registry_problems`] with the list of variants getRun does not run as an input, for its negatives.
+fn problems(
+    names: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+    inventory: &[&str],
+    outside: &[(&str, &str)],
+    conditional: &[(&str, &str, &str)],
+    snapshot: &[(&str, &str)],
+    not_run: &[(&str, &str)],
 ) -> Vec<String> {
     let all: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let named: BTreeSet<&str> = inventory.iter().copied().collect();
@@ -28,7 +56,20 @@ pub(crate) fn registry_problems(
     if snap.len() != snapshot.len() {
         wrong.push("snapshot names are not unique".into());
     }
-    for name in all.difference(&listed) {
+    let not_run: Vec<&str> = not_run.iter().map(|(name, _)| *name).collect();
+    if not_run != ["BaselineUnsettled"] {
+        wrong.push(format!(
+            "the not-run list is not exactly BaselineUnsettled: {not_run:?}"
+        ));
+    }
+    let not_run: BTreeSet<&str> = not_run.into_iter().collect();
+    for name in not_run.difference(&all) {
+        wrong.push(format!("not-run name not in registry: {name}"));
+    }
+    for name in not_run.intersection(&listed) {
+        wrong.push(format!("not-run variant in a getRun inventory: {name}"));
+    }
+    for name in all.difference(&listed.union(&not_run).copied().collect()) {
         wrong.push(format!("registry variant not listed: {name}"));
     }
     for name in listed.difference(&all) {
@@ -66,8 +107,15 @@ pub(crate) fn registry_problems(
 
 #[test]
 fn cr046_typed_g3_eight_negatives_are_independent() {
-    let names: Vec<String> = ["A", "B", "C"].map(str::to_owned).into();
-    let texts = [("A", "SELECT 1"), ("B", "SELECT 2"), ("C", "SELECT 3")];
+    let names: Vec<String> = ["A", "B", "C", "BaselineUnsettled"]
+        .map(str::to_owned)
+        .into();
+    let texts = [
+        ("A", "SELECT 1"),
+        ("B", "SELECT 2"),
+        ("C", "SELECT 3"),
+        ("BaselineUnsettled", "SELECT 0"),
+    ];
     let inventory = ["A", "A"];
     let outside = [("f", "B")];
     let conditional = [("g", "state", "C")];
@@ -135,7 +183,12 @@ fn cr046_typed_g3_eight_negatives_are_independent() {
             &inventory,
             &outside,
             &conditional,
-            &[("A", "SELECT 1"), ("B", "SELECT 9"), ("C", "SELECT 3")],
+            &[
+                ("A", "SELECT 1"),
+                ("B", "SELECT 9"),
+                ("C", "SELECT 3"),
+                ("BaselineUnsettled", "SELECT 0"),
+            ],
         ),
         "snapshot text differs: B",
     ));
@@ -147,7 +200,11 @@ fn cr046_typed_g3_eight_negatives_are_independent() {
             &inventory,
             &outside,
             &conditional,
-            &[("A", "SELECT 1"), ("C", "SELECT 3")],
+            &[
+                ("A", "SELECT 1"),
+                ("C", "SELECT 3"),
+                ("BaselineUnsettled", "SELECT 0"),
+            ],
         ),
         "snapshot missing name: B",
     ));
@@ -164,6 +221,7 @@ fn cr046_typed_g3_eight_negatives_are_independent() {
                 ("B", "SELECT 2"),
                 ("C", "SELECT 3"),
                 ("D", "SELECT 4"),
+                ("BaselineUnsettled", "SELECT 0"),
             ],
         ),
         "snapshot name not in registry: D",
@@ -178,6 +236,152 @@ fn cr046_typed_g3_eight_negatives_are_independent() {
     assert!(
         wrong.is_empty(),
         "each negative must report only its own problem: {wrong:?}"
+    );
+}
+
+/// The closed list of variants getRun does not run (DC-S2CP07 slice A): it names only registered variants, it is exactly
+/// `BaselineUnsettled`, and none of getRun's three lists contains a name of it.
+#[test]
+fn cr046_typed_g3_not_run_list_is_closed() {
+    let names: Vec<String> = ["A", "B", "C", "BaselineUnsettled"]
+        .map(str::to_owned)
+        .into();
+    let texts = [
+        ("A", "SELECT 1"),
+        ("B", "SELECT 2"),
+        ("C", "SELECT 3"),
+        ("BaselineUnsettled", "SELECT 0"),
+    ];
+    let lookup = |name: &str| {
+        texts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, text)| (*text).to_owned())
+    };
+    let closed = [("BaselineUnsettled", "reason")];
+    let check = |names: &[String],
+                 inventory: &[&str],
+                 outside: &[(&str, &str)],
+                 conditional: &[(&str, &str, &str)],
+                 snapshot: &[(&str, &str)],
+                 not_run: &[(&str, &str)]| {
+        problems(
+            names,
+            lookup,
+            inventory,
+            outside,
+            conditional,
+            snapshot,
+            not_run,
+        )
+    };
+    let (outside, conditional) = ([("f", "B")], [("g", "state", "C")]);
+    let none: [&str; 0] = [];
+    let in_getrun = ["not-run variant in a getRun inventory: BaselineUnsettled"];
+    let cases: [(&str, Vec<String>, &[&str]); 8] = [
+        (
+            "closed",
+            check(&names, &["A"], &outside, &conditional, &texts, &closed),
+            &none,
+        ),
+        (
+            "a: not registered",
+            check(
+                &names[..3],
+                &["A"],
+                &outside,
+                &conditional,
+                &texts[..3],
+                &closed,
+            ),
+            &["not-run name not in registry: BaselineUnsettled"],
+        ),
+        (
+            "b: grown by a registered variant",
+            check(
+                &names,
+                &["A"],
+                &outside,
+                &[],
+                &texts,
+                &[("BaselineUnsettled", "reason"), ("C", "reason")],
+            ),
+            &[r#"the not-run list is not exactly BaselineUnsettled: ["BaselineUnsettled", "C"]"#],
+        ),
+        (
+            "b: the same entry twice",
+            check(
+                &names,
+                &["A"],
+                &outside,
+                &conditional,
+                &texts,
+                &[closed[0], closed[0]],
+            ),
+            &[
+                r#"the not-run list is not exactly BaselineUnsettled: ["BaselineUnsettled", "BaselineUnsettled"]"#,
+            ],
+        ),
+        (
+            "b: empty",
+            check(&names, &["A"], &outside, &conditional, &texts, &[]),
+            &[
+                "the not-run list is not exactly BaselineUnsettled: []",
+                "registry variant not listed: BaselineUnsettled",
+            ],
+        ),
+        (
+            "c: in the named inventory",
+            check(
+                &names,
+                &["A", "BaselineUnsettled"],
+                &outside,
+                &conditional,
+                &texts,
+                &closed,
+            ),
+            &in_getrun,
+        ),
+        (
+            "c: in the outside inventory",
+            check(
+                &names,
+                &["A"],
+                &[("f", "B"), ("h", "BaselineUnsettled")],
+                &conditional,
+                &texts,
+                &closed,
+            ),
+            &in_getrun,
+        ),
+        (
+            "c: in the conditional inventory",
+            check(
+                &names,
+                &["A"],
+                &outside,
+                &[("g", "state", "C"), ("h", "state", "BaselineUnsettled")],
+                &texts,
+                &closed,
+            ),
+            &in_getrun,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, found, expected) in cases {
+        println!("G3 not-run {case}: {found:?}");
+        if found != expected {
+            wrong.push((case, found, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // The list the registry test uses is the closed one.
+    assert_eq!(
+        NOT_RUN_BY_GET_RUN
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>(),
+        ["BaselineUnsettled"]
     );
 }
 

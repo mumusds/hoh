@@ -1028,7 +1028,7 @@ fn consult_writers(sources: &[(String, String)]) -> R {
     let mut expected = vec![
         ("consult/returned.rs".to_owned(), "UPDATEtasksSETstate=?1,revision=revision+1,blocked_reason=NULL,next_retry_at=NULLWHEREtask_id=?2ANDrevision=?3".to_owned()),
         ("consult/state.rs".to_owned(), "UPDATEtasksSETstate=?1,revision=revision+1WHEREtask_id=?2ANDrevision=?3AND?1IN('PENDING','READY','LEASED','RUNNING','BLOCKED')".to_owned()),
-        ("writer.rs".to_owned(), "UPDATEtasksSETstate=?1,revision=revision+1WHEREtask_id=?2ANDrevision=?3ANDstate=?4ANDNOTEXISTS(SELECT1FROMeventsWHEREkind='task.consult'ANDjson_extract(payload_json,'$.task_id')=?2)".to_owned()),
+        ("writer.rs".to_owned(), "UPDATEtasksSETstate=?1,revision=revision+1WHEREtask_id=?2ANDrevision=?3ANDstate=?4".to_owned()),
         ("writer.rs".to_owned(), "UPDATErunsSETstate=?1,revision=revision+1,resume_state=?2WHERErun_id=?3ANDrevision=?4ANDstate=?5".to_owned()),
         ("writer.rs".to_owned(), "UPDATErunsSETstate=?1,revision=revision+1,resume_state=?2,blocked_reason=NULL,blocked_reasons_json='[]'WHERErun_id=?3ANDrevision=?4ANDstate=?5".to_owned()),
     ];
