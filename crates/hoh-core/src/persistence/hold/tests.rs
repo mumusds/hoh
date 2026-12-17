@@ -849,14 +849,42 @@ fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     braced_item(text, &format!("fn {name}"))
 }
 
-/// Struct construction in code, including comments between the name and brace and raw identifiers. The old text
-/// scan is still run separately, so ignoring comments/literals here never relaxes the event-write guard.
+/// Struct construction in code, including comments between the name and brace, raw identifiers, and
+/// turbofish generic arguments (`InsertRow::<'static> { ... }`, LOW12-R-100). The old text scan is
+/// still run separately, so ignoring comments/literals here never relaxes the event-write guard.
 fn has_struct_literal(text: &str, ident: &str) -> bool {
     let tokens = rust_tokens(text);
     tokens.iter().enumerate().any(|(k, token)| {
-        if token.tok != Tok::Ident(ident)
-            || tokens.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('{'))
+        if token.tok != Tok::Ident(ident) {
+            return false;
+        }
+        let mut next = k + 1;
+        // LOW12-R-100: skip optional turbofish `::<...>` between the struct name and `{`.
+        if tokens.get(next).map(|t| t.tok) == Some(Tok::Punct(':'))
+            && tokens.get(next + 1).map(|t| t.tok) == Some(Tok::Punct(':'))
+            && tokens.get(next + 2).map(|t| t.tok) == Some(Tok::Punct('<'))
         {
+            let mut depth = 0usize;
+            let mut j = next + 2;
+            while let Some(tok) = tokens.get(j) {
+                match tok.tok {
+                    Tok::Punct('<') => depth += 1,
+                    Tok::Punct('>') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            next = j + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return false;
+            }
+        }
+        if tokens.get(next).map(|t| t.tok) != Some(Tok::Punct('{')) {
             return false;
         }
         let mut start = k;
@@ -1292,6 +1320,64 @@ fn scan_event_write_guard_with(sources: &[(PathBuf, String)], tokens: bool) -> V
         r#"(?i)\b(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?|REPLACE)\s+INTO\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\s*\.\s*)?["`\[]?EVENTS\b"#,
     )
     .expect("valid INSERT INTO events guard regex");
+    let decode_str_literal = |raw: &str| -> Option<String> {
+        let s = raw.strip_prefix('b').unwrap_or(raw);
+        if let Some(rest) = s.strip_prefix('r') {
+            let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+            let after = &rest[hashes..];
+            let body = after.strip_prefix('"')?;
+            let close = format!("\"{}", "#".repeat(hashes));
+            return body.strip_suffix(&close).map(str::to_owned);
+        }
+        let body = s.strip_prefix('"')?.strip_suffix('"')?;
+        let mut out = String::with_capacity(body.len());
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'\\' {
+                let ch = body[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'n' | b'r' | b't' => {
+                    out.push(' ');
+                    i += 1;
+                }
+                b'\n' => {
+                    i += 1;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                }
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                    i += 2;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let ch = body[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        Some(out)
+    };
     let insert_sql_hit = |text: &str| -> usize {
         let unescaped = text
             .replace("\\\r\n", " ")
@@ -1300,7 +1386,42 @@ fn scan_event_write_guard_with(sources: &[(PathBuf, String)], tokens: bool) -> V
             .replace("\\r", " ")
             .replace("\\t", " ");
         let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
-        insert_sql_re.find_iter(&collapsed).count()
+        let legacy = insert_sql_re.find_iter(&collapsed).count();
+        if !tokens {
+            return legacy;
+        }
+        // LOW12-R-101: also check quote-unescaped text (`"INSERT INTO \"events\""`, `main.\"events\"`)
+        // and string-literal `concat!(...)` joins; union with legacy so no old refusal is lost.
+        let unquoted = unescaped
+            .replace("\\\"", "\"")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let unquoted_hits = insert_sql_re.find_iter(&unquoted).count();
+        let toks = rust_tokens(text);
+        let mut concat_hits = 0usize;
+        for i in 0..toks.len() {
+            if toks[i].tok != Tok::Ident("concat")
+                || toks.get(i + 1).map(|t| t.tok) != Some(Tok::Punct('!'))
+            {
+                continue;
+            }
+            let open = i + 2;
+            let Some(close) = group_end(&toks, open) else {
+                continue;
+            };
+            let mut joined = String::new();
+            for tok in &toks[open + 1..close] {
+                if let Tok::Literal(lit) = tok.tok
+                    && let Some(decoded) = decode_str_literal(lit)
+                {
+                    joined.push_str(&decoded);
+                }
+            }
+            let norm = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+            concat_hits += insert_sql_re.find_iter(&norm).count();
+        }
+        legacy.max(unquoted_hits).max(concat_hits)
     };
 
     // The unknown-kind helper, and the S2 fixture seams on its compile boundary (their writer functions are named
