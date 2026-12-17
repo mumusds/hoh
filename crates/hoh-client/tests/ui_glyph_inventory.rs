@@ -742,7 +742,7 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:208:1: 208:15>::from_measurements_json::{closure#2}",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:469:1: 469:15>::from_measurements_json::{closure#1}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),
