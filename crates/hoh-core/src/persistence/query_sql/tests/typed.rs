@@ -986,7 +986,7 @@ fn dc_typed_g2_part3_declaration_negatives() {
 
 /// read_handle.rs at its reviewed digest. A change is a TCB edit (two reviewers, docs/19); the shape below is
 /// checked again whenever an approved edit updates this digest.
-const READ_HANDLE_SHA256: &str = "4434dc2ffa4171d59975867d507b13bdabb073d8fb51f60c45dae0629a7b3809";
+const READ_HANDLE_SHA256: &str = "3eab02767113cba181f8debf4ce06632cd2f3afb5620a558fc73eff81ce91d32";
 const READ_HANDLE: &str = include_str!("../../read_handle.rs");
 
 /// The `fn` names of read_handle.rs (S3: GetRunTx owns the transaction and route entry; ADR-044 D7 G2 part 4).
@@ -1008,11 +1008,12 @@ const READ_HANDLE_FNS: [&str; 15] = [
     "statement",
 ];
 
-/// The `impl Trait for Type` pairs of read_handle.rs (S3): the seal and capabilities for exactly their permitted owners, Deref and DerefMut for ReadStatement only.
-const READ_HANDLE_IMPLS: [(&str, &str); 13] = [
+/// The `impl Trait for Type` pairs of read_handle.rs (S3 + TS3-R-100): the seals and capabilities for exactly their permitted owners, Deref and DerefMut for ReadStatement only.
+const READ_HANDLE_IMPLS: [(&str, &str); 16] = [
     ("Drop", "GetRunTx"),
     ("Reads", "GetRunTx"),
     ("RouteReads", "RouteTx"),
+    ("RouteSealed", "RouteTx"),
     ("Sealed", "GetRunTx"),
     ("Sealed", "RouteTx"),
     ("Deref", "ReadStatement"),
@@ -1021,6 +1022,8 @@ const READ_HANDLE_IMPLS: [(&str, &str); 13] = [
     ("Reads", "Transaction"),
     ("RouteReads", "Connection"),
     ("RouteReads", "Transaction"),
+    ("RouteSealed", "Connection"),
+    ("RouteSealed", "Transaction"),
     ("Sealed", "Connection"),
     ("Sealed", "Transaction"),
 ];
@@ -1157,6 +1160,17 @@ fn read_handle_problems(src: &str) -> Vec<String> {
         .collect();
     if impls != want {
         out.push(format!("read_handle.rs: impls {impls:?}, not {want:?}"));
+    }
+    // TS3-R-100: RouteReads keeps its own private RouteSealed supertrait (not implemented by GetRunTx).
+    if find_seq(&t, &words("trait RouteSealed { }")).len() != 1
+        || find_seq(
+            &t,
+            &words("pub ( in crate :: persistence ) trait RouteReads : Sealed + RouteSealed {"),
+        )
+        .len()
+            != 1
+    {
+        out.push("read_handle.rs: RouteReads must require private RouteSealed".into());
     }
     // ReadStatement's one field is private.
     let field = words("struct ReadStatement < 'c > ( Inner < 'c > ) ;");
@@ -1322,6 +1336,14 @@ fn dc_typed_g2_part4_read_handle_negatives() {
                 b,
                 "impl Sealed for Connection {}",
                 "impl Sealed for Connection {}\nimpl Sealed for String {}",
+            ),
+        ),
+        (
+            "route_sealed_for_get_run_tx",
+            mutate(
+                b,
+                "impl RouteSealed for RouteTx<'_> {}",
+                "impl RouteSealed for RouteTx<'_> {}\nimpl RouteSealed for GetRunTx<'_> {}",
             ),
         ),
         (

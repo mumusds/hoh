@@ -13,6 +13,10 @@ use super::{PersistError, sqlite_error};
 /// DCT-R-103: only this file can name `Sealed`, so only the types below implement `Reads` and `RouteReads`.
 trait Sealed {}
 
+/// TS3-R-100: a second private seal for `RouteReads` alone, so `GetRunTx<'_>` (which implements
+/// `Sealed` for `Reads`) cannot be given a `RouteReads` impl from another persistence module.
+trait RouteSealed {}
+
 /// D3: what a shared read of getRun's chain holds; it runs `ReadSql` (Plain) statements only.
 #[allow(private_bounds)] // Sealed is private on purpose (DCT-R-103): only this file implements Reads.
 pub(in crate::persistence) trait Reads: Sealed {
@@ -22,9 +26,9 @@ pub(in crate::persistence) trait Reads: Sealed {
     fn debug_address(&self) -> usize;
 }
 
-/// D3 (DCT-RR2-450): what a CR-044 route holds; it runs `RouteSql` (Registered) statements only.
-#[allow(private_bounds)] // The same seal: only this file implements RouteReads.
-pub(in crate::persistence) trait RouteReads: Sealed {
+/// D3 (DCT-RR2-450, TS3-R-100): what a CR-044 route holds; it runs `RouteSql` (Registered) statements only.
+#[allow(private_bounds)] // Sealed + RouteSealed are private on purpose: only Connection, Transaction and RouteTx implement RouteReads.
+pub(in crate::persistence) trait RouteReads: Sealed + RouteSealed {
     fn registered(&self, sql: RouteSql) -> Result<ReadStatement<'_>, PersistError>;
     fn is_autocommit(&self) -> bool;
 }
@@ -96,6 +100,8 @@ fn project_root_of(conn: &Connection) -> Option<PathBuf> {
 
 impl Sealed for Connection {}
 impl Sealed for Transaction<'_> {}
+impl RouteSealed for Connection {}
+impl RouteSealed for Transaction<'_> {}
 
 impl Reads for Connection {
     fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError> {
@@ -212,6 +218,7 @@ impl Drop for GetRunTx<'_> {
 
 impl Sealed for GetRunTx<'_> {}
 impl Sealed for RouteTx<'_> {}
+impl RouteSealed for RouteTx<'_> {}
 
 impl Reads for GetRunTx<'_> {
     fn statement(&self, sql: ReadSql) -> Result<ReadStatement<'_>, PersistError> {
