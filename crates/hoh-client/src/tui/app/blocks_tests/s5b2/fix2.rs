@@ -305,6 +305,15 @@ fn s5b12_fix2_r106_a_search_left_by_fold_or_esc_never_moves_the_anchor() {
                 assert_eq!(blocks.match_offset(), Some(700_000));
             }
             if full {
+                // The scan itself is the top layer, even before its first answer (Q16).
+                assert!(blocks.back());
+                assert_eq!(
+                    blocks.layers(),
+                    [ActionLayer::Expand, ActionLayer::Fullscreen]
+                );
+                assert_eq!(blocks.fullscreen(), Some("big"));
+                assert_eq!(blocks.match_offset(), None);
+                assert_eq!(place(&blocks), before);
                 assert!(blocks.back());
                 assert!(blocks.fullscreen().is_none());
             } else {

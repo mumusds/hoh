@@ -1375,6 +1375,9 @@ struct Scan {
     ticket: Ticket,
     query: String,
     phase: Phase,
+    /// The number of block actions below this scan when it started. A window eviction must
+    /// not remove Search, and continuing a scan must not raise it above a later Fullscreen.
+    layer: Option<usize>,
     /// The matches known, in increasing order.
     known: Vec<u64>,
     /// Every match that starts in `from..to` is in `known`.
@@ -1424,6 +1427,7 @@ impl Scan {
             ticket,
             query: query.to_owned(),
             phase: Phase::AwaitingBody,
+            layer: None,
             known: Vec::new(),
             from: 0,
             to: 0,
@@ -2375,8 +2379,17 @@ impl Blocks {
             .filter(|id| self.knows(id))
     }
 
-    pub(crate) fn layers(&self) -> &[ActionLayer] {
-        self.list.state().action_layers()
+    pub(crate) fn layers(&self) -> Vec<ActionLayer> {
+        let mut layers = self.list.state().action_layers().to_vec();
+        if let Some(scan) = &self.scan
+            && let Some(at) = scan.layer
+            && self
+                .anchor()
+                .is_some_and(|a| a.block_id == scan.ticket.block_id)
+        {
+            layers.insert(at.min(layers.len()), ActionLayer::Search);
+        }
+        layers
     }
 
     pub(crate) fn is_expanded(&self, block_id: &str) -> bool {
@@ -3629,6 +3642,10 @@ impl Blocks {
         if let Some(id) = self.anchored() {
             self.leave(&id);
             self.act(BlockAction::Collapse);
+            // Any surviving search is now below the next expansion.
+            if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket.block_id == id) {
+                scan.layer = scan.layer.map(|_| 0);
+            }
         }
         self.checked();
     }
@@ -3657,9 +3674,15 @@ impl Blocks {
             return true;
         };
         if layer == ActionLayer::Search {
-            // The search over a loaded body, and what was said of one asked since.
+            // Only a loaded body's Search belongs to BlockState. A scan owns its layer
+            // and any outstanding seek. Retire that seek before a late answer can move us.
             self.scan = None;
-            self.act(BlockAction::Return);
+            if self.search().is_some() {
+                self.act(BlockAction::Return);
+            } else {
+                self.layout_revision += 1;
+                self.retire(&id);
+            }
             self.checked();
             return true;
         }
@@ -3811,6 +3834,8 @@ impl Blocks {
         let Phase::Running(goal) = scan.phase else {
             return;
         };
+        scan.layer
+            .get_or_insert(self.list.state().action_layers().len());
         let ended = match step {
             Ok(step) => step == Step::End,
             Err(why) => {
