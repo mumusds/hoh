@@ -25,6 +25,18 @@ openat(O_DIRECTORY|O_NOFOLLOW) and every change goes through those fds; an entry
 st_ctime_ns, type) from the fd the tool created or opened, and each change is applied only to an fd whose fstat equals
 it at that moment (DC-S2B-FD; the same-user residual is ADR-045 decision 2).
 
+Ending what a probe started (DC-FLAKE68 Amendment 4, D1-D3). Whatever the kernel can do to a live process of this user --
+EINTR, EAGAIN, EMFILE, a process that exits between two calls, ECHILD after a wait outside this tool, signals at any point
+-- make, probe and observe neither return nor raise while a process of the probe's session or a traced descendant lives. A
+fault the kernel does not produce for such a process (a persistent EIO on /proc/<pid>/stat, on the /proc listing, on
+pidfd_open or pidfd_send_signal, or a malformed stat line) hides a process that nothing in user space can then identify:
+the call fails inside its stated time and names every pid it could not verify with the errno, or "listing failed:
+errno=N"; it never reports success and never signals a pid it did not verify. So does an EMFILE that lasts for a whole
+step. A process that outlives such a fault is the declared boundary of this /proc design, like one that left the session
+with setsid (reported while it holds the probe's stdout or stderr) and one no pidfd can be opened on.
+Longest cleanup after a probe's own limit, a failure or a signal: probe 23 s, make 27 s, observe 28 s; terminate_group,
+_Trace.finish, run_probe, _observe_once and make state their steps path by path.
+
 Exit codes: 0 done / OK; 1 failed / MODIFIED / refused; 3 BLOCKED / NOT_REGISTERED; 2 usage.
 """
 from __future__ import annotations
@@ -170,10 +182,9 @@ def _hash_fd(fd: int) -> str:
 
 def file_sha256(path: Path) -> str:
     fd=os.open(path,OPEN_FILE)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):raise OSError(errno.EINVAL,f'not a regular file: {path}')
+    with _Owned(fd,str(path)):
+        if not stat.S_ISREG(_sys_fstat(fd).st_mode):raise OSError(errno.EINVAL,f'not a regular file: {path}')
         return _hash_fd(fd)
-    finally:os.close(fd)
 
 def copied_sha256(fd: int) -> str:
     """The sha256 of a copy, read back from the start of the copy's own fd."""
@@ -221,7 +232,7 @@ def _why_changed(fd: int, rel: str, registered: set[str]|None, idents: Mapping[s
     return f'{rel} changed after {since}'
 
 def _check_dir(fd: int, rel: str, registered: set[str]|None, idents: Mapping[str,Ident], since: str) -> os.stat_result:
-    st=os.fstat(fd);want=idents.get(rel)
+    st=_sys_fstat(fd);want=idents.get(rel)
     if not _same_object(st,want):raise Unsafe(f'{rel} changed after {since}')
     if st.st_ctime_ns!=want[2]:raise Unsafe(_why_changed(fd,rel,registered,idents,since))
     return st
@@ -235,18 +246,23 @@ def _open_at(dir_fd: int, name: str, rel: str, want: Ident|None, since: str) -> 
     except OSError as e:
         if e.errno in (errno.ENOENT,errno.ENOTDIR,errno.ELOOP):raise Unsafe(f'{rel} changed after {since}') from e
         raise
-    if not _same_object(os.fstat(fd),want):
-        os.close(fd);raise Unsafe(f'{rel} changed after {since}')
+    try:
+        if not _same_object(_sys_fstat(fd),want):raise Unsafe(f'{rel} changed after {since}')
+    except BaseException as e:_release(fd,f'entry {rel}',e);raise
     return fd
 
 def _open_beneath(root_fd: int, rel: str, flags: int=OPEN_FILE) -> int:
     """Open rel below the pinned root fd one component at a time (O_DIRECTORY|O_NOFOLLOW; the last with flags)."""
-    parts=rel.split('/');fd=os.open('.',OPEN_DIR,dir_fd=root_fd)
-    try:
-        for p in parts[:-1]:
-            nfd=os.open(p,OPEN_DIR,dir_fd=fd);os.close(fd);fd=nfd
-        return os.open(parts[-1],flags,dir_fd=fd)
-    finally:os.close(fd)
+    parts=rel.split('/');at=os.open('.',OPEN_DIR,dir_fd=root_fd)
+    for i,p in enumerate(parts):
+        below=-1
+        try:
+            with _Owned(at,f'directory above {rel}'):below=os.open(p,OPEN_DIR if i<len(parts)-1 else flags,dir_fd=at)
+        except BaseException as e:
+            if below>=0:_release(below,rel,e)
+            raise
+        at=below
+    return at
 
 def registration_problems(st: os.stat_result) -> list[str]:
     """snapshot.json itself (decision 2, 登记): no write bit and its only link."""
@@ -272,7 +288,7 @@ def _resolve(root_fd: int, cur: list[str], path: str, hops: list[int]) -> tuple[
             if not cur:raise _Escapes
             cur=cur[:-1];continue
         dfd=_open_beneath(root_fd,'/'.join([*cur,'.']),OPEN_DIR)
-        try:
+        with _Owned(dfd,'directory'):
             st=os.stat(c,dir_fd=dfd,follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
                 hops[0]+=1
@@ -281,7 +297,6 @@ def _resolve(root_fd: int, cur: list[str], path: str, hops: list[int]) -> tuple[
                 if os.path.isabs(target):raise _Escapes
                 cur,is_dir=_resolve(root_fd,cur,target,hops)
             else:cur=[*cur,c];is_dir=stat.S_ISDIR(st.st_mode)
-        finally:os.close(dfd)
     return cur,is_dir
 
 def _link_problem(root_fd: int, rel: str, target: str) -> str|None:
@@ -295,8 +310,9 @@ def _open_scanned(fd: int, name: str, rel: str, st: os.stat_result, flags: int) 
     """name opened through its directory fd, the inode the scan's lstat saw (identity from the fd)."""
     try:efd=os.open(name,flags,dir_fd=fd)
     except OSError as e:raise OSError(errno.EAGAIN,f'{rel} changed while it was scanned') from e
-    if _ident(os.fstat(efd))!=_ident(st):
-        os.close(efd);raise OSError(errno.EAGAIN,f'{rel} changed while it was scanned')
+    try:
+        if _ident(_sys_fstat(efd))!=_ident(st):raise OSError(errno.EAGAIN,f'{rel} changed while it was scanned')
+    except BaseException as e:_release(efd,f'entry {rel}',e);raise
     return efd
 
 def _scan_fd(fd: int, rel: str, scan: Scan) -> None:
@@ -311,24 +327,21 @@ def _scan_fd(fd: int, rel: str, scan: Scan) -> None:
         st=os.stat(name,dir_fd=fd,follow_symlinks=False);mode=stat.S_IMODE(st.st_mode)
         if stat.S_ISLNK(st.st_mode):
             lfd=_open_scanned(fd,name,r,st,OPEN_ENTRY)
-            try:target=os.readlink('',dir_fd=lfd)
-            finally:os.close(lfd)
+            with _Owned(lfd,f'link {r}'):target=os.readlink('',dir_fd=lfd)
             scan.idents[r]=_ident(st);scan.entries.append(Entry(r,'symlink',mode,target=target))
             problem=_link_problem(scan.root_fd,r,target)
             if problem:scan.problems.append(problem)
         elif stat.S_ISDIR(st.st_mode):
             sub=_open_scanned(fd,name,r,st,OPEN_DIR)
-            try:
+            with _Owned(sub,f'directory {r}'):
                 scan.idents[r]=_ident(st);scan.entries.append(Entry(r,'dir',mode))
                 if mode&0o222:scan.problems.append(f'{r}: writable directory {mode:04o}')
                 _scan_fd(sub,r,scan)
-            finally:os.close(sub)
         elif stat.S_ISREG(st.st_mode):
             ffd=_open_scanned(fd,name,r,st,OPEN_FILE)
-            try:
-                fst=os.fstat(ffd);scan.idents[r]=_ident(fst)
+            with _Owned(ffd,f'file {r}'):
+                fst=_sys_fstat(ffd);scan.idents[r]=_ident(fst)
                 scan.entries.append(Entry(r,'file',stat.S_IMODE(fst.st_mode),fst.st_size,_hash_fd(ffd)))
-            finally:os.close(ffd)
             if mode&0o222:scan.problems.append(f'{r}: writable file {mode:04o}')
             if fst.st_nlink!=1:scan.problems.append(f'{r}: {fst.st_nlink} hard links');scan.shared.append(r)
         else:
@@ -336,7 +349,7 @@ def _scan_fd(fd: int, rel: str, scan: Scan) -> None:
 
 def _scan_dir_fd(fd: int) -> Scan:
     """Every entry below the directory open on fd, walked through directory fds only; symlinks are resolved from fd."""
-    scan=Scan(root_fd=fd);st=os.fstat(fd);mode=stat.S_IMODE(st.st_mode)
+    scan=Scan(root_fd=fd);st=_sys_fstat(fd);mode=stat.S_IMODE(st.st_mode)
     scan.entries.append(Entry('.','dir',mode));scan.idents['.']=_ident(st)
     if mode&0o222:scan.problems.append(f'.: writable directory {mode:04o}')
     _scan_fd(fd,'.',scan);return scan
@@ -344,8 +357,7 @@ def _scan_dir_fd(fd: int) -> Scan:
 def scan_tree(path: Path) -> Scan:
     """Every entry under path except snapshot.json, with what makes it invalid in a snapshot."""
     fd=os.open(str(path).rstrip('/') or '/',OPEN_DIR)
-    try:return _scan_dir_fd(fd)
-    finally:os.close(fd)
+    with _Owned(fd,f'directory {path}'):return _scan_dir_fd(fd)
 
 def _idents_below(fd: int, rel: str, out: dict[str,Ident|None]) -> None:
     """The identity of every entry below the directory open on fd, from lstat through directory fds."""
@@ -353,15 +365,14 @@ def _idents_below(fd: int, rel: str, out: dict[str,Ident|None]) -> None:
         r=_join(rel,name);st=os.stat(name,dir_fd=fd,follow_symlinks=False);out[r]=_ident(st)
         if stat.S_ISDIR(st.st_mode):
             sub=os.open(name,OPEN_DIR,dir_fd=fd)
-            try:
-                if _same_object(os.fstat(sub),out[r]):_idents_below(sub,r,out)
+            with _Owned(sub,f'directory {r}'):
+                if _same_object(_sys_fstat(sub),out[r]):_idents_below(sub,r,out)
                 else:out[r]=None
-            finally:os.close(sub)
 
 def _changed_since(fd: int, scan: Scan) -> list[str]:
     """Entries below fd whose identity differs from the one the scan recorded, gone or added since: compared once
     after the scan, so a result holds at one instant (S2B-R-453)."""
-    now:dict[str,Ident|None]={'.':_ident(os.fstat(fd))};_idents_below(fd,'.',now)
+    now:dict[str,Ident|None]={'.':_ident(_sys_fstat(fd))};_idents_below(fd,'.',now)
     return sorted(r for r in scan.idents.keys()|now.keys() if scan.idents.get(r)!=now.get(r))
 
 def _changed(scan: Scan, idents: Mapping[str,Ident]) -> list[str]:
@@ -371,13 +382,12 @@ def _changed(scan: Scan, idents: Mapping[str,Ident]) -> list[str]:
     return [r for _,r in sorted(out)]
 
 # ---------------------------------------------------------------- lifetime/cleanup OS wrappers (DC-FLAKE68 C8)
-# Every lifetime/cleanup syscall routes through these thin wrappers so the C8 fault matrix covers 100% of them.
+# Every call that ends, reaps, watches, changes or closes what the tool owns runs in one of these. The inventory of
+# tests/bundle/test_snapshot_faults.py is read from this file's AST: a wrapper without a matrix row fails, and so does such
+# a call outside a wrapper that is not in its table of exceptions (DC-FLAKE68 D5).
 
 def _sys_waitid(idtype: int, id_: int, options: int):
     return os.waitid(idtype,id_,options)
-
-def _sys_wait_leader(proc: subprocess.Popen, timeout: float|None=None):
-    return proc.wait(timeout=timeout)
 
 def _sys_waitpid(pid: int, options: int) -> tuple[int,int]:
     return os.waitpid(pid,options)
@@ -424,6 +434,8 @@ def _sys_prctl(option: int, arg2: int, arg3: int=0, arg4: int=0, arg5: int=0) ->
         e=ctypes.get_errno();raise OSError(e,os.strerror(e))
     return 0
 
+_STEP_END:float|None=None  # the deadline of the cleanup step that is running (_until)
+
 class _RefreshError(OSError):
     """Identity refresh on the held fd failed after this tool's own mutation (DC-FLAKE68 C6 / R-354)."""
 
@@ -439,20 +451,47 @@ def _close_owned(fd: int, what: str, session: '_SignalSession|None'=None, errors
         if session is not None:session.record_cleanup(msg)
         return msg
 
+def _release(fd: int, what: str, in_flight: BaseException|None=None) -> None:
+    """_close_owned for every other fd of the tool (DC-FLAKE68 D4): under a masked entry a close error is a cleanup
+    failure of that entry; without one (verify, delete) it is a note on the failure in flight, or raised when there is
+    none. It never replaces a failure."""
+    msg=_close_owned(fd,what,_ACTIVE_SESSION)
+    if msg is None or _ACTIVE_SESSION is not None:return
+    if in_flight is None:raise OSError(errno.EIO,msg)
+    in_flight.add_note(msg)
+
+class _Owned:
+    """`with _Owned(fd, what):` closes fd once when the block ends, through _release."""
+    def __init__(self, fd: int, what: str) -> None:
+        self.fd=fd;self.what=what
+    def __enter__(self) -> int:
+        return self.fd
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _release(self.fd,self.what,exc)
+
+@contextlib.contextmanager
+def _until(end: float):
+    """The absolute deadline of the cleanup step that runs in the block (DC-FLAKE68 D3): a refresh inside it takes no
+    window of its own."""
+    global _STEP_END
+    before=_STEP_END;_STEP_END=end
+    try:yield
+    finally:_STEP_END=before
+
 def _refresh_ident_on_fd(fd: int, rel: str, idents: dict[str,Ident], what: str) -> None:
-    """Retry fstat on the still-held fd within STEP_RETRY_BOUND for transient errnos after this tool's own
-    mutation (DC-FLAKE68 C6 / R-354). Never misreports a failed refresh as an outside change."""
-    deadline=time.monotonic()+_step_bound()
+    """The record of `rel` follows this tool's own change: fstat of the still-held fd, transient errors retried until the
+    running step's deadline (_until) or, outside a step, for STEP_RETRY_BOUND. A failure means the identity is unknown;
+    it is never reported as somebody else's change (DC-FLAKE68 C6, D4 / R-354, R-453)."""
+    end=_STEP_END if _STEP_END is not None else time.monotonic()+_step_bound()
     while True:
         try:
             idents[rel]=_ident(_sys_fstat(fd))
             return
         except OSError as exc:
-            if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<deadline:
-                time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,deadline-time.monotonic())))
+            if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<end:
+                time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,end-time.monotonic())))
                 continue
-            err=_RefreshError(exc.errno,f'identity refresh failed for {rel} after {what}: {exc.strerror or exc}')
-            raise err from exc
+            raise _RefreshError(exc.errno,f'identity unknown for {rel}: the fstat after its {what} failed: {exc.strerror or exc}') from exc
 
 def _fchmod_checked(fd: int, rel: str, idents: dict[str,Ident], change: Callable[[int],int], *, file: bool=False,
                     counts: 'Counts|None'=None, registered: set[str]|None=None, since: str='the pre-scan') -> None:
@@ -460,12 +499,8 @@ def _fchmod_checked(fd: int, rel: str, idents: dict[str,Ident], change: Callable
     the record then follows this tool's own change (with bounded retry on the held fd, DC-FLAKE68 C6 / R-354)."""
     st=_check_dir(fd,rel,registered,idents,since) if not file else _sys_fstat(fd)
     if file:_check(st,idents.get(rel),rel,since,file=True)
-    mutated=False
-    try:
-        _sys_fchmod(fd,change(stat.S_IMODE(st.st_mode)))
-        mutated=True
-    finally:
-        if mutated:_refresh_ident_on_fd(fd,rel,idents,'fchmod')
+    _sys_fchmod(fd,change(stat.S_IMODE(st.st_mode)))
+    _refresh_ident_on_fd(fd,rel,idents,'fchmod')
     if counts is not None:counts.restored+=1
 
 def finalize_modes(fd: int, registered: set[str], idents: dict[str,Ident], rel: str='.') -> None:
@@ -480,10 +515,9 @@ def finalize_modes(fd: int, registered: set[str], idents: dict[str,Ident], rel: 
         r=_join(rel,name);want=idents.get(r)
         if want is None or want[3] not in (stat.S_IFDIR,stat.S_IFREG):continue
         sub=_open_at(fd,name,r,want,'the pre-scan')
-        try:
+        with _Owned(sub,f'entry {r}'):
             if want[3]==stat.S_IFDIR:finalize_modes(sub,registered,idents,r)
             else:_fchmod_checked(sub,r,idents,lambda m:m&~0o222,file=True)
-        finally:os.close(sub)
 
 # ---------------------------------------------------------------- removal protocol (decision 2, 删除 ④-⑥)
 
@@ -503,10 +537,9 @@ def _restore(fd: int, rel: str, registered: set[str], idents: dict[str,Ident], c
         want=idents.get(r)
         if want is None or want[3] not in (stat.S_IFDIR,stat.S_IFREG):continue
         sub=_open_at(fd,name,r,want,'the pre-scan')
-        try:
+        with _Owned(sub,f'entry {r}'):
             if want[3]==stat.S_IFDIR:_restore(sub,r,registered,idents,counts,check)
             else:check();_fchmod_checked(sub,r,idents,lambda m:m|stat.S_IWUSR,file=True,counts=counts)
-        finally:os.close(sub)
 
 def _remove_entry(dir_fd: int, name: str, rel: str, want: Ident|None, check: Callable[[],None], since: str='the pre-scan', *,
                   idents: dict[str,Ident]|None=None, parent_rel: str|None=None) -> str|None:
@@ -541,13 +574,12 @@ def _unlink_tree(fd: int, rel: str, registered: set[str], counts: Counts, idents
         if want is not None and want[3]==stat.S_IFDIR:
             try:sub=_open_at(fd,name,r,want,'the pre-scan')
             except Unsafe as e:return str(e)
-            try:
+            with _Owned(sub,f'directory {r}'):
                 try:_check_dir(sub,r,registered,idents,'the pre-scan')
                 except Unsafe as e:return str(e)
                 problem=_unlink_tree(sub,r,registered,counts,idents,check,track_owner=track_owner)
                 if problem:return problem
-                problem=_remove_entry(fd,name,r,_ident(os.fstat(sub)),check,idents=owner,parent_rel=rel)
-            finally:os.close(sub)
+                problem=_remove_entry(fd,name,r,_ident(_sys_fstat(sub)),check,idents=owner,parent_rel=rel)
         else:problem=_remove_entry(fd,name,r,want,check,idents=owner,parent_rel=rel)
         if problem:return problem
         counts.deleted+=1
@@ -664,8 +696,8 @@ def _mkdtemp_at(dir_fd: int, prefix: str, *, kind: str='directory', parent_path:
 
 def _remove_owned_dir(parent_fd: int, home: Made) -> str|None:
     """An E-probe directory: everything under it is this process's own (the probe's writes); removed through the pinned
-    parent fd only when the entry there is still the directory it made. Owns its own STEP_RETRY_BOUND retry window while
-    keeping progress on `home` and retrying identity refresh on the held fd (DC-FLAKE68 A4, C5, C6)."""
+    parent fd only when the entry there is still the directory it made. One STEP_RETRY_BOUND deadline for its retries and
+    refreshes, progress kept on `home` (DC-FLAKE68 A4, C5, C6, D3)."""
     if home.removed:return None
     deadline=time.monotonic()+_step_bound()
     while True:
@@ -673,19 +705,14 @@ def _remove_owned_dir(parent_fd: int, home: Made) -> str|None:
             held=_ident(_sys_fstat(home.fd))
             try:efd=os.open(home.name,OPEN_ENTRY,dir_fd=parent_fd)
             except FileNotFoundError:return f'{home.name} is gone'
-            try:est=_sys_fstat(efd)
-            finally:_close_owned(efd,f'E-probe entry {home.name}',_ACTIVE_SESSION)
+            with _Owned(efd,f'E-probe entry {home.name}'):est=_sys_fstat(efd)
             if _ident(est)!=held:return f'{home.name} is not the directory make created'
-            mutated=False
-            try:
+            with _until(deadline):
                 _sys_fchmod(home.fd,stat.S_IMODE(est.st_mode)|stat.S_IRWXU)
-                mutated=True
-            finally:
-                if mutated:
-                    box:dict[str,Ident]={}
-                    _refresh_ident_on_fd(home.fd,home.name,box,'fchmod')
-                    home.ident=box[home.name]
-            problem=_unlink_owned(home.fd,'.',Counts()) or _remove_entry(parent_fd,home.name,home.name,_ident(_sys_fstat(home.fd)),_never,'it was made')
+                box:dict[str,Ident]={}
+                _refresh_ident_on_fd(home.fd,home.name,box,'fchmod')
+                home.ident=box[home.name]
+                problem=_unlink_owned(home.fd,'.',Counts()) or _remove_entry(parent_fd,home.name,home.name,_ident(_sys_fstat(home.fd)),_never,'it was made')
             if problem is None:home.removed=True
             return problem
         except _RefreshError as e:
@@ -704,12 +731,11 @@ def tool_sha256() -> str:
 def _read_registration(cfd: int) -> tuple[dict|None,bytes|None,os.stat_result|None,str]:
     try:sfd=os.open(SNAPSHOT_JSON,OPEN_FILE,dir_fd=cfd)
     except OSError as e:return None,None,None,f'snapshot.json: {e.strerror or e}'
-    try:
-        st=os.fstat(sfd)
+    with _Owned(sfd,'snapshot.json'):
+        st=_sys_fstat(sfd)
         if not stat.S_ISREG(st.st_mode):return None,None,st,'snapshot.json is not a regular file'
         data=b''
         while chunk:=os.read(sfd,CHUNK):data+=chunk
-    finally:os.close(sfd)
     try:reg=json.loads(data)
     except ValueError as e:return None,data,st,f'snapshot.json is not JSON: {e}'
     ok=(isinstance(reg,dict) and isinstance(reg.get('manifest'),list) and all(isinstance(l,str) for l in reg['manifest'])
@@ -769,10 +795,9 @@ def verify_registration(path: Path) -> tuple[dict,dict|None]:
         res['detail']=f'{raw} is not a directory (or is a symlink)';return res,None
     try:cfd=os.open(raw,OPEN_DIR)
     except OSError as e:res['detail']=f'{raw}: {e.strerror or e}';return res,None
-    try:
-        if not _same_object(os.fstat(cfd),_ident(st)):res['detail']=f'{raw} changed while it was checked';return res,None
+    with _Owned(cfd,'snapshot'):
+        if not _same_object(_sys_fstat(cfd),_ident(st)):res['detail']=f'{raw} changed while it was checked';return res,None
         return _verify_open(cfd,os.path.basename(raw),os.path.realpath(raw),res)
-    finally:os.close(cfd)
 
 def _verify_open(cfd: int, name: str, real: str, res: dict|None=None) -> tuple[dict,dict|None]:
     """verify of the directory open on cfd (named name, shown as real): everything below it through directory fds."""
@@ -846,10 +871,9 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None, c
     try:
         try:cfd=os.open(name,OPEN_DIR,dir_fd=rfd)
         except OSError as e:return refuse(f'{raw}: {e.strerror or e}')
-        try:
-            if _ident(os.fstat(cfd))!=_ident(st):return refuse(f'{raw} changed while it was checked')
+        with _Owned(cfd,'snapshot'):
+            if _ident(_sys_fstat(cfd))!=_ident(st):return refuse(f'{raw} changed while it was checked')
             reg,data,sst,why=_read_registration(cfd)
-        finally:os.close(cfd)
         if reg is None:return refuse(f'not registered by {TOOL}: {why}')
         rec['snapshot_id']=reg['snapshot_id'];rec['maker_tool_sha256']=reg['maker'].get('tool_sha256')
         if reg['maker'].get('tool')!=TOOL:return refuse(f'made by {reg["maker"].get("tool")!r}, not {TOOL}')
@@ -860,9 +884,8 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None, c
         try:os.mkdir('.locks',0o755,dir_fd=rfd)
         except FileExistsError:pass
         dfd=os.open('.locks',OPEN_DIR,dir_fd=rfd)
-        try:lfd=os.open(name+'.lock',os.O_CREAT|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644,dir_fd=dfd)
-        finally:os.close(dfd)
-        if not stat.S_ISREG(os.fstat(lfd).st_mode):return refuse(f'.locks/{name}.lock is not a regular file')
+        with _Owned(dfd,f'.locks of {root_real}'):lfd=os.open(name+'.lock',os.O_CREAT|os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o644,dir_fd=dfd)
+        if not stat.S_ISREG(_sys_fstat(lfd).st_mode):return refuse(f'.locks/{name}.lock is not a regular file')
         try:fcntl.flock(lfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return refuse(f'in use: .locks/{name}.lock is held')
         try:check()
@@ -870,11 +893,11 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None, c
         def prescan(cfd):
             # Under the lock: the same directory and the same snapshot.json as read above (identity with st_ctime and
             # bytes), then the whole tree.
-            if not _same_object(os.fstat(cfd),_ident(st)):return f'{raw} changed while it was checked',None
+            if not _same_object(_sys_fstat(cfd),_ident(st)):return f'{raw} changed while it was checked',None
             again,data2,sst2,why2=_read_registration(cfd)
             if again is None:return f'pre-scan: {why2}',None
             if data2!=data or _ident(sst2)!=_ident(sst):return f'pre-scan: {SNAPSHOT_JSON} changed after it was read',None
-            if _ident(os.fstat(cfd))!=_ident(st):return f'{raw} changed while it was checked',None
+            if _ident(_sys_fstat(cfd))!=_ident(st):return f'{raw} changed while it was checked',None
             try:scan=_scan_dir_fd(cfd)
             except OSError as e:return f'pre-scan: {e}',None
             if _ident(scan.registration)!=_ident(sst):return f'pre-scan: {SNAPSHOT_JSON} changed after it was read',None
@@ -886,8 +909,10 @@ def _delete(path: Path, root: Path, on_prescanned: Callable[[Path],None]|None, c
         else:rec['status']='DELETED'
         return rec
     finally:
-        if lfd is not None:os.close(lfd)
-        os.close(rfd)
+        closed:list[str]=[]
+        for fd,what in ((lfd,f'.locks/{name}.lock'),(rfd,'the snapshot root')):
+            if fd is not None:_close_owned(fd,what,None,closed)
+        if closed:rec['reason']='; '.join(filter(None,(rec['reason'],*closed)))
 
 # ---------------------------------------------------------------- sources (decision 1, the user's installation)
 
@@ -1055,72 +1080,74 @@ class Staging:
             return fd
         except BaseException:
             _close_owned(fd,f'staging walk {r}',_ACTIVE_SESSION);raise
-    def _record(self, pfd: int, parent: str) -> None:
-        try:_refresh_ident_on_fd(pfd,parent,self.idents,'staging update')
-        except _RefreshError as exc:
-            self.refresh_errors.append(str(exc));raise
+    @contextlib.contextmanager
+    def _changing(self, fd: int, rel: str, what: str):
+        """One change of make's own through fd; rel's record follows it also when the change failed half-way. A refresh that
+        fails leaves rel's identity unknown: cleanup_staging then reports that and leaves the copy (R-453), and a failure
+        already in flight stays the outcome."""
+        failed=True
+        try:
+            yield
+            failed=False
+        finally:
+            try:_refresh_ident_on_fd(fd,rel,self.idents,what)
+            except _RefreshError as exc:
+                self.refresh_errors.append(str(exc))
+                if not failed:raise
     def mkdirs(self, rel: str, mode: int=0o755) -> None:
         parts=rel.split('/')
         for i in range(1,len(parts)+1):
             r='/'.join(parts[:i])
             if r in self.idents:continue
             parent='/'.join(parts[:i-1]) or '.';pfd=self._walk(parent)
-            try:
-                try:
+            with _Owned(pfd,f'parent of {r}'):
+                with self._changing(pfd,parent,f'mkdir of {r}'):
                     os.mkdir(parts[i-1],mode|0o700,dir_fd=pfd)
                     self.created_unknown.add(r)
-                finally:self._record(pfd,parent)
                 sub=os.open(parts[i-1],OPEN_DIR,dir_fd=pfd)
-                try:
+                with _Owned(sub,f'directory {r}'):
                     self.idents[r]=_ident(_check_new_dir(sub,r,mode|0o700,pfd))
                     self.created_unknown.discard(r)
-                finally:os.close(sub)
-            finally:os.close(pfd)
     def symlink(self, rel: str, target: str) -> None:
         if os.path.isabs(target):raise MakeFailed(f'{rel}: absolute symlink target {target}')
         parent,name=_split(rel);pfd=self._walk(parent)
-        try:
-            try:
+        with _Owned(pfd,f'parent of {rel}'):
+            with self._changing(pfd,parent,f'symlink of {rel}'):
                 os.symlink(target,name,dir_fd=pfd)
                 self.created_unknown.add(rel)
-            finally:self._record(pfd,parent)
             lfd=os.open(name,OPEN_ENTRY,dir_fd=pfd)
-            try:
-                st=os.fstat(lfd)
+            with _Owned(lfd,f'link {rel}'):
+                st=_sys_fstat(lfd)
                 if not stat.S_ISLNK(st.st_mode) or os.readlink('',dir_fd=lfd)!=target:raise Unsafe(f'{rel} is not the symlink make created')
                 self.idents[rel]=_ident(st);self.created_unknown.discard(rel)
-            finally:os.close(lfd)
-        finally:os.close(pfd)
     def copy_file(self, src: Path, rel: str) -> None:
         _check_interrupted()
         sfd=os.open(src,OPEN_FILE)
-        try:
-            st=os.fstat(sfd)
+        with _Owned(sfd,f'source {src}'):
+            st=_sys_fstat(sfd)
             if not stat.S_ISREG(st.st_mode):raise MakeFailed(f'{src} is not a regular file')
             parent,name=_split(rel);pfd=self._walk(parent)
+            dfd=-1
             try:
-                try:
+                with _Owned(pfd,f'parent of {rel}'),self._changing(pfd,parent,f'create of {rel}'):
                     dfd=os.open(name,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=pfd)
                     self.created_unknown.add(rel)
-                finally:self._record(pfd,parent)
-            finally:os.close(pfd)
-            try:
-                self.idents[rel]=_ident(os.fstat(dfd));self.created_unknown.discard(rel);h=hashlib.sha256()
+            except BaseException as e:
+                if dfd>=0:_release(dfd,f'copy {rel}',e)
+                raise
+            with _Owned(dfd,f'copy {rel}'):
+                self.idents[rel]=_ident(_sys_fstat(dfd));self.created_unknown.discard(rel);h=hashlib.sha256()
                 # Every write and the fchmod go to the fd make created, checked first: the same inode, unchanged since
                 # make's last change, its only link (S2B-R-352).
                 while chunk:=os.read(sfd,CHUNK):
                     _check_interrupted()
                     h.update(chunk);view=memoryview(chunk)
                     while view:
-                        _check(os.fstat(dfd),self.idents[rel],rel,self.SINCE,file=True)
-                        try:view=view[os.write(dfd,view):]
-                        finally:self.idents[rel]=_ident(os.fstat(dfd))
-                _check(os.fstat(dfd),self.idents[rel],rel,self.SINCE,file=True)
-                try:os.fchmod(dfd,(stat.S_IMODE(st.st_mode)&0o777)|stat.S_IWUSR|stat.S_IRUSR)
-                finally:self.idents[rel]=_ident(os.fstat(dfd))
+                        _check(_sys_fstat(dfd),self.idents[rel],rel,self.SINCE,file=True)
+                        with self._changing(dfd,rel,'write'):view=view[os.write(dfd,view):]
+                _check(_sys_fstat(dfd),self.idents[rel],rel,self.SINCE,file=True)
+                with self._changing(dfd,rel,'fchmod'):_sys_fchmod(dfd,(stat.S_IMODE(st.st_mode)&0o777)|stat.S_IWUSR|stat.S_IRUSR)
                 copy=copied_sha256(dfd)
-            finally:os.close(dfd)
-        finally:os.close(sfd)
         source=h.hexdigest()
         if copy!=source:raise MakeFailed(f'{rel}: copy sha256 {copy} differs from source sha256 {source} ({src})')
     def copy_tree(self, src: Path, rel: str) -> None:
@@ -1145,27 +1172,27 @@ class Staging:
         """snapshot.json, O_CREAT|O_EXCL through the pinned fd, recorded from the fd make created; like copy_file, every
         write and the fsync go to that fd after checking it is the same inode, unchanged since make's last write, and
         its only link (S2B-R-401)."""
-        _check(os.fstat(self.fd),self.idents['.'],'.',self.SINCE)
+        _check(_sys_fstat(self.fd),self.idents['.'],'.',self.SINCE)
+        sfd=-1
         try:
-            sfd=os.open(SNAPSHOT_JSON,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444,dir_fd=self.fd)
-            self.created_unknown.add(SNAPSHOT_JSON)
-        finally:self._record(self.fd,'.')
-        try:
-            self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd));self.created_unknown.discard(SNAPSHOT_JSON)
-            try:
+            with self._changing(self.fd,'.',f'create of {SNAPSHOT_JSON}'):
+                sfd=os.open(SNAPSHOT_JSON,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444,dir_fd=self.fd)
+                self.created_unknown.add(SNAPSHOT_JSON)
+        except BaseException as e:
+            if sfd>=0:_release(sfd,SNAPSHOT_JSON,e)
+            raise
+        with _Owned(sfd,'snapshot.json'):
+            self.idents[SNAPSHOT_JSON]=_ident(_sys_fstat(sfd));self.created_unknown.discard(SNAPSHOT_JSON)
+            with self._changing(sfd,SNAPSHOT_JSON,'write and fsync'):
                 view=memoryview(data)
                 while view:
-                    _check(os.fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
-                    try:view=view[os.write(sfd,view):]
-                    finally:self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd))
-                _check(os.fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
+                    _check(_sys_fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
+                    with self._changing(sfd,SNAPSHOT_JSON,'write'):view=view[os.write(sfd,view):]
+                _check(_sys_fstat(sfd),self.idents[SNAPSHOT_JSON],SNAPSHOT_JSON,self.SINCE,file=True)
                 os.fsync(sfd)
-            finally:self.idents[SNAPSHOT_JSON]=_ident(os.fstat(sfd))
-        finally:os.close(sfd)
     def chmod_root(self, mode: int) -> None:
-        _check(os.fstat(self.fd),self.idents['.'],'.',self.SINCE)
-        try:os.fchmod(self.fd,mode)
-        finally:self._record(self.fd,'.')
+        _check(_sys_fstat(self.fd),self.idents['.'],'.',self.SINCE)
+        with self._changing(self.fd,'.','fchmod'):_sys_fchmod(self.fd,mode)
     def place(self, snapshot_id: str) -> None:
         """rename the pinned staging directory to <root>/<snapshot_id> through the pinned fds, only when the entry in
         .staging is still it and the target name is free."""
@@ -1174,11 +1201,10 @@ class Staging:
             raise MakeFailed(f'{self.pins.root_path/snapshot_id} already exists')
         except FileNotFoundError:pass
         efd=os.open(self.name,OPEN_ENTRY,dir_fd=self.pins.staging_fd)
-        try:est=os.fstat(efd)
-        finally:os.close(efd)
-        if _ident(est)!=_ident(os.fstat(self.fd)):raise MakeFailed(f'{self.path} is not the directory make created')
-        try:os.rename(self.name,snapshot_id,src_dir_fd=self.pins.staging_fd,dst_dir_fd=self.pins.root_fd);self.placed=True
-        finally:self._record(self.fd,'.')  # a moved directory's '..' changes
+        with _Owned(efd,f'staging entry {self.name}'):est=_sys_fstat(efd)
+        if _ident(est)!=_ident(_sys_fstat(self.fd)):raise MakeFailed(f'{self.path} is not the directory make created')
+        with self._changing(self.fd,'.','rename'):  # a moved directory's '..' changes
+            os.rename(self.name,snapshot_id,src_dir_fd=self.pins.staging_fd,dst_dir_fd=self.pins.root_fd);self.placed=True
 
 # ---------------------------------------------------------------- E-probe (decision 2)
 
@@ -1201,6 +1227,8 @@ CLEANUP_RETRY_BOUND=STEP_RETRY_BOUND
 CLEANUP_RETRY_BACKOFF=0.02
 PROBE_POLL=0.05
 GROUP_EMPTY_TIMEOUT=5.0
+EXIT_CODES=frozenset({os.CLD_EXITED,os.CLD_KILLED,os.CLD_DUMPED})  # waitid: an exit, not a stop
+_STAT_REST=re.compile(rb'[A-Za-z](?: -?[0-9]+){49,}\n')  # /proc/<pid>/stat after the comm
 LEADER_RUNNING='RUNNING'
 LEADER_EXITED_UNREAPED='EXITED_UNREAPED'
 LEADER_REAPED='REAPED'
@@ -1281,7 +1309,8 @@ def _attach_cleanup_outcome(in_flight: BaseException|None, session: _SignalSessi
         if extra:
             parts=list(extra)
             if sig_names:parts.append(f'termination signal: {", ".join(sig_names)}')
-            out=MakeFailed(f'{type(in_flight).__name__}: {in_flight}; {"; ".join(parts)}')
+            kind=Blocked if isinstance(in_flight,Blocked) else MakeFailed  # a failed close does not turn exit 3 into 1 (R-452)
+            out=kind(f'{type(in_flight).__name__}: {in_flight}; {"; ".join(parts)}')
             out.__cause__=in_flight
             for r in extra:out.add_note(r)
             if sig_names:out.add_note(f'termination signal received during cleanup: {", ".join(sig_names)}')
@@ -1325,6 +1354,19 @@ def restore_handlers(previous: dict) -> None:
                 continue
             raise
 
+def _restore_mask(mask: set, outcome: BaseException|None) -> None:
+    """Restore the caller's mask once the outcome is fixed (DC-FLAKE68 C12, D4). A signal that comes now runs the caller's
+    handler inside this call; what the first one raises becomes a note of the outcome. From there to the raise nothing is
+    called: the note is an attribute assignment of displays and exact strings, so a second pending handler cannot run
+    here and replace the outcome (FL68-R-450). Without an outcome the signal is the outcome."""
+    if outcome is None:
+        signal.pthread_sigmask(signal.SIG_SETMASK,mask);return
+    if getattr(outcome,'__notes__',None) is None:outcome.__notes__=[]
+    try:signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+    except BaseException as late:
+        outcome.__notes__=[*outcome.__notes__,f'signal delivered after cleanup: {late.__class__.__name__}: '
+                           f'{late.args[0] if late.args and late.args[0].__class__ is str else ""}']
+
 class _MaskedEntry:
     """Public-entry signal mask scope (DC-FLAKE68 A1, A4, A5, C3, C9, C10, C12, C13):
     - verifies main thread, threading.active_count() == 1, and SIGCHLD != SIG_IGN before changing masks or creating anything;
@@ -1332,7 +1374,7 @@ class _MaskedEntry:
     - reads caller's mask first without changing it, then blocks inside try/finally so an entry race never leaks the block (C9);
     - on exit: records any remaining created_unknown entries, drains pending signals before and after handler restore,
       fixes the A5 outcome BEFORE restoring the caller's exact mask, and attaches any late signal on unmask as a note
-      to a failure outcome (or propagates it if the outcome was success) (C12)."""
+      to a failure outcome (or propagates it if the outcome was success) (C12, _restore_mask)."""
     def __init__(self) -> None:
         self.nested=False
         self.old_mask=None
@@ -1369,7 +1411,7 @@ class _MaskedEntry:
         except BaseException as exc:
             if self.session is None:
                 mask_to_restore=self.old_mask;self.old_mask=None
-                if mask_to_restore is not None:signal.pthread_sigmask(signal.SIG_SETMASK,mask_to_restore)
+                if mask_to_restore is not None:_restore_mask(mask_to_restore,exc)
                 raise
             outcome=self._finish(exc)
             if outcome is exc:raise
@@ -1398,10 +1440,7 @@ class _MaskedEntry:
             outcome=_attach_cleanup_outcome(in_flight,session) if session is not None else in_flight
             if self.old_mask is not None:
                 mask_to_restore=self.old_mask;self.old_mask=None
-                try:signal.pthread_sigmask(signal.SIG_SETMASK,mask_to_restore)
-                except BaseException as late:
-                    if outcome is None:raise
-                    outcome.add_note(f'signal delivered after cleanup: {type(late).__name__}: {late}')
+                _restore_mask(mask_to_restore,outcome)
         return outcome
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if self.nested:return False
@@ -1415,39 +1454,91 @@ def _masked_entry() -> _MaskedEntry:
     return _MaskedEntry()
 
 def _waitid_exited(pid: int) -> bool:
-    """Whether direct child `pid` has exited without reaping it (C3: ECHILD propagates as ChildProcessError)."""
-    return _sys_waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None
+    """Whether the child `pid` has exited and is still unreaped (C3: ECHILD propagates as ChildProcessError). A ptrace
+    stop, which waitid reports for a tracee whatever is asked, is not an exit."""
+    info=_sys_waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+    return info is not None and info.si_code in EXIT_CODES
+
+def _consume(pid: int, flags: int=0) -> tuple[int|None,OSError|None]:
+    """The one consuming wait of the tool (DC-FLAKE68 D2): WNOHANG, for exactly `pid`. (wait status or None, error or None);
+    ECHILD raises ChildProcessError at once. When waitpid keeps failing a consuming waitid takes the exit, so the error is
+    reported and the child is still reaped."""
+    try:
+        got,status=_sys_waitpid(pid,os.WNOHANG|flags)
+        if got==pid:return status,None
+        return None,None if got==0 else OSError(errno.EIO,f'it answered for pid {got}')
+    except ChildProcessError:raise
+    except OSError as exc:
+        if exc.errno in TRANSIENT_ERRNOS:return None,exc
+        try:info=_sys_waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|flags)
+        except ChildProcessError:raise
+        except OSError:info=None
+        if info is None:return None,exc
+        code=info.si_status
+        return {os.CLD_EXITED:code<<8,os.CLD_KILLED:code,os.CLD_DUMPED:code|0x80}.get(info.si_code,code<<8|0x7f),exc
 
 def _poll_probe_exited(pid: int) -> bool:
     """Wait-loop non-reaping exit check (distinct from terminate_group's _waitid_exited; FL68-R-256)."""
     return _waitid_exited(pid)
 
+def _parse_stat(data: bytes, pid: int) -> dict|None:
+    """The kernel's one stat line of `pid` and nothing else (DC-FLAKE68 D4): its own pid, a comm that may hold anything, one
+    state letter and at least 49 numbers (Linux 3.5 and later), none negative where the kernel has no negative. None when
+    the task was released between the open and the read (the kernel then prints ppid 0, pgid -1, sid -1). Anything else
+    raises EIO: such a process is unknown, never absent and never another session's."""
+    end=data.rfind(b') ');rest=data[end+2:];v=rest.split()
+    if end>0 and data.startswith(b'%d ('%pid) and _STAT_REST.fullmatch(rest):
+        st={'pid':pid,'state':v[0].decode('ascii'),'ppid':int(v[1]),'pgid':int(v[2]),'sid':int(v[3]),'flags':int(v[6]),'start':int(v[19])}
+        if (st['ppid'],st['pgid'],st['sid'])==(0,-1,-1):return None
+        if min(st['ppid'],st['pgid'],st['sid'],st['flags'],st['start'])>=0:return st
+    raise OSError(errno.EIO,'malformed stat line')
+
 def _read_proc_stat(pid: int) -> dict|None:
     """Three-way /proc/<pid>/stat read as bytes (FLAKE-52, DC-FLAKE68 C2):
     returns dict (present), None ONLY on ENOENT/ESRCH (gone), raises OSError on any other error (unknown)."""
-    try:data=Path(f'/proc/{pid}/stat').read_bytes()
+    try:data=_sys_proc_read(f'/proc/{pid}/stat')
     except (FileNotFoundError,ProcessLookupError):return None
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT,errno.ESRCH):return None
-        raise
-    try:
-        v=data[data.rindex(b')')+2:].split()
-        return {'pid':pid,'state':v[0].decode('ascii','replace'),'ppid':int(v[1]),'pgid':int(v[2]),'sid':int(v[3]),
-                'flags':int(v[6]),'start':int(v[19])}
-    except (ValueError,IndexError) as exc:
-        raise OSError(errno.EIO,f'/proc/{pid}/stat: malformed') from exc
+    return _parse_stat(data,pid)
 
-_LAST_SCAN_UNKNOWNS:list[str]=[]
+class _Faults:
+    """The errors met while one owned process tree is ended, kept (DC-FLAKE68 D4): the first ranks first and a later
+    success clears none. Pids the same error hit share one entry and every one is named (D1)."""
+    def __init__(self) -> None:
+        self.entries:dict[tuple[str,int|None,str],list[int]]={}
+    def __bool__(self) -> bool:
+        return bool(self.entries)
+    def clear(self) -> None:
+        self.entries.clear()
+    def add(self, what: str, exc: OSError, pid: int|None=None) -> None:
+        pids=self.entries.setdefault((what,exc.errno,str(exc.strerror or exc)),[])
+        if pid is not None and pid not in pids:pids.append(pid)
+    def permanent(self) -> bool:
+        return any(eno not in TRANSIENT_ERRNOS for _,eno,_ in self.entries)
+    def note(self, text: str) -> None:
+        self.entries.setdefault((text,0,''),[])
+    def take(self, other: '_Faults', *, transient: bool=False) -> None:
+        """The entries of `other`; its transient errors, which the next round retries, only when asked (the last round)."""
+        for key,pids in other.entries.items():
+            if transient or key[1] not in TRANSIENT_ERRNOS:
+                mine=self.entries.setdefault(key,[]);mine.extend(p for p in pids if p not in mine)
+    def texts(self) -> list[str]:
+        out=[]
+        for (what,eno,why),pids in self.entries.items():
+            if eno==0:out.append(what);continue
+            named=f' for pid{"s" if len(pids)>1 else ""} {", ".join(map(str,pids))}' if pids else ''
+            out.append(f'{what} failed: errno={eno} ({why}){named}')
+        return out
+
+_SCAN_FAULTS=_Faults()  # what the last /proc scan could not read; its caller clears it before and takes it after
 
 def _scan_session_members(sid: int, exclude_pid: int|None=None) -> tuple[list[dict],bool]:
     """Complete /proc scan for processes with sid == `sid` (excluding `exclude_pid` when unreaped) (DC-FLAKE68 C1, C2).
-    Returns `(members, complete)`; ANY non-ENOENT/ESRCH error sets `complete = False` and records the unknown pid + errno."""
-    global _LAST_SCAN_UNKNOWNS
-    _LAST_SCAN_UNKNOWNS=[]
+    Returns `(members, complete)`; ANY non-ENOENT/ESRCH error sets `complete = False` and names the unknown pid and errno
+    in _SCAN_FAULTS."""
     out:list[dict]=[];complete=True
     try:names=_sys_proc_listdir('/proc')
     except OSError as exc:
-        _LAST_SCAN_UNKNOWNS.append(f'/proc listdir errno={exc.errno} ({exc.strerror or exc})')
+        _SCAN_FAULTS.add('/proc listing',exc)
         return out,False
     for name in names:
         if not name.isdigit():continue
@@ -1455,339 +1546,251 @@ def _scan_session_members(sid: int, exclude_pid: int|None=None) -> tuple[list[di
         if exclude_pid is not None and pid==exclude_pid:continue
         try:st=_read_proc_stat(pid)
         except OSError as exc:
-            complete=False
-            _LAST_SCAN_UNKNOWNS.append(f'pid={pid} errno={exc.errno} ({exc.strerror or exc})')
+            complete=False;_SCAN_FAULTS.add('stat',exc,pid)
             continue
         if st is not None and st['sid']==sid:out.append(st)
     return out,complete
 
+def _kill_pinned(fd: int, pid: int, expected: Callable[[dict],bool]) -> OSError|None:
+    """SIGKILL through the pidfd `fd` opened on `pid`, with C1's whole verification: the stat read after the open shows the
+    expected process (its leader thread's state is not asked), signal 0 reaches it, then SIGKILL. None: sent, gone, or not
+    the expected process (nothing sent). An error is returned with the call that failed in its `op`."""
+    op='stat'
+    try:
+        st=_read_proc_stat(pid)
+        if st is None or not expected(st):return None
+        op='pidfd_send_signal'
+        _sys_pidfd_send_signal(fd,0);_sys_pidfd_send_signal(fd,signal.SIGKILL)
+    except OSError as exc:
+        if exc.errno==errno.ESRCH:return None
+        exc.op=op;return exc
+    return None
+
 def _kill_session_member(pid: int, sid: int, expected_start: int|None=None) -> tuple[bool,OSError|None]:
-    """SIGKILL one process in session `sid` through a verified pidfd regardless of leader-thread state (DC-FLAKE68 C1, C2):
-    pidfd_open -> re-read stat requiring sid == `sid` and matching start time (state NOT checked) ->
-    pidfd_send_signal(fd, 0) -> pidfd_send_signal(fd, SIGKILL). Returns `(done, err)`."""
+    """SIGKILL one process in session `sid` through a pidfd opened now and verified by _kill_pinned (DC-FLAKE68 C1, C2):
+    sid == `sid` and the start time the scan read. Returns `(done, err)`."""
     try:fd=_sys_pidfd_open(pid)
-    except (FileNotFoundError,ProcessLookupError):return True,None
     except OSError as exc:
         if exc.errno in (errno.ENOENT,errno.ESRCH):return True,None
-        return False,exc
-    try:
-        try:st=_read_proc_stat(pid)
-        except OSError as exc:return False,exc
-        if st is None or st['sid']!=sid or (expected_start is not None and st['start']!=expected_start):
-            return True,None
-        try:_sys_pidfd_send_signal(fd,0)
-        except ProcessLookupError:return True,None
-        except OSError as exc:
-            if exc.errno==errno.ESRCH:return True,None
-            return False,exc
-        try:_sys_pidfd_send_signal(fd,signal.SIGKILL)
-        except ProcessLookupError:return True,None
-        except OSError as exc:
-            if exc.errno==errno.ESRCH:return True,None
-            return False,exc
-        return True,None
-    finally:_close_owned(fd,f'pidfd({pid})',_ACTIVE_SESSION)
+        exc.op='pidfd_open';return False,exc
+    with _Owned(fd,f'pidfd({pid})'):
+        err=_kill_pinned(fd,pid,lambda st:st['sid']==sid and (expected_start is None or st['start']==expected_start))
+    return err is None,err
 
 def _format_members(members: list[dict]) -> str:
     return ', '.join(f"(pid={m['pid']}, start={m.get('start')}, state={m.get('state')})" for m in members)
 
-@dataclass
-class _DrainResult:
-    proved: bool
-    members: list[dict]=field(default_factory=list)
-    unknowns: list[str]=field(default_factory=list)
-    errors: list[str]=field(default_factory=list)
-    empty_streak: int=0
-    leader_ready: bool=True
-
-def _format_drain_failure(pgid: int, bound: float, res: _DrainResult, phase: str) -> str:
-    parts=[f'process group {pgid} {phase} not proved empty after {bound} s (empty_streak={res.empty_streak}/2)']
-    if res.members:parts.append(f'members=[{_format_members(res.members)}]')
-    if res.unknowns:parts.append(f'unknown=[{", ".join(res.unknowns[:10])}]')
-    if res.errors:parts.append(f'errors=[{"; ".join(res.errors[:5])}]')
-    if not res.leader_ready:parts.append('leader not exited')
-    return '; '.join(parts)
-
-def _drain_session(sid: int, deadline: float, *, exclude_pid: int|None=None,
-                   leader_ready: Callable[[],bool]|None=None,
-                   allow_same_pgid_killpg: Callable[[],bool]|None=None) -> _DrainResult:
-    """Kill every member of session `sid` via verified pidfds regardless of leader-thread state (C1), reap our own
-    zombie children, and prove empty ONLY on TWO consecutive complete /proc scans with no members and no unknown reads
-    (C2, C4). A deadline is NEVER a proof."""
-    empty_streak=0;last_members:list[dict]=[];last_unknowns:list[str]=[];errors:list[str]=[]
-    me=os.getpid()
-    while True:
-        _LAST_SCAN_UNKNOWNS.clear()
-        members,complete=_scan_session_members(sid,exclude_pid=exclude_pid)
-        scan_unknowns=list(_LAST_SCAN_UNKNOWNS)
-        if scan_unknowns:last_unknowns=scan_unknowns
-        if members:
-            last_members=members;empty_streak=0
-            for m in members:
-                ok,kerr=_kill_session_member(m['pid'],sid,expected_start=m.get('start'))
-                if not ok and kerr is not None:
-                    if kerr.errno not in TRANSIENT_ERRNOS:
-                        msg=f'kill member pid={m["pid"]}: {kerr}'
-                        if msg not in errors:errors.append(msg)
-                    if allow_same_pgid_killpg is not None and allow_same_pgid_killpg() and m.get('pgid')==sid:
-                        try:_sys_killpg(sid,signal.SIGKILL)
-                        except ProcessLookupError:pass
-                        except OSError as kpe:
-                            if kpe.errno not in TRANSIENT_ERRNOS:
-                                msg=f'killpg({sid}, SIGKILL): {kpe}'
-                                if msg not in errors:errors.append(msg)
-                if m['state'] in ('Z','X','x') and m['ppid']==me and m['pid']!=exclude_pid:
-                    try:_sys_waitpid(m['pid'],os.WNOHANG)
-                    except ChildProcessError:pass
-                    except OSError as we:
-                        if we.errno not in TRANSIENT_ERRNOS:
-                            msg=f'waitpid({m["pid"]}): {we}'
-                            if msg not in errors:errors.append(msg)
-        ready=True
-        if leader_ready is not None:
-            try:ready=bool(leader_ready())
-            except ChildProcessError:raise
-            except OSError as exc:
-                ready=False
-                if exc.errno not in TRANSIENT_ERRNOS:
-                    msg=f'leader check: {exc}'
-                    if msg not in errors:errors.append(msg)
-        if not members and complete and ready:
-            empty_streak+=1
-            if empty_streak>=2:
-                return _DrainResult(proved=True,members=[],unknowns=[],errors=errors,empty_streak=empty_streak,leader_ready=True)
-        else:
-            empty_streak=0
-        if time.monotonic()>=deadline:
-            if not complete and not last_unknowns:
-                last_unknowns=['scan-incomplete']
-            return _DrainResult(proved=False,members=last_members,unknowns=last_unknowns,errors=errors,
-                                empty_streak=empty_streak,leader_ready=ready)
-        time.sleep(0.01)
-
-class _ProbeSession:
-    """Owner of a probe's session (`start_new_session=True`, so sid == pgid == p.pid) with explicit leader state
-    (RUNNING / EXITED_UNREAPED / REAPED / LOST) and per-step progress (DC-FLAKE68 A2, C1-C5)."""
-    def __init__(self, proc: subprocess.Popen, *, expect_running: bool=False) -> None:
-        self.proc=proc;self.pgid=proc.pid
-        self.leader_start:int|None=None
-        self.errors:list[str]=[]
-        self.lost_reason:str|None=None
-        if proc.returncode is not None:
-            self.leader_state=LEADER_LOST if expect_running else LEADER_REAPED
-            if self.leader_state==LEADER_LOST:
-                self.lost_reason='Popen.returncode already set at spawn'
-                self.record_error(f'probe leader {self.pgid} lost: {self.lost_reason}')
-        else:
-            self.leader_state=LEADER_RUNNING
-            try:
-                st=_read_proc_stat(proc.pid)
-                if st is not None:self.leader_start=st['start']
-            except OSError:pass
-        self.grace_done:bool=(self.leader_state in (LEADER_REAPED,LEADER_LOST))
-        self.pre_reap_killed:bool=(self.leader_state==LEADER_REAPED)
-        self.pre_reap_drained:bool=(self.leader_state==LEADER_REAPED)
-        self.post_reap_drained:bool=False
-        self.zero_proved:bool=False
-        self.proved_empty:bool=False
+class _Root:
+    """The one owner of a child this tool started, a probe's leader or an observed root (DC-FLAKE68 D2). `start_new_session`
+    makes sid == pgid == pid. Its state changes only here:
+      RUNNING          -> EXITED_UNREAPED  look() saw the exit without reaping it
+      either           -> REAPED           reap() took the exit status itself
+      either           -> LOST             a wait answered ECHILD, or Popen.returncode was set by someone else
+    Signals by number (signal_group, _Trace._kill_tracees) are sent only while look(), called right before, shows an
+    unreaped child of ours: its number cannot have been given to another process. REAPED allows killpg(P, 0) only, LOST
+    nothing by number. Every step of the cleanup has one absolute deadline, set when the step starts (D3), and every error
+    is kept in `faults` (D4)."""
+    def __init__(self, proc: subprocess.Popen, kind: str, *, expect_running: bool=False) -> None:
+        self.proc=proc;self.pid=self.pgid=proc.pid;self.kind=kind
+        self.faults=_Faults();self.ends:dict[str,float]={};self.timed_out=False
+        self.start:int|None=None;self.exit_code:int|None=None;self.state=LEADER_RUNNING
+        if proc.returncode is None:
+            try:st=_read_proc_stat(proc.pid)
+            except OSError:st=None  # the pidfd path then asks for the session only
+            if st is not None:self.start=st['start']
+        elif expect_running:self.lose('Popen.returncode already set at spawn')
+        else:self.state=LEADER_REAPED;self.exit_code=proc.returncode
+        self.grace_done=self.pre_reap_drained=self.state==LEADER_REAPED
+        self.killed=self.post_reap_drained=self.zero_proved=self.proved_empty=False
     @property
-    def reaped(self) -> bool:
-        return self.leader_state==LEADER_REAPED
-    def record_error(self, msg: str) -> None:
-        if msg and msg not in self.errors:self.errors.append(msg)
-    def mark_lost(self, reason: str) -> None:
-        if self.leader_state!=LEADER_LOST:
-            self.leader_state=LEADER_LOST;self.lost_reason=reason
-            self.record_error(f'probe leader {self.pgid} lost: {reason}')
-    def check_external_reap(self) -> None:
-        if self.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and self.proc.returncode is not None:
-            self.mark_lost('Popen.returncode set outside agent_snapshot')
+    def unreaped(self) -> bool:
+        return self.state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED)
+    def end(self, step: str, seconds: float) -> float:
+        return self.ends.setdefault(step,time.monotonic()+seconds)
+    def lose(self, why: str) -> None:
+        if self.state!=LEADER_LOST:
+            self.state=LEADER_LOST;self.faults.note(f'{self.kind} {self.pid} lost: {why}')
+    def look(self, seen: _Faults, exited: Callable[[int],bool]|None=None) -> str|None:
+        """The state now, nothing reaped. None when the kernel did not say (the error is in `seen`)."""
+        if not self.unreaped:return self.state
+        if self.proc.returncode is not None:
+            self.lose('Popen.returncode set outside agent_snapshot');return self.state
+        try:
+            if (exited or _waitid_exited)(self.pid):self.state=LEADER_EXITED_UNREAPED
+        except ChildProcessError as exc:self.lose(f'waitid ECHILD ({exc})')
+        except OSError as exc:
+            seen.add(f'waitid({self.pid})',exc);return None
+        return self.state
+    def reaped_with(self, status: int) -> None:
+        self.state=LEADER_REAPED;self.exit_code=self.proc.returncode=os.waitstatus_to_exitcode(status)
+    def reap(self, seen: _Faults, flags: int=0) -> bool:
+        """One consuming wait; True once the child is reaped or lost. Popen.returncode only follows what this wait took."""
+        if self.unreaped and self.proc.returncode is not None:self.lose('Popen.returncode set outside agent_snapshot')
+        if not self.unreaped:return True
+        try:status,err=_consume(self.pid,flags)
+        except ChildProcessError as exc:
+            self.lose(f'waitpid ECHILD ({exc})');return True
+        if err is not None:seen.add(f'waitpid({self.pid})',err)
+        if status is None or os.WIFSTOPPED(status):return False
+        self.reaped_with(status);return True
+    def signal_group(self, sig: int, seen: _Faults) -> bool:
+        """killpg by number while the child is unreaped, looked at right before. True when it needs no retry."""
+        if self.look(seen) not in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):return not self.unreaped
+        try:_sys_killpg(self.pid,sig)
+        except ProcessLookupError:pass
+        except OSError as exc:
+            seen.add(f'killpg({self.pid}, {_signame(sig)})',exc);return False
+        return True
+    def kill_pinned(self, seen: _Faults) -> None:
+        """The unreaped child itself through a verified pidfd, for when killpg by number failed or may not be used."""
+        _,err=_kill_session_member(self.pid,self.pid,expected_start=self.start)
+        if err is not None:seen.add(getattr(err,'op','kill'),err,self.pid)
+
+class _ProbeSession(_Root):
+    """Owner of a probe's session and of what its cleanup has reached (DC-FLAKE68 A2, C1-C5, D2)."""
+    def __init__(self, proc: subprocess.Popen, *, expect_running: bool=False) -> None:
+        super().__init__(proc,'probe leader',expect_running=expect_running)
+
+class _RootLost(Exception):
+    """The root was lost while its session was drained before the reap: the post-reap drain goes on through pidfds."""
+
+def _end_members(root: _Root, exclude: int|None, seen: _Faults) -> list[dict]|None:
+    """One complete round over the root's session: every member but `exclude` gets a verified SIGKILL (C1) and our own
+    zombies are reaped. The members found, or None when the scan could not read everything (C2)."""
+    _SCAN_FAULTS.clear();members,complete=_scan_session_members(root.pid,exclude_pid=exclude);seen.take(_SCAN_FAULTS,transient=True)
+    for m in members:
+        pid=m['pid'];_,err=_kill_session_member(pid,root.pid,expected_start=m.get('start'))
+        if err is not None:
+            seen.add(getattr(err,'op','kill'),err,pid)
+            # A member still in the group of our unreaped child is owned through that number.
+            if m.get('pgid')==root.pid and root.unreaped:root.signal_group(signal.SIGKILL,seen)
+        if m['state'] in ('Z','X','x') and m['ppid']==os.getpid() and pid!=root.pid:_reap_other(pid,seen)
+    return members if complete else None
+
+def _reap_other(pid: int, seen: _Faults) -> None:
+    try:_,err=_consume(pid,WALL)
+    except ChildProcessError:return
+    if err is not None:seen.add('waitpid',err,pid)
+
+def _prove_empty(root: _Root, end: float, one_round: Callable[[_Faults],bool], pause: float) -> str|None:
+    """Rounds until two in a row found nothing and the second ENDED before `end` (C4, D3): None then, else how far it got.
+    The clock is read after the work, so a deadline is never a proof. Permanent errors are kept from every round, the
+    transient ones of the last round that had any."""
+    streak=0;last=_Faults()
+    while True:
+        seen=_Faults();empty=one_round(seen);root.faults.take(seen)
+        if seen:last=seen
+        streak=streak+1 if empty else 0;now=time.monotonic()
+        if now>=end:
+            root.faults.take(last,transient=True);root.timed_out=True;return f'empty_streak={min(streak,1)}/2'
+        if streak>=2:return None
+        time.sleep(min(pause,end-now))
+
+def _retry_until(root: _Root, end: float, attempt: Callable[[_Faults],bool], *, through: bool=False) -> bool:
+    """attempt() until it is done or `end` passed (False: the last errors are kept); a permanent error ends it too, unless
+    it goes `through` them."""
+    while True:
+        seen=_Faults();done=attempt(seen);root.faults.take(seen);now=time.monotonic()
+        if done:return True
+        if now>=end or (seen.permanent() and not through):
+            root.faults.take(seen,transient=True);return False
+        time.sleep(min(CLEANUP_RETRY_BACKOFF,end-now))
+
+def _term_root(root: _Root, end: float) -> None:
+    """SIGTERM to the running root's group, then its grace: until the root has exited and its session is empty, or `end`,
+    the one deadline of the send, its retries and the grace (DC-FLAKE68 D3 / R-409)."""
+    seen=_Faults();state=root.look(seen);root.faults.take(seen)
+    if state not in (LEADER_RUNNING,None) or not _retry_until(root,end,lambda seen:root.signal_group(signal.SIGTERM,seen)):return
+    while True:
+        seen=_Faults();state=root.look(seen);quiet=False
+        if state==LEADER_EXITED_UNREAPED:
+            _SCAN_FAULTS.clear();members,complete=_scan_session_members(root.pid,exclude_pid=root.pid)
+            seen.take(_SCAN_FAULTS);quiet=complete and not members
+        root.faults.take(seen);now=time.monotonic()
+        if quiet or state==LEADER_LOST or now>=end or (state is None and seen.permanent()):return
+        time.sleep(min(CLEANUP_RETRY_BACKOFF,end-now))
+
+def _kill_root(root: _Root, end: float) -> None:
+    """SIGKILL to the unreaped root's group by number; when that keeps failing, to the root through a verified pidfd."""
+    if _retry_until(root,end,lambda seen:root.signal_group(signal.SIGKILL,seen)):root.killed=root.unreaped
+    elif root.unreaped:
+        seen=_Faults();root.kill_pinned(seen);root.faults.take(seen)
+
+def _zero_proof(root: _Root, end: float) -> None:
+    """killpg(P, 0) answers ESRCH before `end` (A3): only for a root this tool reaped, never after LOST (C3)."""
+    while True:
+        seen=_Faults();gone=False
+        try:_sys_killpg(root.pid,0)
+        except ProcessLookupError:gone=True
+        except OSError as exc:seen.add(f'killpg({root.pid}, 0)',exc)
+        else:_end_members(root,None,seen)
+        now=time.monotonic();root.faults.take(seen)
+        if gone and now<end:
+            root.zero_proved=True;return
+        if now>=end:
+            root.faults.take(seen,transient=True);root.timed_out=True
+            root.faults.note(f'process group {root.pid} not proved gone (killpg(P, 0) != ESRCH) within {_step_bound()} s');return
+        if any(what.startswith('killpg(') and eno not in TRANSIENT_ERRNOS for what,eno,_ in seen.entries):return
+        time.sleep(min(CLEANUP_RETRY_BACKOFF,end-now))
 
 def terminate_group(proc: subprocess.Popen, grace: float|None=None, empty_timeout: float|None=None,
                     owner: _ProbeSession|None=None) -> None:
-    """Terminate the owned probe session and prove it empty before returning (DC-FLAKE68 C1-C6).
+    """Terminate the owned probe session and prove it empty before returning (DC-FLAKE68 C1-C6, D1-D4).
 
-    Separate steps, each with its own bound starting when the step starts (progress kept on `owner`):
-      1. TERM grace: TERM_GRACE (2.0 s) while leader is RUNNING;
-      2. Pre-reap SIGKILL: STEP_RETRY_BOUND (2.0 s) while leader is RUNNING or EXITED_UNREAPED (pidfd fallback if killpg fails);
-      3. Pre-reap session drain: GROUP_EMPTY_TIMEOUT (5.0 s), killing every member regardless of state until 2 empty scans;
-      4. Leader reap: STEP_RETRY_BOUND (2.0 s), on EVERY path including 'not proved', unless leader is LOST;
-      5. Post-reap session drain: GROUP_EMPTY_TIMEOUT (5.0 s), pidfds only, until 2 empty scans;
-      6. Post-reap killpg(P, 0) proof: STEP_RETRY_BOUND (2.0 s), ONLY when leader is REAPED (never after LOST).
-    Total worst-case bound: 2 + 2 + 5 + 2 + 5 + 2 = 18.0 s."""
+    Steps, each with one absolute deadline set when it starts, read after each piece of work and kept on `owner`, so a
+    second call does not start a clock again:
+      1. TERM 2 s: SIGTERM to the group, its retries and the grace (a RUNNING leader only);
+      2. KILL 2 s: killpg(P, SIGKILL), else the leader through a verified pidfd;
+      3. pre-reap drain 5 s: two empty rounds in a row while the leader is EXITED_UNREAPED;
+      4. reap 2 s: on every path, 'not proved' included;
+      5. post-reap drain 5 s: verified pidfds only, two empty rounds;
+      6. killpg(P, 0) proof 2 s.
+    Totals by the leader's state at entry: RUNNING 1-6, 18 s; EXITED_UNREAPED 2-6, 16 s; REAPED 5-6, 7 s; LOST 5, 5 s;
+    lost on the way: what had run and 5, at most 16 s (2+2+5+2+5). A step can end later only by the one piece of work that
+    was running at its deadline, and that work proves nothing."""
     st=owner if owner is not None else _ProbeSession(proc)
-    pgid=st.pgid
     g_bound=TERM_GRACE if grace is None else grace
-    bound=GROUP_EMPTY_TIMEOUT if empty_timeout is None else empty_timeout
-    s_bound=_step_bound()
-    timed_out_flag=False
-    non_timeout_err=False
-
-    def poll_leader() -> str:
-        st.check_external_reap()
-        if st.leader_state in (LEADER_REAPED,LEADER_LOST):return st.leader_state
-        try:
-            exited=_waitid_exited(pgid)
-        except ChildProcessError as exc:
-            st.mark_lost(f'waitid ECHILD ({exc})')
-            return LEADER_LOST
-        if exited:
-            st.leader_state=LEADER_EXITED_UNREAPED
-            return LEADER_EXITED_UNREAPED
-        return LEADER_RUNNING
-
-    # Step 1: TERM grace (own g_bound window)
-    if st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and not st.grace_done:
-        if g_bound>0:
-            try:state=poll_leader()
-            except OSError as exc:
-                if exc.errno not in TRANSIENT_ERRNOS:
-                    st.record_error(f'waitid({pgid}): {exc}');non_timeout_err=True
-                state=st.leader_state
-            if state==LEADER_RUNNING:
-                t_end=time.monotonic()+min(s_bound,g_bound)
-                while True:
-                    st.check_external_reap()
-                    if st.leader_state in (LEADER_REAPED,LEADER_LOST):break
-                    try:_sys_killpg(pgid,signal.SIGTERM);break
-                    except ProcessLookupError:break
-                    except OSError as exc:
-                        if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<t_end:
-                            time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,t_end-time.monotonic())))
-                            continue
-                        st.record_error(f'killpg({pgid}, SIGTERM): {exc}');non_timeout_err=True;break
-                g_end=time.monotonic()+g_bound
-                while time.monotonic()<g_end and st.leader_state==LEADER_RUNNING:
-                    members,complete=_scan_session_members(pgid,exclude_pid=pgid)
-                    try:cur_state=poll_leader()
-                    except OSError as exc:
-                        if exc.errno not in TRANSIENT_ERRNOS:
-                            st.record_error(f'waitid({pgid}): {exc}');non_timeout_err=True;break
-                        cur_state=st.leader_state
-                    if cur_state==LEADER_LOST:break
-                    if cur_state==LEADER_EXITED_UNREAPED and complete and not members:break
-                    time.sleep(0.02)
+    bound=max(GROUP_EMPTY_TIMEOUT if empty_timeout is None else empty_timeout,0.05);step=_step_bound()
+    if st.unreaped and not st.grace_done:
+        if g_bound>0:_term_root(st,st.end('TERM',g_bound))
         st.grace_done=True
-
-    # Step 2: Pre-reap SIGKILL (own STEP_RETRY_BOUND window)
-    if st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and not st.pre_reap_killed:
-        kill_end=time.monotonic()+s_bound
-        while True:
-            try:cur_state=poll_leader()
-            except OSError as exc:
-                if exc.errno not in TRANSIENT_ERRNOS:
-                    st.record_error(f'waitid({pgid}): {exc}');non_timeout_err=True
-                cur_state=st.leader_state
-            if cur_state in (LEADER_REAPED,LEADER_LOST):break
-            try:
-                _sys_killpg(pgid,signal.SIGKILL)
-                st.pre_reap_killed=True
-                break
-            except ProcessLookupError:
-                st.pre_reap_killed=True
-                break
-            except OSError as exc:
-                if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<kill_end:
-                    time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,kill_end-time.monotonic())))
-                    continue
-                st.record_error(f'killpg({pgid}, SIGKILL): {exc}');non_timeout_err=True
-                break
-        if not st.pre_reap_killed and st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-            # Fallback: kill unreaped leader via verified pidfd so it still exits and gets reaped even if killpg failed.
-            _kill_session_member(pgid,pgid,expected_start=st.leader_start)
-
-    # Step 3: Pre-reap session drain (own GROUP_EMPTY_TIMEOUT window)
-    if st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and not st.pre_reap_drained:
-        pre_end=time.monotonic()+max(bound,0.05)
-        def _leader_exited_cb() -> bool:
-            cur_state=poll_leader()
-            if cur_state==LEADER_LOST:raise ChildProcessError(errno.ECHILD,'leader lost')
-            if cur_state==LEADER_RUNNING and not st.pre_reap_killed:
-                _kill_session_member(pgid,pgid,expected_start=st.leader_start)
-            return cur_state==LEADER_EXITED_UNREAPED
-        try:
-            res=_drain_session(pgid,pre_end,exclude_pid=pgid,leader_ready=_leader_exited_cb,
-                               allow_same_pgid_killpg=lambda:st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED))
-        except ChildProcessError:
-            res=None
-        if res is not None:
-            for e in res.errors:st.record_error(e);non_timeout_err=True
-            if st.leader_state!=LEADER_LOST:
-                if res.proved:st.pre_reap_drained=True
-                else:
-                    st.record_error(_format_drain_failure(pgid,bound,res,'pre-reap'))
-                    timed_out_flag=True
-
-    # Step 4: Reap the leader on EVERY path (including not-proved) unless LOST (own STEP_RETRY_BOUND window, C5)
-    if st.leader_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-        st.check_external_reap()
-        if st.leader_state!=LEADER_LOST:
-            reap_end=time.monotonic()+s_bound
-            while True:
-                if st.leader_state==LEADER_RUNNING:
-                    _kill_session_member(pgid,pgid,expected_start=st.leader_start)
-                rem=max(0.05,min(0.25,reap_end-time.monotonic()))
-                try:
-                    _sys_wait_leader(proc,timeout=rem)
-                    if proc.returncode is not None:
-                        st.leader_state=LEADER_REAPED
-                        break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic()>=reap_end:
-                        st.record_error(f'leader {pgid} not reaped within {s_bound} s')
-                        timed_out_flag=True
-                        break
-                except ChildProcessError as exc:
-                    st.mark_lost(f'wait ECHILD ({exc})')
-                    break
-                except OSError as exc:
-                    if exc.errno==errno.ECHILD:
-                        st.mark_lost(f'wait ECHILD ({exc})')
-                        break
-                    if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<reap_end:
-                        time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,reap_end-time.monotonic())))
-                        continue
-                    st.record_error(f'wait({pgid}): {exc}');non_timeout_err=True
-                    break
-
-    # Step 5: Post-reap session drain via verified pidfds only (own GROUP_EMPTY_TIMEOUT window, also runs if LOST)
-    if not st.post_reap_drained:
-        post_end=time.monotonic()+max(bound,0.05)
-        res=_drain_session(pgid,post_end,exclude_pid=None)
-        for e in res.errors:st.record_error(e);non_timeout_err=True
-        if res.proved:st.post_reap_drained=True
+    if st.unreaped and not st.killed:_kill_root(st,st.end('KILL',step))
+    found:list[dict]=[]
+    def drained(exclude: int|None, seen: _Faults) -> bool:
+        members=_end_members(st,exclude,seen)
+        if members:found[:]=members
+        return members==[]
+    def before_reap(seen: _Faults) -> bool:
+        state=st.look(seen)
+        if state==LEADER_LOST:raise _RootLost
+        if state in (LEADER_RUNNING,None) and not st.killed:st.kill_pinned(seen)
+        return drained(st.pid,seen) and st.look(seen)==LEADER_EXITED_UNREAPED
+    def unproved(phase: str, how: str) -> None:
+        st.faults.note(f'process group {st.pid} {phase} not proved empty after {bound} s ({how})'
+                       +(f', members=[{_format_members(found)}]' if found else '')+(', leader not exited' if st.state==LEADER_RUNNING else ''))
+    if st.unreaped and not st.pre_reap_drained:
+        try:how=_prove_empty(st,st.end('pre-reap',bound),before_reap,0.01)
+        except _RootLost:how=None
         else:
-            st.record_error(_format_drain_failure(pgid,bound,res,'post-reap'))
-            timed_out_flag=True
-
-    # Step 6: Post-reap killpg(P, 0) proof ONLY when leader is REAPED (NEVER when LOST, own STEP_RETRY_BOUND window)
-    if st.leader_state==LEADER_REAPED and not st.zero_proved:
-        zero_end=time.monotonic()+s_bound
-        while True:
-            try:
-                _sys_killpg(pgid,0)
-            except ProcessLookupError:
-                st.zero_proved=True
-                break
-            except OSError as exc:
-                if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<zero_end:
-                    time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,zero_end-time.monotonic())))
-                    continue
-                st.record_error(f'killpg({pgid}, 0): {exc}');non_timeout_err=True
-                break
-            if time.monotonic()>=zero_end:
-                st.record_error(f'process group {pgid} still present (killpg(0) != ESRCH) after {s_bound} s')
-                timed_out_flag=True
-                break
-            _drain_session(pgid,min(zero_end,time.monotonic()+0.05),exclude_pid=None)
-            time.sleep(0.02)
-
-    st.proved_empty=(st.leader_state==LEADER_REAPED and st.pre_reap_drained and st.post_reap_drained
-                     and st.zero_proved and not st.errors)
-    if st.errors:
-        msg='; '.join(st.errors)
-        if timed_out_flag and not non_timeout_err and st.leader_state!=LEADER_LOST:
-            raise TimeoutError(msg)
+            if how:unproved('pre-reap',how)
+            else:st.pre_reap_drained=True
+    if st.unreaped:
+        def reaped(seen: _Faults) -> bool:
+            if st.reap(seen):return True
+            if st.state==LEADER_RUNNING:st.kill_pinned(seen)
+            return False
+        if not _retry_until(st,st.end('reap',step),reaped,through=True):
+            st.timed_out=True;st.faults.note(f'leader {st.pid} not reaped within {step} s')
+    if not st.post_reap_drained:
+        found.clear();how=_prove_empty(st,st.end('post-reap',bound),lambda seen:drained(None,seen),0.01)
+        if how:unproved('post-reap',how)
+        else:st.post_reap_drained=True
+    if st.state==LEADER_REAPED and not st.zero_proved:_zero_proof(st,st.end('zero',step))
+    st.proved_empty=(st.state==LEADER_REAPED and st.pre_reap_drained and st.post_reap_drained
+                     and st.zero_proved and not st.faults)
+    if st.faults:
+        msg='; '.join(st.faults.texts())
+        if st.timed_out and st.state!=LEADER_LOST and all(eno==0 or eno in TRANSIENT_ERRNOS for _,eno,_ in st.faults.entries):raise TimeoutError(msg)
         raise MakeFailed(msg)
 
 def _terminate_probe(owner: _ProbeSession) -> str|None:
@@ -1799,10 +1802,17 @@ def _terminate_probe(owner: _ProbeSession) -> str|None:
     except (TimeoutError,MakeFailed,OSError) as exc:
         return str(exc) if isinstance(exc,(TimeoutError,MakeFailed)) else f'{type(exc).__name__}: {exc}'
 
+def _ended(argv: list[str], code: int|None, alone: bool) -> str:
+    """The probe as its failures name it: with its own exit status when that was not 0, so a cleanup failure never hides
+    the failure before it (D4). A signal status counts only when the probe ended `alone`, before the cleanup signalled it."""
+    return f'{" ".join(argv)} exited {code}' if code and (alone or code>0) else ' '.join(argv)
+
 def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
     """argv[0] is a path relative to the copy C'; the process runs in its own empty E-probe directory, made through the
     pinned .staging fd and removed through it (S2B-R-302). Runs under the caller's masked entry (DC-FLAKE68 A1-A5, C1-C13).
-    Total worst-case bound: PROBE_TIMEOUT + terminate_group (18 s) + READER_GRACE (5 s) + E-probe removal (2 s)."""
+    PROBE_TIMEOUT counts from the creation of the probe, and an exit seen after it is refused (D3). Worst case after it: a
+    normal end 16 s (terminate_group of an exited leader) + READER_GRACE 5 s + E-probe removal 2 s = 23 s; a timeout, a
+    signal or an error 18 + 2 = 20 s (no reading then)."""
     session=_ACTIVE_SESSION
     home=None;home_problem=None;group_problem=None;out=err=b'';rc=None
     timed_out=False;exited=False;pipe_held=False;stopped_by_signal=False;main_exc:BaseException|None=None
@@ -1829,6 +1839,7 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
                 if not data:sel.unregister(key.fileobj)
                 else:chunks[fd].append(data)
         try:
+            deadline=time.monotonic()+PROBE_TIMEOUT
             p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE,start_new_session=True,preexec_fn=_child_setup)
             group_owner=_ProbeSession(p,expect_running=True)
@@ -1838,25 +1849,20 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
             sel.register(p.stdout,selectors.EVENT_READ,stdout_fd)
             sel.register(p.stderr,selectors.EVENT_READ,stderr_fd)
             chunks={stdout_fd:[],stderr_fd:[]}
-            deadline=time.monotonic()+PROBE_TIMEOUT
             while True:
                 if _interrupted():stopped_by_signal=True;break
-                try:
-                    if _poll_probe_exited(p.pid):
-                        group_owner.leader_state=LEADER_EXITED_UNREAPED
-                        exited=True;break
-                except ChildProcessError as exc:
-                    group_owner.mark_lost(f'waitid ECHILD in wait loop ({exc})');break
-                except OSError as exc:
-                    if exc.errno not in TRANSIENT_ERRNOS:raise
+                seen=_Faults();state=group_owner.look(seen,_poll_probe_exited);group_owner.faults.take(seen)
                 remaining=deadline-time.monotonic()
+                if state==LEADER_LOST or seen.permanent():break  # the owner keeps the reason
                 if remaining<=0:timed_out=True;break
+                if state==LEADER_EXITED_UNREAPED:exited=True;break
                 drain_ready(min(PROBE_POLL,remaining))
         except BaseException as exc:
             main_exc=exc;raise
         finally:
-            if group_owner is not None:
+            if p is not None:
                 try:
+                    group_owner=group_owner or _ProbeSession(p,expect_running=True)
                     gp=_terminate_probe(group_owner)
                     if gp:
                         group_problem=gp
@@ -1899,17 +1905,18 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
             msg=f'{" ".join(argv)} did not exit within {PROBE_TIMEOUT} s'
             if group_problem:msg=f'{msg}; {group_problem}'
             raise MakeFailed(msg)
+        if group_owner is not None:rc=group_owner.exit_code
+        named=_ended(argv,rc,exited)
         if not stopped_by_signal and group_problem:
-            raise MakeFailed(f'{" ".join(argv)}: {group_problem}')
+            raise MakeFailed(f'{named}: {group_problem}')
         if not stopped_by_signal and pipe_held:
-            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
+            raise MakeFailed(f'{named}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
                              'was reaped (held outside the probe session)')
         if _interrupted():raise _SignalStop()
-        if group_problem:raise MakeFailed(f'{" ".join(argv)}: {group_problem}')
+        if group_problem:raise MakeFailed(f'{named}: {group_problem}')
         if pipe_held:
-            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
+            raise MakeFailed(f'{named}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
                              'was reaped (held outside the probe session)')
-        rc=p.returncode
     finally:
         if home is not None:
             try:
@@ -1927,7 +1934,7 @@ def run_probe(c: Path, pins: Pins, environ, argv: list[str], task: str) -> dict:
         parts=([f'E-probe directory not removed: {home_problem}'] if home_problem else [])+close_errors
         raise MakeFailed('; '.join(parts))
     if session is not None and session.cleanup_base_exc is not None:raise _SignalStop()
-    if home_problem:raise MakeFailed(f'E-probe directory not removed: {home_problem}')
+    if home_problem:raise MakeFailed(f'{_ended(argv,rc,exited)}: E-probe directory not removed: {home_problem}')
     if close_errors and session is None:raise MakeFailed('; '.join(close_errors))
     return {'argv':list(argv),'exit_code':rc,'exit_text':out.decode('utf-8','replace'),
             'stderr':err.decode('utf-8','replace'),'_stdout':out}
@@ -1951,12 +1958,11 @@ def _s1b_help(agent: str, sem: str, name: str) -> str|None:
 def _literals_present(root_fd: int, rel: str, literals: Iterable[str]) -> dict[str,bool]:
     want={l:l.encode() for l in literals};found={l:False for l in want};keep=max(map(len,want.values()))-1;tail=b''
     fd=_open_beneath(root_fd,rel)
-    try:
+    with _Owned(fd,rel):
         while chunk:=os.read(fd,8*CHUNK):
             block=tail+chunk
             for l,b in want.items():found[l]=found[l] or b in block
             tail=block[-keep:] if keep else b''
-    finally:os.close(fd)
     return found
 
 def pi_guard(root_fd: int, package_rel: str) -> list[dict]:
@@ -1964,11 +1970,10 @@ def pi_guard(root_fd: int, package_rel: str) -> list[dict]:
     for f in PI_GUARD_FILES:
         try:fd=_open_beneath(root_fd,f'{package_rel}/{f}')
         except OSError:continue
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):continue
+        with _Owned(fd,f'{package_rel}/{f}'):
+            if not stat.S_ISREG(_sys_fstat(fd).st_mode):continue
             data=b''
             while chunk:=os.read(fd,CHUNK):data+=chunk
-        finally:os.close(fd)
         for i,line in enumerate(data.decode('utf-8',errors='replace').splitlines(),1):
             for name in PI_GUARD_NAMES:
                 if name in line:out.append({'file':f'{package_rel}/{f}','line':i,'name':name})
@@ -1996,15 +2001,15 @@ def _create_probe_file(dir_fd: int, name: str) -> tuple[int,os.stat_result]:
             raise err from exc
         raise
 
-def _remove_ctime_file(dir_fd: int, name: str, ident: Ident) -> str|None:
-    """Remove the ctime probe file by identity with its own STEP_RETRY_BOUND transient-error retry window."""
-    deadline=time.monotonic()+_step_bound()
+def _remove_ctime_file(dir_fd: int, name: str, ident: Ident, end: float) -> str|None:
+    """Remove the ctime probe file by identity; transient errors are retried until `end`, one deadline for every removal
+    of one ctime probe (DC-FLAKE68 D3)."""
     while True:
         try:
             return _remove_entry(dir_fd,name,name,ident,_never,'make created it')
         except OSError as exc:
-            if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<deadline:
-                time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,deadline-time.monotonic())))
+            if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<end:
+                time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,end-time.monotonic())))
                 continue
             return f'{name}: {type(exc).__name__}: {exc}'
 
@@ -2020,6 +2025,7 @@ def ctime_probe(dir_fd: int, prefix: str) -> dict:
     probe={'trials':CTIME_TRIALS,'in_place_equal':0,'recreated_equal':0,'inode_reused':0,'granularity_ns':None}
     name=prefix+''.join(secrets.choice('abcdefghijklmnopqrstuvwxyz0123456789_') for _ in range(8))
     fd,st=_create_probe_file(dir_fd,name);live_ident:Ident|None=_ident(st);steps=[];leftover=None
+    end=time.monotonic()+_step_bound()
     try:
         for i in range(CTIME_TRIALS):
             _check(_sys_fstat(fd),live_ident,name,'make created it',file=True)
@@ -2027,7 +2033,7 @@ def ctime_probe(dir_fd: int, prefix: str) -> dict:
             probe['in_place_equal']+=st2.st_ctime_ns==st.st_ctime_ns;steps.append(st2.st_ctime_ns-st.st_ctime_ns);st=st2
         for _ in range(CTIME_TRIALS):
             _close_owned(fd,f'ctime probe file {name}',session);fd=-1
-            problem=_remove_ctime_file(dir_fd,name,live_ident)
+            problem=_remove_ctime_file(dir_fd,name,live_ident,end)
             if problem:
                 if session is not None:session.record_cleanup(f'ctime probe file not removed: {problem}')
                 raise MakeFailed(f'ctime probe file not removed: {problem}')
@@ -2039,7 +2045,7 @@ def ctime_probe(dir_fd: int, prefix: str) -> dict:
         if fd>=0:
             _close_owned(fd,f'ctime probe file {name}',session);fd=-1
         if live_ident is not None:
-            leftover=_remove_ctime_file(dir_fd,name,live_ident)
+            leftover=_remove_ctime_file(dir_fd,name,live_ident,end)
             if leftover and session is not None:
                 session.record_cleanup(f'ctime probe file not removed: {leftover}')
     if leftover:raise MakeFailed(f'ctime probe file not removed: {leftover}')
@@ -2059,15 +2065,15 @@ def _prepare_root(root: Path, task: str) -> Pins:
             except FileExistsError:pass
             try:fds.append(os.open(sub,OPEN_DIR,dir_fd=rfd))
             except OSError as e:raise MakeFailed(f'{root/sub} is not a directory: {e.strerror or e}') from e
-        os.close(fds.pop())
+        _release(fds.pop(),f'{root}/.locks')
         probe=ctime_probe(fds[0],f'{task}-{os.getpid()}-ctime-')
         _check_interrupted()
         if probe['in_place_equal'] or probe['recreated_equal']:
             raise Blocked(f'the filesystem of the snapshot root {root} cannot tell a recreated inode apart by st_ctime '
                           f'(ADR-045 decision 2, residual (iv)): {json.dumps(probe,sort_keys=True)}')
         return Pins(root,rfd,root/'.staging',fds[0],probe)
-    except BaseException:
-        for fd in (*fds,rfd):os.close(fd)
+    except BaseException as e:
+        for fd in (*fds,rfd):_release(fd,f'snapshot root pin {root}',e)
         raise
 
 def _agent_record(src: Source, entries: dict[str,Entry], lines: list[str]) -> dict:
@@ -2124,7 +2130,8 @@ def _make_in(staging: Staging, pins: Pins, environ, sources: dict[str,Source], b
     # The pre-scan before any mode change: only make's own entries, each its only link and the identity make recorded,
     # get their write bits removed.
     _staging_scan(staging,'pre-scan')
-    finalize_modes(cfd,staging.registered,staging.idents)
+    try:finalize_modes(cfd,staging.registered,staging.idents)
+    except _RefreshError as e:staging.refresh_errors.append(str(e));raise
     _check_interrupted()
     scan=_staging_scan(staging,'after the modes')
     if scan.problems:raise MakeFailed('the copy is not a valid snapshot: '+'; '.join(scan.problems[:10]))
@@ -2166,7 +2173,7 @@ def _make_in(staging: Staging, pins: Pins, environ, sources: dict[str,Source], b
          'env_set':{**ENV_SET,**{k:'<E-probe empty directory>' for k in ISOLATED},'PATH':"<C'>/bin:<C'>/node/bin:<inherited PATH>"},
          'probes':probes,'pi_guard':guard,'claude_switch_literals':literals,'root_filesystem':{'ctime_probe':pins.ctime_probe},
          'user_install_observed':{'before':before,'after':after}}
-    root_mode=stat.S_IMODE(os.fstat(cfd).st_mode)
+    root_mode=stat.S_IMODE(_sys_fstat(cfd).st_mode)
     staging.chmod_root(root_mode|stat.S_IWUSR)  # snapshot.json, then rename (a moved directory updates its '..')
     staging.create_registration((json.dumps(reg,ensure_ascii=False,indent=1)+'\n').encode('utf-8'))
     _check_interrupted()
@@ -2180,10 +2187,9 @@ def _make_in(staging: Staging, pins: Pins, environ, sources: dict[str,Source], b
     # moved there by a swap after place's check is reported and left as it is.
     try:pfd=os.open(snapshot_id,OPEN_DIR,dir_fd=pins.root_fd)
     except OSError as e:raise MakeFailed(f'{target} is not the directory make created: {e.strerror or e}') from e
-    try:
-        if _ident(os.fstat(pfd))!=_ident(os.fstat(cfd)):raise MakeFailed(f'{target} is not the directory make created: it is left as it is')
+    with _Owned(pfd,f'snapshot {snapshot_id}'):
+        if _ident(_sys_fstat(pfd))!=_ident(_sys_fstat(cfd)):raise MakeFailed(f'{target} is not the directory make created: it is left as it is')
         v,_=_verify_open(pfd,snapshot_id,real)
-    finally:os.close(pfd)
     if v['result']!='OK':raise MakeFailed(f'made {target} but verify says {v["result"]}: {v["detail"]}')
     return {'status':'OK','snapshot_id':snapshot_id,'path':real,'closure_sha256':closure,
             'snapshot_json_sha256':v['snapshot_json_sha256']}
@@ -2196,13 +2202,14 @@ def cleanup_staging(pins: Pins, staging: Staging) -> str|None:
     """Remove make's own staging directory through the pinned .staging fd with the delete protocol: the entry there
     must be the directory make pinned; a pre-scan against the in-process record first -- an unregistered entry
     (snapshot.json included), a created-but-unknown-identity entry (A2), a file with another link, or an entry that is
-    not the identity make recorded stops everything before any change. Owns its own STEP_RETRY_BOUND retry window while
-    keeping updated identities on `staging.idents` and retrying identity refresh on held fds (DC-FLAKE68 A4, C5, C6)."""
+    not the identity make recorded stops everything before any change, and so does an entry whose identity is unknown since
+    a refresh failed (R-453). One STEP_RETRY_BOUND deadline for its retries and refreshes, progress kept on
+    `staging.idents` (DC-FLAKE68 A4, C5, C6, D3)."""
     if staging.cleanup_removed:return None
     if staging.created_unknown:
         return f'unregistered entries (identity unknown) left in {staging.path}: {", ".join(sorted(staging.created_unknown)[:10])}'
     if staging.refresh_errors:
-        return f'{staging.path}: {"; ".join(staging.refresh_errors[:5])}'
+        return f'{staging.path} left: {"; ".join(staging.refresh_errors)}'
     deadline=time.monotonic()+_step_bound()
     while True:
         try:
@@ -2223,8 +2230,9 @@ def cleanup_staging(pins: Pins, staging: Staging) -> str|None:
                 changed=_changed(scan,staging.idents)
                 if changed:return f'{changed[0]} changed after make created it (left in {staging.path})',None
                 return None,scan
-            _,problem=_remove_registered(pins.staging_fd,staging.name,staging.registered,prescan,
-                                         owner_idents=staging.idents,propagate_transient=True)
+            with _until(deadline):
+                _,problem=_remove_registered(pins.staging_fd,staging.name,staging.registered,prescan,
+                                             owner_idents=staging.idents,propagate_transient=True)
             if problem is None:staging.cleanup_removed=True;return None
             return problem if staging.name in problem else f'{staging.path}: {problem}'
         except _RefreshError as e:
@@ -2238,7 +2246,8 @@ def cleanup_staging(pins: Pins, staging: Staging) -> str|None:
 def make(root: Path, environ: Mapping[str,str], task: str='agent-snapshot', now: str|None=None) -> dict:
     """One call makes the whole snapshot of the three agents and Node; failure or a signal removes the staging
     directory it made, through the pinned fds. Termination signals are blocked from entry to exit (DC-FLAKE68 A1-A5, C1-C13).
-    Cleanup worst-case bound per failure: run_probe cleanup (25 s) + staging removal (2 s) + handler restore (2 s)."""
+    Worst case from a failure or a signal to the end: run_probe 23 s + staging removal 2 s + handler restore 2 s = 27 s
+    (each step's deadline bounds its retries; what the file system needs to remove the copy comes on top)."""
     if not TASK.match(task):raise ValueError(f'task identifier {task!r} is not a plain name ({TASK.pattern})')
     root=Path(root)
     with _masked_entry() as session:
@@ -2287,7 +2296,7 @@ def _use_lock(c: Path):
     except OSError as e:raise Blocked(f'agent snapshot {c}: .locks/{name}.lock: {e.strerror or e}') from e
     finally:_close_owned(dfd,f'.locks dir {root}',_ACTIVE_SESSION)
     try:
-        if not stat.S_ISREG(os.fstat(lfd).st_mode):raise Blocked(f'agent snapshot {c}: .locks/{name}.lock is not a regular file')
+        if not stat.S_ISREG(_sys_fstat(lfd).st_mode):raise Blocked(f'agent snapshot {c}: .locks/{name}.lock is not a regular file')
         try:fcntl.flock(lfd,fcntl.LOCK_SH|fcntl.LOCK_NB)
         except BlockingIOError:raise Blocked(f'agent snapshot {c}: .locks/{name}.lock is held exclusively (a delete is running)') from None
         yield root
@@ -2441,35 +2450,25 @@ def _tracer_of(tid: int) -> int|None:
     except (KeyError,ValueError):return None
 
 def _stat(path: str) -> dict|None:
-    """State, ppid, session, flags and start time (clock ticks after boot) from one read of a /proc stat file."""
-    try:
-        data=_sys_proc_read(path)
-        v=data[data.rindex(b')')+2:].split()
-        return {'state':v[0].decode('ascii','replace'),'ppid':int(v[1]),'sid':int(v[3]),'flags':int(v[6]),'start':int(v[19])}
-    except (OSError,ValueError,IndexError):return None
-
-_LAST_PROCESSES_UNKNOWNS:list[str]=[]
+    """One read of /proc/<pid>/stat or /proc/<pid>/task/<tid>/stat (_parse_stat); None when it is gone or unreadable."""
+    try:return _parse_stat(_sys_proc_read(path),int(path.split('/')[-2]))
+    except (OSError,ValueError):return None
 
 def _processes() -> dict[int,dict]:
     """One pass over /proc: each process's stat and, per task, its TracerPid (S2B2-R-102, -350, DC-FLAKE68 C2).
-    Records any non-ENOENT/ESRCH read/listdir error in `_LAST_PROCESSES_UNKNOWNS`."""
-    global _LAST_PROCESSES_UNKNOWNS
-    _LAST_PROCESSES_UNKNOWNS=[]
+    Any non-ENOENT/ESRCH error on one process is in _SCAN_FAULTS; an error of the listing itself is raised."""
     out={}
     for pid in _sys_proc_listdir('/proc'):
         if not pid.isdigit():continue
         ipid=int(pid)
         try:st=_read_proc_stat(ipid)
         except OSError as exc:
-            _LAST_PROCESSES_UNKNOWNS.append(f'pid={ipid} stat errno={exc.errno} ({exc.strerror or exc})')
-            continue
+            _SCAN_FAULTS.add('stat',exc,ipid);continue
         if st is None:continue
         try:tids=_sys_proc_listdir(f'/proc/{pid}/task')
         except (FileNotFoundError,ProcessLookupError):continue
         except OSError as exc:
-            if exc.errno not in (errno.ENOENT,errno.ESRCH):
-                _LAST_PROCESSES_UNKNOWNS.append(f'pid={ipid} task listdir errno={exc.errno} ({exc.strerror or exc})')
-            continue
+            _SCAN_FAULTS.add('task listing',exc,ipid);continue
         tasks={}
         for tid in tids:
             if not tid.isdigit():continue
@@ -2478,9 +2477,7 @@ def _processes() -> dict[int,dict]:
                 s={k:v.strip() for k,_,v in (l.decode('utf-8','replace').partition(':') for l in raw.splitlines())}
                 tasks[int(tid)]=s.get('TracerPid')
             except (FileNotFoundError,ProcessLookupError):continue
-            except OSError as exc:
-                if exc.errno not in (errno.ENOENT,errno.ESRCH):
-                    _LAST_PROCESSES_UNKNOWNS.append(f'pid={ipid}/tid={tid} status errno={exc.errno} ({exc.strerror or exc})')
+            except OSError as exc:_SCAN_FAULTS.add('task status',exc,ipid)
         out[ipid]=st|{'tasks':tasks}
     return out
 
@@ -2533,51 +2530,60 @@ def _signame(sig: int) -> str:
 
 class _Trace:
     """The tracees of one observed probe, from the root's exec stop until the last one is reaped (S2B2-R-101, -102;
-    DC-FLAKE68 C1-C7).
-
-    Tracks explicit root state (RUNNING / EXITED_UNREAPED / REAPED / LOST) and per-step finish progress so the observe
-    root follows C3-C5 like a probe leader: pre-reap SIGKILL (2 s) -> pre-reap session drain BEFORE reaping root (5 s)
-    -> tracee/root reap (REAP_TIMEOUT, 10 s) -> post-reap session drain (5 s) -> post-reap killpg(0) proof (2 s).
-    Total worst-case finish bound: 2 + 5 + 10 + 5 + 2 = 24.0 s."""
-    def __init__(self, p: subprocess.Popen, take: Callable[[int],None], *, expect_running: bool=False):
+    DC-FLAKE68 C1-C7, D1-D4). The root's state, exit status, step deadlines and errors are those of `owner`, the same
+    owner a probe leader has (_Root). `created` is when the probe was made: OBSERVE_TIMEOUT counts from there, over the
+    first stop and the run together."""
+    def __init__(self, p: subprocess.Popen, take: Callable[[int],None], *, expect_running: bool=False, created: float|None=None):
+        self.created=time.monotonic() if created is None else created
         self.p=p;self.root=p.pid;self.take=take;self.tracer=threading.get_native_id();self.observer=os.getpid()
         self.live={self.root};self.started={self.root};self.found:set[int]=set();self.last:dict[int,str]={}
         self.stops=0;self.scanned=0.0
-        self.finish_errors:list[str]=[]
-        if p.returncode is not None:
-            self.root_state=LEADER_LOST if expect_running else LEADER_REAPED
-            if self.root_state==LEADER_LOST:
-                self._record_finish_error(f'observe root {self.root} lost: Popen.returncode already set at spawn')
-        else:
-            self.root_state=LEADER_RUNNING
-        self.pre_reap_killed:bool=False
-        self.pre_reap_drained:bool=(self.root_state==LEADER_REAPED)
-        self.post_reap_drained:bool=False
-        self.zero_proved:bool=False
-        try:st=_read_proc_stat(self.root)
-        except OSError:st=None
-        self.root_start=st['start'] if st else None
+        self.owner=_Root(p,'observe root',expect_running=expect_running)
+        self.seen=_Faults()  # errors of the round that runs
         self.waited:dict[int,int|None]={};self.untraced:dict[int,dict]={};self.left:dict[int,dict]={}
-        self.last_scan_unknowns:list[str]=[]
+    @property
+    def root_state(self) -> str:
+        return self.owner.state
+    @property
+    def pre_reap_drained(self) -> bool:
+        return self.owner.pre_reap_drained
     @property
     def root_reaped(self) -> bool:
-        return self.root_state==LEADER_REAPED
+        return self.owner.state==LEADER_REAPED
     @root_reaped.setter
     def root_reaped(self, value: bool) -> None:
-        self.root_state=LEADER_REAPED if value else LEADER_RUNNING
-    def _record_finish_error(self, msg: str) -> None:
-        if msg and msg not in self.finish_errors:self.finish_errors.append(msg)
+        self.owner.state=LEADER_REAPED if value else LEADER_RUNNING
+    def _keep(self) -> None:
+        """The permanent errors of the round stay with the owner whatever comes later (D4)."""
+        self.owner.faults.take(self.seen)
     def _gone(self, tid: int, status: int) -> None:
         try:st=_read_proc_stat(tid)
         except OSError:st=None
         self.waited[tid]=st['start'] if st else None  # a zombie its parent has not reaped
         self.live.discard(tid);self.last[tid]=f'exited ({os.waitstatus_to_exitcode(status)})'
-        if tid==self.root:
-            self.p.returncode=os.waitstatus_to_exitcode(status)
-            self.root_state=LEADER_REAPED
+        if tid==self.root:self.owner.reaped_with(status)
+    def _wait(self, tid: int) -> int|None:
+        """One consuming wait for a tracee, its error kept in `seen`. ECHILD: no longer this thread's, never signalled by
+        number again; for the root that is LOST at once (D2)."""
+        try:
+            if tid==self.root and self.owner.unreaped and self.p.returncode is not None:raise ChildProcessError(errno.ECHILD,'Popen.returncode set outside agent_snapshot')
+            status,err=_consume(tid,WALL)
+        except ChildProcessError as exc:
+            self.live.discard(tid);self.last[tid]='not waitable (ECHILD)'
+            if tid==self.root and self.owner.unreaped:self.owner.lose(f'waitpid ECHILD ({exc})')
+            return None
+        if err is not None:self.seen.add('waitpid',err,tid)
+        return status
     def begin(self, argv: list[str]) -> None:
         """The root's exec stop: options set (EXITKILL from here on), the copy's image sampled, then it runs."""
-        _,status=_sys_waitpid(self.root,WALL)
+        while True:
+            self.seen.clear();status=self._wait(self.root);self._keep();now=time.monotonic()
+            if self.root_state==LEADER_LOST:raise MakeFailed(f'{" ".join(argv)}: no exec stop: the observe root was lost')
+            if status is not None:break
+            if self.seen.permanent():raise MakeFailed(f'{" ".join(argv)}: no exec stop: {"; ".join(self.seen.texts())}')
+            if _interrupted():return
+            if now>self.created+OBSERVE_TIMEOUT:raise MakeFailed(f'{" ".join(argv)}: did not exit within {OBSERVE_TIMEOUT} s: no exec stop')
+            time.sleep(0.0005)
         if not os.WIFSTOPPED(status):
             self._gone(self.root,status);raise MakeFailed(f'{" ".join(argv)}: no exec stop ({status})')
         _ptrace(PTRACE_SETOPTIONS,self.root,PTRACE_OPTIONS);self.take(self.root);self.last[self.root]='exec (traceme)'
@@ -2588,20 +2594,8 @@ class _Trace:
         got=False
         for tid in sorted(self.live):
             if skip_root and tid==self.root:continue
-            try:w,status=_sys_waitpid(tid,os.WNOHANG|WALL)
-            except ChildProcessError:  # not waitable: no longer this thread's tracee, never signalled again
-                self.live.discard(tid);self.last[tid]='not waitable (ECHILD)'
-                if tid==self.root and self.root_state!=LEADER_REAPED:
-                    self.root_state=LEADER_LOST
-                    self._record_finish_error(f'observe root {self.root} lost (ECHILD)')
-                continue
-            except OSError as exc:
-                if exc.errno in TRANSIENT_ERRNOS:continue
-                if reaping:
-                    self._record_finish_error(f'waitpid({tid}): {exc}')
-                    continue
-                raise
-            if w==0:continue
+            status=self._wait(tid)
+            if status is None:continue
             got=True
             if os.WIFEXITED(status) or os.WIFSIGNALED(status):self._gone(tid,status);continue
             if not os.WIFSTOPPED(status):continue
@@ -2624,19 +2618,17 @@ class _Trace:
         return got
     def scan(self) -> set[int]:
         """Tracees /proc names that no fork/clone stop did (they join `live`); the probe's processes (`left`) and among
-        them the untraced ones, pinned."""
-        _LAST_PROCESSES_UNKNOWNS.clear()
-        procs=_processes();self.scanned=time.monotonic();me=str(self.tracer)
-        self.last_scan_unknowns=list(_LAST_PROCESSES_UNKNOWNS)
+        them the untraced ones, pinned. What could not be read goes to `seen`."""
+        _SCAN_FAULTS.clear();procs=_processes();self.seen.take(_SCAN_FAULTS,transient=True)
+        self.scanned=time.monotonic();me=str(self.tracer)
         new={tid for p in procs.values() for tid,tracer in p['tasks'].items() if tracer==me}-self.live
         for tid in new:self.last.setdefault(tid,'named by /proc only')
         self.live|=new;self.found|=new
         tgid={tid:pid for pid,p in procs.items() for tid in p['tasks']}
-        mine=set();todo=[tgid[tid] for tid in self.live if tid in tgid]
-        todo+=[pid for pid,p in procs.items() if p['ppid']==self.observer and pid!=self.root and self.root_start is not None
-               and p['start']>=self.root_start]  # orphans of the probe
-        if self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-            todo+=[pid for pid,p in procs.items() if p['sid']==self.root]
+        mine=set();todo=[tgid[tid] for tid in self.live if tid in tgid];started=self.owner.start
+        todo+=[pid for pid,p in procs.items() if p['ppid']==self.observer and pid!=self.root and started is not None
+               and p['start']>=started]  # orphans of the probe
+        if self.owner.unreaped:todo+=[pid for pid,p in procs.items() if p['sid']==self.root]
         children:dict[int,list[int]]={}
         for pid,p in procs.items():children.setdefault(p['ppid'],[]).append(pid)
         while todo:
@@ -2650,59 +2642,50 @@ class _Trace:
             if pid in self.untraced:self._seen(pid)
             elif not waited and any(tr!=me and not _io_worker(pid,tid) for tid,tr in p['tasks'].items()):self._pin(pid,p)
         return new
+    def _stat_of(self, pid: int) -> dict|None:
+        """The process's stat, or None when it is gone or unreadable (then in `seen`)."""
+        try:return _read_proc_stat(pid)
+        except OSError as exc:self.seen.add('stat',exc,pid);return None
     def _pin(self, pid: int, p: dict) -> None:
         """Record an untraced process with a pidfd on it; without a pidfd (an error other than ESRCH) it is still a
-        failure, never signalled, and finish() reports it left."""
+        failure, never signalled, and finish() tries to pin it again and reports it left."""
         fd=None;why=None
         try:fd=_sys_pidfd_open(pid)
         except (FileNotFoundError,ProcessLookupError):return  # gone since the scan read it
         except OSError as e:
-            if e.errno in (errno.ENOENT,errno.ESRCH):return
-            why=f'pidfd_open: {e.strerror or e}'
-        exe=_exe(pid);argv=_argv(pid)
-        try:again=_read_proc_stat(pid)
-        except OSError:again=None
+            why=f'pidfd_open: {e.strerror or e}';self.seen.add('pidfd_open',e,pid)
+        exe=_exe(pid);argv=_argv(pid);again=self._stat_of(pid)
         if again is None or again['start']!=p['start']:  # not the process the scan read
-            if fd is not None:_close_owned(fd,f'untraced pidfd({pid})',_ACTIVE_SESSION)
+            if fd is not None:_release(fd,f'untraced pidfd({pid})')
             return
         self.untraced[pid]={'pid':pid,'ppid':p['ppid'],'start':p['start'],'exes':[exe] if exe else [],'argv':argv,'fd':fd}
         self.last[pid]='untraced: no tracee of this thread'+(f' ({why}: not signalled)' if why else '')
     def _seen(self, pid: int) -> None:
-        u=self.untraced[pid];exe=_exe(pid)
-        try:again=_read_proc_stat(pid)
-        except OSError:again=None
+        u=self.untraced[pid];exe=_exe(pid);again=self._stat_of(pid)
         if exe and exe not in u['exes'] and again is not None and again['start']==u['start']:u['exes'].append(exe)
     def _running(self) -> list[int]:
         """Untraced processes still present (same start time or unreadable, regardless of leader-thread state: C1)."""
         out=[]
         for pid,u in self.untraced.items():
             try:st=_read_proc_stat(pid)
-            except OSError:out.append(pid);continue
+            except OSError as exc:self.seen.add('stat',exc,pid);out.append(pid);continue
             if st is not None and st['start']==u['start']:out.append(pid)
         return out
     def _signal_untraced(self) -> None:
-        """SIGKILL every pinned untraced entry whose identity still matches (C1: regardless of state; never recycled pids)."""
+        """SIGKILL every untraced process through its pidfd with C1's whole verification (_kill_pinned, R-410); one whose
+        pin failed is pinned now, so a transient error does not leave it unsignalled."""
         for pid,u in list(self.untraced.items()):
-            if u['fd'] is None:continue
-            try:st=_read_proc_stat(pid)
-            except OSError as exc:
-                if exc.errno not in TRANSIENT_ERRNOS:self._record_finish_error(f'untraced stat({pid}): {exc}')
-                st={'start':u['start']}
-            if st is None or st['start']!=u['start']:continue
-            try:_sys_pidfd_send_signal(u['fd'],signal.SIGKILL)
-            except ProcessLookupError:pass
-            except OSError as exc:
-                if exc.errno!=errno.ESRCH and exc.errno not in TRANSIENT_ERRNOS:
-                    self._record_finish_error(f'pidfd_send_signal({pid}, SIGKILL): {exc}')
+            if u['fd'] is None:
+                try:u['fd']=_sys_pidfd_open(pid)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT,errno.ESRCH):self.seen.add('pidfd_open',exc,pid)
+                    continue
+            err=_kill_pinned(u['fd'],pid,lambda st:st['start']==u['start'])
+            if err is not None:self.seen.add(getattr(err,'op','kill'),err,pid)
     def _reap_orphans(self) -> None:
         """Wait (WNOHANG) for each of the probe's processes that is this process's child and no tracee: an orphan."""
         for pid,p in self.left.items():
-            if p['ppid']==self.observer and pid!=self.root and pid not in self.live:
-                try:_sys_waitpid(pid,os.WNOHANG|WALL)
-                except ChildProcessError:pass
-                except OSError as exc:
-                    if exc.errno not in TRANSIENT_ERRNOS:
-                        self._record_finish_error(f'waitpid({pid}): {exc}')
+            if p['ppid']==self.observer and pid!=self.root and pid not in self.live:_reap_other(pid,self.seen)
     def diagnosis(self) -> str:
         return json.dumps([_task_state(tid)|{'last_stop':self.last.get(tid),'named_by':'proc' if tid in self.found else 'event'}
                            for tid in sorted(self.live)]+
@@ -2717,235 +2700,114 @@ class _Trace:
                 _close_owned(fd,f'untraced pidfd({pid})',_ACTIVE_SESSION)
     def run(self, argv: list[str], interrupted: Callable[[],bool]=lambda:False,
             drain: Callable[[float],None]|None=None) -> None:
-        """Until every tracee has exited and /proc names no other; a timeout fails with each tracee's state."""
-        deadline=time.monotonic()+OBSERVE_TIMEOUT;outlive=None
+        """Until every tracee has exited and /proc names no other; a timeout fails with each tracee's state. The clock is
+        read after the work, so an end that comes later than the deadline is refused (D3). A permanent error fails at
+        once, as a root that was lost does."""
+        deadline=self.created+OBSERVE_TIMEOUT;outlive=None
         while True:
             if interrupted():return
-            got=self.poll();now=time.monotonic()
+            self.seen.clear();got=self.poll();now=time.monotonic()
+            if self.root_state==LEADER_LOST:raise MakeFailed(f'{" ".join(argv)}: the observe root was lost')
             if outlive is None and self.root not in self.live:outlive=now+OUTLIVE
-            if (not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live:return
+            done=(not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live
+            self._keep();now=time.monotonic()
+            if self.seen.permanent():raise MakeFailed(f'{" ".join(argv)}: {"; ".join(self.seen.texts())}')
             if now>deadline or (outlive is not None and now>outlive):
                 self.scan()
-                why=f'did not exit within {OBSERVE_TIMEOUT} s' if outlive is None else f'descendants outlived the probe by {OUTLIVE} s'
+                why=f'did not exit within {OBSERVE_TIMEOUT} s' if outlive is None or now>deadline else f'descendants outlived the probe by {OUTLIVE} s'
                 raise MakeFailed(f'{" ".join(argv)}: {why}; tracees: {self.diagnosis()}')
+            if done:return
             if not got:
                 if drain is not None:drain(0.0)
                 time.sleep(0.0005)
-    def _kill_tids(self, tids: Iterable[int], *, skip_root: bool=False) -> None:
-        for tid in sorted(tids):
-            if skip_root and tid==self.root:continue
+    def _kill_tracees(self, tids: Iterable[int]|None=None, *, skip_root: bool=False) -> None:
+        """SIGKILL by number to tracees of this thread, each looked at right before: one whose wait answers ECHILD is
+        nobody of ours any more and is not signalled (D2). The root goes by its owner's state."""
+        for tid in sorted(self.live if tids is None else tids):
+            if tid==self.root:
+                if skip_root or self.owner.look(self.seen) not in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):continue
+            else:
+                try:_sys_waitid(os.P_PID,tid,os.WEXITED|os.WNOHANG|os.WNOWAIT|WALL)
+                except ChildProcessError:
+                    self.live.discard(tid);self.last[tid]='not waitable (ECHILD)';continue
+                except OSError as exc:
+                    self.seen.add('waitid',exc,tid);continue
             try:_sys_kill(tid,signal.SIGKILL)
             except ProcessLookupError:pass
-            except OSError as exc:
-                if exc.errno!=errno.ESRCH and exc.errno not in TRANSIENT_ERRNOS:
-                    self._record_finish_error(f'kill({tid}, SIGKILL): {exc}')
-    def _do_scan_in_finish(self) -> tuple[bool,set[int],str|None]:
-        """Run self.scan() inside finish(): records permanent errors without clearing earlier failures (C6 / R-355)."""
-        try:
-            new_tracees=self.scan()
+            except OSError as exc:self.seen.add('kill',exc,tid)
+    def _past_a_stop(self) -> None:
+        """A killed root still stops at its ptrace exit event; it is continued without being reaped, so its exit becomes
+        visible before the reap (R-411)."""
+        try:info=_sys_waitid(os.P_PID,self.root,os.WEXITED|os.WSTOPPED|os.WNOHANG|os.WNOWAIT|WALL)
         except OSError as exc:
-            msg=f'trace scan: {type(exc).__name__}: {exc}'
-            if exc.errno not in TRANSIENT_ERRNOS:self._record_finish_error(msg)
-            return False,set(),msg
-        if self.last_scan_unknowns:
-            for u in self.last_scan_unknowns:
-                if 'errno=' in u:
-                    try:eno=int(u.split('errno=')[1].split()[0])
-                    except (ValueError,IndexError):eno=None
-                    if eno is not None and eno not in TRANSIENT_ERRNOS:
-                        self._record_finish_error(f'trace scan unknown: {u}')
-            return False,new_tracees,'; '.join(self.last_scan_unknowns[:5])
-        return True,new_tracees,None
+            if exc.errno!=errno.ECHILD:self.seen.add(f'waitid({self.root})',exc)
+            return
+        if info is not None and info.si_code==os.CLD_TRAPPED:
+            with contextlib.suppress(OSError):_ptrace(PTRACE_CONT,self.root,0)
+    def _round(self, seen: _Faults, exclude: int|None, found: list[dict]) -> bool:
+        """One round over everything the probe left, the root itself not signalled or reaped: its tracees and untraced
+        processes, what a new scan names, and its session. True when there was nothing and everything could be read."""
+        self.seen=seen
+        def end_all(tids: Iterable[int]|None=None) -> None:
+            self._kill_tracees(tids,skip_root=True);self._signal_untraced()
+            self.poll(reaping=True,skip_root=True);self._reap_orphans()
+        end_all();_SCAN_FAULTS.clear()
+        try:new=self.scan()
+        except OSError as exc:new=None;seen.add('/proc listing',exc)
+        complete=new is not None and not _SCAN_FAULTS
+        if new is not None:end_all(new)
+        members=_end_members(self.owner,exclude,seen)
+        if members:found[:]=members
+        mine={self.root} if exclude is not None else set()
+        return complete and not new and members==[] and not {*self.live,*self.left,*self._running()}-mine
     def finish(self) -> str|None:
-        """Ordered observe cleanup following C1-C7 (R-350..R-360):
-          1. Pre-reap SIGKILL (STEP_RETRY_BOUND = 2 s): kill live tracees, unreaped root group, and pinned untraced;
-          2. Pre-reap session drain BEFORE reaping root (GROUP_EMPTY_TIMEOUT = 5 s): drain sid == root (excluding root);
-          3. Reap tracees including root (REAP_TIMEOUT = 10 s);
-          4. Post-reap session drain (GROUP_EMPTY_TIMEOUT = 5 s): pidfds only, never signalling an already-reaped or LOST root;
-          5. Post-reap killpg(root, 0) proof (STEP_RETRY_BOUND = 2 s): ONLY if root was killed pre-reap and is REAPED.
-        An earlier permanent error is NEVER cleared by a later success."""
-        s_bound=_step_bound()
-        g_bound=max(GROUP_EMPTY_TIMEOUT,0.05)
-
-        # Step 1: Pre-reap SIGKILL (own STEP_RETRY_BOUND window) — ONLY while root is unreaped
-        if self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-            self._kill_tids(self.live)
-            if not self.pre_reap_killed:
-                k_end=time.monotonic()+s_bound
-                while True:
-                    if self.root_state in (LEADER_REAPED,LEADER_LOST):break
-                    try:
-                        _sys_killpg(self.root,signal.SIGKILL)
-                        self.pre_reap_killed=True
-                        break
-                    except ProcessLookupError:
-                        self.pre_reap_killed=True
-                        break
-                    except OSError as exc:
-                        if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<k_end:
-                            time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,k_end-time.monotonic())))
-                            continue
-                        self._record_finish_error(f'killpg({self.root}, SIGKILL): {exc}')
-                        break
-                if not self.pre_reap_killed and self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-                    _kill_session_member(self.root,self.root,expected_start=self.root_start)
-            self._signal_untraced()
-
-        # Step 2: Pre-reap session drain BEFORE reaping the root (own GROUP_EMPTY_TIMEOUT window, C7 / R-359)
-        if self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and not self.pre_reap_drained:
-            pre_end=time.monotonic()+g_bound
-            empty_streak=0;last_session:list[dict]=[];last_unknowns:list[str]=[];last_scan_err:str|None=None
-            while True:
-                self._kill_tids(self.live,skip_root=True)
-                self._signal_untraced()
-                self.poll(reaping=True,skip_root=True)
-                self._reap_orphans()
-                scan_ok,new_tracees,scan_err=self._do_scan_in_finish()
-                if scan_err:last_scan_err=scan_err
-                if scan_ok:
-                    self._kill_tids(new_tracees,skip_root=True)
-                    self._signal_untraced()
-                    self.poll(reaping=True,skip_root=True)
-                    self._reap_orphans()
-                _LAST_SCAN_UNKNOWNS.clear()
-                session_members,session_complete=_scan_session_members(self.root,exclude_pid=self.root)
-                if _LAST_SCAN_UNKNOWNS:last_unknowns=list(_LAST_SCAN_UNKNOWNS)
-                if session_members:
-                    last_session=session_members;empty_streak=0
-                    for m in session_members:
-                        ok,kerr=_kill_session_member(m['pid'],self.root,expected_start=m.get('start'))
-                        if not ok and kerr is not None:
-                            if kerr.errno not in TRANSIENT_ERRNOS:
-                                self._record_finish_error(f'kill session member pid={m["pid"]}: {kerr}')
-                            if self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED) and m.get('pgid')==self.root:
-                                try:_sys_killpg(self.root,signal.SIGKILL)
-                                except ProcessLookupError:pass
-                                except OSError as kpe:
-                                    if kpe.errno not in TRANSIENT_ERRNOS:
-                                        self._record_finish_error(f'killpg({self.root}, SIGKILL): {kpe}')
-                        if m['state'] in ('Z','X','x') and m['ppid']==self.observer and m['pid']!=self.root:
-                            try:_sys_waitpid(m['pid'],os.WNOHANG|WALL)
-                            except ChildProcessError:pass
-                            except OSError as we:
-                                if we.errno not in TRANSIENT_ERRNOS:self._record_finish_error(f'waitpid({m["pid"]}): {we}')
-                non_root_left={pid:p for pid,p in self.left.items() if pid!=self.root}
-                non_root_running=[pid for pid in self._running() if pid!=self.root]
-                if scan_ok and session_complete and not new_tracees and not non_root_left and not non_root_running and not session_members:
-                    empty_streak+=1
-                    if empty_streak>=2:
-                        self.pre_reap_drained=True;break
+        """End everything the probe started and prove it, with the steps and the owner of terminate_group (C1-C7, D1-D4);
+        returns what went wrong. Steps, each with one absolute deadline kept on `owner`:
+          1. KILL 2 s: live tracees, the unreaped root's group, untraced processes through verified pidfds;
+          2. pre-reap drain 5 s: two empty rounds in a row while the root is EXITED_UNREAPED (R-411);
+          3. reap 10 s (REAP_TIMEOUT): every tracee and the root;
+          4. post-reap drain 5 s: two empty rounds, never a signal by number to the root;
+          5. killpg(root, 0) proof 2 s: only for a root step 1 killed and step 3 reaped.
+        Totals by the root's state at entry: unreaped 1-5, 24 s; reaped (a normal end) or lost 4, 5 s, with live tracees
+        3-4, 15 s; lost on the way 22 s."""
+        root=self.owner;step=_step_bound();bound=max(GROUP_EMPTY_TIMEOUT,0.05);found:list[dict]=[]
+        def unproved(what: str, how: str) -> None:
+            self.seen=_Faults()
+            root.faults.note(f'{what} ({how}): {self.diagnosis()}'+(f', session_members=[{_format_members(found)}]' if found else ''))
+        if root.unreaped:
+            if not root.killed:
+                self.seen=_Faults();self._kill_tracees();self._signal_untraced();self._keep()
+                _kill_root(root,root.end('KILL',step))
+            def before_reap(seen: _Faults) -> bool:
+                self.seen=seen;state=root.look(seen)
+                if state==LEADER_LOST:raise _RootLost
+                if state in (LEADER_RUNNING,None):
+                    if not root.killed:root.kill_pinned(seen)
+                    self._past_a_stop()
+                return self._round(seen,self.root,found) and root.look(seen)==LEADER_EXITED_UNREAPED
+            if root.unreaped and not root.pre_reap_drained:
+                try:how=_prove_empty(root,root.end('pre-reap',bound),before_reap,0.002)
+                except _RootLost:how=None
                 else:
-                    empty_streak=0
-                if time.monotonic()>=pre_end:
-                    extra=''
-                    if last_session:extra+=f'; session_members=[{_format_members(last_session)}]'
-                    if last_unknowns:extra+=f'; unknown=[{", ".join(last_unknowns[:10])}]'
-                    if last_scan_err:extra+=f'; scan_error={last_scan_err}'
-                    self._record_finish_error(f'pre-reap session {self.root} not proved empty after {GROUP_EMPTY_TIMEOUT} s '
-                                              f'(empty_streak={empty_streak}/2): {self.diagnosis()}{extra}')
-                    break
-                time.sleep(0.005 if not scan_ok else 0.002)
-
-        # Step 3: Reap tracees including the root (own REAP_TIMEOUT window)
-        if self.live or self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-            reap_end=time.monotonic()+max(REAP_TIMEOUT,0.01)
-            while True:
-                self._kill_tids(self.live)
-                if self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-                    if self.pre_reap_killed:
-                        try:_sys_killpg(self.root,signal.SIGKILL)
-                        except ProcessLookupError:pass
-                        except OSError as exc:
-                            if exc.errno not in TRANSIENT_ERRNOS:self._record_finish_error(f'killpg({self.root}, SIGKILL): {exc}')
-                    else:
-                        _kill_session_member(self.root,self.root,expected_start=self.root_start)
-                self.poll(reaping=True)
-                self._reap_orphans()
-                if self.root not in self.live and self.root_state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED):
-                    try:
-                        w,status=_sys_waitpid(self.root,os.WNOHANG|WALL)
-                        if w==self.root and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
-                            self._gone(self.root,status)
-                    except ChildProcessError:
-                        self.root_state=LEADER_LOST
-                        self._record_finish_error(f'observe root {self.root} lost (ECHILD)')
-                    except OSError as exc:
-                        if exc.errno not in TRANSIENT_ERRNOS:
-                            self._record_finish_error(f'waitpid({self.root}): {exc}')
-                            break
-                if not self.live and self.root_state in (LEADER_REAPED,LEADER_LOST):
-                    break
-                if time.monotonic()>=reap_end:
-                    self._record_finish_error(f'tracees left {REAP_TIMEOUT} s after SIGKILL: {self.diagnosis()}')
-                    break
-                time.sleep(0.002)
-
-        # Step 4: Post-reap session drain via verified pidfds only (own GROUP_EMPTY_TIMEOUT window, NEVER signals root!)
-        if not self.post_reap_drained:
-            post_end=time.monotonic()+g_bound
-            empty_streak=0;last_session=[];last_unknowns=[];last_scan_err=None
-            while True:
-                self._signal_untraced()
-                self._kill_tids(self.live,skip_root=True)
-                self.poll(reaping=True,skip_root=True)
-                self._reap_orphans()
-                scan_ok,new_tracees,scan_err=self._do_scan_in_finish()
-                if scan_err:last_scan_err=scan_err
-                if scan_ok:
-                    self._kill_tids(new_tracees,skip_root=True)
-                    self._signal_untraced()
-                    self.poll(reaping=True,skip_root=True)
-                    self._reap_orphans()
-                _LAST_SCAN_UNKNOWNS.clear()
-                session_members,session_complete=_scan_session_members(self.root,exclude_pid=None)
-                if _LAST_SCAN_UNKNOWNS:last_unknowns=list(_LAST_SCAN_UNKNOWNS)
-                if session_members:
-                    last_session=session_members;empty_streak=0
-                    for m in session_members:
-                        ok,kerr=_kill_session_member(m['pid'],self.root,expected_start=m.get('start'))
-                        if not ok and kerr is not None and kerr.errno not in TRANSIENT_ERRNOS:
-                            self._record_finish_error(f'kill session member pid={m["pid"]}: {kerr}')
-                        if m['state'] in ('Z','X','x') and m['ppid']==self.observer and m['pid']!=self.root:
-                            try:_sys_waitpid(m['pid'],os.WNOHANG|WALL)
-                            except ChildProcessError:pass
-                            except OSError as we:
-                                if we.errno not in TRANSIENT_ERRNOS:self._record_finish_error(f'waitpid({m["pid"]}): {we}')
-                if scan_ok and session_complete and not new_tracees and not self.left and not self._running() and not session_members:
-                    empty_streak+=1
-                    if empty_streak>=2:
-                        self.post_reap_drained=True;break
-                else:
-                    empty_streak=0
-                if time.monotonic()>=post_end:
-                    extra=''
-                    if last_session:extra+=f'; session_members=[{_format_members(last_session)}]'
-                    if last_unknowns:extra+=f'; unknown=[{", ".join(last_unknowns[:10])}]'
-                    if last_scan_err:extra+=f'; scan_error={last_scan_err}'
-                    self._record_finish_error(f'tracees left {GROUP_EMPTY_TIMEOUT} s after SIGKILL '
-                                              f'(post-reap empty_streak={empty_streak}/2): {self.diagnosis()}{extra}')
-                    break
-                time.sleep(0.005 if not scan_ok else 0.002)
-
-        # Step 5: Post-reap killpg(root, 0) proof (ONLY if pre_reap_killed and root_state == LEADER_REAPED; never after LOST)
-        if self.pre_reap_killed and self.root_state==LEADER_REAPED and not self.zero_proved:
-            z_end=time.monotonic()+s_bound
-            while True:
-                try:_sys_killpg(self.root,0)
-                except ProcessLookupError:
-                    self.zero_proved=True;break
-                except OSError as exc:
-                    if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<z_end:
-                        time.sleep(min(CLEANUP_RETRY_BACKOFF,max(0.0,z_end-time.monotonic())))
-                        continue
-                    self._record_finish_error(f'killpg({self.root}, 0): {exc}')
-                    break
-                if time.monotonic()>=z_end:
-                    self._record_finish_error(f'process group {self.root} still present (killpg(0) != ESRCH) after {s_bound} s')
-                    break
-                _drain_session(self.root,min(z_end,time.monotonic()+0.05),exclude_pid=None)
-                time.sleep(0.02)
-
-        return '; '.join(self.finish_errors) if self.finish_errors else None
+                    if how:unproved(f'pre-reap session {self.root} not proved empty after {GROUP_EMPTY_TIMEOUT} s',
+                                    how+(', observe root not exited' if root.state==LEADER_RUNNING else ''))
+                    else:root.pre_reap_drained=True
+        if root.state==LEADER_LOST:self.live.discard(self.root)
+        if self.live or root.unreaped:
+            def reaped(seen: _Faults) -> bool:
+                self.seen=seen;self._kill_tracees()
+                if root.unreaped and not root.killed:root.kill_pinned(seen)
+                self.poll(reaping=True);self._reap_orphans()
+                if self.root not in self.live and root.unreaped:root.reap(seen,WALL)
+                return not self.live and not root.unreaped
+            if not _retry_until(root,root.end('reap',max(REAP_TIMEOUT,0.01)),reaped,through=True):
+                root.timed_out=True;unproved(f'tracees left {REAP_TIMEOUT} s after SIGKILL','not reaped')
+        if not root.post_reap_drained:
+            found.clear();how=_prove_empty(root,root.end('post-reap',bound),lambda seen:self._round(seen,None,found),0.002)
+            if how:unproved(f'tracees left {GROUP_EMPTY_TIMEOUT} s after SIGKILL',f'post-reap {how}')
+            else:root.post_reap_drained=True
+        if root.killed and root.state==LEADER_REAPED and not root.zero_proved:_zero_proof(root,root.end('zero',step))
+        return '; '.join(root.faults.texts()) or None
 
 def _proc_sample(pid: int) -> dict|None:
     try:
@@ -2971,7 +2833,8 @@ class _Hashes:
         return self.seen[path]
 
 def _end(trace: _Trace, argv: list[str], e: BaseException|None) -> str|None:
-    """trace.finish() with bounded transient-error retry (DC-FLAKE68 C5, C6): returns any residual problem."""
+    """trace.finish() with bounded transient-error retry (DC-FLAKE68 C5, C6): returns any residual problem. The steps'
+    deadlines stay on trace.owner, so a second finish() starts no clock again (D3)."""
     deadline=time.monotonic()+_step_bound()
     while True:
         try:return trace.finish()
@@ -2984,12 +2847,14 @@ def _end(trace: _Trace, argv: list[str], e: BaseException|None) -> str|None:
 def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, classes_of: Callable[[str],Classes]) -> dict:
     """One probe under observation, traced from its exec until it and every descendant/session member have been reaped
     (see _Trace), this process a child subreaper meanwhile. Runs under observe_snapshot's masked entry (DC-FLAKE68
-    A1-A5, C1-C13). Total worst-case bound: OBSERVE_TIMEOUT + OUTLIVE + _Trace.finish (24 s) + subreaper restore (2 s)
-    + READER_GRACE (5 s) + E-probe removal (2 s)."""
+    A1-A5, C1-C13). The run ends at most OBSERVE_TIMEOUT after the probe's creation (OUTLIVE ends it earlier, in the same
+    time). Worst case after that: a timeout, a signal or an error with the root running 24 s (_Trace.finish) + subreaper
+    restore 2 s + E-probe removal 2 s = 28 s; descendants that outlived the root 15 + 2 + 2 = 19 s; a normal end 5 + 2 +
+    READER_GRACE 5 s + 2 = 14 s."""
     session=_ACTIVE_SESSION
     home=None;home_problem=None;end_problem=None;procs={};out={'stdout':b'','stderr':b''}
     p=None;trace=None;sel=None;subreaper=None;main_exc:BaseException|None=None;pipe_held=False;stopped_by_signal=False
-    stdout_fd=-1;stderr_fd=-1;chunks:dict[int,list[bytes]]={};close_errors:list[str]=[]
+    stdout_fd=-1;stderr_fd=-1;chunks:dict[int,list[bytes]]={};close_errors:list[str]=[];alone=False
     try:
         _check_interrupted()
         home=_mkdtemp_at(pins.staging_fd,f'{task}-',kind='E-probe directory',parent_path=pins.staging_path)
@@ -3017,9 +2882,10 @@ def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, clas
                 else:chunks[fd].append(data)
         try:
             subreaper=_child_subreaper(True)  # the probe's orphans become this process's children (S2B2-R-350)
+            created=time.monotonic()
             p=subprocess.Popen([str(c/argv[0]),*argv[1:]],cwd=path,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE,start_new_session=True,preexec_fn=functools.partial(_traceme,os.getpid()))
-            trace=_Trace(p,take,expect_running=True)
+            trace=_Trace(p,take,expect_running=True,created=created)
             sel=selectors.DefaultSelector()
             stdout_fd=p.stdout.fileno();stderr_fd=p.stderr.fileno()
             os.set_blocking(stdout_fd,False);os.set_blocking(stderr_fd,False)
@@ -3039,6 +2905,7 @@ def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, clas
             if p is not None:
                 try:
                     trace=trace or _Trace(p,take,expect_running=True)
+                    alone=trace.root_reaped
                     ep=_end(trace,argv,main_exc)
                     if ep:
                         end_problem=ep
@@ -3088,14 +2955,15 @@ def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, clas
                             close_errors.append(msg)
                             if session is not None:session.record_cleanup(msg)
         # C11: work/cleanup failure ranks BEFORE signals recorded later during cleanup.
-        if not stopped_by_signal and end_problem:raise MakeFailed(f'{" ".join(argv)}: {end_problem}')
+        named=_ended(argv,trace.owner.exit_code if trace is not None else None,alone)
+        if not stopped_by_signal and end_problem:raise MakeFailed(f'{named}: {end_problem}')
         if not stopped_by_signal and pipe_held:
-            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
+            raise MakeFailed(f'{named}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
                              'was reaped (held outside the trace)')
         if _interrupted():raise _SignalStop()
-        if end_problem:raise MakeFailed(f'{" ".join(argv)}: {end_problem}')
+        if end_problem:raise MakeFailed(f'{named}: {end_problem}')
         if pipe_held:
-            raise MakeFailed(f'{" ".join(argv)}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
+            raise MakeFailed(f'{named}: its stdout or stderr is still open {READER_GRACE} s after every process of the probe '
                              'was reaped (held outside the trace)')
     finally:
         if home is not None:
@@ -3111,9 +2979,9 @@ def _observe_once(c: Path, pins: Pins, environ, argv: list[str], task: str, clas
                 _close_owned(home.fd,f'E-probe directory {home.name}',session,close_errors)
     if _interrupted():raise _SignalStop()
     if session is not None and session.cleanup_base_exc is not None:raise _SignalStop()
-    if home_problem:raise MakeFailed(f'E-probe directory not removed: {home_problem}')
+    if home_problem:raise MakeFailed(f'{named}: E-probe directory not removed: {home_problem}')
     if close_errors and session is None:raise MakeFailed('; '.join(close_errors))
-    return {'exit_code':p.returncode,'samples':trace.stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
+    return {'exit_code':trace.owner.exit_code,'samples':trace.stops,'eprobe_dir':str(path),'classes':classes,'procs':list(procs.values()),
             'tracees_found_in_proc':len(trace.found),'untraced':trace.report(),'stdout':out['stdout'],'stderr':out['stderr']}
 
 def _judge(c: Path, reg: dict, agent: str, args: list[str], run: dict, hashes: _Hashes) -> dict:
@@ -3223,7 +3091,7 @@ def main(argv=None) -> int:
             out(rec|{'stdout':raw.decode('utf-8','replace')});return 0 if rec['exit_code']==0 else 1
         root=a.root or snapshot_root(os.environ)
         if a.cmd=='make':out(make(root,os.environ,task=a.task));return 0
-        r=delete(a.path,root);out(r);return 0 if r['status']=='DELETED' else 1
+        r=delete(a.path,root);out(r);return 0 if r['status']=='DELETED' and not r['reason'] else 1  # a close that failed is in the reason
     except Blocked as e:out({'status':'BLOCKED','reason':str(e)});return 3
     except (MakeFailed,Terminated,OSError) as e:out({'status':'FAILED','reason':f'{type(e).__name__}: {e}'});return 1
 
