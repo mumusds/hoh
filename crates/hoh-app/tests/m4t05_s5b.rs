@@ -10,6 +10,9 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod m4t05_s5b {
+    pub(super) mod matrix;
+}
 mod pty;
 mod t05;
 mod world;
