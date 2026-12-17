@@ -272,7 +272,20 @@ def measure_blocker(phases):
     return None
 
 
-def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None):
+def _reference_intact(record):
+    """A claimed mismatch needs the actual comparison, including every mismatch."""
+    import reference
+    try:
+        if any(record['hard'].get(k) is None for k in reference.PREFLIGHT_KEYS):
+            return False
+        actual = reference.compare(record['reference'], record['hard'], feasibility=record.get('feasibility', False))
+        return actual['exit'] in (0, 78) and all(canonical(record.get(k)) == canonical(actual.get(k))
+                                                 for k in ('match', 'exit', 'reason', 'mismatches'))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
+
+
+def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None, t05=None):
     out = [dict(r) for r in debug]
     for tid, req in REQUIRED.items():
         for name in req['debug']:
@@ -289,6 +302,8 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
             if name == 'fixture_verify' and ph.get('mismatches'):
                 result['detail'] = fixture_detail(ph['mismatches'], ph.get('fixture_record'))
             out.append(result)
+    if wrapped and t05 and not _reference_intact(reference):
+        reference = {'exit': 1, 'reason': 'REFERENCE_INCOMPLETE'}
     verdict = (admission_record or {}).get('verdict')
     if not wrapped:
         verdict = {'status': 'NOISE', 'classes': ['lock_coverage_unverifiable']}
@@ -332,4 +347,14 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
                 out.append(row(tid, name, 'FAIL', reason, **extra))
         for reason in unproven:
             out.append(row(tid, 'm4_measure::' + reason.lower(), 'FAIL', reason))
+    # Q12: diagnostics only. No affirmative release rows until §4.3.2.
+    if t05 is not None:
+        from t05_judge import KINDS
+        reason = t05['reason'] if t05['status'] == 'FAIL' else None
+        if wrapped and reference.get('exit') == 1:
+            reason = reason or 'REFERENCE_INCOMPLETE'
+        if reason or skipped:
+            for kind in KINDS:
+                name = f'm4_measure::test_012_01_blocks_{kind}[t05-blocks]'
+                out.append(row('TEST-012-01', name, 'FAIL' if reason else 'SKIPPED', reason))
     return admission.merge(out, list(REQUIRED), verdict=verdict)

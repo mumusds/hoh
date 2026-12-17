@@ -30,6 +30,7 @@ import owned
 import private
 from owned import Owned, all_ended
 import setup
+import t05_round
 from fixture import disk
 from proc import now, sha256_file, stat_fields
 
@@ -110,11 +111,14 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             say(f'{exc.reason}: {exc.detail}')
             return 1
         for path in PATHS:
+            # A successful scope path now has a successor too. Its host and T05's
+            # must never share the scope forwarder's first host unit.
+            has_next = not setup_only and (path != PATHS[-1] or not failed)
             host_stop: dict = {}
             with Owned(f'measure-{path}') as ledger:
                 chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load',
                                     ledger=ledger)
-                if not setup_only and path != PATHS[-1]:
+                if has_next:
                     # D-R2-4 (M4T03R23-102, M4T03R23-902): this path's host stops before the next path's load;
                     # registered before the first client, which links creates=(host_duty,) so clients are awaited
                     # before the host's stop and a host re-created by a late-ending client is re-stopped.
@@ -137,7 +141,7 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                     rec.update(status='FAIL', reason='DRIVER_STOP', step='stop',
                                detail=rec['driver'].get('resources') or rec['driver'].get('stopped'))
                 stop = host_stop.get('stop')
-                if path != PATHS[-1] and (stop or {}).get('ok') is not True:
+                if has_next and (stop or {}).get('ok') is not True:
                     # D-R2-4, checked (M4T03R23-102): a host not proven stopped fails the path and starts no next load.
                     blocked = True
                     rec.update(status='FAIL', reason='HOST_STOP', step='stop', detail=stop)
@@ -157,6 +161,13 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                 say(f'{path}: not every resource of it was proven stopped; the paths after it are not started: '
                     f'{list(PATHS[PATHS.index(path) + 1:])}')
                 break
+        if not setup_only and not failed:
+            with Owned('measure-t05') as ledger:
+                rec = t05_round.run(evidence, priv, hoh, m4, helper, ledger, say)
+            collect.t05_record(evidence, rec, ledger.rows())
+            if rec['status'] != 'PASS':
+                failed.append('t05')
+                say(f"t05: {rec['reason']} step={rec.get('step')}")
     finally:
         collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
         if before is not None:

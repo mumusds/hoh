@@ -14,7 +14,9 @@ before the write-out (the proxy's `swap_back`, the driver's `proxy_exit`) to tha
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -28,6 +30,7 @@ from deadline import Deadline
 
 ARMS = ('on', 'off')
 PAIRS = 3
+BLOCK_DIFF_NS = 50_000_000  # Q13: the event bound on first-screen p95 for each kind, in both directions
 P95_DIFF_NS = 10_000_000     # the input p95 difference at most, either way (A1.8: 10% of AC-015-05's 100 ms)
 RATE_DROP = 0.05             # the input rate's drop at most (A1.8)
 EVERY_S = 0.02               # the watch's period
@@ -40,7 +43,7 @@ class Unusable(Exception):
     """An arm whose journals are not a whole run of the scenario."""
 
 
-def facts(d: Path, arm: str, watch: dict, inputs: int) -> dict:
+def facts(d: Path, arm: str, watch: dict, inputs: int, *, blocks=None) -> dict:
     """The numbers of the arm in `d` (module docstring), or Unusable: a journal `load`, R4 (but for the row that refuses the
     off arm) or the driver's one pass refuses, another arm's `capture`, a size without `inputs` confirmed inputs."""
     logs = {}
@@ -61,6 +64,12 @@ def facts(d: Path, arm: str, watch: dict, inputs: int) -> dict:
         run = driver.model()
     except (tui_rules.Refused, tui_path.Unplaced) as exc:
         raise Unusable(str(exc)) from None
+    write_out = {producer: watch['ended_mono_ns'][producer] - both.one(producer, kind).mono_ns
+                 for producer, kind in LAST.items()}
+    measured = dict(capture=arm, write_out_ns=write_out, memory_peak_bytes=watch['memory_peak_bytes'],
+                    rss_peak_bytes=watch['rss_peak_bytes'], loadavg=watch['loadavg'])
+    if blocks is not None:
+        return _block_facts(run, blocks, inputs, measured)
     sizes = {}
     for (size, ids), (_, samples) in zip(run['sent'], run['samples']):
         if len(samples) != len(ids) or len(ids) < inputs:
@@ -70,10 +79,67 @@ def facts(d: Path, arm: str, watch: dict, inputs: int) -> dict:
                        'rate_per_s': len(ids) / (span / 1e9)}
     if set(sizes) != set(judge.TERMINAL_SIZES):
         raise Unusable(f'the sizes {sorted(sizes)}')
-    write_out = {producer: watch['ended_mono_ns'][producer] - both.one(producer, kind).mono_ns
-                 for producer, kind in LAST.items()}
-    return {'capture': arm, 'sizes': sizes, 'write_out_ns': write_out, 'memory_peak_bytes': watch['memory_peak_bytes'],
-            'rss_peak_bytes': watch['rss_peak_bytes'], 'loadavg': watch['loadavg']}
+    return dict(measured, sizes=sizes)
+
+
+def _block_facts(run, plan, inputs, measured):
+    """T05's live journals. The off arm stops here and never gets a Model."""
+    from t05_judge import action_groups
+    try:
+        [(size, samples)] = run['samples']
+        if (size != '240x120' or run['sent'] != ((size, tuple(s.id for s in samples)),)
+                or inputs != 100):
+            raise Unusable('missing T05 inputs')
+        kinds = {}
+        for kind, actions, opened in action_groups(samples, plan):
+            span = actions[-1].visible - actions[0].start
+            if len(opened) != inputs or span <= 0:
+                raise Unusable('incomplete T05 group')
+            # Addresses and rendered identities change with a fresh Run. Compare
+            # the ordered logical inputs, including all navigation, and the marker.
+            keys = [s.input for s in actions]
+            kinds[kind] = dict(inputs=len(opened), actions=len(actions),
+                               input_sha256=hashlib.sha256(json.dumps(keys).encode()).hexdigest(),
+                               p95_ns=judge.p95([s.visible - s.start for s in opened]),
+                               rate_per_s=len(actions) * 1e9 / span)
+        return dict(measured, kinds=kinds, marker=plan['marker'])
+    except (AttributeError, TypeError, IndexError, ValueError, KeyError) as exc:
+        raise Unusable('invalid T05 arm') from exc
+
+
+def _block_verdict(arms):
+    """Each of the three A/B pairs, without pooling kinds or applying a product threshold."""
+    from t05_judge import KINDS
+    rows = []
+    for arm in arms:
+        kinds = arm.get('kinds')
+        if (not isinstance(kinds, dict) or set(kinds) != set(KINDS)
+                or not arm.get('marker') or arm['marker'] != arms[0]['marker']):
+            raise Unusable('incomplete or different T05 input')
+        measurements = [arm.get('memory_peak_bytes')]
+        for key in ('rss_peak_bytes', 'write_out_ns'):
+            measurements.extend(arm.get(key, {}).get(p) for p in LOGS)
+        if any(type(n) is not int or n <= 0 for n in measurements):
+            raise Unusable('incomplete T05 watch')
+        for item in kinds.values():
+            rate = item.get('rate_per_s')
+            if (item.get('inputs') != 100 or type(item.get('actions')) is not int or item['actions'] < 100
+                    or type(item.get('p95_ns')) is not int or item['p95_ns'] < 0
+                    or (type(rate) is not int and type(rate) is not float)
+                    or not math.isfinite(rate) or rate <= 0):
+                raise Unusable('invalid T05 facts')
+    for k, (on, off) in enumerate(zip(arms[::2], arms[1::2]), 1):
+        for kind in KINDS:
+            a, b = on['kinds'][kind], off['kinds'][kind]
+            if not a.get('input_sha256') or a['input_sha256'] != b.get('input_sha256'):
+                raise Unusable(f'pair {k}, {kind}: different inputs')
+            diff = a['p95_ns'] - b['p95_ns']
+            drop = (b['rate_per_s'] - a['rate_per_s']) / b['rate_per_s']
+            rows.append(dict(pair=k, kind=kind, p95_diff_ns=diff, p95_within=abs(diff) <= BLOCK_DIFF_NS,
+                             rate_drop=drop, rate_within=drop <= RATE_DROP))
+    within = all(row['p95_within'] and row['rate_within'] for row in rows)
+    return {'status': 'WITHIN' if within else 'OUTSIDE', 'rows': rows,
+            'bounds': {'p95_diff_ns': BLOCK_DIFF_NS, 'rate_drop': RATE_DROP}}
 
 
 def verdict(arms: list, pairs: int = PAIRS) -> dict:
@@ -81,6 +147,10 @@ def verdict(arms: list, pairs: int = PAIRS) -> dict:
     else OUTSIDE."""
     if [a['capture'] for a in arms] != list(ARMS) * pairs:
         raise Unusable(f'the arms ran as {[a["capture"] for a in arms]}, not {pairs} pair(s) of {ARMS}')
+    if any('kinds' in a for a in arms):
+        if pairs != PAIRS:
+            raise Unusable('T05 needs three pairs')
+        return _block_verdict(arms)
     rows = []
     for k in range(pairs):
         on, off = arms[2 * k:2 * k + 2]

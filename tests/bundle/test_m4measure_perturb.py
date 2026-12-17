@@ -103,7 +103,7 @@ class T10S2BR6CPerturb(unittest.TestCase):
 class T05Perturb(unittest.TestCase):
     def arm(self, capture, **options):
         from test_m4measure_t05 import block_logs
-        p, d, _ = block_logs(**options)
+        p, d, plan = block_logs(**options)
         with tempfile.TemporaryDirectory(prefix='t05-perturb-') as parent:
             for name, rows in [('proxy', p), ('driver', d)]:
                 rows[0]['capture'] = capture
@@ -111,7 +111,7 @@ class T05Perturb(unittest.TestCase):
             watch = dict(ended_mono_ns={'proxy': nth(p, 'swap_back')['mono_ns'] + MS,
                                         'driver': nth(d, 'proxy_exit')['mono_ns'] + 2 * MS},
                          memory_peak_bytes=100, rss_peak_bytes={'proxy': 20, 'driver': 30}, loadavg={})
-            return tui_perturb.facts(Path(parent), capture, watch, 100)
+            return tui_perturb.facts(Path(parent), capture, watch, 100, blocks=plan)
 
     def test_012_01_t05_perturbation_never_pools_kinds_or_pairs(self):
         from copy import deepcopy
@@ -144,6 +144,10 @@ class T05Perturb(unittest.TestCase):
             bad[0][field].pop(next(iter(bad[0][field])))
             with self.assertRaises(tui_perturb.Unusable):
                 tui_perturb.verdict(bad * 3)
+        bad = deepcopy(pair)
+        bad[0]['kinds']['tool']['input_sha256'] = 'other'
+        with self.assertRaises(tui_perturb.Unusable):
+            tui_perturb.verdict(bad * 3)
         with self.assertRaises(tui_perturb.Unusable):
             self.arm('off', omit='diff')
 
