@@ -450,9 +450,11 @@ fn assert_ended_well(run: &Run, driver: &[Value]) {
 }
 
 /// What the driver left for the failure of a run that should have ended well (FLAKE-81): its exit, and the last 2000
-/// characters at most of its stderr and of its refused write-out's record, which go with the run's directory. Every
-/// value of an environment variable of 8 characters or more in it is replaced by its variable's name; a shorter one is
-/// said as it is ([`without_env_values`]).
+/// characters at most of its stderr and of its refused write-out's record, which go with the run's directory; then of
+/// each half of `replay.json` why the offline replay refused it, its first 2000 characters. A refused half leaves the
+/// other without a journal too (C7.5), so a driver that exited 0 may be without one for the proxy's sake. Every value of
+/// an environment variable of 8 characters or more in it is replaced by its variable's name; a shorter one is said as it
+/// is ([`without_env_values`]).
 fn driver_said(out: &Value, dir: &Path) -> String {
     let mut said = format!("driver exit: {}", out["driver_exit"]);
     for name in ["driver.stderr", "driver-invalid.json"] {
@@ -464,6 +466,21 @@ fn driver_said(out: &Value, dir: &Path) -> String {
         let skip = text.chars().count().saturating_sub(2000);
         let tail: String = text.chars().skip(skip).collect();
         said.push_str(&format!("\n--- {name}, its end: {tail}"));
+    }
+    let replay = std::fs::read(dir.join("replay.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(replay) = replay else {
+        return said + "\n--- replay.json: (absent or no JSON)";
+    };
+    for (half, report) in [("driver", &replay["driver"]), ("proxy", &replay)] {
+        let verdict = &report["verdict"];
+        let text = without_env_values(&format!(
+            "reasons {}, verdict {verdict}, differences {}",
+            verdict["reasons"], report["metamorphic"]["differences"]
+        ));
+        let start: String = text.chars().take(2000).collect();
+        said.push_str(&format!("\n--- replay.json, the {half}'s half: {start}"));
     }
     said
 }
