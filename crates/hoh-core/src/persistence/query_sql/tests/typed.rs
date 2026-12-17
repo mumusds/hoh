@@ -1356,6 +1356,39 @@ fn dc_typed_g2_part4_read_handle_negatives() {
     );
 }
 
+/// TS3-R-100: `RouteReads` must carry a private seal (`RouteSealed`) not implemented by `GetRunTx`,
+/// so another persistence module cannot write `impl RouteReads for GetRunTx<'_>` while `Sealed`
+/// stays intact for `Reads` and `cr046_typed_mutants.py`.
+#[test]
+fn ts3_r100_route_reads_has_its_own_seal_disjoint_from_get_run_tx() {
+    let t = lex(READ_HANDLE);
+    assert_eq!(
+        find_seq(&t, &words("trait RouteSealed { }")).len(),
+        1,
+        "TS3-R-100: read_handle.rs must declare private `trait RouteSealed {{}}`"
+    );
+    assert_eq!(
+        find_seq(
+            &t,
+            &words("pub ( in crate :: persistence ) trait RouteReads : Sealed + RouteSealed {")
+        )
+        .len(),
+        1,
+        "TS3-R-100: RouteReads must require `Sealed + RouteSealed`"
+    );
+    assert!(
+        find_seq(&t, &words("impl RouteSealed for GetRunTx")).is_empty(),
+        "TS3-R-100: GetRunTx must not implement RouteSealed"
+    );
+    for ty in ["Connection", "Transaction", "RouteTx"] {
+        assert_eq!(
+            find_seq(&t, &words(&format!("impl RouteSealed for {ty}"))).len(),
+            1,
+            "TS3-R-100: missing `impl RouteSealed for {ty}`"
+        );
+    }
+}
+
 // ---- Part 5: the REGISTER files --------------------------------------------------------------------------------
 
 const IDENTITIES_RS: &str = include_str!("../identities.rs");
