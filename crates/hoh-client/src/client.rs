@@ -17,9 +17,9 @@ const POLL: Duration = Duration::from_millis(20);
 const LOOK: Duration = Duration::from_millis(200);
 /// How long a client waits before it submits a command again ([`submit_with`]).
 const RETRY_PAUSE: Duration = Duration::from_millis(200);
-/// What must be left of the window for another attempt to start ([`submit_with`]). One started later would be cut off by
-/// the window's end before a host that answers as usual had answered it: the client would say the refusal before it
-/// while what came of the last copy is unknown.
+/// What must be left of the window for another attempt to start, a resend to a host found again too ([`submit_with`]). An
+/// engineering policy that keeps a submission short, since every attempt is then awaited for up to [`WAIT`]; it says
+/// nothing of how soon the host answers (DC-FLAKE71B E1).
 const RETRY_FLOOR: Duration = Duration::from_secs(1);
 
 /// What a client needs of a running host (its `host.json`).
@@ -31,8 +31,9 @@ pub struct HostInfo {
 }
 
 impl HostInfo {
-    /// [`WAIT`], for the integration tests that wait for a client's requests to end: they can name this type, this module
-    /// they cannot, and a bound of their own guess was shorter than the product's (FLAKE-71a).
+    /// [`WAIT`], the bound of one request and of the window a submission's attempts start in, for the integration tests
+    /// that wait for a client's requests to end: they can name this type, this module they cannot, and a bound of their
+    /// own guess was shorter than the product's (FLAKE-71a).
     pub const WAIT: Duration = WAIT;
 }
 
@@ -76,6 +77,32 @@ impl Failure {
     pub fn unreachable(message: impl Into<String>) -> Failure {
         Failure::new("GONE", message, 69)
     }
+
+    /// The last attempt of a command had no answer (`error` says why) and the host had answered an earlier one
+    /// (`answered`): the result is unknown, said in the words of ADR-041 decision 41 (DC-FLAKE71B E3). The code and the
+    /// exit are those of a host that does not answer. The earlier answer is kept as a diagnostic: its status, code and
+    /// details, not its message, which may say that nothing was written and means that attempt only.
+    fn unknown(answered: &Failure, error: &std::io::Error) -> Failure {
+        let why = match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                format!(" {} s 内没有回答", WAIT.as_secs())
+            }
+            _ => format!("没有回答（{error}）"),
+        };
+        let status = answered.status.unwrap_or_default();
+        Failure {
+            details: json!({"status": status, "code": answered.code, "details": answered.details}),
+            ..Failure::unreachable(format!(
+                "结果未知：最后一次重试{why}，未确认受理；此前 host 答 {status} {}",
+                answered.code
+            ))
+        }
+    }
+
+    /// Whether the command's result is unknown ([`Failure::unknown`]): no answer, and the earlier one kept.
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.status.is_none() && self.details["code"].is_string()
+    }
 }
 
 /// A response: its status and body.
@@ -102,9 +129,22 @@ fn host_json(project: &Path) -> Option<HostInfo> {
     })
 }
 
-/// Open a connection to `host` with read and write timeouts.
+/// Open a connection to `host` within `timeout`, with read and write timeouts of as much.
+///
+/// A connect waits while the listener's backlog is full, and std has no bound for that on a Unix socket: it runs on a
+/// thread of its own, which is left behind when the time is up (FLB-R-102). The thread ends once the listener has room
+/// or is gone; nothing was sent on its connection, which is closed at once.
 fn connect(host: &HostInfo, timeout: Duration) -> std::io::Result<UnixStream> {
-    let stream = UnixStream::connect(&host.socket)?;
+    let (give, take) = std::sync::mpsc::sync_channel(1);
+    let socket = host.socket.clone();
+    std::thread::Builder::new()
+        .name("hoh-connect".to_owned())
+        .spawn(move || {
+            let _ = give.send(UnixStream::connect(socket));
+        })?;
+    let stream = take
+        .recv_timeout(timeout)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
@@ -404,23 +444,20 @@ fn request_until(
         transport(&format!("GET {path}"));
     }
     let bytes = request(host, method, path, body, None, &[]);
-    if method == "GET" {
-        stream.write_all(&bytes)?;
-    } else {
-        write_by(&mut stream, &bytes, deadline)?;
-    }
+    write_by(&mut stream, &bytes, deadline)?;
     let mut reader = BufReader::new(stream);
     let mut bounded = ByDeadline {
         reader: &mut reader,
         deadline,
     };
-    // A command's answer is read by the deadline too: it is the end of its retry window (ADR-021 decision 4).
-    let reader: &mut dyn BufRead = if page.is_some() || path.contains("/events?") || method != "GET"
-    {
-        &mut bounded
-    } else {
-        bounded.reader
-    };
+    // A command's answer and a health check's are read by the deadline too, with a registered Connection or without:
+    // they bound a submission (DC-FLAKE71B E2).
+    let reader: &mut dyn BufRead =
+        if page.is_some() || path.contains("/events?") || method != "GET" || path == "/healthz" {
+            &mut bounded
+        } else {
+            bounded.reader
+        };
     let mut source = reader;
     let head = head(&mut source)?;
     crate::connection::answered(host, head.status);
@@ -1210,10 +1247,11 @@ pub fn refusal_exit(status: u16, code: &str, details: &Value) -> u8 {
 /// answers a retryable 503 or no longer knows the token (a host started again), within 10 s (ADR-021 decision 4): the
 /// accepted body, or why not.
 ///
-/// The 10 s are one window for all of it ([`WAIT`]; FLAKE-71b): an attempt still without an answer at its end, its
-/// body's write and the health check between two attempts too, is cut off there. The last retryable 503 then stands,
-/// and its message says that the last retry was not answered; `GONE` when there was none, or when no host is reachable
-/// any more.
+/// The 10 s ([`WAIT`]) are when attempts start (DC-FLAKE71B). Each one, its connect, its body's write and its whole
+/// answer, is awaited for up to 10 s from its own start, past the window's end too: a command the host has may still be
+/// accepted. The health check between two attempts ends with the window. What came of the last attempt is the outcome:
+/// the acceptance; the refusal, a retryable 503 once no other attempt may start; a result unknown when it had no answer
+/// and the host had answered an earlier one ([`Failure::unknown`]); `GONE` when the host never answered.
 pub fn submit(project: &Path, host: &HostInfo, command: Value) -> Result<Value, Failure> {
     submit_with(project, host, command, true)
 }
@@ -1248,11 +1286,12 @@ fn submit_with(
     command["schema_version"] = json!("1.0");
     let body = command.to_string().into_bytes();
     let end = Instant::now() + WAIT;
+    let left = || end.saturating_duration_since(Instant::now());
     let mut host = host.clone();
-    // The last answer that refused the command for now.
+    // What the host answered last, for a last attempt without an answer.
     let mut answered: Option<Failure> = None;
     loop {
-        let refused = match request_until(&host, "POST", "/v1/commands", Some(&body), end) {
+        let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
             Ok(reply) if reply.status == 202 => {
                 debug_log_command(&command, &body, Some(202), None, None);
                 return Ok(reply.json());
@@ -1283,8 +1322,9 @@ fn submit_with(
                 // the one that answers now (M2T06R-04).
                 if reply.status == 403 && again_after_403 {
                     match running_by(project, end) {
-                        Some(again) if again != host && Instant::now() < end => {
+                        Some(again) if again != host && left() >= RETRY_FLOOR => {
                             host = again;
+                            answered = Some(failure);
                             continue;
                         }
                         _ => return Err(failure),
@@ -1304,25 +1344,12 @@ fn submit_with(
             }
             Err(e) => {
                 debug_log_command(&command, &body, None, None, None);
-                // The window's end cut this attempt off: its socket's timeouts are what was left of the window.
-                let cut = matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                );
-                if cut && let Some(answered) = answered {
-                    return Err(Failure {
-                        message: format!(
-                            "{}; the last retry was not answered within the {} s window",
-                            answered.message,
-                            WAIT.as_secs()
-                        ),
-                        ..answered
-                    });
+                match &answered {
+                    Some(answered) => Failure::unknown(answered, &e),
+                    None => Failure::unreachable(format!("the host did not answer: {e}")),
                 }
-                Failure::unreachable(format!("the host did not answer: {e}"))
             }
         };
-        let left = || end.saturating_duration_since(Instant::now());
         std::thread::sleep(RETRY_PAUSE.min(left()));
         if left() >= RETRY_FLOOR
             && let Some(again) = running_by(project, end)
