@@ -1650,3 +1650,22 @@ fn t08anc_r400_page_up_after_detail_and_shrink_skips_no_rows() {
     assert_eq!(second.end, first.start, "PageUp must keep moving");
     assert_eq!(second, 4..6);
 }
+
+#[test]
+fn s5b3_timeline_home_keeps_the_title_and_anchor_in_the_wrapped_page() {
+    // The tail cut falls inside #2. Moving it to the end of #2 would
+    // put all three Timeline header rows beyond the Home window.
+    let (_dir, mut app) = load_page(page(1, 4, &[2]));
+    assert_marker_on(&draw(&app, 40, 16), 4, "follow");
+    press(&mut app, KeyCode::Home);
+    let rows = draw(&app, 40, 16);
+    assert_marker_on(&rows, 1, "Home");
+    assert_eq!(events(&rows).first(), Some(&1));
+    assert!(
+        rows.windows(3)
+            .any(|band| band[0].starts_with("Timeline Project")
+                && band[1].starts_with("p Project")
+                && anchor_line_names(&band[2..], "id-1")),
+        "Home lost the Timeline title, keys or anchor: {rows:?}"
+    );
+}
