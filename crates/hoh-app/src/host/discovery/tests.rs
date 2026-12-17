@@ -53,9 +53,26 @@ impl TestOwner for Owner<'_> {
 fn gone(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
-        Ok(stat) => stat
-            .rsplit_once(") ")
-            .is_some_and(|(_, rest)| rest.starts_with('Z')),
+        Ok(stat) => ended(&stat),
+    }
+}
+
+/// Whether /proc/<pid>/stat's text `stat` is an ended process's.
+fn ended(stat: &str) -> bool {
+    stat.rsplit_once(") ")
+        .is_some_and(|(_, rest)| rest.starts_with('Z'))
+}
+
+#[test]
+fn flar104_gone_takes_exit_dead_as_ended() {
+    // FLA-R-104: state X is EXIT_DEAD, the last moment of a reap (Z -> X -> gone).
+    for (frame, want) in [
+        ("7 (left) X 1 7 7 0", true),
+        ("7 (left) Z 1 7 7 0", true),
+        ("7 (a) Z) S 1 7 7 0", false),
+        ("7 (left) R 1 7 7 0", false),
+    ] {
+        assert_eq!(ended(frame), want, "{frame}");
     }
 }
 

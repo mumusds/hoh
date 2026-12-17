@@ -2594,6 +2594,302 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// What the mock host of [`submitted_to`] does with one request.
+    #[derive(Clone, Copy)]
+    enum Mock {
+        /// The whole request read, then 503 `DB_FULL`, said to be retryable.
+        DbFull,
+        /// The whole request read, then the same after 500 ms.
+        Slowly,
+        /// The whole request read, then 200 (the health check).
+        Healthy,
+        /// The whole request read, then nothing: the connection stays open.
+        Silent,
+        /// The request's head read and no more of its body than came with it, then nothing.
+        Deaf,
+        /// The whole request read, then the first 100 bytes of an answer, one every 100 ms, then nothing.
+        Trickling,
+    }
+
+    /// What came of one submission to a mock host: its result, how long it took, and the body of every POST the host
+    /// read whole.
+    struct Submitted {
+        got: Result<Value, Failure>,
+        elapsed: Duration,
+        bodies: Vec<Vec<u8>>,
+    }
+
+    /// One SendInput of `text` submitted to a mock host on a Unix socket that does with each request what `script` says
+    /// for its kind (whether it is a POST, else the health check) and the time since the submission began.
+    fn submitted_to(
+        text: &str,
+        script: impl Fn(bool, Duration) -> Mock + Send + 'static,
+    ) -> std::io::Result<Submitted> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::Builder::new().prefix("flake71b-").tempdir()?;
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        // The client looks for the host again between two attempts: it finds this one.
+        std::fs::create_dir(dir.path().join(".hoh"))?;
+        std::fs::write(
+            dir.path().join(".hoh/host.json"),
+            json!({"pid": 1, "socket": &socket, "token": "t"}).to_string(),
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let started = Instant::now();
+        let served = std::thread::spawn(move || {
+            let full = json!({
+                "code": "DB_FULL",
+                "message": "the database's file system is full; nothing was written",
+                "retryable": true,
+                "current_revision": 1,
+                "details": {"reason": "DB_FULL"},
+            })
+            .to_string();
+            let mut bodies = Vec::new();
+            let mut open = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let at = started.elapsed();
+                let Ok(reading) = stream
+                    .set_nonblocking(false)
+                    .and_then(|()| stream.try_clone())
+                else {
+                    break;
+                };
+                let mut reader = BufReader::new(reading);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    lines.push(line.to_ascii_lowercase());
+                }
+                let posted = lines.first().is_some_and(|line| line.starts_with("post "));
+                let does = script(posted, at);
+                if matches!(does, Mock::Deaf) {
+                    open.push(stream);
+                    continue;
+                }
+                let length = lines
+                    .iter()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0usize);
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_ok() && posted {
+                    bodies.push(body);
+                }
+                let (status, answer) = match does {
+                    Mock::DbFull | Mock::Trickling => ("503 Service Unavailable", full.as_str()),
+                    Mock::Slowly => {
+                        std::thread::sleep(Duration::from_millis(500));
+                        ("503 Service Unavailable", full.as_str())
+                    }
+                    Mock::Healthy => ("200 OK", "{}"),
+                    Mock::Silent | Mock::Deaf => {
+                        open.push(stream);
+                        continue;
+                    }
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                if matches!(does, Mock::Trickling) {
+                    for byte in reply.as_bytes().chunks(1).take(100) {
+                        if stream.write_all(byte).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    open.push(stream);
+                    continue;
+                }
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            bodies
+        });
+        let host = HostInfo {
+            pid: 1,
+            socket,
+            token: "t".to_owned(),
+        };
+        let got = submit(
+            dir.path(),
+            &host,
+            json!({"kind": "SendInput", "run_id": "R", "expected_revision": 1, "payload": {"text": text}}),
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        let bodies = served
+            .join()
+            .map_err(|_| std::io::Error::other("the mock host panicked"))?;
+        Ok(Submitted {
+            got,
+            elapsed,
+            bodies,
+        })
+    }
+
+    /// TEST-010-03, FLAKE-71b (ADR-021 decision 4: the same key and bytes again "within 10 s"; AC-010-03: the window is at
+    /// most 10 s and the refusal is seen at its end). Whatever the host stops doing late in the window (answering a
+    /// retry or finishing that answer, reading its body, answering the health check between two attempts), the submission
+    /// ends with the window, and what the host said last, `DB_FULL`, is what came of it; a host that never answered
+    /// anything is still `GONE`.
+    /// Every attempt carries the same key and the same bytes. Mock sockets, not a live host and not fault injection.
+    ///
+    /// The margin: once the window ended the client starts nothing and sleeps nowhere; what can still run is one socket
+    /// call whose timeout was set to the rest of the window (at least 1 ms, rounded up to the kernel's tick), so under
+    /// 10 ms are the code's. The 2 s leave the rest to a loaded machine's scheduling, and are a fifth of the 10 s one
+    /// attempt with a deadline of its own would add.
+    #[test]
+    fn flake71b_test_010_03_a_late_retry_without_an_answer_ends_with_the_window_and_keeps_the_refusal()
+     {
+        const MARGIN: Duration = Duration::from_secs(2);
+        const LATE: Duration = Duration::from_secs(4);
+        fn late_post(then: Mock) -> impl Fn(bool, Duration) -> Mock + Send + 'static {
+            move |posted, at| match (posted, at < LATE) {
+                (true, true) => Mock::DbFull,
+                (true, false) => then,
+                (false, _) => Mock::Healthy,
+            }
+        }
+        const UNANSWERED: &str = "; the last retry was not answered within the 10 s window";
+        // The case, whether the host refused something before it stopped, how the failure's message ends (a retry cut
+        // off is said: its command may still be accepted), and what came of the submission.
+        type Case = (
+            &'static str,
+            bool,
+            &'static str,
+            std::thread::JoinHandle<std::io::Result<Submitted>>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "a late retry is not answered",
+                true,
+                UNANSWERED,
+                std::thread::spawn(|| submitted_to("same", late_post(Mock::Silent))),
+            ),
+            (
+                "a late retry of 1 MiB is not read",
+                true,
+                UNANSWERED,
+                std::thread::spawn(|| submitted_to(&"k".repeat(1 << 20), late_post(Mock::Deaf))),
+            ),
+            (
+                "a late retry is answered a byte at a time",
+                true,
+                UNANSWERED,
+                std::thread::spawn(|| submitted_to("same", late_post(Mock::Trickling))),
+            ),
+            (
+                "a late health check is not answered",
+                true,
+                "full; nothing was written",
+                std::thread::spawn(|| {
+                    submitted_to("same", |posted, at| match (posted, at < LATE) {
+                        (true, _) => Mock::DbFull,
+                        (false, true) => Mock::Healthy,
+                        (false, false) => Mock::Silent,
+                    })
+                }),
+            ),
+            (
+                "nothing is ever answered",
+                false,
+                "the host did not answer: Resource temporarily unavailable (os error 11)",
+                std::thread::spawn(|| submitted_to("same", |_, _| Mock::Silent)),
+            ),
+        ];
+        let mut problems = Vec::new();
+        for (name, refused, said, case) in cases {
+            let Submitted {
+                got,
+                elapsed,
+                bodies,
+            } = match case.join() {
+                Ok(Ok(ran)) => ran,
+                other => {
+                    problems.push(format!("{name}: no result: {:?}", other.map(|r| r.err())));
+                    continue;
+                }
+            };
+            if elapsed < WAIT || elapsed >= WAIT + MARGIN {
+                problems.push(format!(
+                    "{name}: it took {elapsed:?}, the window is {WAIT:?}"
+                ));
+            }
+            let want = if refused {
+                ("DB_FULL", Some(503), json!({"reason": "DB_FULL"}))
+            } else {
+                ("GONE", None, Value::Null)
+            };
+            match &got {
+                Err(f) if (f.code.as_str(), f.status, f.details.clone()) == want => {
+                    if !f.message.ends_with(said) {
+                        problems.push(format!("{name}: {:?} does not end {said:?}", f.message));
+                    }
+                }
+                other => problems.push(format!("{name}: {other:?}, not {want:?}")),
+            }
+            if bodies.len() < if refused { 2 } else { 1 } {
+                problems.push(format!("{name}: {} attempts", bodies.len()));
+            }
+            if bodies.windows(2).any(|pair| pair[0] != pair[1]) {
+                problems.push(format!("{name}: a retry sent other bytes"));
+            }
+            for body in &bodies {
+                let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if sent["idempotency_key"].as_str().is_none_or(str::is_empty)
+                    || sent["idempotency_key"] != sent["command_id"]
+                {
+                    problems.push(format!("{name}: an attempt without its key"));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// TEST-010-03, FLAKE-71b: the window's end cuts off no attempt of a host that answers as usual, here in 500 ms: each
+    /// attempt is answered and the refusal comes as the host said it. (No attempt starts when less than the window's
+    /// last second is left; one that did here would have its command's fate unknown.)
+    #[test]
+    fn flake71b_test_010_03_a_host_that_answers_slowly_is_not_cut_off_by_the_window() -> R {
+        let Submitted {
+            got,
+            elapsed,
+            bodies,
+        } = submitted_to(
+            "same",
+            |posted, _| {
+                if posted { Mock::Slowly } else { Mock::Healthy }
+            },
+        )?;
+        let failure = got.err().ok_or("expected the DB_FULL refusal")?;
+        assert_eq!(
+            (failure.code.as_str(), failure.message.as_str()),
+            (
+                "DB_FULL",
+                "the database's file system is full; nothing was written"
+            )
+        );
+        assert!(
+            elapsed >= WAIT,
+            "refused before the window ended: {elapsed:?}"
+        );
+        assert!(bodies.len() >= 2, "{} attempts", bodies.len());
+        Ok(())
+    }
+
     #[test]
     fn s3_inputs_page_follows_page_ref_and_surfaces_index_rebuilding() -> R {
         use std::io::Write as _;

@@ -109,7 +109,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// The orchestration (argv: mode root exe hoh repo plan extra action). It prints one JSON line: the readbacks, the
 /// holds it served, the proofs after the driver's exit and after the teardown. The driver's records stay in
 /// `<root>/d`. The plan null: the driver's default one. The action `watch` is an arm of the perturbation A/B: the run
-/// watched (tui_perturb.Watch), its time bound longer.
+/// watched (tui_perturb.Watch), its time bound longer. The action `unsealed`: the driver cannot write its call records
+/// (a directory has their name), so it ends as FLAKE-81's did, 1 with no journal.
 const COMPONENT: &str = r##"
 import json, os, secrets, signal, subprocess, sys, termios, time
 from pathlib import Path
@@ -167,6 +168,8 @@ try:
     p.start_slice()
     d = root / 'd'
     d.mkdir()
+    if action == 'unsealed':
+        (d / 'driver-calls.jsonl').mkdir()
     if plan is not None:
         (d / 'plan.json').write_text(json.dumps(plan))
         extra = ['--plan', str(d / 'plan.json'), *extra]
@@ -435,6 +438,44 @@ fn ended(log: &[Value]) -> (Option<String>, Option<i64>) {
     (why, status)
 }
 
+/// The driver of `run` ended by itself with 0: `driver`, its journal, holds no stop and that exit.
+#[track_caller]
+fn assert_ended_well(_run: &Run, driver: &[Value]) {
+    assert_eq!(ended(driver), (None, Some(0)), "{driver:?}");
+}
+
+/// FLAKE-81: the driver exited 1 and left no journal, so `ended` was (None, None) and nothing else was said: why was
+/// in its stderr and in driver-invalid.json, gone with the run's directory. The same end forced (the action
+/// `unsealed`): the failed assertion says the driver's exit and both files.
+#[test]
+fn flake81_a_driver_that_left_no_journal_is_said_with_its_own_files() -> R {
+    let plan =
+        json!([{"size": "80x24", "steps": [step("char", Some("a")), step("backspace", None)]}]);
+    let run = component("unsealed", &plan, &[], "unsealed")?;
+    let driver = run.driver();
+    assert_eq!(ended(&driver), (None, None), "the premise: {driver:?}");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_ended_well(&run, &driver)
+    }));
+    let Err(panic) = failed else {
+        return Err("a driver without a journal ended well".into());
+    };
+    let said = panic
+        .downcast_ref::<String>()
+        .ok_or("the panic says no text")?;
+    for want in [
+        "left: (None, None)",
+        "driver exit: \"1\"",
+        "--- driver.stderr",
+        "m4_measure tui: incomplete evidence: exit status 1",
+        "--- driver-invalid.json",
+        "m4_measure.write_out_invalid/1",
+    ] {
+        assert!(said.contains(want), "no {want:?} in:\n{said}");
+    }
+    Ok(())
+}
+
 /// The input samples of `size` the derivation gave (tui_path.input_samples).
 fn samples_of<'a>(view: &'a Value, size: &str) -> Vec<&'a Value> {
     view["input"]["samples"]
@@ -636,7 +677,7 @@ fn t10s2_driver_input_sample_is_closed_loop_on_the_outer_clock() -> R {
     let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "q", "hold_ms": 800}]}]);
     let run = component("dr1", &plan, &[], "none")?;
     let driver = run.driver();
-    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    assert_ended_well(&run, &driver);
     let view = run.view("dr1", true)?;
     assert_eq!(view["model"]["invalid"], json!([]), "{}", view["model"]);
     let samples = samples_of(&view, "80x24");
@@ -717,7 +758,7 @@ fn t10s2_driver_resize_sample_ends_at_the_first_frame_of_the_new_size() -> R {
                       {"size": "180x40", "resize_hold_ms": 800, "steps": [step("char", Some("r"))]}]);
     let run = component("dr2", &plan, &[], "none")?;
     let driver = run.driver();
-    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    assert_ended_well(&run, &driver);
     let view = run.view("dr2", true)?;
     let samples = samples_of(&view, "180x40");
     let resize = *samples
@@ -790,7 +831,7 @@ fn t10s2_driver_an_input_whose_effect_never_shows_is_sent_not_seen() -> R {
                       {"size": "180x40", "steps": []}]);
     let run = component("dr3", &plan, &["--bound-ms", "1000"], "none")?;
     let driver = run.driver();
-    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    assert_ended_well(&run, &driver);
     let view = run.view("dr3", true)?;
     assert_eq!(
         view["input"]["sent"]["80x24"],
@@ -1083,7 +1124,7 @@ fn t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty() -> R {
     assert_eq!(process["Cpus_allowed_list"], "0-3");
     assert_eq!(read["tui"]["master_foreground"], read["tui"]["pid"]);
     let driver = run.driver();
-    assert_eq!(ended(&driver), (None, Some(0)), "{driver:?}");
+    assert_ended_well(&run, &driver);
     // R-503, R-509: the registered TUI is the one published and the child spawned.
     let registered = one(&driver, "registered");
     assert_eq!(
