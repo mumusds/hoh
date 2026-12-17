@@ -73,7 +73,7 @@ from the user's agent dir at Pi's default location `$HOME/.pi/agent` (the direct
 launcher), with `~/.pi` read-only and, since S2-b3 fix 1, `<C'>` itself bound read-only in Pi's namespace too (each
 child reports its mount). `provenance.json` carries the snapshot identity (`agent_snapshot`: path, id, closure,
 `snapshot.json` sha256; relpaths and hashes of the launcher, implementation and node, equal before and after).
-Without `--cases` the option is refused (the legacy cases start the names on PATH). The recorder holds the snapshot's
+Without `--cases` (or `--add-cases`, below) the option is refused (the legacy cases start the names on PATH). The recorder holds the snapshot's
 use lock -- `tools/agent_snapshot.py`'s own LOCK_SH on `<root>/.locks/<snapshot_id>.lock`, `<root>` the realpath of
 the snapshot's parent and the verified snapshot its child -- from before the first verify until after the last one: a
 concurrent `agent_snapshot.py delete` is refused meanwhile, and a snapshot a delete holds is refused at once (exit 69,
@@ -87,6 +87,23 @@ against the fault re-recordings' snapshot binding and against itself (identity b
 committed help files, `help_argv` the block's launcher -- Pi's shown entry -- with the help probe of the hashed file,
 every case directory one of `recorded_cases` and run by the block's launcher or node, Pi's package path and release
 those of its executed entry, Pi's isolation reports) by `tests/bundle/test_record_faults.py` (S2B3-R-100, -300, -301).
+
+**More cases for a recorded version (M4-T11 S2-b5).** `record.py --add-cases <case>,... --agent-snapshot <C'>` records
+cases into the version directory an earlier `--cases` run recorded from the same agent snapshot. Before anything starts it
+refuses a version that is not recorded yet, one whose `provenance.json` does not bind that snapshot (`snapshot_id`,
+`closure_sha256`, `snapshot_json_sha256`), one recorded with another implementation, and a case the version already has (as
+a directory or in `recorded_cases`); a changed help output is refused before the turn. The new cases run and are judged as
+with `--cases`. The published directory is then replaced, in one rename, by itself plus the new case directories: every
+earlier file is byte-identical but `known-frames.json` (derived again over all cases; a recorded key or source that would
+get lost fails the run) and `provenance.json`, which keeps every earlier member, gains the cases in `recorded_cases` and
+this run's own measurement as one block in `additions` (auth state and report, times, identity and help before and after,
+launch, observed). Pi's `launch.children` also gains each added case's child report after the earlier cases' (one report
+per recorded case); the block keeps that run's complete list. A failed run changes nothing. Two cases show what the
+read-only turns never do: `claude/thinking-background-success` (the model works out a count, prints a file of task-unique
+content with a background Bash command and replies with both; valid only with `thinking_display` and `thinking_duration_ms`
+on a thinking frame and with `system/thinking_tokens`, `system/background_tasks_changed` and `system/task_updated`) and
+`pi/rpc-tool-details-success` (the bash tool prints a file of 2101 lines, more than it keeps, so the toolResult
+`message_end` carries `details`; the content is the file's last line).
 
 The legacy pi cases (`record.py --agents pi` without `--cases`) still start pi through the user's launcher, so they
 refuse to run (`LegacyPiRefused`, nothing started) until they are ported to the package entry; their recordings stay

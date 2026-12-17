@@ -14,6 +14,11 @@ again before publishing, claude and codex are `<C'>/bin/<agent>`, pi is `<C'>/no
 entry, every child gets PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin, and provenance.json binds the snapshot id, closure and
 snapshot.json hash. The logins and Pi's isolation are S1-b's unchanged.
 
+    python3 tests/fixtures/protocol/record.py --add-cases <case>,... --agent-snapshot <C'>
+
+records cases a version recorded from that same snapshot does not have yet (M4-T11 S2-b5): new case directories in the
+existing version directory and an extended provenance.json and known-frames.json; every other recorded file stays byte-identical.
+
 Every case runs in a fresh temporary Git repository OUTSIDE this checkout (no project CLAUDE.md or
 AGENTS.md leaks in) with the parent agent session variables removed. The operator's user-level agent
 configuration (plugins, hooks, auth) still applies and is recorded as-is; it cannot be isolated
@@ -942,6 +947,83 @@ VALIDATORS.update({
 })
 
 
+# --- shapes the read-only turns never show (M4-T11 S2-b5, DC-LIVESHAPE L1) --------------------------------------------
+# The formal live profile's turns think, run shell commands in the background and get tool results with details; the
+# read-file-success recordings do none of it. One turn per agent, each with a task-unique file as above.
+
+BACKGROUND_KINDS = ('thinking_tokens', 'background_tasks_changed', 'task_updated')  # system subtypes the claude case shows
+LONG_FILE_LINES = 2100  # pi's bash tool keeps the last 2000 lines (dist/core/tools/truncate.d.ts) and then sets details
+
+
+def long_file_task(cwd: Path) -> tuple[str, str]:
+    """read_file_task with LONG_FILE_LINES one-character lines before the content, the last line."""
+    name, content = read_file_task(cwd)
+    (cwd / name).write_text('.\n' * LONG_FILE_LINES + content + '\n')
+    return name, content
+
+
+def thinking_background_prompt(name: str) -> str:
+    return ('Do these steps in order. 1. Without using any tool, think it through step by step and check your result: how many '
+            'integers from 1 to 1000 are divisible by 3 or by 7, but by neither 5 nor 11? 2. Use the Bash tool with '
+            f'run_in_background set to true to run exactly `sleep 3; cat {name}`. 3. Use the Bash tool in the foreground to run '
+            'exactly `python3 -c "import time; time.sleep(8)"`. 4. Read the output of the background command. Then reply with one line and nothing else: the '
+            'number from step 1, one space, and the exact output of the background command. Do not modify any file.')
+
+
+def tool_details_prompt(name: str) -> str:
+    return (f'Use the bash tool to run exactly `cat {name}`, once. Then reply with the exact content of the last line of that '
+            'file and nothing else. Do not modify any file.')
+
+
+def v_claude_thinking_background(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    r = claude_result(fs, rc, out)
+    expect(out, rc == 0, f'exit code {rc}, expected 0')
+    expect(out, r.get('subtype') == 'success' and r.get('is_error') is False, f'result {r.get("subtype")!r} is_error={r.get("is_error")!r}')
+    system = {t: [f for f in typed(fs, 'system') if f.get('subtype') == t] for t in ('init', *BACKGROUND_KINDS)}
+    expect(out, any(f.get('session_id') for f in system['init']), 'no system:init with session_id')
+    expect(out, any(isinstance(f.get('thinking_display'), str) and type(f.get('thinking_duration_ms')) is int
+                    for f in typed(fs, 'assistant') if any(b.get('type') == 'thinking' for b in blocks(f))),
+           'no thinking block frame with a string thinking_display and an integer thinking_duration_ms')
+    for t in BACKGROUND_KINDS:
+        expect(out, bool(system[t]), f'no system/{t} frame')
+    expect(out, any(f.get('tasks') for f in system['background_tasks_changed']), 'no system/background_tasks_changed lists a task')
+    inputs = [b.get('input') or {} for f in typed(fs, 'assistant') for b in blocks(f) if b.get('type') == 'tool_use' and b.get('name') == 'Bash']
+    expect(out, any(i.get('run_in_background') is True and command_names_file(i.get('command'), name) for i in inputs),
+           f'no background Bash tool_use for {name}')
+    final = str(r.get('result', '')).strip()
+    expect(out, bool(content) and re.fullmatch(r'\d+ ' + re.escape(content), final) is not None,
+           f'final reply {final[:120]!r} is not a count, a space and the file content')
+    return out
+
+
+def v_pi_tool_details(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    expect(out, pi_response(fs, 's1').get('success') is True, 'get_state failed')
+    expect(out, pi_response(fs, 'p1').get('success') is True, 'prompt p1 was not accepted')
+    calls = {f.get('toolCallId') for f in typed(fs, 'tool_execution_start')
+             if f.get('toolName') == 'bash' and command_names_file((f.get('args') or {}).get('command'), name)}
+    expect(out, bool(calls), f'no tool_execution_start of bash for {name}')
+    done = {f.get('toolCallId') for f in typed(fs, 'tool_execution_end')
+            if f.get('toolCallId') in calls and f.get('isError') is False and content in pi_text(f.get('result') or {})}
+    expect(out, bool(done), 'no tool_execution_end of that command with isError false and the file content in its result')
+    results = [f['message'] for f in typed(fs, 'message_end') if isinstance(f.get('message'), dict) and f['message'].get('role') == 'toolResult']
+    expect(out, any(m.get('toolCallId') in done and isinstance(m.get('details'), dict) for m in results),
+           'no toolResult message_end of that command with a details object')
+    msgs = pi_assistant(fs)
+    expect(out, (msgs[-1] if msgs else {}).get('stopReason') == 'stop',
+           'the last assistant message does not end with stopReason stop: ' + ', '.join(str(m.get('stopReason')) for m in msgs))
+    final_reply(out, [pi_text(m) for m in msgs], content)
+    pi_turn_ended_cleanly(fs, out, msgs)
+    return out
+
+
+VALIDATORS.update({('claude', 'thinking-background-success'): v_claude_thinking_background,
+                   ('pi', 'rpc-tool-details-success'): v_pi_tool_details})
+
+
 def sent_messages(stdin: bytes) -> list[dict]:
     return frames(stdin)
 
@@ -1620,6 +1702,7 @@ class Launch:
     def __init__(self) -> None:
         self.env = dict(ENV)
         self.problems: list[str] = []
+        self.case_flags: dict[str, list[str]] = {}  # a Pi case's own flags, by case
 
     def command(self) -> str:
         """argv[0]: the registered copy in the agent snapshot, else the name on PATH (S1-b)."""
@@ -2005,10 +2088,11 @@ class PiLaunch(Launch):
                              "user's agent dir as in S1-b"} if SNAPSHOT is not None else {}
         return self.iso.provenance() | snapshot | {'model_flags': self.flags(), 'model_source': f'{self.agent_dir}/settings.json '
                                                    'defaultProvider/defaultModel/defaultThinkingLevel, read at record time',
-                                                   'case_flags': PI_READ_ONLY_FLAGS}
+                                                   'case_flags': self.case_flags}
 
 
 PI_READ_ONLY_FLAGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-extensions']  # the product's read-only profile (pi.rs)
+PI_BASH_FLAGS = ['--tools', 'bash', '--no-mcp', '--no-extensions']  # the built-in bash tool alone (S2-b5)
 
 
 # --- selected cases: the turns -----------------------------------------------------------------------------------------
@@ -2055,11 +2139,24 @@ def read_file_extra(name: str, content: str, prompt: str, observed: dict, **more
 def claude_read_file(rec: 'Recording', launch: Launch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
-    prompt = read_file_prompt('claude', name)
+    return claude_case(rec, launch, 'read-file-success', cwd, name, content, read_file_prompt('claude', name),
+                       'one turn: read a file of task-unique content with the Read tool and reply with it')
+
+
+def claude_thinking_background(rec: 'Recording', launch: Launch) -> dict:
+    cwd = workdir()
+    name, content = read_file_task(cwd)
+    return claude_case(rec, launch, 'thinking-background-success', cwd, name, content, thinking_background_prompt(name),
+                       'one turn: work out a count without a tool, print a file of task-unique content with a background Bash command, '
+                       'reply with both')
+
+
+def claude_case(rec: 'Recording', launch: Launch, case: str, cwd: Path, name: str, content: str, prompt: str, notes: str) -> dict:
+    """One turn with the product's YOLO argv (crates/hoh-agents/src/claude.rs `argv`), the prompt on stdin."""
     argv = launch.argv(['-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions'])
     out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300, env=launch.env)
     observed = claude_observed(frames(out))
-    rec.save('read-file-success', argv, prompt.encode(), out, err, rc, 'one turn: read a file of task-unique content with the Read tool and reply with it',
+    rec.save(case, argv, prompt.encode(), out, err, rc, notes,
              read_file_extra(name, content, prompt, observed, env_set=launch.provenance()['env_set']), stop=how)
     if observed['session_id']:
         rec.auth = 'AUTHENTICATED (live turn recorded)'
@@ -2101,8 +2198,21 @@ CASE_STOP_GRACE = 20  # seconds a pi case child gets to end by itself once its i
 def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
-    prompt = read_file_prompt('pi', name)
-    args = ['--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions'), *PI_READ_ONLY_FLAGS, *launch.flags()]
+    return pi_case(rec, launch, 'rpc-read-file-success', PI_READ_ONLY_FLAGS, cwd, name, content, read_file_prompt('pi', name),
+                   'read a file of task-unique content with the read tool and reply with it')
+
+
+def pi_tool_details(rec: 'Recording', launch: PiLaunch) -> dict:
+    cwd = workdir()
+    name, content = long_file_task(cwd)
+    return pi_case(rec, launch, 'rpc-tool-details-success', PI_BASH_FLAGS, cwd, name, content, tool_details_prompt(name),
+                   f'print a file of {LONG_FILE_LINES + 1} lines with the bash tool, whose truncated result carries details, and reply '
+                   'with its task-unique last line')
+
+
+def pi_case(rec: 'Recording', launch: PiLaunch, case: str, flags: list[str], cwd: Path, name: str, content: str, prompt: str, task: str) -> dict:
+    launch.case_flags[case] = flags
+    args = ['--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions'), *flags, *launch.flags()]
     p = Proc(launch.argv(args), cwd, ENV)
     report = launch.iso.last_report
     p.write(b''.join(json.dumps(m).encode() + b'\n' for m in ({'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': prompt})))
@@ -2118,9 +2228,9 @@ def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
             break
     how = p.stop(grace=CASE_STOP_GRACE)
     observed = pi_observed(p.frames())
-    shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions', *PI_READ_ONLY_FLAGS, *launch.flags()]
-    rec.save('rpc-read-file-success', shown, p.sent, p.out, p.err, p.returncode,
-             'get_state, then one prompt: read a file of task-unique content with the read tool and reply with it, until agent_settled; '
+    shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions', *flags, *launch.flags()]
+    rec.save(case, shown, p.sent, p.out, p.err, p.returncode,
+             f'get_state, then one prompt: {task}, until agent_settled; '
              "pi's package entry run directly in a private mount namespace (see provenance.json launch)",
              read_file_extra(name, content, prompt, observed, final_entry_environ=seen,
                              namespace_wrapper='sudo -n unshare --mount --propagation private -- sh -c <bind mounts; setpriv '
@@ -2137,7 +2247,8 @@ def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
 
 
 CASES = {('claude', 'read-file-success'): claude_read_file, ('codex', 'app-server-read-file-success'): codex_app_read_file,
-         ('codex', 'exec-read-file-success'): codex_exec_read_file, ('pi', 'rpc-read-file-success'): pi_read_file}
+         ('codex', 'exec-read-file-success'): codex_exec_read_file, ('pi', 'rpc-read-file-success'): pi_read_file,
+         ('claude', 'thinking-background-success'): claude_thinking_background, ('pi', 'rpc-tool-details-success'): pi_tool_details}
 LAUNCHES = {'claude': ClaudeLaunch, 'codex': CodexLaunch, 'pi': PiLaunch}
 
 
@@ -2256,22 +2367,131 @@ def write_known_frames(rec: 'Recording', agent: str, ident: dict, version: str) 
     (rec.dir / 'known-frames.json').write_text(json.dumps(registry, ensure_ascii=False, indent=1) + '\n')
 
 
-def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
+def file_hashes(d: Path) -> dict[str, str]:
+    return {f.relative_to(d).as_posix(): file_sha256(f) for f in sorted(d.rglob('*')) if f.is_file()}
+
+
+def registry_sources(registry: dict) -> dict[tuple[str, str], set[str]]:
+    """Every key of a known-frames registry with its sources, by its list."""
+    lists = {k: registry.get(k) or [] for k in ('frames', 'exec')} | dict(registry.get('app_server') or {})
+    return {(where, e['key']): set(e['sources']) for where, entries in lists.items() for e in entries}
+
+
+def extended_provenance(prov: dict, block: dict) -> dict:
+    """`prov` with one add run's `block` appended to `additions` and its cases to `recorded_cases`. Nothing else changes
+    but Pi's `launch.children`, which lists one child report per recorded case: each added case's own report follows the
+    earlier cases' (the block keeps that run's complete list)."""
+    out = json.loads(json.dumps(prov))
+    cases = block['recorded_cases']
+    out['recorded_cases'] += cases
+    children = (out.get('launch') or {}).get('children')
+    if children is not None:
+        def turns(reports: list[dict]) -> list[int]:
+            return [n for n, c in enumerate(reports) if (c.get('argv') or [])[2:4] == ['--mode', 'rpc']]
+        new = block['launch']['children']
+        earlier, added = turns(children), turns(new)
+        if len(earlier) != len(prov['recorded_cases']) or len(added) != len(cases):
+            raise RecordingFailed(f'{len(earlier)} and {len(added)} case children for {len(prov["recorded_cases"])} recorded and {len(cases)} added cases')
+        children[earlier[-1] + 1:earlier[-1] + 1] = [new[n] for n in added]
+    out['additions'] = [*(prov.get('additions') or []), block]
+    return out
+
+
+class Addition:
+    """The published version directory `--add-cases` extends (M4-T11 S2-b5, DC-LIVESHAPE L1), read without starting
+    anything: recorded from the same agent snapshot, and without the cases to add. RecordingFailed otherwise."""
+    DERIVED = ('provenance.json', 'known-frames.json')  # the only earlier files an add run writes again
+
+    def __init__(self, agent: str, cases: list[str], root: Path):
+        if SNAPSHOT is None:
+            raise RecordingFailed('--add-cases extends a version recorded from an agent snapshot: name it with --agent-snapshot')
+        recover(root / agent)
+        self.agent, self.cases, self.dir = agent, cases, root / agent / SNAPSHOT.version(agent)
+        if not self.dir.is_dir():
+            raise RecordingFailed(f'{self.dir} does not exist; --add-cases extends a recorded version, --cases records a new one')
+        self.files = file_hashes(self.dir)
+        try:
+            self.prov = json.loads((self.dir / 'provenance.json').read_text())
+            bound, listed = self.prov.get('agent_snapshot') or {}, list(self.prov['recorded_cases'])
+            identity = self.prov['identity_before']
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RecordingFailed(f'{self.dir}/provenance.json cannot be extended: {type(exc).__name__}: {exc}') from exc
+        other = [k for k in ('snapshot_id', 'closure_sha256', 'snapshot_json_sha256') if bound.get(k) != SNAPSHOT.verified[k]]
+        if other:
+            raise RecordingFailed(f'{self.dir} was not recorded from {SNAPSHOT.verified["snapshot_id"]}: its provenance differs in {", ".join(other)}')
+        taken = [c for c in cases if c in listed or os.path.lexists(self.dir / c)]
+        if taken:
+            raise RecordingFailed(f'{self.dir} already has {", ".join(taken)}; a recorded case is never replaced')
+        self.identity = identity
+
+    def same_identity(self, identity: dict) -> None:
+        other = sorted(k for k in self.identity.keys() | identity.keys() if self.identity.get(k) != identity.get(k))
+        if other:
+            raise RecordingFailed(f'{self.dir} was recorded with another implementation: {", ".join(other)} differ')
+
+    def same_help(self, helps: dict[str, str]) -> None:
+        if {n: h.get('sha256_before') for n, h in self.prov['help_files'].items()} != helps:
+            raise RecordingFailed(f'the help output is not the one recorded in {self.dir}')
+
+    def merge(self, rec: 'Recording') -> dict:
+        """Put the published files under the staged new cases; what this run's probes wrote beside the cases must equal
+        the recorded file, or (the auth state, which names its time) goes into the block returned for provenance.json."""
+        extra: dict = {}
+        auth, schema = rec.dir / 'auth-status.json', rec.dir / 'app-server-schema'
+        if auth.exists():
+            extra['auth_status'] = json.loads(auth.read_text())
+            auth.unlink()
+        if schema.exists() and tree_sha256(schema) != tree_sha256(self.dir / 'app-server-schema'):
+            rec.fail('provenance', 'the App Server schema export is not the recorded one')
+        for path in sorted(rec.dir.iterdir()):
+            if path.name in self.cases:
+                continue
+            if not (self.dir / path.name).exists():
+                rec.fail('provenance', f'{path.name} is no case and no file of {self.dir}')
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        for path in sorted(self.dir.iterdir()):
+            (shutil.copytree if path.is_dir() else shutil.copy2)(path, rec.dir / path.name)
+        self.unchanged(rec)
+        return extra
+
+    def unchanged(self, rec: 'Recording') -> None:
+        """The published directory is still what was read at the start, and its files are staged byte for byte."""
+        if file_hashes(self.dir) != self.files:
+            rec.fail('provenance', f'{self.dir} changed during the recording')
+        staged = file_hashes(rec.dir)
+        if any(staged.get(name) != digest for name, digest in self.files.items() if name not in self.DERIVED):
+            rec.fail('provenance', f'the staged copy of {self.dir} differs from the published files')
+
+    def registry_grew(self, rec: 'Recording') -> None:
+        """known-frames.json, derived again over every case, keeps each recorded key and its sources."""
+        before, after = (registry_sources(json.loads((d / 'known-frames.json').read_text())) for d in (self.dir, rec.dir))
+        lost = sorted(str(k) for k, sources in before.items() if not sources <= after.get(k, set()))
+        if lost:
+            rec.fail('provenance', f'the known-frames registry lost {", ".join(lost)}')
+
+
+def record_cases(agent: str, cases: list[str], root: Path = HERE, add: bool = False) -> Path:
     """Record only `cases` of `agent` into a new version directory and publish it like record(): staging, validators,
     the implementation and help measured before and after, all-or-nothing rename. An existing version directory is
-    never replaced: legacy recordings stay byte-identical."""
+    never replaced: legacy recordings stay byte-identical. With `add` the version directory exists and gets the new
+    cases (Addition): the published one is replaced, in the same rename, by itself plus those cases."""
     previous = install_termination_handlers()
     rec = None
     version = '?'
     try:
+        addition = Addition(agent, cases, root) if add else None  # refused before anything starts
         launch = LAUNCHES[agent]()
+        if addition is not None:
+            addition.same_identity(launch.identity())  # file hashes only
         version = launch.version()
-        if (root / agent / version).exists():
+        if addition is None and (root / agent / version).exists():
             raise RecordingFailed(f'{root / agent / version} exists; --cases records new version directories only')
         before = launch.identity()
         started = now()
         rec = Recording(agent, version, root)
         helps = launch.help_hashes(rec.dir)
+        if addition is not None:
+            addition.same_help(helps)
         observed = {}
         if launch.prepare(rec):
             for case in cases:
@@ -2289,15 +2509,23 @@ def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
                 SNAPSHOT.check()  # verify again: still OK, the same snapshot id, closure and snapshot.json
             except SnapshotRefused as exc:
                 rec.fail('provenance', str(exc))
+        extra = addition.merge(rec) if addition is not None and not rec.problems else {}
         if not rec.problems:
             write_known_frames(rec, agent, before, version)
+            if addition is not None:
+                addition.registry_grew(rec)
         name = HELP[agent][0]
-        rec.publish({'cli_version': version, 'auth': rec.auth, 'recording_started_at': started, 'recorded_at': now(),
+        run_of = {'auth': rec.auth, 'recording_started_at': started, 'recorded_at': now(),
+                  'recorded_cases': cases, 'selection': ('--add-cases ' if add else '--cases ') + ','.join(cases),
+                  'identity_before': before, 'identity_after': after,
+                  'help_files': {n: {'sha256_before': helps[n], 'sha256_after': helps_after.get(n)} for n in helps},
+                  'launch': launch.provenance(), 'observed': observed}
+        if addition is not None:
+            rec.publish({} if rec.problems else extended_provenance(addition.prov, run_of | extra))
+            return rec.final
+        rec.publish({'cli_version': version, **{k: run_of[k] for k in ('auth', 'recording_started_at', 'recorded_at')},
                      'help_argv': launch.shown(dict(launch.helps)[name]), 'help_sha256': helps[name], **before,
-                     'recorded_cases': cases, 'selection': '--cases ' + ','.join(cases),
-                     'identity_before': before, 'identity_after': after,
-                     'help_files': {n: {'sha256_before': helps[n], 'sha256_after': helps_after.get(n)} for n in helps},
-                     'launch': launch.provenance(), 'observed': observed})
+                     **{k: v for k, v in run_of.items() if k not in ('auth', 'recording_started_at', 'recorded_at')}})
         return rec.final
     except BaseException as exc:
         stop_all()
@@ -2322,22 +2550,28 @@ def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--agents', default='claude,codex,pi')
-    ap.add_argument('--cases', help='only these cases, into new version directories: ' + ', '.join(case for _, case in CASES))
+    chosen_cases = ap.add_mutually_exclusive_group()
+    chosen_cases.add_argument('--cases', help='only these cases, into new version directories: ' + ', '.join(case for _, case in CASES))
+    chosen_cases.add_argument('--add-cases', help='only these cases, into the existing version directories recorded from the same agent '
+                                                  'snapshot, which do not have them yet')
     ap.add_argument('--agent-snapshot', type=Path, default=None,
-                    help="with --cases: record the copies in this registered agent snapshot C' (default: $HOH_AGENT_SNAPSHOT, if set)")
+                    help="with --cases or --add-cases: record the copies in this registered agent snapshot C' (default: $HOH_AGENT_SNAPSHOT, if set)")
     args = ap.parse_args(argv)
     selected = args.agents.split(',')
     unknown = set(selected) - set(AGENTS)
     if unknown:
         ap.error('unknown agents: ' + ', '.join(sorted(unknown)))
     picked = None
-    if args.cases is not None:
+    add = args.add_cases is not None
+    if args.cases is not None or add:
         try:
-            picked = selection(selected, args.cases.split(','))
+            picked = selection(selected, (args.add_cases if add else args.cases).split(','))
         except ValueError as exc:
             ap.error(str(exc))
     chosen = args.agent_snapshot or (Path(os.environ['HOH_AGENT_SNAPSHOT']) if os.environ.get('HOH_AGENT_SNAPSHOT') else None)
     snapshot = None
+    if add and chosen is None:
+        ap.error('--add-cases extends a version recorded from an agent snapshot: name it with --agent-snapshot')
     if chosen is not None:  # only the registered copies (ADR-045 S2-b3), verified under its use lock before anything starts
         if picked is None:
             ap.error('an agent snapshot is recorded with --cases only: the legacy cases start the names on PATH')
@@ -2348,10 +2582,10 @@ def main(argv: list[str] | None = None) -> int:
             return 69
         use_snapshot(snapshot)
     with snapshot if snapshot is not None else contextlib.nullcontext():  # its use lock until the last post-verify
-        return record_selected(selected, picked)
+        return record_selected(selected, picked, add)
 
 
-def record_selected(selected: list[str], picked: dict[str, list[str]] | None) -> int:
+def record_selected(selected: list[str], picked: dict[str, list[str]] | None, add: bool = False) -> int:
     """Record the selected agents (their selected cases, if any) and write the manifest; the process's exit code."""
     try:
         require_scopes()
@@ -2364,7 +2598,8 @@ def record_selected(selected: list[str], picked: dict[str, list[str]] | None) ->
         for name in AGENTS:
             if name in selected:
                 try:
-                    print(f'recorded {name}: {record(name, HERE) if picked is None else record_cases(name, picked[name], HERE)}')
+                    how = {'add': True} if add else {}
+                    print(f'recorded {name}: {record(name, HERE) if picked is None else record_cases(name, picked[name], HERE, **how)}')
                 except (KeyboardInterrupt, Terminated) as exc:
                     print(f'interrupted while recording {name} ({type(exc).__name__} {exc}); its published fixtures are unchanged', file=sys.stderr)
                     return 128 + signal.Signals[str(exc)] if isinstance(exc, Terminated) else 130
