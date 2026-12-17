@@ -131,14 +131,15 @@ fn n1c_skipped_frame_has_no_shape_but_the_next_frame_does() {
 
 #[test]
 fn n1b_reduction_cannot_supply_an_item_or_seed_reuse() {
-    // Reduced completion at 0 owes a reduction gap. It neither publishes L nor makes 1 a reuse.
+    // Amendment 16 P1 supersedes the old seed expectation in this test's name.
+    // No item at 0, but DC-S2BP-REUSE makes L terminal and the delta at 1 a reuse.
     let raw = format!(
         "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"type\":\"commandExecution\",\"id\":\"L\",\
          \"aggregatedOutput\":\"{}\"}},\"threadId\":\"t\",\"turnId\":\"r\"}}}}\n\
          {{\"method\":\"item/agentMessage/delta\",\"params\":{{\"itemId\":\"L\",\"delta\":\"x\"}}}}\n",
         "x".repeat(OVER_LIMIT)
     );
-    let parts = [gap("codex-app-server", 0, REDUCED)];
+    let parts = reduced_then_delta_parts();
     let forged = Part::of(
         2,
         "public.tool_completed",
@@ -148,6 +149,7 @@ fn n1b_reduction_cannot_supply_an_item_or_seed_reuse() {
     let identity = parts_locate_frames_by(&[forged], &[HELD], |_| raw.as_bytes());
     let order = seq_follows_raw_order_by(&parts, &[HELD], |_| raw.as_bytes());
     assert_eq!((identity.is_ok(), order), (false, Ok(())));
+    assert!(seq_follows_raw_order_by(&parts[..1], &[HELD], |_| raw.as_bytes()).is_err());
     assert!(seq_follows_raw_order_by(&[], &[HELD], |_| raw.as_bytes()).is_err());
 }
 

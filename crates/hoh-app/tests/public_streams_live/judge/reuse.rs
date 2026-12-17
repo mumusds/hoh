@@ -3,7 +3,7 @@
 //! processed start/completion repeated verbatim. A message crossing another
 //! item class (either direction) and a withheld restart of a streaming message
 //! are reuses too. No normalized frame, summary or gap decides what happened.
-use super::native::{self, Family, Read};
+use super::native::{Family, Read};
 use super::{Part, gate, persisted_block};
 use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +68,15 @@ impl Obligations {
         let mut reuse = Self::default();
         let mut ids = BTreeMap::<String, History>::new();
         let mut tainted = BTreeSet::<String>::new();
-        for (at, line, v) in native::complete_frames(reads) {
+        // Amendment 16 P1: DC-S2BP-REUSE makes even a refused completion
+        // terminal. Only this id history may use a reduced line as an item.
+        for &(at, ref read) in reads {
+            let (Read::Line(line) | Read::Reduced { line, .. }) = read else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
             let Some(method) = v["method"].as_str() else {
                 continue;
             };

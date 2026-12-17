@@ -345,14 +345,15 @@ mod chain {
     }
 
     /// Chain geometry (`ctxuse_chain::ROWS`/`COLS` = 32×140). Detail pane x is 84
-    /// (`app.rs` `columns` 1777 and `plan_frame` 6955-6963, detail width 56). Header row
-    /// is 1: row 0 is the top bar, and a Focus view's team band is empty
-    /// (`team_band_lines` 7585; `TEAM_BAND_MIN_ROWS` is 30 at `app.rs:1318`).
+    /// (app.rs `columns` and `plan_frame`, detail width 56). The top bar
+    /// occupies row 0. `team_band_lines` reserves no band outside the
+    /// Workspace, even above `TEAM_BAND_MIN_ROWS`.
     const CHAIN_COLS: usize = 140;
     const DETAIL_X: usize = 84;
     const _: () = assert!(DETAIL_X + 56 == CHAIN_COLS);
     const HEADER_ROW: usize = 1;
-    // app.rs:6932-55, 7484-87, 7585, 7797-7806, 7849, 7877 and statusline.rs:40,513-584.
+    // app.rs plan_frame, draw_status_page and render_statusline_rows,
+    // statusline.rs render_factual_lines and MAX_FACT_LINES.
     // This fixture opens Status from Focus (no Workspace band). On 32x140 the
     // standard bar has one row, followed by the editor and connection status.
     const BAR_START: usize = 29;
@@ -370,9 +371,32 @@ mod chain {
         slice_from_display_col(line, DETAIL_X).trim_end()
     }
 
-    /// app.rs:5866-5909, statusline.rs:224-260. Consume the whole header,
-    /// including cost. A continuation that looks like context cannot terminate
-    /// parsing early and hide the actual context on the following row.
+    /// app.rs focus_items and focus_body, app/viewport.rs Descriptor::line.
+    /// The body starts with a caption or a block summary with an optional selection marker.
+    /// Only the first row matters. A wrapped summary may contain any text.
+    fn focus_body_start(row: &str) -> bool {
+        if matches!(
+            row,
+            "" | "当前 Attempt 未解析"
+                | "更早内容未载入 · PageUp"
+                | "较新内容未载入 · PageDown"
+                | "Attempt 边界"
+                | "会话交接"
+                | "内容已变更，等待刷新"
+        ) || row.starts_with("未能读取：")
+            || row.starts_with("块 ")
+        {
+            return true;
+        }
+        row.strip_prefix("> ")
+            .unwrap_or(row)
+            .strip_prefix('#')
+            .and_then(|s| s.split_once(' '))
+            .is_some_and(|(seq, block)| seq.parse::<u64>().is_ok() && !block.is_empty())
+    }
+
+    /// app.rs focus_items and statusline.rs focus_header_lines. An analysis
+    /// continuation can imitate all three trailing fields, including cost.
     fn focus_header_context<'a>(lines: &[&'a str], role: &str) -> Result<&'a str, String> {
         let mut fields = lines[HEADER_ROW..BAR_START]
             .iter()
@@ -419,15 +443,25 @@ mod chain {
         field(fields.next(), "最近活动 ").ok_or("missing recent activity")?;
         let value = field(fields.next(), "上下文 ").ok_or("missing Focus context")?;
         field(fields.next(), "费用 ").ok_or("wrapped Focus field")?;
+        let next = fields.next().ok_or("missing Focus body boundary")?;
+        if ["最近活动 ", "上下文 ", "费用 "]
+            .iter()
+            .any(|prefix| next.starts_with(prefix))
+        {
+            return Err("forged Focus header".into());
+        }
+        if !focus_body_start(next) {
+            return Err("missing Focus body boundary".into());
+        }
         Ok(value)
     }
 
-    /// Statusline binding row (`crates/hoh-client/src/tui/statusline.rs:831`):
+    /// Status page binding row from statusline.rs `status_page_facts`.
     /// `活动 {role} epoch {epoch} {agent}: {state} · ... · 上下文 {value}`,
-    /// optional ` · 分析：...` suffix (`statusline.rs:833-835`).
+    /// optional ` · 分析：...` suffix.
     /// The line must start at column 0. The agent is one token. The value ends at
     /// the next ` · `.
-    fn statusline_activity_context(lines: &[&str], role: &str) -> Option<String> {
+    fn status_page_activity_context<'a>(lines: &[&'a str], role: &str) -> Option<&'a str> {
         let prefix = format!("活动 {role} epoch ");
         for line in lines {
             let trimmed = line.trim_end();
@@ -458,9 +492,51 @@ mod chain {
                 .split_once(" · ")
                 .map_or(after_ctx, |(head, _)| head)
                 .trim_end();
-            return Some(val.to_owned());
+            return Some(val);
         }
         None
+    }
+
+    /// statusline.rs render_factual_lines packs complete optional_token fields
+    /// with Icon::Bar, moving overflow to a second row (MAX_FACT_LINES).
+    /// In this 140-column fixture all mandatory fields fit on the first row.
+    /// Read from the editor up so a one-row bar never borrows a body token.
+    fn custom_context<'a>(rows: &[&'a str], role: &str) -> Option<&'a str> {
+        let mandatory = |line: &str| {
+            line.split(" │ ").nth(3).is_some_and(|s| {
+                s.starts_with("blocked=") && s.contains(" open=") && s.contains(" reopened=")
+            })
+        };
+        let bar = if mandatory(rows[1]) {
+            &rows[1..]
+        } else if mandatory(rows[0]) {
+            rows
+        } else {
+            return None;
+        };
+        // app.rs focus_identity -> render_statusline_rows supplies one FocusId
+        // to both fields. Only agent names the role. context_label supplies
+        // the entire value including the counts or explicit unknown reason.
+        let mut bound = false;
+        let mut context = None;
+        for (index, row) in bar.iter().enumerate() {
+            let tokens = row.trim_end().strip_prefix(' ')?.split(" │ ");
+            // Skip mode, phase/task, accepted and blocked on the first row.
+            for token in tokens.skip(if index == 0 { 4 } else { 0 }) {
+                if let Some(agent) = token.strip_prefix("agent ") {
+                    let (name, runtime) = agent.split_once('/')?;
+                    if bound || name != role || runtime.is_empty() {
+                        return None;
+                    }
+                    bound = true;
+                } else if let Some(value) = token.strip_prefix("context ")
+                    && (value.is_empty() || context.replace(value).is_some())
+                {
+                    return None;
+                }
+            }
+        }
+        context.filter(|_| bound)
     }
 
     /// The caller selected a view before capturing the screen. No field
@@ -471,26 +547,26 @@ mod chain {
         if lines.len() != usize::from(ROWS) || lines.iter().any(|s| s.width() > CHAIN_COLS) {
             return Err("wrong terminal geometry".into());
         }
-        let (region, role) = match view {
-            Focus { role } => {
-                let actual = focus_header_context(&lines, role)?;
-                return if actual == exact {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "wrong Focus context\n{role}: {actual}, want {exact}"
-                    ))
-                };
-            }
-            StatusPage { role } => (&lines[HEADER_ROW..BAR_START], role),
-            Statusline { role } => (&lines[BAR_START..EDITOR], role),
+        let (actual, role, field) = match view {
+            Focus { role } => (focus_header_context(&lines, role)?, role, "Focus"),
+            StatusPage { role } => (
+                status_page_activity_context(&lines[HEADER_ROW..BAR_START], role)
+                    .ok_or("missing role activity")?,
+                role,
+                "activity",
+            ),
+            Statusline { role } => (
+                custom_context(&lines[EDITOR - 2..EDITOR], role)
+                    .ok_or("missing statusline context for role")?,
+                role,
+                "statusline",
+            ),
         };
-        let actual = statusline_activity_context(region, role).ok_or("missing role activity")?;
         if actual == exact {
             Ok(())
         } else {
             Err(format!(
-                "wrong activity context\n{role}: {actual}, want {exact}"
+                "wrong {field} context\n{role}: {actual}, want {exact}"
             ))
         }
     }
@@ -1281,6 +1357,14 @@ mod chain {
         body[9] = pad("", "费用 $0.42");
         body[10] = pad("", "上下文 12% (31506/258400)");
         body[8] = pad("", "上下文 未知（reviewer/codex，无用量）");
+        // The original adjacent duplicate is itself a forgery (P3). Put the
+        // same decoy in a wrapped summary for the single-field R202 pair.
+        assert_eq!(
+            role_context_field(&body.join("\n"), Focus { role: "reviewer" }, reviewer),
+            Err("forged Focus header".into())
+        );
+        body[11] = body[10].clone();
+        body[10] = pad("", &format!("#8 public.message {}", "b".repeat(38)));
         reject(
             "body_after_cost",
             body.join("\n"),
@@ -2151,7 +2235,7 @@ mod chain {
         let focus: Vec<_> = screen.lines().collect();
         assert_eq!(focus.len(), 32);
         assert_eq!(pane_text(focus[1]), "聚焦 reviewer");
-        // app.rs:5607. No binding in projection.team for this seeded attempt.
+        // app.rs members uses 无 for the missing session of this seeded attempt.
         assert_eq!(pane_text(focus[2]), "无");
         assert_eq!(pane_text(focus[3]), "epoch 1 · codex");
         assert_eq!(pane_text(focus[4]), "att-rev");
@@ -2215,7 +2299,7 @@ mod chain {
         // a line at a time, keeping the bar and editor out of the search.
         let deadline = Instant::now() + WAIT;
         let mut current = status;
-        // app/status_page.rs:6-22 wraps at the cell limit. With this
+        // app/status_page.rs `rows` wraps at the cell limit. With this
         // fixture the first row ends at 25 of the denominator 258400.
         // Bring both rows into the body to check the physical boundary.
         while !current
@@ -2461,7 +2545,7 @@ mod chain {
         let bar = bar.join("\n");
         assert_eq!(
             role_context_field(&bar, Statusline { role: "developer" }, exact),
-            Ok(())
+            Err("missing statusline context for role".into())
         );
         assert_eq!(
             role_context_field(&bar, StatusPage { role: "developer" }, exact),
@@ -2526,7 +2610,7 @@ mod chain {
                 "activity_in_body",
                 body,
                 Statusline { role: "developer" },
-                "missing role activity",
+                "missing statusline context for role",
             ),
             (
                 "continued_recent_activity",
@@ -2550,7 +2634,7 @@ mod chain {
                 "unfocused_history_body",
                 unfocused,
                 Statusline { role: "developer" },
-                "missing role activity",
+                "missing statusline context for role",
             ),
         ] {
             let screen = rows.join("\n");

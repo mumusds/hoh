@@ -273,9 +273,9 @@ fn ctxuse_j5_undecided_init_without_session_is_an_error() {
         }),
     ]);
     let got = super::claude_context::derive_claude_results(raw.as_bytes());
-    assert!(
-        got.as_ref().is_err_and(|err| err.contains("undecided")),
-        "undecided init must be an error containing 'undecided', got {got:?}"
+    assert_eq!(
+        got.expect_err("J5"),
+        "non-conformant system/init, 1 (J5: init names no session_id)"
     );
 }
 
@@ -306,9 +306,9 @@ fn ctxuse_j5_undecided_parent_type_is_an_error() {
         }),
     ]);
     let got = super::claude_context::derive_claude_results(raw.as_bytes());
-    assert!(
-        got.as_ref().is_err_and(|err| err.contains("undecided")),
-        "undecided parent type must be an error containing 'undecided', got {got:?}"
+    assert_eq!(
+        got.expect_err("J5"),
+        "non-conformant assistant, 2 (J5: parent_tool_use_id is neither null nor a string)"
     );
 }
 
@@ -339,9 +339,9 @@ fn ctxuse_j5_undecided_unreviewed_result_is_an_error() {
         }),
     ]);
     let got = super::claude_context::derive_claude_results(raw.as_bytes());
-    assert!(
-        got.as_ref().is_err_and(|err| err.contains("undecided")),
-        "unreviewed result must be an error containing 'undecided', got {got:?}"
+    assert_eq!(
+        got.expect_err("J5"),
+        "non-conformant result, 3 (J5: result is outside the closed member list)"
     );
 }
 
