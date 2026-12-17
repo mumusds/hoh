@@ -474,6 +474,8 @@ type Owner = Option<String>;
 struct Reveal {
     /// Owned ranges in the scrollable document, including offscreen rows.
     owners: viewport::Owners,
+    /// The main pane's measured order, shared with the next frame while reading.
+    order: Option<PageOrder>,
     /// Rows of the document the window shows, and how far above the document's end that window ends.
     room: usize,
     from_end: usize,
@@ -489,10 +491,28 @@ struct Reveal {
     noticed: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PageOrder {
+    split: viewport::Split,
+    width: usize,
+    prefix: usize,
+    inputs: usize,
+    extra: usize,
+    /// A list selection can pin the page even at zero scroll. A page key
+    /// records a new scroll_doc, ending that pin when it reaches the tail.
+    selected_tail: Option<usize>,
+}
+
 impl Reveal {
     /// Move just far enough to keep a visible selection with its expansion.
     /// Use the measured rows, without following an offscreen selection.
-    fn expansion_offset(&self, app: &App, doc: usize, from_end: usize) -> Option<usize> {
+    fn expansion_offset(
+        &self,
+        app: &App,
+        doc: usize,
+        from_end: usize,
+        previous: Option<&FrameBody>,
+    ) -> Option<usize> {
         if app.view != View::Workspace || app.timeline_active() || from_end == 0 {
             return None;
         }
@@ -503,6 +523,15 @@ impl Reveal {
         let (first, last) = self.owners.bounds(id)?;
         let end = doc.saturating_sub(from_end);
         if (end.saturating_sub(self.room)..end).contains(&first) && last >= end {
+            // Appending below an already clipped block is not an open or load.
+            // Only growth reconciliation supplies a previous frame. A deliberate
+            // page back can still reveal an unchanged expansion.
+            if previous.is_some_and(|old| {
+                old.doc_len.saturating_sub(old.reveal.from_end) == end
+                    && old.reveal.owners.bounds(id) == Some((first, last))
+            }) {
+                return None;
+            }
             Some(doc - (last + 1).min(first + self.room))
         } else {
             None
@@ -844,12 +873,49 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     let doc_len = groups.iter().sum::<usize>() + extra;
     let max_from_end = doc_len.saturating_sub(room);
     let doc_scroll = scroll_from_end.saturating_sub(question_overflow);
-    let growth = if doc_scroll == 0 {
+    let reading = main && app.block_actions_live();
+    let selected_tail = (reading
+        && scroll_from_end == 0
+        && app.stack.contains(&Layer::Body)
+        && app.blocks.anchor().is_some())
+    .then_some(scroll_doc);
+    let [p, i, d] = groups;
+    let mut split = viewport::Split {
+        older: [p - shares.0, i - shares.1, d - shares.2],
+        exchange_after: (extra > 0 && (body_height == 0 || p + i + d <= room)).then_some(d),
+    };
+    let mut offset = doc_scroll;
+    let mut growth = if doc_scroll == 0 {
         0
     } else {
         doc_len.saturating_sub(scroll_doc)
     };
-    let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
+    if reading {
+        let frame = app.frame_body.borrow();
+        // A reflow or paging in older input states needs a new measure. For
+        // appends the old cuts keep the document prefix in exactly its order.
+        if let Some(old) = frame.reveal.order
+            && old.width == width
+            && frame.reveal.room == room
+            && (old.prefix, old.inputs, old.extra) == (p, i, extra)
+        {
+            let pinned = selected_tail.is_some() && old.selected_tail == selected_tail;
+            if doc_scroll > 0 || pinned {
+                split = old.split;
+            }
+            if pinned {
+                // Keep the painted end through growth AND shrinkage. A
+                // fold must undo the offset added by the preceding open.
+                offset = frame
+                    .reveal
+                    .from_end
+                    .saturating_sub(frame.doc_len.saturating_sub(doc_len));
+                growth = doc_len.saturating_sub(frame.doc_len);
+            }
+        }
+    }
+    split.align(&prefix_index, notices);
+    let from_end = offset.saturating_add(growth).min(max_from_end);
     let mut laid = Laid::empty(
         max_from_end.saturating_add(question_overflow),
         room.max(1),
@@ -859,10 +925,18 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         room,
         from_end,
         question_overflow,
-        before_dialogue: prefix.len() - shares.0 + inputs - shares.1,
+        order: reading.then_some(PageOrder {
+            split,
+            width,
+            prefix: p,
+            inputs: i,
+            extra,
+            selected_tail,
+        }),
+        before_dialogue: split.older[0] + split.older[1],
         ..Default::default()
     };
-    let bands = viewport::bands(groups, shares, extra, room, body_height == 0);
+    let bands = split.bands(groups, extra);
     let mut base = 0;
     for (group, range) in &bands {
         let index = match group {
@@ -882,7 +956,9 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         (laid.reveal.from_end, inside) = app.reconcile_timeline(&laid.reveal, doc_len, &mut blocks);
     } else if main
         && growth > 0
-        && let Some(offset) = laid.reveal.expansion_offset(app, doc_len, from_end)
+        && let Some(offset) =
+            laid.reveal
+                .expansion_offset(app, doc_len, from_end, Some(&app.frame_body.borrow()))
     {
         // Open and load grow the document inside the pinned page. Keep the
         // original position for fold. Explicit paging owns its own offset.
@@ -4901,7 +4977,13 @@ impl App {
         let mut current = self.body_scroll.saturating_add(growth).min(max);
         // Only the first scroll from the pinned parent adopts the visible
         // window. Repeated keys before the next draw accumulate as usual.
-        if frame.reveal.pinned_parent == Some(current) {
+        if frame.reveal.pinned_parent == Some(current)
+            || (self.body_scroll == 0
+                && frame
+                    .reveal
+                    .order
+                    .is_some_and(|o| o.selected_tail == Some(self.scroll_doc)))
+        {
             current = frame.reveal.from_end + frame.reveal.question_overflow;
         }
         drop(frame);
@@ -4924,7 +5006,7 @@ impl App {
             let overflow = frame.reveal.question_overflow;
             frame
                 .reveal
-                .expansion_offset(self, doc, next.saturating_sub(overflow))
+                .expansion_offset(self, doc, next.saturating_sub(overflow), None)
                 .map_or(next, |offset| offset + overflow)
         } else {
             next

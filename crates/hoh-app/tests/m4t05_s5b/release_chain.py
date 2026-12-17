@@ -69,7 +69,15 @@ def measure(index, capture):
                 and rec.get('step') == 'driver' and not rec['cancel_errors'])
         assert capture == 'off' or rec['replay_reasons'] == []
         rows = [json.loads(line) for line in (ev / 'driver.jsonl').read_bytes().splitlines()]
-        [timeout] = [row for row in rows if row['kind'] == 'timeout']
+        # A driver refusal is terminal, not a missed input. Retain its exact
+        # public reason even though there is no timeout sample to extract.
+        timeouts = [row for row in rows if row['kind'] == 'timeout']
+        if not timeouts:
+            stops = [row['why'] for row in rows if row['kind'] == 'stop']
+            why = stops[0] if len(stops) == 1 and stops[0].startswith('observation_invalid:') else 'no input timeout'
+            brief.update(stop=why, usability='UNUSABLE', watch=rec['watch'])
+            return brief
+        [timeout] = timeouts
         source = rows[timeout['of']]
         assert source['expected'] == 'K4 n tool'
         brief.update(timeout=dict(action=source['expected'], elapsed_ns=timeout['mono_ns'] - source['mono_ns']),
@@ -91,8 +99,13 @@ def measure(index, capture):
 
 
 if mode == 'ababab':
-    arms = [measure(n, a) for n, a in enumerate(tui_perturb.ARMS * tui_perturb.PAIRS, 1)]
+    arms = []
     try:
+        for n, capture in enumerate(tui_perturb.ARMS * tui_perturb.PAIRS, 1):
+            arm = measure(n, capture)
+            arms.append(arm)
+            if 'stop' in arm:
+                raise tui_perturb.Unusable(arm['stop'])
         if any(a['status'] != 'PASS' for a in arms):
             raise tui_perturb.Unusable('incomplete scenario')
         verdict = tui_perturb.verdict([a['arm'] for a in arms])

@@ -452,6 +452,27 @@ impl Index {
         if i == 0 { 0 } else { self.slots[i - 1].end }
     }
 
+    /// Keep a wrapped row and all adjacent rows of one owner in the same band.
+    /// Prefer the end of that unit so the parent prefix still fits in the tail.
+    /// The newest unit instead keeps the tail (ADR-041 decision 12).
+    fn boundary(&self, cut: usize) -> usize {
+        let i = self.slots.partition_point(|s| s.end <= cut);
+        let Some(slot) = self.slots.get(i) else {
+            return self.len();
+        };
+        let same = |s: &Slot| slot.owner.is_some() && s.owner == slot.owner;
+        if self.before(i) == cut && (i == 0 || !same(&self.slots[i - 1])) {
+            return cut;
+        }
+        if let Some(next) = self.slots[i + 1..].iter().position(|s| !same(s)) {
+            return self.slots[i + next].end;
+        }
+        self.slots[..i]
+            .iter()
+            .rfind(|s| !same(s))
+            .map_or(0, |s| s.end)
+    }
+
     fn push(&mut self, item: Item, owner: Option<&str>, lines: usize) {
         let end = self.len() + lines;
         #[cfg(any(debug_assertions, test))]
@@ -918,29 +939,45 @@ pub(super) enum Source {
     Exchange,
 }
 
-/// Rows above the follow view, followed by the three visible tail shares.
-/// The summarized exchange remains pageable immediately before the tail.
-pub(super) fn bands(
-    lengths: [usize; 3],
-    visible: (usize, usize, usize),
-    exchange: usize,
-    room: usize,
-    append: bool,
-) -> [(Source, Range<usize>); 8] {
-    use Source::*;
-    let [p, i, d] = lengths;
-    let (ps, is, ds) = (p - visible.0, i - visible.1, d - visible.2);
-    let at_end = append || p + i + d <= room;
-    [
-        (Prefix, 0..ps),
-        (Input, 0..is),
-        (Dialogue, 0..ds),
-        (Exchange, 0..if at_end { 0 } else { exchange }),
-        (Prefix, ps..p),
-        (Input, is..i),
-        (Dialogue, ds..d),
-        (Exchange, 0..if at_end { exchange } else { 0 }),
-    ]
+/// DC-S5B3-VIEW. Store cuts from the beginning of each group, never distances
+/// from its moving tail. A frozen split costs no retained text or row index.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Split {
+    pub(super) older: [usize; 3],
+    // A summarized exchange normally precedes the three tail shares. When
+    // it followed them, new notices must still come after that exchange.
+    pub(super) exchange_after: Option<usize>,
+}
+
+impl Split {
+    pub(super) fn align(&mut self, prefix: &Index, dialogue: &Index) {
+        self.older[0] = prefix.boundary(self.older[0]);
+        self.older[2] = dialogue.boundary(self.older[2]);
+        self.exchange_after = self.exchange_after.map(|at| dialogue.boundary(at));
+    }
+
+    pub(super) fn bands(self, lengths: [usize; 3], exchange: usize) -> [(Source, Range<usize>); 9] {
+        use Source::*;
+        let [p, i, d] = lengths;
+        let [ps, is, ds] = self.older;
+        let after = self.exchange_after.unwrap_or(d);
+        let trailing = if self.exchange_after.is_some() {
+            exchange
+        } else {
+            0
+        };
+        [
+            (Prefix, 0..ps),
+            (Input, 0..is),
+            (Dialogue, 0..ds),
+            (Exchange, 0..exchange - trailing),
+            (Prefix, ps..p),
+            (Input, is..i),
+            (Dialogue, ds..after),
+            (Exchange, 0..trailing),
+            (Dialogue, after..d),
+        ]
+    }
 }
 
 #[cfg(any(debug_assertions, test))]
