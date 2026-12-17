@@ -1512,8 +1512,9 @@ class _Faults:
     def add(self, what: str, exc: OSError, pid: int|None=None) -> None:
         pids=self.entries.setdefault((what,exc.errno,str(exc.strerror or exc)),[])
         if pid is not None and pid not in pids:pids.append(pid)
-    def permanent(self) -> bool:
-        return any(eno not in TRANSIENT_ERRNOS for _,eno,_ in self.entries)
+    def permanent(self, *, but: str='') -> bool:
+        """Whether an error no retry ends was met, other than one of the call `but`."""
+        return any(eno not in TRANSIENT_ERRNOS and what!=but for what,eno,_ in self.entries)
     def note(self, text: str) -> None:
         self.entries.setdefault((text,0,''),[])
     def take(self, other: '_Faults', *, transient: bool=False) -> None:
@@ -1595,13 +1596,24 @@ class _Root:
         self.faults=_Faults();self.ends:dict[str,float]={};self.timed_out=False
         self.start:int|None=None;self.exit_code:int|None=None;self.state=LEADER_RUNNING
         if proc.returncode is None:
-            try:st=_read_proc_stat(proc.pid)
-            except OSError:st=None  # the pidfd path then asks for the session only
-            if st is not None:self.start=st['start']
+            self._identify()
         elif expect_running:self.lose('Popen.returncode already set at spawn')
         else:self.state=LEADER_REAPED;self.exit_code=proc.returncode
         self.grace_done=self.pre_reap_drained=self.state==LEADER_REAPED
         self.killed=self.post_reap_drained=self.zero_proved=self.proved_empty=False
+    def _identify(self) -> None:
+        """The start time of the child just spawned: by it a pidfd is verified and a scan knows the orphans of an observed
+        probe, so an error here is never passed over (C2, D4). A transient one is retried inside the step's bound; one
+        that stays is kept, and the call fails with it."""
+        end=time.monotonic()+_step_bound()
+        while True:
+            try:st=_read_proc_stat(self.pid)
+            except OSError as exc:
+                if exc.errno in TRANSIENT_ERRNOS and time.monotonic()<end:
+                    time.sleep(CLEANUP_RETRY_BACKOFF);continue
+                self.faults.add('stat',exc,self.pid);return
+            if st is not None:self.start=st['start']
+            return
     @property
     def unreaped(self) -> bool:
         return self.state in (LEADER_RUNNING,LEADER_EXITED_UNREAPED)
@@ -2648,7 +2660,7 @@ class _Trace:
         except OSError as exc:self.seen.add('stat',exc,pid);return None
     def _pin(self, pid: int, p: dict) -> None:
         """Record an untraced process with a pidfd on it; without a pidfd (an error other than ESRCH) it is still a
-        failure, never signalled, and finish() tries to pin it again and reports it left."""
+        failure, never signalled by its own number, and finish() tries to pin it again and reports it left."""
         fd=None;why=None
         try:fd=_sys_pidfd_open(pid)
         except (FileNotFoundError,ProcessLookupError):return  # gone since the scan read it
@@ -2702,24 +2714,31 @@ class _Trace:
             drain: Callable[[float],None]|None=None) -> None:
         """Until every tracee has exited and /proc names no other; a timeout fails with each tracee's state. The clock is
         read after the work, so an end that comes later than the deadline is refused (D3). A permanent error fails at
-        once, as a root that was lost does."""
+        once, as a root that was lost does, but for one: a refused pidfd_open hides nothing, its process is known. The
+        run has failed then, but goes on until its root has ended by itself. To stop there would have finish() end the
+        group of a root that still runs, and with it the process nothing pins, or leave and name that process when the
+        root was gone already: the outcome would hang on when the scan came (FL68-F4-LEAD-2). A kept error fails the run
+        whatever ends it, a signal included (C11), and the first one comes first (D4)."""
         deadline=self.created+OBSERVE_TIMEOUT;outlive=None
-        while True:
-            if interrupted():return
+        def failed(*why: str) -> MakeFailed:
+            return MakeFailed(f'{" ".join(argv)}: {"; ".join([*self.owner.faults.texts(),*why])}')
+        while not interrupted():
             self.seen.clear();got=self.poll();now=time.monotonic()
-            if self.root_state==LEADER_LOST:raise MakeFailed(f'{" ".join(argv)}: the observe root was lost')
+            if self.root_state==LEADER_LOST:raise failed('the observe root was lost')
             if outlive is None and self.root not in self.live:outlive=now+OUTLIVE
             done=(not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live
             self._keep();now=time.monotonic()
-            if self.seen.permanent():raise MakeFailed(f'{" ".join(argv)}: {"; ".join(self.seen.texts())}')
+            if self.seen.permanent(but='pidfd_open'):
+                self.owner.faults.take(self.seen,transient=True);raise failed()
             if now>deadline or (outlive is not None and now>outlive):
                 self.scan()
                 why=f'did not exit within {OBSERVE_TIMEOUT} s' if outlive is None or now>deadline else f'descendants outlived the probe by {OUTLIVE} s'
-                raise MakeFailed(f'{" ".join(argv)}: {why}; tracees: {self.diagnosis()}')
-            if done:return
+                raise failed(f'{why}; tracees: {self.diagnosis()}')
+            if done:break
             if not got:
                 if drain is not None:drain(0.0)
                 time.sleep(0.0005)
+        if self.owner.faults:raise failed()
     def _kill_tracees(self, tids: Iterable[int]|None=None, *, skip_root: bool=False) -> None:
         """SIGKILL by number to tracees of this thread, each looked at right before: one whose wait answers ECHILD is
         nobody of ours any more and is not signalled (D2). The root goes by its owner's state."""
