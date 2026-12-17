@@ -30,6 +30,9 @@ r2 是 r1 之上的增量。它不缩小范围、不降低门禁、不改 CONTRA
 | 应改 2 | 每个任务简报带逐 TEST 的表：输入、夹具版本、可见选择器、原始路径与反例 | 第 7 节“vA 与任务简报” | docs/24 2.16 |
 | 应改 3 | 只在交给 M7 的事项中记一行，不是 M6 的义务 | 交给 M7 的事项 | 裁定 Should-change 3 |
 | 备注 | C1、C4、C6–C10、C14–C19、C26、C27 不变；沿用严格的双 scope 与双 OS 读法；没有新的发布、付费服务或网络许可；r1 的两个日期都保留 | 文首；不变的部分 | 裁定 Notes；CR-030 r2 的所有者确认项 |
+| CR031R2-R-100（fix 1，medium） | OQ-M6-1 的一个问题同时写明两种来源：经 SSH 转发的浏览器与检查自己拉起的本机浏览器；AC-061-01、AC-060-03 各在 OPEN 标记旁加上 PROPOSED, pending owner 的写法；收口清单与影响列加入 M6-T05 与 TEST-060-03，M6-T05 的 done_when 加上与 M6-T03、M6-T08 相同的一句。OQ-M6-1 仍未决定，AC 没有放宽 | REQ-061 的引言、AC-061-01 与 TEST-061-01；AC-060-03 与 TEST-060-03；M6-T05；OQ-M6-1 与表后说明；应用步骤第 0 步 | `host/runner.rs` 给检查的命令设 `HOH_ATTEMPT_ID`；`host/processes.rs` 的 `ATTEMPT_ENV`；`host/origin.rs` 的 `observe`；`host/http.rs` 先判来源再读规格；`gate.rs` 的 `AGENT_KEPT_HOH`；CR-030 r2 把检查的 scope 算作 Attempt 的 cgroup |
+| CR031R2-R-101（fix 1，low） | AC-058-03 与 TEST-058-03 的同一组意图由五个增为八个：加入 developer 的职责覆盖、两级 fallback 的次序与一个自定义职位，取值与 AC-060-04 相同，使 AC-060-04 的“与 Web 的同一意图相同”有真实浏览器一侧的断言；AC 与 TEST 的数目不变 | AC-058-03、TEST-058-03；第 8 节 AC-058-03 一行 | 本文 AC-060-04 的 when、then 与 REQ-058 行为 8 |
+| CR031R2-R-102（fix 1，low） | “恢复默认”改走 RevisePrompt 之后重新验证 AC-047-02；写明 commands.kind 的 CHECK 需要前向迁移以及旧库升级与备份恢复的证明 | M6-T07 的 done_when | `crates/hoh-client/src/tui/settings.rs` 的 `restore`；REQ-047 的 AC-047-02（TEST-047-02，tui-pty）；`contracts/sql/001_initial.sql` 的 commands 表 |
 
 **作者另外发现的四处（不在刷新清单中）。**
 
@@ -398,8 +401,8 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
     {
       "id": "AC-058-03",
       "given": "两个同构的夹具项目 P1、P2（同一提交与同一 FakeAgent 脚本），各有一个 RUNNING 的 Run；两个项目的模式都为 BUILD，qa 的初始绑定显式设为 codex 与模型 m-old（不取缺省值，缺省的 qa 就是 pi）",
-      "when": "在 P1 用 TUI、在 P2 用 Web 页面依次完成同一组意图：切到 PLAN 模式、向 commander 发送输入“继续核对”、暂停、恢复、先取消一次、再把 qa 职位改为 pi 与模型 m-new；记录页面发出的全部 HTTP 请求；随后在 web/ 中重新生成 API 客户端；并对 openapi 的每个操作比较方法、路径与 host 实际注册的路由",
-      "then": "P1 与 P2 的 commands 行按顺序 kind 两两相同、payload 去掉 id、idempotency_key 与时间后相同，两个项目的事件 kind 序列相同；页面的请求只有外壳的 GET 与 openapi 声明的 /v1 操作，写请求只有 POST /v1/commands；重新生成的客户端与提交的文件逐字节相同；两端在提交前显示的差异、待生效状态与 checkpoint 之后 qa 的 Agent、模型和 role_epoch 各等于期望表，取消没有产生命令；openapi 声明的操作与 host 的路由一一对应（含 listSpecs 与 getCapabilities），删掉任一处理函数或把页面上的值换成另一职位的值都使本场景失败",
+      "when": "在 P1 用 TUI、在 P2 用 Web 页面依次完成同一组意图：切到 PLAN 模式、向 commander 发送输入“继续核对”、暂停、恢复、先取消一次、再把 qa 职位改为 pi 与模型 m-new；再依次修改 developer 的职责覆盖、修改它两级 fallback 的次序、新增一个自定义职位，各提交一次，取值与 AC-060-04 的同一意图相同；记录页面发出的全部 HTTP 请求；随后在 web/ 中重新生成 API 客户端；并对 openapi 的每个操作比较方法、路径与 host 实际注册的路由",
+      "then": "P1 与 P2 的 commands 行按顺序 kind 两两相同、payload 去掉 id、idempotency_key 与时间后相同，两个项目的事件 kind 序列相同；页面的请求只有外壳的 GET 与 openapi 声明的 /v1 操作，写请求只有 POST /v1/commands；重新生成的客户端与提交的文件逐字节相同；两端在提交前显示的差异、待生效状态与 checkpoint 之后 qa 的 Agent、模型和 role_epoch 各等于期望表，取消没有产生命令；职责覆盖、fallback 次序与自定义职位各恰产生一条 ConfigureTeam，两端的差异与规范化载荷相同并等于期望表；openapi 声明的操作与 host 的路由一一对应（含 listSpecs 与 getCapabilities），删掉任一处理函数或把页面上的值换成另一职位的值都使本场景失败",
       "test_id": "TEST-058-03"
     },
     {
@@ -516,8 +519,8 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
     "check_id": "web-e2e",
     "fixture": "两个同构夹具项目 P1、P2（同一提交与 FakeAgent 脚本）+ P1 的 TUI（PTY）+ P2 的 Playwright 页面 + web/ 的客户端生成器；qa 的初始绑定显式为 codex 与模型 m-old，模式为 BUILD；期望表",
     "steps": [
-      "P1 在 TUI 中完成五个意图",
-      "P2 在页面中完成同样五个意图并记录全部请求",
+      "P1 在 TUI 中完成八个意图（含 developer 的职责覆盖、两级 fallback 的次序与一个自定义职位，取值与 AC-060-04 相同）",
+      "P2 在页面中完成同样八个意图并记录全部请求",
       "导出两个项目的 commands 与事件 kind 序列",
       "重新生成 API 客户端并比较",
       "比较 openapi 的操作与 host 注册的路由"
@@ -528,6 +531,7 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "页面请求只有外壳 GET 与 openapi 声明的 /v1 操作，写只有 POST /v1/commands",
       "重新生成的客户端逐字节相同",
       "两端的差异、待生效与生效后的 Agent、模型、epoch 等于期望表，取消无命令",
+      "职责覆盖、两级 fallback 的次序与自定义职位各恰一条 ConfigureTeam，两端的规范化载荷相同且等于期望表",
       "操作与路由一一对应，含 listSpecs 与 getCapabilities",
       "删掉一个处理函数的变体变红"
     ],
@@ -608,7 +612,7 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
 
 `contracts/requirements.json` 中 REQ-061 的整个对象换为下文（旧：outline，只有 summary 与一条 AC-061-01；第 2 稿改写行为 4 并增加 AC-061-04，CR31D-07；第 3 稿给行为 4、失败模式、AC-061-03、-04 与决定加上 403 的 details.reason，CR31D-53；r2 更正行为 4 的端口规则，给四条 AC 追加独立期望值，并把依赖转发批准的子句标为 OPEN — owner decision OQ-M6-1，RF-001、-006）。
 
-**OPEN — owner decision OQ-M6-1（r2，RF-001）。** r1 的 AC-061-03 要求经 SSH 转发的批准被判为 user。main 的 REQ-008 写明“同用户的服务或端口转发来的请求不被当作用户批准”，`host/origin.rs` 的 `service_or_proxy` 把 ssh、sshd 与 sshd-session 判为 `origin_unknown`（ADR-038），所以这一子句在现有规则下不可能成立。r2 不改 REQ-008，也不删去 r1 的子句：下面的 AC 同时写出 r1 原文（标 OPEN）与 lead 建议的写法（标 “PROPOSED, pending owner”）。**在所有者决定之前，建议的写法不满足 r1 的子句**，任何报告都不得把它记为 r1 子句已通过；带这两个标记的条文不能应用到 contracts/（见“应用时的步骤”第 0 步）：
+**OPEN — owner decision OQ-M6-1（r2，RF-001）。** r1 的 AC-061-03 要求经 SSH 转发的批准被判为 user。main 的 REQ-008 写明“同用户的服务或端口转发来的请求不被当作用户批准”，`host/origin.rs` 的 `service_or_proxy` 把 ssh、sshd 与 sshd-session 判为 `origin_unknown`（ADR-038），所以这一子句在现有规则下不可能成立。r2 不改 REQ-008，也不删去 r1 的子句：下面的 AC 同时写出 r1 原文（标 OPEN）与 lead 建议的写法（标 “PROPOSED, pending owner”）。AC-061-01（以及 REQ-060 的 AC-060-03）的批准来自另一种来源，即检查自己拉起的本机浏览器：在 Runtime 的 Attempt 执行的检查中，它是 marker、ancestor_marker 或 attempt_cgroup，同样不是 user；这两条各有自己的 PROPOSED 写法，由同一个 OQ-M6-1 一并决定（fix 1，R-100）。**在所有者决定之前，建议的写法不满足 r1 的子句**，任何报告都不得把它记为 r1 子句已通过；带这两个标记的条文不能应用到 contracts/（见“应用时的步骤”第 0 步）：
 
 ```json
 {
@@ -650,7 +654,7 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "id": "AC-061-01",
       "given": "Run R 处于有待答问题、待批修订与证据的夹具状态，模式为 BUILD，qa 的初始绑定显式为 codex（不取缺省值）；Chromium 与 Firefox",
       "when": "只用键盘（Tab、Shift+Tab、Enter、Space、Esc、方向键）依次完成：在 Specs 批准修订、在 Overview 把模式改为 PLAN、发送输入、暂停并恢复、在 Settings 把 qa 改为 pi（先查看差异）、在 Quality 打开一份证据；在七个页面默认状态与打开的批准对话框上运行 axe-core；另在单独的 Run 中只用键盘编辑并预览一份 Prompt 覆盖后取消、再保存，答复一个问题，取消一个 Run，并在页面获得焦点时制造一次写入冲突与一次断线重连",
-      "then": "commands 依次新增 ApproveSpec、SetMode、SendInput、PauseRun、ResumeRun、ConfigureTeam 且都被接受，过程中没有鼠标事件；每次 Tab 后获得焦点的元素可见（outline 或 box-shadow 不为 none）并有可访问名称；Esc 关闭对话框前后 Run 的状态与 revision 不变；两种浏览器中 axe-core 的 WCAG 2.1 A/AA 违规都为 0；获得焦点的职位、修改后的模型、差异、团队 revision 与 checkpoint 状态以可访问名称读出并等于期望表；RevisePrompt、AnswerQuestion 与 CancelRun 各被接受一次，取消编辑不产生命令；冲突与重连各由 aria-live 区域播报一次；在列表中选择、筛选、翻页、调整窗口与重新加载之后，选中的项仍在屏幕上，或显示正确的空状态。【OPEN — owner decision OQ-M6-1：本条的批准在 host 所在机器的浏览器中以键盘完成，不经转发；它只在 host 判定来源为 user 时成立。测试设计须写明在冻结的检查规则下怎样取得真实的用户来源；去掉标记、更换父进程、伪造或由检查自身发起的批准成功都不算】",
+      "then": "commands 依次新增 ApproveSpec、SetMode、SendInput、PauseRun、ResumeRun、ConfigureTeam 且都被接受，过程中没有鼠标事件；每次 Tab 后获得焦点的元素可见（outline 或 box-shadow 不为 none）并有可访问名称；Esc 关闭对话框前后 Run 的状态与 revision 不变；两种浏览器中 axe-core 的 WCAG 2.1 A/AA 违规都为 0；获得焦点的职位、修改后的模型、差异、团队 revision 与 checkpoint 状态以可访问名称读出并等于期望表；RevisePrompt、AnswerQuestion 与 CancelRun 各被接受一次，取消编辑不产生命令；冲突与重连各由 aria-live 区域播报一次；在列表中选择、筛选、翻页、调整窗口与重新加载之后，选中的项仍在屏幕上，或显示正确的空状态。【OPEN — owner decision OQ-M6-1：本条的批准在 host 所在机器的浏览器中以键盘完成，不经转发；它只在 host 判定来源为 user 时成立。测试设计须写明在冻结的检查规则下怎样取得真实的用户来源；去掉标记、更换父进程、伪造或由检查自身发起的批准成功都不算】【PROPOSED, pending owner：检查自己拉起的浏览器以键盘走到批准对话框，并核对焦点与可访问名称；它的提交只作为拒绝对照：来源为 marker、ancestor_marker 或 attempt_cgroup，得到 403 SPEC_APPROVAL_NOT_USER 且 details.reason 等于该来源，没有新修订、没有采用，页面显示该原因且不进入重新授权。六个命令中的 ApproveSpec 由同一 host 上可单独归属的真实用户路径提交：一个人在 host 所在机器的键盘前自己运行 hoh web，在自己打开的浏览器中只用键盘批准同一提议（Chromium 与 Firefox 的夹具各一次），host 判定来源为 user，恰写入预期的一个修订，检查的页面收敛到同一修订；其余五个命令与本条的其他断言不变。这一步记为 runbook 步骤，写明操作者、时间、浏览器与版本、候选，以及 host 侧来源为 user 的证据；没有人执行时为 NOT_RUN，不算通过。去掉标记、更换父进程、伪造或由检查自身发起的批准成功都不算。这一写法在所有者决定之前不满足 r1 的子句】",
       "test_id": "TEST-061-01"
     },
     {
@@ -700,7 +704,9 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "七页与对话框运行 axe-core",
       "导出 commands",
       "只用键盘编辑、预览、取消与保存一份 Prompt 覆盖，答复问题，取消一个 Run",
-      "制造一次写入冲突与一次断线重连并记录 aria-live 播报"
+      "制造一次写入冲突与一次断线重连并记录 aria-live 播报",
+      "（PROPOSED, pending owner）检查的浏览器以键盘提交批准，作为拒绝对照",
+      "（PROPOSED, pending owner）一个人在 host 所在机器的键盘前，用自己打开的浏览器只以键盘批准同一提议，记为 runbook 步骤"
     ],
     "pass_criteria": [
       "六个命令依次被接受且无鼠标事件",
@@ -710,7 +716,10 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "焦点职位、模型、差异、revision 与 checkpoint 状态的可访问名称等于期望表",
       "冲突与重连各播报一次",
       "选择、筛选、翻页、缩放窗口与重载后选中项仍可见或为正确的空状态",
-      "批准只在来源被判为 user 时计入（OPEN — owner decision OQ-M6-1）"
+      "批准只在来源被判为 user 时计入（OPEN — owner decision OQ-M6-1）",
+      "（PROPOSED, pending owner）检查的浏览器的批准是 403 SPEC_APPROVAL_NOT_USER，reason 等于它的来源，无修订、无采用、无重新授权",
+      "（PROPOSED, pending owner）真实用户路径恰写入预期的一个修订，有 host 侧来源为 user 的证据，检查的页面收敛；没有人执行时为 NOT_RUN",
+      "在所有者决定之前，PROPOSED 各项通过不等于 r1 子句通过"
     ],
     "observables": [
       "键盘事件日志",
@@ -1134,7 +1143,7 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
     {
       "id": "AC-060-03",
       "given": "团队配置 revision t；Run R 有待批的规格修订（spec_approval 问题，摘要 S2）；页面 A、B 都显示 Settings 与 Specs；qa 的初始绑定显式为 claude（不取缺省值 pi）",
-      "when": "页面 B 先把 qa 改为 pi（ConfigureTeam，被接受）；页面 A 随后以 revision t 把 qa 改为 codex；用户在工作树中改一份规格 Markdown 并重新生成索引（摘要 S3）后，页面 A 以 S2 批准【OPEN — owner decision OQ-M6-1：该批准由本机的真实用户来源提交；来源先于摘要判定，来源不是 user 时得到的是 403 SPEC_APPROVAL_NOT_USER，不能以它代替本条的 409】",
+      "when": "页面 B 先把 qa 改为 pi（ConfigureTeam，被接受）；页面 A 随后以 revision t 把 qa 改为 codex；用户在工作树中改一份规格 Markdown 并重新生成索引（摘要 S3）后，页面 A 以 S2 批准【OPEN — owner decision OQ-M6-1：该批准由本机的真实用户来源提交；来源先于摘要判定，来源不是 user 时得到的是 403 SPEC_APPROVAL_NOT_USER，不能以它代替本条的 409】【PROPOSED, pending owner：页面 A 是检查自己拉起的浏览器，它以 S2 的批准只作为拒绝对照：来源为 marker、ancestor_marker 或 attempt_cgroup，得到 403 SPEC_APPROVAL_NOT_USER 且 details.reason 等于该来源，不进入摘要比较，没有新修订。本条的 409 由同一 host 上可单独归属的真实用户路径取得：一个人在 host 所在机器的键盘前自己运行 hoh web，S3 生成之前在自己打开的浏览器中显示 Specs（S2），S3 生成之后以键盘批准，得到本条 then 所写的 409 SPEC_CONFLICT；两个摘要与重新加载 Specs 在该页面上核对。这一步记为 runbook 步骤，写明操作者、时间、浏览器与版本、候选；host 侧来源为 user 的证据就是越过来源判定之后的这个 409；没有人执行时为 NOT_RUN，不算通过。去掉标记、更换父进程、伪造或由检查自身发起的结果都不算。这一写法在所有者决定之前不满足 r1 的子句】",
       "then": "页面 A 的 ConfigureTeam 返回 409 STALE_REVISION 且 current_revision=t+1，页面显示当前绑定 qa→pi 与自己改动的差异，没有覆盖；批准返回 409 SPEC_CONFLICT 且 details 含 expected=S2 与 actual=S3，没有新修订，页面显示两个摘要并重新加载 Specs；team_revisions 只多了 B 的一行；B 的改动在 checkpoint 之前只改变团队 revision，Run 中 qa 的生效绑定与 epoch 不变，之后才为 pi 与 epoch+1；两个页面显示的差异逐行等于手写的期望，A 的草稿保留",
       "test_id": "TEST-060-03"
     },
@@ -1237,6 +1246,7 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "页面 A 以旧 revision 提交 ConfigureTeam",
       "改规格 Markdown 并重新生成索引",
       "页面 A 以旧摘要批准",
+      "（PROPOSED, pending owner）页面 A 的批准作为拒绝对照；一个人在 host 所在机器的键盘前，用自己打开的浏览器以旧摘要批准，记为 runbook 步骤",
       "导出 team_revisions 与 specs"
     ],
     "pass_criteria": [
@@ -1246,7 +1256,10 @@ M6-T02 在 web-e2e 中逐项比较 openapi 的方法、路径、操作名与 hos
       "team_revisions 只多一行",
       "checkpoint 之前 qa 的生效绑定不变，之后为 pi 与 epoch+1",
       "两页的差异等于手写期望，A 的草稿保留",
-      "批准的来源为 user 时才得到 SPEC_CONFLICT（OPEN — owner decision OQ-M6-1）"
+      "批准的来源为 user 时才得到 SPEC_CONFLICT（OPEN — owner decision OQ-M6-1）",
+      "（PROPOSED, pending owner）页面 A 的批准是 403 SPEC_APPROVAL_NOT_USER，reason 等于它的来源，无新修订",
+      "（PROPOSED, pending owner）真实用户路径得到 409 SPEC_CONFLICT，含 S2 与 S3，无新修订；没有人执行时为 NOT_RUN",
+      "在所有者决定之前，PROPOSED 各项通过不等于 r1 子句通过"
     ],
     "observables": [
       "HTTP 响应",
@@ -1839,7 +1852,7 @@ r2 的拆分（RF-002，C30）以 CR-030 r2 的“M5 与 M6 任务对象”引�
       "AC-060-04",
       "AC-060-05"
     ],
-    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。Web Settings 的团队编辑与 TUI 的 /team、/model 产生同一种 ConfigureTeam 命令；提交前显示差异，取消不产生命令，冲突保留草稿；待生效、交接与失败按 REQ-019 显示。Prompt 编辑按 CR-031 C28：新的类型化命令 RevisePrompt 经既有的 POST /v1/commands 与同一 CommandService，不增加第二个写接口；只写 project 层；基准修订与基准摘要不符为 409 STALE_REVISION；先写内容对象、再提交命令事务、最后以 ADR-034 的旁注与原子改名更新覆盖文件，kill -9 落在任意两步之间时启动 reconcile 使文件与已提交的修订一致，并有测试；TUI 的设置页改用同一命令，原有的本地“恢复默认”不再绕过它。预览是只读操作，由装箱所用的同一函数得出。协议（Command.kind 与 payload）、openapi 的预览操作、Rust 枚举与 SQL 的 commands.kind 由本任务自己的 CR 更改：TDD 之前写出并经独立审查、批准后重锁；SQL 只加新的前向迁移，编号取当时 main 的下一个，不改写已应用的迁移，按 M5-T05 的规则验证旧库升级与备份恢复；跑完整的 cargo test --workspace --locked。Prompt 修订的事件登记进 kinds.rs 并给出层级（AC-013-04）。AC-060-04 在 tui-pty 中以真实 PTY 执行，另一客户端用 web/ 生成的 API 客户端，真实浏览器的一半由 TEST-058-03 覆盖，两份证据来自同一候选；web-e2e 与 tui-pty 的检查脚本登记本任务的 TEST id，缺任一个即失败。命令面的粘贴、多行与未知斜杠命令不会安排修改。本任务改并发写与恢复，按 docs/19 由两名互补的审查者审查。"
+    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。Web Settings 的团队编辑与 TUI 的 /team、/model 产生同一种 ConfigureTeam 命令；提交前显示差异，取消不产生命令，冲突保留草稿；待生效、交接与失败按 REQ-019 显示。Prompt 编辑按 CR-031 C28：新的类型化命令 RevisePrompt 经既有的 POST /v1/commands 与同一 CommandService，不增加第二个写接口；只写 project 层；基准修订与基准摘要不符为 409 STALE_REVISION；先写内容对象、再提交命令事务、最后以 ADR-034 的旁注与原子改名更新覆盖文件，kill -9 落在任意两步之间时启动 reconcile 使文件与已提交的修订一致，并有测试；TUI 的设置页改用同一命令，原有的本地“恢复默认”不再绕过它。改用之后在同一候选上重跑 TEST-047-02，重新验证 AC-047-02（恢复默认后 project 层覆盖文件被删除，下一 Attempt 用 builtin，安装资源的 sha256 不变）；commands.kind 的 CHECK（contracts/sql/001_initial.sql）不含 RevisePrompt，须以前向迁移加入，并附旧库升级与备份恢复的证明。预览是只读操作，由装箱所用的同一函数得出。协议（Command.kind 与 payload）、openapi 的预览操作、Rust 枚举与 SQL 的 commands.kind 由本任务自己的 CR 更改：TDD 之前写出并经独立审查、批准后重锁；SQL 只加新的前向迁移，编号取当时 main 的下一个，不改写已应用的迁移，按 M5-T05 的规则验证旧库升级与备份恢复；跑完整的 cargo test --workspace --locked。Prompt 修订的事件登记进 kinds.rs 并给出层级（AC-013-04）。AC-060-04 在 tui-pty 中以真实 PTY 执行，另一客户端用 web/ 生成的 API 客户端，真实浏览器的一半由 TEST-058-03 覆盖，两份证据来自同一候选；web-e2e 与 tui-pty 的检查脚本登记本任务的 TEST id，缺任一个即失败。命令面的粘贴、多行与未知斜杠命令不会安排修改。本任务改并发写与恢复，按 docs/19 由两名互补的审查者审查。"
   },
   {
     "id": "M6-T05",
@@ -1866,7 +1879,7 @@ r2 的拆分（RF-002，C30）以 CR-030 r2 的“M5 与 M6 任务对象”引�
       "AC-060-02",
       "AC-060-03"
     ],
-    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。host 端 SSE 对超过已提交水位的游标返回 409 CONFLICT 与 details{reason: cursor_ahead, watermark}（REQ-059 行为 5），另有 hoh-app 的 integration 测试覆盖它与 after/Last-Event-ID 矛盾的既有 409；debug 接缝（关闭 SSE 连接）只在 debug 构建中存在，release_seams.sh 核对 release 中没有（r2：凡注入故障的实现只在测试目标中，由测试进程内的 host 承载，真实浏览器从外部连接；release_seams.sh 的清单加入本任务的每个接缝并有带接缝的对照）。页面的重新授权（REQ-059 行为 7，C21）：同源 BroadcastChannel 交接与 project_id 核对，token 不进入任何存储，以真实的 host 重启换 token 测试（AC-059-05），不使用固定的测试 token。web/ 的 e2e 构建（vite build --mode e2e，输出目录与 web/dist 不同）提供消费暂停接缝，web-e2e 中有一项核对发布用的 web/dist 不含该接缝的标识（C24）。本任务改连接生命周期与并发写，按 docs/19 由两名互补的审查者审查。 r2：本任务在 getRun 的 projection 中加入 project_id（来自 host 自己的项目身份，不来自请求），新旧两个标签页都据它核对；缺少、404 或不同一律不采用。cursor_ahead 在写出任何 SSE 字节之前判定，等于 H 的游标被接受，after 与 Last-Event-ID 矛盾的既有 409 优先。启动按 CR-062 的有界历史：尾页、向前翻页、H0 之后的 SSE；单条事件大于队列字节上限时显示占位并按需读取，有单独的测试。AC-059-03 (d) 用 M5-T05 真实的备份与恢复；(a) 停机复制数据库的确定性子例保留，两者不互相代替。REQ-060 的冲突场景以 M6-T07 交付的真实编辑器进行。"
+    "done_when": "本任务 acceptance 所列的AC在冻结候选上有PASS证据（degradable需求可为带诊断与上游引用的DEGRADED）。host 端 SSE 对超过已提交水位的游标返回 409 CONFLICT 与 details{reason: cursor_ahead, watermark}（REQ-059 行为 5），另有 hoh-app 的 integration 测试覆盖它与 after/Last-Event-ID 矛盾的既有 409；debug 接缝（关闭 SSE 连接）只在 debug 构建中存在，release_seams.sh 核对 release 中没有（r2：凡注入故障的实现只在测试目标中，由测试进程内的 host 承载，真实浏览器从外部连接；release_seams.sh 的清单加入本任务的每个接缝并有带接缝的对照）。页面的重新授权（REQ-059 行为 7，C21）：同源 BroadcastChannel 交接与 project_id 核对，token 不进入任何存储，以真实的 host 重启换 token 测试（AC-059-05），不使用固定的测试 token。web/ 的 e2e 构建（vite build --mode e2e，输出目录与 web/dist 不同）提供消费暂停接缝，web-e2e 中有一项核对发布用的 web/dist 不含该接缝的标识（C24）。本任务改连接生命周期与并发写，按 docs/19 由两名互补的审查者审查。 r2：本任务在 getRun 的 projection 中加入 project_id（来自 host 自己的项目身份，不来自请求），新旧两个标签页都据它核对；缺少、404 或不同一律不采用。cursor_ahead 在写出任何 SSE 字节之前判定，等于 H 的游标被接受，after 与 Last-Event-ID 矛盾的既有 409 优先。启动按 CR-062 的有界历史：尾页、向前翻页、H0 之后的 SSE；单条事件大于队列字节上限时显示占位并按需读取，有单独的测试。AC-059-03 (d) 用 M5-T05 真实的备份与恢复；(a) 停机复制数据库的确定性子例保留，两者不互相代替。REQ-060 的冲突场景以 M6-T07 交付的真实编辑器进行。AC-060-03 中标为 OPEN 的批准子句按 OQ-M6-1 的所有者决定执行，未决定时本任务不得记为完成。"
   },
   {
     "id": "M6-T08",
@@ -1993,7 +2006,7 @@ r2 的拆分（RF-002，C30）以 CR-030 r2 的“M5 与 M6 任务对象”引�
 | M6-T02 | AC-057-05 | web-e2e | 带 Web 的 vA、vB、最小安装与访问步骤、资产查找、升级重启（本任务）；双 OS 全新 VM 与 VM 内浏览器驱动（M5-T08）；安装、systemd --user unit 与 deployment 脚本（M2-T14）；host 的发现与拉起（M2-T12、M2-T06）；用户操作的受理与 FakeAgent 世界（M2-T13） |
 | M6-T02 | AC-058-01 | web-e2e | hoh web 入口、外壳路由、资产的 Content-Type 与 token 处理、listSpecs 与 getCapabilities 的路由（本任务）；host 的发现与拉起、Host/Origin/token、SSE（M2-T12、M2-T06、M2-T14）；PauseRun（M2-T06）；团队配置的模型名（M2-T07）；hoh -p --detach 与 FakeAgent 世界（M2-T13） |
 | M6-T02 | AC-058-02 | web-e2e | 七个页面、listSpecs、getCapabilities、getSettings（本任务）；getRun 的 progress、ui、status、activity 投影与 TUI 状态栏四组（M4-T06、M4-T02）；/v1/timeline、BlockDescriptor 与归属（M4-T03、M4-T09）；八类块（M4-T05）；evidence、artifact 与 text_kind（M4-T03）；tasks 路由与规格索引（M3-T07、M3-T02）；acceptance 与 issues（M2-T18）；team、待生效变更、交接与能力探测失败（M2-T07、M2-T17、M2-T15）；Prompt 各层与修订（M3-T03）；费用与预算投影（M2-T19）；发布验证的范围（M5-T07） |
-| M6-T07 | AC-058-03 | web-e2e | Web 的团队编辑与提交（本任务）；生成的客户端、路由核对与基本操作（M6-T02）；SetMode、SendInput 与 TUI 的模式切换和输入（M3-T09、M4-T02、M4-T07）；PauseRun、ResumeRun（M2-T06、M2-T13）；ConfigureTeam 与 checkpoint（M2-T07、M2-T17） |
+| M6-T07 | AC-058-03 | web-e2e | Web 与 TUI 的团队编辑与提交，含职责覆盖、两级 fallback 与自定义职位（本任务）；生成的客户端、路由核对与基本操作（M6-T02）；SetMode、SendInput 与 TUI 的模式切换和输入（M3-T09、M4-T02、M4-T07）；PauseRun、ResumeRun（M2-T06、M2-T13）；ConfigureTeam 与 checkpoint（M2-T07、M2-T17） |
 | M6-T07 | AC-058-04 | web-e2e | 待生效与交接的显示（本任务）；团队 revision 与绑定（M2-T07）；checkpoint 交接与 role_epoch（M2-T17）；能力探测与失败（M2-T15）；实际解析的模型与 activity 投影（M4-T02、M4-T06、M4-T09）；Team 与 Overview 页（M6-T02） |
 | M6-T07 | AC-058-05 | web-e2e | RevisePrompt、编辑器与预览（本任务）；四层 Prompt、覆盖文件与漂移（M3-T03）；装箱（M2-T09）；命令服务与幂等（M2-T12）；迁移的升级与备份恢复（M5-T05）；只读的各层视图（M6-T02） |
 | M6-T07 | AC-060-04 | tui-pty | 两端同一命令与差异（本任务）；TUI 的设置与团队页、PTY 与 tui-pty 检查（M4-T08、M4-T02、M1-T08）；输入与粘贴（M4-T07、M3-T09）；ConfigureTeam、fallback 与能力匹配（M2-T07、M2-T15）；交接（M2-T17）；生成的客户端（M6-T02） |
@@ -2234,9 +2247,11 @@ r2 重核决定记录：现为 17 行，sha256 `f73fd84f520e5a5ae65a8cc12e50d373
 
 | ID | 状态 | 问题 | r1 的子句（保留，未执行） | lead 建议的写法（PROPOSED, pending owner） | 影响 |
 |---|---|---|---|---|---|
-| OQ-M6-1 | OPEN，等待所有者 | 经 SSH 端口转发的浏览器怎样满足“批准” | AC-061-03：经转发的页面批准规格，批准的来源为 user | 经同一端口的转发，真实浏览器证明 Overview 与一次模式写入；转发来的批准被拒，原因恰为 origin_unknown，没有新修订、没有受理、不触发重新授权；随后同一提案在同一 host 上经可单独归属的真实用户路径（VM 内的浏览器与键盘）批准，转发的浏览器显示收敛。每种拒绝来源、三个批准入口与重放各有对照；去掉标记、改挂父进程、伪造来源或由检查自己发起的“成功”都不可接受 | AC-061-03、AC-061-01、AC-060-03 中标记的批准子句；A3-1；所有者表的 O1 行；M6-T08 与 M6-T03 的完成 |
+| OQ-M6-1 | OPEN，等待所有者 | M6 有三条 AC 要在浏览器中批准，而 REQ-008 只认来源为 user 的批准。可用的两种浏览器来源都不是 user：(a) 经 SSH 端口转发的浏览器（AC-061-03），对端是 sshd 会话进程，为 origin_unknown；(b) 检查自己拉起的本机浏览器（AC-061-01、AC-060-03），在 Runtime 的 Attempt 执行的冻结检查中为 marker、ancestor_marker 或 attempt_cgroup。REQ-008 不变时，是否同意这两种来源都只用来证明页面、批准以外的写入与批准被拒，三条 AC 的批准子句改由同一 host 上可单独归属的真实用户路径（浏览器与键盘，不由检查发起）证明？ | AC-061-03：经转发的页面批准规格，批准的来源为 user。AC-061-01：只用键盘在 Specs 批准修订，ApproveSpec 被接受。AC-060-03：页面 A 以 S2 批准，得到 409 SPEC_CONFLICT（来源须先被判为 user） | AC-061-03，来源 (a)：经同一端口的转发，真实浏览器证明 Overview 与一次模式写入；转发来的批准被拒，原因恰为 origin_unknown，没有新修订、没有受理、不触发重新授权；随后同一提案在同一 host 上经可单独归属的真实用户路径（VM 内的浏览器与键盘）批准，转发的浏览器显示收敛。AC-061-01 与 AC-060-03，来源 (b)：检查的浏览器的批准只作为拒绝对照，原因等于它的来源，没有新修订；批准（AC-061-01）与 409 SPEC_CONFLICT（AC-060-03）由一个人在 host 所在机器的键盘前、用自己打开的浏览器取得，记为 runbook 步骤并附 host 侧来源为 user 的证据，没有人执行时为 NOT_RUN。每种拒绝来源、三个批准入口与重放各有对照；去掉标记、改挂父进程、伪造来源或由检查自己发起的“成功”都不可接受 | AC-061-03、AC-061-01、AC-060-03 中标记的批准子句与对应的 TEST-061-03、TEST-061-01、TEST-060-03；A3-1；所有者表的 O1 行；M6-T05、M6-T08 与 M6-T03 的完成 |
 
-main 的 REQ-008 行为 1 与 ADR-038 把转发来的批准判为非用户，本 CR 不改它。**建议的写法在所有者决定之前不满足 r1 的子句**：两种文字并列，实现任务不得自行选一种并记为完成。若所有者选择让转发的批准本身成功，需要另一份经审查的用户归属契约，不在本 CR 中。不依赖它的工作照常进行：浏览、模式写入、来源拒绝与 M6 的其他 AC。
+main 的 REQ-008 行为 1 与 ADR-038 把转发来的批准判为非用户，本 CR 不改它。**建议的写法在所有者决定之前不满足 r1 的子句**：两种文字并列，实现任务不得自行选一种并记为完成。若所有者选择让转发的批准或检查的浏览器的批准本身成功，需要另一份经审查的用户归属契约，不在本 CR 中。不依赖它的工作照常进行：浏览、模式写入、来源拒绝与 M6 的其他 AC。
+
+来源 (b) 的依据（fix 1，R-100）：Runtime 执行检查时给命令设 `HOH_ATTEMPT_ID`（`host/runner.rs`，名称见 `host/processes.rs` 的 `ATTEMPT_ENV`），检查拉起的浏览器继承它；`host/origin.rs` 的 `observe` 依次判为 marker（浏览器自身的环境带标记）、ancestor_marker（只有祖先带标记）或 attempt_cgroup（CR-030 r2 起，检查的 scope 也算 Attempt 的 cgroup）。同一检查在没有标记的 shell 或 CI 中执行时，host 可能判为 user，但那仍是由检查发起的批准，不算用户批准。main 只在拒绝的响应中给出来源，被接受的命令与事件不记来源，所以 runbook 步骤的 host 侧证据是：ApproveSpec 被接受并恰写入一个修订（AC-060-03 中为越过来源判定之后的 409 SPEC_CONFLICT），连同批准时对端进程的身份、祖先链与 cgroup 的记录。
 
 ## 不变的部分
 
@@ -2377,7 +2392,7 @@ r2 的增量：新增四条 AC、收窄 C25、重排任务、承接发布证据�
 
 r2（RF-010）：应用的对象是“已应用 CR-030 r2 的 main”，不是 r1 写作时的基线；下面的步骤以 r2 的文字为准，r1 的应用脚本不能直接使用。
 
-0. **先收口 OQ-M6-1。** 所有者决定之后，把 REQ-060、REQ-061 中并列的两种文字收成一种（AC-060-03、AC-061-01、AC-061-03 与对应 TEST、REQ-061 的引言、M6-T03 与 M6-T08 的 done_when），经差异审查后再应用；未决定时不得把含 OPEN 标记的对象写进受锁契约，也不得自行取 PROPOSED 的写法。
+0. **先收口 OQ-M6-1。** 所有者决定之后，把 REQ-060、REQ-061 中并列的两种文字收成一种（AC-060-03、AC-061-01、AC-061-03 与对应的 TEST-060-03、TEST-061-01、TEST-061-03、REQ-061 的引言、M6-T03、M6-T05 与 M6-T08 的 done_when），经差异审查后再应用；未决定时不得把含 OPEN 标记的对象写进受锁契约，也不得自行取 PROPOSED 的写法。
 1. 按当时的 main 重核本 CR：“对未应用规格的假设”逐条核对（CR-028、CR-030 已应用后的 requirements、openapi、protocol、development-tasks），第 8 节的闭包表按实际应用的 M5 任务重新机械核对（r2 已换成实际任务），连同“删去一个祖先”的反例；核对 M4 已验收的 activity、status 形状（P1、P2、CR-064、CR-065）与第 9 节；有变化的先写进本 CR 的更正、经审查后再应用。
 2. 按 docs/21 的“基线变更的机械步骤”在工作树中应用第 3–7 节的片段（都是完整对象：六个需求对象与它们的场景整体替换，REQ-018 的 decisions 末尾追加一条，ErrorCode 的 enum 末尾追加一个值，openapi 增加两条路径、在 `/v1/events` 的说明末尾追加一句并替换 `components.responses.Forbidden`，M6 的任务按第 7 节替换与插入；r2：submitCommand 的 403 与 projection.project_id 按第 5 节补充；M6-T02、T03、T04 取代的是 CR-030 r2 应用后的同 id 对象，REQ-056、REQ-057 的文字与场景不动；合并而不是覆盖此后增加的错误码、设置 CAS、UI 预算与场景），在同一提交中把 `WEB_ASSETS_UNAVAILABLE` 加进 `crates/hoh-core/src/protocol.rs` 的 `ErrorCode`，并把 docs/03 第 51 行（r2：现为第 53 行，按文字定位）的“每个请求都要携带……token”改为“每个 API 请求”（C1，所有者已批准），写明外壳不含项目数据。
 3. `python3 tools/gen_spec_views.py`；`python3 tools/baseline.py relock --cr docs/cr/CR-031-m6-detailed-spec.md`；`python3 tools/validate_bundle.py`；`bash scripts/check.sh --bundle`；`cargo test --workspace --locked`（docs/24 第 5 节）；提交。
