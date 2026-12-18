@@ -1423,5 +1423,111 @@ class GuardR23Final(unittest.TestCase):
                 self.assertEqual(rules(ok), [], ok)
 
 
+# DC-PK1-LIFE Amendment 2 N1 and N3 (PK1-R-250, PK1-R-251, PK1-R-252): in the lifecycle scope a descriptor is closed only
+# inside the release primitives, a process is signalled only inside the signal primitive and a pidfd is opened only
+# inside the identity primitives; `systemctl kill` only in the gate's forward. Any other call site is refused.
+LIFECYCLE_SCOPE = ('lifecycle.py', 'guardian.py', 'prepare_wrap.py', 'wrapper.py')
+CALL_SITES = {  # call: the (file, function) that may make it, each with its reason
+    'os.close': {('lifecycle.py', 'release'): 'the one release primitive: entered, ordered, never retried',
+                 ('lifecycle.py', 'release_fds'): 'several descriptors, each in its own boundary, faults returned',
+                 ('lifecycle.py', 'release_rows'): 'each held row pidfd in its own boundary, faults returned'},
+    'signal.pidfd_send_signal': {('lifecycle.py', 'send'): 'the one signal primitive, through a held pidfd only'},
+    'os.pidfd_open': {('lifecycle.py', 'pidfd_for'): 'the identity primitive: opened first, start checked after',
+                      ('lifecycle.py', '_signal_member'): 'a cgroup member opened, then its cgroup checked beneath',
+                      ('lifecycle.py', 'send_child'): 'our own unreaped child, whose pid cannot be reused',
+                      ('wrapper.py', 'Run.run'): 'our own unreaped workload child, held from its spawn'},
+    'os.kill': {}, 'os.killpg': {}, 'signal.pthread_kill': {},
+    'systemctl kill': {('prepare_wrap.py', 'Wrap.forward'): 'the gate forward, on the identity Wrap.run verified'},
+}
+
+
+class _CallSites(ast.NodeVisitor):
+    """Each call of CALL_SITES with the qualified function it is in (Class.function; a lambda or a nested function is
+    inside its enclosing function)."""
+
+    def __init__(self):
+        self.stack, self.found = [], []
+
+    def visit_ClassDef(self, node):
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    def visit_FunctionDef(self, node):
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def where(self):
+        names = [n for n in self.stack]
+        while len(names) > 2:  # a nested function is inside its enclosing function (or method)
+            names.pop()
+        return '.'.join(names[:2]) if len(names) > 1 and names[0][:1].isupper() else (names[0] if names else '')
+
+    def visit_Call(self, node):
+        name = dotted(node.func)
+        if name in CALL_SITES:
+            self.found.append((name, self.where(), node.lineno))
+        if name and name.endswith('systemctl') and node.args and isinstance(node.args[0], ast.List) and node.args[0].elts \
+                and isinstance(node.args[0].elts[0], ast.Constant) and node.args[0].elts[0].value == 'kill':
+            self.found.append(('systemctl kill', self.where(), node.lineno))
+        self.generic_visit(node)
+
+
+def call_site_violations(rel, source):
+    """(call, function, line) of every call of CALL_SITES outside its primitives, in `rel` (a file name)."""
+    visitor = _CallSites()
+    visitor.visit(ast.parse(source))
+    return [(call, where, line) for call, where, line in visitor.found
+            if (Path(rel).name, where) not in CALL_SITES[call]]
+
+
+class GuardPk1F2Primitives(unittest.TestCase):
+    """N1/N3 structural rule over lifecycle.py, guardian.py, prepare_wrap.py and wrapper.py (PK1-R-250..252: the bare
+    closes fix 1 did not route), each refusal with a planted negative."""
+
+    def test_pk1_r250_r251_r252_closes_signals_and_pidfd_opens_only_in_their_primitives(self):
+        base = ROOT / 'scripts/product/m4measure'
+        for rel in LIFECYCLE_SCOPE:
+            with self.subTest(file=rel):
+                self.assertEqual(call_site_violations(rel, (base / rel).read_text()), [], rel)
+
+    def test_pk1_f2_every_allowed_call_site_still_exists(self):
+        base = ROOT / 'scripts/product/m4measure'
+        seen = set()
+        for rel in LIFECYCLE_SCOPE:
+            visitor = _CallSites()
+            visitor.visit(ast.parse((base / rel).read_text()))
+            seen |= {(call, rel, where) for call, where, _line in visitor.found}
+        for call, allowed in CALL_SITES.items():
+            for (rel, where), why in allowed.items():
+                with self.subTest(call=call, site=f'{rel}:{where}'):
+                    self.assertIn((call, rel, where), seen, 'a stale call-site entry')
+                    self.assertGreaterEqual(len(why.split()), 6, why)
+
+    def test_pk1_f2_negatives_a_planted_close_signal_open_or_kill_is_refused(self):
+        planted = {
+            'os.close': 'import os\ndef take(fd):\n    try:\n        pass\n    finally:\n        os.close(fd)\n',
+            'signal.pidfd_send_signal': 'import signal\ndef term(fd):\n    signal.pidfd_send_signal(fd, 15)\n',
+            'os.pidfd_open': 'import os\ndef hold(pid):\n    return os.pidfd_open(pid)\n',
+            'os.kill': 'import os\ndef term(pid):\n    os.kill(pid, 15)\n',
+            'os.killpg': 'import os\ndef term(pg):\n    os.killpg(pg, 15)\n',
+            'systemctl kill': 'def stop(unit, env):\n    return systemctl(["kill", unit], env)\n',
+        }
+        for call, source in planted.items():
+            with self.subTest(call=call):
+                found = call_site_violations('lifecycle.py', source)
+                self.assertEqual([c for c, _w, _l in found], [call], found)
+        lambda_close = 'import os\nclass Manifest:\n    def go(self, fd):\n        return (lambda: os.close(fd))()\n'
+        self.assertEqual([c for c, _w, _l in call_site_violations('lifecycle.py', lambda_close)], ['os.close'])
+        allowed = ('import os\ndef release(fd, step, what):\n    released(lambda: os.close(fd), step, what)\n'
+                   'def send(fd, sig):\n    signal.pidfd_send_signal(fd, sig)\n')
+        self.assertEqual(call_site_violations('lifecycle.py', allowed), [])
+        self.assertEqual([c for c, _w, _l in call_site_violations('guardian.py', allowed)],
+                         ['os.close', 'signal.pidfd_send_signal'], 'a primitive is allowed in its own file only')
+
+
 if __name__ == '__main__':
     unittest.main()
