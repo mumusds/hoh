@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+mod closable;
+
 #[derive(Debug, Default)]
 struct TestClock(std::sync::Mutex<u64>);
 
