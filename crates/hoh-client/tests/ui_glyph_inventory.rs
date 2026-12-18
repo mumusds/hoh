@@ -678,8 +678,8 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-core",
-        "persistence::closing::reconcile_in::{closure#13}",
-        "closing.rs:651: lowercases the ASCII classification Debug name for event JSON",
+        "persistence::closing::reconcile_in::{closure#12}",
+        "closing.rs:644: lowercases the ASCII classification Debug name for event JSON",
     ),
     (
         "hoh-core",
