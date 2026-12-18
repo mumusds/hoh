@@ -12,6 +12,7 @@ import errno
 import json
 import os
 import signal
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -1321,6 +1322,158 @@ class Pk1F1OneRecord(unittest.TestCase):
         self.assertEqual(closes, ['walk close'])
         self.assertIs(proof['ok'], False, proof)
         _before(self, '\n'.join(proof['problems']), 'step=cgroup.procs read; errno=EIO', 'errno=EINTR')
+
+
+
+class Pk1F1ManagerAnswers(unittest.TestCase):
+    """DC-PK1-LIFE M2 (PK1-R-101, PK1-R-111, PK1-R-112, PK1-N2): every manager answer is checked (exit status,
+    timeout) before its properties are used; a stop is proven by the manager, never by an empty cgroup alone; the
+    readback re-checks the recorded identity in every manager state; a cleanup row says what the manager answered.
+    Driven through Guardian.handle (register, teardown), Manifest.cleanup and Wrap.run."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r112_a_registration_checks_the_manager_answer_before_its_properties(self):
+        """PK1-R-112: Guardian.handle(register) of a group unit whose show times out, or exits 1 while it prints the
+        unit's properties. Both are refused naming the manager's show and the reason; nothing is registered."""
+        for cell in ('timeout', 'exit 1'):
+            with self.subTest(cell=cell):
+                root = self.root / cell.replace(' ', '-')
+                root.mkdir()
+                case = _Sweep(root, 'reap_pass')
+                shows = []
+
+                def manager(argv, cell=cell, case=case, shows=shows, **kw):
+                    if argv[2] != 'show':
+                        return _Sweep.manager(case, argv, **kw)
+                    shows.append(argv[3])
+                    if cell == 'timeout':
+                        raise subprocess.TimeoutExpired(argv, 1)
+                    state = case.states[argv[3]]
+                    stdout = ''.join(f'{key}={value}\n' for key, value in state.items() if key != 'exit')
+                    return subprocess.CompletedProcess(argv, 1, stdout, 'Failed to get properties: injected')
+                case.manager = manager
+                g = _guardian(self, root, lifecycle.Manifest({}))
+                item = {'kind': 'unit', 'name': case.host, 'runtime_dir': 'private', 'group': 'release', 'role': 'host'}
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+                    reply = g.handle({'op': 'register', 'item': item}, [])
+                self.assertEqual(shows, [case.host])
+                self.assertIs(reply.get('ok'), False, reply)
+                self.assertIn('manager show', reply['error'])
+                self.assertIn('timeout' if cell == 'timeout' else 'exit 1', reply['error'])
+                self.assertEqual([len(g.manifest.units), len(g.manifest.processes)], [0, 0])
+                self.assertFalse(case.fds, 'pidfd leaked')
+
+    def test_pk1_r101_a_stop_is_proven_by_the_manager_never_by_an_empty_cgroup(self):
+        """PK1-R-101: the teardown Guardian.handle drives stops the host unit, shown with its recorded InvocationID,
+        activating (auto-restart). The stop times out, or exits 0 while the manager keeps that invocation pending a
+        restart; either way its cgroup is empty after it. The proof is not ok, naming the timeout or the pending
+        restart, and the unit stays in the manifest."""
+        for cell in ('stop timeout', 'restart pending'):
+            with self.subTest(cell=cell):
+                root = self.root / cell.replace(' ', '-')
+                root.mkdir()
+                case = _Sweep(root, 'reap_pass')
+                case.states[case.host].update(ActiveState='activating', SubState='auto-restart', MainPID='0')
+                stopped = []
+
+                def manager(argv, cell=cell, case=case, root=root, stopped=stopped, **kw):
+                    if argv[2] != 'stop' or argv[3] != case.host:
+                        return _Sweep.manager(case, argv, **kw)
+                    stopped.append(argv[3])
+                    (root / case.host / 'cgroup.events').write_text('populated 0\n')
+                    if cell == 'stop timeout':
+                        raise subprocess.TimeoutExpired(argv, 1)
+                    return subprocess.CompletedProcess(argv, 0, '', '')
+                case.manager = manager
+                g = _guardian(self, root, case.manifest)
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    reply, proof, _events = _teardown(g)
+                self.assertTrue(reply.get('ok'), reply)
+                self.assertEqual(stopped, [case.host])
+                self.assertIs(proof['ok'], False, proof)
+                why = '\n'.join(proof['problems'])
+                self.assertIn(case.host, why)
+                self.assertIn('timeout' if cell == 'stop timeout' else 'auto-restart', why)
+                self.assertEqual([u['name'] for u in case.manifest.units], [case.host])
+
+    def test_pk1_r111_a_service_readback_rechecks_its_recorded_identity(self):
+        """PK1-R-111: Manifest.cleanup of a service recorded with neither an InvocationID nor a mark. Its stop-stage
+        show finds nothing loaded; the readback then shows a loaded unit at its name, active, inactive or failed. The
+        readback never says stopped: it says not proven ours, nothing is stopped by name, and the proof is not ok."""
+        name = 'pk1f1-r111.service'
+        gone = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'InvocationID': '',
+                'Environment': ''}
+        for active, sub in (('active', 'running'), ('inactive', 'dead'), ('failed', 'failed')):
+            with self.subTest(readback=active):
+                root = self.root / active
+                directory = root / name
+                directory.mkdir(parents=True)
+                for file, text in (('cgroup.events', 'populated 0\n'), ('cgroup.procs', ''), ('cgroup.kill', '')):
+                    (directory / file).write_text(text)
+                dev, ino = low24._identity(directory.stat())
+                m = lifecycle.Manifest({})
+                m.scopes.append({'name': name, 'role': 'descendant', 'cgroup': '/' + name, 'dev': dev, 'ino': ino})
+                loaded = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': active, 'SubState': sub,
+                          'InvocationID': 'theirs', 'Environment': ''}
+                answers, stops = [dict(gone)], []
+                with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                        mock.patch.object(lifecycle, 'KILL_GRACE', 0), \
+                        mock.patch.object(m, 'scope_state', lambda *a, **kw: answers.pop(0) if answers else dict(loaded)), \
+                        mock.patch.object(m, 'systemctl', lambda args, rt: stops.append(args) or {'exit': 0}):
+                    proof = m.cleanup(time.monotonic() + 5)
+                self.assertEqual(answers, [], 'the stop stage never asked the manager')
+                self.assertEqual(stops, [])
+                manager = proof['steps']['scopes'][0]['manager']
+                self.assertEqual(manager['readback']['LoadState'], 'loaded', manager)
+                self.assertEqual(manager['readback_result'], 'not proven ours', manager)
+                self.assertIs(proof['ok'], False, proof)
+
+    def test_pk1_n2_a_cleanup_unit_row_says_what_the_manager_answered(self):
+        """PK1-N2: Manifest.cleanup stops a unit of the measurement's private manager by name. Its row's result is the
+        manager's answer: stopped for exit 0, stop_failed for exit 1; never the sentinel of a step that did not
+        complete."""
+        for code, result in ((0, 'stopped'), (1, 'stop_failed')):
+            with self.subTest(exit=code):
+                m = lifecycle.Manifest({})
+                m.units.append({'name': 'pk1f1-n2.service', 'runtime_dir': '/run/user/test', 'role': 'host'})
+                with mock.patch.object(m, 'systemctl', lambda args, rt, code=code: {'argv': args, 'exit': code,
+                                                                                    'stderr': ''}):
+                    proof = m.cleanup(time.monotonic() + 5)
+                row, = proof['steps']['units']
+                self.assertEqual((row['exit'], row['result']), (code, result), row)
+
+    def test_pk1_f1_m2_the_wrapper_never_uses_a_show_that_exited_non_zero(self):
+        """DC-PK1-LIFE M2 at Wrap.run: the scope's show exits 1 while it prints the right unit, cgroup and
+        InvocationID: the command is never released (the gate is aborted) and the wrapper fails. A forwarded signal
+        whose own show exits 1 is not forwarded."""
+        with self.subTest(cell='scope identity'):
+            run = _WrapRun(self, command_rc=0)
+            shown = {'exit': 1, 'Id': run.unit, 'LoadState': 'loaded', 'ControlGroup': '/' + run.unit,
+                     'InvocationID': 'ours', 'error': 'injected'}
+            result, rec = run.run((prepare_wrap, 'show', lambda unit, env: dict(shown)))
+            self.assertEqual(run.actions, ['abort'])
+            self.assertEqual(result, 1)
+            self.assertEqual(rec['result'], 'FAIL', rec)
+        with self.subTest(cell='forward'):
+            run = _WrapRun(self, command_rc=0)
+            answers = [0, 1]
+            kills = []
+
+            def show(unit, env):
+                code = answers.pop(0) if answers else 1
+                return {'exit': code, 'Id': run.unit, 'LoadState': 'loaded', 'ControlGroup': '/' + run.unit,
+                        'InvocationID': 'ours', **({'error': 'injected'} if code else {})}
+            run.w.pending = [(signal.SIGTERM, time.monotonic())]
+            result, rec = run.run((prepare_wrap, 'show', show),
+                                  (prepare_wrap, 'systemctl', lambda args, env: kills.append(args) or {'exit': 0}))
+            self.assertEqual(answers, [])
+            self.assertEqual(kills, [])
+            self.assertEqual([row['forwarded'] for row in rec['signals']], [False], rec['signals'])
 
 
 if __name__ == '__main__':
