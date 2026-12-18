@@ -43,9 +43,10 @@
   "measurer": {
     "sources_sha256": {
       "crates/hoh-client/src/width/classify.rs": "780490d980ad962ffc9e68a1c5b3eaf684e08ba5bb4c5bb724f778020bda5deb",
+      "crates/hoh-client/src/width_serde.rs": "4fa840cb333b2485adf3a1fcd1523425db6ed49f089b298ef2c511c8a6173a05",
       "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
       "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-      "tools/terminal-width/examples/measure/main.rs": "be31147c118033e280c9150db02be99aa2cf2e431109c5f9ec8de288b2236a4b",
+      "tools/terminal-width/examples/measure/main.rs": "63cd07cb75fd27e74d0da2cb78eb2b365a4931a2c50085de7ba6a7e669232255",
       "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
       "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
       "tools/terminal-width/examples/measure/terminal.rs": "c076e5189d86e0922a24d0321d31e2c44ad71e42c3732d78a006576e4a1cac0b",
