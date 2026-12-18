@@ -2180,7 +2180,11 @@ def _r2_stops(test, root, path, mode):
         pre.update(ActiveState='deactivating', SubState='stop')
     if mode == 'show-exit':
         pre['exit'] = 1
+    if mode in ('missing-active', 'missing-sub'):  # Q-N2: the answer before the stop lacks a field the decision reads
+        pre.pop('ActiveState' if mode == 'missing-active' else 'SubState')
     post = dict(pre, exit=0)
+    if mode in ('missing-active', 'missing-sub'):  # and the invocation runs on after the stop (a restart was pending)
+        post.update(ActiveState='active', SubState='running')
     if mode in ('inactive', 'settled'):
         post.update(ActiveState='inactive', SubState='dead')
     if mode == 'merged':
@@ -2855,6 +2859,114 @@ class Pk1F2Terminal(unittest.TestCase):
                 ran = any(isinstance(e, tuple) and e[0] == 'pass' for e in detail['events'])
                 if not ran:
                     self.assertTrue(str(record['reap']).startswith('not run: '), record['reap'])
+
+
+def _qn1b_row(test, root, entry, mode):
+    """Q-N1b: a process registered through Guardian.handle (`restore`: its row persisted by describe() and held again
+    by Manifest.restore) or the wrapper's own child as Run.run records its workload (`takeover`: Run.restored_manifest)
+    carries the cgroup read after its pidfd; the process then moves to a sibling cgroup (`sibling`), its cgroup read
+    finds it gone (`gone`: /proc/<pid>/cgroup ENOENT) or stays (`control`), and the row is held again and cleaned up.
+    (meets, detail): the row carried that cgroup, and a changed or gone one is Refused (no pidfd, never signalled)."""
+    import argparse
+    import wrapper
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    scope = '/' + case.groups[pid]
+    g = _guardian(test, root, lifecycle.Manifest({}))
+    item = {'kind': 'process', 'pid': pid, 'start': '41', 'role': 'member', 'group': 'release'}
+    reply, described, carried = {'ok': True}, None, scope
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+        if entry == 'restore':
+            reply = g.handle({'op': 'register', 'item': item}, [])
+            described = g.manifest.describe()
+            carried = (described['processes'] or [{}])[0].get('cgroup')
+            g.manifest.close()
+        if mode == 'sibling':
+            case.groups[pid] = case.scopes[1]
+        elif mode == 'gone':
+            case.plan[('process cgroup', pid)] = [errno.ENOENT]
+        if entry == 'restore':
+            m = lifecycle.Manifest.restore({}, described)
+        else:
+            state = root / 'takeover'
+            state.mkdir()
+            (state / 'manifest.json').write_text(json.dumps({'manifest': {'processes': [], 'protected': [],
+                                                                          'protected_paths': {}}}))
+            run = wrapper.Run.__new__(wrapper.Run)
+            run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, mock.Mock(pid=pid), root, None
+            run.rec = {'work_scope': {}, 'workload': {'pid': pid, 'start': '41', 'cgroup': scope}}
+            run.a = argparse.Namespace(barrier=None)
+            m = run.restored_manifest()
+        rows = [dict(row) for row in m.processes if row['pid'] == pid]
+        proof = m.cleanup(time.monotonic() + 0.08)
+        m.close()
+    held = [row.get('fd') is not None for row in rows]
+    signalled = [sig for sent, sig in case.sent if sent == pid]
+    want = [mode == 'control']
+    meets = reply.get('ok') is True and carried == scope and held == want and (mode == 'control' or not signalled)
+    return meets, {'reply': reply, 'carried': carried, 'rows': rows, 'held': held, 'signalled': signalled,
+                   'problems': proof.get('problems')}
+
+
+class Pk1F2bRulings(unittest.TestCase):
+    """The lead's rulings on PK1 fix 2's stop (DC-PK1-LIFE Amendment 2 N1, N2): Q-N1, lifecycle.send refuses at run
+    time anything verify did not make; Q-N1b, a process registration row and the wrapper's child row carry the cgroup
+    read after their pidfd, so every held row is verified by pid, start AND cgroup; Q-N2, an answer before a stop that
+    lacks ActiveState or SubState (both read by the decision) is not settled."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_f2b_qn1_send_refuses_a_raw_pidfd_an_int_none_and_a_refused(self):
+        """Q-N1: send(raw pidfd | int | None | Refused) is refused ('not_held'): nothing polled, nothing signalled. A
+        Verified that verify made for the same live member is signalled (the control)."""
+        case = _Sweep(self.root, 'reap_pass')
+        pid = case.pids[0]
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            raw = case.pidfd(pid)  # a pidfd of the live member, as os.pidfd_open returns it
+            number = 7
+            case.fds[number] = pid  # an int naming that member's descriptor
+            refused = lifecycle.verify(lifecycle.Claim(pid, '41', '/elsewhere'), 'pk1f2b refused claim')
+            self.assertIsInstance(refused, lifecycle.Refused)
+            for label, held in (('raw pidfd', raw), ('int', number), ('None', None), ('Refused', refused)):
+                with self.subTest(given=label):
+                    del case.sent[:], case.polled[:]  # each given on its own
+                    result = lifecycle.send(held, signal.SIGTERM)
+                    self.assertEqual((result, case.sent, case.polled), ('not_held', [], []),
+                                     f'send accepted a {label} that verify did not make')
+            verified = lifecycle.verify(lifecycle.Claim(pid, '41', '/' + case.groups[pid]), 'pk1f2b control')
+            self.assertIsInstance(verified, lifecycle.Verified)
+            del case.sent[:], case.polled[:]
+            self.assertEqual(lifecycle.send(verified, signal.SIGTERM), 'signalled')
+            self.assertEqual(case.sent, [(pid, signal.SIGTERM)])
+            self.assertEqual(lifecycle.release_fds([verified, raw], 'pidfd close', 'pk1f2b'), [])
+
+    def test_pk1_f2b_qn1b_a_process_row_carries_its_cgroup_and_a_changed_or_gone_one_is_refused(self):
+        """Q-N1b: Manifest.register (through Guardian.handle) of a process records the cgroup read after its pidfd,
+        and Manifest.restore and the wrapper's takeover verify the row by pid, start AND that cgroup: a sibling cgroup
+        or a gone one is Refused (no pidfd, no signal); the control is held."""
+        for entry in ('restore', 'takeover'):
+            for mode in ('sibling', 'gone', 'control'):
+                with self.subTest(entry=entry, cell=mode):
+                    root = self.root / f'qn1b-{entry}-{mode}'
+                    root.mkdir()
+                    meets, detail = _qn1b_row(self, root, entry, mode)
+                    self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_f2b_qn2_an_answer_without_active_or_sub_state_before_a_stop_leaves_it_unproven(self):
+        """Q-N2: the teardown's (Guardian.handle) and the cleanup's blocking stop of a registered unit whose answer
+        before the stop printed no ActiveState, or no SubState, and whose invocation still runs after the stop: the
+        answer is not settled, so the stop is proven only by an answer after it, and this one is not."""
+        for path in ('group', 'cleanup'):
+            for mode in ('missing-active', 'missing-sub'):
+                with self.subTest(path=path, cell=mode):
+                    root = self.root / f'qn2-{path}-{mode}'
+                    root.mkdir()
+                    meets, detail = _r2_stops(self, root, path, mode)
+                    self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
 
 
 if __name__ == '__main__':
