@@ -515,8 +515,10 @@ class Wrap:
 
     def finish(self, code: int, **data) -> int:
         """The terminal record (DC-PK1-LIFE M6): written in its own boundary. A record that cannot be written is said,
-        with the reason, and the preparation returns 1 (its own code when it already failed), never a traceback."""
+        with the reason, and the preparation returns 1 (its own code when it already failed), never a traceback.
+        DC-PK1-LIFE N4 (PK1-R-214): it carries its reap field, `not run: <reason>` when no reap pass ran."""
         self.rec.update(data, exit=code, ended=now())
+        self.rec.setdefault('reap', f'not run: {data.get("reason") or data.get("result") or "the preparation ended"}')
         try:
             self.write()
         except OSError as exc:
@@ -598,10 +600,16 @@ class Wrap:
             if out.is_symlink() or not out.is_dir() or any(out.iterdir()):
                 self.say(f'--out {out}: an existing empty directory is required (every preparation writes a fresh one)')
                 return 64
-            self.rec['disk'] = disk.on_disk(out)
-        except (OSError, disk.DiskError) as exc:
+        except OSError as exc:  # no usable output directory: nothing can hold a record, so it is said and rc 1
             self.say(f'FAIL: --out {out}: {exc}')
             return 1
+        try:  # DC-PK1-LIFE N4 (PK1-R-214): an existing empty --out holds the terminal record of every later exit
+            self.rec['disk'] = disk.on_disk(out)
+        except (OSError, disk.DiskError) as exc:
+            why = lifecycle.observed(lifecycle.at_step(exc, 'disk check'), None, '').fault.render() \
+                if isinstance(exc, OSError) else str(exc)
+            self.say(f'FAIL: --out {out}: {why}')
+            return self.finish(1, result='FAIL', reason='OUT', detail=why)
         if 'HOH_M4_LOCKS' in os.environ:
             self.say('FAIL: the preparation never runs inside a measurement (HOH_M4_LOCKS is set)')
             return self.finish(1, result='FAIL', reason='NESTED_WRAPPER')
@@ -934,10 +942,13 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
 
     DC-PK1-LIFE M6: every exit writes reap.json, or says why it could not and returns 1; an exception that left the
     reap is its own failure record, never a traceback."""
-    out = Path(out).resolve()
-    try:
+    out = Path(out)
+    try:  # DC-PK1-LIFE N4 (PK1-R-213): the path resolved inside the boundary; its record is written where it was given
+        out = out.resolve()
         return _reap(out, say, kill_grace)
     except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: the terminal record on every exit
+        if isinstance(exc, OSError) and getattr(exc, 'cgroup_at', None) is None and not out.is_absolute():
+            lifecycle.at_step(exc, 'path resolve')
         fault = lifecycle.unhandled(exc, 'reap', 'the reap did not complete')
         return _reap_refused(out, say, f'{fault.what}: {fault.render()}')
 
