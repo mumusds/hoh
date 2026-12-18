@@ -5056,8 +5056,8 @@ const S2B5F2_PI_ABORTED: &str = "Request was aborted";
 
 /// M4-T11 S2-b5 fix 2 (S2B5-R-100): every pi `message_end` that carries an `errorMessage` in the committed recordings,
 /// `(<path under tests/fixtures/protocol>, line offsets, public text, redacted)`, written BY HAND: each text copied from
-/// the recording's line (offset + 1) and redacted by the documented rule (docs/m4-native-public-streams.md, 流式去敏
-/// DC-M4T09b: a line holding a secret keyword -- `authorization:`, `bearer `, `api_key`, `api-key`, `apikey`,
+/// the recording's line (offset + 1) and redacted by the documented rule (docs/m4-native-public-streams.md, the
+/// streaming redaction of DC-M4T09b: a line holding a secret keyword -- `authorization:`, `bearer `, `api_key`, `api-key`, `apikey`,
 /// `password`, `access_token`, `secret`, `private_key`, `token=`, ASCII case-insensitive -- is replaced whole by
 /// `[redacted]` and the part is marked redacted). No product function computes any of it.
 fn s2b5f2_pi_errors() -> Vec<(&'static str, &'static [u64], &'static str, bool)> {
