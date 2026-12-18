@@ -276,9 +276,15 @@ class Guardian:
             snapshot = self.manifest.group_snapshot(group)
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
-        self.teardown_ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
-                             'guardian': identity(os.getpid()), 'group': group, 'exec_id': self.hello['exec_id']}
-        write_json(self.state / 'teardown-ack.json', self.teardown_ack)  # durable before the acknowledgement
+        ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
+               'guardian': identity(os.getpid()), 'group': group, 'exec_id': self.hello['exec_id']}
+        try:
+            write_json(self.state / 'teardown-ack.json', ack)  # durable before the acknowledgement
+        except OSError as exc:  # DC-PK1-LIFE M6: no acknowledgement, no teardown; the snapshot is given back
+            faults = [lifecycle.Fault('teardown-ack.json not written', 'record write', exc.errno, str(exc)),
+                      *snapshot.close()]
+            return {'ok': False, 'error': f'teardown not started: {lifecycle.named(faults)}'}
+        self.teardown_ack = ack
         self.teardown_thread = threading.Thread(target=self.teardown_worker, args=(snapshot, group, deadline),
                                                 name='m4-release-teardown')
         self.teardown_thread.start()

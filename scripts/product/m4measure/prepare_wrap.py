@@ -656,12 +656,16 @@ class Wrap:
         ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
                   and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
         tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
+        not_held = []
         if ok:
             self.write()  # the identity record, before the command runs
             gate.release()
             held['released'] = True
             self.rec['released_gate'] = now()
-            tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
+            not_held = tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
+            if not_held:  # DC-PK1-LIFE M3: recorded here, as a later scan replaces `unreadable` and never sees it again
+                self.rec['leader_not_held'] = [f'{fault.what}: {fault.render()}' for fault in not_held]
+                self.say(f'FAIL: the command {child.pid} was not held at its release: {self.rec["leader_not_held"]}')
         else:
             why = self.rec.get('scope_identity_error')
             self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})'
@@ -702,7 +706,7 @@ class Wrap:
         self.rec['proof_ok'] = proof['ok']
         released = self.release_tracked(tracked)
         code = rc if rc >= 0 else 128 - rc
-        if not ok or not released or lock_faults:
+        if not ok or not released or lock_faults or not_held:
             code = code or 1
         if code == 0 and self.root is not None:
             manifest = self.root / 'manifest.json'
