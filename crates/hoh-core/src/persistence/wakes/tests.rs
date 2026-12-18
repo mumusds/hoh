@@ -2910,8 +2910,8 @@ async fn an_ended_runs_owed_wake_is_stepped_superseded_and_closed() -> R {
     assert_eq!(
         value(
             &path,
-            "SELECT json_group_array(kind || ' ' || coalesce(json_extract(payload_json, '$.wake'), '-')) FROM events \
-             WHERE kind IN ('supervisor.superseded', 'supervisor.closed', 'run.result') ORDER BY seq"
+            "SELECT json_group_array(kind || ' ' || coalesce(json_extract(payload_json, '$.wake'), '-') ORDER BY seq) \
+             FROM events WHERE kind IN ('supervisor.superseded', 'supervisor.closed', 'run.result')"
         )?,
         json!([
             format!("supervisor.superseded {w}"),
