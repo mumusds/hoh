@@ -1535,5 +1535,42 @@ class Pk1F1Identity(unittest.TestCase):
                     self.assertEqual(case.fired, [('process cgroup', pid, 'EIO')])
 
 
+
+class Pk1F1Stages(unittest.TestCase):
+    """DC-PK1-LIFE M4 (PK1-R-102): independent stages stay independent. The teardown Guardian.handle drives reads the
+    host unit's cgroup.events and fails EIO; the registered slice (a late unit) is still stopped by name and gets its
+    step, and the proof is not ok, naming the host's read."""
+
+    slice = 'hoh-pk1f1.slice'
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r102_a_fault_of_one_object_never_removes_a_later_objects_stop(self):
+        case = _Sweep(self.root, 'reap_pass')
+        directory = self.root / self.slice
+        directory.mkdir()
+        for name, text in (('cgroup.events', 'populated 1\n'), ('cgroup.procs', ''), ('cgroup.kill', '')):
+            (directory / name).write_text(text)
+        for path in (directory, *directory.iterdir()):
+            case.files[low24._identity(path.stat())] = (self.slice, 'directory' if path == directory else path.name)
+        case.states[self.slice] = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours',
+                                   'ControlGroup': '/' + self.slice}
+        dev, ino = low24._identity(directory.stat())
+        case.manifest.units.append({'name': self.slice, 'runtime_dir': 'private', 'role': 'slice', 'group': 'release',
+                                    'cgroup': '/' + self.slice, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'})
+        case.plan = {('cgroup.events read', case.host): [errno.EIO]}
+        g = _guardian(self, self.root, case.manifest)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            reply, proof, _events = _teardown(g)
+        self.assertTrue(reply.get('ok'), reply)
+        self.assertEqual(case.fired, [('cgroup.events read', case.host, 'EIO')])
+        self.assertIn(self.slice, [name for name, _shown in case.stops])
+        self.assertIn(self.slice, [row['name'] for row in proof['steps']['units']])
+        self.assertIs(proof['ok'], False, proof)
+        self.assertIn('errno=EIO', '\n'.join(line for line in proof['problems'] if case.host in line))
+
+
 if __name__ == '__main__':
     unittest.main()
