@@ -2880,6 +2880,9 @@ class Low24Fix5Sweep(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             case.instrument(stack)
             stack.enter_context(mock.patch.object(prepare_wrap, 'real_env', return_value={}))
+            # Fake extension (PK1 fix 1, DC-PK1-LIFE M5: a recorded pid is validated against pid_max): the synthetic
+            # world's pid_max lies above its synthetic pids (5000001..5000003, above this kernel's limit).
+            stack.enter_context(mock.patch.object(prepare_wrap, 'pid_max', lambda: 1 << 23))
             rc = prepare_wrap.reap(self.root, lambda msg: None, kill_grace=0.04)
         proof = json.loads((self.root / 'reap.json').read_text())
         self.assertEqual(rc, 1)
