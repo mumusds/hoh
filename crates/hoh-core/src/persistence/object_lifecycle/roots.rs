@@ -947,3 +947,79 @@ impl Closure {
         self.hashes.iter().map(text).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn register(conn: &Connection, rowid: i64, path: &str, sha: &str) -> R {
+        conn.execute(
+            "INSERT INTO artifacts(rowid,artifact_id,sha256,path,bytes,mime) VALUES(?1,?2,?3,?4,0,'text/plain')",
+            params![rowid, format!("artifact-{rowid}"), sha, path],
+        )?;
+        Ok(())
+    }
+
+    /// Each path held, with its registrations as (sha256, rowid).
+    fn held(paths: &ArtifactPaths) -> BTreeMap<&str, Vec<(&str, i64)>> {
+        paths
+            .rows
+            .iter()
+            .map(|(path, rows)| {
+                let rows = rows.iter().map(|(sha, rowid)| (sha.as_str(), rowid.get()));
+                (path.as_str(), rows.collect())
+            })
+            .collect()
+    }
+
+    /// IDLERSS-01 (DC-IDLERSS Amendment 2): after a refresh, at the first scan and on the tail, the paths held are
+    /// exactly the paths the roots look up, each with its registrations, and no other path the artifacts table
+    /// registers. It does not depend on the allocator: on glibc 2.39 the RSS test cannot see a refresh that holds
+    /// every path.
+    #[test]
+    fn idlerss_01_a_refresh_keeps_only_the_registered_paths() -> R {
+        let conn = Connection::open_in_memory()?;
+        crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+        // Two roots look up three paths: two prompt revisions and one baseline log. No row registers the reviewer's.
+        conn.execute_batch(
+            "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+             INSERT INTO prompt_revisions(revision_id,layer,role,content_sha256,path,created_at)
+               VALUES('developer','project','developer',printf('%064d',0),'.hoh/prompts/developer.md','now'),
+                     ('reviewer','project','reviewer',printf('%064d',0),'.hoh/prompts/reviewer.md','now');
+             INSERT INTO events(project_id,event_id,kind,payload_json,created_at)
+               VALUES('p','baseline','run.baseline_process','{\"log\":\".hoh/logs/baseline.log\"}','now');",
+        )?;
+        let [a, b, c] = ['a', 'b', 'c'].map(|digit| digit.to_string().repeat(64));
+        register(&conn, 1, ".hoh/prompts/developer.md", &a)?;
+        register(&conn, 2, ".hoh/other/one.log", &a)?;
+        register(&conn, 3, ".hoh/logs/baseline.log", &b)?;
+        register(&conn, 4, ".hoh/other/two.log", &c)?;
+        register(&conn, 5, ".hoh/prompts/developer.md", &c)?;
+        let mut paths = ArtifactPaths::default();
+        assert_eq!(paths.refresh(&conn, 0)?, 5);
+        assert_eq!(paths.rows.len(), 3, "held: {:?}", held(&paths).keys());
+        let mut expected = BTreeMap::from([
+            (".hoh/logs/baseline.log", vec![(b.as_str(), 3)]),
+            (
+                ".hoh/prompts/developer.md",
+                vec![(a.as_str(), 1), (c.as_str(), 5)],
+            ),
+            (".hoh/prompts/reviewer.md", vec![]),
+        ]);
+        assert_eq!(held(&paths), expected);
+        // The tail: one more registration of a looked-up path, one of a path no root names.
+        register(&conn, 6, ".hoh/other/three.log", &b)?;
+        register(&conn, 7, ".hoh/logs/baseline.log", &c)?;
+        assert_eq!(paths.refresh(&conn, 1)?, 2);
+        assert_eq!(paths.rows.len(), 3, "held: {:?}", held(&paths).keys());
+        expected.insert(
+            ".hoh/logs/baseline.log",
+            vec![(b.as_str(), 3), (c.as_str(), 7)],
+        );
+        assert_eq!(held(&paths), expected);
+        Ok(())
+    }
+}

@@ -10,10 +10,14 @@
 mod idle_rss;
 use idle_rss::R;
 
-/// The most one collection may leave behind. Derived, not guessed (DC-IDLERSS I3), from 20 runs of this test each:
-/// before the change 60,784 to 60,812 KiB, with it 7,720 to 7,748 KiB. The bound is 1.5 times the most
-/// with it and less than half of the least before.
-const LEFT_BEHIND_KIB: u64 = 11_622;
+/// The most one collection may leave behind. Derived, not guessed (DC-IDLERSS I3 and its Amendment 1), from 20 runs
+/// of this test each, before the change and with it, in both environments the gate runs it in:
+/// - this VM (glibc 2.43, 8 CPUs): before the change 60,784 to 60,812 KiB, with it 7,720 to 7,748 KiB;
+/// - the CI runner (ubuntu-24.04, glibc 2.39, 4 CPUs), reproduced in a container of the ubuntu:24.04 image on 4 CPUs:
+///   before the change 60,488 to 60,516 KiB, with it 11,992 to 12,024 KiB.
+///
+/// The bound is 1.5 times the most with it in either and at most half the least before in either.
+const LEFT_BEHIND_KIB: u64 = 18_036;
 
 /// The WAL self-test's second process: this binary, only this function.
 #[test]
