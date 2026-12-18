@@ -482,5 +482,117 @@ class Pk1ReapRecords(unittest.TestCase):
                 self.assertEqual(_pidfds() - before, set())
 
 
+
+class Pk1LedgerOrder(unittest.TestCase):
+    """LOW24-R-652: the E5 sweep fails one site at a time, so its property 3 (the problems name the step and errno)
+    never sees two faults of one call: with the record's occurrence order dropped (FaultRecord.ordered without its sort,
+    review 6's mutant M2) every sweep row still passes. A close that fails in the finally of a read that failed is
+    entered after that read (E4, R-507/R-506): a row per released descriptor, the interrupted read first."""
+
+    pairs = (  # (the read or write that fails, the close of its descriptor that fails after it)
+        ('cgroup.events read', 'cgroup.events close'),
+        ('cgroup.procs read', 'cgroup.procs close'),
+        ('kill write', 'cgroup.kill close'),
+        ('identity check', 'directory close'),
+    )
+
+    def test_pk1_r652_a_close_fault_is_entered_after_the_read_it_interrupted(self):
+        for entry in ('cleanup', 'reap_pass'):
+            for read, close in self.pairs:
+                with self.subTest(entry=entry, read=read, close=close):
+                    case = low24._CleanupSweep(low24._root(self), entry)
+                    original, fired = case.hit, collections.Counter()
+
+                    def hit(op, step, subject, case=case, original=original, read=read, close=close, fired=fired):
+                        if case.fault is False:
+                            return
+                        original(op, step, subject)
+                        # The descriptor reads only: the reap scan's Path.read_text of cgroup.procs has no os.close.
+                        if subject == case.first and step in (read, close) and op != 'Path.read_text':
+                            fired[step] += 1
+                            code = errno.EIO if step == read else errno.EINTR
+                            raise OSError(code, os.strerror(code), str(subject))
+                    case.hit = hit
+                    proof = case.run()
+                    self.assertTrue(fired[read] and fired[close], fired)
+                    self.assertFalse(proof['ok'], proof)
+                    lines = proof['problems']
+                    reads = [i for i, line in enumerate(lines) if f'step={read}; errno=EIO' in line]
+                    closes = [i for i, line in enumerate(lines) if f'step={close}; errno=EINTR' in line]
+                    self.assertTrue(reads and closes, lines)
+                    self.assertLess(reads[0], closes[0], lines)
+
+
+class Pk1RootEntryClose(unittest.TestCase):
+    """LOW24-R-700: the marker `closing('root entry close')` is reset by `closed()` after a close that did not fail
+    (_one_mount, _rm_fd); without the reset (review 7's mutant MC10) a later body fault of the same root is named that
+    close. A stat EIO in _rm_fd's removal of an entry the mount scan has already visited (and closed) is named by its
+    errno, never `step=root entry close`; the other root is still removed and the next pass finishes the first."""
+
+    def test_pk1_r700_a_body_fault_after_a_released_entry_is_not_named_its_close(self):
+        parent = (low24._root(self) / 'r700').resolve()
+        parent.mkdir()
+        m, roots = lifecycle.Manifest({}), []
+        for name in ('m4-release-first', 'm4-release-second'):
+            root = parent / name
+            (root / 'sub').mkdir(parents=True)
+            (root / 'sub' / 'file').write_text('x')
+            st = root.stat()
+            m.roots.append({'path': str(root), 'dev': st.st_dev, 'ino': st.st_ino})
+            roots.append(root)
+        first, second = roots
+        target = low24._identity((first / 'sub').stat())
+        real_stat, visits = os.stat, []
+
+        def stat(path, *args, dir_fd=None, follow_symlinks=True, **kw):
+            if dir_fd is not None and path == 'file':
+                with contextlib.suppress(OSError):
+                    if low24._identity(os.fstat(dir_fd)) == target:
+                        visits.append(path)
+                if len(visits) == 2:  # the mount scan's visit first, the removal's second
+                    visits.append('fired')
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+            return real_stat(path, *args, dir_fd=dir_fd, follow_symlinks=follow_symlinks, **kw)
+
+        with mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent), mock.patch.object(os, 'stat', stat):
+            proof = m.cleanup(time.monotonic() + 10)
+        self.assertEqual(visits.count('fired'), 1, 'the removal never reached the entry')
+        self.assertFalse(proof['ok'], proof)
+        rows = {row['path']: row['result'] for row in proof['steps']['roots']}
+        self.assertEqual(rows[str(second)], 'removed')
+        self.assertIn('errno=EIO', rows[str(first)])
+        self.assertNotIn('root entry close', rows[str(first)])
+        line = next(line for line in proof['problems'] if line.startswith(f'root {first}'))
+        self.assertIn('errno=EIO', line)
+        self.assertNotIn('step=root entry close', line)
+        with mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent):
+            again = m.cleanup(time.monotonic() + 10)
+        self.assertTrue(again['ok'], again)
+        self.assertFalse(first.exists() or second.exists())
+
+
+class Pk1UnreadableChild(unittest.TestCase):
+    """LOW24-R-653: os.fwalk opens and closes its own descriptors in the os module, out of the E5 recorder's sight, so
+    no sweep row fails them: with cgroup_signal's walk made blind to an unopenable child (onerror dropped, mutant M653)
+    every sweep row still passes. A child cgroup the walk cannot open (mode 0o000) is that scope's named fault at each
+    entry point (`subtree walk`, EACCES), never an escape and never an empty subtree; every other object still gets
+    its phase (the sweep's own properties)."""
+
+    def test_pk1_r653_an_unopenable_child_cgroup_is_a_named_walk_fault_at_each_entry_point(self):
+        for entry in ('cleanup', 'reap_pass'):
+            with self.subTest(entry=entry):
+                root = self.root = low24._root(self)  # check_actions reads self.root
+                case = low24._CleanupSweep(root, entry)
+                sealed = root / case.first / 'sealed'
+                sealed.mkdir()
+                sealed.chmod(0)
+                self.addCleanup(sealed.chmod, 0o700)  # before the root's removal (cleanups run last first)
+                proof = case.run()
+                self.assertFalse(proof['ok'], proof)
+                detail = 'step=subtree walk; errno=EACCES'
+                self.assertTrue(any(case.first in line and detail in line for line in proof['problems']),
+                                proof['problems'])
+                low24.Low24Fix5Sweep.check_actions(self, case, proof, case.first)
+
 if __name__ == '__main__':
     unittest.main()
