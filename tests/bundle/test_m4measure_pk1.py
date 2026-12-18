@@ -310,5 +310,99 @@ class Pk1GroupTeardown(unittest.TestCase):
                     self.assertTrue(first.exists() and second.exists())
 
 
+class Pk1Release(unittest.TestCase):
+    """FIX6-N1 = ADD-1 = LOW24-R-650 (the rest): Tracked.close and Manifest.forget_group stopped at the first os.close
+    that failed, so the later pidfds leaked (forget_group also kept the group's rows, one of them naming a released
+    descriptor); in --reap that raise left the finally and skipped reap.json. Linux releases a descriptor whatever close
+    returns: each row is released in its own boundary and the faults (`pidfd close`) are returned for the caller's
+    record (as Manifest.close since fix 6)."""
+
+    failing_close = low24.Low24Fix6.failing_close
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def released(self, before):
+        """The pidfds held now and not in `before` (released here through the real close for the next cell)."""
+        left = _pidfds() - before
+        for fd in left:
+            low24.Low24Fix6._CLOSE(fd)
+        return left
+
+    def tracked(self, children):
+        t = prepare_wrap.Tracked('/pk1.scope', (1, 2), None)
+        for child, start in children:
+            self.assertEqual(t.add(child.pid, start, record=False), [])
+        return t
+
+    def test_pk1_fix6_n1_tracked_close_releases_every_row_and_returns_the_faults(self):
+        children = _children(self, 2)
+        (first, _), (second, _) = children
+        before = _pidfds()
+        t = self.tracked(children)
+        with self.failing_close(first.pid):
+            faults = t.close()
+        self.assertEqual([(f.what, f.step, f.errno) for f in faults],
+                         [(f'pidfd of {first.pid} not released', 'pidfd close', errno.EINTR)])
+        self.assertEqual([row['fd'] for row in t.rows.values()], [None, None])
+        self.assertEqual(self.released(before), set(), 'a pidfd after the failed close was not released')
+
+    def test_pk1_fix6_n1_forget_group_releases_every_row_forgets_the_group_and_returns_the_faults(self):
+        children = _children(self, 3)
+        before = _pidfds()
+        m = lifecycle.Manifest({})
+        for (child, start), group in zip(children, ('release', 'release', 'measure')):
+            m.register({'kind': 'process', 'pid': child.pid, 'start': start, 'role': 'member', 'group': group})
+        outside = m.processes[2]['fd']
+        with self.failing_close(children[0][0].pid):
+            faults = m.forget_group('release')
+        self.assertEqual([(f.what, f.step, f.errno) for f in faults],
+                         [(f'pidfd of {children[0][0].pid} not released', 'pidfd close', errno.EINTR)])
+        self.assertEqual([(p['pid'], p['fd']) for p in m.processes], [(children[2][0].pid, outside)])
+        os.fstat(outside)  # the row outside the group keeps its pidfd
+        self.assertEqual(self.released(before), {outside}, 'a pidfd of the group was not released')
+
+    def test_pk1_fix6_n1_a_release_that_fails_in_reap_still_writes_reap_json_and_fails_by_name(self):
+        (child, start), = _children(self, 1)
+        out = self.root / 'out'
+        out.mkdir()
+        (out / 'wrapper.json').write_text(json.dumps({
+            'exec_id': 'pk1', 'wrapper': {'pid': os.getpid(), 'start': 'not-this-start'},
+            'scope': {'name': 'hoh-m4-prepare-pk1.scope', 'cgroup': '/pk1.scope', 'dev': 1, 'ino': 2,
+                      'invocation_id': 'ours'}}))
+        (out / 'descendants.jsonl').write_text(json.dumps({'pid': child.pid, 'start': start, 'role': 'descendant'})
+                                               + '\n')
+        said, before = [], _pidfds()
+        with mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                mock.patch.object(prepare_wrap, 'reap_pass', return_value={'ok': True, 'problems': [],
+                                                                           'processes': []}), \
+                mock.patch.object(prepare_wrap, 'recorded_alive', return_value=False), \
+                self.failing_close(child.pid):
+            rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+        body = json.loads((out / 'reap.json').read_text())
+        self.assertEqual((rc, body['ok']), (1, False), body)
+        named = f'pidfd of {child.pid} not released: step=pidfd close; errno=EINTR'
+        self.assertTrue(any(named in line for line in body['problems']), body['problems'])
+        self.assertTrue(said and said[-1].startswith('FAIL') and named in said[-1], said)
+        self.assertEqual(self.released(before), set())
+
+    def test_pk1_fix6_n1_the_wrapper_records_a_release_that_failed_and_fails(self):
+        children = _children(self, 2)
+        (first, _), _second = children
+        before = _pidfds()
+        t = self.tracked(children)
+        w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+        w.rec, said = {}, []
+        w.say = said.append
+        with self.failing_close(first.pid):
+            released = w.release_tracked(t)
+        named = f'pidfd of {first.pid} not released: step=pidfd close; errno=EINTR'
+        self.assertFalse(released)
+        self.assertEqual(len(w.rec['not_released']), 1, w.rec)
+        self.assertIn(named, w.rec['not_released'][0])
+        self.assertTrue(said and said[-1].startswith('FAIL') and named in said[-1], said)
+        self.assertEqual(self.released(before), set())
+
+
 if __name__ == '__main__':
     unittest.main()
