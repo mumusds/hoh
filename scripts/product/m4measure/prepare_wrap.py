@@ -599,8 +599,9 @@ class Wrap:
         self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
                              'invocation_id': state.get('InvocationID'), 'show': state}
         self.rec['leader'] = leader
-        ok = bool(cgroup and ident and state.get('Id') == self.unit and state.get('ControlGroup') == cgroup
-                  and state.get('InvocationID') and leader.get('start'))
+        # DC-PK1-LIFE M2: the manager's answer is checked (exit 0) before its properties are used.
+        ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
+                  and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
         tracked = Tracked(cgroup or '/', ident or (0, 0), out)
         if ok:
             self.write()  # the identity record, before the command runs
@@ -680,8 +681,8 @@ class Wrap:
         row = {'signal': name, 'received_mono': at, 'forwarded': False}
         scope = self.rec.get('scope') or {}
         state = show(self.unit, self.env)
-        if scope.get('cgroup') and state.get('ControlGroup') == scope['cgroup'] \
-                and state.get('InvocationID') == scope.get('invocation_id'):
+        if scope.get('cgroup') and state.get('exit') == 0 and state.get('ControlGroup') == scope['cgroup'] \
+                and state.get('InvocationID') == scope.get('invocation_id'):  # M2: the answer checked before use
             r = systemctl(['kill', '--kill-whom=all', f'--signal={name}', self.unit], self.env)
             row.update(systemctl=r, forwarded=r['exit'] == 0, sent_mono=time.monotonic())
         else:
