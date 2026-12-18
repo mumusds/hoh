@@ -330,11 +330,10 @@ class Tracked:
     def describe(self) -> list[dict]:
         return [{k: v for k, v in r.items() if k != 'fd'} for r in self.rows.values()]
 
-    def close(self) -> None:
-        for row in self.rows.values():
-            if row['fd'] is not None:
-                os.close(row['fd'])
-                row['fd'] = None
+    def close(self) -> list:
+        """Release every held pidfd, each close in its own boundary (FIX6-N1, lifecycle.release_rows): never raises;
+        the faults (`pidfd close`) are returned for the caller's record."""
+        return lifecycle.release_rows(self.rows.values())
 
 
 def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: float) -> dict:
@@ -640,14 +639,24 @@ class Wrap:
         self.lock_fd = -1
         self.rec['released'] = {'closed_mono': time.monotonic(), 'closed_wall': time.time(), 'pid': os.getpid()}
         self.rec['proof_ok'] = proof['ok']
-        tracked.close()
+        released = self.release_tracked(tracked)
         code = rc if rc >= 0 else 128 - rc
-        if not ok:
+        if not ok or not released:
             code = code or 1
         if code == 0 and self.root is not None and not (self.root / 'manifest.json').is_file():
             self.say(f'FAIL: the command exited 0 without {self.root / "manifest.json"}')
             return self.finish(1, result='FAIL', reason='NO_MANIFEST')
         return self.finish(code, result='DONE' if code == 0 else 'FAIL')
+
+    def release_tracked(self, tracked: Tracked) -> bool:
+        """The scope's pidfds released (FIX6-N1: every one, each close in its own boundary); a release that failed is
+        recorded (`not_released`) and said, and fails the preparation as the close's raise did before. True when every
+        pidfd was released."""
+        failed = tracked.close()
+        if failed:
+            self.rec['not_released'] = [f'{fault.what}: {fault.render()}' for fault in failed]
+            self.say(f'FAIL: pidfds of the scope not all released: {self.rec["not_released"]}')
+        return not failed
 
     def forward(self, sig: int, at: float) -> bool:
         """`sig` to every process of the scope via `--kill-whom=all`, once the unit is still the recorded one.
@@ -820,7 +829,10 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         proof = {'ok': False, 'problems': [what, f'pids not checked: {names}'], 'processes': tracked.describe()}
         recorded_gone = False
     finally:
-        tracked.close()
+        released = tracked.close()  # FIX6-N1: every pidfd, never a raise that skips reap.json
+    if released:  # a release that failed fails the reap by name, as the close's raise did before (fail-closed)
+        proof = {**proof, 'ok': False,
+                 'problems': [*proof.get('problems', []), *(f'{fault.what}: {fault.render()}' for fault in released)]}
     result = {**proof, 'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(),
               'recorded': recorded, 'recorded_gone': recorded_gone}
     write_json(out / 'reap.json', result)

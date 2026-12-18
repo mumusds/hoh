@@ -343,7 +343,8 @@ class Guardian:
             if proof['ok']:
                 self.retired_tree_cgroups.extend(c['path'] for c in snapshot.cgroups)
                 self.retired_tree_cgroups.extend(s['cgroup'] for s in snapshot.scopes + snapshot.units if s.get('cgroup'))
-                self.manifest.forget_group(group)
+                for fault in self.manifest.forget_group(group):  # after the proof: recorded (FIX6-N1, as R-650)
+                    self.log('pidfd_not_released', error=f'{fault.what}: {fault.render()}')
                 self.persist_soon()
             self.teardown_proof = proof
 
