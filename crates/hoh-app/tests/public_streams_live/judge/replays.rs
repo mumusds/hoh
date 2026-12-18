@@ -1024,3 +1024,360 @@ fn s2b5_an_unrecorded_shape_beside_the_recorded_ones_stays_outside_g() {
         );
     }
 }
+
+/// M4-T11 S2-b5 fix 1c (DC-LIVESHAPE Amendment 3): Claude retried a 429 twice (`system/api_retry`, lines 2 and 3) and
+/// then gave up (line 4). Real CLI against a fake provider (record_faults.py), under tests/fixtures/protocol/.
+const S2B5F1C_RETRY: &str =
+    "_provider-faults/claude/2.1.333/fault-429-retry-after-short/stdout.jsonl";
+/// A real turn of the same version: init (1), two main-loop messages (2, 5), a result (6).
+const S2B5F1C_TURN: &str = "claude/2.1.333/read-file-success/stdout.jsonl";
+/// A final provider failure of the same version: the API-error assistant message (2), its result (3).
+const S2B5F1C_FAILURE: &str = "_provider-faults/claude/2.1.333/fault-unauthenticated/stdout.jsonl";
+
+/// Every committed claude recording that ends in a final provider failure (an assistant message with
+/// `is_api_error_message`): the provider faults and `claude/2.1.318/unauthenticated`.
+fn s2b5f1c_failures() -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/protocol");
+    let dirs = |path: &Path| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(path)
+            .expect("a recording directory")
+            .map(|e| e.expect("an entry"))
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().into_string().expect("UTF-8"))
+            .collect();
+        names.sort();
+        names
+    };
+    let mut out = Vec::new();
+    for base in ["_provider-faults/claude", "claude"] {
+        for version in dirs(&root.join(base)) {
+            for case in dirs(&root.join(base).join(&version)) {
+                let path = format!("{base}/{version}/{case}/stdout.jsonl");
+                if s2b5_lines(&path)
+                    .iter()
+                    .any(|f| f["is_api_error_message"] == true)
+                {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The 1-based `lines` of `path` exactly as recorded, each with its newline.
+fn s2b5f1c_raw_lines(path: &str, lines: &[usize]) -> Vec<u8> {
+    let text = String::from_utf8(recording(path)).expect("utf8");
+    let all: Vec<&str> = text.lines().collect();
+    lines
+        .iter()
+        .flat_map(|n| format!("{}\n", all[n - 1]).into_bytes())
+        .collect()
+}
+
+/// The CLI version of a recording path (`<agent root>/<version>/<case>/stdout.jsonl`).
+fn s2b5f1c_version(path: &str) -> &str {
+    path.rsplit('/').nth(2).expect("a version directory")
+}
+
+/// S2B5F1B-01, red first: the retry notices as Claude wrote them, after the init they follow, are in G.
+#[test]
+fn s2b5_fix1c_the_recorded_api_retry_frames_are_in_g() {
+    let mut notices = 0;
+    let mut refused = Vec::new();
+    for path in s2b5f1c_failures() {
+        let frames = s2b5_lines(&path);
+        let Some(last) = frames.iter().rposition(|f| f["subtype"] == "api_retry") else {
+            continue;
+        };
+        assert_eq!(frames[0]["subtype"], "init", "{path}");
+        assert!(
+            frames[1..=last]
+                .iter()
+                .all(|f| f["type"] == "system" && f["subtype"] == "api_retry"),
+            "{path}: only retry notices between the init and line {}",
+            last + 1
+        );
+        notices += last;
+        let head: Vec<usize> = (1..=last + 1).collect();
+        if let Err(why) = gate::attempt(native::Family::Claude, &s2b5f1c_raw_lines(&path, &head)) {
+            refused.push(format!("{path}: {why}"));
+        }
+    }
+    assert_eq!(
+        notices, 6,
+        "two notices in each of the three recordings that retried"
+    );
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// S2B5F1B-01: a turn Claude retried and then completed. Composed of recorded lines only: S2B5F1C_TURN line 1, then
+/// S2B5F1C_RETRY lines 2 and 3 (the same version's two retry notices, verbatim; they name the fault recording's
+/// session, and nothing reads a notice), then S2B5F1C_TURN lines 2 to 6. Through the product normaliser and the judge,
+/// in both coalesce modes: raw_usage holds and the turn's verdict is PASS. Before fix 1c it was
+/// FAIL(a) `raw_usage: non-conformant system/api_retry, 2`.
+#[test]
+fn s2b5_fix1c_a_turn_claude_retried_then_completed_is_not_fail_a() {
+    use crate::public_streams_live::{faults, verdict};
+    let mut raw = s2b5f1c_raw_lines(S2B5F1C_TURN, &[1]);
+    raw.extend(s2b5f1c_raw_lines(S2B5F1C_RETRY, &[2, 3]));
+    raw.extend(s2b5f1c_raw_lines(S2B5F1C_TURN, &[2, 3, 4, 5, 6]));
+    let frames: Vec<Value> = raw
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).expect("a JSON frame"))
+        .collect();
+    assert_eq!(frames.len(), 8);
+    assert!(
+        (0..frames.len()).all(|i| faults::rule_of(faults::Family::Claude, &frames, i).is_none()),
+        "a completed turn matches no fault rule"
+    );
+    for coalesce in [false, true] {
+        let parts = replay(Mode::Claude, "2.1.333", &raw, coalesce);
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.activity.as_deref() != Some("unreviewed_native_shape")),
+            "coalesce={coalesce}: the product reviews every frame"
+        );
+        let usage = raw_usage_holds("claude-stream-json-v1", &raw, &parts);
+        let turn = verdict::Turn {
+            name: "claude".to_owned(),
+            family: faults::Family::Claude,
+            probe: verdict::Probe::LoggedIn,
+            outcome: verdict::Outcome::Started {
+                pid: Some(1),
+                terminal: Some(verdict::End::Settled),
+            },
+            raw_log: true,
+            frames: Vec::new(),
+            cancel: None,
+            latch: None,
+            same_agent_success: false,
+            assertions: vec![verdict::Assertion::new(
+                "raw_usage",
+                verdict::Class::PreFFact,
+                match &usage {
+                    Ok(()) => verdict::Seen::Holds,
+                    Err(why) => verdict::Seen::Fails(why.clone()),
+                },
+            )],
+        };
+        let v = verdict::verdict(&turn, None);
+        assert_eq!(
+            (v.status(), v.row(), &usage),
+            (verdict::Status::Pass, verdict::Row::Pass, &Ok(())),
+            "coalesce={coalesce}: {:?}",
+            v.reasons()
+        );
+    }
+}
+
+/// S2B5F1B-02 (result members), red first: every recorded API-error result is in G; its two API-error members are
+/// strings, and a member beside them is not reviewed.
+#[test]
+fn s2b5_fix1c_a_recorded_api_error_result_is_in_g_and_its_members_are_typed() {
+    let mut results = 0;
+    let mut refused = Vec::new();
+    for path in s2b5f1c_failures() {
+        for (n, f) in s2b5_lines(&path).iter().enumerate() {
+            if f["type"] != "result"
+                || !(f.get("api_error_type").is_some() || f.get("api_error").is_some())
+            {
+                continue;
+            }
+            results += 1;
+            if gate::reviewed(native::Family::Claude, f) != Some(true) {
+                refused.push(format!("{path}:{}", n + 1));
+            }
+        }
+    }
+    assert_eq!(
+        results, 10,
+        "the ten recorded results that carry an API-error kind"
+    );
+    assert!(refused.is_empty(), "refused: {refused:?}");
+    let base = &s2b5_lines("_provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl")[3];
+    assert!(
+        base["api_error_type"].is_string() && base["api_error"].is_string(),
+        "{base}"
+    );
+    type Change = (&'static str, fn(&mut Value));
+    let changes: [Change; 4] = [
+        ("a numeric api_error_type", |f| {
+            f["api_error_type"] = json!(429)
+        }),
+        ("an object api_error", |f| {
+            f["api_error"] = json!({"kind": "usage_limit_reached"})
+        }),
+        ("a null api_error_type", |f| {
+            f["api_error_type"] = json!(null)
+        }),
+        ("an unknown member beside them", |f| {
+            f["api_error_hoh"] = json!("x")
+        }),
+    ];
+    for (name, change) in changes {
+        let mut f = base.clone();
+        change(&mut f);
+        assert_eq!(
+            gate::reviewed(native::Family::Claude, &f),
+            Some(false),
+            "{name}"
+        );
+    }
+}
+
+/// DC-LIVESHAPE Amendment 3 (4), run, not read: every recorded claude final provider failure through the product
+/// normaliser and the judge; the turn's verdict as the fault cancel composes it (the run cancelled at the first fault
+/// frame, the terminal Cancelled, the reply never observed: verdict.rs's quota_cancelled shape, with raw_usage computed).
+/// The printed table is the evidence. A final failure is never PASS; after fix 1c no retry notice and no result is
+/// refused, so the only refused frames left are the API-error assistant messages, which fix 1c STOPPED.
+#[test]
+fn s2b5_fix1c_every_recorded_claude_final_failure_verdict() {
+    use crate::public_streams_live::{faults, verdict};
+    let mut table = Vec::new();
+    let mut wrong = Vec::new();
+    for path in s2b5f1c_failures() {
+        let raw = recording(&path);
+        let frames = s2b5_lines(&path);
+        let mut refused = Vec::new();
+        for (n, f) in frames.iter().enumerate() {
+            if gate::reviewed(native::Family::Claude, f) == Some(true) {
+                continue;
+            }
+            let kind = [&f["type"], &f["subtype"]].map(|v| v.as_str().unwrap_or(""));
+            refused.push(format!(
+                "{}:{}",
+                kind.join("/").trim_end_matches('/'),
+                n + 1
+            ));
+            if !(f["type"] == "assistant" && f["is_api_error_message"] == true) {
+                wrong.push(format!("{path}:{} refused", n + 1));
+            }
+        }
+        let rules: Vec<verdict::Fault> = (0..frames.len())
+            .filter_map(|i| {
+                faults::rule_of(faults::Family::Claude, &frames, i).map(|rule| verdict::Fault {
+                    family: faults::Family::Claude,
+                    rule,
+                    attempt: REPLAY_ATTEMPT.to_owned(),
+                    at: format!("stdout.jsonl:{}", i + 1),
+                })
+            })
+            .collect();
+        let parts = replay(Mode::Claude, s2b5f1c_version(&path), &raw, false);
+        let usage = raw_usage_holds("claude-stream-json-v1", &raw, &parts);
+        let turn = verdict::Turn {
+            name: "claude".to_owned(),
+            family: faults::Family::Claude,
+            probe: verdict::Probe::LoggedIn,
+            outcome: verdict::Outcome::Started {
+                pid: Some(1),
+                terminal: Some(verdict::End::Cancelled),
+            },
+            raw_log: true,
+            frames: rules.clone(),
+            cancel: rules.first().cloned().map(verdict::Cancel::Fault),
+            latch: None,
+            same_agent_success: false,
+            assertions: vec![
+                verdict::Assertion::new(
+                    "raw_usage",
+                    verdict::Class::PreFFact,
+                    match &usage {
+                        Ok(()) => verdict::Seen::Holds,
+                        Err(why) => verdict::Seen::Fails(why.clone()),
+                    },
+                ),
+                verdict::Assertion::new(
+                    "reply_marker",
+                    verdict::Class::NeedsAgentOutputAfterF,
+                    verdict::Seen::NotObserved("no reply after F".to_owned()),
+                ),
+            ],
+        };
+        let v = verdict::verdict(&turn, None);
+        if rules.is_empty() || v.status() == verdict::Status::Pass {
+            wrong.push(format!("{path}: {} rules, {:?}", rules.len(), v.status()));
+        }
+        let attempt = gate::attempt(native::Family::Claude, &raw).map(|f| f.len());
+        table.push(format!(
+            "{path} | attempt {attempt:?} | refused {refused:?} | raw_usage {usage:?} | rules {:?} | {} ({:?}) {:?}",
+            rules.iter().map(|f| format!("{}@{}", f.rule.id, f.at)).collect::<Vec<_>>(),
+            v.status().as_str(),
+            v.row(),
+            v.reasons()
+        ));
+    }
+    println!("fault verdicts ({}):\n{}", table.len(), table.join("\n"));
+    assert_eq!(
+        table.len(),
+        12,
+        "eleven provider faults and claude/2.1.318/unauthenticated"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The owner's item 2 (DC-LIVESHAPE Amendment 3, PROTO-CLAUDE-APIERR): an API-error assistant message (model
+/// "<synthetic>", zero usage) is never the judge's context sample or model. Composed: S2B5F1C_TURN lines 1 to 6
+/// verbatim, then S2B5F1C_FAILURE lines 2 and 3 with their `session_id` set to the turn's (so the session rules decide
+/// nothing; every other byte as recorded). The hand values are from the recorded lines: the turn's newest main-loop
+/// message (line 5) used 2 + 285 + 17781 = 18068 of claude-opus-5-5's 1000000; its result (line 6) has input 4,
+/// output 135, no total, cost 0.0593764. While the API-error members stay outside G (fix 1c STOPPED them), the judge
+/// refuses line 7 and judges nothing; whatever G becomes, line 8's reading is never the synthetic message's.
+#[test]
+fn s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_the_judges_sample() {
+    let turn_session = s2b5_lines(S2B5F1C_TURN)[0]["session_id"]
+        .as_str()
+        .expect("the turn's session")
+        .to_owned();
+    let failure_session = s2b5_lines(S2B5F1C_FAILURE)[0]["session_id"]
+        .as_str()
+        .expect("the failure's session")
+        .to_owned();
+    let mut raw = s2b5f1c_raw_lines(S2B5F1C_TURN, &[1, 2, 3, 4, 5, 6]);
+    let failure = String::from_utf8(s2b5f1c_raw_lines(S2B5F1C_FAILURE, &[2, 3])).expect("utf8");
+    assert_eq!(
+        failure.matches(&failure_session).count(),
+        2,
+        "one session_id per line"
+    );
+    raw.extend(
+        failure
+            .replace(&failure_session, &turn_session)
+            .into_bytes(),
+    );
+    let synthetic = &s2b5_lines(S2B5F1C_FAILURE)[1];
+    assert_eq!(
+        (
+            &synthetic["message"]["model"],
+            &synthetic["is_api_error_message"]
+        ),
+        (&json!("<synthetic>"), &json!(true))
+    );
+    match claude_context::derive_claude_results(&raw) {
+        Err(why) => assert_eq!(why, "non-conformant assistant, 7"),
+        Ok(results) => {
+            let turn = &results[&5];
+            assert_eq!(
+                turn.usage,
+                json!({"input_tokens": 4, "output_tokens": 135, "total_tokens": null,
+                    "cost_usd": 0.0593764, "context_used": 18068, "context_limit": 1000000})
+            );
+            assert_eq!(
+                turn.verdict,
+                claude_context::ContextVerdict::Known {
+                    used: 18068,
+                    model: Some("claude-opus-5-5".to_owned())
+                }
+            );
+            let failed = &results[&7];
+            assert_ne!(failed.usage["context_used"], json!(0), "{failed:?}");
+            assert!(
+                !matches!(&failed.verdict, claude_context::ContextVerdict::Known { model: Some(m), .. } if m == "<synthetic>"),
+                "{failed:?}"
+            );
+        }
+    }
+}
