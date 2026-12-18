@@ -1476,5 +1476,64 @@ class Pk1F1ManagerAnswers(unittest.TestCase):
             self.assertEqual([row['forwarded'] for row in rec['signals']], [False], rec['signals'])
 
 
+
+class Pk1F1Identity(unittest.TestCase):
+    """DC-PK1-LIFE M1 (PK1-R-100): identity before ownership. A group unit's MainPID enters the manifest only after
+    its pidfd is held and, read after the open, its start time, its /proc cgroup (the unit's ControlGroup or beneath)
+    and the manager asked again (the same MainPID and InvocationID) agree. Driven through Guardian.handle(register)
+    and the teardown Guardian.handle drives after it: a pid the unit no longer owns is never registered, never
+    signalled."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r100_a_main_pid_not_verified_after_its_pidfd_is_never_registered_nor_signalled(self):
+        cells = {  # cell: (what changes after the manager's first answer, what the refusal names)
+            'pid reused outside the unit': ('reused', 'cgroup'),
+            'manager names another MainPID': ('restarted', 'MainPID'),
+            'cgroup read fails': ('unreadable', 'step=process cgroup; errno=EIO'),
+        }
+        for cell, (change, named) in cells.items():
+            with self.subTest(cell=cell):
+                root = self.root / cell.replace(' ', '-')
+                root.mkdir()
+                case = _Sweep(root, 'reap_pass')
+                pid = case.outside
+                case.groups[pid] = case.host
+                case.states[case.host]['MainPID'] = str(pid)
+                shows = []
+
+                def manager(argv, case=case, change=change, pid=pid, root=root, shows=shows, **kw):
+                    result = _Sweep.manager(case, argv, **kw)
+                    if argv[2] == 'show' and argv[3] == case.host and not shows:
+                        shows.append(argv[3])
+                        if change == 'reused':  # the main process exits, the unit with it; its pid is reused
+                            case.states[case.host] = dict(case.gone)
+                            (root / case.host / 'cgroup.events').write_text('populated 0\n')
+                            case.groups[pid] = 'elsewhere'
+                        elif change == 'restarted':
+                            case.states[case.host]['MainPID'] = str(case.pids[1])
+                        else:
+                            case.plan = {('process cgroup', pid): [errno.EIO]}
+                    return result
+                case.manager = manager
+                g = _guardian(self, root, lifecycle.Manifest({}))
+                item = {'kind': 'unit', 'name': case.host, 'runtime_dir': 'private', 'group': 'release', 'role': 'host'}
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+                    reply = g.handle({'op': 'register', 'item': item}, [])
+                    _teardown(g)
+                self.assertEqual([p for p, _sig in case.sent], [], 'a process whose identity was not verified got a '
+                                                                   'signal')
+                self.assertIs(reply.get('ok'), False, reply)
+                self.assertIn(named, reply['error'])
+                self.assertIn(str(pid), reply['error'])
+                self.assertEqual(g.manifest.processes, [])
+                self.assertFalse(case.fds, 'pidfd leaked')
+                if change == 'unreadable':
+                    self.assertEqual(case.fired, [('process cgroup', pid, 'EIO')])
+
+
 if __name__ == '__main__':
     unittest.main()
