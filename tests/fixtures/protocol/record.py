@@ -6,7 +6,7 @@ Usage: python3 tests/fixtures/protocol/record.py [--agents claude,codex,pi] [--c
 With --cases only the named cases run (M4-T11 S1-b): the read-file-success case of each transport, recorded into a new
 version directory that must not exist yet; the legacy cases run only together, without --cases.
 
-    python3 tests/fixtures/protocol/record.py --cases <case>,... --agent-snapshot <C'>   (or HOH_AGENT_SNAPSHOT=<C'>)
+    python3 tests/fixtures/protocol/record.py --agents <agent>,... --cases <case>,... --agent-snapshot <C'>   (or HOH_AGENT_SNAPSHOT=<C'>)
 
 records those cases with the copies in a registered agent snapshot C' (docs/adr/ADR-045.md decision 2, S2-b3), resolved
 as record_faults.py resolves them (the same Snapshot class): `agent_snapshot.py verify` OK before anything starts and
@@ -14,10 +14,13 @@ again before publishing, claude and codex are `<C'>/bin/<agent>`, pi is `<C'>/no
 entry, every child gets PATH=<C'>/bin:<C'>/node/bin:/usr/bin:/bin, and provenance.json binds the snapshot id, closure and
 snapshot.json hash. The logins and Pi's isolation are S1-b's unchanged.
 
-    python3 tests/fixtures/protocol/record.py --add-cases <case>,... --agent-snapshot <C'>
+    python3 tests/fixtures/protocol/record.py --agents <agent>,... --add-cases <case>,... --agent-snapshot <C'>
 
 records cases a version recorded from that same snapshot does not have yet (M4-T11 S2-b5): new case directories in the
 existing version directory and an extended provenance.json and known-frames.json; every other recorded file stays byte-identical.
+--agents names exactly the agents of the cases (default claude,codex,pi: each selected agent needs a case), e.g.
+`--agents claude --add-cases thinking-background-success` or `--agents claude,pi --add-cases
+thinking-background-success,rpc-tool-details-success`.
 
 Every case runs in a fresh temporary Git repository OUTSIDE this checkout (no project CLAUDE.md or
 AGENTS.md leaks in) with the parent agent session variables removed. The operator's user-level agent
@@ -57,6 +60,58 @@ def now() -> str:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+# What a persisted auth-status record may hold (M4-T11 S2-b5 fix 2, S2B5-R-101): auth-status.json, a provenance block's
+# auth_status and, through provenance.json, compat-manifest.json. A login status may print an account identity (an
+# e-mail, an account hint, a free-text login line); nothing of it is kept but these members.
+AUTH_STATUS_MEMBERS = ('checked_at', 'command', 'exit_code', 'state')
+PI_AUTH_RESULT_MEMBERS = ('status', 'authType', 'provider')  # of `pi auth check --json`'s answer
+# `codex login status` outputs reviewed as fixed text that names no account: the one every committed codex
+# auth-status.json has (codex 0.166.0, 0.171.0, 0.174.0, 0.177.3). Any other output is kept as its digest and length.
+CODEX_LOGIN_OUTPUTS = frozenset({'Logged in using ChatGPT'})
+
+
+def auth_status_record(raw: dict) -> dict:
+    """The one builder of a persisted auth-status record (S2B5-R-101), an allowlist: checked_at (string), command (list
+    of strings), exit_code (integer or null) and state (string); pi's `result` with only status, authType and provider
+    (string values, in pi's own order); codex's `output` only when it is one of CODEX_LOGIN_OUTPUTS, else
+    `output_sha256` and `output_bytes` (its UTF-8 length) instead. Every other member is dropped. A record it built maps
+    to itself, member order included. ValueError for a member of the allowlist with another type."""
+    def need(ok: bool, name: str) -> None:
+        if not ok:
+            raise ValueError(f'auth status member {name} has an unexpected type')
+    out: dict = {}
+    for name in AUTH_STATUS_MEMBERS[:3]:
+        need(name in raw, name)
+        out[name] = raw[name]
+    need(isinstance(out['checked_at'], str), 'checked_at')
+    need(isinstance(out['command'], list) and all(isinstance(a, str) for a in out['command']), 'command')
+    need(out['exit_code'] is None or (isinstance(out['exit_code'], int) and not isinstance(out['exit_code'], bool)), 'exit_code')
+    if 'output' in raw:
+        text = raw['output']
+        need(isinstance(text, str), 'output')
+        if text in CODEX_LOGIN_OUTPUTS:
+            out['output'] = text
+        else:
+            out['output_sha256'], out['output_bytes'] = sha256(text.encode('utf-8')), len(text.encode('utf-8'))
+    elif 'output_sha256' in raw:
+        digest, size = raw['output_sha256'], raw.get('output_bytes')
+        need(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) is not None, 'output_sha256')
+        need(isinstance(size, int) and not isinstance(size, bool) and size >= 0, 'output_bytes')
+        out['output_sha256'], out['output_bytes'] = digest, size
+    if 'result' in raw:
+        result = raw['result']
+        need(isinstance(result, dict), 'result')
+        out['result'] = {k: v for k, v in result.items() if k in PI_AUTH_RESULT_MEMBERS and isinstance(v, str)}  # pi's own order
+    need(isinstance(raw.get('state'), str), 'state')
+    out['state'] = raw['state']
+    return out
+
+
+def write_auth_status(d: Path, raw: dict) -> None:
+    """auth-status.json in `d`, built by auth_status_record."""
+    (d / 'auth-status.json').write_text(json.dumps(auth_status_record(raw), indent=2) + '\n')
 
 
 def first_line(argv: list[str]) -> str:
@@ -1262,8 +1317,8 @@ def codex(rec: Recording) -> None:
     status = subprocess.CompletedProcess(['codex', 'login', 'status'], rc, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
     authed = status.returncode == 0
     rec.auth = 'AUTHENTICATED' if authed else 'BLOCKED_AUTH'
-    (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': status.returncode,
-                                                          'output': (status.stdout + status.stderr).strip(), 'state': rec.auth}, indent=2) + '\n')
+    write_auth_status(rec.dir, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': status.returncode,
+                                'output': (status.stdout + status.stderr).strip(), 'state': rec.auth})
     argv = ['codex', 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
     prompt = f'Reply with exactly {TOKEN} and nothing else.'.encode()
     # The unauthenticated surfaces are reproducible with an empty CODEX_HOME, whatever the operator's login.
@@ -1791,8 +1846,8 @@ class CodexLaunch(Launch):
             raise RuntimeError(f'codex app-server generate-json-schema exited {rc}: {err.decode("utf-8", "replace")[-500:]}')
         out, err, rc, _ = self.run(['login', 'status'], cwd=rec.dir)
         rec.auth = 'AUTHENTICATED' if rc == 0 else 'BLOCKED_AUTH'
-        (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': rc,
-                                                              'output': (out + err).decode('utf-8', 'replace').strip(), 'state': rec.auth}, indent=2) + '\n')
+        write_auth_status(rec.dir, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': rc,
+                                    'output': (out + err).decode('utf-8', 'replace').strip(), 'state': rec.auth})
         if rc != 0:
             rec.fail('auth', 'BLOCKED_AUTH: codex login status failed; no turn was started')
         return rc == 0
@@ -2075,8 +2130,8 @@ class PiLaunch(Launch):
             raise PiProbeError(f'pi auth check exited {rc} with status {status!r}, not its documented answer {PI_AUTH_EXIT[rc]!r}')
         ready = status == 'ready' and result.get('authType') == 'api_key'
         rec.auth = 'AUTHENTICATED (api_key, read-only check)' if ready else 'BLOCKED_AUTH'
-        (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc,
-                                                              'result': result, 'state': rec.auth}, indent=2) + '\n')
+        write_auth_status(rec.dir, {'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc, 'result': result,
+                                    'state': rec.auth})
         if not ready:
             rec.fail('auth', f'BLOCKED_AUTH: pi auth check reports {status!r} ({result.get("authType")!r}); a turn runs only with a '
                              'ready api_key credential')
@@ -2435,11 +2490,12 @@ class Addition:
 
     def merge(self, rec: 'Recording') -> dict:
         """Put the published files under the staged new cases; what this run's probes wrote beside the cases must equal
-        the recorded file, or (the auth state, which names its time) goes into the block returned for provenance.json."""
+        the recorded file, or (the auth state, which names its time) goes into the block returned for provenance.json,
+        rebuilt by the allowlist (auth_status_record, S2B5-R-101)."""
         extra: dict = {}
         auth, schema = rec.dir / 'auth-status.json', rec.dir / 'app-server-schema'
         if auth.exists():
-            extra['auth_status'] = json.loads(auth.read_text())
+            extra['auth_status'] = auth_status_record(json.loads(auth.read_text()))
             auth.unlink()
         if schema.exists() and tree_sha256(schema) != tree_sha256(self.dir / 'app-server-schema'):
             rec.fail('provenance', 'the App Server schema export is not the recorded one')
@@ -2553,7 +2609,7 @@ def main(argv: list[str] | None = None) -> int:
     chosen_cases = ap.add_mutually_exclusive_group()
     chosen_cases.add_argument('--cases', help='only these cases, into new version directories: ' + ', '.join(case for _, case in CASES))
     chosen_cases.add_argument('--add-cases', help='only these cases, into the existing version directories recorded from the same agent '
-                                                  'snapshot, which do not have them yet')
+                                                  'snapshot, which do not have them yet; --agents names exactly their agents')
     ap.add_argument('--agent-snapshot', type=Path, default=None,
                     help="with --cases or --add-cases: record the copies in this registered agent snapshot C' (default: $HOH_AGENT_SNAPSHOT, if set)")
     args = ap.parse_args(argv)

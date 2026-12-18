@@ -789,11 +789,16 @@ C'' 上补录两个回合，再按录制逐成员判定；没有放宽评审规�
 lead 裁定映射 `is_api_error_message`（这条 API 错误消息不再是上下文样本，它的文本改为一条公开错误诊断，见“API 错误消息的规则”与
 “API 错误消息的展示”），新增了投影，`claude-stream-json-v1` 的映射修订因此由 3 升为 4（fix 2，S2B5-LEAD-01）。
 
-**录制器的增补模式。** `record.py --add-cases <case> --agent-snapshot <C''>` 把新 case 录进已有的版本目录。启动任何进程之前先
+**录制器的增补模式。** `record.py --agents <agent> --add-cases <case> --agent-snapshot <C''>` 把新 case 录进已有的版本目录。
+`--agents` 只列这些 case 所属的 agent：默认选中 claude、codex、pi 三个，每个被选中的 agent 都必须有 case（例如
+`--agents claude --add-cases thinking-background-success`）。启动任何进程之前先
 拒绝：未录制的版本、provenance 不绑定同一快照（`snapshot_id`、`closure_sha256`、`snapshot_json_sha256`）、实现不同、case 已存在；
 help 变化在回合之前拒绝。已录制的文件逐字节不变，只有 `known-frames.json`（对全部 case 重新推导，丢键或丢来源即失败）和
-`provenance.json`（原成员全部保留，`recorded_cases` 追加新 case，`additions` 追加本次运行自己的测量）改写。认证处理、启动方式、
-命名空间与清理都不变。细节见 `tests/fixtures/protocol/README.md`。
+`provenance.json`（原成员全部保留，`recorded_cases` 追加新 case，`additions` 追加本次运行自己的测量）改写。认证判定、启动方式、
+命名空间与清理都不变。认证记录（`auth-status.json` 与 `additions` 中的 `auth_status`）只由白名单 `auth_status_record` 构造（fix 2，
+S2B5-R-101）：`checked_at`、`command`、`exit_code`、`state`；pi 的 `result` 只留 `status`、`authType`、`provider`；codex 的登录输出
+只在是审过的固定文本时原样保留，否则只记 `output_sha256` 与 `output_bytes`。账号提示、邮箱或自由文本的登录行不会写入；
+已提交的认证记录经它映射后逐字节不变。细节见 `tests/fixtures/protocol/README.md`。
 
 **录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次两次 `record.py`（先 pi，后 claude；以 `PATH=/usr/bin:/bin` 和
 S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效，用了 2 个 live 回合，无重试（预算 4 回合、至多 3 次重试）；录制器在录制

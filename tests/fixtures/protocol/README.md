@@ -88,8 +88,11 @@ committed help files, `help_argv` the block's launcher -- Pi's shown entry -- wi
 every case directory one of `recorded_cases` and run by the block's launcher or node, Pi's package path and release
 those of its executed entry, Pi's isolation reports) by `tests/bundle/test_record_faults.py` (S2B3-R-100, -300, -301).
 
-**More cases for a recorded version (M4-T11 S2-b5).** `record.py --add-cases <case>,... --agent-snapshot <C'>` records
-cases into the version directory an earlier `--cases` run recorded from the same agent snapshot. Before anything starts it
+**More cases for a recorded version (M4-T11 S2-b5).** `record.py --agents <agent>,... --add-cases <case>,... --agent-snapshot <C'>`
+records cases into the version directory an earlier `--cases` run recorded from the same agent snapshot. `--agents` names
+exactly the agents of the cases: the default selects claude, codex and pi, and each selected agent needs a case (for
+example `--agents claude --add-cases thinking-background-success`, or `--agents claude,pi --add-cases
+thinking-background-success,rpc-tool-details-success`). Before anything starts it
 refuses a version that is not recorded yet, one whose `provenance.json` does not bind that snapshot (`snapshot_id`,
 `closure_sha256`, `snapshot_json_sha256`), one recorded with another implementation, and a case the version already has (as
 a directory or in `recorded_cases`); a changed help output is refused before the turn. The new cases run and are judged as
@@ -97,7 +100,11 @@ with `--cases`. The published directory is then replaced, in one rename, by itse
 earlier file is byte-identical but `known-frames.json` (derived again over all cases; a recorded key or source that would
 get lost fails the run) and `provenance.json`, which keeps every earlier member, gains the cases in `recorded_cases` and
 this run's own measurement as one block in `additions` (auth state and report, times, identity and help before and after,
-launch, observed). Pi's `launch.children` also gains each added case's child report after the earlier cases' (one report
+launch, observed). The report (`auth_status`), like every `auth-status.json`, is built by one allowlist,
+`auth_status_record` (M4-T11 S2-b5 fix 2, S2B5-R-101): `checked_at`, `command`, `exit_code` and `state`; Pi's `result`
+with only `status`, `authType` and `provider`; codex's login output only when it is a reviewed fixed text
+(`CODEX_LOGIN_OUTPUTS`), else its `output_sha256` and `output_bytes`. Anything else a status prints (an account hint, an
+e-mail, a free-text login line) is never written; every committed record maps to itself. Pi's `launch.children` also gains each added case's child report after the earlier cases' (one report
 per recorded case); the block keeps that run's complete list. A failed run changes nothing. Two cases show what the
 read-only turns never do: `claude/thinking-background-success` (the model works out a count, prints a file of task-unique
 content with a background Bash command and replies with both; valid only with `thinking_display` and `thinking_duration_ms`
