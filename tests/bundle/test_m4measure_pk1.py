@@ -14,6 +14,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -2367,6 +2368,392 @@ class Pk1F2Answers(unittest.TestCase):
         root.mkdir()
         meets, detail = _r2_pass_show(self, root)
         self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+
+def _r2_roots(test, root, mode):
+    """Codex review.py roots(): a release root registered through Guardian.handle (`register`) or removed by the group
+    teardown (`normal`, `nested`, `chmod`) while its identity check (fstat EIO), a nested entry's listing (EIO, then that
+    entry's close EACCES) or the root's fchmod (EIO) fails, then the root's close (EINTR). (meets, detail): the first
+    fault is named first, the close after it (agy's probe_register_root_m3 is the `register` row)."""
+    base = root / 'base'
+    base.mkdir()
+    target = base / 'm4-release-r2'
+    target.mkdir()
+    st = target.stat()
+    m = lifecycle.Manifest({})
+    g = _guardian(test, root, m)
+    if mode != 'register':
+        m.roots = [dict(path=str(target), dev=st.st_dev, ino=st.st_ino, group='release')]
+    real_stat, real_close, listdir, hits = os.fstat, os.close, os.listdir, []
+    if mode == 'nested':
+        child = target / 'child'
+        child.mkdir()
+        child_ino = child.stat().st_ino
+
+    def fstat(fd):
+        if real_stat(fd).st_ino == st.st_ino:
+            hits.append('fstat EIO')
+            raise _fault(errno.EIO)
+        return real_stat(fd)
+
+    def close(fd):
+        ino = real_stat(fd).st_ino
+        real_close(fd)
+        if ino == st.st_ino:
+            hits.append('close EINTR')
+            raise _fault(errno.EINTR)
+        if mode == 'nested' and ino == child_ino:
+            hits.append('entry close EACCES')
+            raise _fault(errno.EACCES)
+
+    def fchmod(fd, flags):
+        hits.append('chmod EIO')
+        raise _fault(errno.EIO)
+
+    def listing(path):
+        if str(path).startswith('/proc/self/fd/') and real_stat(int(Path(path).name)).st_ino == child_ino:
+            hits.append('listdir EIO')
+            raise _fault(errno.EIO)
+        return listdir(path)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(lifecycle.disk, 'DISK_PARENT', base))
+        if mode in ('normal', 'register'):
+            stack.enter_context(mock.patch.object(os, 'fstat', fstat))
+        if mode == 'nested':
+            stack.enter_context(mock.patch.object(os, 'listdir', listing))
+        if mode == 'chmod':
+            stack.enter_context(mock.patch.object(os, 'fchmod', fchmod))
+        stack.enter_context(mock.patch.object(os, 'close', close))
+        if mode == 'register':
+            text = g.handle({'op': 'register', 'item': {'kind': 'root', 'path': str(target), 'group': 'release'}},
+                            []).get('error', '')
+        else:
+            text = ' '.join(m.group_teardown(time.monotonic() + 2)['problems'])
+    meets = 'EIO' in text and 'EINTR' in text and text.index('EIO') < text.index('EINTR')
+    return meets, {'injected': hits, 'record': text}
+
+
+def _r2_rm_fd(test, root):
+    """agy's probe_rm_fd_fchmod_close: Manifest.cleanup removing a root whose nested directory's fchmod fails (EIO) and
+    whose close then fails (EINTR): the EIO is named, before the EINTR."""
+    parent = root / 'scratch'
+    parent.mkdir()
+    target = parent / 'm4-release-rmfd-1'
+    sub = target / 'sub'
+    sub.mkdir(parents=True)
+    st, sub_st = target.stat(), sub.stat()
+    m = lifecycle.Manifest({})
+    m.roots.append({'path': str(target), 'dev': st.st_dev, 'ino': st.st_ino})
+    real_fchmod, real_fstat, real_close, fired, sub_fds = os.fchmod, os.fstat, os.close, [], set()
+
+    def fchmod(fd, mode):
+        seen = real_fstat(fd)
+        if (seen.st_dev, seen.st_ino) == (sub_st.st_dev, sub_st.st_ino) and 'fchmod' not in fired:
+            sub_fds.add(fd)
+            fired.append('fchmod')
+            raise _fault(errno.EIO)
+        return real_fchmod(fd, mode)
+
+    def close(fd):
+        is_sub = fd in sub_fds
+        real_close(fd)
+        if is_sub and 'close' not in fired:
+            fired.append('close')
+            raise _fault(errno.EINTR)
+    with mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent), mock.patch.object(os, 'fchmod', fchmod), \
+            mock.patch.object(os, 'close', close):
+        proof = m.cleanup(time.monotonic() + 10)
+    text = '\n'.join(proof['problems'])
+    meets = 'EIO' in text and 'EINTR' in text and text.index('EIO') < text.index('EINTR')
+    return meets, {'fired': fired, 'problems': proof['problems'], 'roots': proof['steps']['roots']}
+
+
+def _r2_take_lock(test, root, mode):
+    """agy's probe_take_lock_m3: Wrap.run's take_lock on a fixture lock pair whose fstat (EIO) or flock (EIO) fails, or
+    whose lock changed between its check and its open while its close then fails (EINTR). (meets, detail): no lock
+    descriptor is left open and the mismatch is the error the record names."""
+    import fcntl
+    out = root / 'out'
+    out.mkdir()
+    ls = prepare_wrap.locks.LockSet.fixture(root / 'locks')
+    prepare_wrap.locks.fixture_init(ls)
+    st = ls.measure.stat()
+    said = []
+    with mock.patch.dict(os.environ):
+        os.environ.pop('HOH_M4_LOCKS', None)
+        w = prepare_wrap.Wrap(out, ls, ['true'], None, said.append)
+    fac = {'registered': True, 'note': 'ok', 'lock': {'dev': st.st_dev + (999 if mode == 'mismatch' else 0),
+                                                      'ino': st.st_ino}}
+    real_open, real_fstat, real_flock, real_close = os.open, os.fstat, fcntl.flock, os.close
+    lock_fds, fired = [], []
+
+    def opened(path, *args, **kw):
+        fd = real_open(path, *args, **kw)
+        if str(path) == str(ls.measure):
+            lock_fds.append(fd)
+        return fd
+
+    def fstat(fd):
+        if mode == 'fstat' and fd in lock_fds and not fired:
+            fired.append('fstat EIO')
+            raise _fault(errno.EIO)
+        return real_fstat(fd)
+
+    def flock(fd, op):
+        if mode == 'flock' and fd in lock_fds and not fired:
+            fired.append('flock EIO')
+            raise _fault(errno.EIO)
+        return real_flock(fd, op)
+
+    def close(fd):
+        real_close(fd)
+        if mode == 'mismatch' and fd in lock_fds and not fired:
+            fired.append('close EINTR')
+            raise _fault(errno.EINTR)
+    with mock.patch.dict(os.environ), \
+            mock.patch.object(prepare_wrap.disk, 'on_disk', lambda p: {'device': 'fake'}), \
+            mock.patch.object(prepare_wrap, 'loaded_scopes', lambda *a: []), \
+            mock.patch.object(prepare_wrap.locks, 'check_facility', lambda *a: fac), \
+            mock.patch.object(os, 'open', opened), mock.patch.object(os, 'fstat', fstat), \
+            mock.patch.object(fcntl, 'flock', flock), mock.patch.object(os, 'close', close):
+        os.environ.pop('HOH_M4_LOCKS', None)
+        rc = w.run()
+    leaked = []  # a lock descriptor still open on the lock file (a listing of /proc/self/fd can reuse a closed number)
+    for fd in lock_fds:
+        try:
+            seen = real_fstat(fd)
+        except OSError:
+            continue
+        if (seen.st_dev, seen.st_ino) == (st.st_dev, st.st_ino):
+            leaked.append(fd)
+            real_close(fd)
+    rec = json.loads((out / 'wrapper.json').read_text()) if (out / 'wrapper.json').is_file() else None
+    detail = (rec or {}).get('detail', '')
+    meets = not leaked and rc == 1 and (mode != 'mismatch' or ('changed' in detail and 'EINTR' in json.dumps(rec)))
+    return meets, {'rc': rc, 'fired': fired, 'leaked': leaked, 'record': rec}
+
+
+def _r2_teardown(test, root, mode):
+    """Codex review.py teardown(): Guardian.handle(teardown) on the cleanup scenario. `R105-phase`: a phase scope's
+    events read fails (EIO) after a snapshot close failed (EINTR): both stay in the proof, in order. `M7-identity`: the
+    guardian's identity for the acknowledgement fails (EMFILE): refused by name, the snapshot given back."""
+    import guardian
+    case = _Sweep(root, 'cleanup')
+    m = case.manifest
+    g = _guardian(test, root, m)
+    one, two = case.pids
+    before = set(case.fds)
+    if mode == 'R105-phase':
+        m.scopes[0]['role'] = 'phase'
+        m.scopes[0].pop('group')
+        case.plan = {('pidfd close', one): [errno.EINTR], ('cgroup.events read', case.first): [errno.EIO]}
+
+    def ident(pid):
+        raise _fault(errno.EMFILE)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        if mode == 'M7-identity':
+            stack.enter_context(mock.patch.object(guardian, 'identity', ident))
+            try:
+                reply = g.handle({'op': 'teardown', 'group': 'release'}, [])
+            except Exception as exc:  # noqa: BLE001 -- what left Guardian.handle
+                reply = {'escaped': repr(exc)}
+        else:
+            reply = _teardown(g)[0]
+        left = sorted(set(case.fds) - before)
+        m.close()
+    terminal = root / 'guardian-state' / 'teardown.json'
+    record = json.loads(terminal.read_text()) if terminal.is_file() else {}
+    text = reply.get('error', '') + ' '.join(record.get('problems', []))
+    keys = ['EINTR', 'EIO'] if mode == 'R105-phase' else ['EMFILE']
+    meets = not left and 'escaped' not in reply and all(k in text for k in keys) \
+        and [text.index(k) for k in keys] == sorted(text.index(k) for k in keys)
+    return meets, {'fired': case.fired, 'reply': reply, 'left': left, 'record': record.get('problems')}
+
+
+def _r2_ack_exit(test, root):
+    """Codex review.py more_cases() M7-ack-exit: the teardown acknowledgement whose fsync fails (EIO) and whose file
+    close then fails (EINTR): the refusal names both, the EIO first."""
+    case = _Sweep(root, 'cleanup')
+    g = _guardian(test, root, case.manifest)
+    fired = []
+
+    def part(path, *args, **kw):
+        real = open(path, *args, **kw)
+        if 'teardown-ack.json.' not in str(path):
+            return real
+
+        class File:
+            def __enter__(self):
+                return real
+
+            def __exit__(self, *exc):
+                real.close()
+                fired.append('close EINTR')
+                raise _fault(errno.EINTR)
+        return File()
+
+    def sync(fd):
+        fired.append('fsync EIO')
+        raise _fault(errno.EIO)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(proc, 'open', part, create=True))
+        stack.enter_context(mock.patch.object(os, 'fsync', sync))
+        reply = _teardown(g)[0]
+        case.manifest.close()
+    text = reply.get('error', '')
+    meets = 'EIO' in text and 'EINTR' in text and text.index('EIO') < text.index('EINTR')
+    return meets, {'fired': fired, 'reply': reply, 'left': case.fds}
+
+
+def _r2_reap_early_close(test, root):
+    """Codex review.py reap('early-close'), as `--reap` runs it (the CLI): the wrapper check's pidfd close fails (EINTR)
+    first, then a descendant's pidfd open (EMFILE): reap.json and what is said name the EINTR first."""
+    import runpy
+    case = _Sweep(root, 'reap_pass')
+    rec = {'scope': {'name': case.first, 'cgroup': '/' + case.first, 'dev': case.tracked.ident[0],
+                     'ino': case.tracked.ident[1], 'invocation_id': 'ours'},
+           'wrapper': {'pid': case.outside, 'start': '40'}, 'exec_id': 'reap'}
+    case.plan = {('pidfd close', case.outside): [errno.EINTR], ('pidfd open', case.pids[0]): [errno.EMFILE]}
+    (root / 'wrapper.json').write_text(json.dumps(rec))
+    (root / 'descendants.jsonl').write_text(json.dumps({'pid': case.pids[0], 'start': '41'}) + '\n')
+    said = io.StringIO()
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for target, name, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'pid_max', lambda: 5000003),
+                                    (prepare_wrap, 'recorded_alive', lambda p, t: True),
+                                    (sys, 'argv', ['m4measure', 'fixture-prepare', '--reap', str(root)])):
+            stack.enter_context(mock.patch.object(target, name, value))
+        stack.enter_context(contextlib.redirect_stderr(said))
+        stack.enter_context(contextlib.redirect_stdout(said))
+        try:
+            runpy.run_path(str(Path(lifecycle.__file__).parent / '__main__.py'), run_name='__main__')
+            rc = 0
+        except SystemExit as exc:
+            rc = exc.code
+    body = json.loads((root / 'reap.json').read_text()) if (root / 'reap.json').is_file() else {}
+    text = str(body.get('problems', [])) + said.getvalue()
+    meets = rc == 1 and body.get('ok') is False and not case.fds and 0 <= text.find('EINTR') < text.find('EMFILE')
+    return meets, {'rc': rc, 'fired': case.fired, 'problems': body.get('problems'), 'said': said.getvalue()}
+
+
+def _r2_scan_append(test, root, victim):
+    """Codex review.py direct(): Wrap.run with the real Tracked.scan and add, the descendants record of `victim`
+    failing once (EIO): whichever process it is, the wrapper fails and names the EIO."""
+    case = _Sweep(root, 'reap_pass')
+    out = root / 'out'
+    out.mkdir()
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.ls, w.env, w.exec_id, w.unit, w.argv, w.pending, w.root = out, object(), {}, 'scan', case.first, \
+        ['fake'], [], None
+    w.rec, w.lock_fd, w.scope_argv = {'signals': []}, -1, (lambda: [])
+    w.take_lock = lambda: setattr(w, 'lock_fd', case.pidfd(case.outside))
+    w.forward_grace, w.kill_grace, events = 1, 0, []
+    w.say = events.append
+    calls, injected = [], []
+
+    def waited(**kw):
+        calls.append('wait')
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired('fake', 1)
+        return 0
+
+    def record(path, data):
+        if path.name == 'descendants.jsonl' and data['pid'] == victim and not injected:
+            injected.append(['append', victim, 'EIO'])
+            raise _fault(errno.EIO)
+        proc.append_jsonl(path, data)
+    gate = mock.Mock(child=mock.Mock(pid=5000001, poll=lambda: None, wait=waited), release=lambda: None,
+                     abort=lambda: None)
+    case.states[case.first].update(Id=case.first)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for target, name, value in ((prepare_wrap, 'Gated', lambda *a, **kw: gate),
+                                    (prepare_wrap, 'loaded_scopes', lambda *a: []),
+                                    (prepare_wrap.disk, 'on_disk', lambda p: True), (os, 'getpgid', lambda pid: 1),
+                                    (signal, 'signal', lambda *a: None), (prepare_wrap, 'append_jsonl', record)):
+            stack.enter_context(mock.patch.object(target, name, value))
+        stack.enter_context(mock.patch.object(time, 'sleep', side_effect=RuntimeError('unexpected retry')))
+        rc = w.run()
+    rec = json.loads((out / 'wrapper.json').read_text())
+    unproven = out / 'unproven.jsonl'
+    detail = unproven.read_text() if unproven.is_file() else ''
+    return bool(injected and rc == 1 and 'EIO' in str(rec) + detail), {'injected': injected, 'rc': rc,
+                                                                       'result': rec.get('result'), 'said': events}
+
+
+class Pk1F2Ledger(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 2 N3 (PK1-R-207..PK1-R-212, PK1-R-250, PK1-R-251, PK1-R-252): one ordered ledger per
+    entry-point call. Every acquisition (a descriptor, a dup, a pidfd, the lock, the gate) is held from the moment it
+    succeeds and released by the one release primitive; its holder is cleared before its close; a close error is
+    entered when it happens, after the fault it interrupted; a proof is built once and only appended to. Each row is
+    Codex's or agy's round 2 cell through its entry point."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def cell(self, name, run, *args):
+        with self.subTest(cell=name):
+            root = self.root / name
+            root.mkdir()
+            meets, detail = run(self, root, *args)
+            self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r207_r250_a_root_fault_is_named_before_the_close_that_failed_after_it(self):
+        """PK1-R-250 (agy probe_register_root_m3 = review.log A67 R104-root-register: a bare finally os.close), PK1-R-207
+        (A69 nested: the listing EIO before the entry close EACCES and the root close EINTR; A70 chmod: the root's
+        fchmod EIO was swallowed) and the row that held (A68 normal)."""
+        for mode in ('register', 'normal', 'nested', 'chmod'):
+            self.cell(f'root-{mode}', _r2_roots, mode)
+
+    def test_pk1_r251_a_nested_fchmod_fault_is_named_before_its_close(self):
+        """PK1-R-251 (agy probe_rm_fd_fchmod_close): `_rm_fd`'s fchmod EIO was lost to its close EINTR."""
+        self.cell('rm-fd', _r2_rm_fd)
+
+    def test_pk1_r252_take_lock_releases_what_it_acquired_and_keeps_the_mismatch(self):
+        """PK1-R-252 (agy probe_take_lock_m3: fstat EIO, flock EIO leak the lock descriptor; the mismatch error is
+        replaced by its close EINTR)."""
+        for mode in ('fstat', 'flock', 'mismatch'):
+            self.cell(f'take-lock-{mode}', _r2_take_lock, mode)
+
+    def test_pk1_r212_the_wrapper_releases_the_lock_and_the_gate_once_each(self):
+        """PK1-R-212 (review.log A110 gate-close: the gate's pipe closed twice; A111 fstat, A112 flock, A113 inherit:
+        the lock descriptor left open) and the rows that held (A100 lock, A101 nonzero, A102 terminal, A103
+        compound, A104 gate-error, A105 leader)."""
+        for mode in ('gate-close', 'fstat', 'flock', 'inherit', 'lock', 'nonzero', 'compound', 'gate-error', 'leader'):
+            with self.subTest(cell=mode):
+                root = self.root / f'wrap-{mode}'
+                root.mkdir()
+                meets, detail = _R2Wrap(self, root, mode).verdict()
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r211_every_scan_and_identity_fault_of_the_wrapper_is_named_and_fails_it(self):
+        """PK1-R-211 (review.log A106 start: the leader's stat EMFILE was not named; A107 scan: a scan's EMFILE was
+        dropped and the wrapper returned 0; A122 scan-append-5000002: a later descendant's record EIO, DONE/0) and the
+        row that held (A121 scan-append-5000001)."""
+        for mode in ('start', 'scan'):
+            with self.subTest(cell=mode):
+                root = self.root / f'wrap-{mode}'
+                root.mkdir()
+                meets, detail = _R2Wrap(self, root, mode).verdict()
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+        for victim in (5000001, 5000002):
+            self.cell(f'scan-append-{victim}', _r2_scan_append, victim)
+
+    def test_pk1_r208_r209_the_teardown_keeps_its_proof_and_refuses_an_ack_it_cannot_build(self):
+        """PK1-R-209 (review.log A73 R105-phase: the worker rebuilt the proof, losing the snapshot close EINTR before the
+        phase read EIO), PK1-R-208 (A75 M7-identity and boundaries.log B12 ack-build: the acknowledgement's identity
+        EMFILE escaped Guardian.handle and leaked both dups; A120 M7-ack-exit: the ack's fsync EIO was replaced by its
+        close EINTR)."""
+        for mode in ('R105-phase', 'M7-identity'):
+            self.cell(mode, _r2_teardown, mode)
+        self.cell('M7-ack-exit', _r2_ack_exit)
+
+    def test_pk1_r210_the_reap_names_a_release_before_a_later_registration_fault(self):
+        """PK1-R-210 (review.log A96 early-close: the wrapper check's pidfd close EINTR happened first, the descendant's
+        pidfd open EMFILE after; reap.json and stderr named them the other way round)."""
+        self.cell('reap-early-close', _r2_reap_early_close)
 
 
 if __name__ == '__main__':
