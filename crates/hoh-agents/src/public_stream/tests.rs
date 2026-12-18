@@ -5237,8 +5237,9 @@ fn test_011_05_s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_usage_
     // Hand values from the recorded lines: the turn's newest main-loop message (line 5) used 2 + 285 + 17781 = 18068 of
     // claude-opus-5-5's 1000000 (result line 6: input 4, output 135, no total, cost 0.0593764). The failure's result
     // (line 8) is its own accounting: input 0, output 0, no total, cost 0, no modelUsage, so no limit and no model; its
-    // context is unknown (docs/m4-native-public-streams.md, Claude context sample item 5: the newest main-loop message's
-    // first block was refused), never the synthetic message's 0.
+    // context is the turn's 18068, never the synthetic message's 0 (DC-LIVESHAPE Amendment 4 D1, D4 variant X: the
+    // API-error message is no main-loop block, so the current sample stays line 5's; docs/m4-native-public-streams.md,
+    // Claude context sample item 1). The current model stays claude-opus-5-5.
     let turn = s2b5_frames("claude/2.1.333/read-file-success");
     let session = turn[0].1["session_id"].clone();
     let mut frames = turn.clone();
@@ -5270,7 +5271,7 @@ fn test_011_05_s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_usage_
         output_tokens: Some(0),
         total_tokens: None,
         cost_usd: Some(0.0),
-        context_used: None,
+        context_used: Some(18068),
         context_limit: None,
     };
     for new in [admitted, admitted_coalescing] {
@@ -5297,5 +5298,157 @@ fn test_011_05_s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_usage_
             "the synthetic model was published: {parts:?}"
         );
         assert_eq!(models.last(), Some(&"claude-opus-5-5"), "{models:?}");
+    }
+}
+
+/// M4-T11 S2-b5 fix 1d (DC-LIVESHAPE Amendment 4 D1): claude 2.1.333 read-file-success lines 1 to 6 as recorded (a real
+/// turn: its newest main-loop message, line 5, used 2 + 285 + 17781 = 18068 of claude-opus-5-5's context), then the
+/// recorded final failure `case` from its line 2 on, each frame's `session_id` set to the turn's (the failure's own init,
+/// line 1, is left out: a second session would decide the context by the session rules, not by this one). `change`
+/// edits the failure's API-error assistant message (`is_api_error_message`) before it is fed.
+fn s2b5f1d_turn_then(
+    case: &str,
+    change: impl Fn(&mut serde_json::Value),
+) -> Vec<(u64, serde_json::Value)> {
+    let turn = s2b5_frames("claude/2.1.333/read-file-success");
+    let session = turn[0].1["session_id"].clone();
+    let mut frames = turn;
+    let mut failures = 0;
+    for (at, mut frame) in s2b5_frames(case).into_iter().skip(1) {
+        frame["session_id"] = session.clone();
+        if frame["type"] == "assistant" && frame["is_api_error_message"] == true {
+            failures += 1;
+            change(&mut frame);
+        }
+        frames.push((at + 5, frame));
+    }
+    assert_eq!(failures, 1, "{case}: one API-error assistant message");
+    frames
+}
+
+/// A usage part's `(offset, context_used, context_limit)`.
+type S2b5f1dContext = (u64, Option<u64>, Option<u64>);
+
+/// The usage parts' contexts and every model a part carries.
+fn s2b5f1d_reading(parts: &[PublicPart]) -> (Vec<S2b5f1dContext>, Vec<String>) {
+    let usage = parts
+        .iter()
+        .filter(|p| p.activity.as_deref() == Some("usage"))
+        .map(|p| {
+            let u = p.usage.as_ref().expect("a usage part's usage");
+            (p.received_offset, u.context_used, u.context_limit)
+        })
+        .collect();
+    (
+        usage,
+        parts.iter().filter_map(|p| p.model.clone()).collect(),
+    )
+}
+
+#[test]
+fn test_011_05_s2b5_fix1d_a_final_failure_after_a_real_turn_keeps_the_turns_context() {
+    // D1 (variant X), on recorded lines: each of the twelve committed claude final failures after the real turn. Its
+    // API-error message (model "<synthetic>", zero usage) is no main-loop block, so no model call produced context
+    // after line 5: the failure's result reads the turn's 18068. The result names no model (modelUsage {}), so no
+    // limit. Before fix 1d the refused API-error message was the newest unmeasured message (context unknown).
+    let cases = s2b5f1c_claude_failures();
+    assert_eq!(
+        cases.len(),
+        12,
+        "eleven provider faults and claude/2.1.318/unauthenticated"
+    );
+    let mut wrong = Vec::new();
+    for (_, case) in &cases {
+        let frames = s2b5f1d_turn_then(case, |_| {});
+        let last = frames.last().expect("a frame").0;
+        assert_eq!(
+            frames.last().expect("a frame").1["type"],
+            "result",
+            "{case}"
+        );
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(Mode::Claude, "2.1.333"), &frames);
+            let (usage, models) = s2b5f1d_reading(&parts);
+            let want = vec![(5, Some(18068), Some(1000000)), (last, Some(18068), None)];
+            if usage != want
+                || models.iter().any(|m| m == "<synthetic>")
+                || models.last().map(String::as_str) != Some("claude-opus-5-5")
+            {
+                wrong.push(format!(
+                    "{case}: usage {usage:?} (want {want:?}), models {models:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn test_011_05_s2b5_fix1d_the_flag_decides_not_the_model_name() {
+    // D1: the flag, never the model string. _provider-faults/claude/2.1.333/fault-usage-limit lines 2 to 4 after the
+    // turn, its API-error message (line 3) given a real model name and non-zero usage (7 + 11 + 23 = 41): still no
+    // sample and no model source, so the result reads the turn's 18068 and no part names the planted model.
+    let frames = s2b5f1d_turn_then("_provider-faults/claude/2.1.333/fault-usage-limit", |f| {
+        f["message"]["model"] = json!("claude-sonnet-5-5");
+        f["message"]["usage"]["input_tokens"] = json!(7);
+        f["message"]["usage"]["cache_creation_input_tokens"] = json!(11);
+        f["message"]["usage"]["cache_read_input_tokens"] = json!(23);
+    });
+    assert_eq!(frames.len(), 9);
+    for new in [admitted, admitted_coalescing] {
+        let parts = s1e_run(&mut new(Mode::Claude, "2.1.333"), &frames);
+        let (usage, models) = s2b5f1d_reading(&parts);
+        assert_eq!(
+            usage,
+            vec![(5, Some(18068), Some(1000000)), (8, Some(18068), None)]
+        );
+        assert!(
+            !models.iter().any(|m| m == "claude-sonnet-5-5"),
+            "{models:?}"
+        );
+        assert_eq!(models.last().map(String::as_str), Some("claude-opus-5-5"));
+    }
+}
+
+#[test]
+fn test_011_05_s2b5_fix1d_a_flag_that_is_no_boolean_is_unreviewed_and_still_a_main_loop_message() {
+    // D1: only JSON true is the flag. The same line 3 with `is_api_error_message` "true" (a string) or 1, and real usage
+    // (7 + 11 + 23 = 41): the guard refuses the frame (unreviewed_native_shape, nothing of it published), and as a
+    // main-loop message the guard refused it is the newest message, unmeasured (docs item 5): the result's context is
+    // unknown, never the turn's 18068 and never 41.
+    for flag in [json!("true"), json!(1)] {
+        let frames = s2b5f1d_turn_then("_provider-faults/claude/2.1.333/fault-usage-limit", |f| {
+            f["is_api_error_message"] = flag.clone();
+            f["message"]["model"] = json!("claude-sonnet-5-5");
+            f["message"]["usage"]["input_tokens"] = json!(7);
+            f["message"]["usage"]["cache_creation_input_tokens"] = json!(11);
+            f["message"]["usage"]["cache_read_input_tokens"] = json!(23);
+        });
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(Mode::Claude, "2.1.333"), &frames);
+            let refused = s1e_unreviewed(&parts);
+            assert_eq!(refused.len(), 1, "{flag}: {parts:?}");
+            assert!(
+                refused[0].text.contains("is_api_error_message"),
+                "{flag}: {:?}",
+                refused[0].text
+            );
+            assert!(
+                !parts
+                    .iter()
+                    .any(|p| p.received_offset == 7 && p.kind == PublicKind::Message),
+                "{flag}: {parts:?}"
+            );
+            let (usage, models) = s2b5f1d_reading(&parts);
+            assert_eq!(
+                usage,
+                vec![(5, Some(18068), Some(1000000)), (8, None, None)],
+                "{flag}"
+            );
+            assert!(
+                !models.iter().any(|m| m == "claude-sonnet-5-5"),
+                "{flag}: {models:?}"
+            );
+        }
     }
 }
