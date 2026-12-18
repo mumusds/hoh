@@ -2416,12 +2416,14 @@ def _one_mount(fd: int, dev: int) -> bool:
                 if not _one_mount(child, dev):
                     failed = True
             finally:
-                release(child, 'root entry close')
+                kept = release(child, 'root entry close')
                 if changed:
                     try:
                         os.chmod(name, old, dir_fd=fd, follow_symlinks=False)
                     except OSError:
                         failed = True
+            if kept is not None:  # entered in the caller's ledger (N3); the root is kept for this pass
+                raise _Unproven(f'an entry was not released: {kept.render()}')
             if failed:
                 return False
     return True
@@ -2448,7 +2450,9 @@ def _rm_fd(fd: int) -> None:
                 raise _Unproven(f'could not restore write permission: {_rendered(exc)}') from exc
             _rm_fd(child)
         finally:
-            release(child, 'root entry close')  # N3 (PK1-R-251): after the fchmod or the listing it ends
+            kept = release(child, 'root entry close')  # N3 (PK1-R-251): after the fchmod or the listing it ends
+        if kept is not None:  # entered in the caller's ledger; the root is kept for this pass
+            raise _Unproven(f'an entry was not released: {kept.render()}')
         os.rmdir(name, dir_fd=fd)
 
 
@@ -2481,7 +2485,6 @@ def remove_root(path: Path, identity=None) -> str:
         return 'absent'
     except OSError as exc:
         return f'not_proven: {exc}'
-    failed = None
     try:
         result = _emptied(fd, want)
     finally:
