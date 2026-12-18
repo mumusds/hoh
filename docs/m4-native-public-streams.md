@@ -802,7 +802,7 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | `claude/2.1.346/thinking-background-success` | 24 | `e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9` | AUTHENTICATED (live turn recorded)；`claude-opus-5-5` |
 | `pi/1.10.0/rpc-tool-details-success` | 190 | `83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4` | AUTHENTICATED (api_key, read-only check)；`zai-coding-cn` / `glm-5.4`，thinking `max` |
 
-**逐成员判定。** 没有改变公开展示语义的成员，没有 STOPPED 的成员或帧。
+**逐成员判定。** S2-b5 本身没有改变公开展示语义的成员，也没有 STOPPED 的成员或帧（fix 1c 的 STOP 见下文“API 错误与重试”）。
 
 | 形状 | 录制行 | 判定 | 依据 |
 | --- | --- | --- | --- |
@@ -812,6 +812,8 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | claude `system/thinking_tokens` | claude 3、4、5… | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | 流式输出时对当前回复思考量的估计（`estimated_tokens` 及增量），不是 API 用量样本，也不是上下文占用；用量样本是 assistant 的 `message.usage` 与 result 的 `usage`，忽略它不会漏掉用量 |
 | claude `system/background_tasks_changed` | claude 11、17 | 同上 | 后台任务列表，无用量 |
 | claude `system/task_updated` | claude 15 | 同上 | 后台任务的状态变化，无用量 |
+| claude `system/api_retry` | `_provider-faults/claude/2.1.333/fault-429-retry-after-short` 2、3 | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | Claude 自己重试失败请求时的通知（`attempt`、`max_retries`、`retry_delay_ms`、`error_status`、`error`）；不是用量样本，不是上下文占用，也不是回合结束 |
+| claude result 的 `api_error_type`、`api_error`（字符串） | `_provider-faults/claude/2.1.333/fault-usage-limit` 4 | 产品表与评审方封闭列表分别判为 reviewed_ignored，`gate.rs` `ignored_member` 固定为字符串 | 最终失败的 result 在早已审过的 `api_error_status` 旁边带的错误类别；result 只发布它自己的用量，错误类别不读取 |
 
 只增加 reviewed_ignored 成员，映射修订不变（两族都是 3）；`SUITE_SET_SHA256` 由嵌入文件重新计算。按 S2B3-R-200，两族的公开
 fixture 各加一条带新成员的 accept 探针和一条旁边多一个未知成员的 reject 探针。`known-frames.json`：claude 2.1.346 增加录制到的
@@ -828,6 +830,17 @@ system 子类型、toolResult 里 `details` 旁的未知成员，都有各自的
 pi 1.5.0、1.6.0、1.8.0 的故障录制共有 42 个失败的 `message_start`，三个成员的类型处处一致，每个都与下一帧 `message_end` 的
 `message` 完全相同。两侧各有一个测试逐帧核对已提交的全部 pi 录制：产品不发布 `unreviewed_native_shape`，评审方全部接受；同一帧里
 多一个未知成员，或把三者放到 `message` 之外，仍被拒绝。
+
+**API 错误与重试（DC-LIVESHAPE Amendment 3，fix 1c）。** Claude 的故障录制（`_provider-faults/claude/2.1.325`、`2.1.333` 与
+`claude/2.1.318/unauthenticated`）里有三类表外形状。`system/api_retry` 与 result 的两个错误类别成员按上表接纳；评审方不固定被忽略
+帧类型的成员，所以 `system/api_retry` 只按帧类型列出。assistant API 错误消息的六个成员（`error`、`is_api_error_message`、
+`api_error_status`、`api_error_type`、`api_error`、`api_error_params`）**STOPPED，两张表都没有加入**：这条消息由 Claude 在本地合成
+（`message.model` 为 `"<synthetic>"`，用量全为 0），只把成员列为 ignored，产品就会把它的 0 当作上下文样本、把 `"<synthetic>"`
+当作当前模型，并把错误文本作为助手发言公开，评审方的上下文规则 4 也会把它当样本，两边一致地算错。正确接纳需要产品
+`public_stream.rs` 与评审方 `claude_context.rs` 各一条规则，超出本切片，由 lead 决定。在此之前产品仍拒绝该帧（`unreviewed_native_shape`
+加缺口），上下文按下文“Claude 的上下文样本”第 5 条为未知而不是 0，当前模型不变；评审方对每个最终失败仍判 `non-conformant assistant`，
+即 FAIL(a)，不是 BLOCKED。一个测试逐份运行全部 12 份最终失败录制并打印判定表；产品与评审方各有一个测试用“真实回合加最终失败”的
+组合流，按录制手写期望值，锁住合成消息绝不是用量样本、上下文或模型。
 
 ## M4-T05 C2b 工具输出重读
 

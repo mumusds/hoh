@@ -52,8 +52,16 @@ static PI: LazyLock<Value> = LazyLock::new(pi::table);
 // delta), never an API usage sample and never context occupancy: the samples
 // are the assistant frames' message.usage and the result's usage (J2), so
 // ignoring it hides no usage. The other two list background tasks' states.
+// DC-LIVESHAPE Amendment 3 (S2B5F1B-01), _provider-faults/claude/2.1.333/
+// fault-429-retry-after-short/stdout.jsonl:2,3: system/api_retry, Claude's notice
+// that it retries a failed request itself (attempt, max_retries, retry_delay_ms,
+// error_status, error). It is never a usage sample, never context occupancy and
+// never a turn end: a turn retried and then completed has its usage in the
+// assistant frames and the result after the notices, and a final failure is its
+// assistant API-error message and result (faults.rs), never a notice.
 const CLAUDE_IGNORED: &[&str] = &[
     "rate_limit_event",
+    "system/api_retry",
     "system/task_started",
     "system/task_notification",
     "system/task_updated",
@@ -117,6 +125,8 @@ fn type_ok(spec: &str, v: &Value) -> bool {
 // them scalar types. Pin those types independently from stdout.jsonl in
 // codex/0.166.0/app-server-interrupt:31 and claude/2.1.317/max-turns-error:2,5.
 // The thinking frame's two members: claude/2.1.346/thinking-background-success:7.
+// The API-error result's two (DC-LIVESHAPE Amendment 3): _provider-faults/claude/
+// 2.1.333/fault-usage-limit:4.
 fn ignored_member(key: &str, v: &Value) -> bool {
     match key {
         "cacheWriteInputTokens"
@@ -137,7 +147,8 @@ fn ignored_member(key: &str, v: &Value) -> bool {
         | "thinking_duration_ms"
         | "emittedAtMs" => type_ok("integer", v),
         "costUSD" => v.is_number(),
-        "threadId" | "turnId" | "session_id" | "costBasis" | "thinking_display" => v.is_string(),
+        "threadId" | "turnId" | "session_id" | "costBasis" | "thinking_display"
+        | "api_error_type" | "api_error" => v.is_string(),
         _ => true,
     }
 }

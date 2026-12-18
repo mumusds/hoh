@@ -6,7 +6,8 @@
   "tests/fixtures/protocol/claude/2.1.318/max-turns-error/stdout.jsonl",
   "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl",
   "tests/fixtures/protocol/claude/2.1.346/read-file-success/stdout.jsonl",
-  "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl"
+  "tests/fixtures/protocol/claude/2.1.346/thinking-background-success/stdout.jsonl",
+  "tests/fixtures/protocol/_provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl"
  ],
  "cases": {
   "message": {
@@ -668,6 +669,20 @@
       }
      ]
     }
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "u",
+    "is_error": true,
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    },
+    "total_cost_usd": 0,
+    "api_error_status": 429,
+    "api_error_type": "rate_limit_error",
+    "api_error": "usage_limit_reached"
    }
   ],
   "reject": [
@@ -808,6 +823,21 @@
      ]
     },
     "x_thinking": 1
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "u",
+    "is_error": true,
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    },
+    "total_cost_usd": 0,
+    "api_error_status": 429,
+    "api_error_type": "rate_limit_error",
+    "api_error": "usage_limit_reached",
+    "x_api_error": 1
    }
   ]
  }
