@@ -525,7 +525,6 @@ class Run:
         env[lifecycle.WORK_END_ENV] = f'{time.time() + self.scope_max_s:.3f}'
         gate = lifecycle.Scoped(argv, unit, self.scope_max_s, env=env, start_new_session=True)
         self.child = gate.child
-        self.child_fd = os.pidfd_open(self.child.pid)
         ident = lifecycle.cgroup_id(gate.cgroup) if gate.cgroup else None
         rec['work_scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'runtime_max_s': self.scope_max_s,
                              'dev': ident and ident[0], 'ino': ident and ident[1]}
@@ -537,7 +536,18 @@ class Run:
         else:
             rec['workload'] = identity(self.child.pid)
             start = rec['workload']['start']
-            ok = self.register({'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'work'}) and \
+            # DC-PK1-LIFE N1, lead rulings Q-N1 and Q-N1b: our unreaped child is held only as Verified, by its pid, its
+            # start and its scope; the cgroup read after its pidfd is its record's, which the takeover's row claims.
+            seen = lifecycle.verify(lifecycle.Claim(self.child.pid, start, gate.cgroup),
+                                    f'the workload {self.child.pid} not checked')
+            rec['workload']['cgroup'] = seen.cgroup if isinstance(seen, lifecycle.Verified) else None
+            if isinstance(seen, lifecycle.Verified):
+                self.child_fd = seen
+            else:
+                self.say(f'FAIL: the workload {self.child.pid} not verified: '
+                         f'{lifecycle.named(seen.faults) or "gone before it was verified"}')
+            ok = isinstance(seen, lifecycle.Verified) and \
+                self.register({'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'work'}) and \
                 self.register({'kind': 'process', 'pid': self.child.pid, 'start': start, 'role': 'workload'})
             if ok:
                 gate.release()
@@ -705,8 +715,10 @@ class Run:
         if self.rec['workload'].get('start') and not any(p['pid'] == self.child.pid for p in m.processes):
             # DC-LOW24-CLEANUP-3 E3 (fix 5c): a child whose identity read fails stays registered UNCHECKED (no pidfd,
             # never counted ended, its fault in its ledger); the other objects still get their cleanup.
+            # Lead ruling Q-N1b: the row claims the cgroup Run.run read after the child's pidfd (pid, start AND cgroup).
             m.processes.append(lifecycle.reheld({'pid': self.child.pid, 'start': self.rec['workload']['start'],
-                                                 'role': 'workload'}, 'restored_manifest'))
+                                                 'role': 'workload', 'cgroup': self.rec['workload'].get('cgroup') or None},
+                                                'restored_manifest'))
         return m
 
     def own_cleanup(self, reason: str) -> dict:

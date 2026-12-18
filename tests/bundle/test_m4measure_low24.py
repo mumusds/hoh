@@ -2404,7 +2404,9 @@ class _CleanupSweep:
             (directory / 'cgroup.kill').write_text('')
             for path in (directory, *directory.iterdir()):
                 self.files[_identity(path.stat())] = (name, 'directory' if path == directory else path.name)
-            self.states[name] = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours', 'ControlGroup': '/' + name}
+            # Lead ruling Q-N2: a loaded unit's answer prints its ActiveState and SubState too (the stop decision reads them).
+            self.states[name] = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                                 'InvocationID': 'ours', 'ControlGroup': '/' + name}
             dev, ino = _identity(directory.stat())
             if name == self.host:
                 self.manifest.units.append(dict(name=name, runtime_dir='private', role='host', group='release',
@@ -2415,7 +2417,17 @@ class _CleanupSweep:
                 self.tracked = prepare_wrap.Tracked('/' + name, (dev, ino), None)
         if entry == 'cleanup':
             for pid in self.pids:
-                self.manifest.processes.append(dict(pid=pid, start='41', fd=self.pidfd(pid), role='member'))
+                self.manifest.processes.append(dict(pid=pid, start='41', fd=self.held(pid), role='member'))
+
+    def held(self, pid, start='41'):
+        """A pidfd of `pid` held through lifecycle.verify on the fake's pid, start and cgroup (lead ruling Q-N1: send
+        signals only a Verified), outside every injection."""
+        with mock.patch.object(os, 'pidfd_open', self.pidfd), \
+                mock.patch.object(lifecycle, 'start_time', lambda p: start), \
+                mock.patch.object(lifecycle, 'process_cgroup', lambda p: '/' + self.groups[p]):
+            seen = lifecycle.verify(lifecycle.Claim(pid, start, '/' + self.groups[pid]), f'fixture member {pid}')
+        assert isinstance(seen, lifecycle.Verified), seen
+        return seen
 
     def pidfd(self, pid):
         self.next_fd += 1

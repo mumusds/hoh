@@ -171,12 +171,15 @@ def unsettled(answer: dict) -> bool:
     return answer.get('ActiveState') in (*PENDING, 'deactivating') or answer.get('SubState') in RESTARTING
 
 
+SETTLED_BEFORE = ('LoadState', 'InvocationID', 'ActiveState', 'SubState')  # what settled_before reads (Q-N2)
+
+
 def settled_before(before: dict) -> bool:
     """DC-PK1-LIFE N2, Amendment 1: whether the answer read before a stop is one a blocking stop that exited 0 proves
-    against: it passed `answer` (exit 0, LoadState and InvocationID present), the unit was loaded, and the manager did
-    not show it starting, reloading, stopping or waiting to restart (`unsettled`). An answer that printed no
-    ActiveState is not shown unsettled (lead question Q-N2)."""
-    return answer('show', before, None, ('LoadState', 'InvocationID')) is None and before['LoadState'] == 'loaded' \
+    against: it passed `answer` with every field this decision reads (exit 0; LoadState, InvocationID, and the
+    ActiveState and SubState `unsettled` reads: lead ruling Q-N2, an answer without one of them is not settled), the
+    unit was loaded, and the manager did not show it starting, reloading, stopping or waiting to restart."""
+    return answer('show', before, None, SETTLED_BEFORE) is None and before['LoadState'] == 'loaded' \
         and not unsettled(before)
 
 
@@ -279,12 +282,30 @@ class Claim(NamedTuple):
     cgroup: object
 
 
-class Verified(NamedTuple):
+class Verified(int):
     """N1: a pidfd held for a claim whose start time and cgroup were read after the open and matched (and the
-    manager's answer, for a unit's MainPID): `cgroup` is the path read. Only `verify` makes one."""
-    fd: int
-    claim: Claim
-    cgroup: str
+    manager's answer, for a unit's MainPID): the descriptor itself, so a row's `fd` is polled, duplicated and released
+    as any descriptor, with its `claim` and `cgroup` (the path read). Only `verify` makes one, and `held_again` the dup
+    of one (the same process: a pidfd names a process, never a number); `send` signals nothing else (lead ruling Q-N1).
+    """
+
+    def __new__(cls, fd: int, claim: Claim, cgroup: str):
+        held = super().__new__(cls, fd)
+        held.claim, held.cgroup = claim, cgroup
+        return held
+
+    def __getnewargs__(self):
+        return int(self), self.claim, self.cgroup
+
+    def __repr__(self) -> str:
+        return f'Verified({int(self)}, {self.claim!r}, {self.cgroup!r})'
+
+
+def held_again(fd: int) -> int:
+    """os.dup of a held pidfd (a group snapshot's copy): a Verified's dup is a Verified of the same claim, any other
+    descriptor's a plain one (never signalled: `send`). Raises the dup's OSError."""
+    dup = os.dup(fd)
+    return Verified(dup, fd.claim, fd.cgroup) if isinstance(fd, Verified) else dup
 
 
 class Refused(NamedTuple):
@@ -377,7 +398,12 @@ def reheld(row: dict, function: str) -> dict:
 
     DC-PK1-LIFE N1 (PK1-R-205): a row whose pid or start is not one (None, empty, unparsable) is unchecked by its
     field, never held by a pid and a text made of None; a row that recorded its cgroup (a group unit's MainPID) is
-    held only through `verify` (pid, start and cgroup), a cgroup that no longer matches is unchecked too."""
+    held only through `verify` (pid, start and cgroup), a cgroup that no longer matches is unchecked too.
+
+    Lead ruling Q-N1b: a process registration and the wrapper's child record the cgroup read after their pidfd, so
+    every such row is held by pid, start AND cgroup, a cgroup changed or gone refused. A row that recorded no cgroup (a
+    process gone at its registration, the reap's check of the wrapper) is held by pid and start for its end only: a
+    plain descriptor, which `send` refuses."""
     row = {k: v for k, v in row.items() if k not in ('unchecked', 'unchecked_by', 'faults')}
     pid, start = row.get('pid'), row.get('start')
     what = f'process {pid} (start {start}) not checked'
@@ -385,7 +411,7 @@ def reheld(row: dict, function: str) -> dict:
     seen = verify(Claim(pid, start, cgroup if cgroup is not None else '/'), what,
                   read_cgroup=None if cgroup is not None else _no_cgroup_claim)
     if isinstance(seen, Verified):
-        return {**row, 'fd': seen.fd}
+        return {**row, 'fd': seen if cgroup is not None else int(seen)}
     if seen.outcome == 'gone':
         return {**row, 'fd': None, **({'faults': [fault._asdict() for fault in seen.faults]} if seen.faults else {})}
     first, *later = seen.faults
@@ -394,8 +420,9 @@ def reheld(row: dict, function: str) -> dict:
 
 
 def _no_cgroup_claim(pid: int) -> str:
-    """The cgroup read of a row that recorded none (a process registration, the wrapper's own child, a wrapper's
-    liveness check): its claim is pid and start (lead question Q-N1b), so nothing is read."""
+    """The cgroup read of a row that recorded none (a process gone at its registration, the reap's check of the
+    wrapper): its claim is pid and start, so nothing is read, and `reheld` keeps it a plain descriptor (lead ruling
+    Q-N1b: never signalled)."""
     return '/'
 
 
@@ -960,47 +987,60 @@ def _member_failed(exc: OSError, step: str, what: str) -> None:
     record.enter(Fault(what, exc.cgroup_at.step, exc.errno, str(exc)), exc)
 
 
-def _signal_member(pid: int, path: str, prefix: str, ident, sig, out: dict) -> None:
-    """`sig` to one member of cgroup_signal through a pidfd opened for it and confirmed in the subtree after the open.
-    GONE is ESRCH at pidfd_open or at the signal (or a pidfd that reports its end) and ENOENT or ESRCH at its
-    /proc/<pid>/cgroup: counted ended. A member now outside the subtree is skipped. Any other error (EACCES at
-    pidfd_open included) is that member's fault: `pidfd open`, `process cgroup`, `identity stat`, `pidfd poll`,
-    `signal` (E3); a release that failed is `pidfd of <pid> not released` at `pidfd close` (E4, LOW24-R-651)."""
+def _signal_member(pid: int, path: str, ident, sig, out: dict) -> None:
+    """`sig` to one member of cgroup_signal through a pidfd `verify` held for it (DC-PK1-LIFE N1, lead ruling Q-N1):
+    its claim is the start time read first and the subtree `path`, both read again after the open. GONE is ENOENT or
+    ESRCH at that first read, ESRCH at pidfd_open or at the signal (or a pidfd that reports its end), another start
+    time after the open and ENOENT or ESRCH at its /proc/<pid>/cgroup: counted ended. A member now outside the subtree
+    is skipped. Any other error (EACCES at pidfd_open included) is that member's fault: `process stat`, `pidfd open`,
+    `process cgroup`, `identity stat`, `pidfd poll`, `signal` (E3); a release that failed is `pidfd of <pid> not
+    released` at `pidfd close` (E4, LOW24-R-651)."""
     what = f'member {pid} not signalled'
     try:
-        pfd = os.pidfd_open(pid)
-    except ProcessLookupError:
-        out['ended'] += 1
+        start = start_time(pid)
+    except (IndexError, ValueError) as exc:  # read but not parsed: unchecked, not gone (LOW24-R-654)
+        _member_failed(stat_unparsed(pid, exc), 'process stat', what)
         return
     except OSError as exc:
-        _member_failed(exc, 'pidfd open', what)
+        if proc_gone(exc):
+            out['ended'] += 1
+        else:
+            _member_failed(exc, 'process stat', what)
+        return
+    seen = verify(Claim(pid, start, path), what)
+    if isinstance(seen, Refused):
+        if seen.outcome == 'gone':
+            out['ended'] += 1
+        elif seen.outcome == 'mismatch':
+            out['skipped'] += 1  # moved out of the subtree since the walk: not ours, no fault
+        _members_refused([f for f in seen.faults if not (seen.outcome == 'mismatch' and f is seen.fault)])
         return
     try:
-        _signal_held(pfd, pid, path, prefix, ident, sig, out, what)
+        _signal_held(seen, pid, path, ident, sig, out, what)
     finally:
         # LOW24-R-651: the close is a release, whether the member was signalled or not (E4): its own wording.
-        release(pfd, 'pidfd close', f'pidfd of {pid} not released')
+        release(seen, 'pidfd close', f'pidfd of {pid} not released')
 
 
-def _signal_held(pfd: int, pid: int, path: str, prefix: str, ident, sig, out: dict, what: str) -> None:
-    """_signal_member once its pidfd is held: the member's cgroup read after the open, then the signal."""
+def _members_refused(faults) -> None:
+    """The faults of a member `verify` refused (its reads, the release of its pidfd), entered in the call's record in
+    the order they happened, as `_member_failed` enters one; elsewhere the first is raised with its step."""
+    record = _recorder()
+    if record is None and faults:
+        raise at_step(OSError(faults[0].errno, named(faults)), faults[0].step, True)
+    for fault in faults:
+        record.enter(fault)
+
+
+def _signal_held(pfd: 'Verified', pid: int, path: str, ident, sig, out: dict, what: str) -> None:
+    """_signal_member once `verify` held its pidfd in the subtree: the subtree's identity, then the signal."""
     try:
-        cg = process_cgroup(pid)
+        inside = cgroup_id(path) == tuple(ident)
     except OSError as exc:
-        _member_failed(exc, 'process cgroup', what)
-        return
-    if cg is None:
-        out['ended'] += 1
-        return
-    inside = cg == path or cg.startswith(prefix)
-    if inside:
-        try:
-            inside = cgroup_id(path) == tuple(ident)
-        except OSError as exc:
-            if not procs_gone(exc):
-                _member_failed(exc, 'identity stat', what)
-                return
-            inside = False
+        if not procs_gone(exc):
+            _member_failed(exc, 'identity stat', what)
+            return
+        inside = False
     if not inside:
         out['skipped'] += 1
         return
@@ -1051,7 +1091,6 @@ def _signal_beneath(dfd: int, path: str, ident: tuple[int, int], sig) -> dict | 
         return 'replaced'
     _matched()
     path = cgroup_path(path)
-    prefix = path.rstrip('/') + '/'
     walk = os.fwalk('.', dir_fd=dfd, onerror=_procs_walk_error)
     try:
         while True:
@@ -1065,7 +1104,7 @@ def _signal_beneath(dfd: int, path: str, ident: tuple[int, int], sig) -> dict | 
                 raise at_step(exc, 'subtree walk', True)
             raw = _read_beneath(sub, 'cgroup.procs', 1 << 20)
             for pid in (int(x) for x in (raw or '').split()):
-                _signal_member(pid, path, prefix, ident, sig, out)
+                _signal_member(pid, path, ident, sig, out)
     finally:  # PK1-N1: the walk's own descriptors; a close that fails never replaces the fault the walk left with
         released(walk.close, 'subtree walk close')
     return out
@@ -1160,14 +1199,30 @@ class Scoped(Gated):
 
 
 def send_child(child: subprocess.Popen, sig) -> str:
-    """Signal our own unreaped child (its pid cannot be reused before we wait for it) through a pidfd."""
+    """Signal our own unreaped child (its pid cannot be reused before we wait for it) through a pidfd `verify` held
+    for it (DC-PK1-LIFE N1, lead ruling Q-N1): its claim is its pid, the start time read first, and any cgroup (`/`: an
+    unreaped child is ours wherever it runs). Gone at a read or at the open: 'ended'. A read that failed is raised
+    with its step, as the open's OSError was."""
     if child.poll() is not None:
         return 'ended'
-    fd = os.pidfd_open(child.pid)
     try:
-        return send(fd, sig)
+        start = start_time(child.pid)
+    except (IndexError, ValueError) as exc:
+        raise stat_unparsed(child.pid, exc) from exc
+    except OSError as exc:
+        if proc_gone(exc):
+            return 'ended'
+        raise at_step(exc, 'process stat')
+    seen = verify(Claim(child.pid, start, '/'), f'our child {child.pid} not signalled')
+    if isinstance(seen, Refused):
+        if seen.outcome == 'gone' and not seen.faults:
+            return 'ended'
+        first = seen.fault or seen.faults[0]
+        raise at_step(OSError(first.errno, named(seen.faults)), first.step)
+    try:
+        return send(seen, sig)
     finally:
-        release(fd, 'pidfd close', f'pidfd of our child {child.pid} not released')
+        release(seen, 'pidfd close', f'pidfd of our child {child.pid} not released')
 
 
 class Manifest:
@@ -1257,12 +1312,18 @@ class Manifest:
         kind = item.get('kind')
         if kind == 'process':
             pid, start = int(item['pid']), str(item['start'])
-            try:
-                fd = pidfd_for(pid, start)
-            except OSError as exc:  # E3 (fix 5c): a process that could not be checked is refused, never held as gone
-                exc.cgroup_what = identity_fault(exc, pid, start, 'register').what
-                raise
-            rec = {'pid': pid, 'start': start, 'role': item.get('role', ''), 'fd': fd, 'alive_at_registration': fd is not None}
+            # DC-PK1-LIFE N1, lead ruling Q-N1b: held only as Verified, its claim pid and start in any cgroup (`/`), and
+            # the cgroup read after its pidfd is recorded: every later hold of the row (Manifest.restore) verifies pid,
+            # start AND that cgroup. E3 (fix 5c): a process that could not be checked is refused, never held as gone.
+            seen = verify(Claim(pid, start, '/'), f'process {pid} (start {start}) not checked')
+            if isinstance(seen, Refused) and seen.outcome != 'gone':
+                raise ValueError(f'{named(seen.faults)}: not registered')
+            record = _recorder()
+            for fault in seen.faults if isinstance(seen, Refused) else ():  # a release that failed after its end
+                record.enter(fault)
+            held = seen if isinstance(seen, Verified) else None
+            rec = {'pid': pid, 'start': start, 'role': item.get('role', ''), 'fd': held,
+                   **({'cgroup': held.cgroup} if held is not None else {}), 'alive_at_registration': held is not None}
             self.processes.append(rec)
         elif kind == 'cgroup':
             path = self.check_containment(item['path'])
@@ -1303,7 +1364,7 @@ class Manifest:
                         why = named(seen.faults) if seen.faults else 'gone before it was verified'
                         raise ValueError(f'group unit {rec["name"]}: main process {pid} not verified: {why}: not '
                                          f'registered')
-                    self.processes.append({'pid': pid, 'start': start, 'role': rec['role'], 'fd': seen.fd,
+                    self.processes.append({'pid': pid, 'start': start, 'role': rec['role'], 'fd': seen,
                                            'cgroup': rec['cgroup'], 'alive_at_registration': True,
                                            'group': item['group']})
             self.units.append(rec)
@@ -1407,7 +1468,7 @@ class Manifest:
         made: list = []
         for n, r in enumerate(m.processes):
             try:
-                r['fd'] = os.dup(r['fd']) if r.get('fd') is not None else None
+                r['fd'] = held_again(r['fd']) if r.get('fd') is not None else None
             except OSError as exc:  # DC-PK1-LIFE M3 (PK1-R-113): what was duplicated is released; no row holds the original
                 for later in m.processes[n:]:
                     later['fd'] = None
@@ -2326,11 +2387,14 @@ class _Refused(str):
     exc: OSError | None = None
 
 
-def send(fd: int | None, sig) -> str:
-    """Signal one process through its pidfd: the identity the pidfd was opened for, or nobody. A failed readiness
-    poll is raised at the step `pidfd poll`, any other failed signal at `signal` (type and errno unchanged)."""
-    if fd is None:
+def send(held, sig) -> str:
+    """Signal one process through a pidfd `verify` held for it (DC-PK1-LIFE N1, lead ruling Q-N1): the identity it
+    verified, or nobody. Anything else (None, a raw pidfd or any other int, a Refused) is refused at run time,
+    'not_held', before any poll or signal. A failed readiness poll is raised at the step `pidfd poll`, any other failed
+    signal at `signal` (type and errno unchanged)."""
+    if not isinstance(held, Verified):
         return 'not_held'
+    fd = held
     try:
         done = ended(fd)
     except OSError as exc:
@@ -2350,7 +2414,7 @@ def send(fd: int | None, sig) -> str:
         raise at_step(exc, 'signal')
 
 
-def caught_send(fd: int | None, sig, what: str = 'process not signalled') -> Observation:
+def caught_send(fd, sig, what: str = 'process not signalled') -> Observation:
     """send for cleanup and reap (DC-LOW24-CLEANUP-3 E3): never raises. 'ended' only when the pidfd reports the end
     or the signal finds no process (ESRCH); a failed poll is the fault `pidfd poll`, a refused or failed signal the
     fault `signal`: the process is then neither signalled nor counted ended."""

@@ -556,7 +556,7 @@ class Entries:
         if attempt:  # N5 (PK1-R-253): attempt cgroups (their kill write) and a live registered process (its signal)
             case.attempts()
             case.groups[LIVE] = 'pk1f2-live'
-            live_fd = case.pidfd(LIVE)
+            live_fd = case.held(LIVE)  # held through verify on the fake's pid, start and cgroup (lead ruling Q-N1)
             case.manifest.processes.append(dict(pid=LIVE, start='41', fd=live_fd, role='member', group='release'))
         g = pk1._guardian(self.test, root, case.manifest)
         out = Outcome()

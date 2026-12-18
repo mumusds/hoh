@@ -2910,6 +2910,76 @@ def _qn1b_row(test, root, entry, mode):
                    'problems': proof.get('problems')}
 
 
+def _qn1_run_child(test, root, mode):
+    """Q-N1 and Q-N1b through wrapper.Run.run, every outside call faked (no unit, no gate process, no guardian): the
+    gate's child is placed in its scope; it stays there (`control`, then a cancel while it runs) or is in a sibling
+    cgroup when Run.run holds it (`sibling`). (meets, detail): the control is held only as Verified in its scope (its
+    record's cgroup the one read after the pidfd, the cancel's SIGTERM through it); the sibling is never held,
+    registered, released from its gate or signalled, and the run fails by name."""
+    import argparse
+    import wrapper
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    scope = '/' + case.groups[pid]
+    events, registered, said, sends = [], [], [], []
+    run = wrapper.Run.__new__(wrapper.Run)
+
+    class Child:
+        def __init__(self):
+            self.pid = pid
+
+        def wait(self, timeout=None):
+            if mode == 'control' and run.stop['signal'] is None:
+                run.cancel(signal.SIGTERM, None)  # the wrapper is cancelled while its workload runs
+            return 0
+
+    class Gate:
+        def __init__(self, argv, unit, max_s, **kw):
+            self.child, self.cgroup = Child(), scope
+            if mode == 'sibling':
+                case.groups[pid] = case.scopes[1]  # moved before Run.run holds it
+
+        def release(self):
+            events.append('release')
+
+        def abort(self):
+            events.append('abort')
+    run.rec, run.a, run.out, run.exec_id, run.scope_max_s = {'cpu_isolation': {}}, argparse.Namespace(cpus=None), root, \
+        'pk1f2b', 60
+    run.stop, run.child, run.child_fd, run.guardian_fd = {'signal': None, 'at': None, 'killed': False}, None, None, None
+    run.held, run.say = mock.Mock(close=lambda: []), said.append
+    real_send = lifecycle.send
+
+    def send(held, sig):
+        sends.append((type(held).__name__, sig))
+        return real_send(held, sig)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for target, key, value in (
+                (wrapper.signal, 'signal', lambda *a: None), (wrapper.lifecycle, 'Scoped', Gate),
+                (wrapper.lifecycle, 'send', send),
+                (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'boot_id': 'pk1f2b', 'cgroup': ''}),
+                (wrapper, 'observe_cpus', lambda cpus: {}), (wrapper.Run, 'workload_env', lambda self: {}),
+                (wrapper.Run, 'register', lambda self, item: registered.append(item) or True),
+                (wrapper.Run, 'work_deadline', lambda self: time.monotonic() + 600),
+                (wrapper.Run, 'guardian_alive', lambda self: True),
+                (wrapper.Run, 'guardian_cleanup', lambda self, reason: {'ok': True, 'proof': {'ok': True}})):
+            stack.enter_context(mock.patch.object(target, key, value))
+        code, kw = run.run(['true'], lambda code, **kw: (code, kw))
+    workload = run.rec.get('workload') or {}
+    signalled = [sig for sent, sig in case.sent if sent == pid]
+    if mode == 'control':
+        meets = code == 0 and workload.get('cgroup') == scope and events == ['release'] \
+            and [item['kind'] for item in registered] == ['scope', 'process'] and sends == [('Verified', signal.SIGTERM)] \
+            and signalled == [signal.SIGTERM] and not case.fds
+    else:
+        meets = code == 1 and kw.get('reason') == 'registration_failed' and events == ['abort'] and not registered \
+            and not signalled and not case.fds and any('not verified' in line for line in said) \
+            and workload.get('cgroup') is None  # no cgroup read after a pidfd: none for the takeover to claim
+    return meets, {'code': code, 'kw': kw, 'workload': workload, 'events': events, 'registered': registered,
+                   'sends': sends, 'signalled': signalled, 'held': case.fds, 'said': said}
+
+
 class Pk1F2bRulings(unittest.TestCase):
     """The lead's rulings on PK1 fix 2's stop (DC-PK1-LIFE Amendment 2 N1, N2): Q-N1, lifecycle.send refuses at run
     time anything verify did not make; Q-N1b, a process registration row and the wrapper's child row carry the cgroup
@@ -2955,6 +3025,17 @@ class Pk1F2bRulings(unittest.TestCase):
                     root.mkdir()
                     meets, detail = _qn1b_row(self, root, entry, mode)
                     self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_f2b_qn1_qn1b_run_holds_its_child_only_verified_in_its_scope(self):
+        """Q-N1 and Q-N1b at wrapper.Run.run: the workload child is held through verify (pid, start and its scope),
+        its record's cgroup is the one read after its pidfd (the takeover's claim), and the cancel's SIGTERM goes
+        through that Verified; a child in a sibling cgroup is never held, registered or released from its gate."""
+        for mode in ('control', 'sibling'):
+            with self.subTest(cell=mode):
+                root = self.root / f'qn1-run-{mode}'
+                root.mkdir()
+                meets, detail = _qn1_run_child(self, root, mode)
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
 
     def test_pk1_f2b_qn2_an_answer_without_active_or_sub_state_before_a_stop_leaves_it_unproven(self):
         """Q-N2: the teardown's (Guardian.handle) and the cleanup's blocking stop of a registered unit whose answer

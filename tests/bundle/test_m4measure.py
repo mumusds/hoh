@@ -2975,7 +2975,7 @@ class GroupTeardown(unittest.TestCase):
 
     # DC-LOW24-CLEANUP-3 E1 (fix 5c): what a group unit's registration records and what its manager shows while that
     # invocation runs; group_teardown and the full cleanup stop it by name only then (ours_to_stop).
-    shown={'exit':0,'LoadState':'loaded','InvocationID':'host-invocation'}
+    shown={'exit':0,'LoadState':'loaded','ActiveState':'active','SubState':'running','InvocationID':'host-invocation'}
     def _host_unit(self,g):
         g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
                                  'cgroup':'/hoh-m4-host.service','dev':1,'ino':2,'invocation_id':'host-invocation'})
@@ -3006,7 +3006,7 @@ class GroupTeardown(unittest.TestCase):
         g=self.guardian();self._host_unit(g)
         # DC-LOW24-CLEANUP-3 E1: the full cleanup must see the recorded invocation before the second stop.
         g.manifest.units[0]['invocation_id']='host-invocation'
-        shown={'exit':0,'LoadState':'loaded','InvocationID':'host-invocation'}
+        shown={'exit':0,'LoadState':'loaded','ActiveState':'active','SubState':'running','InvocationID':'host-invocation'}
         entered,release=threading.Event(),threading.Event();spans=[];calls={'n':0}
         def fake_systemctl(self,args,runtime_dir):
             calls['n']+=1;n=calls['n'];spans.append((n,'start',time.monotonic()))
@@ -4798,7 +4798,8 @@ def cmd_collect(a):
             except (OSError,ValueError):return None
         wait_for(started,60,'release_build started')
         wait_for(lambda:building.exists() and workload(),60,'the stub runs, the wrapper recorded its workload')
-        work=workload();bash=lifecycle.pidfd_for(work['pid'],work['start'])
+        work=workload();held=lifecycle.verify(lifecycle.Claim(work['pid'],work['start'],work['cgroup']),'the stub')
+        bash=held if isinstance(held,lifecycle.Verified) else None  # Q-N1: send takes only what verify held
         self.assertIsNotNone(bash,work);self.addCleanup(os.close,bash)
         k=subprocess.run(['systemctl','--user','kill','-s','KILL',unit],capture_output=True,text=True,timeout=15)
         self.assertEqual(k.returncode,0,k.stderr)
@@ -11493,8 +11494,9 @@ class Low18(unittest.TestCase):
         from unittest.mock import patch
         child=subprocess.Popen(['sleep','60']);self.addCleanup(child.wait);self.addCleanup(lambda:child.poll() is None and child.kill())
         m=self.manifest()
-        m.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main',
-                            'fd':os.pidfd_open(child.pid),'group':'release'})
+        start,cg=locks.start_time(child.pid),lifecycle.process_cgroup(child.pid)  # Q-N1: the row held through verify
+        m.processes.append({'pid':child.pid,'start':start,'role':'outer-scope-main',
+                            'fd':lifecycle.verify(lifecycle.Claim(child.pid,start,cg),'the test child'),'group':'release'})
         m.cgroups.append({'path':'/hoh-m4-low18-attempt','dev':1,'ino':1,'role':'attempt','group':'release'})
         killed=set();marks={}
         def fake_state(path,ident):return 'empty' if path in killed else 'populated'

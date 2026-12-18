@@ -227,7 +227,7 @@ class Tracked:
                     if not (record and seen.outcome == 'mismatch' and fault is seen.fault):
                         faults.enter(fault)
                 return
-            fd = seen.fd
+            fd = seen  # the Verified itself: `send` signals nothing else (lead ruling Q-N1)
             try:
                 seen = ids(pid)
             except OSError as exc:  # held by its pidfd; its record fields were not read: a fault, not a skip
