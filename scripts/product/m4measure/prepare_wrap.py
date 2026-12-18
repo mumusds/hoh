@@ -217,24 +217,17 @@ class Tracked:
                     if lifecycle.proc_gone(exc):
                         return
                     raise lifecycle.at_step(exc, 'process stat')
-            try:
-                fd = lifecycle.pidfd_for(pid, start)
-            except OSError as exc:
-                # pidfd_for names its own step (`pidfd open`, `process stat`); a replaced one is the pidfd open.
-                raise exc if getattr(exc, 'cgroup_at', None) is not None else lifecycle.at_step(exc, 'pidfd open')
-            if fd is None:
+            # DC-PK1-LIFE N1 (PK1-R-201): held only as Verified, pid, start and this scope's cgroup, whether the row is a
+            # scan's member or a recorded one (`record=False` never turns the cgroup check off). A scan's member gone
+            # or in another cgroup since the walk is skipped; a recorded row elsewhere, or any read that failed, is a
+            # fault (never gone, never signalled).
+            seen = lifecycle.verify(lifecycle.Claim(pid, start, self.cgroup), what, read_cgroup=process_cgroup)
+            if isinstance(seen, lifecycle.Refused):
+                for fault in seen.faults:
+                    if not (record and seen.outcome == 'mismatch' and fault is seen.fault):
+                        faults.enter(fault)
                 return
-            if record:  # a scan's member: held only while its cgroup is this scope's subtree
-                try:
-                    cg = process_cgroup(pid)
-                except OSError as exc:
-                    lifecycle.at_step(exc, 'process cgroup')
-                    lifecycle.release(fd, 'pidfd close', what)
-                    raise
-                prefix = self.cgroup.rstrip('/') + '/'
-                if cg is None or not (cg == self.cgroup or cg.startswith(prefix)):
-                    lifecycle.release(fd, 'pidfd close', what)  # gone, or not a member of this scope
-                    return
+            fd = seen.fd
             try:
                 seen = ids(pid)
             except OSError as exc:  # held by its pidfd; its record fields were not read: a fault, not a skip
@@ -644,12 +637,18 @@ class Wrap:
                 leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
             except (OSError, IndexError, ValueError):
                 pass
+            # DC-PK1-LIFE M2, N1, N2 (PK1-R-202): the manager's answer is checked (exit 0, Id, ControlGroup and
+            # InvocationID present) before any of its properties is used; an identity it did not verify is never
+            # recorded, so no signal is ever forwarded on it.
+            refused = lifecycle.answer('show', state, None, ('Id', 'ControlGroup', 'InvocationID')) if cgroup else None
+            trusted = bool(cgroup and refused is None and state.get('Id') == self.unit
+                           and state.get('ControlGroup') == cgroup)
             self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
-                                 'invocation_id': state.get('InvocationID'), 'show': state}
+                                 'invocation_id': state.get('InvocationID') if trusted else None, 'show': state}
+            if refused is not None:
+                self.rec['scope']['show_refused'] = f'{refused.what}: {refused.render()}'
             self.rec['leader'] = leader
-            # DC-PK1-LIFE M2: the manager's answer is checked (exit 0) before its properties are used.
-            ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
-                      and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
+            ok = bool(trusted and ident and leader.get('start'))
             tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
             not_held = []
             if ok:
@@ -690,7 +689,7 @@ class Wrap:
                     break
             self.rec['command'] = {'exit': rc, 'ended': now() if rc is not None else None}
             self.write()
-            proof = self.reap(tracked, state.get('InvocationID') or '')
+            proof = self.reap(tracked, self.rec['scope']['invocation_id'] or '')
             if rc is None:
                 rc = child.wait()
                 self.rec['command'].update(exit=rc, ended=now())
@@ -739,12 +738,18 @@ class Wrap:
         row = {'signal': name, 'received_mono': at, 'forwarded': False}
         scope = self.rec.get('scope') or {}
         state = show(self.unit, self.env)
-        if scope.get('cgroup') and state.get('exit') == 0 and state.get('ControlGroup') == scope['cgroup'] \
-                and state.get('InvocationID') == scope.get('invocation_id'):  # M2: the answer checked before use
+        # M2, N1, N2 (PK1-R-202): forwarded only for a scope identity Wrap.run verified (its cgroup and a non-empty
+        # InvocationID) and an answer checked before use that names that same identity.
+        refused = lifecycle.answer('show', state, None, ('ControlGroup', 'InvocationID'))
+        if scope.get('cgroup') and scope.get('invocation_id') and refused is None \
+                and state['ControlGroup'] == scope['cgroup'] and state['InvocationID'] == scope['invocation_id']:
             r = systemctl(['kill', '--kill-whom=all', f'--signal={name}', self.unit], self.env)
             row.update(systemctl=r, forwarded=r['exit'] == 0, sent_mono=time.monotonic())
         else:
-            row['why'] = f'the unit is not the recorded one: {state}'
+            row['why'] = (f'the scope identity was never verified: {scope.get("show_refused") or scope}'
+                          if not (scope.get('cgroup') and scope.get('invocation_id')) else
+                          f'{refused.what}: {refused.render()}' if refused is not None else
+                          f'the unit is not the recorded one: {state}')
         if not row['forwarded']:
             append_jsonl(self.out / 'unproven.jsonl', {'step': 'forward', **row, **now()})
         self.rec['signals'].append(row)

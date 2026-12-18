@@ -681,10 +681,14 @@ class Run:
 
     def restored_manifest(self) -> lifecycle.Manifest:
         """The guardian's persisted manifest plus this wrapper's own work scope and child, should they be missing."""
+        # DC-PK1-LIFE N1 (PK1-R-205): presence is decided by the read itself (FileNotFoundError: the guardian persisted
+        # none); a read that failed or a manifest that does not parse raises, a failed pass the next one retries, never
+        # an empty manifest proven clean. Manifest.restore validates every row before it holds one.
         try:
-            described = json.loads((self.state / 'manifest.json').read_text()).get('manifest') or {}
-        except (OSError, ValueError):
-            described = {}
+            text = (self.state / 'manifest.json').read_text()
+        except FileNotFoundError:
+            text = None
+        described = {} if text is None else json.loads(text).get('manifest') or {}
         m = lifecycle.Manifest.restore(self.real_env, described)
         work = self.rec.get('work_scope') or {}
         if work.get('cgroup') and not any(sc['name'] == work['unit'] and sc.get('cgroup') for sc in m.scopes):

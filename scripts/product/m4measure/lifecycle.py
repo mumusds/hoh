@@ -147,6 +147,21 @@ def manager_fault(verb: str, answer: dict, fault: 'Fault | None') -> 'Fault | No
     return None
 
 
+def answer(verb: str, state: dict, fault: 'Fault | None', need=()) -> 'Fault | None':
+    """DC-PK1-LIFE N2, the one check of a manager answer before any of its properties is used: the call completed and
+    exited 0 (`manager_fault`), and every field of `need` the caller uses is present and non-empty. The Fault, or None.
+    A caller enters the Fault in its ledger when it is made, and never replaces it."""
+    refused = manager_fault(verb, state, fault)
+    if refused is not None:
+        return refused
+    missing = [field for field in need if not state.get(field)]
+    if missing:
+        return Fault(f'manager {verb}: no {", ".join(missing)} in its answer', f'unit {verb}', None,
+                     f'the answer exited 0 without {", ".join(missing)}: '
+                     f'{ {k: v for k, v in state.items() if k != "stdout"} }')
+    return None
+
+
 PENDING = ('activating', 'reloading')  # the ActiveStates of a unit the manager is starting (again)
 
 
@@ -225,24 +240,130 @@ def identity_fault(exc: OSError, pid, start, function: str) -> 'Fault':
     return unhandled(exc, function, f'process {pid} (start {start}) not checked')
 
 
+class Claim(NamedTuple):
+    """DC-PK1-LIFE N1: an identity to verify before a process is held or signalled: its pid, its start time and the
+    cgroup it must be in (that path or beneath it)."""
+    pid: object
+    start: object
+    cgroup: object
+
+
+class Verified(NamedTuple):
+    """N1: a pidfd held for a claim whose start time and cgroup were read after the open and matched (and the
+    manager's answer, for a unit's MainPID): `cgroup` is the path read. Only `verify` makes one."""
+    fd: int
+    claim: Claim
+    cgroup: str
+
+
+class Refused(NamedTuple):
+    """N1: a claim that was not verified; any pidfd opened for it was released. `outcome`: 'gone' (the process ended,
+    or the pid names another start time), 'mismatch' (read, and another cgroup or another answer) or 'unchecked' (a
+    read failed, or a value was None, empty or unparsable). `fault` decided it (None when gone); `faults` is every
+    fault, in the order it happened (a release that failed after it, too)."""
+    outcome: str
+    fault: 'Fault | None'
+    faults: tuple
+
+
+def claim_refusal(claim: Claim) -> str | None:
+    """Why `claim` cannot be verified as it stands (a pid that is not a positive int, a start or a cgroup that is not a
+    non-empty string), or None."""
+    pid, start, cgroup = claim
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+        return f'field pid: {pid!r} is not a process id'
+    if not isinstance(start, str) or not start:
+        return f'field start: {start!r} is not a start time'
+    if not isinstance(cgroup, str) or not cgroup.startswith('/'):
+        return f'field cgroup: {cgroup!r} is not a cgroup path'
+    return None
+
+
+def beneath(path: str, top: str) -> bool:
+    """Whether the cgroup `path` is `top` or a path beneath it."""
+    return path == top or path.startswith(top.rstrip('/') + '/')
+
+
+def verify(claim: Claim, what: str, read_cgroup=None, recheck=None) -> 'Verified | Refused':
+    """DC-PK1-LIFE N1, the one identity primitive: `claim`'s pidfd held first, then its start time (pidfd_for) and its
+    /proc cgroup (`read_cgroup`, proc.process_cgroup by default) read after the open, the cgroup `claim.cgroup` or
+    beneath it, then `recheck()` (a unit's MainPID: the manager asked again; it returns why not, or None). Never
+    raises for the claim: a claim that is not one, a read that fails, a value that is None, empty or unparsable, or a
+    mismatch is Refused, its pidfd released inside the same record (a release that failed is entered after what
+    refused it)."""
+    with recording() as record:
+        why = claim_refusal(claim)
+        if why is not None:
+            fault = Fault(what, 'identity claim', None, why)
+            record.enter(fault)
+            return Refused('unchecked', fault, record.ordered())
+        pid = claim.pid
+        try:
+            fd = pidfd_for(pid, claim.start)
+        except OSError as exc:
+            fault = identity_fault(exc, pid, claim.start, 'verify')._replace(what=what)
+            record.enter(fault, exc)
+            return Refused('unchecked', fault, record.ordered())
+        if fd is None:
+            return Refused('gone', None, record.ordered())
+        outcome, fault, cg = 'unchecked', None, None
+        try:
+            cg = (read_cgroup or process_cgroup)(pid)
+        except OSError as exc:
+            at_step(exc, 'process cgroup')
+            fault = Fault(what, 'process cgroup', exc.errno, str(exc))
+            record.enter(fault, exc)
+        else:
+            if cg is None:
+                outcome = 'gone'
+            elif not isinstance(cg, str) or not cg.startswith('/'):
+                fault = Fault(what, 'process cgroup', None, f'field cgroup: /proc/{pid}/cgroup names {cg!r}, no path')
+            elif not beneath(cg, claim.cgroup):
+                outcome = 'mismatch'
+                fault = Fault(what, 'identity check', None,
+                              f'field cgroup: /proc/{pid}/cgroup names {cg!r}, not {claim.cgroup} or beneath it')
+            elif recheck is not None:
+                again = recheck()
+                if again is not None:
+                    outcome, fault = 'mismatch', again if isinstance(again, Fault) else \
+                        Fault(what, 'identity check', None, str(again))
+            if fault is not None:
+                record.enter(fault)
+        if fault is None and outcome != 'gone':
+            return Verified(fd, claim, cg)
+        release(fd, 'pidfd close', f'pidfd of {pid} not released')
+        return Refused(outcome, fault, record.ordered())
+
+
 def reheld(row: dict, function: str) -> dict:
     """A registered process row held again by its pid and start time (Manifest.restore, the wrapper's takeover; E3,
     fix 5c): `fd` its pidfd, or None when it is gone. A process whose identity read failed stays registered UNCHECKED:
     no pidfd (it is never signalled), `unchecked` the fault naming the step and errno, which the cleanup enters in that
     process's ledger under `unchecked_by`, the `function` that could not check it (FIX5C-N4), and never counts as an
-    end. A row is checked anew each time (an old `unchecked` is dropped)."""
+    end. A row is checked anew each time (an old `unchecked` is dropped).
+
+    DC-PK1-LIFE N1 (PK1-R-205): a row whose pid or start is not one (None, empty, unparsable) is unchecked by its
+    field, never held by a pid and a text made of None; a row that recorded its cgroup (a group unit's MainPID) is
+    held only through `verify` (pid, start and cgroup), a cgroup that no longer matches is unchecked too."""
     row = {k: v for k, v in row.items() if k not in ('unchecked', 'unchecked_by', 'faults')}
-    pid, start = int(row['pid']), str(row['start'])
-    with recording() as record:  # DC-PK1-LIFE M3: a release that fails after the read is kept, after it
-        try:
-            fd = pidfd_for(pid, start)
-        except OSError as exc:
-            record.enter(identity_fault(exc, pid, start, function), exc)
-            first, *later = record.ordered()
-            return {**row, 'fd': None, 'unchecked': first._asdict(), 'unchecked_by': function,
-                    **({'faults': [fault._asdict() for fault in later]} if later else {})}
-        later = record.ordered()
-    return {**row, 'fd': fd, **({'faults': [fault._asdict() for fault in later]} if later else {})}
+    pid, start = row.get('pid'), row.get('start')
+    what = f'process {pid} (start {start}) not checked'
+    cgroup = row.get('cgroup')
+    seen = verify(Claim(pid, start, cgroup if cgroup is not None else '/'), what,
+                  read_cgroup=None if cgroup is not None else _no_cgroup_claim)
+    if isinstance(seen, Verified):
+        return {**row, 'fd': seen.fd}
+    if seen.outcome == 'gone':
+        return {**row, 'fd': None, **({'faults': [fault._asdict() for fault in seen.faults]} if seen.faults else {})}
+    first, *later = seen.faults
+    return {**row, 'fd': None, 'unchecked': first._asdict(), 'unchecked_by': function,
+            **({'faults': [fault._asdict() for fault in later]} if later else {})}
+
+
+def _no_cgroup_claim(pid: int) -> str:
+    """The cgroup read of a row that recorded none (a process registration, the wrapper's own child, a wrapper's
+    liveness check): its claim is pid and start (lead question Q-N1b), so nothing is read."""
+    return '/'
 
 
 def ended(pidfd: int) -> bool:
@@ -1199,7 +1320,11 @@ class Manifest:
                 if not ident or not state.get('InvocationID'):
                     raise ValueError(f'group unit {rec["name"]}: identity not readable')
                 rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state['InvocationID'])
-                pid = int(state.get('MainPID', '0'))
+                try:
+                    pid = int(state.get('MainPID') or '0')
+                except ValueError:
+                    raise ValueError(f'group unit {rec["name"]}: field MainPID: {state.get("MainPID")!r} does not '
+                                     f'parse: not registered') from None
                 if pid > 0:
                     try:
                         start = start_time(pid)
@@ -1207,15 +1332,17 @@ class Manifest:
                         failed = at_step(exc, 'process stat') if isinstance(exc, OSError) else stat_unparsed(pid, exc)
                         failed.cgroup_what = f'main process {pid} of {rec["name"]} not checked'
                         raise failed from exc
-                    try:
-                        fd = pidfd_for(pid, start)  # DC-PK1-LIFE M1: held first, its start time read after the open
-                    except OSError as exc:  # E3 (fix 5c): a process that could not be checked is refused
-                        exc.cgroup_what = identity_fault(exc, pid, start, 'register').what
-                        raise
-                    if fd is not None:
-                        self._main_verified(rec, pid, fd)
-                    self.processes.append({'pid': pid, 'start': start, 'role': rec['role'], 'fd': fd,
-                                           'alive_at_registration': fd is not None, 'group': item['group']})
+                    # DC-PK1-LIFE N1 (PK1-R-200): held only as Verified (pid, start and the unit's cgroup read after the
+                    # open, then the manager asked again); gone, a mismatch or a read that failed refuses it.
+                    seen = verify(Claim(pid, start, rec['cgroup']), f'main process {pid} of {rec["name"]} not checked',
+                                  recheck=lambda: self._main_again(rec, pid))
+                    if isinstance(seen, Refused):
+                        why = named(seen.faults) if seen.faults else 'gone before it was verified'
+                        raise ValueError(f'group unit {rec["name"]}: main process {pid} not verified: {why}: not '
+                                         f'registered')
+                    self.processes.append({'pid': pid, 'start': start, 'role': rec['role'], 'fd': seen.fd,
+                                           'cgroup': rec['cgroup'], 'alive_at_registration': True,
+                                           'group': item['group']})
             self.units.append(rec)
         elif kind == 'scope':
             rec = {'name': item['name'], 'cgroup': item.get('cgroup'), 'dev': None, 'ino': None,
@@ -1276,36 +1403,20 @@ class Manifest:
             rec['group'] = item['group']
         return {k: v for k, v in rec.items() if k != 'fd'}
 
-    def _main_verified(self, rec: dict, pid: int, fd: int) -> None:
-        """DC-PK1-LIFE M1 (PK1-R-100): the group unit's MainPID `pid`, held by `fd` (its start time already checked
-        after the open), is that unit's main process only when, read after the open, /proc/<pid>/cgroup names the
-        unit's ControlGroup or a path beneath it, and the manager, asked again, still names that MainPID and the same
-        InvocationID. A process gone by then (its /proc read says so) is not checked further: its pidfd reports the
-        end. A read that failed or a mismatch releases the pidfd (M3) and refuses the registration by step and errno,
-        or by the differing field: a pid reused by another process is never registered, so never signalled."""
-        what = f'pidfd of {pid} not released'
-        try:
-            cg = process_cgroup(pid)
-        except OSError as exc:
-            at_step(exc, 'process cgroup')
-            exc.cgroup_what = f'main process {pid} of {rec["name"]} not checked'
-            release(fd, 'pidfd close', what)
-            raise
-        why = None
-        if cg is not None and not (cg == rec['cgroup'] or cg.startswith(rec['cgroup'].rstrip('/') + '/')):
-            why = f'field cgroup: /proc/{pid}/cgroup names {cg!r}, not {rec["cgroup"]} or beneath it'
-        elif cg is not None:
-            again, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
-            refused = manager_fault('show', again, fault)
-            if refused is not None:
-                why = f'{refused.what}: {refused.render()}'
-            elif again.get('MainPID') != str(pid):
-                why = f'field MainPID: the manager now names {again.get("MainPID")!r}, not {pid}'
-            elif again.get('InvocationID') != rec['invocation_id']:
-                why = f'field InvocationID: the manager now names {again.get("InvocationID")!r}, not the one read'
-        if why is not None:
-            release(fd, 'pidfd close', what)
-            raise ValueError(f'group unit {rec["name"]}: main process {pid} not verified: {why}: not registered')
+    def _main_again(self, rec: dict, pid: int) -> 'Fault | None':
+        """DC-PK1-LIFE M1, N1 (PK1-R-100, PK1-R-200): the manager asked again, after the main process `pid` was held and
+        its cgroup read: why it is not the unit's main process (the answer refused or without its fields, another
+        MainPID, InvocationID or ControlGroup), or None."""
+        what = f'main process {pid} of {rec["name"]} not verified'
+        again, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
+        refused = answer('show', again, fault, ('MainPID', 'InvocationID', 'ControlGroup'))
+        if refused is not None:
+            return refused._replace(what=what)
+        for field, want in (('MainPID', str(pid)), ('InvocationID', rec['invocation_id']), ('ControlGroup', rec['cgroup'])):
+            if again.get(field) != want:
+                return Fault(what, 'identity check', None,
+                             f'field {field}: the manager now names {again.get(field)!r}, not {want!r}')
+        return None
 
     def group_snapshot(self, group: str) -> 'Manifest':
         """A frozen subset, with independent pidfds. Cleanup never visits objects outside this group."""
@@ -1362,9 +1473,18 @@ class Manifest:
         or their cleanup."""
         # A key that is absent (a manifest persisted before protected_paths) is legacy and fail-closed. A present
         # empty mapping means the paths are known. Manifest.__init__ cannot tell those apart from a missing argument.
+        rows = described.get('processes', [])
+        # DC-PK1-LIFE N1 (PK1-R-205): every row validated before any is held (no pidfd left by a row that came first).
+        if not isinstance(rows, list):
+            raise ValueError(f'manifest processes: {type(rows).__name__} is not a list of rows')
+        for n, p in enumerate(rows, 1):
+            why = claim_refusal(Claim(p.get('pid'), p.get('start'), p.get('cgroup') or '/')) if isinstance(p, dict) \
+                else f'{type(p).__name__} is not a row'
+            if why is not None:
+                raise ValueError(f'manifest process row {n}: {why}: the manifest is not restored')
         m = Manifest(real_env, described.get('protected', []), described.get('protected_paths'))
         m.legacy_manifest = 'protected_paths' not in described
-        for p in described.get('processes', []):
+        for p in rows:
             m.processes.append(reheld(p, 'restore'))
         m.cgroups = [dict(c) for c in described.get('cgroups', [])]
         m.units = [dict(u) for u in described.get('units', [])]
