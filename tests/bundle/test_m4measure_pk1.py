@@ -741,5 +741,222 @@ class Pk1ServiceStages(unittest.TestCase):
         self.assertFalse(case.fds, 'pidfd leaked')
 
 
+# ---- fix 1: DC-PK1-LIFE (the lifetime rules as primitives, .hoh-dev/m4-preqa/dc-pk1-life.md) ------------------------
+# Each class below drives the entry point the finding names (Wrap.run, reap() as `--reap` calls it, Guardian.handle and
+# the teardown it drives, Manifest.register / cleanup / reap_pass) and asserts its exit code and its persisted terminal
+# record. Their expectations are written from the fault each cell injects, never from the product's wording.
+
+class _WrapRun:
+    """Wrap.run driven to its end with fakes for systemd-run, the manager and the scope's cgroup: no unit is started
+    and nothing is signalled. The gate's child is a real `sleep` of the test's own (its pidfd and start time are real;
+    it is killed by the test's cleanup); the command `ends` with `command_rc` at the first wait; the pass is `passes`
+    (default: one proven pass that touches nothing)."""
+
+    unit = 'hoh-m4-prepare-pk1f1.scope'
+
+    def __init__(self, test, root=None, command_rc=0, passes=None):
+        base = low24._root(test)
+        self.out = base / 'out'
+        self.out.mkdir()
+        self.lock_path = base / 'measure.lock'
+        self.lock_path.write_text('')
+        (self.child, self.start), = _children(test, 1)
+        self.said, self.actions, self.passes = [], [], []
+        self.command_rc, self.pass_results = command_rc, list(passes or [{'ok': True, 'problems': [], 'processes': []}])
+        w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+        w.out, w.ls, w.argv, w.root, w.say = self.out, object(), ['fake'], root, self.said.append
+        w.forward_grace, w.kill_grace, w.env, w.exec_id, w.unit, w.pending = 1.0, 0, {}, 'pk1f1', self.unit, []
+        w.rec = {'exec_id': 'pk1f1', 'signals': [], 'wrapper': {'pid': os.getpid(), 'start': 'pk1f1'}}
+        w.lock_fd = -1
+        w.scope_argv = lambda: []
+        self.locks = []
+
+        def take_lock():
+            w.lock_fd = os.open(self.lock_path, os.O_RDONLY)
+            self.locks.append(w.lock_fd)
+        w.take_lock = take_lock
+        self.w = w
+
+    def run(self, *extra):
+        """Wrap.run once: (its return or the exception that left it, wrapper.json or None)."""
+        child = self.child
+
+        class Child:
+            pid = child.pid
+
+            @staticmethod
+            def poll():
+                return None
+
+            @staticmethod
+            def wait(timeout=None):
+                return self.command_rc
+
+        gate = mock.Mock(child=Child, release=lambda: self.actions.append('release'),
+                         abort=lambda: self.actions.append('abort'))
+
+        def one_pass(tracked, *args):
+            self.passes.append(sorted(tracked.rows))
+            return dict(self.pass_results[min(len(self.passes), len(self.pass_results)) - 1])
+        shown = {'exit': 0, 'Id': self.unit, 'LoadState': 'loaded', 'ControlGroup': '/' + self.unit,
+                 'InvocationID': 'ours'}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ))
+            os.environ.pop('HOH_M4_LOCKS', None)
+            for target, name, value in (
+                    (prepare_wrap.disk, 'on_disk', lambda path: {'device': 'pk1f1'}),
+                    (prepare_wrap, 'loaded_scopes', lambda *args: []),
+                    (prepare_wrap.signal, 'signal', lambda *args: None),
+                    (prepare_wrap, 'Gated', lambda *args, **kw: gate),
+                    (prepare_wrap, 'cgroup_of', lambda pid: '/' + self.unit),
+                    (prepare_wrap, 'show', lambda unit, env: dict(shown)),
+                    (lifecycle, 'cgroup_id', lambda path: (1, 2)),
+                    (prepare_wrap, 'process_cgroup', lambda pid: '/' + self.unit),
+                    (prepare_wrap, 'reap_pass', one_pass), *extra):
+                stack.enter_context(mock.patch.object(target, name, value))
+            try:
+                result = self.w.run()
+            except Exception as exc:  # noqa: BLE001 -- the test reports what left the entry point
+                result = exc
+        path = self.out / 'wrapper.json'
+        try:
+            rec = json.loads(path.read_text())
+        except FileNotFoundError:
+            rec = None
+        return result, rec
+
+
+class Pk1F1Records(unittest.TestCase):
+    """DC-PK1-LIFE M5 (PK1-R-106, PK1-R-107, PK1-R-150): every record --reap reads is validated as a whole before any
+    row is used, and whether descendants.jsonl is present is decided by reading it (FileNotFoundError only, never
+    Path.exists, which on CPython 3.14 answers False on any OSError). Driven through reap() as `--reap` calls it: one
+    invalid row refuses the whole reap with reap.json naming the file, the row and the field, rc 1, and no pass."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def reap(self, out, extra=()):
+        said, passes, signals, before = [], [], [], _pidfds()
+
+        def one_pass(*args, **kw):
+            passes.append(args)
+            return {'ok': True, 'problems': [], 'processes': []}
+        with contextlib.ExitStack() as stack:
+            for target, name, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'reap_pass', one_pass),
+                                        (signal, 'pidfd_send_signal', lambda fd, sig: signals.append(sig)), *extra):
+                stack.enter_context(mock.patch.object(target, name, value))
+            try:
+                rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+            except Exception as exc:  # noqa: BLE001 -- what left the entry point is the finding
+                rc = exc
+        body = json.loads((out / 'reap.json').read_text()) if (out / 'reap.json').is_file() else None
+        return rc, body, said, passes, signals, _pidfds() - before
+
+    def scenario(self, cell, wrapper=None, leader=None, rows=None):
+        out = self.root / cell.replace(' ', '-')
+        out.mkdir()
+        record = {'exec_id': 'pk1f1', 'scope': {'name': 'hoh-m4-prepare-pk1f1.scope', 'cgroup': '/pk1f1.scope',
+                                                'dev': 1, 'ino': 2, 'invocation_id': 'ours'},
+                  'wrapper': {'pid': os.getpid(), 'start': 'not-this-start'} if wrapper is None else wrapper}
+        if leader is not None:
+            record['leader'] = leader
+        (out / 'wrapper.json').write_text(json.dumps(record))
+        if rows is not None:
+            (out / 'descendants.jsonl').write_text(''.join(line + '\n' for line in rows))
+        return out
+
+    def test_pk1_r106_r150_one_invalid_row_refuses_the_whole_reap(self):
+        (child, start), = _children(self, 1)
+        live = json.dumps({'pid': child.pid, 'start': start, 'role': 'descendant'})
+        gone = {'pid': os.getpid(), 'start': 'not-this-start'}
+        cells = {  # cell: (wrapper, leader, descendants lines, the file, the row and the field the refusal names)
+            'R-150 leader a list': (None, [1], [live], 'wrapper.json', 'field leader', 'not an object'),
+            'R-150 descendant a list': (None, None, [live, '[]'], 'descendants.jsonl', 'row 2', 'not an object'),
+            'R-150 descendant null': (None, None, [live, 'null'], 'descendants.jsonl', 'row 2', 'not an object'),
+            'R-150 descendant a string': (None, None, ['"bad"', live], 'descendants.jsonl', 'row 1', 'not an object'),
+            'R-106 descendant without a pid': (None, None, [live, json.dumps({'start': '41'})], 'descendants.jsonl',
+                                               'row 2', 'field pid'),
+            'R-106 wrapper start null': (dict(gone, start=None), None, [live], 'wrapper.json', 'field wrapper',
+                                         'field start'),
+            'R-106 leader start null': (None, {'pid': child.pid, 'start': None}, [live], 'wrapper.json',
+                                        'field leader', 'field start'),
+            'R-106 descendant pid overflow': (None, None, [live, json.dumps({'pid': 2 ** 64, 'start': '41'})],
+                                              'descendants.jsonl', 'row 2', 'field pid'),
+            'R-106 descendant pid true': (None, None, [live, json.dumps({'pid': True, 'start': '41'})],
+                                          'descendants.jsonl', 'row 2', 'field pid'),
+            'R-106 descendant start empty': (None, None, [live, json.dumps({'pid': child.pid, 'start': ''})],
+                                             'descendants.jsonl', 'row 2', 'field start'),
+            'R-106 descendant role not text': (None, None, [json.dumps({'pid': child.pid, 'start': start, 'role': 5})],
+                                               'descendants.jsonl', 'row 1', 'field role'),
+        }
+        for cell, (wrapper, leader, rows, named, row, field) in cells.items():
+            with self.subTest(cell=cell):
+                out = self.scenario(cell, wrapper, leader, rows)
+                rc, body, said, passes, signals, leaked = self.reap(out)
+                self.assertEqual(rc, 1, (rc, body))
+                self.assertIsNotNone(body, 'no reap.json')
+                self.assertEqual((body['ok'], body['recorded_gone']), (False, False), body)
+                self.assertEqual(len(body['problems']), 1, body['problems'])
+                for part in (str(out / named), row, field, 'not checked'):
+                    self.assertIn(part, body['problems'][0])
+                self.assertTrue(said and said[0].startswith('FAIL') and named in said[0], said)
+                self.assertEqual((passes, signals, leaked), ([], [], set()))
+        self.assertIsNone(child.poll(), 'a recorded process was signalled')
+
+    def test_pk1_r107_descendants_presence_is_decided_by_its_read(self):
+        (child, start), = _children(self, 1)
+        live = json.dumps({'pid': child.pid, 'start': start, 'role': 'descendant'})
+        real_stat, real_read = os.stat, Path.read_text
+        for cell, code in (('EACCES', errno.EACCES), ('EIO', errno.EIO)):
+            with self.subTest(cell=cell):
+                out = self.scenario(cell, rows=[live])
+                target, fired = out / 'descendants.jsonl', []
+
+                def stat(path, *args, target=target, code=code, fired=fired, **kw):
+                    if os.fspath(path) == str(target):
+                        fired.append('stat')
+                        raise _denied(code, path)
+                    return real_stat(path, *args, **kw)
+
+                def read_text(path, *args, target=target, code=code, fired=fired, **kw):
+                    if Path(path) == target:
+                        fired.append('read')
+                        raise _denied(code, path)
+                    return real_read(path, *args, **kw)
+                rc, body, said, passes, signals, leaked = self.reap(
+                    out, ((os, 'stat', stat), (Path, 'read_text', read_text)))
+                self.assertTrue(fired, 'the fault never fired')
+                self.assertEqual(rc, 1, (rc, body))
+                self.assertEqual((body['ok'], body['recorded_gone']), (False, False), body)
+                self.assertIn(str(target), body['problems'][0])
+                self.assertIn(os.strerror(code), body['problems'][0])
+                self.assertEqual((passes, signals, leaked), ([], [], set()))
+        with self.subTest(cell='absent: FileNotFoundError'):
+            out = self.scenario('absent')
+            rc, body, said, passes, signals, leaked = self.reap(out)
+            self.assertEqual((rc, body['ok'], body['recorded_gone']), (0, True, True), body)
+            self.assertEqual((len(passes), signals, leaked), (1, [], set()))
+        self.assertIsNone(child.poll())
+
+    def test_pk1_f1_m5_the_wrappers_manifest_presence_is_decided_by_its_stat(self):
+        root = low24._root(self) / 'root'
+        root.mkdir()
+        (root / 'manifest.json').write_text('{}')
+        real_stat, fired = os.stat, []
+
+        def stat(path, *args, **kw):
+            if os.fspath(path) == str(root / 'manifest.json'):
+                fired.append(path)
+                raise _denied(errno.EACCES, path)
+            return real_stat(path, *args, **kw)
+        run = _WrapRun(self, root=root)
+        result, rec = run.run((os, 'stat', stat))
+        self.assertTrue(fired, 'the fault never fired')
+        self.assertEqual(result, 1, result)
+        self.assertEqual((rec['exit'], rec['result'], rec['reason']), (1, 'FAIL', 'NO_MANIFEST'), rec)
+        self.assertIn('errno=EACCES', rec.get('detail', ''), rec)
+        self.assertTrue(any('manifest.json' in line and 'errno=EACCES' in line for line in run.said), run.said)
+
+
 if __name__ == '__main__':
     unittest.main()
