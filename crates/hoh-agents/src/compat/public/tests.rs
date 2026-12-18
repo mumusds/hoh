@@ -353,7 +353,8 @@ fn test_027_01_s2b4_the_c2_recordings_pass_and_an_unreviewed_member_in_them_is_a
 fn test_027_01_s2b4_the_claude_accept_probes_cover_wire_tool_inputs() {
     // As S2B3-R-200 for pi: the reviewed_ignored member S2-b4 adds (claude 2.1.346's assistant wire_tool_inputs) is
     // probed by the family's own fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the
-    // table lost it. Adding only reviewed_ignored members keeps mapping_revision; SUITE_SET_SHA256 still changes.
+    // table lost it. Adding only reviewed_ignored members keeps mapping_revision; SUITE_SET_SHA256 still changes. (The
+    // revision is 4 since S2-b5 fix 1e mapped is_api_error_message: S2B5-LEAD-01.)
     let family = built()
         .family("claude-stream-json-v1")
         .expect("claude-stream-json-v1");
@@ -380,7 +381,7 @@ fn test_027_01_s2b4_the_claude_accept_probes_cover_wire_tool_inputs() {
     let (truth, why) = reviewed_keys_case(&without, &fixture);
     assert_eq!(truth, Truth::No, "{why}");
     assert!(why.contains("accept probe"), "{why}");
-    assert_eq!(family.mapping_revision, 3);
+    assert_eq!(family.mapping_revision, 4);
 }
 
 /// M4-T11 S2-b5 (DC-LIVESHAPE L1): the families' live recordings whose turns think, run a background command and get a
@@ -441,17 +442,20 @@ fn test_027_01_s2b5_the_live_turn_recordings_pass_and_an_unreviewed_member_in_th
 #[test]
 fn test_027_01_s2b5_the_accept_probes_cover_the_live_turn_members() {
     // As S2B3-R-200: each reviewed_ignored member S2-b5 adds is probed by its family's own fixture, so the suite's
-    // reviewed_keys case -- not only a unit test -- fails if the table lost it. mapping_revision stays.
-    for (id, at, names) in [
+    // reviewed_keys case -- not only a unit test -- fails if the table lost it. These members alone kept the revision;
+    // claude-stream-json-v1 is 4 since fix 1e mapped is_api_error_message (S2B5-LEAD-01), pi-rpc-v1 stays 3.
+    for (id, at, names, revision) in [
         (
             "claude-stream-json-v1",
             "/frames/assistant/reviewed_ignored",
             &["thinking_display", "thinking_duration_ms"][..],
+            4,
         ),
         (
             "pi-rpc-v1",
             "/frames/message_end/objects/message/variants/toolResult/reviewed_ignored",
             &["details"][..],
+            3,
         ),
     ] {
         let family = built().family(id).expect(id);
@@ -476,7 +480,7 @@ fn test_027_01_s2b5_the_accept_probes_cover_the_live_turn_members() {
             assert_eq!(truth, Truth::No, "{id} without {name}: {why}");
             assert!(why.contains("accept probe"), "{why}");
         }
-        assert_eq!(family.mapping_revision, 3, "{id}");
+        assert_eq!(family.mapping_revision, revision, "{id}");
     }
 }
 
@@ -525,8 +529,9 @@ fn test_027_01_s2b5_fix1b_the_pi_accept_probes_cover_the_failed_message_start() 
 fn test_027_01_s2b5_fix1c_the_claude_accept_probes_cover_the_api_error_result() {
     // As S2B3-R-200: each member an API-error result adds (DC-LIVESHAPE Amendment 3, S2B5F1B-02) is probed by the
     // family's own fixture, and the family binds the recording that shows both (public_derived_from, and the fixture's
-    // derived_from). Not among a version's reviewed recordings: its assistant API-error message (line 3) stays
-    // unreviewed, and a declared recording passes frame by frame (t11s1c_102). mapping_revision stays.
+    // derived_from). Not among a version's reviewed recordings (a declared recording passes frame by frame,
+    // t11s1c_102). Its assistant API-error message (line 3), unreviewed until fix 1e, is admitted since fix 1e, which
+    // made the revision 4 (S2B5-LEAD-01); the result's members alone kept it.
     const FAULT: &str =
         "tests/fixtures/protocol/_provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl";
     let family = built()
@@ -563,7 +568,7 @@ fn test_027_01_s2b5_fix1c_the_claude_accept_probes_cover_the_api_error_result() 
             && fixture.derived_from.iter().any(|p| p == FAULT),
         "claude-stream-json-v1 binds {FAULT}"
     );
-    assert_eq!(family.mapping_revision, 3);
+    assert_eq!(family.mapping_revision, 4);
 }
 
 #[test]
@@ -1824,6 +1829,23 @@ fn test_011_05_the_offline_core_applies_the_same_guard() {
     parts.extend(product.flush());
     let want: Vec<PublicPart> = expected.into_iter().map(PublicPart::from).collect();
     assert_eq!(parts, want);
+}
+
+#[test]
+fn test_027_01_s2b5_fix2_claude_stream_json_v1_is_revision_4_and_pi_rpc_v1_stays_3() {
+    // S2B5-LEAD-01 (DC-LIVESHAPE, fix 1e result Q1): fix 1e maps is_api_error_message and projects a frame the guard
+    // used to refuse (an API-error message becomes one public error diagnostic), so claude-stream-json-v1 goes 3 -> 4;
+    // pi-rpc-v1's S2-b5 changes are reviewed_ignored members only, so it stays 3. Hand values: t11s1e_110 checks that
+    // the copies agree, which cannot see every copy left at 3.
+    for (id, revision) in [("claude-stream-json-v1", 4), ("pi-rpc-v1", 3)] {
+        let family = built().family(id).expect(id);
+        assert_eq!(family.mapping_revision, revision, "{id}: families.json");
+        assert_eq!(
+            family_keys(family).expect("reviewed keys").mapping_revision,
+            revision,
+            "{id}: reviewed-keys.json"
+        );
+    }
 }
 
 #[test]

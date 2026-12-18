@@ -57,7 +57,7 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
             Transport::StreamJson,
             "2.1.333 (Claude Code)",
             "claude-stream-json-v1",
-            3,
+            4,
         ),
         (Agent::Pi, Transport::Rpc, "1.6.1", "pi-rpc-v1", 3),
         (
@@ -91,7 +91,8 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
         );
         let grant = admission.grant(transport);
         assert_eq!(grant.transport(), transport);
-        // Mapping revision 3 for families adding context_used (DC-CTXUSE C4); codex-exec-v1 stays 2.
+        // Mapping revision 3 for families adding context_used (DC-CTXUSE C4); codex-exec-v1 stays 2;
+        // claude-stream-json-v1 is 4 since S2-b5 fix 1e mapped is_api_error_message (S2B5-LEAD-01).
         assert_eq!(
             grant.granted().map(|g| g.mapping_revision),
             Some(expected_rev)
