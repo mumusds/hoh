@@ -2389,8 +2389,17 @@ def _open_dir(fd: int, name: str) -> tuple[int, bool]:
     try:
         return os.open(name, flags, dir_fd=fd), False
     except PermissionError:
+        pass
+    except OSError as exc:  # DC-PK1-LIFE N5: each failure by its step
+        raise at_step(exc, 'root entry open')
+    try:
         os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+    except OSError as exc:
+        raise at_step(exc, 'root entry chmod')
+    try:
         return os.open(name, flags, dir_fd=fd), True
+    except OSError as exc:
+        raise at_step(exc, 'root entry open')
 
 
 def _one_mount(fd: int, dev: int) -> bool:
@@ -2401,29 +2410,29 @@ def _one_mount(fd: int, dev: int) -> bool:
     for name in _list_dirfd(fd):
         try:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except OSError:
-            return False
+        except OSError as exc:  # DC-PK1-LIFE N5 (the matrix's root cells): named, never a mount boundary
+            raise _Unproven(f'an entry was not checked: {_rendered(at_step(exc, "root entry stat"))}') from exc
         if st.st_dev != dev:
             return False
         if stat.S_ISDIR(st.st_mode):
             old = stat.S_IMODE(st.st_mode)
             try:
                 child, changed = _open_dir(fd, name)
-            except OSError:
-                return False
-            failed = False
+            except OSError as exc:  # N5: its open or the chmod that lets it open, named, never a mount boundary
+                raise _Unproven(f'an entry was not opened: {_rendered(exc)}') from exc
+            failed, restored = False, None
             try:
                 if not _one_mount(child, dev):
                     failed = True
             finally:
                 kept = release(child, 'root entry close')
-                if changed:
-                    try:
-                        os.chmod(name, old, dir_fd=fd, follow_symlinks=False)
-                    except OSError:
-                        failed = True
+                if changed:  # N5: a mode not put back is entered when it happens, after the close before it
+                    restored = released(lambda: os.chmod(name, old, dir_fd=fd, follow_symlinks=False),
+                                        'root entry chmod', f'the mode of entry {name} not restored')
             if kept is not None:  # entered in the caller's ledger (N3); the root is kept for this pass
                 raise _Unproven(f'an entry was not released: {kept.render()}')
+            if restored is not None:
+                raise _Unproven(f'the mode of an entry was not restored: {restored.render()}')
             if failed:
                 return False
     return True
