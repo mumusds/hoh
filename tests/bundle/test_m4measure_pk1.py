@@ -594,5 +594,52 @@ class Pk1UnreadableChild(unittest.TestCase):
                                 proof['problems'])
                 low24.Low24Fix5Sweep.check_actions(self, case, proof, case.first)
 
+
+class Pk1UncheckedPhase(unittest.TestCase):
+    """FIX5C-N4: a process whose identity read failed stays registered unchecked (`reheld`), and the cleanup enters
+    that fault in its ledger. The entry's phase said `restore` whoever held the row again, Manifest.restore or the
+    wrapper's takeover (`restored_manifest`): the phase names the function that could not check it."""
+
+    child = low24.Low24Fix5c.child
+    stat_fault = staticmethod(low24.Low24Fix5c.stat_fault)
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def takeover(self, child, start):
+        import argparse
+        import wrapper
+        state = self.root / 'guardian'
+        state.mkdir()
+        (state / 'manifest.json').write_text(json.dumps({'manifest': {'processes': [], 'protected': [],
+                                                                      'protected_paths': {}}}))
+        run = wrapper.Run.__new__(wrapper.Run)
+        run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, child, self.root, None
+        run.rec = {'work_scope': {}, 'workload': {'start': start}}
+        run.a = argparse.Namespace(barrier=None)
+        return run.restored_manifest()
+
+    def restore(self, child, start):
+        return lifecycle.Manifest.restore({}, {'processes': [{'pid': child.pid, 'start': start, 'role': 'workload'}],
+                                               'protected': [], 'protected_paths': {}})
+
+    def test_pk1_fix5c_n4_an_unchecked_process_is_entered_under_the_function_that_held_it(self):
+        for function, held in (('restore', self.restore), ('restored_manifest', self.takeover)):
+            with self.subTest(function=function):
+                self.root = low24._root(self)
+                child, start = self.child()
+                with self.stat_fault(child.pid):
+                    m = held(child, start)
+                self.addCleanup(m.close)
+                with self.stat_fault(child.pid):
+                    proof = m.cleanup(time.monotonic() + 0.5)
+                self.assertFalse(proof['ok'], proof)
+                head = f'process {child.pid} (workload) {function}: process {child.pid} (start {start}) not checked: '
+                lines = [line for line in proof['problems'] if line.startswith(f'process {child.pid} ')]
+                self.assertEqual(len(lines), 1, proof['problems'])
+                self.assertTrue(lines[0].startswith(head + 'step=process stat; errno=EIO'), lines)
+                self.assertIsNone(child.poll())
+
+
 if __name__ == '__main__':
     unittest.main()
