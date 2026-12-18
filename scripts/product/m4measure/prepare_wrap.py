@@ -519,9 +519,47 @@ class Wrap:
         write_json(self.out / 'wrapper.json', self.rec)
 
     def finish(self, code: int, **data) -> int:
+        """The terminal record (DC-PK1-LIFE M6): written in its own boundary. A record that cannot be written is said,
+        with the reason, and the preparation returns 1 (its own code when it already failed), never a traceback."""
         self.rec.update(data, exit=code, ended=now())
-        self.write()
+        try:
+            self.write()
+        except OSError as exc:
+            why = lifecycle.observed(lifecycle.at_step(exc, 'record write'), None, '').fault.render()
+            self.say(f'FAIL: {self.out / "wrapper.json"} not written: {why} (the preparation ended with exit {code})')
+            return code or 1
         return code
+
+    def release_lock(self) -> list[str]:
+        """The measurement lock released in its own boundary, its holder cleared first (DC-PK1-LIFE M3, M6): a close
+        that failed is recorded (`lock_not_released`), said and returned, never raised; Linux released the descriptor
+        whatever its close returned, so it is never retried."""
+        fd, self.lock_fd = self.lock_fd, -1
+        if fd < 0:
+            return []
+        faults = [f'{f.what}: {f.render()}' for f in lifecycle.release_fds([fd], 'lock close',
+                                                                          'measurement lock not released')]
+        if faults:
+            self.rec['lock_not_released'] = faults
+            self.say(f'FAIL: the measurement lock was not released cleanly: {faults}')
+        return faults
+
+    def failed_run(self, exc: Exception, held: dict) -> int:
+        """DC-PK1-LIFE M6: Wrap.run after the lock was taken left by `exc`. Each finalizer in its own boundary: the
+        gate aborted unless its command was released, the tracked pidfds and the lock released, then the terminal
+        record naming every fault in order. The scope is left to `fixture-prepare --reap`."""
+        first = lifecycle.unhandled(exc, 'Wrap.run', 'the preparation did not complete')
+        problems = [f'{first.what}: {first.render()}']
+        if held['gate'] is not None and not held['released']:
+            try:
+                held['gate'].abort()
+            except Exception as again:  # noqa: BLE001 -- recorded after the first fault, never raised over it
+                problems.append(f'gate not aborted: {type(again).__name__}: {again}')
+        if held['tracked'] is not None:
+            problems += [f'{fault.what}: {fault.render()}' for fault in held['tracked'].close()]
+        problems += self.release_lock()
+        self.say(f'FAIL: {problems} (records: {self.out}; `fixture-prepare --reap {self.out}` ends the scope)')
+        return self.finish(1, result='FAIL', reason='WRAPPER_ERROR', problems=problems)
 
     def on_signal(self, sig, _frame) -> None:
         self.pending.append((sig, time.monotonic()))
@@ -576,11 +614,21 @@ class Wrap:
         except (PrepareError, locks.FacilityError, OSError) as exc:
             self.say(f'FAIL: {exc}')
             return self.finish(1, result='FAIL', reason='LOCK', detail=str(exc))
+        held: dict = {'gate': None, 'released': False, 'tracked': None}
+        try:
+            return self.run_locked(out, held)
+        except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: every exit has its terminal record (or says why not)
+            return self.failed_run(exc, held)
+
+    def run_locked(self, out: Path, held: dict) -> int:
+        """Wrap.run once the measurement lock is held: the gated command, its scope's proof and the release. `held` is
+        what the failure boundary (`failed_run`) must resolve should this raise: the gate, whether it was released, and
+        the tracked pidfds."""
         self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
         for s in SIGNALS:
             signal.signal(s, self.on_signal)
         env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
-        gate = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
+        gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
         child = gate.child
         def placed():
             if child.poll() is not None:
@@ -590,11 +638,16 @@ class Wrap:
         reached = Deadline.after(SCOPE_REACH_S).wait(placed, 0.01, until=lambda: child.poll() is not None)
         cgroup = reached.value if reached.ok else None   # M4T03R23-100 pattern a: late is not reached
         state = show(self.unit, self.env) if cgroup else {}
-        ident = lifecycle.cgroup_id(cgroup) if cgroup else None
+        try:
+            ident = lifecycle.cgroup_id(cgroup) if cgroup else None
+        except OSError as exc:  # DC-PK1-LIFE M6 (PK1-R-109): an identity that could not be read is never the scope's
+            ident = None
+            self.rec['scope_identity_error'] = lifecycle.observed(lifecycle.at_step(exc, 'identity stat'), None,
+                                                                  '').fault.render()
         leader = {'pid': child.pid}
         try:
             leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
-        except (OSError, IndexError):
+        except (OSError, IndexError, ValueError):
             pass
         self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
                              'invocation_id': state.get('InvocationID'), 'show': state}
@@ -602,14 +655,17 @@ class Wrap:
         # DC-PK1-LIFE M2: the manager's answer is checked (exit 0) before its properties are used.
         ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
                   and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
-        tracked = Tracked(cgroup or '/', ident or (0, 0), out)
+        tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
         if ok:
             self.write()  # the identity record, before the command runs
             gate.release()
+            held['released'] = True
             self.rec['released_gate'] = now()
             tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
         else:
-            self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})')
+            why = self.rec.get('scope_identity_error')
+            self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})'
+                     + (f'; its cgroup identity was not read: {why}' if why else ''))
             gate.abort()
             self.rec['scope_failed'] = True
         rc, forwarded_at, next_scan = None, None, 0.0
@@ -639,13 +695,14 @@ class Wrap:
         if rc is None:
             rc = child.wait()
             self.rec['command'].update(exit=rc, ended=now())
-        os.close(self.lock_fd)
-        self.lock_fd = -1
+        # DC-PK1-LIFE M6 (PK1-R-109): the lock, then the tracked pidfds, each released in its own boundary; a release
+        # that failed after the proof fails the preparation by name (Q1) and never skips the next one or the record.
+        lock_faults = self.release_lock()
         self.rec['released'] = {'closed_mono': time.monotonic(), 'closed_wall': time.time(), 'pid': os.getpid()}
         self.rec['proof_ok'] = proof['ok']
         released = self.release_tracked(tracked)
         code = rc if rc >= 0 else 128 - rc
-        if not ok or not released:
+        if not ok or not released or lock_faults:
             code = code or 1
         if code == 0 and self.root is not None:
             manifest = self.root / 'manifest.json'
@@ -852,8 +909,19 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     failed is named in the record and fails it, FIX6-N1). A missing scope record, an incomplete scope record, a wrapper
     record that is not one, a descendants record that cannot be read or does not parse (LOW24-R-453), or a wrapper
     that is still running writes that same failure record and returns 1. Re-invoke `--reap` for another pass. A later
-    pass is self-healing when the scope's cgroup is removed."""
+    pass is self-healing when the scope's cgroup is removed.
+
+    DC-PK1-LIFE M6: every exit writes reap.json, or says why it could not and returns 1; an exception that left the
+    reap is its own failure record, never a traceback."""
     out = Path(out).resolve()
+    try:
+        return _reap(out, say, kill_grace)
+    except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: the terminal record on every exit
+        fault = lifecycle.unhandled(exc, 'reap', 'the reap did not complete')
+        return _reap_refused(out, say, f'{fault.what}: {fault.render()}')
+
+
+def _reap(out: Path, say, kill_grace: float) -> int:
     try:  # DC-PK1-LIFE M5 (LOW24-R-453): every record validated as a whole before any row is used
         rec, recorded = _records(out)
     except _Invalid as exc:
@@ -861,14 +929,18 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     scope, wrapper = rec['scope'], rec['wrapper']
     unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
     wrapper_pid, wrapper_start = wrapper['pid'], wrapper['start']
-    try:
-        alive = lifecycle.pidfd_for(wrapper_pid, wrapper_start)
-    except OSError as exc:  # pidfd_for is three-valued (DC-LOW24-CLEANUP-3 E3): unchecked is not gone
-        fault = lifecycle.observed(exc, None, 'wrapper not checked').fault.render()
-        return _reap_refused(out, say, f'the wrapper {wrapper_pid} could not be checked: {fault}')
-    if alive is not None:
-        os.close(alive)
-        return _reap_refused(out, say, f'the wrapper {wrapper_pid} is still running: it reaps its scope itself')
+    # pidfd_for is three-valued (DC-LOW24-CLEANUP-3 E3): unchecked is not gone. Under its own recording (DC-PK1-LIFE
+    # M3): a release that failed after the identity read is named after it, never instead of it (PK1-R-108).
+    checked = lifecycle.reheld({'pid': wrapper_pid, 'start': wrapper_start}, 'reap')
+    later = [lifecycle.Fault(**fault) for fault in checked.get('faults', [])]
+    if checked.get('unchecked') is not None:
+        first = lifecycle.Fault(**checked['unchecked'])
+        return _reap_refused(out, say, f'the wrapper {wrapper_pid} could not be checked: '
+                                       f'{lifecycle.named([first, *later])}')
+    if checked['fd'] is not None:
+        later += lifecycle.release_fds([checked['fd']], 'pidfd close', f'pidfd of the wrapper {wrapper_pid} not released')
+        return _reap_refused(out, say, f'the wrapper {wrapper_pid} is still running: it reaps its scope itself'
+                                       + (f'; then {lifecycle.named(later)}' if later else ''))
     env = real_env()
     tracked = Tracked(cgroup, ident, None)
     t0 = now()
@@ -924,12 +996,19 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         recorded_gone = False
     finally:
         released = tracked.close()  # FIX6-N1: every pidfd, never a raise that skips reap.json
+    released = [*later, *released]  # the wrapper check's releases that failed, then the scope's (M3)
     if released:  # a release that failed fails the reap by name, as the close's raise did before (fail-closed)
         proof = {**proof, 'ok': False,
                  'problems': [*proof.get('problems', []), *(f'{fault.what}: {fault.render()}' for fault in released)]}
     result = {**proof, 'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(),
               'recorded': recorded, 'recorded_gone': recorded_gone}
-    write_json(out / 'reap.json', result)
+    try:
+        write_json(out / 'reap.json', result)
+    except OSError as exc:  # DC-PK1-LIFE M6 (PK1-R-108): the terminal record could not be written: said, rc 1
+        why = lifecycle.observed(lifecycle.at_step(exc, 'record write'), None, '').fault.render()
+        say(f'FAIL: {out / "reap.json"} not written: {why}; the reap was '
+            f'{"proven" if proof["ok"] else "not proven"}: {proof["problems"]}')
+        return 1
     if not proof['ok']:
         say(f'FAIL: {unit} not proven empty: {proof["problems"]}')
         return 1
