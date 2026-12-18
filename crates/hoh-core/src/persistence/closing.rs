@@ -108,7 +108,7 @@ pub(super) fn closed(
 }
 
 pub(super) fn task_state(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     task_id: &str,
 ) -> Result<Option<(TaskState, i64, Option<String>)>, PersistError> {
     let row: Option<(String, i64, Option<String>)> = tx
@@ -139,7 +139,7 @@ pub(super) fn candidate_state(
 /// Candidate `candidate` has a persistent fact that it was superseded: a later freeze of its run listed it, or
 /// `candidate.stale` names it (a specification change, evidence found unrecoverable; `recovery::judged`, by its id);
 /// later vetoes do not change it.
-fn superseded(tx: &Transaction<'_>, run_id: &str, candidate: &str) -> Result<bool, PersistError> {
+fn superseded(tx: &Connection, run_id: &str, candidate: &str) -> Result<bool, PersistError> {
     if super::recovery::judged(tx, candidate, run_id, None, &mut Default::default())? {
         return Ok(true);
     }
@@ -495,21 +495,10 @@ pub(super) fn reconcile_in(
     let mut publication_seqs: Option<PublicationSeqs> = None;
     // (2) Rounds to close: both verifier tasks settled.
     for round in &all {
-        if verdicts.contains_key(&round.id) {
-            continue;
-        }
-        let settled = |task: &str| -> Result<bool, PersistError> {
-            Ok(task_state(tx, task)?.is_some_and(|(s, _, _)| {
-                matches!(s, TaskState::Implemented | TaskState::Cancelled)
-            }))
-        };
-        if !settled(&round.qa)? || !settled(&round.reviewer)? {
+        if verdicts.contains_key(&round.id) || !closable(tx, run_id, round, pending)? {
             continue;
         }
         let was_superseded = superseded(tx, run_id, &round.candidate)?;
-        if pending.contains(&round.candidate) && !was_superseded {
-            continue;
-        }
         let candidate = candidate_state(tx, &round.candidate)?.unwrap_or_default();
         let attempts = attempts(tx, round)?;
         let evidence = evidence(tx, &attempts)?;
@@ -822,6 +811,44 @@ pub(super) fn reconcile_in(
         super::progress::closed(tx, run_id, &done.closed)?;
     }
     Ok(done)
+}
+
+/// Whether round `round` of run `run_id`, not closed yet, is closed by the reconcile now (step (2)'s eligibility,
+/// docs/adr/ADR-028.md decision 11): both its verifier tasks settled (IMPLEMENTED or CANCELLED), and its candidate has no
+/// check records still to be recorded (`pending`) unless it was superseded (M2T16D-601, -1101).
+fn closable(
+    tx: &Connection,
+    run_id: &str,
+    round: &Round,
+    pending: &BTreeSet<String>,
+) -> Result<bool, PersistError> {
+    let settled = |task: &str| -> Result<bool, PersistError> {
+        Ok(task_state(tx, task)?
+            .is_some_and(|(s, _, _)| matches!(s, TaskState::Implemented | TaskState::Cancelled)))
+    };
+    Ok(settled(&round.qa)?
+        && settled(&round.reviewer)?
+        && (!pending.contains(&round.candidate) || superseded(tx, run_id, &round.candidate)?))
+}
+
+/// Whether a round of run `run_id` not closed yet is closable now ([`closable`], the reconcile's own eligibility), read
+/// in the caller's transaction: the next reconcile closes it, so the run's verification moves on its own
+/// (DC-STALLVERIFY S1: the stall judgement `retry::idle` and the pace's).
+pub(super) fn any_closable(
+    tx: &Connection,
+    run_id: &str,
+    pending: &BTreeSet<String>,
+) -> Result<bool, PersistError> {
+    let verdicts = closed(tx, run_id)?;
+    for round in rounds(tx, run_id)?
+        .iter()
+        .filter(|r| !verdicts.contains_key(&r.id))
+    {
+        if closable(tx, run_id, round, pending)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How many of run `run_id`'s verification rounds are not closed.

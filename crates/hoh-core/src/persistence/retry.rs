@@ -21,6 +21,7 @@ use crate::retry::{AfterFailure, FailureClass};
 use crate::time::rfc3339_utc;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 /// A failed attempt, as its task is decided by it.
@@ -439,12 +440,15 @@ fn in_flight(conn: &Connection, run_id: &str, tasks: &[TaskRow]) -> Result<bool,
 }
 
 /// The pace's stall judgement of run `run_id` read afresh at `at` (docs/adr/ADR-031.md correction C's (b), shared by
-/// pace and the stall detector): no work attempt runs, nothing is in flight, nothing is due and nothing waits for a
-/// retry.
+/// pace and the stall detector): no work attempt runs, nothing is in flight, nothing is due, nothing waits for a
+/// retry, and no verification round of it is closable — the next reconcile would close it, so it moves on its own
+/// (DC-STALLVERIFY S1; `closing::any_closable` with `pending`, the candidates with check records still to be recorded,
+/// as the caller knows them).
 pub(super) fn idle(
     conn: &Connection,
     run_id: &str,
     at: std::time::SystemTime,
+    pending: &BTreeSet<String>,
 ) -> Result<bool, PersistError> {
     let at = rfc3339_utc(at);
     let tasks = load_tasks(conn, run_id)?;
@@ -452,7 +456,8 @@ pub(super) fn idle(
     Ok(unfinished_work == 0
         && !in_flight(conn, run_id, &tasks)?
         && !tasks.iter().any(|t| is_due(t, &at))
-        && !tasks.iter().any(|t| is_waiting(t, &at)))
+        && !tasks.iter().any(|t| is_waiting(t, &at))
+        && !super::closing::any_closable(conn, run_id, pending)?)
 }
 
 /// What blocks the run's BLOCKED tasks, by precedence, each once.
@@ -510,7 +515,12 @@ pub(super) fn stall_reasons(
         RunState::Created | RunState::Discovering | RunState::Specifying | RunState::Ready
     );
     let tasks = load_tasks(conn, run_id)?;
-    Ok(pace_claim(&tasks, idle(conn, run_id, at)?, commander_stage))
+    // An answer, like the pace, has no `.hoh/pending/` of its own: no candidate's records are taken as pending.
+    Ok(pace_claim(
+        &tasks,
+        idle(conn, run_id, at, &BTreeSet::new())?,
+        commander_stage,
+    ))
 }
 
 /// The run's tasks not yet ACCEPTED or CANCELLED, as `run.incomplete` lists them.
@@ -725,8 +735,13 @@ pub(super) fn pace(
         let any_due = tasks.iter().any(due);
         let any_waiting = tasks.iter().any(waiting);
         let in_flight = in_flight(&tx, run_id, &tasks)?;
-        // Stalled: nothing runs, nothing is in flight, nothing is due and nothing waits for a retry.
-        let stalled = unfinished_work == 0 && !in_flight && !any_due && !any_waiting;
+        // Stalled: nothing runs, nothing is in flight, nothing is due, nothing waits for a retry, and no verification
+        // round is closable ([`idle`]'s judgement; the pace has no `.hoh/pending/`: none is taken as pending).
+        let stalled = unfinished_work == 0
+            && !in_flight
+            && !any_due
+            && !any_waiting
+            && !super::closing::any_closable(&tx, run_id, &BTreeSet::new())?;
         let mut claims = blockers::Claims::load(&tx, &project_id, run_id)?;
         let unenforceable = admission.as_ref().is_some_and(|d| d.limit().is_none());
         claims.set(
