@@ -333,8 +333,9 @@ class Pk1Release(unittest.TestCase):
 
     def tracked(self, children):
         t = prepare_wrap.Tracked('/pk1.scope', (1, 2), None)
-        for child, start in children:
-            self.assertEqual(t.add(child.pid, start, record=False), [])
+        with mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: '/pk1.scope'):  # the scope's members
+            for child, start in children:
+                self.assertEqual(t.add(child.pid, start, record=False), [])
         return t
 
     def test_pk1_fix6_n1_tracked_close_releases_every_row_and_returns_the_faults(self):
@@ -379,6 +380,7 @@ class Pk1Release(unittest.TestCase):
                 mock.patch.object(prepare_wrap, 'reap_pass', return_value={'ok': True, 'problems': [],
                                                                            'processes': []}), \
                 mock.patch.object(prepare_wrap, 'recorded_alive', return_value=False), \
+                mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: '/pk1.scope'), \
                 self.failing_close(child.pid):
             rc = prepare_wrap.reap(out, said.append, kill_grace=0)
         body = json.loads((out / 'reap.json').read_text())

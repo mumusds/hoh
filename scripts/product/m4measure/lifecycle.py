@@ -301,6 +301,8 @@ def verify(claim: Claim, what: str, read_cgroup=None, recheck=None) -> 'Verified
         try:
             fd = pidfd_for(pid, claim.start)
         except OSError as exc:
+            if getattr(exc, 'cgroup_at', None) is None:  # pidfd_for names its own steps; else it is the open
+                at_step(exc, 'pidfd open')
             fault = identity_fault(exc, pid, claim.start, 'verify')._replace(what=what)
             record.enter(fault, exc)
             return Refused('unchecked', fault, record.ordered())
