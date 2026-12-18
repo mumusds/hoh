@@ -187,13 +187,18 @@ def reheld(row: dict, function: str) -> dict:
     no pidfd (it is never signalled), `unchecked` the fault naming the step and errno, which the cleanup enters in that
     process's ledger under `unchecked_by`, the `function` that could not check it (FIX5C-N4), and never counts as an
     end. A row is checked anew each time (an old `unchecked` is dropped)."""
-    row = {k: v for k, v in row.items() if k not in ('unchecked', 'unchecked_by')}
+    row = {k: v for k, v in row.items() if k not in ('unchecked', 'unchecked_by', 'faults')}
     pid, start = int(row['pid']), str(row['start'])
-    try:
-        return {**row, 'fd': pidfd_for(pid, start)}
-    except OSError as exc:
-        return {**row, 'fd': None, 'unchecked': identity_fault(exc, pid, start, function)._asdict(),
-                'unchecked_by': function}
+    with recording() as record:  # DC-PK1-LIFE M3: a release that fails after the read is kept, after it
+        try:
+            fd = pidfd_for(pid, start)
+        except OSError as exc:
+            record.enter(identity_fault(exc, pid, start, function), exc)
+            first, *later = record.ordered()
+            return {**row, 'fd': None, 'unchecked': first._asdict(), 'unchecked_by': function,
+                    **({'faults': [fault._asdict() for fault in later]} if later else {})}
+        later = record.ordered()
+    return {**row, 'fd': fd, **({'faults': [fault._asdict() for fault in later]} if later else {})}
 
 
 def ended(pidfd: int) -> bool:
@@ -368,18 +373,42 @@ def _matched() -> None:
         record.confirmed = True
 
 
-def release(fd: int, step: str, what: str = 'release failed') -> None:
-    """os.close of a descriptor a primitive opened (DC-LOW24-CLEANUP-3 E4). Linux releases the descriptor whatever
-    close returns, so it is never retried. In a caught call the failure is its own fault (`<file> close`), entered
-    when it happens: it never replaces the fault, step or confirmation of the read before it. Elsewhere it is raised
-    with that step, as an os.close would."""
+def released(close, step: str, what: str = 'release failed') -> None:
+    """One release (DC-LOW24-CLEANUP-3 E4, DC-PK1-LIFE M3): `close()`, an os.close of a descriptor a primitive opened
+    or a generator's close (os.fwalk's descriptors, PK1-N1). Linux releases a descriptor whatever close returns, so it
+    is never retried. In a caught call or a recording the failure is its own fault (`step`), entered when it happens:
+    it never replaces the fault, step or confirmation of the read before it, nor an exception on its way out of a
+    finally. Elsewhere it is raised with that step, as an os.close would."""
     try:
-        os.close(fd)
+        close()
     except OSError as exc:
         record = _recorder()
         if record is None:
             raise at_step(exc, step)
         record.enter(Fault(what, step, exc.errno, str(exc)))
+
+
+def release(fd: int, step: str, what: str = 'release failed') -> None:
+    """os.close of a descriptor a primitive opened, through `released`."""
+    released(lambda: os.close(fd), step, what)
+
+
+def release_fds(fds, step: str, what: str) -> list:
+    """os.close of each descriptor of `fds`, each in its own boundary (DC-PK1-LIFE M3: the guardian's lock
+    descriptors and runner pidfd; the caller clears its holder first). Never raises; the faults are returned in order
+    for the caller's record. Linux releases a descriptor whatever its close returns: never retried."""
+    faults = []
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            faults.append(Fault(what, step, exc.errno, str(exc)))
+    return faults
+
+
+def named(faults) -> str:
+    """Faults in the order they happened, as a refusal names them: the first, then each later one."""
+    return '; then '.join(f'{fault.what}: {fault.render()}' for fault in faults)
 
 
 def closing(step: str) -> None:
@@ -469,6 +498,28 @@ class Ledger:
             for fault in seen.faults or ((seen.fault,) if seen.fault is not None else ()):
                 self.add(phase, fault)
         return seen
+
+    def guarded(self, phase: str, work, function: str, what: str = 'step did not complete'):
+        """DC-LOW24-CLEANUP-3 E2 and DC-PK1-LIFE M3, the one boundary of an object's step: `work` runs inside its own
+        recording, so a release that fails inside it is entered when it happens and never raised over the step's own
+        fault. An OSError or SubprocessError that left the step is entered at the time its primitive named it (else as
+        `unhandled <type> in <function>`); a close that failed in a finally is entered as that close, and the
+        exception it interrupted before it. Every fault goes to this ledger in the order it happened, the first error
+        first, whether the step completed or not. Returns work's result, None when it raised."""
+        with recording() as record:
+            try:
+                return work()
+            except BOUNDARY as exc:
+                if close_failed(exc):
+                    body = exc.__context__
+                    if isinstance(body, BOUNDARY):
+                        record.enter(unhandled(body, function, what), body)
+                else:
+                    record.enter(unhandled(exc, function, what), exc)
+                return None
+            finally:
+                for fault in record.ordered():
+                    self.add(phase, fault)
 
     def lines(self, label: str) -> list[str]:
         """One problem line per entry, in order, each naming its phase, step and errno."""
@@ -887,8 +938,8 @@ def _signal_beneath(dfd: int, path: str, ident: tuple[int, int], sig) -> dict | 
             raw = _read_beneath(sub, 'cgroup.procs', 1 << 20)
             for pid in (int(x) for x in (raw or '').split()):
                 _signal_member(pid, path, prefix, ident, sig, out)
-    finally:
-        walk.close()
+    finally:  # PK1-N1: the walk's own descriptors; a close that fails never replaces the fault the walk left with
+        released(walk.close, 'subtree walk close')
     return out
 
 
@@ -1057,11 +1108,22 @@ class Manifest:
         name, the step and errno its primitive named (else `unhandled <type> in register`): never an OSError that
         leaves Guardian.handle without a reply (FIX5C-N1; DC-LOW24-CLEANUP-3 E3, as a process that could not be
         checked, fix 5c (b))."""
-        try:
-            return self._register(item)
-        except OSError as exc:
-            fault = unhandled(exc, 'register', f'{item.get("kind")} registration not made')
-            raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
+        with recording() as record:  # DC-PK1-LIFE M3: every fault of the registration, the first first
+            try:
+                rec = self._register(item)
+            except OSError as exc:
+                what = getattr(exc, 'cgroup_what', None) or f'{item.get("kind")} registration not made'
+                record.enter(unhandled(exc, 'register', what), exc)
+                raise ValueError(f'{named(record.ordered())}: not registered') from exc
+            except ValueError as exc:  # refused by a field: with every release that failed after it
+                later = record.ordered()
+                if not later:
+                    raise
+                raise ValueError(f'{exc}; then {named(later)}') from exc
+            later = record.ordered()
+        if later:  # registered, and a descriptor released on the way failed its close: recorded with the row
+            rec = {**rec, 'not_released': [f'{fault.what}: {fault.render()}' for fault in later]}
+        return rec
 
     def _register(self, item: dict) -> dict:
         kind = item.get('kind')
@@ -1070,8 +1132,8 @@ class Manifest:
             try:
                 fd = pidfd_for(pid, start)
             except OSError as exc:  # E3 (fix 5c): a process that could not be checked is refused, never held as gone
-                fault = identity_fault(exc, pid, start, 'register')
-                raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
+                exc.cgroup_what = identity_fault(exc, pid, start, 'register').what
+                raise
             rec = {'pid': pid, 'start': start, 'role': item.get('role', ''), 'fd': fd, 'alive_at_registration': fd is not None}
             self.processes.append(rec)
         elif kind == 'cgroup':
@@ -1096,8 +1158,8 @@ class Manifest:
                         start = start_time(pid)
                     except (IndexError, ValueError, OSError) as exc:  # FIX5C-N1: refused by name, never raised raw
                         failed = at_step(exc, 'process stat') if isinstance(exc, OSError) else stat_unparsed(pid, exc)
-                        fault = unhandled(failed, 'register', f'main process {pid} of {rec["name"]} not checked')
-                        raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
+                        failed.cgroup_what = f'main process {pid} of {rec["name"]} not checked'
+                        raise failed from exc
                     self.register({'kind': 'process', 'pid': pid, 'start': start,
                                    'role': rec['role'], 'group': item['group']})
             self.units.append(rec)
@@ -1178,10 +1240,18 @@ class Manifest:
         # A legacy manifest stays fail-closed in the group subset (DC-LOW18-ROOTS): the snapshot is that manifest.
         m.legacy_manifest = getattr(self, 'legacy_manifest', False)
         for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
-            rows = [dict(r) for r in getattr(self, kind) if r.get('group') == group]
-            for r in rows if kind == 'processes' else []:
+            setattr(m, kind, [dict(r) for r in getattr(self, kind) if r.get('group') == group])
+        made: list = []
+        for n, r in enumerate(m.processes):
+            try:
                 r['fd'] = os.dup(r['fd']) if r.get('fd') is not None else None
-            setattr(m, kind, rows)
+            except OSError as exc:  # DC-PK1-LIFE M3 (PK1-R-113): what was duplicated is released; no row holds the original
+                for later in m.processes[n:]:
+                    later['fd'] = None
+                faults = [Fault(f'pidfd of {r["pid"]} not duplicated', 'pidfd dup', exc.errno, str(exc)),
+                          *release_rows(made)]
+                raise ValueError(f'group snapshot not made: {named(faults)}') from exc
+            made.append(r)
         return m
 
     def forget_group(self, group: str) -> list[Fault]:
@@ -1413,12 +1483,9 @@ class Manifest:
         problems: list[str] = []
 
         def guarded(ledger: Ledger, phase: str, work, what: str = 'step did not complete'):
-            """E2: one object's phase; an exception that left it is that object's fault, never the cleanup's end."""
-            try:
-                return work()
-            except BOUNDARY as exc:
-                ledger.add(phase, unhandled(exc, 'cleanup', what))
-                return None
+            """E2: one object's phase; an exception that left it is that object's fault, never the cleanup's end (the
+            one boundary, Ledger.guarded: every fault of the phase in order, DC-PK1-LIFE M3)."""
+            return ledger.guarded(phase, work, 'cleanup', what)
 
         def managed(ledger: Ledger, phase: str, step: str, call) -> dict:
             """A manager call as a caught primitive (E2): its fault to `ledger`, its answer to the caller."""
@@ -1455,6 +1522,8 @@ class Manifest:
             # it is never counted ended: its fault fails the proof.
             if t['row'].get('unchecked'):
                 t['ledger'].add(t['row'].get('unchecked_by', 'restore'), Fault(**t['row']['unchecked']))
+            for fault in t['row'].get('faults', ()):  # M3: a release that failed when the row was held again
+                t['ledger'].add(t['row'].get('unchecked_by', 'restore'), Fault(**fault))
 
         def proc_what(t, done: str) -> str:
             return f'process {t["row"]["pid"]} not {done}'
@@ -1703,15 +1772,9 @@ class Manifest:
                 if interrupted():
                     return aborted()
                 ledger = Ledger()
-
-                def remove(r=r) -> str:
-                    with recording():
-                        try:
-                            return self.remove_registered_root(r)
-                        except OSError as exc:
-                            close_failed(exc)  # names the close that failed; the boundary below enters it
-                            raise
-                removed = guarded(ledger, 'remove', remove, 'root not removed')
+                # The boundary records every fault of the removal in order: a close that failed is entered as it
+                # happened, after the fault it interrupted (Ledger.guarded, DC-PK1-LIFE M3).
+                removed = guarded(ledger, 'remove', lambda r=r: self.remove_registered_root(r), 'root not removed')
                 steps['roots'].append({'path': r['path'],
                                        'result': removed or 'error: the step did not complete'})
                 if removed is not None and removed not in ('removed', 'absent'):
@@ -1754,18 +1817,30 @@ class Manifest:
                     'elapsed_s': time.monotonic() - t0}
 
         def guarded(ledger: Ledger, phase: str, work, what: str = 'step did not complete'):
-            """E2: one object's step; an exception that left it is that object's fault, never the teardown's end."""
-            try:
-                return work()
-            except BOUNDARY as exc:
-                ledger.add(phase, unhandled(exc, 'group_teardown', what))
-                return None
+            """E2: one object's step; an exception that left it is that object's fault, never the teardown's end (the
+            one boundary, Ledger.guarded: every fault of the step in order, DC-PK1-LIFE M3)."""
+            return ledger.guarded(phase, work, 'group_teardown', what)
 
-        def stop_unit(u):
+        def read(ledger: Ledger, phase: str, path: str, ident) -> Observation:
+            """M3 (PK1-R-105): one state read through its caught form; every fault of it to `ledger`, in order."""
+            return ledger.note(phase, caught_cgroup_state(path, ident))
+
+        def stopped_by(ledger: Ledger, args: list[str], runtime_dir: str) -> dict:
+            """A stop through the manager as a caught call (M2): a stop that did not complete (a timeout, an exec
+            failure) is a fault in the ledger, named `unit stop`."""
+            answer, fault = caught_manager('unit stop', lambda: self.systemctl(args, runtime_dir))
+            ledger.add('stop', fault)
+            return answer
+
+        def stop_unit(u, ledger):
             ident = (u['dev'], u['ino']) if u.get('cgroup') and u.get('ino') is not None else None
-            state = cgroup_state(u['cgroup'], ident) if ident else None
+            seen = read(ledger, 'stop', u['cgroup'], ident) if ident else None
+            state = seen.outcome if seen is not None else None
             shown = None
-            if state in ('removed', 'replaced'):
+            if seen is not None and seen.fault is not None and not seen.confirmed:
+                # DC-2 D2 beside E1: unreadable without a match of the registered dev/inode: not ours to stop.
+                stopped = {'exit': None, 'result': f'unreadable: {seen.fault.render()}'}
+            elif state in ('removed', 'replaced'):
                 stopped = {'exit': 0, 'result': state}
             elif u.get('cgroup'):
                 # DC-LOW24-CLEANUP-3 E1 (fix 5c): a unit with a recorded identity is stopped by name only while
@@ -1774,47 +1849,54 @@ class Manifest:
                 answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
                 shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
                 if ours_to_stop(u, answer):
-                    stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
+                    stopped = stopped_by(ledger, ['stop', u['name']], u['runtime_dir'])
                 else:
                     stopped = {'exit': None, 'result': 'not stopped: not proven ours'}
                     why = fault or identity_unrecorded(u, answer)
                     if why is not None:
                         problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
             else:  # a unit registered without an identity, of the measurement's private manager: by name, unchanged
-                stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
+                stopped = stopped_by(ledger, ['stop', u['name']], u['runtime_dir'])
             step = {'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(), **stopped}
             if shown is not None:
                 step['show'] = shown
             if ident:
-                after = cgroup_state(u['cgroup'], ident)
-                step['cgroup_result'] = after
-                if after not in ('empty', 'removed', 'replaced'):
-                    problems.append(f'unit {u["name"]}: stop unproven ({after}, {step.get("stderr")})')
+                after = read(ledger, 'stop', u['cgroup'], ident)
+                step['cgroup_result'] = after.recorded()
+                if after.outcome not in ('empty', 'removed', 'replaced'):
+                    problems.append(f'unit {u["name"]}: stop unproven ({after.recorded()}, {step.get("stderr")})')
             elif stopped.get('exit') != 0:
                 problems.append(f'unit {u["name"]}: stop unproven ({step.get("stderr")})')
             steps['units'].append(step)
 
-        def stop_scope(s, fallback):
+        def stop_scope(s, fallback, ledger):
             rt = self.real_env.get('XDG_RUNTIME_DIR', '')
             if s.get('cgroup') and s.get('ino') is not None:
                 ident = (s['dev'], s['ino'])
-                state = cgroup_state(s['cgroup'], ident)
-                stopped = {'exit': 0, 'result': state} if state in ('removed', 'replaced') \
-                    else self.systemctl(['stop', s['name']], rt)
-                after = cgroup_state(s['cgroup'], ident)
+                seen = read(ledger, 'stop', s['cgroup'], ident)
+                if seen.fault is not None and not seen.confirmed:  # DC-2 D2: not ours to stop by name
+                    stopped = {'exit': None, 'result': f'unreadable: {seen.fault.render()}'}
+                elif seen.outcome in ('removed', 'replaced'):
+                    stopped = {'exit': 0, 'result': seen.outcome}
+                else:
+                    stopped = stopped_by(ledger, ['stop', s['name']], rt)
+                after = read(ledger, 'stop', s['cgroup'], ident)
                 row = {'name': s['name'], 'role': s.get('role', ''), 'path': s['cgroup'], 'stop': stopped,
-                       'stopped_mono': time.monotonic(), 'result': after, 'registered_id': [s['dev'], s['ino']]}
-                if after == 'populated' and fallback:
-                    row['fallback_cgroup_kill'] = cgroup_kill(s['cgroup'], ident)
+                       'stopped_mono': time.monotonic(), 'result': after.recorded(),
+                       'registered_id': [s['dev'], s['ino']]}
+                if fallback and (after.outcome == 'populated' or (after.outcome == 'unreadable' and after.confirmed)):
+                    killed = ledger.note('kill', caught_cgroup_kill(s['cgroup'], ident))
+                    row['fallback_cgroup_kill'] = killed.recorded()
                     end = Deadline.after(KILL_GRACE).earliest(bound)
-                    while cgroup_state(s['cgroup'], ident) == 'populated' and not end.expired() and not interrupted():
+                    while read(ledger, 'drain', s['cgroup'], ident).outcome == 'populated' and not end.expired() \
+                            and not interrupted():
                         end.sleep(0.05)
-                    after = cgroup_state(s['cgroup'], ident)
-                    row['result'] = after
-                if after == 'populated':
+                    after = read(ledger, 'stop', s['cgroup'], ident)
+                    row['result'] = after.recorded()
+                if after.outcome == 'populated':
                     problems.append(f'scope {s["name"]} cgroup {s["cgroup"]} is still populated')
             else:
-                stopped = self.systemctl(['stop', s['name']], rt)
+                stopped = stopped_by(ledger, ['stop', s['name']], rt)
                 last: dict = {}
 
                 def unloaded():
@@ -1839,14 +1921,14 @@ class Manifest:
 
         def unit_step(u):
             ledger = Ledger()
-            if guarded(ledger, 'stop', lambda: stop_unit(u) or True) is None:
+            if guarded(ledger, 'stop', lambda: stop_unit(u, ledger) or True) is None:
                 steps['units'].append({'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(),
                                        'exit': None, 'result': 'error: the stop step did not complete'})
             problems.extend(ledger.lines(f'unit {u["name"]}'))
 
         def scope_step(s, fallback):
             ledger = Ledger()
-            if guarded(ledger, 'stop', lambda: stop_scope(s, fallback) or True) is None:
+            if guarded(ledger, 'stop', lambda: stop_scope(s, fallback, ledger) or True) is None:
                 steps['scopes'].append({'name': s['name'], 'role': s.get('role', ''), 'path': s.get('cgroup'),
                                         'stopped_mono': time.monotonic(),
                                         'result': 'error: the stop step did not complete'})
@@ -1862,26 +1944,29 @@ class Manifest:
         else:
             actions = []
 
-            def cancel_one(c, action):
+            def cancel_one(c, action, ledger):
                 ident = (c['dev'], c['ino'])
-                state = cgroup_state(c['path'], ident)
-                action['before'] = state
-                if state == 'populated':
-                    action['cgroup.kill'] = cgroup_kill(c['path'], ident)
+                seen = read(ledger, 'cancel', c['path'], ident)
+                action['before'] = seen.recorded()
+                # D2: populated, or unreadable after the dev/inode matched under that read's own descriptor.
+                if seen.outcome == 'populated' or (seen.outcome == 'unreadable' and seen.confirmed):
+                    action['cgroup.kill'] = ledger.note('cancel', caught_cgroup_kill(c['path'], ident)).recorded()
                     end = Deadline.after(KILL_GRACE).earliest(bound)
-                    while cgroup_state(c['path'], ident) == 'populated' and not end.expired() and not interrupted():
+                    while read(ledger, 'cancel', c['path'], ident).outcome == 'populated' and not end.expired() \
+                            and not interrupted():
                         end.sleep(0.05)
-                    action['after'] = cgroup_state(c['path'], ident)
-                    if action['after'] == 'populated':
+                    after = read(ledger, 'cancel', c['path'], ident)
+                    action['after'] = after.recorded()
+                    if after.outcome == 'populated':
                         problems.append(f'attempt cgroup {c["path"]} still populated after product cancel')
                 else:
-                    action['after'] = state
+                    action['after'] = seen.recorded()
             for c in attempt:
                 if interrupted():
                     return aborted()
                 ledger = Ledger()
                 action = {'path': c['path'], 'role': c.get('role'), 'before': 'error: the step did not complete'}
-                guarded(ledger, 'cancel', lambda c=c, action=action: cancel_one(c, action))
+                guarded(ledger, 'cancel', lambda c=c, action=action, ledger=ledger: cancel_one(c, action, ledger))
                 action.setdefault('after', 'error: the step did not complete')
                 action['ended_mono'] = time.monotonic()  # M4T03R1-008: when `after` was read
                 actions.append(action)
@@ -1965,15 +2050,7 @@ class Manifest:
                     if interrupted():
                         return aborted()
                     ledger = Ledger()
-
-                    def remove(r=r) -> str:
-                        with recording():
-                            try:
-                                return self.remove_registered_root(r)
-                            except OSError as exc:
-                                close_failed(exc)  # names the close that failed; the boundary below enters it
-                                raise
-                    removed = guarded(ledger, 'remove', remove, 'root not removed')
+                    removed = guarded(ledger, 'remove', lambda r=r: self.remove_registered_root(r), 'root not removed')
                     steps['roots'].append({'path': r['path'], 'result': removed or 'error: the step did not complete'})
                     if removed is not None and removed not in ('removed', 'absent'):
                         problems.append(f'root {r["path"]}: {removed}')
@@ -2181,14 +2258,56 @@ def remove_root(path: Path, identity=None) -> str:
     except (TypeError, ValueError, IndexError):
         return 'not_proven: root has no identity'
     path = Path(path)
+    # DC-PK1-LIFE M3 (PK1-R-105): each descriptor is closed in its own boundary; in a caught call a close that fails
+    # is entered as it happened and never replaces the result or the fault before it. A failed close of the root's or
+    # its parent's descriptor keeps the root unproven for this pass.
+    done, result = False, None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return 'absent'
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return 'absent'
+        except OSError as exc:
+            return f'not_proven: {exc}'
+        try:
+            result = _emptied(fd, want)
+            done = True
+        finally:
+            closing('root close')
+            os.close(fd)
+            closed()
     except OSError as exc:
-        return f'not_proven: {exc}'
+        _after_close(exc, done)
+        if result is None:
+            return f'error: {_rendered(exc)}'
+    if result is not None:
+        return result
+    done = False
     try:
-        st = os.fstat(fd)
+        try:
+            pfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            return f'not_proven: {exc}'
+        try:
+            result = _removed_beneath(pfd, path.name, want)
+            done = True
+        finally:
+            closing('root parent close')
+            os.close(pfd)
+            closed()
+    except OSError as exc:
+        _after_close(exc, done)
+        if result in ('removed', 'absent'):
+            return f'error: {_rendered(exc)}'
+    return result
+
+
+def _emptied(fd: int, want) -> str | None:
+    """remove_root beneath the root's own descriptor: its identity checked, the mount boundary scanned, its contents
+    removed, its identity checked again. None when the root is emptied (the caller removes it through its parent),
+    else why not; never raises an OSError of its own (`root identity check` names an fstat that failed)."""
+    try:
+        st = _root_identity(fd)
         if (st.st_dev, st.st_ino) != want:
             return 'not_proven: root identity changed'
         if not _one_mount(fd, st.st_dev):
@@ -2198,7 +2317,7 @@ def remove_root(path: Path, identity=None) -> str:
         except OSError:
             pass
         _rm_fd(fd)
-        st = os.fstat(fd)
+        st = _root_identity(fd)
         if (st.st_dev, st.st_ino) != want:
             return 'not_proven: root identity changed'
     except _Unproven as exc:
@@ -2206,28 +2325,27 @@ def remove_root(path: Path, identity=None) -> str:
     except OSError as exc:
         close_failed(exc)
         return f'error: {_rendered(exc)}'
-    finally:
-        closing('root close')
-        os.close(fd)
-        closed()
-    parent = path.parent
+    return None
+
+
+def _root_identity(fd: int):
     try:
-        pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return os.fstat(fd)
     except OSError as exc:
-        return f'not_proven: {exc}'
+        raise at_step(exc, 'root identity check')
+
+
+def _removed_beneath(pfd: int, name: str, want) -> str:
+    """The emptied root removed through its parent's descriptor, after that entry is still the root's inode."""
     try:
         try:
-            st = os.stat(path.name, dir_fd=pfd, follow_symlinks=False)
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
         except FileNotFoundError:
             return 'absent'
         if (st.st_dev, st.st_ino) != want or not stat.S_ISDIR(st.st_mode):
             return 'not_proven: root identity changed'
-        os.rmdir(path.name, dir_fd=pfd)
+        os.rmdir(name, dir_fd=pfd)
         return 'removed'
     except OSError as exc:
         return f'error: {exc}'
-    finally:
-        closing('root parent close')
-        os.close(pfd)
-        closed()
 
