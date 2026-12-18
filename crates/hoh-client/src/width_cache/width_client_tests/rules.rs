@@ -963,11 +963,17 @@ mod tests {
         // Plain safe clusters stay safe under both.
         assert_eq!(opt_a.cells("中"), Some(2));
         assert_eq!(opt_b.cells("中"), Some(2));
+        let raw_tables: Vec<hoh_width_oracle::RawCommittedTable> = raw
+            .into_iter()
+            .map(hoh_width_oracle::RawCommittedTable::from_json_bytes)
+            .collect();
+        let oracle_count = hoh_width_oracle::last_column_eligible_count(&raw_tables);
+        assert_eq!(opt_a.last_column_eligible_count(), oracle_count);
+        assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
         assert_eq!(
             opt_a.last_column_eligible_count(),
             opt_b.last_column_eligible_count()
         );
-        assert!(opt_a.last_column_eligible_count() > 0);
     }
 
     #[test]

@@ -500,6 +500,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_json_keys_are_rejected_before_the_map_at_every_level() {
+        let text = String::from_utf8(serde_json::to_vec(&fixture()).unwrap()).unwrap();
+        let plants = [
+            (
+                "top",
+                "\"repetitions\":2",
+                "\"repetitions\":2,\"repetitions\":2",
+            ),
+            ("observation", "\"cells\":1", "\"cells\":1,\"cells\":1"),
+            ("scenario", "\"copies\":1", "\"copies\":1,\"copies\":1"),
+            (
+                "snapshot",
+                "\"cursor\":[1,1]",
+                "\"cursor\":[1,1],\"cursor\":[1,1]",
+            ),
+        ];
+        for (level, needle, replacement) in plants {
+            let planted = text.replacen(needle, replacement, 1);
+            assert_ne!(planted, text, "{level} needle missing");
+            match PathTable::from_measurements_json(planted.as_bytes()) {
+                Err(TableError::InvalidMeasurements(msg)) if msg.contains("duplicate field") => {}
+                other => panic!("{level}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn reclassifying_all_committed_snapshots_matches_all_four_tables_byte_for_byte() {
         #[derive(serde::Serialize)]
         struct CanonicalTable<'a> {

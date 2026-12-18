@@ -922,64 +922,341 @@ mod tests {
         }
     }
 
-    /// T10 / R-253. A real `cargo build` of this oracle crate with a planted `hoh_client::`
-    /// reference, on the crate's own dependency graph. `hoh_client` does not resolve.
-    #[test]
-    fn test_t07s4b2_i5_oracle_crate_cannot_name_hoh_client() {
-        let root = repo_root();
-        let oracle_src = root.join("tools/width-oracle/src/lib.rs");
-        assert!(oracle_src.is_file(), "the oracle crate source is missing");
-        let scratch = root
-            .join(".hoh-dev/self-tests/m4t07/s4b2/fix2b/tmp")
-            .join(format!(
-                "s4b2f2b-i5-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(scratch.join("src")).unwrap();
-        let mut lib = std::fs::read_to_string(&oracle_src).unwrap();
-        lib.push_str(
-            "\npub fn planted_hoh_client_reference() {\n    let _ = hoh_client::width::fallback;\n}\n",
-        );
-        std::fs::write(scratch.join("src/lib.rs"), lib).unwrap();
-        std::fs::write(
-            scratch.join("Cargo.toml"),
-            [
-                "[package]",
-                "name = \"hoh-width-oracle\"",
-                "version = \"0.0.0\"",
-                "edition = \"2024\"",
-                "rust-version = \"1.99\"",
-                "publish = false",
-                "",
-                "[workspace]",
-                "",
-                "[dependencies]",
-                "serde = { version = \"1.0.229\", features = [\"derive\"] }",
-                "serde_json = \"1.0.154\"",
-                "",
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
-        let output = std::process::Command::new(cargo)
-            .arg("build")
-            .arg("--offline")
-            .arg("--manifest-path")
-            .arg(scratch.join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", scratch.join("target"))
+    /// Packages the resolved closure of `hoh-width-oracle` may name. Written by hand from the
+    /// registry crates that `cargo metadata --locked --offline` walks for this member.
+    const ORACLE_ALLOW: &[&str] = &[
+        "hoh-width-oracle",
+        "itoa",
+        "memchr",
+        "proc-macro2",
+        "quote",
+        "serde",
+        "serde_core",
+        "serde_derive",
+        "serde_json",
+        "syn",
+        "unicode-ident",
+        "zmij",
+    ];
+
+    const WORKSPACE_MEMBERS: &[&str] = &[
+        "crates/hoh-core",
+        "crates/hoh-agents",
+        "crates/hoh-client",
+        "crates/hoh-app",
+        "tools/terminal-width",
+        "tools/width-nostd",
+        "tools/width-oracle",
+    ];
+
+    fn cargo_program() -> std::ffi::OsString {
+        std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"))
+    }
+
+    fn cargo_metadata(manifest: &Path) -> Result<Value, String> {
+        let output = std::process::Command::new(cargo_program())
+            .args([
+                "metadata",
+                "--locked",
+                "--offline",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(manifest)
             .env("CARGO_TERM_COLOR", "never")
             .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let failed = !output.status.success();
-        let named = stderr.contains("E0433") || stderr.contains("E0432");
-        let _ = std::fs::remove_dir_all(&scratch);
-        assert!(failed, "planted hoh_client reference compiled");
-        assert!(named, "expected compiler error E0433 or E0432");
+            .map_err(|err| format!("rule=E5 file=cargo-metadata item=spawn {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "rule=E5 file=cargo-metadata item=exit {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
+    }
+
+    /// E5 (a). Resolved closure of `hoh-width-oracle`: normal, build and dev edges, every
+    /// activated feature. A hit names the package, never a manifest fragment.
+    fn oracle_closure_violations(metadata: &Value) -> Result<Vec<String>, String> {
+        let members: BTreeSet<&str> = metadata
+            .get("workspace_members")
+            .and_then(|item| item.as_array())
+            .ok_or("workspace_members")?
+            .iter()
+            .filter_map(|item| item.as_str())
+            .collect();
+        let packages = metadata
+            .get("packages")
+            .and_then(|item| item.as_array())
+            .ok_or("packages")?;
+        let mut by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+        let mut oracle_id: Option<&str> = None;
+        for pkg in packages {
+            let id = pkg.get("id").and_then(|item| item.as_str()).ok_or("id")?;
+            by_id.insert(id, pkg);
+            if pkg.get("name").and_then(|item| item.as_str()) == Some("hoh-width-oracle") {
+                if oracle_id.is_some() {
+                    return Err("rule=E5 file=hoh-width-oracle item=duplicate".to_owned());
+                }
+                oracle_id = Some(id);
+            }
+        }
+        let oracle_id = oracle_id.ok_or("rule=E5 file=hoh-width-oracle item=missing")?;
+        let nodes = metadata
+            .get("resolve")
+            .and_then(|item| item.get("nodes"))
+            .and_then(|item| item.as_array())
+            .ok_or("nodes")?;
+        let mut deps_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for node in nodes {
+            let id = node
+                .get("id")
+                .and_then(|item| item.as_str())
+                .ok_or("node")?;
+            let mut deps = Vec::new();
+            for dep in node
+                .get("deps")
+                .and_then(|item| item.as_array())
+                .ok_or("deps")?
+            {
+                if let Some(pkg) = dep.get("pkg").and_then(|item| item.as_str()) {
+                    deps.push(pkg);
+                }
+            }
+            deps_of.insert(id, deps);
+        }
+        let mut closure = BTreeSet::new();
+        let mut stack = vec![oracle_id];
+        while let Some(id) = stack.pop() {
+            if !closure.insert(id) {
+                continue;
+            }
+            if let Some(deps) = deps_of.get(id) {
+                stack.extend(deps.iter().copied());
+            }
+        }
+        let mut hits = Vec::new();
+        for id in &closure {
+            let pkg = by_id.get(id).copied().ok_or("resolve package")?;
+            let name = pkg
+                .get("name")
+                .and_then(|item| item.as_str())
+                .ok_or("name")?;
+            let path_dep = match pkg.get("source") {
+                None | Some(Value::Null) => true,
+                Some(_) => false,
+            };
+            let allowed = ORACLE_ALLOW.contains(&name);
+            let other_member = members.contains(id) && name != "hoh-width-oracle";
+            if !allowed || (path_dep && name != "hoh-width-oracle") || other_member {
+                hits.push(format!("rule=E5 file=hoh-width-oracle item={name}"));
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        Ok(hits)
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh_scratch(label: &str) -> Scratch {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = repo_root()
+            .join(".hoh-dev/self-tests/m4t07/s4b2/fix3/tmp")
+            .join(format!("s4b2f3-{label}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&path);
+        Scratch(path)
+    }
+
+    fn copy_file(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(from, to).unwrap();
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                copy_tree(&entry.path(), &dest);
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), &dest).unwrap();
+            } else {
+                panic!("rule=E5 file={} item=symlink", entry.path().display());
+            }
+        }
+    }
+
+    fn touch_stub(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"// staged target stub\n").unwrap();
+    }
+
+    /// Private workspace: real root manifest and lock, every member manifest, and the oracle
+    /// sources. Other members keep a stub target so cargo can load the workspace, and are not built.
+    fn stage_oracle_workspace(dest: &Path) {
+        let root = repo_root();
+        copy_file(&root.join("Cargo.toml"), &dest.join("Cargo.toml"));
+        copy_file(&root.join("Cargo.lock"), &dest.join("Cargo.lock"));
+        for member in WORKSPACE_MEMBERS {
+            if *member == "tools/width-oracle" {
+                copy_tree(&root.join(member), &dest.join(member));
+            } else {
+                copy_file(
+                    &root.join(member).join("Cargo.toml"),
+                    &dest.join(member).join("Cargo.toml"),
+                );
+            }
+        }
+        let stubs = [
+            "crates/hoh-core/src/lib.rs",
+            "crates/hoh-core/tests/reaper.rs",
+            "crates/hoh-agents/src/lib.rs",
+            "crates/hoh-client/src/lib.rs",
+            "crates/hoh-app/src/lib.rs",
+            "crates/hoh-app/src/main.rs",
+            "crates/hoh-app/examples/m4_measure/main.rs",
+            "tools/terminal-width/examples/measure/main.rs",
+            "tools/width-nostd/src/lib.rs",
+            "tools/width-nostd/src/bin/width_digest.rs",
+        ];
+        for stub in stubs {
+            touch_stub(&dest.join(stub));
+        }
+    }
+
+    fn cargo_at(manifest: &Path, target: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(cargo_program())
+            .args(args)
+            .arg("--manifest-path")
+            .arg(manifest)
+            .env("CARGO_TARGET_DIR", target)
+            .env("CARGO_TERM_COLOR", "never")
+            .output()
+            .unwrap()
+    }
+
+    /// E5 (a). The workspace resolve of this member stays inside the hand-written set.
+    #[test]
+    fn test_015_e5_oracle_resolved_closure_is_hand_allowlisted() {
+        let metadata = cargo_metadata(&repo_root().join("Cargo.toml")).unwrap();
+        let hits = oracle_closure_violations(&metadata).unwrap();
+        assert!(hits.is_empty(), "{}", hits.join("\n"));
+    }
+
+    /// E5 (b). The oracle is built as the real workspace member. The unplanted copy is the
+    /// control. The planted `hoh_client` path fails at that line.
+    #[test]
+    fn test_015_e5_member_compile_names_the_planted_line() {
+        let scratch = fresh_scratch("e5b");
+        stage_oracle_workspace(&scratch.0);
+        let manifest = scratch.0.join("Cargo.toml");
+        let target = scratch.0.join("target");
+        let control = cargo_at(
+            &manifest,
+            &target,
+            &["build", "--offline", "--locked", "-p", "hoh-width-oracle"],
+        );
+        assert!(
+            control.status.success(),
+            "unplanted member did not build: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        let lib = scratch.0.join("tools/width-oracle/src/lib.rs");
+        let mut text = std::fs::read_to_string(&lib).unwrap();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let plant_line = text.lines().count() + 2;
+        text.push_str(
+            "pub fn planted_hoh_client_reference() {\n    let _ = hoh_client::width::fallback;\n}\n",
+        );
+        std::fs::write(&lib, text).unwrap();
+        let planted = cargo_at(
+            &manifest,
+            &target,
+            &["build", "--offline", "--locked", "-p", "hoh-width-oracle"],
+        );
+        let stderr = String::from_utf8_lossy(&planted.stderr);
+        assert!(
+            !planted.status.success(),
+            "planted hoh_client reference compiled"
+        );
+        assert!(
+            stderr.contains("E0432") || stderr.contains("E0433"),
+            "{stderr}"
+        );
+        let cited = format!("lib.rs:{plant_line}:");
+        assert!(stderr.contains(&cited), "expected {cited}\n{stderr}");
+    }
+
+    /// E5 (c). linked.diff adds `hoh-client` on the real graph. The same closure judge names it.
+    #[test]
+    fn test_015_e5_linked_diff_fails_the_closure_by_name() {
+        let scratch = fresh_scratch("e5c");
+        stage_oracle_workspace(&scratch.0);
+        let cargo_toml = scratch.0.join("tools/width-oracle/Cargo.toml");
+        let toml = std::fs::read_to_string(&cargo_toml).unwrap();
+        let toml_needle = "[dependencies]\n";
+        assert!(
+            toml.contains(toml_needle),
+            "oracle manifest has no dependencies table"
+        );
+        std::fs::write(
+            &cargo_toml,
+            toml.replacen(
+                toml_needle,
+                "[dependencies]\nhoh-client = { path = \"../../crates/hoh-client\" }\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let lock_path = scratch.0.join("Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        let lock_needle =
+            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde\",\n";
+        assert!(lock.contains(lock_needle), "lock has no oracle package");
+        std::fs::write(
+            &lock_path,
+            lock.replacen(
+                lock_needle,
+                "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"hoh-client\",\n \"serde\",\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let lib = scratch.0.join("tools/width-oracle/src/lib.rs");
+        let source = std::fs::read_to_string(&lib).unwrap();
+        let old = "fn decode_tokens(tokens: &[i64], item: &[u32]) -> Option<String> {\n    let mut out = String::with_capacity(tokens.len());\n    for &tok in tokens {\n        let cp = if tok < 0 {\n            let idx = usize::try_from(-tok - 1).ok()?;\n            *item.get(idx)?\n        } else {\n            u32::try_from(tok).ok()?\n        };\n        out.push(char::from_u32(cp)?);\n    }\n    Some(out)\n}";
+        assert!(
+            source.contains(old),
+            "decode_tokens is not the independent body"
+        );
+        let planted = source.replacen(
+            old,
+            "use hoh_client::width as product;\nfn decode_tokens(tokens: &[i64], item: &[u32]) -> Option<String> { product::classify::decode(tokens,item).ok() }",
+            1,
+        );
+        std::fs::write(&lib, planted).unwrap();
+        let metadata = cargo_metadata(&scratch.0.join("Cargo.toml")).unwrap();
+        let hits = oracle_closure_violations(&metadata).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit == "rule=E5 file=hoh-width-oracle item=hoh-client"),
+            "{}",
+            hits.join("\n")
+        );
     }
 }

@@ -23,7 +23,7 @@ fn repo_root() -> PathBuf {
 /// Scratch lives on the worktree filesystem. `/tmp` is a small tmpfs and cannot hold a
 /// private hoh-client target directory.
 fn scratch_root() -> PathBuf {
-    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix2b/tmp")
+    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3/tmp")
 }
 
 /// Refresh the guard mirror after editing `crates/hoh-client/src/width*`.
@@ -244,6 +244,48 @@ fn is_item_keyword(token: &str) -> bool {
     ITEM_KEYWORDS.contains(&token)
 }
 
+fn is_ident_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+/// The item a T4 hit belongs to. An attribute looks ahead to the next item's name
+/// (`item=kept`, never the keyword `fn`). A token already inside a body, where `;`
+/// or `{` comes before the next item keyword, keeps the enclosing item.
+fn t4_item_name(tokens: &[String], index: usize, enclosing: &str) -> String {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut cursor = index + 1;
+    while cursor < tokens.len() {
+        match tokens[cursor].as_str() {
+            "(" => paren += 1,
+            ")" if paren > 0 => paren -= 1,
+            "[" => bracket += 1,
+            "]" if bracket > 0 => bracket -= 1,
+            "{" if paren == 0 && bracket == 0 && brace == 0 => return enclosing.to_owned(),
+            "{" => brace += 1,
+            "}" if brace == 0 => return enclosing.to_owned(),
+            "}" => brace -= 1,
+            ";" if paren == 0 && bracket == 0 && brace == 0 => return enclosing.to_owned(),
+            token if paren == 0 && bracket == 0 && brace == 0 && is_item_keyword(token) => {
+                return tokens
+                    .get(cursor + 1)
+                    .filter(|name| is_ident_token(name))
+                    .map_or_else(|| enclosing.to_owned(), Clone::clone);
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    enclosing.to_owned()
+}
+
 /// `#[cfg(test)]` immediately before an item. Returns the index of `cfg` when the pattern matches.
 fn accepted_cfg_test(tokens: &[String], hash_at: usize) -> Option<usize> {
     let pattern = ["#", "[", "cfg", "(", "test", ")", "]"];
@@ -316,16 +358,22 @@ fn token_violations(file: &str, src: &str) -> Vec<String> {
         }
         index += 1;
     }
+    let mut enclosing = vec!["unknown".to_owned(); tokens.len()];
+    let mut current = "unknown".to_owned();
+    for (at, token) in tokens.iter().enumerate() {
+        if is_item_keyword(token)
+            && let Some(name) = tokens.get(at + 1).filter(|name| is_ident_token(name))
+        {
+            current = (*name).clone();
+        }
+        enclosing[at] = current.clone();
+    }
     let mut hits = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if accepted[index] || !FORBIDDEN_TOKENS.contains(&token.as_str()) {
             continue;
         }
-        let item = tokens
-            .iter()
-            .skip(index)
-            .find(|token| is_item_keyword(token))
-            .map_or("unknown", String::as_str);
+        let item = t4_item_name(&tokens, index, &enclosing[index]);
         hits.push(format!("rule=T4 file={file} item={item}"));
     }
     hits
@@ -337,6 +385,221 @@ fn static_items(file: &str, src: &str) -> Vec<String> {
         .filter(|token| token == "static")
         .map(|_| format!("rule=T1 file={file} item=static"))
         .collect()
+}
+
+/// Smallest allowlist. Each entry is an item path and the reason it cannot carry
+/// behaviour chosen outside width. Empty: the current width sources need none.
+const E2_ALLOW: &[(&str, &str)] = &[];
+
+fn e2_allowed(item: &str) -> bool {
+    E2_ALLOW.iter().any(|(name, _reason)| *name == item)
+}
+
+fn ident_after(tokens: &[String], index: usize) -> Option<&str> {
+    let name = tokens.get(index + 1)?;
+    if is_ident_token(name) {
+        Some(name.as_str())
+    } else {
+        None
+    }
+}
+
+fn signature_end(tokens: &[String], start: usize) -> usize {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut index = start;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "<" => angle += 1,
+            ">" if angle > 0 => angle -= 1,
+            "(" => paren += 1,
+            ")" if paren > 0 => paren -= 1,
+            "[" => bracket += 1,
+            "]" if bracket > 0 => bracket -= 1,
+            "{" | ";" if angle == 0 && paren == 0 && bracket == 0 => return index,
+            _ => {}
+        }
+        index += 1;
+    }
+    tokens.len()
+}
+
+fn skip_item_body(tokens: &[String], end: usize) -> usize {
+    if tokens.get(end).map(String::as_str) != Some("{") {
+        return if end < tokens.len() { end + 1 } else { end };
+    }
+    let mut depth = 0i32;
+    let mut index = end;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    tokens.len()
+}
+
+fn prev_is_const(tokens: &[String], index: usize) -> bool {
+    index
+        .checked_sub(1)
+        .and_then(|at| tokens.get(at))
+        .is_some_and(|token| token == "const")
+}
+
+/// A signature, field, or alias type that can carry behaviour chosen outside width.
+fn region_carries_behaviour(region: &[String]) -> bool {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut where_clause = false;
+    for (index, token) in region.iter().enumerate() {
+        match token.as_str() {
+            "<" => angle += 1,
+            ">" if angle > 0 => angle -= 1,
+            "(" => paren += 1,
+            ")" if paren > 0 => paren -= 1,
+            "where" if paren == 0 => where_clause = true,
+            "dyn" => return true,
+            "impl" if index != 0 => {
+                if region
+                    .get(index + 1)
+                    .is_some_and(|next| is_ident_token(next))
+                {
+                    return true;
+                }
+            }
+            "fn" if region.get(index + 1).map(String::as_str) == Some("(") => return true,
+            "Fn" | "FnMut" | "FnOnce" => return true,
+            name if is_ident_token(name)
+                && (angle > 0 || where_clause)
+                && region.get(index + 1).map(String::as_str) == Some(":")
+                && !prev_is_const(region, index) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn impl_header_carries_bound(header: &[String]) -> bool {
+    let mut angle = 0i32;
+    let mut where_clause = false;
+    for (index, token) in header.iter().enumerate() {
+        match token.as_str() {
+            "<" => angle += 1,
+            ">" if angle > 0 => angle -= 1,
+            "where" => where_clause = true,
+            name if is_ident_token(name)
+                && (angle > 0 || where_clause)
+                && header.get(index + 1).map(String::as_str) == Some(":")
+                && !prev_is_const(header, index) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn impl_item_label(header: &[String]) -> &str {
+    if let Some(at) = header.iter().position(|token| token == "for")
+        && let Some(name) = header.get(at + 1).filter(|token| is_ident_token(token))
+    {
+        return name.as_str();
+    }
+    header
+        .iter()
+        .skip(1)
+        .find(|token| is_ident_token(token))
+        .map_or("impl", String::as_str)
+}
+
+fn type_region_end(tokens: &[String], start: usize, kind: &str) -> usize {
+    if kind == "const" {
+        let mut angle = 0i32;
+        let mut index = start;
+        while index < tokens.len() {
+            match tokens[index].as_str() {
+                "<" => angle += 1,
+                ">" if angle > 0 => angle -= 1,
+                "=" | ";" if angle == 0 => return index,
+                _ => {}
+            }
+            index += 1;
+        }
+        return tokens.len();
+    }
+    let header = signature_end(tokens, start);
+    if matches!(kind, "struct" | "enum" | "union")
+        && tokens.get(header).map(String::as_str) == Some("{")
+    {
+        return skip_item_body(tokens, header);
+    }
+    header
+}
+
+/// E2. Closed width API, decided on the token stream. A hit names the item, never its text.
+fn closed_api_violations(file: &str, src: &str) -> Vec<String> {
+    let tokens = tokenize(src);
+    let skipped = mark_cfg_test_items(&tokens);
+    let mut hits = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if skipped[index] {
+            index += 1;
+            continue;
+        }
+        let token = tokens[index].as_str();
+        if token == "trait" {
+            let name = ident_after(&tokens, index).unwrap_or("trait");
+            if !e2_allowed(name) {
+                hits.push(format!("rule=E2 file={file} item={name}"));
+            }
+            index += 1;
+            continue;
+        }
+        if token == "fn" && ident_after(&tokens, index).is_some() {
+            let name = ident_after(&tokens, index).unwrap_or("fn");
+            let end = signature_end(&tokens, index);
+            if !e2_allowed(name) && region_carries_behaviour(&tokens[index..end]) {
+                hits.push(format!("rule=E2 file={file} item={name}"));
+            }
+            index = skip_item_body(&tokens, end);
+            continue;
+        }
+        if token == "impl" {
+            let end = signature_end(&tokens, index);
+            let name = impl_item_label(&tokens[index..end]);
+            if !e2_allowed(name) && impl_header_carries_bound(&tokens[index..end]) {
+                hits.push(format!("rule=E2 file={file} item={name}"));
+            }
+            index = end;
+            continue;
+        }
+        if matches!(token, "struct" | "enum" | "union" | "type" | "const") {
+            let name = ident_after(&tokens, index).unwrap_or(token);
+            let end = type_region_end(&tokens, index, token);
+            if !e2_allowed(name) && region_carries_behaviour(&tokens[index..end]) {
+                hits.push(format!("rule=E2 file={file} item={name}"));
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    hits.sort();
+    hits.dedup();
+    hits
 }
 
 /// Mark every token of a `#[cfg(test)]` item, including its body.
@@ -453,6 +716,18 @@ fn const_generic_production_violations(file: &str, src: &str) -> Vec<String> {
 
 fn cargo_program() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"))
+}
+
+/// rustc that sits beside `CARGO`, not whatever `rustc` happens to be on `PATH`.
+fn rustc_program() -> PathBuf {
+    let cargo = PathBuf::from(cargo_program());
+    if let Some(beside) = cargo.parent().map(|dir| dir.join("rustc"))
+        && beside.is_file()
+    {
+        beside
+    } else {
+        PathBuf::from("rustc")
+    }
 }
 
 #[derive(Debug)]
@@ -599,6 +874,11 @@ fn dep_files(staged: &Staged, release: bool) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+/// Equality of two dep-info sets. A subset check would let an extra file through (M9).
+fn dep_sets_equal(got: &[PathBuf], expect: &[PathBuf]) -> bool {
+    got == expect
+}
+
 fn assert_dep_info(root: &Path, staged: &Staged, release: bool) -> Result<(), String> {
     let got = dep_files(staged, release)?;
     let mut expect = vec![
@@ -618,7 +898,7 @@ fn assert_dep_info(root: &Path, staged: &Staged, release: bool) -> Result<(), St
     }
     expect.sort();
     expect.dedup();
-    if got != expect {
+    if !dep_sets_equal(&got, &expect) {
         let label = |path: &Path| {
             let name = path.file_name().map_or("?", |n| n.to_str().unwrap_or("?"));
             let parent = path
@@ -917,14 +1197,27 @@ fn test_015_t4_token_rule_accepts_only_cfg_test_on_an_item() {
     );
     let variant = token_violations("sample.rs", "enum E { #[cfg(test)] Hidden, Shown }\n");
     assert!(
-        variant.iter().any(|hit| hit.contains("rule=T4")),
+        variant
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=E")),
         "{variant:?}"
     );
     let other = token_violations("sample.rs", "#[cfg(debug_assertions)]\nfn kept() {}\n");
-    assert!(other.iter().any(|hit| hit.contains("rule=T4")), "{other:?}");
+    assert!(
+        other
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=kept")),
+        "{other:?}"
+    );
+    assert!(
+        other.iter().all(|hit| !hit.contains("item=fn")),
+        "{other:?}"
+    );
     let hidden = token_violations("sample.rs", "pub fn f() { debug_assert!(true); }\n");
     assert!(
-        hidden.iter().any(|hit| hit.contains("rule=T4")),
+        hidden
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=f")),
         "{hidden:?}"
     );
     let inside_string = token_violations("sample.rs", "pub fn f() -> &'static str { \"cfg\" }\n");
@@ -1011,6 +1304,7 @@ pub fn f(wide: bool) -> bool {
 fn test_015_t1_t2_t3_standalone_build_dev_and_release() -> Result<(), String> {
     let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
     let staged = stage_guard(&root)?;
+    let mut profiles = BTreeSet::new();
     for release in [false, true] {
         run_profile(&staged, release)?;
         assert_dep_info(&root, &staged, release)?;
@@ -1019,8 +1313,13 @@ fn test_015_t1_t2_t3_standalone_build_dev_and_release() -> Result<(), String> {
         if !hits.is_empty() {
             return Err(hits.join("\n"));
         }
+        profiles.insert(if release { "release" } else { "dev" });
     }
-    Ok(())
+    if profiles.len() == 2 && profiles.contains("dev") && profiles.contains("release") {
+        Ok(())
+    } else {
+        Err(format!("rule=T1 file=profile item={profiles:?}"))
+    }
 }
 
 /// Where a MIR item lives. `Unattributed` is default-deny for a `width::` reference (T5).
@@ -1183,11 +1482,9 @@ fn header_place(header: &str, index: &BTreeMap<String, Place>) -> Place {
         return Place::Outside;
     }
     let path = def_path(header);
-    if path.starts_with("width::")
-        || path.starts_with("classify::")
-        || path.starts_with("embedded::")
-        || path.starts_with("observed::")
-    {
+    // Module ownership is the file path above, or the full `width::` prefix. A bare
+    // `classify::` / `embedded::` / `observed::` header is not width (T07S4B2-R-304).
+    if path.starts_with("width::") {
         return Place::Width;
     }
     if path.starts_with("width_cache::") {
@@ -1256,13 +1553,13 @@ fn name_allowed(place: Place, name: &str) -> bool {
         Place::Outside | Place::Unattributed => {
             matches!(
                 name,
-                "build_production_intersection"
-                    | "Intersection"
+                "Intersection"
                     | "cells"
                     | "columns"
                     | "draw"
                     | "layout"
                     | "fallback"
+                    | "embedded"
                     | "TableError"
                     | "Drawn"
                     | "Placed"
@@ -1668,7 +1965,7 @@ fn test_015_t5_client_test_seam_is_not_a_production_item() -> Result<(), String>
         "fn probe() {\n    let _ = hoh_client::width::Intersection::build_for_client_tests::<false>;\n}\n",
     )
     .map_err(|err| err.to_string())?;
-    let output = Command::new("rustc")
+    let output = Command::new(rustc_program())
         .arg("--edition")
         .arg("2024")
         .arg("--crate-type")
@@ -1845,7 +2142,7 @@ fn digest_bin(root: &Path, target: &Path, release: bool) -> Result<PathBuf, Stri
     Ok(target.join(profile).join("width_digest"))
 }
 
-fn payload_digest(bin: &Path, corpus: &Path) -> Result<String, String> {
+fn payload_stdout(bin: &Path, corpus: &Path) -> Result<Vec<u8>, String> {
     let output = Command::new("timeout")
         .arg("180")
         .arg(bin)
@@ -1855,14 +2152,17 @@ fn payload_digest(bin: &Path, corpus: &Path) -> Result<String, String> {
     if !output.status.success() {
         return Err("rule=T6 file=width_digest item=run".to_owned());
     }
+    Ok(output.stdout)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(&output.stdout);
-    let hex: String = hasher
+    hasher.update(bytes);
+    hasher
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(hex)
+        .collect()
 }
 
 #[test]
@@ -1873,15 +2173,34 @@ fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
     let dev = digest_bin(&root, &target, false)?;
     let release = digest_bin(&root, &target, true)?;
     let corpus = root.join("tests/fixtures/terminal-width/corpus.json");
-    let dev_hash = payload_digest(&dev, &corpus)?;
-    let release_hash = payload_digest(&release, &corpus)?;
-    if dev_hash == release_hash {
-        Ok(())
-    } else {
-        Err(format!(
+    let dev_bytes = payload_stdout(&dev, &corpus)?;
+    let release_bytes = payload_stdout(&release, &corpus)?;
+    let dev_hash = sha256_hex(&dev_bytes);
+    let release_hash = sha256_hex(&release_bytes);
+    if dev_hash != release_hash {
+        return Err(format!(
             "rule=T6 file=width_digest item=profile dev={dev_hash} release={release_hash}"
-        ))
+        ));
     }
+    let text = String::from_utf8_lossy(&dev_bytes);
+    let needle = "itself(\u{4e00},cells=2)";
+    if !text.contains(needle)
+        || !text.contains("..")
+        || !text.contains("H(")
+        || !text.contains("cells=")
+    {
+        return Err("rule=T6 file=width_digest item=grapheme".to_owned());
+    }
+    let mutated = text.replacen(needle, "itself(\u{4e8c},cells=2)", 1);
+    if mutated == text || sha256_hex(mutated.as_bytes()) == dev_hash {
+        return Err("rule=T6 file=width_digest item=same-width".to_owned());
+    }
+    let note = root.join(".hoh-dev/self-tests/m4t07/s4b2/fix3/t6-digests.txt");
+    if let Some(parent) = note.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::write(&note, format!("dev={dev_hash}\nrelease={release_hash}\n"));
+    }
+    Ok(())
 }
 
 struct CampaignTarget(PathBuf);
@@ -1898,6 +2217,74 @@ impl Drop for CaseDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// An absolute `include_str!` / `include_bytes!` of a path that is not in this
+/// checkout becomes the sibling `case-include.txt`, so T2 sees a real file
+/// instead of a missing-file compiler error (T07S4B2-R-307).
+fn rewrite_missing_includes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("include_") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let kind = if after.starts_with("include_str!") {
+            Some("include_str!")
+        } else if after.starts_with("include_bytes!") {
+            Some("include_bytes!")
+        } else {
+            None
+        };
+        let Some(kind) = kind else {
+            out.push_str("include_");
+            rest = &rest[at + "include_".len()..];
+            continue;
+        };
+        let tail = &after[kind.len()..];
+        let trimmed = tail.trim_start();
+        if let Some(stripped) = trimmed.strip_prefix("(\"")
+            && stripped.starts_with('/')
+            && let Some(end) = stripped.find('"')
+        {
+            out.push_str(kind);
+            out.push_str("(\"case-include.txt\"");
+            rest = &stripped[end + 1..];
+            continue;
+        }
+        out.push_str(kind);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn copy_mount_files(from: &Path, to: &Path) -> Result<(), String> {
+    if !from.exists() {
+        return Ok(());
+    }
+    let mut stack = vec![from.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let src = entry.path();
+            let rel = src.strip_prefix(from).map_err(|err| err.to_string())?;
+            let dest = to.join(rel);
+            let meta = fs::symlink_metadata(&src).map_err(|err| err.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("rule=T7 file={} item=symlink", rel.display()));
+            }
+            if meta.is_dir() {
+                fs::create_dir_all(&dest).map_err(|err| err.to_string())?;
+                stack.push(src);
+            } else if meta.is_file() {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                fs::copy(&src, &dest).map_err(|err| err.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn rustc_code(stderr: &str) -> String {
@@ -1939,7 +2326,13 @@ fn write_case_mount(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
-        fs::write(&dest, text).map_err(|err| err.to_string())?;
+        let rewritten = rewrite_missing_includes(text);
+        if rewritten.contains("case-include.txt")
+            && let Some(parent) = dest.parent()
+        {
+            fs::write(parent.join("case-include.txt"), b"case\n").map_err(|err| err.to_string())?;
+        }
+        fs::write(&dest, rewritten).map_err(|err| err.to_string())?;
     }
     let width_path = mount.join("width.rs");
     let width = fs::read_to_string(&width_path).unwrap_or_default();
@@ -1954,15 +2347,10 @@ fn write_case_mount(
 fn campaign_build(dir: &Path, mount: &Path, target: &Path) -> Result<std::process::Output, String> {
     let src = dir.join("src");
     fs::create_dir_all(&src).map_err(|err| err.to_string())?;
-    let width_rs = mount.join("width.rs");
-    if width_rs.is_file() {
-        fs::copy(&width_rs, src.join("width.rs")).map_err(|err| err.to_string())?;
-    } else {
+    // The whole mount, so a `#[path]` sibling is a real file (T07S4B2-R-307).
+    copy_mount_files(mount, &src)?;
+    if !src.join("width.rs").is_file() {
         fs::write(src.join("width.rs"), b"\n").map_err(|err| err.to_string())?;
-    }
-    let width_dir = mount.join("width");
-    if width_dir.is_dir() {
-        copy_tree(&width_dir, &src.join("width"))?;
     }
     let lib = "#![no_std]\n#![forbid(unsafe_code)]\nextern crate alloc;\n\npub mod width;\n";
     fs::write(src.join("lib.rs"), lib).map_err(|err| err.to_string())?;
@@ -2005,47 +2393,10 @@ fn push_source_rules(path: &Path, rules: &mut Vec<String>) -> Result<(), String>
     if embedded_with || !const_generic_production_violations(file, &text).is_empty() {
         rules.push("T5".to_owned());
     }
-    Ok(())
-}
-
-fn dep_info_facts(target: &Path) -> Result<(Vec<PathBuf>, bool), String> {
-    let deps_dir = target.join("debug/deps");
-    let mut paths = Vec::new();
-    let mut env_dep = false;
-    let dep_info = newest_guard_artifact(&deps_dir, "d")?;
-    {
-        let path = dep_info;
-        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-        if text.lines().any(|line| line.starts_with("# env-dep:")) {
-            env_dep = true;
-        }
-        for raw in text.split_whitespace() {
-            let cleaned = raw.trim_end_matches(':').trim_end_matches('\\');
-            if !cleaned.starts_with('/') {
-                continue;
-            }
-            let candidate = PathBuf::from(cleaned);
-            if !candidate.is_file() {
-                continue;
-            }
-            let full = candidate.canonicalize().unwrap_or(candidate);
-            let target_root = target
-                .canonicalize()
-                .unwrap_or_else(|_| target.to_path_buf());
-            if full.starts_with(&target_root) {
-                continue;
-            }
-            let rendered = full.to_string_lossy();
-            if rendered.contains("/registry/src/") || rendered.contains("/.cargo/") {
-                continue;
-            }
-            if !paths.contains(&full) {
-                paths.push(full);
-            }
-        }
+    if !closed_api_violations(file, &text).is_empty() {
+        rules.push("E2".to_owned());
     }
-    paths.sort();
-    Ok((paths, env_dep))
+    Ok(())
 }
 
 fn campaign_rules(
@@ -2065,36 +2416,35 @@ fn campaign_rules(
             push_source_rules(&path, &mut rules)?;
         }
     }
+    let src_tree = dir.join("src");
+    for path in walk_rs(&src_tree)? {
+        push_source_rules(&path, &mut rules)?;
+    }
     if !built {
         return Ok(rules);
     }
-    let (deps, env_dep) = dep_info_facts(target)?;
-    let dir_full = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let src = dir_full.join("src");
-    let width_root = src.join("width");
-    let mut extra = false;
-    for path in &deps {
-        let under_width = path.starts_with(&width_root) || path == &src.join("width.rs");
-        let guard_lib = path == &src.join("lib.rs");
-        if under_width {
-            push_source_rules(path, &mut rules)?;
-        }
-        if !under_width && !guard_lib {
-            extra = true;
-            if path.extension().is_some_and(|ext| ext == "rs") {
-                push_source_rules(path, &mut rules)?;
+    let scratch = dir.join("dep-scratch");
+    fs::create_dir_all(&scratch).map_err(|err| err.to_string())?;
+    let staged = Staged {
+        package: dir.to_path_buf(),
+        manifest: dir.join("Cargo.toml"),
+        target: target.to_path_buf(),
+        scratch,
+        locked: false,
+    };
+    match dep_files(&staged, false) {
+        Err(err) if err.contains("item=env-dep") => rules.push("T2".to_owned()),
+        Err(err) => return Err(err),
+        Ok(got) => {
+            let expect = campaign_expected(dir)?;
+            if !dep_sets_equal(&got, &expect) {
+                rules.push("T2".to_owned());
             }
         }
     }
-    if extra || env_dep {
-        rules.push("T2".to_owned());
-    }
     if let Ok(mir) = mir_only(target) {
         let mut names = builtin_types();
-        if let Ok(text) = fs::read_to_string(&width_rs) {
-            names.extend(module_level_names(&text));
-        }
-        for path in walk_rs(&width_dir).unwrap_or_default() {
+        for path in walk_rs(&src_tree).unwrap_or_default() {
             if let Ok(text) = fs::read_to_string(&path) {
                 names.extend(module_level_names(&text));
             }
@@ -2102,8 +2452,48 @@ fn campaign_rules(
         if !mir_violations_against(&mir, &names).is_empty() {
             rules.push("T3".to_owned());
         }
+        let index = campaign_index(&src_tree)?;
+        if !production_violations(&mir, &index).is_empty() {
+            rules.push("T5".to_owned());
+        }
     }
     Ok(rules)
+}
+
+fn campaign_expected(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let src = dir.join("src");
+    let mut expect = Vec::new();
+    for rel in ["lib.rs", "width.rs"] {
+        let path = src.join(rel);
+        if path.is_file() {
+            expect.push(path.canonicalize().map_err(|err| err.to_string())?);
+        }
+    }
+    for path in walk_rs(&src.join("width"))? {
+        expect.push(path.canonicalize().map_err(|err| err.to_string())?);
+    }
+    expect.sort();
+    expect.dedup();
+    Ok(expect)
+}
+
+fn campaign_index(src: &Path) -> Result<BTreeMap<String, Place>, String> {
+    let mut index = BTreeMap::new();
+    for path in walk_rs(src)? {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let place = file_place(&path);
+        for name in module_level_names(&text) {
+            index
+                .entry(name)
+                .and_modify(|old| {
+                    if *old != place {
+                        *old = Place::Unattributed;
+                    }
+                })
+                .or_insert(place);
+        }
+    }
+    Ok(index)
 }
 
 fn walk_rs(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -2421,4 +2811,307 @@ fn test_015_t7_review_cases() -> Result<(), String> {
     } else {
         Err(format!("rule=T7 file=campaign item=survived {survived}"))
     }
+}
+
+fn e2_names(src: &str) -> Vec<String> {
+    closed_api_violations("width.rs", src)
+        .into_iter()
+        .filter_map(|hit| {
+            hit.strip_prefix("rule=E2 file=width.rs item=")
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+#[test]
+fn test_015_e2_current_width_passes_with_an_empty_allowlist() -> Result<(), String> {
+    if !E2_ALLOW.is_empty() {
+        return Err("rule=E2 file=allow item=list".to_owned());
+    }
+    let root = repo_root();
+    for path in mirror_sources(&root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("width.rs");
+        let hits = closed_api_violations(file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_e2_closed_api_names_the_item_not_the_parameter() {
+    let plants = [
+        (
+            "last_column_cells_with",
+            "pub fn last_column_cells_with<Range: Fn() -> bool>(range: Range) -> bool { range() }\n",
+        ),
+        (
+            "k1_range",
+            "pub fn k1_range<Range: Fn() -> bool>(range: Range) -> bool { range() }\n",
+        ),
+        (
+            "k2_write",
+            "pub fn k2_write(w: &mut dyn core::fmt::Write) { let _ = w; }\n",
+        ),
+        (
+            "k4_value",
+            "pub fn k4_value<Value: Iterator<Item = u8>>(value: Value) -> Option<u8> { value.next() }\n",
+        ),
+        (
+            "k_impl",
+            "pub fn k_impl(callback: impl FnMut() -> bool) -> bool { callback() }\n",
+        ),
+        ("k_ptr", "pub fn k_ptr(callback: fn()) { callback(); }\n"),
+        (
+            "k_where",
+            "pub fn k_where<T>(value: T) -> T where T: FnOnce() -> T { value }\n",
+        ),
+        ("Behaviour", "trait Behaviour { fn go(&self); }\n"),
+        ("S", "struct S { callback: fn() }\n"),
+    ];
+    for (item, src) in plants {
+        let names = e2_names(src);
+        assert!(
+            names.iter().any(|name| name == item),
+            "rule=E2 file=width.rs item={item} got {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("Fn") && !name.contains("dyn") && !name.contains(':')),
+            "rule=T8 file=width.rs item={item} got {names:?}"
+        );
+    }
+}
+
+#[test]
+fn test_015_e2_bb_plant_fails_by_item_name() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let append =
+        "\npub fn last_column_cells_with<Range: Fn() -> bool>(range: Range) -> bool { range() }\n";
+    let staged = stage_plant(&root, append)?;
+    let planted =
+        fs::read_to_string(staged.package.join("src/width.rs")).map_err(|err| err.to_string())?;
+    let hits = closed_api_violations("width.rs", &planted);
+    if !hits
+        .iter()
+        .any(|hit| hit == "rule=E2 file=width.rs item=last_column_cells_with")
+    {
+        return Err(if hits.is_empty() {
+            "rule=E2 file=width.rs item=last_column_cells_with".to_owned()
+        } else {
+            hits.join("\n")
+        });
+    }
+    run_profile(&staged, false)?;
+    let mir = mir_text(&staged, false)?;
+    let t3 = mir_violations_of_width(&root, &mir)?;
+    if t3.iter().any(|hit| hit.contains("last_column_cells_with")) {
+        return Err("rule=T3 file=mir item=last_column_cells_with".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_t1_static_item_is_named() {
+    let hits = static_items("plant.rs", "static PLANT: u8 = 1;\n");
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=T1 file=plant.rs item=static"),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn test_015_t2_env_dep_line_is_refused() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let staged = stage_guard(&root)?;
+    let deps = staged.target.join("debug/deps");
+    fs::create_dir_all(&deps).map_err(|err| err.to_string())?;
+    fs::write(deps.join("hoh_width_nostd-m1.d"), b"# env-dep:NAME_ONLY\n")
+        .map_err(|err| err.to_string())?;
+    match dep_files(&staged, false) {
+        Err(err) if err == "rule=T2 file=dep-info item=env-dep" => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err("rule=T2 file=dep-info item=env-dep".to_owned()),
+    }
+}
+
+#[test]
+fn test_015_t2_dep_sets_equal_rejects_an_extra_path() {
+    let kept = PathBuf::from("kept.rs");
+    let extra = PathBuf::from("extra.rs");
+    assert!(dep_sets_equal(
+        std::slice::from_ref(&kept),
+        std::slice::from_ref(&kept)
+    ));
+    assert!(
+        !dep_sets_equal(&[kept.clone(), extra], &[kept]),
+        "rule=T2 file=dep-info item=extra"
+    );
+}
+
+#[test]
+fn test_015_t1_mirror_depth_mismatch_is_rejected() -> Result<(), String> {
+    let owned = private_repo_copy("depth")?;
+    let guard_width = owned.0.join("tools/width-nostd/src/width");
+    let deeper = owned.0.join("deeper/nest/width");
+    copy_tree(&guard_width, &deeper)?;
+    fs::remove_dir_all(&guard_width).map_err(|err| err.to_string())?;
+    symlink(&deeper, &guard_width).map_err(|err| err.to_string())?;
+    let err = check_mirror(&owned.0).map_or_else(|err| err, |_| "passed".to_owned());
+    if err.starts_with("depth") {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[test]
+fn test_015_t3_body_fn_pointer_is_refused() {
+    let mir = "fn t3_fn_ptr() {\n    let mut _1: fn();\n}\n";
+    let hits = mir_violations(mir);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=T3") && hit.contains("item=t3_fn_ptr")),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn test_015_t5_true_false_turbofish_is_refused() {
+    let src = "fn f() { let _ = Thing::<true>; let _ = Thing::<false>; }\n";
+    let hits = const_generic_production_violations("p.rs", src);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=f")),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn test_015_t5_outside_allows_embedded_and_refuses_the_builder() {
+    let index = BTreeMap::new();
+    let embedded = "\
+fn tui::<impl at crates/hoh-client/src/tui/style.rs:975:1: 975:2>::paint() {\n\
+    _1 = width::Intersection::embedded() -> bb0;\n\
+}\n";
+    let allowed = production_violations(embedded, &index);
+    assert!(allowed.is_empty(), "{allowed:?}");
+    let builder = "\
+fn tui::<impl at crates/hoh-client/src/tui/style.rs:975:1: 975:2>::paint() {\n\
+    _1 = width::Intersection::build_production_intersection() -> bb0;\n\
+}\n";
+    let hits = production_violations(builder, &index);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=paint")),
+        "{hits:?}"
+    );
+    let bare = "\
+fn classify::hidden() {\n\
+    _1 = width::Intersection::of() -> bb0;\n\
+}\n";
+    let bare_hits = production_violations(bare, &index);
+    assert!(
+        bare_hits
+            .iter()
+            .any(|hit| hit.contains("rule=T5") && hit.contains("item=hidden")),
+        "{bare_hits:?}"
+    );
+    let cache = "\
+fn width_cache::<impl at crates/hoh-client/src/width_cache.rs:1:1: 1:2>::embedded() {\n\
+    _1 = width::embedded::build_production_intersection() -> bb0;\n\
+}\n";
+    let cache_hits = production_violations(cache, &index);
+    assert!(cache_hits.is_empty(), "{cache_hits:?}");
+}
+
+#[test]
+fn test_015_r305_guard_declares_nostd_features() -> Result<(), String> {
+    let root = repo_root().canonicalize().map_err(|err| err.to_string())?;
+    let output = Command::new("timeout")
+        .arg("180")
+        .arg(cargo_program())
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .map_err(|err| format!("rule=T1 file=metadata item=spawn {err}"))?;
+    if !output.status.success() {
+        return Err("rule=T1 file=metadata item=guard".to_owned());
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())?;
+    let packages = value
+        .get("packages")
+        .and_then(|item| item.as_array())
+        .ok_or("rule=T1 file=metadata item=packages")?;
+    let guard = packages
+        .iter()
+        .find(|pkg| pkg.get("name").and_then(|name| name.as_str()) == Some("hoh-width-nostd"))
+        .ok_or("rule=T1 file=metadata item=hoh-width-nostd")?;
+    let deps = guard
+        .get("dependencies")
+        .and_then(|item| item.as_array())
+        .ok_or("rule=T1 file=metadata item=dependencies")?;
+    if deps.len() != 3 {
+        return Err("rule=T1 file=Cargo.toml item=dependencies".to_owned());
+    }
+    let want = [
+        ("serde", false, ["alloc", "derive"].as_slice()),
+        ("serde_json", false, ["alloc"].as_slice()),
+        ("unicode-segmentation", true, [].as_slice()),
+    ];
+    for (name, default_features, features) in want {
+        let dep = deps
+            .iter()
+            .find(|dep| dep.get("name").and_then(|item| item.as_str()) == Some(name))
+            .ok_or_else(|| format!("rule=T1 file=Cargo.toml item={name}"))?;
+        let got_default = dep
+            .get("uses_default_features")
+            .and_then(|item| item.as_bool())
+            .ok_or_else(|| format!("rule=T1 file=Cargo.toml item={name}"))?;
+        if got_default != default_features || !dep.get("path").is_none_or(|item| item.is_null()) {
+            return Err(format!("rule=T1 file=Cargo.toml item={name}"));
+        }
+        let mut got: BTreeSet<&str> = dep
+            .get("features")
+            .and_then(|item| item.as_array())
+            .ok_or_else(|| format!("rule=T1 file=Cargo.toml item={name}"))?
+            .iter()
+            .filter_map(|item| item.as_str())
+            .collect();
+        for flag in features {
+            if !got.remove(flag) {
+                return Err(format!("rule=T1 file=Cargo.toml item={name}"));
+            }
+        }
+        if !got.is_empty() {
+            return Err(format!("rule=T1 file=Cargo.toml item={name}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_r307_absolute_include_becomes_a_sibling_file() {
+    let text = "pub const T: &str = include_str!(\"/missing/probe.txt\");\n";
+    let got = rewrite_missing_includes(text);
+    assert!(got.contains("include_str!(\"case-include.txt\")"), "{got}");
+    assert!(!got.contains("/missing"), "{got}");
+    let kept = rewrite_missing_includes("const T: &str = include_str!(\"local.txt\");\n");
+    assert!(kept.contains("local.txt"), "{kept}");
 }

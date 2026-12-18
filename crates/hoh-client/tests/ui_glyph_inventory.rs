@@ -742,7 +742,13 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:469:1: 469:15>::from_measurements_json::{closure#1}",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:222:1: 222:23>::push_unicode",
+        "JSON \\uXXXX decoding while rejecting a duplicate key (width/observed.rs push_unicode): the key bytes \
+         are compared, not drawn",
+    ),
+    (
+        "hoh-client",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:703:1: 703:15>::from_measurements_json::{closure#1}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),
@@ -1600,7 +1606,11 @@ struct Scan {
     mir_bodies: BTreeMap<String, Vec<MirBody>>,
     /// Forbidden runtime/compile-time environment, path-hint, external-crate, constant, or
     /// non-embedded Intersection accesses found by the width guard (T07S4B1-102, 103, 300, 303).
+    /// Printed diagnostics. A G6 hit here is `rule=G6 literal-hit len=N` and does not
+    /// repeat the characters.
     width_env_hits: BTreeSet<(String, String)>,
+    /// Structured G6 hits (`literal "..."`) kept off the printed diagnostics (T07S4B2-R-352).
+    direct_literal_hits: BTreeSet<(String, String)>,
     /// Profiles for which `analyze_width_call_graph` started (before any early return).
     call_graph_profiles: BTreeSet<String>,
     /// Closure-child edges followed from a width-reachable body.
@@ -2546,14 +2556,17 @@ impl Reader<'_> {
                 for tok in t {
                     match tok {
                         Tok::Text(s) if forbidden_width_hint_str(s) => {
-                            // Direct hit is the 3972da49c text (`literal "TMUX"`). The call-graph
-                            // copy names the rule and the length and does not repeat the characters.
+                            // Structured hit keeps the 3972da49c text (`literal "TMUX"`).
+                            // Printed diagnostics and the call-graph copy name the length only.
                             let direct = format!("literal \"{s}\"");
                             let summarized =
                                 format!("rule=G6 literal-hit len={}", s.chars().count());
-                            body_forbidden_literals.push(summarized);
+                            body_forbidden_literals.push(summarized.clone());
                             if check_width_no_env {
-                                self.scan.width_env_hits.insert((place.clone(), direct));
+                                self.scan
+                                    .direct_literal_hits
+                                    .insert((place.clone(), direct));
+                                self.scan.width_env_hits.insert((place.clone(), summarized));
                             }
                         }
                         Tok::Bytes(b)
@@ -2563,9 +2576,12 @@ impl Reader<'_> {
                             let direct = format!("literal \"{text}\"");
                             let summarized =
                                 format!("rule=G6 literal-hit len={}", text.chars().count());
-                            body_forbidden_literals.push(summarized);
+                            body_forbidden_literals.push(summarized.clone());
                             if check_width_no_env {
-                                self.scan.width_env_hits.insert((place.clone(), direct));
+                                self.scan
+                                    .direct_literal_hits
+                                    .insert((place.clone(), direct));
+                                self.scan.width_env_hits.insert((place.clone(), summarized));
                             }
                         }
                         _ => {}
@@ -6327,6 +6343,7 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
     let mut_j_reasons: BTreeSet<&str> = mut_j
         .width_env_hits
         .iter()
+        .chain(mut_j.direct_literal_hits.iter())
         .map(|(_, why)| why.as_str())
         .collect();
     assert!(
@@ -6376,6 +6393,7 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
     let nested_reasons: BTreeSet<&str> = nested
         .width_env_hits
         .iter()
+        .chain(nested.direct_literal_hits.iter())
         .map(|(_, why)| why.as_str())
         .collect();
     assert!(
@@ -6948,7 +6966,8 @@ fn test_t07s4b2_g2_helper_outside_width_is_refused() {
     assert!(!text.contains("rule=G1"), "{text}");
 }
 
-/// G6 only: a hint literal is reported by rule and length, never by its characters.
+/// G6: printed diagnostics name the rule and the length for every sample, and no
+/// printed diagnostic contains the synthetic literal. Structured hits keep the text.
 #[test]
 fn test_t07s4b2_g6_literal_hit_names_length_only() {
     let scan = scan_of(
@@ -6956,25 +6975,37 @@ fn test_t07s4b2_g6_literal_hit_names_length_only() {
             ("hoh-client/src/lib.rs", "pub mod width;\n"),
             (
                 "hoh-client/src/width.rs",
-                "pub fn f() -> &'static str { \"TMUX\" }\n",
+                "pub fn len4() -> &'static str { \"TMUX\" }\n\
+                 pub fn len9() -> &'static str { \"TMUX_PANE\" }\n\
+                 pub fn len18() -> &'static str { \"/proc/self/environ\" }\n",
             ),
         ],
         &scratch_options(&["dev"]),
     )
     .unwrap();
-    let reasons: BTreeSet<&str> = scan
-        .width_env_hits
+    let printed = hit_text(&scan);
+    let structured: BTreeSet<&str> = scan
+        .direct_literal_hits
         .iter()
         .map(|(_, why)| why.as_str())
         .collect();
-    assert!(
-        reasons.contains("literal \"TMUX\""),
-        "direct literal was not restored: {reasons:?}"
-    );
-    assert!(
-        reasons
-            .iter()
-            .any(|w| { w.starts_with("reachable(") && w.contains("len=4") && !w.contains("TMUX") }),
-        "call-graph diagnostic echoed the hint: {reasons:?}"
-    );
+    let samples = [
+        ("TMUX", 4usize),
+        ("TMUX_PANE", 9),
+        ("/proc/self/environ", 18),
+    ];
+    for (literal, len) in samples {
+        assert!(
+            !printed.contains(literal),
+            "printed diagnostic echoed a sample of len={len}"
+        );
+        assert!(
+            printed.contains("rule=G6") && printed.contains(&format!("len={len}")),
+            "printed diagnostic missed len={len}"
+        );
+        assert!(
+            structured.contains(format!("literal \"{literal}\"").as_str()),
+            "structured hit missed len={len}"
+        );
+    }
 }
