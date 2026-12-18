@@ -785,7 +785,9 @@ node hash 不符）都使检查变红；claude case 的 `meta.json` 改由快照
 
 正式运行第 6 次的 publicstreams 失败（T11S2D6-01..03）：live 回合会思考、在后台跑命令、得到带 `details` 的工具结果，而准入录制
 都是只读文件的小回合，从没出现过这些形状。产品因此发布 `unreviewed_native_shape`，评审方判 `non-conformant`。本切片在同一快照
-C'' 上补录两个回合，再按录制逐成员判定；没有放宽评审规则，也没有改变任何投影、`/v1` 或 AC。
+C'' 上补录两个回合，再按录制逐成员判定；没有放宽评审规则。S2-b5 本身与 fix 1b、1c 没有改变任何投影、`/v1` 或 AC；fix 1d、1e 按
+lead 裁定映射 `is_api_error_message`（这条 API 错误消息不再是上下文样本，它的文本改为一条公开错误诊断，见“API 错误消息的规则”与
+“API 错误消息的展示”），新增了投影，`claude-stream-json-v1` 的映射修订因此由 3 升为 4（fix 2，S2B5-LEAD-01）。
 
 **录制器的增补模式。** `record.py --add-cases <case> --agent-snapshot <C''>` 把新 case 录进已有的版本目录。启动任何进程之前先
 拒绝：未录制的版本、provenance 不绑定同一快照（`snapshot_id`、`closure_sha256`、`snapshot_json_sha256`）、实现不同、case 已存在；
@@ -816,12 +818,14 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | claude `system/api_retry` | `_provider-faults/claude/2.1.333/fault-429-retry-after-short` 2、3 | 评审方 `CLAUDE_IGNORED`（产品表早已不投影） | Claude 自己重试失败请求时的通知（`attempt`、`max_retries`、`retry_delay_ms`、`error_status`、`error`）；不是用量样本，不是上下文占用，也不是回合结束 |
 | claude result 的 `api_error_type`、`api_error`（字符串） | `_provider-faults/claude/2.1.333/fault-usage-limit` 4 | 产品表与评审方封闭列表分别判为 reviewed_ignored，`gate.rs` `ignored_member` 固定为字符串 | 最终失败的 result 在早已审过的 `api_error_status` 旁边带的错误类别；result 只发布它自己的用量，错误类别不读取 |
 
-只增加 reviewed_ignored 成员，映射修订不变（两族都是 3）；`SUITE_SET_SHA256` 由嵌入文件重新计算。按 S2B3-R-200，两族的公开
+上表各步（S2-b5 本身、fix 1b、fix 1c）只增加 reviewed_ignored 成员，这些步骤不改变映射修订（当时两族都是 3）；
+`SUITE_SET_SHA256` 由嵌入文件重新计算。fix 1d、1e 映射 `is_api_error_message` 并新增投影，按下文“API 错误消息的展示”后的裁定，
+`claude-stream-json-v1` 升为 4，`pi-rpc-v1` 仍是 3。按 S2B3-R-200，两族的公开
 fixture 各加一条带新成员的 accept 探针和一条旁边多一个未知成员的 reject 探针。`known-frames.json`：claude 2.1.346 增加录制到的
 5 个 system kind，pi 1.10.0 只是一个已有键多了 `recorded` 来源。
 
 **仍然拒绝的形状。** 思考帧上的第三个未知成员、字符串或小数的 `thinking_duration_ms`、非字符串的 `thinking_display`、未知的
-system 子类型、toolResult 里 `details` 旁的未知成员，都有各自的反例测试。`CLAUDE_IGNORED` 的九个名字由漂移测试逐一固定。
+system 子类型、toolResult 里 `details` 旁的未知成员，都有各自的反例测试。`CLAUDE_IGNORED` 的十个名字（含 fix 1c 加入的 `system/api_retry`）由漂移测试逐一固定。
 
 **与正式运行原始流的核对。** 第 5、6 次正式运行的 claude 与 pi 原始流（只读，未复制）按更新后的表逐帧核对，没有其他未评审的形状。
 其中 pi 的 `details` 内容是 `piSetupExitCode`，它不在 pi 1.10.0 包内；录制里的内容是截断信息（`fullOutputPath`、`truncation`）。
@@ -865,8 +869,14 @@ pi 1.5.0、1.6.0、1.8.0 的故障录制共有 42 个失败的 `message_start`�
 产品守卫不检查它们的类型。评审方在 `gate.rs` 的 `claude_assistant_api_error` 中固定这五个类型，只作用于 claude assistant 帧（Q2）：
 codex mcpToolCall 的 `error` 是 object，result 的 `api_error_status` 在 `claude/2.1.318/unauthenticated` 第 3 行为 null，都不受影响。
 评审方的 `native.rs` 用自己的代码把该帧读成一条 `public.diagnostic` 条目 `error/<offset>`，不再读成 `public.message`（Q1）。
-公开 fixture 加了一个带六个成员的 accept 探针，以及一个在旁边多一个成员的 reject 探针（S2B3-R-200）。映射修订仍是 3：是否因新增的
-mapped 成员和新的展示而升级，留给 lead 决定。
+公开 fixture 加了一个带六个成员的 accept 探针，以及一个在旁边多一个成员的 reject 探针（S2B3-R-200）。
+
+**映射修订升为 4（lead 裁定 S2B5-LEAD-01，fix 2）。** 修订保持不变只适用于只增加 reviewed_ignored 成员、不新增投影的变更
+（S2B3-R-200）。fix 1d、1e 新增了 mapped 成员 `is_api_error_message`，并让此前被拒绝的帧发布一条公开错误诊断，这是新的投影，所以
+`claude-stream-json-v1` 的 `mapping_revision` 由 3 升为 4；`pi-rpc-v1` 在 S2-b5 中只增加 reviewed_ignored 成员，仍是 3。各副本一起改：
+`families.json`（及其记录的公开 fixture 与 reviewed-keys 的摘要）、`reviewed-keys.json`、公开 fixture 中预期诊断文本的 `rev 4`，
+以及测试断言。`test_027_01_s2b5_fix2_claude_stream_json_v1_is_revision_4_and_pi_rpc_v1_stays_3` 固定两族的值（只核对各副本相同的
+`test_027_01_t11s1e_110_every_copy_of_a_family_mapping_revision_agrees` 看不出所有副本同时停在 3）。套件摘要随之变化，旧清单失效。
 
 结果（自测，非验收）：12 份最终失败录制全部在 G 内，raw_usage 成立。按测试中手写的判定表（类别与 API 错误消息的行号），两种 coalesce 模式下都是
 BLOCKED(E)，类别如下：
@@ -915,7 +925,7 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
 
 - **Codex App Server（`codex-app-server-v1`、`codex-app-server-v2`，`mapping_revision = 3`）**：`context_used = params.tokenUsage.last.totalTokens`，`context_limit = params.tokenUsage.modelContextWindow`；记账字段保持读取 `params.tokenUsage.total`。
 - **Codex Exec（`codex-exec-v1`，`mapping_revision = 2` 不变）**：`turn.completed.usage` 为累计记账值，`context_used = null`、`context_limit = null`。
-- **Claude stream-json（`claude-stream-json-v1`，`mapping_revision = 3`）**：`context_used` 取本会话当前最新一条主循环消息首块的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，规则见下节。`usage` 仍只在 `result` 帧发布。`result.modelUsage` 仅在单模型且其键或 `canonicalModel` 与样本 `assistant.message.model` 一致时提供 `context_limit`（没有样本或样本没有模型时不因此拒绝上限）；多模型或模型不符时 `context_limit = null`。
+- **Claude stream-json（`claude-stream-json-v1`，`mapping_revision = 4`；DC-CTXUSE 时为 3，S2-b5 fix 1e 新增 API 错误诊断后升为 4）**：`context_used` 取本会话当前最新一条主循环消息首块的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`，规则见下节。`usage` 仍只在 `result` 帧发布。`result.modelUsage` 仅在单模型且其键或 `canonicalModel` 与样本 `assistant.message.model` 一致时提供 `context_limit`（没有样本或样本没有模型时不因此拒绝上限）；多模型或模型不符时 `context_limit = null`。
 - **Pi RPC（`pi-rpc-v1`，`mapping_revision = 3`）**：`message_end`（`role == "assistant"`）当 `stopReason` 为 `"aborted"` 或 `"error"` 时该事件 `context_used = null`（不沿用、不报 0）；否则严格取 `usage.totalTokens`（仅当 `> 0`，缺失或为 0 则 `null`）；`context_limit` 保持 `null`（`missing_limit`）。
 
 ### Claude 的上下文样本：先认身份，再看用量（DC-CTXUSE Amendment 5 E1、E2）
