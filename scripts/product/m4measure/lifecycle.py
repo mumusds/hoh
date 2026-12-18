@@ -1825,10 +1825,10 @@ class Manifest:
             """M3 (PK1-R-105): one state read through its caught form; every fault of it to `ledger`, in order."""
             return ledger.note(phase, caught_cgroup_state(path, ident))
 
-        def stopped_by(ledger: Ledger, args: list[str], runtime_dir: str) -> dict:
-            """A stop through the manager as a caught call (M2): a stop that did not complete (a timeout, an exec
-            failure) is a fault in the ledger, named `unit stop`."""
-            answer, fault = caught_manager('unit stop', lambda: self.systemctl(args, runtime_dir))
+        def stopped_by(ledger: Ledger, call) -> dict:
+            """A stop through the manager (`call`, a `self.systemctl` of a literal stop list) as a caught call: a stop
+            that did not complete (a timeout, an exec failure) is a fault in the ledger, named `unit stop`."""
+            answer, fault = caught_manager('unit stop', call)
             ledger.add('stop', fault)
             return answer
 
@@ -1849,14 +1849,14 @@ class Manifest:
                 answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
                 shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
                 if ours_to_stop(u, answer):
-                    stopped = stopped_by(ledger, ['stop', u['name']], u['runtime_dir'])
+                    stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
                 else:
                     stopped = {'exit': None, 'result': 'not stopped: not proven ours'}
                     why = fault or identity_unrecorded(u, answer)
                     if why is not None:
                         problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
             else:  # a unit registered without an identity, of the measurement's private manager: by name, unchanged
-                stopped = stopped_by(ledger, ['stop', u['name']], u['runtime_dir'])
+                stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
             step = {'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(), **stopped}
             if shown is not None:
                 step['show'] = shown
@@ -1879,7 +1879,7 @@ class Manifest:
                 elif seen.outcome in ('removed', 'replaced'):
                     stopped = {'exit': 0, 'result': seen.outcome}
                 else:
-                    stopped = stopped_by(ledger, ['stop', s['name']], rt)
+                    stopped = stopped_by(ledger, lambda: self.systemctl(['stop', s['name']], rt))
                 after = read(ledger, 'stop', s['cgroup'], ident)
                 row = {'name': s['name'], 'role': s.get('role', ''), 'path': s['cgroup'], 'stop': stopped,
                        'stopped_mono': time.monotonic(), 'result': after.recorded(),
@@ -1896,7 +1896,7 @@ class Manifest:
                 if after.outcome == 'populated':
                     problems.append(f'scope {s["name"]} cgroup {s["cgroup"]} is still populated')
             else:
-                stopped = stopped_by(ledger, ['stop', s['name']], rt)
+                stopped = stopped_by(ledger, lambda: self.systemctl(['stop', s['name']], rt))
                 last: dict = {}
 
                 def unloaded():
