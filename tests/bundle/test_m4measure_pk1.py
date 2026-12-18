@@ -171,5 +171,144 @@ class Pk1Hello(unittest.TestCase):
         self.assertIsNone(child.poll())
 
 
+class Pk1GroupTeardown(unittest.TestCase):
+    """FIX5C-N3, FIX6-N2 and fix 2's leftover: group_teardown called ended()/send() raw in its process loop,
+    cgroup_state raw for the attempt cgroups, units and scopes, and remove_root without a per-root boundary. One OSError
+    left group_teardown (the guardian then recorded one line, no steps) and every later object lost its step. Each object
+    now runs in its own fault boundary (E2): the fault is named with its step and errno, the proof is not ok, and every
+    other object still gets its step (a root only when nothing failed before, as before)."""
+
+    unit = 'hoh-m4-host.service'
+    scopes = ('hoh-m4-outer-1.scope', 'hoh-m4-outer-2.scope')
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def scenario(self, cell):
+        parent = (self.root / cell.replace(' ', '-')).resolve()
+        parent.mkdir()
+        m = lifecycle.Manifest({})
+        self.addCleanup(m.close)
+        children = _children(self, 2)
+        for child, start in children:
+            m.register({'kind': 'process', 'pid': child.pid, 'start': start, 'role': 'member', 'group': 'release'})
+        m.cgroups += [{'path': f'/attempt-{n}', 'dev': 1, 'ino': 10 + n, 'role': 'attempt', 'group': 'release'}
+                      for n in (1, 2)]
+        m.units.append({'name': self.unit, 'runtime_dir': '/run/user/test', 'role': 'host', 'group': 'release',
+                        'cgroup': '/host', 'dev': 1, 'ino': 20, 'invocation_id': 'ours'})
+        m.scopes += [{'name': name, 'cgroup': f'/outer-{n}', 'dev': 1, 'ino': 30 + n, 'role': 'outer',
+                      'group': 'release'} for n, name in enumerate(self.scopes, 1)]
+        roots = []
+        for name in ('m4-release-first', 'm4-release-second'):
+            root = parent / name
+            (root / 'sub').mkdir(parents=True)
+            (root / 'sub' / 'file').write_text('x')
+            st = root.stat()
+            m.roots.append({'path': str(root), 'dev': st.st_dev, 'ino': st.st_ino, 'group': 'release'})
+            roots.append(root)
+        return parent, m, [child for child, _start in children], roots
+
+    def test_pk1_fix5c_n3_fix6_n2_one_object_that_fails_never_costs_the_others_their_step(self):
+        cells = {  # cell: (the label of the object that fails, its step, errno)
+            'process poll': ('process {victim} (member)', 'pidfd poll', errno.ENOMEM),
+            'process signal': ('process {victim} (member)', 'signal', errno.EIO),
+            'root close': ('root {first}', 'root close', errno.EINTR),
+            'attempt state': ('attempt cgroup /attempt-1', 'directory open', errno.EACCES),
+            'unit state': (f'unit {self.unit}', 'directory open', errno.EACCES),
+            'scope state': (f'scope {self.scopes[0]}', 'directory open', errno.EACCES),
+        }
+        for cell, (label, step, code) in cells.items():
+            with self.subTest(cell=cell):
+                parent, m, (victim, other), (first, second) = self.scenario(cell)
+                victim_fd = m.processes[0]['fd']
+                broken = {'attempt state': '/attempt-1', 'unit state': '/host', 'scope state': '/outer-1'}.get(cell)
+                killed, stopped, fired = [], [], []
+                real_select, real_signal, real_close = lifecycle.select.select, signal.pidfd_send_signal, os.close
+                target = low24._identity(first.stat())
+
+                def state(path, ident):
+                    if path == broken:
+                        fired.append(path)
+                        raise lifecycle.at_step(_denied(code, path), 'directory open', False)
+                    if path in killed or path in stopped:
+                        return 'empty'
+                    return 'populated'
+
+                def kill(path, ident):
+                    killed.append(path)
+                    return 'killed'
+
+                def systemctl(args, runtime_dir):
+                    stopped.append({self.unit: '/host', **{s: f'/outer-{n}' for n, s in enumerate(self.scopes, 1)}}
+                                   [args[-1]])
+                    return {'argv': args, 'exit': 0, 'stderr': ''}
+
+                def poll(read, write, error, timeout):
+                    if cell == 'process poll' and read and read[0] == victim_fd:
+                        fired.append(victim_fd)
+                        raise OSError(code, os.strerror(code))
+                    return real_select(read, write, error, timeout)
+
+                def send(fd, sig):
+                    if cell == 'process signal' and fd == victim_fd:
+                        fired.append(fd)
+                        raise OSError(code, os.strerror(code))
+                    return real_signal(fd, sig)
+
+                def close(fd):
+                    hit = False
+                    if cell == 'root close' and not fired:
+                        with contextlib.suppress(OSError):
+                            hit = low24._identity(os.fstat(fd)) == target
+                    real_close(fd)
+                    if hit:
+                        fired.append(fd)
+                        raise InterruptedError(code, os.strerror(code))
+
+                with mock.patch.object(lifecycle, 'cgroup_state', state), \
+                        mock.patch.object(lifecycle, 'cgroup_kill', kill), \
+                        mock.patch.object(m, 'systemctl', systemctl), \
+                        mock.patch.object(m, 'scope_state', lambda *args, **kw: {'exit': 0, 'LoadState': 'loaded',
+                                                                                 'InvocationID': 'ours'}), \
+                        mock.patch.object(lifecycle.select, 'select', poll), \
+                        mock.patch.object(signal, 'pidfd_send_signal', send), \
+                        mock.patch.object(os, 'close', close), \
+                        mock.patch.object(lifecycle, 'KILL_GRACE', 2.0), \
+                        mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent):
+                    proof = m.group_teardown(time.monotonic() + 20)
+                self.assertTrue(fired, 'the fault never fired')
+                self.assertFalse(proof['ok'], proof)
+                label = label.format(victim=victim.pid, first=first)
+                detail = f'step={step}; errno={errno.errorcode[code]}'
+                self.assertTrue(any(line.startswith(label) and detail in line for line in proof['problems']),
+                                (label, detail, proof['problems']))
+                steps = proof['steps']
+                # Every object has its step row; every other object got its step.
+                self.assertEqual([row['path'] for row in steps['product_cancel']['cgroups']], ['/attempt-1', '/attempt-2'])
+                self.assertIn('/attempt-2', killed)
+                self.assertEqual([row['name'] for row in steps['units']], [self.unit])
+                self.assertEqual([row['name'] for row in steps['scopes']], list(self.scopes))
+                self.assertIn('/outer-2', stopped)
+                if cell != 'unit state':
+                    self.assertIn('/host', stopped)
+                rows = {row['pid']: row for row in steps['processes']}
+                self.assertEqual(sorted(rows), sorted([victim.pid, other.pid]))
+                self.assertEqual((rows[other.pid]['signals'], rows[other.pid]['result']), (['SIGKILL'], 'ended'))
+                self.assertEqual(other.wait(5), -signal.SIGKILL)
+                if cell.startswith('process'):
+                    self.assertNotEqual(rows[victim.pid]['result'], 'ended')
+                    self.assertIsNone(victim.poll(), 'a process whose check failed was killed')
+                if cell == 'root close':
+                    results = [(row['path'], row['result']) for row in steps['roots']]
+                    self.assertEqual([path for path, _result in results], [str(first), str(second)])
+                    self.assertNotIn(results[0][1], ('removed', 'absent'))
+                    self.assertEqual(results[1][1], 'removed')
+                    self.assertFalse(second.exists(), 'the other root was not removed')
+                    self.assertFalse(any(str(second) in line for line in proof['problems']), proof['problems'])
+                else:  # a fault before the roots keeps them for diagnosis, as any problem does
+                    self.assertEqual({row['result'] for row in steps['roots']}, {'kept_for_diagnosis'})
+                    self.assertTrue(first.exists() and second.exists())
+
+
 if __name__ == '__main__':
     unittest.main()
