@@ -171,26 +171,57 @@ def unsettled(answer: dict) -> bool:
     return answer.get('ActiveState') in (*PENDING, 'deactivating') or answer.get('SubState') in RESTARTING
 
 
-def stop_unproven(record: dict, stopped: dict, again: dict, fault: 'Fault | None') -> 'Fault | None':
-    """DC-PK1-LIFE M2 (PK1-R-101): whether the manager's re-read after a stop by name leaves that stop unproven, as a
-    fault, or None. The re-read is checked first (`manager_fault`). The recorded invocation is not stopped while the
-    manager shows it (its InvocationID) with a restart pending (ActiveState activating or reloading, SubState
-    auto-restart) or still active or deactivating. A stop the manager refused (a non-zero exit) is proven only by an
-    answer that the recorded invocation is gone: not-found, another invocation, or inactive or failed with no restart
-    pending. An empty cgroup alone never proves it."""
-    refused = manager_fault('show', again, fault)
+def settled_before(before: dict) -> bool:
+    """DC-PK1-LIFE N2, Amendment 1: whether the answer read before a stop is one a blocking stop that exited 0 proves
+    against: it passed `answer` (exit 0, LoadState and InvocationID present), the unit was loaded, and the manager did
+    not show it starting, reloading, stopping or waiting to restart (`unsettled`). An answer that printed no
+    ActiveState is not shown unsettled (lead question Q-N2)."""
+    return answer('show', before, None, ('LoadState', 'InvocationID')) is None and before['LoadState'] == 'loaded' \
+        and not unsettled(before)
+
+
+def ended_after(record: dict, after: dict, fault: 'Fault | None', stopped: dict) -> 'Fault | None':
+    """N2: whether the manager's answer after a stop shows the recorded invocation gone: not-found, inactive or failed
+    with no restart pending, or a loaded unit of another invocation (and no mark of ours). None when it does; else the
+    Fault: the answer refused or without a field the decision reads (LoadState; ActiveState and SubState of a loaded
+    unit; its InvocationID while it is not ended), a LoadState that is neither, or the invocation still running."""
+    refused = answer('show', after, fault, ('LoadState',))
     if refused is not None:
         return refused
-    active, sub = again.get('ActiveState'), again.get('SubState')
-    same = again.get('LoadState') == 'loaded' and again.get('InvocationID') == record.get('invocation_id')
-    if same and (active in (*PENDING, 'active', 'deactivating') or sub in RESTARTING):
-        return Fault('stop not proven', 'unit stop', None,
-                     f'the recorded invocation is still {active}/{sub} after its stop (exit {stopped.get("exit")})')
-    if same and stopped.get('exit') != 0 and active not in ('inactive', 'failed'):
-        return Fault('stop not proven', 'unit stop', None,
-                     f'the manager refused the stop (exit {stopped.get("exit")}) and still shows the recorded '
-                     f'invocation ({active}/{sub})')
-    return None
+    if after['LoadState'] == 'not-found':
+        return None
+    if after['LoadState'] != 'loaded':
+        return Fault('stop not proven', 'unit stop', None, f'LoadState {after["LoadState"]!r} after the stop is neither '
+                                                           f'loaded nor not-found')
+    refused = answer('show', after, None, ('ActiveState', 'SubState'))
+    if refused is not None:
+        return refused
+    active, sub = after['ActiveState'], after['SubState']
+    if active in ('inactive', 'failed') and sub not in RESTARTING:
+        return None
+    refused = answer('show', after, None, ('InvocationID',))
+    if refused is not None:
+        return refused
+    if not (record.get('invocation_id') or record.get('mark')):
+        return Fault('stop not proven', 'recorded identity', None, f'the record holds no InvocationID: the {active}/'
+                                                                   f'{sub} invocation at its name is not proven another')
+    if not ours_to_stop(record, after):
+        return None  # another invocation at the name: ours is gone
+    return Fault('stop not proven', 'unit stop', None,
+                 f'the recorded invocation is still {active}/{sub} after its stop (exit {stopped.get("exit")})')
+
+
+def stop_proven(record: dict, before: dict | None, stopped: dict, reread, blocking: bool = True) -> tuple:
+    """DC-PK1-LIFE N2, the one decision of a stop by name (cleanup's units and queued services, the teardown's units
+    and scopes, the guardian's forget): (None, after) when proven, else (the Fault, after). A blocking stop that exited
+    0 after a settled, valid `before` (`settled_before`) proves it without another read (after None). Every other stop
+    (refused, timed out, queued, or of an unsettled invocation) is proven only by `reread()`'s (answer, fault) after
+    it (`ended_after`). An empty cgroup never proves a stop. `before` None: a scope, which has no Restart= and no
+    answer before its stop; a blocking stop of it that exited 0 proves it."""
+    if blocking and stopped.get('exit') == 0 and (before is None or settled_before(before)):
+        return None, None
+    after, fault = reread()
+    return ended_after(record, after, fault, stopped), after
 
 
 def stat_unparsed(pid: int, exc: Exception) -> OSError:
@@ -1595,7 +1626,7 @@ class Manifest:
         record with neither an InvocationID nor a mark while a unit is loaded at its name (`identity_unrecorded`, E1)."""
         ledger = Ledger() if ledger is None else ledger
         state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
-        ledger.add('stop', fault)
+        ledger.add('stop', manager_fault('show', state, fault))  # N2 (PK1-R-206): a non-zero answer too, at once
         row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(state, s.get('mark')),
                'stopped': False}
 
@@ -1636,8 +1667,8 @@ class Manifest:
             if fault is None and type(exited) is int and exited != 0:
                 again, again_fault = caught_manager('unit show', lambda: self.scope_state(
                     s['name'], props=SERVICE_PROPS))
-                ledger.add('stop', again_fault)
-                if again_fault is None:
+                ledger.add('stop', manager_fault('show', again, again_fault))
+                if again_fault is None and again.get('exit') == 0:
                     gone, seen = self.service_instance_gone(s, again)
                     enter(seen)
                     remember(again, seen)
@@ -1655,13 +1686,14 @@ class Manifest:
         # the name of a record with neither an InvocationID nor a mark is not proven ours whatever its ActiveState: a
         # fault of this readback, and the view says so (`proven_ours`), so the row never says the object stopped.
         unrecorded = identity_unrecorded(s, state)
+        # DC-PK1-LIFE N2 (PK1-R-203, PK1-R-206): the queued stop is decided by stop_proven's answer after it
+        # (`ended_after`). An answer refused or without a field it reads is a fault the moment it is read, which a later
+        # answer never removes; a recorded invocation still running is not yet stopped (the wait goes on).
+        verdict = ended_after(s, state, fault, {'exit': 'queued'})
         if ledger is not None:
-            ledger.add('readback', fault)
+            ledger.add('readback', verdict if verdict is not None and verdict.what != 'stop not proven' else None)
             ledger.add('readback', unrecorded)
-        done = state.get('exit') == 0 and (
-            state.get('LoadState') == 'not-found'
-            or (state.get('ActiveState') in ('inactive', 'failed') and state.get('SubState') not in RESTARTING)
-            or (state.get('LoadState') == 'loaded' and not self.service_ours(s, state)))
+        done = verdict is None or unrecorded is not None  # FIX6-N3: no proven origin is not waited for; it failed
         view = self.service_view(state, s.get('mark'))
         if unrecorded is not None:
             view['proven_ours'] = False
@@ -1780,9 +1812,12 @@ class Manifest:
                 if u.get('cgroup'):
                     seen = ledger.note('stop', caught_cgroup_state(u['cgroup'], (u['dev'], u['ino'])))
                     row['cgroup_before'] = seen.recorded()
-                    state = managed(ledger, 'stop', 'unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
+                    state = managed(ledger, 'stop', 'unit show', lambda: self.scope_state(
+                        u['name'], u['runtime_dir'], props=PROPS + ',SubState'))
                     row['show'] = {k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID',
                                                              'error')}
+                    if state.get('exit') is not None:  # N2 (PK1-R-204): a non-zero answer is a fault at once
+                        ledger.add('stop', manager_fault('show', state, None))
                     ledger.add('stop', identity_unrecorded(u, state))
                     # E1 is required; the DC-2 descriptor condition stays beside it. Unreadable without a match of
                     # the registered dev/inode under this read's own descriptor: not ours to stop.
@@ -1802,6 +1837,14 @@ class Manifest:
                 # DC-PK1-LIFE M2 (PK1-N2): the row's result is the manager's answer, never the sentinel it replaces.
                 row.update(stopped_mono=time.monotonic(), **stopped,
                            result='stopped' if stopped.get('exit') == 0 else 'stop_failed')
+                if u.get('cgroup'):
+                    # N2 (PK1-R-204): stop_proven decides, Amendment 1 as in the teardown; never the empty cgroup.
+                    why, again = stop_proven(u, state, stopped, lambda: caught_manager('unit show', lambda: (
+                        self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
+                    if again is not None:
+                        row['show_after_stop'] = {k: again.get(k) for k in ('exit', 'LoadState', 'ActiveState',
+                                                                            'SubState', 'InvocationID', 'error')}
+                    ledger.add('stop', why)
             guarded(ledger, 'stop', stop_unit)
 
         # A scope registered before it had a cgroup has only its name: the manager is asked to stop it by that name.
@@ -2069,17 +2112,18 @@ class Manifest:
                 shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
                 if ours_to_stop(u, answer):
                     stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
-                    # DC-PK1-LIFE M2 (PK1-R-101): a stop the manager refused, or of an invocation it showed unsettled
-                    # (a restart pending, starting, stopping), is proven only by its answer after the stop.
-                    if stopped.get('exit') is not None and (stopped['exit'] != 0 or unsettled(answer)):
-                        again, fault = caught_manager('unit show', lambda: self.scope_state(
-                            u['name'], u['runtime_dir'], props=SERVICE_PROPS))
+                    # DC-PK1-LIFE M2, N2 (PK1-R-101, PK1-R-203): stop_proven decides; a stop the manager refused, or of
+                    # an invocation it showed unsettled, is proven only by its checked answer after the stop.
+                    why, again = stop_proven(u, answer, stopped, lambda: caught_manager('unit show', lambda: (
+                        self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
+                    if again is not None:
                         shown_after = {k: again.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState',
                                                                   'InvocationID', 'error')}
-                        ledger.add('stop', stop_unproven(u, stopped, again, fault))
+                    ledger.add('stop', why)
                 else:
                     stopped = {'exit': None, 'result': 'not stopped: not proven ours'}
-                    why = fault or identity_unrecorded(u, answer)
+                    # N2 (PK1-R-203): an answer that did not complete or exited non-zero is a fault of its own.
+                    why = manager_fault('show', answer, fault) or identity_unrecorded(u, answer)
                     if why is not None:
                         problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
             else:  # a unit registered without an identity, of the measurement's private manager: by name, unchanged
@@ -2109,6 +2153,14 @@ class Manifest:
                     stopped = {'exit': 0, 'result': seen.outcome}
                 else:
                     stopped = stopped_by(ledger, lambda: self.systemctl(['stop', s['name']], rt))
+                    # DC-PK1-LIFE N2 (PK1-R-204): a scope's blocking stop that exited 0 proves it (no Restart=); a
+                    # refused or timed-out one only a checked answer after it that the recorded invocation is gone.
+                    why, again = stop_proven(s, None, stopped, lambda: caught_manager(
+                        'unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS)))
+                    ledger.add('stop', why)
+                    if again is not None:
+                        stopped = {**stopped, 'show_after_stop': {k: again.get(k) for k in (
+                            'exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID', 'error')}}
                 after = read(ledger, 'stop', s['cgroup'], ident)
                 row = {'name': s['name'], 'role': s.get('role', ''), 'path': s['cgroup'], 'stop': stopped,
                        'stopped_mono': time.monotonic(), 'result': after.recorded(),
