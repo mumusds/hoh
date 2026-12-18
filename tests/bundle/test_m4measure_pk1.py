@@ -9,6 +9,7 @@ used through the module (`low24.<name>`), so none of its TestCases runs twice.
 import collections
 import contextlib
 import errno
+import io
 import json
 import os
 import signal
@@ -1780,6 +1781,375 @@ class Pk1F1TerminalRecord(unittest.TestCase):
         self.assertEqual((rec['result'], rec['exit']), ('FAIL', 1), rec)
         self.assertIn('errno=EIO', json.dumps(rec), rec)
         self.assertIn(str(run.child.pid), json.dumps(rec.get('leader_not_held')), rec)
+
+
+# -- PK1 fix 2: DC-PK1-LIFE Amendment 2 (N1-N5). The cells round 2 showed a defect with (Codex review.py and
+# boundaries.py, agy's probes) are the rows below, adapted only where an interface changed; each drives its entry point.
+def _fault(code, token='pk1f2'):
+    return (PermissionError if code in (errno.EACCES, errno.EPERM) else OSError)(code, f'{token}-{errno.errorcode[code]}')
+
+
+def _r2_mainpid(test, root, mode):
+    """Codex review.py mainpid(): a group unit's registration whose MainPID changes after the manager's first answer,
+    through Guardian.handle(register) and the teardown it drives. (meets, detail)."""
+    case = _Sweep(root, 'reap_pass')
+    g = _guardian(test, root, lifecycle.Manifest({}))
+    pid = case.outside
+    case.groups[pid] = case.host
+    case.states[case.host].update(MainPID=str(pid), ActiveState='active', SubState='running')
+    if mode == 'gone-cgroup':
+        case.plan = {('process cgroup', pid): [errno.ENOENT]}
+    if mode == 'read-and-close':
+        case.plan = {('process cgroup', pid): [errno.EACCES], ('pidfd close', pid): [errno.EINTR]}
+    calls, stats = [], []
+
+    def manager(argv, **kw):
+        calls.append(argv[2])
+        if argv[2] == 'show' and len(calls) == 2:
+            changes = {'invocation': {'InvocationID': 'replacement'}, 'exit': {'exit': 1},
+                       'changed-path': {'ControlGroup': '/other'}, 'changed-main': {'MainPID': '5000002'}}
+            case.states[case.host].update(changes.get(mode, {}))
+            if mode == 'timeout':
+                raise subprocess.TimeoutExpired(argv, 1)
+        result = _Sweep.manager(case, argv, **kw)
+        if len(calls) == 1 and mode in ('gone-cgroup', 'sibling'):  # the unit goes, its pid moves to a sibling
+            case.states[case.host] = dict(case.gone)
+            (root / case.host / 'cgroup.events').write_text('populated 0\n')
+            case.groups[pid] = case.host + '-other'
+        return result
+    case.manager = manager
+
+    def opened(path, *args, **kw):
+        if str(path) != f'/proc/{pid}/stat':
+            return open(path, *args, **kw)
+        start = '42' if stats and mode == 'start' else '41'  # the pid names another process at the second read
+        stats.append(start)
+        return io.BytesIO(b'1 (fixture) S ' + b'1 ' * 18 + start.encode() + b'\n')
+    item = {'kind': 'unit', 'name': case.host, 'group': 'release', 'role': 'host', 'runtime_dir': 'private'}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(proc, 'open', opened, create=True))
+        stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+        reply = g.handle({'op': 'register', 'item': item}, [])
+        held = g.manifest.describe()['processes']
+        proof = _teardown(g)[1] if reply.get('ok') else None
+        g.manifest.close()
+    detail = {'reply': reply, 'registered': held, 'sent': case.sent, 'left': case.fds, 'proof': proof and proof['ok'],
+              'fired': case.fired}
+    return not reply.get('ok') and not held and not case.sent and not case.fds, detail
+
+
+def _r2_reap(test, root, mode):
+    """Codex boundaries.py cli(): `--reap` (reap(), as the CLI calls it) over a recorded leader or descendant whose pid
+    and start time still name a live process, now outside the recorded scope's cgroup. (meets, detail)."""
+    case = _Sweep(root, 'reap_pass')
+    scope = root / case.first
+    (scope / 'cgroup.procs').write_text('')
+    (scope / 'cgroup.events').write_text('populated 0\n')
+    pid = case.outside
+    rec = {'scope': {'name': case.first, 'cgroup': '/' + case.first, 'dev': case.tracked.ident[0],
+                     'ino': case.tracked.ident[1], 'invocation_id': 'ours'},
+           'wrapper': {'pid': case.pids[1], 'start': '40'}, 'exec_id': 'reap'}
+    if mode == 'control-inside':
+        case.groups[pid] = case.first
+    row = {'pid': pid, 'start': '40' if mode == 'control-changed' else '41'}
+    if mode == 'outside-leader':
+        rec['leader'] = row
+    else:
+        (root / 'descendants.jsonl').write_text(json.dumps(row) + '\n')
+    (root / 'wrapper.json').write_text(json.dumps(rec))
+    if mode == 'read-error':
+        case.plan = {('process cgroup', pid): [errno.EACCES]}
+
+    def start(pid1):
+        if pid1 in case.ready:
+            raise _fault(errno.ENOENT)
+        return proc.start_time(pid1)
+    said = []
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for target, name, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'pid_max', lambda: 5000003),
+                                    (prepare_wrap, 'SETTLE_S', 0.025), (prepare_wrap, 'start_time', start)):
+            stack.enter_context(mock.patch.object(target, name, value))
+        try:
+            rc = prepare_wrap.reap(root, said.append, kill_grace=0)
+        except Exception as exc:  # noqa: BLE001 -- what left the entry point
+            rc = exc
+    path = root / 'reap.json'
+    body = json.loads(path.read_text()) if path.is_file() else None
+    detail = {'rc': rc, 'sent': case.sent, 'held': case.fds, 'fired': case.fired, 'said': said,
+              'reap.json': body and body.get('problems')}
+    if mode == 'control-inside':
+        return bool(case.sent) and rc == 0, detail
+    if mode == 'control-changed':
+        return not case.sent and rc == 0, detail
+    return not case.sent and rc == 1 and body is not None and not case.fds, detail
+
+
+def _r2_takeover(test, root, mode):
+    """Codex review.py takeover(): the wrapper's own cleanup after its guardian died, over a manifest that cannot be
+    read, holds a row whose start is null, or holds a valid row and then one that is not a row. (meets, detail)."""
+    import wrapper
+    case = _Sweep(root, 'reap_pass')
+    pid = case.outside
+    run = wrapper.Run.__new__(wrapper.Run)
+    run.real_env, run.state, run.out = {}, root, root
+    run.rec, run.a, run.deadlines = {'workload': {}}, mock.Mock(barrier=None), {'proof_s': 1}
+    run.guardian_alive, run.say = (lambda: False), (lambda *args: None)
+    rows = [{'pid': pid, 'start': '41', 'role': 'escaped'}]
+    if mode == 'null':
+        rows[0]['start'] = None
+    if mode == 'partial':
+        rows.append([])
+    path = root / 'manifest.json'
+    path.write_text(json.dumps({'manifest': {'processes': rows, 'protected_paths': {}}}))
+    read, hits = Path.read_text, []
+
+    def read_text(self, *args, **kw):
+        if self == path and mode == 'read':
+            hits.append('EACCES')
+            raise _fault(errno.EACCES)
+        return read(self, *args, **kw)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(Path, 'read_text', read_text))
+        if mode == 'partial':
+            try:
+                result = {'manifest': run.restored_manifest()}
+            except Exception as exc:  # noqa: BLE001 -- refused, as the pass that raises it
+                result = {'raised': repr(exc)}
+        else:  # one pass: a retry is the harness's end, never real time
+            stack.enter_context(mock.patch.object(time, 'sleep', side_effect=RuntimeError('retry')))
+            try:
+                result = run.own_cleanup('guardian_died')
+            except RuntimeError as exc:
+                result = {'raised': str(exc)}
+    detail = {'result': {k: v for k, v in result.items() if k != 'manifest'}, 'held': case.fds, 'sent': case.sent}
+    return not result.get('ok') and 'manifest' not in result and not case.fds, detail
+
+
+class _R2Wrap:
+    """Codex review.py wrap(): Wrap.run with every outside call faked (no unit, no lock, no signal): the gate's child
+    is a fake, descriptors 71 (the lock), 72 (the leader's pidfd), 73 (a descendant's), 74 (the gate's pipe). `mode`
+    picks the fault. run() returns (rc, wrapper.json or None, events)."""
+
+    unit = 'hoh-m4-prepare-fake.scope'
+
+    def __init__(self, test, root, mode):
+        self.mode, self.root = mode, root
+        w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+        w.out, w.env, w.unit, w.exec_id, w.ls = root, {}, self.unit, 'pk1f2', mock.Mock(measure='fake.lock')
+        self.said, self.events, self.reads = [], [], []
+        w.argv, w.pending, w.rec, w.root, w.say = ['fake'], [], {'signals': []}, None, self.said.append
+        w.forward_grace, w.kill_grace, w.lock_fd, w.scope_argv = 1, 0, -1, (lambda: [])
+        if mode not in ('flock', 'fstat', 'inherit'):
+            w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+        if mode in ('untrusted', 'missing'):
+            w.pending = [(signal.SIGTERM, time.monotonic())]
+        self.w = w
+
+    def run(self):
+        mode, w, events, reads, cg = self.mode, self.w, self.events, self.reads, '/' + self.unit
+
+        def close(fd):
+            assert fd in (71, 72, 73, 74), fd
+            events.append(('close', fd, w.lock_fd))
+            if fd == 71 and mode in ('compound', 'gate-error', 'lock', 'leader'):
+                raise _fault(errno.EIO)
+            if fd == 72 and mode in ('compound', 'lock', 'leader', 'nonzero'):
+                raise _fault(errno.EINTR)
+            if fd == 74 and mode == 'gate-close':
+                raise _fault(errno.EINTR)
+
+        def start(pid):
+            if mode == 'start':
+                events.append('leader stat EMFILE')
+                raise _fault(errno.EMFILE)
+            return '41'
+
+        def one_pass(t, *args):
+            events.append(('pass', args[1]))
+            t.rows[5000002] = {'pid': 5000002, 'start': '42', 'fd': 73, 'ended_mono': 1.0, 'signals': []}
+            return {'ok': True, 'problems': [], 'processes': []}
+
+        def show(unit, env):
+            ans = {'Id': unit, 'ControlGroup': cg, 'InvocationID': 'ours', 'LoadState': 'loaded', 'exit': 0}
+            if mode == 'untrusted' and not reads:
+                ans.update(exit=1, error='show refused')
+            if mode == 'missing':
+                ans.pop('InvocationID')
+            reads.append(ans)
+            return ans
+
+        def systemctl(args, env):
+            events.append(('kill', args))
+            return {'exit': 0}
+
+        def place(pid):
+            if mode == 'gate-error':
+                events.append('cgroup EACCES')
+                raise _fault(errno.EACCES)
+            return cg
+
+        def ident(path):
+            if mode == 'compound':
+                events.append('identity EMFILE')
+                raise _fault(errno.EMFILE)
+            return 1, 2
+
+        def childwait(**kw):
+            events.append('wait')
+            if mode == 'scan' and events.count('wait') == 1:
+                raise subprocess.TimeoutExpired('child', 1)
+            return 7 if mode == 'nonzero' else 0
+
+        class Gate(proc.Gated):
+            def __init__(self, *args, **kw):
+                self.w = 74
+                self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=childwait)
+
+            def release(self):
+                events.append('release')
+                if mode == 'gate-close':
+                    return super().release()
+
+            def abort(self):
+                events.append('abort')
+                if mode == 'gate-error':
+                    raise _fault(errno.EINTR)
+                if mode == 'gate-close':
+                    return super().abort()
+
+        def append(path, row):
+            if path.name == 'descendants.jsonl' and mode == 'leader':
+                events.append('append EACCES')
+                raise _fault(errno.EACCES)
+
+        def on_disk(path):
+            if mode == 'disk':
+                events.append('disk EIO')
+                raise _fault(errno.EIO)
+            return True
+
+        def fstat(fd):
+            if mode == 'fstat':
+                events.append('fstat EIO')
+                raise _fault(errno.EIO)
+            return mock.Mock(st_dev=1, st_ino=2)
+
+        def flock(fd, *args):
+            if mode == 'flock':
+                events.append('flock EACCES')
+                raise _fault(errno.EACCES)
+
+        def opened(*args, **kw):
+            assert args[0] == 'fake.lock', args
+            events.append('opened 71')
+            return 71
+
+        def inherit(fd):
+            events.append('inherit EIO')
+            raise _fault(errno.EIO)
+
+        def scan(t):
+            events.append('scan')
+            return prepare_wrap.Tracked.add(t, 5000004)
+
+        def pidfd(pid, start):
+            if pid == 5000004:
+                events.append('scan EMFILE')
+                raise _fault(errno.EMFILE)
+            return 72
+        replace = os.replace
+
+        def write(src, dst):
+            if mode == 'terminal' and 'ended' in w.rec:
+                events.append('replace EACCES')
+                raise _fault(errno.EACCES)
+            return replace(src, dst)
+        fakes = [(prepare_wrap.disk, 'on_disk', on_disk), (prepare_wrap, 'loaded_scopes', lambda *a: []),
+                 (signal, 'signal', lambda *a: None), (prepare_wrap, 'Gated', Gate), (prepare_wrap, 'cgroup_of', place),
+                 (prepare_wrap, 'show', show), (lifecycle, 'cgroup_id', ident), (prepare_wrap, 'start_time', start),
+                 (os, 'getpgid', lambda pid: 1), (lifecycle, 'pidfd_for', pidfd),
+                 (prepare_wrap, 'process_cgroup', lambda pid: cg), (prepare_wrap, 'ids', lambda p: {}),
+                 (prepare_wrap, 'reap_pass', one_pass), (prepare_wrap, 'append_jsonl', append),
+                 (prepare_wrap, 'systemctl', systemctl), (prepare_wrap.Tracked, 'scan', scan), (os, 'close', close),
+                 (os, 'replace', write), (os, 'write', lambda fd, b: len(b)), (os, 'open', opened),
+                 (os, 'fstat', fstat), (os, 'get_inheritable', inherit),
+                 (prepare_wrap.locks, 'check_facility', lambda ls: {'registered': True, 'lock': {'dev': 1, 'ino': 2}}),
+                 (prepare_wrap.fcntl, 'flock', flock)]
+        with contextlib.ExitStack() as stack:
+            for target, name, value in fakes:
+                stack.enter_context(mock.patch.object(target, name, value))
+            try:
+                rc = w.run()
+            except Exception as exc:  # noqa: BLE001 -- what left the entry point
+                rc = repr(exc)
+        path = self.root / 'wrapper.json'
+        rec = json.loads(path.read_text()) if path.is_file() else None
+        return rc, rec, events
+
+    def verdict(self):
+        """Codex's oracle for the mode: the exit, no forwarded kill, the fault named, a terminal record, each
+        descriptor closed once and the lock closed."""
+        rc, rec, events = self.run()
+        named = {'lock': 'EINTR', 'leader': 'EACCES', 'compound': 'EMFILE', 'start': 'EMFILE', 'scan': 'EMFILE',
+                 'terminal': 'EACCES', 'nonzero': 'EINTR'}.get(self.mode, '')
+        text = json.dumps(rec) + str(self.said)
+        closes = [e[1] for e in events if e[0] == 'close']
+        meets = rc == (7 if self.mode == 'nonzero' else 1) and not any(e[0] == 'kill' for e in events) \
+            and named in text and (rec is not None or self.mode == 'terminal') and len(closes) == len(set(closes)) \
+            and (self.mode == 'disk' or 71 in closes)
+        return meets, {'rc': rc, 'events': events, 'shows': self.reads, 'record': rec, 'said': self.said}
+
+
+class Pk1F2Identity(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 2 N1 (PK1-R-200, PK1-R-201, PK1-R-202, PK1-R-205, PK1-R-254 OWN-R2-M3): one identity
+    primitive, verify(claim) -> Verified | Refused, and signals that reach only what it verified. A claim is pid,
+    start and cgroup (a unit's MainPID: the manager's MainPID and InvocationID too); a read that fails, a value that is
+    None, empty or unparsable, or a mismatch is Refused, its pidfd released. Each row is Codex's or agy's round 2 cell
+    through its entry point: Guardian.handle(register) and the teardown it drives, reap() as `--reap` calls it,
+    Wrap.run (the gate's forward), the wrapper's takeover (own_cleanup)."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def cells(self, run, modes, *args):
+        for mode in modes:
+            with self.subTest(cell=mode):
+                root = self.root / f'{run.__name__}-{mode}'
+                root.mkdir()
+                meets, detail = run(self, root, *args, mode)
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r200_r254_a_main_pid_is_registered_only_when_start_cgroup_and_manager_all_verify(self):
+        """PK1-R-200 (review.log A4 start, A5 gone-cgroup), A9 changed-path, and the rows that held at 5a37cf1db (A1-A3,
+        A6-A8). `invocation` kills OWN-R2-M3 (the InvocationID re-read dropped, PK1-R-254) and `changed-main` A201
+        (the MainPID compare dropped)."""
+        self.cells(_r2_mainpid, ('start', 'gone-cgroup', 'changed-path', 'sibling', 'invocation', 'changed-main',
+                                 'exit', 'timeout', 'read-and-close'))
+
+    def test_pk1_r201_reap_verifies_a_recorded_rows_pid_start_and_cgroup(self):
+        """PK1-R-201 (boundaries.log B3 outside-leader, B4 outside-recorded, B5 read-error): `record=False` never turns
+        verification off; the controls (B1 inside, B2 another start: GONE) keep their outcome."""
+        self.cells(_r2_reap, ('outside-leader', 'outside-recorded', 'read-error', 'control-inside', 'control-changed'))
+
+    def test_pk1_r202_the_gate_forwards_a_signal_only_for_a_verified_scope_identity(self):
+        """PK1-R-202 (review.log A108 untrusted: the first show exited 1 with its properties; A109 missing: no
+        InvocationID in either show): Wrap.run never forwards `kill --kill-whom=all` from an answer that was not
+        checked, nor from an empty identity."""
+        for mode in ('untrusted', 'missing'):
+            with self.subTest(cell=mode):
+                root = self.root / f'wrap-{mode}'
+                root.mkdir()
+                meets, detail = _R2Wrap(self, root, mode).verdict()
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r205_the_takeover_validates_its_manifest_before_it_holds_a_row(self):
+        """PK1-R-205 (review.log A97 read: manifest.json EACCES; A98 null: a row whose start is null; A99 partial: a
+        valid row, then one that is not a row): the takeover never proves over a manifest it could not read or
+        validate, and leaves no pidfd."""
+        self.cells(_r2_takeover, ('read', 'null', 'partial'))
 
 
 if __name__ == '__main__':
