@@ -1181,13 +1181,14 @@ class Manifest:
             setattr(m, kind, rows)
         return m
 
-    def forget_group(self, group: str) -> None:
-        """Only after proof: the later whole cleanup owns facilities, not the already released group."""
-        for p in self.processes:
-            if p.get('group') == group and p.get('fd') is not None:
-                os.close(p['fd'])
+    def forget_group(self, group: str) -> list[Fault]:
+        """Only after proof: the later whole cleanup owns facilities, not the already released group. Each pidfd of the
+        group is released in its own boundary and the group's rows are forgotten whatever a close returned (FIX6-N1):
+        never raises; the faults (`pidfd close`) are returned for the caller's record (as `close`)."""
+        faults = release_rows([p for p in self.processes if p.get('group') == group])
         for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
             setattr(self, kind, [r for r in getattr(self, kind) if r.get('group') != group])
+        return faults
 
     def describe(self) -> dict:
         strip = lambda rows: [{k: v for k, v in r.items() if k != 'fd'} for r in rows]  # noqa: E731
@@ -2001,19 +2002,25 @@ class Manifest:
             and not state.get('InvocationID')
 
     def close(self) -> list[Fault]:
-        """Release every registered pidfd, each close in its own boundary (LOW24-R-650): never raises. Linux releases a
-        descriptor whatever its close returns, so a failed one is not retried, its row holds nothing any more and the
-        later rows are still released. The faults (`pidfd close`) are returned in order, for the caller's record."""
-        faults = []
-        for row in self.processes:
-            fd, row['fd'] = row.get('fd'), None
-            if fd is None:
-                continue
-            try:
-                os.close(fd)
-            except OSError as exc:
-                faults.append(Fault(f'pidfd of {row["pid"]} not released', 'pidfd close', exc.errno, str(exc)))
-        return faults
+        """Release every registered pidfd, each close in its own boundary (LOW24-R-650, `release_rows`): never
+        raises; the faults (`pidfd close`) are returned in order, for the caller's record."""
+        return release_rows(self.processes)
+
+
+def release_rows(rows) -> list[Fault]:
+    """os.close of each row's pidfd (`fd`), each in its own boundary (LOW24-R-650, FIX6-N1). Linux releases a descriptor
+    whatever its close returns, so a failed one is not retried, its row holds nothing any more and the later rows are
+    still released. Never raises; the faults (`pidfd close`) are returned in order, for the caller's record."""
+    faults = []
+    for row in rows:
+        fd, row['fd'] = row.get('fd'), None
+        if fd is None:
+            continue
+        try:
+            os.close(fd)
+        except OSError as exc:
+            faults.append(Fault(f'pidfd of {row["pid"]} not released', 'pidfd close', exc.errno, str(exc)))
+    return faults
 
 
 class _Refused(str):
