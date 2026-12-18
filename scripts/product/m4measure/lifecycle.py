@@ -1201,8 +1201,15 @@ class Manifest:
                         failed = at_step(exc, 'process stat') if isinstance(exc, OSError) else stat_unparsed(pid, exc)
                         failed.cgroup_what = f'main process {pid} of {rec["name"]} not checked'
                         raise failed from exc
-                    self.register({'kind': 'process', 'pid': pid, 'start': start,
-                                   'role': rec['role'], 'group': item['group']})
+                    try:
+                        fd = pidfd_for(pid, start)  # DC-PK1-LIFE M1: held first, its start time read after the open
+                    except OSError as exc:  # E3 (fix 5c): a process that could not be checked is refused
+                        exc.cgroup_what = identity_fault(exc, pid, start, 'register').what
+                        raise
+                    if fd is not None:
+                        self._main_verified(rec, pid, fd)
+                    self.processes.append({'pid': pid, 'start': start, 'role': rec['role'], 'fd': fd,
+                                           'alive_at_registration': fd is not None, 'group': item['group']})
             self.units.append(rec)
         elif kind == 'scope':
             rec = {'name': item['name'], 'cgroup': item.get('cgroup'), 'dev': None, 'ino': None,
@@ -1262,6 +1269,37 @@ class Manifest:
                 raise ValueError('an object cannot change its registered group')
             rec['group'] = item['group']
         return {k: v for k, v in rec.items() if k != 'fd'}
+
+    def _main_verified(self, rec: dict, pid: int, fd: int) -> None:
+        """DC-PK1-LIFE M1 (PK1-R-100): the group unit's MainPID `pid`, held by `fd` (its start time already checked
+        after the open), is that unit's main process only when, read after the open, /proc/<pid>/cgroup names the
+        unit's ControlGroup or a path beneath it, and the manager, asked again, still names that MainPID and the same
+        InvocationID. A process gone by then (its /proc read says so) is not checked further: its pidfd reports the
+        end. A read that failed or a mismatch releases the pidfd (M3) and refuses the registration by step and errno,
+        or by the differing field: a pid reused by another process is never registered, so never signalled."""
+        what = f'pidfd of {pid} not released'
+        try:
+            cg = process_cgroup(pid)
+        except OSError as exc:
+            at_step(exc, 'process cgroup')
+            exc.cgroup_what = f'main process {pid} of {rec["name"]} not checked'
+            release(fd, 'pidfd close', what)
+            raise
+        why = None
+        if cg is not None and not (cg == rec['cgroup'] or cg.startswith(rec['cgroup'].rstrip('/') + '/')):
+            why = f'field cgroup: /proc/{pid}/cgroup names {cg!r}, not {rec["cgroup"]} or beneath it'
+        elif cg is not None:
+            again, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
+            refused = manager_fault('show', again, fault)
+            if refused is not None:
+                why = f'{refused.what}: {refused.render()}'
+            elif again.get('MainPID') != str(pid):
+                why = f'field MainPID: the manager now names {again.get("MainPID")!r}, not {pid}'
+            elif again.get('InvocationID') != rec['invocation_id']:
+                why = f'field InvocationID: the manager now names {again.get("InvocationID")!r}, not the one read'
+        if why is not None:
+            release(fd, 'pidfd close', what)
+            raise ValueError(f'group unit {rec["name"]}: main process {pid} not verified: {why}: not registered')
 
     def group_snapshot(self, group: str) -> 'Manifest':
         """A frozen subset, with independent pidfds. Cleanup never visits objects outside this group."""
