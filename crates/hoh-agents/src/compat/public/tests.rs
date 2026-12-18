@@ -567,6 +567,64 @@ fn test_027_01_s2b5_fix1c_the_claude_accept_probes_cover_the_api_error_result() 
 }
 
 #[test]
+fn test_027_01_s2b5_fix1e_the_claude_accept_probes_cover_the_api_error_assistant() {
+    // As S2B3-R-200: each member the assistant API-error message adds (DC-LIVESHAPE Amendment 4 D2) is probed by the
+    // family's own fixture, mapped is_api_error_message and the five reviewed_ignored members alike, and a reject probe
+    // puts one more member beside them.
+    let family = built()
+        .family("claude-stream-json-v1")
+        .expect("claude-stream-json-v1");
+    let fixture: PublicFixture =
+        serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("fixture");
+    let (truth, why) = reviewed_keys_case(&keys_of("claude-stream-json-v1"), &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    let table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    let mut unprobed = Vec::new();
+    for (list, name) in [
+        ("mapped", "is_api_error_message"),
+        ("reviewed_ignored", "error"),
+        ("reviewed_ignored", "api_error_status"),
+        ("reviewed_ignored", "api_error_type"),
+        ("reviewed_ignored", "api_error"),
+        ("reviewed_ignored", "api_error_params"),
+    ] {
+        let mut without = table.clone();
+        let members = &mut without["frames"]["assistant"][list];
+        let had = match members {
+            Value::Object(map) => map.remove(name).is_some(),
+            Value::Array(items) => {
+                let before = items.len();
+                items.retain(|v| v != name);
+                items.len() < before
+            }
+            _ => false,
+        };
+        if !had {
+            unprobed.push(name);
+            continue;
+        }
+        let without =
+            keys::Table::parse(&serde_json::to_vec(&without).expect("JSON")).expect("keys");
+        let (truth, why) = reviewed_keys_case(&without, &fixture);
+        if truth != Truth::No || !why.contains("accept probe") {
+            unprobed.push(name);
+        }
+    }
+    assert!(unprobed.is_empty(), "no accept probe needs {unprobed:?}");
+    assert!(
+        fixture
+            .reviewed_keys
+            .reject
+            .iter()
+            .any(|f| f["type"] == "assistant"
+                && f["is_api_error_message"] == true
+                && f.get("x_api_error").is_some()),
+        "no reject probe beside the API-error members"
+    );
+}
+
+#[test]
 fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
     // S2B3-R-200: the reviewed_ignored member S2-b3 added (pi-ai 1.8.0 Usage.imageOutput) is probed by the family's own
     // fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the table lost it. Adding only
