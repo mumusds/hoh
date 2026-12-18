@@ -1,8 +1,8 @@
 //! IDLERSS-01 (DC-IDLERSS I2): the compact mark names exactly the references, objects and diagnostics the mark named
 //! before it was compacted, so a collection deletes the same objects.
 //!
-//! The expected side is `reference.rs`, the resolver as it was at 1a42e3648, byte for byte (the first test holds its
-//! digest), compiled for tests only. It is independent of the compact mark: it keeps its own sets of Strings and its
+//! The expected side is `reference.rs`, the resolver at 1a42e3648 with only the GCDIAG-01 diagnostic index added.
+//! The first test pins both versions. This test-only resolver keeps its own sets of Strings and its
 //! own table walk and shares with the code under test only what this change does not touch (object paths, the event
 //! kinds, sha256). What it would let go is computed here from the rows and files, not by the collection's discovery.
 use super::*;
@@ -54,8 +54,28 @@ const OWNERS: [&str; 30] = [
 
 #[test]
 fn idlerss_01_the_reference_resolver_is_the_one_before_the_change() {
+    let source = include_str!("reference.rs");
     assert_eq!(
-        crate::context::sha256_hex(include_bytes!("reference.rs")),
+        crate::context::sha256_hex(source.as_bytes()),
+        "e9fa8648ba124f7556ce1eb0e407665408190811266aebca40dd89830b62bb95"
+    );
+    // Undo exactly the three GCDIAG-01 edits and still require the original resolver byte for byte.
+    let original = source
+        .replace("    seen_diagnostics: HashSet<String>,\n", "")
+        .replace(
+            r#"        let line = format!("object root {kind}/{id}: {why}");
+        self.closure.seen_diagnostics.insert(line.clone());
+        self.closure.diagnostics.push(line);"#,
+            r#"        self.closure
+            .diagnostics
+            .push(format!("object root {kind}/{id}: {why}"));"#,
+        )
+        .replace(
+            "if self.seen_diagnostics.insert(diagnostic.clone()) {",
+            "if !self.diagnostics.contains(&diagnostic) {",
+        );
+    assert_eq!(
+        crate::context::sha256_hex(original.as_bytes()),
         REFERENCE_SHA256
     );
 }

@@ -13,6 +13,7 @@ type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
 pub(super) struct Closure {
     pub refs: BTreeSet<Reference>,
     pub diagnostics: Vec<String>,
+    seen_diagnostics: HashSet<String>,
     pub hashes: HashSet<String>,
     documents: HashMap<DocumentKey, FileIdentity>,
 }
@@ -69,9 +70,9 @@ struct Resolver<'a> {
 const RESOLVE_AFTER_MARK_BOUND: usize = 64;
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
-        self.closure
-            .diagnostics
-            .push(format!("object root {kind}/{id}: {why}"));
+        let line = format!("object root {kind}/{id}: {why}");
+        self.closure.seen_diagnostics.insert(line.clone());
+        self.closure.diagnostics.push(line);
     }
     fn hash(&mut self, kind: &str, id: &str, sha: &str, artifact: Option<String>) {
         if crate::objects::object_path(self.root, sha).is_err() {
@@ -754,7 +755,7 @@ impl Closure {
         self.hashes.extend(other.hashes);
         // The refresh walks the authority tables again: a root diagnosed at the mark is the same diagnosis.
         for diagnostic in other.diagnostics {
-            if !self.diagnostics.contains(&diagnostic) {
+            if self.seen_diagnostics.insert(diagnostic.clone()) {
                 self.diagnostics.push(diagnostic);
             }
         }
