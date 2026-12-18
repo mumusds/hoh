@@ -1437,10 +1437,9 @@ CALL_SITES = {  # call: the (file, function) that may make it, each with its rea
                  ('lifecycle.py', 'release_fds'): 'several descriptors, each in its own boundary, faults returned',
                  ('lifecycle.py', 'release_rows'): 'each held row pidfd in its own boundary, faults returned'},
     'signal.pidfd_send_signal': {('lifecycle.py', 'send'): 'the one signal primitive, through a held pidfd only'},
-    'os.pidfd_open': {('lifecycle.py', 'pidfd_for'): 'the identity primitive: opened first, start checked after',
-                      ('lifecycle.py', '_signal_member'): 'a cgroup member opened, then its cgroup checked beneath',
-                      ('lifecycle.py', 'send_child'): 'our own unreaped child, whose pid cannot be reused',
-                      ('wrapper.py', 'Run.run'): 'our own unreaped workload child, held from its spawn'},
+    # Lead ruling Q-N1 (fix 2b): a cgroup member, our own child and the workload child are held through verify now;
+    # their three entries left with their call sites (the still-exists test refuses a stale entry).
+    'os.pidfd_open': {('lifecycle.py', 'pidfd_for'): 'the identity primitive: opened first, start checked after'},
     'os.kill': {}, 'os.killpg': {}, 'signal.pthread_kill': {},
     'systemctl kill': {('prepare_wrap.py', 'Wrap.forward'): 'the gate forward, on the identity Wrap.run verified'},
 }
@@ -1552,6 +1551,66 @@ class GuardPk1F2Primitives(unittest.TestCase):
         self.assertEqual(call_site_violations('lifecycle.py', allowed), [])
         self.assertEqual([c for c, _w, _l in call_site_violations('guardian.py', allowed)],
                          ['os.close', 'signal.pidfd_send_signal'], 'a primitive is allowed in its own file only')
+
+
+# Lead ruling Q-N1 (DC-PK1-LIFE N1): `send` refuses at run time anything that is not a Verified; a Verified is made
+# only by `verify`, and by `held_again` as the dup of one. Any other construction in the lifecycle scope is refused.
+VERIFIED_MAKERS = {('lifecycle.py', 'verify'): 'the one identity primitive: every read after the open matched',
+                   ('lifecycle.py', 'held_again'): 'the dup of a Verified pidfd, the same process and claim'}
+
+
+class _VerifiedMakers(_CallSites):
+    """Each construction of a Verified (`Verified(...)`, `<module>.Verified(...)`, `Verified.__new__(...)`) with the
+    qualified function it is in."""
+
+    def visit_Call(self, node):
+        name = dotted(node.func) or ''
+        if name.split('.')[-1] == 'Verified' or name.endswith('Verified.__new__'):
+            self.found.append((name, self.where(), node.lineno))
+        self.generic_visit(node)
+
+
+def verified_maker_violations(rel, source):
+    """(call, function, line) of every construction of a Verified outside VERIFIED_MAKERS, in `rel` (a file name)."""
+    visitor = _VerifiedMakers()
+    visitor.visit(ast.parse(source))
+    return [(call, where, line) for call, where, line in visitor.found if (Path(rel).name, where) not in VERIFIED_MAKERS]
+
+
+class GuardPk1F2bVerified(unittest.TestCase):
+    """Lead ruling Q-N1 (fix 2b): only verify (and held_again, its dup) makes the Verified that send takes, in
+    lifecycle.py, guardian.py, prepare_wrap.py and wrapper.py; each refusal with a planted negative."""
+
+    def test_pk1_f2b_qn1_a_verified_is_made_only_by_verify_and_its_dup(self):
+        base = ROOT / 'scripts/product/m4measure'
+        seen = set()
+        for rel in LIFECYCLE_SCOPE:
+            source = (base / rel).read_text()
+            with self.subTest(file=rel):
+                self.assertEqual(verified_maker_violations(rel, source), [], rel)
+            visitor = _VerifiedMakers()
+            visitor.visit(ast.parse(source))
+            seen |= {(rel, where) for _call, where, _line in visitor.found}
+        for site, why in VERIFIED_MAKERS.items():
+            with self.subTest(site=site):
+                self.assertIn(site, seen, 'a stale maker entry')
+                self.assertGreaterEqual(len(why.split()), 6, why)
+
+    def test_pk1_f2b_qn1_negatives_a_planted_verified_is_refused(self):
+        planted = (
+            ('lifecycle.py', 'def hold(fd, claim):\n    return Verified(fd, claim, "/")\n', 'Verified'),
+            ('prepare_wrap.py', 'def hold(fd, claim):\n    return lifecycle.Verified(fd, claim, "/")\n',
+             'lifecycle.Verified'),
+            ('wrapper.py', 'class Run:\n    def run(self, fd):\n        return Verified.__new__(Verified, fd, None, "/")\n',
+             'Verified.__new__'),
+            ('lifecycle.py', 'def send(fd, sig):\n    return (lambda: Verified(fd, None, "/"))()\n', 'Verified'),
+        )
+        for rel, source, call in planted:
+            with self.subTest(file=rel, call=call):
+                self.assertEqual([c for c, _w, _l in verified_maker_violations(rel, source)], [call], source)
+        allowed = 'def verify(claim):\n    return Verified(3, claim, "/")\ndef held_again(fd):\n    return Verified(4, 0, 0)\n'
+        self.assertEqual(verified_maker_violations('lifecycle.py', allowed), [])
+        self.assertEqual(len(verified_maker_violations('guardian.py', allowed)), 2, 'a maker is allowed in lifecycle only')
 
 
 if __name__ == '__main__':
