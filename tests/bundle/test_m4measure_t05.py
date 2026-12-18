@@ -574,6 +574,148 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(getattr(error.exception, 'public_detail', None), public)
 
 
+class PreparationReasons(unittest.TestCase):
+    """TEST-012-01. The debug driver prints only step. Release can also publish public_detail."""
+
+    def setUp(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from unittest.mock import mock_open
+        import t05_setup
+
+        self.setup = t05_setup
+        priv = SimpleNamespace(root=ROOT, exec_id='fixture')
+        chain = self.chain = t05_setup.Blocks(priv, Path('hoh'), Path('m4_measure'),
+                                              helper=Path('helper'), ledger=None)
+        chain.load_run, chain.c1, chain.watermark, chain.x = 'R', 'C1', 3, 'MARK'
+        chain.expected, chain.records = Path('expected'), {}
+        chain.spec = dict(spec_id='spec', spec_revision=1)
+        chain.initial_bindings = dict(cto=dict(model='MARK-before'))
+        chain.next_bindings = dict(cto=dict(model='after-MARK'))
+        chain.old_cto = dict(agent='claude', model='MARK-before', role_epoch=1)
+        self.team = [dict(role='cto', agent='claude', model='after-MARK', role_epoch=2)]
+
+        target = dict(task_id='R-target', title='title', role='reader', writer=False,
+                      requirement_ids=[], depends_on=['R-MARK'])
+        proposal = dict(kind='create_tasks', plan=dict(tasks=[dict(task_id='R-MARK'), target]))
+        message = dict(run_id='R', attempt_id='A', message_id='M', causation_id='cause', payload=proposal)
+        self.sent = [dict(message=message)]
+        chain.fixture_rows = lambda name: [dict(messages=self.sent)]
+        self.tasks = [dict(task_id='R-target', role='reader', writer=False, requirement_ids=[],
+                           dependencies=['R-MARK'], depends_on=['R-MARK'], spec_id='spec', lease=None,
+                           lease_holder=None, parent_task_id=None, deadline=None, budget={}, revision=0, state='READY')]
+        chain.get = lambda path: {'/v1/runs/R/tasks?limit=500': dict(items=self.tasks, next_cursor=None),
+                                  '/v1/runs/R/team': dict(items=self.team)}[path]
+        self.decision = dict(decision_id='A/M', causation_id='cause', output_id='A/output/0',
+                             kind='create_tasks', payload=deepcopy(proposal), decided_at='now')
+        self.plan = dict(decision_id='A/M', tasks=[dict(task_id='R-target', state='READY', title='title')])
+        self.handoff = {
+            'run_id': 'R', 'role': 'cto', 'role_epoch': 2, 'message_id': 'R/session-start/cto/2',
+            'from': dict(agent='claude', model='MARK-before', role_epoch=1, session_id='R/session/cto/1'),
+            'to': dict(agent='claude', model='after-MARK', role_epoch=2),
+            'candidate_id': None, 'spec_revision': 1,
+            'state': dict(applied_decision_ids=['A/M'], open_issue_ids=[], queued_input_ids=[], unacked_message_ids=[]),
+        }
+        for seq, (kind, payload) in enumerate([('decision.applied', self.decision), ('plan.imported', self.plan),
+                                               ('handoff.prepared', self.handoff)], 1):
+            chain.events.append(dict(kind=kind, payload=payload, seq=seq, run_id='R', project_id='P',
+                                     event_id=str(seq), at='now'))
+        # Exercise the real serializers and marker checks without persisting synthetic block bodies.
+        self.enterContext(patch.object(Path, 'open', mock_open()))
+
+    def reason(self, expected, operation=None):
+        with self.assertRaises(self.setup.setup.StepFailed) as caught:
+            (operation or self.chain._structured)()
+        error = caught.exception
+        self.assertEqual(error.step, expected)
+        self.assertIsNone(getattr(error, 'public_detail', None))
+
+    def test_012_01_valid_structured_blocks(self):
+        self.chain._structured()
+        self.assertEqual(list(self.chain.records), ['decision', 'task', 'handoff'])
+
+    def test_012_01_decision_count(self):
+        self.sent.append(self.sent[0])
+        self.reason('decision.count')
+
+    def test_012_01_plan_count(self):
+        self.chain.events.remove(self.chain.events[1])
+        self.reason('plan.count')
+
+    def test_012_01_plan_identity(self):
+        self.plan['decision_id'] = 'other'
+        self.reason('plan.identity')
+
+    def test_012_01_decision_identity(self):
+        self.decision['decision_id'] = 'other'
+        self.reason('decision.identity')
+
+    def test_012_01_decision_time(self):
+        self.chain.events[0]['at'] = ''
+        self.reason('decision.time')
+
+    def test_012_01_decision_payload(self):
+        self.decision['causation_id'] = 'unpublished text'
+        self.reason('decision.payload')
+
+    def test_012_01_task_import_count(self):
+        self.plan['tasks'].clear()
+        self.reason('task.import_count')
+
+    def test_012_01_task_title(self):
+        self.plan['tasks'][0]['title'] = 'other'
+        self.reason('task.title')
+
+    def test_012_01_task_count(self):
+        self.tasks.append(self.tasks[0])
+        self.reason('task.count')
+
+    def test_012_01_task_payload(self):
+        self.tasks[0]['revision'] = 1
+        self.reason('task.payload')
+
+    def test_012_01_handoff_count(self):
+        self.chain.events.pop()
+        self.reason('handoff.count')
+
+    def test_012_01_handoff_cto_count(self):
+        self.team.clear()
+        self.reason('handoff.cto_count')
+
+    def test_012_01_handoff_binding(self):
+        self.team[0]['role_epoch'] = 1
+        self.reason('handoff.binding')
+
+    def test_012_01_handoff_decisions(self):
+        self.chain.events.append(dict(kind='decision.applied', run_id='R', seq=2,
+                                      payload=dict(decision_id='unemitted')))
+        self.reason('handoff.decisions')
+
+    def test_012_01_handoff_payload(self):
+        self.handoff['candidate_id'] = 'unexpected'
+        self.reason('handoff.payload')
+
+    def test_012_01_record_marker_count(self):
+        self.reason('record.marker_count', lambda: self.chain._record('decision', self.chain.events[0], b'MARK'))
+
+    def test_012_01_record_boundaries(self):
+        self.reason('record.boundaries', lambda: self.chain._record('tool', self.chain.events[0], b'.MARK.MARK'))
+
+    def test_012_01_record_identity(self):
+        self.chain.events[0]['seq'] = self.chain.watermark + 1
+        self.reason('record.identity')
+
+    def test_012_01_artifact_count(self):
+        payload = dict(artifacts=[dict(kind='stdout'), dict(kind='stdout')])
+        self.reason('artifact.count', lambda: self.setup.artifact(payload, 'stdout'))
+
+    def test_012_01_generic_fallback(self):
+        def unexpected(name):
+            raise self.setup.setup.StepFailed('decision', 'unpublished text')
+        self.chain.fixture_rows = unexpected
+        self.reason('SETUP_STEP_FAILED')
+
+
 def block_body(kind):
     size = 20 << 20 if kind == 'tool' else 400
     return b'X' + kind.encode().ljust(size - 2, b'.') + b'X'
