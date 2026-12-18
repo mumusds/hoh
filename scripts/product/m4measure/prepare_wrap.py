@@ -381,7 +381,9 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
 
     def shown(phase: str) -> dict:
         state, fault = lifecycle.caught_manager('unit show', lambda: show(unit, env))
-        ledger.add(phase, fault)
+        # DC-PK1-LIFE N2 (PK1-R-206): a non-zero answer is the pass's fault the moment it is read; a later answer
+        # never removes it.
+        ledger.add(phase, lifecycle.manager_fault('show', state, fault))
         return state
 
     def unsettled(seen) -> bool:
