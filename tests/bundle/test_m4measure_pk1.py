@@ -404,5 +404,29 @@ class Pk1Release(unittest.TestCase):
         self.assertEqual(self.released(before), set())
 
 
+class Pk1ReleaseWording(unittest.TestCase):
+    """LOW24-R-651: in cgroup_signal a member's pidfd close that failed after its signal was entered as 'member X not
+    signalled'. It is a release (E4): 'pidfd of X not released', as pidfd_for and Manifest.close name it; the signal
+    stands."""
+
+    inject = low24.Low24Fix5Sweep.inject
+
+    def test_pk1_r651_a_release_that_failed_after_the_signal_is_named_a_release(self):
+        for entry in ('cleanup', 'reap_pass'):
+            with self.subTest(entry=entry):
+                case = low24._CleanupSweep(low24._root(self), entry)
+                victim = case.pids[0]
+                self.inject(case, lambda step, subject, n, victim=victim: errno.EINTR
+                            if (step, subject) == ('pidfd close', victim) else None)
+                proof = case.run()
+                self.assertFalse(proof['ok'], proof)
+                self.assertIn((victim, signal.SIGTERM), case.sent)
+                lines = [line for line in proof['problems'] if 'step=pidfd close' in line]
+                named = f'pidfd of {victim} not released: step=pidfd close; errno=EINTR'
+                self.assertTrue(lines and all(named in line for line in lines), lines)
+                self.assertFalse(any(f'member {victim} not signalled' in line for line in proof['problems']),
+                                 proof['problems'])
+
+
 if __name__ == '__main__':
     unittest.main()
