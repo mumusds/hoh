@@ -2267,7 +2267,7 @@ fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names
             Mode::Claude,
             json!({"type":"assistant","uuid":"u","authorization":secret,"env":{"TOKEN":secret},"x_api_key":secret,
                 "message":{"id":"m","x_future":secret,"content":[{"type":"text","text":"visible"}]}}),
-            "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：",
+            "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 4；原因：",
             [
                 "assistant/\"authorization\": key outside the reviewed set",
                 "assistant/\"env\": key outside the reviewed set",
@@ -2334,7 +2334,7 @@ fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names
     assert_eq!(diagnostics.len(), 1, "{parts:?}");
     assert_eq!(
         diagnostics[0].text,
-        "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：\nassistant/\"authorization\": key outside the reviewed set"
+        "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 4；原因：\nassistant/\"authorization\": key outside the reviewed set"
     );
     assert!(!diagnostics[0].redacted);
 }
@@ -4610,7 +4610,7 @@ fn ctxuse_e2_r204_init_outside_the_review_is_reported() {
                 .map(|p| p.text.as_str())
                 .collect::<Vec<_>>(),
             [format!(
-                "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 3；原因：\n{finding}"
+                "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 4；原因：\n{finding}"
             )],
             "{parts:?}"
         );
@@ -5035,10 +5035,186 @@ fn test_011_05_s2b5_fix1b_a_recorded_failed_message_start_is_no_unreviewed_shape
     );
 }
 
+/// pi 1.5.0, 1.6.0 and 1.8.0's `errorMessage` after the fake provider answered 429 with a per-minute token limit.
+const S2B5F2_PI_429_TOKENS: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
+/// ... after a 429 with the account's rate limit (rpc-fault-usage-limit).
+const S2B5F2_PI_429_ACCOUNT: &str = r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#;
+/// ... after a 503.
+const S2B5F2_PI_503: &str =
+    r#"503 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+/// ... after a 400 about the credit balance (rpc-fault-billing-no-retry).
+const S2B5F2_PI_400_BILLING: &str = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+/// ... after a 402 (rpc-fault-402-payment).
+const S2B5F2_PI_402: &str = r#"402 {"type":"error","error":{"type":"billing_error","message":"Payment required: your account has an outstanding balance."}}"#;
+/// ... after a 403 (rpc-fault-403-permission). "API key" has a space: none of the secret keywords.
+const S2B5F2_PI_403: &str = r#"403 {"type":"error","error":{"type":"permission_error","message":"Your API key does not have permission to use the specified resource."}}"#;
+/// What is published for the 401's one-line `errorMessage`, `401 {..."message":"invalid x-api-key"}}`: the line holds
+/// the secret keyword `api-key`, so the whole line is `[redacted]`.
+const S2B5F2_REDACTED: &str = "[redacted]";
+/// rpc-abort's `errorMessage` (1.5.0 and 1.6.0).
+const S2B5F2_PI_ABORTED: &str = "Request was aborted";
+
+/// M4-T11 S2-b5 fix 2 (S2B5-R-100): every pi `message_end` that carries an `errorMessage` in the committed recordings,
+/// `(<path under tests/fixtures/protocol>, line offsets, public text, redacted)`, written BY HAND: each text copied from
+/// the recording's line (offset + 1) and redacted by the documented rule (docs/m4-native-public-streams.md, 流式去敏
+/// DC-M4T09b: a line holding a secret keyword -- `authorization:`, `bearer `, `api_key`, `api-key`, `apikey`,
+/// `password`, `access_token`, `secret`, `private_key`, `token=`, ASCII case-insensitive -- is replaced whole by
+/// `[redacted]` and the part is marked redacted). No product function computes any of it.
+fn s2b5f2_pi_errors() -> Vec<(&'static str, &'static [u64], &'static str, bool)> {
+    const RETRIES: &[u64] = &[9, 17, 25, 33];
+    vec![
+        (
+            "_provider-faults/pi/1.5.0/rpc-fault-429-retry-after",
+            RETRIES,
+            S2B5F2_PI_429_TOKENS,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.5.0/rpc-fault-503-retry-after",
+            RETRIES,
+            S2B5F2_PI_503,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.5.0/rpc-fault-billing-no-retry",
+            &[9],
+            S2B5F2_PI_400_BILLING,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.5.0/rpc-fault-usage-limit",
+            RETRIES,
+            S2B5F2_PI_429_ACCOUNT,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.6.0/rpc-fault-429-retry-after",
+            RETRIES,
+            S2B5F2_PI_429_TOKENS,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.6.0/rpc-fault-503-retry-after",
+            RETRIES,
+            S2B5F2_PI_503,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.6.0/rpc-fault-billing-no-retry",
+            &[9],
+            S2B5F2_PI_400_BILLING,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.6.0/rpc-fault-usage-limit",
+            RETRIES,
+            S2B5F2_PI_429_ACCOUNT,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-401-authentication",
+            &[9],
+            S2B5F2_REDACTED,
+            true,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-402-payment",
+            &[9],
+            S2B5F2_PI_402,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-403-permission",
+            &[9],
+            S2B5F2_PI_403,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-429-retry-after",
+            RETRIES,
+            S2B5F2_PI_429_TOKENS,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-503-retry-after",
+            RETRIES,
+            S2B5F2_PI_503,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-billing-no-retry",
+            &[9],
+            S2B5F2_PI_400_BILLING,
+            false,
+        ),
+        (
+            "_provider-faults/pi/1.8.0/rpc-fault-usage-limit",
+            RETRIES,
+            S2B5F2_PI_429_ACCOUNT,
+            false,
+        ),
+        ("pi/1.5.0/rpc-abort", &[51], S2B5F2_PI_ABORTED, false),
+        ("pi/1.6.0/rpc-abort", &[14], S2B5F2_PI_ABORTED, false),
+    ]
+}
+
+/// The hand table's error parts of `case`, as `(offset, text, redacted)`.
+fn s2b5f2_pi_errors_of(case: &str) -> Vec<(u64, String, bool)> {
+    s2b5f2_pi_errors()
+        .into_iter()
+        .filter(|(at, ..)| *at == case)
+        .flat_map(|(_, offsets, text, redacted)| {
+            offsets
+                .iter()
+                .map(move |&offset| (offset, text.to_owned(), redacted))
+        })
+        .collect()
+}
+
+#[test]
+fn test_011_05_s2b5_fix2_the_pi_error_table_is_the_recordings() {
+    // S2B5-R-100: the hand table names exactly the recordings' error message_ends, offset by offset, and each text it
+    // publishes unchanged is the recorded errorMessage verbatim; the one row it redacts holds a secret keyword
+    // (`x-api-key`) on its only line. Reads the recordings only, never a product function.
+    let cases: Vec<String> = s2b5_pi_cases().into_iter().map(|(_, case)| case).collect();
+    let mut rows = 0;
+    for (case, _, _, _) in s2b5f2_pi_errors() {
+        assert!(cases.iter().any(|c| c == case), "{case}: no such recording");
+    }
+    for case in &cases {
+        let frames = s2b5_frames(case);
+        let recorded: Vec<(u64, &str)> = frames
+            .iter()
+            .filter(|(_, f)| f["type"] == "message_end")
+            .filter_map(|(at, f)| Some((*at, f["message"]["errorMessage"].as_str()?)))
+            .collect();
+        let want = s2b5f2_pi_errors_of(case);
+        assert_eq!(
+            want.iter().map(|w| w.0).collect::<Vec<_>>(),
+            recorded.iter().map(|r| r.0).collect::<Vec<_>>(),
+            "{case}: the hand table's offsets"
+        );
+        for ((at, text, redacted), (_, raw)) in want.iter().zip(&recorded) {
+            if *redacted {
+                assert!(
+                    text == "[redacted]" && !raw.contains('\n') && raw.contains("x-api-key"),
+                    "{case} line {}",
+                    at + 1
+                );
+            } else {
+                assert_eq!(text, raw, "{case} line {}", at + 1);
+            }
+        }
+        rows += want.len();
+    }
+    assert_eq!(rows, 44, "the recordings' error message_ends");
+}
+
 #[test]
 fn test_011_05_s2b5_fix1b_every_committed_pi_recording_publishes_no_unreviewed_shape() {
     // L8: every committed pi recording, the provider faults included, passes the reviewed keys. The error of a failed
-    // response is published once, from its message_end; the copy its message_start carries changes no part.
+    // response is published once, from its message_end, with the hand table's text and redacted flag (S2B5-R-100: never
+    // computed by a product function); the copy its message_start carries changes no part.
     let cases = s2b5_pi_cases();
     let unreviewed: Vec<_> = cases
         .iter()
@@ -5069,18 +5245,14 @@ fn test_011_05_s2b5_fix1b_every_committed_pi_recording_publishes_no_unreviewed_s
             }
             failed += 1;
         }
-        let ends: Vec<_> = frames
-            .iter()
-            .filter(|(_, f)| f["type"] == "message_end")
-            .filter_map(|(at, f)| Some((*at, redact(f["message"]["errorMessage"].as_str()?).0)))
-            .collect();
+        let ends = s2b5f2_pi_errors_of(case);
         for new in [admitted, admitted_coalescing] {
             let parts = s1e_run(&mut new(Mode::Pi, version), &frames);
             let errors: Vec<_> = parts
                 .iter()
                 .filter(|p| p.activity.as_deref() == Some("error"))
                 .filter(|p| frames[p.received_offset as usize].1["type"] != "response")
-                .map(|p| (p.received_offset, p.text.clone()))
+                .map(|p| (p.received_offset, p.text.clone(), p.redacted))
                 .collect();
             assert_eq!(errors, ends, "{case}");
             assert_eq!(
