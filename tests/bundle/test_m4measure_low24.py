@@ -1000,6 +1000,7 @@ class Low24Fix2(Low24Support, unittest.TestCase):
             with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
                     mock.patch.object(lifecycle, 'cgroup_kill', escalate), \
                     mock.patch.object(lifecycle, 'pidfd_for', fake_pidfd), \
+                    mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: path), \
                     mock.patch.object(lifecycle, 'send', fake_send), \
                     mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
                     mock.patch.object(prepare_wrap, 'show', show), \
@@ -1580,6 +1581,7 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         patches = [
             mock.patch.object(lifecycle, 'CGROUP_ROOT', root),
             mock.patch.object(lifecycle, 'pidfd_for', open_fd),
+            mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: path),
             mock.patch.object(lifecycle, 'send', lambda fd, sig: 'signalled'),
             mock.patch.object(prepare_wrap, 'real_env', return_value={}),
             mock.patch.object(prepare_wrap, 'show', show),
@@ -1764,6 +1766,7 @@ class Low24Fix3(Low24Support, unittest.TestCase):
         try:
             with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
                     mock.patch.object(lifecycle, 'pidfd_for', open_fd), \
+                    mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: path), \
                     mock.patch.object(lifecycle, 'send', lambda fd, sig: 'signalled'), \
                     mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
                     mock.patch.object(prepare_wrap, 'show', return_value={
@@ -2260,6 +2263,7 @@ class Low24Fix4(Low24Support, unittest.TestCase):
         try:
             with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
                     mock.patch.object(lifecycle, 'pidfd_for', open_fd), \
+                    mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: '/' + self._NAME), \
                     mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
                     mock.patch.object(prepare_wrap, 'show', return_value=dict(self._GONE)), \
                     mock.patch.object(prepare_wrap, 'pid_max', self._fake_pid_max), \
