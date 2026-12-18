@@ -2129,30 +2129,29 @@ class Manifest:
 
         if interrupted():
             return aborted()
+        # DC-PK1-LIFE M4 (PK1-R-102): the late units and scopes (drop-ins, the slice) are registered objects of their
+        # own: an earlier object's fault never removes their stop. Only keeping the roots for diagnosis depends on it.
+        steps['order'].append('remove')
+        for u in late_units:
+            if interrupted():
+                return aborted()
+            unit_step(u)
+        for s in late_scopes:
+            if interrupted():
+                return aborted()
+            scope_step(s, True)
         if problems:
             steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
         else:
-            steps['order'].append('remove')
-            for u in late_units:
+            for r in self.roots:
                 if interrupted():
                     return aborted()
-                unit_step(u)
-            for s in late_scopes:
-                if interrupted():
-                    return aborted()
-                scope_step(s, True)
-            if problems:
-                steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
-            else:
-                for r in self.roots:
-                    if interrupted():
-                        return aborted()
-                    ledger = Ledger()
-                    removed = guarded(ledger, 'remove', lambda r=r: self.remove_registered_root(r), 'root not removed')
-                    steps['roots'].append({'path': r['path'], 'result': removed or 'error: the step did not complete'})
-                    if removed is not None and removed not in ('removed', 'absent'):
-                        problems.append(f'root {r["path"]}: {removed}')
-                    problems.extend(ledger.lines(f'root {r["path"]}'))
+                ledger = Ledger()
+                removed = guarded(ledger, 'remove', lambda r=r: self.remove_registered_root(r), 'root not removed')
+                steps['roots'].append({'path': r['path'], 'result': removed or 'error: the step did not complete'})
+                if removed is not None and removed not in ('removed', 'absent'):
+                    problems.append(f'root {r["path"]}: {removed}')
+                problems.extend(ledger.lines(f'root {r["path"]}'))
         # DC-R23c item 3: the last readbacks after the last interrupted() check count only if they completed by the
         # deadline (as in cleanup); a late one leaves the group unproven for the full cleanup.
         verified = bound.call(lambda: list(problems), success=lambda found: not found)
