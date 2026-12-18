@@ -45,10 +45,12 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    matches, clears unreadable, and can prove the scope removed.
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl` and runs one reap_pass (SIGTERM, then `cgroup.kill`, then one stop). It does
-   not loop. It writes `<W>/reap.json` and releases the pidfds before it returns. It returns 1 when the scope is
-   unproven. A missing scope record, an incomplete scope record, or a wrapper that is still running also writes that
-   failure record (`ok` false) and returns 1. Re-invoke `--reap` for another pass. A later pass is self-healing
-   when the scope's cgroup is removed.
+   not loop. It writes `<W>/reap.json` and releases the pidfds before it returns (a release that failed is named in
+   it and fails it). It returns 1 when the scope is unproven. A missing scope record, an incomplete scope record, a
+   wrapper record that is not one (no pid and start, a pid that is not a number), a `descendants.jsonl` that cannot
+   be read or does not parse, or a wrapper that is still running also writes that failure record (`ok` false) and
+   returns 1, with no pass (LOW24-R-453). Re-invoke `--reap` for another pass. A later pass is self-healing when the
+   scope's cgroup is removed.
    `exclusive` refuses at once (MEASUREMENT_BUSY,
    prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
    locks (a preparation that started while it waited).
@@ -743,31 +745,40 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
 
     One reap_pass, then this function returns 1 when the scope is unproven. It does not loop. The failure record
-    is `<W>/reap.json`, and the pidfds are released before the return. A missing scope record, an incomplete scope
-    record, or a wrapper that is still running writes that same failure record and returns 1. Re-invoke `--reap`
-    for another pass. A later pass is self-healing when the scope's cgroup is removed."""
+    is `<W>/reap.json`, and the pidfds are released before the return (each close in its own boundary; a release that
+    failed is named in the record and fails it, FIX6-N1). A missing scope record, an incomplete scope record, a wrapper
+    record that is not one, a descendants record that cannot be read or does not parse (LOW24-R-453), or a wrapper
+    that is still running writes that same failure record and returns 1. Re-invoke `--reap` for another pass. A later
+    pass is self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
     try:
         rec = json.loads((out / 'wrapper.json').read_text())
         scope, wrapper = rec['scope'], rec['wrapper']
         unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
+        # LOW24-R-453: the wrapper's identity is read here too, so a record that is not one is refused like the scope's
+        wrapper_pid, wrapper_start = int(wrapper['pid']), str(wrapper['start'])
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return _reap_refused(out, say, f'{out / "wrapper.json"}: no scope record ({exc})')
-    if not unit.startswith(UNIT_PREFIX) or not cgroup or None in ident:
+        return _reap_refused(out, say, f'{out / "wrapper.json"}: no scope or wrapper record ({type(exc).__name__}: '
+                                       f'{exc})')
+    if not isinstance(unit, str) or not unit.startswith(UNIT_PREFIX) or not isinstance(cgroup, str) or not cgroup \
+            or None in ident:
         return _reap_refused(out, say, f'{out / "wrapper.json"}: the scope record is incomplete')
     try:
-        alive = lifecycle.pidfd_for(int(wrapper['pid']), str(wrapper['start']))
+        alive = lifecycle.pidfd_for(wrapper_pid, wrapper_start)
     except OSError as exc:  # pidfd_for is three-valued (DC-LOW24-CLEANUP-3 E3): unchecked is not gone
         fault = lifecycle.observed(exc, None, 'wrapper not checked').fault.render()
-        return _reap_refused(out, say, f'the wrapper {wrapper["pid"]} could not be checked: {fault}')
+        return _reap_refused(out, say, f'the wrapper {wrapper_pid} could not be checked: {fault}')
     if alive is not None:
         os.close(alive)
-        return _reap_refused(out, say, f'the wrapper {wrapper["pid"]} is still running: it reaps its scope itself')
+        return _reap_refused(out, say, f'the wrapper {wrapper_pid} is still running: it reaps its scope itself')
     env = real_env()
     tracked = Tracked(cgroup, ident, None)
     recorded = [rec.get('leader') or {}]
-    recorded += [json.loads(line) for line in (out / 'descendants.jsonl').read_text().splitlines() if line.strip()] \
-        if (out / 'descendants.jsonl').exists() else []
+    try:  # LOW24-R-453: a descendants record that cannot be read or does not parse is refused with reap.json
+        lines = (out / 'descendants.jsonl').read_text().splitlines() if (out / 'descendants.jsonl').exists() else []
+        recorded += [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError) as exc:
+        return _reap_refused(out, say, f'{out / "descendants.jsonl"}: not read ({type(exc).__name__}: {exc})')
     t0 = now()
     proof: dict = {'ok': False, 'problems': [], 'processes': []}
     left: list = []
