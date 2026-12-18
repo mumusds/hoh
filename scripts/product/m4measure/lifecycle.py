@@ -1624,6 +1624,10 @@ class Manifest:
                     got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(stopped, 0.1)
                     manager['readback'] = last.get('view')
                     manager['readback_result'] = 'stopped' if got.ok else ('late' if got.value else 'unconfirmed')
+                    if got.ok and manager.get('result') == 'not stopped: not proven ours':
+                        # FIX6-N3: a loaded unit of no proven origin ends the wait at once, but its stop stage's fault
+                        # (`identity_unrecorded`) fails the proof: the row never says the object stopped.
+                        manager['readback_result'] = 'not proven ours'
                     if not got.ok:
                         problems.append(f'service {c["name"]}: the manager does not answer it stopped with no restart '
                                         f'pending within the cleanup ({manager["readback_result"]}): {last.get("view")}')
