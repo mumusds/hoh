@@ -46,23 +46,27 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl` and runs one reap_pass (SIGTERM, then `cgroup.kill`, then one stop). It does
    not loop. It writes `<W>/reap.json` and releases the pidfds before it returns (a release that failed is named in
-   it and fails it). It returns 1 when the scope is unproven. A missing scope record, an incomplete scope record, a
-   wrapper record that is not one (no pid and start, a pid that is not a number), a `descendants.jsonl` that cannot
-   be read or does not parse, or a wrapper that is still running also writes that failure record (`ok` false) and
-   returns 1, with no pass (LOW24-R-453). Re-invoke `--reap` for another pass. A later pass is self-healing when the
-   scope's cgroup is removed.
+   it and fails it). It returns 1 when the scope is unproven. Every record is validated as a whole before any row
+   is used (DC-PK1-LIFE M5): a process record (the wrapper, the leader unless it is null, each line of
+   `descendants.jsonl`) is an object whose pid is an int in [1, pid_max], whose start is a non-empty string and whose
+   role, if present, is a string, and `descendants.jsonl` is absent only when its read says FileNotFoundError. A
+   missing or incomplete scope record, one invalid row, a `descendants.jsonl` that cannot be read or does not parse,
+   or a wrapper that is still running writes that failure record (`ok` false, naming the file, the row and the
+   field) and returns 1, with no pass (LOW24-R-453). Re-invoke `--reap` for another pass. A later pass is
+   self-healing when the scope's cgroup is removed.
    `exclusive` refuses at once (MEASUREMENT_BUSY,
    prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
    locks (a preparation that started while it waited).
 6. **Exit.** The command's exit (systemd-run's, which in scope mode runs it with the same pid and passes it back; the
-   lifecycle tests check this); 128+N for a signal N. Exit 0 with no `<R>/manifest.json` is 1.
+   lifecycle tests check this); 128+N for a signal N. Exit 0 with no `<R>/manifest.json` is 1: its presence is
+   decided by its stat, FileNotFoundError only (M5); any other error of that stat is 1 too, named.
 
 A fixture lock pair (`component`, tests only) names its scopes `hoh-m4-prepare-fx<tag>-<exec>.scope`, the tag from the
 fixture lock directory, so `exclusive` on that pair sees exactly its own preparations; on the machine locks every
 `hoh-m4-prepare-*.scope` counts.
 """
 from __future__ import annotations
-import argparse, errno, fcntl, hashlib, json, os, signal, subprocess, sys, time
+import argparse, errno, fcntl, hashlib, json, os, signal, stat, subprocess, sys, time
 from pathlib import Path
 import lifecycle, locks
 from proc import Gated, append_jsonl, cgroup_of, now, process_cgroup, start_time, stat_fields, write_json
@@ -645,9 +649,19 @@ class Wrap:
         code = rc if rc >= 0 else 128 - rc
         if not ok or not released:
             code = code or 1
-        if code == 0 and self.root is not None and not (self.root / 'manifest.json').is_file():
-            self.say(f'FAIL: the command exited 0 without {self.root / "manifest.json"}')
-            return self.finish(1, result='FAIL', reason='NO_MANIFEST')
+        if code == 0 and self.root is not None:
+            manifest = self.root / 'manifest.json'
+            try:  # DC-PK1-LIFE M5: presence by the stat itself, FileNotFoundError only (never Path.is_file)
+                regular = stat.S_ISREG(os.stat(manifest).st_mode)
+            except FileNotFoundError:
+                regular = False
+            except OSError as exc:
+                why = lifecycle.observed(lifecycle.at_step(exc, 'manifest stat'), None, '').fault.render()
+                self.say(f'FAIL: {manifest} not checked: {why}')
+                return self.finish(1, result='FAIL', reason='NO_MANIFEST', detail=f'not checked: {why}')
+            if not regular:
+                self.say(f'FAIL: the command exited 0 without {manifest}')
+                return self.finish(1, result='FAIL', reason='NO_MANIFEST')
         return self.finish(code, result='DONE' if code == 0 else 'FAIL')
 
     def release_tracked(self, tracked: Tracked) -> bool:
@@ -741,6 +755,97 @@ def recorded_alive(pid: int, start: str) -> bool:
         raise
 
 
+PID_MAX = '/proc/sys/kernel/pid_max'
+
+
+def pid_max() -> int:
+    """The kernel's pid_max, the bound of a recorded pid (DC-PK1-LIFE M5). A read that fails is raised at the step
+    `pid_max read`, a text that is not a number as its ValueError: the reap is then refused by it."""
+    try:
+        return int(Path(PID_MAX).read_text())
+    except OSError as exc:
+        raise lifecycle.at_step(exc, 'pid_max read')
+
+
+class _Invalid(Exception):
+    """A record --reap reads that is not one (DC-PK1-LIFE M5): the text names the file, the row and the field."""
+
+
+def _process_row(row, where: str, limit: int) -> dict:
+    """`row` when it is a process record (M5): an object whose `pid` is an int in [1, `limit`], whose `start` is a
+    non-empty string and whose `role`, if present, is a string; _Invalid naming `where` and the field otherwise. Only a
+    row that passed is used: nothing of it is read before."""
+    if not isinstance(row, dict):
+        raise _Invalid(f'{where} not checked: not an object ({type(row).__name__})')
+    pid = row.get('pid')
+    if type(pid) is not int or not 1 <= pid <= limit:
+        raise _Invalid(f'{where} (pid {pid!r}) not checked: field pid: not an int in [1, {limit}]')
+    start = row.get('start')
+    if not isinstance(start, str) or not start:
+        raise _Invalid(f'{where} (pid {pid}) not checked: field start: not a non-empty string ({start!r})')
+    if 'role' in row and not isinstance(row['role'], str):
+        raise _Invalid(f'{where} (pid {pid}) not checked: field role: not a string ({row["role"]!r})')
+    return row
+
+
+def _scope_row(scope, where: str) -> dict:
+    """The scope record of wrapper.json (M5): an object with a `hoh-m4-prepare-` unit name, a non-empty cgroup path,
+    an int dev and ino, and a string or null InvocationID; _Invalid naming the field otherwise."""
+    if not isinstance(scope, dict):
+        raise _Invalid(f'{where}: the scope record is incomplete: not an object ({type(scope).__name__})')
+    name, cgroup = scope.get('name'), scope.get('cgroup')
+    if not isinstance(name, str) or not name.startswith(UNIT_PREFIX):
+        raise _Invalid(f'{where}: the scope record is incomplete: field name ({name!r})')
+    if not isinstance(cgroup, str) or not cgroup:
+        raise _Invalid(f'{where}: the scope record is incomplete: field cgroup ({cgroup!r})')
+    for field in ('dev', 'ino'):
+        if type(scope.get(field)) is not int:
+            raise _Invalid(f'{where}: the scope record is incomplete: field {field} ({scope.get(field)!r})')
+    if scope.get('invocation_id') is not None and not isinstance(scope['invocation_id'], str):
+        raise _Invalid(f'{where}: the scope record is incomplete: field invocation_id ({scope["invocation_id"]!r})')
+    return scope
+
+
+def _records(out: Path) -> tuple[dict, list]:
+    """wrapper.json and descendants.jsonl read and validated as a whole before any row is used (DC-PK1-LIFE M5):
+    (the wrapper record, the recorded process rows: the leader, when it is not null, then each descendant). Whether
+    descendants.jsonl is present is decided by reading it: FileNotFoundError only is an absent file; every other
+    error, a line that does not parse and a row that is not a process record raise _Invalid naming the file, the row
+    and the field. One invalid row refuses the whole reap."""
+    try:
+        limit = pid_max()
+    except (OSError, ValueError) as exc:
+        raise _Invalid(f'{PID_MAX}: not read ({lifecycle.observed(exc, None, "").fault.render()})'
+                       if isinstance(exc, OSError) else f'{PID_MAX}: not a number ({exc})') from exc
+    path = out / 'wrapper.json'
+    try:
+        rec = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise _Invalid(f'{path}: no scope or wrapper record ({type(exc).__name__}: {exc})') from exc
+    if not isinstance(rec, dict):
+        raise _Invalid(f'{path}: no scope or wrapper record (not an object: {type(rec).__name__})')
+    _scope_row(rec.get('scope'), str(path))
+    _process_row(rec.get('wrapper'), f'{path}: field wrapper', limit)
+    leader = rec.get('leader')
+    recorded = [] if leader is None else [_process_row(leader, f'{path}: field leader', limit)]
+    path = out / 'descendants.jsonl'
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = ''
+    except OSError as exc:
+        raise _Invalid(f'{path}: not read ({type(exc).__name__}: {exc})') from exc
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise _Invalid(f'{path}: row {n} not read ({type(exc).__name__}: {exc})') from exc
+        recorded.append(_process_row(row, f'{path}: row {n}', limit))
+    return rec, recorded
+
+
 def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records.
 
@@ -751,18 +856,13 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     that is still running writes that same failure record and returns 1. Re-invoke `--reap` for another pass. A later
     pass is self-healing when the scope's cgroup is removed."""
     out = Path(out).resolve()
-    try:
-        rec = json.loads((out / 'wrapper.json').read_text())
-        scope, wrapper = rec['scope'], rec['wrapper']
-        unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
-        # LOW24-R-453: the wrapper's identity is read here too, so a record that is not one is refused like the scope's
-        wrapper_pid, wrapper_start = int(wrapper['pid']), str(wrapper['start'])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        return _reap_refused(out, say, f'{out / "wrapper.json"}: no scope or wrapper record ({type(exc).__name__}: '
-                                       f'{exc})')
-    if not isinstance(unit, str) or not unit.startswith(UNIT_PREFIX) or not isinstance(cgroup, str) or not cgroup \
-            or None in ident:
-        return _reap_refused(out, say, f'{out / "wrapper.json"}: the scope record is incomplete')
+    try:  # DC-PK1-LIFE M5 (LOW24-R-453): every record validated as a whole before any row is used
+        rec, recorded = _records(out)
+    except _Invalid as exc:
+        return _reap_refused(out, say, str(exc))
+    scope, wrapper = rec['scope'], rec['wrapper']
+    unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
+    wrapper_pid, wrapper_start = wrapper['pid'], wrapper['start']
     try:
         alive = lifecycle.pidfd_for(wrapper_pid, wrapper_start)
     except OSError as exc:  # pidfd_for is three-valued (DC-LOW24-CLEANUP-3 E3): unchecked is not gone
@@ -773,12 +873,6 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         return _reap_refused(out, say, f'the wrapper {wrapper_pid} is still running: it reaps its scope itself')
     env = real_env()
     tracked = Tracked(cgroup, ident, None)
-    recorded = [rec.get('leader') or {}]
-    try:  # LOW24-R-453: a descendants record that cannot be read or does not parse is refused with reap.json
-        lines = (out / 'descendants.jsonl').read_text().splitlines() if (out / 'descendants.jsonl').exists() else []
-        recorded += [json.loads(line) for line in lines if line.strip()]
-    except (OSError, ValueError) as exc:
-        return _reap_refused(out, say, f'{out / "descendants.jsonl"}: not read ({type(exc).__name__}: {exc})')
     t0 = now()
     proof: dict = {'ok': False, 'problems': [], 'processes': []}
     left: list = []
@@ -788,29 +882,20 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
     try:
         # Registration sits inside the same try/finally as the pass (C4): a partial add still releases pidfds
         # and still writes reap.json, and the failure names the registration that failed (R-454).
-        for row in recorded:
-            if row.get('pid') and row.get('start'):
-                registering = row
-                failed = tracked.add(int(row['pid']), str(row['start']), role=row.get('role', 'descendant'),
-                                     record=False)
-                if failed:
-                    raise _RegistrationFailed(failed)
+        for row in recorded:  # each a validated process record (M5)
+            registering = row
+            failed = tracked.add(row['pid'], row['start'], role=row.get('role', 'descendant'), record=False)
+            if failed:
+                raise _RegistrationFailed(failed)
         registering = None
         try:
             proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
         except Exception as exc:  # noqa: BLE001 -- a failed pass still checks recorded pids and writes reap.json
             proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
         proof.setdefault('problems', [])
-        for row in recorded:
-            if not row.get('pid'):
-                continue
-            if not row.get('start'):
-                # R-452: no start time, no identity: never a gone claim.
-                unchecked.append(row['pid'])
-                proof['problems'].append(f'pid {row["pid"]} not checked: no start time recorded')
-                continue
+        for row in recorded:  # R-452: a row without a start time never got here (M5 refused it)
             try:
-                still = recorded_alive(int(row['pid']), str(row['start']))
+                still = recorded_alive(row['pid'], row['start'])
             except Exception as exc:  # noqa: BLE001 -- a check that did not finish is not a gone claim (R-450)
                 unchecked.append(row['pid'])
                 code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
@@ -836,7 +921,7 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
         else:
             code = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
             what = f'registration failed: {code}: {exc}'
-        names = [row.get('pid') for row in recorded if row.get('pid')]
+        names = [row['pid'] for row in recorded]
         proof = {'ok': False, 'problems': [what, f'pids not checked: {names}'], 'processes': tracked.describe()}
         recorded_gone = False
     finally:

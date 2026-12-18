@@ -2194,9 +2194,16 @@ class Low24Fix4(Low24Support, unittest.TestCase):
                 mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('no stop expected')), \
                 mock.patch.object(prepare_wrap, 'SETTLE_S', 0.5), \
                 mock.patch.object(prepare_wrap, 'DRAIN_S', 0), \
+                mock.patch.object(prepare_wrap, 'pid_max', self._fake_pid_max), \
                 mock.patch.object(proc, 'open', proc_open, create=True):
             rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
         return rc, json.loads((out / 'reap.json').read_text())
+
+    @staticmethod
+    def _fake_pid_max():
+        # Fake extension (PK1 fix 1, DC-PK1-LIFE M5: a recorded pid is validated against pid_max): the fake world's
+        # pid_max lies above the absent pids, which stay above the machine's, so their /proc reads still say ENOENT.
+        return int(Path('/proc/sys/kernel/pid_max').read_text()) + 1000
 
     def test_r450_r451_a_recorded_pid_whose_read_fails_is_unchecked_and_named(self):
         # R-450: alive_as swallowed EACCES/EIO as gone. R-451: every other recorded pid is gone, so only the
@@ -2255,6 +2262,7 @@ class Low24Fix4(Low24Support, unittest.TestCase):
                     mock.patch.object(lifecycle, 'pidfd_for', open_fd), \
                     mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
                     mock.patch.object(prepare_wrap, 'show', return_value=dict(self._GONE)), \
+                    mock.patch.object(prepare_wrap, 'pid_max', self._fake_pid_max), \
                     mock.patch.object(prepare_wrap, 'systemctl', side_effect=AssertionError('no stop expected')):
                 rc = prepare_wrap.reap(out, lambda text: None, kill_grace=0)
             closed = []
