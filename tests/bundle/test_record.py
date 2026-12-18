@@ -1,5 +1,5 @@
 """Protocol fixture recorder (M0-T06): case validators, bounded process stop, staged publication, manifest provenance."""
-import copy,errno,fcntl,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import copy,errno,fcntl,hashlib,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
@@ -555,6 +555,19 @@ class PiProbes(unittest.TestCase):
              self.assertRaises(record.RecordingFailed) as cm:record.record_cases('pi',['rpc-read-file-success'],root)
         self.assertIn('BLOCKED_AUTH',str(cm.exception));self.assertFalse((root/'pi/1.6.1').exists())
         self.assertEqual(fake.calls,[['--version'],['--help'],['auth','check','--provider','prov','--json','--no-refresh'],['--help'],['--version']])
+    def test_s2b5_fix2_101_the_pi_producer_persists_no_identity(self):
+        # S2B5-R-101: pi's answer with synthetic identity members beside its three; auth-status.json keeps the three.
+        body=json.dumps({'status':'ready','provider':'prov','authType':'api_key','accountHint':SYNTHETIC_HINT,'email':SYNTHETIC_EMAIL,
+                         'login':SYNTHETIC_LOGIN}).encode()+b'\n'
+        answer=lambda args:(body,b'',0,{}) if args[:2]==['auth','check'] else FakeChildren.normal(args)
+        rec=record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed');self.addCleanup(shutil.rmtree,rec.dir,True)
+        with patch.object(record,'run',FakeChildren(answer)):self.assertTrue(self.launch().prepare(rec))
+        raw=(rec.dir/'auth-status.json').read_bytes();state=json.loads(raw)
+        self.assertEqual(identity_markers(raw),[])
+        self.assertEqual(list(state),['checked_at','command','exit_code','result','state'])
+        self.assertEqual(state['result'],{'status':'ready','authType':'api_key','provider':'prov'})
+        self.assertEqual((state['command'],state['exit_code'],state['state']),
+                         (['pi','auth','check','--provider','prov','--json','--no-refresh'],0,'AUTHENTICATED (api_key, read-only check)'))
 
 class LegacyPi(unittest.TestCase):
     """T11S1B-102: the legacy pi cases still started pi through the user's launcher; they refuse before starting anything."""
@@ -611,6 +624,96 @@ class CommittedAdditions(unittest.TestCase):
     def test_s2b5_the_recorded_kinds_are_in_the_registry(self):
         keys={e['key']:e['sources'] for e in json.loads((self.P/'claude/2.1.346/known-frames.json').read_text())['frames']}
         for kind in record.BACKGROUND_KINDS:self.assertIn('recorded',keys.get(f'system/{kind}',[]),kind)
+
+# M4-T11 S2-b5 fix 2 (S2B5-R-101): synthetic identity values a login status could print. None may reach a persisted
+# auth-status record (auth-status.json, a provenance block's auth_status, compat-manifest.json).
+SYNTHETIC_EMAIL='hoh-s2b5f2-synthetic@example.invalid'
+SYNTHETIC_HINT='acct-hoh-s2b5f2-synthetic-hint'
+SYNTHETIC_LOGIN=f'Logged in using ChatGPT as {SYNTHETIC_EMAIL} (workspace hoh-s2b5f2-synthetic-org)'
+
+def identity_markers(raw:bytes)->list[str]:
+    """Which synthetic identity markers `raw` carries."""
+    return [m for m in ('hoh-s2b5f2-synthetic','@example.invalid') if m.encode() in raw]
+
+def sha_of(text:str)->str:return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+class AuthStatusAllowlist(unittest.TestCase):
+    """S2B5-R-101: one allowlist primitive (record.auth_status_record) builds every persisted auth-status record:
+    checked_at, command, exit_code, state; pi's result only status/authType/provider; codex's output only when it is a
+    reviewed fixed text, else its sha256 and UTF-8 byte length. Synthetic values only; nothing real runs."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);self.d=Path(t.name)
+        self.addCleanup(lambda:[shutil.rmtree(record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(record.TEMP_DIRS)])
+    def test_s2b5_fix2_101_the_allowlist_keeps_only_the_reviewed_members(self):
+        at='2026-12-18T00:00:00+00:00';codex=['codex','login','status'];pi=['pi','auth','check','--provider','prov','--json','--no-refresh']
+        cases=[  # (why, raw, the record by hand)
+            ('a free-text login line',{'checked_at':at,'command':codex,'exit_code':0,'output':SYNTHETIC_LOGIN,'state':'AUTHENTICATED','account':SYNTHETIC_EMAIL},
+             {'checked_at':at,'command':codex,'exit_code':0,'output_sha256':sha_of(SYNTHETIC_LOGIN),'output_bytes':len(SYNTHETIC_LOGIN.encode()),'state':'AUTHENTICATED'}),
+            ('the reviewed fixed text',{'checked_at':at,'command':codex,'exit_code':0,'output':'Logged in using ChatGPT','state':'AUTHENTICATED'},
+             {'checked_at':at,'command':codex,'exit_code':0,'output':'Logged in using ChatGPT','state':'AUTHENTICATED'}),
+            ('a login failure',{'checked_at':at,'command':codex,'exit_code':1,'output':'Not logged in','state':'BLOCKED_AUTH','accountHint':SYNTHETIC_HINT},
+             {'checked_at':at,'command':codex,'exit_code':1,'output_sha256':sha_of('Not logged in'),'output_bytes':13,'state':'BLOCKED_AUTH'}),
+            ("pi's answer with identity members",{'checked_at':at,'command':pi,'exit_code':0,'accountHint':SYNTHETIC_HINT,'state':'AUTHENTICATED (api_key, read-only check)',
+              'result':{'status':'ready','authType':'api_key','provider':'prov','accountHint':SYNTHETIC_HINT,'email':SYNTHETIC_EMAIL}},
+             {'checked_at':at,'command':pi,'exit_code':0,'result':{'status':'ready','authType':'api_key','provider':'prov'},'state':'AUTHENTICATED (api_key, read-only check)'}),
+            ("pi's not_ready answer",{'checked_at':at,'command':pi,'exit_code':1,'result':{'status':'not_ready','provider':'prov'},'state':'BLOCKED_AUTH'},
+             {'checked_at':at,'command':pi,'exit_code':1,'result':{'status':'not_ready','provider':'prov'},'state':'BLOCKED_AUTH'}),
+        ]
+        for why,raw,want in cases:
+            with self.subTest(why):
+                got=record.auth_status_record(raw)
+                self.assertEqual(json.dumps(got),json.dumps(want))  # members and their order
+                self.assertEqual(identity_markers(json.dumps(got).encode()),[])
+                self.assertEqual(json.dumps(record.auth_status_record(got)),json.dumps(got))  # a record it built maps to itself
+        good=cases[0][1]
+        for why,bad in (('a boolean exit code',good|{'exit_code':True}),('a command that is no list',good|{'command':'codex login status'}),
+                        ('a state that is no string',good|{'state':{'account':SYNTHETIC_EMAIL}}),('a result that is no object',cases[3][1]|{'result':[SYNTHETIC_EMAIL]}),
+                        ('a digest that is no digest',{k:v for k,v in cases[0][2].items()}|{'output_sha256':SYNTHETIC_HINT}),
+                        ('no checked_at',{k:v for k,v in good.items() if k!='checked_at'})):
+            with self.subTest(why),self.assertRaises(ValueError):record.auth_status_record(bad)
+    def test_s2b5_fix2_101_the_codex_producers_persist_no_identity(self):
+        # The legacy codex path (record.codex) and the --cases path (CodexLaunch.prepare), each with a login status that
+        # prints a free-text line naming a synthetic account on stdout and an account hint on stderr.
+        class Stop(Exception):pass
+        printed=SYNTHETIC_LOGIN+'\n'+f'account hint {SYNTHETIC_HINT}'
+        def run(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+            args=argv[1:]
+            if args[:2]==['app-server','generate-json-schema']:return b'',b'',0,record.Stopped('exited')
+            if args==['login','status']:return (SYNTHETIC_LOGIN+'\n').encode(),f'account hint {SYNTHETIC_HINT}\n'.encode(),0,record.Stopped('exited')
+            if '--help' in args:return b'usage\n',b'',0,record.Stopped('exited')
+            raise Stop(argv)  # the first turn: the auth state is written before it
+        # Two roots: a Recording recovers every unfinished one in its parent (record.recover), so a shared one loses the first.
+        legacy=record.Recording('codex','0.0.0',self.d/'legacy',self.d/'failed');self.addCleanup(shutil.rmtree,legacy.dir,True)
+        with patch.object(record,'run',run),self.assertRaises(Stop):record.codex(legacy)
+        launch=record.Recording('codex','0.0.1',self.d/'launch',self.d/'failed');self.addCleanup(shutil.rmtree,launch.dir,True)
+        with patch.object(record,'run',run),patch.object(record,'SNAPSHOT',None):self.assertTrue(record.CodexLaunch().prepare(launch))
+        for name,rec in (('legacy codex()',legacy),('CodexLaunch.prepare',launch)):
+            with self.subTest(name):
+                raw=(rec.dir/'auth-status.json').read_bytes();state=json.loads(raw)
+                self.assertEqual(identity_markers(raw),[])
+                self.assertEqual(list(state),['checked_at','command','exit_code','output_sha256','output_bytes','state'])
+                self.assertEqual((state['command'],state['exit_code'],state['output_sha256'],state['output_bytes'],state['state']),
+                                 (['codex','login','status'],0,sha_of(printed),len(printed.encode()),'AUTHENTICATED'))
+
+class CommittedAuthRecords(unittest.TestCase):
+    """S2B5-R-101: the allowlist maps every committed auth record to itself: each auth-status.json byte for byte, each
+    provenance block's auth_status member for member. Failure messages name paths and sha256 digests only, never a
+    value of a committed record."""
+    def test_s2b5_fix2_101_every_committed_auth_record_maps_to_itself(self):
+        def digest(b:bytes)->str:return hashlib.sha256(b).hexdigest()
+        files=sorted(FIXTURES.glob('*/*/auth-status.json'));self.assertTrue(files)
+        changed=[]
+        for f in files:
+            raw=f.read_bytes();again=(json.dumps(record.auth_status_record(json.loads(raw)),indent=2)+'\n').encode()
+            if again!=raw:changed.append(f'{f.relative_to(ROOT)}: {digest(raw)} -> {digest(again)}')
+        blocks=0
+        for f in sorted(FIXTURES.glob('**/provenance.json')):
+            for n,block in enumerate(json.loads(f.read_text()).get('additions') or []):
+                if 'auth_status' not in block:continue
+                blocks+=1;before=json.dumps(block['auth_status']).encode();after=json.dumps(record.auth_status_record(block['auth_status'])).encode()
+                if after!=before:changed.append(f'{f.relative_to(ROOT)} additions[{n}].auth_status: {digest(before)} -> {digest(after)}')
+        self.assertGreater(blocks,0)
+        self.assertEqual(changed,[])
 
 class SnapshotInput(unittest.TestCase):
     """ADR-045 S2-b3: `record.py --cases ... --agent-snapshot <C'>` (or HOH_AGENT_SNAPSHOT) runs only the copies in a
@@ -963,6 +1066,30 @@ class SnapshotInput(unittest.TestCase):
     def test_s2b3_fix1_the_temp_dir_is_outside_tmp(self):
         if scratch_outside_tmp() is None:self.skipTest('no writable scratch parent outside /tmp and the checkouts')
         self.assertFalse(self.base.is_relative_to(Path('/tmp').resolve()),self.base);self.assertEqual(self.base.parent,scratch_outside_tmp())
+
+    # S2B5-R-101: what merge() puts into a provenance block is the allowlist's record, whatever lies beside the cases.
+    def test_s2b5_fix2_101_an_added_run_s_auth_status_persists_no_identity(self):
+        final=self.recorded();plain=self.fake_run()
+        def login(argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+            if argv[1:]==['login','status']:return (SYNTHETIC_LOGIN+'\n').encode(),b'',0,record.Stopped('exited')
+            return plain(argv,stdin,cwd,timeout,env,descendant_grace)
+        self.assertEqual(self.add(final,fake=login),final)  # CodexLaunch.prepare's record, then merge()
+        # A report beside the cases that no allowlist built (as a producer before fix 2 wrote it): merge() rebuilds it.
+        case='hoh-s2b5f2-raw-report';inner=self.saved(case)
+        unfiltered={'checked_at':'2026-12-18T00:00:00+00:00','command':['pi','auth','check','--provider','prov','--json','--no-refresh'],'exit_code':0,
+                    'result':{'status':'ready','authType':'api_key','provider':'prov','accountHint':SYNTHETIC_HINT,'email':SYNTHETIC_EMAIL},
+                    'state':'AUTHENTICATED (api_key, read-only check)','account':SYNTHETIC_EMAIL,'login':SYNTHETIC_LOGIN}
+        def raw_report(rec,launch):
+            out=inner(rec,launch);(rec.dir/'auth-status.json').write_text(json.dumps(unfiltered));return out
+        self.assertEqual(self.add(final,case=case,run=raw_report),final)
+        prov=json.loads((final/'provenance.json').read_text());first,second=(b['auth_status'] for b in prov['additions'])
+        self.assertEqual(json.dumps(first),json.dumps({'checked_at':first['checked_at'],'command':['codex','login','status'],'exit_code':0,
+                                                       'output_sha256':sha_of(SYNTHETIC_LOGIN),'output_bytes':len(SYNTHETIC_LOGIN.encode()),'state':'AUTHENTICATED'}))
+        self.assertEqual(json.dumps(second),json.dumps({'checked_at':'2026-12-18T00:00:00+00:00','command':unfiltered['command'],'exit_code':0,
+                                                        'result':{'status':'ready','authType':'api_key','provider':'prov'},'state':'AUTHENTICATED (api_key, read-only check)'}))
+        record.write_manifest(final.parents[1])
+        for path in (final/'provenance.json',final.parents[1]/'compat-manifest.json'):
+            self.assertEqual(identity_markers(path.read_bytes()),[],path.name)
 
 class KnownFrames(unittest.TestCase):
     """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""
