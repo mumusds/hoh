@@ -958,5 +958,370 @@ class Pk1F1Records(unittest.TestCase):
         self.assertTrue(any('manifest.json' in line and 'errno=EACCES' in line for line in run.said), run.said)
 
 
+
+class _Sweep(low24._CleanupSweep):
+    """low24's synthetic cgroups, /proc and pidfds (no kernel signal, no manager command), every row in the release
+    group, for the guardian's teardown: os.dup of a pidfd is instrumented (`pidfd dup`), a stop ends the processes of
+    its cgroup (as a kill write does), and `faults` maps (step, subject) to the errno of each visit to fail in turn
+    (None lets that visit through). Every injection that fired is in `fired`, in order."""
+
+    def __init__(self, root, entry, faults=None):
+        super().__init__(root, entry, fault=None)
+        self.plan = {key: list(codes) for key, codes in (faults or {}).items()}
+        self.fired, self.on_fire = [], {}
+        for rows in (self.manifest.units, self.manifest.scopes, self.manifest.processes):
+            for row in rows:
+                row['group'] = 'release'
+
+    def hit(self, op, step, subject):
+        codes = self.plan.get((step, subject))
+        if not codes:
+            return
+        code = codes.pop(0)
+        if code is None:
+            return
+        self.fired.append((step, subject, errno.errorcode[code]))
+        self.on_fire.get((step, subject), lambda: None)()
+        raise OSError(code, os.strerror(code), str(subject))
+
+    def manager(self, argv, **kw):
+        result = super().manager(argv, **kw)
+        if argv[2] == 'stop':
+            self.killed.append(argv[3])
+        return result
+
+    def instrument(self, stack):
+        super().instrument(stack)
+        real = os.dup
+
+        def dup(fd):
+            if fd not in self.fds:
+                return real(fd)
+            self.hit('os.dup', 'pidfd dup', self.fds[fd])
+            return self.pidfd(self.fds[fd])
+        stack.enter_context(mock.patch.object(os, 'dup', dup))
+
+    def attempts(self):
+        """The scopes as attempt cgroups (product_cancel's objects), as Codex's PK1 probes set them."""
+        m = self.manifest
+        m.cgroups = [dict(role='attempt', group='release', path=s['cgroup'], dev=s['dev'], ino=s['ino'])
+                     for s in m.scopes]
+        m.scopes = []
+
+
+def _guardian(test, root, manifest):
+    """A Guardian after its hello, holding `manifest`: no socket, no lock, no runner."""
+    import guardian
+    state = root / 'guardian-state'
+    state.mkdir(parents=True)
+    g = guardian.Guardian(state, root / 'guardian.sock')
+    began = time.monotonic()
+    g.hello = {'exec_id': 'pk1f1', 'deadlines': {'work_mono': began + 600, 'segment_deadline_mono': began + 60}}
+    g.manifest = manifest
+    return g
+
+
+def _teardown(g, stack=None):
+    """Guardian.handle({'op': 'teardown'}) and the teardown it drives, to its end: (reply, teardown proof, the
+    guardian.jsonl events)."""
+    import guardian
+    with mock.patch.object(guardian, 'identity', lambda pid: {'pid': pid, 'start': 'pk1f1'}):
+        reply = g.handle({'op': 'teardown', 'group': 'release'}, [])
+        if g.teardown_thread is not None:
+            g.teardown_thread.join(120)
+    events = [json.loads(line) for line in g.events.read_text().splitlines()] if g.events.exists() else []
+    return reply, g.teardown_proof, events
+
+
+def _before(test, text, first, later):
+    """`first` and `later` are both in `text`, `first` before `later` (E4: the first error first)."""
+    test.assertIn(first, text)
+    test.assertIn(later, text)
+    test.assertLess(text.index(first), text.index(later), text)
+
+
+class Pk1F1OneRecord(unittest.TestCase):
+    """DC-PK1-LIFE M3 (PK1-R-103, PK1-R-104, PK1-R-105, PK1-R-113, PK1-R-152, PK1-N1): one recording primitive. The
+    first error is kept first and every later one appended; a close, release or unlock that fails in a finally, an
+    except or a refusal goes through the same primitive; the holder is cleared before its close; a partial acquisition
+    releases what it acquired. Each cell is driven through Guardian.handle (hello, register, teardown and the teardown
+    it drives) or reap_pass; its expectations come from the faults it injects."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    # -- PK1-R-104 ---------------------------------------------------------------------------------------------------
+    def test_pk1_r104_a_refused_registration_names_its_read_before_the_release_that_failed(self):
+        """PK1-R-104: Manifest.register (through Guardian.handle) of a process, and of a group unit's MainPID: the
+        stat after the pidfd open fails EIO and the release of that pidfd fails EINTR. The reply names the stat first,
+        then the release; nothing is registered and the pidfd is released."""
+        for kind in ('process', 'unit MainPID'):
+            with self.subTest(kind=kind):
+                root = self.root / kind.replace(' ', '-')
+                root.mkdir()
+                case = _Sweep(root, 'reap_pass')
+                pid = case.pids[0]
+                case.states[case.host]['MainPID'] = str(pid)
+                case.groups[pid] = case.host
+                opened = []
+
+                def hit(op, step, subject, case=case, pid=pid, opened=opened):
+                    if (step, subject) == ('pidfd open', pid):
+                        opened.append(pid)
+                    elif (step, subject) == ('process stat', pid) and opened and 'stat' not in case.fired:
+                        case.fired.append('stat')
+                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(subject))
+                    elif (step, subject) == ('pidfd close', pid) and 'close' not in case.fired:
+                        case.fired.append('close')
+                        raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR))
+                case.hit = hit
+                g = _guardian(self, root, lifecycle.Manifest({}))
+                item = ({'kind': 'process', 'pid': pid, 'start': '41', 'group': 'release'} if kind == 'process' else
+                        {'kind': 'unit', 'name': case.host, 'runtime_dir': 'private', 'group': 'release',
+                         'role': 'host'})
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+                    try:
+                        reply = g.handle({'op': 'register', 'item': item}, [])
+                    except Exception as exc:  # noqa: BLE001 -- the cell reports what left the entry point
+                        reply = {'raised': repr(exc)}
+                self.assertEqual(case.fired, ['stat', 'close'], 'an injection never fired')
+                self.assertIs(reply.get('ok'), False, reply)
+                _before(self, reply['error'], 'step=process stat; errno=EIO', 'step=pidfd close; errno=EINTR')
+                self.assertEqual([len(rows) for rows in (g.manifest.units, g.manifest.processes)], [0, 0])
+                self.assertFalse(case.fds, 'pidfd leaked')
+
+    # -- PK1-R-103 ---------------------------------------------------------------------------------------------------
+    def hello(self, read_fault=None, close_fault=None, fstat_fault=False, start_fault=False):
+        """Guardian.handle(hello) with the runner pidfd 91 and the lock descriptors 92 (slot) and 93 (measure):
+        `read_fault` the pid whose /proc cgroup read fails EIO, `close_fault` the descriptor whose close fails EINTR,
+        `fstat_fault` the slot descriptor's fstat failing EIO, `start_fault` the runner's stat failing EIO after its
+        pidfd opened. Returns (reply, the descriptors closed in order, the guardian)."""
+        import guardian
+        runner = 5000001
+        g = guardian.Guardian(self.root, self.root / 'sock')
+        msg = {'op': 'hello', 'exec_id': 'pk1f1', 'runner': {'pid': runner, 'start': '41'}, 'real_env': {},
+               'deadlines': {}, 'locks': {name: {'path': name, 'dev': 1, 'ino': fd}
+                                          for name, fd in (('slot', 92), ('measure', 93))}}
+        closed = []
+
+        def close(fd):
+            self.assertIn(fd, (91, 92, 93))
+            closed.append(fd)
+            if fd == close_fault:
+                raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR))
+
+        def fstat(fd):
+            if fstat_fault and fd == 92:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return mock.Mock(st_dev=1, st_ino=fd)
+
+        def read(path, *args, **kw):
+            if str(path) == f'/proc/{read_fault}/cgroup':
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return '0::/pk1f1-safe\n'
+
+        def start(pid):
+            if start_fault and pid == runner:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return '41'
+        with mock.patch.object(os, 'fstat', fstat), mock.patch.object(guardian, 'holds_lock', return_value=True), \
+                mock.patch.object(os, 'pidfd_open', return_value=91), mock.patch.object(lifecycle, 'start_time', start), \
+                mock.patch.object(Path, 'read_text', read), mock.patch.object(os, 'close', close):
+            try:
+                reply = g.handle(msg, [92, 93])
+            except Exception as exc:  # noqa: BLE001 -- the cell reports what left the entry point
+                reply = {'raised': repr(exc)}
+        return reply, closed, g
+
+    def test_pk1_r103_a_refused_hello_releases_every_descriptor_and_names_each_fault(self):
+        """PK1-R-103: the hello reads the runner's and the guardian's cgroups after it holds the runner pidfd; a read
+        that fails EIO refuses it. Every descriptor is then released once (the runner pidfd, then both locks), the
+        holders are cleared, and a release that fails EINTR is named after the read's fault. A lock fstat that fails
+        and a runner stat that fails (its pidfd release failing too) refuse the hello the same way."""
+        runner = 5000001
+        cells = {'runner read': runner, 'guardian read': os.getpid()}
+        for cell, victim in cells.items():
+            for broken in (None, 91, 92, 93):
+                with self.subTest(cell=cell, close_fault=broken):
+                    reply, closed, g = self.hello(read_fault=victim, close_fault=broken)
+                    self.assertIs(reply.get('ok'), False, reply)
+                    self.assertEqual(closed, [91, 92, 93])
+                    self.assertEqual((g.runner_fd, g.hello, g.lock_fds), (None, None, []))
+                    first = 'step=process cgroup; errno=EIO'
+                    if broken is None:
+                        self.assertIn(first, reply['error'])
+                        self.assertNotIn('EINTR', reply['error'])
+                    else:
+                        _before(self, reply['error'], first,
+                                f'step={"pidfd" if broken == 91 else "lock"} close; errno=EINTR')
+        with self.subTest(cell='lock fstat'):
+            reply, closed, g = self.hello(fstat_fault=True, close_fault=93)
+            self.assertIs(reply.get('ok'), False, reply)
+            self.assertEqual(closed, [92, 93])
+            _before(self, reply['error'], 'errno=EIO', 'step=lock close; errno=EINTR')
+        with self.subTest(cell='runner stat'):
+            reply, closed, g = self.hello(start_fault=True, close_fault=91)
+            self.assertIs(reply.get('ok'), False, reply)
+            self.assertEqual(closed, [91, 92, 93])
+            self.assertEqual((g.runner_fd, g.hello), (None, None))
+            _before(self, reply['error'], 'step=process stat; errno=EIO', 'step=pidfd close; errno=EINTR')
+
+    # -- PK1-R-105 ---------------------------------------------------------------------------------------------------
+    def test_pk1_r105_the_teardown_keeps_a_read_fault_before_its_close_and_a_failed_kill(self):
+        """PK1-R-105: the teardown Guardian.handle drives (group_teardown). An attempt cgroup's cgroup.events read
+        fails EIO and that file's close EINTR: both named, the read first. A kill write that fails EIO while the
+        cgroup drains by itself: the kill is named and the proof is not ok. The other attempt cgroup gets its kill."""
+        cells = {
+            'read then close': {('cgroup.events read', 'first'): [errno.EIO],
+                                ('cgroup.events close', 'first'): [errno.EINTR]},
+            'kill drained': {('kill write', 'first'): [errno.EIO]},
+        }
+        for cell, plan in cells.items():
+            with self.subTest(cell=cell):
+                root = self.root / cell.replace(' ', '-')
+                root.mkdir()
+                case = _Sweep(root, 'reap_pass')
+                first, second = case.scopes
+                case.plan = {(step, first): list(codes) for (step, _), codes in plan.items()}
+                if cell == 'kill drained':
+                    case.on_fire[('kill write', first)] = \
+                        lambda: (root / first / 'cgroup.events').write_text('populated 0\n')
+                case.attempts()
+                g = _guardian(self, root, case.manifest)
+                with contextlib.ExitStack() as stack:
+                    case.instrument(stack)
+                    reply, proof, _events = _teardown(g)
+                self.assertTrue(reply.get('ok'), reply)
+                self.assertEqual(len(case.fired), sum(len(codes) for codes in plan.values()), case.fired)
+                self.assertIs(proof['ok'], False, proof)
+                why = '\n'.join(proof['problems'])
+                if cell == 'read then close':
+                    _before(self, why, 'step=cgroup.events read; errno=EIO', 'step=cgroup.events close; errno=EINTR')
+                else:
+                    self.assertIn('step=kill write; errno=EIO', why)
+                self.assertIn(second, case.killed)
+
+    def test_pk1_r105_a_root_identity_fault_is_named_before_its_close(self):
+        """PK1-R-105: the teardown's root removal. The first root's fstat fails EIO and its close EINTR: both named,
+        the fstat first; the proof is not ok; the second root is still removed."""
+        parent = (self.root / 'roots').resolve()
+        parent.mkdir()
+        m = lifecycle.Manifest({})
+        roots = []
+        for name in ('m4-release-pk1f1-1', 'm4-release-pk1f1-2'):
+            path = parent / name
+            (path / 'sub').mkdir(parents=True)
+            st = path.stat()
+            m.roots.append({'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino, 'group': 'release'})
+            roots.append(path)
+        first = low24._identity(roots[0].stat())
+        real_fstat, real_close, fired = os.fstat, os.close, []
+
+        def fstat(fd):
+            st = real_fstat(fd)
+            if low24._identity(st) == first and 'fstat' not in fired:
+                fired.append('fstat')
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return st
+
+        def close(fd):
+            try:
+                st = real_fstat(fd)
+            except OSError:
+                st = None
+            real_close(fd)
+            if st is not None and low24._identity(st) == first and fired == ['fstat']:
+                fired.append('close')
+                raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR))
+        g = _guardian(self, self.root / 'guardian', m)
+        with mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent), mock.patch.object(os, 'fstat', fstat), \
+                mock.patch.object(os, 'close', close):
+            reply, proof, _events = _teardown(g)
+        self.assertTrue(reply.get('ok'), reply)
+        self.assertEqual(fired, ['fstat', 'close'])
+        self.assertIs(proof['ok'], False, proof)
+        _before(self, '\n'.join(proof['problems']), 'errno=EIO', 'errno=EINTR')
+        self.assertFalse(roots[1].exists())
+
+    # -- PK1-R-113 ---------------------------------------------------------------------------------------------------
+    def test_pk1_r113_a_snapshot_that_fails_its_dup_releases_what_it_made_and_is_refused(self):
+        """PK1-R-113: the teardown's group snapshot duplicates each pidfd; the second dup fails EMFILE. The teardown
+        is refused by name (`pidfd dup`, EMFILE), the first duplicate is released, the manifest keeps its own pidfds,
+        and no teardown starts."""
+        case = _Sweep(self.root, 'cleanup')
+        second = case.pids[1]
+        case.plan = {('pidfd dup', second): [errno.EMFILE]}
+        held = dict(case.fds)
+        g = _guardian(self, self.root, case.manifest)
+        self.addCleanup(lambda: [case.fds.pop(r['fd'], None) for r in case.manifest.processes])
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            try:
+                reply, proof, _events = _teardown(g)
+            except Exception as exc:  # noqa: BLE001 -- the cell reports what left the entry point
+                reply, proof = {'raised': repr(exc)}, None
+        self.assertEqual(case.fired, [('pidfd dup', second, 'EMFILE')])
+        self.assertIs(reply.get('ok'), False, reply)
+        self.assertIn('step=pidfd dup; errno=EMFILE', reply['error'])
+        self.assertEqual(case.fds, held, 'a duplicate leaked or an original was released')
+        self.assertEqual([r['fd'] for r in case.manifest.processes], list(held))
+        self.assertIsNone(g.teardown_ack)
+        self.assertIsNone(proof)
+
+    # -- PK1-R-152 ---------------------------------------------------------------------------------------------------
+    def test_pk1_r152_a_release_that_fails_after_the_proof_is_logged_pidfd_not_released(self):
+        """PK1-R-152 (DC-PK1-LIFE Q1): the teardown is proven; the guardian then forgets the group and the release of
+        one registered pidfd fails EINTR. The proof stands, the group is forgotten, and guardian.jsonl has a
+        pidfd_not_released line naming that close."""
+        case = _Sweep(self.root, 'cleanup')
+        victim = case.pids[0]
+        case.plan = {('pidfd close', victim): [None, errno.EINTR]}  # the snapshot's duplicate first, then the original
+        g = _guardian(self, self.root, case.manifest)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            reply, proof, events = _teardown(g)
+        self.assertTrue(reply.get('ok'), reply)
+        self.assertEqual(case.fired, [('pidfd close', victim, 'EINTR')])
+        self.assertIs(proof['ok'], True, proof)
+        self.assertEqual(case.manifest.processes, [])
+        lines = [e for e in events if e['event'] == 'pidfd_not_released']
+        self.assertEqual(len(lines), 1, events)
+        self.assertIn('step=pidfd close; errno=EINTR', lines[0]['error'])
+        self.assertFalse(case.fds, 'pidfd leaked')
+
+    # -- PK1-N1 ------------------------------------------------------------------------------------------------------
+    def test_pk1_n1_a_walk_close_that_fails_is_named_after_the_read_it_interrupted(self):
+        """PK1-N1: reap_pass signals the tracked cgroup through its subtree walk; a cgroup.procs read inside the walk
+        fails EIO and the walk's own close (its generator) fails EINTR. Both are named, the read first; the pass is
+        not ok."""
+        case = _Sweep(self.root, 'reap_pass')
+        planned = case.hit
+
+        def hit(op, step, subject):  # the read inside the walk (os.read beneath its descriptor), not the scan's
+            if op == 'os.read':
+                planned(op, step, subject)
+        case.hit = hit
+        case.plan = {('cgroup.procs read', case.first): [errno.EIO]}
+        real, closes = os.fwalk, []
+
+        def fwalk(*args, **kw):
+            inner = real(*args, **kw)
+            try:
+                yield from inner
+            finally:
+                inner.close()
+                if not closes:
+                    closes.append('walk close')
+                    raise InterruptedError(errno.EINTR, os.strerror(errno.EINTR))
+        with mock.patch.object(os, 'fwalk', fwalk):
+            proof = case.run()
+        self.assertEqual(case.fired, [('cgroup.procs read', case.first, 'EIO')])
+        self.assertEqual(closes, ['walk close'])
+        self.assertIs(proof['ok'], False, proof)
+        _before(self, '\n'.join(proof['problems']), 'step=cgroup.procs read; errno=EIO', 'errno=EINTR')
+
+
 if __name__ == '__main__':
     unittest.main()
