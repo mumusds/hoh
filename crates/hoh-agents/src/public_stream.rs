@@ -1295,7 +1295,9 @@ impl Normalizer {
             }
             // The current message only: the messages already seen and the sessions stay.
             (Some("system"), Some("compact_boundary")) => self.claude_newest = None,
-            (Some("assistant"), _) if claude_main_loop(f) => self.claude_message(f, reviewed),
+            (Some("assistant"), _) if claude_main_loop(f) && !claude_api_error(f) => {
+                self.claude_message(f, reviewed)
+            }
             _ => {}
         }
     }
@@ -2128,6 +2130,15 @@ fn claude_session_of(frame: &Value) -> Option<&str> {
 /// Main-loop only when the key is present and JSON null. An absent key is not null (CTXUSE-R-107).
 fn claude_main_loop(frame: &Value) -> bool {
     matches!(frame.get("parent_tool_use_id"), Some(Value::Null))
+}
+
+/// DC-LIVESHAPE Amendment 4 D1: Claude's own message for a request that failed (`is_api_error_message` JSON true;
+/// _provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl:3, model "<synthetic>", zero usage). No model call
+/// produced it, so, like a sub-agent's block, it is no main-loop block: never a usage or context sample, never a model
+/// source, and the current sample stays the session's latest real main-loop message. The flag decides, never the model
+/// name; a flag of any other type is no such message.
+fn claude_api_error(frame: &Value) -> bool {
+    frame.get("is_api_error_message") == Some(&Value::Bool(true))
 }
 
 /// Checked sum of the three context fields. A missing field is unknown, never zero.

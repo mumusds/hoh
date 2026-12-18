@@ -7,6 +7,7 @@
 //! | Rule | Function | Tests |
 //! | --- | --- | --- |
 //! | 1. A main-loop block has `parent_tool_use_id` JSON null. A missing key is not null. A string parent is a sub-agent and does not count. | `parent_class` | `ctxuse_r101_judge_refuses_missing_parent_key`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `legal_subagent` |
+//! | 1a. An assistant whose `is_api_error_message` is JSON true does not count either (DC-LIVESHAPE Amendment 4 D3): it is Claude's own message for a failed request (`tests/fixtures/protocol/_provider-faults/claude/2.1.333/fault-unauthenticated/stdout.jsonl:2`, model `<synthetic>`, zero usage), no model call, so never a sample and never a model source; the sample stays the newest real one. The flag decides, not the model. | `parse_events` | `s2b5_fix1d_the_judge_skips_an_api_error_message_as_sample_and_model` |
 //! | 2. Register every main-loop block by message id before reading usage. A block with no session id is the same message as any block with that id. Two explicit sessions are different messages. The first appearance decides. | `note_message` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `absent_to_named`, `named_to_absent`, `repair_with_sid`, `repair_without_sid`, `two_blocks_same_id`, `R203` |
 //! | 3. The own session is the init `session_id`. | `session_prefix` | `ctxuse_r101_judge_refuses_init_session_conflict`; `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` cases `R204_conflict`, `R204_number` |
 //! | G1. A main-loop block whose explicit session differs from the own session makes the current sample unknown. | `evaluate_main` | `ctxuse_j6a_hand_pairs_accept_hand_value_and_refuse_wrong` case `G1` |
@@ -58,7 +59,9 @@
 //! the J2 table, so the frame is outside G and the verdict is `non-conformant assistant, 2`.
 //! Those members are not added to this table (S2-b5 fix 1c STOPPED the assistant's six API-error members: admitted
 //! as ignored, this module's rule 4 would take the message's zero usage and model "<synthetic>" as the current
-//! sample). A real frame outside G (an unrecorded shape, or a
+//! sample). Fix 1d gave this module rule 1a, which skips such a message, and STOPPED the members again: the product
+//! would publish the message's text as an error diagnostic (DC-LIVESHAPE Amendment 4 D2), which the judge's identity
+//! table (native.rs) does not locate yet. A real frame outside G (an unrecorded shape, or a
 //! member the product's protocol review has not reviewed) fails the live check closed; it is
 //! caught, never judged.
 
@@ -70,6 +73,7 @@ const KEY_SUBTYPE: &str = "subtype";
 const KEY_UUID: &str = "uuid";
 const KEY_SESSION_ID: &str = "session_id";
 const KEY_PARENT_TOOL_USE_ID: &str = "parent_tool_use_id";
+const KEY_IS_API_ERROR_MESSAGE: &str = "is_api_error_message";
 const KEY_MESSAGE: &str = "message";
 const KEY_ID: &str = "id";
 const KEY_MODEL: &str = "model";
@@ -324,6 +328,10 @@ fn parse_events(frames: &[(u64, Value)]) -> Result<Vec<ParsedEvent>, String> {
             },
             TYPE_ASSISTANT => {
                 if parent_class(obj, offset)? == ParentClass::NotMain {
+                    continue;
+                }
+                // Rule 1a: Claude's message for a failed request is no model call. Only JSON true is the flag.
+                if obj.get(KEY_IS_API_ERROR_MESSAGE) == Some(&Value::Bool(true)) {
                     continue;
                 }
                 let session = own_session_slot(read_session_slot(obj));
