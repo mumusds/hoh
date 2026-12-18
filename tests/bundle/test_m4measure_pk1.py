@@ -2154,5 +2154,220 @@ class Pk1F2Identity(unittest.TestCase):
         self.cells(_r2_takeover, ('read', 'null', 'partial'))
 
 
+def _r2_stops(test, root, path, mode):
+    """Codex review.py stops(): a registered unit (`group`: the teardown Guardian.handle drives; `cleanup`: a full
+    cleanup) or a queued service (`queued`: a cleanup's scope row of a service) stopped while the manager answers
+    `mode` before and after the stop; its cgroup is already empty. (meets, detail): the proof is ok exactly when the
+    recorded invocation is shown gone (Amendment 1)."""
+    case = _Sweep(root, 'reap_pass')
+    m, host = case.manifest, case.host
+    m.scopes = []
+    (root / host / 'cgroup.events').write_text('populated 0\n')
+    pre = dict(LoadState='loaded', ActiveState='active', SubState='running', MainPID='0', InvocationID='ours',
+               ControlGroup='/' + host, exit=0)
+    if mode in ('auto', 'refuse-auto', 'show-exit'):
+        pre.update(ActiveState='activating', SubState='auto-restart')
+    if mode in ('merged', 'partial', 'reloading', 'read-exit', 'read-timeout', 'inactive', 'masked', 'no-id', 'auto-queued'):
+        pre.update(ActiveState='reloading', SubState='reload')
+    if mode == 'deactivating':
+        pre.update(ActiveState='deactivating', SubState='stop')
+    if mode == 'show-exit':
+        pre['exit'] = 1
+    post = dict(pre, exit=0)
+    if mode in ('inactive', 'settled'):
+        post.update(ActiveState='inactive', SubState='dead')
+    if mode == 'merged':
+        post.update(ActiveState='active', SubState='running')
+    if mode == 'auto-queued':
+        post.update(ActiveState='activating', SubState='auto-restart-queued')
+    if mode == 'partial':
+        post = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours'}
+    if mode == 'no-id':
+        post.pop('InvocationID')
+    if mode == 'masked':
+        post['LoadState'] = 'masked'
+    if mode == 'read-exit':
+        post.update(exit=1, ActiveState='inactive', SubState='dead')
+    if mode == 'other':
+        post.update(InvocationID='other')
+    if mode in ('gone', 'refuse-gone'):
+        post = dict(case.gone, MainPID='0')
+    if mode == 'unowned':
+        pre = dict(case.gone, MainPID='0')
+    if path == 'queued':
+        item = m.units.pop()
+        item.update(role='descendant')
+        if mode == 'unowned':
+            item.pop('invocation_id')
+        m.scopes = [item]
+    trace, reads, state = [], [], pre.copy()
+
+    def manager(argv, **kw):
+        trace.append(argv[2:])
+        if argv[2] == 'show':
+            if reads and mode == 'read-timeout':
+                raise subprocess.TimeoutExpired(argv, 1)
+            reads.append(dict(state))
+            case.states[host] = state.copy()
+            if len(reads) == 1 and mode in ('unowned', 'show-exit'):
+                state.update(post)
+            return _Sweep.manager(case, argv, **kw)
+        state.clear()
+        state.update(post)
+        if mode == 'timeout':
+            raise subprocess.TimeoutExpired(argv, 1)
+        return subprocess.CompletedProcess(argv, 1 if mode.startswith('refuse') else 0, '', '')
+    case.manager = manager
+    g = _guardian(test, root, m)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(lifecycle, 'SCOPE_STOP_S', 0.025))
+        proof = _teardown(g)[1] if path == 'group' else m.cleanup(time.monotonic() + 3)
+    row = proof['steps']['scopes'][0]['manager'] if path == 'queued' else proof['steps']['units'][0]
+    want = mode in ('settled', 'inactive', 'other', 'gone', 'refuse-gone')
+    return proof['ok'] == want, {'want': want, 'ok': proof['ok'], 'trace': trace[:4], 'row': row,
+                                 'problems': proof['problems'], 'remaining': len(m.units)}
+
+
+def _r2_scope_stop(test, root, mode):
+    """Codex boundaries.py scope(): a registered scope (its recorded InvocationID) stopped by the teardown
+    Guardian.handle drives; the stop exits 0 (`scope-normal`), is refused with exit 1 (`scope-denied`) or times out
+    while the manager still shows the recorded invocation deactivating. (meets, detail)."""
+    case = _Sweep(root, 'reap_pass')
+    s, m = case.first, case.manifest
+    m.units, m.scopes = [], m.scopes[:1]
+    m.scopes[0].update(invocation_id='ours', role='outer')
+    (root / s / 'cgroup.events').write_text('populated 0\n')
+    (root / s / 'cgroup.procs').write_text('')
+    case.states[s].update(ActiveState='deactivating', SubState='stop-sigterm')
+    calls = []
+
+    def manager(argv, **kw):
+        calls.append(argv[2:])
+        if argv[2] == 'stop':
+            if mode == 'scope-timeout':
+                raise subprocess.TimeoutExpired(argv, 1)
+            if mode == 'scope-denied':
+                return subprocess.CompletedProcess(argv, 1, '', 'refused')
+        return _Sweep.manager(case, argv, **kw)
+    case.manager = manager
+    g = _guardian(test, root, m)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        proof = _teardown(g)[1]
+    return proof['ok'] == (mode == 'scope-normal'), {'ok': proof['ok'], 'calls': calls, 'after': case.states[s],
+                                                     'registered': len(m.scopes), 'problems': proof['problems']}
+
+
+def _r2_transient(test, root, mode):
+    """Codex boundaries.py transient(): a queued service (a cleanup's scope row) whose first read after its stop
+    exits 1 (`queued-show-nonzero`) or times out (`queued-show-timeout`), then reads not-found: the failed answer is
+    in the ledger at once and the later one never removes it. (meets, detail)."""
+    case = _Sweep(root, 'reap_pass')
+    m, h = case.manifest, case.host
+    item = m.units.pop()
+    item['role'] = 'descendant'
+    m.scopes = [item]
+    (root / h / 'cgroup.events').write_text('populated 0\n')
+    calls = []
+
+    def manager(argv, **kw):
+        calls.append(argv[2])
+        if argv[2] == 'stop':
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        count = calls.count('show')
+        if count == 1:
+            case.states[h].update(ActiveState='active', SubState='running')
+        elif count == 2:
+            case.states[h].update(ActiveState='inactive', SubState='dead')
+            if mode == 'queued-show-nonzero':
+                case.states[h]['exit'] = 1
+            else:
+                raise subprocess.TimeoutExpired(argv, 1)
+        else:
+            case.states[h] = dict(case.gone)
+        return _Sweep.manager(case, argv, **kw)
+    case.manager = manager
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(lifecycle, 'SCOPE_STOP_S', 0.5))
+        proof = m.cleanup(time.monotonic() + 2)
+    return not proof['ok'], {'ok': proof['ok'], 'calls': calls, 'problems': proof['problems'],
+                             'row': proof['steps']['scopes'][0]['manager']}
+
+
+def _r2_pass_show(test, root):
+    """Codex review.py more_cases() R112-pass: reap_pass whose first show of the scope exits 1 with the recorded
+    identity printed, then reads not-found: the first answer's fault stays. (meets, detail)."""
+    case = _Sweep(root, 'reap_pass')
+    asked = []
+
+    def manager(argv, **kw):
+        name = argv[3]
+        asked.append(name)
+        if len(asked) == 1:
+            case.states[name]['exit'] = 1
+        else:
+            case.states[name] = dict(case.gone)
+        return _Sweep.manager(case, argv, **kw)
+    case.manager = manager
+    proof = case.run()
+    return not proof['ok'], {'ok': proof['ok'], 'shows': case.shows, 'problems': proof['problems']}
+
+
+class Pk1F2Answers(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 2 N2 (PK1-R-203, PK1-R-204, PK1-R-206): one manager-answer check, `answer`, and one stop
+    decision, `stop_proven`, for cleanup's units and queued services, the teardown's units and scopes and the
+    guardian's forget. An answer is exit 0 with every field its caller uses present and non-empty, else a Fault
+    entered at once and never replaced by a later answer. A blocking stop with exit 0 after a settled, valid answer
+    before it proves the stop; everything else needs an answer after it that the recorded invocation is gone
+    (not-found, another InvocationID, inactive or failed with no restart pending). An empty cgroup never proves it."""
+
+    MODES = ('settled', 'auto', 'refuse-auto', 'merged', 'deactivating', 'reloading', 'show-exit', 'timeout',
+             'refuse-active', 'inactive', 'refuse-gone', 'read-exit', 'read-timeout', 'partial', 'masked', 'no-id',
+             'auto-queued')
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def cells(self, run, modes, *args):
+        for mode in modes:
+            with self.subTest(cell=mode):
+                root = self.root / f'{run.__name__}-{"-".join(map(str, args))}-{mode}'
+                root.mkdir()
+                meets, detail = run(self, root, *args, mode)
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r203_a_teardown_stop_is_decided_by_stop_proven_on_checked_answers(self):
+        """PK1-R-203 (review.log A16 show-exit, A23 partial, A24 masked, A25 no-id) and the rows that held (A10-A22,
+        A26): the teardown's unit stop through the guardian."""
+        self.cells(_r2_stops, self.MODES, 'group')
+
+    def test_pk1_r204_a_cleanup_unit_stop_is_decided_by_stop_proven(self):
+        """PK1-R-204 (review.log A28-A35, A38-A43): a full cleanup's registered unit, Amendment 1 applied as in the
+        teardown: auto-restart, a merged start, deactivating, a refused stop and every incomplete read are unproven."""
+        self.cells(_r2_stops, self.MODES, 'cleanup')
+
+    def test_pk1_r203_a_queued_service_stop_is_decided_by_stop_proven(self):
+        """PK1-R-203 (review.log A59 no-id) and the rows that held (A44-A63): a queued service of a cleanup."""
+        self.cells(_r2_stops, (*self.MODES, 'other', 'gone', 'unowned'), 'queued')
+
+    def test_pk1_r204_a_refused_scope_stop_is_proven_only_by_an_answer_after_it(self):
+        """PK1-R-204 (boundaries.log B8 scope-denied; B7 scope-normal and B9 scope-timeout held): a registered scope
+        whose stop the manager refused while it still shows the recorded invocation deactivating is unproven, and stays
+        registered."""
+        self.cells(_r2_scope_stop, ('scope-normal', 'scope-denied', 'scope-timeout'))
+
+    def test_pk1_r206_a_failed_answer_is_in_the_ledger_and_never_replaced(self):
+        """PK1-R-206 (boundaries.log B10 queued-show-nonzero; B11 queued-show-timeout held; review.log A119
+        R112-pass): a show that exited 1 (or timed out) is a fault the moment it is read; a not-found read after it
+        never removes it."""
+        self.cells(_r2_transient, ('queued-show-nonzero', 'queued-show-timeout'))
+        root = self.root / 'r112-pass'
+        root.mkdir()
+        meets, detail = _r2_pass_show(self, root)
+        self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+
 if __name__ == '__main__':
     unittest.main()
