@@ -769,7 +769,7 @@ def _signal_member(pid: int, path: str, prefix: str, ident, sig, out: dict) -> N
     GONE is ESRCH at pidfd_open or at the signal (or a pidfd that reports its end) and ENOENT or ESRCH at its
     /proc/<pid>/cgroup: counted ended. A member now outside the subtree is skipped. Any other error (EACCES at
     pidfd_open included) is that member's fault: `pidfd open`, `process cgroup`, `identity stat`, `pidfd poll`,
-    `signal`, `pidfd close` (E3)."""
+    `signal` (E3); a release that failed is `pidfd of <pid> not released` at `pidfd close` (E4, LOW24-R-651)."""
     what = f'member {pid} not signalled'
     done = False
     try:
@@ -789,7 +789,8 @@ def _signal_member(pid: int, path: str, prefix: str, ident, sig, out: dict) -> N
             os.close(pfd)
             closed()
     except OSError as exc:
-        _after_close(exc, done, what)
+        # LOW24-R-651: the close is a release, whether the member was signalled or not (E4): its own wording.
+        _after_close(exc, done, f'pidfd of {pid} not released')
 
 
 def _signal_held(pfd: int, pid: int, path: str, prefix: str, ident, sig, out: dict, what: str) -> None:
