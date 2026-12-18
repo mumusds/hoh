@@ -126,7 +126,7 @@ fn type_ok(spec: &str, v: &Value) -> bool {
 // codex/0.166.0/app-server-interrupt:31 and claude/2.1.317/max-turns-error:2,5.
 // The thinking frame's two members: claude/2.1.346/thinking-background-success:7.
 // The API-error result's two (DC-LIVESHAPE Amendment 3): _provider-faults/claude/
-// 2.1.333/fault-usage-limit:4.
+// 2.1.333/fault-usage-limit:4. The API-error assistant's five: claude_assistant_api_error.
 fn ignored_member(key: &str, v: &Value) -> bool {
     match key {
         "cacheWriteInputTokens"
@@ -273,7 +273,26 @@ pub(super) fn reviewed(family: Family, v: &Value) -> Option<bool> {
         k.as_str()
     };
     let shape = t["frames"].get(row)?;
-    Some(conforms(t, shape, v))
+    Some(
+        conforms(t, shape, v)
+            && (family != Family::Claude || row != "assistant" || claude_assistant_api_error(v)),
+    )
+}
+
+// DC-LIVESHAPE Amendment 4 D2, Q2: the claude assistant's ignored API-error members, typed from
+// _provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl:3 (all five; claude/2.1.318/unauthenticated:2 has
+// error alone). Pinned for this frame only, not by name in ignored_member: codex's mcpToolCall `error` is an object
+// (both App Server tables), and the result's api_error_status is null at claude/2.1.318/unauthenticated:3.
+fn claude_assistant_api_error(v: &Value) -> bool {
+    [
+        ("error", "string"),
+        ("api_error_status", "integer"),
+        ("api_error_type", "string"),
+        ("api_error", "string"),
+        ("api_error_params", "object"),
+    ]
+    .iter()
+    .all(|(key, ty)| v.get(*key).is_none_or(|x| type_ok(ty, x)))
 }
 
 pub(super) const INIT_SESSION: &str = "init names no session_id";

@@ -69,7 +69,7 @@
        "sha256": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082"
       }
      ],
-     "evidence": "M4-T11 S1-c: every projected object of read-file-success (assistant/user envelopes, message, text/tool_use/tool_result blocks, result, result.usage, modelUsage values) has 2.1.318's keys but result.written_at (a timestamp, reviewed_ignored) and the Read tool_result without the optional is_error (mapped; absent is no error and no success claim); --help option set equal to 2.1.318's; known-frames adds six system subtypes, drops system/hook_callback (kept known through 2.1.318); M4-T11 S2-b5 fix 1c (DC-LIVESHAPE Amendment 3): the provider-fault recording _provider-faults/claude/2.1.333/fault-usage-limit (real CLI against a fake provider answering 429 usage_limit_reached, record_faults.py; its own provenance.json beside it): the result of a final provider failure carries api_error_type and api_error (strings, line 4) beside api_error_status, reviewed_ignored like it; the assistant API-error message before it (line 3) stays unreviewed (fix 1c STOP), so the recording is not among this version's reviewed recordings: public_derived_from binds it"
+     "evidence": "M4-T11 S1-c: every projected object of read-file-success (assistant/user envelopes, message, text/tool_use/tool_result blocks, result, result.usage, modelUsage values) has 2.1.318's keys but result.written_at (a timestamp, reviewed_ignored) and the Read tool_result without the optional is_error (mapped; absent is no error and no success claim); --help option set equal to 2.1.318's; known-frames adds six system subtypes, drops system/hook_callback (kept known through 2.1.318); M4-T11 S2-b5 fix 1c (DC-LIVESHAPE Amendment 3): the provider-fault recording _provider-faults/claude/2.1.333/fault-usage-limit (real CLI against a fake provider answering 429 usage_limit_reached, record_faults.py; its own provenance.json beside it): the result of a final provider failure carries api_error_type and api_error (strings, line 4) beside api_error_status, reviewed_ignored like it; the assistant API-error message before it (line 3), STOPPED in fix 1c, is reviewed since fix 1e (DC-LIVESHAPE Amendment 4 D2: is_api_error_message mapped, error, api_error_status, api_error_type, api_error and api_error_params reviewed_ignored); public_derived_from binds the recording"
     },
     {
      "version": "2.1.346",
@@ -167,7 +167,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "0439622847daaee950733ac8a737f493a44097ec67a925f8b06d6a05e9f41ccd"
+    "sha256": "b74d78171fc1748355c43c9449f6f3126a5e100eb402087924562a42e0833f3c"
    },
    "public_derived_from": [
     {
@@ -197,7 +197,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "a00e412f311fcebf1a04332c671287814f692f806b033d9c70164e915954190d"
+    "sha256": "5ca0db796fbfc644d590fcb88ed0a13e257476b637f1b9364fcf4591c9d4151b"
    },
    "selection": {
     "kind": "active"
