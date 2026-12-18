@@ -614,114 +614,111 @@ class Wrap:
         except (PrepareError, locks.FacilityError, OSError) as exc:
             self.say(f'FAIL: {exc}')
             return self.finish(1, result='FAIL', reason='LOCK', detail=str(exc))
+        # DC-PK1-LIFE M6: from here every exit has its terminal record (or says why not). `held` is what the failure
+        # boundary (`failed_run`) must resolve should the body raise: the gate, whether it was released, the tracked
+        # pidfds.
         held: dict = {'gate': None, 'released': False, 'tracked': None}
         try:
-            return self.run_locked(out, held)
-        except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: every exit has its terminal record (or says why not)
-            return self.failed_run(exc, held)
-
-    def run_locked(self, out: Path, held: dict) -> int:
-        """Wrap.run once the measurement lock is held: the gated command, its scope's proof and the release. `held` is
-        what the failure boundary (`failed_run`) must resolve should this raise: the gate, whether it was released, and
-        the tracked pidfds."""
-        self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
-        for s in SIGNALS:
-            signal.signal(s, self.on_signal)
-        env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
-        gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
-        child = gate.child
-        def placed():
-            if child.poll() is not None:
-                return None
-            cg = cgroup_of(child.pid)
-            return cg if cg.endswith('/' + self.unit) else None
-        reached = Deadline.after(SCOPE_REACH_S).wait(placed, 0.01, until=lambda: child.poll() is not None)
-        cgroup = reached.value if reached.ok else None   # M4T03R23-100 pattern a: late is not reached
-        state = show(self.unit, self.env) if cgroup else {}
-        try:
-            ident = lifecycle.cgroup_id(cgroup) if cgroup else None
-        except OSError as exc:  # DC-PK1-LIFE M6 (PK1-R-109): an identity that could not be read is never the scope's
-            ident = None
-            self.rec['scope_identity_error'] = lifecycle.observed(lifecycle.at_step(exc, 'identity stat'), None,
-                                                                  '').fault.render()
-        leader = {'pid': child.pid}
-        try:
-            leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
-        except (OSError, IndexError, ValueError):
-            pass
-        self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
-                             'invocation_id': state.get('InvocationID'), 'show': state}
-        self.rec['leader'] = leader
-        # DC-PK1-LIFE M2: the manager's answer is checked (exit 0) before its properties are used.
-        ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
-                  and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
-        tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
-        not_held = []
-        if ok:
-            self.write()  # the identity record, before the command runs
-            gate.release()
-            held['released'] = True
-            self.rec['released_gate'] = now()
-            not_held = tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
-            if not_held:  # DC-PK1-LIFE M3: recorded here, as a later scan replaces `unreadable` and never sees it again
-                self.rec['leader_not_held'] = [f'{fault.what}: {fault.render()}' for fault in not_held]
-                self.say(f'FAIL: the command {child.pid} was not held at its release: {self.rec["leader_not_held"]}')
-        else:
-            why = self.rec.get('scope_identity_error')
-            self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})'
-                     + (f'; its cgroup identity was not read: {why}' if why else ''))
-            gate.abort()
-            self.rec['scope_failed'] = True
-        rc, forwarded_at, next_scan = None, None, 0.0
-        while True:
-            while self.pending:
-                sig, at = self.pending.pop(0)
-                forwarded = self.forward(sig, at)
-                forwarded_at = forwarded_at or time.monotonic()
-                if not forwarded:
-                    break
-            if self.rec['signals'] and not self.rec['signals'][-1]['forwarded']:
-                break
+            self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
+            for s in SIGNALS:
+                signal.signal(s, self.on_signal)
+            env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
+            gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
+            child = gate.child
+            def placed():
+                if child.poll() is not None:
+                    return None
+                cg = cgroup_of(child.pid)
+                return cg if cg.endswith('/' + self.unit) else None
+            reached = Deadline.after(SCOPE_REACH_S).wait(placed, 0.01, until=lambda: child.poll() is not None)
+            cgroup = reached.value if reached.ok else None   # M4T03R23-100 pattern a: late is not reached
+            state = show(self.unit, self.env) if cgroup else {}
             try:
-                rc = child.wait(timeout=WAIT_STEP_S)
-                break
-            except subprocess.TimeoutExpired:
+                ident = lifecycle.cgroup_id(cgroup) if cgroup else None
+            except OSError as exc:  # DC-PK1-LIFE M6 (PK1-R-109): an identity that could not be read is never the scope's
+                ident = None
+                self.rec['scope_identity_error'] = lifecycle.observed(lifecycle.at_step(exc, 'identity stat'), None,
+                                                                      '').fault.render()
+            leader = {'pid': child.pid}
+            try:
+                leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
+            except (OSError, IndexError, ValueError):
                 pass
-            if ok and Deadline(next_scan).reached():
-                tracked.scan()
-                next_scan = time.monotonic() + SCAN_EVERY
-            if forwarded_at is not None and Deadline(forwarded_at + self.forward_grace).expired():
-                self.rec['forward_grace_expired'] = now()
-                break
-        self.rec['command'] = {'exit': rc, 'ended': now() if rc is not None else None}
-        self.write()
-        proof = self.reap(tracked, state.get('InvocationID') or '')
-        if rc is None:
-            rc = child.wait()
-            self.rec['command'].update(exit=rc, ended=now())
-        # DC-PK1-LIFE M6 (PK1-R-109): the lock, then the tracked pidfds, each released in its own boundary; a release
-        # that failed after the proof fails the preparation by name (Q1) and never skips the next one or the record.
-        lock_faults = self.release_lock()
-        self.rec['released'] = {'closed_mono': time.monotonic(), 'closed_wall': time.time(), 'pid': os.getpid()}
-        self.rec['proof_ok'] = proof['ok']
-        released = self.release_tracked(tracked)
-        code = rc if rc >= 0 else 128 - rc
-        if not ok or not released or lock_faults or not_held:
-            code = code or 1
-        if code == 0 and self.root is not None:
-            manifest = self.root / 'manifest.json'
-            try:  # DC-PK1-LIFE M5: presence by the stat itself, FileNotFoundError only (never Path.is_file)
-                regular = stat.S_ISREG(os.stat(manifest).st_mode)
-            except FileNotFoundError:
-                regular = False
-            except OSError as exc:
-                why = lifecycle.observed(lifecycle.at_step(exc, 'manifest stat'), None, '').fault.render()
-                self.say(f'FAIL: {manifest} not checked: {why}')
-                return self.finish(1, result='FAIL', reason='NO_MANIFEST', detail=f'not checked: {why}')
-            if not regular:
-                self.say(f'FAIL: the command exited 0 without {manifest}')
-                return self.finish(1, result='FAIL', reason='NO_MANIFEST')
-        return self.finish(code, result='DONE' if code == 0 else 'FAIL')
+            self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
+                                 'invocation_id': state.get('InvocationID'), 'show': state}
+            self.rec['leader'] = leader
+            # DC-PK1-LIFE M2: the manager's answer is checked (exit 0) before its properties are used.
+            ok = bool(cgroup and ident and state.get('exit') == 0 and state.get('Id') == self.unit
+                      and state.get('ControlGroup') == cgroup and state.get('InvocationID') and leader.get('start'))
+            tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
+            not_held = []
+            if ok:
+                self.write()  # the identity record, before the command runs
+                gate.release()
+                held['released'] = True
+                self.rec['released_gate'] = now()
+                not_held = tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
+                if not_held:  # DC-PK1-LIFE M3: recorded here, as a later scan replaces `unreadable` and never sees it again
+                    self.rec['leader_not_held'] = [f'{fault.what}: {fault.render()}' for fault in not_held]
+                    self.say(f'FAIL: the command {child.pid} was not held at its release: {self.rec["leader_not_held"]}')
+            else:
+                why = self.rec.get('scope_identity_error')
+                self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})'
+                         + (f'; its cgroup identity was not read: {why}' if why else ''))
+                gate.abort()
+                self.rec['scope_failed'] = True
+            rc, forwarded_at, next_scan = None, None, 0.0
+            while True:
+                while self.pending:
+                    sig, at = self.pending.pop(0)
+                    forwarded = self.forward(sig, at)
+                    forwarded_at = forwarded_at or time.monotonic()
+                    if not forwarded:
+                        break
+                if self.rec['signals'] and not self.rec['signals'][-1]['forwarded']:
+                    break
+                try:
+                    rc = child.wait(timeout=WAIT_STEP_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if ok and Deadline(next_scan).reached():
+                    tracked.scan()
+                    next_scan = time.monotonic() + SCAN_EVERY
+                if forwarded_at is not None and Deadline(forwarded_at + self.forward_grace).expired():
+                    self.rec['forward_grace_expired'] = now()
+                    break
+            self.rec['command'] = {'exit': rc, 'ended': now() if rc is not None else None}
+            self.write()
+            proof = self.reap(tracked, state.get('InvocationID') or '')
+            if rc is None:
+                rc = child.wait()
+                self.rec['command'].update(exit=rc, ended=now())
+            # DC-PK1-LIFE M6 (PK1-R-109): the lock, then the tracked pidfds, each released in its own boundary; a release
+            # that failed after the proof fails the preparation by name (Q1) and never skips the next one or the record.
+            lock_faults = self.release_lock()
+            self.rec['released'] = {'closed_mono': time.monotonic(), 'closed_wall': time.time(), 'pid': os.getpid()}
+            self.rec['proof_ok'] = proof['ok']
+            released = self.release_tracked(tracked)
+            code = rc if rc >= 0 else 128 - rc
+            if not ok or not released or lock_faults or not_held:
+                code = code or 1
+            if code == 0 and self.root is not None:
+                manifest = self.root / 'manifest.json'
+                try:  # DC-PK1-LIFE M5: presence by the stat itself, FileNotFoundError only (never Path.is_file)
+                    regular = stat.S_ISREG(os.stat(manifest).st_mode)
+                except FileNotFoundError:
+                    regular = False
+                except OSError as exc:
+                    why = lifecycle.observed(lifecycle.at_step(exc, 'manifest stat'), None, '').fault.render()
+                    self.say(f'FAIL: {manifest} not checked: {why}')
+                    return self.finish(1, result='FAIL', reason='NO_MANIFEST', detail=f'not checked: {why}')
+                if not regular:
+                    self.say(f'FAIL: the command exited 0 without {manifest}')
+                    return self.finish(1, result='FAIL', reason='NO_MANIFEST')
+            return self.finish(code, result='DONE' if code == 0 else 'FAIL')
+        except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: the terminal record on every exit
+            return self.failed_run(exc, held)
 
     def release_tracked(self, tracked: Tracked) -> bool:
         """The scope's pidfds released (FIX6-N1: every one, each close in its own boundary); a release that failed is
@@ -939,8 +936,8 @@ def _reap(out: Path, say, kill_grace: float) -> int:
     later = [lifecycle.Fault(**fault) for fault in checked.get('faults', [])]
     if checked.get('unchecked') is not None:
         first = lifecycle.Fault(**checked['unchecked'])
-        return _reap_refused(out, say, f'the wrapper {wrapper_pid} could not be checked: '
-                                       f'{lifecycle.named([first, *later])}')
+        return _reap_refused(out, say, f'the wrapper {wrapper_pid} could not be checked: {first.render()}'
+                                       + (f'; then {lifecycle.named(later)}' if later else ''))
     if checked['fd'] is not None:
         later += lifecycle.release_fds([checked['fd']], 'pidfd close', f'pidfd of the wrapper {wrapper_pid} not released')
         return _reap_refused(out, say, f'the wrapper {wrapper_pid} is still running: it reaps its scope itself'
