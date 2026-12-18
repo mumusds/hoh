@@ -248,7 +248,8 @@ fn ctxuse_j2_closed_member_list_matches_reviewed_keys_both_ways() {
 }
 
 /// DC-LIVESHAPE L3: the judge's two thinking members and three status kinds are what the live recording on C'' shows,
-/// and its list of ignored kinds is closed: these nine, each in the protocol review too.
+/// and its list of ignored kinds is closed: these ten, each in the protocol review too. `system/api_retry` (DC-LIVESHAPE
+/// Amendment 3, S2B5F1B-01) is what the provider-fault recording shows (gate.rs CLAUDE_IGNORED).
 fn s2b5_recorded_shapes_match_the_judge_list(assistant: &Value, review: &Value) {
     let ignored = &super::gate::table(super::native::Family::Claude)["unprojected"];
     let names = |v: &Value| -> std::collections::BTreeSet<String> {
@@ -262,6 +263,7 @@ fn s2b5_recorded_shapes_match_the_judge_list(assistant: &Value, review: &Value) 
         "keep_alive",
         "rate_limit_event",
         "stream_event",
+        "system/api_retry",
         "system/background_tasks_changed",
         "system/commands_changed",
         "system/task_notification",
@@ -281,6 +283,9 @@ fn s2b5_recorded_shapes_match_the_judge_list(assistant: &Value, review: &Value) 
         .map(|l| serde_json::from_str(l).expect("a JSON frame"))
         .collect();
     for kind in &want[3..] {
+        if *kind == "system/api_retry" {
+            continue; // cited from the provider-fault recording, checked below
+        }
         let Some(subtype) = kind.strip_prefix("system/") else {
             continue;
         };
@@ -290,6 +295,19 @@ fn s2b5_recorded_shapes_match_the_judge_list(assistant: &Value, review: &Value) 
         assert!(
             frames.iter().any(|f| f["subtype"] == subtype),
             "the recording has no system/{subtype}"
+        );
+    }
+    let retry = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../tests/fixtures/protocol/_provider-faults/claude/2.1.333/fault-429-retry-after-short/stdout.jsonl",
+    ))
+    .expect("the provider-fault recording");
+    for line in [2, 3] {
+        let f: Value = serde_json::from_str(retry.lines().nth(line - 1).expect("the cited line"))
+            .expect("a JSON frame");
+        assert_eq!(
+            (&f["type"], &f["subtype"]),
+            (&json!("system"), &json!("api_retry")),
+            "fault-429-retry-after-short line {line}"
         );
     }
     let mut recorded = std::collections::BTreeSet::new();

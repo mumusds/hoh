@@ -522,6 +522,51 @@ fn test_027_01_s2b5_fix1b_the_pi_accept_probes_cover_the_failed_message_start() 
 }
 
 #[test]
+fn test_027_01_s2b5_fix1c_the_claude_accept_probes_cover_the_api_error_result() {
+    // As S2B3-R-200: each member an API-error result adds (DC-LIVESHAPE Amendment 3, S2B5F1B-02) is probed by the
+    // family's own fixture, and the family binds the recording that shows both (public_derived_from, and the fixture's
+    // derived_from). Not among a version's reviewed recordings: its assistant API-error message (line 3) stays
+    // unreviewed, and a declared recording passes frame by frame (t11s1c_102). mapping_revision stays.
+    const FAULT: &str =
+        "tests/fixtures/protocol/_provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl";
+    let family = built()
+        .family("claude-stream-json-v1")
+        .expect("claude-stream-json-v1");
+    let fixture: PublicFixture =
+        serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("fixture");
+    let (truth, why) = reviewed_keys_case(&keys_of("claude-stream-json-v1"), &fixture);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    let table: Value =
+        serde_json::from_slice(resolve(&family.reviewed_keys).expect("keys")).expect("JSON");
+    let mut unprobed = Vec::new();
+    for name in ["api_error", "api_error_type"] {
+        let mut without = table.clone();
+        let list = without
+            .pointer_mut("/frames/result~1*/reviewed_ignored")
+            .and_then(Value::as_array_mut)
+            .expect("a reviewed_ignored list");
+        if !list.iter().any(|v| v == name) {
+            unprobed.push(name);
+            continue;
+        }
+        list.retain(|v| v != name);
+        let without =
+            keys::Table::parse(&serde_json::to_vec(&without).expect("JSON")).expect("keys");
+        let (truth, why) = reviewed_keys_case(&without, &fixture);
+        if truth != Truth::No || !why.contains("accept probe") {
+            unprobed.push(name);
+        }
+    }
+    assert!(unprobed.is_empty(), "no accept probe needs {unprobed:?}");
+    assert!(
+        family.public_derived_from.iter().any(|f| f.path == FAULT)
+            && fixture.derived_from.iter().any(|p| p == FAULT),
+        "claude-stream-json-v1 binds {FAULT}"
+    );
+    assert_eq!(family.mapping_revision, 3);
+}
+
+#[test]
 fn test_027_01_s2b3_fix1_200_the_pi_accept_probes_cover_usage_image_output() {
     // S2B3-R-200: the reviewed_ignored member S2-b3 added (pi-ai 1.8.0 Usage.imageOutput) is probed by the family's own
     // fixture, so the suite's reviewed_keys case -- not only a unit test -- fails if the table lost it. Adding only

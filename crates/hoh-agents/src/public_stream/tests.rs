@@ -5118,3 +5118,184 @@ fn test_011_05_s2b5_fix1b_an_unknown_member_beside_the_fault_members_is_still_un
         );
     }
 }
+
+/// M4-T11 S2-b5 fix 1c (DC-LIVESHAPE Amendment 3, S2B5F1B-02): the committed claude recordings that end in a final
+/// provider failure, `(version, <path under tests/fixtures/protocol>)`.
+fn s2b5f1c_claude_failures() -> Vec<(String, String)> {
+    let root = format!(
+        "{}/../../tests/fixtures/protocol",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dirs = |path: &str| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(format!("{root}/{path}"))
+            .expect(path)
+            .map(|e| e.expect("a fixture"))
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().into_string().expect("UTF-8"))
+            .collect();
+        names.sort();
+        names
+    };
+    let mut cases = Vec::new();
+    for base in ["_provider-faults/claude", "claude"] {
+        for version in dirs(base) {
+            for case in dirs(&format!("{base}/{version}")) {
+                let case = format!("{base}/{version}/{case}");
+                if s2b5_frames(&case)
+                    .iter()
+                    .any(|(_, f)| f["is_api_error_message"] == true)
+                {
+                    cases.push((version.clone(), case));
+                }
+            }
+        }
+    }
+    cases
+}
+
+/// A result that carries an API-error kind (`api_error_type`, `api_error`).
+fn s2b5f1c_api_error_result(frame: &serde_json::Value) -> bool {
+    frame["type"] == "result"
+        && (frame.get("api_error_type").is_some() || frame.get("api_error").is_some())
+}
+
+#[test]
+fn test_011_05_s2b5_fix1c_a_recorded_api_error_result_is_no_unreviewed_shape() {
+    // S2B5F1B-02, the result's members: each recorded API-error result, as Claude wrote it, alone. It is reviewed and
+    // publishes its usage (the result's own accounting); its API-error kind is never read.
+    let mut results = 0;
+    let mut unreviewed = Vec::new();
+    for (version, case) in s2b5f1c_claude_failures() {
+        for (at, frame) in s2b5_frames(&case) {
+            if !s2b5f1c_api_error_result(&frame) {
+                continue;
+            }
+            results += 1;
+            let parts = s1e_run(&mut admitted(Mode::Claude, &version), &[(at, frame)]);
+            unreviewed.extend(
+                s1e_unreviewed(&parts)
+                    .iter()
+                    .map(|p| format!("{case} line {}: {}", at + 1, p.text)),
+            );
+            if s1e_unreviewed(&parts).is_empty() {
+                assert!(
+                    parts.iter().any(|p| p.activity.as_deref() == Some("usage")),
+                    "{case} line {}: {parts:?}",
+                    at + 1
+                );
+            }
+        }
+    }
+    assert_eq!(
+        results, 10,
+        "the ten recorded results that carry an API-error kind"
+    );
+    assert!(
+        unreviewed.is_empty(),
+        "unreviewed_native_shape:\n{}",
+        unreviewed.join("\n")
+    );
+}
+
+#[test]
+fn test_011_05_s2b5_fix1c_an_unknown_member_beside_the_api_error_result_members_is_still_unreviewed()
+ {
+    // Reviewing the two opens nothing: a third member beside them is the one finding, and so is each of the two inside
+    // the result's usage.
+    let case = "_provider-faults/claude/2.1.333/fault-usage-limit";
+    let (at, frame) = s2b5_frames(case).swap_remove(3);
+    assert!(
+        frame["api_error_type"].is_string() && frame["api_error"].is_string(),
+        "{case} line 4: {frame}"
+    );
+    let mut beside = frame.clone();
+    beside["hoh_unreviewed_s2b5"] = json!(1);
+    let mut mutants = vec![(beside, "hoh_unreviewed_s2b5")];
+    for name in ["api_error_type", "api_error"] {
+        let mut inside = frame.clone();
+        inside["usage"][name] = frame[name].clone();
+        mutants.push((inside, name));
+    }
+    for (mutant, name) in mutants {
+        let parts = s1e_run(&mut admitted(Mode::Claude, "2.1.333"), &[(at, mutant)]);
+        let found: Vec<_> = s1e_unreviewed(&parts).iter().map(|p| &p.text).collect();
+        assert_eq!(found.len(), 1, "{name}: {parts:?}");
+        assert!(
+            found[0].matches("key outside the reviewed set").count() == 1
+                && found[0].contains(&format!("\"{name}\": key outside the reviewed set")),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn test_011_05_s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_usage_context_or_model() {
+    // The owner's item 2 (DC-LIVESHAPE Amendment 3, PROTO-CLAUDE-APIERR): an API-error assistant message (model
+    // "<synthetic>", zero usage) is never a usage sample, the context or the model. Composed: claude 2.1.333
+    // read-file-success lines 1 to 6 as recorded, then _provider-faults 2.1.333 fault-unauthenticated lines 2 and 3 with
+    // their session_id set to the turn's (so the session rules decide nothing; every other member as recorded).
+    // Hand values from the recorded lines: the turn's newest main-loop message (line 5) used 2 + 285 + 17781 = 18068 of
+    // claude-opus-5-5's 1000000 (result line 6: input 4, output 135, no total, cost 0.0593764). The failure's result
+    // (line 8) is its own accounting: input 0, output 0, no total, cost 0, no modelUsage, so no limit and no model; its
+    // context is unknown (docs/m4-native-public-streams.md, Claude context sample item 5: the newest main-loop message's
+    // first block was refused), never the synthetic message's 0.
+    let turn = s2b5_frames("claude/2.1.333/read-file-success");
+    let session = turn[0].1["session_id"].clone();
+    let mut frames = turn.clone();
+    for (at, mut frame) in s2b5_frames("_provider-faults/claude/2.1.333/fault-unauthenticated")
+        .into_iter()
+        .skip(1)
+    {
+        frame["session_id"] = session.clone();
+        frames.push((at + 5, frame));
+    }
+    assert_eq!(frames.len(), 8);
+    assert_eq!(
+        (
+            &frames[6].1["message"]["model"],
+            &frames[6].1["is_api_error_message"]
+        ),
+        (&json!("<synthetic>"), &json!(true))
+    );
+    let turn_usage = PublicUsage {
+        input_tokens: Some(4),
+        output_tokens: Some(135),
+        total_tokens: None,
+        cost_usd: Some(0.0593764),
+        context_used: Some(18068),
+        context_limit: Some(1000000),
+    };
+    let failure_usage = PublicUsage {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        total_tokens: None,
+        cost_usd: Some(0.0),
+        context_used: None,
+        context_limit: None,
+    };
+    for new in [admitted, admitted_coalescing] {
+        let parts = s1e_run(&mut new(Mode::Claude, "2.1.333"), &frames);
+        let usage: Vec<_> = parts
+            .iter()
+            .filter(|p| p.activity.as_deref() == Some("usage"))
+            .map(|p| (p.received_offset, p.usage.clone(), p.model.clone()))
+            .collect();
+        assert_eq!(
+            usage,
+            vec![
+                (
+                    5,
+                    Some(turn_usage.clone()),
+                    Some("claude-opus-5-5".to_owned())
+                ),
+                (7, Some(failure_usage.clone()), None),
+            ]
+        );
+        let models: Vec<_> = parts.iter().filter_map(|p| p.model.as_deref()).collect();
+        assert!(
+            !models.contains(&"<synthetic>"),
+            "the synthetic model was published: {parts:?}"
+        );
+        assert_eq!(models.last(), Some(&"claude-opus-5-5"), "{models:?}");
+    }
+}
