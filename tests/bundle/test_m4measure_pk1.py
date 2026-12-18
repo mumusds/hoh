@@ -2756,5 +2756,81 @@ class Pk1F2Ledger(unittest.TestCase):
         self.cell('reap-early-close', _r2_reap_early_close)
 
 
+def _r2_reap_resolve(test, root):
+    """Codex boundaries.py cli('resolve'): `--reap <relative W>` through the CLI while the working directory cannot be
+    read (os.getcwd EIO, inside prepare_wrap.reap only): rc 1, reap.json written, nothing signalled, no traceback."""
+    import runpy
+    case = _Sweep(root, 'reap_pass')
+    rec = {'scope': {'name': case.first, 'cgroup': '/' + case.first, 'dev': case.tracked.ident[0],
+                     'ino': case.tracked.ident[1], 'invocation_id': 'ours'},
+           'wrapper': {'pid': case.pids[1], 'start': '40'}, 'exec_id': 'reap'}
+    (root / 'wrapper.json').write_text(json.dumps(rec))
+    hits, said, cwd = [], io.StringIO(), os.getcwd
+
+    def getcwd():
+        frame = sys._getframe(1)
+        while frame is not None:
+            if frame.f_code is prepare_wrap.reap.__code__ and not hits:
+                hits.append('getcwd EIO')
+                raise _fault(errno.EIO)
+            frame = frame.f_back
+        return cwd()
+    relative = os.path.relpath(root, cwd())
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for target, name, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'pid_max', lambda: 5000003),
+                                    (prepare_wrap, 'SETTLE_S', 0.025),
+                                    (sys, 'argv', ['m4measure', 'fixture-prepare', '--reap', relative]),
+                                    (os, 'getcwd', getcwd)):
+            stack.enter_context(mock.patch.object(target, name, value))
+        stack.enter_context(contextlib.redirect_stderr(said))
+        stack.enter_context(contextlib.redirect_stdout(said))
+        try:
+            runpy.run_path(str(Path(lifecycle.__file__).parent / '__main__.py'), run_name='__main__')
+            rc = 0
+        except SystemExit as exc:
+            rc = exc.code
+        except Exception as exc:  # noqa: BLE001 -- what left the CLI
+            rc = repr(exc)
+    body = json.loads((root / 'reap.json').read_text()) if (root / 'reap.json').is_file() else None
+    meets = hits and rc == 1 and body is not None and not case.sent and 'EIO' in json.dumps(body)
+    return meets, {'rc': rc, 'hits': hits, 'body': body, 'said': said.getvalue()[-2000:]}
+
+
+class Pk1F2Terminal(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 2 N4 (PK1-R-213, PK1-R-214): the terminal record boundary is the entry point's first
+    statement. `--reap` and the wrapper resolve their paths, check the output directory and read their evidence inside
+    it: any OSError there is the terminal record (or its printed reason and rc 1), never a traceback. Every terminal
+    record carries its reap field, `not run: <reason>` when no reap pass ran."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r213_a_reap_path_that_cannot_be_resolved_writes_its_terminal_record(self):
+        """PK1-R-213 (boundaries.log B6 resolve: Path(out).resolve() ran before the boundary; the getcwd EIO left the CLI
+        as a traceback and no reap.json)."""
+        root = self.root / 'resolve'
+        root.mkdir()
+        meets, detail = _r2_reap_resolve(self, root)
+        self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+
+    def test_pk1_r214_every_wrapper_exit_writes_its_terminal_record_with_its_reap_field(self):
+        """PK1-R-214 (review.log A114 disk: disk.on_disk EIO on an existing empty output directory returned 1 with no
+        wrapper.json; A104 gate-error and A110 gate-close: wrapper.json without its reap field). Every exit of Wrap.run
+        after the output directory is usable writes wrapper.json with `reap`, `not run: <reason>` when no pass ran."""
+        for mode in ('disk', 'gate-error', 'gate-close', 'fstat', 'flock', 'inherit', 'start', 'untrusted', 'lock'):
+            with self.subTest(cell=mode):
+                root = self.root / f'wrap-{mode}'
+                root.mkdir()
+                run = _R2Wrap(self, root, mode)
+                meets, detail = run.verdict()
+                record = detail['record'] or {}
+                self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+                self.assertIn('reap', record, json.dumps(record, default=str)[:2000])
+                ran = any(isinstance(e, tuple) and e[0] == 'pass' for e in detail['events'])
+                if not ran:
+                    self.assertTrue(str(record['reap']).startswith('not run: '), record['reap'])
+
+
 if __name__ == '__main__':
     unittest.main()
