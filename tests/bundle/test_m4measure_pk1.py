@@ -428,5 +428,59 @@ class Pk1ReleaseWording(unittest.TestCase):
                                  proof['problems'])
 
 
+class Pk1ReapRecords(unittest.TestCase):
+    """LOW24-R-453 = LOW24-R-656: --reap refused only scope-field defects with a reap.json record; a wrapper field that
+    is not a record (a list, no pid, a pid that is not a number), a scope name that is not text, a truncated or
+    unreadable descendants.jsonl left reap() with a traceback and no record. Each is refused like the other early
+    refusals: reap.json (ok false, recorded_gone false) naming the file, FAIL said, return 1, no pass."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r453_a_malformed_record_writes_reap_json_and_returns_1(self):
+        scope = {'name': 'hoh-m4-prepare-pk1.scope', 'cgroup': '/pk1.scope', 'dev': 1, 'ino': 2,
+                 'invocation_id': 'ours'}
+        gone = {'pid': os.getpid(), 'start': 'not-this-start'}  # pidfd_for: another start time, the wrapper is gone
+
+        def record(**changes):
+            return {'exec_id': 'pk1', 'scope': scope, 'wrapper': gone, **changes}
+
+        good = json.dumps({'pid': 1, 'start': '2', 'role': 'descendant'}) + '\n'
+        cells = {  # cell: (wrapper.json, descendants.jsonl text or an errno its read fails with, the file named)
+            'wrapper a list': (record(wrapper=[]), None, 'wrapper.json'),
+            'wrapper without a pid': (record(wrapper={}), None, 'wrapper.json'),
+            'wrapper pid not a number': (record(wrapper={'pid': 'x', 'start': '1'}), None, 'wrapper.json'),
+            'scope name not text': (record(scope=dict(scope, name=5)), None, 'wrapper.json'),
+            'scope cgroup not text': (record(scope=dict(scope, cgroup=['/pk1.scope'])), None, 'wrapper.json'),
+            'descendants truncated': (record(), good + '{"pid": 12', 'descendants.jsonl'),
+            'descendants unreadable': (record(), errno.EACCES, 'descendants.jsonl'),
+        }
+        real_read = Path.read_text
+        for cell, (wrapper, descendants, named) in cells.items():
+            with self.subTest(cell=cell):
+                out = self.root / cell.replace(' ', '-')
+                out.mkdir()
+                (out / 'wrapper.json').write_text(json.dumps(wrapper))
+                if descendants is not None:
+                    (out / 'descendants.jsonl').write_text(good if isinstance(descendants, int) else descendants)
+
+                def read_text(path, *args, descendants=descendants, out=out, **kw):
+                    if isinstance(descendants, int) and Path(path) == out / 'descendants.jsonl':
+                        raise _denied(descendants, path)
+                    return real_read(path, *args, **kw)
+
+                said, before = [], _pidfds()
+                with mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
+                        mock.patch.object(prepare_wrap, 'reap_pass', side_effect=AssertionError('a pass ran')), \
+                        mock.patch.object(Path, 'read_text', read_text):
+                    rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+                self.assertEqual(rc, 1)
+                body = json.loads((out / 'reap.json').read_text())
+                self.assertEqual((body['ok'], body['recorded_gone']), (False, False), body)
+                self.assertIn(str(out / named), body['problems'][0])
+                self.assertTrue(said and said[0].startswith('FAIL') and named in said[0], said)
+                self.assertEqual(_pidfds() - before, set())
+
+
 if __name__ == '__main__':
     unittest.main()
