@@ -527,7 +527,7 @@ class Wrap:
             return code or 1
         return code
 
-    def release_lock(self) -> list[str]:
+    def release_lock(self, quiet: bool = False) -> list[str]:
         """The measurement lock released in its own boundary, its holder cleared first (DC-PK1-LIFE M3, M6): a close
         that failed is recorded (`lock_not_released`), said and returned, never raised; Linux released the descriptor
         whatever its close returned, so it is never retried."""
@@ -538,7 +538,8 @@ class Wrap:
                                                                           'measurement lock not released')]
         if faults:
             self.rec['lock_not_released'] = faults
-            self.say(f'FAIL: the measurement lock was not released cleanly: {faults}')
+            if not quiet:  # take_lock's caller says it after the error that made take_lock release it (N5)
+                self.say(f'FAIL: the measurement lock was not released cleanly: {faults}')
         return faults
 
     def failed_run(self, exc: Exception, held: dict) -> int:
@@ -586,7 +587,7 @@ class Wrap:
                                 'acquired_mono': time.monotonic(), 'acquired_wall': time.time(),
                                 'waited_s': round(time.monotonic() - t0, 3)}
         except BaseException:
-            self.release_lock()
+            self.release_lock(quiet=True)
             raise
 
     def scope_argv(self) -> list[str]:
@@ -621,8 +622,12 @@ class Wrap:
                 return self.finish(1, result='FAIL', reason='PREPARE_SCOPE_LOADED', scopes=residue)
             self.take_lock()
         except (PrepareError, locks.FacilityError, OSError) as exc:
-            self.say(f'FAIL: {exc}')
-            return self.finish(1, result='FAIL', reason='LOCK', detail=str(exc))
+            # DC-PK1-LIFE N3, N5 (the matrix's take_lock pair): the lock's own error first, then the release of its
+            # descriptor that failed after it, in the record and in what is said
+            later = self.rec.pop('lock_not_released', None)
+            self.say(f'FAIL: {exc}' + (f'; then the measurement lock was not released cleanly: {later}' if later else ''))
+            return self.finish(1, result='FAIL', reason='LOCK', detail=str(exc),
+                               **({'lock_not_released': later} if later else {}))
         # DC-PK1-LIFE M6: from here every exit has its terminal record (or says why not). `held` is what the failure
         # boundary (`failed_run`) must resolve should the body raise: the gate, whether it was released, the tracked
         # pidfds.
@@ -634,12 +639,25 @@ class Wrap:
             env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
             gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
             child = gate.child
+            placement: list = []
+
             def placed():
                 if child.poll() is not None:
                     return None
-                cg = cgroup_of(child.pid)
-                return cg if cg.endswith('/' + self.unit) else None
+                # DC-PK1-LIFE N5 (the matrix's wrap cells): a cgroup read that failed is named in the record, never
+                # an absent cgroup (cgroup_of answered '' on any error); each distinct fault once, in order
+                try:
+                    cg = process_cgroup(child.pid)
+                except OSError as exc:
+                    why = lifecycle.observed(lifecycle.at_step(exc, 'process cgroup'), None, '').fault.render()
+                    if why not in placement:
+                        placement.append(why)
+                    return None
+                return cg if cg and cg.endswith('/' + self.unit) else None
             reached = Deadline.after(SCOPE_REACH_S).wait(placed, 0.01, until=lambda: child.poll() is not None)
+            if placement:  # fails the preparation by name, as a scan's fault does
+                self.rec['placement_faults'] = placement
+                self.say(f'FAIL: the command {child.pid} was not read in its placement: {placement}')
             cgroup = reached.value if reached.ok else None   # M4T03R23-100 pattern a: late is not reached
             state = show(self.unit, self.env) if cgroup else {}
             try:
@@ -723,7 +741,8 @@ class Wrap:
             self.rec['proof_ok'] = proof['ok']
             released = self.release_tracked(tracked)
             code = rc if rc >= 0 else 128 - rc
-            if not ok or not released or lock_faults or not_held or self.rec.get('scan_faults'):
+            if not ok or not released or lock_faults or not_held or self.rec.get('scan_faults') \
+                    or self.rec.get('placement_faults'):
                 code = code or 1
             if code == 0 and self.root is not None:
                 manifest = self.root / 'manifest.json'
