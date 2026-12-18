@@ -5452,3 +5452,267 @@ fn test_011_05_s2b5_fix1d_a_flag_that_is_no_boolean_is_unreviewed_and_still_a_ma
         }
     }
 }
+
+/// The text of claude's API-error message after a request rejected with 429 (2.1.325 and 2.1.333 alike).
+const S2B5F1E_429: &str = "API Error: Request rejected (429) \u{b7} Number of request tokens has exceeded your per-minute rate limit";
+/// Its text after a 503; the fake provider's port differs per recording.
+const S2B5F1E_503: &str = "API Error: 503 Overloaded. This is a server-side issue, usually temporary \u{2014} try again in a moment. If it persists, check your inference gateway (127.0.0.1:";
+/// Its text when no login is configured.
+const S2B5F1E_LOGIN: &str = "Not logged in \u{b7} Please run /login";
+
+/// M4-T11 S2-b5 fix 1e (DC-LIVESHAPE Amendment 4 D2): each committed claude final failure, `(version, case, line, text)`:
+/// the 1-based line of its API-error assistant message and that message's text, copied BY HAND from the recordings
+/// (stdout.jsonl), never read from them by the test.
+fn s2b5f1e_failures() -> Vec<(&'static str, String, u64, String)> {
+    [
+        ("2.1.325", "fault-429-retry-after-long", 2, S2B5F1E_429.to_owned()),
+        ("2.1.325", "fault-429-retry-after-short", 4, S2B5F1E_429.to_owned()),
+        ("2.1.325", "fault-503-retry-after-long", 2, format!("{S2B5F1E_503}37923).")),
+        (
+            "2.1.325",
+            "fault-usage-limit",
+            3,
+            "You've hit your 5-hour limit \u{b7} resets 8:17am (America/New_York)".to_owned(),
+        ),
+        (
+            "2.1.333",
+            "fault-401-authentication",
+            4,
+            "Invalid API key \u{b7} Fix external API key".to_owned(),
+        ),
+        (
+            "2.1.333",
+            "fault-403-permission",
+            2,
+            "Failed to authenticate. API Error: 403 Your API key does not have permission to use the specified resource."
+                .to_owned(),
+        ),
+        ("2.1.333", "fault-429-retry-after-long", 2, S2B5F1E_429.to_owned()),
+        ("2.1.333", "fault-429-retry-after-short", 4, S2B5F1E_429.to_owned()),
+        ("2.1.333", "fault-503-retry-after-long", 2, format!("{S2B5F1E_503}42411).")),
+        ("2.1.333", "fault-unauthenticated", 2, S2B5F1E_LOGIN.to_owned()),
+        (
+            "2.1.333",
+            "fault-usage-limit",
+            3,
+            "You've hit your 5-hour limit \u{b7} resets 2:01pm (America/New_York)".to_owned(),
+        ),
+        ("2.1.318", "unauthenticated", 2, S2B5F1E_LOGIN.to_owned()),
+    ]
+    .into_iter()
+    .map(|(version, case, line, text)| {
+        let base = match case {
+            "unauthenticated" => "claude",
+            _ => "_provider-faults/claude",
+        };
+        (version, format!("{base}/{version}/{case}"), line, text)
+    })
+    .collect()
+}
+
+/// The one part a claude API-error message may publish, as `(kind, activity, native_item_id, block_key, offset, text,
+/// complete, redacted, model, speaker)`.
+type S2b5f1eShown = (
+    PublicKind,
+    Option<String>,
+    String,
+    String,
+    u64,
+    String,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
+fn s2b5f1e_shown(p: &PublicPart) -> S2b5f1eShown {
+    (
+        p.kind,
+        p.activity.clone(),
+        p.native_item_id.clone(),
+        p.block_key.clone(),
+        p.received_offset,
+        p.text.clone(),
+        p.complete,
+        p.redacted,
+        p.model.clone(),
+        p.speaker.clone(),
+    )
+}
+
+/// What D2 shows for the message at `offset`: one complete error Diagnostic `error/<offset>`, no model, no speaker.
+fn s2b5f1e_error(offset: u64, text: &str, redacted: bool) -> S2b5f1eShown {
+    (
+        PublicKind::Diagnostic,
+        Some("error".to_owned()),
+        format!("error/{offset}"),
+        format!("error/{offset}"),
+        offset,
+        text.to_owned(),
+        true,
+        redacted,
+        None,
+        None,
+    )
+}
+
+#[test]
+fn test_011_05_s2b5_fix1e_the_api_error_text_is_one_redacted_error_diagnostic() {
+    // DC-LIVESHAPE Amendment 4 D2, the display: _provider-faults/claude/2.1.333/fault-usage-limit lines 2 to 4 after the
+    // real turn (s2b5f1d_turn_then), the API-error message (line 3) at offset 7. Its text is one complete error
+    // Diagnostic at its offset, with the error diagnostics' redaction, never a Message part (assistant speech), and it
+    // carries no model. A secret line planted in the text is redacted whole. Hand values: the recorded text, and the
+    // turn's context 18068 (2 + 285 + 17781) at the turn's result (5) and the failure's result (8).
+    let recorded = "You've hit your 5-hour limit \u{b7} resets 2:01pm (America/New_York)";
+    let planted = "API Error: 401\napi_key=hoh-s2b5f1e-not-a-key";
+    for (text, want, redacted) in [
+        (None, recorded, false),
+        (Some(planted), "API Error: 401\n[redacted]", true),
+    ] {
+        let frames = s2b5f1d_turn_then("_provider-faults/claude/2.1.333/fault-usage-limit", |f| {
+            if let Some(text) = text {
+                f["message"]["content"][0]["text"] = json!(text);
+            }
+        });
+        assert_eq!(frames[7].0, 7);
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(Mode::Claude, "2.1.333"), &frames);
+            let refused: Vec<_> = s1e_unreviewed(&parts).iter().map(|p| &p.text).collect();
+            assert!(refused.is_empty(), "unreviewed_native_shape: {refused:?}");
+            let shown: Vec<_> = parts
+                .iter()
+                .filter(|p| p.received_offset == 7)
+                .map(s2b5f1e_shown)
+                .collect();
+            assert_eq!(shown, vec![s2b5f1e_error(7, want, redacted)]);
+            assert!(
+                !parts
+                    .iter()
+                    .any(|p| p.kind == PublicKind::Message && p.text.contains("5-hour limit")),
+                "{parts:?}"
+            );
+            let (usage, models) = s2b5f1d_reading(&parts);
+            assert_eq!(
+                usage,
+                vec![(5, Some(18068), Some(1000000)), (8, Some(18068), None)]
+            );
+            assert_eq!(models.last().map(String::as_str), Some("claude-opus-5-5"));
+        }
+    }
+}
+
+#[test]
+fn test_011_05_s2b5_fix1e_every_recorded_final_failure_shows_its_error_once() {
+    // D2 on every committed claude final failure, each as Claude wrote it: no unreviewed shape and no gap; the API-error
+    // message's text is the attempt's one error Diagnostic, at the message's offset (line - 1) with the hand-copied
+    // text; no part is assistant speech and no part names a model (the result names none: modelUsage {}).
+    let cases = s2b5f1e_failures();
+    assert_eq!(
+        cases.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
+        s2b5f1c_claude_failures()
+            .into_iter()
+            .map(|(_, case)| case)
+            .collect::<Vec<_>>(),
+        "the hand table names every committed final failure"
+    );
+    let mut wrong = Vec::new();
+    for (version, case, line, text) in &cases {
+        for new in [admitted, admitted_coalescing] {
+            let parts = s1e_run(&mut new(Mode::Claude, version), &s2b5_frames(case));
+            let errors: Vec<_> = parts
+                .iter()
+                .filter(|p| p.activity.as_deref() == Some("error"))
+                .map(s2b5f1e_shown)
+                .collect();
+            if errors != vec![s2b5f1e_error(line - 1, text, false)]
+                || !s1e_unreviewed(&parts).is_empty()
+                || parts.iter().any(|p| {
+                    p.kind == PublicKind::Gap || p.kind == PublicKind::Message || p.model.is_some()
+                })
+            {
+                wrong.push(format!("{case}: errors {errors:?}; parts {parts:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn test_011_05_s2b5_fix1e_an_unknown_member_beside_the_api_error_members_is_still_unreviewed() {
+    // DC-LIVESHAPE L4 (c): reviewing the recorded members opens nothing. fault-usage-limit line 3 carries all six; one
+    // more member beside them, or one of them inside the message, is the one finding, and nothing of the frame is shown.
+    let case = "_provider-faults/claude/2.1.333/fault-usage-limit";
+    let (at, frame) = s2b5_frames(case).swap_remove(2);
+    assert_eq!(frame["is_api_error_message"], json!(true), "{case} line 3");
+    let mut beside = frame.clone();
+    beside["hoh_unreviewed_s2b5"] = json!(1);
+    let mut mutants = vec![(beside, "hoh_unreviewed_s2b5")];
+    for name in [
+        "is_api_error_message",
+        "error",
+        "api_error_status",
+        "api_error_type",
+        "api_error",
+        "api_error_params",
+    ] {
+        assert!(frame.get(name).is_some(), "{case} line 3: {name}");
+        let mut inside = frame.clone();
+        inside["message"][name] = frame[name].clone();
+        mutants.push((inside, name));
+    }
+    for (mutant, name) in mutants {
+        let parts = s1e_run(&mut admitted(Mode::Claude, "2.1.333"), &[(at, mutant)]);
+        let found: Vec<_> = s1e_unreviewed(&parts).iter().map(|p| &p.text).collect();
+        assert_eq!(found.len(), 1, "{name}: {parts:?}");
+        assert!(
+            found[0].matches("key outside the reviewed set").count() == 1
+                && found[0].contains(&format!("\"{name}\": key outside the reviewed set")),
+            "{name}: {found:?}"
+        );
+        assert!(
+            !parts.iter().any(|p| p.activity.as_deref() == Some("error")),
+            "{name}: {parts:?}"
+        );
+    }
+}
+
+#[test]
+fn test_011_05_s2b5_fix1e_the_product_table_reviews_the_api_error_members_with_their_types() {
+    // DC-LIVESHAPE Amendment 4 D2 and Q4: is_api_error_message is mapped (boolean); error, api_error_status,
+    // api_error_type, api_error and api_error_params are reviewed_ignored. The table has no type slot for an ignored
+    // member, so its sources text states each type with the recording line that shows it.
+    let path = format!(
+        "{}/../../tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let table: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect("JSON");
+    let assistant = &table["frames"]["assistant"];
+    assert_eq!(
+        assistant["mapped"]["is_api_error_message"],
+        json!("boolean")
+    );
+    let ignored: Vec<_> = assistant["reviewed_ignored"]
+        .as_array()
+        .expect("reviewed_ignored")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let sources = table["sources"].as_str().expect("sources");
+    for (name, typed) in [
+        ("error", ", error (a string"),
+        ("api_error_status", ", api_error_status (an integer"),
+        ("api_error_type", ", api_error_type (a string"),
+        ("api_error", ", api_error (a string"),
+        ("api_error_params", "api_error_params (an object"),
+    ] {
+        assert!(ignored.contains(&name), "{name}: {ignored:?}");
+        assert!(sources.contains(typed), "{typed}");
+    }
+    assert!(
+        sources.contains("is_api_error_message (a boolean")
+            && sources.contains("fault-usage-limit")
+            && sources.contains("line 3"),
+        "{sources}"
+    );
+}
