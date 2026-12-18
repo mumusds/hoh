@@ -661,5 +661,56 @@ class Pk1F1MatrixOracles(unittest.TestCase):
         self.assertEqual(oracles('reap_pass', plan, injector, out), [])
 
 
+# -- DC-PK1-LIFE N5: the matrix's shape (PK1-R-253) -------------------------------------------------------------------
+# agy's R-253: the AST list missed stat_fields, os.path.* and the called modules' I/O helpers; reachability was decided
+# by one healthy run, so reachable pairs were listed 'not reached' (register's root open/fstat/close = R-250, Wrap.run's
+# lock open/fstat/flock = R-252, the teardown's kill write and pidfd signal, hello's refusing close); and the matrix
+# injected OS errors only: no identity that changed state and no manager answer wrong in content reached an oracle.
+R253_NAMES = ('stat_fields', 'os.path.normpath', 'disk.on_disk', 'locks.check_facility', 'scopes.Watch', 'scopes.look',
+              'scopes.look_unit', 'admission.reread', 'admission.sample', 'envelope.scan')
+R253_REACHED = {'register_root': {'os.open', 'os.fstat', 'os.close'}, 'register': {'write_json'},
+                'teardown_attempt': {'os.write', 'signal.pidfd_send_signal'},
+                'wrap': {'os.open', 'os.fstat', 'fcntl.flock', 'owned.run', 'os.stat', 'Path.read_text'},
+                'hello_refused': {'os.close'}}
+N5_STATES = ('start', 'sibling', 'cgroup-ENOENT', 'cgroup-EACCES', 'cgroup-EIO', 'cgroup-empty', 'cgroup-garbage',
+             'mainpid', 'invocation', 'invocation-empty')
+N5_ANSWERS = ('exit', 'timeout', 'auto-restart', 'activating', 'reloading', 'deactivating', 'merged', 'not-found')
+
+
+class Pk1F2MatrixShape(unittest.TestCase):
+    """DC-PK1-LIFE N5 (PK1-R-253): what the matrix must cover, asserted over the matrix itself."""
+
+    def test_pk1_r253_the_ast_list_names_stat_fields_os_path_and_the_called_modules_helpers(self):
+        names = ast_names()
+        self.assertEqual([n for n in R253_NAMES if n not in names], [], 'a call the AST list does not name')
+        self.assertEqual(sorted(set(names) - set(CLASSIFIED)), [], 'an OS-level call no matrix row names')
+
+    def test_pk1_r253_the_scenarios_reach_the_calls_the_reviewers_reached(self):
+        reached, _verdicts = healthy(self)
+        for entry, names in R253_REACHED.items():
+            with self.subTest(entry=entry):
+                self.assertEqual(sorted(names - reached.get(entry, set())), [],
+                                 f'{entry} does not reach a call Codex or agy reached from it')
+
+    def test_pk1_r253_every_exception_says_why_statically(self):
+        reached, _verdicts = healthy(self)
+        _cells, exceptions = cells_of(reached)
+        dynamic = [row for row in exceptions if 'healthy run' in row[3]]
+        self.assertEqual(dynamic[:5], [], f'{len(dynamic)} exceptions decided by one healthy run, not by a static '
+                                          f'reason')
+        static = globals().get('STATIC_UNREACHED')
+        self.assertIsNotNone(static, 'no table of static reasons for the calls an entry cannot reach')
+
+    def test_pk1_f2_n5_the_matrix_has_the_state_and_answer_dimensions(self):
+        state_cells, answer_cells = globals().get('state_cells'), globals().get('answer_cells')
+        self.assertIsNotNone(state_cells, 'no STATE dimension: an identity that changed state reaches no oracle')
+        self.assertIsNotNone(answer_cells, 'no ANSWER dimension: a manager answer wrong in content reaches no oracle')
+        reached, _verdicts = healthy(self)
+        states = {label for _entry, label in state_cells(self)[0]}
+        self.assertEqual(sorted(set(N5_STATES) - states), [], 'a state of N5 no cell applies')
+        answers = {kind.split(':')[0] for _entry, _k, kind in answer_cells(self)[0]}
+        self.assertEqual(sorted({*N5_ANSWERS, 'missing', 'empty'} - answers), [], 'an answer of N5 no cell gives')
+
+
 if __name__ == '__main__':
     unittest.main()
