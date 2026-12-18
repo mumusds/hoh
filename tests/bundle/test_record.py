@@ -1,5 +1,5 @@
 """Protocol fixture recorder (M0-T06): case validators, bounded process stop, staged publication, manifest provenance."""
-import copy,errno,fcntl,hashlib,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import contextlib,copy,errno,fcntl,hashlib,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
@@ -568,6 +568,46 @@ class PiProbes(unittest.TestCase):
         self.assertEqual(state['result'],{'status':'ready','authType':'api_key','provider':'prov'})
         self.assertEqual((state['command'],state['exit_code'],state['state']),
                          (['pi','auth','check','--provider','prov','--json','--no-refresh'],0,'AUTHENTICATED (api_key, read-only check)'))
+    def test_s2b5_fix2b_200_the_pi_producer_refuses_an_unchecked_value_before_writing(self):
+        # S2B5-R-200 through PiLaunch.prepare: pi's answer gives provider, status and authType, now() gives checked_at;
+        # record.py builds state and the command from its own literals, so a synthetic text reaches those two at the one
+        # seam where the producer hands its record to write_auth_status. A value that is not what its source gives is
+        # refused before anything is written: no auth-status.json, the text in no staged file, problem or message;
+        # BLOCKED_AUTH (an undocumented status stays the PiProbeError it was, without the text).
+        real=record.write_auth_status
+        def seam(member,change):return patch.object(record,'write_auth_status',lambda target,raw:real(target,raw|{member:change(raw)}))
+        ready={'status':'ready','provider':'prov','authType':'api_key'}
+        for n,text in enumerate(S2B5F2B_TEXTS):
+            cases=(('result.provider',ready|{'provider':text},None),('result.authType',ready|{'authType':text},None),
+                   ('result.status',ready|{'status':text},None),('checked_at',ready,lambda:patch.object(record,'now',lambda:text)),
+                   ('state',ready,lambda:seam('state',lambda raw:text)),
+                   ('an extra command element',ready,lambda:seam('command',lambda raw:raw['command']+[text])))
+            for why,answer,inject in cases:
+                body=json.dumps(answer).encode()+b'\n'
+                fake=FakeChildren(lambda args,body=body:(body,b'',0,{}) if args[:2]==['auth','check'] else FakeChildren.normal(args))
+                rec=record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed');self.addCleanup(shutil.rmtree,rec.dir,True)
+                with self.subTest(why,text=n),patch.object(record,'run',fake),(inject() if inject else contextlib.nullcontext()):
+                    try:got,said=self.launch().prepare(rec),''
+                    except record.PiProbeError as exc:got,said=None,str(exc)
+                    staged=b''.join(f.read_bytes() for f in sorted(rec.dir.rglob('*')) if f.is_file())
+                    self.assertEqual(identity_markers(staged),[],f'{why}: the value persists in the staging directory')
+                    self.assertEqual(identity_markers((said+json.dumps(rec.problems)).encode()),[],f'{why}: the value is printed')
+                    self.assertFalse((rec.dir/'auth-status.json').exists(),why)
+                    if why=='result.status':self.assertIsNone(got)
+                    else:self.assertEqual((got,rec.auth,'auth' in rec.problems),(False,'BLOCKED_AUTH',True))
+        # The whole run: no turn, BLOCKED_AUTH, nothing published, the text in no file under this test's directory (the
+        # staging moved to the failed root included) and not in the run's message.
+        root=self.d/'whole-run';root.mkdir();started=[]
+        body=json.dumps(ready|{'provider':SYNTHETIC_LOGIN}).encode()+b'\n'
+        fake=FakeChildren(lambda args:(body,b'',0,{}) if args[:2]==['auth','check'] else FakeChildren.normal(args))
+        with patch.object(record,'run',fake),patch.object(record,'REPO',self.d),\
+             patch.dict(record.CASES,{('pi','rpc-read-file-success'):lambda rec,launch:started.append('turn')}):
+            try:record.record_cases('pi',['rpc-read-file-success'],root);said=''
+            except record.RecordingFailed as exc:said=str(exc)
+        kept=b''.join(f.read_bytes() for f in sorted(self.d.rglob('*')) if f.is_file())
+        self.assertEqual(identity_markers(kept),[],'the value persists under the test directory')
+        self.assertEqual(identity_markers(said.encode()),[],'the value is printed')
+        self.assertIn('BLOCKED_AUTH',said);self.assertEqual(started,[]);self.assertFalse((root/'pi/1.6.1').exists())
 
 class LegacyPi(unittest.TestCase):
     """T11S1B-102: the legacy pi cases still started pi through the user's launcher; they refuse before starting anything."""
@@ -637,6 +677,25 @@ def identity_markers(raw:bytes)->list[str]:
 
 def sha_of(text:str)->str:return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
+# M4-T11 S2-b5 fix 2b (S2B5-R-200): a record as each producer writes it, and the synthetic texts (an e-mail, a free-text
+# login line) a value could carry instead of what its source gives.
+S2B5F2B_CODEX={'checked_at':'2026-12-18T00:00:00+00:00','command':['codex','login','status'],'exit_code':0,'output':'Logged in using ChatGPT',
+               'state':'AUTHENTICATED'}
+S2B5F2B_PI={'checked_at':'2026-12-18T00:00:00+00:00','command':['pi','auth','check','--provider','prov','--json','--no-refresh'],'exit_code':0,
+            'result':{'status':'ready','provider':'prov','authType':'api_key'},'state':'AUTHENTICATED (api_key, read-only check)'}
+S2B5F2B_TEXTS=(SYNTHETIC_EMAIL,SYNTHETIC_LOGIN)
+
+def s2b5f2b_unchecked()->list[tuple[str,dict]]:
+    """(why, record): each synthetic text in pi's provider, in state, in checked_at and as an extra command element, and
+    each family's member in the other family's record."""
+    pi,codex,out=S2B5F2B_PI,S2B5F2B_CODEX,[]
+    for n,text in enumerate(S2B5F2B_TEXTS):
+        out+=[(f'text {n} in result.provider',pi|{'result':pi['result']|{'provider':text}}),(f'text {n} in the codex state',codex|{'state':text}),
+              (f'text {n} in the pi state',pi|{'state':text}),(f'text {n} in checked_at',pi|{'checked_at':text}),
+              (f'text {n} as an extra codex command element',codex|{'command':codex['command']+[text]}),
+              (f'text {n} as an extra pi command element',pi|{'command':pi['command']+[text]})]
+    return out+[('a codex record carrying a pi result',codex|{'result':pi['result']}),('a pi record carrying a codex output',pi|{'output':codex['output']})]
+
 class AuthStatusAllowlist(unittest.TestCase):
     """S2B5-R-101: one allowlist primitive (record.auth_status_record) builds every persisted auth-status record:
     checked_at, command, exit_code, state; pi's result only status/authType/provider; codex's output only when it is a
@@ -694,6 +753,32 @@ class AuthStatusAllowlist(unittest.TestCase):
                 self.assertEqual(list(state),['checked_at','command','exit_code','output_sha256','output_bytes','state'])
                 self.assertEqual((state['command'],state['exit_code'],state['output_sha256'],state['output_bytes'],state['state']),
                                  (['codex','login','status'],0,sha_of(printed),len(printed.encode()),'AUTHENTICATED'))
+    def test_s2b5_fix2b_200_every_value_is_checked_against_its_source(self):
+        # S2B5-R-200: the primitive keeps a value only when it is what its source gives: checked_at in now()'s form, a
+        # command record.py builds, record.py's own states for that agent, pi's documented statuses, the reviewed authType
+        # and the command's --provider; no family's member in the other's record. Anything else is refused with a
+        # ValueError that names the member, never its value.
+        pi,codex=S2B5F2B_PI,S2B5F2B_CODEX
+        accepted=(('codex',codex),('codex blocked',codex|{'exit_code':1,'state':'BLOCKED_AUTH'}),('pi',pi),
+                  ('pi not_ready without authType',pi|{'exit_code':1,'result':{'status':'not_ready','provider':'prov'},'state':'BLOCKED_AUTH'}),
+                  ('pi invalid',pi|{'exit_code':2,'result':pi['result']|{'status':'invalid'},'state':'BLOCKED_AUTH'}),
+                  ("now()'s form with microseconds",pi|{'checked_at':'2026-12-18T22:43:06.123456+00:00'}),('now() itself',codex|{'checked_at':record.now()}))
+        for why,raw in accepted:
+            with self.subTest(accepted=why):self.assertEqual(json.dumps(record.auth_status_record(raw)),json.dumps(raw))
+        refused=s2b5f2b_unchecked()+[
+            ('an undocumented status',pi|{'result':pi['result']|{'status':'unknown'}}),('another authType',pi|{'result':pi['result']|{'authType':'oauth'}}),
+            ("another provider than the command's",pi|{'result':pi['result']|{'provider':'other'}}),
+            ('a pi result without provider',pi|{'result':{'status':'ready','authType':'api_key'}}),('a pi record without result',{k:v for k,v in pi.items() if k!='result'}),
+            ('a pi state in a codex record',codex|{'state':pi['state']}),('a codex state in a pi record',pi|{'state':codex['state']}),
+            ('a codex digest in a pi record',pi|{'output_sha256':'0'*64,'output_bytes':0}),('a shorter codex command',codex|{'command':['codex','login']}),
+            ('a pi command without --no-refresh',pi|{'command':pi['command'][:-1]}),('checked_at with Z',pi|{'checked_at':'2026-12-18T00:00:00Z'}),
+            ('checked_at without a zone',pi|{'checked_at':'2026-12-18T00:00:00'}),('checked_at in another zone',pi|{'checked_at':'2026-12-18T01:00:00+01:00'}),
+            ('checked_at with a text after it',pi|{'checked_at':pi['checked_at']+' '+SYNTHETIC_EMAIL})]
+        for why,raw in refused:
+            with self.subTest(refused=why):
+                try:record.auth_status_record(raw)
+                except ValueError as exc:self.assertEqual(identity_markers(str(exc).encode()),[],why)
+                else:self.fail(f'{why}: the value persists')
 
 class CommittedAuthRecords(unittest.TestCase):
     """S2B5-R-101: the allowlist maps every committed auth record to itself: each auth-status.json byte for byte, each
@@ -1090,6 +1175,23 @@ class SnapshotInput(unittest.TestCase):
         record.write_manifest(final.parents[1])
         for path in (final/'provenance.json',final.parents[1]/'compat-manifest.json'):
             self.assertEqual(identity_markers(path.read_bytes()),[],path.name)
+    # S2B5-R-200: merge() checks what lies beside the cases value by value, with the producers' own primitive; a refused
+    # record ends the run as a failed auth check, the published version stays as it was, and the value is in no file
+    # under this test's directory (the failed staging included) and not in the run's message.
+    def test_s2b5_fix2b_200_merge_refuses_an_unchecked_value_before_writing(self):
+        final=self.recorded()
+        for n,(why,raw) in enumerate(s2b5f2b_unchecked()):
+            case=f'hoh-s2b5f2b-{n}';inner=self.saved(case);before=self.tree(final)
+            def beside(rec,launch,raw=raw,inner=inner):
+                out=inner(rec,launch);(rec.dir/'auth-status.json').write_text(json.dumps(raw));return out
+            with self.subTest(why):
+                try:self.add(final,case=case,run=beside);said=''
+                except record.RecordingFailed as exc:said=str(exc)
+                after=self.tree(final);changed=sorted(k for k in before.keys()|after.keys() if before.get(k)!=after.get(k))
+                self.assertEqual(changed,[],f'{why}: the record persists in the published version')
+                kept=b''.join(f.read_bytes() for d in (self.base/'protocol',self.base/'.hoh-dev') if d.exists() for f in sorted(d.rglob('*')) if f.is_file())
+                self.assertEqual(identity_markers(kept+said.encode()),[],f'{why}: the value is in a file or the message')
+                self.assertIn('BLOCKED_AUTH',said)
 
 class KnownFrames(unittest.TestCase):
     """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""
