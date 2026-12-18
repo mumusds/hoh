@@ -135,10 +135,10 @@ fn judge(
     if super::retry::unfinished_attempts(tx, run_id)?.0 > 0 {
         return Ok(Detected::Nothing);
     }
-    // (b) Nothing of its work moves on its own: the pace's judgement while it works; in the Commander's stages only
-    // the Commander moves it.
+    // (b) Nothing of its work moves on its own: the pace's judgement while it works (a closable verification round
+    // judged with this tick's `pending`, DC-STALLVERIFY S1); in the Commander's stages only the Commander moves it.
     if matches!(state, RunState::Running | RunState::Verifying)
-        && !super::retry::idle(tx, run_id, context.now())?
+        && !super::retry::idle(tx, run_id, context.now(), pending)?
     {
         return Ok(Detected::Nothing);
     }

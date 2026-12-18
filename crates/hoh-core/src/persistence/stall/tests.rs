@@ -927,7 +927,8 @@ async fn only_a_live_recovery_obligation_holds_the_detector() -> R {
     for (extra, expected) in [
         (
             "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES
-               ('p1', 'C2/closed', 'R', 'verification.round_closed', '{\"round_id\": \"r2\"}', '2026-11-07T00:00:02Z');",
+               ('p1', 'C2/closed', 'R', 'verification.round_closed', '{\"round_id\": \"r2\", \"verdict\": \"passable\"}',
+                '2026-11-07T00:00:02Z');",
             Detected::Retriggered(1),
         ),
         (
