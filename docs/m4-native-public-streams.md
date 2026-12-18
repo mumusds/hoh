@@ -802,7 +802,8 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | `claude/2.1.346/thinking-background-success` | 24 | `e12a653c0a26becc26ede739cb402f09c54b60c801f5f4265cecaa98ef98acc9` | AUTHENTICATED (live turn recorded)；`claude-opus-5-5` |
 | `pi/1.10.0/rpc-tool-details-success` | 190 | `83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4` | AUTHENTICATED (api_key, read-only check)；`zai-coding-cn` / `glm-5.4`，thinking `max` |
 
-**逐成员判定。** S2-b5 本身没有改变公开展示语义的成员，也没有 STOPPED 的成员或帧（fix 1c 的 STOP 见下文“API 错误与重试”）。
+**逐成员判定。** S2-b5 本身没有改变公开展示语义的成员，也没有 STOPPED 的成员或帧（fix 1c 与 fix 1d 的 STOP 见下文“API 错误与重试”
+和“API 错误消息的规则”）。
 
 | 形状 | 录制行 | 判定 | 依据 |
 | --- | --- | --- | --- |
@@ -841,6 +842,17 @@ pi 1.5.0、1.6.0、1.8.0 的故障录制共有 42 个失败的 `message_start`�
 加缺口），上下文按下文“Claude 的上下文样本”第 5 条为未知而不是 0，当前模型不变；评审方对每个最终失败仍判 `non-conformant assistant`，
 即 FAIL(a)，不是 BLOCKED。一个测试逐份运行全部 12 份最终失败录制并打印判定表；产品与评审方各有一个测试用“真实回合加最终失败”的
 组合流，按录制手写期望值，锁住合成消息绝不是用量样本、上下文或模型。
+
+**API 错误消息的规则（DC-LIVESHAPE Amendment 4，fix 1d）。** 产品与评审方各有一条自己的规则（D1、D3）：`is_api_error_message`
+为 JSON true 的 assistant 帧不是主循环块，见下文“Claude 的上下文样本”第 1 条。产品在登记身份时跳过它（`public_stream.rs`
+`claude_api_error`，与子代理帧一样，被守卫拒绝的帧也适用）；评审方在 `claude_context.rs` `parse_events` 中按自己的代码跳过它
+（规则 1a）。因此在真实回合之后的最终失败中，失败 result 的上下文仍是该回合的 18068（2 + 285 + 17781，`claude/2.1.333/read-file-success`
+第 5 行），当前模型仍是 `claude-opus-5-5`；此前（fix 1c）是未知。产品测试对全部 12 份最终失败录制逐一检查这一点。另有三个测试：
+同一条消息改用真实模型名和非 0 用量（7 + 11 + 23 = 41）时仍被排除；标记为字符串 `"true"` 或数字 1 时，产品报 `unreviewed_native_shape`，
+该帧仍是主循环消息，上下文为未知；评审方对组合流直接求值，结果相同。D2（把这条消息的文本作为去敏的错误诊断公开，并在两张表中接纳
+六个成员）在 fix 1d 中 **STOPPED**：评审方的身份表 `judge/native.rs` 把 Claude assistant 的文本建模为 `public.message`，无法定位
+产品发布的 `error/<offset>` 诊断，而该文件不在本切片范围内。因此六个成员仍不在两张表中，产品仍拒绝该帧（`unreviewed_native_shape`
+加缺口），评审方对每个最终失败仍判 `non-conformant assistant`，由 lead 决定。
 
 ## M4-T05 C2b 工具输出重读
 
@@ -886,7 +898,12 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
 
 “这条消息出现过”和“这个块能计量”是两件事，分开处理：
 
-1. **主循环块**：`parent_tool_use_id` 键存在且为 JSON null 的 `assistant` 帧。缺键不是 null，子代理帧不算。
+1. **主循环块**：`parent_tool_use_id` 键存在且为 JSON null 的 `assistant` 帧。缺键不是 null，子代理帧不算。`is_api_error_message`
+   为 JSON true 的 `assistant` 帧也不算（DC-LIVESHAPE Amendment 4 D1）：这是请求失败后 Claude 自己生成的消息（录制里
+   `message.model` 为 `"<synthetic>"`、用量全为 0），没有发生模型调用，所以它不是用量样本、不是上下文样本候选，也不是模型来源。
+   当前样本仍是本会话最新一条真实主循环消息（第 4 条不变），因为没有模型调用产生新的上下文，占用没有变化；这不是用更早的值顶替
+   未知值（第 5 条照旧）。由该标记判定，与模型名无关：标记为 true 时，即使模型名真实、用量非 0 也照样排除。只有 JSON true 才是
+   该标记；其他类型的值不是 API 错误消息，该帧仍是主循环块（被守卫拒绝时按第 5 条为未知）。
 2. **登记**：每个主循环块在读取用量之前，就按（自己的 `session_id`，`message.id`）登记，不论它的用量是什么样。受审键守卫拒绝的块不发布任何内容，但同样登记。没有 `session_id` 的块可能属于任一会话，因此与任何同 id 的块视为同一条消息。
 3. **本会话**：以 `system/init` 的 `session_id` 为准；没有 init 时，以第一个写明会话的主循环块为准。两个 init 的会话不同，或 init 被受审键守卫拒绝，则本会话无法确定，此后上下文一律未知。init 被拒绝不等于没有 init。
 4. **当前样本**：最近一次压缩边界之后，最新一条首次出现的主循环消息。只看它的首块：三项都必须在场，用校验加法求和，显式 0 照常相加。
