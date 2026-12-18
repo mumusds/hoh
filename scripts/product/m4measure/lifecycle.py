@@ -54,7 +54,7 @@ guardian both die, the work scope's own RuntimeMaxSec and its user manager end t
 free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import contextlib, errno, itertools, math, os, select, shlex, signal, stat, subprocess, threading, time
+import contextlib, errno, itertools, math, os, select, shlex, signal, stat, subprocess, sys, threading, time
 from pathlib import Path, PosixPath
 from typing import NamedTuple
 from proc import Gated, cgroup_of, process_cgroup, start_time
@@ -526,7 +526,6 @@ class FaultRecord:
     def __init__(self):
         self.items: list[tuple[int, Fault]] = []
         self.confirmed = False
-        self.closing: list[str] = []  # the closes begun and not finished (`closing`, `closed`)
 
     def enter(self, fault: Fault, exc: BaseException | None = None) -> None:
         seq = getattr(exc, 'cgroup_seq', None) if exc is not None else None
@@ -576,19 +575,29 @@ def released(close, step: str, what: str = 'release failed') -> None:
     or a generator's close (os.fwalk's descriptors, PK1-N1). Linux releases a descriptor whatever close returns, so it
     is never retried. In a caught call or a recording the failure is its own fault (`step`), entered when it happens:
     it never replaces the fault, step or confirmation of the read before it, nor an exception on its way out of a
-    finally. Elsewhere it is raised with that step, as an os.close would."""
+    finally. Elsewhere it is raised with that step, as an os.close would.
+
+    DC-PK1-LIFE N3: an OSError on its way out of the finally that runs this release happened first: it is given its
+    place in the order now, if no primitive named it, so the release's fault is entered after it whoever enters it."""
+    pending = sys.exc_info()[1]
+    if isinstance(pending, OSError) and getattr(pending, 'cgroup_seq', None) is None:
+        pending.cgroup_seq = next(_SEQ)
     try:
         close()
     except OSError as exc:
         record = _recorder()
         if record is None:
             raise at_step(exc, step)
-        record.enter(Fault(what, step, exc.errno, str(exc)))
+        fault = Fault(what, step, exc.errno, str(exc))
+        record.enter(fault)
+        return fault
+    return None
 
 
-def release(fd: int, step: str, what: str = 'release failed') -> None:
-    """os.close of a descriptor a primitive opened, through `released`."""
-    released(lambda: os.close(fd), step, what)
+def release(fd: int, step: str, what: str = 'release failed') -> 'Fault | None':
+    """os.close of a descriptor a primitive opened, through `released` (DC-PK1-LIFE N3: the one release primitive of
+    a held descriptor; the guard refuses an os.close anywhere else). The fault it entered, or None."""
+    return released(lambda: os.close(fd), step, what)
 
 
 def release_fds(fds, step: str, what: str) -> list:
@@ -604,48 +613,21 @@ def release_fds(fds, step: str, what: str) -> list:
     return faults
 
 
+def chain_faults(exc: BaseException, what: str, step: str) -> list:
+    """DC-PK1-LIFE N3 (PK1-R-208): the faults of `exc` and of every exception it interrupted (its context chain), the
+    first that happened first: a record write whose fsync failed (EIO) and whose file close then failed (EINTR) is
+    both, in that order, never only the close."""
+    chain = []
+    while exc is not None and exc not in chain:
+        chain.append(exc)
+        exc = exc.__context__
+    return [Fault(what, getattr(getattr(e, 'cgroup_at', None), 'step', '') or step, getattr(e, 'errno', None),
+                  f'{type(e).__name__}: {e}') for e in reversed(chain)]
+
+
 def named(faults) -> str:
     """Faults in the order they happened, as a refusal names them: the first, then each later one."""
     return '; then '.join(f'{fault.what}: {fault.render()}' for fault in faults)
-
-
-def closing(step: str) -> None:
-    """The statement before the top-level os.close of a held descriptor in its finally (the m4measure guard's form):
-    in a caught call the close about to run is the step `step` until `closed()` follows it (E4)."""
-    record = _recorder()
-    if record is not None:
-        record.closing.append(step)
-
-
-def closed() -> None:
-    """The statement after that os.close: it did not fail."""
-    record = _recorder()
-    if record is not None:
-        record.closing.pop()
-
-
-def close_failed(exc: BaseException, what: str = 'release failed') -> bool:
-    """Whether `exc`, leaving a block whose finally released a held descriptor, is that release's failure in a caught
-    call: an OSError no primitive step named while a close is begun and not finished. It is then tagged with the
-    close's step and entered as its own fault, after any fault of the block's body (E4, R-506). Linux releases the
-    descriptor whatever close returns, so it is never retried."""
-    record = _recorder()
-    if record is None or not record.closing or not isinstance(exc, OSError) or getattr(exc, 'cgroup_at', None):
-        return False
-    step = record.closing.pop()
-    at_step(exc, step)
-    record.enter(Fault(what, step, exc.errno, str(exc)), exc)
-    return True
-
-
-def _after_close(exc: BaseException, done: bool, what: str = 'release failed') -> None:
-    """The except around a held descriptor's block. A release that failed in a caught call is its own fault
-    (`close_failed`): the block's result then stands when its body completed, or the body's own exception, which the
-    failed close interrupted, goes on. Anything else is raised as it came."""
-    if not close_failed(exc, what):
-        raise exc
-    if not done:
-        raise exc.__context__
 
 
 BOUNDARY = (OSError, subprocess.SubprocessError)
@@ -699,21 +681,15 @@ class Ledger:
 
     def guarded(self, phase: str, work, function: str, what: str = 'step did not complete'):
         """DC-LOW24-CLEANUP-3 E2 and DC-PK1-LIFE M3, the one boundary of an object's step: `work` runs inside its own
-        recording, so a release that fails inside it is entered when it happens and never raised over the step's own
-        fault. An OSError or SubprocessError that left the step is entered at the time its primitive named it (else as
-        `unhandled <type> in <function>`); a close that failed in a finally is entered as that close, and the
-        exception it interrupted before it. Every fault goes to this ledger in the order it happened, the first error
-        first, whether the step completed or not. Returns work's result, None when it raised."""
+        recording, so a release that fails inside it is entered when it happens (`release`, N3) and never raised over
+        the step's own fault. An OSError or SubprocessError that left the step is entered at the time its primitive
+        named it (else as `unhandled <type> in <function>`). Every fault goes to this ledger in the order it happened,
+        the first error first, whether the step completed or not. Returns work's result, None when it raised."""
         with recording() as record:
             try:
                 return work()
             except BOUNDARY as exc:
-                if close_failed(exc):
-                    body = exc.__context__
-                    if isinstance(body, BOUNDARY):
-                        record.enter(unhandled(body, function, what), body)
-                else:
-                    record.enter(unhandled(exc, function, what), exc)
+                record.enter(unhandled(exc, function, what), exc)
                 return None
             finally:
                 for fault in record.ordered():
@@ -751,24 +727,16 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
     `identity check` before the dev/inode matched, `cgroup.events open` and `cgroup.events read` after it. A release
     that fails in a caught call is its own fault (`directory close`, `cgroup.events close`) and the state read stands
     (E4)."""
-    done, state = False, None
     try:
-        try:
-            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError as exc:
-            if procs_gone(exc):
-                return 'removed'
-            raise at_step(exc, 'directory open', False)
-        try:
-            state = _state_beneath(dfd, ident)
-            done = True
-        finally:
-            closing('directory close')
-            os.close(dfd)
-            closed()
+        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
-        _after_close(exc, done)
-    return state
+        if procs_gone(exc):
+            return 'removed'
+        raise at_step(exc, 'directory open', False)
+    try:
+        return _state_beneath(dfd, ident)
+    finally:
+        release(dfd, 'directory close')  # N3: entered after the read it ends, never in its place
 
 
 def _state_beneath(dfd: int, ident: tuple[int, int]) -> str:
@@ -794,28 +762,21 @@ def _read_beneath(dfd: int, name: str, size: int) -> str | None:
     PROCS_GONE at its open or its read (cgroupfs: the cgroup was removed after the open, FLK-19). Any other OSError is
     raised with its step (`<name> open`, `<name> read`). A release that fails in a caught call is its own fault
     (`<name> close`) and the text read stands (E4)."""
-    done, text = False, None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
+    except OSError as exc:
+        if procs_gone(exc):
+            return None
+        raise at_step(exc, f'{name} open', True)
     try:
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
+            return os.read(fd, size).decode()
         except OSError as exc:
-            if procs_gone(exc):
-                return None
-            raise at_step(exc, f'{name} open', True)
-        try:
-            try:
-                text = os.read(fd, size).decode()
-            except OSError as exc:
-                if not procs_gone(exc):
-                    raise at_step(exc, f'{name} read', True)
-            done = True
-        finally:
-            closing(f'{name} close')
-            os.close(fd)
-            closed()
-    except OSError as exc:
-        _after_close(exc, done)
-    return text
+            if not procs_gone(exc):
+                raise at_step(exc, f'{name} read', True)
+        return None
+    finally:
+        release(fd, f'{name} close')
 
 
 def caught_cgroup_state(path: str, ident: tuple[int, int]) -> Observation:
@@ -844,24 +805,16 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
     never raised: a directory that cannot be opened is not `removed` and is not ours to kill (DC-LOW24-CLEANUP C1). A
     release that fails in a caught call is its own fault (`directory close`, `cgroup.kill close`) and the result
     stands (E4); elsewhere it is raised, as os.close would."""
-    done, result = False, None
     try:
-        try:
-            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError as exc:
-            if procs_gone(exc):
-                return 'removed'
-            return _kill_failed(exc, 'directory open', False)
-        try:
-            result = _kill_beneath(dfd, ident)
-            done = True
-        finally:
-            closing('directory close')
-            os.close(dfd)
-            closed()
+        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
-        _after_close(exc, done)
-    return result
+        if procs_gone(exc):
+            return 'removed'
+        return _kill_failed(exc, 'directory open', False)
+    try:
+        return _kill_beneath(dfd, ident)
+    finally:
+        release(dfd, 'directory close')
 
 
 def _kill_beneath(dfd: int, ident: tuple[int, int]) -> str:
@@ -875,28 +828,20 @@ def _kill_beneath(dfd: int, ident: tuple[int, int]) -> str:
     if not matched:
         return 'replaced'
     _matched()
-    done, result = False, None
+    try:
+        fd = os.open('cgroup.kill', os.O_WRONLY | os.O_CLOEXEC, dir_fd=dfd)
+    except OSError as exc:
+        if procs_gone(exc):
+            return 'removed'
+        return _kill_failed(exc, 'cgroup.kill open', True)
     try:
         try:
-            fd = os.open('cgroup.kill', os.O_WRONLY | os.O_CLOEXEC, dir_fd=dfd)
+            os.write(fd, b'1')
+            return 'killed'
         except OSError as exc:
-            if procs_gone(exc):
-                return 'removed'
-            return _kill_failed(exc, 'cgroup.kill open', True)
-        try:
-            try:
-                os.write(fd, b'1')
-                result = 'killed'
-            except OSError as exc:
-                result = 'removed' if procs_gone(exc) else _kill_failed(exc, 'kill write', True)
-            done = True
-        finally:
-            closing('cgroup.kill close')
-            os.close(fd)
-            closed()
-    except OSError as exc:
-        _after_close(exc, done)
-    return result
+            return 'removed' if procs_gone(exc) else _kill_failed(exc, 'kill write', True)
+    finally:
+        release(fd, 'cgroup.kill close')
 
 
 def caught_cgroup_kill(path: str, ident: tuple[int, int]) -> Observation:
@@ -1022,26 +967,19 @@ def _signal_member(pid: int, path: str, prefix: str, ident, sig, out: dict) -> N
     pidfd_open included) is that member's fault: `pidfd open`, `process cgroup`, `identity stat`, `pidfd poll`,
     `signal` (E3); a release that failed is `pidfd of <pid> not released` at `pidfd close` (E4, LOW24-R-651)."""
     what = f'member {pid} not signalled'
-    done = False
     try:
-        try:
-            pfd = os.pidfd_open(pid)
-        except ProcessLookupError:
-            out['ended'] += 1
-            return
-        except OSError as exc:
-            _member_failed(exc, 'pidfd open', what)
-            return
-        try:
-            _signal_held(pfd, pid, path, prefix, ident, sig, out, what)
-            done = True
-        finally:
-            closing('pidfd close')
-            os.close(pfd)
-            closed()
+        pfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        out['ended'] += 1
+        return
     except OSError as exc:
+        _member_failed(exc, 'pidfd open', what)
+        return
+    try:
+        _signal_held(pfd, pid, path, prefix, ident, sig, out, what)
+    finally:
         # LOW24-R-651: the close is a release, whether the member was signalled or not (E4): its own wording.
-        _after_close(exc, done, f'pidfd of {pid} not released')
+        release(pfd, 'pidfd close', f'pidfd of {pid} not released')
 
 
 def _signal_held(pfd: int, pid: int, path: str, prefix: str, ident, sig, out: dict, what: str) -> None:
@@ -1088,24 +1026,16 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     unreadable member list is not treated as no processes (FLAKE-64). A member is counted ended only when GONE; in a
     caught call a member that failed is its own fault and the walk goes on (`_signal_member`, E3); so is a release
     that failed (`directory close`, `cgroup.procs close`, `pidfd close`, E4)."""
-    done, result = False, None
     try:
-        try:
-            dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError as exc:
-            if procs_gone(exc):
-                return 'removed'
-            raise at_step(exc, 'directory open', False)
-        try:
-            result = _signal_beneath(dfd, path, ident, sig)
-            done = True
-        finally:
-            closing('directory close')
-            os.close(dfd)
-            closed()
+        dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
-        _after_close(exc, done)
-    return result
+        if procs_gone(exc):
+            return 'removed'
+        raise at_step(exc, 'directory open', False)
+    try:
+        return _signal_beneath(dfd, path, ident, sig)
+    finally:
+        release(dfd, 'directory close')
 
 
 def _signal_beneath(dfd: int, path: str, ident: tuple[int, int], sig) -> dict | str:
@@ -1237,7 +1167,7 @@ def send_child(child: subprocess.Popen, sig) -> str:
     try:
         return send(fd, sig)
     finally:
-        os.close(fd)
+        release(fd, 'pidfd close', f'pidfd of our child {child.pid} not released')
 
 
 class Manifest:
@@ -1422,10 +1352,14 @@ class Manifest:
                 fd = os.open(rec['path'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except OSError as exc:
                 raise ValueError(f'root {item["path"]} is not a directory that can be recorded: {exc}') from exc
-            try:
-                st = os.fstat(fd)
+            try:  # DC-PK1-LIFE N3 (PK1-R-250): the identity read named first, the release entered after it
+                try:
+                    st = os.fstat(fd)
+                except OSError as exc:
+                    exc.cgroup_what = f'root {item["path"]} not registered'
+                    raise at_step(exc, 'root identity check')
             finally:
-                os.close(fd)
+                release(fd, 'root close', f'root {item["path"]} descriptor not released')
             rec['dev'], rec['ino'] = st.st_dev, st.st_ino
             self.roots.append(rec)
         else:
@@ -2434,8 +2368,12 @@ def caught_send(fd: int | None, sig, what: str = 'process not signalled') -> Obs
 
 
 def _list_dirfd(fd: int) -> list[str]:
-    """Names in a directory we already hold. os.listdir has no dir_fd; the /proc link is that descriptor."""
-    return [n for n in os.listdir(f'/proc/self/fd/{fd}') if n not in ('.', '..')]
+    """Names in a directory we already hold. os.listdir has no dir_fd; the /proc link is that descriptor. A listing that
+    fails is raised with its step, `root entry list` (DC-PK1-LIFE N3, PK1-R-207)."""
+    try:
+        return [n for n in os.listdir(f'/proc/self/fd/{fd}') if n not in ('.', '..')]
+    except OSError as exc:
+        raise at_step(exc, 'root entry list')
 
 
 class _Unproven(Exception):
@@ -2478,9 +2416,7 @@ def _one_mount(fd: int, dev: int) -> bool:
                 if not _one_mount(child, dev):
                     failed = True
             finally:
-                closing('root entry close')
-                os.close(child)
-                closed()
+                release(child, 'root entry close')
                 if changed:
                     try:
                         os.chmod(name, old, dir_fd=fd, follow_symlinks=False)
@@ -2512,9 +2448,7 @@ def _rm_fd(fd: int) -> None:
                 raise _Unproven(f'could not restore write permission: {_rendered(exc)}') from exc
             _rm_fd(child)
         finally:
-            closing('root entry close')
-            os.close(child)
-            closed()
+            release(child, 'root entry close')  # N3 (PK1-R-251): after the fchmod or the listing it ends
         os.rmdir(name, dir_fd=fd)
 
 
@@ -2530,7 +2464,7 @@ def remove_root(path: Path, identity=None) -> str:
     walking the path again. The directory itself is removed only after its parent's descriptor still names the same
     inode. A missing identity, a mismatch, or another mount inside the tree keeps the root. A failed close of an
     entry is an `error:` result; one of the root's or its parent's descriptor is raised. In a caught call each names
-    its step (`root entry close`, `root close`, `root parent close`; `closing`)."""
+    its step (`root entry close`, `root close`, `root parent close`; `release`)."""
     if identity is None:
         return 'not_proven: root has no identity'
     try:
@@ -2541,44 +2475,31 @@ def remove_root(path: Path, identity=None) -> str:
     # DC-PK1-LIFE M3 (PK1-R-105): each descriptor is closed in its own boundary; in a caught call a close that fails
     # is entered as it happened and never replaces the result or the fault before it. A failed close of the root's or
     # its parent's descriptor keeps the root unproven for this pass.
-    done, result = False, None
     try:
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            return 'absent'
-        except OSError as exc:
-            return f'not_proven: {exc}'
-        try:
-            result = _emptied(fd, want)
-            done = True
-        finally:
-            closing('root close')
-            os.close(fd)
-            closed()
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 'absent'
     except OSError as exc:
-        _after_close(exc, done)
-        if result is None:
-            return f'error: {_rendered(exc)}'
+        return f'not_proven: {exc}'
+    failed = None
+    try:
+        result = _emptied(fd, want)
+    finally:
+        failed = release(fd, 'root close')
     if result is not None:
         return result
-    done = False
+    if failed is not None:
+        return f'error: {failed.render()}'
     try:
-        try:
-            pfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as exc:
-            return f'not_proven: {exc}'
-        try:
-            result = _removed_beneath(pfd, path.name, want)
-            done = True
-        finally:
-            closing('root parent close')
-            os.close(pfd)
-            closed()
+        pfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        _after_close(exc, done)
-        if result in ('removed', 'absent'):
-            return f'error: {_rendered(exc)}'
+        return f'not_proven: {exc}'
+    try:
+        result = _removed_beneath(pfd, path.name, want)
+    finally:
+        failed = release(pfd, 'root parent close')
+    if failed is not None and result in ('removed', 'absent'):
+        return f'error: {failed.render()}'
     return result
 
 
@@ -2594,8 +2515,9 @@ def _emptied(fd: int, want) -> str | None:
             return 'not_proven: mount boundary inside the root'
         try:
             os.fchmod(fd, 0o700)  # the inode we hold, not whatever the path names now
-        except OSError:
-            pass
+        except OSError as exc:  # N3 (PK1-R-207): named, never swallowed; the root stays for the next pass
+            at_step(exc, 'root fchmod')
+            return f'not_proven: could not restore write permission: {_rendered(exc)}'
         _rm_fd(fd)
         st = _root_identity(fd)
         if (st.st_dev, st.st_ino) != want:
@@ -2603,7 +2525,6 @@ def _emptied(fd: int, want) -> str | None:
     except _Unproven as exc:
         return f'not_proven: {exc}'
     except OSError as exc:
-        close_failed(exc)
         return f'error: {_rendered(exc)}'
     return None
 

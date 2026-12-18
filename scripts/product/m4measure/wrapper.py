@@ -597,10 +597,18 @@ class Run:
         if rc is None:
             rc = self.child.wait()
             rec['workload'].update(exit=rc, ended=now())
-        for fd in (self.child_fd, self.guardian_fd):
-            if fd is not None:
-                os.close(fd)
+        # DC-PK1-LIFE N3: the holders cleared first, each pidfd released in its own boundary (release_fds); a release
+        # that failed after the proof is recorded and fails the run by name, never a raise past the terminal record.
+        held, self.child_fd, self.guardian_fd = [fd for fd in (self.child_fd, self.guardian_fd) if fd is not None], \
+            None, None
+        not_released = [f'{f.what}: {f.render()}' for f in lifecycle.release_fds(held, 'pidfd close',
+                                                                                 'a pidfd of the run not released')]
+        if not_released:
+            rec['pidfds_not_released'] = not_released
+            self.say(f'FAIL: {not_released}')
         code = rc if rc >= 0 else 128 - rc
+        if not_released:
+            code = code or 1
         if trigger:
             self.say(f'FAIL: {trigger}: the workload was ended by the cleanup (its exit {rc})')
             code = 1
