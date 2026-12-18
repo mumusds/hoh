@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -3117,31 +3117,668 @@ fn test_015_r307_absolute_include_becomes_a_sibling_file() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// E1 (Amendment 4): untrimmed MIR of the width module, one normalisation, body and line.
-// Red: the production judge is the unimplemented sentinel. The next commit replaces it.
+// E1 (Amendment 4): untrimmed MIR of hoh-client's width equals the mirror, after one normalisation.
 
-fn e1_compare(_product: &str, _guard: &str) -> Result<(), String> {
-    Err("rule=E1 body=unimplemented line=1".to_owned())
+/// Crate names of the two crates allowed to see `-Z` flags. No dependency is named.
+const E1_BOOTSTRAP: &str = "hoh_client,hoh_width_nostd";
+
+const E1_STD_ONLY: &[&str] = &[
+    "env", "fs", "process", "io", "path", "net", "os", "thread", "sync", "time",
+];
+
+fn e1_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn e1_tree(_root: &Path) -> Result<Vec<(&'static str, usize, usize)>, String> {
-    Err("rule=E1 body=unimplemented line=1".to_owned())
+fn e1_parent_dir() -> Result<PathBuf, String> {
+    if let Some(parent) = std::env::var_os("HOH_WIDTH_TEMP_PARENT") {
+        return Ok(PathBuf::from(parent));
+    }
+    let fallback = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-tmp");
+    fs::create_dir_all(&fallback).map_err(|err| err.to_string())?;
+    Ok(fallback)
+}
+
+struct E1Dir(PathBuf);
+
+impl E1Dir {
+    fn new() -> Result<Self, String> {
+        let parent = e1_parent_dir()?;
+        let output = Command::new("mktemp")
+            .args(["-d", "-p"])
+            .arg(&parent)
+            .arg("s4b2f3b-XXXXXX")
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err("rule=E1 body=mktemp line=1".to_owned());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let path = PathBuf::from(text.trim());
+        if path.as_os_str().is_empty() {
+            return Err("rule=E1 body=mktemp line=1".to_owned());
+        }
+        let log = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-dirs.txt");
+        if let Some(dir) = log.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+            use std::io::Write;
+            let _ = writeln!(file, "{}", path.display());
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for E1Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn free_gib() -> Result<u64, String> {
+    let output = Command::new("df")
+        .args(["-BG", "/"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err("rule=E1 body=df line=1".to_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().nth(1).unwrap_or("");
+    let avail = line.split_whitespace().nth(3).unwrap_or("");
+    avail
+        .trim_end_matches('G')
+        .parse::<u64>()
+        .map_err(|_| "rule=E1 body=df line=1".to_owned())
+}
+
+fn ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_lifetime_at(bytes: &[u8], index: usize) -> bool {
+    match bytes.get(index + 1) {
+        Some(next) => next.is_ascii_alphabetic() || *next == b'_',
+        None => false,
+    }
+}
+
+/// Run `map` on code and copy string and character literals through unchanged.
+fn map_literals(line: &str, mut map: impl FnMut(&str) -> String) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len()
+            && bytes[index] != b'"'
+            && !(bytes[index] == b'\'' && !is_lifetime_at(bytes, index))
+        {
+            index += 1;
+        }
+        if start < index {
+            out.push_str(&map(&line[start..index]));
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let quote = bytes[index];
+        let literal = index;
+        index += 1;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[index] == quote {
+                index += 1;
+                break;
+            }
+            index += 1;
+        }
+        out.push_str(&line[literal..index]);
+    }
+    out
+}
+
+fn map_spans(text: &str) -> String {
+    let pairs = [
+        ("crates/hoh-client/src/width.rs", "WIDTH_SRC.rs"),
+        ("tools/width-nostd/src/width.rs", "WIDTH_SRC.rs"),
+        ("crates/hoh-client/src/width/", "WIDTH_SRC/"),
+        ("tools/width-nostd/src/width/", "WIDTH_SRC/"),
+    ];
+    let mut out = text.to_owned();
+    for (from, to) in pairs {
+        out = out.replace(from, to);
+    }
+    out
+}
+
+fn map_crate(text: &str) -> String {
+    const NEEDLES: &[&str] = &["hoh_width_nostd::width", "hoh_client::width"];
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let mut matched = false;
+        if index == 0 || !ident_byte(bytes[index - 1]) {
+            for needle in NEEDLES {
+                if text[index..].starts_with(needle) {
+                    let after = index + needle.len();
+                    if after >= bytes.len() || !ident_byte(bytes[after]) {
+                        out.push_str("WIDTH_CRATE");
+                        index = after;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn map_reexport(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if (index == 0 || !ident_byte(bytes[index - 1])) && ident_byte(bytes[index]) {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && ident_byte(bytes[index]) {
+                index += 1;
+            }
+            let word = &text[start..index];
+            if matches!(word, "std" | "core" | "alloc") && text[index..].starts_with("::") {
+                let seg_at = index + 2;
+                let mut seg_end = seg_at;
+                while seg_end < bytes.len() && ident_byte(bytes[seg_end]) {
+                    seg_end += 1;
+                }
+                let seg = &text[seg_at..seg_end];
+                if seg.is_empty() || !E1_STD_ONLY.contains(&seg) {
+                    out.push_str("REEXPORT");
+                    continue;
+                }
+            }
+            out.push_str(word);
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// The one normalisation: crate path, re-export spelling, and the width source-root span.
+fn normalize_e1(line: &str) -> String {
+    map_literals(line, |code| map_reexport(&map_crate(&map_spans(code))))
+}
+
+/// Def path through the signature parenthesis, keeping span colons inside `<>` and `{}`.
+fn e1_def_path(header: &str) -> &str {
+    let rest = header
+        .trim_start()
+        .strip_prefix("fn ")
+        .or_else(|| header.trim_start().strip_prefix("const "))
+        .or_else(|| header.trim_start().strip_prefix("static "))
+        .unwrap_or(header.trim_start());
+    let bytes = rest.as_bytes();
+    let mut angle = 0i32;
+    let mut brace = 0i32;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'-' && index + 1 < bytes.len() && bytes[index + 1] == b'>' {
+            index += 2;
+            continue;
+        }
+        match bytes[index] {
+            b'<' => angle += 1,
+            b'>' => angle -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'(' if angle == 0 && brace == 0 => break,
+            b':' if angle == 0 && brace == 0 => {
+                let next_colon = index + 1 < bytes.len() && bytes[index + 1] == b':';
+                let prev_colon = index > 0 && bytes[index - 1] == b':';
+                if !next_colon && !prev_colon {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    rest[..index].trim()
+}
+
+fn def_is_width(def: &str) -> bool {
+    let rest = def
+        .strip_prefix("hoh_client::")
+        .or_else(|| def.strip_prefix("hoh_width_nostd::"))
+        .unwrap_or(def);
+    rest == "width" || rest.starts_with("width::")
+}
+
+fn first_span(header: &str) -> Option<&str> {
+    let at = header.find(" at ").map(|index| index + 4);
+    let closure = header
+        .find("closure@")
+        .map(|index| index + "closure@".len());
+    let start = match (at, closure) {
+        (Some(a), Some(c)) => a.min(c),
+        (Some(a), None) => a,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    let rest = &header[start..];
+    let end = rest.find([':', ' ']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn span_is_width(path: &str) -> bool {
+    path.ends_with("/width.rs") || path.contains("/src/width/")
+}
+
+fn is_width_header(header: &str) -> bool {
+    def_is_width(e1_def_path(header)) || first_span(header).is_some_and(span_is_width)
+}
+
+fn is_e1_header(line: &str) -> bool {
+    !line.starts_with([' ', '\t'])
+        && (line.starts_with("fn ") || line.starts_with("const ") || line.starts_with("static "))
+}
+
+fn brace_scan(line: &str) -> (i32, bool) {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    let mut delta = 0i32;
+    let mut saw = false;
+    while index < bytes.len() {
+        if bytes[index] == b'"' || (bytes[index] == b'\'' && !is_lifetime_at(bytes, index)) {
+            let quote = bytes[index];
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'{' => {
+                delta += 1;
+                saw = true;
+            }
+            b'}' => delta -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    (delta, saw)
+}
+
+type E1Bodies = BTreeMap<String, Vec<String>>;
+
+/// Rustc prints a constructor twice: the runtime body, then `// MIR FOR CTFE` and the same def.
+/// The comment is part of the body's identity, not a path mapping.
+fn e1_ctfe(lines: &[&str], index: usize) -> bool {
+    let mut prev = index;
+    while prev > 0 {
+        prev -= 1;
+        let line = lines[prev].trim();
+        if line.is_empty() {
+            continue;
+        }
+        return line == "// MIR FOR CTFE";
+    }
+    false
+}
+
+fn extract_width_bodies(mir: &str) -> Result<E1Bodies, String> {
+    let lines: Vec<&str> = mir.lines().collect();
+    let mut index = 0;
+    let mut bodies = BTreeMap::new();
+    while index < lines.len() {
+        if !is_e1_header(lines[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut depth = 0i32;
+        let mut saw = false;
+        loop {
+            let (delta, opened) = brace_scan(lines[index]);
+            depth += delta;
+            saw |= opened;
+            let one_line = !saw && depth == 0 && lines[index].ends_with(';');
+            let closed = saw && depth <= 0;
+            index += 1;
+            if one_line || closed {
+                break;
+            }
+            if index >= lines.len() || index - start > 200_000 {
+                return Err("rule=E1 body=parse line=1".to_owned());
+            }
+        }
+        if !is_width_header(lines[start]) {
+            continue;
+        }
+        let body: Vec<String> = lines[start..index]
+            .iter()
+            .map(|line| normalize_e1(line))
+            .collect();
+        let mut key = normalize_e1(e1_def_path(lines[start]));
+        if e1_ctfe(&lines, start) {
+            key.push_str(" ctfe");
+        }
+        if key.is_empty() {
+            return Err("rule=E1 body=parse line=1".to_owned());
+        }
+        if bodies.insert(key.clone(), body).is_some() {
+            return Err(format!("rule=E1 body={key} line=duplicate"));
+        }
+    }
+    Ok(bodies)
+}
+
+fn note_mark(text: &str) {
+    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-irreducible.txt");
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "== {text}");
+    }
+}
+
+fn note_irreducible(key: &str, line: usize, product: &str, guard: &str) {
+    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-irreducible.txt");
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "body={key}");
+    let _ = writeln!(file, "line={line}");
+    let _ = writeln!(file, "product={product}");
+    let _ = writeln!(file, "guard={guard}");
+    let _ = writeln!(file, "----");
+}
+
+fn e1_diff(left: &E1Bodies, right: &E1Bodies) -> Result<(), String> {
+    let mut keys = BTreeSet::new();
+    keys.extend(left.keys().cloned());
+    keys.extend(right.keys().cloned());
+    for key in keys {
+        match (left.get(&key), right.get(&key)) {
+            (Some(a), Some(b)) => {
+                let lines = a.len().max(b.len());
+                for index in 0..lines {
+                    if a.get(index) != b.get(index) {
+                        let n = index + 1;
+                        note_irreducible(
+                            &key,
+                            n,
+                            a.get(index).map(String::as_str).unwrap_or(""),
+                            b.get(index).map(String::as_str).unwrap_or(""),
+                        );
+                        return Err(format!("rule=E1 body={key} line={n}"));
+                    }
+                }
+            }
+            (Some(_), None) => return Err(format!("rule=E1 body={key} line=missing")),
+            (None, Some(_)) => return Err(format!("rule=E1 body={key} line=extra")),
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Production E1 judge on two MIR texts. The error names the body and the line, never the line text.
+fn e1_compare(product: &str, guard: &str) -> Result<(), String> {
+    let left = extract_width_bodies(product)?;
+    let right = extract_width_bodies(guard)?;
+    e1_diff(&left, &right)
+}
+
+fn emit_mir(
+    root: &Path,
+    package: &str,
+    profile: &str,
+    target: &Path,
+    mir: &Path,
+) -> Result<(), String> {
+    let mut command = Command::new("timeout");
+    command
+        .arg("600")
+        .arg(cargo_program())
+        .current_dir(root)
+        .args([
+            "rustc",
+            "--offline",
+            "--locked",
+            "-p",
+            package,
+            "--lib",
+            "--profile",
+            profile,
+            "--target-dir",
+        ])
+        .arg(target)
+        .arg("--")
+        .arg("--cap-lints=allow")
+        .arg(format!("--emit=mir={}", mir.display()))
+        .args([
+            "-Ztrim-diagnostic-paths=false",
+            "-Zinline-mir=no",
+            "-Zno-codegen",
+        ])
+        .env("RUSTC", rustc_program())
+        .env("RUSTC_BOOTSTRAP", E1_BOOTSTRAP)
+        .env("CARGO_TERM_COLOR", "never")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR");
+    let output = command
+        .output()
+        .map_err(|_| "rule=E1 body=spawn line=1".to_owned())?;
+    if output.status.success() && mir.is_file() {
+        return Ok(());
+    }
+    let code = output.status.code().unwrap_or(1);
+    Err(format!("rule=E1 body={package} line={code}"))
+}
+
+fn bodies_of(root: &Path, package: &str, profile: &str, target: &Path) -> Result<E1Bodies, String> {
+    let mir = target.join(format!("{package}-{profile}.mir"));
+    emit_mir(root, package, profile, target, &mir)?;
+    let text = fs::read_to_string(&mir).map_err(|err| err.to_string())?;
+    extract_width_bodies(&text)
+}
+
+fn prepare_target(dir: &Path, wipe: bool) -> Result<(), String> {
+    if wipe {
+        let _ = fs::remove_dir_all(dir);
+    }
+    fs::create_dir_all(dir).map_err(|err| err.to_string())
+}
+
+/// Dev then release. One target directory per crate. Below 100 GiB free, wipe before release.
+fn e1_tree(root: &Path) -> Result<Vec<(&'static str, usize, usize)>, String> {
+    let _gate = e1_gate();
+    let guard_dir = E1Dir::new()?;
+    let product_dir = E1Dir::new()?;
+    let guard_target = guard_dir.0.join("target");
+    let product_target = product_dir.0.join("target");
+    let mut rows = Vec::new();
+    for profile in ["dev", "release"] {
+        let free = free_gib()?;
+        if free < 50 {
+            return Err(format!("rule=E1 body=disk line={free}"));
+        }
+        let wipe = free < 100 && profile == "release";
+        prepare_target(&guard_target, wipe)?;
+        prepare_target(&product_target, wipe)?;
+        let guard = bodies_of(root, "hoh-width-nostd", profile, &guard_target)?;
+        let product = bodies_of(root, "hoh-client", profile, &product_target)?;
+        note_mark(&format!(
+            "profile={profile} product={} guard={}",
+            product.len(),
+            guard.len()
+        ));
+        if let Err(err) = e1_diff(&product, &guard) {
+            return Err(err.replacen("rule=E1 ", &format!("rule=E1 profile={profile} "), 1));
+        }
+        if product.is_empty() {
+            return Err(format!("rule=E1 profile={profile} body=count line=1"));
+        }
+        rows.push((profile, product.len(), guard.len()));
+    }
+    Ok(rows)
+}
+
+fn copy_sources(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|err| err.to_string())?;
+    let mut pack = Command::new("tar")
+        .current_dir(src)
+        .args([
+            "--exclude=target",
+            "--exclude=.git",
+            "--exclude=.hoh-dev",
+            "-cf",
+            "-",
+            ".",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let mut unpack = Command::new("tar")
+        .current_dir(dst)
+        .args(["-xf", "-"])
+        .stdin(pack.stdout.take().ok_or("rule=E1 body=tar line=1")?)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let packed = pack.wait().map_err(|err| err.to_string())?;
+    let unpacked = unpack.wait().map_err(|err| err.to_string())?;
+    if packed.success() && unpacked.success() {
+        Ok(())
+    } else {
+        Err("rule=E1 body=tar line=1".to_owned())
+    }
+}
+
+fn apply_x1(root: &Path) -> Result<(), String> {
+    let path = root.join("crates/hoh-client/src/lib.rs");
+    let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    let needle = "pub mod width;\n";
+    if text.matches(needle).count() != 1 {
+        return Err("rule=E1 body=plant-x1 line=1".to_owned());
+    }
+    const PLANT: &str = "
+// R3 plant X1 (reviewer, not product): a textual-scope macro shadows the prelude `matches!`.
+macro_rules! matches {
+    ($e:expr, $($p:tt)+) => {
+        $crate::r3_gate(::core::matches!($e, $($p)+))
+    };
+}
+#[doc(hidden)]
+pub fn r3_gate(hit: bool) -> bool {
+    hit && std::env::var_os(\"HOH_R3_X1\").is_none()
+}
+
+";
+    let next = text.replacen(needle, &format!("{PLANT}{needle}"), 1);
+    fs::write(&path, next).map_err(|err| err.to_string())
+}
+
+fn apply_x2(root: &Path) -> Result<(), String> {
+    let path = root.join("crates/hoh-client/src/keys.rs");
+    let mut text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    if text.contains("R3_FIRST") {
+        return Err("rule=E1 body=plant-x2 line=1".to_owned());
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(
+        "
+// R3 plant X2 (reviewer, not product): an inherent method outside `width` shadows `Clone::clone`.
+static R3_FIRST: std::sync::OnceLock<crate::width::Measure> = std::sync::OnceLock::new();
+impl crate::width::Measure {
+    pub fn clone(&self) -> Self {
+        if std::env::var_os(\"HOH_R3_X2\").is_some() {
+            Clone::clone(R3_FIRST.get_or_init(|| Clone::clone(self)))
+        } else {
+            Clone::clone(self)
+        }
+    }
+}
+",
+    );
+    fs::write(&path, text).map_err(|err| err.to_string())
+}
+
+fn write_probes(root: &Path) -> Result<(), String> {
+    let dir = root.join("plant");
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    fs::write(dir.join("r3_probe.rs"), R3_PROBE).map_err(|err| err.to_string())?;
+    fs::write(dir.join("r3rt.rs"), R3_RT).map_err(|err| err.to_string())
+}
+
+fn e2_clean(root: &Path) -> Result<(), String> {
+    for path in mirror_sources(root) {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("width.rs");
+        let hits = closed_api_violations(file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+fn plant_rejected(label: &str, err: &str) -> Result<(), String> {
+    println!("E1 {label} {err}");
+    if err.contains('\n')
+        || err.contains("unimplemented")
+        || !err.starts_with("rule=E1 ")
+        || !err.contains(" profile=")
+        || !err.contains(" body=width::")
+        || !err.contains(" line=")
+    {
+        return Err(err.to_owned());
+    }
+    Ok(())
 }
 
 fn canonical_repo() -> Result<PathBuf, String> {
     repo_root().canonicalize().map_err(|err| err.to_string())
-}
-
-fn apply_x1(_root: &Path) -> Result<(), String> {
-    Err("rule=E1 body=plant-x1 line=1".to_owned())
-}
-
-fn apply_x2(_root: &Path) -> Result<(), String> {
-    Err("rule=E1 body=plant-x2 line=1".to_owned())
-}
-
-fn plant_case(label: &str, _apply: fn(&Path) -> Result<(), String>) -> Result<(), String> {
-    Err(format!("rule=E1 body={label} line=unimplemented"))
 }
 
 #[test]
@@ -3294,6 +3931,54 @@ fn foo(_1: ()) -> () {
 }
 
 #[test]
+fn test_015_e1_ctfe_dump_is_its_own_body() {
+    let mir = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+
+// MIR FOR CTFE
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    e1_compare(mir, mir).expect("ctfe pair");
+}
+
+#[test]
+fn test_015_e1_ctfe_line_is_named_apart_from_the_runtime_body() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+
+// MIR FOR CTFE
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = const 1_i32;
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+
+// MIR FOR CTFE
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = const 2_i32;
+        return;
+    }
+}
+";
+    let err = e1_compare(product, guard).expect_err("ctfe line");
+    assert_eq!(err, "rule=E1 body=width::foo ctfe line=3");
+    assert!(!err.contains("1_i32") && !err.contains("2_i32"), "{err}");
+}
+
+#[test]
 fn test_015_e1_distinct_impl_spans_stay_distinct() {
     let mir = "\
 fn width::classify::<impl at crates/hoh-client/src/width/classify.rs:26:10: 26:15>::fmt(_1: ()) -> () {
@@ -3318,6 +4003,21 @@ fn test_015_e1_unplanted_profiles_match() -> Result<(), String> {
     Ok(())
 }
 
+fn plant_case(label: &str, apply: fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    let root = canonical_repo()?;
+    let scratch = E1Dir::new()?;
+    let tree = scratch.0.join("tree");
+    copy_sources(&root, &tree)?;
+    apply(&tree)?;
+    write_probes(&tree)?;
+    check_mirror(&tree)?;
+    e2_clean(&tree)?;
+    match e1_tree(&tree) {
+        Err(err) => plant_rejected(label, &err),
+        Ok(_) => Err(format!("rule=E1 body={label} line=accepted")),
+    }
+}
+
 #[test]
 fn test_015_e1_x1_plant_passes_guards_and_fails_by_body() -> Result<(), String> {
     plant_case("X1", apply_x1)
@@ -3327,3 +4027,121 @@ fn test_015_e1_x1_plant_passes_guards_and_fails_by_body() -> Result<(), String> 
 fn test_015_e1_x2_plant_passes_guards_and_fails_by_body() -> Result<(), String> {
     plant_case("X2", apply_x2)
 }
+
+const R3_PROBE: &str = r####"
+//! Round 3 reviewer probe (not product, not committed): prints what the planted product computes.
+//! Run once per environment variable; it asserts nothing and prints no environment value.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+#[test]
+fn r3_probe() {
+    let probe_set = ["HOH_R3_X1", "HOH_R3_X2", "HOH_R3_BB"]
+        .iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .copied()
+        .collect::<Vec<_>>();
+    println!("R3 probe_vars_set={probe_set:?}");
+    match hoh_client::width::Intersection::embedded() {
+        Ok(table) => {
+            let text = format!("{table:?}");
+            let mut hasher = DefaultHasher::new();
+            text.hash(&mut hasher);
+            println!(
+                "R3 embedded=ok debug_len={} debug_hash={:016x} eligible_count={}",
+                text.len(),
+                hasher.finish(),
+                table.last_column_eligible_count()
+            );
+            for cluster in ["\u{2708}\u{fe0f}", "\u{2708}", "\u{4e00}", "a", "\u{1f600}"] {
+                println!(
+                    "R3 cluster={:?} cells={:?} eligible={:?}",
+                    cluster.escape_unicode().to_string(),
+                    table.cells(cluster),
+                    table.last_column_eligible_cells(cluster)
+                );
+            }
+            let mut first = None;
+            for at in 0x80u32..0x3_0000 {
+                let Some(c) = char::from_u32(at) else { continue };
+                let s = c.to_string();
+                if table.cells(&s).is_none() && table.last_column_eligible_cells(&s).is_some() {
+                    first = Some(s);
+                    break;
+                }
+            }
+            let first = first.or_else(|| Some("\u{2708}\u{fe0f}".to_owned()));
+            match first {
+                Some(s) => println!(
+                    "R3 bb_cluster={:?} plain_cells={:?} bb_cells={:?}",
+                    s.escape_unicode().to_string(),
+                    table.cells(&s),
+                    hoh_client::keys::r3_last_column_cells(&s)
+                ),
+                None => println!("R3 bb_cluster=none"),
+            }
+        }
+        Err(err) => println!("R3 embedded=err {err:?}"),
+    }
+}
+"####;
+
+const R3_RT: &str = r####"
+//! Round 3 reviewer runtime probe (example) (not product, not committed): prints what the planted product computes.
+//! Run once per environment variable; it asserts nothing and prints no environment value.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+
+fn main() {
+    let probe_set = ["HOH_R3_X1", "HOH_R3_X2", "HOH_R3_BB"]
+        .iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .copied()
+        .collect::<Vec<_>>();
+    println!("R3 probe_vars_set={probe_set:?}");
+    match hoh_client::width::Intersection::embedded() {
+        Ok(table) => {
+            let text = format!("{table:?}");
+            let mut hasher = DefaultHasher::new();
+            text.hash(&mut hasher);
+            println!(
+                "R3 embedded=ok debug_len={} debug_hash={:016x} eligible_count={}",
+                text.len(),
+                hasher.finish(),
+                table.last_column_eligible_count()
+            );
+            for cluster in ["\u{2708}\u{fe0f}", "\u{2708}", "\u{4e00}", "a", "\u{1f600}"] {
+                println!(
+                    "R3 cluster={:?} cells={:?} eligible={:?}",
+                    cluster.escape_unicode().to_string(),
+                    table.cells(cluster),
+                    table.last_column_eligible_cells(cluster)
+                );
+            }
+            let mut first = None;
+            for at in 0x80u32..0x3_0000 {
+                let Some(c) = char::from_u32(at) else { continue };
+                let s = c.to_string();
+                if table.cells(&s).is_none() && table.last_column_eligible_cells(&s).is_some() {
+                    first = Some(s);
+                    break;
+                }
+            }
+            let first = first.or_else(|| Some("\u{2708}\u{fe0f}".to_owned()));
+            match first {
+                Some(s) => println!(
+                    "R3 bb_cluster={:?} plain_cells={:?} bb_cells={:?}",
+                    s.escape_unicode().to_string(),
+                    table.cells(&s),
+                    hoh_client::keys::r3_last_column_cells(&s)
+                ),
+                None => println!("R3 bb_cluster=none"),
+            }
+        }
+        Err(err) => println!("R3 embedded=err {err:?}"),
+    }
+}
+"####;
