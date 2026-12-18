@@ -1724,6 +1724,13 @@ class Manifest:
         unproven, the group stays registered, and the later full cleanup finishes it. A unit with
         a recorded identity is stopped by name only while `ours_to_stop` holds (DC-LOW24-CLEANUP-3
         E1, fix 5c); a show that did not complete or a record without its InvocationID fails the proof.
+
+        DC-LOW24-CLEANUP-3 E2 (FIX5C-N3, FIX6-N2): each object's step (an attempt cgroup's cancel, a unit's or a
+        scope's stop, a process's SIGKILL, a root's removal) runs inside its own fault boundary (`guarded`). An
+        OSError or SubprocessError that left it is that object's fault, named with the step its primitive named (else
+        `unhandled <type> in group_teardown`) in the problems, and the teardown goes on with the next object; the proof
+        is then not ok. A process is polled and signalled through the caught forms (E3): a poll or a signal that
+        failed is its fault, never an end, and it is not waited for.
         """
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
@@ -1737,6 +1744,14 @@ class Manifest:
         def aborted():
             return {'ok': False, 'problems': problems + ['cleanup interrupted or deadline reached'], 'steps': steps,
                     'elapsed_s': time.monotonic() - t0}
+
+        def guarded(ledger: Ledger, phase: str, work, what: str = 'step did not complete'):
+            """E2: one object's step; an exception that left it is that object's fault, never the teardown's end."""
+            try:
+                return work()
+            except BOUNDARY as exc:
+                ledger.add(phase, unhandled(exc, 'group_teardown', what))
+                return None
 
         def stop_unit(u):
             ident = (u['dev'], u['ino']) if u.get('cgroup') and u.get('ino') is not None else None
@@ -1814,6 +1829,21 @@ class Manifest:
                                     f'confirm that no such unit is loaded: {state}')
             steps['scopes'].append(row)
 
+        def unit_step(u):
+            ledger = Ledger()
+            if guarded(ledger, 'stop', lambda: stop_unit(u) or True) is None:
+                steps['units'].append({'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(),
+                                       'exit': None, 'result': 'error: the stop step did not complete'})
+            problems.extend(ledger.lines(f'unit {u["name"]}'))
+
+        def scope_step(s, fallback):
+            ledger = Ledger()
+            if guarded(ledger, 'stop', lambda: stop_scope(s, fallback) or True) is None:
+                steps['scopes'].append({'name': s['name'], 'role': s.get('role', ''), 'path': s.get('cgroup'),
+                                        'stopped_mono': time.monotonic(),
+                                        'result': 'error: the stop step did not complete'})
+            problems.extend(ledger.lines(f'scope {s["name"]}'))
+
         steps['order'].append('product_cancel')
         attempt = [c for c in self.cgroups if c.get('role') in ('attempt', 'attempt-cgroup')]
         attempt += [{'path': s['cgroup'], 'dev': s['dev'], 'ino': s['ino'], 'role': s.get('role'), 'name': s.get('name')}
@@ -1823,12 +1853,11 @@ class Manifest:
             steps['product_cancel'] = {'result': 'none'}
         else:
             actions = []
-            for c in attempt:
-                if interrupted():
-                    return aborted()
+
+            def cancel_one(c, action):
                 ident = (c['dev'], c['ino'])
                 state = cgroup_state(c['path'], ident)
-                action = {'path': c['path'], 'role': c.get('role'), 'before': state}
+                action['before'] = state
                 if state == 'populated':
                     action['cgroup.kill'] = cgroup_kill(c['path'], ident)
                     end = Deadline.after(KILL_GRACE).earliest(bound)
@@ -1839,8 +1868,16 @@ class Manifest:
                         problems.append(f'attempt cgroup {c["path"]} still populated after product cancel')
                 else:
                     action['after'] = state
+            for c in attempt:
+                if interrupted():
+                    return aborted()
+                ledger = Ledger()
+                action = {'path': c['path'], 'role': c.get('role'), 'before': 'error: the step did not complete'}
+                guarded(ledger, 'cancel', lambda c=c, action=action: cancel_one(c, action))
+                action.setdefault('after', 'error: the step did not complete')
                 action['ended_mono'] = time.monotonic()  # M4T03R1-008: when `after` was read
                 actions.append(action)
+                problems.extend(ledger.lines(f'attempt cgroup {c["path"]}'))
             steps['product_cancel'] = {'result': 'done', 'cgroups': actions}
 
         late = ('slice', 'drop-in', 'dropin')
@@ -1855,33 +1892,49 @@ class Manifest:
         for u in early_units:
             if interrupted():
                 return aborted()
-            stop_unit(u)
+            unit_step(u)
         for s in host_scopes:
             if interrupted():
                 return aborted()
-            stop_scope(s, True)
+            scope_step(s, True)
 
         steps['order'].append('stop_outer')
         for s in outer_scopes:
             if interrupted():
                 return aborted()
-            stop_scope(s, True)
+            scope_step(s, True)
+
+        def kill(p, row, ledger):
+            """SIGKILL through the pidfd, then the wait for its end (E3): True ended, False running, None unknown."""
+            fd = p.get('fd')
+            if fd is None:
+                return True
+
+            def polled():
+                return ledger.note('SIGKILL', caught_ended(fd, f'process {p["pid"]} not checked')).outcome
+            done = polled()
+            if done is False:
+                sent = ledger.note('SIGKILL', caught_send(fd, signal.SIGKILL, f'process {p["pid"]} not signalled'))
+                if sent.outcome == 'signalled':
+                    row['signals'].append('SIGKILL')
+                end = Deadline.after(KILL_GRACE).earliest(bound)
+                while done is False and sent.fault is None and not end.expired() and not interrupted():
+                    end.sleep(0.05)
+                    done = polled()
+            return done
         for p in self.processes:
             if interrupted():
                 return aborted()
-            fd, signals = p.get('fd'), []
-            if fd is not None and not ended(fd) and send(fd, signal.SIGKILL) == 'signalled':
-                signals.append('SIGKILL')
-            end = Deadline.after(KILL_GRACE).earliest(bound)
-            while fd is not None and not ended(fd) and not end.expired() and not interrupted():
-                end.sleep(0.05)
-            done = fd is None or ended(fd)
-            row = {'pid': p['pid'], 'start': p['start'], 'role': p.get('role', ''), 'signals': signals,
-                   'result': 'ended' if fd is not None and done else ('alive' if not done else 'not_held'),
-                   'ended_mono': time.monotonic()}  # M4T03R1-008: when `result` was read
+            ledger = Ledger()
+            row = {'pid': p['pid'], 'start': p['start'], 'role': p.get('role', ''), 'signals': []}
+            done = guarded(ledger, 'SIGKILL', lambda p=p, row=row, ledger=ledger: kill(p, row, ledger))
+            row.update(result='not_held' if p.get('fd') is None else 'ended' if done is True
+                       else 'alive' if done is False else 'unreadable',
+                       ended_mono=time.monotonic())  # M4T03R1-008: when `result` was read
             steps['processes'].append(row)
-            if not done:
+            if done is False:
                 problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
+            problems.extend(ledger.lines(f'process {row["pid"]} ({row["role"]})'))
 
         if interrupted():
             return aborted()
@@ -1892,21 +1945,31 @@ class Manifest:
             for u in late_units:
                 if interrupted():
                     return aborted()
-                stop_unit(u)
+                unit_step(u)
             for s in late_scopes:
                 if interrupted():
                     return aborted()
-                stop_scope(s, True)
+                scope_step(s, True)
             if problems:
                 steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
             else:
                 for r in self.roots:
                     if interrupted():
                         return aborted()
-                    removed = self.remove_registered_root(r)
-                    steps['roots'].append({'path': r['path'], 'result': removed})
-                    if removed not in ('removed', 'absent'):
+                    ledger = Ledger()
+
+                    def remove(r=r) -> str:
+                        with recording():
+                            try:
+                                return self.remove_registered_root(r)
+                            except OSError as exc:
+                                close_failed(exc)  # names the close that failed; the boundary below enters it
+                                raise
+                    removed = guarded(ledger, 'remove', remove, 'root not removed')
+                    steps['roots'].append({'path': r['path'], 'result': removed or 'error: the step did not complete'})
+                    if removed is not None and removed not in ('removed', 'absent'):
                         problems.append(f'root {r["path"]}: {removed}')
+                    problems.extend(ledger.lines(f'root {r["path"]}'))
         # DC-R23c item 3: the last readbacks after the last interrupted() check count only if they completed by the
         # deadline (as in cleanup); a late one leaves the group unproven for the full cleanup.
         verified = bound.call(lambda: list(problems), success=lambda found: not found)
