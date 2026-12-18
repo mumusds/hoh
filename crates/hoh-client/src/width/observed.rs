@@ -206,7 +206,241 @@ fn push_range(ranges: &mut Vec<Range>, first: u32, last: u32, measure: Measure) 
     }
 }
 
+enum DupError {
+    Duplicate,
+    Malformed,
+}
+
+/// Structural walk of one JSON value. Object keys are recorded per object, before any map
+/// is built. A repeated key is `Duplicate`. Anything that is not JSON is `Malformed`, which
+/// the caller ignores so the existing parser still reports malformed input.
+struct DupParser<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl<'a> DupParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.index).copied()
+    }
+
+    fn consume(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bump(&mut self, byte: u8) -> Result<(), DupError> {
+        if self.consume(byte) {
+            Ok(())
+        } else {
+            Err(DupError::Malformed)
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.index += 1;
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<(), DupError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b't') => self.skip_literal(b"true"),
+            Some(b'f') => self.skip_literal(b"false"),
+            Some(b'n') => self.skip_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => Err(DupError::Malformed),
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<(), DupError> {
+        self.bump(b'{')?;
+        self.skip_ws();
+        if self.consume(b'}') {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        loop {
+            let key = self.parse_string()?;
+            if !seen.insert(key) {
+                return Err(DupError::Duplicate);
+            }
+            self.skip_ws();
+            self.bump(b':')?;
+            self.parse_value()?;
+            self.skip_ws();
+            if self.consume(b'}') {
+                return Ok(());
+            }
+            self.bump(b',')?;
+            self.skip_ws();
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<(), DupError> {
+        self.bump(b'[')?;
+        self.skip_ws();
+        if self.consume(b']') {
+            return Ok(());
+        }
+        loop {
+            self.parse_value()?;
+            self.skip_ws();
+            if self.consume(b']') {
+                return Ok(());
+            }
+            self.bump(b',')?;
+            self.skip_ws();
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, DupError> {
+        self.bump(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let byte = self.peek().ok_or(DupError::Malformed)?;
+            self.index += 1;
+            match byte {
+                b'"' => {
+                    return String::from_utf8(out).map_err(|_| DupError::Malformed);
+                }
+                b'\\' => self.push_escape(&mut out)?,
+                c if c < 0x20 => return Err(DupError::Malformed),
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn push_escape(&mut self, out: &mut Vec<u8>) -> Result<(), DupError> {
+        let esc = self.peek().ok_or(DupError::Malformed)?;
+        self.index += 1;
+        let byte = match esc {
+            b'"' | b'\\' | b'/' => esc,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'u' => {
+                self.push_unicode(out)?;
+                return Ok(());
+            }
+            _ => return Err(DupError::Malformed),
+        };
+        out.push(byte);
+        Ok(())
+    }
+
+    fn push_unicode(&mut self, out: &mut Vec<u8>) -> Result<(), DupError> {
+        let unit = self.read_hex4()?;
+        let cp = if (0xD800..=0xDBFF).contains(&unit) {
+            self.bump(b'\\')?;
+            self.bump(b'u')?;
+            let low = self.read_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(DupError::Malformed);
+            }
+            0x1_0000 + (((unit - 0xD800) << 10) | (low - 0xDC00))
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return Err(DupError::Malformed);
+        } else {
+            unit
+        };
+        let ch = char::from_u32(cp).ok_or(DupError::Malformed)?;
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        Ok(())
+    }
+
+    fn read_hex4(&mut self) -> Result<u32, DupError> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = self.peek().ok_or(DupError::Malformed)?;
+            self.index += 1;
+            let nibble = match digit {
+                b'0'..=b'9' => digit - b'0',
+                b'a'..=b'f' => digit - b'a' + 10,
+                b'A'..=b'F' => digit - b'A' + 10,
+                _ => return Err(DupError::Malformed),
+            };
+            value = (value << 4) | u32::from(nibble);
+        }
+        Ok(value)
+    }
+
+    fn skip_literal(&mut self, literal: &[u8]) -> Result<(), DupError> {
+        if self
+            .bytes
+            .get(self.index..)
+            .is_some_and(|rest| rest.starts_with(literal))
+        {
+            self.index += literal.len();
+            Ok(())
+        } else {
+            Err(DupError::Malformed)
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), DupError> {
+        if self.peek() == Some(b'-') {
+            self.index += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.index += 1,
+            Some(b'1'..=b'9') => {
+                self.index += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.index += 1;
+                }
+            }
+            _ => return Err(DupError::Malformed),
+        }
+        if self.consume(b'.') {
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(DupError::Malformed);
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.index += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.index += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.index += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(DupError::Malformed);
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.index += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reject a repeated object key at every depth before `serde_json::Value` collapses it.
+fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), TableError> {
+    let mut parser = DupParser { bytes, index: 0 };
+    match parser.parse_value() {
+        Err(DupError::Duplicate) => Err(invalid("duplicate field")),
+        Ok(()) | Err(DupError::Malformed) => Ok(()),
+    }
+}
+
 fn parse_input(bytes: &[u8]) -> Result<Input, TableError> {
+    reject_duplicate_keys(bytes)?;
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| invalid("malformed measurement json"))?;
     let obj = expect_object(&value)?;

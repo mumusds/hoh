@@ -66,7 +66,9 @@ fn write_tables(
             let cluster = scalar(range.first)?;
             writeln!(
                 out,
-                "table {path} {cluster} {measure} {drawn}",
+                "table {path} {first:04X}..{last:04X} {cluster} {measure} {drawn}",
+                first = range.first,
+                last = range.last,
                 measure = measure_text(&range.measure),
                 drawn = drawn_text(&intersection.draw(&cluster))
             )
@@ -211,7 +213,7 @@ fn case_text(case: &CaseResult) -> String {
 
 fn drawn_text(drawn: &Drawn<'_>) -> String {
     match drawn {
-        Drawn::Itself { span, .. } => format!("itself({span})"),
+        Drawn::Itself { cluster, span } => format!("itself({cluster},cells={span})"),
         // The payload is hashed by the caller. A length-only draw would miss a fallback
         // whose spelling changed and whose length did not.
         Drawn::Fallback(text) => format!("fallback({text})"),
@@ -220,8 +222,10 @@ fn drawn_text(drawn: &Drawn<'_>) -> String {
 
 fn placed_text(placed: &Placed<'_>) -> String {
     let at = placed.at;
-    match placed.cell {
-        hoh_width_nostd::width::Cell::Head { span, .. } => format!("H{span}@{at}"),
+    match &placed.cell {
+        hoh_width_nostd::width::Cell::Head { cluster, span } => {
+            format!("H({cluster},cells={span})@{at}")
+        }
         hoh_width_nostd::width::Cell::Continuation => format!("C@{at}"),
         hoh_width_nostd::width::Cell::Fallback(ch) => format!("F{ch}@{at}"),
     }

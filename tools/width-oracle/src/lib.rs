@@ -649,3 +649,46 @@ pub fn verdict(item: &[u32], raw_tables: &[RawCommittedTable]) -> IndependentVer
         IndependentVerdict::Fallback
     }
 }
+
+/// How many items are CR-048 decision-2 eligible, counted by this crate's `verdict`.
+/// Single code points (one sample per atomic range segment) and sequences are expanded
+/// independently. The caller does not pass a product count or a literal.
+pub fn last_column_eligible_count(tables: &[RawCommittedTable]) -> usize {
+    let mut sequences = BTreeSet::new();
+    for table in tables {
+        for key in table.sequences.keys() {
+            sequences.insert(key.clone());
+        }
+    }
+    let mut count = 0usize;
+    for key in &sequences {
+        if matches!(
+            verdict(key, tables),
+            IndependentVerdict::Decision2Eligible(_)
+        ) {
+            count += 1;
+        }
+    }
+    let mut cuts = BTreeSet::new();
+    for table in tables {
+        for (first, last, _) in &table.ranges {
+            cuts.insert(*first);
+            cuts.insert(last.saturating_add(1));
+        }
+    }
+    let points: Vec<u32> = cuts.into_iter().collect();
+    for pair in points.windows(2) {
+        let from = pair[0];
+        let to_excl = pair[1];
+        if from >= to_excl {
+            continue;
+        }
+        if matches!(
+            verdict(&[from], tables),
+            IndependentVerdict::Decision2Eligible(_)
+        ) {
+            count += (to_excl - from) as usize;
+        }
+    }
+    count
+}

@@ -1245,8 +1245,13 @@ fn build<const ADOPT_LAST_COLUMN: bool>() {}\n";
             } else {
                 assert_eq!(rows[2][0], trailing, "C={width} marker starts the next row");
             }
-            let rendered: String = ix
-                .layout(cluster, s - 1)
+            let narrow = s - 1;
+            let narrow_rows = ix.layout(cluster, narrow);
+            assert!(
+                narrow_rows.iter().all(|row| row.len() <= narrow),
+                "C={width} narrow row wider than {narrow}"
+            );
+            let rendered: String = narrow_rows
                 .iter()
                 .flatten()
                 .map(|placed| match placed.cell {
