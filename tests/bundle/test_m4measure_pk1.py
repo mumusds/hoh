@@ -2074,7 +2074,10 @@ class _R2Wrap:
                  (signal, 'signal', lambda *a: None), (prepare_wrap, 'Gated', Gate), (prepare_wrap, 'cgroup_of', place),
                  (prepare_wrap, 'show', show), (lifecycle, 'cgroup_id', ident), (prepare_wrap, 'start_time', start),
                  (os, 'getpgid', lambda pid: 1), (lifecycle, 'pidfd_for', pidfd),
-                 (prepare_wrap, 'process_cgroup', lambda pid: cg), (prepare_wrap, 'ids', lambda p: {}),
+                 # N5 (adapted: Wrap.run's placement reads through process_cgroup, which names its error): the
+                 # gate-error cell's EACCES is the placement's read, within a short reach bound
+                 (prepare_wrap, 'process_cgroup', place), (prepare_wrap, 'SCOPE_REACH_S', 0.05),
+                 (prepare_wrap, 'ids', lambda p: {}),
                  (prepare_wrap, 'reap_pass', one_pass), (prepare_wrap, 'append_jsonl', append),
                  (prepare_wrap, 'systemctl', systemctl), (prepare_wrap.Tracked, 'scan', scan), (os, 'close', close),
                  (os, 'replace', write), (os, 'write', lambda fd, b: len(b)), (os, 'open', opened),
