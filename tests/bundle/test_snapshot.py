@@ -5417,6 +5417,93 @@ class Flake68Fix4b(Base):
                 self.assertEqual([(x['status'],[(f['reason'],f['pid']) for f in x['failures']]) for x in o['probes']],
                                  [('FAIL',[('untraced_descendant',pid)])])
 
+class Flake68Fix4c(Base):
+    """FL68-R-500 (DC-FLAKE68 C2, D1, D4): the /proc listing of the observe run's own scans fails, in _Trace.run's loop or
+    in its deadline branch. The fault is injected at the tool's _sys_proc_listdir seam while the real _Trace.run runs (a
+    permanent one also at every listing after it, finish()'s included), so the scan that meets it is fixed by the test and
+    not by the machine's load. The fault matrix stubs _Trace.run (test_snapshot_faults.py), so this call site is here."""
+    standin=ObserveFix1.standin
+    def observed(self, s, c, env, fault: Callable[[int],int|None], *, sticky: bool=False, at_the_deadline: bool=False) -> dict:
+        """observe of `pi --version`. fault(n): the errno the n-th /proc listing inside _Trace.run raises, None to list.
+        `sticky`: every listing after the first fault raises it too, wherever it comes from. `at_the_deadline`: the run
+        starts with its deadline passed (OBSERVE_TIMEOUT 0 inside the run only), so its first pass ends in the deadline
+        branch. What observe returned or raised, the faults raised, the listings inside the run, the probe roots."""
+        roots=[];inside=[];listed=[];raised=[]
+        real_run,real_list,real_popen=snap._Trace.run,snap._sys_proc_listdir,subprocess.Popen
+        def run(trace,*a,**k):
+            inside.append(trace)
+            try:
+                with patch.object(snap,'OBSERVE_TIMEOUT',0) if at_the_deadline else contextlib.nullcontext():return real_run(trace,*a,**k)
+            finally:inside.pop()
+        def listdir(path):
+            if path=='/proc':
+                if inside:listed.append(path)
+                err=raised[0] if sticky and raised else fault(len(listed)) if inside else None
+                if err is not None:raised.append(err);raise OSError(err,os.strerror(err))
+            return real_list(path)
+        def popen(*a,**k):
+            p=real_popen(*a,**k)
+            if k.get('start_new_session'):roots.append((p.pid,proc_stat(p.pid)))
+            return p
+        def cleanup():  # a root observe left: SIGKILL through a pidfd once its start time shows it is the same process
+            for pid,st in roots:
+                with contextlib.suppress(OSError):
+                    fd=os.pidfd_open(pid)
+                    try:
+                        now=proc_stat(pid)
+                        if st is not None and now is not None and now[2]==st[2]:signal.pidfd_send_signal(fd,signal.SIGKILL);os.waitpid(pid,0)
+                    finally:os.close(fd)
+        self.addCleanup(cleanup)
+        o=failure=None;t=time.monotonic()
+        with patch.object(snap._Trace,'run',run),patch.object(snap,'_sys_proc_listdir',listdir),\
+             patch.object(snap.subprocess,'Popen',side_effect=popen),patch.object(snap,'GROUP_EMPTY_TIMEOUT',0.5),\
+             patch.object(snap,'REAP_TIMEOUT',0.5),patch.object(snap,'READER_GRACE',0.5,create=True):
+            try:o=snap.observe_snapshot(c,env,task='t11s2b2',user_home=str(s.home),probes={'pi':[['--version']]})
+            except Exception as e:failure=e
+        return {'result':o,'failure':failure,'took':time.monotonic()-t,'raised':raised,'listed':len(listed),'roots':roots}
+    def assert_ended(self, x: dict) -> None:
+        """Every probe root reaped (gone, or its pid another process's) and the staging area empty."""
+        self.assertEqual(len(x['roots']),1,x['roots'])
+        for pid,st in x['roots']:
+            now=proc_stat(pid);self.assertTrue(now is None or st is None or now[2]!=st[2],f'root {pid} left: {now}')
+        self.assertEqual(self.staging_children(),[])
+    def assert_named(self, e: BaseException|None) -> str:
+        """A MakeFailed with no OSError in flight under it or in its message: the text."""
+        self.assertIsInstance(e,snap.MakeFailed,f'{type(e).__name__}: {e}')
+        chain=[];at=e
+        while at is not None and len(chain)<8:chain.append(at);at=at.__cause__ or at.__context__
+        self.assertEqual([f'{type(x).__name__}: {x}' for x in chain if isinstance(x,OSError)],[],'an OSError was in flight')
+        self.assertNotIn('[Errno',str(e));return str(e)
+    def test_flake68_fix4c_r500_one_transient_listing_error_in_the_run_is_retried_and_observe_ends_as_without_it(self):
+        # The run's first listing fails once (EMFILE): that scan is incomplete, proves nothing, and the next pass lists
+        # again (C2). The observe then ends as the same observe without the fault. Before: a bare OSError.
+        s,c,env=self.standin();control=self.observed(s,c,env,lambda n:None)
+        x=self.observed(s,c,env,lambda n:errno.EMFILE if n==1 else None)
+        self.assertIsNone(control['failure'],control['failure']);self.assertEqual(control['raised'],[])
+        self.assertIsNone(x['failure'],f'{type(x["failure"]).__name__}: {x["failure"]}')
+        self.assertEqual(x['raised'],[errno.EMFILE]);self.assertGreaterEqual(x['listed'],2,'the run did not list /proc again')
+        summary=lambda o:(o['status'],[(p['agent'],p['argv'],p['status'],p['exit_code'],p['failures']) for p in o['probes']])
+        self.assertEqual(summary(x['result']),summary(control['result']));self.assertEqual(x['result']['status'],'PASS')
+        self.assert_ended(x)
+    def test_flake68_fix4c_r500_a_permanent_listing_error_in_the_run_fails_named_never_as_a_bare_oserror(self):
+        # EIO from the run's first listing on, finish()'s listings included: no pid is known, so the failure is the
+        # listing's, named with its errno (D1), by the run's own failure and first (D4); the root is ended and reaped
+        # inside the bound. Before: a bare OSError in flight, the outcome 'OSError: [Errno 5] ...' without the probe.
+        s,c,env=self.standin();x=self.observed(s,c,env,lambda n:errno.EIO,sticky=True);text=self.assert_named(x['failure'])
+        self.assertEqual(x['listed'],1,'the run ended at its first listing');self.assertEqual(set(x['raised']),{errno.EIO})
+        self.assertRegex(text,rf'^(MakeFailed: )?bin/pi --version: /proc listing failed: errno={errno.EIO} \({os.strerror(errno.EIO)}\)')
+        self.assertLess(x['took'],15,'the drains spend 0.5 s each; the rest ends at its first success');self.assert_ended(x)
+    def test_flake68_fix4c_r500_a_listing_error_at_the_runs_deadline_keeps_the_timeout_diagnosis(self):
+        # Every listing inside the run fails (EMFILE) and its deadline has passed when it starts: the first pass reaches
+        # the deadline branch, whose own scan fails too. The failure is the timeout with its tracees, and the listing that
+        # could not be read is named after them (C2: at the bound the step fails naming the errno). Before: a bare
+        # OSError from either scan.
+        s,c,env=self.standin();x=self.observed(s,c,env,lambda n:errno.EMFILE,at_the_deadline=True);text=self.assert_named(x['failure'])
+        self.assertGreaterEqual(x['listed'],1);self.assertEqual(len(x['raised']),x['listed'])
+        listing=f'/proc listing failed: errno={errno.EMFILE} ({os.strerror(errno.EMFILE)})'
+        self.assertIn('bin/pi --version: did not exit within 0 s; tracees: [',text);self.assertIn(listing,text)
+        self.assertLess(text.index('tracees: ['),text.index(listing),text);self.assert_ended(x)
+
 class Flake51CleanupKill(unittest.TestCase):
     """FLAKE-51: a cleanup checks alive() and then sends SIGKILL; the process can exit in between (T10 client run 2's
     bundle: ProcessLookupError from test_record.BoundedStop's cleanup). A process already gone is what the cleanup
