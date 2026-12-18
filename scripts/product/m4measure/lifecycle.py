@@ -1049,6 +1049,18 @@ class Manifest:
         return None
 
     def register(self, item: dict) -> dict:
+        """Record one object (process, cgroup, unit, scope, root) or refuse it with a ValueError. A read made for the
+        registration that fails (an identity stat, the group unit's main process stat, a manager call) refuses it by
+        name, the step and errno its primitive named (else `unhandled <type> in register`): never an OSError that
+        leaves Guardian.handle without a reply (FIX5C-N1; DC-LOW24-CLEANUP-3 E3, as a process that could not be
+        checked, fix 5c (b))."""
+        try:
+            return self._register(item)
+        except OSError as exc:
+            fault = unhandled(exc, 'register', f'{item.get("kind")} registration not made')
+            raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
+
+    def _register(self, item: dict) -> dict:
         kind = item.get('kind')
         if kind == 'process':
             pid, start = int(item['pid']), str(item['start'])
@@ -1077,7 +1089,13 @@ class Manifest:
                 rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state['InvocationID'])
                 pid = int(state.get('MainPID', '0'))
                 if pid > 0:
-                    self.register({'kind': 'process', 'pid': pid, 'start': start_time(pid),
+                    try:
+                        start = start_time(pid)
+                    except (IndexError, ValueError, OSError) as exc:  # FIX5C-N1: refused by name, never raised raw
+                        failed = at_step(exc, 'process stat') if isinstance(exc, OSError) else stat_unparsed(pid, exc)
+                        fault = unhandled(failed, 'register', f'main process {pid} of {rec["name"]} not checked')
+                        raise ValueError(f'{fault.what}: {fault.render()}: not registered') from exc
+                    self.register({'kind': 'process', 'pid': pid, 'start': start,
                                    'role': rec['role'], 'group': item['group']})
             self.units.append(rec)
         elif kind == 'scope':
