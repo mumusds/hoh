@@ -2654,6 +2654,11 @@ class _Trace:
             if pid in self.untraced:self._seen(pid)
             elif not waited and any(tr!=me and not _io_worker(pid,tid) for tid,tr in p['tasks'].items()):self._pin(pid,p)
         return new
+    def _listed(self) -> set[int]|None:
+        """scan(), an error of the /proc listing itself kept in `seen` as _round keeps it (C2, FL68-R-500): None then, a
+        scan that named nothing and proves nothing; a transient error is listed again by the next pass."""
+        try:return self.scan()
+        except OSError as exc:self.seen.add('/proc listing',exc);return None
     def _stat_of(self, pid: int) -> dict|None:
         """The process's stat, or None when it is gone or unreadable (then in `seen`)."""
         try:return _read_proc_stat(pid)
@@ -2718,7 +2723,9 @@ class _Trace:
         run has failed then, but goes on until its root has ended by itself. To stop there would have finish() end the
         group of a root that still runs, and with it the process nothing pins, or leave and name that process when the
         root was gone already: the outcome would hang on when the scan came (FL68-F4-LEAD-2). A kept error fails the run
-        whatever ends it, a signal included (C11), and the first one comes first (D4)."""
+        whatever ends it, a signal included (C11), and the first one comes first (D4). The /proc listing of a scan fails
+        as _round's does (C2, FL68-R-500): transient, the next pass lists again; permanent, the run fails naming it; at
+        the deadline, what its last look could not read is named after the tracees."""
         deadline=self.created+OBSERVE_TIMEOUT;outlive=None
         def failed(*why: str) -> MakeFailed:
             return MakeFailed(f'{" ".join(argv)}: {"; ".join([*self.owner.faults.texts(),*why])}')
@@ -2726,14 +2733,14 @@ class _Trace:
             self.seen.clear();got=self.poll();now=time.monotonic()
             if self.root_state==LEADER_LOST:raise failed('the observe root was lost')
             if outlive is None and self.root not in self.live:outlive=now+OUTLIVE
-            done=(not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and not self.scan() and not self.live
+            done=(not self.live or (not got and now-self.scanned>=SCAN_EVERY)) and self._listed()==set() and not self.live
             self._keep();now=time.monotonic()
             if self.seen.permanent(but='pidfd_open'):
                 self.owner.faults.take(self.seen,transient=True);raise failed()
             if now>deadline or (outlive is not None and now>outlive):
-                self.scan()
+                self.seen=last=_Faults();self._listed()
                 why=f'did not exit within {OBSERVE_TIMEOUT} s' if outlive is None or now>deadline else f'descendants outlived the probe by {OUTLIVE} s'
-                raise failed(f'{why}; tracees: {self.diagnosis()}')
+                raise failed(f'{why}; tracees: {self.diagnosis()}',*last.texts())
             if done:break
             if not got:
                 if drain is not None:drain(0.0)

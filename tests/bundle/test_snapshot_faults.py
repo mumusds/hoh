@@ -3,7 +3,8 @@
 Cells: every _sys_* wrapper of the tool (read from its AST, so a new wrapper without a row fails) x {first_transient,
 nth_transient, permanent_eio} x {make, probe_copy, observe_snapshot} x {the work succeeds, the work fails}. Each cell
 injects at the wrapper once the probe and its three members (one in the leader's group, two in groups of their own) are
-ready, and asserts how many faults it injected. What no wrapper covers is listed in this file with the reason.
+ready, and asserts how many faults it injected. What no wrapper covers is listed in this file with the reason, and so is
+what the observe cells stub (STUBBED_IN_OBSERVE): the run loop's own /proc listing (FL68-R-500) is covered outside the matrix.
 The oracle shares NO helper with tools/agent_snapshot.py. No live agent CLI, no real install, no ptrace of our own.
 """
 from __future__ import annotations
@@ -50,6 +51,15 @@ UNREACHED:dict[tuple[str,str],str]={
 # Cells whose fault ends the call before the failure of the work can happen, with the reason: then the fault alone is reported.
 FAULT_COMES_FIRST:dict[tuple[str,str,str],str]={
     ('_sys_waitid','permanent_eio','probe_copy'):'the exit check fails for good at the first look, so the wait ends at once and never reaches PROBE_TIMEOUT',
+}
+# What the observe_snapshot cells replace, so that no cell reaches it (the tool is never the tracer here), and where it is
+# covered instead (D5). _Trace.run's /proc listing, in its loop's scan and in its deadline branch's scan, is one of the
+# _sys_proc_listdir call sites: the matrix's observe cells fault that wrapper in finish() only (FL68-R-500).
+STUBBED_IN_OBSERVE:dict[str,str]={
+    '_Trace.begin':'the exec stop: test_snapshot.py ObserveFix1-3 and Flake68Fix4b run it under the stand-ins',
+    '_Trace.run':'its /proc listing faults (transient, permanent, at the deadline, on the scan that ends the run): '
+                 'test_snapshot.Flake68Fix4c; its pin and stat faults: test_snapshot.Flake68Fix4b',
+    '_ptrace':'no tracer of the test\'s own',
 }
 # What each cell really did, by cell name.
 CELL_LOG:dict[str,dict]={}
@@ -282,6 +292,7 @@ class TestSnapshotFaultMatrix(unittest.TestCase):
         lim=limits(fault_mode);patches=[patch.object(snap,k,v) for k,v in lim.items()]+[patch.object(snap,'PROBE_TIMEOUT',0.2 if stay=='stay' else 30),
             patch.object(snap.subprocess,'Popen',side_effect=spawn),patch.object(os,'killpg',groupkill),patch.object(os,'kill',numbered),
             patch.object(os,'pidfd_open',opening),patch.object(Path,'read_bytes',reading),patch.object(signal,'pidfd_send_signal',sending),patch.object(snap,wrapper,faulty)]
+        # STUBBED_IN_OBSERVE: begin, run and _ptrace are replaced here, so the run loop's own listing is never a cell.
         if entry=='observe_snapshot':patches+=[patch.object(snap._Trace,'begin',lambda tr,a:None),patch.object(snap._Trace,'run',run_stub),
                                               patch.object(snap,'_ptrace',side_effect=AssertionError('no tracer'))]
         raised:BaseException|None=None
