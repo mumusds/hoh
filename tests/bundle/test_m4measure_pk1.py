@@ -102,5 +102,74 @@ class Pk1Register(unittest.TestCase):
         self.assertIsNone(child.poll())
 
 
+class Pk1Hello(unittest.TestCase):
+    """FIX5C-N2: Guardian.on_hello read the runner's (and its own) cgroup with proc.cgroup_of, which answers '' on any
+    error; Manifest drops an empty protected cgroup, so the runner's cgroup went unprotected in check_containment. A
+    hello whose runner or guardian cgroup cannot be read (or has no cgroup v2 line) is refused by name and releases the
+    lock descriptors and the runner's pidfd, as the runner check of fix 5c (c) does."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_fix5c_n2_a_cgroup_the_hello_cannot_read_refuses_the_hello(self):
+        import guardian
+        (child, start), = _children(self, 1)
+        real_read = Path.read_text
+        cells = {  # cell: (whose cgroup file, its read, the words the error names)
+            'runner EACCES': (child.pid, errno.EACCES, ('runner', 'step=process cgroup; errno=EACCES')),
+            'runner EIO': (child.pid, errno.EIO, ('runner', 'step=process cgroup; errno=EIO')),
+            'guardian EACCES': (os.getpid(), errno.EACCES, ('guardian', 'step=process cgroup; errno=EACCES')),
+            'runner without a cgroup v2 line': (child.pid, '1:name=systemd:/pk1\n', ('runner', 'no cgroup v2 line')),
+        }
+        for cell, (pid, effect, words) in cells.items():
+            with self.subTest(cell=cell):
+                directory = self.root / cell.replace(' ', '-')
+                (directory / 'state').mkdir(parents=True)
+                g = guardian.Guardian(directory / 'state', directory / 'sock')
+                fds, held = [], {}
+                for name in ('slot', 'measure'):
+                    path = directory / name
+                    path.write_text('')
+                    fds.append(os.open(path, os.O_RDONLY))
+                    st = os.fstat(fds[-1])
+                    held[name] = {'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino}
+                msg = {'op': 'hello', 'exec_id': 'pk1', 'runner': {'pid': child.pid, 'start': start}, 'locks': held,
+                       'deadlines': {}, 'real_env': {}}
+
+                def read_text(path, *args, pid=pid, effect=effect, **kw):
+                    if str(path) == f'/proc/{pid}/cgroup':
+                        if isinstance(effect, int):
+                            raise _denied(effect, path)
+                        return effect
+                    return real_read(path, *args, **kw)
+
+                before = _pidfds()
+                try:
+                    with mock.patch.object(guardian, 'holds_lock', return_value=True), \
+                            mock.patch.object(Path, 'read_text', read_text):
+                        reply = g.handle(msg, list(fds))
+                finally:
+                    still = []
+                    for fd in fds:
+                        with contextlib.suppress(OSError):
+                            os.fstat(fd)
+                            still.append(fd)
+                            os.close(fd)
+                    # A hello this test could not refuse holds its runner pidfd and its scope watch: released here.
+                    accepted = (g.runner_fd, g.watch)
+                    if g.runner_fd is not None:
+                        os.close(g.runner_fd)
+                    if g.watch is not None:
+                        g.watch.close()
+                self.assertFalse(reply['ok'], reply)
+                for word in words:
+                    self.assertIn(word, reply['error'])
+                self.assertEqual(still, [], 'a refused hello keeps the lock descriptors')
+                self.assertEqual(accepted, (None, None))
+                self.assertEqual((g.hello, g.lock_fds, g.manifest), (None, [], None))
+                self.assertEqual(_pidfds() - before, set(), 'a refused hello keeps the runner pidfd')
+        self.assertIsNone(child.poll())
+
+
 if __name__ == '__main__':
     unittest.main()
