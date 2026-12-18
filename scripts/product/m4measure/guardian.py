@@ -20,7 +20,7 @@ from pathlib import Path
 import admission, envelope, lifecycle, scopes
 from lifecycle import marked
 from locks import holds_lock
-from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
+from proc import append_jsonl, cgroup_of, identity, now, process_cgroup, start_time, write_json
 from deadline import Deadline, ordered
 
 PHASE_GRACE = 5.0
@@ -188,10 +188,27 @@ class Guardian:
             for f in fds:
                 os.close(f)
             return {'ok': False, 'error': 'the runner is gone'}
+        # FIX5C-N2: the protected cgroups are read with their error (process_cgroup, E3). cgroup_of answers '' on any
+        # error, and the Manifest drops an empty one: the runner's cgroup would go unprotected in check_containment. A
+        # cgroup that cannot be read, or has no cgroup v2 line, refuses the hello by name.
+        protected = {}
+        for whose, pid in (('guardian', os.getpid()), ('runner', int(runner['pid']))):
+            try:
+                cg = process_cgroup(pid)
+                why = None if cg else f'{"the process is gone" if cg is None else "no cgroup v2 line"} (pid {pid})'
+            except OSError as exc:
+                cg, why = None, lifecycle.unhandled(lifecycle.at_step(exc, 'process cgroup'), 'hello', '').render()
+            if why is not None:
+                os.close(self.runner_fd)
+                self.runner_fd = None
+                for f in fds:
+                    os.close(f)
+                return {'ok': False, 'error': f'the {whose} cgroup could not be read: {why}'}
+            protected[whose] = cg
         self.lock_fds = fds
         self.hello = msg
-        self.runner_cgroup = cgroup_of(int(runner['pid']))
-        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), self.runner_cgroup],
+        self.runner_cgroup = protected['runner']
+        self.manifest = lifecycle.Manifest(msg['real_env'], [protected['guardian'], self.runner_cgroup],
                                            msg.get('protected_paths'))
         self.sample_start = time.monotonic()
         me = identity(os.getpid())
