@@ -641,5 +641,49 @@ class Pk1UncheckedPhase(unittest.TestCase):
                 self.assertIsNone(child.poll())
 
 
+class Pk1UnprovenReadback(unittest.TestCase):
+    """FIX6-N3: a service record with neither an InvocationID nor a mark while a unit is loaded at its name is never
+    stopped by name and fails the proof (LOW24-R-603, `identity_unrecorded`). The readback then ends at once on the
+    manager's answer (a loaded unit of no proven origin is not waited for), and its row said `stopped`: a row of a
+    proof that failed for that very object said the object stopped. The row says `not proven ours`; a record with an
+    identity whose name shows another unit, and a name with nothing loaded, still read back `stopped`."""
+
+    def test_pk1_fix6_n3_an_unproven_service_never_reads_back_stopped(self):
+        name = 'pk1-fix6-n3.service'
+        running = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                   'InvocationID': '', 'Environment': ''}
+        gone = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead',
+                'InvocationID': '', 'Environment': ''}
+        cells = {
+            'absent': ({}, running, 'not proven ours', False),
+            'empty': ({'invocation_id': '', 'mark': ''}, dict(running, InvocationID='theirs'), 'not proven ours', False),
+            'another origin': ({'invocation_id': 'ours', 'mark': 'x1'}, dict(running, InvocationID='theirs'), 'stopped',
+                               True),
+            'not loaded': ({}, gone, 'stopped', True),
+        }
+        for cell, (record, shown, readback, ok) in cells.items():
+            with self.subTest(record=cell):
+                root = low24._root(self)
+                directory = root / name
+                directory.mkdir()
+                for file, text in (('cgroup.events', 'populated 0\n'), ('cgroup.procs', ''), ('cgroup.kill', '')):
+                    (directory / file).write_text(text)
+                dev, ino = low24._identity(directory.stat())
+                m = lifecycle.Manifest({})
+                m.scopes.append({'name': name, 'role': 'descendant', 'cgroup': '/' + name, 'dev': dev, 'ino': ino,
+                                 **record})
+                stops = []
+                with mock.patch.object(lifecycle, 'CGROUP_ROOT', root), \
+                        mock.patch.object(lifecycle, 'KILL_GRACE', 0), \
+                        mock.patch.object(m, 'scope_state', lambda *args, **kw: dict(shown)), \
+                        mock.patch.object(m, 'systemctl', lambda args, rt: stops.append(args) or {'exit': 0}):
+                    proof = m.cleanup(time.monotonic() + 5)
+                self.assertEqual(stops, [])
+                self.assertEqual(proof['ok'], ok, proof)
+                manager = proof['steps']['scopes'][0]['manager']
+                self.assertEqual(manager['readback_result'], readback, manager)
+                self.assertEqual(manager['readback']['LoadState'], shown['LoadState'])
+
+
 if __name__ == '__main__':
     unittest.main()
