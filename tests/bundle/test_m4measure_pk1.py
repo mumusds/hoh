@@ -1959,7 +1959,7 @@ class _R2Wrap:
             events.append(('close', fd, w.lock_fd))
             if fd == 71 and mode in ('compound', 'gate-error', 'lock', 'leader'):
                 raise _fault(errno.EIO)
-            if fd == 72 and mode in ('compound', 'lock', 'leader', 'nonzero'):
+            if fd == 72 and mode in ('compound', 'lock', 'leader', 'nonzero', 'tracked-close'):
                 raise _fault(errno.EINTR)
             if fd == 74 and mode == 'gate-close':
                 raise _fault(errno.EINTR)
@@ -2069,6 +2069,9 @@ class _R2Wrap:
             if mode == 'terminal' and 'ended' in w.rec:
                 events.append('replace EACCES')
                 raise _fault(errno.EACCES)
+            if mode == 'tracked-close' and 'command' in w.rec and 'replace EIO' not in events:
+                events.append('replace EIO')  # the record after the command: Wrap.run's body raises, held leader
+                raise _fault(errno.EIO)
             return replace(src, dst)
         fakes = [(prepare_wrap.disk, 'on_disk', on_disk), (prepare_wrap, 'loaded_scopes', lambda *a: []),
                  (signal, 'signal', lambda *a: None), (prepare_wrap, 'Gated', Gate), (prepare_wrap, 'cgroup_of', place),
@@ -2100,7 +2103,7 @@ class _R2Wrap:
         descriptor closed once and the lock closed."""
         rc, rec, events = self.run()
         named = {'lock': 'EINTR', 'leader': 'EACCES', 'compound': 'EMFILE', 'start': 'EMFILE', 'scan': 'EMFILE',
-                 'terminal': 'EACCES', 'nonzero': 'EINTR'}.get(self.mode, '')
+                 'terminal': 'EACCES', 'nonzero': 'EINTR', 'tracked-close': 'EINTR'}.get(self.mode, '')
         text = json.dumps(rec) + str(self.said)
         closes = [e[1] for e in events if e[0] == 'close']
         meets = rc == (7 if self.mode == 'nonzero' else 1) and not any(e[0] == 'kill' for e in events) \
@@ -2798,6 +2801,25 @@ def _r2_reap_resolve(test, root):
     body = json.loads((root / 'reap.json').read_text()) if (root / 'reap.json').is_file() else None
     meets = hits and rc == 1 and body is not None and not case.sent and 'EIO' in json.dumps(body)
     return meets, {'rc': rc, 'hits': hits, 'body': body, 'said': said.getvalue()[-2000:]}
+
+
+class Pk1F2FailedRun(unittest.TestCase):
+    """PK1-R-254 (agy's OWN-R2-M4: failed_run dropped the tracked pidfds' release faults and every suite passed):
+    Wrap.run's body raises after the leader is held (wrapper.json's write after the command, EIO), and failed_run's
+    release of the leader's pidfd then fails (EINTR): both are in the terminal record and in what is said, the body's
+    first."""
+
+    def test_pk1_r254_own_r2_m4_a_failed_run_names_the_tracked_release_that_failed(self):
+        root = low24._root(self) / 'wrap-tracked-close'
+        root.mkdir()
+        meets, detail = _R2Wrap(self, root, 'tracked-close').verdict()
+        self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
+        self.assertIn('replace EIO', detail['events'])
+        problems = ' '.join((detail['record'] or {}).get('problems', []))
+        self.assertIn('EINTR', problems, json.dumps(detail['record'], default=str)[:2000])
+        self.assertLess(problems.index('EIO'), problems.index('EINTR'), problems)
+        said = ' '.join(detail['said'])
+        self.assertIn('EINTR', said)
 
 
 class Pk1F2Terminal(unittest.TestCase):
