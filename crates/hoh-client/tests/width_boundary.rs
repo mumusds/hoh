@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
+// Amendment 5's identity proof names `alloc::sync::Arc` directly.
+extern crate alloc;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -3126,6 +3129,23 @@ const E1_STD_ONLY: &[&str] = &[
     "env", "fs", "process", "io", "path", "net", "os", "thread", "sync", "time",
 ];
 
+/// `fn(std::sync::Arc<u8>) -> alloc::sync::Arc<u8>`: today's compile-time identity proof.
+type E1ArcIdentity = fn(std::sync::Arc<u8>) -> alloc::sync::Arc<u8>;
+
+/// Compile-time proof that `std::sync::Arc` is `alloc::sync::Arc` (Amendment 5).
+/// A type that is not that re-export does not compile in this signature. Returns its argument.
+fn e1_sync_arc_identity(value: std::sync::Arc<u8>) -> alloc::sync::Arc<u8> {
+    value
+}
+
+/// Closed per-item re-export fold. The ten-root exception stays for every other item.
+/// Today exactly `sync::Arc` (`std::sync::Arc` and `alloc::sync::Arc` are one token).
+/// The function is the identity proof. A new entry needs the same proof and a lead ruling.
+const E1_ITEM_FOLD: &[(&str, E1ArcIdentity)] = &[("sync::Arc", e1_sync_arc_identity)];
+
+/// Amendment 5: compiler-inserted pointer checks in the std crate, none in the no_std mirror.
+const E1_UB_CHECKS: &str = "-Zub-checks=no";
+
 fn e1_gate() -> std::sync::MutexGuard<'static, ()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     GATE.lock().unwrap_or_else(|err| err.into_inner())
@@ -3135,7 +3155,7 @@ fn e1_parent_dir() -> Result<PathBuf, String> {
     if let Some(parent) = std::env::var_os("HOH_WIDTH_TEMP_PARENT") {
         return Ok(PathBuf::from(parent));
     }
-    let fallback = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-tmp");
+    let fallback = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-tmp");
     fs::create_dir_all(&fallback).map_err(|err| err.to_string())?;
     Ok(fallback)
 }
@@ -3148,7 +3168,7 @@ impl E1Dir {
         let output = Command::new("mktemp")
             .args(["-d", "-p"])
             .arg(&parent)
-            .arg("s4b2f3b-XXXXXX")
+            .arg("s4b2f3c-XXXXXX")
             .output()
             .map_err(|err| err.to_string())?;
         if !output.status.success() {
@@ -3159,7 +3179,7 @@ impl E1Dir {
         if path.as_os_str().is_empty() {
             return Err("rule=E1 body=mktemp line=1".to_owned());
         }
-        let log = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-dirs.txt");
+        let log = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-dirs.txt");
         if let Some(dir) = log.parent() {
             let _ = fs::create_dir_all(dir);
         }
@@ -3500,7 +3520,7 @@ fn extract_width_bodies(mir: &str) -> Result<E1Bodies, String> {
 }
 
 fn note_mark(text: &str) {
-    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-irreducible.txt");
+    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt");
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -3511,7 +3531,7 @@ fn note_mark(text: &str) {
 }
 
 fn note_irreducible(key: &str, line: usize, product: &str, guard: &str) {
-    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3b/e1-irreducible.txt");
+    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt");
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -3562,6 +3582,28 @@ fn e1_compare(product: &str, guard: &str) -> Result<(), String> {
     e1_diff(&left, &right)
 }
 
+/// Argv of one side's E1 command (Amendment 4's form). Both packages and both profiles use it.
+fn e1_argv(package: &str, profile: &str, target: &Path, mir: &Path) -> Vec<String> {
+    vec![
+        "rustc".to_owned(),
+        "--offline".to_owned(),
+        "--locked".to_owned(),
+        "-p".to_owned(),
+        package.to_owned(),
+        "--lib".to_owned(),
+        "--profile".to_owned(),
+        profile.to_owned(),
+        "--target-dir".to_owned(),
+        target.display().to_string(),
+        "--".to_owned(),
+        "--cap-lints=allow".to_owned(),
+        format!("--emit=mir={}", mir.display()),
+        "-Ztrim-diagnostic-paths=false".to_owned(),
+        "-Zinline-mir=no".to_owned(),
+        "-Zno-codegen".to_owned(),
+    ]
+}
+
 fn emit_mir(
     root: &Path,
     package: &str,
@@ -3574,26 +3616,7 @@ fn emit_mir(
         .arg("600")
         .arg(cargo_program())
         .current_dir(root)
-        .args([
-            "rustc",
-            "--offline",
-            "--locked",
-            "-p",
-            package,
-            "--lib",
-            "--profile",
-            profile,
-            "--target-dir",
-        ])
-        .arg(target)
-        .arg("--")
-        .arg("--cap-lints=allow")
-        .arg(format!("--emit=mir={}", mir.display()))
-        .args([
-            "-Ztrim-diagnostic-paths=false",
-            "-Zinline-mir=no",
-            "-Zno-codegen",
-        ])
+        .args(e1_argv(package, profile, target, mir))
         .env("RUSTC", rustc_program())
         .env("RUSTC_BOOTSTRAP", E1_BOOTSTRAP)
         .env("CARGO_TERM_COLOR", "never")
@@ -3989,6 +4012,104 @@ fn width::classify::<impl at crates/hoh-client/src/width/classify.rs:29:1: 29:19
 }
 ";
     e1_compare(mir, mir).expect("two impls");
+}
+
+#[test]
+fn test_015_e1_sync_arc_is_one_token() {
+    assert_eq!(E1_ITEM_FOLD.len(), 1);
+    assert_eq!(E1_ITEM_FOLD[0].0, "sync::Arc");
+    let proved: alloc::sync::Arc<u8> = (E1_ITEM_FOLD[0].1)(std::sync::Arc::new(7u8));
+    assert_eq!(*proved, 7u8);
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        let _0: &std::sync::Arc<width::classify::CaseResults>;
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        let _0: &alloc::sync::Arc<width::classify::CaseResults>;
+        return;
+    }
+}
+";
+    let product_token = normalize_e1("std::sync::Arc");
+    let guard_token = normalize_e1("alloc::sync::Arc");
+    let judged = e1_compare(product, guard);
+    assert!(
+        judged.is_ok() && product_token == guard_token,
+        "sync::Arc must be one token through the production judge; product={product_token} guard={guard_token} judge={judged:?}"
+    );
+}
+
+#[test]
+fn test_015_e1_mutex_and_env_var_stay_distinct() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        let _0: std::sync::Mutex<u8>;
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        let _0: alloc::sync::Mutex<u8>;
+        return;
+    }
+}
+";
+    let err = e1_compare(product, guard).expect_err("mutex stays distinct");
+    assert_eq!(err, "rule=E1 body=width::foo line=3");
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = std::env::var(\"HOH_R3_X1\") -> [return: bb1, unwind continue];
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = core::env::var(\"HOH_R3_X1\") -> [return: bb1, unwind continue];
+        return;
+    }
+}
+";
+    let err = e1_compare(product, guard).expect_err("env::var stays distinct");
+    assert_eq!(err, "rule=E1 body=width::foo line=3");
+}
+
+#[test]
+fn test_015_e1_both_sides_argv_carry_ub_checks_no() {
+    let mir = Path::new("side.mir");
+    let target = Path::new("target");
+    for package in ["hoh-client", "hoh-width-nostd"] {
+        for profile in ["dev", "release"] {
+            let argv = e1_argv(package, profile, target, mir);
+            for required in [
+                "--offline",
+                "--locked",
+                "--cap-lints=allow",
+                "-Ztrim-diagnostic-paths=false",
+                "-Zinline-mir=no",
+                "-Zno-codegen",
+                E1_UB_CHECKS,
+            ] {
+                assert!(
+                    argv.iter().any(|arg| arg == required)
+                        && argv.contains(&package.to_owned())
+                        && argv.contains(&profile.to_owned()),
+                    "{package} {profile} missing {required}; argv={argv:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
