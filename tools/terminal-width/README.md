@@ -65,10 +65,10 @@ run report. Large raw reports stay in the ignored self-test/evidence output dire
 The platform id comes from `/etc/os-release` ID/VERSION_ID and `uname -m`. The identity records full terminal and
 wrapper versions and executable digests, the vt100 lock record (name/version/checksum, not the whole Cargo.lock),
 the generator/measurer source digests, Unicode data and corpus identity, the fixed locale/TERM/config, and DSR handling.
-Because `crates/hoh-client/src/width/classify.rs` is bound into the measurer's `SOURCES` (`measurer.sources_sha256`
-in `identity.json` and `manifest.json`), any edit to `classify.rs` produces measurer identity drift and requires a
-real four-path re-measurement via `regenerate.py --generate` (never hand-editing digests in `identity.json` or
-`manifest.json`).
+Because `crates/hoh-client/src/width/classify.rs` and `crates/hoh-client/src/width_serde.rs` are bound into the
+measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
+produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
+(never hand-editing digests in `identity.json` or `manifest.json`).
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads

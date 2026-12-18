@@ -56,6 +56,10 @@ const SOURCES: &[(&str, &[u8])] = &[
         "crates/hoh-client/src/width/classify.rs",
         include_bytes!("../../../../crates/hoh-client/src/width/classify.rs"),
     ),
+    (
+        "crates/hoh-client/src/width_serde.rs",
+        include_bytes!("../../../../crates/hoh-client/src/width_serde.rs"),
+    ),
 ];
 
 fn main() {
