@@ -5423,11 +5423,13 @@ class Flake68Fix4c(Base):
     permanent one also at every listing after it, finish()'s included), so the scan that meets it is fixed by the test and
     not by the machine's load. The fault matrix stubs _Trace.run (test_snapshot_faults.py), so this call site is here."""
     standin=ObserveFix1.standin
-    def observed(self, s, c, env, fault: Callable[[int],int|None], *, sticky: bool=False, at_the_deadline: bool=False) -> dict:
+    def observed(self, s, c, env, fault: Callable[[int],int|None], *, sticky: bool=False, at_the_deadline: bool=False,
+                 once_gone: bool=False) -> dict:
         """observe of `pi --version`. fault(n): the errno the n-th /proc listing inside _Trace.run raises, None to list.
         `sticky`: every listing after the first fault raises it too, wherever it comes from. `at_the_deadline`: the run
         starts with its deadline passed (OBSERVE_TIMEOUT 0 inside the run only), so its first pass ends in the deadline
-        branch. What observe returned or raised, the faults raised, the listings inside the run, the probe roots."""
+        branch. `once_gone`: only the listings made when the run has no live tracee left count, the scans that can end
+        it. What observe returned or raised, the faults raised, the listings counted, the probe roots."""
         roots=[];inside=[];listed=[];raised=[]
         real_run,real_list,real_popen=snap._Trace.run,snap._sys_proc_listdir,subprocess.Popen
         def run(trace,*a,**k):
@@ -5437,8 +5439,9 @@ class Flake68Fix4c(Base):
             finally:inside.pop()
         def listdir(path):
             if path=='/proc':
-                if inside:listed.append(path)
-                err=raised[0] if sticky and raised else fault(len(listed)) if inside else None
+                counted=bool(inside) and not (once_gone and inside[-1].live)
+                if counted:listed.append(path)
+                err=raised[0] if sticky and raised else fault(len(listed)) if counted else None
                 if err is not None:raised.append(err);raise OSError(err,os.strerror(err))
             return real_list(path)
         def popen(*a,**k):
@@ -5503,6 +5506,14 @@ class Flake68Fix4c(Base):
         listing=f'/proc listing failed: errno={errno.EMFILE} ({os.strerror(errno.EMFILE)})'
         self.assertIn('bin/pi --version: did not exit within 0 s; tracees: [',text);self.assertIn(listing,text)
         self.assertLess(text.index('tracees: ['),text.index(listing),text);self.assert_ended(x)
+    def test_flake68_fix4c_r500_a_listing_that_fails_when_every_tracee_has_gone_never_ends_the_run(self):
+        # The scan that would end the run, every tracee gone, cannot list /proc once (EMFILE). An incomplete scan never
+        # counts as an empty one (C2): the run lists again before it ends, and observe ends as ever. A run that took the
+        # failed listing for an empty scan would end there, one listing short. Before: a bare OSError.
+        s,c,env=self.standin();x=self.observed(s,c,env,lambda n:errno.EMFILE if n==1 else None,once_gone=True)
+        self.assertIsNone(x['failure'],f'{type(x["failure"]).__name__}: {x["failure"]}')
+        self.assertEqual(x['raised'],[errno.EMFILE]);self.assertGreaterEqual(x['listed'],2,'the run ended on the failed listing')
+        self.assertEqual((x['result']['status'],[p['status'] for p in x['result']['probes']]),('PASS',['PASS']));self.assert_ended(x)
 
 class Flake51CleanupKill(unittest.TestCase):
     """FLAKE-51: a cleanup checks alive() and then sends SIGKILL; the process can exit in between (T10 client run 2's
