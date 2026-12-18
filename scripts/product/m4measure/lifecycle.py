@@ -150,6 +150,12 @@ def manager_fault(verb: str, answer: dict, fault: 'Fault | None') -> 'Fault | No
 PENDING = ('activating', 'reloading')  # the ActiveStates of a unit the manager is starting (again)
 
 
+def unsettled(answer: dict) -> bool:
+    """DC-PK1-LIFE M2: the manager showed the unit starting, reloading, stopping or waiting to restart, so a stop job
+    that completed does not by itself prove the recorded invocation ended: its answer after the stop decides."""
+    return answer.get('ActiveState') in (*PENDING, 'deactivating') or answer.get('SubState') in RESTARTING
+
+
 def stop_unproven(record: dict, stopped: dict, again: dict, fault: 'Fault | None') -> 'Fault | None':
     """DC-PK1-LIFE M2 (PK1-R-101): whether the manager's re-read after a stop by name leaves that stop unproven, as a
     fault, or None. The re-read is checked first (`manager_fault`). The recorded invocation is not stopped while the
@@ -1936,11 +1942,14 @@ class Manifest:
                 # DC-LOW24-CLEANUP-3 E1 (fix 5c): a unit with a recorded identity is stopped by name only while
                 # `ours_to_stop` holds for its record and the manager's answer. A refusal is named in its step; a show
                 # that did not complete or a record without an InvocationID fails the proof.
-                answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir']))
+                answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir'],
+                                                                                     props=PROPS + ',SubState'))
                 shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
                 if ours_to_stop(u, answer):
                     stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
-                    if stopped.get('exit') is not None:  # DC-PK1-LIFE M2 (PK1-R-101): proven by the manager only
+                    # DC-PK1-LIFE M2 (PK1-R-101): a stop the manager refused, or of an invocation it showed unsettled
+                    # (a restart pending, starting, stopping), is proven only by its answer after the stop.
+                    if stopped.get('exit') is not None and (stopped['exit'] != 0 or unsettled(answer)):
                         again, fault = caught_manager('unit show', lambda: self.scope_state(
                             u['name'], u['runtime_dir'], props=SERVICE_PROPS))
                         shown_after = {k: again.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState',
