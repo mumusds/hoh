@@ -100,8 +100,9 @@ class Guardian:
         op = msg.get('op')
         if op == 'hello':
             return self.on_hello(msg, fds)
-        for fd in fds:
-            os.close(fd)
+        # Descriptors only a hello carries: each released in its own boundary, a release that failed logged (M3).
+        for fault in lifecycle.release_fds(fds, 'descriptor close', 'descriptor not released'):
+            self.log('descriptor_not_released', op=op, error=f'{fault.what}: {fault.render()}')
         if self.hello is None:
             return {'ok': False, 'error': 'no hello yet'}
         if op == 'register':
@@ -165,29 +166,40 @@ class Guardian:
             return {'ok': True, 'proof': self.proof, 'timeouts': self.timeouts, 'verdict': self.final_verdict}
         return {'ok': False, 'error': f'unknown op {op!r}'}
 
+    def refuse_hello(self, error: str, fds: list[int], faults=()) -> dict:
+        """A refused hello (DC-PK1-LIFE M3, PK1-R-103): the runner's pidfd (its holder cleared first) and every lock
+        descriptor released, each in its own boundary; the reply names the first error first, then every fault after
+        it (`faults`, already in order) and every release that failed."""
+        held, self.runner_fd = ([] if self.runner_fd is None else [self.runner_fd]), None
+        later = [*faults, *lifecycle.release_fds(held, 'pidfd close', 'runner pidfd not released'),
+                 *lifecycle.release_fds(fds, 'lock close', 'lock descriptor not released')]
+        return {'ok': False, 'error': error + (f'; then {lifecycle.named(later)}' if later else '')}
+
     def on_hello(self, msg: dict, fds: list[int]) -> dict:
         if self.hello is not None or len(fds) != 2:
-            for fd in fds:
-                os.close(fd)
-            return {'ok': False, 'error': 'hello needs exactly two lock descriptors, once'}
+            return self.refuse_hello('hello needs exactly two lock descriptors, once', fds)
         for fd, name in zip(fds, ('slot', 'measure')):
-            st, want = os.fstat(fd), msg['locks'][name]
-            if (st.st_dev, st.st_ino) != (want['dev'], want['ino']) or not holds_lock(os.getpid(), want['path'], True, (st.st_dev, st.st_ino)):
-                for f in fds:
-                    os.close(f)
-                return {'ok': False, 'error': f'the {name} descriptor is not the held lock {want}'}
+            want = msg['locks'][name]
+            try:
+                st = os.fstat(fd)
+                held = holds_lock(os.getpid(), want['path'], True, (st.st_dev, st.st_ino))
+            except OSError as exc:  # M3: a partial check releases every descriptor the hello carried
+                why = lifecycle.observed(lifecycle.at_step(exc, 'lock check'), None, '').fault.render()
+                return self.refuse_hello(f'the {name} descriptor could not be checked: {why}', fds)
+            if (st.st_dev, st.st_ino) != (want['dev'], want['ino']) or not held:
+                return self.refuse_hello(f'the {name} descriptor is not the held lock {want}', fds)
         runner = msg['runner']
-        try:
-            self.runner_fd = lifecycle.pidfd_for(int(runner['pid']), str(runner['start']))
-        except OSError as exc:  # DC-LOW24-CLEANUP-3 E3 (fix 5c): a runner that could not be checked is not a gone one
-            for f in fds:
-                os.close(f)
-            fault = lifecycle.identity_fault(exc, runner['pid'], runner['start'], 'hello')
-            return {'ok': False, 'error': f'the runner could not be checked: {fault.what}: {fault.render()}'}
+        with lifecycle.recording() as record:  # M3: a release that fails after the identity read is kept, after it
+            try:
+                self.runner_fd = lifecycle.pidfd_for(int(runner['pid']), str(runner['start']))
+            except OSError as exc:  # DC-LOW24-CLEANUP-3 E3 (fix 5c): a runner that could not be checked is not a gone one
+                record.enter(lifecycle.identity_fault(exc, runner['pid'], runner['start'], 'hello'), exc)
+                first, *later = record.ordered()
+                return self.refuse_hello(f'the runner could not be checked: {first.what}: {first.render()}', fds,
+                                         later)
+            later = record.ordered()
         if self.runner_fd is None:
-            for f in fds:
-                os.close(f)
-            return {'ok': False, 'error': 'the runner is gone'}
+            return self.refuse_hello('the runner is gone', fds, later)
         # FIX5C-N2: the protected cgroups are read with their error (process_cgroup, E3). cgroup_of answers '' on any
         # error, and the Manifest drops an empty one: the runner's cgroup would go unprotected in check_containment. A
         # cgroup that cannot be read, or has no cgroup v2 line, refuses the hello by name.
@@ -198,12 +210,8 @@ class Guardian:
                 why = None if cg else f'{"the process is gone" if cg is None else "no cgroup v2 line"} (pid {pid})'
             except OSError as exc:
                 cg, why = None, lifecycle.unhandled(lifecycle.at_step(exc, 'process cgroup'), 'hello', '').render()
-            if why is not None:
-                os.close(self.runner_fd)
-                self.runner_fd = None
-                for f in fds:
-                    os.close(f)
-                return {'ok': False, 'error': f'the {whose} cgroup could not be read: {why}'}
+            if why is not None:  # M3 (PK1-R-103): the read's error first, then each release that failed
+                return self.refuse_hello(f'the {whose} cgroup could not be read: {why}', fds)
             protected[whose] = cg
         self.lock_fds = fds
         self.hello = msg
@@ -701,10 +709,12 @@ class Guardian:
         cleanup request, or at the end of the loop when no wrapper asked (it died, or the service is being stopped)."""
         if self.released is not None:
             return
-        for fd in self.lock_fds:
-            os.close(fd)
-        self.lock_fds = []
-        self.released = {'released': now(), 'pid': os.getpid()}
+        # DC-PK1-LIFE M3: the holder is cleared before the closes, each close in its own boundary (Linux releases a
+        # descriptor whatever its close returns: never retried); a release that failed is recorded, never raised.
+        fds, self.lock_fds = self.lock_fds, []
+        faults = lifecycle.release_fds(fds, 'lock close', 'lock descriptor not released')
+        self.released = {'released': now(), 'pid': os.getpid(),
+                         **({'not_released': [f'{f.what}: {f.render()}' for f in faults]} if faults else {})}
         self.record(lambda: write_json(self.state / 'released.json', self.released))  # the locks are closed either way
         self.log('locks_released', **self.released)
 

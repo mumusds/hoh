@@ -365,12 +365,9 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     confirmed = False
 
     def guarded(phase: str, work):
-        """E2: one phase of the pass; an exception that left it is a fault of the pass, never the pass's end."""
-        try:
-            return work()
-        except lifecycle.BOUNDARY as exc:
-            ledger.add(phase, lifecycle.unhandled(exc, 'reap_pass', 'pass step did not complete'))
-            return None
+        """E2: one phase of the pass; an exception that left it is a fault of the pass, never the pass's end (the one
+        boundary, Ledger.guarded: every fault of the phase in order, DC-PK1-LIFE M3)."""
+        return ledger.guarded(phase, work, 'reap_pass', 'pass step did not complete')
 
     def note(phase: str, seen):
         nonlocal confirmed
