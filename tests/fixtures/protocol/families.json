@@ -6,7 +6,7 @@
    "id": "claude-stream-json-v1",
    "agent": "claude",
    "transport": "stream-json",
-   "mapping_revision": 3,
+   "mapping_revision": 4,
    "active": true,
    "normalizer_version": "2.1.318",
    "reference_versions": [
@@ -167,7 +167,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "b74d78171fc1748355c43c9449f6f3126a5e100eb402087924562a42e0833f3c"
+    "sha256": "7005effbd8795d9b59873baf721d0a0d51ee3b88ab75000434a8a82fae0392f9"
    },
    "public_derived_from": [
     {
@@ -197,7 +197,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "5ca0db796fbfc644d590fcb88ed0a13e257476b637f1b9364fcf4591c9d4151b"
+    "sha256": "7d410966db938b7ad414757bf54c8825e8867ec32578f0cc1ca90ea82d7ffcf8"
    },
    "selection": {
     "kind": "active"
