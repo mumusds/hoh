@@ -3,6 +3,8 @@
 The caller owns the scope, its host duty and final cancellation, as for setup.Chain.
 Only the seven-role project has these launchers. The two SSE load paths are unchanged.
 """
+from enum import Enum, unique
+from functools import wraps
 import hashlib
 import http.client
 import json
@@ -29,10 +31,54 @@ result = dict(schema_version='1.0', test_id='TEST-901-01', name='t05 fixture wor
 """
 
 
+@unique
+class Reason(Enum):
+    DECISION_COUNT = 'decision.count'
+    PLAN_COUNT = 'plan.count'
+    PLAN_IDENTITY = 'plan.identity'
+    DECISION_IDENTITY = 'decision.identity'
+    DECISION_TIME = 'decision.time'
+    DECISION_PAYLOAD = 'decision.payload'
+    TASK_IMPORT_COUNT = 'task.import_count'
+    TASK_TITLE = 'task.title'
+    TASK_COUNT = 'task.count'
+    TASK_PAYLOAD = 'task.payload'
+    HANDOFF_COUNT = 'handoff.count'
+    HANDOFF_CTO_COUNT = 'handoff.cto_count'
+    HANDOFF_BINDING = 'handoff.binding'
+    HANDOFF_DECISIONS = 'handoff.decisions'
+    HANDOFF_PAYLOAD = 'handoff.payload'
+    RECORD_MARKER_COUNT = 'record.marker_count'
+    RECORD_BOUNDARIES = 'record.boundaries'
+    RECORD_IDENTITY = 'record.identity'
+    ARTIFACT_COUNT = 'artifact.count'
+    FALLBACK = 'SETUP_STEP_FAILED'
+
+
+class _PublicFailure(setup.StepFailed):
+    def __init__(self, reason: Reason):
+        super().__init__(reason.value, None)
+
+
+def closed_reasons(operation):
+    """The debug driver prints step alone. Never forward an arbitrary step, detail or exception."""
+    @wraps(operation)
+    def guarded(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except _PublicFailure:
+            raise
+        except Exception:
+            raise _PublicFailure(Reason.FALLBACK) from None
+    return guarded
+
+
 def check(step, cond, detail: LiteralString | int):
     # Only this module's literal diagnostics can reach stderr. Chain also raises
     # StepFailed with raw client output, event tails and other private data.
     if not cond:
+        if isinstance(step, Reason):
+            raise _PublicFailure(step)
         error = setup.StepFailed(step, detail)
         if isinstance(detail, str):
             error.public_detail = detail
@@ -49,8 +95,9 @@ def one(step, rows):
     return rows[0]
 
 
+@closed_reasons
 def artifact(payload, kind):
-    return one(kind, (a for a in payload['artifacts'] if a['kind'] == kind))
+    return one(Reason.ARTIFACT_COUNT, (a for a in payload['artifacts'] if a['kind'] == kind))
 
 
 def public_lines(kind, x):
@@ -234,16 +281,17 @@ class Blocks(setup.Chain):
         finally:
             conn.close()
 
+    @closed_reasons
     def _record(self, kind, event, raw, *, block_id=None, **source):
         # Offsets are in the original public UTF-8. Search one byte past each hit, including overlaps.
         raw.decode('utf-8')
         marker = self.x.encode('ascii')
         hits = [m.start() for m in re.finditer(b'(?=' + re.escape(marker) + b')', raw)]
-        check(kind, len(hits) == 2, 'marker count')
+        check(Reason.RECORD_MARKER_COUNT, len(hits) == 2, 'marker count')
         if kind in ('message', 'test', 'tool'):
-            check(kind, hits == [0, len(raw) - len(marker)], 'marker boundaries')
+            check(Reason.RECORD_BOUNDARIES, hits == [0, len(raw) - len(marker)], 'marker boundaries')
         seq = event['seq']
-        check(kind, event['run_id'] == self.load_run and 0 < seq <= self.watermark, 'event identity')
+        check(Reason.RECORD_IDENTITY, event['run_id'] == self.load_run and 0 < seq <= self.watermark, 'event identity')
         if block_id is None:
             block_id = f"event:{event['project_id']}:{seq}:0"
         record = dict(kind=kind, exec_id=self.p.exec_id, project_id=event['project_id'],
@@ -359,28 +407,29 @@ class Blocks(setup.Chain):
         self._record('evidence', event, raw, evidence_id=eid, attempt_id=qa['attempt_id'],
                      artifact_id=execution['artifact_id'])
 
+    @closed_reasons
     def _structured(self):
         run = self.load_run
         # The fixture's emitted envelopes precede import. Never rebuild the
         # proposed plan from the route whose serialization we are testing.
         sent = [(index, entry['message']) for turn in self.fixture_rows('commander.jsonl')
                 for index, entry in enumerate(turn['messages']) if entry['message']['run_id'] == run]
-        index, proposal = one('decision', ((i, m) for i, m in sent if m['payload']['kind'] == 'create_tasks'))
+        index, proposal = one(Reason.DECISION_COUNT, ((i, m) for i, m in sent if m['payload']['kind'] == 'create_tasks'))
         decision_id = proposal['attempt_id'] + '/' + proposal['message_id']
-        plan = one('plan', self.matching('plan.imported', run))
-        check('plan', plan['payload']['decision_id'] == decision_id, 'wrong plan identity')
+        plan = one(Reason.PLAN_COUNT, self.matching('plan.imported', run))
+        check(Reason.PLAN_IDENTITY, plan['payload']['decision_id'] == decision_id, 'wrong plan identity')
         decisions = self.matching('decision.applied', run)
-        decision = one('decision', (e for e in decisions if e['payload']['decision_id'] == decision_id))
+        decision = one(Reason.DECISION_IDENTITY, (e for e in decisions if e['payload']['decision_id'] == decision_id))
         expected = dict(decision_id=decision_id, causation_id=proposal['causation_id'],
                         output_id=proposal['attempt_id'] + '/output/' + str(index),
                         kind='create_tasks', payload=proposal['payload'])
         # The sender does not choose the clock. Bind it to this event's envelope.
         payload = decision['payload']
-        check('decision', isinstance(decision.get('at'), str) and decision['at'], 'missing decision time')
+        check(Reason.DECISION_TIME, isinstance(decision.get('at'), str) and decision['at'], 'missing decision time')
         expected['decided_at'] = decision['at']
         tasks = proposal['payload']['plan']['tasks']
         target, dependency = run + '-target', run + '-' + self.x
-        check('decision', tasks[0]['task_id'] == dependency and tasks[-1]['task_id'] == target
+        check(Reason.DECISION_PAYLOAD, tasks[0]['task_id'] == dependency and tasks[-1]['task_id'] == target
               and dependency in tasks[-1]['depends_on'] and pretty(payload) == pretty(expected),
               'applied decision differs from emitted plan')
         self._record('decision', decision, pretty(expected), decision_id=decision_id)
@@ -389,9 +438,9 @@ class Blocks(setup.Chain):
 
     def _task(self, plan, target, proposed):
         run = self.load_run
-        imported = one('task', (t for t in plan['payload']['tasks'] if t['task_id'] == target))
-        check('task', imported['title'] == proposed['title'], 'wrong imported title')
-        task = one('task', (t for t in self.tasks(run) if t['task_id'] == target))
+        imported = one(Reason.TASK_IMPORT_COUNT, (t for t in plan['payload']['tasks'] if t['task_id'] == target))
+        check(Reason.TASK_TITLE, imported['title'] == proposed['title'], 'wrong imported title')
+        task = one(Reason.TASK_COUNT, (t for t in self.tasks(run) if t['task_id'] == target))
         # As in the client, only task.* events and plan.imported name a Task block.
         changes = [e for e in list(self.events) if e['run_id'] == run and plan['seq'] < e['seq'] <= self.watermark
                    and e['kind'].startswith('task.') and e['payload'].get('task_id') == target]
@@ -402,25 +451,25 @@ class Blocks(setup.Chain):
                         spec_id=self.spec['spec_id'], lease=None, lease_holder=None, parent_task_id=None,
                         deadline=None, budget={}, revision=len(changes),
                         state=latest['payload'].get('to', imported['state']))
-        check('task', proposed['writer'] is False and pretty(task) == pretty(expected),
+        check(Reason.TASK_PAYLOAD, proposed['writer'] is False and pretty(task) == pretty(expected),
               'task differs from emitted plan or latest version')
         self._record('task', latest, pretty(expected), block_id='entity:task:' + target, task_id=target)
 
     def _handoff(self, decisions, sent):
         run = self.load_run
-        handoff = one('handoff', self.matching('handoff.prepared', run))
+        handoff = one(Reason.HANDOFF_COUNT, self.matching('handoff.prepared', run))
         data = handoff['payload']
-        cto = one('cto', (r for r in self.get(f'/v1/runs/{run}/team')['items'] if r['role'] == 'cto'))
+        cto = one(Reason.HANDOFF_CTO_COUNT, (r for r in self.get(f'/v1/runs/{run}/team')['items'] if r['role'] == 'cto'))
         before = self.initial_bindings['cto']['model']
         after = self.next_bindings['cto']['model']
         epoch = self.old_cto['role_epoch']
-        check('handoff', self.old_cto['agent'] == cto['agent'] == 'claude'
+        check(Reason.HANDOFF_BINDING, self.old_cto['agent'] == cto['agent'] == 'claude'
               and self.old_cto['model'] == before == self.x + '-before'
               and cto['model'] == after == 'after-' + self.x and cto['role_epoch'] == epoch + 1,
               'checkpoint binding not applied')
         applied = sorted(e['payload']['decision_id'] for e in decisions if e['seq'] < handoff['seq'])
         emitted = {m['attempt_id'] + '/' + m['message_id'] for _, m in sent}
-        check('handoff', set(applied) <= emitted, 'unknown applied decision')
+        check(Reason.HANDOFF_DECISIONS, set(applied) <= emitted, 'unknown applied decision')
         # C1 has already been accepted. No current FROZEN or VERIFYING candidate,
         # open issue, unacked message or queued input remains at this checkpoint.
         expected = {
@@ -431,5 +480,5 @@ class Blocks(setup.Chain):
             'candidate_id': None, 'spec_revision': self.spec['spec_revision'],
             'state': dict(applied_decision_ids=applied, open_issue_ids=[], queued_input_ids=[], unacked_message_ids=[]),
         }
-        check('handoff', pretty(data) == pretty(expected), 'handoff differs from checkpoint inputs')
+        check(Reason.HANDOFF_PAYLOAD, pretty(data) == pretty(expected), 'handoff differs from checkpoint inputs')
         self._record('handoff', handoff, pretty(expected), role_epoch=epoch + 1)
