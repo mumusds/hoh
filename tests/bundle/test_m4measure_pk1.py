@@ -685,5 +685,61 @@ class Pk1UnprovenReadback(unittest.TestCase):
                 self.assertEqual(manager['readback']['LoadState'], shown['LoadState'])
 
 
+class Pk1ServiceStages(unittest.TestCase):
+    """LOW24-R-657: the E5 scenario had no registered service. A service's manager calls are one sweep site whatever
+    the stage (scope_state's caller line), and the sweep fails a site on every visit: a service whose stop-stage show
+    fault is entered nowhere (mutant MS4, `ledger.add('stop', fault)` after stop_service's first show dropped) still
+    fails every row, since the readback's show fails too and names the same step. Here a registered service in the E5
+    scenario fails ONE stage's manager call (the stop stage's show, its stop, the readback's first show) and answers
+    stopped otherwise: that stage's fault alone fails the proof, named under its phase, and every other object still
+    gets its phase (the sweep's own `group` property: both scopes killed, the host unit stopped by name)."""
+
+    service = 'pk1-r657.service'
+
+    def test_pk1_r657_a_service_fault_in_one_stage_alone_fails_the_proof(self):
+        for verb, visit, phase in (('show', 1, 'stop'), ('stop', 1, 'stop'), ('show', 2, 'readback')):
+            for code in (errno.EACCES, errno.EIO, errno.ENOMEM):
+                with self.subTest(verb=verb, visit=visit, error=errno.errorcode[code]):
+                    self.check_stage(verb, visit, phase, code)
+
+    def check_stage(self, verb, visit, phase, code):
+        self.root = low24._root(self)
+        case = low24._CleanupSweep(self.root, 'cleanup')
+        case.manifest.scopes.append(dict(name=self.service, role='descendant', cgroup='/' + case.first,
+                                         dev=case.tracked.ident[0], ino=case.tracked.ident[1], invocation_id='ours'))
+        visits, stops = collections.Counter(), []
+
+        def failing(at):
+            visits[at] += 1
+            if (at, visits[at]) == (verb, visit):
+                raise _denied(code, self.service)
+
+        def show(unit, *args, **kw):
+            if unit != self.service:
+                return case.states[unit]
+            failing('show')
+            return dict(exit=0, LoadState='loaded', ActiveState='inactive', SubState='dead', InvocationID='ours')
+
+        def stop(args, runtime_dir):
+            if args[-1] != self.service:
+                answer = case.manager(['systemctl', '--user', *args])  # Manifest.systemctl answers a dict
+                return {'argv': args, 'exit': answer.returncode, 'stderr': answer.stderr}
+            stops.append(list(args))  # the attempt, also when it fails
+            failing('stop')
+            return {'argv': args, 'exit': 0, 'stderr': ''}
+
+        with mock.patch.object(case.manifest, 'scope_state', show), \
+                mock.patch.object(case.manifest, 'systemctl', stop):
+            proof = low24.Low24Fix5Sweep.group(self, case)
+        self.assertFalse(proof['ok'], proof)
+        detail = f'step=unit {verb}; errno={errno.errorcode[code]}'
+        named = [line for line in proof['problems'] if line.startswith(f'scope {self.service} {phase}: ')
+                 and detail in line]
+        self.assertEqual(len(named), 1, proof['problems'])
+        self.assertEqual([s[0] for s in case.stops], [case.host])
+        self.assertEqual(stops, [] if (verb, visit) == ('show', 1) else [['stop', '--no-block', self.service]])
+        self.assertFalse(case.fds, 'pidfd leaked')
+
+
 if __name__ == '__main__':
     unittest.main()
