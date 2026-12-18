@@ -844,11 +844,16 @@ class Scanner(ast.NodeVisitor):
         nxt = self.following(stmt)
         if isinstance(nxt, ast.Try):
             for s in nxt.finalbody:
-                call = s.value if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) else None
+                call = s.value if isinstance(s, (ast.Expr, ast.Assign)) and isinstance(s.value, ast.Call) else None
                 if call is None:
                     continue
                 if self.qual(call.func) == 'os.close' and call.args and isinstance(call.args[0], ast.Name) \
                         and call.args[0].id == name:
+                    return True
+                # DC-PK1-LIFE N3: the release primitive (`release(fd, step, what)`, also `lifecycle.release`), whose
+                # result may be kept (`failed = release(fd, ...)`), top-level in that finally, of that very name.
+                if self.qual(call.func) in ('release', 'lifecycle.release') and call.args \
+                        and isinstance(call.args[0], ast.Name) and call.args[0].id == name:
                     return True
                 if isinstance(call.func, ast.Attribute) and call.func.attr == 'close' \
                         and isinstance(call.func.value, ast.Name) and call.func.value.id == name:
@@ -1482,6 +1487,26 @@ def call_site_violations(rel, source):
     visitor.visit(ast.parse(source))
     return [(call, where, line) for call, where, line in visitor.found
             if (Path(rel).name, where) not in CALL_SITES[call]]
+
+
+class GuardPk1F2Release(unittest.TestCase):
+    """N3: the held-open rule accepts the release primitive as the close in the finally of the next try, top-level and
+    of that very name only (guard-code extension of fix 2; the existing os.close/.close forms are unchanged)."""
+
+    def test_pk1_f2_a_release_in_the_next_finally_closes_and_a_conditional_or_other_one_does_not(self):
+        for ok in ('import os\ndef f(p):\n    fd = os.open(p, 0)\n    try:\n        pass\n    finally:\n'
+                   '        release(fd, "x close")\n',
+                   'import os\ndef f(p):\n    fd = os.open(p, 0)\n    try:\n        pass\n    finally:\n'
+                   '        failed = lifecycle.release(fd, "x close", "x")\n'):
+            with self.subTest(ok=ok):
+                self.assertEqual(rules(ok), [], ok)
+        for bad in ('import os\ndef f(p, ok):\n    fd = os.open(p, 0)\n    try:\n        pass\n    finally:\n'
+                    '        if ok:\n            release(fd, "x close")\n',
+                    'import os\ndef f(p, g):\n    fd = os.open(p, 0)\n    try:\n        pass\n    finally:\n'
+                    '        release(g, "x close")\n',
+                    'import os\ndef f(p):\n    fd = os.open(p, 0)\n    release(fd, "x close")\n'):
+            with self.subTest(bad=bad):
+                self.assertEqual(rules(bad), [('held-open', 'p')], bad)
 
 
 class GuardPk1F2Primitives(unittest.TestCase):

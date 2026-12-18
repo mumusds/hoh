@@ -276,13 +276,15 @@ class Guardian:
             snapshot = self.manifest.group_snapshot(group)
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
-        ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
-               'guardian': identity(os.getpid()), 'group': group, 'exec_id': self.hello['exec_id']}
-        try:
+        ack = None
+        try:  # DC-PK1-LIFE M6, N3 (PK1-R-208): the acknowledgement built and written inside one boundary
+            ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
+                   'guardian': identity(os.getpid()), 'group': group, 'exec_id': self.hello['exec_id']}
             write_json(self.state / 'teardown-ack.json', ack)  # durable before the acknowledgement
-        except OSError as exc:  # DC-PK1-LIFE M6: no acknowledgement, no teardown; the snapshot is given back
-            faults = [lifecycle.Fault('teardown-ack.json not written', 'record write', exc.errno, str(exc)),
-                      *snapshot.close()]
+        except Exception as exc:  # noqa: BLE001 -- no acknowledgement, no teardown; the snapshot is given back
+            what, step = (('teardown acknowledgement not built', 'guardian identity') if ack is None else
+                          ('teardown-ack.json not written', 'record write'))
+            faults = [*lifecycle.chain_faults(exc, what, step), *snapshot.close()]
             return {'ok': False, 'error': f'teardown not started: {lifecycle.named(faults)}'}
         self.teardown_ack = ack
         self.teardown_thread = threading.Thread(target=self.teardown_worker, args=(snapshot, group, deadline),
@@ -293,13 +295,17 @@ class Guardian:
     def teardown_worker(self, snapshot, group, deadline):
         """The group stop and its record. Whatever ends it, teardown_proof is set (M4T03R1-005): an exception after the
         stop is a failed teardown recorded now, not a teardown the CLI waits for until the segment deadline."""
+        self.teardown_partial = None
         try:
             self.teardown_pass(snapshot, group, deadline)
         except Exception as exc:  # noqa: BLE001 -- failure evidence, never a successful teardown claim
             with self.state_lock:
                 if self.teardown_proof is None:
-                    proof = {'ok': False, 'reason': 'TEARDOWN_WORKER_ERROR', 'steps': {},
-                             'problems': [f'{type(exc).__name__}: {exc}'], **self.teardown_ack, 'finished': now()}
+                    # DC-PK1-LIFE N3 (PK1-R-209): a proof already built is appended to, never rebuilt or replaced.
+                    proof = self.teardown_partial if self.teardown_partial is not None else {'steps': {}, 'problems': []}
+                    proof.setdefault('problems', []).append(f'{type(exc).__name__}: {exc}')
+                    proof.update(ok=False, reason=proof.get('reason') or 'TEARDOWN_WORKER_ERROR')
+                    proof.update({k: v for k, v in self.teardown_ack.items() if k not in proof}, finished=now())
                     self.record(lambda: write_json(self.state / 'teardown.json', proof))
                     self.teardown_proof = proof
 
@@ -314,6 +320,7 @@ class Guardian:
                     proof = snapshot.group_teardown(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
                 except Exception as exc:  # failure evidence, never a successful cleanup claim
                     proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
+            self.teardown_partial = proof  # N3 (PK1-R-209): built once; every later phase only appends
         finally:
             try:
                 released = snapshot.close()
@@ -332,9 +339,16 @@ class Guardian:
             elif Deadline(deadline).expired():
                 # M4T03R23-100 pattern a: a proof that completed only after the segment deadline is not within it.
                 proof.update(ok=False, reason='CLEANUP_UNPROVEN', completed_after_deadline=True)
-            populated = [s['name'] for s in self.manifest.scopes
-                         if s.get('role') == 'phase' and s.get('cgroup') and s.get('ino') is not None
-                         and lifecycle.cgroup_state(s['cgroup'], (s['dev'], s['ino'])) == 'populated']
+            populated = []
+            for s in self.manifest.scopes:  # N3 (PK1-R-209): each phase read caught, its faults appended in order
+                if s.get('role') == 'phase' and s.get('cgroup') and s.get('ino') is not None:
+                    seen = lifecycle.caught_cgroup_state(s['cgroup'], (s['dev'], s['ino']))
+                    for fault in seen.faults or ((seen.fault,) if seen.fault is not None else ()):
+                        proof['ok'] = False
+                        proof.setdefault('problems', []).append(f'phase scope {s["name"]}: {fault.what}: '
+                                                                f'{fault.render()}')
+                    if seen.outcome == 'populated':
+                        populated.append(s['name'])
             if populated:
                 # Decision 4 step 5: phase scopes are empty at seal. A trigger reason already set wins.
                 proof['ok'] = False
@@ -352,8 +366,9 @@ class Guardian:
                          elapsed_s=time.monotonic()-self.teardown_ack['teardown_started_mono'])
             try:
                 write_json(self.state / 'teardown.json', proof)
-            except OSError as exc:
-                proof.update(ok=False, reason='TEARDOWN_RECORD_FAILED', error=str(exc))
+            except OSError as exc:  # N3: every error of the write, the first first (an fsync before its close)
+                proof.update(ok=False, reason='TEARDOWN_RECORD_FAILED', error=lifecycle.named(lifecycle.chain_faults(
+                    exc, 'teardown.json not written', 'record write')))
             if proof['ok']:
                 self.retired_tree_cgroups.extend(c['path'] for c in snapshot.cgroups)
                 self.retired_tree_cgroups.extend(s['cgroup'] for s in snapshot.scopes + snapshot.units if s.get('cgroup'))

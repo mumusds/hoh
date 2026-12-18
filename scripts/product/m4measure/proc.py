@@ -164,8 +164,15 @@ class Gated:
             os.close(r)
 
     def release(self) -> None:
-        os.write(self.w, b'1')
-        os.close(self.w)
+        """DC-PK1-LIFE N3 (PK1-R-212): the holder cleared before its close, so an abort after a release that failed
+        never closes the pipe twice; a write that failed is raised before its close's error (its context)."""
+        w, self.w = self.w, None
+        try:
+            os.write(w, b'1')
+        finally:
+            os.close(w)
 
     def abort(self) -> None:
-        os.close(self.w)
+        w, self.w = self.w, None
+        if w is not None:
+            os.close(w)

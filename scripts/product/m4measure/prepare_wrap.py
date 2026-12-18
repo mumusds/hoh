@@ -564,22 +564,28 @@ class Wrap:
         self.rec['facility'] = fac
         if not fac['registered']:
             raise PrepareError(f'{fac["note"]}: the preparation runs only on a measurement host')
-        fd = os.open(self.ls.measure, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        st = os.fstat(fd)
-        if (st.st_dev, st.st_ino) != (fac['lock']['dev'], fac['lock']['ino']):
-            os.close(fd)
-            raise PrepareError('the measurement lock changed between its registration check and its open')
-        t0 = time.monotonic()
+        # DC-PK1-LIFE N3 (PK1-R-212, PK1-R-252): held (`lock_fd`) from the moment its open succeeds; whatever fails
+        # after it (the fstat, the identity, the flock, get_inheritable) releases it through release_lock, the failure
+        # raised as it came and the release's fault recorded after it (`lock_not_released`).
+        self.lock_fd = fd = os.open(self.ls.measure, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.say(f'waiting for the shared measurement lock {self.ls.measure} (an exclusive measurement holds it)')
-            fcntl.flock(fd, fcntl.LOCK_SH)
-        self.lock_fd = fd
-        self.rec['lock'] = {'path': str(self.ls.measure), 'dev': st.st_dev, 'ino': st.st_ino, 'mode': 'LOCK_SH',
-                            'inheritable': os.get_inheritable(fd), 'requested_mono': t0,
-                            'acquired_mono': time.monotonic(), 'acquired_wall': time.time(),
-                            'waited_s': round(time.monotonic() - t0, 3)}
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (fac['lock']['dev'], fac['lock']['ino']):
+                raise PrepareError('the measurement lock changed between its registration check and its open')
+            t0 = time.monotonic()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.say(f'waiting for the shared measurement lock {self.ls.measure} (an exclusive measurement holds '
+                         f'it)')
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            self.rec['lock'] = {'path': str(self.ls.measure), 'dev': st.st_dev, 'ino': st.st_ino, 'mode': 'LOCK_SH',
+                                'inheritable': os.get_inheritable(fd), 'requested_mono': t0,
+                                'acquired_mono': time.monotonic(), 'acquired_wall': time.time(),
+                                'waited_s': round(time.monotonic() - t0, 3)}
+        except BaseException:
+            self.release_lock()
+            raise
 
     def scope_argv(self) -> list[str]:
         no_expansion = ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
@@ -637,8 +643,11 @@ class Wrap:
             leader = {'pid': child.pid}
             try:
                 leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
-            except (OSError, IndexError, ValueError):
-                pass
+            except (OSError, IndexError, ValueError) as exc:  # N3 (PK1-R-211): named; the scope is then not ours
+                failed = lifecycle.at_step(exc, 'process stat') if isinstance(exc, OSError) else \
+                    lifecycle.stat_unparsed(child.pid, exc)
+                leader['error'] = lifecycle.observed(failed, None, '').fault.render()
+                self.say(f'FAIL: the command {child.pid} was not read: {leader["error"]}')
             # DC-PK1-LIFE M2, N1, N2 (PK1-R-202): the manager's answer is checked (exit 0, Id, ControlGroup and
             # InvocationID present) before any of its properties is used; an identity it did not verify is never
             # recorded, so no signal is ever forwarded on it.
@@ -684,7 +693,11 @@ class Wrap:
                 except subprocess.TimeoutExpired:
                     pass
                 if ok and Deadline(next_scan).reached():
-                    tracked.scan()
+                    # N3 (PK1-R-211): every scan's faults kept, in order; any of them fails the preparation by name.
+                    scanned = [f'{fault.what}: {fault.render()}' for fault in tracked.scan()]
+                    if scanned:
+                        self.rec.setdefault('scan_faults', []).extend(scanned)
+                        self.say(f'FAIL: a scan of the scope failed: {scanned}')
                     next_scan = time.monotonic() + SCAN_EVERY
                 if forwarded_at is not None and Deadline(forwarded_at + self.forward_grace).expired():
                     self.rec['forward_grace_expired'] = now()
@@ -702,7 +715,7 @@ class Wrap:
             self.rec['proof_ok'] = proof['ok']
             released = self.release_tracked(tracked)
             code = rc if rc >= 0 else 128 - rc
-            if not ok or not released or lock_faults or not_held:
+            if not ok or not released or lock_faults or not_held or self.rec.get('scan_faults'):
                 code = code or 1
             if code == 0 and self.root is not None:
                 manifest = self.root / 'manifest.json'
@@ -1004,10 +1017,12 @@ def _reap(out: Path, say, kill_grace: float) -> int:
         recorded_gone = False
     finally:
         released = tracked.close()  # FIX6-N1: every pidfd, never a raise that skips reap.json
-    released = [*later, *released]  # the wrapper check's releases that failed, then the scope's (M3)
-    if released:  # a release that failed fails the reap by name, as the close's raise did before (fail-closed)
+    if later or released:  # a release that failed fails the reap by name, as the close's raise did before
+        # DC-PK1-LIFE N3 (PK1-R-210): in the order they happened: the wrapper check's releases came before the
+        # registration and the pass, the scope's releases after them.
         proof = {**proof, 'ok': False,
-                 'problems': [*proof.get('problems', []), *(f'{fault.what}: {fault.render()}' for fault in released)]}
+                 'problems': [*(f'{fault.what}: {fault.render()}' for fault in later), *proof.get('problems', []),
+                              *(f'{fault.what}: {fault.render()}' for fault in released)]}
     result = {**proof, 'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(),
               'recorded': recorded, 'recorded_gone': recorded_gone}
     try:
