@@ -1257,6 +1257,18 @@ impl Normalizer {
             Mode::Pi if frame["type"] == "message_end" => {
                 frame["message"]["errorMessage"].as_str().map(str::to_owned)
             }
+            // DC-LIVESHAPE Amendment 4 D2: Claude's message for a failed request is the turn's error, never its speech:
+            // the text of its text blocks, one error diagnostic at its frame, redacted as every error diagnostic is.
+            Mode::Claude if frame["type"] == "assistant" && claude_api_error(frame) => {
+                frame["message"]["content"].as_array().map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            }
             _ => None,
         };
         if let Some(error) = error.filter(|text| !text.is_empty()) {
@@ -1357,7 +1369,8 @@ impl Normalizer {
             .unwrap_or_else(|| format!("receive/{offset}"));
         let mut out = Vec::new();
         self.claude_identity(f, true);
-        if matches!(kind, "assistant" | "user") {
+        // An API-error message publishes no part of its own: `feed_mapped` shows its text as the error (D2).
+        if matches!(kind, "assistant" | "user") && !(kind == "assistant" && claude_api_error(f)) {
             let m = &f["message"];
             if let Some(parts) = m["content"].as_array() {
                 for (i, c) in parts.iter().enumerate() {
@@ -2136,7 +2149,8 @@ fn claude_main_loop(frame: &Value) -> bool {
 /// _provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl:3, model "<synthetic>", zero usage). No model call
 /// produced it, so, like a sub-agent's block, it is no main-loop block: never a usage or context sample, never a model
 /// source, and the current sample stays the session's latest real main-loop message. The flag decides, never the model
-/// name; a flag of any other type is no such message.
+/// name; a flag of any other type is no such message. Its text is no assistant speech either: `feed_mapped` publishes it
+/// as one error diagnostic at its frame, with no model (D2).
 fn claude_api_error(frame: &Value) -> bool {
     frame.get("is_api_error_message") == Some(&Value::Bool(true))
 }

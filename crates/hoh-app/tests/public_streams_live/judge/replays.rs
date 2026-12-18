@@ -288,9 +288,10 @@ fn fix2_judge_accepts_every_real_recording_through_product_normalizer_p4() {
 /// registers a main-loop block the reviewed-key guard refuses and publishes none of its
 /// content; item 5 says that first block leaves `context_used` null. The same section
 /// persists every unknown case as `context_used = null`, and the projection gives
-/// `context = null` with reason `missing_used`. Line 2 is that block: `parent_tool_use_id`
-/// is JSON null, and `error` plus `is_api_error_message` sit outside the reviewed table.
-/// This test does not edit the producer.
+/// `context = null` with reason `missing_used`. Line 2 was that block until S2-b5 fix 1e: `parent_tool_use_id`
+/// is JSON null, and `error` plus `is_api_error_message` sat outside the reviewed table. Since fix 1d and 1e it is a
+/// reviewed API-error message, which item 1 does not count as a main-loop block (DC-LIVESHAPE Amendment 4 D1, D2):
+/// the attempt has no sample, so the hand stays null. This test does not edit the producer.
 #[test]
 fn fix4b_k2_unauthenticated_producer_context_is_null() {
     let raw = recording("claude/2.1.318/unauthenticated/stdout.jsonl");
@@ -1231,7 +1232,8 @@ fn s2b5_fix1c_a_recorded_api_error_result_is_in_g_and_its_members_are_typed() {
 /// normaliser and the judge; the turn's verdict as the fault cancel composes it (the run cancelled at the first fault
 /// frame, the terminal Cancelled, the reply never observed: verdict.rs's quota_cancelled shape, with raw_usage computed).
 /// The printed table is the evidence. A final failure is never PASS; after fix 1c no retry notice and no result is
-/// refused, so the only refused frames left are the API-error assistant messages, which fix 1c STOPPED.
+/// refused, so the only refused frames left were the API-error assistant messages, which fix 1c STOPPED and fix 1e
+/// admitted (`s2b5_fix1e_every_recorded_claude_final_failure_is_blocked_e_by_hand` holds the verdicts to a hand table).
 #[test]
 fn s2b5_fix1c_every_recorded_claude_final_failure_verdict() {
     use crate::public_streams_live::{faults, verdict};
@@ -1413,8 +1415,9 @@ fn s2b5f1d_frames(change: impl Fn(&mut Value)) -> Vec<(u64, Value)> {
 /// stdout.jsonl:2, model "<synthetic>", zero usage) is no sample and no model source in `parse_events`: the result
 /// after it reads the turn's 18068 of claude-opus-5-5 (S2B5F1C_TURN line 5: 2 + 285 + 17781). The flag decides, not
 /// the model: the same message with a real model name and usage 7 + 11 + 23 = 41 is skipped all the same. Fix 1d
-/// STOPPED D2 (the members stay outside G, so `gate::attempt` refuses line 7): this evaluates the frames the way
-/// `derive_claude_results` does after its validation, the rule alone. Before fix 1d: Known {0, "<synthetic>"} and
+/// STOPPED D2 (the members stayed outside G, so `gate::attempt` refused line 7): this evaluates the frames the way
+/// `derive_claude_results` does after its validation, the rule alone (since fix 1e the attempt is in G, and
+/// `s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_the_judges_sample` runs it whole). Before fix 1d: Known {0, "<synthetic>"} and
 /// Known {41, "claude-sonnet-5-5"}.
 #[test]
 fn s2b5_fix1d_the_judge_skips_an_api_error_message_as_sample_and_model() {

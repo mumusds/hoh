@@ -683,6 +683,32 @@
     "api_error_status": 429,
     "api_error_type": "rate_limit_error",
     "api_error": "usage_limit_reached"
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "session_id": "s",
+    "parent_tool_use_id": null,
+    "error": "rate_limit",
+    "is_api_error_message": true,
+    "api_error_status": 429,
+    "api_error_type": "rate_limit_error",
+    "api_error": "usage_limit_reached",
+    "api_error_params": {
+     "rate_limit_info": {
+      "status": "rejected"
+     }
+    },
+    "message": {
+     "id": "m",
+     "model": "<synthetic>",
+     "content": [
+      {
+       "type": "text",
+       "text": "You've hit your limit"
+      }
+     ]
+    }
    }
   ],
   "reject": [
@@ -837,6 +863,33 @@
     "api_error_status": 429,
     "api_error_type": "rate_limit_error",
     "api_error": "usage_limit_reached",
+    "x_api_error": 1
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "session_id": "s",
+    "parent_tool_use_id": null,
+    "error": "rate_limit",
+    "is_api_error_message": true,
+    "api_error_status": 429,
+    "api_error_type": "rate_limit_error",
+    "api_error": "usage_limit_reached",
+    "api_error_params": {
+     "rate_limit_info": {
+      "status": "rejected"
+     }
+    },
+    "message": {
+     "id": "m",
+     "model": "<synthetic>",
+     "content": [
+      {
+       "type": "text",
+       "text": "You've hit your limit"
+      }
+     ]
+    },
     "x_api_error": 1
    }
   ]

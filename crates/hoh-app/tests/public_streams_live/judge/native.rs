@@ -935,7 +935,25 @@ fn frame(family: Family, v: &Value, offset: u64, pi_message: &mut Option<String>
             {
                 out.native_kind = format!("{kind}/{first}");
             }
-            for (index, c) in m["content"].as_array().into_iter().flatten().enumerate() {
+            // DC-LIVESHAPE Amendment 4 D2, Q1: Claude's message for a failed request (`is_api_error_message` JSON true;
+            // _provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl:3) is no speech. Its text blocks' text is ONE
+            // error diagnostic at its frame, as a failed result's errors are; none of its blocks is an item.
+            let api_error = kind == "assistant" && v["is_api_error_message"] == Value::Bool(true);
+            if api_error {
+                let error = public_text(&m["content"]);
+                if !error.is_empty() {
+                    out.items.push(item(
+                        &format!("error/{offset}"),
+                        format!("error/{offset}"),
+                        "public.diagnostic",
+                        error,
+                        true,
+                        0,
+                    ));
+                }
+            }
+            let blocks = m["content"].as_array().filter(|_| !api_error);
+            for (index, c) in blocks.into_iter().flatten().enumerate() {
                 let index = index as u64;
                 match (kind, c["type"].as_str()) {
                     ("assistant", Some("text")) => out.items.push(item(

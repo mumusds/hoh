@@ -803,7 +803,7 @@ S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效�
 | `pi/1.10.0/rpc-tool-details-success` | 190 | `83e0a3e7aebb6f619bd49a5287a3c067f6cab54ce716db7d7f6c33f0007016b4` | AUTHENTICATED (api_key, read-only check)；`zai-coding-cn` / `glm-5.4`，thinking `max` |
 
 **逐成员判定。** S2-b5 本身没有改变公开展示语义的成员，也没有 STOPPED 的成员或帧（fix 1c 与 fix 1d 的 STOP 见下文“API 错误与重试”
-和“API 错误消息的规则”）。
+和“API 错误消息的规则”，fix 1e 按 lead 裁定落实，见“API 错误消息的展示”）。
 
 | 形状 | 录制行 | 判定 | 依据 |
 | --- | --- | --- | --- |
@@ -854,6 +854,30 @@ pi 1.5.0、1.6.0、1.8.0 的故障录制共有 42 个失败的 `message_start`�
 产品发布的 `error/<offset>` 诊断，而该文件不在本切片范围内。因此六个成员仍不在两张表中，产品仍拒绝该帧（`unreviewed_native_shape`
 加缺口），评审方对每个最终失败仍判 `non-conformant assistant`，由 lead 决定。
 
+**API 错误消息的展示（DC-LIVESHAPE Amendment 4 D2 与 fix 1d 裁定 Q1–Q4，fix 1e）。** lead 选了选项 A，评审方的身份表 `judge/native.rs`
+纳入本切片。产品（`public_stream.rs` `feed_mapped`）把 `is_api_error_message` 为 JSON true 的 assistant 帧的文本（各 text 块的文本，以换行
+连接）作为该帧的一条错误诊断发布：`error/<offset>`，`activity = "error"`，完整，不带模型。去敏方式与 codex 的错误诊断相同（同一个
+`part` 去敏函数，含密钥关键词的行整行替换为 `[redacted]`）。该帧不再发布任何 Message 部件，不是助手发言；它的 result 没有
+`errors`，因此一次最终失败恰有这一条错误诊断。两张 claude 表都接纳六个成员，均以 `_provider-faults/claude/2.1.333/fault-usage-limit/stdout.jsonl`
+第 3 行为据：`is_api_error_message` 为 mapped（boolean）；`error`（string）、`api_error_status`（integer）、`api_error_type`（string）、
+`api_error`（string）、`api_error_params`（object）为 reviewed_ignored。其余 11 份最终失败录制带其中全部或一部分，类型相同；
+`claude/2.1.318/unauthenticated` 第 2 行只带 `error` 与 `is_api_error_message`。产品表的 reviewed_ignored 没有类型位，所以五个类型只写在 sources 文本里（Q4），
+产品守卫不检查它们的类型。评审方在 `gate.rs` 的 `claude_assistant_api_error` 中固定这五个类型，只作用于 claude assistant 帧（Q2）：
+codex mcpToolCall 的 `error` 是 object，result 的 `api_error_status` 在 `claude/2.1.318/unauthenticated` 第 3 行为 null，都不受影响。
+评审方的 `native.rs` 用自己的代码把该帧读成一条 `public.diagnostic` 条目 `error/<offset>`，不再读成 `public.message`（Q1）。
+公开 fixture 加了一个带六个成员的 accept 探针，以及一个在旁边多一个成员的 reject 探针（S2B3-R-200）。映射修订仍是 3：是否因新增的
+mapped 成员和新的展示而升级，留给 lead 决定。
+
+结果（自测，非验收）：12 份最终失败录制全部在 G 内，raw_usage 成立。按测试中手写的判定表（类别与 API 错误消息的行号），两种 coalesce 模式下都是
+BLOCKED(E)，类别如下：
+- auth：401、403、未登录；
+- quota：429、usage limit；
+- service：503。
+
+没有 FAIL(a)，也没有 PASS。p4 测试对 `claude/2.1.318/unauthenticated` 的精确期望从 `Err("non-conformant assistant, 2")` 改为
+`Ok(())`，这是 D4 写明的后果。评审方性质测试原先容许的 `Err("non-conformant assistant, 7")` 分支已删除，只接受手写值。
+census（`census_l8.py`）中 claude 的产品表与评审方表均为 0。
+
 ## M4-T05 C2b 工具输出重读
 
 `codex-app-server-v2` 映射修订 2 启用 `reduced_output_reread`，适用于该族通过公开组准入的实现（包括参考版本 0.174.0 和已加入的 0.177.3）。修订、受审键、schema 快照、公开 fixture 和重读实现均进入套件摘要，原 manifest 需重新验证。App Server v1、exec、Claude 和 Pi 不启用。所有族的缩减帧在没有产生重读任务时都保留 `native_frame_reduced`，该帧返回的部件一律不完整。
@@ -903,7 +927,8 @@ stdout 读取器只为已准入且有原始副本句柄的通道提议重读。C
    `message.model` 为 `"<synthetic>"`、用量全为 0），没有发生模型调用，所以它不是用量样本、不是上下文样本候选，也不是模型来源。
    当前样本仍是本会话最新一条真实主循环消息（第 4 条不变），因为没有模型调用产生新的上下文，占用没有变化；这不是用更早的值顶替
    未知值（第 5 条照旧）。由该标记判定，与模型名无关：标记为 true 时，即使模型名真实、用量非 0 也照样排除。只有 JSON true 才是
-   该标记；其他类型的值不是 API 错误消息，该帧仍是主循环块（被守卫拒绝时按第 5 条为未知）。
+   该标记；其他类型的值不是 API 错误消息，该帧仍是主循环块（被守卫拒绝时按第 5 条为未知）。它的文本也不是助手发言：产品把它作为
+   该帧的一条去敏错误诊断发布，不带模型（D2，见 S2-b5 的“API 错误消息的展示”）。
 2. **登记**：每个主循环块在读取用量之前，就按（自己的 `session_id`，`message.id`）登记，不论它的用量是什么样。受审键守卫拒绝的块不发布任何内容，但同样登记。没有 `session_id` 的块可能属于任一会话，因此与任何同 id 的块视为同一条消息。
 3. **本会话**：以 `system/init` 的 `session_id` 为准；没有 init 时，以第一个写明会话的主循环块为准。两个 init 的会话不同，或 init 被受审键守卫拒绝，则本会话无法确定，此后上下文一律未知。init 被拒绝不等于没有 init。
 4. **当前样本**：最近一次压缩边界之后，最新一条首次出现的主循环消息。只看它的首块：三项都必须在场，用校验加法求和，显式 0 照常相加。
