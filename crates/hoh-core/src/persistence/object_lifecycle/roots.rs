@@ -83,6 +83,7 @@ pub(super) struct Closure {
     owners: Owners,
     refs: BTreeSet<Reference>,
     pub diagnostics: Vec<String>,
+    seen_diagnostics: HashSet<String>,
     hashes: HashSet<Digest>,
     documents: HashMap<DocumentKey, FileIdentity>,
 }
@@ -200,8 +201,9 @@ const RESOLVE_AFTER_MARK_BOUND: usize = 64;
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
         let line = format!("object root {kind}/{id}: {why}");
-        // The refresh walks the authority tables again: a root diagnosed at the mark is the same diagnosis.
-        if !(self.after_mark && self.closure.diagnostics.contains(&line)) {
+        // Index every line, including at the mark. Only the refresh suppresses repeats.
+        let first = self.closure.seen_diagnostics.insert(line.clone());
+        if !self.after_mark || first {
             self.closure.diagnostics.push(line);
         }
     }
