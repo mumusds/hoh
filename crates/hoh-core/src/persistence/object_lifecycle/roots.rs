@@ -955,6 +955,41 @@ mod tests {
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    #[test]
+    fn gcdiag_01_refresh_appends_only_new_lines_in_encounter_order() -> R {
+        let conn = Connection::open_in_memory()?;
+        let mut closure = Closure::default();
+        let mut resolver = Resolver {
+            conn: &conn,
+            root: Path::new("."),
+            closure: &mut closure,
+            visited: HashSet::new(),
+            after_mark: false,
+            paths: &ArtifactPaths::default(),
+            resolved_after_mark: 0,
+        };
+        resolver.diagnostic("candidate", "b", "first");
+        resolver.diagnostic("candidate", "a", "twice");
+        resolver.diagnostic("candidate", "a", "twice");
+        resolver.after_mark = true;
+        resolver.diagnostic("candidate", "b", "first");
+        resolver.diagnostic("candidate", "b", "changed");
+        resolver.diagnostic("candidate", "a", "twice");
+        resolver.diagnostic("candidate", "a", "last");
+        resolver.diagnostic("candidate", "b", "changed");
+        assert_eq!(
+            closure.diagnostics,
+            [
+                "object root candidate/b: first",
+                "object root candidate/a: twice",
+                "object root candidate/a: twice",
+                "object root candidate/b: changed",
+                "object root candidate/a: last",
+            ]
+        );
+        Ok(())
+    }
+
     fn register(conn: &Connection, rowid: i64, path: &str, sha: &str) -> R {
         conn.execute(
             "INSERT INTO artifacts(rowid,artifact_id,sha256,path,bytes,mime) VALUES(?1,?2,?3,?4,0,'text/plain')",

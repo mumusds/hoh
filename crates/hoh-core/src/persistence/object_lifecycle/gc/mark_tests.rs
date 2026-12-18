@@ -480,6 +480,46 @@ async fn idlerss_01_unreadable_roots_are_diagnosed_as_before() -> R {
     Ok(())
 }
 
+// FLAKE-98: force the long replay to land between mark and sweep. Only time the sweep, whose writer
+// transaction refreshes the mark with every event committed since its snapshot.
+#[tokio::test]
+async fn gcdiag_01_sweep_refreshes_200000_unknown_events_within_ten_seconds() -> R {
+    const EVENTS: usize = 200_000;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = store(root)?;
+    let mut conn = Connection::open(root.join(".hoh/state.db"))?;
+    conn.execute(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now')",
+        [],
+    )?;
+    let scan = store.object_gc_scan(root, Duration::ZERO).await?;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "WITH RECURSIVE fill(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM fill WHERE i+1<?1)
+         INSERT INTO events(project_id,event_id,kind,payload_json,created_at)
+         SELECT 'p','fill-'||i,'test.fill','{}','now' FROM fill ORDER BY i",
+        [i64::try_from(EVENTS)?],
+    )?;
+    tx.commit()?;
+
+    let started = std::time::Instant::now();
+    let report = store.object_gc_sweep(scan).await?;
+    let elapsed = started.elapsed();
+    assert_eq!(report.diagnostics.len(), EVENTS);
+    for (i, line) in report.diagnostics.iter().enumerate() {
+        assert_eq!(
+            line,
+            &format!("object root test.fill/fill-{i}: missing event resolver")
+        );
+    }
+    assert!(
+        elapsed <= Duration::from_secs(10),
+        "sweep refresh of {EVENTS} unknown events took {elapsed:?}, limit 10 s"
+    );
+    Ok(())
+}
+
 // IDLERSS-R-100: a path the walk never looked up may protect any object, and the closure cannot name which. Its
 // diagnostic alone keeps them: no object is offered, deleted or dropped from the index, not even one no root names.
 #[tokio::test]
