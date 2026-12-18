@@ -185,13 +185,15 @@ def reheld(row: dict, function: str) -> dict:
     """A registered process row held again by its pid and start time (Manifest.restore, the wrapper's takeover; E3,
     fix 5c): `fd` its pidfd, or None when it is gone. A process whose identity read failed stays registered UNCHECKED:
     no pidfd (it is never signalled), `unchecked` the fault naming the step and errno, which the cleanup enters in that
-    process's ledger and never counts as an end. A row is checked anew each time (an old `unchecked` is dropped)."""
-    row = {k: v for k, v in row.items() if k != 'unchecked'}
+    process's ledger under `unchecked_by`, the `function` that could not check it (FIX5C-N4), and never counts as an
+    end. A row is checked anew each time (an old `unchecked` is dropped)."""
+    row = {k: v for k, v in row.items() if k not in ('unchecked', 'unchecked_by')}
     pid, start = int(row['pid']), str(row['start'])
     try:
         return {**row, 'fd': pidfd_for(pid, start)}
     except OSError as exc:
-        return {**row, 'fd': None, 'unchecked': identity_fault(exc, pid, start, function)._asdict()}
+        return {**row, 'fd': None, 'unchecked': identity_fault(exc, pid, start, function)._asdict(),
+                'unchecked_by': function}
 
 
 def ended(pidfd: int) -> bool:
@@ -1452,7 +1454,7 @@ class Manifest:
             # E3 (fix 5c): a process the restore could not check (`reheld`) has no pidfd, so it is never signalled, and
             # it is never counted ended: its fault fails the proof.
             if t['row'].get('unchecked'):
-                t['ledger'].add('restore', Fault(**t['row']['unchecked']))
+                t['ledger'].add(t['row'].get('unchecked_by', 'restore'), Fault(**t['row']['unchecked']))
 
         def proc_what(t, done: str) -> str:
             return f'process {t["row"]["pid"]} not {done}'
