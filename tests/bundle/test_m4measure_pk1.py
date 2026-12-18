@@ -1572,5 +1572,157 @@ class Pk1F1Stages(unittest.TestCase):
         self.assertIn('errno=EIO', '\n'.join(line for line in proof['problems'] if case.host in line))
 
 
+
+def _close_failing_for(pid, code=errno.EINTR, once=True):
+    """os.close, failing with `code` (after the real close: Linux released it) for the pidfd of `pid`, once by default;
+    `fired` lists each fault it raised."""
+    real, fired = os.close, []
+
+    def close(fd):
+        owner = None
+        with contextlib.suppress(OSError):
+            lines = Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+            owner = next((int(line.split()[1]) for line in lines if line.startswith('Pid:')), None)
+        real(fd)
+        if owner == pid and not (once and fired):
+            fired.append(fd)
+            raise OSError(code, os.strerror(code))
+    return close, fired
+
+
+class Pk1F1TerminalRecord(unittest.TestCase):
+    """DC-PK1-LIFE M6 (PK1-R-108, PK1-R-109, PK1-R-110 = PK1-R-151; Q1): a terminal record on every exit. reap() as
+    `--reap` calls it writes reap.json on every path, or says why it could not and returns 1; Wrap.run writes
+    wrapper.json with its result whatever failed: the scope identity read, the lock's close after the proof, a tracked
+    pidfd's release, the final write. Each asserts the exit code and the persisted record, never a helper."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def records(self):
+        return Pk1F1Records('test_pk1_r106_r150_one_invalid_row_refuses_the_whole_reap')
+
+    def scenario(self, cell, wrapper):
+        helper = self.records()
+        helper.root = self.root
+        return helper, helper.scenario(cell, wrapper=wrapper)
+
+    # -- PK1-R-108 ---------------------------------------------------------------------------------------------------
+    def test_pk1_r108_r150_a_live_wrappers_release_that_fails_still_writes_reap_json(self):
+        """PK1-R-108, PK1-R-150: the recorded wrapper still runs; the release of the pidfd that proved it fails EINTR.
+        reap.json is written, naming the live wrapper and then the release; rc 1; no pass, no signal."""
+        (child, start), = _children(self, 1)
+        helper, out = self.scenario('live wrapper', {'pid': child.pid, 'start': start})
+        close, fired = _close_failing_for(child.pid)
+        rc, body, said, passes, signals, leaked = helper.reap(out, ((os, 'close', close),))
+        self.assertEqual(len(fired), 1, 'the close fault never fired')
+        self.assertEqual(rc, 1, rc)
+        self.assertIsNotNone(body, 'no reap.json')
+        self.assertIs(body['ok'], False)
+        _before(self, '\n'.join(body['problems']), str(child.pid), 'errno=EINTR')
+        self.assertEqual((passes, signals, leaked), ([], [], set()))
+        self.assertIsNone(child.poll(), 'the live wrapper was signalled')
+
+    def test_pk1_r108_a_wrapper_check_names_its_stat_before_the_release_that_failed(self):
+        """PK1-R-108 (with M3): the wrapper's stat fails EIO after its pidfd opened, and that pidfd's release fails
+        EINTR. reap.json names the stat first, then the release; rc 1."""
+        (child, start), = _children(self, 1)
+        helper, out = self.scenario('wrapper stat', {'pid': child.pid, 'start': start})
+        close, fired = _close_failing_for(child.pid)
+        real_start = lifecycle.start_time
+
+        def stat(pid):
+            if pid == child.pid:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_start(pid)
+        rc, body, said, passes, signals, leaked = helper.reap(out, ((os, 'close', close),
+                                                                    (lifecycle, 'start_time', stat)))
+        self.assertEqual(len(fired), 1, 'the close fault never fired')
+        self.assertEqual(rc, 1, rc)
+        self.assertIsNotNone(body, 'no reap.json')
+        _before(self, '\n'.join(body['problems']), 'errno=EIO', 'errno=EINTR')
+        self.assertEqual((passes, signals, leaked), ([], [], set()))
+
+    def test_pk1_r108_a_final_record_that_cannot_be_written_is_said_and_rc_1(self):
+        """PK1-R-108: the pass proves the scope, and the atomic replace of reap.json fails EIO. No traceback: the reap
+        says reap.json was not written, naming the errno, and returns 1."""
+        helper, out = self.scenario('final replace', None)
+        real = os.replace
+
+        def replace(src, dst, *args, **kw):
+            if Path(dst).name == 'reap.json':
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(dst))
+            return real(src, dst, *args, **kw)
+        rc, body, said, passes, signals, leaked = helper.reap(out, ((os, 'replace', replace),))
+        self.assertEqual(rc, 1, rc)
+        self.assertEqual(len(passes), 1)
+        self.assertTrue(any('reap.json' in line and 'errno=EIO' in line for line in said), said)
+        self.assertEqual(leaked, set())
+
+    # -- PK1-R-109, PK1-R-110 = PK1-R-151 ----------------------------------------------------------------------------
+    def test_pk1_r109_a_scope_identity_that_cannot_be_read_aborts_the_gate_and_records_the_failure(self):
+        """PK1-R-109: the scope's cgroup identity read fails EIO. The command is never released (its gate is
+        aborted), the wrapper waits for it, and wrapper.json records the failure; rc 1."""
+        run = _WrapRun(self)
+
+        def unreadable(path):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        result, rec = run.run((lifecycle, 'cgroup_id', unreadable))
+        self.assertEqual(run.actions, ['abort'])
+        self.assertEqual(result, 1, result)
+        self.assertIsNotNone(rec, 'no wrapper.json')
+        self.assertEqual((rec['result'], rec['exit']), ('FAIL', 1), rec)
+        self.assertTrue(any('errno=EIO' in line for line in run.said), run.said)
+
+    def test_pk1_r109_a_lock_close_that_fails_after_the_proof_still_releases_and_records(self):
+        """PK1-R-109 (Q1): the measurement lock's close fails EIO after the proof. Every tracked pidfd is still
+        released, wrapper.json records the preparation failed, rc 1."""
+        run = _WrapRun(self)
+        before = _pidfds()
+        real, fired = os.close, []
+
+        def close(fd):
+            real(fd)
+            if fd in run.locks and not fired:
+                fired.append(fd)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+        result, rec = run.run((os, 'close', close))
+        self.assertEqual(fired, run.locks)
+        self.assertEqual(result, 1, result)
+        self.assertIsNotNone(rec, 'no wrapper.json')
+        self.assertEqual((rec['result'], rec['exit'], rec['proof_ok']), ('FAIL', 1, True), rec)
+        self.assertIn('errno=EIO', json.dumps(rec))
+        self.assertEqual(_pidfds() - before, set(), 'a tracked pidfd was not released')
+
+    def test_pk1_r110_r151_a_tracked_release_that_fails_fails_the_wrapper(self):
+        """PK1-R-110 = PK1-R-151 (Q1), through Wrap.run: the proof stands and the release of the leader's pidfd fails
+        EINTR. The wrapper returns 1 and wrapper.json says FAIL, naming the release (the reviewers' AX/OWN-M3 mutant,
+        `if not ok:` for `if not ok or not released:`, returns 0 here)."""
+        run = _WrapRun(self)
+        close, fired = _close_failing_for(run.child.pid)
+        result, rec = run.run((os, 'close', close))
+        self.assertEqual(len(fired), 1, 'the close fault never fired')
+        self.assertEqual(result, 1, result)
+        self.assertEqual((rec['result'], rec['exit'], rec['proof_ok']), ('FAIL', 1, True), rec)
+        self.assertTrue(any('errno=EINTR' in line for line in rec['not_released']), rec)
+
+    def test_pk1_r109_a_terminal_record_that_cannot_be_written_is_said_and_rc_1(self):
+        """DC-PK1-LIFE M6: the proof stands and the final wrapper.json write fails EIO. No traceback: the wrapper says
+        wrapper.json was not written, naming the errno, and returns 1."""
+        run = _WrapRun(self)
+        real = prepare_wrap.write_json
+        failed = []
+
+        def write(path, data):
+            if Path(path).name == 'wrapper.json' and 'proof_ok' in data:
+                failed.append(path)
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real(path, data)
+        result, _rec = run.run((prepare_wrap, 'write_json', write))
+        self.assertTrue(failed, 'the write fault never fired')
+        self.assertEqual(result, 1, result)
+        self.assertTrue(any('wrapper.json' in line and 'errno=EIO' in line for line in run.said), run.said)
+
+
 if __name__ == '__main__':
     unittest.main()
