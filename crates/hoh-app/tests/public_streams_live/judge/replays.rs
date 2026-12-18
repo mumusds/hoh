@@ -1325,7 +1325,9 @@ fn s2b5_fix1c_every_recorded_claude_final_failure_verdict() {
 /// nothing; every other byte as recorded). The hand values are from the recorded lines: the turn's newest main-loop
 /// message (line 5) used 2 + 285 + 17781 = 18068 of claude-opus-5-5's 1000000; its result (line 6) has input 4,
 /// output 135, no total, cost 0.0593764. While the API-error members stay outside G (fix 1c STOPPED them), the judge
-/// refuses line 7 and judges nothing; whatever G becomes, line 8's reading is never the synthetic message's.
+/// refuses line 7 and judges nothing; whatever G becomes, line 8's reading is never the synthetic message's: it is
+/// the turn's (DC-LIVESHAPE Amendment 4 D4, variant X), 18068 of claude-opus-5-5, with the failure's own accounting
+/// (input 0, output 0, no total, cost 0) and no limit (its modelUsage is empty).
 #[test]
 fn s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_the_judges_sample() {
     let turn_session = s2b5_lines(S2B5F1C_TURN)[0]["session_id"]
@@ -1373,11 +1375,72 @@ fn s2b5_fix1c_an_api_error_message_after_a_real_turn_is_never_the_judges_sample(
                 }
             );
             let failed = &results[&7];
-            assert_ne!(failed.usage["context_used"], json!(0), "{failed:?}");
-            assert!(
-                !matches!(&failed.verdict, claude_context::ContextVerdict::Known { model: Some(m), .. } if m == "<synthetic>"),
-                "{failed:?}"
+            assert_eq!(
+                failed.usage,
+                json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": null,
+                    "cost_usd": 0.0, "context_used": 18068, "context_limit": null})
+            );
+            assert_eq!(
+                failed.verdict,
+                claude_context::ContextVerdict::Known {
+                    used: 18068,
+                    model: Some("claude-opus-5-5".to_owned())
+                }
             );
         }
+    }
+}
+
+/// S2B5F1C_TURN lines 1 to 6 verbatim, then S2B5F1C_FAILURE lines 2 and 3 with their `session_id` set to the turn's,
+/// as frames at their offsets (0 to 7); `change` edits the API-error assistant message (offset 6).
+fn s2b5f1d_frames(change: impl Fn(&mut Value)) -> Vec<(u64, Value)> {
+    let mut frames = s2b5_lines(S2B5F1C_TURN);
+    let session = frames[0]["session_id"].clone();
+    for mut f in s2b5_lines(S2B5F1C_FAILURE).into_iter().skip(1) {
+        f["session_id"] = session.clone();
+        frames.push(f);
+    }
+    assert_eq!(frames.len(), 8);
+    assert_eq!(frames[6]["is_api_error_message"], json!(true));
+    change(&mut frames[6]);
+    (0u64..).zip(frames).collect()
+}
+
+/// M4-T11 S2-b5 fix 1d (DC-LIVESHAPE Amendment 4 D3): the judge's own rule. An assistant whose `is_api_error_message`
+/// is JSON true (Claude's message for a failed request: _provider-faults/claude/2.1.333/fault-unauthenticated
+/// stdout.jsonl:2, model "<synthetic>", zero usage) is no sample and no model source in `parse_events`: the result
+/// after it reads the turn's 18068 of claude-opus-5-5 (S2B5F1C_TURN line 5: 2 + 285 + 17781). The flag decides, not
+/// the model: the same message with a real model name and usage 7 + 11 + 23 = 41 is skipped all the same. Fix 1d
+/// STOPPED D2 (the members stay outside G, so `gate::attempt` refuses line 7): this evaluates the frames the way
+/// `derive_claude_results` does after its validation, the rule alone. Before fix 1d: Known {0, "<synthetic>"} and
+/// Known {41, "claude-sonnet-5-5"}.
+#[test]
+fn s2b5_fix1d_the_judge_skips_an_api_error_message_as_sample_and_model() {
+    let recorded = s2b5f1d_frames(|_| {});
+    let planted = s2b5f1d_frames(|f| {
+        f["message"]["model"] = json!("claude-sonnet-5-5");
+        f["message"]["usage"]["input_tokens"] = json!(7);
+        f["message"]["usage"]["cache_creation_input_tokens"] = json!(11);
+        f["message"]["usage"]["cache_read_input_tokens"] = json!(23);
+    });
+    for (name, frames) in [("recorded", recorded), ("real model", planted)] {
+        let results = claude_context::derive_validated(&frames).expect(name);
+        assert_eq!(
+            results.keys().copied().collect::<Vec<_>>(),
+            vec![5, 7],
+            "{name}"
+        );
+        assert_eq!(
+            (&results[&7].usage, &results[&7].verdict),
+            (
+                &json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": null,
+                    "cost_usd": 0.0, "context_used": 18068, "context_limit": null}),
+                &claude_context::ContextVerdict::Known {
+                    used: 18068,
+                    model: Some("claude-opus-5-5".to_owned())
+                }
+            ),
+            "{name}"
+        );
     }
 }
