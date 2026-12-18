@@ -1723,6 +1723,64 @@ class Pk1F1TerminalRecord(unittest.TestCase):
         self.assertEqual(result, 1, result)
         self.assertTrue(any('wrapper.json' in line and 'errno=EIO' in line for line in run.said), run.said)
 
+    # -- found by the M7 matrix --------------------------------------------------------------------------------------
+    def test_pk1_f1_m7_a_teardown_ack_that_cannot_be_written_refuses_and_releases_its_snapshot(self):
+        """DC-PK1-LIFE M6 (M7 matrix cell teardown x write_json): Guardian.handle({'op': 'teardown'}) and the durable
+        teardown-ack.json fails EIO. Nothing escapes handle: the reply refuses, naming the errno; no teardown starts and
+        none is recorded as started (a later teardown is not refused as `teardown_started`); the snapshot's duplicated
+        pidfds are released; nothing is signalled or stopped."""
+        import guardian
+        case = _Sweep(self.root, 'cleanup')
+        g = _guardian(self, self.root, case.manifest)
+        held = set(case.fds)
+        real, failed = guardian.write_json, []
+
+        def write(path, data):
+            if Path(path).name == 'teardown-ack.json' and not failed:
+                failed.append(path)
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real(path, data)
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            stack.enter_context(mock.patch.object(guardian, 'write_json', write))
+            stack.enter_context(mock.patch.object(guardian, 'identity', lambda pid: {'pid': pid, 'start': 'pk1f1'}))
+            try:
+                reply = g.handle({'op': 'teardown', 'group': 'release'}, [])
+            except OSError as exc:
+                self.fail(f'the ack write fault escaped Guardian.handle: {exc!r}')
+            finally:
+                left = set(case.fds) - held
+                case.manifest.close()
+        self.assertTrue(failed, 'the ack write fault never fired')
+        self.assertIs(reply.get('ok'), False, reply)
+        self.assertIn('teardown-ack.json', reply.get('error', ''), reply)
+        self.assertIn('errno=EIO', reply.get('error', ''), reply)
+        self.assertIsNone(g.teardown_thread, 'a teardown started without its acknowledgement')
+        self.assertIsNone(g.teardown_ack, 'a teardown is recorded as started that never was')
+        self.assertEqual(left, set(), "the snapshot's pidfds were not released")
+        self.assertEqual((case.sent, case.stops), ([], []))
+
+    def test_pk1_f1_m7_a_leader_that_could_not_be_held_is_in_wrapper_json_and_fails_the_wrapper(self):
+        """DC-PK1-LIFE M3/M6 (M7 matrix cell wrap x append_jsonl): through Wrap.run, the released command's own
+        registration fails: its descendants.jsonl record fails EIO. The later scans never see that fault again (the
+        leader is held by then), so wrapper.json must name it from the registration itself, and the wrapper fails
+        (rc 1): the crash record of the command is missing."""
+        run = _WrapRun(self)
+        real, failed = prepare_wrap.append_jsonl, []
+
+        def append(path, data):
+            if Path(path).name == 'descendants.jsonl' and data.get('pid') == run.child.pid and not failed:
+                failed.append(path)
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real(path, data)
+        result, rec = run.run((prepare_wrap, 'append_jsonl', append))
+        self.assertTrue(failed, 'the descendants record fault never fired')
+        self.assertEqual(result, 1, result)
+        self.assertIsNotNone(rec, 'no wrapper.json')
+        self.assertEqual((rec['result'], rec['exit']), ('FAIL', 1), rec)
+        self.assertIn('errno=EIO', json.dumps(rec), rec)
+        self.assertIn(str(run.child.pid), json.dumps(rec.get('leader_not_held')), rec)
+
 
 if __name__ == '__main__':
     unittest.main()

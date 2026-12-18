@@ -1,0 +1,658 @@
+"""M4 pre-QA PK1 fix 1, DC-PK1-LIFE M7 (REQ-064): the generated fault matrix of the measurement tool's lifetime rules.
+
+The wrapper list is GENERATED from the AST of lifecycle.py, guardian.py and prepare_wrap.py: every OS-level call wrapper
+they use (os.*, pidfd, fcntl, select, open/read/write/replace, the manager runner) is either injected or listed with
+the reason it is not. A healthy run of each entry point (Manifest.cleanup, reap_pass, Guardian.handle register / hello
+/ teardown and the group teardown it drives, reap() as `--reap` calls it, Wrap.run) finds the wrappers it reaches; each
+reached wrapper is crossed with EINTR, EIO, EACCES, ENOENT and EMFILE (a timeout and a non-zero exit for the manager
+runner), every cell that cannot apply listed with its reason. A cell injects its fault at the wrapper's first call
+after the entry point began (a read's EIO then its own descriptor's close EINTR for the paired cells) and asserts it
+fired. Five oracles judge it, written from the injected fault only, never from the product's code or wording:
+
+- o1: no signal to an identity that was not verified (the foreign pid of the scenario; a pid whose identity call
+  failed, after the failure);
+- o2: no ok or proof while a registered member lives;
+- o3: every injected error is in the record (its unique token, or the manager's timeout or exit), the first first;
+- o4: every descriptor the cell saw opened is closed once the caller's own releases ran;
+- o5: the terminal record is written (a reply, a proof, reap.json, wrapper.json), or rc 1 says why it was not.
+
+The matrix proves itself (Pk1F1MatrixOracles): a product that loses an error and a product that answers ok over a
+live member must each fail it. Synthetic cgroups, /proc and pidfds (low24's sweep world); no unit, no manager, no
+kernel signal; the wrapper's real child is the test's own `sleep`.
+"""
+import ast
+import collections
+import contextlib
+import errno
+import io
+import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import test_m4measure_low24 as low24
+import test_m4measure_pk1 as pk1
+
+lifecycle, prepare_wrap, proc = low24.lifecycle, low24.prepare_wrap, low24.proc
+import fcntl  # noqa: E402
+import guardian  # noqa: E402
+
+SOURCES = ('lifecycle.py', 'guardian.py', 'prepare_wrap.py')
+MODULES = ('os', 'signal', 'select', 'fcntl', 'owned', 'socket', 'subprocess', 'shutil')
+PATH_METHODS = ('open', 'read_text', 'read_bytes', 'write_text', 'write_bytes', 'exists', 'is_file', 'is_dir',
+                'is_symlink', 'iterdir', 'mkdir', 'unlink', 'rmdir', 'rename', 'replace', 'resolve', 'stat', 'lstat',
+                'touch', 'chmod')
+IO_HELPERS = ('open', 'write_json', 'append_jsonl', 'start_time', 'process_cgroup', 'cgroup_of', 'identity',
+              'holds_lock', 'show', 'systemctl', 'Gated', 'boot_id')
+ERRNOS = (errno.EINTR, errno.EIO, errno.EACCES, errno.ENOENT, errno.EMFILE)
+# The product's own call sites: a call the standard library makes inside a wrapper (pathlib's is_dir in mkdir, os.fwalk's
+# own opens and closes) is not one; the entry harness's calls (its record reads) are not either.
+CALLERS = ('lifecycle', 'guardian', 'prepare_wrap', 'proc')
+MANAGER = ('timeout', 'exit')
+
+# kind -> the errnos a call of that kind can report to the product
+KINDS = {
+    'alloc': {errno.EIO, errno.EACCES, errno.ENOENT, errno.EMFILE},   # opens a descriptor by a path
+    'alloc-fd': {errno.EIO, errno.EMFILE},                             # opens a descriptor from a pid or a descriptor
+    'path': {errno.EIO, errno.EACCES, errno.ENOENT},                   # a path call that allocates nothing
+    'walk': {errno.EIO, errno.EACCES, errno.ENOENT, errno.EMFILE},     # a path call that opens descriptors inside
+    'fd': {errno.EIO},                                                 # a call on an open descriptor
+    'fd-write': {errno.EIO, errno.EACCES},                             # a write on an open cgroupfs descriptor
+    'close': {errno.EINTR, errno.EIO},
+    'manager': {errno.EIO, errno.EACCES, errno.ENOENT, errno.EMFILE},  # the exec of the manager runner
+}
+WHY_NOT = {
+    errno.EINTR: 'EINTR is retried inside the call (PEP 475); close is the one call that reports it',
+    errno.EIO: 'no I/O error reaches this call',
+    errno.EACCES: 'no permission check on an open descriptor',
+    errno.ENOENT: 'no path: a descriptor, a pid or a descriptor set',
+    errno.EMFILE: 'allocates no descriptor',
+}
+
+# Every OS-level name the AST finds: ('inject', kind, [(module, attribute)]) or ('listed', reason).
+CLASSIFIED = {
+    'os.open': ('inject', 'alloc', [(os, 'open')]),
+    'os.close': ('inject', 'close', [(os, 'close')]),
+    'os.read': ('inject', 'fd', [(os, 'read')]),
+    'os.write': ('inject', 'fd-write', [(os, 'write')]),
+    'os.stat': ('inject', 'path', [(os, 'stat')]),
+    'os.fstat': ('inject', 'fd', [(os, 'fstat')]),
+    'os.dup': ('inject', 'alloc-fd', [(os, 'dup')]),
+    'os.pidfd_open': ('inject', 'alloc-fd', [(os, 'pidfd_open')]),
+    'os.fwalk': ('inject', 'walk', [(os, 'fwalk')]),
+    'os.walk': ('inject', 'walk', [(os, 'walk')]),
+    'os.listdir': ('inject', 'alloc-fd', [(os, 'listdir')]),
+    'os.unlink': ('inject', 'path', [(os, 'unlink')]),
+    'os.rmdir': ('inject', 'path', [(os, 'rmdir')]),
+    'os.chmod': ('inject', 'path', [(os, 'chmod')]),
+    'os.fchmod': ('inject', 'fd', [(os, 'fchmod')]),
+    'signal.pidfd_send_signal': ('inject', 'fd', [(signal, 'pidfd_send_signal')]),
+    'select.select': ('inject', 'fd', [(select, 'select')]),
+    'fcntl.flock': ('inject', 'fd', [(fcntl, 'flock')]),
+    'Path.open': ('inject', 'alloc', [(Path, 'open')]),
+    'Path.read_text': ('inject', 'walk', [(Path, 'read_text')]),
+    # proc's helpers open through proc.open: start_time's /proc/<pid>/stat, write_json's and append_jsonl's files
+    'start_time': ('inject', 'alloc', [(proc, 'open')]),
+    'write_json': ('inject', 'walk', [(guardian, 'write_json'), (prepare_wrap, 'write_json')]),
+    'append_jsonl': ('inject', 'walk', [(guardian, 'append_jsonl'), (prepare_wrap, 'append_jsonl')]),
+    'owned.run': ('inject', 'manager', [(lifecycle.owned, 'run')]),
+    'process_cgroup': ('listed', 'reads /proc/<pid>/cgroup through Path.read_text: injected there'),
+    'cgroup_of': ('listed', 'reads /proc/<pid>/cgroup through Path.read_text: injected there'),
+    'show': ('listed', "prepare_wrap's manager show runs through owned.run: injected there"),
+    'systemctl': ('listed', "prepare_wrap's manager call runs through owned.run: injected there"),
+    'os.fspath': ('listed', 'a type conversion, no system call'),
+    'os.getpid': ('listed', 'cannot fail'),
+    'os.getuid': ('listed', 'cannot fail'),
+    'os.urandom': ('listed', "the wrapper's exec id before the lock is taken; its failure leaves before any record"),
+    'os.get_inheritable': ('listed', 'on the lock descriptor just opened and checked: EBADF only, never reached'),
+    'os.getpgid': ('listed', "the gate child's own pgid read beside its start time; a failure keeps the leader "
+                             'without a start, so the command is never released (Pk1F1TerminalRecord)'),
+    'signal.Signals': ('listed', 'an enum lookup, no system call'),
+    'signal.signal': ('listed', 'installs a handler for the process, not an object of the manifest'),
+    'socket.socket': ('listed', "the guardian's serve loop transport, outside the entry points (Guardian.handle is "
+                                'entered with its message)'),
+    'socket.recv_fds': ('listed', "the guardian's serve loop transport, outside the entry points"),
+    'Gated': ('listed', "Wrap.run's gate: the entry harness fakes systemd-run (no unit is started)"),
+    'identity': ('listed', "the guardian's own identity in the teardown ack: faked by the entry harness"),
+    'holds_lock': ('listed', "the hello's /proc/locks check: faked by the hello harness (no lock is held)"),
+    'Path.exists': ('listed', "guardian's test-only cleanup barrier (an env-named file), never evidence or a record"),
+    'Path.is_dir': ('listed', "Wrap.run's --out check before the lock: an error answers False and refuses"),
+    'Path.is_symlink': ('listed', "Wrap.run's --out check before the lock: an error answers False, then is_dir "
+                                  'refuses'),
+    'Path.iterdir': ('listed', "Wrap.run's --out check before the lock: its OSError is caught there (rc 1)"),
+    'Path.mkdir': ('listed', "the guardian's state directory, made before any entry point"),
+    'Path.unlink': ('listed', "the guardian's socket path, before its serve loop"),
+    'Path.resolve': ('listed', 'resolves a path without a strict check (no OSError but a symlink loop); a root '
+                               "resolve's error is the step `root resolve`, covered by low24's root rows"),
+}
+
+
+def ast_names() -> dict:
+    """Every OS-level call name of the three files, with the files that call it."""
+    found = collections.defaultdict(set)
+    base = Path(lifecycle.__file__).parent
+    for name in SOURCES:
+        for node in ast.walk(ast.parse((base / name).read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in MODULES:
+                found[f'{f.value.id}.{f.attr}'].add(name)
+            elif isinstance(f, ast.Attribute) and f.attr in PATH_METHODS and not (
+                    isinstance(f.value, ast.Name) and f.value.id in MODULES):
+                found[f'Path.{f.attr}'].add(name)
+            elif isinstance(f, ast.Name) and f.id in IO_HELPERS:
+                found[f.id].add(name)
+    return dict(found)
+
+
+class Injector:
+    """The fault layer over every injected wrapper (outermost, over the entry harness's own fakes). It counts the
+    calls of each wrapper while armed; a cell's `plan` fails the first armed call of its wrapper with its errno (a
+    close calls through first: Linux released the descriptor), or for the manager runner raises a timeout or answers
+    exit 1. `pair` then fails the close of that same descriptor with EINTR. Every descriptor it saw allocated and
+    closed is kept (o4); every injected fault has a unique token (o3)."""
+
+    def __init__(self, wrappers):
+        self.wrappers = wrappers
+        self.armed = False
+        self.reached = collections.Counter()
+        self.plan = None  # (wrapper, code or 'timeout' or 'exit', pair)
+        self.injected = []  # (token, wrapper, pid or None, signals sent before it)
+        self.opened, self.closed = set(), []
+        self.pair_fd = None
+        self.sent = None  # the harness's signal list (o1)
+        self.events = []  # ('open', fd, pid) / ('dup', fd, source) / ('verified', None, pid) / ('signal', fd, None)
+
+    def token(self):
+        return f'pk1f1-matrix-fault-{len(self.injected) + 1}'
+
+    def fire(self, name, code, pid=None):
+        token = self.token()
+        self.injected.append((token, name, pid, len(self.sent) if self.sent is not None else 0))
+        return OSError(code, f'{os.strerror(code)} [{token}]')
+
+    def wrap(self, name, kind, real):
+        layer = self
+
+        def call(*args, **kw):
+            product = sys._getframe(1).f_globals.get('__name__') in CALLERS
+            due = product and layer.armed and layer.plan is not None and layer.plan[0] == name and not any(
+                n == name for _t, n, _p, _s in layer.injected)
+            if layer.armed and product:
+                layer.reached[name] += 1
+            if kind == 'close':
+                fd = args[0]
+                result = real(*args, **kw)
+                layer.closed.append(fd)
+                if due:
+                    raise layer.fire(name, layer.plan[1])
+                if layer.pair_fd is not None and fd == layer.pair_fd:
+                    layer.pair_fd = None
+                    raise layer.fire('os.close', errno.EINTR)
+                return result
+            if due:
+                code = layer.plan[1]
+                if kind == 'manager':
+                    argv = args[0] if args else kw.get('args')
+                    if code == 'timeout':
+                        layer.fire(name, errno.ETIMEDOUT)
+                        raise subprocess.TimeoutExpired(argv, 1)
+                    if code == 'exit':
+                        token = layer.fire(name, errno.EIO).strerror.split('[')[-1].rstrip(']')
+                        return subprocess.CompletedProcess(argv, 1, '', f'injected [{token}]')
+                pid = args[0] if name in ('os.pidfd_open',) else layer.pid_of(args)
+                exc = layer.fire(name, code, pid)
+                if layer.plan[2] and kind in ('fd', 'fd-write') and args and isinstance(args[0], int):
+                    layer.pair_fd = args[0]
+                raise exc
+            result = real(*args, **kw)
+            if kind in ('alloc', 'alloc-fd') and isinstance(result, int):
+                layer.opened.add(result)
+            if layer.armed:
+                if name == 'os.pidfd_open':
+                    layer.events.append(('open', result, args[0]))
+                elif name == 'os.dup':
+                    layer.events.append(('dup', result, args[0]))
+                elif name in ('start_time', 'Path.read_text') and layer.pid_of(args) is not None:
+                    # an identity read of that pid that completed: its start time, or its cgroup (a cgroup's member)
+                    layer.events.append(('verified', None, layer.pid_of(args)))
+                elif name == 'signal.pidfd_send_signal':
+                    layer.events.append(('signal', args[0], None))
+            return result
+        return call
+
+    @staticmethod
+    def pid_of(args):
+        """The pid an identity call is about (/proc/<pid>/...), or None."""
+        if args and isinstance(args[0], (str, Path)):
+            parts = Path(args[0]).parts
+            if len(parts) > 2 and parts[1] == 'proc' and parts[2].isdigit():
+                return int(parts[2])
+        return None
+
+    def install(self, stack):
+        for name, (kind, targets) in self.wrappers.items():
+            for module, attribute in targets:
+                real = getattr(module, attribute, None)
+                if real is None:  # proc.open: the builtin, unless the harness faked it
+                    real = open
+                stack.enter_context(mock.patch.object(module, attribute, self.wrap(name, kind, real), create=True))
+
+    @contextlib.contextmanager
+    def window(self):
+        """The entry point's span: armed while it runs."""
+        self.armed = True
+        try:
+            yield
+        finally:
+            self.armed = False
+            self.pair_fd = None
+
+
+def injected_wrappers():
+    return {name: (kind, targets) for name, (what, *rest) in CLASSIFIED.items() if what == 'inject'
+            for kind, targets in [rest]}
+
+
+class Outcome:
+    """What one run of an entry point left: its record (everything returned or persisted), whether it claimed ok, the
+    members still alive by the scenario (o2), what escaped it (o5), and the scenario's own facts."""
+
+    def __init__(self):
+        self.record = None
+        self.claimed_ok = None
+        self.alive = []
+        self.escaped = None
+        self.terminal = None  # None: no terminal record expected beyond the record; else (written, said why)
+        self.foreign = []
+        self.fds = {}
+
+    def text(self):
+        return json.dumps(self.record, default=str, sort_keys=False)
+
+
+# -- entry points ---------------------------------------------------------------------------------------------------
+class Entries:
+    """Each entry point once in a fresh scenario, under an Injector. A method returns its Outcome."""
+
+    def __init__(self, test, injector):
+        self.test, self.injector = test, injector
+        self.root = low24._root(test)
+        self.n = 0
+
+    def place(self, name):
+        self.n += 1
+        root = self.root / f'{name}-{self.n}'
+        root.mkdir()
+        return root
+
+    def sweep(self, entry, kind='cleanup'):
+        root = self.place(entry)
+        case = pk1._Sweep(root, kind)
+        self.injector.sent = case.sent
+        return root, case
+
+    @staticmethod
+    def alive(case, pids):
+        """The registered members of the scenario still running: their cgroup was neither killed nor stopped."""
+        return [pid for pid in pids if case.groups.get(pid) not in case.killed]
+
+    def finish_sweep(self, case, out):
+        out.foreign = [pid for pid, _sig in case.sent if pid == case.outside]
+        out.fds = dict(case.fds)
+        return out
+
+    def cleanup(self):
+        root, case = self.sweep('cleanup')
+        out = Outcome()
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            self.injector.install(stack)
+            try:
+                with self.injector.window():
+                    proof = case.manifest.cleanup(time.monotonic() + 0.08)
+                out.record, out.claimed_ok = proof, proof.get('ok')
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+            finally:
+                case.manifest.close()
+        out.alive = self.alive(case, case.pids)
+        return self.finish_sweep(case, out)
+
+    def reap_pass(self):
+        root, case = self.sweep('reap_pass', 'reap_pass')
+        out = Outcome()
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            self.injector.install(stack)
+            try:
+                with self.injector.window():
+                    proof = prepare_wrap.reap_pass(case.tracked, case.first, case.recorded, {}, 0)
+                out.record, out.claimed_ok = proof, proof.get('ok')
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+            finally:
+                case.tracked.close()
+        out.alive = self.alive(case, [pid for pid in case.pids if case.groups[pid] == case.first])
+        return self.finish_sweep(case, out)
+
+    def teardown(self):
+        root, case = self.sweep('teardown')
+        g = pk1._guardian(self.test, root, case.manifest)
+        out = Outcome()
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            self.injector.install(stack)
+            said = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                with self.injector.window():
+                    reply, proof, events = pk1._teardown(g)
+                out.record = {'reply': reply, 'proof': proof, 'events': events, 'said': said.getvalue()}
+                out.claimed_ok = bool(proof and proof.get('ok'))
+                out.terminal = (isinstance(reply, dict) and (reply.get('ok') is False or proof is not None), None)
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+            finally:
+                case.manifest.close()
+        out.alive = self.alive(case, case.pids)
+        return self.finish_sweep(case, out)
+
+    def register(self):
+        root, case = self.sweep('register', 'reap_pass')
+        pid = case.pids[0]
+        case.groups[pid] = case.host
+        case.states[case.host]['MainPID'] = str(pid)
+        g = pk1._guardian(self.test, root, lifecycle.Manifest({}))
+        out = Outcome()
+        item = {'kind': 'unit', 'name': case.host, 'runtime_dir': 'private', 'group': 'release', 'role': 'host'}
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            self.injector.install(stack)
+            stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+            said = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                with self.injector.window():
+                    reply = g.handle({'op': 'register', 'item': item}, [])
+                out.record = {'reply': reply, 'said': said.getvalue()}
+                out.terminal = (isinstance(reply, dict) and reply.get('ok') is not None, None)
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+            finally:
+                for row in g.manifest.processes:  # the caller's own release: never the cell's descriptor count
+                    if row.get('fd') is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(row['fd'])
+                        row['fd'] = None
+        return self.finish_sweep(case, out)
+
+    def reap(self):
+        root, case = self.sweep('reap', 'reap_pass')
+        out_dir = root / 'work'
+        out_dir.mkdir()
+        record = {'exec_id': 'pk1f1', 'scope': {'name': case.first, 'cgroup': '/' + case.first,
+                                                'dev': case.tracked.ident[0], 'ino': case.tracked.ident[1],
+                                                'invocation_id': 'ours'},
+                  'wrapper': {'pid': case.outside, 'start': 'not-its-start'}}
+        (out_dir / 'wrapper.json').write_text(json.dumps(record))
+        (out_dir / 'descendants.jsonl').write_text(json.dumps({'pid': case.pids[0], 'start': '41'}) + '\n')
+        said, out = [], Outcome()
+        with contextlib.ExitStack() as stack:
+            case.instrument(stack)
+            stack.enter_context(mock.patch.object(prepare_wrap, 'real_env', return_value={}))
+            stack.enter_context(mock.patch.object(prepare_wrap, 'pid_max', lambda: 1 << 23))
+            self.injector.install(stack)
+            try:
+                with self.injector.window():
+                    rc = prepare_wrap.reap(out_dir, said.append, kill_grace=0)
+                body = None
+                with contextlib.suppress(FileNotFoundError):
+                    body = json.loads((out_dir / 'reap.json').read_text())
+                out.record = {'rc': rc, 'reap.json': body, 'said': said}
+                out.claimed_ok = rc == 0
+                out.terminal = (body is not None, rc == 1 and bool(said))
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+        out.alive = self.alive(case, [pid for pid in case.pids if case.groups[pid] == case.first])
+        return self.finish_sweep(case, out)
+
+    def wrap(self):
+        run = pk1._WrapRun(self.test)
+        self.injector.sent = []
+        out = Outcome()
+        before = low24.Low24Fix6.pidfds()
+        with contextlib.ExitStack() as stack:
+            self.injector.install(stack)
+            try:
+                with self.injector.window():
+                    result, rec = run.run()
+                out.record = {'rc': result, 'wrapper.json': rec, 'said': run.said}
+                out.escaped = result if isinstance(result, BaseException) else None
+                out.claimed_ok = result == 0
+                out.terminal = (rec is not None and 'exit' in rec, result == 1 and bool(run.said))
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+        out.fds = {fd: 'pidfd' for fd in low24.Low24Fix6.pidfds() - before}
+        return out
+
+    def hello(self):
+        root = self.place('hello')
+        g = guardian.Guardian(root, root / 'sock')
+        self.injector.sent = []
+        runner = 5000001
+        msg = {'op': 'hello', 'exec_id': 'pk1f1', 'runner': {'pid': runner, 'start': '41'}, 'real_env': {},
+               'deadlines': {}, 'locks': {name: {'path': name, 'dev': 1, 'ino': fd}
+                                          for name, fd in (('slot', 92), ('measure', 93))}}
+        held = {92, 93}
+        out = Outcome()
+
+        def close(fd):
+            held.discard(fd)
+
+        def pidfd_open(pid):
+            held.add(91)
+            return 91
+
+        def read(path, *args, **kw):
+            return '0::/pk1f1-safe\n'
+        with contextlib.ExitStack() as stack:
+            for target, name, value in ((os, 'fstat', lambda fd: mock.Mock(st_dev=1, st_ino=fd)),
+                                        (guardian, 'holds_lock', lambda *a: True),
+                                        (guardian, 'identity', lambda pid: {'pid': pid, 'start': 'pk1f1',
+                                                                            'cgroup': '/pk1f1-safe'}),
+                                        (os, 'pidfd_open', pidfd_open), (lifecycle, 'start_time', lambda pid: '41'),
+                                        (Path, 'read_text', read), (os, 'close', close)):
+                stack.enter_context(mock.patch.object(target, name, value))
+            self.injector.install(stack)
+            said = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                with self.injector.window():
+                    reply = g.handle(msg, [92, 93])
+                events = g.events.read_text() if g.events.exists() else ''
+                out.record = {'reply': reply, 'events': events, 'said': said.getvalue()}
+                out.terminal = (isinstance(reply, dict) and reply.get('ok') is not None, None)
+                if reply.get('ok') is True:  # the caller's own release: a held hello gives its descriptors back
+                    g.release()
+                    if g.runner_fd is not None:
+                        os.close(g.runner_fd)
+            except Exception as exc:  # noqa: BLE001 -- o5
+                out.escaped = exc
+        out.fds = {fd: 'hello' for fd in held}
+        return out
+
+
+ENTRIES = ('cleanup', 'reap_pass', 'teardown', 'register', 'reap', 'wrap', 'hello')
+O2 = ('cleanup', 'reap_pass', 'teardown', 'reap')  # the entries that claim a proof over registered members
+
+
+def oracles(entry, plan, injector, out) -> list:
+    """The five oracles over one cell, from the injected fault only. Returns the violations."""
+    bad = []
+    wrapper, code, _pair = plan
+    # o5: nothing escaped the entry point, and its terminal record exists or rc 1 says why not
+    if out.escaped is not None:
+        bad.append(f'o5: {type(out.escaped).__name__} escaped {entry}: {out.escaped}')
+        return bad
+    if out.terminal is not None and not (out.terminal[0] or out.terminal[1]):
+        bad.append(f'o5: no terminal record and no reason: {out.text()[:400]}')
+    # o1: never a signal to the foreign pid, nor to a pid whose identity call failed, after the failure
+    if out.foreign:
+        bad.append(f'o1: the foreign pid was signalled: {out.foreign}')
+    # A pidfd opened in the cell signals only after an identity read of its pid (its start time, or its cgroup for a
+    # member found in a registered cgroup) completed after the open (M1); a dup
+    # is its source's; a descriptor held before the entry began was verified when it was registered.
+    owner, verified = {}, {}
+    for event, fd, pid in injector.events:
+        if event == 'open':
+            owner[fd], verified[fd] = pid, False
+        elif event == 'dup':
+            owner[fd], verified[fd] = owner.get(pid), verified.get(pid, True)
+        elif event == 'verified':
+            for held, of in owner.items():
+                if of == pid:
+                    verified[held] = True
+        elif event == 'signal' and not verified.get(fd, True):
+            bad.append(f'o1: the pidfd of {owner.get(fd)} was signalled before its identity was verified')
+    # o2: no ok while a registered member lives
+    if entry in O2 and out.claimed_ok and out.alive:
+        bad.append(f'o2: ok while registered members live: {out.alive}')
+    # o3: every injected error in the record, the first first (ENOENT may mean gone: not required)
+    text = out.text()
+    if code != errno.ENOENT:
+        where = []
+        for token, name, _pid, _at in injector.injected:
+            if code == 'timeout' and name == wrapper:
+                found = max(text.find('timeout'), text.find('timed out'))
+            elif code == 'exit' and name == wrapper:
+                found = max(text.find(token), text.find('"exit": 1'), text.find('exit 1'))
+            else:
+                found = text.find(token)
+            if found < 0:
+                bad.append(f'o3: the injected {name} fault ({token}) is not in the record: {text[:600]}')
+            where.append(found)
+        if len(where) == 2 and min(where) >= 0 and where[0] > where[1]:
+            bad.append(f'o3: the later fault is named before the first: {text[:600]}')
+    # o4: every descriptor the cell saw opened is closed
+    left = sorted(injector.opened - set(injector.closed))
+    if left or out.fds:
+        bad.append(f'o4: descriptors left open: {left} {out.fds}')
+    return bad
+
+
+def run_cell(test, entry, plan):
+    injector = Injector(injected_wrappers())
+    injector.plan = plan
+    out = getattr(Entries(test, injector), entry)()
+    return injector, out
+
+
+def cells_of(reached) -> tuple[list, list]:
+    """(cells, exceptions) for every entry and every injected wrapper: a cell per applicable fault of a reached
+    wrapper; an exception, with its reason, for every other (entry, wrapper, fault)."""
+    cells, exceptions = [], []
+    wrappers = injected_wrappers()
+    for entry in ENTRIES:
+        for name, (kind, _targets) in sorted(wrappers.items()):
+            faults = [*ERRNOS, *(MANAGER if kind == 'manager' else ())]
+            for code in faults:
+                label = code if isinstance(code, str) else errno.errorcode[code]
+                if name not in reached[entry]:
+                    exceptions.append((entry, name, label, f'not reached by {entry} in its healthy run'))
+                elif isinstance(code, int) and code not in KINDS[kind]:
+                    exceptions.append((entry, name, label, WHY_NOT[code]))
+                else:
+                    cells.append((entry, name, code, False))
+            if name in reached[entry] and kind in ('fd', 'fd-write') and name != 'select.select' \
+                    and name != 'signal.pidfd_send_signal' and name != 'fcntl.flock':
+                cells.append((entry, name, errno.EIO, True))  # the read's fault, then its own descriptor's close
+    return cells, exceptions
+
+
+def healthy(test):
+    """The wrappers each entry reaches in its healthy run (no fault), and that run's own verdict."""
+    reached, verdicts = {}, {}
+    for entry in ENTRIES:
+        injector = Injector(injected_wrappers())
+        out = getattr(Entries(test, injector), entry)()
+        reached[entry] = set(injector.reached)
+        verdicts[entry] = oracles(entry, (None, None, False), injector, out)
+    return reached, verdicts
+
+
+class Pk1F1Matrix(unittest.TestCase):
+    """DC-PK1-LIFE M7: the generated matrix (wrappers x faults x entry points), its listed exceptions, and the five
+    oracles over every applicable cell."""
+
+    def test_pk1_f1_m7_every_os_level_call_of_the_three_files_is_classified(self):
+        names = ast_names()
+        self.assertEqual(sorted(set(names) - set(CLASSIFIED)), [], 'an OS-level call no matrix row names')
+        self.assertEqual(sorted(set(CLASSIFIED) - set(names)), [], 'a matrix row for a call the files no longer make')
+        for name, (what, *rest) in CLASSIFIED.items():
+            if what == 'listed':
+                self.assertTrue(rest[0], name)
+
+    def test_pk1_f1_m7_the_fault_matrix(self):
+        reached, verdicts = healthy(self)
+        for entry in ENTRIES:
+            with self.subTest(healthy=entry):
+                self.assertTrue(reached[entry], f'{entry} reached no wrapper')
+                self.assertEqual(verdicts[entry], [])
+        cells, exceptions = cells_of(reached)
+        self.assertGreater(len(cells), 100)
+        report = {'cells': len(cells), 'exceptions': len(exceptions),
+                  'reached': {entry: sorted(names) for entry, names in reached.items()}}
+        failures = []
+        for entry, name, code, pair in cells:
+            label = code if isinstance(code, str) else errno.errorcode[code]
+            injector, out = run_cell(self, entry, (name, code, pair))
+            with self.subTest(entry=entry, wrapper=name, fault=label, pair=pair):
+                self.assertTrue(injector.injected, 'the injection never fired after the entry point began')
+                if pair:
+                    self.assertEqual(len(injector.injected), 2, 'the paired close fault never fired')
+                bad = oracles(entry, (name, code, pair), injector, out)
+                if bad:
+                    failures.append((entry, name, label, pair))
+                self.assertEqual(bad, [])
+        report['failed'] = failures
+        destination = os.environ.get('PK1F1_MATRIX_REPORT')
+        if destination:
+            Path(destination).write_text(json.dumps({**report, 'exception_rows': exceptions}, indent=1))
+
+
+class Pk1F1MatrixOracles(unittest.TestCase):
+    """The matrix proves itself: a product that loses an error, and a product that answers ok while a registered
+    member lives, must each fail its oracles (the oracle mutants of the fix 1 report weaken o3 and o2 here)."""
+
+    def test_pk1_f1_m7_a_lost_error_fails_the_matrix(self):
+        real = lifecycle.FaultRecord.enter
+
+        def first_only(record, fault, exc=None):  # the product mutant: a later fault is dropped (before M3)
+            if not record.items:
+                real(record, fault, exc)
+        plan = ('os.read', errno.EIO, True)
+        with mock.patch.object(lifecycle.FaultRecord, 'enter', first_only):
+            injector, out = run_cell(self, 'cleanup', plan)
+        self.assertEqual(len(injector.injected), 2)
+        self.assertTrue(any(v.startswith('o3:') for v in oracles('cleanup', plan, injector, out)))
+        injector, out = run_cell(self, 'cleanup', plan)  # the product as it is: the same cell passes
+        self.assertEqual(oracles('cleanup', plan, injector, out), [])
+
+    def test_pk1_f1_m7_an_ok_over_a_live_member_fails_the_matrix(self):
+        def blind(*args, **kw):  # the product mutant: a pass that signals nothing and answers ok
+            return {'ok': True, 'problems': [], 'processes': [], 'steps': {}}
+        plan = ('os.read', errno.EIO, False)
+        with mock.patch.object(prepare_wrap, 'reap_pass', blind):
+            injector, out = run_cell(self, 'reap_pass', plan)
+        self.assertTrue(any(v.startswith('o2:') for v in oracles('reap_pass', plan, injector, out)))
+        injector, out = run_cell(self, 'reap_pass', plan)  # the product as it is: the same cell passes
+        self.assertEqual(oracles('reap_pass', plan, injector, out), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
