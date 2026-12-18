@@ -630,16 +630,23 @@ class Pk1F1MatrixOracles(unittest.TestCase):
     member lives, must each fail its oracles (the oracle mutants of the fix 1 report weaken o3 and o2 here)."""
 
     def test_pk1_f1_m7_a_lost_error_fails_the_matrix(self):
+        """o3 both ways, on the paired cell (a read's EIO, then its own descriptor's close EINTR): a product whose
+        recording drops every fault loses the close's (o3: not in the record); one that keeps only the first fault it
+        is given names the close's first (o3: the later before the first)."""
         real = lifecycle.FaultRecord.enter
 
         def first_only(record, fault, exc=None):  # the product mutant: a later fault is dropped (before M3)
             if not record.items:
                 real(record, fault, exc)
         plan = ('os.read', errno.EIO, True)
-        with mock.patch.object(lifecycle.FaultRecord, 'enter', first_only):
-            injector, out = run_cell(self, 'cleanup', plan)
-        self.assertEqual(len(injector.injected), 2)
-        self.assertTrue(any(v.startswith('o3:') for v in oracles('cleanup', plan, injector, out)))
+        for label, mutant, says in (('enters nothing', lambda record, fault, exc=None: None, 'is not in the record'),
+                                    ('keeps the first given', first_only, 'named before the first')):
+            with self.subTest(mutant=label):
+                with mock.patch.object(lifecycle.FaultRecord, 'enter', mutant):
+                    injector, out = run_cell(self, 'cleanup', plan)
+                self.assertEqual(len(injector.injected), 2)
+                found = oracles('cleanup', plan, injector, out)
+                self.assertTrue(any(v.startswith('o3:') and says in v for v in found), found)
         injector, out = run_cell(self, 'cleanup', plan)  # the product as it is: the same cell passes
         self.assertEqual(oracles('cleanup', plan, injector, out), [])
 
