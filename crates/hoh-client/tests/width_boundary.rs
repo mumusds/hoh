@@ -3115,3 +3115,215 @@ fn test_015_r307_absolute_include_becomes_a_sibling_file() {
     let kept = rewrite_missing_includes("const T: &str = include_str!(\"local.txt\");\n");
     assert!(kept.contains("local.txt"), "{kept}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// E1 (Amendment 4): untrimmed MIR of the width module, one normalisation, body and line.
+// Red: the production judge is the unimplemented sentinel. The next commit replaces it.
+
+fn e1_compare(_product: &str, _guard: &str) -> Result<(), String> {
+    Err("rule=E1 body=unimplemented line=1".to_owned())
+}
+
+fn e1_tree(_root: &Path) -> Result<Vec<(&'static str, usize, usize)>, String> {
+    Err("rule=E1 body=unimplemented line=1".to_owned())
+}
+
+fn canonical_repo() -> Result<PathBuf, String> {
+    repo_root().canonicalize().map_err(|err| err.to_string())
+}
+
+fn apply_x1(_root: &Path) -> Result<(), String> {
+    Err("rule=E1 body=plant-x1 line=1".to_owned())
+}
+
+fn apply_x2(_root: &Path) -> Result<(), String> {
+    Err("rule=E1 body=plant-x2 line=1".to_owned())
+}
+
+fn plant_case(label: &str, _apply: fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    Err(format!("rule=E1 body={label} line=unimplemented"))
+}
+
+#[test]
+fn test_015_e1_renamed_callee_is_rejected() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = width::bar() -> [return: bb1, unwind continue];
+    }
+    bb1: { return; }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = width::baz() -> [return: bb1, unwind continue];
+    }
+    bb1: { return; }
+}
+";
+    let err = e1_compare(product, guard).expect_err("renamed callee");
+    assert_eq!(err, "rule=E1 body=width::foo line=3");
+    assert!(!err.contains("bar") && !err.contains("baz"), "{err}");
+}
+
+#[test]
+fn test_015_e1_missing_closure_is_rejected() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+fn width::foo::{closure#0}(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    let err = e1_compare(product, guard).expect_err("missing closure");
+    assert_eq!(err, "rule=E1 body=width::foo::{closure#0} line=missing");
+}
+
+#[test]
+fn test_015_e1_extra_promoted_is_rejected() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+const width::foo::promoted[0]: usize = const 1_usize;
+";
+    let err = e1_compare(product, guard).expect_err("extra promoted");
+    assert_eq!(err, "rule=E1 body=width::foo::promoted[0] line=extra");
+}
+
+#[test]
+fn test_015_e1_span_on_another_line_is_rejected() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = const {closure@crates/hoh-client/src/width/foo.rs:10:1: 10:2};
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = const {closure@tools/width-nostd/src/width/foo.rs:11:1: 11:2};
+        return;
+    }
+}
+";
+    let err = e1_compare(product, guard).expect_err("span line");
+    assert_eq!(err, "rule=E1 body=width::foo line=3");
+    assert!(
+        !err.contains("foo.rs") && !err.contains("10:1") && !err.contains("11:1"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_015_e1_written_normalisation_matches() {
+    let product = "\
+fn width::foo(_1: &hoh_client::width::Foo, _2: &mut std::fmt::Formatter<'_>) -> std::result::Result<(), std::fmt::Error> {
+    bb0: {
+        _0 = const {closure@crates/hoh-client/src/width/foo.rs:4:1: 4:2};
+        _1 = alloc::string::String::new() -> [return: bb1, unwind continue];
+        _2 = const {closure@crates/hoh-client/src/width.rs:8:1: 8:4};
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: &hoh_width_nostd::width::Foo, _2: &mut core::fmt::Formatter<'_>) -> core::result::Result<(), core::fmt::Error> {
+    bb0: {
+        _0 = const {closure@tools/width-nostd/src/width/foo.rs:4:1: 4:2};
+        _1 = std::string::String::new() -> [return: bb1, unwind continue];
+        _2 = const {closure@tools/width-nostd/src/width.rs:8:1: 8:4};
+        return;
+    }
+}
+";
+    e1_compare(product, guard).expect("written mappings");
+}
+
+#[test]
+fn test_015_e1_std_only_root_is_not_collapsed() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = std::env::var(\"HOH_R3_X1\") -> [return: bb1, unwind continue];
+        return;
+    }
+}
+";
+    let guard = "\
+fn width::foo(_1: ()) -> () {
+    bb0: {
+        _0 = core::env::var(\"HOH_R3_X1\") -> [return: bb1, unwind continue];
+        return;
+    }
+}
+";
+    let err = e1_compare(product, guard).expect_err("std-only root");
+    assert_eq!(err, "rule=E1 body=width::foo line=3");
+    assert!(!err.contains("env"), "{err}");
+}
+
+#[test]
+fn test_015_e1_does_not_strip_width_prefix() {
+    let product = "\
+fn width::foo(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    let guard = "\
+fn foo(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    let err = e1_compare(product, guard).expect_err("bare name");
+    assert_eq!(err, "rule=E1 body=width::foo line=missing");
+}
+
+#[test]
+fn test_015_e1_distinct_impl_spans_stay_distinct() {
+    let mir = "\
+fn width::classify::<impl at crates/hoh-client/src/width/classify.rs:26:10: 26:15>::fmt(_1: ()) -> () {
+    bb0: { return; }
+}
+fn width::classify::<impl at crates/hoh-client/src/width/classify.rs:29:1: 29:19>::fmt(_1: ()) -> () {
+    bb0: { return; }
+}
+";
+    e1_compare(mir, mir).expect("two impls");
+}
+
+#[test]
+fn test_015_e1_unplanted_profiles_match() -> Result<(), String> {
+    let root = canonical_repo()?;
+    for (profile, product, guard) in e1_tree(&root)? {
+        println!("E1 profile={profile} product={product} guard={guard}");
+        if product != guard {
+            return Err(format!("rule=E1 profile={profile} body=count line=1"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_e1_x1_plant_passes_guards_and_fails_by_body() -> Result<(), String> {
+    plant_case("X1", apply_x1)
+}
+
+#[test]
+fn test_015_e1_x2_plant_passes_guards_and_fails_by_body() -> Result<(), String> {
+    plant_case("X2", apply_x2)
+}
