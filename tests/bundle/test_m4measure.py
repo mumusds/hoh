@@ -2126,12 +2126,20 @@ def anchoring(stack,anchors=None):
     every read of a sampled process is relative to its /proc directory), so a fake of an anchored reader, which takes
     that descriptor, finds the process it reads."""
     from unittest.mock import patch
+    import contextlib
     anchors={} if anchors is None else anchors;real=admission.proc_dir
+    @contextlib.contextmanager
     def proc_dir(p):
-        d=real(p);anchors[d]=p
-        return d
+        with real(p) as d:
+            anchors[d]=p
+            yield d
     stack.enter_context(patch.object(admission,'proc_dir',side_effect=proc_dir))
     return anchors
+def held_dir(test,pid):
+    """The /proc directory descriptor of `pid` (proc.proc_dir), held until `test` ends."""
+    import contextlib
+    stack=contextlib.ExitStack();test.addCleanup(stack.close)
+    return stack.enter_context(proc.proc_dir(pid))
 TREE={'tree_cgroups':['/user.slice/m/hoh-m4-manager-x.scope'],'declared_cgroups':['/system.slice/systemd-journald.service'],
       'guardian_cgroup':'/user.slice/m/app.slice/hoh-m4-guardian-x.service','runner_cgroup':'/user.slice/session-1.scope'}
 KERNEL={'pid':2,'tid':2,'start':'0','comm':'kworker/0:1','cgroup':'/','kthread':True,'runner_descendant':False}
@@ -3905,12 +3913,11 @@ class C5FixRound3(unittest.TestCase):
         from unittest.mock import patch
         cg='/user.slice/m/app.slice/run-p40-i1.scope';pid=os.getpid();start=proc.start_time(pid)
         def denied(path):raise PermissionError(13,'Permission denied',path)
-        w=window(1.0);d=proc.proc_dir(pid)
-        try:
+        w=window(1.0)
+        with proc.proc_dir(pid) as d:
             with patch.object(admission,'cgroup_at',return_value=cg),patch.object(lifecycle,'cgroup_id',side_effect=denied):
                 units=admission.idents(cg)
                 admission.observe(w,d,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None)
-        finally:os.close(d)
         t=w['tasks'][0]
         self.assertEqual((t['identity'],t.get('lost')),('lost','changed'),t)
         v=admission.evaluate([w,window(2.0)],0.5,2.5,dict(TREE,tree_cgroups=[cg]))
@@ -4158,13 +4165,12 @@ class C5Fix3(unittest.TestCase):
         import errno
         pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
         units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        w=window(1.0);fd=os.pidfd_open(pid);self.addCleanup(os.close,fd);d=proc.proc_dir(pid)
-        try:
+        w=window(1.0);fd=os.pidfd_open(pid);self.addCleanup(os.close,fd)
+        with proc.proc_dir(pid) as d:
             with patch.object(admission,'cgroup_at',side_effect=ProcessLookupError(errno.ESRCH,'No such process')), \
                  patch.object(admission,'exit_cgroup',side_effect=lambda fd:exit_cgroup(leaf)), \
                  patch.object(admission,'idents',side_effect=lambda c:units_after if units_after is not None else units):
                 admission.observe(w,d,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf,fd if bound else None)
-        finally:os.close(d)
         return w['tasks'][0]
     def test_c5fix3_c_the_exit_record_closes_the_bracket_only_for_its_own_cgroup_and_a_bound_pidfd(self):
         t=self.reaped_observe(lambda leaf:leaf[1])
@@ -4181,7 +4187,7 @@ class C5Fix3(unittest.TestCase):
         from unittest.mock import patch
         child=subprocess.Popen(['sleep','30']);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
         start=proc.start_time(child.pid);cg=proc.cgroup_of(child.pid);units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        d=proc.proc_dir(child.pid);self.addCleanup(os.close,d)
+        d=held_dir(self,child.pid)
         self.assertTrue(admission.bound(d,start))
         self.assertFalse(admission.bound(d,str(int(start)+1)),'another start time is another process')
         child.kill();child.wait()
@@ -4261,7 +4267,7 @@ class C5Fix3Fix1(unittest.TestCase):
         with patch.object(proc,'stat_fields',side_effect=cut):
             self.assertIsNone(proc.lineage(me,start),'a chain cut by a failed read is unknown')
         # DC-NG-ANCHOR: the sampler's form reads that stat through the process's directory, the chain above as lineage.
-        d=proc.proc_dir(me);self.addCleanup(os.close,d)
+        d=held_dir(self,me)
         self.assertEqual(proc.lineage_at(d,start),proc.ancestors(me))
         self.assertIsNone(proc.lineage_at(d,str(int(start)+1)),'another start time is another process')
         with patch.object(proc,'stat_fields',side_effect=cut):
@@ -4279,14 +4285,12 @@ class C5Fix3Fix1(unittest.TestCase):
         units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
         def start_at(d):raise ProcessLookupError(errno.ESRCH,'No such process')  # reaped: ESRCH through its directory
         first=[units_again]  # the closing read's answer; a read again later (reaped) answers as before the states
-        d=proc.proc_dir(pid)
-        try:
+        with proc.proc_dir(pid) as d:
             with patch.object(admission,'cgroup_at',return_value=again), \
                  patch.object(admission,'idents',side_effect=lambda c:first.pop() if first else units), \
                  patch.object(admission,'start_at',side_effect=start_at), \
                  patch.object(admission,'exit_cgroup',return_value=leaf[1]):
                 return admission.closing_reads(d,pid,start,cg,units,None,leaf,-1)[2:]
-        finally:os.close(d)
     def test_c5fix3_r101_an_observed_change_is_decided_before_the_start_time_read(self):
         # C5FIX3-R-101: the closing reads saw the process in another cgroup (a migration) or a unit identity that could
         # not be read (C5FIX-401), then the start time read failed: the change was discarded and the exit record of the
@@ -4648,11 +4652,14 @@ class NoiseGone01Anchor(unittest.TestCase):
             if hasattr(admission,name):
                 stack.enter_context(patch.object(admission,name,side_effect=anchored(kind,getattr(admission,name))))
         if hasattr(admission,'proc_dir'):
+            import contextlib
             real_dir=admission.proc_dir
+            @contextlib.contextmanager
             def proc_dir(p):
                 if p in pids and opened:opened(p)
-                d=real_dir(p);anchors[d]=p
-                return d
+                with real_dir(p) as d:
+                    anchors[d]=p
+                    yield d
             stack.enter_context(patch.object(admission,'proc_dir',side_effect=proc_dir))
         elif opened:  # bcfcd1eb3 opens no directory: its first read of the process stands for it
             first=set()
@@ -4949,7 +4956,7 @@ class NoiseGone01Anchor(unittest.TestCase):
         code='import threading,time\nthreading.Thread(target=time.sleep,args=(60,),daemon=True).start()\ntime.sleep(60)'
         child=subprocess.Popen([sys.executable,'-c',code]);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
         wait_for(lambda:len(os.listdir(f'/proc/{child.pid}/task'))==2,10,'the child runs two threads')
-        d=proc.proc_dir(child.pid);self.addCleanup(os.close,d)
+        d=held_dir(self,child.pid)
         start=proc.start_at(d);tids=proc.tasks_at(d)
         self.assertEqual(sorted(tids),sorted(int(t) for t in os.listdir(f'/proc/{child.pid}/task')))
         self.assertTrue(admission.bound(d,start))
@@ -4993,7 +5000,7 @@ class NoiseGone01Anchor(unittest.TestCase):
         for code in (errno.EMFILE,errno.ENFILE,errno.ENOMEM,errno.EACCES,errno.EIO):
             with self.subTest(errno=errno.errorcode[code]):
                 self.assertEqual(admission.unread(OSError(code,os.strerror(code))),'unreadable')
-        d=proc.proc_dir(os.getpid());self.addCleanup(os.close,d)
+        d=held_dir(self,os.getpid())
         for name,raw in (('no command name',b'1 S 0 0'),('not ASCII',b'1 (x) \xff R'),('too short',b'1 (x) R 0')):
             with self.subTest(stat=name):
                 with patch.object(proc,'read_at',return_value=raw):
@@ -5077,11 +5084,10 @@ class C5Fix3UserManager(unittest.TestCase):
         self.assertEqual(admission.classify(JOURNAL,tree),'declared','another declared service as before')
         # The sampler reads the process start of a task in a user manager's init.scope (a thread's own start differs).
         from unittest.mock import patch
-        pid=os.getpid();start=proc.start_time(pid);w=window(1.0);d=proc.proc_dir(pid)
-        try:
+        pid=os.getpid();start=proc.start_time(pid);w=window(1.0)
+        with proc.proc_dir(pid) as d:
             with patch.object(admission,'cgroup_at',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
                 admission.observe(w,d,pid,start,self.SCOPE,{},[(pid,proc.stat_fields(pid,pid))],None,None)
-        finally:os.close(d)
         self.assertEqual(w['tasks'][0]['process_start'],start,w)
     def test_c5fix3_um_a_change_of_the_binding_at_cleanup_voids_the_run(self):
         b=self.bound()
@@ -5307,11 +5313,10 @@ class C5Fix3UserManager(unittest.TestCase):
         t=threading.Thread(target=lambda:(tid.append(threading.get_native_id()),ready.set(),done.wait(10)))
         t.start();self.addCleanup(t.join);self.addCleanup(done.set);ready.wait(10)
         f=proc.stat_fields(pid,tid[0]);self.assertNotEqual(f[19],start,'the thread started on a later tick')
-        w=window(1.0);d=proc.proc_dir(pid)
-        try:
+        w=window(1.0)
+        with proc.proc_dir(pid) as d:
             with patch.object(admission,'cgroup_at',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
                 admission.observe(w,d,pid,start,self.SCOPE,{},[(tid[0],f)],None,None)
-        finally:os.close(d)
         task=w['tasks'][0]
         self.assertEqual((task['tid'],task['start'],task['process_start']),(tid[0],f[19],start),task)
     def test_c5fix3_r353_an_uppercase_fixture_digest_is_refused_at_admission(self):

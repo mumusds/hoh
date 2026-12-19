@@ -1,6 +1,7 @@
 """Kernel identities read from /proc and small file helpers shared by the M4 measurement tools (CR-028 §5.1)."""
 from __future__ import annotations
-import datetime, errno, hashlib, json, os, subprocess, sys, threading, time
+import contextlib, datetime, errno, hashlib, json, os, subprocess, sys, threading, time
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -78,11 +79,16 @@ def lineage(pid: int, start: str) -> list[tuple[int, str]] | None:
         return None
 
 
-def proc_dir(pid: int) -> int:
-    """A descriptor of the directory /proc/<pid> (DC-NG-ANCHOR A1), for the readers below; the caller closes it. It
-    names the process that had the pid when it was opened: once that process is reaped, every read relative to it fails
-    ESRCH, even when the pid names another process by then."""
-    return os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+@contextlib.contextmanager
+def proc_dir(pid: int) -> Iterator[int]:
+    """A descriptor of the directory /proc/<pid> (DC-NG-ANCHOR A1), for the readers below, closed when the context
+    ends. It names the process that had the pid when it was opened: once that process is reaped, every read relative to
+    it fails ESRCH, even when the pid names another process by then. An open that fails raises at the entry."""
+    d = os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        yield d
+    finally:
+        os.close(d)
 
 
 def read_at(d: int, rel: str) -> bytes:
