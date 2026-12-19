@@ -2019,6 +2019,8 @@ ACQUIRE_PRIMITIVES = {
     ('lifecycle.py', 'pidfd_for', 'os.pidfd_open'): 'the identity primitive: released on any refusal, else a Verified',
     ('lifecycle.py', 'held_again', 'os.dup'): "a held Verified's dup, itself a Verified the snapshot releases",
     ('lifecycle.py', 'Exit.handler', 'signal.signal'): 'the handler primitive: installs and registers its restore',
+    ('lifecycle.py', 'Exit._finish', 'signal.signal'): "P13: SIG_DFL for the re-raise of an owed signal, after the "
+                                                       "handlers' restore and under the mask, never a hold",
     ('lifecycle.py', 'cgroup_state', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
     ('lifecycle.py', '_read_beneath', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
     ('lifecycle.py', 'cgroup_kill', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
@@ -2187,6 +2189,9 @@ class GuardPk1F3Release(unittest.TestCase):
 # `from signal import signal` is refused.
 SIGNAL_SITES = {
     ('lifecycle.py', 'Exit.handler'): 'the handler primitive: installs the handler and registers its restore',
+    ('lifecycle.py', 'Exit._finish'): "DC-PK1-LIFE P13 (PK1-F6-IGN): an owed signal's disposition for its re-raise, "
+                                      "SIG_DFL, set after the handlers' restore and under the mask (a caller's SIG_IGN "
+                                      'never swallows a signal the held handler took)',
     ('guardian.py', 'Guardian.serve'): "the guardian process's own lifetime handler, not an entry point's hold "
                                        '(lead question PK1-F4-Q1)',
 }
@@ -2391,9 +2396,9 @@ class GuardPk1F5Mask(unittest.TestCase):
 # again, or the default action before the record. `from signal import <one of them>` or `from os import kill` is refused.
 RERAISE_CALLS = ('signal.raise_signal', 'signal.pthread_kill', 'os.kill')
 RERAISE_SITES = {
-    ('lifecycle.py', 'Exit._finish'): 'P12: a let-in signal no landed terminal record carries, raised again to this '
-                                      'thread under the mask after the restore, so the lift gives it the restored '
-                                      'disposition',
+    ('lifecycle.py', 'Exit._finish'): 'P12, P13: a signal a held handler took that no landed terminal record carries, '
+                                      'raised again to this thread under the mask after the restore with SIG_DFL, so '
+                                      'the lift ends the process by it',
 }
 
 
@@ -2466,6 +2471,78 @@ class GuardPk1F6Reraise(unittest.TestCase):
         self.assertEqual(reraise_violations('phases.py', finish), [('signal.raise_signal', 'Exit._finish', 5)],
                          'a site only in its own file')
         self.assertEqual(reraise_violations('sample.py', 'from os import getpid\nfrom signal import SIGTERM\n'), [])
+
+
+# DC-PK1-LIFE Amendment 7 P13 (PK1-F6-BODY): a terminal write that did not land owes the signals its writer had to
+# record. So every product handler names the reader of its entry point's handler state (`taken`, the third argument of
+# `.handler(`: what a terminal writer that raised had to record), and every NotWritten names its signals (`signals`, its
+# second argument): neither is left out or given as None, so no entry point's writer can leave a signal it took
+# unreported to its Exit.
+def taken_violations(rel, source) -> list:
+    """(rule, function, line) of every `.handler(` call without its `taken` reader and every `NotWritten(` call without
+    its `signals` (left out, or the constant None)."""
+    def given(call, position, keyword):
+        arg = call.args[position] if len(call.args) > position else \
+            next((k.value for k in call.keywords if k.arg == keyword), None)
+        return arg is not None and not (isinstance(arg, ast.Constant) and arg.value is None)
+
+    class Sites(_CallSites):
+        def visit_Call(self, node):
+            name = dotted(node.func) or ''
+            if isinstance(node.func, ast.Attribute) and node.func.attr == 'handler' and not given(node, 2, 'taken'):
+                self.found.append(('handler without taken', self.where(), node.lineno))
+            if name.split('.')[-1] == 'NotWritten' and not given(node, 1, 'signals'):
+                self.found.append(('NotWritten without signals', self.where(), node.lineno))
+            ast.NodeVisitor.generic_visit(self, node)
+    sites = Sites()
+    sites.visit(ast.parse(source))
+    return sorted(set(sites.found), key=lambda b: (b[2], b[0]))
+
+
+class GuardPk1F6bTaken(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 7 P13 structural rule over the file boundary (EXIT_FILES), with planted negatives: every
+    product `.handler(` names its handler state's `taken` reader, every `NotWritten(` names its `signals`."""
+
+    def test_pk1_f6b_p13_every_handler_names_its_taken_reader_and_every_notwritten_its_signals(self):
+        handlers, notwritten = set(), set()
+        for name in EXIT_FILES:
+            source = (ROOT / 'scripts/product/m4measure' / name).read_text()
+            with self.subTest(file=name):
+                self.assertEqual(taken_violations(name, source), [])
+            for call in ast.walk(ast.parse(source)):
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'handler':
+                    handlers.add(name)
+                if isinstance(call, ast.Call) and (dotted(call.func) or '').split('.')[-1] == 'NotWritten':
+                    notwritten.add(name)
+        # the entry points with handlers (the phase runner, wrapper.Run.run, prepare_wrap's Wrap.run) and the writers
+        # that catch their own write failure (prepare_wrap's three) are still there: a rule over no call proves nothing
+        self.assertEqual(sorted(handlers), ['phases.py', 'prepare_wrap.py', 'wrapper.py'])
+        self.assertEqual(sorted(notwritten), ['prepare_wrap.py'])
+
+    def test_pk1_f6b_p13_negatives_a_handler_without_taken_or_a_notwritten_without_signals_is_refused(self):
+        planted = {
+            'a handler without its reader (phases.py before fix 6b)': (
+                'def _run_phase(ex, forward, handlers):\n    for s in handlers:\n        ex.handler(s, forward)\n',
+                [('handler without taken', '_run_phase', 3)]),
+            'a handler whose reader is None': (
+                'class Run:\n    def _run(self, ex, s):\n        ex.handler(s, self.cancel, taken=None)\n',
+                [('handler without taken', 'Run._run', 3)]),
+            'a handler whose reader is None, positional': (
+                'def f(ex, s, fn):\n    ex.handler(s, fn, None)\n', [('handler without taken', 'f', 2)]),
+            'a NotWritten without its signals (prepare_wrap.finish before fix 6b)': (
+                'import lifecycle\nclass Wrap:\n    def finish(self, code):\n        return lifecycle.NotWritten(code or 1)\n',
+                [('NotWritten without signals', 'Wrap.finish', 4)]),
+            'a NotWritten whose signals are None': (
+                'from lifecycle import NotWritten\ndef t(ex):\n    return NotWritten(1, signals=None)\n',
+                [('NotWritten without signals', 't', 3)]),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(taken_violations('sample.py', source), want)
+        fine = ('import lifecycle\ndef f(ex, s, fn, read, w):\n    ex.handler(s, fn, taken=read)\n'
+                '    ex.handler(s, fn, read)\n    return lifecycle.NotWritten(1, signals=w.unrecorded())\n'
+                'def g():\n    return lifecycle.NotWritten(1, ())\n')
+        self.assertEqual(taken_violations('sample.py', fine), [])
 
 
 def _is_main_test(test) -> bool:
