@@ -1231,6 +1231,11 @@ def trace_boundary_checks(rel: str, code: str, hits: list) -> None:
 
 
 def scan(root: Path, metadata: dict) -> dict:
+    # SCANGIT-100 (CR-059 option b): a redirected .git can put the index among
+    # candidate files. Refuse that boundary before listing or resolving names.
+    if (root / '.git').is_symlink():
+        return {'files_scanned': 0, 'status': 'FAIL',
+                'hits': [{'path': '.git', 'kind': 'symlink', 'match': 'redirected Git metadata'}]}
     hits = []
     feature_allow, feature_allow_problem = load_feature_allow(root)
     if feature_allow_problem:
