@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use crate::width::classify::*;
+    use std::prelude::rust_2024::panic;
+    use std::prelude::rust_2024::*;
+
+    use crate::classify::*;
 
     fn stage(cursor: [u16; 2], cells: Vec<Cell>) -> Stage {
         Stage {

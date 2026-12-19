@@ -1,0 +1,25 @@
+[package]
+name = "hoh-width"
+description = "Measured terminal width tables (REQ-015). no_std; the client re-exports it as hoh_client::width."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "hoh_width"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+unicode-segmentation = "1.13.3"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

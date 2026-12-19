@@ -380,6 +380,14 @@ const LEDGER_PATHS: &[&str] = &[
     "crates/hoh-client/src/width_cache/width_client_tests/observed.rs",
     "crates/hoh-client/src/width_cache/width_client_tests/rules.rs",
     "crates/hoh-client/src/width_cache/width_client_tests/embedded.rs",
+    "crates/hoh-width/src/client_tests/observed.rs",
+    "crates/hoh-width/src/client_tests/rules.rs",
+    "crates/hoh-width/src/client_tests/embedded.rs",
+    "crates/hoh-width/src/client_tests/visibility.rs",
+    "crates/hoh-width/src/lib.rs",
+    "crates/hoh-width/src/observed.rs",
+    "crates/hoh-width/src/classify.rs",
+    "crates/hoh-width/src/embedded.rs",
 ];
 
 fn sites_at(rev: &str) -> Vec<(String, AssertSite)> {
@@ -490,9 +498,16 @@ fn test_015_i7_versions_keep_assertions_and_the_g6_predicate() {
     // E5(c) no longer matches a lock text template. The parser returns the same
     // error for a missing package and accepts either dependency order (R-452).
     let lock_template = "assert!(lock.contains(lock_needle), \"lock has no oracle package\")";
+    // Retired E1/E2/T1–T6/G1/G2 assertion texts. An assertion missing from this list still fails.
+    let mut stronger = vec![lock_template];
+    stronger.extend(
+        include_str!("width_assertion_stronger_4a.txt")
+            .lines()
+            .filter(|line| !line.is_empty()),
+    );
     assert_kept("89de7dfe3", &fix3b, "3b", &[]);
     assert_kept("e9a1c6778", &fix3c, "3c", &[]);
-    assert_kept("3fec8b821", &now, "4a", &[lock_template]);
+    assert_kept("3fec8b821", &now, "4a", &stronger);
     assert!(
         now.iter().any(|(_, site)| {
             site.text.contains("oracle package block was not reordered")

@@ -14,6 +14,15 @@
 //!   in one row; one wider than a whole row is drawn as its fallback rather than cut ([`Intersection::layout`]).
 //! - There is no runtime path detection: the renderer always uses the intersection of the complete set of tables.
 
+#![no_std]
+#![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_methods)]
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -25,6 +34,11 @@ use unicode_segmentation::UnicodeSegmentation;
 pub mod classify;
 pub mod embedded;
 pub mod observed;
+mod width_serde;
+
+// Always loaded so the lib, dev and release dep-info list the same src files (W3).
+// Each file's tests are `#[cfg(test)]` and are not in the production binary.
+mod client_tests;
 
 pub use classify::{CaseResult, CaseResults};
 
@@ -250,6 +264,15 @@ pub struct Placed<'a> {
 }
 
 impl Intersection {
+    /// The production intersection of every embedded platform and path.
+    ///
+    /// Built on each call. A `OnceLock` cannot live in this `no_std` crate, and an inherent
+    /// method cannot be added from `hoh-client` (the type is defined here). Callers that
+    /// used the old `&'static` cache still receive the same intersection.
+    pub fn embedded() -> Result<Self, TableError> {
+        embedded::build_production_intersection()
+    }
+
     /// The intersection of `tables`, which must be exactly one for each of the four paths of each of `platforms`.
     pub fn of(platforms: &[&str], tables: &[PathTable]) -> Result<Self, TableError> {
         Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>(platforms, tables)

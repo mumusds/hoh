@@ -53,12 +53,12 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("isolation.rs"),
     ),
     (
-        "crates/hoh-client/src/width/classify.rs",
-        include_bytes!("../../../../crates/hoh-client/src/width/classify.rs"),
+        "crates/hoh-width/src/classify.rs",
+        include_bytes!("../../../../crates/hoh-width/src/classify.rs"),
     ),
     (
-        "crates/hoh-client/src/width_serde.rs",
-        include_bytes!("../../../../crates/hoh-client/src/width_serde.rs"),
+        "crates/hoh-width/src/width_serde.rs",
+        include_bytes!("../../../../crates/hoh-width/src/width_serde.rs"),
     ),
 ];
 

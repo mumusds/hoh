@@ -4,11 +4,13 @@
 //! MIR contains no `serialize`/`deserialize` call on a type parameter (T3). `tools/terminal-width`
 //! still serializes `Observation`, and the table tests still deserialize one.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use serde::de::Deserializer;
 use serde::ser::{SerializeStruct, SerializeTuple};
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::width::classify::{Case, Cell, Observation, Pane, Screen, Stage};
+use crate::classify::{Case, Cell, Observation, Pane, Screen, Stage};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

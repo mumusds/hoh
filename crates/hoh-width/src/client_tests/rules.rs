@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crate::width::*;
+    use std::prelude::rust_2024::*;
+
+    use crate::*;
     use proptest::prelude::*;
     use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
     use std::sync::Arc;
@@ -928,16 +930,16 @@ mod tests {
     fn decision_2_on_committed_tables_exercises_both_constant_values() {
         let raw: [&[u8]; 4] = [
             include_bytes!(
-                "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+                "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
             ),
             include_bytes!(
-                "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
+                "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
             ),
             include_bytes!(
-                "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+                "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
             ),
             include_bytes!(
-                "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+                "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
             ),
         ];
         let tables: Vec<PathTable> = raw
@@ -963,13 +965,8 @@ mod tests {
         // Plain safe clusters stay safe under both.
         assert_eq!(opt_a.cells("中"), Some(2));
         assert_eq!(opt_b.cells("中"), Some(2));
-        let raw_tables: Vec<hoh_width_oracle::RawCommittedTable> = raw
-            .into_iter()
-            .map(hoh_width_oracle::RawCommittedTable::from_json_bytes)
-            .collect();
-        let oracle_count = hoh_width_oracle::last_column_eligible_count(&raw_tables);
-        assert_eq!(opt_a.last_column_eligible_count(), oracle_count);
-        assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
+        // The oracle count lives in the hoh-client integration test (W5: this crate
+        // does not depend on hoh-width-oracle). Both const values still agree here.
         assert_eq!(
             opt_a.last_column_eligible_count(),
             opt_b.last_column_eligible_count()

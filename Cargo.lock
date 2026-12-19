@@ -568,6 +568,7 @@ dependencies = [
  "hoh-agents",
  "hoh-app",
  "hoh-core",
+ "hoh-width",
  "hoh-width-oracle",
  "httparse",
  "memchr",
@@ -617,11 +618,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "hoh-width-nostd"
+name = "hoh-width"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "unicode-segmentation",
 ]
 

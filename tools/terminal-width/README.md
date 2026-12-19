@@ -7,7 +7,7 @@ The measurer is Rust, built as the `terminal-width` example of the unpublished `
 member under this directory, with `test = true`. Its tiny library owns the fixed protocol parameters; the example
 is development tooling, outside the shipped product lib/bin targets and their UI glyph inventory. The single-source
 observation snapshot model and safety predicates (`classify()` / `classify_cases()`, CR-048 decision 2) live in
-`crates/hoh-client/src/width/classify.rs` and are shared between the measurer and `hoh-client`'s table loader
+`crates/hoh-width/src/classify.rs` and are shared between the measurer and `hoh-width`'s table loader
 (its scalar-decoding helpers are explicitly registered in `crates/hoh-client/tests/ui_glyph_inventory.rs`). The
 measurer's fixed development version is separate from the four product release packages. All dependencies, including
 vt100, PTY support and proptest, already exist in Cargo.lock; no external crate was added.
@@ -65,7 +65,7 @@ run report. Large raw reports stay in the ignored self-test/evidence output dire
 The platform id comes from `/etc/os-release` ID/VERSION_ID and `uname -m`. The identity records full terminal and
 wrapper versions and executable digests, the vt100 lock record (name/version/checksum, not the whole Cargo.lock),
 the generator/measurer source digests, Unicode data and corpus identity, the fixed locale/TERM/config, and DSR handling.
-Because `crates/hoh-client/src/width/classify.rs` and `crates/hoh-client/src/width_serde.rs` are bound into the
+Because `crates/hoh-width/src/classify.rs` and `crates/hoh-width/src/width_serde.rs` are bound into the
 measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
 produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
 (never hand-editing digests in `identity.json` or `manifest.json`).

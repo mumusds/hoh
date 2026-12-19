@@ -42,9 +42,28 @@ const BULLET_W5_WIDTH: &str = "W5 width";
 
 const TABLES: &[&str] = &["direct.json", "ssh.json", "tmux.json", "ssh-tmux.json"];
 
-/// Dev-dependencies allowed on `hoh-width`. Empty until a moved test needs one.
+/// Dev-dependencies of `hoh-width`, from `cargo metadata --locked --offline`.
 /// A workspace path crate is refused even if it were listed.
-const DEV_DEPS: &[DepSpec] = &[];
+const DEV_DEPS: &[DepSpec] = &[
+    DepSpec {
+        name: "proptest",
+        default_features: false,
+        features: &["std"],
+        req: "^1.12.0",
+    },
+    DepSpec {
+        name: "sha2",
+        default_features: true,
+        features: &[],
+        req: "^0.11.1",
+    },
+    DepSpec {
+        name: "tempfile",
+        default_features: true,
+        features: &[],
+        req: "^3.27.0",
+    },
+];
 
 const NORMAL_DEPS: &[DepSpec] = &[
     DepSpec {
@@ -81,6 +100,46 @@ const PLANT_PIN: &[(&str, &[&str])] = &[
     (
         "syn",
         &["clone-impls", "derive", "parsing", "printing", "proc-macro"],
+    ),
+    ("unicode-ident", &[]),
+    ("unicode-segmentation", &[]),
+    ("zmij", &[]),
+];
+
+/// `hoh-width`'s normal closure in the workspace resolve.
+/// `cargo metadata --format-version 1 --locked --offline` and the same command with
+/// `--all-features` produced this set (the two closures matched). `cargo metadata --help`
+/// and `cargo tree --help` have no `--release`. `cargo tree -p hoh-app` leaves `syn`'s
+/// `visit` and `visit-mut` off; those two stay in this pin, and the product check names them.
+const PIN_RESOLVED: &[(&str, &[&str])] = &[
+    ("itoa", &[]),
+    ("memchr", &["alloc", "default", "std"]),
+    ("proc-macro2", &["default", "proc-macro"]),
+    ("quote", &["default", "proc-macro"]),
+    (
+        "serde",
+        &["alloc", "default", "derive", "serde_derive", "std"],
+    ),
+    ("serde_core", &["alloc", "default", "result", "std"]),
+    ("serde_derive", &["default"]),
+    (
+        "serde_json",
+        &["alloc", "default", "float_roundtrip", "raw_value", "std"],
+    ),
+    (
+        "syn",
+        &[
+            "clone-impls",
+            "default",
+            "derive",
+            "extra-traits",
+            "full",
+            "parsing",
+            "printing",
+            "proc-macro",
+            "visit",
+            "visit-mut",
+        ],
     ),
     ("unicode-ident", &[]),
     ("unicode-segmentation", &[]),
@@ -754,21 +813,29 @@ fn pin_map(rows: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
-/// Product pins are filled once `hoh-width` is in the workspace resolve.
-/// Stage 1 returns before these are read.
-fn product_pin(all_features: bool) -> BTreeMap<String, BTreeSet<String>> {
-    let _ = all_features;
-    BTreeMap::new()
+struct ClosureCrate {
+    version: String,
+    enabled: BTreeSet<String>,
 }
 
-fn normal_closure(meta: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+/// Both measured resolves use this pin. `--all-features` did not change the closure.
+fn product_pin(all_features: bool) -> BTreeMap<String, BTreeSet<String>> {
+    let _ = all_features;
+    pin_map(PIN_RESOLVED)
+}
+
+fn normal_closure(meta: &Value) -> Result<BTreeMap<String, ClosureCrate>, String> {
     let packages = meta["packages"]
         .as_array()
         .ok_or("metadata has no packages")?;
     let mut names = BTreeMap::new();
     for package in packages {
-        if let (Some(id), Some(name)) = (package["id"].as_str(), package["name"].as_str()) {
-            names.insert(id.to_owned(), name.to_owned());
+        if let (Some(id), Some(name), Some(version)) = (
+            package["id"].as_str(),
+            package["name"].as_str(),
+            package["version"].as_str(),
+        ) {
+            names.insert(id.to_owned(), (name.to_owned(), version.to_owned()));
         }
     }
     let nodes = meta["resolve"]["nodes"]
@@ -782,7 +849,7 @@ fn normal_closure(meta: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, St
     }
     let root_ids: Vec<_> = names
         .iter()
-        .filter(|(_, name)| name.as_str() == "hoh-width")
+        .filter(|(_, (name, _))| name == "hoh-width")
         .map(|(id, _)| id.clone())
         .collect();
     if root_ids.len() != 1 {
@@ -801,10 +868,16 @@ fn normal_closure(meta: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, St
         let Some(node) = by_id.get(&id) else {
             return Err(format!("{BULLET_W2}: unresolved node"));
         };
-        let name = names.get(&id).map(String::as_str).unwrap_or("?");
+        let (name, version) = names
+            .get(&id)
+            .map(|(name, version)| (name.as_str(), version.clone()))
+            .unwrap_or(("?", String::new()));
         if name != "hoh-width" {
-            let features = feature_set(&node["features"]);
-            if out.insert(name.to_owned(), features).is_some() {
+            let enabled = feature_set(&node["features"]);
+            if out
+                .insert(name.to_owned(), ClosureCrate { version, enabled })
+                .is_some()
+            {
                 return Err(format!("{BULLET_W2}: crate={name} feature=<duplicate>"));
             }
         }
@@ -821,6 +894,13 @@ fn normal_closure(meta: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, St
         }
     }
     Ok(out)
+}
+
+fn closure_features(actual: &BTreeMap<String, ClosureCrate>) -> BTreeMap<String, BTreeSet<String>> {
+    actual
+        .iter()
+        .map(|(name, resolved)| (name.clone(), resolved.enabled.clone()))
+        .collect()
 }
 
 fn feature_diff(
@@ -857,32 +937,31 @@ fn feature_diff(
     }
 }
 
-fn parse_tree_line(line: &str) -> Option<(String, BTreeSet<String>)> {
+fn parse_tree_line(line: &str) -> Option<(String, String, BTreeSet<String>)> {
     let mut parts = line.split_whitespace();
     let name = parts.next()?.to_owned();
-    let version = parts.next()?;
-    if !version.starts_with('v') {
-        return None;
-    }
-    let mut features = BTreeSet::new();
+    let version = parts.next()?.strip_prefix('v')?.to_owned();
+    let mut enabled = BTreeSet::new();
     for token in parts {
         if token.starts_with('(') {
             continue;
         }
-        for enabled in token.split(',') {
-            if !enabled.is_empty() {
-                features.insert(enabled.to_owned());
+        for one in token.split(',') {
+            if !one.is_empty() {
+                enabled.insert(one.to_owned());
             }
         }
     }
-    Some((name, features))
+    Some((name, version, enabled))
 }
 
-fn tree_features(
+/// `name -> version ->` enabled set. A second semver of the same name stays distinct.
+/// The same version with two sets fails, naming each enabled name.
+fn tree_index(
     root: &Path,
     package: &str,
     all_features: bool,
-) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+) -> Result<BTreeMap<String, BTreeMap<String, BTreeSet<String>>>, String> {
     let mut args = vec![
         "tree",
         "-p",
@@ -908,19 +987,27 @@ fn tree_features(
     }
     let output = cargo_success(root, None, &args)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for line in text.lines() {
-        let Some((name, features)) = parse_tree_line(line.trim()) else {
+        let Some((name, version, enabled)) = parse_tree_line(line.trim()) else {
             continue;
         };
-        if let Some(previous) = out.get(&name)
-            && previous != &features
+        let versions = out.entry(name.clone()).or_default();
+        if let Some(previous) = versions.get(&version)
+            && previous != &enabled
         {
-            return Err(format!(
-                "{BULLET_W2}: crate={name} feature=<tree disagreement>"
-            ));
+            let mut actual = BTreeMap::new();
+            actual.insert(name.clone(), enabled);
+            let mut expected = BTreeMap::new();
+            expected.insert(name.clone(), previous.clone());
+            return match feature_diff(&actual, &expected) {
+                Err(err) => Err(err),
+                Ok(()) => Err(format!(
+                    "{BULLET_W2}: crate={name} feature=<tree disagreement>"
+                )),
+            };
         }
-        out.insert(name, features);
+        versions.insert(version, enabled);
     }
     Ok(out)
 }
@@ -937,21 +1024,22 @@ fn closure_against_pin(
     }
     let meta = metadata(root, &extra)?;
     let actual = normal_closure(&meta)?;
-    feature_diff(&actual, pin)?;
+    feature_diff(&closure_features(&actual), pin)?;
     if root.join("crates/hoh-app/Cargo.toml").is_file() {
-        let tree = tree_features(root, "hoh-app", all_features)?;
+        let tree = tree_index(root, "hoh-app", all_features)?;
         let mut projected = BTreeMap::new();
-        for name in actual.keys() {
-            match tree.get(name) {
-                Some(features) => {
-                    projected.insert(name.clone(), features.clone());
-                }
-                None => {
-                    return Err(format!(
-                        "{BULLET_W2}: crate={name} feature=<absent from hoh-app tree>"
-                    ));
-                }
-            }
+        for (name, resolved) in &actual {
+            let Some(versions) = tree.get(name) else {
+                return Err(format!(
+                    "{BULLET_W2}: crate={name} feature=<absent from hoh-app tree>"
+                ));
+            };
+            let Some(enabled) = versions.get(&resolved.version) else {
+                return Err(format!(
+                    "{BULLET_W2}: crate={name} feature=<absent from hoh-app tree>"
+                ));
+            };
+            projected.insert(name.clone(), enabled.clone());
         }
         feature_diff(&projected, pin)?;
     }
@@ -1561,6 +1649,19 @@ fn test_015_w5_width_closure() -> Result<(), String> {
 #[test]
 fn test_015_w1_planted_valid_crate_passes() -> Result<(), String> {
     let plant = plant_width()?;
+    let manifest = plant.path.join("crates/hoh-width/Cargo.toml");
+    let text = fs::read_to_string(&manifest)
+        .map_err(|err| err.to_string())?
+        .replace(
+            "[lints]\n",
+            "[dev-dependencies]\n\
+         proptest = { version = \"1.12.0\", default-features = false, features = [\"std\"] }\n\
+         sha2 = \"0.11.1\"\n\
+         tempfile = \"3.27.0\"\n\
+         \n\
+         [lints]\n",
+        );
+    fs::write(&manifest, text).map_err(|err| err.to_string())?;
     check_w1_no_std(&plant.path)?;
     check_w1_alloc(&plant.path)?;
     check_w1_unsafe(&plant.path)?;

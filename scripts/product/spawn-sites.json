@@ -1,7 +1,8 @@
 {
   "_doc": "docs/adr/ADR-031.md, 设计修正 2, E as its corrections after the second implementation review leave it: every source file in one class (the client crate hoh-client, which must not depend on hoh-app; hoh-app's host-only files and its entry main.rs; the libraries); every place in non-test code that starts or replaces a process or makes the plain spawner, with its owner; the functions only the host's entries call; and each place a client, entry or library file writes stderr other than through the client's writer (scripts/product/spawn_scan.py).",
   "client_files": [
-    "crates/hoh-client/src/"
+    "crates/hoh-client/src/",
+    "crates/hoh-width/src/"
   ],
   "host_only_files": [
     "crates/hoh-app/src/compat.rs",

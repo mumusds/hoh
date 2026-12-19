@@ -1,11 +1,14 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::width::classify::classify;
-    use crate::width::classify::{Observation, RULER};
-    use crate::width::observed::*;
-    use crate::width::*;
-    use crate::width::{CaseResult, CaseResults, Measure, TerminalPath, expand};
+    use std::prelude::rust_2024::panic;
+    use std::prelude::rust_2024::*;
+
+    use crate::classify::classify;
+    use crate::classify::{Observation, RULER};
+    use crate::observed::*;
+    use crate::*;
+    use crate::{CaseResult, CaseResults, Measure, TerminalPath, expand};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
@@ -87,7 +90,7 @@ mod tests {
 
     fn reject_mutation(fault: &str) {
         let mut value: Value = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
         ))
         .unwrap();
         match fault {
@@ -156,10 +159,10 @@ mod tests {
     #[test]
     fn per_case_results_are_derived_from_committed_snapshots_for_all_four_cases() {
         let tmux_bytes = include_bytes!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
         );
         let direct_bytes = include_bytes!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
         );
         let tmux = PathTable::from_measurements_json(tmux_bytes).unwrap();
         let direct = PathTable::from_measurements_json(direct_bytes).unwrap();
@@ -212,7 +215,7 @@ mod tests {
     #[test]
     fn union_mismatch_or_bad_snapshot_gives_no_per_case_result_and_plain_unsafe() {
         let tmux_raw: Value = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
         ))
         .unwrap();
 
@@ -315,22 +318,22 @@ mod tests {
 
     #[test]
     fn missing_per_path_layer_snapshot_gives_no_per_case_result_and_plain_unsafe() {
-        use crate::width::{Intersection, embedded};
+        use crate::{Intersection, embedded};
 
         let tmux_raw: Value = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
         ))
         .unwrap();
         let ssh_tmux_raw: Value = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
         ))
         .unwrap();
         let ssh_raw: Value = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
         ))
         .unwrap();
         let direct_bytes = include_bytes!(
-            "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
         );
 
         let find_seq_obs = |raw: &Value, item: &[u32]| -> usize {
@@ -568,25 +571,25 @@ mod tests {
             (
                 "direct",
                 include_bytes!(
-                    "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
                 ),
             ),
             (
                 "ssh",
                 include_bytes!(
-                    "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
                 ),
             ),
             (
                 "tmux",
                 include_bytes!(
-                    "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
                 ),
             ),
             (
                 "ssh-tmux",
                 include_bytes!(
-                    "../../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
                 ),
             ),
         ];

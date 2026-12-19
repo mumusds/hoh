@@ -6,7 +6,8 @@
 //! (keeping every allocation visible to the MIR UI glyph inventory, and preserving one single
 //! source of truth with `tests/fixtures/terminal-width/`). Production always takes the complete
 //! intersection across every embedded platform and every path, with zero runtime path detection.
-//! The process-wide cache lives outside this module (T1).
+//! `Intersection::embedded` rebuilds this intersection on each call. This crate is
+//! `no_std` and does not cache it.
 
 use super::{ADOPTS_LAST_COLUMN_EXCEPTION, Intersection, PathTable, TableError, TerminalPath};
 use alloc::vec::Vec;
@@ -15,13 +16,13 @@ use alloc::vec::Vec;
 pub const EMBEDDED_PLATFORMS: &[&str] = &["ubuntu-26.04-x86_64"];
 
 const UBUNTU_26_04_X86_64_DIRECT: &[u8] =
-    include_bytes!("../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json");
+    include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json");
 const UBUNTU_26_04_X86_64_SSH: &[u8] =
-    include_bytes!("../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json");
+    include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json");
 const UBUNTU_26_04_X86_64_TMUX: &[u8] =
-    include_bytes!("../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json");
+    include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json");
 const UBUNTU_26_04_X86_64_SSH_TMUX: &[u8] =
-    include_bytes!("../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json");
+    include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json");
 
 /// Raw bytes of every embedded `(platform, path, json_bytes)` table.
 pub fn embedded_table_bytes() -> [(&'static str, TerminalPath, &'static [u8]); 4] {
@@ -68,7 +69,20 @@ pub(crate) fn build_intersection<const ADOPT_LAST_COLUMN: bool>() -> Result<Inte
 }
 
 /// The one production builder. Uses `ADOPTS_LAST_COLUMN_EXCEPTION` and nothing else.
-/// The hoh-client shim outside this module is the only caller that caches the result.
-pub(crate) fn build_production_intersection() -> Result<Intersection, TableError> {
+/// `Intersection::embedded` calls this on every request. A process-wide `OnceLock`
+/// cannot live in this `no_std` crate (W0 cache sentence stopped; see the report).
+pub fn build_production_intersection() -> Result<Intersection, TableError> {
     build_intersection::<ADOPTS_LAST_COLUMN_EXCEPTION>()
+}
+
+/// Both const values of the builder. Production code uses
+/// [`build_production_intersection`]. The `<true>` value is what the oracle
+/// comparison in the client tests checks; a const-generic item is not visible
+/// to those tests.
+pub fn build_intersection_adopting(adopt: bool) -> Result<Intersection, TableError> {
+    if adopt {
+        build_intersection::<true>()
+    } else {
+        build_intersection::<false>()
+    }
 }
