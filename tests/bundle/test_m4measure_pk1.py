@@ -211,6 +211,33 @@ class Pk1GroupTeardown(unittest.TestCase):
             roots.append(root)
         return parent, m, [child for child, _start in children], roots
 
+    # DC-PK1-LIFE P10 (PK1-R-450): per injected fault the stages the fakes saw, in order, compared by EQUALITY (old
+    # oracle kept: each object's step row, the others killed, stopped or removed). The order: the attempt cgroups'
+    # product cancel (a readback, cgroup.kill, the wait's readback and the recorded one), the host unit (its answer,
+    # its blocking stop, the readback), each outer scope (stop, its answer after the stop: R-301, the readback), each
+    # process's SIGKILL (a poll that answers is a wait, not a stage: only a failed one is), and the roots' removal
+    # (their closes) only when nothing failed before them. Each row: the stages before the fault, the fault, every
+    # later stage. The 'process poll' row records the product as it is: the liveness check that fails comes before
+    # the SIGKILL, so that process gets none (its row unreadable); the next process still gets its own.
+    N3_ATTEMPT = ['readback /attempt-1', 'cgroup.kill /attempt-1', 'readback /attempt-1', 'readback /attempt-1']
+    N3_ATTEMPT2 = ['readback /attempt-2', 'cgroup.kill /attempt-2', 'readback /attempt-2', 'readback /attempt-2']
+    N3_HOST = ['readback /host', 'show hoh-m4-host.service', 'stop hoh-m4-host.service', 'readback /host']
+    N3_OUTER1 = ['readback /outer-1', 'stop hoh-m4-outer-1.scope', 'show hoh-m4-outer-1.scope', 'readback /outer-1']
+    N3_OUTER2 = ['readback /outer-2', 'stop hoh-m4-outer-2.scope', 'show hoh-m4-outer-2.scope', 'readback /outer-2']
+    N3_KILLS = ['signal victim SIGKILL', 'signal other SIGKILL']
+    N3_UPTO_PROCESSES = [*N3_ATTEMPT, *N3_ATTEMPT2, *N3_HOST, *N3_OUTER1, *N3_OUTER2]
+    N3_LOG = {
+        'process poll': [*N3_UPTO_PROCESSES, 'poll victim failed ENOMEM', 'signal other SIGKILL'],
+        'process signal': [*N3_UPTO_PROCESSES, 'signal victim SIGKILL failed EIO', 'signal other SIGKILL'],
+        'root close': [*N3_UPTO_PROCESSES, *N3_KILLS, 'close root first failed EINTR', 'close root second'],
+        'attempt state': ['readback /attempt-1 failed EACCES', *N3_ATTEMPT2, *N3_HOST, *N3_OUTER1, *N3_OUTER2,
+                          *N3_KILLS],
+        'unit state': [*N3_ATTEMPT, *N3_ATTEMPT2, 'readback /host failed EACCES', 'readback /host failed EACCES',
+                       *N3_OUTER1, *N3_OUTER2, *N3_KILLS],
+        'scope state': [*N3_ATTEMPT, *N3_ATTEMPT2, *N3_HOST, 'readback /outer-1 failed EACCES',
+                        'readback /outer-1 failed EACCES', *N3_OUTER2, *N3_KILLS],
+    }
+
     def test_pk1_fix5c_n3_fix6_n2_one_object_that_fails_never_costs_the_others_their_step(self):
         cells = {  # cell: (the label of the object that fails, its step, errno)
             'process poll': ('process {victim} (member)', 'pidfd poll', errno.ENOMEM),
@@ -225,28 +252,38 @@ class Pk1GroupTeardown(unittest.TestCase):
                 parent, m, (victim, other), (first, second) = self.scenario(cell)
                 victim_fd = m.processes[0]['fd']
                 broken = {'attempt state': '/attempt-1', 'unit state': '/host', 'scope state': '/outer-1'}.get(cell)
-                killed, stopped, fired = [], [], []
+                killed, stopped, fired, log = [], [], [], []
                 real_select, real_signal, real_close = lifecycle.select.select, signal.pidfd_send_signal, os.close
                 target = low24._identity(first.stat())
+                roots = {target: 'root first', low24._identity(second.stat()): 'root second'}
+                roles = {victim.pid: 'victim', other.pid: 'other'}
 
                 def state(path, ident):
                     if path == broken:
                         fired.append(path)
+                        log.append(f'readback {path} failed {errno.errorcode[code]}')
                         raise lifecycle.at_step(_denied(code, path), 'directory open', False)
+                    log.append(f'readback {path}')
                     if path in killed or path in stopped:
                         return 'empty'
                     return 'populated'
 
                 def kill(path, ident):
                     killed.append(path)
+                    log.append(f'cgroup.kill {path}')
                     return 'killed'
 
                 def systemctl(args, runtime_dir):
                     stopped.append({self.unit: '/host', **{s: f'/outer-{n}' for n, s in enumerate(self.scopes, 1)}}
                                    [args[-1]])
+                    log.append(f'{args[0]} {args[-1]}')
                     return {'argv': args, 'exit': 0, 'stderr': ''}
 
                 def shown(name, *args, **kw):
+                    log.append(f'show {name}')
+                    return answer(name)
+
+                def answer(name):
                     # Fix 3 fake extension (DC-PK1-LIFE P2, PK1-R-301): a scope is proven stopped only by the answer
                     # read after its stop, so the fake manager answers a unit it stopped as gone (not-found).
                     path = {self.unit: '/host', **{s: f'/outer-{n}' for n, s in enumerate(self.scopes, 1)}}.get(name)
@@ -259,24 +296,36 @@ class Pk1GroupTeardown(unittest.TestCase):
                 def poll(read, write, error, timeout):
                     if cell == 'process poll' and read and read[0] == victim_fd:
                         fired.append(victim_fd)
+                        log.append(f'poll victim failed {errno.errorcode[code]}')  # a poll that answers is a wait
                         raise OSError(code, os.strerror(code))
                     return real_select(read, write, error, timeout)
 
                 def send(fd, sig):
+                    who = roles.get(_f4_pidfd_pid(fd))
                     if cell == 'process signal' and fd == victim_fd:
                         fired.append(fd)
+                        log.append(f'signal {who} {signal.Signals(sig).name} failed {errno.errorcode[code]}')
                         raise OSError(code, os.strerror(code))
+                    log.append(f'signal {who} {signal.Signals(sig).name}')
                     return real_signal(fd, sig)
 
                 def close(fd):
                     hit = False
+                    name = None
+                    with contextlib.suppress(OSError):
+                        name = roots.get(low24._identity(os.fstat(fd)))
+                        if name is None and _f4_pidfd_pid(fd) in roles:
+                            name = 'pidfd ' + roles[_f4_pidfd_pid(fd)]
                     if cell == 'root close' and not fired:
                         with contextlib.suppress(OSError):
                             hit = low24._identity(os.fstat(fd)) == target
                     real_close(fd)
                     if hit:
                         fired.append(fd)
+                        log.append(f'close {name} failed {errno.errorcode[code]}')
                         raise InterruptedError(code, os.strerror(code))
+                    if name:
+                        log.append(f'close {name}')
 
                 with mock.patch.object(lifecycle, 'cgroup_state', state), \
                         mock.patch.object(lifecycle, 'cgroup_kill', kill), \
@@ -289,6 +338,7 @@ class Pk1GroupTeardown(unittest.TestCase):
                         mock.patch.object(lifecycle.disk, 'DISK_PARENT', parent):
                     proof = m.group_teardown(time.monotonic() + 20)
                 self.assertTrue(fired, 'the fault never fired')
+                self.assertEqual(log, self.N3_LOG[cell], (cell, log))
                 self.assertFalse(proof['ok'], proof)
                 label = label.format(victim=victim.pid, first=first)
                 detail = f'step={step}; errno={errno.errorcode[code]}'
@@ -393,12 +443,17 @@ class Pk1Release(unittest.TestCase):
         return t
 
     def test_pk1_fix6_n1_tracked_close_releases_every_row_and_returns_the_faults(self):
+        """DC-PK1-LIFE P10 (PK1-R-450): a TABLE of one row (the first row's pidfd close EINTR); the closes in order by
+        EQUALITY: the fault, then the later row's close. The old assertions are kept."""
         children = _children(self, 2)
         (first, _), (second, _) = children
         before = _pidfds()
         t = self.tracked(children)
+        log = []
         with self.failing_close(first.pid):
-            faults = t.close()
+            with mock.patch.object(os, 'close', _f4_close(log, os.close, {first.pid: 'first', second.pid: 'second'})):
+                faults = t.close()
+        self.assertEqual(log, ['close pidfd first failed EINTR', 'close pidfd second'])
         self.assertEqual([(f.what, f.step, f.errno) for f in faults],
                          [(f'pidfd of {first.pid} not released', 'pidfd close', errno.EINTR)])
         self.assertEqual([row['fd'] for row in t.rows.values()], [None, None])
@@ -411,8 +466,13 @@ class Pk1Release(unittest.TestCase):
         for (child, start), group in zip(children, ('release', 'release', 'measure')):
             m.register({'kind': 'process', 'pid': child.pid, 'start': start, 'role': 'member', 'group': group})
         outside = m.processes[2]['fd']
+        log, roles = [], {children[0][0].pid: 'first', children[1][0].pid: 'second', children[2][0].pid: 'outside'}
         with self.failing_close(children[0][0].pid):
-            faults = m.forget_group('release')
+            with mock.patch.object(os, 'close', _f4_close(log, os.close, roles)):
+                faults = m.forget_group('release')
+        # DC-PK1-LIFE P10 (PK1-R-450): the closes in order by EQUALITY: the fault, then the group's later row; the row
+        # outside the group is never closed.
+        self.assertEqual(log, ['close pidfd first failed EINTR', 'close pidfd second'])
         self.assertEqual([(f.what, f.step, f.errno) for f in faults],
                          [(f'pidfd of {children[0][0].pid} not released', 'pidfd close', errno.EINTR)])
         self.assertEqual([(p['pid'], p['fd']) for p in m.processes], [(children[2][0].pid, outside)])
