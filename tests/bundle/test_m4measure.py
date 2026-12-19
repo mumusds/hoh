@@ -4519,6 +4519,32 @@ class NoiseGone01(unittest.TestCase):
                 self.assertIn(child.pid,held['opened'])
                 self.assertEqual((held['open'],held['overlap'],pidfds()),(set(),[],before),held['opened'])
 
+class NoiseGone01Lead(unittest.TestCase):
+    """Lead check of NOISE-GONE-01: lead mutant L1 (a failed pidfd_open, e.g. EMFILE, skips the process instead of
+    reading it without a pidfd) passed the whole module, so its runnable load went uncounted (fail open) with no test
+    failing. A busy child of this test whose pidfd cannot be opened is still read: its runnable task is an observation
+    of its own cgroup, and alive through its closing reads its bracket holds without an exit record."""
+    def test_noisegone01_lead_a_process_whose_pidfd_cannot_be_opened_is_still_an_observation(self):
+        from unittest.mock import patch
+        import errno
+        child=NoiseGone01.busy(self);cg=proc.cgroup_of(child.pid)
+        cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
+        real=os.pidfd_open;refused=[]
+        def pidfd_open(p,*a):
+            if p==child.pid:
+                refused.append(p);raise OSError(errno.EMFILE,'injected: no descriptor left')
+            return real(p,*a)
+        mine=[]
+        for _ in range(50):
+            with patch.object(admission.os,'pidfd_open',side_effect=pidfd_open):
+                w=admission.sample(cpus,me,True)
+            mine=[t for t in w['tasks'] if t['pid']==child.pid]
+            if mine:break
+        self.assertTrue(refused,'the child\'s pidfd_open was never reached')
+        self.assertTrue(mine,'a process whose pidfd could not be opened was never an observation (fail open)')
+        self.assertEqual({(t['identity'],t.get('lost'),t['cgroup']) for t in mine},{('held',None,cg)},mine)
+
+
 class C5Fix3UserManager(unittest.TestCase):
     """Lead decision 2026-12-05 (C5-FIX3, option (ii)): m4_reference.declared_cgroups may name the user manager's own
     init.scope (user@UID.service/init.scope, CR-028 section 5.1's measurement/system-necessary service, declared item
