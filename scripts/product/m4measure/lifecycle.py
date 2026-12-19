@@ -963,12 +963,22 @@ class _HandlerHold(NamedTuple):
     restore: object   # restore(): the disposition before the handler, back
     what: str
     taken: object = None  # P13: taken() reads the entry point's handler state (the signals its handlers took)
+    old: object = None  # P14: the disposition before the handler (SIG_IGN or a handler goes back after the lift)
 
 
 # DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): how often a delivery during the terminal record's write makes the Exit write
-# it again. A signal still pending after the last of them is left to the disposition restored before it (its default
-# action), so a stream of signals cannot hold the exit open and none is lost.
+# it again. A signal still pending after the last of them takes SIG_DFL at the lift (its default action; P14: whatever
+# the disposition restored), so a stream of signals cannot hold the exit open and none is lost.
 TERMINAL_REWRITES = 8
+
+
+def _after_lift(old) -> bool:
+    """DC-PK1-LIFE Amendment 8 P14 (PK1-F6B-Q1): whether a handler hold's disposition before the handler goes back only
+    after the mask is lifted: SIG_IGN (setting it discards a pending signal, blocked or not: POSIX sigaction, measured
+    in fix6c/semantics.log) and a handler of the caller's own (it would run, at the lift, for a signal delivered during
+    the hold). Until then the held signal's disposition is SIG_DFL. SIG_DFL itself, and a disposition Python did not
+    install (None), are restored under the mask as before."""
+    return old is signal.SIG_IGN or callable(old)
 
 
 class NotWritten(int):
@@ -1004,9 +1014,10 @@ class Exit:
       instead of changing, behind the write's back, the state the write already read. After each write the pending
       set is the re-check: a held signal pending there is let in (its handler runs, the mask lifted and set again)
       and the record written again, at most TERMINAL_REWRITES times. The handlers are restored under the mask and the
-      mask lifted only after the restore: a signal that came after the last check takes the restored disposition (its
-      default action), never a handler whose record is already written. So a signal delivered before the restore is
-      either in the record or ends the process. The terminal writers are re-runnable (each replaces its record).
+      mask lifted only after the restore: a signal that came after the last check takes SIG_DFL at the lift (its
+      default action; P14: whatever the disposition restored), never a handler whose record is already written. So a
+      signal delivered before the lift is either in the record or ends the process. The terminal writers are
+      re-runnable (each replaces its record).
     - P12 (PK1-R-600): a let-in signal is discharged only by a durable record that carries it. The held signals pending
       at each let-in are read under the mask before it is lifted and owed from then on. A rewrite that LANDED (its
       writer returned, not a NotWritten) reads every handler's state anew, so it carries every signal let in before it
@@ -1021,7 +1032,19 @@ class Exit:
       (the handler `fn` itself is installed, never wrapped: P9). Every owed signal is raised again to this thread after
       the handlers' restore, still under the mask, with SIG_DFL as its disposition for that re-raise whatever the
       disposition before the hold (a caller's SIG_IGN, as under nohup, never swallows a signal the entry point's own
-      handler took): lifting the mask then ends the process by it (P11's default action).
+      handler took): lifting the mask then ends the process by it (P11's default action). 'A landed terminal record
+      that carries it' (Amendment 8, Q2) means the record shows the run cancelled: one cancelled_by naming one of the
+      taken signals, the result FAIL and rc >= 1. The record keeps one cancelled_by: two different signals taken make
+      one cancellation, recorded by the signal its writer names (the phase record the last, wrapper.json the first).
+    - P14 (PK1-F6B-Q1): no signal delivered during the hold is discarded by a restored SIG_IGN. The hold lasts until the
+      mask is lifted: a held signal still pending after the restore (it came after the record's last check) is owed
+      like P13's and takes SIG_DFL for its delivery at the lift, whatever the disposition restored. Setting SIG_IGN
+      discards a pending signal at once (blocked or not), so a hold whose disposition before the handler is SIG_IGN,
+      or a handler of the caller's own, ends under the mask with SIG_DFL and gets that disposition back only after
+      the lift (`_after_lift`): a held signal delivered before it is put back (pending at the lift, or with the mask
+      lifted) ends the process by SIG_DFL; one after it is the caller's. A hold whose old disposition is SIG_DFL is
+      restored under the mask as before, and a held signal pending after the restores is owed (P13's SIG_DFL and
+      re-raise).
     - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
       `write(exit)` given this exit (its problems, its rc); one that cannot be written is said with its reason and
       the rc is 1 (N4).
@@ -1098,7 +1121,7 @@ class Exit:
         sig = signal.Signals(sig)
         old = signal.signal(sig, fn)
         self.handlers.append(_HandlerHold(sig, lambda s=sig, old=old: signal.signal(s, old),
-                                          f'the handler of {sig.name} not restored', taken))
+                                          f'the handler of {sig.name} not restored', taken, old))
 
     def _taken(self) -> frozenset:
         """P13: every signal the entry point's handler state shows, read through each hold's `taken` reader (each
@@ -1176,7 +1199,12 @@ class Exit:
         handler of a signal not held) the finally puts it back as it was. P12 (PK1-R-600), P13: `owed` is every signal
         a held handler took that no landed write carries yet: the let-in ones and those a write that did not land had
         to record (`unlanded`); `spoiled`: let in while a handler raised, never discharged. After the restore and
-        before the lift each owed signal is given SIG_DFL and raised again, so the lift ends the process by it."""
+        before the lift each owed signal is given SIG_DFL and raised again, so the lift ends the process by it.
+        P14 (PK1-F6B-Q1): a hold whose old disposition is SIG_IGN or the caller's own handler ends under the mask with
+        SIG_DFL (`later`) and its disposition goes back only after the lift; a held signal pending after the restores
+        is owed; a hold whose restore raised (said, rc 1) ends with SIG_DFL too (`unrestored`: P11, never the entry
+        point's handler past its record). So every held signal delivered before the lift (and before its SIG_IGN is
+        back) takes SIG_DFL."""
         holding = frozenset(hold.sig for hold in self.handlers)
         held, mask, owed, spoiled = set(holding), None, set(), set()
         try:
@@ -1204,23 +1232,43 @@ class Exit:
                 else:
                     owed |= self.unlanded  # P13: what the rewrite that did not land had to record
         finally:
+            later = []  # P14: the holds whose old disposition (SIG_IGN, the caller's handler) goes back after the lift
+            unrestored = set()  # P11, P14: a hold whose restore raised still ends with SIG_DFL, never its handler left
             try:
-                while self.handlers:  # P9: the only restore of a handler hold, still under the mask (P11)
-                    hold = self.handlers.pop()
-                    try:
-                        hold.restore()
-                    except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
-                        if self.say is not None:
-                            self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
-                        self.rc = self.rc or 1
+                try:
+                    while self.handlers:  # P9: the only restore of a handler hold, still under the mask (P11)
+                        hold = self.handlers.pop()
+                        try:
+                            if _after_lift(hold.old):
+                                signal.signal(hold.sig, signal.SIG_DFL)  # P14: never a SIG_IGN under the mask
+                                later.append(hold)
+                            else:
+                                hold.restore()
+                        except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
+                            self._unrestored(hold, failed)
+                            unrestored.add(hold.sig)
+                finally:
+                    if mask is not None:  # P11: lifted only after the restore; a pending held signal takes SIG_DFL
+                        try:
+                            owed |= held & signal.sigpending()  # P14: delivered after the last check, still pending
+                            for sig in sorted((owed & holding) | unrestored):  # P12: under the mask, after the restore
+                                signal.signal(sig, signal.SIG_DFL)  # P13: the re-raise's, not a restored SIG_IGN
+                                if sig in owed:
+                                    signal.raise_signal(sig)
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             finally:
-                if mask is not None:  # P11: lifted only after the restore; a pending signal takes its default action
-                    try:
-                        for sig in sorted(owed & holding):  # P12: raised again under the mask, after the restore
-                            signal.signal(sig, signal.SIG_DFL)  # P13: the re-raise's disposition, not a restored SIG_IGN
-                            signal.raise_signal(sig)
-                    finally:
-                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                for hold in later:  # P14: the old disposition back after the lift (an owed one keeps SIG_DFL: P13)
+                    if hold.sig not in owed:
+                        try:
+                            hold.restore()
+                        except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
+                            self._unrestored(hold, failed)
+
+    def _unrestored(self, hold: '_HandlerHold', failed: Exception) -> None:
+        if self.say is not None:
+            self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
+        self.rc = self.rc or 1
 
     def _write_terminal(self) -> bool:
         """The terminal record written once; whether it LANDED (P12): its writer returned, and not a NotWritten (a
