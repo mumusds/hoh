@@ -2203,11 +2203,8 @@ fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
     if !text.contains(option) || needle.contains(option) {
         return Err("rule=T6 file=width_digest item=cells-option".to_owned());
     }
-    let note = root.join(".hoh-dev/self-tests/m4t07/s4b2/fix3/t6-digests.txt");
-    if let Some(parent) = note.parent() {
-        let _ = fs::create_dir_all(parent);
-        let _ = fs::write(&note, format!("dev={dev_hash}\nrelease={release_hash}\n"));
-    }
+    let note = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("t6-digests.txt");
+    let _ = fs::write(&note, format!("dev={dev_hash}\nrelease={release_hash}\n"));
     Ok(())
 }
 
@@ -3159,14 +3156,38 @@ fn e1_gate() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Where an E1 temp directory is created when the caller did not name a parent.
-/// Red: this is the repo evidence tree. The next commit moves it out of there.
 fn e1_fallback_parent() -> PathBuf {
-    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-tmp")
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e1-tmp");
+    let _ = fs::create_dir_all(&dir);
+    dir
 }
 
-/// One diagnostic file for the calling test. Red: every test shares the repo evidence file.
+/// One diagnostic file for the calling test. Distinct threads do not share it.
 fn e1_diag_file() -> PathBuf {
-    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt")
+    let current = std::thread::current();
+    let raw = current.name().unwrap_or("unnamed");
+    let name: String = raw
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let id: String = format!("{:?}", current.id())
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e1-diag");
+    let _ = fs::create_dir_all(&dir);
+    dir.join(format!("{name}-{id}.txt"))
+}
+
+fn write_one_record(path: &Path, record: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    use std::io::Write;
+    let _ = file.write_all(record.as_bytes());
 }
 
 fn e1_parent_dir() -> Result<PathBuf, String> {
@@ -3225,14 +3246,8 @@ impl E1Dir {
         if path.as_os_str().is_empty() {
             return Err("rule=E1 body=mktemp line=1".to_owned());
         }
-        let log = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-dirs.txt");
-        if let Some(dir) = log.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log) {
-            use std::io::Write;
-            let _ = writeln!(file, "{}", path.display());
-        }
+        let record = format!("{}\n", path.display());
+        write_one_record(&path.join("created.txt"), &record);
         Ok(Self(path))
     }
 }
@@ -3591,30 +3606,12 @@ fn extract_width_bodies(mir: &str) -> Result<E1Bodies, String> {
 }
 
 fn note_mark(text: &str) {
-    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt");
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        use std::io::Write;
-        let _ = writeln!(file, "== {text}");
-    }
+    write_one_record(&e1_diag_file(), &format!("== {text}\n"));
 }
 
 fn note_irreducible(key: &str, line: usize, product: &str, guard: &str) {
-    let path = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt");
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
-        return;
-    };
-    use std::io::Write;
-    let _ = writeln!(file, "body={key}");
-    let _ = writeln!(file, "line={line}");
-    let _ = writeln!(file, "product={product}");
-    let _ = writeln!(file, "guard={guard}");
-    let _ = writeln!(file, "----");
+    let record = format!("body={key}\nline={line}\nproduct={product}\nguard={guard}\n----\n");
+    write_one_record(&e1_diag_file(), &record);
 }
 
 fn e1_diff(left: &E1Bodies, right: &E1Bodies) -> Result<(), String> {
