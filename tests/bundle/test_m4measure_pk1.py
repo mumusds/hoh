@@ -4113,7 +4113,16 @@ def _r3_thread_start(test, root):
     meets = not leftover and 'escaped' not in reply and _r3_seq(json.dumps(record, default=str), 'cannot start thread',
                                                                  'EINTR') \
         and proof is not None and proof.get('ok') is False
-    return meets, {'reply': reply, 'again': again, 'proof': proof, 'leftover': leftover, 'fired': case.fired}
+    # Fix 4 (PK1-R-452): the reply, the retry and the proof are each asserted, never only their concatenation: each
+    # names the start failure, then both dup faults (EINTR, EMFILE); the retry is `teardown_started` WITH `not_started`
+    # carrying them (agy's probe-r309-retry-plain answered a bare `teardown_started` and passed the joint check).
+    each = {name: _r3_seq(json.dumps(part, default=str), 'cannot start thread', 'EINTR', 'EMFILE')
+            for name, part in (('reply', reply), ('again', again), ('proof', proof))}
+    retry = isinstance(again, dict) and again.get('ok') is False and again.get('error') == 'teardown_started' \
+        and _r3_seq(json.dumps(again.get('not_started'), default=str), 'cannot start thread', 'EINTR', 'EMFILE')
+    meets = meets and all(each.values()) and retry
+    return meets, {'reply': reply, 'again': again, 'proof': proof, 'leftover': leftover, 'fired': case.fired,
+                   'each': each, 'retry': retry}
 
 
 class Pk1F3Phase(unittest.TestCase):
@@ -4257,7 +4266,8 @@ class Pk1F3Exits(unittest.TestCase):
                 self.check(_r3_wrap_entry, mode)
 
     def test_pk1_r309_the_teardown_thread_start_is_inside_the_hand_over_boundary(self):
-        """extra.log 2."""
+        """extra.log 2. Fix 4 (PK1-R-452): the reply, the retry (`not_started` with the start failure and both dup
+        faults) and the proof each asserted."""
         self.check(_r3_thread_start)
 
     def test_pk1_r307_p4_a_release_that_raises_is_entered_and_every_earlier_release_and_the_record_still_run(self):
