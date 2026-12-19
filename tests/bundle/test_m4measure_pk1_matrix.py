@@ -132,6 +132,11 @@ CLASSIFIED = {
     'Path.is_symlink': ('listed', "Wrap.run's --out check before the lock: an error answers False, then is_dir "
                                   'refuses'),
     'Path.iterdir': ('listed', "Wrap.run's --out check before the lock: its OSError is caught there (rc 1)"),
+    # DC-PK1-LIFE P4 (PK1-R-313): prepare_wrap's entry, before Wrap.run (the matrix's wrap entry): its own cells
+    'os.scandir': ('listed', "prepare_wrap.wrap's --out listing before the lock: its OSError is a fault of the entry's "
+                             'Exit, rc 1 with its terminal record (Pk1F3Exits R-313 scandir)'),
+    'write_json_new': ('listed', "prepare_wrap.wrap's terminal record before Wrap.run (exclusive create): its OSError "
+                                 'is said with the reason, rc 1 (Pk1F3Exits R-313)'),
     'Path.mkdir': ('listed', "the guardian's state directory, made before any entry point"),
     'Path.unlink': ('listed', "the guardian's socket path, before its serve loop"),
     'Path.resolve': ('listed', 'resolves a path without a strict check (no OSError but a symlink loop); a root '

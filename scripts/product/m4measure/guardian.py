@@ -259,7 +259,39 @@ class Guardian:
         return {'ok': True}
 
     def on_teardown(self, msg):
+        """DC-PK1-LIFE P4 (PK1-R-309): ONE Exit. The snapshot's pidfd dups are its holds from the snapshot on; the
+        teardown thread's start is inside it, and the dups are the thread's (transferred) only once that start
+        returned. A start that failed releases them (each in its own boundary), writes a failed teardown.json naming
+        every fault in order, and answers that failure, now and on a retry."""
+        with lifecycle.Exit('Guardian.on_teardown', self.log_say) as ex:
+            reply: dict = {}
+            ex.terminal(lambda ex: self._teardown_not_started(ex, reply))
+            reply.update(self._on_teardown(ex, msg))
+        return reply
+
+    def log_say(self, text: str) -> None:
+        self.log('teardown_exit', error=text)
+
+    def _teardown_not_started(self, ex, reply: dict) -> None:
+        if not ex.entries or reply:
+            return
+        problems = ex.problems()
+        reply.update(ok=False, error=f'teardown not started: {problems}')
+        if self.teardown_ack is None:
+            return
+        # acknowledged and durable, its thread never started: a failed teardown recorded now (never a teardown the
+        # CLI waits for until the segment deadline), and a retry answered with it
+        proof = {'steps': {}, 'problems': problems, 'ok': False, 'reason': 'TEARDOWN_NOT_STARTED', **self.teardown_ack,
+                 'finished': now()}
+        with self.state_lock:
+            if self.teardown_proof is None:
+                self.teardown_proof = proof
+                self.record(lambda: write_json(self.state / 'teardown.json', proof))
+
+    def _on_teardown(self, ex, msg) -> dict:
         if self.teardown_ack:
+            if self.teardown_thread is None and self.teardown_proof is not None:
+                return {'ok': False, 'error': 'teardown_started', 'not_started': self.teardown_proof.get('problems')}
             return {'ok': False, 'error': 'teardown_started'}
         if self.trigger:
             return {'ok': False, 'error': 'cleanup_started'}
@@ -276,6 +308,7 @@ class Guardian:
             snapshot = self.manifest.group_snapshot(group)
         except ValueError as exc:
             return {'ok': False, 'error': str(exc)}
+        ex.hold(snapshot, lambda held: held.close(), 'the teardown snapshot not released', 'pidfd close')
         ack = None
         try:  # DC-PK1-LIFE M6, N3 (PK1-R-208): the acknowledgement built and written inside one boundary
             ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
@@ -284,12 +317,13 @@ class Guardian:
         except Exception as exc:  # noqa: BLE001 -- no acknowledgement, no teardown; the snapshot is given back
             what, step = (('teardown acknowledgement not built', 'guardian identity') if ack is None else
                           ('teardown-ack.json not written', 'record write'))
-            faults = [*lifecycle.chain_faults(exc, what, step), *snapshot.close()]
+            faults = [*ex.enter_all('ack', lifecycle.chain_faults(exc, what, step)), *ex.let_go(snapshot)]
             return {'ok': False, 'error': f'teardown not started: {lifecycle.named(faults)}'}
         self.teardown_ack = ack
-        self.teardown_thread = threading.Thread(target=self.teardown_worker, args=(snapshot, group, deadline),
-                                                name='m4-release-teardown')
-        self.teardown_thread.start()
+        thread = threading.Thread(target=self.teardown_worker, args=(snapshot, group, deadline),
+                                  name='m4-release-teardown')
+        ex.transfer(thread.start, snapshot)  # P4: the dups are the thread's only once its start returned
+        self.teardown_thread = thread
         return {'ok': True, **self.teardown_ack}
 
     def teardown_worker(self, snapshot, group, deadline):

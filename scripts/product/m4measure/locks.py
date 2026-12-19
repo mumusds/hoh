@@ -230,13 +230,24 @@ class Held:
     records: list
 
     def close(self) -> dict:
+        """DC-PK1-LIFE P4 (PK1-R-307): both holders cleared first, then each lock descriptor released in its own
+        boundary (Linux releases it whatever its close returned: never retried); a close that failed never skips the
+        other one and is returned in `faults` (step, errno, text), in order, for the caller's record."""
         at = time.monotonic()
-        for name in ('slot_fd', 'measure_fd'):
-            fd = getattr(self, name)
-            if fd >= 0:
+        fds = [(name, getattr(self, name)) for name in ('slot_fd', 'measure_fd')]
+        self.slot_fd = self.measure_fd = -1
+        faults = []
+        for name, fd in fds:
+            if fd < 0:
+                continue
+            try:
                 os.close(fd)
-                setattr(self, name, -1)
-        return {'closed_mono': at, 'closed_wall': time.time(), 'pid': os.getpid()}
+            except OSError as exc:
+                faults.append({'lock': name, 'step': 'lock close', 'errno': exc.errno, 'text': str(exc)})
+        out = {'closed_mono': at, 'closed_wall': time.time(), 'pid': os.getpid()}
+        if faults:
+            out['faults'] = faults
+        return out
 
 
 def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> int | None:

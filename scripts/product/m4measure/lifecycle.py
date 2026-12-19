@@ -889,14 +889,16 @@ class Ledger:
 
     def __init__(self):
         self.entries: list[tuple[str, Fault]] = []
+        self.seqs: list[int] = []  # DC-PK1-LIFE P5: each entry's number in the one sequence (_SEQ) it happened at
 
-    def add(self, phase: str, fault: Fault | None) -> None:
+    def add(self, phase: str, fault: Fault | None, seq: int | None = None) -> None:
         """The dedup key is (phase, step, errno, subject): two members with one errno are two entries (E4, R-551)."""
         if fault is None:
             return
         if any((p, f.step, f.errno, f.what) == (phase, fault.step, fault.errno, fault.what) for p, f in self.entries):
             return
         self.entries.append((phase, fault))
+        self.seqs.append(seq or next(_SEQ))
 
     def note(self, phase: str, seen: Observation | None) -> Observation | None:
         """Every fault of one caught call, in the order it happened (E4)."""
@@ -918,15 +920,193 @@ class Ledger:
                 record.enter(unhandled(exc, function, what), exc)
                 return None
             finally:
-                for fault in record.ordered():
-                    self.add(phase, fault)
+                for seq, fault in sorted(record.items, key=lambda item: item[0]):
+                    self.add(phase, fault, seq)
 
     def lines(self, label: str) -> list[str]:
         """One problem line per entry, in order, each naming its phase, step and errno."""
         return [f'{label} {phase}: {fault.what}: {fault.render()}' for phase, fault in self.entries]
 
+    @staticmethod
+    def in_sequence(labelled) -> list[str]:
+        """DC-PK1-LIFE P5 (PK1-R-312): the lines of every (label, ledger) of one entry point in the one sequence they
+        happened in, whatever object each belongs to (a service's show EIO before a process's signal EACCES)."""
+        rows = [(seq, f'{label} {phase}: {fault.what}: {fault.render()}') for label, ledger in labelled
+                for seq, (phase, fault) in zip(ledger.seqs, ledger.entries)]
+        return [line for _seq, line in sorted(rows, key=lambda row: row[0])]
+
     def __bool__(self) -> bool:
         return bool(self.entries)
+
+
+# DC-PK1-LIFE P4 (PK1-R-303..PK1-R-313): the errors a stage's boundary enters and goes on after (M4: stages stay
+# independent). A programming error (TypeError, AnswerMisuse) is not a stage's fault: it leaves the entry point.
+STAGE_ERRORS = (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, RuntimeError)
+
+
+class _Hold(NamedTuple):
+    resource: object
+    release: object   # release(resource): None, a Fault, a list of Faults, or it raises
+    what: str
+    step: str
+
+
+class Exit:
+    """DC-PK1-LIFE P4, P5: the ONE exit object of an entry point (the wrapper's entry and Wrap.run, --reap/reap(),
+    prepare_wrap's entry, the phase runner, Guardian.handle with its teardown thread start, Manifest.register,
+    cleanup and reap_pass); its `with Exit(...)` is the entry point's first statement.
+
+    - P5, one sequence: `enter` stamps each fault with this entry point's monotonic sequence number when it is entered;
+      `problems()` is that order, whatever object a fault belongs to.
+    - `hold(resource, release, what)` registers the release the moment the acquisition returned; `handler(sig, fn)`
+      installs a signal handler and registers its restore; `transfer(start, *resources)` hands holdings to another
+      owner (a thread) only after `start()` returned; `let_go(resource)` releases one now.
+    - Unwinding runs every registered release in reverse order, each in its own boundary: an error is entered and the
+      unwinding goes on (no release stops a later one, R-307). The handlers are restored after the terminal record.
+    - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
+      `write(exit)` given this exit (its problems, its rc); one that cannot be written is said with its reason and
+      the rc is 1 (N4).
+    - `step(phase, work)` runs one stage in its own boundary (M4): its error is entered and the entry point goes on.
+    An exception that leaves the body (a STAGE_ERRORS one) is entered as the entry point's fault, the unwinding and the
+    terminal record still run, and it does not escape (rc 1) unless `reraise` (the Manifest entries, whose callers have
+    their own boundary). A programming error is never swallowed: it leaves after the unwinding."""
+
+    def __init__(self, entry: str, say=None, reraise: bool = False):
+        self.entry, self.say, self.reraise = entry, say, reraise
+        self._seq = itertools.count(1)
+        self.entries: list[tuple[int, str, Fault]] = []
+        self.holds: list[_Hold] = []
+        self._terminal = None
+        self.rc = None
+        self.written = None  # what the terminal record's write returned
+        self.escaped: BaseException | None = None
+
+    def __enter__(self) -> 'Exit':
+        return self
+
+    # -- P5: the ledger, one sequence -------------------------------------------------------------------------------
+    def enter(self, phase: str, fault: 'Fault | None') -> 'Fault | None':
+        if fault is not None:
+            self.entries.append((next(self._seq), phase, fault))
+        return fault
+
+    def enter_all(self, phase: str, faults) -> list:
+        for fault in faults or ():
+            self.enter(phase, fault)
+        return list(faults or ())
+
+    def enter_exc(self, phase: str, exc: BaseException, what: str) -> list:
+        """Every fault of `exc` and of what it interrupted, the first first (chain_faults)."""
+        return self.enter_all(phase, chain_faults(exc, what, f'unhandled {type(exc).__name__} in {self.entry}'))
+
+    def faults(self) -> list:
+        return [fault for _seq, _phase, fault in sorted(self.entries, key=lambda e: e[0])]
+
+    def problems(self) -> list[str]:
+        return [f'{phase}: {fault.what}: {fault.render()}' for _seq, phase, fault in sorted(self.entries,
+                                                                                            key=lambda e: e[0])]
+
+    def step(self, phase: str, work, what: str = 'step did not complete'):
+        """One stage in its own boundary (M4): work's STAGE_ERRORS error is entered (its chain, the first first), then
+        every release that failed inside it (recorded); work's result, or None when it raised."""
+        with recording() as record:
+            try:
+                return work()
+            except STAGE_ERRORS as exc:
+                self.enter_exc(phase, exc, what)
+                return None
+            finally:
+                self.enter_all(phase, record.ordered())
+
+    # -- P4: holdings ------------------------------------------------------------------------------------------------
+    def terminal(self, write) -> None:
+        if self.holds or self._terminal is not None:
+            raise TypeError('the terminal record is registered first, once (DC-PK1-LIFE P4)')
+        self._terminal = write
+
+    def hold(self, resource, release, what: str, step: str = 'release'):
+        """`release(resource)` registered now, the moment the acquisition returned `resource` (returned)."""
+        self.holds.append(_Hold(resource, release, what, step))
+        return resource
+
+    def handler(self, sig, fn) -> None:
+        """`fn` installed for `sig`, its restore registered at once."""
+        old = signal.signal(sig, fn)
+        self.holds.append(_Hold(sig, lambda s, old=old: signal.signal(s, old),
+                                f'the handler of {signal.Signals(sig).name} not restored', 'handler restore'))
+
+    def _take(self, resource) -> '_Hold | None':
+        for i in range(len(self.holds) - 1, -1, -1):
+            if self.holds[i].resource is resource:
+                return self.holds.pop(i)
+        return None
+
+    def let_go(self, resource) -> list:
+        """The release of `resource` now, in its own boundary (its hold removed first); the faults entered."""
+        hold = self._take(resource)
+        return self._release(hold) if hold is not None else []
+
+    def transfer(self, start, *resources):
+        """`start()` (a thread's start) inside this boundary; only once it returned are `resources` another owner's
+        (their holds removed, not released). Should it raise, they are still this exit's, released by the unwinding."""
+        result = start()
+        for resource in resources:
+            self._take(resource)
+        return result
+
+    def _release(self, hold: '_Hold') -> list:
+        with recording() as record:
+            try:
+                got = hold.release(hold.resource)
+            except Exception as exc:  # noqa: BLE001 -- an error is entered and the unwinding goes on (R-307)
+                got = chain_faults(exc, hold.what, getattr(getattr(exc, 'cgroup_at', None), 'step', '') or hold.step)
+        faults = list(record.ordered())
+        for f in [got] if isinstance(got, Fault) else got if isinstance(got, list) else []:
+            if isinstance(f, Fault) and not any(f is seen for seen in faults):  # a primitive returns what it entered
+                faults.append(f)
+        return self.enter_all('release', faults)
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        swallow = False
+        if exc is not None and isinstance(exc, STAGE_ERRORS):
+            self.escaped = exc
+            self.enter_exc('exit', exc, f'{self.entry} did not complete')
+            swallow = not self.reraise
+            if self.rc is None or self.rc == 0:
+                self.rc = 1
+        # P4, M6: every holding released in reverse order, each in its own boundary; the signal handlers are restored
+        # only after the terminal record (below), so a signal during its write is still the entry point's own (queued,
+        # never the default action ending the process before its record).
+        handlers = [hold for hold in self.holds if hold.step == 'handler restore']
+        self.holds = [hold for hold in self.holds if hold.step != 'handler restore']
+        while self.holds:
+            self._release(self.holds.pop())
+        try:
+            self._write_terminal()
+        finally:
+            while handlers:
+                hold = handlers.pop()
+                try:
+                    hold.release(hold.resource)
+                except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
+                    if self.say is not None:
+                        self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
+                    self.rc = self.rc or 1
+        return swallow
+
+    def _write_terminal(self) -> None:
+        if self._terminal is not None:
+            try:
+                got = self._terminal(self)
+                self.written = got
+                if isinstance(got, int):
+                    self.rc = got
+            except Exception as failed:  # noqa: BLE001 -- N4: said with its reason, rc 1
+                why = named(chain_faults(failed, 'the terminal record not written', 'record write'))
+                if self.say is not None:
+                    self.say(f'FAIL: {self.entry}: {why}' + (f'; the faults before it: {self.problems()}'
+                                                              if self.entries else ''))
+                self.rc = self.rc or 1
 
 
 def populated(path: str) -> bool | None:
@@ -1418,10 +1598,22 @@ def send_child(child: subprocess.Popen, sig) -> str:
             return 'ended'
         first = seen.fault or seen.faults[0]
         raise at_step(OSError(first.errno, named(seen.faults)), first.step)
-    try:
-        return send(seen, sig)
-    finally:
-        release(seen, 'pidfd close', f'pidfd of our child {child.pid} not released')
+    # DC-PK1-LIFE P5 (PK1-R-310): the signal's fault and then its pidfd's release fault, both named in that order in
+    # what is raised (a close never raises over the signal's error).
+    result = None
+    with recording() as record:
+        try:
+            result = send(seen, sig)
+        except OSError as exc:
+            at = getattr(exc, 'cgroup_at', None)
+            record.enter(Fault(f'our child {child.pid} not signalled', at.step if at is not None else 'signal',
+                               exc.errno, str(exc)), exc)
+        finally:
+            release(seen, 'pidfd close', f'pidfd of our child {child.pid} not released')
+    faults = record.ordered()
+    if faults:
+        raise at_step(OSError(faults[0].errno, named(faults)), faults[0].step)
+    return result
 
 
 class Manifest:
@@ -1489,7 +1681,12 @@ class Manifest:
         registration that fails (an identity stat, the group unit's main process stat, a manager call) refuses it by
         name, the step and errno its primitive named (else `unhandled <type> in register`): never an OSError that
         leaves Guardian.handle without a reply (FIX5C-N1; DC-LOW24-CLEANUP-3 E3, as a process that could not be
-        checked, fix 5c (b))."""
+        checked, fix 5c (b)). DC-PK1-LIFE P4: ONE Exit (its caller, Guardian.handle, answers the refusal)."""
+        with Exit('Manifest.register', reraise=True) as ex:
+            ex.rc = 0
+            return self._register_entry(item)
+
+    def _register_entry(self, item: dict) -> dict:
         with recording() as record:  # DC-PK1-LIFE M3: every fault of the registration, the first first
             try:
                 rec = self._register(item)
@@ -1949,7 +2146,14 @@ class Manifest:
         `ours_to_stop` holds for its record and the manager's answer, and its own read did not refuse it (DC-2: an
         unreadable state without the dev/inode match, a removed or a replaced cgroup is never stopped by name); a
         unit without a recorded identity, of the measurement's private manager, and a scope registered by name only
-        are stopped by name as before."""
+        are stopped by name as before.
+
+        DC-PK1-LIFE P4, P5: ONE Exit; its problem list is the one sequence of its ledgers (Ledger.in_sequence)."""
+        with Exit('Manifest.cleanup', reraise=True) as ex:
+            ex.rc = 0
+            return self._cleanup(deadline, cancel)
+
+    def _cleanup(self, deadline: float, cancel=None) -> dict:
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
         bound = Deadline(deadline)
@@ -2171,9 +2375,9 @@ class Manifest:
                 steps['processes'].append(row)
                 if result == 'alive':
                     problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
-            # D1: each process's ledger entries, in order (an unreadable pidfd is never an ended process).
-            faults: list[str] = [line for t in procs for line in t['ledger'].lines(
-                f'process {t["row"]["pid"]} ({t["row"].get("role", "")})')]
+            # D1: each process's ledger entries (an unreadable pidfd is never an ended process). P5 (PK1-R-312): every
+            # ledger's lines after every sentence, all in the one sequence they happened in (Ledger.in_sequence).
+            labelled: list = [(f'process {t["row"]["pid"]} ({t["row"].get("role", "")})', t['ledger']) for t in procs]
             for c in cgs:
                 manager = services.get((c['name'], *c['id'])) if c['kind'] == 'scope' else None
                 if manager is not None:
@@ -2213,8 +2417,7 @@ class Manifest:
                 if state == 'populated':
                     problems.append(f'{label} cgroup {c["path"]} is still populated')
                 # D1: then every ledger entry, in order; after every still-populated sentence (M4T03A-201).
-                faults += c['ledger'].lines(label)
-            problems.extend(faults)
+                labelled.append((label, c['ledger']))
             for s in self.scopes:
                 if s.get('cgroup') and s.get('ino') is not None:
                     continue
@@ -2245,7 +2448,7 @@ class Manifest:
                     problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
                                     f'confirm that no such unit is loaded: {state}')
                 steps['scopes'].append(row)
-            problems.extend(line for name, ledger in named.items() for line in ledger.lines(f'scope {name}'))
+            labelled.extend((f'scope {name}', ledger) for name, ledger in named.items())
             for u, step, ledger in zip(self.units, steps['units'], unit_ledgers):
                 if u.get('group'):
                     cg = u.get('cgroup')
@@ -2260,7 +2463,8 @@ class Manifest:
                     # A dead private manager cannot answer stop. The recorded cgroup's empty/removal proof still can.
                     if state not in ('empty', 'removed', 'replaced'):
                         problems.append(f'unit {u["name"]}: stop unproven ({state}, {step.get("stderr")})')
-                problems.extend(ledger.lines(f'unit {u["name"]}'))
+                labelled.append((f'unit {u["name"]}', ledger))
+            problems.extend(Ledger.in_sequence(labelled))
             return problems
         # DC-R23c item 3 (M4T03R23-403): the readbacks count only if they completed by the deadline; a pass whose
         # readbacks came late is unproven, also without a cancel event, and the caller's retry runs another pass.
