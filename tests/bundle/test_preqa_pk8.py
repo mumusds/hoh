@@ -6,7 +6,6 @@ touches the machine D4 lock).
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -133,6 +132,25 @@ class CargoTestsMktempExitHint(unittest.TestCase):
             )
             return proc, kept_info, caller_has_measurements
 
+    @staticmethod
+    def removal_arguments(line: str) -> list[str] | None:
+        """PK8-R-101, PK8-R-103: the removal command the hint prints, from its 'rm -rf -- ' to the end of the line, run
+        by bash with rm a function that only prints its arguments, in an empty directory. Returns those arguments; None
+        when there is no such command, bash cannot run it (a character after the operand), or running it did anything
+        else (a command substitution in the path left a file)."""
+        marker = 'rm -rf -- '
+        if marker not in line:
+            return None
+        command = line[line.rindex(marker):]
+        with tempfile.TemporaryDirectory(prefix='hoh-pk8-eval-') as cwd:
+            proc = subprocess.run(
+                ['bash', '--norc', '--noprofile', '-c', 'rm() { printf "%s\\0" "$@"; }; ' + command],
+                cwd=cwd, capture_output=True, timeout=10, env={'PATH': os.environ.get('PATH', '')},
+            )
+            if proc.returncode != 0 or os.listdir(cwd):
+                return None
+        return proc.stdout.decode('utf-8', 'surrogateescape').split('\0')[:-1]
+
     def test_auto_created_dir_is_kept_and_reprinted_with_removal_hint_at_exit(self):
         cases = [
             ('unwrapped_ok', 'ok', 0, False, 'tmp', 78, True),
@@ -141,6 +159,8 @@ class CargoTestsMktempExitHint(unittest.TestCase):
             ('no_tests', 'zero', 0, False, 'tmp', 3, True),
             ('begin_refused', 'ok', 1, False, 'tmp', 1, False),
             ('tmpdir_with_space', 'ok', 0, False, 'tmp dir', 78, True),
+            # PK8-R-101: a path the shell would split, glob, expand or run must still be the one operand of the hint.
+            ('tmpdir_with_shell_metacharacters', 'ok', 0, False, 'a*b $HOME q\'d"x $(touch pk8-sentinel)', 78, True),
         ]
         for label, mode, begin_exit, empty_var, tmp_sub, want_rc, want_meas in cases:
             with self.subTest(case=label):
@@ -175,8 +195,8 @@ class CargoTestsMktempExitHint(unittest.TestCase):
                 )
                 exit_idx, exit_line = hint_matches[0]
                 self.assertGreater(exit_idx, create_idx)
-                self.assertIn('rm -rf', exit_line)
-                self.assertIn(shlex.quote(created_path) if ' ' not in created_path else 'rm -rf -- ', exit_line)
+                self.assertEqual(self.removal_arguments(exit_line), ['-rf', '--', created_path],
+                                 f'the printed removal command must remove exactly the created directory: {exit_line!r}')
                 self.assertNotIn(created_path, proc.stdout)
 
     def test_caller_supplied_evidence_dir_prints_no_creation_or_removal_hint(self):
