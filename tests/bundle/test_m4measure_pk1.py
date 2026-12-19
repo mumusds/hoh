@@ -6240,5 +6240,65 @@ class Pk1F6cRestore(unittest.TestCase):
         self.lives('exit', signal.SIGHUP, 'handler')
 
 
+
+# ---- lead check of fixes 6-6c (lead mutant L9 survived this module) ---------------------------------------------------
+# P11: 'one the caller blocks stays the caller's: never let in here' (Exit._finish's `held -= mask`) had no named cell:
+# with it removed the whole module still passed. Each cell runs in a child this test starts, with `sig` BLOCKED by the
+# caller and at its default disposition; a generic Exit holds SIGTERM and SIGHUP and its writer sends `sig` to this
+# process once, during the first write. The signal is never let in: no handler runs, the record is written once, the
+# caller's mask is back with `sig` still in it and the signal still pending (the caller's to deliver).
+
+def _pl9_child(root, sig_name):
+    root = Path(root)
+    sig = signal.Signals[sig_name]
+    _p11_default()
+    signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
+    mask_before = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+    state = {'sig': None}
+
+    def handler(got, _frame):
+        _p11_note(root, 'handled', str(int(got)))
+        state['sig'] = int(got)
+
+    def write(_ex):
+        _p11_note(root, 'writes', json.dumps(state['sig']))
+        if len(_p11_lines(root, 'writes')) == 1:
+            os.kill(os.getpid(), sig)
+        return 0 if state['sig'] is None else 1
+    with lifecycle.Exit('pl9', _p12_said(root)) as ex:
+        ex.terminal(write)
+        ex.handler(signal.SIGTERM, handler)
+        ex.handler(signal.SIGHUP, handler)
+    print(json.dumps({'rc': ex.rc, 'after': _p11_disposition(sig), 'mask_before': mask_before,
+                      'mask': sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ())),
+                      'pending': sorted(int(s) for s in signal.sigpending())}), flush=True)
+
+
+class Pk1LeadCallerBlocked(unittest.TestCase):
+    """P11 (DC-PK1-LIFE Amendment 5): a held signal the caller blocks before the Exit stays the caller's. Lead mutant L9
+    (no `held -= mask`) lets it into the re-check: it is never delivered (the caller's mask still blocks it), so every
+    re-check sees it pending again and the record is rewritten TERMINAL_REWRITES times, then the signal is owed and
+    raised again; these cells fail on it by the writes."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def check(self, sig):
+        code, got, err = _p11_run(self, self.root, '_pl9_child', sig.name)
+        detail = {'returncode': code, 'got': got, 'stderr': err, 'writes': _p11_lines(self.root, 'writes'),
+                  'handled': _p11_lines(self.root, 'handled'), 'said': _p11_lines(self.root, 'said')}
+        self.assertEqual(code, 0, detail)
+        self.assertIn(int(sig), got['mask_before'], detail)
+        self.assertEqual((got['rc'], got['after'], got['mask'], got['pending']),
+                         (0, 'DFL', got['mask_before'], [int(sig)]), detail)
+        self.assertEqual((detail['writes'], detail['handled'], detail['said']), (['null'], [], []), detail)
+
+    def test_pk1_lead_l9_a_sigterm_the_caller_blocked_is_never_let_in_and_stays_pending(self):
+        self.check(signal.SIGTERM)
+
+    def test_pk1_lead_l9_a_sighup_the_caller_blocked_is_never_let_in_and_stays_pending(self):
+        self.check(signal.SIGHUP)
+
+
 if __name__ == '__main__':
     unittest.main()
