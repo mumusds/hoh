@@ -662,6 +662,24 @@ class TestResultsConverter(unittest.TestCase):
             with self.subTest(case=label):
                 r,rows=self.convert(log+self.R100_LATER,'--out')
                 self.assertEqual([(x['test_id'],x['status']) for x in rows],want+[('TEST-008-01','PASS')])
+    def test_low6_r201_failure_report_list_and_summary_exits_are_independent(self):
+        # No cargo or running header to reset the counters. A partial list is still
+        # captured output. After a complete list the old failures must be forgotten.
+        failed='test test_002_01_a ... FAILED\ntest test_005_01_b ... FAILED\nfailures:\n\n'
+        partial='failures:\n    test_002_01_a\n\n'
+        complete='failures:\n    test_002_01_a\n    test_005_01_b\n\n'
+        summary='test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n'
+        later='test test_008_01_later ... ok\n'
+        cases={'partial list':partial+'test test_003_01_nested ... ok\n'+complete,
+               'list resets counts':complete+'failures:\n\n',
+               'matching summary only':summary,
+               'ignored in report':'test test_004_01_nested ... ignored, nested\n'+complete}
+        for label,body in cases.items():
+            with self.subTest(case=label):
+                rows=product_test_results().results(failed+body+later)
+                self.assertEqual([(x['test_id'],x['status']) for x in rows],
+                                 [('TEST-002-01','FAIL'),('TEST-005-01','FAIL'),('TEST-008-01','PASS')])
+
     def test_low6_r100_failed_rows_are_those_of_the_pre_low6_parser(self):
         # LOW6-R-100: rule 7 is monotone. On every log (the probes and fixtures of this class, and a seeded corpus of
         # libtest-shaped lines in any order) the FAIL rows are those of the parser before CR-059 (main 908d812b), in order,
