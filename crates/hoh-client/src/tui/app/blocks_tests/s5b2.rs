@@ -1470,4 +1470,51 @@ fn test_012_01_scan_esc_leaves_one_layer_in_expansion_and_fullscreen() {
     }
 }
 
+#[test]
+fn test_012_01_esc_restores_the_window_evicted_by_a_running_scan() {
+    use ActionLayer::{Expand, Search};
+
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = workspace(dir.path());
+    let store = Arc::new(Store::default());
+    app.blocks.set_fetch(store.clone());
+    let body = "text\n".repeat(MIB);
+    app.event(&segmented(&store, 1, "big", &body));
+    select_by_keys(&mut app, "big");
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+
+    // L8 leaves exactly one page. The host search needs room even before
+    // its first answer, which the immediate Store delivers only on poll.
+    app.blocks
+        .set_external(MAX_CACHED_BODY_BYTES - MAX_PAGE_BYTES);
+    let before = window_of(&app.blocks, "big", &body).0;
+    let anchor = app.blocks.anchor().cloned();
+    app.key(key(KeyCode::Char('/')));
+    app.key(shift('X'));
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.blocks.layers(), [Expand, Search]);
+    assert_eq!(app.blocks.slots(), 1);
+    assert!(
+        app.blocks.window("big").is_none(),
+        "scan evicted the window"
+    );
+
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.blocks.layers(), [Expand]);
+    assert!(app.blocks.is_expanded("big"));
+    assert_eq!(app.blocks.anchor(), anchor.as_ref());
+    app.poll_blocks(); // The retired answer releases its reservation.
+    app.poll_blocks(); // The window read can now finish.
+    assert_eq!(app.blocks.slots(), 0);
+    assert_eq!(app.blocks.layers(), [Expand]);
+    assert!(
+        app.blocks.window("big").is_some(),
+        "Esc left the expanded block without its window: {:?}",
+        app.blocks.rows("big", ROOM)
+    );
+    assert_eq!(window_of(&app.blocks, "big", &body).0, before);
+    bounded(&app.blocks, "after Esc");
+}
+
 mod wake;

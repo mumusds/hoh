@@ -244,3 +244,49 @@ fn s5b3_selected_tail_growth_keeps_the_copy_receipt_visible() {
     assert_eq!(app.frame_body.borrow().reveal.from_end, 0);
     assert_eq!(paint(&app), screen);
 }
+
+#[test]
+fn s5b3_selected_tail_reveals_a_copy_receipt_after_an_append() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (mut app, _) = workspace(dir.path());
+    let store = Arc::new(Store::default());
+    app.blocks.set_fetch(store.clone());
+    for i in 0..30 {
+        app.note_row(format!("earlier {i}"));
+    }
+    app.event(&segmented(&store, 1, "tool", &"text\n".repeat(40)));
+    select_by_keys(&mut app, "tool");
+    app.key(key(KeyCode::Enter));
+    app.poll_blocks();
+    let paint = |app: &App| draw(app, WIDTH, 12);
+    let opened = paint(&app);
+    assert_eq!(app.frame_body.borrow().reveal.from_end, 0);
+    app.note_row("new tail".into());
+    assert_eq!(paint(&app), opened);
+    assert_eq!(app.frame_body.borrow().reveal.from_end, 1);
+
+    app.blocks.copy();
+    let jobs = app.blocks.take_jobs();
+    assert_eq!(jobs.len(), 1);
+    let receipt = ["copied to file tool.txt", "sha256 digest", "bytes 200"];
+    app.block_job_done(jobs[0].copied(receipt.map(String::from).to_vec()));
+    let screen = paint(&app);
+    let offset = {
+        let frame = app.frame_body.borrow();
+        let (first, last) = frame.reveal.owners.bounds("tool").expect("open Tool");
+        assert!(
+            last - first >= frame.reveal.room,
+            "Tool exceeds the viewport"
+        );
+        frame.reveal.from_end
+    };
+    assert!(
+        screen.windows(receipt.len()).any(|rows| rows
+            .iter()
+            .zip(receipt)
+            .all(|(row, expected)| row.trim() == expected)),
+        "copy receipt hidden after one append (from_end={offset})"
+    );
+    assert_eq!(offset, 1, "only the new tail row should be offscreen");
+    assert_eq!(paint(&app), screen);
+}
