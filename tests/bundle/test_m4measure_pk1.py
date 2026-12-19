@@ -322,6 +322,50 @@ class Pk1GroupTeardown(unittest.TestCase):
                     self.assertTrue(first.exists() and second.exists())
 
 
+def _f4_pidfd_pid(fd):
+    """The pid a real pidfd names (its /proc/self/fdinfo `Pid:`), or None for any other descriptor."""
+    with contextlib.suppress(OSError):
+        for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines():
+            if line.startswith('Pid:'):
+                return int(line.split()[1])
+    return None
+
+
+def _f4_logged(log, inner, label):
+    """DC-PK1-LIFE P10: `inner` wrapped (it still answers): its stage `label(*args)` (None: not a stage) written to
+    `log` once it returned, or with `failed <errno>` when it raised."""
+    def call(*args, **kw):
+        line = label(*args)
+        try:
+            got = inner(*args, **kw)
+        except OSError as exc:
+            if line:
+                log.append(f'{line} failed {errno.errorcode.get(exc.errno, exc.errno)}')
+            raise
+        if line:
+            log.append(line)
+        return got
+    return call
+
+
+def _f4_close(log, inner, pids, fds=lambda fd: None):
+    """os.close logged: `close pidfd <role>` for a pidfd of a pid in `pids` (pid -> role), `close <name>` for a
+    descriptor `fds(fd)` names; any other descriptor is no stage."""
+    return _f4_logged(log, inner, lambda fd: (f'close {fds(fd)}' if fds(fd) else
+                                              f'close pidfd {pids[_f4_pidfd_pid(fd)]}' if _f4_pidfd_pid(fd) in pids
+                                              else None))
+
+
+def _f4_record(log, inner, *names):
+    """os.replace logged: `record <name>` for the records `names` (their atomic rename: the record written)."""
+    return _f4_logged(log, inner, lambda src, dst, *a: f'record {Path(dst).name}' if Path(dst).name in names else None)
+
+
+def _f4_call(log, inner, label):
+    """A faked call logged as the stage `label`."""
+    return _f4_logged(log, inner, lambda *a: label)
+
+
 class Pk1Release(unittest.TestCase):
     """FIX6-N1 = ADD-1 = LOW24-R-650 (the rest): Tracked.close and Manifest.forget_group stopped at the first os.close
     that failed, so the later pidfds leaked (forget_group also kept the group's rows, one of them naming a released
@@ -376,6 +420,10 @@ class Pk1Release(unittest.TestCase):
         self.assertEqual(self.released(before), {outside}, 'a pidfd of the group was not released')
 
     def test_pk1_fix6_n1_a_release_that_fails_in_reap_still_writes_reap_json_and_fails_by_name(self):
+        """DC-PK1-LIFE P10 (PK1-R-450): a TABLE of one row (the descendant's pidfd close fails EINTR); the stages the
+        fakes saw, in order, compared by EQUALITY: the wrapper check's own release (its start is not the wrapper's),
+        the pass, the recorded pid's check, then the fault and every later stage: reap.json. The old assertions
+        (rc 1, not ok, the release named in reap.json and in what was said, no pidfd left) are kept."""
         (child, start), = _children(self, 1)
         out = self.root / 'out'
         out.mkdir()
@@ -385,14 +433,23 @@ class Pk1Release(unittest.TestCase):
                       'invocation_id': 'ours'}}))
         (out / 'descendants.jsonl').write_text(json.dumps({'pid': child.pid, 'start': start, 'role': 'descendant'})
                                                + '\n')
-        said, before = [], _pidfds()
+        said, before, log = [], _pidfds(), []
         with mock.patch.object(prepare_wrap, 'real_env', return_value={}), \
                 mock.patch.object(prepare_wrap, 'reap_pass', return_value={'ok': True, 'problems': [],
                                                                            'processes': []}), \
                 mock.patch.object(prepare_wrap, 'recorded_alive', return_value=False), \
                 mock.patch.object(prepare_wrap, 'process_cgroup', lambda pid: '/pk1.scope'), \
                 self.failing_close(child.pid):
-            rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+            with mock.patch.object(os, 'close', _f4_close(log, os.close, {child.pid: 'descendant',
+                                                                          os.getpid(): 'wrapper'})), \
+                    mock.patch.object(os, 'replace', _f4_record(log, os.replace, 'reap.json')), \
+                    mock.patch.object(prepare_wrap, 'reap_pass', _f4_call(log, prepare_wrap.reap_pass, 'pass')), \
+                    mock.patch.object(prepare_wrap, 'recorded_alive', _f4_call(log, prepare_wrap.recorded_alive,
+                                                                               'alive check')):
+                rc = prepare_wrap.reap(out, said.append, kill_grace=0)
+        self.assertEqual(log, ['close pidfd wrapper', 'pass', 'alive check',  # before the fault
+                               'close pidfd descendant failed EINTR',  # the fault
+                               'record reap.json'])  # every later stage
         body = json.loads((out / 'reap.json').read_text())
         self.assertEqual((rc, body['ok']), (1, False), body)
         named = f'pidfd of {child.pid} not released: step=pidfd close; errno=EINTR'
@@ -1560,7 +1617,26 @@ class Pk1F1Stages(unittest.TestCase):
     def setUp(self):
         self.root = low24._root(self)
 
+    # The teardown's stages as the fakes see them: the acknowledgement; the fault (the host's cgroup.events read EIO);
+    # every later stage: the host's settled answer, its blocking stop and readback (Amendment 1: a service is proven
+    # by its settled answer before a blocking stop), each scope's readback, stop and answer after it (R-301), the
+    # slice's answer, stop and readback (a unit like the host), and the teardown record last.
+    R102_LOG = ['record teardown-ack.json',  # before the fault
+                'readback /host.service failed EIO',  # the fault
+                'show host.service', 'stop host.service', 'readback /host.service',
+                'readback /hoh-m4-prepare-first.scope', 'stop hoh-m4-prepare-first.scope',
+                'show hoh-m4-prepare-first.scope', 'readback /hoh-m4-prepare-first.scope',
+                'readback /hoh-m4-prepare-second.scope', 'stop hoh-m4-prepare-second.scope',
+                'show hoh-m4-prepare-second.scope', 'readback /hoh-m4-prepare-second.scope',
+                'readback /hoh-pk1f1.slice', 'show hoh-pk1f1.slice', 'stop hoh-pk1f1.slice', 'readback /hoh-pk1f1.slice',
+                'record teardown.json']
+
     def test_pk1_r102_a_fault_of_one_object_never_removes_a_later_objects_stop(self):
+        """DC-PK1-LIFE P10 (PK1-R-450): a TABLE of one row (the host's cgroup.events read fails EIO); the stages the
+        fakes saw, in order, compared by EQUALITY (R102_LOG): each manager call by verb and unit, each readback by its
+        cgroup, each kill write by its scope, each signal and pidfd close by pid, the teardown records. The old
+        assertions (the fault fired once, the slice stopped by name with its step, the proof not ok naming the
+        host's EIO) are kept."""
         case = _Sweep(self.root, 'reap_pass')
         directory = self.root / self.slice
         directory.mkdir()
@@ -1575,9 +1651,21 @@ class Pk1F1Stages(unittest.TestCase):
                                     'cgroup': '/' + self.slice, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'})
         case.plan = {('cgroup.events read', case.host): [errno.EIO]}
         g = _guardian(self, self.root, case.manifest)
+        log = []
         with contextlib.ExitStack() as stack:
             case.instrument(stack)
+            for module, key, label in (
+                    (lifecycle.owned, 'run', lambda argv, **kw: f'{argv[2]} {argv[3]}'),
+                    (lifecycle, 'cgroup_state', lambda path, ident: f'readback {path}'),
+                    (os, 'write', lambda fd, data: 'cgroup.kill '
+                                                   + Path(os.readlink(f'/proc/self/fd/{fd}')).parent.name),
+                    (signal, 'pidfd_send_signal', lambda fd, sig: f'signal {case.fds[fd]} {signal.Signals(sig).name}'),
+                    (os, 'close', lambda fd: f'pidfd close {case.fds[fd]}' if fd in case.fds else None),
+                    (os, 'replace', lambda src, dst, *a: f'record {Path(dst).name}' if Path(dst).name in (
+                        'teardown.json', 'teardown-ack.json') else None)):
+                stack.enter_context(mock.patch.object(module, key, _f4_logged(log, getattr(module, key), label)))
             reply, proof, _events = _teardown(g)
+        self.assertEqual(log, self.R102_LOG, log)
         self.assertTrue(reply.get('ok'), reply)
         self.assertEqual(case.fired, [('cgroup.events read', case.host, 'EIO')])
         self.assertIn(self.slice, [name for name, _shown in case.stops])
@@ -1624,11 +1712,19 @@ class Pk1F1TerminalRecord(unittest.TestCase):
     # -- PK1-R-108 ---------------------------------------------------------------------------------------------------
     def test_pk1_r108_r150_a_live_wrappers_release_that_fails_still_writes_reap_json(self):
         """PK1-R-108, PK1-R-150: the recorded wrapper still runs; the release of the pidfd that proved it fails EINTR.
-        reap.json is written, naming the live wrapper and then the release; rc 1; no pass, no signal."""
+        reap.json is written, naming the live wrapper and then the release; rc 1; no pass, no signal.
+
+        DC-PK1-LIFE P10 (PK1-R-450): a TABLE of one row; the stages the fakes saw, in order, by EQUALITY: the fault
+        (the wrapper's pidfd close EINTR) and every later stage (reap.json, nothing else: no pass); the old assertions
+        are kept."""
         (child, start), = _children(self, 1)
         helper, out = self.scenario('live wrapper', {'pid': child.pid, 'start': start})
         close, fired = _close_failing_for(child.pid)
-        rc, body, said, passes, signals, leaked = helper.reap(out, ((os, 'close', close),))
+        log = []
+        rc, body, said, passes, signals, leaked = helper.reap(out, (
+            (os, 'close', _f4_close(log, close, {child.pid: 'wrapper'})),
+            (os, 'replace', _f4_record(log, os.replace, 'reap.json'))))
+        self.assertEqual(log, ['close pidfd wrapper failed EINTR', 'record reap.json'])
         self.assertEqual(len(fired), 1, 'the close fault never fired')
         self.assertEqual(rc, 1, rc)
         self.assertIsNotNone(body, 'no reap.json')
@@ -1690,17 +1786,29 @@ class Pk1F1TerminalRecord(unittest.TestCase):
 
     def test_pk1_r109_a_lock_close_that_fails_after_the_proof_still_releases_and_records(self):
         """PK1-R-109 (Q1): the measurement lock's close fails EIO after the proof. Every tracked pidfd is still
-        released, wrapper.json records the preparation failed, rc 1."""
+        released, wrapper.json records the preparation failed, rc 1.
+
+        DC-PK1-LIFE P10 (PK1-R-450): a TABLE of one row; the stages the fakes saw, in order, by EQUALITY: before the
+        fault wrapper.json as Wrap.run writes it (the out check, the scope, the command's end) and the pass; the fault
+        (the lock's close EIO); every later stage (the leader's pidfd release, wrapper.json, last). The old
+        assertions are kept."""
         run = _WrapRun(self)
         before = _pidfds()
-        real, fired = os.close, []
+        real, fired, log = os.close, [], []
 
         def close(fd):
             real(fd)
             if fd in run.locks and not fired:
                 fired.append(fd)
                 raise OSError(errno.EIO, os.strerror(errno.EIO))
-        result, rec = run.run((os, 'close', close))
+        result, rec = run.run((os, 'close', _f4_close(log, close, {run.child.pid: 'leader'},
+                                                      lambda fd: 'lock' if fd in run.locks else None)),
+                              (os, 'replace', _f4_record(log, os.replace, 'wrapper.json')),
+                              (prepare_wrap, 'reap_pass', _f4_call(log, lambda *a: {'ok': True, 'problems': [],
+                                                                                     'processes': []}, 'pass')))
+        self.assertEqual(log, ['record wrapper.json', 'record wrapper.json', 'record wrapper.json', 'pass',  # before
+                               'close lock failed EIO',  # the fault
+                               'close pidfd leader', 'record wrapper.json'])  # every later stage, the record last
         self.assertEqual(fired, run.locks)
         self.assertEqual(result, 1, result)
         self.assertIsNotNone(rec, 'no wrapper.json')
