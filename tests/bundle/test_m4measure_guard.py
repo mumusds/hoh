@@ -2019,8 +2019,9 @@ ACQUIRE_PRIMITIVES = {
     ('lifecycle.py', 'pidfd_for', 'os.pidfd_open'): 'the identity primitive: released on any refusal, else a Verified',
     ('lifecycle.py', 'held_again', 'os.dup'): "a held Verified's dup, itself a Verified the snapshot releases",
     ('lifecycle.py', 'Exit.handler', 'signal.signal'): 'the handler primitive: installs and registers its restore',
-    ('lifecycle.py', 'Exit._finish', 'signal.signal'): "P13: SIG_DFL for the re-raise of an owed signal, after the "
-                                                       "handlers' restore and under the mask, never a hold",
+    ('lifecycle.py', 'Exit._finish', 'signal.signal'): "P13, P14: SIG_DFL only (FINISH_DISPOSITIONS): an owed "
+                                                       "signal's re-raise, and the end under the mask of a hold whose "
+                                                       'old disposition goes back after the lift; never a hold',
     ('lifecycle.py', 'cgroup_state', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
     ('lifecycle.py', '_read_beneath', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
     ('lifecycle.py', 'cgroup_kill', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
@@ -2191,7 +2192,9 @@ SIGNAL_SITES = {
     ('lifecycle.py', 'Exit.handler'): 'the handler primitive: installs the handler and registers its restore',
     ('lifecycle.py', 'Exit._finish'): "DC-PK1-LIFE P13 (PK1-F6-IGN): an owed signal's disposition for its re-raise, "
                                       "SIG_DFL, set after the handlers' restore and under the mask (a caller's SIG_IGN "
-                                      'never swallows a signal the held handler took)',
+                                      'never swallows a signal the held handler took); P14 (PK1-F6B-Q1): SIG_DFL ends '
+                                      'under the mask a hold whose old disposition (SIG_IGN, a handler) goes back only '
+                                      'after the lift (FINISH_DISPOSITIONS: SIG_DFL only)',
     ('guardian.py', 'Guardian.serve'): "the guardian process's own lifetime handler, not an entry point's hold "
                                        '(lead question PK1-F4-Q1)',
 }
@@ -2321,7 +2324,8 @@ class GuardPk1F4Handlers(unittest.TestCase):
 MASK_CALLS = ('signal.pthread_sigmask', 'signal.sigpending')
 MASK_SITES = {
     ('lifecycle.py', 'Exit._finish'): "P11: the held signals blocked around the terminal record's writes, the pending "
-                                      're-check after each, the mask lifted only after the restore',
+                                      're-check after each, the mask lifted only after the restore; P14: the pending '
+                                      'read after the restore (a held signal still pending there is owed)',
 }
 
 
@@ -2543,6 +2547,80 @@ class GuardPk1F6bTaken(unittest.TestCase):
                 '    ex.handler(s, fn, read)\n    return lifecycle.NotWritten(1, signals=w.unrecorded())\n'
                 'def g():\n    return lifecycle.NotWritten(1, ())\n')
         self.assertEqual(taken_violations('sample.py', fine), [])
+
+
+# DC-PK1-LIFE Amendment 8 P14 (PK1-F6B-Q1): setting SIG_IGN discards a pending signal, blocked or not, so Exit._finish
+# never sets a disposition of its own other than SIG_DFL: a caller's SIG_IGN or handler goes back only through its
+# hold's restore, after the lift. Each signal.signal call in Exit._finish is listed here with its reason (in source
+# order), and its disposition is the literal signal.SIG_DFL.
+FINISH_DISPOSITIONS = (
+    "P14: the end under the mask of a hold whose old disposition is SIG_IGN or a handler (its own back after the lift: "
+    'a held signal delivered before that takes SIG_DFL, never a discard)',
+    "P13, P11: an owed signal's disposition for its re-raise, and a hold whose restore raised (never its handler left "
+    'past the record)',
+)
+
+
+def finish_disposition_calls(source) -> list:
+    """(line, disposition) of every signal.signal call in Exit._finish, the disposition its second argument's dotted
+    name (None when it is no name)."""
+    calls = []
+
+    class Sites(_CallSites):
+        def visit_Call(self, node):
+            if dotted(node.func) == 'signal.signal' and self.where() == 'Exit._finish':
+                arg = node.args[1] if len(node.args) > 1 else None
+                calls.append((node.lineno, dotted(arg) if arg is not None else None))
+            ast.NodeVisitor.generic_visit(self, node)
+    Sites().visit(ast.parse(source))
+    return calls
+
+
+def finish_disposition_violations(source) -> list:
+    """The signal.signal calls in Exit._finish whose disposition is not signal.SIG_DFL, and a count that differs from
+    FINISH_DISPOSITIONS'."""
+    calls = finish_disposition_calls(source)
+    bad = [(line, disposition) for line, disposition in calls if disposition != 'signal.SIG_DFL']
+    if len(calls) != len(FINISH_DISPOSITIONS):
+        bad.append(('count', len(calls)))
+    return bad
+
+
+class GuardPk1F6cDispositions(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 8 P14 structural rule (lifecycle.py's Exit._finish), with planted negatives: every
+    signal.signal there sets SIG_DFL, each listed with its reason (a SIG_IGN set under the mask would discard a pending
+    signal delivered during the hold; a caller's disposition goes back only through its hold's restore)."""
+
+    def test_pk1_f6b_q1_p14_exit_finish_sets_sig_dfl_only_at_its_listed_calls(self):
+        source = (ROOT / 'scripts/product/m4measure/lifecycle.py').read_text()
+        self.assertEqual(finish_disposition_violations(source), [])
+        self.assertEqual([d for _l, d in finish_disposition_calls(source)],
+                         ['signal.SIG_DFL'] * len(FINISH_DISPOSITIONS))
+        for why in FINISH_DISPOSITIONS:
+            self.assertGreaterEqual(len(why.split()), 6, why)
+
+    def test_pk1_f6b_q1_p14_negatives_another_disposition_or_an_unlisted_call_in_exit_finish_is_refused(self):
+        head = 'import signal\nclass Exit:\n    def _finish(self, hold, sig, old):\n'
+        listed = '        signal.signal(hold.sig, signal.SIG_DFL)\n        signal.signal(sig, signal.SIG_DFL)\n'
+        planted = {
+            'the restore of SIG_IGN under the mask (fix 6b)': (
+                head + listed.replace('hold.sig, signal.SIG_DFL', 'hold.sig, signal.SIG_IGN'), [(4, 'signal.SIG_IGN')]),
+            "a hold's old disposition set in _finish": (
+                head + listed.replace('hold.sig, signal.SIG_DFL', 'hold.sig, hold.old'), [(4, 'hold.old')]),
+            'a disposition by a name': (head + '        signal.signal(hold.sig, old)\n'
+                                        '        signal.signal(sig, signal.SIG_DFL)\n', [(4, 'old')]),
+            'a third, unlisted call': (head + listed + '        signal.signal(sig, signal.SIG_DFL)\n', [('count', 3)]),
+            'a nested function of _finish': (
+                head + listed + '        def back():\n            signal.signal(sig, signal.SIG_IGN)\n',
+                [(7, 'signal.SIG_IGN'), ('count', 3)]),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(finish_disposition_violations(source), want)
+        self.assertEqual(finish_disposition_violations(head + listed), [])
+        self.assertEqual(finish_disposition_violations(
+            'import signal\nclass Wrap:\n    def _finish(self, s):\n        signal.signal(s, signal.SIG_IGN)\n'),
+            [('count', 0)], 'only Exit._finish is this rule')
 
 
 def _is_main_test(test) -> bool:
