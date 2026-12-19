@@ -1602,5 +1602,26 @@ class Pk1F3MatrixOracles(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+
+class Pk1F4MatrixEnds(unittest.TestCase):
+    """PK1-R-453 (agy round 4, probe-matrix-reap-ends.log): the registry oracle of an O2 entry judges the units the
+    fake manager was asked about. Entries.reap shows and stops the first scope but named no unit it ends, so
+    registry_oracles had nothing to judge on reap's ANSWER cells."""
+
+    def test_pk1_r453_every_o2_entry_names_each_unit_the_fake_manager_was_asked_about(self):
+        for entry in O2:
+            with self.subTest(entry=entry):
+                injector = Injector(injected_wrappers())
+                out = getattr(Entries(self, injector), entry)()
+                units = {name for verb, name, _f in injector.calls if verb in ('show', 'stop')}
+                self.assertEqual(sorted(units - set(out.to_end)), [], (units, out.to_end))
+        cells = [(index, kind) for entry, index, kind in answer_cells(self)[0] if entry == 'reap']
+        self.assertGreater(len(cells), 5)
+        for index, kind in cells:
+            with self.subTest(entry='reap', call=index, answer=kind):
+                _injector, out = run_n5_cell(self, 'reap', answer=(index, kind))
+                self.assertEqual(sorted(out.to_end), [low24._CleanupSweep.scopes[0]], 'reap ends no unit')
+
+
 if __name__ == '__main__':
     unittest.main()
