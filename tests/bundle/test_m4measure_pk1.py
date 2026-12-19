@@ -5953,8 +5953,9 @@ def _p14_hook(root, sig, point, stack):
     stack.enter_context(mock.patch.object(signal, 'pthread_sigmask', mask))
 
 
-def _p14_exit(root):
-    """A generic Exit holding SIGTERM and SIGHUP; its writer records the cancel its handler saw (PASS without one)."""
+def _p14_exit(root, unrestored=None):
+    """A generic Exit holding SIGTERM and SIGHUP; its writer records the cancel its handler saw (PASS without one).
+    `unrestored`: that signal's hold restore raises (an injected EIO)."""
     state = {'sig': None}
 
     def handler(got, _frame):
@@ -5966,10 +5967,13 @@ def _p14_exit(root):
         (root / 'record.json').write_text(json.dumps({'cancelled_by': state['sig'],
                                                       'status': 'PASS' if state['sig'] is None else 'FAIL'}))
         return 0 if state['sig'] is None else 1
+    def broken():
+        raise OSError(errno.EIO, 'injected restore')
     with lifecycle.Exit('p14', _p12_said(root)) as ex:
         ex.terminal(write)
         ex.handler(signal.SIGTERM, handler)
         ex.handler(signal.SIGHUP, handler)
+        ex.handlers = [hold._replace(restore=broken) if hold.sig == unrestored else hold for hold in ex.handlers]
     return ex.rc
 
 
@@ -6095,7 +6099,7 @@ def _p14_child(root, entry, sig_name, point, caller):
         signal.signal(sig, own)
     with contextlib.ExitStack() as stack:
         _p14_hook(root, sig, point, stack)
-        rc = P14_ENTRIES[entry](root)
+        rc = _p14_exit(root, sig) if entry == 'exit-unrestored' else P14_ENTRIES[entry](root)
     print(json.dumps({'rc': rc, 'after': {s.name: _p11_disposition(s) for s in P11_SIGNALS},
                       'own': signal.getsignal(sig) is own}), flush=True)
 
@@ -6111,7 +6115,8 @@ class Pk1F6cRestore(unittest.TestCase):
     child alive."""
 
     # what each entry point's landed terminal record shows when no handler ran for the signal: no cancel
-    LANDED = {'exit': {'cancelled_by': None, 'status': 'PASS'}, 'phase': ['PASS', None, 0],
+    LANDED = {'exit': {'cancelled_by': None, 'status': 'PASS'},
+              'exit-unrestored': {'cancelled_by': None, 'status': 'PASS'}, 'phase': ['PASS', None, 0],
               'run': [[0, 'DONE', 'normal', None]], 'wrap': [0, 'DONE', []]}
 
     def setUp(self):
@@ -6121,7 +6126,7 @@ class Pk1F6cRestore(unittest.TestCase):
         def read(rel):
             path = self.root / rel
             return json.loads(path.read_text()) if path.exists() else None
-        if entry == 'exit':
+        if entry in ('exit', 'exit-unrestored'):
             return read('record.json')
         if entry == 'phase':
             record = read('m4/phases/measure.json')
@@ -6206,6 +6211,15 @@ class Pk1F6cRestore(unittest.TestCase):
         """'whatever the restored disposition': the caller's own handler is not run for a signal delivered during the
         hold; it takes SIG_DFL at the lift."""
         self.dies('exit', signal.SIGHUP, 'lift', 'handler')
+
+    def test_pk1_f6b_q1_exit_a_hold_whose_restore_raised_still_ends_and_a_sighup_at_the_lift_kills_the_child(self):
+        """A further cell (fix 6c, P11's 'never a handler whose record is already written'): the restore of SIGHUP's
+        hold raises (an injected EIO: said, rc 1). Before fix 6c the entry point's handler stayed installed through the
+        lift and took the SIGHUP delivered there: the child lived, its record PASS without it. The hold still ends with
+        SIG_DFL under the mask, so the child dies by it."""
+        self.dies('exit-unrestored', signal.SIGHUP, 'lift', 'dfl')
+        self.assertTrue(any('the handler of SIGHUP not restored' in line and 'injected restore' in line
+                            for line in _p11_lines(self.root, 'said')), _p11_lines(self.root, 'said'))
 
     # the controls: no signal during the hold; the caller's disposition is back and the child lives
     def test_pk1_f6b_q1_exit_a_landed_record_with_no_signal_keeps_the_callers_sig_ign(self):
