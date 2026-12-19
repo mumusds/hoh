@@ -3413,11 +3413,16 @@ def _r3_copies(test, root):
     return meets, {'results': out, 'refused': sorted(refused), 'sent': case.sent}
 
 
-def _r3_run_cancel(test, root, mode):
+def _r3_run_cancel(test, root, mode, log=None):
     """run.py run() (PK1-R-306): Run.run with a cancel (SIGTERM) arriving while the workload child is being verified
     (`early`: inside its cgroup read, before the Verified exists) or once the run waits (`normal`). The cancel is never
     left pending at the gate's release: either it reaches the verified child through send, or the gate is aborted and
-    the workload never released."""
+    the workload never released.
+
+    Fix 4 (DC-PK1-LIFE P10, PK1-R-450): given a list `log`, the fakes write every stage they see into it in order (each
+    handler installed or restored, each registration, the gate's release, the wait, the guardian's cleanup, each
+    descriptor's close by what it holds: `slot lock`, `measure lock`, `guardian pidfd`, `pidfd <pid>`, a failed one
+    marked with its errno, and the terminal record `finish <rc> <result> <reason>`)."""
     case = _Sweep(root, 'reap_pass')
     pid, cg = case.pids[0], '/' + case.first
     r = wrapper.Run.__new__(wrapper.Run)
@@ -3426,11 +3431,16 @@ def _r3_run_cancel(test, root, mode):
     r.held = locks.Held(case.pidfd(case.outside), case.pidfd(case.outside), [])
     r.guardian_fd = case.pidfd(case.pids[1])
     events = []
+    labels = {r.held.slot_fd: 'slot lock', r.held.measure_fd: 'measure lock', r.guardian_fd: 'guardian pidfd'}
+
+    def note(entry):
+        if log is not None:
+            log.append(entry)
     r.workload_env, r.say = (lambda: {}), events.append
-    r.register = lambda item: events.append(item['kind']) or True
+    r.register = lambda item: note(f'register {item["kind"]}') or events.append(item['kind']) or True
     r.work_deadline = lambda: time.monotonic() + 60
     r.guardian_alive = lambda: True
-    r.guardian_cleanup = lambda reason: {'ok': True, 'proof': {'ok': True}}
+    r.guardian_cleanup = lambda reason: note(f'guardian cleanup {reason}') or {'ok': True, 'proof': {'ok': True}}
 
     def cancel():
         events.append(['cancel-moment', type(r.child_fd).__name__])
@@ -3438,6 +3448,7 @@ def _r3_run_cancel(test, root, mode):
 
     def wait(**kw):
         events.append('wait')
+        note('wait')
         if mode == 'normal':
             cancel()
         return 0
@@ -3446,8 +3457,9 @@ def _r3_run_cancel(test, root, mode):
         if mode == 'early':
             cancel()
         return proc.process_cgroup(p)
-    gate = mock.Mock(child=mock.Mock(pid=pid, wait=wait), cgroup=cg, release=lambda: events.append('release'),
-                     abort=lambda: events.append('abort'))
+    gate = mock.Mock(child=mock.Mock(pid=pid, wait=wait), cgroup=cg,
+                     release=lambda: note('release') or events.append('release'),
+                     abort=lambda: note('abort') or events.append('abort'))
     if mode == 'locks':  # run.py run('locks') (PK1-R-307): the first lock's close fails EINTR
         case.plan[('pidfd close', case.outside)] = [errno.EINTR]
     if mode == 'pidfd':  # run.py run('pidfd'): both pidfds of the run fail their close
@@ -3455,13 +3467,37 @@ def _r3_run_cancel(test, root, mode):
 
     def finish(rc, **kw):
         events.append(['finish', rc, kw])
+        note(f'finish {rc} {kw.get("result")} {kw.get("reason")}')
         return rc
+    installed = {}
+
+    def handler(sig, fn):
+        old = installed.get(int(sig))
+        installed[int(sig)] = fn
+        note(f'handler {signal.Signals(sig).name} ' + ('restore' if fn in (None, signal.SIG_DFL, signal.SIG_IGN)
+                                                        else 'install'))
+        return old
     with contextlib.ExitStack() as stack:
         case.instrument(stack)
         for obj, key, value in ((lifecycle, 'Scoped', lambda *a, **kw: gate), (signal, 'signal', lambda *a: None),
                                 (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'cgroup': cg}),
                                 (lifecycle, 'process_cgroup', rpc), (wrapper, 'observe_cpus', lambda x: {})):
             stack.enter_context(mock.patch.object(obj, key, value))
+        if log is not None:
+            stack.enter_context(mock.patch.object(signal, 'signal', handler))
+            real_close = os.close
+
+            def close(fd):
+                label = labels.get(fd) or (f'pidfd {case.fds[fd]}' if fd in case.fds else None)
+                try:
+                    real_close(fd)
+                except OSError as exc:
+                    if label:
+                        note(f'close {label} failed {errno.errorcode[exc.errno]}')
+                    raise
+                if label:
+                    note(f'close {label}')
+            stack.enter_context(mock.patch.object(os, 'close', close))
         try:
             rc = r.run(['stub'], finish)
         except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
@@ -3657,17 +3693,22 @@ def _r3_seq(text, *keys):
 R3_PHASE_IDENTITY = ('gone', 'moved', 'second-stat', 'start', 'open', 'verify-close', 'cg-error', 'truncated')
 
 
-def _r3_phase(test, root, mode):
+def _r3_phase(test, root, mode, log=None):
     """phase.py case() (PK1-R-303, PK1-R-304, PK1-R-305; Codex phase.log 1-156): run_phase with synthetic cgroups,
     /proc, gate, guardian and signal dispatch. Oracle (Codex's, plus P4's handler restore): an int rc, the phase record
     written, no fake pidfd left, no signal to another pid, every injected errno (ENOENT aside) in the record or what was
     said, SIGTERM to the leader on a timeout or a cancel, nothing sent to a leader whose identity failed, and no signal
     handler of the phase left installed. The stale cells then call the phase's old handler with the released number
-    reused by another process: nothing is sent to it. Adaptation: none (the fakes are Codex's)."""
+    reused by another process: nothing is sent to it. Adaptation: none (the fakes are Codex's).
+
+    Fix 4 (DC-PK1-LIFE P10, PK1-R-450): given a list `log`, the fakes write every stage they see into it in the order
+    they see it (the guardian requests, the gate's release and abort, the waits, each publish of the phase record, each
+    handler installed or restored, each signal with its target, cgroup.kill, each scope readback with its answer, each
+    pidfd close), a failed one marked with its errno; `notice` makes the guardian refuse the phase_timeout notice."""
     case = _Sweep(root, 'reap_pass')
     pid = case.pids[0]
     cg = '/' + case.first
-    events, said, handlers, hits = [], [], {}, []
+    events, said, handlers, hits = log if log is not None else [], [], {}, []
     if mode == 'moved':
         case.groups[pid] = case.scopes[1]
     if mode in ('gone', 'second-stat', 'verify-close', 'cg-error', 'open'):
@@ -3687,10 +3728,16 @@ def _r3_phase(test, root, mode):
     def handler(sig, fn):
         old = handlers.get(sig)
         handlers[sig] = fn
+        if log is not None:
+            log.append(f'handler {signal.Signals(sig).name} '
+                       + ('restore' if fn in (None, signal.SIG_DFL, signal.SIG_IGN) else 'install'))
         return old
 
     def rpc(request):
         events.append(request['op'])
+        if mode == 'notice' and request['op'] == 'phase_timeout':
+            events.append('phase_timeout refused')
+            raise phases.client.GuardianError('pk1f4-notice refused')
         return {'ok': not (mode.startswith('reject') and request['op'] == 'register')}
 
     def boom(code):
@@ -3701,8 +3748,8 @@ def _r3_phase(test, root, mode):
         events.append('release')
         if mode == 'release':
             boom(errno.EIO)
-    gate = mock.Mock(cgroup=cg, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
-                     abort=lambda: events.append('abort'), release=release)
+    gate = mock.Mock(cgroup=cg, child=mock.Mock(pid=pid, wait=lambda **kw: log is not None and log.append('child wait')
+                                                or 0), abort=lambda: events.append('abort'), release=release)
 
     def wait(child, deadline):
         events.append('wait')
@@ -3734,6 +3781,8 @@ def _r3_phase(test, root, mode):
                                 (lifecycle, 'bounded', lambda limit: limit), (phases, 'wait_end', wait),
                                 (phases, 'STOP_GRACE', 0.001), (signal, 'signal', handler), (os, 'replace', replace)):
             stack.enter_context(mock.patch.object(obj, key, value))
+        if log is not None:
+            _f4_log_stages(stack, case, log, dest)
         if mode == 'truncated':  # adaptation: only /proc reads are truncated (Codex's fake truncated every
             # proc.open, the phase record's own write included, so no record could ever be written)
             real_open = open
@@ -3771,6 +3820,34 @@ def _r3_phase(test, root, mode):
     return meets, {'rc': rc, 'record': record.get('status'), 'reason': record.get('reason'), 'events': events,
                    'sent': case.sent, 'left': left, 'active': active, 'fired': fired, 'said': said, 'stale': stale,
                    'problems': record.get('problems')}
+
+
+def _f4_log_stages(stack, case, log, dest):
+    """DC-PK1-LIFE P10: each stage the fakes of `case` see, wrapped (the fake still answers), written to `log` in order:
+    `signal <pid> <SIG>`, `cgroup.kill <scope>`, `readback <answer>`, `pidfd close <pid>`; a stage whose fake raised
+    is marked `failed <errno>` (a publish of the phase record only then: the fake itself logs each `publish`)."""
+    def wrapped(module, key, entry, failed_only=False):
+        inner = getattr(module, key)
+
+        def call(*args, **kw):
+            fds = dict(case.fds)
+            try:
+                got = inner(*args, **kw)
+            except OSError as exc:
+                line = entry(args, fds, None)
+                if line:
+                    log.append(f'{line} failed {errno.errorcode.get(exc.errno, exc.errno)}')
+                raise
+            line = None if failed_only else entry(args, fds, got)
+            if line:
+                log.append(line)
+            return got
+        stack.enter_context(mock.patch.object(module, key, call))
+    wrapped(signal, 'pidfd_send_signal', lambda a, fds, _g: f'signal {fds[a[0]]} {signal.Signals(a[1]).name}')
+    wrapped(os, 'write', lambda a, _fds, got: 'cgroup.kill' + (f' {case.killed[-1]}' if got is not None else ''))
+    wrapped(os, 'close', lambda a, fds, _g: f'pidfd close {fds[a[0]]}' if a[0] in fds else None)
+    wrapped(lifecycle, 'cgroup_state', lambda a, _fds, got: 'readback' + (f' {got}' if got is not None else ''))
+    wrapped(os, 'replace', lambda a, _fds, _g: 'publish' if Path(a[1]) == dest else None, failed_only=True)
 
 
 def _r3_send_child(test, root):
@@ -4069,10 +4146,42 @@ class Pk1F3Phase(unittest.TestCase):
         self.cells(['ident', 'release', 'close', 'timeout-close', 'residue-close', 'reject-close', 'timeout-stale',
                     'reject-stale'])
 
+    # DC-PK1-LIFE P10 (PK1-R-450): the timeout path's stages as the fakes see them. Before the fault: the phase start,
+    # its two handlers, the registration, the gate's release, the wait that ends late. After it, in this order: the
+    # SIGTERM to the leader, a wait for it, the readback, cgroup.kill of the scope, the kill's readback, the scope's
+    # recorded readback, a second wait, the leader's pidfd close, the gate's abort (the unwinding), the phase record
+    # (written last), then the two handler restores.
+    R303_BEFORE = ['phase_start', 'handler SIGTERM install', 'handler SIGHUP install', 'register', 'release', 'wait']
+    R303_STOP = ['child wait', 'readback populated', 'cgroup.kill hoh-m4-prepare-first.scope', 'readback empty',
+                 'readback empty', 'child wait', 'pidfd close 5000001', 'abort', 'publish', 'handler SIGHUP restore',
+                 'handler SIGTERM restore']
+    R303_TABLE = {  # injected fault: (the stages up to it, the fault, every later stage)
+        'publish': (['publish'], ['publish failed EIO'], ['phase_timeout', 'signal 5000001 SIGTERM', *R303_STOP]),
+        'notice': (['publish', 'phase_timeout'], ['phase_timeout refused'], ['signal 5000001 SIGTERM', *R303_STOP]),
+        'signal-error': (['publish', 'phase_timeout'], ['signal 5000001 SIGTERM failed EIO'], R303_STOP),
+    }
+
     def test_pk1_r303_a_publish_or_send_that_failed_does_not_skip_the_later_stages(self):
-        """phase.log 113-154: the timeout's first publish fails EIO, or the SIGTERM fails EIO: the SIGTERM, the group
-        cleanup and the releases still run, and the phase record is written last with the fault."""
-        self.cells(['publish', 'signal-error'])
+        """phase.log 113-154: the timeout's first publish fails EIO, the guardian refuses the timeout notice, or the
+        SIGTERM fails EIO: the SIGTERM, the group cleanup and the releases still run, and the phase record is written
+        last with the fault.
+
+        DC-PK1-LIFE P10 (PK1-R-450): a TABLE. Per injected fault, the fakes' whole ordered stage log (R303_TABLE: the
+        stages before it, the fault, every later stage) is compared by EQUALITY, never by membership. The old oracle
+        (Codex's `meets`: SIGTERM checked only for timeout/term/hup, the group cleanup never) is kept for each row; it
+        passed agy's probe-r303-publish-skips-later and probe-r303-send-skips-kill mutants, which these rows kill. The
+        row without a fault (`timeout`) is the reference."""
+        rows = {'timeout': (['publish', 'phase_timeout'], ['signal 5000001 SIGTERM'], self.R303_STOP),
+                **self.R303_TABLE}
+        for mode, (before, fault, later) in rows.items():
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                root.mkdir()
+                log = []
+                meets, detail = _r3_phase(self, root, mode, log)
+                self.assertTrue(meets, detail)
+                self.assertEqual(log, [*self.R303_BEFORE, *before, *fault, *later], detail)
+                self.assertEqual(json.loads((root / 'm4/phases/measure.json').read_text())['status'], 'FAIL')
 
     def test_pk1_r305_the_handlers_are_restored_on_every_exit_and_the_cells_that_passed_still_pass(self):
         """phase.log 1-8: success, a cancel (TERM, HUP), a timeout, a residue, a refused registration, a leader gone or
@@ -4094,12 +4203,35 @@ class Pk1F3Exits(unittest.TestCase):
         meets, detail = run(self, root, *args)
         self.assertTrue(meets, detail)
 
+    # DC-PK1-LIFE P10 (PK1-R-450): Run.run's stages as the fakes see them. Before the fault: its three handlers, the two
+    # registrations, the gate's release, the wait, the guardian's cleanup. After it, in this order: the other lock's
+    # close, the workload's and the guardian's pidfd closes, the terminal record (finish), the three handler restores.
+    R307_BEFORE = ['handler SIGTERM install', 'handler SIGINT install', 'handler SIGHUP install', 'register scope',
+                   'register process', 'release', 'wait', 'guardian cleanup normal']
+    R307_RESTORE = ['handler SIGHUP restore', 'handler SIGINT restore', 'handler SIGTERM restore']
+    R307_TABLE = {  # injected fault: (the stages up to it, the fault, every later stage)
+        'locks': ([], ['close slot lock failed EINTR'],
+                  ['close measure lock', 'close pidfd 5000001', 'close guardian pidfd', 'finish 1 DONE normal',
+                   *R307_RESTORE]),
+        'pidfd': (['close slot lock', 'close measure lock'], ['close pidfd 5000001 failed EIO'],
+                  ['close guardian pidfd failed EINTR', 'finish 1 DONE normal', *R307_RESTORE]),
+    }
+
     def test_pk1_r307_a_lock_close_that_failed_never_skips_the_other_releases_or_the_terminal_record(self):
         """run.log 3-4: Run.run's first lock close fails EINTR (the second lock and both pidfds were left, no finish),
-        or both pidfds fail their closes."""
-        for mode in ('locks', 'pidfd'):
+        or both pidfds fail their closes.
+
+        DC-PK1-LIFE P10 (PK1-R-450): a TABLE. Per injected fault, the fakes' whole ordered stage log (R307_TABLE) is
+        compared by EQUALITY. The old oracle (no fake descriptor left, an int rc that is not 0, a finish, every fired
+        errno named) is kept for each row."""
+        for mode, (before, fault, later) in self.R307_TABLE.items():
             with self.subTest(mode=mode):
-                self.check(_r3_run_cancel, mode)
+                root = self.root / f'r307-{mode}'
+                root.mkdir()
+                log = []
+                meets, detail = _r3_run_cancel(self, root, mode, log)
+                self.assertTrue(meets, detail)
+                self.assertEqual(log, [*self.R307_BEFORE, *before, *fault, *later], detail)
 
     def test_pk1_r310_send_child_names_the_signal_fault_before_the_close_fault(self):
         self.check(_r3_send_child)
@@ -4133,32 +4265,49 @@ class Pk1F3Exits(unittest.TestCase):
         its own boundary. A release that raises (a programming error, an interrupted close) is entered as a fault and
         the earlier ones still run; the terminal record is written once, last, with every fault in sequence, and
         nothing escapes the entry point. The product's releases return their faults, so only this exit object shows a
-        release that raises."""
-        order, written, said = [], [], []
+        release that raises.
 
+        DC-PK1-LIFE P10 (PK1-R-450): a TABLE. Per injected fault (which of the three releases fails, and how), the whole
+        ordered log of the unwinding (each release, then the record with the problems it was given) is compared by
+        EQUALITY. The old oracle (fix 3's single row: c RuntimeError, b EINTR, a a returned Fault) is the first row,
+        its assertions kept."""
         def raising(exc):
             def release(resource):
-                order.append(resource)
+                log.append(f'release {resource}')
                 raise exc
             return release
 
         def returning(resource):
-            order.append(resource)
-            return lifecycle.Fault('a not released', 'close', errno.EIO, 'Input/output error')
+            log.append(f'release {resource}')
+            return lifecycle.Fault(f'{resource} not released', 'close', errno.EIO, 'Input/output error')
 
-        with lifecycle.Exit('own-P4', said.append) as ex:
-            ex.terminal(lambda e: written.append(e.problems()) or 7)
-            ex.hold('a', returning, 'a not released', 'close')
-            ex.hold('b', raising(InterruptedError(errno.EINTR, 'Interrupted system call')), 'b not released', 'close')
-            ex.hold('c', raising(RuntimeError('a broken release')), 'c not released', 'close')
-        self.assertEqual(order, ['c', 'b', 'a'])
-        self.assertEqual(len(written), 1, written)
-        self.assertEqual([p.split(':')[1].strip() for p in written[0]],
-                         ['c not released', 'b not released', 'a not released'], written)
-        self.assertIn('RuntimeError: a broken release', written[0][0])
-        self.assertIn('errno=EINTR', written[0][1])
-        self.assertIn('errno=EIO', written[0][2])
-        self.assertEqual((ex.rc, ex.escaped, ex.holds), (7, None, []))
+        def fine(resource):
+            log.append(f'release {resource}')
+        runtime, eintr = RuntimeError('a broken release'), InterruptedError(errno.EINTR, 'Interrupted system call')
+        table = {  # row: ({resource: its release}, the faults the record names, in order)
+            'c RuntimeError, b EINTR, a Fault': ({'a': returning, 'b': raising(eintr), 'c': raising(runtime)},
+                                                 ['c not released', 'b not released', 'a not released']),
+            'c RuntimeError': ({'a': fine, 'b': fine, 'c': raising(runtime)}, ['c not released']),
+            'b EINTR': ({'a': fine, 'b': raising(eintr), 'c': fine}, ['b not released']),
+            'a RuntimeError': ({'a': raising(runtime), 'b': fine, 'c': fine}, ['a not released']),
+        }
+        for row, (releases, named) in table.items():
+            with self.subTest(row=row):
+                log, written, said = [], [], []
+                with lifecycle.Exit('own-P4', said.append) as ex:
+                    ex.terminal(lambda e: written.append(e.problems()) or log.append(
+                        'record ' + ' | '.join(p.split(':')[1].strip() for p in e.problems())) or 7)
+                    for name in ('a', 'b', 'c'):
+                        ex.hold(name, releases[name], f'{name} not released', 'close')
+                self.assertEqual(log, ['release c', 'release b', 'release a', 'record ' + ' | '.join(named)], written)
+                self.assertEqual(len(written), 1, written)
+                self.assertEqual((ex.rc, ex.escaped, ex.holds), (7, None, []))
+                if row == 'c RuntimeError, b EINTR, a Fault':
+                    self.assertEqual([p.split(':')[1].strip() for p in written[0]],
+                                     ['c not released', 'b not released', 'a not released'], written)
+                    self.assertIn('RuntimeError: a broken release', written[0][0])
+                    self.assertIn('errno=EINTR', written[0][1])
+                    self.assertIn('errno=EIO', written[0][2])
 
 
 # ---- fix 4: DC-PK1-LIFE Amendment 4 (PK1 round 4 = THE CAP, Grok half A and agy half B) -----------------------------
