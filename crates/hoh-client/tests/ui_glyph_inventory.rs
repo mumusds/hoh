@@ -1666,6 +1666,22 @@ fn is_width_body(package: &str, name: &str) -> bool {
                 || name.contains("src/width/")))
 }
 
+/// Amendment 8 Q9. A `hoh_width` body is width. A hoh-client body named `width::` is not.
+#[test]
+fn test_t07s4b2_g6_hoh_width_body_is_width_and_client_width_is_not() {
+    let mut problems = Vec::new();
+    if !is_width_body("hoh-width", "len4") {
+        problems.push("package hoh-width was not classified width");
+    }
+    if !is_width_body("hoh_width", "len4") {
+        problems.push("a hoh_width body was not classified width");
+    }
+    if is_width_body("hoh-client", "width::len4") {
+        problems.push("a hoh-client body named width:: was classified width");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("; "));
+}
+
 fn is_serde_derive_reexport(segs: &[String]) -> bool {
     segs.windows(2).any(|w| w[0] == "_" && w[1] == "_serde")
 }
