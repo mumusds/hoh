@@ -5414,5 +5414,69 @@ class Pk1F6Rewrites(unittest.TestCase):
                           json.dumps([int(signal.SIGTERM), int(signal.SIGHUP)])], detail)
 
 
+class Pk1F6Reports(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 6 P12 (PK1-R-600): how a terminal writer reports a record it did not write to its Exit.
+    Exit._write_terminal says whether the record LANDED (its writer returned, and not a lifecycle.NotWritten); the
+    phase's and wrapper.Run.run's writers raise; prepare_wrap's three writers that catch their own write failure
+    (Wrap.finish, the wrap entry's terminal, --reap's _reap_refused) return a NotWritten, an int equal to their rc."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+        (self.root / 'file').write_text('')  # a file where a record's directory would be: its write fails
+
+    @staticmethod
+    def raising(_ex):
+        raise OSError(errno.EIO, 'injected write')
+
+    def test_pk1_r600_write_terminal_lands_only_for_a_writer_that_returned_and_not_a_notwritten(self):
+        got = {}
+        for name, writer in (('zero', lambda _ex: 0), ('none', lambda _ex: None), ('one', lambda _ex: 1),
+                             ('not-written', lambda _ex: lifecycle.NotWritten(1)), ('raised', self.raising)):
+            said = []
+            ex = lifecycle.Exit('r600', said.append)
+            ex.terminal(writer)
+            got[name] = (ex._write_terminal(), ex.rc, type(ex.rc).__name__, len(said))
+        self.assertEqual(got, {'zero': (True, 0, 'int', 0), 'none': (True, None, 'NoneType', 0),
+                               'one': (True, 1, 'int', 0), 'not-written': (False, 1, 'NotWritten', 0),
+                               'raised': (False, 1, 'int', 1)})
+        self.assertFalse(lifecycle.Exit('r600-none', [].append)._write_terminal())  # no record: nothing landed
+        self.assertEqual((lifecycle.NotWritten(4), json.dumps({'exit': lifecycle.NotWritten(4)})), (4, '{"exit": 4}'))
+
+    def test_pk1_r600_prepare_wrap_finish_reports_a_record_it_did_not_write(self):
+        said = []
+        w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+        w.say, w.rec = said.append, {'signals': []}
+        w.out = self.root / 'file' / 'out'
+        failed = (w.finish(0, result='DONE'), w.finish(4, result='FAIL'))
+        w.out = self.root / 'out'
+        landed = w.finish(0, result='DONE')
+        self.assertEqual([(type(rc).__name__, rc) for rc in failed + (landed,)],
+                         [('NotWritten', 1), ('NotWritten', 4), ('int', 0)], said)
+        self.assertEqual(len([line for line in said if 'wrapper.json not written' in line]), 2, said)
+
+    def test_pk1_r600_reap_refused_reports_a_reap_record_it_did_not_write(self):
+        said = []
+        failed = prepare_wrap._reap_refused(self.root / 'file' / 'w', said.append, 'refused')
+        landed = prepare_wrap._reap_refused(self.root / 'w', said.append, 'refused')
+        self.assertEqual([(type(rc).__name__, rc) for rc in (failed, landed)], [('NotWritten', 1), ('int', 1)], said)
+        self.assertEqual(json.loads((self.root / 'w/reap.json').read_text())['problems'], ['refused'])
+
+    def test_pk1_r600_the_wrap_entrys_terminal_reports_a_record_it_did_not_write(self):
+        """prepare_wrap.wrap: a fault before Wrap.run (the --out check raised EIO) is written to an exclusively created
+        wrapper.json in --out; --out that is gone: the record is not written, its rc a NotWritten; --out empty: 1."""
+        said = []
+        ls = locks.LockSet.fixture(self.root / 'locks')
+        (self.root / 'empty').mkdir()
+
+        def out_empty(_where, _say):
+            raise OSError(errno.EIO, 'injected out check')
+        with mock.patch.object(prepare_wrap, 'out_empty', out_empty):
+            failed = prepare_wrap.wrap(self.root / 'gone', ls, ['stub'], None, said.append)
+            landed = prepare_wrap.wrap(self.root / 'empty', ls, ['stub'], None, said.append)
+        self.assertEqual([(type(rc).__name__, rc) for rc in (failed, landed)], [('NotWritten', 1), ('int', 1)], said)
+        self.assertEqual(json.loads((self.root / 'empty/wrapper.json').read_text())['reason'], 'WRAPPER_ERROR')
+        self.assertTrue(any('wrapper.json not written' in line for line in said), said)
+
+
 if __name__ == '__main__':
     unittest.main()
