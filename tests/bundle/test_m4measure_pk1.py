@@ -3319,6 +3319,8 @@ def _r3_takeover(test, root, mode):
         data.update(scopes=[None])
     if mode == 'overflow':
         data['processes'].append(dict(row, pid=2 ** 80))
+    if mode == 'legacy-live':  # deep.log 21: a legacy row (no cgroup) of a live process, held again by the restore
+        row.pop('cgroup')
     w = wrapper.Run.__new__(wrapper.Run)
     w.real_env, w.state, w.out, w.rec, w.a = {}, root, root, {'workload': {}}, mock.Mock(barrier=None)
     w.guardian_alive, w.deadlines, w.say = (lambda: False), {'proof_s': 0.12}, (lambda *a: None)
@@ -3613,6 +3615,16 @@ class Pk1F3Records(unittest.TestCase):
                 root.mkdir()
                 meets, detail = _r3_takeover(self, root, mode)
                 self.assertTrue(meets, detail)
+
+    def test_pk1_r308_p4_the_restored_manifests_pidfds_are_released_when_the_wrapper_cleanup_is_left(self):
+        """PK1-R-308, DC-PK1-LIFE P4 (Codex deep.log 21, `205-legacy-live`): the wrapper's own cleanup restores a legacy
+        row of a live process (its pidfd held again), the pass is unproven, and the cleanup is left by an error between
+        passes. The restored manifest is a hold of the cleanup's exit: its pidfd is released on that exit too (no pidfd
+        is left), nothing is signalled, and no ok is claimed."""
+        root = self.root / 'legacy-live'
+        root.mkdir()
+        meets, detail = _r3_takeover(self, root, 'legacy-live')
+        self.assertTrue(meets, detail)
 
     def test_pk1_r308_a_cgroup_that_does_not_decode_refuses_the_registration_and_releases_its_pidfd(self):
         meets, detail = _r3_cgroup_decode(self, self.root)
