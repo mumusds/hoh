@@ -1656,14 +1656,9 @@ const ALLOWED_HOH_CLIENT_ENV_DEPS: &[&str] = &["CARGO_PKG_VERSION", "HOH_BUILD_C
 const ALLOWED_WIDTH_EXTERNAL_CRATES: &[&str] =
     &["serde", "serde_core", "serde_json", "unicode_segmentation"];
 
-fn is_width_body(package: &str, name: &str) -> bool {
-    // The product width crate. Synthetic fixtures still plant a `width` module in hoh-client.
-    package == "hoh-width"
-        || (package == "hoh-client"
-            && (name == "width"
-                || name.starts_with("width::")
-                || name.contains("for width::")
-                || name.contains("src/width/")))
+fn is_width_body(package: &str, _name: &str) -> bool {
+    // Amendment 8 Q9: width is the hoh-width crate. A hoh-client body named `width::` is not.
+    package == "hoh-width" || package == "hoh_width"
 }
 
 /// Amendment 8 Q9. A `hoh_width` body is width. A hoh-client body named `width::` is not.
@@ -3641,7 +3636,7 @@ fn the_ui_glyph_inventory_is_every_non_ascii_glyph_of_the_production_code_and_it
 /// The crates of every synthetic workspace: one `RUSTC_BOOTSTRAP` value for all of them, so they share one target
 /// directory without cargo rebuilding the dependencies between them (cargo rebuilds a build script when the value
 /// changes).
-const SCRATCH_CRATES: &str = "k,a,b,shim,tool,hoh_core,hoh_agents,hoh_client,hoh_app";
+const SCRATCH_CRATES: &str = "k,a,b,shim,tool,hoh_core,hoh_agents,hoh_client,hoh_app,hoh_width";
 const RATATUI_DEPENDENCY: &str =
     "ratatui = { version = \"0.30.2\", default-features = false, features = [\"crossterm\"] }\n";
 
@@ -6126,13 +6121,10 @@ fn test_t07s4b2_g5_call_graph_runs_in_dev_and_release() {
 #[test]
 fn test_t07s4b2_g5_closure_child_edges_are_followed() {
     let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn f() -> u8 { let c = || 1u8; c() }\n",
-            ),
-        ],
+        &[(
+            "crates/hoh-width/src/lib.rs",
+            "pub fn f() -> u8 { let c = || 1u8; c() }\n",
+        )],
         &scratch_options(&["dev"]),
     )
     .unwrap();
@@ -6152,15 +6144,12 @@ fn test_t07s4b2_g5_closure_child_edges_are_followed() {
 #[test]
 fn test_t07s4b2_g5_local_method_edges_are_followed() {
     let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub struct S;\n\
-                 impl S { pub fn m(&self) -> u8 { 1 } }\n\
-                 pub fn f() -> u8 { S.m() }\n",
-            ),
-        ],
+        &[(
+            "crates/hoh-width/src/lib.rs",
+            "pub struct S;\n\
+             impl S { pub fn m(&self) -> u8 { 1 } }\n\
+             pub fn f() -> u8 { S.m() }\n",
+        )],
         &scratch_options(&["dev"]),
     )
     .unwrap();
@@ -6176,15 +6165,12 @@ fn test_t07s4b2_g5_local_method_edges_are_followed() {
 #[test]
 fn test_t07s4b2_g6_literal_hit_names_length_only() {
     let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn len4() -> &'static str { \"TMUX\" }\n\
-                 pub fn len9() -> &'static str { \"TMUX_PANE\" }\n\
-                 pub fn len18() -> &'static str { \"/proc/self/environ\" }\n",
-            ),
-        ],
+        &[(
+            "crates/hoh-width/src/lib.rs",
+            "pub fn len4() -> &'static str { \"TMUX\" }\n\
+             pub fn len9() -> &'static str { \"TMUX_PANE\" }\n\
+             pub fn len18() -> &'static str { \"/proc/self/environ\" }\n",
+        )],
         &scratch_options(&["dev"]),
     )
     .unwrap();
