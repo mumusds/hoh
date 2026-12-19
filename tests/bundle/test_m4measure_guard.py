@@ -2309,6 +2309,82 @@ class GuardPk1F4Handlers(unittest.TestCase):
 
 
 
+# DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): the main thread's mask of an Exit's held signals is set, re-checked and lifted
+# only in Exit._finish, around the terminal record's writes and the handlers' restore. A mask lifted, or a pending set
+# read, anywhere else could let a delivery reach a handler whose record is already written, or take the re-check's
+# delivery away from it. `from signal import <one of them>` is refused.
+MASK_CALLS = ('signal.pthread_sigmask', 'signal.sigpending')
+MASK_SITES = {
+    ('lifecycle.py', 'Exit._finish'): "P11: the held signals blocked around the terminal record's writes, the pending "
+                                      're-check after each, the mask lifted only after the restore',
+}
+
+
+def mask_violations(rel, source, allow=None):
+    """(call, function, line) of every MASK_CALLS call outside its sites, and every bare import of one."""
+    allow = MASK_SITES if allow is None else allow
+    tree = ast.parse(source)
+    bad = [('signal mask imported bare', '', node.lineno) for node in ast.walk(tree)
+           if isinstance(node, ast.ImportFrom) and node.module == 'signal'
+           and any(f'signal.{alias.name}' in MASK_CALLS for alias in node.names)]
+
+    class Sites(_CallSites):
+        def visit_Call(self, node):
+            name = dotted(node.func)
+            if name in MASK_CALLS and (Path(rel).name, self.where()) not in allow:
+                self.found.append((name, self.where(), node.lineno))
+            ast.NodeVisitor.generic_visit(self, node)
+    sites = Sites()
+    sites.visit(tree)
+    return sorted(set(bad + sites.found), key=lambda b: (b[2], b[0]))
+
+
+class GuardPk1F5Mask(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 5 P11 structural rule over the file boundary (EXIT_FILES), with planted negatives: the
+    held signals' mask and its pending re-check only in Exit._finish."""
+
+    def test_pk1_r500_p11_the_held_signals_mask_is_set_checked_and_lifted_only_in_exit_finish(self):
+        used = set()
+        for name in EXIT_FILES:
+            source = (ROOT / 'scripts/product/m4measure' / name).read_text()
+            with self.subTest(file=name):
+                self.assertEqual(mask_violations(name, source), [])
+            used |= {(name, where) for _call, where, _line in mask_violations(name, source, {})}
+        self.assertEqual(sorted(used), sorted(MASK_SITES), 'a mask site gone, or one the rule does not list')
+
+    def test_pk1_r500_p11_negatives_a_mask_or_a_pending_read_outside_exit_finish_is_refused(self):
+        planted = {
+            'the mask lifted in __exit__ before the restore': (
+                'import signal\nclass Exit:\n    def __exit__(self, *a):\n'
+                '        signal.pthread_sigmask(signal.SIG_SETMASK, set())\n',
+                [('signal.pthread_sigmask', 'Exit.__exit__', 4)]),
+            'a mask in an entry point': (
+                'import signal\ndef run_phase():\n    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n',
+                [('signal.pthread_sigmask', 'run_phase', 3)]),
+            'a pending read in a handler': (
+                'import signal\ndef forward(sig, frame):\n    return signal.sigpending()\n',
+                [('signal.sigpending', 'forward', 3)]),
+            'a nested function of another method': (
+                'import signal\nclass Exit:\n    def handler(self, s, fn):\n        def lift():\n'
+                '            signal.pthread_sigmask(signal.SIG_UNBLOCK, {s})\n',
+                [('signal.pthread_sigmask', 'Exit.handler', 5)]),
+            'from signal import pthread_sigmask': ('from signal import pthread_sigmask\n',
+                                                   [('signal mask imported bare', '', 1)]),
+            'from signal import sigpending': ('from signal import sigpending as pending\n',
+                                              [('signal mask imported bare', '', 1)]),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(mask_violations('sample.py', source), want)
+        finish = ('import signal\nclass Exit:\n    def _finish(self, held):\n'
+                  '        mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)\n'
+                  '        def again():\n            return held & signal.sigpending()\n')
+        self.assertEqual(mask_violations('lifecycle.py', finish), [])
+        self.assertEqual(mask_violations('phases.py', finish), [('signal.pthread_sigmask', 'Exit._finish', 4),
+                                                                ('signal.sigpending', 'Exit._finish', 6)],
+                         'a site only in its own file')
+
+
 def _is_main_test(test) -> bool:
     """`__name__ == '__main__'`, either way round."""
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
