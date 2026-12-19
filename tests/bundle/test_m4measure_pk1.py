@@ -3060,10 +3060,6 @@ class Pk1F2bRulings(unittest.TestCase):
                     self.assertTrue(meets, json.dumps(detail, default=str)[:3000])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 # ---- fix 3: DC-PK1-LIFE Amendment 3 (PK1 round 3, Codex half A and agy half B) -------------------------------------
 # Each helper below is one of Codex's round-3 probe cells (pk1-review3-a-codex-evidence: deep.py, extra.py, run.py,
 # phase.py), adapted only where an interface changed (listed in its docstring), driven through the entry point the
@@ -4480,3 +4476,7 @@ class Pk1F4Handlers(unittest.TestCase):
         self.assertEqual((started, ex.entries, ex.rc), ([], [], 0))
         self.assertEqual(order, [('install', int(signal.SIGTERM)), ('install', int(signal.SIGHUP)), ('record', True, True),
                                  ('restore', int(signal.SIGHUP)), ('restore', int(signal.SIGTERM))])
+
+
+if __name__ == '__main__':
+    unittest.main()
