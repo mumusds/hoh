@@ -1354,6 +1354,14 @@ enum Phase {
     Unsearchable(String),
 }
 
+/// How a search stops. A result stays available for display and n/N until dismissed.
+enum ScanEnd {
+    Dismiss,
+    Done(Option<u64>),
+    Failed(String),
+    Unsearchable(String),
+}
+
 /// What a search over a body above the bound is looking for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Goal {
@@ -1957,15 +1965,38 @@ impl Blocks {
     }
 
     /// The view of `block_id` is left (Esc, a fold, a newer version, a filter: L1): what was asked in it is retired.
-    fn leave(&mut self, block_id: &str) {
+    fn leave(&mut self, block_id: &str, returning: Option<ActionLayer>) {
         self.left += 1;
         self.views.insert(block_id.to_owned(), self.left);
         self.retire(block_id);
+        if let Some(layer) = returning {
+            self.return_from(block_id, layer);
+        }
+        let view = self.view(block_id);
+        let version = self.version(block_id);
+        if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket.block_id == block_id) {
+            if version != Some(scan.ticket.seq) {
+                // A newer version owns the block. Never reload the old one.
+                self.scan = None;
+                self.charge();
+            } else if scan.phase == Phase::Done {
+                scan.ticket.view = view;
+            } else {
+                let ran = scan.layer.is_some();
+                self.end_scan(ScanEnd::Dismiss);
+                if ran {
+                    return;
+                }
+            }
+        }
+        // A return without a departing scan still restores the parent window.
+        if returning.is_some() && self.shown(block_id) && self.big(block_id) {
+            self.load(block_id);
+        }
     }
 
-    /// Drops what `block_id` waits for under a ticket that is no longer current: an anchor move (the window and the
-    /// place it left are shown again) and a search that has not ended. A search that ended stays with its version, in
-    /// the block's view of now. The reads themselves keep their slots until they answer ([`Blocks::poll`]).
+    /// Undo an obsolete seek before loading at its original base. The read itself
+    /// keeps its slot until it answers ([`Blocks::poll`]).
     fn retire(&mut self, block_id: &str) {
         let version = self.facts.get(block_id).map(|f| f.seq);
         if let Some(seek) = self.seeks.get(block_id)
@@ -1978,20 +2009,6 @@ impl Blocks {
                 .insert(block_id.to_owned(), (seek.ticket.seq, base));
             if self.anchor().is_some_and(|a| a.block_id == block_id) {
                 self.act(BlockAction::SetGraphemeOffset(grapheme));
-            }
-        }
-        if let Some(scan) = self.scan.as_ref().filter(|s| s.ticket.block_id == block_id)
-            && !self.current(&scan.ticket)
-        {
-            let ended = scan.phase == Phase::Done && version == Some(scan.ticket.seq);
-            let view = self.view(block_id);
-            match self.scan.as_mut() {
-                Some(scan) if ended => scan.ticket.view = view,
-                _ => {
-                    // The bytes it held are out of the ledger before the caller asks for room (L8).
-                    self.scan = None;
-                    self.charge();
-                }
             }
         }
     }
@@ -2790,7 +2807,7 @@ impl Blocks {
             .cloned()
             .collect();
         for id in asked {
-            self.leave(&id);
+            self.leave(&id, None);
         }
     }
 
@@ -3118,7 +3135,7 @@ impl Blocks {
                     self.dispatch();
                 }
             }
-            Some(_) => self.leave(block_id),
+            Some(_) => self.leave(block_id, None),
             None => {}
         }
         self.forget_dropped();
@@ -3326,9 +3343,7 @@ impl Blocks {
             })
         {
             // The read that ended the search is asked again: what it said of the search is past.
-            // Those bytes are out of the ledger before the retry asks for room (L8).
-            self.scan = None;
-            self.charge();
+            self.end_scan(ScanEnd::Dismiss);
         }
         self.observe_again(&id);
         self.load(&id);
@@ -3640,8 +3655,8 @@ impl Blocks {
 
     pub(crate) fn fold(&mut self) {
         if let Some(id) = self.anchored() {
-            self.leave(&id);
             self.act(BlockAction::Collapse);
+            self.leave(&id, None);
             // Any surviving search is now below the next expansion.
             if let Some(scan) = self.scan.as_mut().filter(|s| s.ticket.block_id == id) {
                 scan.layer = scan.layer.map(|_| 0);
@@ -3664,6 +3679,24 @@ impl Blocks {
         self.checked();
     }
 
+    /// Restore the parent view before a departing scan can request its window.
+    fn return_from(&mut self, id: &str, layer: ActionLayer) {
+        let version = self.facts.get(id).map(|f| f.seq);
+        if layer == ActionLayer::Fullscreen
+            && let Some((block_id, seq, base)) = self.entered.take()
+            && block_id == id
+            && version == Some(seq)
+            && base != self.base(id)
+        {
+            // The place Esc returns to is one of the window fullscreen was entered from: the window it ends on leaves
+            // first, so its length clamps nothing.
+            self.list.release_window(id);
+            self.after_list();
+            self.bases.insert(id.to_owned(), (seq, base));
+        }
+        self.act(BlockAction::Return);
+    }
+
     /// Esc: leave exactly one block action layer. False when there was none.
     pub(crate) fn back(&mut self) -> bool {
         let Some(layer) = self.layers().last().copied() else {
@@ -3674,40 +3707,15 @@ impl Blocks {
             return true;
         };
         if layer == ActionLayer::Search {
-            // Only a loaded body's Search belongs to BlockState. A scan owns its layer
-            // and any outstanding seek. Retire that seek before a late answer can move us.
-            self.scan = None;
+            // Only a loaded body's Search belongs to BlockState.
+            self.end_scan(ScanEnd::Dismiss);
             if self.search().is_some() {
                 self.act(BlockAction::Return);
-            } else {
-                self.layout_revision += 1;
-                self.retire(&id);
-                // L8: the scan may have evicted its own window. Release its
-                // charge before asking for the window at the restored base.
-                self.charge();
-                self.show_again(&id);
             }
             self.checked();
             return true;
         }
-        self.leave(&id);
-        let version = self.facts.get(&id).map(|f| f.seq);
-        if layer == ActionLayer::Fullscreen
-            && let Some((block_id, seq, base)) = self.entered.take()
-            && block_id == id
-            && version == Some(seq)
-            && base != self.base(&id)
-        {
-            // The place Esc returns to is one of the window fullscreen was entered from: the window it ends on leaves
-            // first, so its length clamps nothing.
-            self.list.release_window(&id);
-            self.after_list();
-            self.bases.insert(id.clone(), (seq, base));
-        }
-        self.act(BlockAction::Return);
-        if self.shown(&id) && self.big(&id) {
-            self.load(&id);
-        }
+        self.leave(&id, Some(layer));
         self.checked();
         true
     }
@@ -3729,26 +3737,49 @@ impl Blocks {
         } else {
             query.to_owned()
         };
-        // The window the last search asked for is no longer wanted.
-        if let Some(last) = self.scan.replace(Scan::new(ticket, &drawn)) {
-            self.retire(&last.ticket.block_id);
-        }
-        // What the replaced scan held is out of the ledger before this search asks for room (L8).
-        self.charge();
+        // Restore the previous scan's block, even if this query is invalid
+        // or is for a different block.
+        self.end_scan(ScanEnd::Dismiss);
+        self.scan = Some(Scan::new(ticket, &drawn));
         if cut {
-            self.ended(Phase::Failed(format!("查询无效 {QUERY_BOUND}")));
+            self.end_scan(ScanEnd::Failed(format!("查询无效 {QUERY_BOUND}")));
         } else {
             self.dispatch();
         }
         self.checked();
     }
 
-    /// The search asked last ends as `phase`.
-    fn ended(&mut self, phase: Phase) {
+    /// DC-S5B3-SCANEND. Retire the old seek and charge L8 before any
+    /// admission. Outstanding answers keep their own slots and reservations.
+    fn end_scan(&mut self, end: ScanEnd) {
+        let Some(scan) = self.scan.as_mut() else {
+            return;
+        };
         self.layout_revision += 1;
-        if let Some(scan) = self.scan.as_mut() {
-            scan.phase = phase;
-            scan.asked = false;
+        let id = scan.ticket.block_id.clone();
+        // Only a scan that ran over a large body could evict its window.
+        let ran = scan.layer.is_some();
+        let seq = scan.ticket.seq;
+        scan.asked = false;
+        let mut hit = None;
+        match end {
+            ScanEnd::Dismiss => self.scan = None,
+            ScanEnd::Done(at) => {
+                scan.current = at;
+                scan.phase = Phase::Done;
+                hit = at.map(|at| (scan.ticket.clone(), at));
+            }
+            ScanEnd::Failed(why) => scan.phase = Phase::Failed(why),
+            ScanEnd::Unsearchable(why) => scan.phase = Phase::Unsearchable(why),
+        }
+        self.retire(&id);
+        self.charge();
+        if let Some((ticket, at)) = hit {
+            let base = at.saturating_sub(MAX_PAGE_BYTES as u64 / 4);
+            self.seek_window(&id, base, at, Back::None, Some(ticket));
+        }
+        if ran && self.version(&id) == Some(seq) {
+            self.show_again(&id);
         }
     }
 
@@ -3767,13 +3798,13 @@ impl Blocks {
             .get(&id)
             .filter(|_| self.anchored().as_deref() == Some(id.as_str()))
         else {
-            self.scan = None;
+            self.end_scan(ScanEnd::Dismiss);
             return;
         };
         if let Some(absent) = fact.absent.clone() {
-            self.ended(Phase::Unsearchable(absent));
+            self.end_scan(ScanEnd::Unsearchable(absent));
         } else if fact.need.is_none() && fact.binary() {
-            self.ended(Phase::Unsearchable("正文不是文本".to_owned()));
+            self.end_scan(ScanEnd::Unsearchable("正文不是文本".to_owned()));
         } else if self.big(&id) {
             self.follow_match = false;
             if let Some(scan) = self.scan.as_mut() {
@@ -3782,8 +3813,11 @@ impl Blocks {
             self.advance_scan();
         } else if fact.need.is_none() && self.list.state().loaded_body(&id).is_some() {
             self.follow_match = true;
-            if let Some(scan) = self.scan.take() {
-                self.act(BlockAction::Search(scan.query));
+            // BlockState takes over the query. No large-body scan ran here.
+            if let Some(scan) = self.scan.as_mut() {
+                let query = std::mem::take(&mut scan.query);
+                self.end_scan(ScanEnd::Dismiss);
+                self.act(BlockAction::Search(query));
             }
         } else {
             self.load(&id);
@@ -3828,13 +3862,12 @@ impl Blocks {
     fn advance_scan(&mut self) {
         self.layout_revision += 1;
         let Some(step) = self.scan_step() else {
-            self.scan = None;
+            self.end_scan(ScanEnd::Dismiss);
             return;
         };
         let Some(scan) = self.scan.as_mut() else {
             return;
         };
-        let id = scan.ticket.block_id.clone();
         let Phase::Running(goal) = scan.phase else {
             return;
         };
@@ -3843,8 +3876,7 @@ impl Blocks {
         let ended = match step {
             Ok(step) => step == Step::End,
             Err(why) => {
-                self.ended(Phase::Failed(format!("读取失败 {why}")));
-                self.show_again(&id);
+                self.end_scan(ScanEnd::Failed(format!("读取失败 {why}")));
                 return;
             }
         };
@@ -3888,13 +3920,8 @@ impl Blocks {
             }
             Goal::Last => ended.then(|| scan.known.last().copied()),
         };
-        let mut show = None;
         match found {
-            Some(at) => {
-                scan.current = at;
-                scan.phase = Phase::Done;
-                show = at.map(|at| (scan.ticket.clone(), at));
-            }
+            Some(at) => self.end_scan(ScanEnd::Done(at)),
             None if !scan.asked => {
                 scan.asked = true;
                 if !self.waiting.contains(&Wait::Scan) {
@@ -3902,12 +3929,6 @@ impl Blocks {
                 }
             }
             None => {}
-        }
-        if let Some((ticket, at)) = show {
-            let base = at.saturating_sub(MAX_PAGE_BYTES as u64 / 4);
-            self.seek_window(&id, base, at, Back::None, Some(ticket));
-        } else if found.is_some() {
-            self.show_again(&id);
         }
         self.serve();
     }
@@ -3949,7 +3970,7 @@ impl Blocks {
         }
         let (Some(Ok(step)), Some(scan)) = (self.scan_step(), self.scan.as_ref()) else {
             // Its version is gone since it was asked.
-            self.scan = None;
+            self.end_scan(ScanEnd::Dismiss);
             return true;
         };
         let ticket = scan.ticket.clone();
@@ -3970,7 +3991,7 @@ impl Blocks {
                 match request {
                     Ok(_) => None,
                     Err(Refusal::UnknownBlock) => {
-                        self.scan = None;
+                        self.end_scan(ScanEnd::Dismiss);
                         return true;
                     }
                     Err(_) => return false,
@@ -4062,8 +4083,7 @@ impl Blocks {
             Ok(()) => self.advance_scan(),
             Err(error) => {
                 if !self.lost(&asked.ticket.block_id, &error) {
-                    self.ended(Phase::Failed(failed_line(&error)));
-                    self.show_again(&asked.ticket.block_id);
+                    self.end_scan(ScanEnd::Failed(failed_line(&error)));
                 }
             }
         }
@@ -4493,7 +4513,7 @@ impl Blocks {
                     if !reader_error.is_some_and(|error| self.lost(&block_id, error))
                         && self.awaits(&block_id)
                     {
-                        self.ended(Phase::Failed(
+                        self.end_scan(ScanEnd::Failed(
                             reader_error.map_or_else(|| format!("读取失败 {error:?}"), failed_line),
                         ));
                     }
@@ -4662,7 +4682,7 @@ impl Blocks {
                         self.end_copy(&block_id, false);
                         if self.awaits(&block_id) {
                             let why = crate::tui::fold::visible(&error.detail);
-                            self.ended(Phase::Unsearchable(why));
+                            self.end_scan(ScanEnd::Unsearchable(why));
                         }
                         self.unresolved
                             .insert(block_id.clone(), LoadError::Reader(error));
