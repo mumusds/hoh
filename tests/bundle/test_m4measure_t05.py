@@ -1053,3 +1053,7 @@ class Release(unittest.TestCase):
             t05_round._scenario(Path('unused'), chain, {}, None, None, None)
         chain.driver_plan.assert_called_once_with(35)
         chain.caught_up.assert_called_once_with(10, {'watermark': 35}, 'before T05')
+
+
+if __name__ == '__main__':
+    unittest.main()
