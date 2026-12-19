@@ -4735,5 +4735,366 @@ class Pk1F4Handlers(unittest.TestCase):
                                  ('restore', int(signal.SIGHUP)), ('restore', int(signal.SIGTERM))])
 
 
+
+# DC-PK1-LIFE Amendment 5 P11 (PK1-R-500, PK1-R-550): no delivered signal is lost. Every signal a held handler receives
+# before the restore is either recorded in the terminal record (the cancel, a FAIL, rc >= 1) or, arriving after the
+# record's last check, takes its default action after the restore. Each cell below runs in a child this test starts;
+# the child signals only ITSELF (its own pid) and resets the dispositions of the held signals first (a lane started
+# under nohup or in the background inherits SIGHUP or SIGINT ignored).
+
+P11_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+P11_CHILD = ('import sys; sys.path.insert(0, sys.argv[1]); import test_m4measure_pk1 as k; '
+             'getattr(k, sys.argv[2])(*sys.argv[3:])')
+
+
+def _p11_disposition(sig=signal.SIGTERM):
+    now = signal.getsignal(sig)
+    return 'DFL' if now == signal.SIG_DFL else 'IGN' if now == signal.SIG_IGN else 'HANDLER'
+
+
+def _p11_note(root, name, line):
+    """One line appended to `root/name` at once: the child may die by its signal before it prints anything."""
+    with (Path(root) / name).open('a') as fh:
+        fh.write(line + '\n')
+
+
+def _p11_lines(root, name):
+    path = Path(root) / name
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _p11_default():
+    for s in P11_SIGNALS:
+        signal.signal(s, signal.SIG_DFL)
+
+
+def _p11_run(test, root, child, *args):
+    """`child` of this module run with `args` in a child process (its own pid only is signalled, by itself). Returns
+    (its returncode, its last JSON line or None, its stderr tail)."""
+    proc_ = subprocess.Popen([sys.executable, '-c', P11_CHILD, str(Path(__file__).resolve().parent), child, str(root),
+                              *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc_.communicate(timeout=90)
+    finally:
+        if proc_.poll() is None:
+            proc_.kill()
+            proc_.communicate()
+    lines = [line for line in out.splitlines() if line.startswith('{')]
+    return proc_.returncode, (json.loads(lines[-1]) if lines else None), err[-1500:]
+
+
+def _p11_phase_child(root, point, sig_name, path):
+    """Grok's points.py publish cells (PK1-R-500) and the hook between the record's last check and the restore, as
+    this module's child: run_phase through the _Sweep fakes (synthetic cgroups, /proc and pidfds), the leader ends 0;
+    `path` 'success' (the scope is empty) or 'residue' (it stays populated: the residue wait, then cgroup.kill). The
+    child sends `sig_name` to ITSELF once: `publish` at _publish_phase's entry for the terminal record (after write()
+    read the cancel, before the record exists), `restore` when the first handler restore begins (after the record's
+    last check). Each forward the phase's handler makes is appended to `forwarded` as it happens."""
+    _p11_default()
+    root = Path(root)
+    sig = signal.Signals[sig_name]
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    (root / case.first / 'cgroup.events').write_text('populated 1\n' if path == 'residue' else 'populated 0\n')
+    said, fired = [], []
+    gate = mock.Mock(cgroup='/' + case.first, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
+                     abort=lambda: None, release=lambda: True)
+    real_publish, real_send, real_signal = phases._publish_phase, lifecycle.send, signal.signal
+
+    def fire():
+        if not fired:
+            fired.append(_p11_disposition(sig))
+            _p11_note(root, 'fired', fired[0])
+            os.kill(os.getpid(), sig)
+
+    def publish(out, rec, say, before_stop=False):
+        if point == 'publish' and not before_stop:
+            fire()
+        return real_publish(out, rec, say, before_stop=before_stop)
+
+    def send(held, signum):
+        result = real_send(held, signum)
+        _p11_note(root, 'forwarded', json.dumps([type(held).__name__, int(signum), str(result)]))
+        return result
+
+    def install(s, fn):  # after the installs, the only signal.signal calls are the handlers' restores
+        if point == 'restore' and fn in (signal.SIG_DFL, signal.SIG_IGN):
+            fire()
+        return real_signal(s, fn)
+
+    def rpc(request):
+        return {'ok': True}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((os, 'environ', {'HOH_EVIDENCE_DIR': str(root), 'HOH_M4_LOCKS': 'fake',
+                                                 'HOH_M4_EXEC_ID': 'p11-' + point}),
+                                (phases.locks, 'verify_inherited', lambda _env: {'exec_id': 'fake', 'gate': False}),
+                                (phases.client, 'from_env', rpc), (lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (lifecycle, 'bounded', lambda limit: limit),
+                                (phases, 'wait_end', lambda child, deadline: (0, deadline - 0.9, False)),
+                                (phases, 'STOP_GRACE', 0.05), (phases, '_publish_phase', publish),
+                                (lifecycle, 'send', send), (signal, 'signal', install)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = phases.run_phase('measure', ['stub'], None, {p: 1 for p in phases.PHASES}, said.append)
+        left = sorted(case.fds.values())
+    print(json.dumps({'rc': rc, 'sent': case.sent, 'killed': case.killed, 'left': left, 'fired': fired,
+                      'after': _p11_disposition(sig), 'said': said[-4:]}, default=str), flush=True)
+
+
+def _p11_exit_child(root, mode):
+    """A generic Exit with SIGTERM and SIGHUP held whose terminal writer decides its record from ONE read of the
+    cancel (as the phase's write() does) and then writes it. `mid-write`: the writer's first run sends SIGTERM to this
+    process after that read; `flood`: every run does. Prints the rc, each run's read, the dispositions and the mask."""
+    _p11_default()
+    root = Path(root)
+    state, writes, said = {'sig': None}, [], []
+    mask_before = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+
+    def handler(sig, _frame):
+        state['sig'] = int(sig)
+        _p11_note(root, 'handled', str(int(sig)))
+
+    def write(_ex):
+        seen = state['sig']
+        writes.append(seen)
+        if mode == 'flood' or (mode == 'mid-write' and len(writes) == 1):
+            os.kill(os.getpid(), signal.SIGTERM)
+        (root / 'record.json').write_text(json.dumps({'cancelled_by': seen, 'writes': len(writes)}))
+        return 1 if seen is not None else 0
+    with lifecycle.Exit('p11', said.append) as ex:
+        ex.terminal(write)
+        ex.handler(signal.SIGTERM, handler)
+        ex.handler(signal.SIGHUP, handler)
+    print(json.dumps({'rc': ex.rc, 'writes': writes, 'said': said,
+                      'after': [_p11_disposition(s) for s in (signal.SIGTERM, signal.SIGHUP)],
+                      'mask': [mask_before, sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))]}),
+          flush=True)
+
+
+def _p11_run_child(root):
+    """wrapper.Run.run through the fakes of _r3_run_cancel (synthetic cgroups, /proc and pidfds; the workload ends 0,
+    the guardian's cleanup is proven) with the REAL dispositions of this process: its terminal record's first write
+    (`finish`) sends SIGTERM to this process. Each finish call is listed: rc, result, reason, cancelled_by."""
+    _p11_default()
+    root = Path(root)
+    case = _Sweep(root, 'reap_pass')
+    pid, cg = case.pids[0], '/' + case.first
+    r = wrapper.Run.__new__(wrapper.Run)
+    r.rec, r.out, r.a, r.scope_max_s, r.exec_id = {'cpu_isolation': {}}, root, mock.Mock(cpus=None), 60, 'pk1f5'
+    r.child_fd, r.stop = None, {'signal': None, 'at': None, 'killed': False}
+    r.held = locks.Held(case.pidfd(case.outside), case.pidfd(case.outside), [])
+    r.guardian_fd = case.pidfd(case.pids[1])
+    said, finishes = [], []
+    r.workload_env, r.say = (lambda: {}), said.append
+    r.register = lambda item: True
+    r.work_deadline = lambda: time.monotonic() + 60
+    r.guardian_alive = lambda: True
+    r.guardian_cleanup = lambda reason: {'ok': True, 'proof': {'ok': True}}
+    gate = mock.Mock(child=mock.Mock(pid=pid, wait=lambda **kw: 0), cgroup=cg, release=lambda: None,
+                     abort=lambda: None)
+
+    def finish(rc, **kw):
+        finishes.append([rc, kw.get('result'), kw.get('reason'), kw.get('cancelled_by')])
+        if len(finishes) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)  # a cancel during the terminal record's write
+        return rc
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'cgroup': cg}),
+                                (lifecycle, 'process_cgroup', lambda p: proc.process_cgroup(p)),
+                                (wrapper, 'observe_cpus', lambda x: {})):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = r.run(['stub'], finish)
+    print(json.dumps({'rc': rc, 'finishes': finishes, 'sent': case.sent, 'open': sorted(case.fds.values()),
+                      'after': _p11_disposition(), 'said': said[-4:]}, default=str), flush=True)
+
+
+def _p11_wrap_child(root):
+    """prepare_wrap.Wrap.run through the fakes of _r3_wrap_run with no fault (the command exits 0, the reap pass
+    proves the scope empty) and the REAL dispositions of this process: the reap pass, after the forward loop ended,
+    sends SIGTERM to this process. Prints the rc, the record's exit, result and signal rows and every systemctl call."""
+    _p11_default()
+    root = Path(root)
+    said, calls = [], []
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.env, w.unit, w.exec_id = root / 'out', {}, 'hoh-m4-prepare-p11.scope', 'p11'
+    w.out.mkdir()
+    w.ls = locks.LockSet.fixture(root / 'locks')
+    cg = '/' + w.unit
+    w.argv, w.pending, w.rec, w.root, w.say = ['stub'], [], {'signals': []}, None, said.append
+    w.forward_grace, w.kill_grace, w.lock_fd, w.right = 0, 0, -1, None
+    w.scope_argv = lambda: []
+    w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+
+    def close(fd):
+        assert fd in (71, 72, 73, 74, 75), fd
+
+    def show(unit, env):
+        return {'Id': unit, 'ControlGroup': cg, 'InvocationID': 'ours', 'LoadState': 'loaded', 'exit': 0}
+
+    class Gate(proc.Gated):
+        def __init__(self, *a, **kw):
+            self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=lambda **kw: 0)
+            self.w = 74
+
+    def reap_pass(*a):
+        os.kill(os.getpid(), signal.SIGTERM)  # after the forward loop ended, while the lock is held
+        return {'ok': True, 'problems': [], 'processes': []}
+    real_text = Path.read_text
+
+    def text(path, *a, **kw):
+        if str(path) == '/proc/self/fdinfo/72':
+            return 'Pid:\t5000001\n'
+        return real_text(path, *a, **kw)
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap.disk, 'on_disk', lambda _p: True),
+                                (prepare_wrap, 'loaded_scopes', lambda *a: []), (prepare_wrap, 'Gated', Gate),
+                                (prepare_wrap, 'process_cgroup', lambda p: cg), (prepare_wrap, 'show', show),
+                                (lifecycle, 'cgroup_id', lambda c: (1, 2)), (prepare_wrap, 'start_time', lambda p: '41'),
+                                (os, 'getpgid', lambda p: 1), (lifecycle, 'pidfd_for', lambda p, start: 72),
+                                (lifecycle, 'process_cgroup', lambda p: cg), (Path, 'read_text', text),
+                                (prepare_wrap, 'ids', lambda p: {}), (prepare_wrap, 'reap_pass', reap_pass),
+                                (prepare_wrap, 'systemctl', lambda args, env: calls.append(args) or {'exit': 0}),
+                                (os, 'close', close), (os, 'write', lambda fd, data: len(data)),
+                                (os, 'pipe', lambda: (75, 74))):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = w.run()
+    record = json.loads((w.out / 'wrapper.json').read_text())
+    print(json.dumps({'rc': rc, 'exit': record.get('exit'), 'result': record.get('result'),
+                      'signals': record.get('signals'), 'systemctl': calls, 'after': _p11_disposition(),
+                      'said': said[-4:]}, default=str), flush=True)
+
+
+class Pk1F5Deliveries(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): no delivered signal is lost, for every Exit entry point with handlers
+    (the phase runner, wrapper.Run.run, prepare_wrap's Wrap.run) and the Exit itself; PK1-R-550: Exit.terminal refuses
+    a handler hold registered before it."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def publish_cell(self, sig, path):
+        code, got, err = _p11_run(self, self.root, '_p11_phase_child', 'publish', sig.name, path)
+        dest = self.root / 'm4/phases/measure.json'
+        record = json.loads(dest.read_text()) if dest.exists() else None
+        forwarded = [json.loads(line) for line in _p11_lines(self.root, 'forwarded')]
+        detail = {'returncode': code, 'got': got, 'record': record, 'forwarded': forwarded, 'stderr': err}
+        self.assertEqual(code, 0, detail)  # the process survived to its record: the handler was still held
+        self.assertIsNotNone(record, detail)
+        self.assertEqual((got['rc'], record['status'], record['cancelled_by'], record.get('exit'), got['fired']),
+                         (1, 'FAIL', int(sig), 0, ['HANDLER']), detail)
+        self.assertEqual((got['sent'], got['left'], forwarded), ([], [], [['NoneType', int(signal.SIGTERM), 'not_held']]),
+                         detail)  # the forward to the gone leader answers not_held: no signal to any pid
+        if path == 'residue':
+            self.assertEqual((record['reason'], got['killed'], [s['signal'] for s in record['stop_signals']]),
+                             ('PHASE_RESIDUE', ['hoh-m4-prepare-first.scope'], ['SIGKILL']), detail)
+        else:
+            self.assertEqual(got['killed'], [], detail)
+        self.assertEqual(got['after'], 'DFL', detail)
+
+    def test_pk1_r500_a_sigterm_at_publish_on_the_success_path_is_recorded_fail_rc_1(self):
+        """Grok's success/publish/SIGTERM (points-summary.json: PASS, cancelled_by null, exit 0, phase rc 0)."""
+        self.publish_cell(signal.SIGTERM, 'success')
+
+    def test_pk1_r500_a_sighup_at_publish_on_the_success_path_is_recorded_fail_rc_1(self):
+        """Grok's success/publish/SIGHUP (the same, by SIGHUP)."""
+        self.publish_cell(signal.SIGHUP, 'success')
+
+    def test_pk1_r500_a_sigterm_at_publish_on_the_residue_path_is_recorded_with_the_kill_rc_1(self):
+        """Grok's residue/publish/SIGTERM (FAIL/PHASE_RESIDUE, cgroup.kill sent, cancelled_by null)."""
+        self.publish_cell(signal.SIGTERM, 'residue')
+
+    def test_pk1_r500_a_sighup_at_publish_on_the_residue_path_is_recorded_with_the_kill_rc_1(self):
+        """Grok's residue/publish/SIGHUP (the same, by SIGHUP)."""
+        self.publish_cell(signal.SIGHUP, 'residue')
+
+    def test_pk1_r500_p11_a_terminal_writer_signalled_mid_write_writes_again_with_the_cancel_rc_1(self):
+        """A generic Exit: the terminal writer read no cancel, then its own process got SIGTERM during the write. The
+        record is written again, the second time with the cancel; rc 1; the process lives; SIGTERM and SIGHUP are back
+        to their dispositions and the mask is as before."""
+        code, got, err = _p11_run(self, self.root, '_p11_exit_child', 'mid-write')
+        record = json.loads((self.root / 'record.json').read_text()) if (self.root / 'record.json').exists() else None
+        detail = {'returncode': code, 'got': got, 'record': record, 'stderr': err}
+        self.assertEqual(code, 0, detail)
+        self.assertEqual((got['writes'], got['rc'], record), ([None, int(signal.SIGTERM)], 1,
+                                                              {'cancelled_by': int(signal.SIGTERM), 'writes': 2}), detail)
+        self.assertEqual(_p11_lines(self.root, 'handled'), [str(int(signal.SIGTERM))], detail)
+        self.assertEqual((got['after'], got['mask'][1]), (['DFL', 'DFL'], got['mask'][0]), detail)
+
+    def test_pk1_r500_p11_a_signal_after_the_last_check_kills_the_child_after_its_record(self):
+        """The hook between the record's last check and the restore (the first handler restore begins): the phase's
+        SIGTERM there never reaches the handler whose record is written; the record exists and the child dies by that
+        signal (never rc 0 with a record that lacks a cancel it received)."""
+        code, got, err = _p11_run(self, self.root, '_p11_phase_child', 'restore', 'SIGTERM', 'success')
+        dest = self.root / 'm4/phases/measure.json'
+        record = json.loads(dest.read_text()) if dest.exists() else None
+        detail = {'returncode': code, 'got': got, 'record': record, 'stderr': err,
+                  'forwarded': _p11_lines(self.root, 'forwarded'), 'fired': _p11_lines(self.root, 'fired')}
+        self.assertEqual(code, -signal.SIGTERM, detail)
+        self.assertIsNone(got, detail)  # it never printed: it died in the restore's unmask
+        self.assertIsNotNone(record, detail)
+        self.assertEqual((record['status'], record['cancelled_by'], record.get('exit')), ('PASS', None, 0), detail)
+        self.assertEqual((_p11_lines(self.root, 'fired'), _p11_lines(self.root, 'forwarded')), (['HANDLER'], []),
+                         detail)  # the handler never ran for it
+
+    def test_pk1_r500_p11_a_stream_of_signals_ends_after_the_rewrite_bound_by_the_default_action(self):
+        """A writer that signals its own process on every write: the Exit writes the record 1 + TERMINAL_REWRITES
+        times (each delivery before a re-check reaches the handler), then the one still pending takes its default
+        action after the restore: the exit is never held open and no delivery is lost."""
+        bound = getattr(lifecycle, 'TERMINAL_REWRITES', None)
+        code, got, err = _p11_run(self, self.root, '_p11_exit_child', 'flood')
+        record = json.loads((self.root / 'record.json').read_text()) if (self.root / 'record.json').exists() else None
+        detail = {'returncode': code, 'got': got, 'record': record, 'stderr': err, 'bound': bound}
+        self.assertIsInstance(bound, int, detail)
+        self.assertEqual((code, got), (-signal.SIGTERM, None), detail)
+        self.assertEqual(record, {'cancelled_by': int(signal.SIGTERM), 'writes': 1 + bound}, detail)
+        self.assertEqual(_p11_lines(self.root, 'handled'), [str(int(signal.SIGTERM))] * bound, detail)
+
+    def test_pk1_r500_p11_wrapper_run_a_cancel_during_its_terminal_record_is_recorded_rc_1(self):
+        """wrapper.Run.run: a SIGTERM during wrapper.json's write, after the workload ended 0. The record is written
+        again with cancelled_by and rc 1; no signal to any pid (the workload's pidfd was released); every descriptor
+        closed; the handler restored."""
+        code, got, err = _p11_run(self, self.root, '_p11_run_child')
+        detail = {'returncode': code, 'got': got, 'stderr': err}
+        self.assertEqual(code, 0, detail)
+        self.assertEqual((got['rc'], got['finishes']), (1, [[0, 'DONE', 'normal', None],
+                                                            [1, 'DONE', 'normal', int(signal.SIGTERM)]]), detail)
+        self.assertEqual((got['sent'], got['open'], got['after']), ([], [], 'DFL'), detail)
+
+    def test_pk1_r500_p11_prepare_wrap_a_signal_after_the_forward_loop_is_recorded_rc_1(self):
+        """prepare_wrap's Wrap.run: a SIGTERM during the reap pass (the forward loop has ended; the command exited 0).
+        wrapper.json is written again with that signal's row (not forwarded: no systemctl call) and exit 1, FAIL."""
+        code, got, err = _p11_run(self, self.root, '_p11_wrap_child')
+        detail = {'returncode': code, 'got': got, 'stderr': err}
+        self.assertEqual(code, 0, detail)
+        rows = [(row['signal'], row['forwarded'], row.get('why')) for row in got['signals']]
+        self.assertEqual((got['rc'], got['exit'], got['result'], rows, got['systemctl'], got['after']),
+                         (1, 1, 'FAIL', [('SIGTERM', False,
+                                          'received after the forward loop ended: recorded, not forwarded')], [], 'DFL'),
+                         detail)
+
+    def test_pk1_r550_terminal_after_a_handler_raises_the_misuse_error(self):
+        """PK1-R-550 (agy, final round half B): Exit.terminal's misuse check counted only the ordinary holds. A terminal
+        registered after a handler hold raises the misuse error (TypeError, as after a hold), and the first stays."""
+        def first(_ex):
+            return 0
+
+        def second(_ex):
+            return 0
+        with mock.patch.object(signal, 'signal', lambda sig, fn: signal.SIG_DFL):
+            with lifecycle.Exit('r550', [].append) as ex:
+                ex.terminal(first)
+                ex.handler(signal.SIGTERM, lambda *_a: None)
+                with self.assertRaises(TypeError):
+                    ex.terminal(second)
+            with lifecycle.Exit('r550b', [].append) as late:
+                late.handler(signal.SIGTERM, lambda *_a: None)
+                with self.assertRaises(TypeError):
+                    late.terminal(first)
+        self.assertIs(ex._terminal, first)
+        self.assertIsNone(late._terminal)
+
+
 if __name__ == '__main__':
     unittest.main()
