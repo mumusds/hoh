@@ -219,8 +219,6 @@ ALLOWLIST = {
     # workload's pidfd is held through verify (pidfd_for's entry); Run.run's own entry left with its site.
     'scripts/product/m4measure/lifecycle.py:held_again:held-open:fd':
         "the group snapshot's own duplicate of each row's pidfd, closed by the snapshot's close() after the teardown",
-    'scripts/product/m4measure/phases.py:run_phase:held-open:child.pid':
-        "the phase leader's pidfd for signalling it by identity; each of run_phase's four exits closes it (os.close(leader))",
     'scripts/product/m4measure/proc.py:Gated.__init__:held-open:os.pipe':
         "the gate pipe: the read end is passed to the child and closed here at once, the write end kept until release() or abort() closes it",
     'scripts/product/m4measure/guardian.py:Guardian.serve:held-open:socket.AF_UNIX':

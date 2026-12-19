@@ -205,7 +205,14 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
     gate = lifecycle.Scoped(argv, unit, runtime_max)
     child = gate.child
-    leader = os.pidfd_open(child.pid)
+    # Lead ruling Q-N1 (DC-PK1-LIFE N1): the leader is held only as Verified, by its pid, its start and its scope;
+    # one that is not (gone, moved, unreadable) is never signalled (send refuses None) and has no pidfd to close.
+    try:
+        start = lifecycle.start_time(child.pid)
+    except (OSError, ValueError):
+        start = None
+    held = lifecycle.verify(lifecycle.Claim(child.pid, start, gate.cgroup), f'phase leader {child.pid} not checked')
+    leader = held if isinstance(held, lifecycle.Verified) else None
     stop = {'signal': None}
 
     def forward(sig, _frame):
@@ -222,7 +229,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
         gate.abort()
-        os.close(leader)
+        if leader is not None:
+            os.close(leader)
         rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
         _publish_phase(out, rec, say)
         client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': time.monotonic()-t0})
@@ -259,7 +267,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             pass
-        os.close(leader)
+        if leader is not None:
+            os.close(leader)
         rec['stopped'] = now()
         _publish_phase(out, rec, say)
         return 1
@@ -278,7 +287,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and not end.expired():
                 end.sleep(0.05)
             rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
-            os.close(leader)
+            if leader is not None:
+                os.close(leader)
             rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,
                        elapsed_seconds=round(time.monotonic() - t0, 3), ended=now(), cancelled_by=stop['signal'])
             try:
@@ -288,7 +298,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             _publish_phase(out, rec, say)
             say(f'FAIL: phase {name} PHASE_RESIDUE: its scope was still populated after the leader exited')
             return 1
-    os.close(leader)
+    if leader is not None:
+        os.close(leader)
     rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
                cancelled_by=stop['signal'])
     if name == 'fixture_verify':
