@@ -5008,6 +5008,82 @@ class NoiseGone01Anchor(unittest.TestCase):
                 self.assertEqual(admission.unread(caught.exception),'unreadable')
 
 
+class NoiseGone01Lead2(unittest.TestCase):
+    """Lead check 2 of DC-NG-ANCHOR (A4: an unreadable read is one observation lost 'unreadable', fail closed, and a
+    closing read that is unreadable asks no exit record): lead mutants L2 (an unreadable closing read goes to the exit
+    record, read 'gone'), L3 (an unreadable task state is skipped) and L4 (an unreadable process directory is skipped)
+    each passed the whole module. Each cell routes the sampler's anchored reads of a busy child of this test through
+    NoiseGone01Anchor's `reads` and injects the fault into one read."""
+    busy=NoiseGone01.busy
+    reads=staticmethod(NoiseGone01Anchor.reads)
+    sample=NoiseGone01Anchor.sample
+    verdict=staticmethod(NoiseGone01.verdict)
+    def test_noisegone01_lead_an_unreadable_closing_read_is_lost_unreadable_and_asks_no_exit_record(self):
+        # L2: the closing cgroup read (the second cgroup read) or the closing start read (the third start read: the
+        # first, the binding, the closing) fails EIO while the child is alive and its pidfd bound.
+        import errno
+        for kind,nth in (('cgroup',2),('start',3)):
+            with self.subTest(read=kind):
+                for _ in range(50):
+                    child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);count=[0];asked=[]
+                    def on(p,k,read,how,*a,kind=kind,nth=nth,count=count):
+                        if k==kind:
+                            count[0]+=1
+                            if count[0]==nth:raise OSError(errno.EIO,'injected: unreadable')
+                        return read()
+                    real_exit=admission.exit_cgroup
+                    def exit_cgroup(fd,asked=asked,real_exit=real_exit):
+                        asked.append(fd);return real_exit(fd)
+                    w=self.sample({pid},on,fakes=[(admission,'exit_cgroup',exit_cgroup)])
+                    mine=[t for t in w['tasks'] if t['pid']==pid]
+                    if mine and count[0]>=nth:break
+                    child.kill();child.wait()
+                else:
+                    self.fail('the busy child was never read runnable through its closing reads')
+                self.assertEqual(asked,[],'an exit record was asked after an unreadable closing read')
+                self.assertEqual({(t['identity'],t.get('lost'),t.get('closing')) for t in mine},
+                                 {('lost','unreadable',None)},mine)
+                v=self.verdict(mine,w,cg)
+                self.assertEqual((v['status'],v['lost']),('NOISE',{'unreadable':len(mine)}),v)
+    def test_noisegone01_lead_an_unreadable_task_state_is_one_unreadable_observation_of_that_task(self):
+        # L3: the child's (only) task state read fails EIO: one observation of that task lost 'unreadable', never a
+        # skipped task; a task state read gone (ENOENT: the thread exited) is skipped.
+        import errno
+        for code,expect in ((errno.EIO,'unreadable'),(errno.ENOENT,None)):
+            with self.subTest(errno=errno.errorcode[code]):
+                child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);hit=[]
+                def on(p,k,read,how,*a,code=code,hit=hit):
+                    if k=='state' and not hit:
+                        hit.append(a);raise OSError(code,'injected')
+                    return read()
+                w=self.sample({pid},on)
+                self.assertEqual(hit,[(pid,)],'the task state read was never reached')
+                mine=[t for t in w['tasks'] if t['pid']==pid]
+                if expect is None:
+                    self.assertEqual(mine,[],'a task gone at its state read is an observation')
+                    continue
+                self.assertEqual([(t['identity'],t.get('lost'),t['tid'],t['cgroup']) for t in mine],
+                                 [('lost','unreadable',pid,cg)],mine)
+                v=self.verdict(mine,w,cg)
+                self.assertEqual((v['status'],v['lost']),('NOISE',{'unreadable':1}),v)
+    def test_noisegone01_lead_an_unreadable_process_directory_is_one_unreadable_observation(self):
+        # L4: opening /proc/<pid> fails EMFILE: one observation lost 'unreadable' (the process may run); ENOENT and
+        # ESRCH (gone before its directory opened) are no observation.
+        import errno
+        for code,expect in ((errno.EMFILE,[('lost','unreadable')]),(errno.ENOENT,[]),(errno.ESRCH,[])):
+            with self.subTest(errno=errno.errorcode[code]):
+                child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);tried=[]
+                def opened(p,code=code,tried=tried):
+                    tried.append(p);raise OSError(code,'injected')
+                w=self.sample({pid},lambda p,k,read,how,*a:read(),opened=opened)
+                self.assertEqual(tried,[pid],'the directory open was never reached')
+                mine=[t for t in w['tasks'] if t['pid']==pid]
+                self.assertEqual([(t['identity'],t.get('lost')) for t in mine],expect,mine)
+                if expect:
+                    v=self.verdict(mine,w,cg)
+                    self.assertEqual((v['status'],v['lost']),('NOISE',{'unreadable':1}),v)
+
+
 class C5Fix3UserManager(unittest.TestCase):
     """Lead decision 2026-12-05 (C5-FIX3, option (ii)): m4_reference.declared_cgroups may name the user manager's own
     init.scope (user@UID.service/init.scope, CR-028 section 5.1's measurement/system-necessary service, declared item
