@@ -4127,3 +4127,35 @@ class Pk1F3Exits(unittest.TestCase):
     def test_pk1_r309_the_teardown_thread_start_is_inside_the_hand_over_boundary(self):
         """extra.log 2."""
         self.check(_r3_thread_start)
+
+    def test_pk1_r307_p4_a_release_that_raises_is_entered_and_every_earlier_release_and_the_record_still_run(self):
+        """PK1-R-307, DC-PK1-LIFE P4 (mutant own-P4): the Exit's unwinding runs every release in reverse order, each in
+        its own boundary. A release that raises (a programming error, an interrupted close) is entered as a fault and
+        the earlier ones still run; the terminal record is written once, last, with every fault in sequence, and
+        nothing escapes the entry point. The product's releases return their faults, so only this exit object shows a
+        release that raises."""
+        order, written, said = [], [], []
+
+        def raising(exc):
+            def release(resource):
+                order.append(resource)
+                raise exc
+            return release
+
+        def returning(resource):
+            order.append(resource)
+            return lifecycle.Fault('a not released', 'close', errno.EIO, 'Input/output error')
+
+        with lifecycle.Exit('own-P4', said.append) as ex:
+            ex.terminal(lambda e: written.append(e.problems()) or 7)
+            ex.hold('a', returning, 'a not released', 'close')
+            ex.hold('b', raising(InterruptedError(errno.EINTR, 'Interrupted system call')), 'b not released', 'close')
+            ex.hold('c', raising(RuntimeError('a broken release')), 'c not released', 'close')
+        self.assertEqual(order, ['c', 'b', 'a'])
+        self.assertEqual(len(written), 1, written)
+        self.assertEqual([p.split(':')[1].strip() for p in written[0]],
+                         ['c not released', 'b not released', 'a not released'], written)
+        self.assertIn('RuntimeError: a broken release', written[0][0])
+        self.assertIn('errno=EINTR', written[0][1])
+        self.assertIn('errno=EIO', written[0][2])
+        self.assertEqual((ex.rc, ex.escaped, ex.holds), (7, None, []))
