@@ -135,6 +135,16 @@ def write_json(path: Path, data) -> None:
     os.replace(part, path)
 
 
+def write_json_new(path: Path, data) -> None:
+    """Write `data` as JSON into a NEW file (exclusive create: an existing record is never replaced), flushed and
+    synced; the file's close error is raised after the write's (its context)."""
+    with open(path, 'x', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def append_jsonl(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'a', encoding='utf-8') as f:
@@ -160,8 +170,16 @@ class Gated:
         r, self.w = os.pipe()
         try:
             self.child = subprocess.Popen([*prefix, sys.executable, '-c', GATE, str(r), *argv], pass_fds=(r,), **popen)
-        finally:
-            os.close(r)
+        except BaseException:
+            # DC-PK1-LIFE P5 (PK1-R-310): a spawn that failed leaves neither end; the write end's holder cleared first,
+            # each close in its own boundary, a close's error raised after the spawn's (its context), never instead.
+            w, self.w = self.w, None
+            try:
+                os.close(r)
+            finally:
+                os.close(w)
+            raise
+        os.close(r)
 
     def release(self) -> None:
         """DC-PK1-LIFE N3 (PK1-R-212): the holder cleared before its close, so an abort after a release that failed

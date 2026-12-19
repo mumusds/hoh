@@ -234,15 +234,15 @@ ALLOWLIST = {
         "the serve loop's select with SERVE_POLL_S: a pacing step between its Deadline checks, never a bound itself",
     'scripts/product/m4measure/lifecycle.py:Scoped.abort:blocking-wait:.wait':
         'our own unreaped child after SIGKILL through its pidfd: the kernel reaps it at once',
-    'scripts/product/m4measure/phases.py:run_phase:blocking-wait:.wait':
+    'scripts/product/m4measure/phases.py:_run_phase:blocking-wait:.wait':
         "a timed-out phase leader's end after SIGTERM within STOP_GRACE; its scope is then cgroup.killed and read back",
-    'scripts/product/m4measure/prepare_wrap.py:Wrap.run:blocking-wait:.wait':
+    'scripts/product/m4measure/prepare_wrap.py:Wrap._run:blocking-wait:.wait':
         'one WAIT_STEP_S pacing wait between the forwarded signals and the scans, and the reap after the proof ended the scope',
     'scripts/product/m4measure/private.py:Private.close:blocking-wait:.wait':
         "component tests only: the private manager asked to exit, killed after MANAGER_WAIT; its cgroup is proven gone after",
     'scripts/product/m4measure/private.py:BarrierClient.result:blocking-wait:.join':
         'called by client_result only once poll() saw the thread ended (its end observed within its bound): returns at once',
-    'scripts/product/m4measure/wrapper.py:Run.run:blocking-wait:.wait':
+    'scripts/product/m4measure/wrapper.py:Run._run:blocking-wait:.wait':
         'one WAIT_STEP_S pacing wait between the work deadline, guardian and cancel checks, and the reap after the proof',
     'scripts/dev/m4_lifecycle_experiment.py:case:blocking-wait:.wait':
         "the cell's wrapper after SIGKILL (our own child, reaped at once); the bounded wait before it is Deadline.exit",

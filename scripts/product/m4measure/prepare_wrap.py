@@ -69,7 +69,8 @@ from __future__ import annotations
 import argparse, errno, fcntl, hashlib, json, os, signal, stat, subprocess, sys, time
 from pathlib import Path
 import lifecycle, locks
-from proc import Gated, append_jsonl, cgroup_of, now, process_cgroup, start_time, stat_fields, write_json
+from proc import Gated, append_jsonl, cgroup_of, now, process_cgroup, start_time, stat_fields, write_json, \
+    write_json_new
 import owned
 from deadline import Deadline, now as clock_now
 
@@ -242,8 +243,9 @@ class Tracked:
                 try:
                     append_jsonl(self.out / 'descendants.jsonl', {k: v for k, v in row.items()
                                                                   if k not in ('fd', 'signals', 'ended_mono')})
-                except OSError as exc:
-                    raise lifecycle.at_step(exc, 'descendants record')
+                except OSError as exc:  # P5 (PK1-R-311): the write's fault, then its file's close fault, in order
+                    for fault in lifecycle.chain_faults(exc, what, 'descendants record'):
+                        faults.enter(fault)
 
         with lifecycle.recording() as faults:
             try:
@@ -351,7 +353,13 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     the recorded InvocationID and the manager's answer (DC-LOW24-CLEANUP-3 E1; a record without one is unproven,
     never stopped), beside D2's condition: some observation of this pass matched the dev/inode (a monotone flag), or
     the read made for the kill decision had no fault. Each phase runs inside the pass's fault boundary and the manager
-    calls are caught primitives (`unit show`, `unit stop`), so nothing leaves the pass (E2)."""
+    calls are caught primitives (`unit show`, `unit stop`), so nothing leaves the pass (E2). DC-PK1-LIFE P4: ONE Exit."""
+    with lifecycle.Exit('reap_pass', reraise=True) as ex:
+        ex.rc = 0
+        return _reap_pass(t, unit, invocation, env, kill_grace)
+
+
+def _reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: float) -> dict:
     t0 = time.monotonic()
     order: list = []
     steps: dict = {'started_mono': t0, 'order': order}
@@ -595,8 +603,9 @@ class Wrap:
         """DC-PK1-LIFE M6: Wrap.run after the lock was taken left by `exc`. Each finalizer in its own boundary: the
         gate aborted unless its command was released, the tracked pidfds and the lock released, then the terminal
         record naming every fault in order. The scope is left to `fixture-prepare --reap`."""
-        first = lifecycle.unhandled(exc, 'Wrap.run', 'the preparation did not complete')
-        problems = [f'{first.what}: {first.render()}']
+        # P5 (PK1-R-310): the exception's whole chain, the first first (a gate write's EIO before its close's EINTR)
+        problems = [f'{f.what}: {f.render()}' for f in lifecycle.chain_faults(
+            exc, 'the preparation did not complete', f'unhandled {type(exc).__name__} in Wrap.run')]
         if held['gate'] is not None and not held['released']:
             try:
                 held['gate'].abort()
@@ -645,6 +654,21 @@ class Wrap:
                 '-p', f'TimeoutStopSec={lifecycle.SCOPE_STOP_S}', '--']
 
     def run(self) -> int:
+        """DC-PK1-LIFE P4 (PK1-R-310, PK1-R-311): ONE Exit. Its terminal record is wrapper.json (`finish`): every exit
+        after the --out check writes it (`failed_run` for a body that raised: each finalizer in its own boundary, every
+        fault of the chain in order); should anything leave that boundary, the Exit's terminal writes it. The signal
+        handlers are its holds, restored after the record."""
+        with lifecycle.Exit('Wrap.run', self.say) as ex:
+            ex.terminal(self._fallback)
+            ex.rc = self._run(ex)
+        return ex.rc
+
+    def _fallback(self, ex) -> int | None:
+        if not ex.entries or 'exit' in self.rec or self.rec.get('out_checked') is not True:
+            return None
+        return self.finish(1, result='FAIL', reason='WRAPPER_ERROR', problems=ex.problems())
+
+    def _run(self, ex) -> int:
         out = self.out
         self.right = None  # DC-PK1-LIFE P3: no forward before grant_forward
         try:
@@ -654,6 +678,7 @@ class Wrap:
         except OSError as exc:  # no usable output directory: nothing can hold a record, so it is said and rc 1
             self.say(f'FAIL: --out {out}: {exc}')
             return 1
+        self.rec['out_checked'] = True
         try:  # DC-PK1-LIFE N4 (PK1-R-214): an existing empty --out holds the terminal record of every later exit
             self.rec['disk'] = disk.on_disk(out)
         except (OSError, disk.DiskError) as exc:
@@ -685,7 +710,7 @@ class Wrap:
         try:
             self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
             for s in SIGNALS:
-                signal.signal(s, self.on_signal)
+                ex.handler(s, self.on_signal)  # P4: restored on every exit, after the terminal record
             env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
             gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
             child = gate.child
@@ -890,7 +915,58 @@ class Wrap:
 
 
 def wrap(out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say, **graces) -> int:
-    return Wrap(Path(out).resolve(), ls, argv, Path(root).resolve() if root else None, say, **graces).run()
+    """The preparation's entry. DC-PK1-LIFE P4 (PK1-R-313): ONE Exit around the path resolution, the --out directory's
+    checks and the Wrap's construction: a fault there is rc 1 (never an escape, never the usage error 64) with its
+    terminal record, wrapper.json, created exclusively in the --out directory (never replacing a file there, so a
+    check that failed is no reason to skip it), or said with the reason it was not written. A usage refusal (64: not
+    an empty directory, not ours) writes nothing. From Wrap.run on, wrapper.json is Wrap.run's own terminal record."""
+    with lifecycle.Exit('prepare_wrap.wrap', say) as ex:
+        ex.rc = _wrap(ex, out, ls, argv, root, say, graces)
+    return ex.rc
+
+
+def _wrap(ex, out, ls, argv, root, say, graces) -> int:
+    stage: dict = {'out': Path(out), 'run': False}
+
+    def terminal(ex) -> int | None:
+        if stage['run'] or not ex.entries:
+            return None  # Wrap.run wrote its own terminal record, or a usage refusal (64) was said
+        problems, where = ex.problems(), stage['out']
+        try:  # exclusive create: an existing file is never replaced, whether or not the directory was checked
+            write_json_new(where / 'wrapper.json', {'result': 'FAIL', 'reason': 'WRAPPER_ERROR', 'exit': 1,
+                                                    'problems': problems, 'command': argv, 'out': str(where),
+                                                    'reap': 'not run: the preparation never started', 'ended': now()})
+        except OSError as exc:
+            why = lifecycle.named(lifecycle.chain_faults(exc, f'{where / "wrapper.json"} not written', 'record write'))
+            say(f'FAIL: {problems}; then {why}')
+            return 1
+        say(f'FAIL: {problems} (records: {where})')
+        return 1
+    ex.terminal(terminal)  # P4: registered first, written last
+    where = stage['out'] = stage['out'].resolve()
+    base = Path(root).resolve() if root else None
+    if not out_empty(where, say):
+        return 64
+    w = Wrap(where, ls, argv, base, say, **graces)
+    stage['run'] = True
+    return w.run()
+
+
+def out_empty(out: Path, say) -> bool:
+    """The --out directory is an existing empty directory, not a symbolic link (False: said, the usage error). Its
+    stat or listing that failed otherwise is raised: a fault, never read as the usage error (PK1-R-313)."""
+    try:
+        st = None if out.is_symlink() else os.stat(out)
+    except (FileNotFoundError, NotADirectoryError):
+        st = None
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        say(f'--out {out}: an existing empty directory is required (every preparation writes a fresh one)')
+        return False
+    with os.scandir(out) as entries:
+        if any(True for _ in entries):
+            say(f'--out {out}: an existing empty directory is required (every preparation writes a fresh one)')
+            return False
+    return True
 
 
 def _reap_refused(out: Path, say, reason: str) -> int:
@@ -1027,7 +1103,13 @@ def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
 
     DC-PK1-LIFE M6: every exit writes reap.json, or says why it could not and returns 1; an exception that left the
     reap is its own failure record, never a traceback."""
-    out = Path(out)
+    with lifecycle.Exit('reap', say) as ex:  # DC-PK1-LIFE P4: ONE exit; reap.json is its terminal record
+        ex.terminal(lambda ex: _reap_refused(Path(out), say, '; '.join(ex.problems())) if ex.entries else None)
+        ex.rc = _reap_entry(Path(out), say, kill_grace)
+    return ex.rc
+
+
+def _reap_entry(out: Path, say, kill_grace: float) -> int:
     try:  # DC-PK1-LIFE N4 (PK1-R-213): the path resolved inside the boundary; its record is written where it was given
         out = out.resolve()
         return _reap(out, say, kill_grace)
@@ -1124,9 +1206,10 @@ def _reap(out: Path, say, kill_grace: float) -> int:
     try:
         write_json(out / 'reap.json', result)
     except OSError as exc:  # DC-PK1-LIFE M6 (PK1-R-108): the terminal record could not be written: said, rc 1
-        why = lifecycle.observed(lifecycle.at_step(exc, 'record write'), None, '').fault.render()
-        say(f'FAIL: {out / "reap.json"} not written: {why}; the reap was '
-            f'{"proven" if proof["ok"] else "not proven"}: {proof["problems"]}')
+        # P5 (PK1-R-311): in the order they happened: the reap's own faults, then the write's (an fsync's EIO before
+        # its file's close EINTR), never only the last
+        why = lifecycle.named(lifecycle.chain_faults(exc, f'{out / "reap.json"} not written', 'record write'))
+        say(f'FAIL: the reap was {"proven" if proof["ok"] else "not proven"}: {proof["problems"]}; then {why}')
         return 1
     if not proof['ok']:
         say(f'FAIL: {unit} not proven empty: {proof["problems"]}')

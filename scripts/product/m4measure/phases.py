@@ -144,6 +144,34 @@ def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> N
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
+    """One phase of the measurement. DC-PK1-LIFE P4, P5 (PK1-R-303, PK1-R-304, PK1-R-305): ONE Exit. Its terminal
+    record is the phase record, registered before anything is held and written last on every exit, with the faults in
+    the order they happened (a fault forbids a PASS); the leader's pidfd, the gate and the handlers are its holds,
+    released in reverse order each in its own boundary; each stage after the release (the first publish, the notice,
+    the SIGTERM, the group kill, the waits) is a step of its own, so one that failed skips no later one."""
+    with lifecycle.Exit(f'phase {name}', say) as ex:
+        ex.rc = _run_phase(ex, name, argv, environment, dry_run_limits, say)
+    return ex.rc
+
+
+def _terminal_phase(out: Path, rec: dict, say):
+    """The phase record as the terminal record of the phase's Exit: its faults in their order; any fault fails it."""
+    def write(ex) -> int | None:
+        rc = ex.rc
+        if ex.entries:
+            rec['problems'] = ex.problems()
+            if rec.get('status') in (None, 'PASS'):
+                rec.update(status='FAIL', reason=rec.get('reason') or 'PHASE_FAULT')
+            if not rc:
+                rc = 1
+        if rec.get('status') is None:
+            rec.update(status='FAIL', reason='PHASE_ERROR')
+        _publish_phase(out, rec, say)
+        return rc
+    return write
+
+
+def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
     if name not in PHASES:
         say(f'unknown phase {name!r}; phases are {list(PHASES)}')
         return 64
@@ -157,10 +185,10 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     except LimitsError as exc:
         say(f'FAIL: {exc}')
         return 1
+    ex.terminal(_terminal_phase(out, rec, say))  # P4: registered first, written last
     if 'HOH_M4_LOCKS' not in os.environ:
         rec.update(status='SKIPPED', reason='MEASUREMENT_NOISE', classes=['lock_coverage_unverifiable'],
                    detail='no measurement wrapper above this phase')
-        _publish_phase(out, rec, say)
         say('MEASUREMENT_NOISE: lock coverage unverifiable (no measurement wrapper); the phase does not run')
         return EXIT_SKIPPED
     try:
@@ -174,7 +202,6 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             limits = validate(dry_run_limits) if dry_run_limits is not None else load_limits(environment)
     except (locks.InheritError, LimitsError) as exc:
         rec.update(status='FAIL', reason=type(exc).__name__, detail=str(exc))
-        _publish_phase(out, rec, say)
         say(f'FAIL: {exc}')
         return 1
     limit = limits[name]
@@ -183,7 +210,6 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
     except lifecycle.BoundError as exc:  # the phase could outlive the work scope: it does not start (M4T03A-501)
         rec.update(status='FAIL', reason='WORK_SCOPE_END', detail=str(exc))
-        _publish_phase(out, rec, say)
         say(f'FAIL: {exc}')
         return 1
     t0 = time.monotonic()
@@ -194,7 +220,6 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
         rec.update(status='FAIL', reason='PHASE_REFUSED', detail=r.get('error'))
-        _publish_phase(out, rec, say)
         say(f'FAIL: phase {name} refused: {r.get("error")}')
         return 1
     rec['started'] = now()
@@ -203,22 +228,48 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
     # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
     unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
-    gate = lifecycle.Scoped(argv, unit, runtime_max)
+    gate = ex.hold(lifecycle.Scoped(argv, unit, runtime_max), lambda g: g.abort(), 'the phase gate not aborted',
+                   'gate abort')
     child = gate.child
     # Lead ruling Q-N1 (DC-PK1-LIFE N1): the leader is held only as Verified, by its pid, its start and its scope;
     # one that is not (gone, moved, unreadable) is never signalled (send refuses None) and has no pidfd to close.
+    # P4, P5 (PK1-R-304): the start read and the verify's faults are this phase's, entered in order: a phase whose
+    # leader could not be checked is never a PASS.
     try:
         start = lifecycle.start_time(child.pid)
-    except (OSError, ValueError):
+    except (IndexError, ValueError) as exc:
+        ex.enter('leader', lifecycle.observed(lifecycle.stat_unparsed(child.pid, exc), None,
+                                              f'phase leader {child.pid} not checked').fault)
+        start = None
+    except OSError as exc:
+        if not lifecycle.proc_gone(exc):
+            ex.enter('leader', lifecycle.observed(lifecycle.at_step(exc, 'process stat'), None,
+                                                  f'phase leader {child.pid} not checked').fault)
         start = None
     held = lifecycle.verify(lifecycle.Claim(child.pid, start, gate.cgroup), f'phase leader {child.pid} not checked')
-    leader = held if isinstance(held, lifecycle.Verified) else None
+    if isinstance(held, lifecycle.Verified):
+        leader = ex.hold(held, lambda fd: lifecycle.release(fd, 'pidfd close', f'pidfd of the phase leader {child.pid} '
+                                                                               'not released'),
+                         f'pidfd of the phase leader {child.pid} not released', 'pidfd close')
+    else:
+        leader = None
+        if start is not None:  # a gone leader (no fault) is no fault of the phase
+            ex.enter_all('leader', held.faults)
     stop = {'signal': None}
 
     def forward(sig, _frame):
         stop['signal'] = sig
-        lifecycle.send(leader, signal.SIGTERM)
-    old = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGHUP)}
+        # P4: the handler's send is a step of its own (a failed poll or signal is entered, never raised into the
+        # code it interrupted); a released leader is None (its holder cleared before its release): not_held
+        ex.step('SIGTERM', lambda: lifecycle.send(leader, signal.SIGTERM))
+    handlers = (signal.SIGTERM, signal.SIGHUP)
+    for s in handlers:
+        ex.handler(s, forward)  # P4 (PK1-R-305): restored by the unwinding on every exit
+
+    def let_leader_go():
+        nonlocal leader
+        held_leader, leader = leader, None  # M3: the holder cleared before its release
+        ex.let_go(held_leader)
     item = {'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'phase', 'phase': name}
     if gate.cgroup is None:
         r = {'ok': False, 'error': f'the phase did not reach its scope {unit}'}
@@ -228,80 +279,91 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         except client.GuardianError as exc:
             r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
-        gate.abort()
-        if leader is not None:
-            os.close(leader)
+        ex.step('abort', gate.abort)
         rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
-        _publish_phase(out, rec, say)
-        client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': time.monotonic()-t0})
         say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
+        ex.step('notice', lambda: client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL',
+                                                   'elapsed_s': time.monotonic()-t0}))
         return 1
-    ident = lifecycle.cgroup_id(gate.cgroup)
+    ident = ex.step('identity', lambda: lifecycle.cgroup_id(gate.cgroup))
     rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
                     'runtime_max_s': runtime_max}
-    gate.release()
+    if ident is None:  # P4 (PK1-R-305): an unread scope identity is never released into a running command
+        ex.step('abort', gate.abort)
+        rec.update(status='FAIL', reason='PHASE_SCOPE_UNREAD', detail='the scope identity was not read')
+        say(f'FAIL: phase {name}: its scope identity was not read: {ex.problems()}')
+        ex.step('notice', lambda: client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL',
+                                                   'elapsed_s': time.monotonic()-t0}))
+        return 1
+    released = ex.step('release', lambda: gate.release() or True)
+    if not released:  # the command never ran: its gate is aborted by the unwinding
+        rec.update(status='FAIL', reason='PHASE_NOT_RELEASED', detail='the gate was not released')
+        say(f'FAIL: phase {name}: the command was not released: {ex.problems()}')
+        ex.step('notice', lambda: client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL',
+                                                   'elapsed_s': time.monotonic()-t0}))
+        return 1
     rc, seen, late = wait_end(child, t0 + limit)
     elapsed = seen - t0
+
+    def state():
+        return lifecycle.cgroup_state(gate.cgroup, ident)
+
+    def kill_group(record):
+        record['stop_signals'] = record.get('stop_signals') or []
+        record['stop_signals'].append({'signal': 'SIGKILL', 'sent': [
+            {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]})
+        end = Deadline.after(STOP_GRACE)
+        while state() == 'populated' and not end.expired():
+            end.sleep(0.05)
     if late:
         timeout = {'reason': 'PHASE_TIMEOUT', 'phase': name, 'limit_seconds': limit, 'elapsed_seconds': round(elapsed, 3)}
         rec.update(status='FAIL', **timeout, **({'exit': rc} if rc is not None else {}))
-        _publish_phase(out, rec, say, before_stop=True)
+        # P4 (PK1-R-303): each stage in its own boundary; a publish or a send that failed skips none of the later ones
+        ex.step('publish', lambda: _publish_phase(out, rec, say, before_stop=True))
         say(f'PHASE_TIMEOUT: phase {name} exceeded its {limit} s limit; stopping it')
         try:
             client.from_env({'op': 'phase_timeout', **timeout})
         except client.GuardianError as exc:
             say(f'warning: {exc}')
-        rec['stop_signals'] = [{'signal': 'SIGTERM', 'sent': [{'role': 'leader', 'result': lifecycle.send(leader, signal.SIGTERM)}]}]
+        rec['stop_signals'] = [{'signal': 'SIGTERM', 'sent': [{'role': 'leader', 'result': ex.step(
+            'SIGTERM', lambda: lifecycle.send(leader, signal.SIGTERM)) or 'error: the step did not complete'}]}]
         try:
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             pass
-        if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
-            rec['stop_signals'].append({'signal': 'SIGKILL', 'sent': [
-                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]})
-            end = Deadline.after(STOP_GRACE)
-            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and not end.expired():
-                end.sleep(0.05)
-        rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
+        if ex.step('readback', state) == 'populated':
+            ex.step('kill', lambda: kill_group(rec))
+        rec['scope']['result'] = ex.step('readback', state)
         try:
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             pass
-        if leader is not None:
-            os.close(leader)
+        let_leader_go()
         rec['stopped'] = now()
-        _publish_phase(out, rec, say)
         return 1
-    for s, h in old.items():
-        signal.signal(s, h)
+    for s in handlers:  # the leader ended: its handlers go before the residue's wait (each restore in its boundary)
+        ex.let_go(s)
     # A setsid or daemonized descendant stays in the phase scope after the leader exits. ADR-042
     # decision 4 step 5: a sealed phase scope is empty. Wait out the stop grace, then cgroup.kill
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
-    if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
+    if ex.step('readback', state) == 'populated':
         grace = Deadline.after(STOP_GRACE)
-        state, seen, emptied = settle(gate.cgroup, ident, grace.end)
-        if not emptied:
-            rec['stop_signals'] = [{'signal': 'SIGKILL', 'sent': [
-                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]}]
-            end = Deadline.after(STOP_GRACE)
-            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and not end.expired():
-                end.sleep(0.05)
-            rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
-            if leader is not None:
-                os.close(leader)
+        settled = ex.step('settle', lambda: settle(gate.cgroup, ident, grace.end))
+        if settled is not None and not settled[2]:
+            ex.step('kill', lambda: kill_group(rec))
+            rec['scope']['result'] = ex.step('readback', state)
+            let_leader_go()
             rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,
                        elapsed_seconds=round(time.monotonic() - t0, 3), ended=now(), cancelled_by=stop['signal'])
             try:
                 client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': rec['elapsed_seconds']})
             except client.GuardianError as exc:
                 say(f'warning: {exc}')
-            _publish_phase(out, rec, say)
             say(f'FAIL: phase {name} PHASE_RESIDUE: its scope was still populated after the leader exited')
             return 1
-    if leader is not None:
-        os.close(leader)
-    rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
-               cancelled_by=stop['signal'])
+    let_leader_go()
+    rec.update(status='PASS' if rc == 0 and not ex.entries else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3),
+               ended=now(), cancelled_by=stop['signal'])
     if name == 'fixture_verify':
         path = out.parent / 'fixture/record.json'
         try:
@@ -333,7 +395,6 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         client.from_env({'op': 'phase_end', 'phase': name, 'status': rec['status'], 'elapsed_s': rec['elapsed_seconds']})
     except client.GuardianError as exc:
         say(f'warning: {exc}')
-    _publish_phase(out, rec, say)
     return rc if rc >= 0 else 128 - rc
 
 

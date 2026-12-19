@@ -513,10 +513,41 @@ class Run:
         return env
 
     def run(self, argv: list[str], finish) -> int:
+        """DC-PK1-LIFE P4, P5 (PK1-R-306, PK1-R-307, PK1-R-310): ONE Exit. Its terminal record is `finish` (wrapper.json),
+        registered first and written last on every exit with every fault in order; the guardian's and the workload's
+        pidfds and the cancel handlers are its holds; the locks go only after a proof, each in its own boundary."""
+        with lifecycle.Exit('Run.run', self.say) as ex:
+            ex.rc = self._run(ex, argv, finish)
+        # finish's code is the exit's rc (a restore that failed after it can only raise it); what a caller's own
+        # finish returned otherwise is that caller's, returned as it was.
+        return ex.rc if ex.written is None or isinstance(ex.written, int) else ex.written
+
+    def _run(self, ex, argv: list[str], finish) -> int:
         rec = self.rec
+        end: dict = {}
+
+        def terminal(ex) -> int:
+            code, data = end.get('code', 1), end.get('data') or {'result': 'FAIL', 'reason': 'WRAPPER_ERROR'}
+            if ex.entries:
+                data = dict(data, problems=ex.problems())
+                code = code or 1
+                if data.get('result') == 'SKIPPED':
+                    data.update(result='FAIL')
+            return finish(code, **data)
+        ex.terminal(terminal)  # P4: registered first, written last
+
+        def holder(name):
+            def release(_fd):
+                fd = getattr(self, name)
+                setattr(self, name, None)  # M3: the holder cleared before its release
+                return lifecycle.release(fd, 'pidfd close', 'a pidfd of the run not released') if fd is not None \
+                    else None
+            return release
+        if getattr(self, 'guardian_fd', None) is not None:
+            ex.hold(self.guardian_fd, holder('guardian_fd'), 'a pidfd of the run not released', 'pidfd close')
         env = self.workload_env()
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(s, self.cancel)
+            ex.handler(s, self.cancel)
         # The workload's own transient scope, registered with its cgroup before the workload runs (DC-M4T03B): every
         # descendant, forked, setsid or daemonized, stays in that cgroup; its RuntimeMaxSec bounds it should this wrapper
         # and the guardian both die.
@@ -542,7 +573,7 @@ class Run:
                                     f'the workload {self.child.pid} not checked')
             rec['workload']['cgroup'] = seen.cgroup if isinstance(seen, lifecycle.Verified) else None
             if isinstance(seen, lifecycle.Verified):
-                self.child_fd = seen
+                self.child_fd = ex.hold(seen, holder('child_fd'), 'a pidfd of the run not released', 'pidfd close')
             else:
                 self.say(f'FAIL: the workload {self.child.pid} not verified: '
                          f'{lifecycle.named(seen.faults) or "gone before it was verified"}')
@@ -605,7 +636,10 @@ class Run:
         # proof they are the last ones: the guardian closed its copies before it answered (FLK-18). The CPUs of the
         # units outside the measurement are observed once more before them (decision 4b item 7).
         rec['cpu_isolation']['at_end'] = observe_cpus(self.a.cpus)
-        rec['released'] = self.held.close()
+        # P4 (PK1-R-307): each lock in its own boundary, a close that failed recorded and the rest still released
+        rec['released'] = released = ex.step('locks', self.held.close) or {}
+        for f in released.get('faults', []):
+            ex.enter('locks', lifecycle.Fault(f'the {f["lock"]} lock not released', f['step'], f['errno'], f['text']))
         if done is None and not self.guardian_alive():
             self.sock.unlink(missing_ok=True)  # the guardian unlinks its socket itself; a dead one cannot
         rec['proof_ok'] = bool(proof.get('ok'))
@@ -613,12 +647,11 @@ class Run:
         if rc is None:
             rc = self.child.wait()
             rec['workload'].update(exit=rc, ended=now())
-        # DC-PK1-LIFE N3: the holders cleared first, each pidfd released in its own boundary (release_fds); a release
-        # that failed after the proof is recorded and fails the run by name, never a raise past the terminal record.
-        held, self.child_fd, self.guardian_fd = [fd for fd in (self.child_fd, self.guardian_fd) if fd is not None], \
-            None, None
-        not_released = [f'{f.what}: {f.render()}' for f in lifecycle.release_fds(held, 'pidfd close',
-                                                                                 'a pidfd of the run not released')]
+        # DC-PK1-LIFE N3, P4: the holders cleared first, each pidfd released in its own boundary (the Exit's holds); a
+        # release that failed after the proof is recorded and fails the run by name, never a raise past the terminal
+        # record.
+        not_released = [f'{f.what}: {f.render()}' for fd in (self.child_fd, self.guardian_fd) if fd is not None
+                        for f in ex.let_go(fd)]
         if not_released:
             rec['pidfds_not_released'] = not_released
             self.say(f'FAIL: {not_released}')
@@ -630,14 +663,19 @@ class Run:
             code = 1
         if rec['cleanup'].get('timeouts'):
             code = code or 1
+        if ex.entries:
+            code = code or 1
         verdict = rec['cleanup'].get('verdict') or {}
         if code == 0 and verdict.get('status') == 'NON_MEASUREMENT':
             self.say('DRY_RUN_LIMITS: caller-supplied phase limits produce diagnostic records only')
-            return finish(EXIT_SKIPPED, result='SKIPPED', reason='DRY_RUN_LIMITS', cleanup_reason=reason)
-        if code == 0 and verdict.get('status') == 'NOISE':
+            end.update(code=EXIT_SKIPPED, data={'result': 'SKIPPED', 'reason': 'DRY_RUN_LIMITS', 'cleanup_reason': reason})
+        elif code == 0 and verdict.get('status') == 'NOISE':
             self.say(f'MEASUREMENT_NOISE: {verdict.get("classes")}: the measurement is skipped, not passed')
-            return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_NOISE', cleanup_reason=reason)
-        return finish(code, result='DONE' if not trigger else 'FAIL', reason=reason)
+            end.update(code=EXIT_SKIPPED, data={'result': 'SKIPPED', 'reason': 'MEASUREMENT_NOISE',
+                                                'cleanup_reason': reason})
+        else:
+            end.update(code=code, data={'result': 'DONE' if not trigger else 'FAIL', 'reason': reason})
+        return end['code']
 
     def work_deadline(self):
         """Read the guardian's durable acknowledgement before comparing the work deadline (ADR-042 406)."""
