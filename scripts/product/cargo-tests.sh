@@ -20,9 +20,11 @@ m4=(python3 scripts/product/m4measure)
 wrapped=0
 [[ -z "${HOH_M4_LOCKS+x}" ]] || wrapped=1
 if [[ "$1" == integration ]]; then
+  created_evidence_dir=0
   if [[ -z "${HOH_EVIDENCE_DIR:-}" ]]; then
     HOH_EVIDENCE_DIR="$(mktemp -d -t m4-integration-XXXXXX)"
     export HOH_EVIDENCE_DIR
+    created_evidence_dir=1
     echo "integration diagnostics: $HOH_EVIDENCE_DIR" >&2
   fi
   obtained=0
@@ -48,6 +50,12 @@ if [[ "$1" == integration ]]; then
     # Cargo/format failures outrank admission; NO_TESTS retains its established code 3.
     if [[ "$original" == 3 ]]; then final=3
     elif [[ "$original" != 0 && "$original" != 78 ]]; then final=1; fi
+    # CARGO-TESTS-MKTEMP (decision B, 2026-12-10): keep the directory this script created (it can hold the only
+    # m4-measurements.json) and re-print its path with a removal hint at exit; never delete it.
+    if [[ "$created_evidence_dir" == 1 ]]; then
+      printf 'integration diagnostics kept at %s (remove when no longer needed: rm -rf -- %q)\n' \
+        "$HOH_EVIDENCE_DIR" "$HOH_EVIDENCE_DIR" >&2
+    fi
     exit "$final"
   }
   trap integration_exit EXIT
