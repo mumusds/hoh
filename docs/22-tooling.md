@@ -103,6 +103,7 @@ python3 tools/release_gate.py --manifest .hoh-dev/release/manifest.json
 - `tools/baseline.py verify`：核对基线锁和 CR 记录（`docs/cr/`；必须包含 `ID：`、`状态：APPROVED`、`批准人：` 三行）。
 - `tools/baseline.py relock --cr docs/cr/CR-00N-….md [--baseline-id …] [--add <新契约文件>] [--drop <非门禁文件>]`：为已批准的 CR 生成新的基线修订；CR 尚未提交时可用 `--amend` 重新计算。
 - `tools/gen_spec_views.py`：由契约生成 `docs/02-functional-spec.md` 与 `docs/18-traceability.md`。`validate_bundle` 发现视图过期就会失败。
+- `tools/bundle_manifest.py [--check]`：为启动包发布生成或核对 `BUNDLE-MANIFEST.json`。它经 `git ls-files -z --cached --others --exclude-standard` 枚举仓库中除清单自身外的全部已跟踪与未忽略的普通文件，结合 `KIT_VERSION` 与 `contracts/baseline-lock.json`（`baseline_id`、`revision`）记录各文件的字节数与 SHA-256；默认重写 `BUNDLE-MANIFEST.json`（退出 0），带 `--check` 时与磁盘现存文件逐字节比对（一致退出 0，不一致或缺失向 stderr 报错并退出 1）。开发期间以 Git 历史为审计轨迹，不需日常重生成（`validate_bundle` 不校验该文件），只在发布启动包、`KIT_VERSION` 变更时运行。
 
 ## 开发与测试基础设施
 
