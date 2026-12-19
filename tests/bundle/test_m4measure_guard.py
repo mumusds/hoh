@@ -2069,5 +2069,46 @@ class GuardPk1F3Exit(unittest.TestCase):
         self.assertEqual(len(acquisition_violations('guardian.py', primitive)), 1, 'a primitive only in its own file')
 
 
+
+class GuardPk1F3Release(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P8 (PK1-R-315): the held-open rule's release is the real lifecycle.release, called with
+    the arguments its definition requires. Codex's extra.log 10-12 cells (guard-control, guard-shadow, guard-arity) and
+    the other bindings of the name are planted negatives; the forms the rule accepted before still pass."""
+
+    OPEN = 'import os\n{head}def f(p):\n    fd = os.open(p, 0)\n    try:\n        pass\n    finally:\n        {close}\n'
+
+    def test_pk1_r315_a_same_name_local_release_or_a_call_without_its_step_is_no_release(self):
+        planted = {
+            'guard-control (extra.log 10)': ('', 'pass'),
+            'guard-shadow (extra.log 11)': ('def release(fd, step): pass\n', 'release(fd, "file")'),
+            'guard-arity (extra.log 12)': ('import lifecycle\n', 'lifecycle.release(fd)'),
+            'arity, bare name': ('', 'release(fd)'),
+            'shadow by assignment': ('release = print\n', 'release(fd, "x close")'),
+            'shadow by another module': ('from os.path import join as release\n', 'release(fd, "x close")'),
+            'lifecycle rebound': ('import os as lifecycle\n', 'lifecycle.release(fd, "x close")'),
+            'a step only by a wrong keyword': ('import lifecycle\n', 'lifecycle.release(fd, what="x")'),
+        }
+        for name, (head, close) in planted.items():
+            with self.subTest(name=name):
+                self.assertEqual(rules(self.OPEN.format(head=head, close=close)), [('held-open', 'p')], name)
+        for head, close in (('', 'release(fd, "x close")'), ('', 'failed = lifecycle.release(fd, "x close", "x")'),
+                            ('from lifecycle import release\n', 'release(fd, "x close")'),
+                            ('import lifecycle\n', 'lifecycle.release(fd, step="x close")')):
+            with self.subTest(ok=close):
+                self.assertEqual(rules(self.OPEN.format(head=head, close=close)), [], close)
+
+    def test_pk1_r315_the_rule_reads_its_required_arguments_from_the_real_release(self):
+        import inspect
+        sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
+        try:
+            import lifecycle
+        finally:
+            sys.path.pop(0)
+        real = [name for name, p in inspect.signature(lifecycle.release).parameters.items()
+                if p.default is inspect.Parameter.empty]
+        self.assertEqual(list(RELEASE_REQUIRED), real)
+        self.assertEqual(real[:2], ['fd', 'step'])
+
+
 if __name__ == '__main__':
     unittest.main()
