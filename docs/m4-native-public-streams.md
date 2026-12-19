@@ -38,9 +38,9 @@
 
 这些白名单已接到 adapter → runner → Persistence；四种模式均由 integration 中的产品 runner fixture 驱动。
 Claude stream_event、Pi auto_compaction_*、各版本缺失的 wait 活动和表外字段保持 unsupported/unmapped，在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合计数（`activity` 为诊断类别，如 `private_or_unmapped_native_frame`、`public_stream_unsupported`），记录 `activity`、`frame_kind` 与 `count`。
-聚合诊断的 `count` 是累计最新值，不是增量：首条为 1，流结束时的汇总条给出该 `frame_kind` 的累计总数，两条不能相加。
+聚合诊断的 `count` 是累计最新值，不是增量：首条为 1，流结束时的汇总条给出该 `(activity, frame_kind)` 的累计总数，两条不能相加。
 Pi auto_retry_start/end 采用版本化 known-frames.json 中的显式类型，只保留活动标记。
-自 M4-T11 S1-d（ADR-043 决定 1）起，是否输出原生公开块不再按版本字符串判断，原来的补丁号白名单已删除：只有当前实现经自身 compat 判定 Verified、清单项记录的 transport 等于本次探测的 transport，且实际运行 transport 自身的公开组唯一一族全 PASS 才授权；codex 清单为 App Server 而本 turn 走 exec 时另须同一实现的 exec 补充核心组（`supplemental/exec/request_conformance` 与六类 `supplemental/exec/replay/<class>`）全 PASS。其余情形（无清单、仅探测、旧套件摘要、同版本异 hash、跨 transport 证明、公开组未全 PASS 或族不唯一）一律为 `public_stream_unsupported`（同样按 `(attempt, frame_kind)` 聚合计数；首条正文写明版本、transport、族候选、实现 hash、套件摘要、核心判定与失败/NOT_RUN/缺失用例，结束汇总只给累计数），不推断兼容，不改变已有 compat 判定。上表的版本是映射的参考来源，不是准入白名单。exec 补充请求符合性要读被测实现的 `codex exec resume --help`，但 0.166.0 和 0.171.0 都还没有录制这份帮助。测试中的 fake codex 因此用一份手写的最小帮助 `tests/fixtures/synthetic/codex/exec-resume-help.synthetic.txt` 应答，不再借用录制的 `exec --help`。这份帮助的文件名和同目录的 `provenance.synthetic.json` 都标明它是 synthetic、未录制；它只声明产品续接 exec 回合时传入的 `--json`、`--dangerously-bypass-approvals-and-sandbox` 和 `-m, --model`。真实的 `exec resume --help` 在 M4-T11 S2 录制（只取帮助，不调用模型）；在此之前，补充分支在真实 0.171.0 上是否成立仍未验证。
+自 M4-T11 S1-d（ADR-043 决定 1）起，是否输出原生公开块不再按版本字符串判断，原来的补丁号白名单已删除：只有当前实现经自身 compat 判定 Verified、清单项记录的 transport 等于本次探测的 transport，且实际运行 transport 自身的公开组唯一一族全 PASS 才授权；codex 清单为 App Server 而本 turn 走 exec 时另须同一实现的 exec 补充核心组（`supplemental/exec/request_conformance` 与六类 `supplemental/exec/replay/<class>`）全 PASS。其余情形（无清单、仅探测、旧套件摘要、同版本异 hash、跨 transport 证明、公开组未全 PASS 或族不唯一）一律为 `public_stream_unsupported`（与上文相同，在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合计数；首条正文写明版本、transport、族候选、实现 hash、套件摘要、核心判定与失败/NOT_RUN/缺失用例，结束汇总只给累计数），不推断兼容，不改变已有 compat 判定。上表的版本是映射的参考来源，不是准入白名单。exec 补充请求符合性要读被测实现的 `codex exec resume --help`，但 0.166.0 和 0.171.0 都还没有录制这份帮助。测试中的 fake codex 因此用一份手写的最小帮助 `tests/fixtures/synthetic/codex/exec-resume-help.synthetic.txt` 应答，不再借用录制的 `exec --help`。这份帮助的文件名和同目录的 `provenance.synthetic.json` 都标明它是 synthetic、未录制；它只声明产品续接 exec 回合时传入的 `--json`、`--dangerously-bypass-approvals-and-sandbox` 和 `-m, --model`。真实的 `exec resume --help` 在 M4-T11 S2 录制（只取帮助，不调用模型）；在此之前，补充分支在真实 0.171.0 上是否成立仍未验证。
 
 公开工具参数和输出仍需要凭证模式去敏，并在事件标出 redacted；auth/env、系统提示词、
 thinking/signature、reasoning item、Pi sections/toolsAdded 等不进入公开块或对象。
@@ -287,7 +287,7 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
 
 - 键集外的键、已映射键的类型不符、未审变体、缺少受审 `required` 成员（投影读取的标识与正文，如工具调用 id、
   item id、delta 的 `itemId`/`delta`、文本块的 `text`、App Server userMessage 的 `content`、exec 已完成命令的
-  `aggregated_output`、Pi 工具结束的 `result` 及其 `content`）或超出深度：该帧不投影任何内容；按 `(attempt, frame_kind)`
+  `aggregated_output`、Pi 工具结束的 `result` 及其 `content`）或超出深度：该帧不投影任何内容；在 attempt 的每条原生流内按 `(activity, frame_kind)`
   聚合一条 `unreviewed_native_shape` 诊断，首条正文只列路径、键名与类型（未审变体只写判别键的位置，不写其标签值），
   不含字段值或原始帧；首行是族与 rev，其后每条发现单独一行、键名加引号（如 `assistant/"authorization": key outside the
   reviewed set`），不形成 `name:` 形式的凭据头，同一个去敏函数只替换键名本身形如凭据（如 `api_key`、`secret`、`password`）
@@ -295,7 +295,7 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   `complete=false`），无法指名块时在接收位置记一条 gap；块的标识若不是安全判别值（超过 128 字节或含控制字符），也不用它
   指名，gap 同样记在接收位置（T11S1E-106）。流式文本块因此被“污染”（标识不安全时同样如此）：尚未发布的保留尾部与待合并
   文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；此前已发布的前缀保留。
-  同一流式块若已被先前被拒的帧污染，同一 frame_kind 的后一被拒帧不再另写一条 `unreviewed_native_shape` part，只计入该 `(attempt, frame_kind)` 聚合（流结束时汇总 count）（T11S1E-109），也不再加第二条
+  同一流式块若已被先前被拒的帧污染，同一 frame_kind 的后一被拒帧不再另写一条 `unreviewed_native_shape` part，只计入该原生流内的 `(activity, frame_kind)` 聚合（流结束时汇总 count）（T11S1E-109），也不再加第二条
   `public.gap`（该键已污染时 taint 返回空；块已经不完整，已发布前缀保留）。非流式块仍是每一条被拒帧各一条
   gap。这只说明 gap 的条数，不改变污染本身，也不覆盖非流式块。Claude 的 `uuid` 与 assistant 文本块的 `message.id`
   按块键读取，但不是受审 `required` 成员（T11S1E-107）：`uuid` 不是字符串时块键回落到 `receive/{offset}`；assistant
@@ -538,7 +538,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
 
 - 状态只在规范化器内：`held` 按 item id 记一个定长枚举（`Streamed`、`Held(相位标签)`、`Done`，修复轮 2 加上其他类型的
   未完成 item `Other` 与终态 `Completed`），不存任何增量正文；
-  被扣留的增量只计入聚合诊断 `final_answer_held`（首次一条带说明，流结束时一条带计数），不进合并缓冲，也不进入队列。
+  被扣留的增量只计入聚合诊断 `final_answer_held`（在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合，首次一条带说明，流结束时一条带计数），不进合并缓冲，也不进入队列。
   没有新增缓冲，没有新增或放宽任何上限；队列、分段预算不变；不启用 experimentalApi。
 - 分类看消息的第一帧（3.1）：`commentary`、`partial_answer` 照旧流式；`final_answer`、缺失、null 与枚举外的相位都扣留；
   第一帧就是增量（没有 `item/started`）的消息相位未知，同样扣留（标签 `unstarted`）。被扣留消息的第一帧产出其块的登记
@@ -579,7 +579,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   发布什么的唯一依据，（方法，item id）去重不再参与决定（`hold::reuse`，规范化器的 `feed_frame` 在映射之前调用）。该 id
   自己的 `item/completed` 一经处理（发布、按判定替换、被守卫拒绝或未映射），无论原先是流式、扣留、已扣留到底还是其他类型，
   状态都成为终态 `Completed`；之后任何带该 id 的帧（item/started、增量、item/completed，agentMessage 或任何其他类型）都不发布，
-  逐帧计入诊断 `final_answer_item_id_reused`（按帧类聚合，流结束时给出计数），并在它会写的块上记同名缺口（每块一次；id 不是
+  逐帧计入诊断 `final_answer_item_id_reused`（在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合，流结束时给出计数），并在它会写的块上记同名缺口（每块一次；id 不是
   安全判别值时缺口记在接收位置）。唯一的例外是重复帧（DC-S2BP-REUSE-DUP，CR-054 3.8 重复处理不变）：与已处理过的
   `item/started` 或 `item/completed` 完全相同（方法与 params，`hold::Processed` 按帧记 SHA-256 摘要，定长）的帧照旧丢弃，
   不发布、不诊断、不记缺口，最终文本不变；增量从不算重复，params 有任何成员不同的 item 帧仍是复用。另外三种也是复用：agentMessage 的帧落在作为其他类型打开的 id 上；其他类型的帧落在
@@ -587,7 +587,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   （其后的增量可能是最终回答的；该 id 从此为终态）。被扣留的 id 被其他类型复用时仍保持扣留，直到它自己的
   `item/completed` 按判定发布。未完成 item 的重复 `item/started` 不发布也不诊断。按 id 记状态的位置逐一核对：规范化器的
   `native_seen`（扣留族下不再查询，其他族与 exec、Claude、Pi 照旧去重）、`held`（即上述状态）、`streams`、`tainted` 与
-  `pending_text`（按块，块由 id 命名，复用时经 `taint_for` 清除尾部与待合并文本并记缺口）、`unmapped`（按帧类聚合诊断，
+  `pending_text`（按块，块由 id 命名，复用时经 `taint_for` 清除尾部与待合并文本并记缺口）、`unmapped`（在每条原生流内按 `(activity, frame_kind)` 聚合诊断，
   不决定发布）、`pi_message`（只用于 Pi）；存储层按（attempt，原生流，原生部件 id，部件序号）去重（复用帧不产生部件，
   不受影响）；驱动的 `seen_items`（只认 userMessage，用于输入回执）。最终文本不再自己按 id 记状态（修复轮 3），
   取公开流对该 item 的结论（下两条，DC-S2BP-ONE-VERDICT）。
@@ -650,7 +650,7 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   它读取）去掉这些字段并以 `raw_audit_only` 列出；长度、前缀/整帧摘要、原因、方法名保留（AC-027-02/03 要求的是诊断保存
   这些内容，并可从 raw 旁路取回原始帧，不要求客户端事件携带）。getRun、输入列表与时间线本来不带这些字段。
 - 已流式的消息在完成时被限制（3.7/第 6 节）：已发布的前缀保留，未发布的尾部与待合并文本丢弃，块永不完整，记缺口
-  `streamed_answer_display_restricted` 与同名聚合诊断（流结束时给出计数）。
+  `streamed_answer_display_restricted` 与同名聚合诊断（在 attempt 的每条原生流内按 `(activity, frame_kind)` 聚合，流结束时给出计数）。
 - 其余（3.8）：commentary、partial_answer、工具开始/结束、用量、错误与 v1 相同。
 - 超过 1 MiB 的 `item/completed` 帧（REQ-027 行为 7）在规范化之前由帧读取器拒绝：attempt `FAILED/PROTOCOL_FRAME_TOO_LARGE`，
   被扣留的正文从未发布，该块只有登记与 attempt 结束时写的扣留缺口。
