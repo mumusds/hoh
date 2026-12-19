@@ -246,6 +246,16 @@ class Pk1GroupTeardown(unittest.TestCase):
                                    [args[-1]])
                     return {'argv': args, 'exit': 0, 'stderr': ''}
 
+                def shown(name, *args, **kw):
+                    # Fix 3 fake extension (DC-PK1-LIFE P2, PK1-R-301): a scope is proven stopped only by the answer
+                    # read after its stop, so the fake manager answers a unit it stopped as gone (not-found).
+                    path = {self.unit: '/host', **{s: f'/outer-{n}' for n, s in enumerate(self.scopes, 1)}}.get(name)
+                    if path in stopped:
+                        return {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead',
+                                'InvocationID': ''}
+                    return {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                            'InvocationID': 'ours'}
+
                 def poll(read, write, error, timeout):
                     if cell == 'process poll' and read and read[0] == victim_fd:
                         fired.append(victim_fd)
@@ -271,10 +281,7 @@ class Pk1GroupTeardown(unittest.TestCase):
                 with mock.patch.object(lifecycle, 'cgroup_state', state), \
                         mock.patch.object(lifecycle, 'cgroup_kill', kill), \
                         mock.patch.object(m, 'systemctl', systemctl), \
-                        mock.patch.object(m, 'scope_state', lambda *args, **kw: {'exit': 0, 'LoadState': 'loaded',
-                                                                                 'ActiveState': 'active',
-                                                                                 'SubState': 'running',
-                                                                                 'InvocationID': 'ours'}), \
+                        mock.patch.object(m, 'scope_state', shown), \
                         mock.patch.object(lifecycle.select, 'select', poll), \
                         mock.patch.object(signal, 'pidfd_send_signal', send), \
                         mock.patch.object(os, 'close', close), \
@@ -3539,7 +3546,7 @@ class Pk1F3Answers(unittest.TestCase):
 
     def test_pk1_p2_stop_proven_has_no_shortcut_without_an_answer_and_forget_takes_a_proven(self):
         """P2 (R-301): stop_proven takes an Answer or a Fault before the stop, never None (TypeError); a Fault, or an
-        unsettled Answer, is proven only by the answer after the stop; forget_group takes only a Proven."""
+        unsettled Answer, is proven only by the answer after the stop; forget_proven takes only a Proven."""
         record = {'invocation_id': 'ours'}
         stopped = {'exit': 0}
         merged = ({'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
@@ -3553,7 +3560,7 @@ class Pk1F3Answers(unittest.TestCase):
         m = lifecycle.Manifest({})
         for proven in (None, verdict, {'ok': True}):
             with self.subTest(proven=proven), self.assertRaises(TypeError):
-                m.forget_group('release', proven)
+                m.forget_proven('release', proven)
 
 
 class Pk1F3Forward(unittest.TestCase):
