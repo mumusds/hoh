@@ -768,7 +768,23 @@ class Run:
     def own_cleanup(self, reason: str) -> dict:
         """The same cleanup as the guardian's, from its persisted manifest plus this wrapper's own child, repeated until
         it is proven (the locks stay held until then). A pass that raises (EMFILE, say) is a failed pass, recorded like
-        any other; every failed pass is appended to wrapper-cleanup-overdue.jsonl and reported on stderr periodically."""
+        any other; every failed pass is appended to wrapper-cleanup-overdue.jsonl and reported on stderr periodically.
+
+        DC-PK1-LIFE P4 (PK1-R-308, deep.log 21): ONE Exit; the restored manifest is its hold from its restore on (its
+        holder cleared before each release), so an error that leaves the cleanup between passes releases its pidfds,
+        each in its own boundary, and says what failed; the error is raised as it came."""
+        with lifecycle.Exit('Run.own_cleanup', self.say, reraise=True) as ex:
+            held: dict = {'m': None}
+            ex.terminal(lambda ex: self.say(f'FAIL: the wrapper cleanup was left: {ex.problems()}') if ex.entries
+                        else None)
+
+            def release(_held):
+                m, held['m'] = held['m'], None  # M3: the holder cleared before its release
+                return m.close() if m is not None else None
+            ex.hold(held, release, 'a pidfd of the restored manifest not released', 'pidfd close')
+            return self._own_cleanup(reason, held)
+
+    def _own_cleanup(self, reason: str, held: dict) -> dict:
         trigger = {'reason': reason, 'by': 'wrapper', 'guardian_alive': self.guardian_alive(), **now()}
         barrier = self.a.barrier
         if barrier:  # fixture seam only, as in the guardian
@@ -780,7 +796,7 @@ class Run:
             passes += 1
             try:
                 if m is None:
-                    m = self.restored_manifest()
+                    m = held['m'] = self.restored_manifest()
                 result = m.cleanup(time.monotonic() + self.deadlines['proof_s'])
             except Exception as exc:  # noqa: BLE001 -- any failure of a pass keeps the locks and is retried
                 result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
@@ -790,6 +806,7 @@ class Run:
                 # E3 (fix 5c): an unchecked process is checked again by the next pass's restore, as a restore that
                 # raised was: the passes go on from a fresh manifest until each process is held or gone. Every pidfd of
                 # this one is released; a close that failed is in this pass's record (R-650).
+                held['m'] = None
                 result['problems'].extend(f'{fault.what}: {fault.render()}' for fault in m.close())
                 m = None
             if failed is None:
@@ -803,6 +820,7 @@ class Run:
                 self.say(f'cleanup still unproven after {passes} pass(es), {round(reported - trigger["mono"])} s: both '
                          f'locks stay held; {result["problems"][:3]} (records: {self.out})')
             time.sleep(0.5)
+        held['m'] = None
         manifest, released = m.describe(), m.close()
         result.update(trigger=trigger, finished=now(), proof_s=round(time.monotonic() - trigger['mono'], 3),
                       manifest=manifest, passes_failed=passes - 1)

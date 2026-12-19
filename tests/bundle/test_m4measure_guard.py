@@ -1954,6 +1954,7 @@ class GuardPk1F3Forward(unittest.TestCase):
 ENTRY_POINTS = {
     ('phases.py', 'run_phase'): 'the phase runner',
     ('wrapper.py', 'Run.run'): "the wrapper's run (its terminal record is wrapper.json)",
+    ('wrapper.py', 'Run.own_cleanup'): "the wrapper's own cleanup (its restored manifest a hold)",
     ('prepare_wrap.py', 'wrap'): "the preparation's entry (path resolution, --out checks, construction)",
     ('prepare_wrap.py', 'Wrap.run'): "the preparation's run (its terminal record is wrapper.json)",
     ('prepare_wrap.py', 'reap'): '--reap (its terminal record is reap.json)',
