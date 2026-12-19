@@ -5478,5 +5478,335 @@ class Pk1F6Reports(unittest.TestCase):
         self.assertTrue(any('wrapper.json not written' in line for line in said), said)
 
 
+# ---- fix 6b: DC-PK1-LIFE Amendment 7 P13 (PK1-F6-BODY, PK1-F6-IGN) ----------------------------------------------------
+# P13: every signal a held handler took between its install and its restore is discharged only by a LANDED terminal
+# record that carries it. A terminal write that did not land (it raised, or returned a NotWritten) leaves the signals
+# its writer had to record owed, with the let-in ones; every owed signal is raised again after the restore, under the
+# mask, with SIG_DFL as its disposition for that re-raise (a caller's SIG_IGN never swallows a signal the entry point's
+# own handler took). Each cell runs in a child this test starts; the child signals only ITSELF and appends what it saw
+# to files at once (it dies before it could print).
+
+def _p13_dispose(sig, disposition):
+    """The held signals at their default (as _p11_default), then `sig` ignored when `disposition` is 'ign' (a process
+    started with it ignored, as under nohup)."""
+    _p11_default()
+    if disposition == 'ign':
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def _p13_phase_child(root, sig_name, disposition):
+    """PK1-F6-BODY and PK1-F6-IGN through run_phase on the _Sweep fakes (the leader ends 0, the scope is empty), with
+    `sig_name` at `disposition` ('dfl' or 'ign') before the phase: the child sends it to ITSELF in the body (inside
+    wait_end, the leader still held: the phase's own handler takes it and forwards SIGTERM to the leader through the
+    fakes), and collect.bound_json fails with EIO on the phase record's FIRST write (the terminal record, which would
+    carry the cancel). Each write's cancel goes to `writes`, each forward to `forwarded`."""
+    root = Path(root)
+    sig = signal.Signals[sig_name]
+    _p13_dispose(sig, disposition)
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    (root / case.first / 'cgroup.events').write_text('populated 0\n')
+    gate = mock.Mock(cgroup='/' + case.first, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
+                     abort=lambda: None, release=lambda: True)
+    real_bound, real_send = phases.collect.bound_json, lifecycle.send
+
+    def wait_end(child, deadline):
+        _p11_note(root, 'fired', _p11_disposition(sig))
+        os.kill(os.getpid(), sig)  # in the body: the phase's own held handler takes it here
+        return 0, deadline - 0.9, False
+
+    def bound(evidence, path, data):
+        if Path(path).name == 'measure.json':
+            _p11_note(root, 'writes', json.dumps(data.get('cancelled_by')))
+            if len(_p11_lines(root, 'writes')) == 1:
+                raise OSError(errno.EIO, 'injected first write')
+        return real_bound(evidence, path, data)
+
+    def send(held, signum):
+        result = real_send(held, signum)
+        _p11_note(root, 'forwarded', json.dumps([type(held).__name__, int(signum)]))
+        return result
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((os, 'environ', {'HOH_EVIDENCE_DIR': str(root), 'HOH_M4_LOCKS': 'fake',
+                                                 'HOH_M4_EXEC_ID': 'p13-' + sig_name}),
+                                (phases.locks, 'verify_inherited', lambda _env: {'exec_id': 'fake', 'gate': False}),
+                                (phases.client, 'from_env', lambda request: {'ok': True}),
+                                (lifecycle, 'Scoped', lambda *a, **kw: gate), (lifecycle, 'bounded', lambda limit: limit),
+                                (phases, 'wait_end', wait_end), (phases, 'STOP_GRACE', 0.05),
+                                (phases.collect, 'bound_json', bound), (lifecycle, 'send', send)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = phases.run_phase('measure', ['stub'], None, {p: 1 for p in phases.PHASES}, _p12_said(root))
+    print(json.dumps({'rc': rc, 'sent': case.sent, 'after': _p11_disposition(sig)}, default=str), flush=True)
+
+
+def _p13_run_child(root):
+    """PK1-F6-BODY through wrapper.Run.run on the fakes of _p12_run_child (the workload ends 0, the guardian's cleanup is
+    proven): the child sends SIGTERM to ITSELF in the body (inside the guardian's cleanup, after the workload ended:
+    Run.cancel takes it and sends SIGTERM to the held workload through the fakes), and the terminal record's FIRST
+    write (`finish`) raises EIO before anything is written. Each finish call goes to `finishes`."""
+    _p11_default()
+    root = Path(root)
+    case = _Sweep(root, 'reap_pass')
+    pid, cg = case.pids[0], '/' + case.first
+    r = wrapper.Run.__new__(wrapper.Run)
+    r.rec, r.out, r.a, r.scope_max_s, r.exec_id = {'cpu_isolation': {}}, root, mock.Mock(cpus=None), 60, 'pk1f6b'
+    r.child_fd, r.stop = None, {'signal': None, 'at': None, 'killed': False}
+    r.held = locks.Held(case.pidfd(case.outside), case.pidfd(case.outside), [])
+    r.guardian_fd = case.pidfd(case.pids[1])
+    r.workload_env, r.say = (lambda: {}), _p12_said(root)
+    r.register = lambda item: True
+    r.work_deadline = lambda: time.monotonic() + 60
+    r.guardian_alive = lambda: True
+
+    def cleanup(reason):
+        _p11_note(root, 'fired', _p11_disposition())
+        os.kill(os.getpid(), signal.SIGTERM)  # in the body: Run.cancel, the held handler, takes it here
+        return {'ok': True, 'proof': {'ok': True}}
+    r.guardian_cleanup = cleanup
+    gate = mock.Mock(child=mock.Mock(pid=pid, wait=lambda **kw: 0), cgroup=cg, release=lambda: None,
+                     abort=lambda: None)
+
+    def finish(rc, **kw):
+        _p11_note(root, 'finishes', json.dumps([rc, kw.get('result'), kw.get('reason'), kw.get('cancelled_by')]))
+        raise OSError(errno.EIO, 'injected first write')
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'cgroup': cg}),
+                                (lifecycle, 'process_cgroup', lambda p: proc.process_cgroup(p)),
+                                (wrapper, 'observe_cpus', lambda x: {})):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = r.run(['stub'], finish)
+    print(json.dumps({'rc': rc, 'sent': case.sent, 'after': _p11_disposition()}, default=str), flush=True)
+
+
+def _p13_wrap_child(root, mode):
+    """PK1-F6-BODY through prepare_wrap's Wrap.run on the fakes of _p11_wrap_child (the command exits 0, the reap pass
+    proves the scope empty); every write of wrapper.json that carries a signal row fails with EIO (finish catches it).
+    `late` (fix 6's bodyprobe): the reap pass sends SIGTERM to this process after the forward loop ended (on_signal
+    puts it on the pending list), the body's own DONE record lands without it, and the Exit's first terminal write (the
+    record with its row) fails. `row`: SIGTERM comes before the forward loop (as the gate starts), the loop forwards it
+    and its row's write fails, so does the failure record's (failed_run): the body's NotWritten, then the Exit's
+    terminal. Each write attempt's rows go to `writes`, each forward to `systemctl`."""
+    _p11_default()
+    root = Path(root)
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.env, w.unit, w.exec_id = root / 'out', {}, 'hoh-m4-prepare-p13.scope', 'p13'
+    w.out.mkdir()
+    w.ls = locks.LockSet.fixture(root / 'locks')
+    cg = '/' + w.unit
+    w.argv, w.pending, w.rec, w.root, w.say = ['stub'], [], {'signals': []}, None, _p12_said(root)
+    w.forward_grace, w.kill_grace, w.lock_fd, w.right = 0, 0, -1, None
+    w.scope_argv = lambda: []
+    w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+
+    def close(fd):
+        assert fd in (71, 72, 73, 74, 75), fd
+
+    def show(unit, env):
+        return {'Id': unit, 'ControlGroup': cg, 'InvocationID': 'ours', 'LoadState': 'loaded', 'exit': 0}
+
+    class Gate(proc.Gated):
+        def __init__(self, *a, **kw):
+            if mode == 'row':
+                _p11_note(root, 'fired', _p11_disposition())
+                os.kill(os.getpid(), signal.SIGTERM)  # before the forward loop: on_signal, then the loop forwards it
+            self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=lambda **kw: 0)
+            self.w = 74
+
+    def reap_pass(*a):
+        if mode == 'late':
+            _p11_note(root, 'fired', _p11_disposition())
+            os.kill(os.getpid(), signal.SIGTERM)  # after the forward loop ended: on_signal, the pending list
+        return {'ok': True, 'problems': [], 'processes': []}
+    real_text, real_write = Path.read_text, w.write
+
+    def text(path, *a, **kw):
+        if str(path) == '/proc/self/fdinfo/72':
+            return 'Pid:\t5000001\n'
+        return real_text(path, *a, **kw)
+
+    def write():
+        rows = [row['signal'] for row in w.rec.get('signals', [])]
+        _p11_note(root, 'writes', json.dumps(rows))
+        if rows:
+            raise OSError(errno.EIO, 'injected write')
+        return real_write()
+    w.write = write
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap.disk, 'on_disk', lambda _p: True),
+                                (prepare_wrap, 'loaded_scopes', lambda *a: []), (prepare_wrap, 'Gated', Gate),
+                                (prepare_wrap, 'process_cgroup', lambda p: cg), (prepare_wrap, 'show', show),
+                                (lifecycle, 'cgroup_id', lambda c: (1, 2)), (prepare_wrap, 'start_time', lambda p: '41'),
+                                (os, 'getpgid', lambda p: 1), (lifecycle, 'pidfd_for', lambda p, start: 72),
+                                (lifecycle, 'process_cgroup', lambda p: cg), (Path, 'read_text', text),
+                                (prepare_wrap, 'ids', lambda p: {}), (prepare_wrap, 'reap_pass', reap_pass),
+                                (prepare_wrap, 'systemctl', lambda args, env: _p11_note(root, 'systemctl', json.dumps(args))
+                                 or {'exit': 0}),
+                                (os, 'close', close), (os, 'write', lambda fd, data: len(data)),
+                                (os, 'pipe', lambda: (75, 74))):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = w.run()
+    print(json.dumps({'rc': rc, 'pending': [sig for sig, _at in w.pending], 'after': _p11_disposition()},
+                     default=str), flush=True)
+
+
+def _p13_exit_child(root, sig_name, mode):
+    """PK1-F6-IGN through a generic Exit (fix 6's ignprobe): `sig_name` ignored before the Exit (as under nohup); the
+    Exit holds SIGTERM and SIGHUP. Its writer's first run sends `sig_name` to this process (pending under the mask: let
+    in, the handler records it); the second (the rewrite with the cancel) raises EIO before it writes (`rewrite-eio`)
+    or lands (`rewrite-lands`: the control, the record carries the cancel and the process lives)."""
+    root = Path(root)
+    sig = signal.Signals[sig_name]
+    _p13_dispose(sig, 'ign')
+    state = {'sig': None}
+
+    def handler(got, _frame):
+        _p11_note(root, 'handled', str(int(got)))
+        state['sig'] = int(got)
+
+    def write(ex):
+        seen = state['sig']
+        _p11_note(root, 'writes', json.dumps(seen))
+        if len(_p11_lines(root, 'writes')) == 1:
+            os.kill(os.getpid(), sig)
+        elif mode == 'rewrite-eio':
+            raise OSError(errno.EIO, 'injected rewrite')
+        (root / 'record.json').write_text(json.dumps({'cancelled_by': seen, 'status': 'PASS' if seen is None else 'FAIL'}))
+        return 0 if seen is None else 1
+    with lifecycle.Exit('p13', _p12_said(root)) as ex:
+        ex.terminal(write)
+        ex.handler(signal.SIGTERM, handler)
+        ex.handler(signal.SIGHUP, handler)
+    print(json.dumps({'rc': ex.rc, 'after': [_p11_disposition(s) for s in (signal.SIGTERM, signal.SIGHUP)]}),
+          flush=True)
+
+
+class Pk1F6bSignals(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 7 P13 (PK1-F6-BODY, PK1-F6-IGN): a signal a held handler took in the BODY (before the
+    Exit's mask) whose terminal record's write did not land is owed as a let-in one is (the child dies by it, through
+    each entry point with handlers: prepare_wrap's Wrap.run, run_phase, wrapper.Run.run); an owed signal is raised again
+    with SIG_DFL as its disposition, so one ignored at the child's start (SIGHUP or SIGTERM) still ends the child. Never
+    a live child whose record on disk lacks a signal its handler took."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def died_by(self, sig, code, got, err, **detail):
+        """The child died by `sig` (never printed: it died in the mask's lift after the restore)."""
+        detail = dict(detail, returncode=code, got=got, stderr=err)
+        self.assertEqual((code, got), (-sig, None), detail)
+        return detail
+
+    def said(self, *words):
+        return any(all(word in line for word in words) for line in _p11_lines(self.root, 'said'))
+
+    def wrap_cell(self, mode):
+        code, got, err = _p11_run(self, self.root, '_p13_wrap_child', mode)
+        path = self.root / 'out/wrapper.json'
+        record = json.loads(path.read_text()) if path.exists() else None
+        detail = self.died_by(signal.SIGTERM, code, got, err, record=record, said=_p11_lines(self.root, 'said'),
+                              writes=_p11_lines(self.root, 'writes'), systemctl=_p11_lines(self.root, 'systemctl'))
+        self.assertEqual(_p11_lines(self.root, 'fired'), ['HANDLER'], detail)  # the preparation's handler took it
+        self.assertTrue(self.said('wrapper.json not written', 'EIO'), detail)
+        return record, detail
+
+    def test_pk1_f6_body_prepare_wrap_a_signal_pending_after_the_forward_loop_whose_first_terminal_write_fails_kills_the_child(self):
+        """Fix 6's bodyprobe (lane3/bodyprobe.log: rc 1, the process lived, wrapper.json exit 0 DONE without the row,
+        the SIGTERM left on the pending list): the Exit's first terminal write (the record with the late row) fails
+        EIO; its NotWritten names the pending SIGTERM, so the child dies by it. What is on disk is the body's DONE."""
+        record, detail = self.wrap_cell('late')
+        self.assertEqual((record['exit'], record['result'], record['signals']), (0, 'DONE', []), detail)
+        self.assertEqual(_p11_lines(self.root, 'writes')[-1], json.dumps(['SIGTERM']), detail)  # the late row's write
+        self.assertEqual(_p11_lines(self.root, 'systemctl'), [], detail)  # after the loop: never forwarded
+
+    def test_pk1_f6_body_prepare_wrap_a_signal_the_forward_loop_took_whose_row_never_landed_kills_the_child(self):
+        """A further cell of the class (fix 6b): the forward loop takes the SIGTERM (its row: forwarded or not), the
+        row's write fails EIO, so does the failure record's (failed_run's finish: a NotWritten the body returns). Before
+        P13 the Exit's terminal saw nothing late and returned None (landed): the child lived, rc 1, with a wrapper.json
+        on disk that lacks the row. The row is a signal no landed record carries: the Exit's terminal writes it again,
+        and when that fails too, its NotWritten names it and the child dies by it."""
+        record, detail = self.wrap_cell('row')
+        self.assertEqual(record.get('signals'), [], detail)  # on disk: the identity record, before the loop took it
+        self.assertNotIn('exit', record, detail)
+        self.assertEqual(_p11_lines(self.root, 'writes')[-1], json.dumps(['SIGTERM']), detail)
+
+    def phase_cell(self, sig, disposition):
+        code, got, err = _p11_run(self, self.root, '_p13_phase_child', sig.name, disposition)
+        dest = self.root / 'm4/phases/measure.json'
+        detail = self.died_by(sig, code, got, err, record=dest.exists(), said=_p11_lines(self.root, 'said'),
+                              writes=_p11_lines(self.root, 'writes'), forwarded=_p11_lines(self.root, 'forwarded'))
+        self.assertFalse(dest.exists(), detail)  # no record at all: never a stale PASS
+        self.assertEqual(_p11_lines(self.root, 'fired'), ['HANDLER'], detail)  # the phase's handler took it
+        self.assertEqual(_p11_lines(self.root, 'writes'), [str(int(sig))], detail)  # the one write carried it, failed
+        self.assertEqual(_p11_lines(self.root, 'forwarded'), [json.dumps(['Verified', int(signal.SIGTERM)])], detail)
+        self.assertTrue(self.said('the terminal record not written', 'EIO'), detail)
+
+    def test_pk1_f6_body_phase_a_sigterm_taken_in_the_body_whose_first_terminal_write_fails_kills_the_child(self):
+        """run_phase: a cancel its handler took in the body (cancelled_by read by the terminal record), and the
+        record's first write fails EIO: before P13 the child lived, rc 1, nothing on disk carried the cancel."""
+        self.phase_cell(signal.SIGTERM, 'dfl')
+
+    def test_pk1_f6_body_phase_a_sighup_taken_in_the_body_whose_first_terminal_write_fails_kills_the_child(self):
+        self.phase_cell(signal.SIGHUP, 'dfl')
+
+    def test_pk1_f6_body_wrapper_run_a_cancel_taken_in_the_body_whose_first_terminal_write_fails_kills_the_child(self):
+        """wrapper.Run.run: Run.cancel took a SIGTERM in the body (after the workload ended), the terminal record's first
+        write (finish) raised EIO: before P13 the child lived, rc 1. What is on disk is the body's wrapper.json written
+        before the wait (no exit, no result): never a stale success."""
+        code, got, err = _p11_run(self, self.root, '_p13_run_child')
+        path = self.root / 'wrapper.json'
+        record = json.loads(path.read_text()) if path.exists() else None
+        finishes = [json.loads(line) for line in _p11_lines(self.root, 'finishes')]
+        detail = self.died_by(signal.SIGTERM, code, got, err, record=record, finishes=finishes,
+                              said=_p11_lines(self.root, 'said'))
+        self.assertEqual(finishes, [[1, 'DONE', 'normal', int(signal.SIGTERM)]], detail)
+        self.assertEqual(_p11_lines(self.root, 'fired'), ['HANDLER'], detail)
+        self.assertTrue(record is not None and 'exit' not in record and 'result' not in record, detail)
+        self.assertTrue(self.said('the terminal record not written', 'EIO'), detail)
+
+    def exit_cell(self, sig, mode):
+        code, got, err = _p11_run(self, self.root, '_p13_exit_child', sig.name, mode)
+        record = json.loads((self.root / 'record.json').read_text()) if (self.root / 'record.json').exists() else None
+        writes = _p11_lines(self.root, 'writes')
+        detail = {'returncode': code, 'got': got, 'stderr': err, 'record': record, 'writes': writes,
+                  'said': _p11_lines(self.root, 'said')}
+        self.assertEqual(_p11_lines(self.root, 'handled'), [str(int(sig))], detail)  # let in once, its handler ran
+        self.assertEqual(writes, ['null', str(int(sig))], detail)
+        return code, got, err, record, detail
+
+    def test_pk1_f6_ign_exit_a_sighup_ignored_at_start_let_in_whose_rewrite_fails_kills_the_child(self):
+        """Fix 6's ignprobe (lane5/ignprobe-summary.json: exit-ignored-hup-eio rc 0, the record PASS without the
+        cancel): SIGHUP ignored before the Exit, let in, its rewrite fails EIO: the re-raise takes SIG_DFL, so the
+        child dies by -1 although the restore put the caller's SIG_IGN back."""
+        code, got, err, record, detail = self.exit_cell(signal.SIGHUP, 'rewrite-eio')
+        self.died_by(signal.SIGHUP, code, got, err, **detail)
+        self.assertEqual(record, {'cancelled_by': None, 'status': 'PASS'}, detail)
+
+    def test_pk1_f6_ign_exit_a_sigterm_ignored_at_start_let_in_whose_rewrite_fails_kills_the_child(self):
+        code, got, err, record, detail = self.exit_cell(signal.SIGTERM, 'rewrite-eio')
+        self.died_by(signal.SIGTERM, code, got, err, **detail)
+        self.assertEqual(record, {'cancelled_by': None, 'status': 'PASS'}, detail)
+
+    def test_pk1_f6_ign_exit_a_landed_rewrite_keeps_the_callers_sig_ign(self):
+        """The control: SIGHUP ignored before the Exit, let in, the rewrite with the cancel LANDS: nothing is owed, the
+        child lives (rc 1, the record carries the cancel) and the caller's SIG_IGN is back after the restore (P13's
+        SIG_DFL is the disposition of a re-raise only)."""
+        code, got, err, record, detail = self.exit_cell(signal.SIGHUP, 'rewrite-lands')
+        self.assertEqual(code, 0, detail)
+        self.assertEqual((got['rc'], got['after'], record), (1, ['DFL', 'IGN'], {'cancelled_by': int(signal.SIGHUP),
+                                                                                 'status': 'FAIL'}), detail)
+
+    def test_pk1_f6_ign_phase_a_sighup_ignored_at_start_taken_in_the_body_whose_first_write_fails_kills_the_child(self):
+        """run_phase under SIGHUP ignored at its start (nohup): its handler takes the SIGHUP in the body, the record's
+        first write fails EIO: the child dies by -1."""
+        self.phase_cell(signal.SIGHUP, 'ign')
+
+    def test_pk1_f6_ign_phase_a_sigterm_ignored_at_start_taken_in_the_body_whose_first_write_fails_kills_the_child(self):
+        self.phase_cell(signal.SIGTERM, 'ign')
+
+
+
 if __name__ == '__main__':
     unittest.main()
