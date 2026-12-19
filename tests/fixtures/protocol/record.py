@@ -70,17 +70,70 @@ PI_AUTH_RESULT_MEMBERS = ('status', 'authType', 'provider')  # of `pi auth check
 # `codex login status` outputs reviewed as fixed text that names no account: the one every committed codex
 # auth-status.json has (codex 0.166.0, 0.171.0, 0.174.0, 0.177.3). Any other output is kept as its digest and length.
 CODEX_LOGIN_OUTPUTS = frozenset({'Logged in using ChatGPT'})
+# What each member's value may be (M4-T11 S2-b5 fix 2b, S2B5-R-200), checked against its source: the argv record.py
+# builds for the agent's login check (pi's names the operator's provider, settings.json defaultProvider), record.py's own
+# states for that agent, pi's documented statuses (PI_AUTH_EXIT, from `pi auth --help`) and the one authType the recorder
+# accepts (PiLaunch.prepare: a turn runs, and a pi version is published, only with it).
+CODEX_AUTH_COMMAND = ('codex', 'login', 'status')
+CODEX_AUTH_STATES = ('AUTHENTICATED', 'BLOCKED_AUTH')
+PI_AUTH_STATES = ('AUTHENTICATED (api_key, read-only check)', 'BLOCKED_AUTH')
+PI_AUTH_TYPES = ('api_key',)
+
+
+def pi_auth_args(provider: str) -> list[str]:
+    """`pi auth check`'s arguments for the operator's provider: read-only, JSON, no refresh."""
+    return ['auth', 'check', '--provider', provider, '--json', '--no-refresh']
+
+
+def now_form(text: str) -> bool:
+    """`text` is a time as now() writes it: ISO 8601 in UTC (+00:00), to the second or to the microsecond."""
+    try:
+        return text.endswith('+00:00') and datetime.fromisoformat(text).isoformat() == text
+    except ValueError:
+        return False
+
+
+class AuthStatusRefused(ValueError):
+    """An auth-status record auth_status_record does not build; the message names the member, never its value."""
 
 
 def auth_status_record(raw: dict) -> dict:
-    """The one builder of a persisted auth-status record (S2B5-R-101), an allowlist: checked_at (string), command (list
-    of strings), exit_code (integer or null) and state (string); pi's `result` with only status, authType and provider
-    (string values, in pi's own order); codex's `output` only when it is one of CODEX_LOGIN_OUTPUTS, else
-    `output_sha256` and `output_bytes` (its UTF-8 length) instead. Every other member is dropped. A record it built maps
-    to itself, member order included. ValueError for a member of the allowlist with another type."""
+    """The one builder of a persisted auth-status record: auth_status_members' allowlist (S2B5-R-101), then every value
+    checked against its source (S2B5-R-200): checked_at in now()'s form; command one of the argv record.py builds,
+    CODEX_AUTH_COMMAND or `pi` with pi_auth_args; no member of the other agent's record (codex: no result; pi: no output,
+    output_sha256 or output_bytes); pi's result with a documented status, an authType (if any) of PI_AUTH_TYPES and the
+    command's --provider as its provider; state one of that agent's states. AuthStatusRefused (a ValueError naming the
+    member, never its value) for anything else: nothing is built, so nothing of it is written, hashed or printed."""
+    out = auth_status_members(raw)
+
+    def need(ok: bool, name: str, why: str) -> None:
+        if not ok:
+            raise AuthStatusRefused(f'auth status member {name} {why}')
+    need(now_form(out['checked_at']), 'checked_at', "is not a time in now()'s form")
+    command = out['command']
+    pi = len(command) == 7 and command == ['pi', *pi_auth_args(command[4])]
+    need(pi or command == list(CODEX_AUTH_COMMAND), 'command', 'is no argv record.py builds')
+    for name in ('output', 'output_sha256', 'output_bytes') if pi else ('result',):
+        need(name not in out, name, "is the other agent's member")
+    if pi:
+        need('result' in out, 'result', 'is missing')
+        result = out['result']
+        need(result.get('status') in PI_AUTH_EXIT.values(), 'result.status', "is none of pi auth check's documented answers")
+        need('authType' not in result or result['authType'] in PI_AUTH_TYPES, 'result.authType', 'is not a reviewed value')
+        need(result.get('provider') == command[4], 'result.provider', "is not the command's --provider")
+    need(out['state'] in (PI_AUTH_STATES if pi else CODEX_AUTH_STATES), 'state', "is none of record.py's states for this agent")
+    return out
+
+
+def auth_status_members(raw: dict) -> dict:
+    """auth_status_record's allowlist (S2B5-R-101), which only it calls: checked_at (string), command (list of strings),
+    exit_code (integer or null) and state (string); pi's `result` with only status, authType and provider (string
+    values, in pi's own order); codex's `output` only when it is one of CODEX_LOGIN_OUTPUTS, else `output_sha256` and
+    `output_bytes` (its UTF-8 length) instead. Every other member is dropped. A record it built maps to itself, member
+    order included. AuthStatusRefused for a member of the allowlist with another type."""
     def need(ok: bool, name: str) -> None:
         if not ok:
-            raise ValueError(f'auth status member {name} has an unexpected type')
+            raise AuthStatusRefused(f'auth status member {name} has an unexpected type')
     out: dict = {}
     for name in AUTH_STATUS_MEMBERS[:3]:
         need(name in raw, name)
@@ -109,9 +162,23 @@ def auth_status_record(raw: dict) -> dict:
     return out
 
 
-def write_auth_status(d: Path, raw: dict) -> None:
-    """auth-status.json in `d`, built by auth_status_record."""
-    (d / 'auth-status.json').write_text(json.dumps(auth_status_record(raw), indent=2) + '\n')
+def write_auth_status(rec: 'Recording', raw: dict) -> dict | None:
+    """auth-status.json in the staging directory, built by auth_status_record: the record written, or None when it
+    refused a value; then nothing is written and the recording ends as a failed auth check (refuse_auth_status)."""
+    try:
+        built = auth_status_record(raw)
+    except AuthStatusRefused as exc:
+        refuse_auth_status(rec, exc)
+        return None
+    (rec.dir / 'auth-status.json').write_text(json.dumps(built, indent=2) + '\n')
+    return built
+
+
+def refuse_auth_status(rec: 'Recording', exc: AuthStatusRefused) -> None:
+    """A refused auth-status record (S2B5-R-200) ends the recording as a failed auth check: BLOCKED_AUTH, no turn starts,
+    and the reason names the member, never its value."""
+    rec.auth = 'BLOCKED_AUTH'
+    rec.fail('auth', f'BLOCKED_AUTH: the {rec.agent} auth status was refused before anything was written: {exc}')
 
 
 def first_line(argv: list[str]) -> str:
@@ -1317,8 +1384,9 @@ def codex(rec: Recording) -> None:
     status = subprocess.CompletedProcess(['codex', 'login', 'status'], rc, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
     authed = status.returncode == 0
     rec.auth = 'AUTHENTICATED' if authed else 'BLOCKED_AUTH'
-    write_auth_status(rec.dir, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': status.returncode,
-                                'output': (status.stdout + status.stderr).strip(), 'state': rec.auth})
+    if write_auth_status(rec, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': status.returncode,
+                               'output': (status.stdout + status.stderr).strip(), 'state': rec.auth}) is None:
+        return  # refused: BLOCKED_AUTH, no further child starts
     argv = ['codex', 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
     prompt = f'Reply with exactly {TOKEN} and nothing else.'.encode()
     # The unauthenticated surfaces are reproducible with an empty CODEX_HOME, whatever the operator's login.
@@ -1846,8 +1914,9 @@ class CodexLaunch(Launch):
             raise RuntimeError(f'codex app-server generate-json-schema exited {rc}: {err.decode("utf-8", "replace")[-500:]}')
         out, err, rc, _ = self.run(['login', 'status'], cwd=rec.dir)
         rec.auth = 'AUTHENTICATED' if rc == 0 else 'BLOCKED_AUTH'
-        write_auth_status(rec.dir, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': rc,
-                                    'output': (out + err).decode('utf-8', 'replace').strip(), 'state': rec.auth})
+        if write_auth_status(rec, {'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': rc,
+                                   'output': (out + err).decode('utf-8', 'replace').strip(), 'state': rec.auth}) is None:
+            return False
         if rc != 0:
             rec.fail('auth', 'BLOCKED_AUTH: codex login status failed; no turn was started')
         return rc == 0
@@ -2118,8 +2187,9 @@ class PiLaunch(Launch):
         """The gate before any turn: Pi's own read-only auth check (no lock, no write, no refresh, no credential
         printed), isolated like every child, must report an API key, which no turn refreshes or rewrites. Only its
         documented answers count, a ready, not_ready or invalid status with exit code 0, 1 or 2; anything else is a
-        probe error, not an authentication state (T11S1B-100)."""
-        command = ['auth', 'check', '--provider', self.model['defaultProvider'], '--json', '--no-refresh']
+        probe error, not an authentication state (T11S1B-100). A value of the answer is printed only when the record
+        kept it (S2B5-R-200)."""
+        command = pi_auth_args(self.model['defaultProvider'])
         out, err, rc, _ = self.run(command, ok=tuple(PI_AUTH_EXIT))
         try:
             result = json.loads(out.decode('utf-8', 'replace').strip().splitlines()[-1])
@@ -2127,14 +2197,17 @@ class PiLaunch(Launch):
             result = None
         status = result.get('status') if isinstance(result, dict) else None
         if status != PI_AUTH_EXIT[rc]:
-            raise PiProbeError(f'pi auth check exited {rc} with status {status!r}, not its documented answer {PI_AUTH_EXIT[rc]!r}')
+            said = f'status {status!r}' if status in PI_AUTH_EXIT.values() else 'none of its documented statuses'
+            raise PiProbeError(f'pi auth check exited {rc} with {said}, not its documented answer {PI_AUTH_EXIT[rc]!r}')
         ready = status == 'ready' and result.get('authType') == 'api_key'
         rec.auth = 'AUTHENTICATED (api_key, read-only check)' if ready else 'BLOCKED_AUTH'
-        write_auth_status(rec.dir, {'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc, 'result': result,
-                                    'state': rec.auth})
+        kept = write_auth_status(rec, {'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc, 'result': result,
+                                       'state': rec.auth})
+        if kept is None:
+            return False
         if not ready:
-            rec.fail('auth', f'BLOCKED_AUTH: pi auth check reports {status!r} ({result.get("authType")!r}); a turn runs only with a '
-                             'ready api_key credential')
+            rec.fail('auth', f'BLOCKED_AUTH: pi auth check reports {status!r} ({kept["result"].get("authType")!r}); a turn runs only '
+                             'with a ready api_key credential')
         return ready
 
     def provenance(self) -> dict:
@@ -2491,12 +2564,18 @@ class Addition:
     def merge(self, rec: 'Recording') -> dict:
         """Put the published files under the staged new cases; what this run's probes wrote beside the cases must equal
         the recorded file, or (the auth state, which names its time) goes into the block returned for provenance.json,
-        rebuilt by the allowlist (auth_status_record, S2B5-R-101)."""
+        rebuilt by the allowlist (auth_status_record, S2B5-R-101). A record it refuses (S2B5-R-200) is removed and ends the
+        run as a failed auth check before anything else is staged."""
         extra: dict = {}
         auth, schema = rec.dir / 'auth-status.json', rec.dir / 'app-server-schema'
         if auth.exists():
-            extra['auth_status'] = auth_status_record(json.loads(auth.read_text()))
-            auth.unlink()
+            try:
+                extra['auth_status'] = auth_status_record(json.loads(auth.read_text()))
+            except AuthStatusRefused as exc:
+                refuse_auth_status(rec, exc)
+                return {}
+            finally:
+                auth.unlink()
         if schema.exists() and tree_sha256(schema) != tree_sha256(self.dir / 'app-server-schema'):
             rec.fail('provenance', 'the App Server schema export is not the recorded one')
         for path in sorted(rec.dir.iterdir()):

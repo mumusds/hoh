@@ -104,7 +104,14 @@ launch, observed). The report (`auth_status`), like every `auth-status.json`, is
 `auth_status_record` (M4-T11 S2-b5 fix 2, S2B5-R-101): `checked_at`, `command`, `exit_code` and `state`; Pi's `result`
 with only `status`, `authType` and `provider`; codex's login output only when it is a reviewed fixed text
 (`CODEX_LOGIN_OUTPUTS`), else its `output_sha256` and `output_bytes`. Anything else a status prints (an account hint, an
-e-mail, a free-text login line) is never written; every committed record maps to itself. Pi's `launch.children` also gains each added case's child report after the earlier cases' (one report
+e-mail, a free-text login line) is never written; every committed record maps to itself. Each kept value is also checked
+against its source (fix 2b, S2B5-R-200): `checked_at` in `now()`'s form (UTC, `+00:00`, to the second or microsecond);
+`command` one of the argv the recorder builds (`codex login status`, or `pi auth check --provider <P> --json
+--no-refresh`); Pi's `result.provider` equal to that command's `--provider` (the operator's `defaultProvider`),
+`result.status` one of `ready`, `not_ready`, `invalid` (`pi auth --help`) and `result.authType`, if present, `api_key`;
+`state` one of the recorder's own states for that agent; no member of the other agent's record. A value that fails is
+refused before anything is written, staging included: the producers and `Addition.merge` end the run as a failed auth
+check (`BLOCKED_AUTH`, the reason naming the member, never its value). Pi's `launch.children` also gains each added case's child report after the earlier cases' (one report
 per recorded case); the block keeps that run's complete list. A failed run changes nothing. Two cases show what the
 read-only turns never do: `claude/thinking-background-success` (the model works out a count, prints a file of task-unique
 content with a background Bash command and replies with both; valid only with `thinking_display` and `thinking_duration_ms`

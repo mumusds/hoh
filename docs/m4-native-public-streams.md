@@ -797,8 +797,16 @@ help 变化在回合之前拒绝。已录制的文件逐字节不变，只有 `k
 `provenance.json`（原成员全部保留，`recorded_cases` 追加新 case，`additions` 追加本次运行自己的测量）改写。认证判定、启动方式、
 命名空间与清理都不变。认证记录（`auth-status.json` 与 `additions` 中的 `auth_status`）只由白名单 `auth_status_record` 构造（fix 2，
 S2B5-R-101）：`checked_at`、`command`、`exit_code`、`state`；pi 的 `result` 只留 `status`、`authType`、`provider`；codex 的登录输出
-只在是审过的固定文本时原样保留，否则只记 `output_sha256` 与 `output_bytes`。账号提示、邮箱或自由文本的登录行不会写入；
-已提交的认证记录经它映射后逐字节不变。细节见 `tests/fixtures/protocol/README.md`。
+只在是审过的固定文本时原样保留，否则只记 `output_sha256` 与 `output_bytes`。留下的每个取值还要对照来源检查（fix 2b，
+S2B5-R-200）：`checked_at` 必须是 `now()` 的时间形式（UTC、`+00:00`，到秒或微秒）；`command` 必须是录制器自己构造的 argv
+之一（`codex login status`，或 `pi auth check --provider <P> --json --no-refresh`）；pi 的 `result.provider` 必须等于该命令的
+`--provider`（操作者设置的 `defaultProvider`），`result.status` 只能是 `pi auth --help` 记载的 `ready`、`not_ready`、`invalid`，
+`result.authType` 若有只能是 `api_key`；`state` 只能是录制器给该 agent 的状态（codex：`AUTHENTICATED`、`BLOCKED_AUTH`；pi：
+`AUTHENTICATED (api_key, read-only check)`、`BLOCKED_AUTH`）；一条记录不带另一个 agent 的成员（codex 记录没有 `result`，pi
+记录没有 `output`、`output_sha256`、`output_bytes`）。不符的取值在写任何文件（包括暂存目录）之前就被拒绝：三个生产者和
+`Addition.merge` 都按认证检查失败结束运行（`BLOCKED_AUTH`，原因只写成员名，不写取值）；pi 回答里未记载的 `status` 仍按原来的
+`PiProbeError` 拒绝，消息里也不带该取值。账号提示、邮箱或自由文本的登录行不会写入；已提交的认证记录经它映射后逐字节不变。
+细节见 `tests/fixtures/protocol/README.md`。
 
 **录制（live，产品回归输入，不是 live 验收）。** 独占测试槽内依次两次 `record.py`（先 pi，后 claude；以 `PATH=/usr/bin:/bin` 和
 S2-b4 的同一组环境变量名启动），两个回合都在第 1 次有效，用了 2 个 live 回合，无重试（预算 4 回合、至多 3 次重试）；录制器在录制
