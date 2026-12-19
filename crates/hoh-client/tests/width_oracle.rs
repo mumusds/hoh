@@ -12,7 +12,7 @@
 mod tests {
     use hoh_client::width::{
         ADOPTS_LAST_COLUMN_EXCEPTION, CaseResult, CaseResults, Cell, Drawn, FALLBACK_ASCII,
-        Intersection, Measure, PATHS, PathTable, Placed, Range, embedded,
+        Intersection, Measure, PATHS, PathTable, Placed, Range, TableError, embedded,
     };
 
     /// CR-028 §4 rule 4, from the code points: `<U+XXXX U+YYYY>`, uppercase, at least four digits.
@@ -1148,6 +1148,37 @@ mod tests {
             .unwrap()
     }
 
+    /// Red: the text template. A reordered dependency list never reaches the closure judge.
+    fn insert_lock_dep(lock: &str, package: &str, dep: &str) -> Result<String, String> {
+        if package != "hoh-width-oracle" || dep != "hoh-client" {
+            return Err("lock has no oracle package".to_owned());
+        }
+        let lock_needle =
+            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde\",\n";
+        if !lock.contains(lock_needle) {
+            return Err("lock has no oracle package".to_owned());
+        }
+        Ok(lock.replacen(
+            lock_needle,
+            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"hoh-client\",\n \"serde\",\n",
+            1,
+        ))
+    }
+
+    /// Red: only the first resolved graph. A later feature graph is ignored.
+    fn closure_hits_for_graphs(graphs: &[Value]) -> Result<Vec<String>, String> {
+        let Some(first) = graphs.first() else {
+            return Ok(Vec::new());
+        };
+        oracle_closure_violations(first)
+    }
+
+    /// Red: default features only. An optional feature's edge is not in this graph.
+    fn oracle_isolation_hits(manifest: &Path) -> Result<Vec<String>, String> {
+        let metadata = cargo_metadata(manifest)?;
+        closure_hits_for_graphs(&[metadata])
+    }
+
     /// E5 (a). The workspace resolve of this member stays inside the hand-written set.
     #[test]
     fn test_015_e5_oracle_resolved_closure_is_hand_allowlisted() {
@@ -1225,18 +1256,8 @@ mod tests {
         .unwrap();
         let lock_path = scratch.0.join("Cargo.lock");
         let lock = std::fs::read_to_string(&lock_path).unwrap();
-        let lock_needle =
-            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde\",\n";
-        assert!(lock.contains(lock_needle), "lock has no oracle package");
-        std::fs::write(
-            &lock_path,
-            lock.replacen(
-                lock_needle,
-                "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"hoh-client\",\n \"serde\",\n",
-                1,
-            ),
-        )
-        .unwrap();
+        let updated = insert_lock_dep(&lock, "hoh-width-oracle", "hoh-client").unwrap();
+        std::fs::write(&lock_path, updated).unwrap();
         let lib = scratch.0.join("tools/width-oracle/src/lib.rs");
         let source = std::fs::read_to_string(&lib).unwrap();
         let old = "fn decode_tokens(tokens: &[i64], item: &[u32]) -> Option<String> {\n    let mut out = String::with_capacity(tokens.len());\n    for &tok in tokens {\n        let cp = if tok < 0 {\n            let idx = usize::try_from(-tok - 1).ok()?;\n            *item.get(idx)?\n        } else {\n            u32::try_from(tok).ok()?\n        };\n        out.push(char::from_u32(cp)?);\n    }\n    Some(out)\n}";
@@ -1258,5 +1279,213 @@ mod tests {
             "{}",
             hits.join("\n")
         );
+    }
+
+    fn pkg(id: &str, name: &str, source: Option<&str>) -> Value {
+        let mut pkg = serde_json::json!({ "id": id, "name": name });
+        if let Some(source) = source {
+            pkg["source"] = Value::String(source.to_owned());
+        }
+        pkg
+    }
+
+    fn graph(deps: &[&str]) -> Value {
+        let mut nodes = vec![serde_json::json!({
+            "id": "oracle",
+            "deps": deps.iter().map(|id| serde_json::json!({"pkg": id})).collect::<Vec<_>>(),
+        })];
+        for id in ["serde", "client"] {
+            nodes.push(serde_json::json!({"id": id, "deps": []}));
+        }
+        serde_json::json!({
+            "workspace_members": ["oracle", "client"],
+            "packages": [
+                pkg("oracle", "hoh-width-oracle", None),
+                pkg("serde", "serde", Some("registry+https://github.com/rust-lang/crates.io-index")),
+                pkg("client", "hoh-client", None),
+            ],
+            "resolve": {"nodes": nodes},
+        })
+    }
+
+    /// A feature graph can carry an edge the all-features graph does not (T07S4B2-R-452).
+    #[test]
+    fn test_015_e5_feature_graph_edge_is_not_dropped() {
+        let all = graph(&["serde"]);
+        let with_client = graph(&["serde", "client"]);
+        let hits = closure_hits_for_graphs(&[all, with_client]).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit == "rule=E5 file=hoh-width-oracle item=hoh-client"),
+            "rule=E5 file=hoh-width-oracle item=hoh-client missing\n{}",
+            hits.join("\n")
+        );
+    }
+
+    /// Optional `hoh-client` is in the resolved closure once its feature is on (T07S4B2-R-452).
+    #[test]
+    fn test_015_e5_optional_feature_dependency_is_named() {
+        let scratch = fresh_scratch("e5opt");
+        stage_oracle_workspace(&scratch.0);
+        let cargo_toml = scratch.0.join("tools/width-oracle/Cargo.toml");
+        let toml = std::fs::read_to_string(&cargo_toml).unwrap();
+        let needle = "[dependencies]\n";
+        assert!(
+            toml.contains(needle),
+            "oracle manifest has no dependencies table"
+        );
+        std::fs::write(
+            &cargo_toml,
+            toml.replacen(
+                needle,
+                "[dependencies]\nhoh-client = { path = \"../../crates/hoh-client\", optional = true }\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let lib = scratch.0.join("tools/width-oracle/src/lib.rs");
+        let mut source = std::fs::read_to_string(&lib).unwrap();
+        source.push_str(
+            "\n#[cfg(feature = \"hoh-client\")]\npub fn review_product_decode() -> String {\n    hoh_client::width::classify::decode(&[0x4e00], &[]).unwrap()\n}\n",
+        );
+        std::fs::write(&lib, source).unwrap();
+        let lock_path = scratch.0.join("Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        let updated = insert_lock_dep(&lock, "hoh-width-oracle", "hoh-client").unwrap();
+        std::fs::write(&lock_path, updated).unwrap();
+        let hits = oracle_isolation_hits(&scratch.0.join("Cargo.toml")).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit == "rule=E5 file=hoh-width-oracle item=hoh-client"),
+            "rule=E5 file=hoh-width-oracle item=hoh-client missing\n{}",
+            hits.join("\n")
+        );
+    }
+
+    /// E5 (c) parses the lock. Dependency order is not a template (T07S4B2-R-452).
+    #[test]
+    fn test_015_e5_lock_order_does_not_hide_the_dependency() {
+        let scratch = fresh_scratch("e5lock");
+        stage_oracle_workspace(&scratch.0);
+        let cargo_toml = scratch.0.join("tools/width-oracle/Cargo.toml");
+        let toml = std::fs::read_to_string(&cargo_toml).unwrap();
+        let needle = "[dependencies]\n";
+        assert!(
+            toml.contains(needle),
+            "oracle manifest has no dependencies table"
+        );
+        std::fs::write(
+            &cargo_toml,
+            toml.replacen(
+                needle,
+                "[dependencies]\nhoh-client = { path = \"../../crates/hoh-client\" }\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let lock_path = scratch.0.join("Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        let reordered = lock.replacen(
+            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde\",\n \"serde_json\",\n]",
+            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde_json\",\n \"serde\",\n]",
+            1,
+        );
+        assert_ne!(reordered, lock, "oracle package block was not reordered");
+        let updated =
+            insert_lock_dep(&reordered, "hoh-width-oracle", "hoh-client").expect("lock parse");
+        std::fs::write(&lock_path, updated).unwrap();
+        let metadata = cargo_metadata(&scratch.0.join("Cargo.toml")).unwrap();
+        let hits = oracle_closure_violations(&metadata).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit == "rule=E5 file=hoh-width-oracle item=hoh-client"),
+            "{}",
+            hits.join("\n")
+        );
+    }
+
+    fn nested_measurement(depth: usize) -> Vec<u8> {
+        let mut text = String::with_capacity(depth.saturating_mul(2).saturating_add(16));
+        text.push_str("{\"ranges\":");
+        text.extend(std::iter::repeat_n('[', depth));
+        text.push('0');
+        text.extend(std::iter::repeat_n(']', depth));
+        text.push('}');
+        text.into_bytes()
+    }
+
+    /// Nesting serde_json accepts is not reported as its recursion limit (T07S4B2-R-456).
+    #[test]
+    fn test_015_r456_shallow_nesting_is_not_a_depth_error() {
+        let err = PathTable::from_measurements_json(&nested_measurement(20)).unwrap_err();
+        match err {
+            TableError::InvalidMeasurements(msg) => {
+                assert!(
+                    !msg.contains("recursion limit exceeded"),
+                    "rule=R456 file=observed item=shallow {msg}"
+                );
+            }
+            other => panic!("rule=R456 file=observed item=shallow {other:?}"),
+        }
+    }
+
+    /// Past serde_json's own limit the loader names the depth error (T07S4B2-R-456).
+    #[test]
+    fn test_015_r456_over_limit_names_the_depth_error() {
+        let err = PathTable::from_measurements_json(&nested_measurement(200)).unwrap_err();
+        match err {
+            TableError::InvalidMeasurements(msg) => {
+                assert!(
+                    msg.contains("recursion limit exceeded"),
+                    "rule=R456 file=observed item=depth {msg}"
+                );
+            }
+            other => panic!("rule=R456 file=observed item=depth {other:?}"),
+        }
+    }
+
+    /// One container under serde_json's limit is not its recursion error (T07S4B2-R-456).
+    #[test]
+    fn test_015_r456_one_under_the_limit_is_not_a_depth_error() {
+        match PathTable::from_measurements_json(&nested_measurement(126)) {
+            Ok(_) => {}
+            Err(TableError::InvalidMeasurements(msg)) => {
+                assert!(
+                    !msg.contains("recursion limit exceeded"),
+                    "rule=R456 file=observed item=under {msg}"
+                );
+            }
+            Err(other) => panic!("rule=R456 file=observed item=under {other:?}"),
+        }
+    }
+
+    /// The container serde_json itself refuses is the named depth error (T07S4B2-R-456).
+    #[test]
+    fn test_015_r456_at_the_limit_names_the_depth_error() {
+        let err = PathTable::from_measurements_json(&nested_measurement(127)).unwrap_err();
+        match err {
+            TableError::InvalidMeasurements(msg) => {
+                assert!(
+                    msg.contains("recursion limit exceeded"),
+                    "rule=R456 file=observed item=boundary {msg}"
+                );
+            }
+            other => panic!("rule=R456 file=observed item=boundary {other:?}"),
+        }
+    }
+
+    /// The 131072-deep array that aborts on 3fec8b821 is the same named error (T07S4B2-R-456).
+    #[test]
+    fn test_015_r456_131072_deep_array_names_the_depth_error() {
+        let err = PathTable::from_measurements_json(&nested_measurement(131_072)).unwrap_err();
+        match err {
+            TableError::InvalidMeasurements(msg) => {
+                assert!(
+                    msg.contains("recursion limit exceeded"),
+                    "rule=R456 file=observed item=depth {msg}"
+                );
+            }
+            other => panic!("rule=R456 file=observed item=depth {other:?}"),
+        }
     }
 }
