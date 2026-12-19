@@ -4,9 +4,9 @@
 //! because that crate does not exist. Each bullet also has a planted fixture that violates only
 //! that bullet; the check must fail and name it. Nothing here is an acceptance result.
 //!
-//! W4 reads rustdoc JSON. `rustdoc --help` on this toolchain lists `--output-format [html]` only,
-//! and `cargo rustdoc --help` marks `--output-format` unstable. `-Z` is nightly-only and is not
-//! passed. The surface check stops instead of guessing a format.
+//! W4 reads rustdoc JSON. The installed stable help still marks `--output-format json` unstable.
+//! Amendment 8 Q2 replaces that stop with a judgement; until the judge lands, the surface test
+//! fails because the check still stops.
 
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
@@ -106,12 +106,120 @@ const PLANT_PIN: &[(&str, &[&str])] = &[
     ("zmij", &[]),
 ];
 
-/// `hoh-width`'s normal closure in the workspace resolve.
-/// `cargo metadata --format-version 1 --locked --offline` and the same command with
-/// `--all-features` produced this set (the two closures matched). `cargo metadata --help`
-/// and `cargo tree --help` have no `--release`. `cargo tree -p hoh-app` leaves `syn`'s
-/// `visit` and `visit-mut` off; those two stay in this pin, and the product check names them.
-const PIN_RESOLVED: &[(&str, &[&str])] = &[
+/// One expected table per build. These four still list `syn`'s `visit` and `visit-mut`.
+/// No host build enables them, so each product resolve fails naming both features.
+/// `cargo tree --help` has no `--release`. Flags used by the resolve: `--workspace`,
+/// `--edges`, `--target`, `--prefix depth`, `--format`, `--locked`, `--offline`,
+/// `--all-features`.
+const PIN_DEV: &[(&str, &[&str])] = &[
+    ("itoa", &[]),
+    ("memchr", &["alloc", "default", "std"]),
+    ("proc-macro2", &["default", "proc-macro"]),
+    ("quote", &["default", "proc-macro"]),
+    (
+        "serde",
+        &["alloc", "default", "derive", "serde_derive", "std"],
+    ),
+    ("serde_core", &["alloc", "default", "result", "std"]),
+    ("serde_derive", &["default"]),
+    (
+        "serde_json",
+        &["alloc", "default", "float_roundtrip", "raw_value", "std"],
+    ),
+    (
+        "syn",
+        &[
+            "clone-impls",
+            "default",
+            "derive",
+            "extra-traits",
+            "full",
+            "parsing",
+            "printing",
+            "proc-macro",
+            "visit",
+            "visit-mut",
+        ],
+    ),
+    ("unicode-ident", &[]),
+    ("unicode-segmentation", &[]),
+    ("zmij", &[]),
+];
+
+/// Shipped build (`normal,build` on the host triple). Own table, not a union with `PIN_DEV`.
+const PIN_SHIPPED: &[(&str, &[&str])] = &[
+    ("itoa", &[]),
+    ("memchr", &["alloc", "default", "std"]),
+    ("proc-macro2", &["default", "proc-macro"]),
+    ("quote", &["default", "proc-macro"]),
+    (
+        "serde",
+        &["alloc", "default", "derive", "serde_derive", "std"],
+    ),
+    ("serde_core", &["alloc", "default", "result", "std"]),
+    ("serde_derive", &["default"]),
+    (
+        "serde_json",
+        &["alloc", "default", "float_roundtrip", "raw_value", "std"],
+    ),
+    (
+        "syn",
+        &[
+            "clone-impls",
+            "default",
+            "derive",
+            "extra-traits",
+            "full",
+            "parsing",
+            "printing",
+            "proc-macro",
+            "visit",
+            "visit-mut",
+        ],
+    ),
+    ("unicode-ident", &[]),
+    ("unicode-segmentation", &[]),
+    ("zmij", &[]),
+];
+
+/// Dev/test build again with `--all-features`. Own table.
+const PIN_DEV_ALL: &[(&str, &[&str])] = &[
+    ("itoa", &[]),
+    ("memchr", &["alloc", "default", "std"]),
+    ("proc-macro2", &["default", "proc-macro"]),
+    ("quote", &["default", "proc-macro"]),
+    (
+        "serde",
+        &["alloc", "default", "derive", "serde_derive", "std"],
+    ),
+    ("serde_core", &["alloc", "default", "result", "std"]),
+    ("serde_derive", &["default"]),
+    (
+        "serde_json",
+        &["alloc", "default", "float_roundtrip", "raw_value", "std"],
+    ),
+    (
+        "syn",
+        &[
+            "clone-impls",
+            "default",
+            "derive",
+            "extra-traits",
+            "full",
+            "parsing",
+            "printing",
+            "proc-macro",
+            "visit",
+            "visit-mut",
+        ],
+    ),
+    ("unicode-ident", &[]),
+    ("unicode-segmentation", &[]),
+    ("zmij", &[]),
+];
+
+/// Shipped build again with `--all-features`. Own table.
+const PIN_SHIPPED_ALL: &[(&str, &[&str])] = &[
     ("itoa", &[]),
     ("memchr", &["alloc", "default", "std"]),
     ("proc-macro2", &["default", "proc-macro"]),
@@ -290,7 +398,7 @@ fn metadata(root: &Path, extra: &[&str]) -> Result<Value, String> {
 }
 
 fn record_plant(name: &str, text: &str) {
-    let dir = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix4b/plants");
+    let dir = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix4c/plants");
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join(name), text);
     }
@@ -813,97 +921,16 @@ fn pin_map(rows: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
         .collect()
 }
 
-struct ClosureCrate {
+struct DepthNode {
+    depth: usize,
+    name: String,
     version: String,
     enabled: BTreeSet<String>,
-}
-
-/// Both measured resolves use this pin. `--all-features` did not change the closure.
-fn product_pin(all_features: bool) -> BTreeMap<String, BTreeSet<String>> {
-    let _ = all_features;
-    pin_map(PIN_RESOLVED)
-}
-
-fn normal_closure(meta: &Value) -> Result<BTreeMap<String, ClosureCrate>, String> {
-    let packages = meta["packages"]
-        .as_array()
-        .ok_or("metadata has no packages")?;
-    let mut names = BTreeMap::new();
-    for package in packages {
-        if let (Some(id), Some(name), Some(version)) = (
-            package["id"].as_str(),
-            package["name"].as_str(),
-            package["version"].as_str(),
-        ) {
-            names.insert(id.to_owned(), (name.to_owned(), version.to_owned()));
-        }
-    }
-    let nodes = meta["resolve"]["nodes"]
-        .as_array()
-        .ok_or("metadata has no resolve")?;
-    let mut by_id = BTreeMap::new();
-    for node in nodes {
-        if let Some(id) = node["id"].as_str() {
-            by_id.insert(id.to_owned(), node);
-        }
-    }
-    let root_ids: Vec<_> = names
-        .iter()
-        .filter(|(_, (name, _))| name == "hoh-width")
-        .map(|(id, _)| id.clone())
-        .collect();
-    if root_ids.len() != 1 {
-        return Err(format!(
-            "{BULLET_W2}: crate=hoh-width count {}",
-            root_ids.len()
-        ));
-    }
-    let mut stack = vec![root_ids[0].clone()];
-    let mut seen = BTreeSet::new();
-    let mut out = BTreeMap::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(node) = by_id.get(&id) else {
-            return Err(format!("{BULLET_W2}: unresolved node"));
-        };
-        let (name, version) = names
-            .get(&id)
-            .map(|(name, version)| (name.as_str(), version.clone()))
-            .unwrap_or(("?", String::new()));
-        if name != "hoh-width" {
-            let enabled = feature_set(&node["features"]);
-            if out
-                .insert(name.to_owned(), ClosureCrate { version, enabled })
-                .is_some()
-            {
-                return Err(format!("{BULLET_W2}: crate={name} feature=<duplicate>"));
-            }
-        }
-        let deps = node["deps"].as_array().cloned().unwrap_or_default();
-        for dep in deps {
-            let normal = dep["dep_kinds"].as_array().is_some_and(|kinds| {
-                kinds
-                    .iter()
-                    .any(|kind| kind.get("kind").is_some_and(Value::is_null))
-            });
-            if normal && let Some(pkg) = dep["pkg"].as_str() {
-                stack.push(pkg.to_owned());
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn closure_features(actual: &BTreeMap<String, ClosureCrate>) -> BTreeMap<String, BTreeSet<String>> {
-    actual
-        .iter()
-        .map(|(name, resolved)| (name.clone(), resolved.enabled.clone()))
-        .collect()
+    starred: bool,
 }
 
 fn feature_diff(
+    build: &str,
     actual: &BTreeMap<String, BTreeSet<String>>,
     pin: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
@@ -911,15 +938,17 @@ fn feature_diff(
     for (name, features) in actual {
         match pin.get(name) {
             None => lines.push(format!(
-                "{BULLET_W2}: crate={name} feature=<unexpected crate>"
+                "{BULLET_W2}: build={build} crate={name} feature=<unexpected crate>"
             )),
             Some(expected) => {
                 for enabled in features.difference(expected) {
-                    lines.push(format!("{BULLET_W2}: crate={name} feature={enabled}"));
+                    lines.push(format!(
+                        "{BULLET_W2}: build={build} crate={name} feature={enabled}"
+                    ));
                 }
                 for enabled in expected.difference(features) {
                     lines.push(format!(
-                        "{BULLET_W2}: crate={name} feature={enabled} missing"
+                        "{BULLET_W2}: build={build} crate={name} feature={enabled} missing"
                     ));
                 }
             }
@@ -927,7 +956,9 @@ fn feature_diff(
     }
     for name in pin.keys() {
         if !actual.contains_key(name) {
-            lines.push(format!("{BULLET_W2}: crate={name} feature=<missing crate>"));
+            lines.push(format!(
+                "{BULLET_W2}: build={build} crate={name} feature=<missing crate>"
+            ));
         }
     }
     if lines.is_empty() {
@@ -937,79 +968,301 @@ fn feature_diff(
     }
 }
 
-fn parse_tree_line(line: &str) -> Option<(String, String, BTreeSet<String>)> {
-    let mut parts = line.split_whitespace();
-    let name = parts.next()?.to_owned();
-    let version = parts.next()?.strip_prefix('v')?.to_owned();
-    let mut enabled = BTreeSet::new();
-    for token in parts {
-        if token.starts_with('(') {
-            continue;
-        }
-        for one in token.split(',') {
-            if !one.is_empty() {
-                enabled.insert(one.to_owned());
+/// `host:` from `rustc -vV`. Pins are this triple only, never a union of targets.
+fn host_triple() -> Result<String, String> {
+    let output = Command::new("rustc")
+        .args(["-vV"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("{BULLET_W2}: rustc -vV: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("{BULLET_W2}: rustc -vV exit {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some(triple) = line.strip_prefix("host: ") {
+            let triple = triple.trim();
+            if !triple.is_empty() {
+                return Ok(triple.to_owned());
             }
         }
     }
-    Some((name, version, enabled))
+    Err(format!("{BULLET_W2}: rustc -vV has no host line"))
 }
 
-/// `name -> version ->` enabled set. A second semver of the same name stays distinct.
-/// The same version with two sets fails, naming each enabled name.
-fn tree_index(
-    root: &Path,
-    package: &str,
-    all_features: bool,
-) -> Result<BTreeMap<String, BTreeMap<String, BTreeSet<String>>>, String> {
-    let mut args = vec![
-        "tree",
-        "-p",
-        package,
-        "--edges",
-        "normal",
-        "--prefix",
-        "none",
-        "--no-dedupe",
-        "--format",
-        "{p} {f}",
-        "--offline",
-        "--manifest-path",
-    ];
+fn toml_table_keys(text: &str, section: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == section;
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let key = key.split(['.', ' ']).next().unwrap_or(key);
+        if !key.is_empty() {
+            keys.insert(key.to_owned());
+        }
+    }
+    keys
+}
+
+/// Dev-dependencies of `hoh-width` that are not also normal dependencies.
+/// A dev-edge resolve skips those direct edges so the pin stays the compiled set.
+fn dev_only_names(root: &Path) -> Result<BTreeSet<String>, String> {
+    let path = root.join("crates/hoh-width/Cargo.toml");
+    let text = fs::read_to_string(&path).map_err(|err| format!("{BULLET_W2}: {err}"))?;
+    let mut names = toml_table_keys(&text, "[dev-dependencies]");
+    for normal in toml_table_keys(&text, "[dependencies]") {
+        names.remove(&normal);
+    }
+    Ok(names)
+}
+
+fn parse_depth_line(line: &str) -> Option<DepthNode> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let depth: usize = line[..digits].parse().ok()?;
+    let rest = &line[digits..];
+    let mut parts = rest.split_whitespace();
+    let name = parts.next()?.to_owned();
+    let version = parts.next()?.strip_prefix('v')?.to_owned();
+    let tail = parts.collect::<Vec<_>>().join(" ");
+    let starred = tail.contains("(*)");
+    let mut cleaned = String::new();
+    let mut paren: usize = 0;
+    for ch in tail.chars() {
+        if ch == '(' {
+            paren += 1;
+            continue;
+        }
+        if ch == ')' {
+            paren = paren.saturating_sub(1);
+            continue;
+        }
+        if paren == 0 {
+            cleaned.push(ch);
+        }
+    }
+    let mut enabled = BTreeSet::new();
+    for token in cleaned.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+        if !token.is_empty() {
+            enabled.insert(token.to_owned());
+        }
+    }
+    Some(DepthNode {
+        depth,
+        name,
+        version,
+        enabled,
+        starred,
+    })
+}
+
+fn find_expanded(nodes: &[DepthNode], name: &str, version: &str) -> Result<usize, String> {
+    let mut found = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.name == name && node.version == version && !node.starred {
+            found.push(index);
+        }
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "{BULLET_W2}: crate={name} feature=<no expanded node>"
+        ));
+    }
+    let features = &nodes[found[0]].enabled;
+    for index in &found[1..] {
+        if &nodes[*index].enabled != features {
+            return Err(format!(
+                "{BULLET_W2}: crate={name} feature=<tree disagreement>"
+            ));
+        }
+    }
+    Ok(found[0])
+}
+
+fn record_crate(
+    out: &mut BTreeMap<String, (String, BTreeSet<String>)>,
+    build: &str,
+    name: &str,
+    version: &str,
+    enabled: &BTreeSet<String>,
+) -> Result<(), String> {
+    if name == "hoh-width" {
+        return Ok(());
+    }
+    match out.get(name) {
+        None => {
+            out.insert(name.to_owned(), (version.to_owned(), enabled.clone()));
+            Ok(())
+        }
+        Some((previous, _)) if previous != version => Err(format!(
+            "{BULLET_W2}: build={build} crate={name} feature=<duplicate>"
+        )),
+        Some((_, previous)) if previous != enabled => {
+            let mut actual = BTreeMap::new();
+            actual.insert(name.to_owned(), enabled.clone());
+            let mut expected = BTreeMap::new();
+            expected.insert(name.to_owned(), previous.clone());
+            feature_diff(build, &actual, &expected)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn direct_children(nodes: &[DepthNode], parent: usize) -> Vec<usize> {
+    let depth = nodes[parent].depth;
+    let mut children = Vec::new();
+    for (index, node) in nodes.iter().enumerate().skip(parent + 1) {
+        if node.depth <= depth {
+            break;
+        }
+        if node.depth == depth + 1 {
+            children.push(index);
+        }
+    }
+    children
+}
+
+fn walk_expanded(
+    nodes: &[DepthNode],
+    index: usize,
+    build: &str,
+    dev_skip: bool,
+    dev_only: &BTreeSet<String>,
+    out: &mut BTreeMap<String, (String, BTreeSet<String>)>,
+    walked: &mut BTreeSet<usize>,
+) -> Result<(), String> {
+    if !walked.insert(index) {
+        return Ok(());
+    }
+    for child in direct_children(nodes, index) {
+        let node = &nodes[child];
+        if dev_skip && dev_only.contains(&node.name) {
+            continue;
+        }
+        if node.starred {
+            let expanded = find_expanded(nodes, &node.name, &node.version)?;
+            let enabled = &nodes[expanded].enabled;
+            if &node.enabled != enabled {
+                return Err(format!(
+                    "{BULLET_W2}: build={build} crate={} feature=<tree disagreement>",
+                    node.name
+                ));
+            }
+            record_crate(out, build, &node.name, &node.version, enabled)?;
+            walk_expanded(nodes, expanded, build, false, dev_only, out, walked)?;
+        } else {
+            record_crate(out, build, &node.name, &node.version, &node.enabled)?;
+            walk_expanded(nodes, child, build, false, dev_only, out, walked)?;
+        }
+    }
+    Ok(())
+}
+
+fn closure_of_tree(
+    text: &str,
+    build: &str,
+    dev_only: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut nodes = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(node) = parse_depth_line(line) else {
+            let brief = line.split(" (").next().unwrap_or(line).trim();
+            return Err(format!(
+                "{BULLET_W2}: build={build} crate=<unparsed> feature={brief}"
+            ));
+        };
+        nodes.push(node);
+    }
+    let roots: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.name == "hoh-width" && !node.starred)
+        .map(|(index, _)| index)
+        .collect();
+    if roots.is_empty() {
+        return Err(format!(
+            "{BULLET_W2}: build={build} crate=hoh-width feature=<missing crate>"
+        ));
+    }
+    let mut resolved = BTreeMap::new();
+    let mut walked = BTreeSet::new();
+    for root in roots {
+        walk_expanded(
+            &nodes,
+            root,
+            build,
+            true,
+            dev_only,
+            &mut resolved,
+            &mut walked,
+        )?;
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|(name, (_version, enabled))| (name, enabled))
+        .collect())
+}
+
+fn cargo_tree(root: &Path, build: &str, edges: &str, all_features: bool) -> Result<String, String> {
+    let host = host_triple()?;
     let manifest = root.join("Cargo.toml");
     let manifest = manifest.to_string_lossy().into_owned();
-    args.push(manifest.as_str());
+    let mut args = vec![
+        "tree",
+        "--offline",
+        "--workspace",
+        "--edges",
+        edges,
+        "--target",
+        host.as_str(),
+        "--prefix",
+        "depth",
+        "--format",
+        "{p} {f}",
+        "--manifest-path",
+        manifest.as_str(),
+    ];
     if root.join("Cargo.lock").is_file() {
         args.push("--locked");
     }
     if all_features {
         args.push("--all-features");
     }
-    let output = cargo_success(root, None, &args)?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut out: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-    for line in text.lines() {
-        let Some((name, version, enabled)) = parse_tree_line(line.trim()) else {
-            continue;
-        };
-        let versions = out.entry(name.clone()).or_default();
-        if let Some(previous) = versions.get(&version)
-            && previous != &enabled
-        {
-            let mut actual = BTreeMap::new();
-            actual.insert(name.clone(), enabled);
-            let mut expected = BTreeMap::new();
-            expected.insert(name.clone(), previous.clone());
-            return match feature_diff(&actual, &expected) {
-                Err(err) => Err(err),
-                Ok(()) => Err(format!(
-                    "{BULLET_W2}: crate={name} feature=<tree disagreement>"
-                )),
-            };
-        }
-        versions.insert(version, enabled);
-    }
-    Ok(out)
+    let output = cargo_success(root, None, &args).map_err(|err| format!("build={build} {err}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn check_w2_build(
+    root: &Path,
+    build: &str,
+    edges: &str,
+    all_features: bool,
+    pin: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), String> {
+    let _ = require_crate(root, BULLET_W2)?;
+    let dev_only = dev_only_names(root)?;
+    let text = cargo_tree(root, build, edges, all_features)?;
+    let actual = closure_of_tree(&text, build, &dev_only)?;
+    feature_diff(build, &actual, pin)
 }
 
 fn closure_against_pin(
@@ -1017,39 +1270,117 @@ fn closure_against_pin(
     all_features: bool,
     pin: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
-    let _ = require_crate(root, BULLET_W2)?;
-    let mut extra = vec![];
-    if all_features {
-        extra.push("--all-features");
-    }
-    let meta = metadata(root, &extra)?;
-    let actual = normal_closure(&meta)?;
-    feature_diff(&closure_features(&actual), pin)?;
-    if root.join("crates/hoh-app/Cargo.toml").is_file() {
-        let tree = tree_index(root, "hoh-app", all_features)?;
-        let mut projected = BTreeMap::new();
-        for (name, resolved) in &actual {
-            let Some(versions) = tree.get(name) else {
-                return Err(format!(
-                    "{BULLET_W2}: crate={name} feature=<absent from hoh-app tree>"
-                ));
-            };
-            let Some(enabled) = versions.get(&resolved.version) else {
-                return Err(format!(
-                    "{BULLET_W2}: crate={name} feature=<absent from hoh-app tree>"
-                ));
-            };
-            projected.insert(name.clone(), enabled.clone());
+    check_w2_build(root, "plant", "normal,build", all_features, pin)
+}
+
+/// Selection flags of the shipped invocation. Anything else (`--message-format`, `--offline`)
+/// is not a selection flag. Names come from the ruling and from `cargo build --help`.
+const REQUIRED_SELECTION: &[&str] = &["--workspace", "--release", "--locked"];
+const FORBIDDEN_SELECTION: &[&str] = &[
+    "--target",
+    "--features",
+    "--all-features",
+    "-p",
+    "--package",
+    "--exclude",
+    "-F",
+    "--no-default-features",
+];
+
+fn selection_name(token: &str) -> &str {
+    token.split('=').next().unwrap_or(token)
+}
+
+fn shipped_invocation(text: &str) -> Result<String, String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let Some(index) = line.find("cargo build") else {
+            continue;
+        };
+        let rest = &line[index..];
+        let cmd = rest.split('|').next().unwrap_or(rest).trim();
+        let cmd = cmd.trim_end_matches(['\\', '"', '\'']).trim();
+        if !cmd.is_empty() {
+            found.push(cmd.to_owned());
         }
-        feature_diff(&projected, pin)?;
     }
-    Ok(())
+    if found.len() != 1 {
+        return Err(format!("W2 selection: cargo build count {}", found.len()));
+    }
+    Ok(found.remove(0))
+}
+
+fn judge_selection(invocation: &str) -> Result<(), String> {
+    let tokens: Vec<&str> = invocation.split_whitespace().collect();
+    if tokens.first().copied() != Some("cargo") || tokens.get(1).copied() != Some("build") {
+        return Err(format!("W2 selection: {invocation}"));
+    }
+    let mut present = BTreeSet::new();
+    for token in tokens.iter().skip(2) {
+        present.insert(selection_name(token));
+    }
+    let mut lines = Vec::new();
+    for flag in REQUIRED_SELECTION {
+        if !present.contains(flag) {
+            lines.push(format!("W2 selection: {flag}"));
+        }
+    }
+    for flag in FORBIDDEN_SELECTION {
+        if present.contains(flag) {
+            lines.push(format!("W2 selection: {flag}"));
+        }
+    }
+    if lines.is_empty() {
+        Ok(())
+    } else {
+        Err(lines.join("\n"))
+    }
+}
+
+fn other_target_manifest(cfg: &str) -> String {
+    format!(
+        "[package]\nname = \"other\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"MIT\"\npublish = false\n\n\
+         [dependencies]\nhoh-width = {{ path = \"../hoh-width\" }}\n\n\
+         [target.'{cfg}'.dependencies]\n\
+         serde_json = {{ version = \"1.0.154\", default-features = false, features = [\"alloc\", \"unbounded_depth\"] }}\n\n\
+         [lints]\nworkspace = true\n"
+    )
 }
 
 fn check_w2_product(all_features: bool) -> Result<(), String> {
     let root = repo_root();
     require_crate(&root, BULLET_W2)?;
-    closure_against_pin(&root, all_features, &product_pin(all_features))
+    let script = fs::read_to_string(root.join("scripts/product/release-exe.sh"))
+        .map_err(|err| format!("W2 selection: {err}"))?;
+    judge_selection(&shipped_invocation(&script)?)?;
+    let mut errors = Vec::new();
+    let run = |build: &str, edges: &str, pin: &[(&str, &[&str])], errors: &mut Vec<String>| {
+        if let Err(err) = check_w2_build(&root, build, edges, all_features, &pin_map(pin)) {
+            errors.push(err);
+        }
+    };
+    if all_features {
+        run(
+            "dev-all-features",
+            "normal,build,dev",
+            PIN_DEV_ALL,
+            &mut errors,
+        );
+        run(
+            "shipped-all-features",
+            "normal,build",
+            PIN_SHIPPED_ALL,
+            &mut errors,
+        );
+    } else {
+        run("dev", "normal,build,dev", PIN_DEV, &mut errors);
+        run("shipped", "normal,build", PIN_SHIPPED, &mut errors);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 fn parse_dep_info(text: &str) -> (BTreeSet<String>, Vec<String>) {
@@ -1611,22 +1942,9 @@ fn test_015_w3_no_env_dep() -> Result<(), String> {
 }
 
 #[test]
-fn test_015_w4_rustdoc_json_surface() {
-    let err = match check_w4(&repo_root()) {
-        Ok(()) => panic!("{BULLET_W4}: check returned Ok"),
-        Err(err) => err,
-    };
-    if err.contains("crates/hoh-width does not exist") {
-        panic!("{err}");
-    }
-    assert_names(
-        &err,
-        &[BULLET_W4, "STOP", "output-format", "unstable", "html"],
-    );
-    assert!(
-        !err.contains("-Z unstable-options"),
-        "the stop must not recommend running -Z: {err}"
-    );
+fn test_015_w4_rustdoc_json_surface() -> Result<(), String> {
+    // Amendment 8 Q2: the stop success path is replaced by a judgement.
+    check_w4(&repo_root())
 }
 
 #[test]
@@ -1894,6 +2212,61 @@ hoh-width = { path = \"../hoh-width\" }\n\n[lints]\nworkspace = true\n";
 }
 
 #[test]
+fn test_015_w2_shipped_invocation_is_the_release_script() -> Result<(), String> {
+    let text = fs::read_to_string(repo_root().join("scripts/product/release-exe.sh"))
+        .map_err(|err| format!("W2 selection: {err}"))?;
+    judge_selection(&shipped_invocation(&text)?)
+}
+
+#[test]
+fn test_015_w2_planted_added_selection_flag() {
+    let err = must_fail(
+        judge_selection(
+            "cargo build --workspace --release --locked --target x86_64-unknown-linux-gnu",
+        ),
+        &["W2 selection", "--target"],
+    );
+    record_plant("w2-selection-target.txt", &err);
+}
+
+#[test]
+fn test_015_w2_planted_removed_selection_flag() {
+    let err = must_fail(
+        judge_selection("cargo build --workspace --release"),
+        &["W2 selection", "--locked"],
+    );
+    record_plant("w2-selection-locked.txt", &err);
+}
+
+#[test]
+fn test_015_w2_planted_unix_cfg_unbounded_depth() {
+    let plant = plant_feature_workspace(&other_target_manifest("cfg(unix)")).expect("plant");
+    let err = must_fail(
+        check_w2_build(
+            &plant.path,
+            "shipped",
+            "normal,build",
+            false,
+            &pin_map(PLANT_PIN),
+        ),
+        &[BULLET_W2, "crate=serde_json", "feature=unbounded_depth"],
+    );
+    record_plant("w2-unix-cfg.txt", &err);
+}
+
+#[test]
+fn test_015_w2_planted_wasm32_cfg_does_not_fail() -> Result<(), String> {
+    let plant = plant_feature_workspace(&other_target_manifest("cfg(target_arch = \"wasm32\")"))?;
+    check_w2_build(
+        &plant.path,
+        "shipped",
+        "normal,build",
+        false,
+        &pin_map(PLANT_PIN),
+    )
+}
+
+#[test]
 fn test_015_w3_planted_extra_file() {
     let text = "libhoh_width.rlib: src/lib.rs src/evil.rs\n\nsrc/lib.rs:\nsrc/evil.rs:\n";
     let allowed = BTreeSet::from(["src/lib.rs".to_owned()]);
@@ -1918,43 +2291,67 @@ fn test_015_w3_planted_env_dep() {
 }
 
 #[test]
-fn test_015_w4_planted_bullets_are_not_judged() {
+fn test_015_w4_planted_bullets_name_the_item() {
     let cases = [
-        ("public-trait", "pub trait Behaviour { fn go(&self); }\n"),
-        ("public-static", "pub static FLAG: u8 = 0;\n"),
+        (
+            "public-trait",
+            &["W4 public-trait", "item=Behaviour"][..],
+            "pub trait Behaviour { fn go(&self); }\n",
+        ),
+        (
+            "public-static",
+            &["W4 public-static", "item=FLAG"][..],
+            "pub static FLAG: u8 = 0;\n",
+        ),
         (
             "public-macro",
+            &["W4 public-macro", "item=width_plant"][..],
             "#[macro_export]\nmacro_rules! width_plant { () => {}; }\n",
         ),
-        ("generic", "pub fn plant<T>(value: T) -> T { value }\n"),
+        (
+            "generic",
+            &["W4 generic", "item=generic_item"][..],
+            "pub fn generic_item<T>(value: T) -> T { value }\n",
+        ),
         (
             "impl-trait",
-            "pub fn plant(value: impl core::fmt::Debug) { let _ = value; }\n",
+            &["W4 impl-trait", "item=impl_trait_item"][..],
+            "pub fn impl_trait_item(value: impl core::fmt::Debug) { let _ = value; }\n",
         ),
         (
             "dyn-trait",
-            "pub fn plant(value: &dyn core::fmt::Debug) { let _ = value; }\n",
+            &["W4 dyn-trait", "item=dyn_trait_item"][..],
+            "pub fn dyn_trait_item(value: &dyn core::fmt::Debug) { let _ = value; }\n",
         ),
-        ("fn-pointer", "pub fn plant(value: fn()) { value(); }\n"),
+        (
+            "fn-pointer",
+            &["W4 fn-pointer", "item=fn_pointer_item"][..],
+            "pub fn fn_pointer_item(value: fn()) { value(); }\n",
+        ),
         (
             "closure",
-            "pub fn plant(value: fn()) { let _ = || value(); }\n",
+            &["W4 closure", "item=closure_item"][..],
+            "pub fn closure_item(value: impl Fn() -> u8) { let _ = value; }\n",
         ),
         (
             "unknown-type",
-            "pub fn plant(value: core::time::Duration) { let _ = value; }\n",
+            &["W4 unknown-type", "item=unknown_item"][..],
+            "pub fn unknown_item(value: core::time::Duration) { let _ = value; }\n",
         ),
         (
             "trait-impl",
+            &["W4 trait-impl", "Write", "Plant"][..],
             "pub struct Plant;\nimpl core::fmt::Write for Plant {\n    fn write_str(&mut self, _: &str) -> core::fmt::Result { Ok(()) }\n}\n",
         ),
-        ("private-static", "static FLAG: u8 = 0;\n"),
+        (
+            "private-static",
+            &["W4 private-static", "item=PRIVATE_FLAG"][..],
+            "static PRIVATE_FLAG: u8 = 0;\n",
+        ),
     ];
-    for (bullet, source) in cases {
-        let err = must_fail(
-            check_w4_plant(bullet, source),
-            &[&format!("W4 {bullet}"), "STOP", "not judged"],
-        );
+    for (bullet, parts, source) in cases {
+        let err = must_fail(check_w4_plant(bullet, source), parts);
+        assert!(!err.contains("STOP"), "W4 {bullet} was not judged: {err}");
         record_plant(&format!("w4-{bullet}.txt"), &err);
     }
 }
