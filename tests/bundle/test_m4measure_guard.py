@@ -2033,7 +2033,12 @@ ACQUIRE_PRIMITIVES = {
     ('guardian.py', 'Guardian.serve', 'signal.signal'): "the guardian process's own lifetime handler (its main loop)",
     ('prepare_wrap.py', 'Wrap.take_lock', 'os.open'): 'the lock acquisition primitive: held by lock_fd from its open, '
                                                       'release_lock on any later error and on every exit',
-    ('admission.py', 'bracket', 'os.pidfd_open'): "admission's bracket primitive, closed in its own finally",
+    ('admission.py', 'anchored', 'os.pidfd_open'): "admission's per-process bracket primitive (DC-NG-ANCHOR), "
+                                                    'closed in its own finally',
+    ('proc.py', 'proc_dir', 'os.open'): 'the process-directory primitive (DC-NG-ANCHOR A1): a context manager, '
+                                        'closed in its own finally',
+    ('proc.py', 'read_at', 'os.open'): 'an anchored read primitive, closed in its own finally',
+    ('proc.py', 'tasks_at', 'os.open'): 'the anchored task-directory listing primitive, closed in its own finally',
     ('proc.py', 'Gated.__init__', 'os.pipe'): 'the gate primitive: both ends released on a failed spawn',
     ('proc.py', 'Gated.__init__', 'subprocess.Popen'): "the gate primitive: the spawn behind its pipe's read end",
     ('locks.py', 'register_inode', 'os.open'): 'a lock primitive, closed in its own finally',
