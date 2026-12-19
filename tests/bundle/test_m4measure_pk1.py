@@ -3446,6 +3446,10 @@ def _r3_run_cancel(test, root, mode):
         return proc.process_cgroup(p)
     gate = mock.Mock(child=mock.Mock(pid=pid, wait=wait), cgroup=cg, release=lambda: events.append('release'),
                      abort=lambda: events.append('abort'))
+    if mode == 'locks':  # run.py run('locks') (PK1-R-307): the first lock's close fails EINTR
+        case.plan[('pidfd close', case.outside)] = [errno.EINTR]
+    if mode == 'pidfd':  # run.py run('pidfd'): both pidfds of the run fail their close
+        case.plan = {('pidfd close', pid): [errno.EIO], ('pidfd close', case.pids[1]): [errno.EINTR]}
 
     def finish(rc, **kw):
         events.append(['finish', rc, kw])
@@ -3461,7 +3465,12 @@ def _r3_run_cancel(test, root, mode):
         except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
             rc = f'escaped {exc!r}'
     meets = not case.fds and isinstance(rc, int) and (case.sent == [(pid, signal.SIGTERM)] or 'release' not in events)
-    return meets, {'rc': rc, 'sent': case.sent, 'events': events, 'open': dict(case.fds)}
+    if mode in ('locks', 'pidfd'):  # PK1-R-307: every holding released, each fault named, the terminal record written
+        text = json.dumps(events, default=str)
+        meets = not case.fds and isinstance(rc, int) and any(e[0] == 'finish' for e in events if isinstance(e, list)) \
+            and all(code in text for _step, _subject, code in case.fired) and rc != 0
+    return meets, {'rc': rc, 'sent': case.sent, 'events': events, 'open': dict(case.fds), 'fired': case.fired,
+                   'locks': [r.held.slot_fd, r.held.measure_fd]}
 
 
 class Pk1F3Answers(unittest.TestCase):
@@ -3617,3 +3626,492 @@ class Pk1F3Copies(unittest.TestCase):
     def test_pk1_r317_a_verified_is_not_copied_and_send_refuses_a_stale_descriptor(self):
         meets, detail = _r3_copies(self, low24._root(self))
         self.assertTrue(meets, detail)
+
+
+# -- fix 3 stage 2: DC-PK1-LIFE Amendment 3 P4 (one Exit per entry point) and P5 (one sequence per entry point) ---------
+import phases  # noqa: E402  (scripts/product/m4measure, on the path through low24)
+
+
+def _r3_seq(text, *keys):
+    """Each of `keys` in `text`, in that order (Codex's `seq`)."""
+    at = -1
+    for key in keys:
+        at = str(text).find(key, at + 1)
+        if at < 0:
+            return False
+    return True
+
+
+R3_PHASE_IDENTITY = ('gone', 'moved', 'second-stat', 'start', 'open', 'verify-close', 'cg-error', 'truncated')
+
+
+def _r3_phase(test, root, mode):
+    """phase.py case() (PK1-R-303, PK1-R-304, PK1-R-305; Codex phase.log 1-156): run_phase with synthetic cgroups,
+    /proc, gate, guardian and signal dispatch. Oracle (Codex's, plus P4's handler restore): an int rc, the phase record
+    written, no fake pidfd left, no signal to another pid, every injected errno (ENOENT aside) in the record or what was
+    said, SIGTERM to the leader on a timeout or a cancel, nothing sent to a leader whose identity failed, and no signal
+    handler of the phase left installed. The stale cells then call the phase's old handler with the released number
+    reused by another process: nothing is sent to it. Adaptation: none (the fakes are Codex's)."""
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    cg = '/' + case.first
+    events, said, handlers, hits = [], [], {}, []
+    if mode == 'moved':
+        case.groups[pid] = case.scopes[1]
+    if mode in ('gone', 'second-stat', 'verify-close', 'cg-error', 'open'):
+        step, code = {'gone': ('process stat', errno.ENOENT), 'second-stat': ('process stat', errno.EIO),
+                      'verify-close': ('process cgroup', errno.EACCES), 'cg-error': ('process cgroup', errno.EIO),
+                      'open': ('pidfd open', errno.EMFILE)}[mode]
+        case.plan[step, pid] = ([None] if step == 'process stat' else []) + [code]
+    if mode in ('verify-close', 'close', 'timeout-close', 'reject-close', 'residue-close'):
+        case.plan['pidfd close', pid] = [errno.EINTR]
+    if mode in ('start', 'pass-unreadable'):
+        case.plan['process stat', pid] = [errno.EACCES]
+    if mode == 'ident':
+        case.plan['identity stat', case.first] = [errno.EIO]
+    if mode == 'signal-error':
+        case.plan['signal', pid] = [errno.EIO]
+
+    def handler(sig, fn):
+        old = handlers.get(sig)
+        handlers[sig] = fn
+        return old
+
+    def rpc(request):
+        events.append(request['op'])
+        return {'ok': not (mode.startswith('reject') and request['op'] == 'register')}
+
+    def boom(code):
+        hits.append(errno.errorcode[code])
+        raise OSError(code, 'phase-' + errno.errorcode[code])
+
+    def release():
+        events.append('release')
+        if mode == 'release':
+            boom(errno.EIO)
+    gate = mock.Mock(cgroup=cg, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
+                     abort=lambda: events.append('abort'), release=release)
+
+    def wait(child, deadline):
+        events.append('wait')
+        if mode in ('term', 'hup'):
+            sig = signal.SIGTERM if mode == 'term' else signal.SIGHUP
+            handlers[sig](sig, None)
+            return -15, deadline - 0.9, False
+        if mode in ('success', 'close', 'pass-unreadable', 'residue', 'residue-close'):
+            return 0, deadline - 0.9, False
+        return None, deadline + 0.25, True
+    if mode in ('success', 'close', 'pass-unreadable', 'term', 'hup'):
+        (root / case.first / 'cgroup.events').write_text('populated 0\n')
+    dest = root / 'm4/phases/measure.json'
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if Path(dst) == dest:
+            events.append('publish')
+            if mode == 'publish' and not hits:
+                boom(errno.EIO)
+        return real_replace(src, dst)
+    stale = None
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((os, 'environ', {'HOH_EVIDENCE_DIR': str(root), 'HOH_M4_LOCKS': 'fake',
+                                                 'HOH_M4_EXEC_ID': 'phase-probe'}),
+                                (phases.locks, 'verify_inherited', lambda _env: {'exec_id': 'fake', 'gate': False}),
+                                (phases.client, 'from_env', rpc), (lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (lifecycle, 'bounded', lambda limit: limit), (phases, 'wait_end', wait),
+                                (phases, 'STOP_GRACE', 0.001), (signal, 'signal', handler), (os, 'replace', replace)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        if mode == 'truncated':  # adaptation: only /proc reads are truncated (Codex's fake truncated every
+            # proc.open, the phase record's own write included, so no record could ever be written)
+            real_open = open
+            stack.enter_context(mock.patch.object(proc, 'open', lambda path, *a, **kw: io.BytesIO(b'1 (fake) S 1')
+                                                  if str(path).startswith('/proc/') else real_open(path, *a, **kw),
+                                                  create=True))
+        try:
+            rc = phases.run_phase('measure', ['stub'], None, {p: 1 for p in phases.PHASES}, said.append)
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            rc = f'escaped {exc!r}'
+        left = dict(case.fds)
+        active = [int(sig) for sig, fn in handlers.items() if fn not in (None, signal.SIG_DFL, signal.SIG_IGN)]
+        installed = {int(sig): fn for sig, fn in handlers.items()}
+        if mode in ('timeout-stale', 'reject-stale'):
+            # Codex: the phase's handler (as it was installed) called after the phase, its released number reused by
+            # another process. No real descriptor or signal.
+            first = installed.get(int(signal.SIGHUP))
+            cells = [c.cell_contents for c in (getattr(first, '__closure__', None) or ())
+                     if isinstance(c.cell_contents, lifecycle.Verified)]
+            if cells:
+                stale = int(cells[0])
+                case.fds.clear()
+                case.fds[stale] = case.outside
+                with contextlib.suppress(Exception):
+                    first(signal.SIGHUP, None)
+                case.fds.clear()
+    record = json.loads(dest.read_text()) if dest.exists() else {}
+    fired = [code for *_x, code in case.fired] + hits
+    text = json.dumps(record, default=str) + str(said)
+    meets = isinstance(rc, int) and bool(record) and not left and not any(p != pid for p, _sig in case.sent) \
+        and all(code in text for code in fired if code != 'ENOENT') \
+        and (mode not in ('timeout', 'term', 'hup') or case.sent == [(pid, signal.SIGTERM)]) \
+        and (mode not in R3_PHASE_IDENTITY or not case.sent) and not active \
+        and (mode not in ('start', 'pass-unreadable', 'truncated') or record.get('status') != 'PASS')
+    return meets, {'rc': rc, 'record': record.get('status'), 'reason': record.get('reason'), 'events': events,
+                   'sent': case.sent, 'left': left, 'active': active, 'fired': fired, 'said': said, 'stale': stale,
+                   'problems': record.get('problems')}
+
+
+def _r3_send_child(test, root):
+    """run.py sendchild() (PK1-R-310, run.log 5): send_child's signal fails EIO and its pidfd's close then fails
+    EINTR: both are named, the signal's first."""
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    case.plan = {('signal', pid): [errno.EIO], ('pidfd close', pid): [errno.EINTR]}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        try:
+            result = lifecycle.send_child(mock.Mock(pid=pid, poll=lambda: None), signal.SIGTERM)
+        except OSError as exc:
+            result = str(exc)
+    return _r3_seq(result, 'EIO', 'EINTR') and not case.fds, {'result': result, 'fired': case.fired,
+                                                              'open': dict(case.fds)}
+
+
+def _r3_order(test, root):
+    """run.py order() (PK1-R-312, run.log 6): a service's show fails EIO before a process's signal fails EACCES; the
+    cleanup's problem list keeps that order (one sequence per entry point)."""
+    case = _Sweep(root, 'cleanup')
+    m = case.manifest
+    service = m.units.pop()
+    service.update(role='descendant')
+    m.scopes.append(service)
+    case.plan = {('unit show', case.host): [errno.EIO], ('signal', case.pids[0]): [errno.EACCES]}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(lifecycle, 'SCOPE_STOP_S', 0.02))
+        proof = m.cleanup(time.monotonic() + 0.25)
+        m.close()
+    problems = proof['problems']
+    return _r3_seq(json.dumps(problems), 'EIO', 'EACCES') and not proof['ok'], {'fired': case.fired,
+                                                                                 'problems': problems}
+
+
+def _r3_wrap_entry(test, root, mode):
+    """deep.py / extra.py wrap('init'|'path'|'scandir'|'statdir') (PK1-R-313; deep.log 61-63, extra.log 3-4): the
+    preparation wrapper's entry `prepare_wrap.wrap` with its Wrap's construction failing EMFILE, its --out path's
+    resolution failing EIO, the out directory's listing failing EACCES, or an existing empty out directory's stat
+    failing EIO. Each is rc 1 (never an escape, never the usage error 64) with the terminal record wrapper.json in
+    the directory (exclusive create: a check that failed is no reason to skip it), naming the fault's errno."""
+    out = root / 'out'
+    out.mkdir()
+    events, said = [], []
+    ls = locks.LockSet.fixture(root / 'locks')
+    code = {'init': 'EMFILE', 'path': 'EIO', 'scandir': 'EACCES', 'statdir': 'EIO'}[mode]
+    real_stat, real_cwd = os.stat, os.getcwd
+
+    def fail(errno_):
+        raise OSError(errno_, 'pk1f3-' + errno.errorcode[errno_])
+
+    def stat(path, *args, **kw):
+        if Path(path) == out and kw.get('follow_symlinks', True) and not events:
+            events.append('stat-EIO')
+            fail(errno.EIO)
+        return real_stat(path, *args, **kw)
+    here = os.getcwd()
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'loaded_scopes', lambda *a: []),
+                                (prepare_wrap.disk, 'on_disk', lambda *a: True)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        if mode == 'statdir':
+            stack.enter_context(mock.patch.object(os, 'stat', stat))
+        if mode == 'init':
+            stack.enter_context(mock.patch.object(prepare_wrap, 'start_time', lambda _p: fail(errno.EMFILE)))
+        if mode == 'scandir':
+            stack.enter_context(mock.patch.object(os, 'scandir', lambda _p: fail(errno.EACCES)))
+        given = out
+        if mode == 'path':
+            os.chdir(root)
+            stack.callback(os.chdir, here)
+            stack.enter_context(mock.patch.object(os, 'getcwd', lambda: fail(errno.EIO)))
+            given = Path('out')
+        try:
+            rc = prepare_wrap.wrap(given, ls, ['fake'], None, said.append)
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            rc = f'escaped {exc!r}'
+    os.chdir(here)
+    written = (out / 'wrapper.json').exists()
+    record = json.loads((out / 'wrapper.json').read_text()) if written else {}
+    text = json.dumps(record, default=str) + str(said)
+    meets = rc == 1 and code in text and written
+    return meets, {'rc': rc, 'said': said, 'written': written, 'events': events, 'record': record}
+
+
+def _r3_wrap_run(test, root, mode):
+    """deep.py / extra.py wrap('gate'|'spawn'|'append') (PK1-R-310, PK1-R-311; deep.log 56-58, extra.log 9): Wrap.run
+    with every system call faked. `gate`: the gate's write fails EIO, its close EINTR, the lock's close EACCES; `spawn`:
+    the gate's spawn fails EMFILE and its pipe's read end's close EINTR; `append`: the descendants record's write fails
+    EIO and its file's close EINTR. Each errno is named in the terminal record or what was said, in the order they
+    happened, the lock is released, and a spawn that failed leaves neither end of its pipe."""
+    events, said = [], []
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.env, w.unit, w.exec_id = root / 'out', {}, 'hoh-m4-prepare-r3.scope', 'r3'
+    w.out.mkdir()
+    w.ls = locks.LockSet.fixture(root / 'locks')
+    cg = '/' + w.unit
+    w.argv, w.pending, w.rec, w.root, w.say = ['stub'], [], {'signals': []}, None, said.append
+    w.forward_grace, w.kill_grace, w.lock_fd, w.right = 0, 0, -1, None
+    w.scope_argv = lambda: []
+    w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+
+    def fail(code):
+        raise OSError(code, 'pk1f3-' + errno.errorcode[code])
+
+    def close(fd):
+        assert fd in (71, 72, 73, 74, 75), fd
+        events.append(['close', fd])
+        if fd == 74 and mode == 'gate':
+            fail(errno.EINTR)
+        if fd == 71 and mode == 'gate':
+            fail(errno.EACCES)
+        if fd == 75 and mode == 'spawn':
+            fail(errno.EINTR)
+
+    def show(unit, env):
+        return {'Id': unit, 'ControlGroup': cg, 'InvocationID': 'ours', 'LoadState': 'loaded', 'exit': 0}
+
+    def write(fd, data):
+        events.append('write')
+        if mode == 'gate':
+            fail(errno.EIO)
+        return len(data)
+
+    class Gate(proc.Gated):
+        def __init__(self, *a, **kw):
+            self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=lambda **kw: 0)
+            self.w = 74
+
+        def abort(self):
+            events.append('abort')
+            super().abort()
+
+    def pipe():
+        events.append('pipe')
+        return 75, 74
+
+    def spawn(*a, **kw):
+        events.append('spawn EMFILE')
+        fail(errno.EMFILE)
+
+    def append(path, data):
+        if Path(path).name == 'descendants.jsonl' and mode == 'append':
+            try:
+                events.append('write EIO')
+                fail(errno.EIO)
+            finally:
+                events.append('file close EINTR')
+                fail(errno.EINTR)
+    real_text = Path.read_text
+
+    def text(path, *a, **kw):
+        if str(path) == '/proc/self/fdinfo/72':
+            return 'Pid:\t5000001\n'
+        return real_text(path, *a, **kw)
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap.disk, 'on_disk', lambda _p: True),
+                                (prepare_wrap, 'loaded_scopes', lambda *a: []), (signal, 'signal', lambda *a: None),
+                                (prepare_wrap, 'Gated', proc.Gated if mode == 'spawn' else Gate),
+                                (prepare_wrap, 'process_cgroup', lambda p: cg), (prepare_wrap, 'show', show),
+                                (lifecycle, 'cgroup_id', lambda c: (1, 2)), (prepare_wrap, 'start_time', lambda p: '41'),
+                                (os, 'getpgid', lambda p: 1), (lifecycle, 'pidfd_for', lambda p, start: 72),
+                                (lifecycle, 'process_cgroup', lambda p: cg), (Path, 'read_text', text),
+                                (prepare_wrap, 'ids', lambda p: {}),
+                                (prepare_wrap, 'reap_pass', lambda *a: {'ok': True, 'problems': [], 'processes': []}),
+                                (prepare_wrap, 'append_jsonl', append),
+                                (prepare_wrap, 'systemctl', lambda args, env: {'exit': 0}),
+                                (os, 'close', close), (os, 'write', write), (os, 'pipe', pipe),
+                                (proc.subprocess, 'Popen', spawn)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        try:
+            rc = w.run()
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            rc = f'escaped {exc!r}'
+    record = json.loads((w.out / 'wrapper.json').read_text()) if (w.out / 'wrapper.json').exists() else {}
+    text_ = json.dumps(record, default=str) + str(said)
+    expect = {'gate': ('EIO', 'EINTR', 'EACCES'), 'spawn': ('EMFILE', 'EINTR'), 'append': ('EIO', 'EINTR')}[mode]
+    meets = isinstance(rc, int) and rc != 0 and _r3_seq(text_, *expect) and 'reap' in record \
+        and ['close', 71] in events and (mode != 'spawn' or ['close', 74] in events)
+    return meets, {'rc': rc, 'events': events, 'said': said, 'problems': record.get('problems'),
+                   'reap': record.get('reap')}
+
+
+def _r3_reap_final(test, root):
+    """deep.py reap('final') (PK1-R-311, deep.log 49): `--reap` whose descendant's pidfd open fails EMFILE, then
+    reap.json's fsync fails EIO and its file's close EINTR: rc 1 and the three named in that order (the record cannot
+    be written, so what is said names them)."""
+    case = _Sweep(root, 'reap_pass')
+    p, q = case.pids
+    rec = {'scope': {'name': case.first, 'cgroup': '/' + case.first, 'dev': case.tracked.ident[0],
+                     'ino': case.tracked.ident[1], 'invocation_id': 'ours'},
+           'wrapper': {'pid': case.outside, 'start': '40'}, 'exec_id': 'r3a', 'leader': {'pid': p, 'start': '41'}}
+    (root / 'wrapper.json').write_text(json.dumps(rec))
+    (root / 'descendants.jsonl').write_text(json.dumps({'pid': q, 'start': '41'}) + '\n')
+    out, hits = [], []
+    real_open = open
+
+    def fail(code):
+        raise OSError(code, 'pk1f3-' + errno.errorcode[code])
+
+    def wrapopen(path, *args, **kw):
+        f = real_open(path, *args, **kw)
+        if 'reap.json.' not in str(path):
+            return f
+
+        class Closing:
+            def __enter__(self):
+                return f
+
+            def __exit__(self, *a):
+                f.close()
+                hits.append('close-EINTR')
+                fail(errno.EINTR)
+        return Closing()
+
+    def fsync(fd):
+        hits.append('fsync-EIO')
+        fail(errno.EIO)
+    case.plan['pidfd open', q] = [errno.EMFILE]
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((prepare_wrap, 'real_env', lambda: {}), (prepare_wrap, 'pid_max', lambda: 5000004),
+                                (proc, 'open', wrapopen), (os, 'fsync', fsync)):
+            stack.enter_context(mock.patch.object(obj, key, value, create=True))
+        rc = prepare_wrap.reap(root, out.append, 0)
+    f = root / 'reap.json'
+    problems = json.loads(f.read_text())['problems'] if f.exists() else out
+    meets = rc == 1 and not case.fds and not case.sent and _r3_seq(problems, 'EMFILE', 'EIO', 'EINTR')
+    return meets, {'rc': rc, 'hits': hits, 'fired': case.fired, 'problems': problems, 'open': dict(case.fds)}
+
+
+def _r3_thread_start(test, root):
+    """extra.py ack('thread-start') (PK1-R-309, extra.log 2): the teardown's acknowledgement is persisted, then its
+    thread's start raises RuntimeError and the snapshot's two pidfd dups fail their closes (EINTR, EMFILE). The start
+    is inside the hand-over boundary: the reply names the start failure, the dups are released (none left), a failed
+    teardown.json is written, and a retry is answered with that failure, not `teardown_started` alone."""
+    import guardian
+    case = _Sweep(root, 'cleanup')
+    m = case.manifest
+    g = _guardian(test, root, m)
+    p, q = case.pids
+    case.plan['pidfd close', p] = [errno.EINTR]
+    case.plan['pidfd close', q] = [errno.EMFILE]
+    before = set(case.fds)
+
+    def start(_thread):
+        raise RuntimeError('cannot start thread')
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(guardian, 'identity', lambda pid: {'pid': pid, 'start': '41'}))
+        stack.enter_context(mock.patch.object(guardian.threading.Thread, 'start', start))
+        try:
+            reply = g.handle({'op': 'teardown', 'group': 'release'}, [])
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            reply = {'escaped': repr(exc)}
+        again = g.handle({'op': 'teardown', 'group': 'release'}, [])
+        leftover = sorted(set(case.fds) - before)
+        m.close()
+    proof = json.loads((g.state / 'teardown.json').read_text()) if (g.state / 'teardown.json').exists() else None
+    record = [reply, again, proof]
+    meets = not leftover and 'escaped' not in reply and _r3_seq(json.dumps(record, default=str), 'cannot start thread',
+                                                                 'EINTR') \
+        and proof is not None and proof.get('ok') is False
+    return meets, {'reply': reply, 'again': again, 'proof': proof, 'leftover': leftover, 'fired': case.fired}
+
+
+class Pk1F3Phase(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P4, P5 (PK1-R-303, PK1-R-304, PK1-R-305; Codex phase.log 7-156): the phase runner is one
+    Exit: its leader held, its handlers installed and restored, every stage (the first publish, the notice, the
+    SIGTERM, the group kill, each release) in its own boundary with its fault entered in order, the phase record its
+    terminal record written last on every exit; a start or identity read that failed forbids PASS."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def cells(self, modes):
+        for mode in modes:
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                root.mkdir()
+                meets, detail = _r3_phase(self, root, mode)
+                self.assertTrue(meets, detail)
+
+    def test_pk1_r304_a_start_or_identity_read_that_failed_is_named_and_never_a_pass(self):
+        """phase.log 7-25: start EACCES (and a pass whose leader's start was unreadable), a second stat EIO, the
+        pidfd open EMFILE, the cgroup read EIO, the verify's close EINTR after its cgroup read EACCES, a truncated stat
+        (IndexError): each named in the phase record, never a PASS, nothing signalled."""
+        self.cells(['start', 'second-stat', 'open', 'cg-error', 'verify-close', 'pass-unreadable', 'truncated'])
+
+    def test_pk1_r305_every_release_and_handler_restore_runs_in_its_own_boundary(self):
+        """phase.log 26-112, 155-156: the scope identity read EIO and the gate's release EIO leave no pidfd; each of the
+        four closes failing EINTR never escapes; the timeout and refusal branches restore the handlers, so the old
+        handler never signals a released number reused by another process."""
+        self.cells(['ident', 'release', 'close', 'timeout-close', 'residue-close', 'reject-close', 'timeout-stale',
+                    'reject-stale'])
+
+    def test_pk1_r303_a_publish_or_send_that_failed_does_not_skip_the_later_stages(self):
+        """phase.log 113-154: the timeout's first publish fails EIO, or the SIGTERM fails EIO: the SIGTERM, the group
+        cleanup and the releases still run, and the phase record is written last with the fault."""
+        self.cells(['publish', 'signal-error'])
+
+    def test_pk1_r305_the_handlers_are_restored_on_every_exit_and_the_cells_that_passed_still_pass(self):
+        """phase.log 1-8: success, a cancel (TERM, HUP), a timeout, a residue, a refused registration, a leader gone or
+        moved: Codex's oracle held for each; the timeout, refusal, gone and moved branches left the phase's handlers
+        installed (R-305), which P4's handler restore removes."""
+        self.cells(['success', 'term', 'hup', 'timeout', 'residue', 'reject', 'gone', 'moved'])
+
+
+class Pk1F3Exits(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P4, P5 (PK1-R-307, PK1-R-309, PK1-R-310, PK1-R-311, PK1-R-312, PK1-R-313): one Exit per
+    entry point, every release in its own boundary, the faults in one sequence, the terminal record written last."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def check(self, run, *args):
+        root = self.root / '-'.join(map(str, (run.__name__, *args)))
+        root.mkdir()
+        meets, detail = run(self, root, *args)
+        self.assertTrue(meets, detail)
+
+    def test_pk1_r307_a_lock_close_that_failed_never_skips_the_other_releases_or_the_terminal_record(self):
+        """run.log 3-4: Run.run's first lock close fails EINTR (the second lock and both pidfds were left, no finish),
+        or both pidfds fail their closes."""
+        for mode in ('locks', 'pidfd'):
+            with self.subTest(mode=mode):
+                self.check(_r3_run_cancel, mode)
+
+    def test_pk1_r310_send_child_names_the_signal_fault_before_the_close_fault(self):
+        self.check(_r3_send_child)
+
+    def test_pk1_r310_r311_a_gate_spawn_or_record_write_that_failed_is_named_with_its_close_in_order(self):
+        """deep.log 56-58, extra.log 9."""
+        for mode in ('gate', 'spawn', 'append'):
+            with self.subTest(mode=mode):
+                self.check(_r3_wrap_run, mode)
+
+    def test_pk1_r311_reap_names_the_open_fsync_and_close_faults_in_order(self):
+        """deep.log 49."""
+        self.check(_r3_reap_final)
+
+    def test_pk1_r312_the_cleanup_problem_list_is_the_ledger_order(self):
+        """run.log 6."""
+        self.check(_r3_order)
+
+    def test_pk1_r313_the_wrapper_entry_resolves_constructs_and_checks_its_directory_inside_its_exit(self):
+        """deep.log 61-63, extra.log 3-4."""
+        for mode in ('init', 'path', 'scandir', 'statdir'):
+            with self.subTest(mode=mode):
+                self.check(_r3_wrap_entry, mode)
+
+    def test_pk1_r309_the_teardown_thread_start_is_inside_the_hand_over_boundary(self):
+        """extra.log 2."""
+        self.check(_r3_thread_start)
