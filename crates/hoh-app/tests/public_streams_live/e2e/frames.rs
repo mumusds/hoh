@@ -11,10 +11,12 @@
 //!
 //! Two more frames of the oversized one's kind follow it (claude's internal `user` text, the App Server's diff
 //! notifications): the product counts only the frames its reader yielded as JSON, so a judge that reads the skipped
-//! frame as JSON counts one more (S2C2-R-101). codex exec gets the empty, non-JSON and CRLF lines and a
-//! `command_execution` item completed over the frame limit (from the committed 0.171.0 `exec-read-file-success`, its
-//! output padded): exec's reader reduces it (codex/exec.rs `REDUCE`, exposed as `codex::EXEC_REDUCE`, S2C4-EXEC-REDUCE)
-//! and the product writes `gap/<ordinal>/native_frame_reduced` beside the reduced item's tool part.
+//! frame as JSON counts one more (S2C2-R-101). codex exec gets the empty, non-JSON and CRLF lines and two
+//! `command_execution` items completed over the frame limit (from the committed 0.171.0 `exec-read-file-success`, their
+//! outputs padded): exec's reader reduces each (codex/exec.rs `REDUCE`, exposed as `codex::EXEC_REDUCE`,
+//! S2C4-EXEC-REDUCE), the reviewed-key guard rejects its reduced `aggregated_output` object (no tool completion part is
+//! written), and the product writes `gap/<ordinal>/unreviewed_native_shape/tool/<id>` and the `unreviewed_native_shape`
+//! diagnostic beside `gap/<ordinal>/native_frame_reduced`.
 
 use super::super::app_common::world::{self, World};
 use super::super::host_io::{self, R};
