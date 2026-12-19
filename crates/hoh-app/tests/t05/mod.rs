@@ -399,8 +399,10 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
             "release"
         })
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .spawn()?
         .wait_with_output()?;
+    print!("{}", String::from_utf8_lossy(&output.stdout));
     let status = output.status;
     assert!(
         status.success(),
