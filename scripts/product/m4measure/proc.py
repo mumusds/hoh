@@ -78,6 +78,81 @@ def lineage(pid: int, start: str) -> list[tuple[int, str]] | None:
         return None
 
 
+def proc_dir(pid: int) -> int:
+    """A descriptor of the directory /proc/<pid> (DC-NG-ANCHOR A1), for the readers below; the caller closes it. It
+    names the process that had the pid when it was opened: once that process is reaped, every read relative to it fails
+    ESRCH, even when the pid names another process by then."""
+    return os.open(f'/proc/{pid}', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+
+def read_at(d: int, rel: str) -> bytes:
+    """The bytes of the file `rel` below the process directory `d` (`proc_dir`), opened relative to it, not by name."""
+    fd = os.open(rel, os.O_RDONLY | os.O_CLOEXEC, dir_fd=d)
+    try:
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def stat_at(d: int, tid: int | None = None) -> list[str]:
+    """`stat_fields` of the process of the directory `d`, or of its task `tid`, read relative to `d`."""
+    raw = read_at(d, 'stat' if tid is None else f'task/{tid}/stat')
+    return raw.rsplit(b')', 1)[1].decode('ascii').split()
+
+
+def start_at(d: int) -> str:
+    """`start_time` of the process of the directory `d`, read relative to it."""
+    return stat_at(d)[19]
+
+
+def cgroup_at(d: int) -> str:
+    """The `0::` cgroup of the process of the directory `d`, read relative to it. Unlike `cgroup_of`, a read that fails
+    raises, and so does a file without a `0::` line (ValueError): never ''."""
+    for line in read_at(d, 'cgroup').decode().splitlines():
+        if line.startswith('0::'):
+            return line[3:]
+    raise ValueError('no 0:: line in the cgroup file')
+
+
+def tasks_at(d: int) -> list[int]:
+    """The task ids of the process of the directory `d`: its task directory, opened relative to `d`, listed and closed.
+    A task directory opened before its process was reaped lists nothing after."""
+    t = os.open('task', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=d)
+    try:
+        return [int(name) for name in os.listdir(t)]
+    finally:
+        os.close(t)
+
+
+def comm_at(d: int, tid: int | None = None) -> str:
+    """`comm_of` the process of the directory `d`, or of its task `tid`, read relative to `d`."""
+    raw = read_at(d, 'comm' if tid is None else f'task/{tid}/comm')
+    return raw.decode('utf-8', 'backslashreplace').strip()
+
+
+def lineage_at(d: int, start: str) -> list[tuple[int, str]] | None:
+    """`lineage` of the process of the directory `d` whose start time is `start`: its parent and its start time from one
+    stat read relative to `d`, the ancestors above that parent by pid as `lineage` reads them; None when a read fails or
+    the start time differs (unknown, never shorter)."""
+    try:
+        f = stat_at(d)
+        if f[19] != start:
+            return None
+        out, cur = [], int(f[1])
+        while cur > 0:
+            if len(out) > 4096:  # no consistent chain is this deep: pids reused during the walk
+                return None
+            g = stat_fields(cur)
+            out.append((cur, g[19]))
+            cur = int(g[1])
+        return out
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def cgroup_of(pid: int) -> str:
     try:
         for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():

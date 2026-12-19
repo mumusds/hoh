@@ -23,21 +23,28 @@ is unregistered load.
 
 A sampled task is attributed only inside its process's identity bracket (C5-FIX2 (c), C5FIX-355): the process's start
 time, its cgroup and the identities of the unit cgroups on that path are read before its tasks' states and again after
-them. Every task read runnable on a measured CPU is an observation and stays in its window (fail closed): it is
-attributed to its cgroup only when every read after equals the one before (`identity` `held`); otherwise it is
-unregistered load whatever its cgroup (`identity` `lost`, with `lost` `gone` when the process ended before its closing
-reads, as the baseline counted a task whose cgroup it could no longer read, or `changed`). A process gone before its
-first reads, or before its pidfd was bound, had no state read: it was never seen runnable. A process reaped before its
-closing reads (C5-FIX3) closes its bracket on the kernel's exit record instead: a pidfd opened before the state reads,
-right after the first start time read, and bound by the start time read again right after it (NOISE-GONE-01: opened
-after the states, it missed a process reaped in between), held through the closing reads (Linux keeps the cgroup a
+them. Every read of the process is made relative to its directory /proc/<pid>, opened first (DC-NG-ANCHOR): the
+directory names one process instance, so once that process is reaped every read relative to it fails ESRCH and none
+answers a process that took the pid since (NG-R-100, NG-R-102). Every task read runnable on a measured CPU is an
+observation and stays in its window (fail closed): it is attributed to its cgroup only when every read after equals the
+one before (`identity` `held`); otherwise it is unregistered load whatever its cgroup (`identity` `lost`, with `lost`
+`gone` when the process ended before its closing reads, as the baseline counted a task whose cgroup it could no longer
+read, `changed`, or `unreadable`). A read that fails is gone only for ENOENT or ESRCH; any other error (EMFILE, ENFILE,
+ENOMEM, EACCES, EIO, ...) or an answer that does not parse is unreadable (NG-R-101): a process or a task that could not
+be read is one observation lost `unreadable`, never dropped. A process gone before its first reads, or before its pidfd
+was bound, had no state read: it was never seen runnable. A process reaped before its closing reads (C5-FIX3) closes its
+bracket on the kernel's exit record instead: a pidfd of its pid opened before the state reads, right after the first
+start time read, and bound by the start time read again through the directory right after it (NOISE-GONE-01: opened
+after the states, it missed a process reaped in between; DC-NG-ANCHOR: a binding read that succeeds proves the
+directory's process was not reaped when the pidfd was opened), held through the closing reads (Linux keeps the cgroup a
 process was in when it was reaped, PIDFD_GET_INFO with PIDFD_INFO_EXIT) names the cgroup the state read was attributed
 to, and the unit identities on that path read again are unchanged: `held`, `closing` `exit`. Without a bound pidfd or
-an exit record (an older kernel) the task stays `lost` `gone`. The ancestry
-is read for the bound process only (its parent and start time from one stat read): one that could not be read is
-unknown, never 'not a descendant', and outside the tree cgroups a task of unknown ancestry is unregistered load, since
-only its ancestry could tell an escaped descendant of the runner from the guardian's helpers or a declared service
-(C5FIX3-R-100).
+an exit record (an older kernel) the task stays `lost` `gone`; a closing read that is unreadable asks no exit record.
+The directory, the pidfd and the task directory of a process are closed before the next process's directory is opened.
+The ancestry is read for the bound process only (its parent and start time from one stat read through its directory):
+one that could not be read is unknown, never 'not a descendant', and outside the tree cgroups a task of unknown ancestry
+is unregistered load, since only its ancestry could tell an escaped descendant of the runner from the guardian's helpers
+or a declared service (C5FIX3-R-100).
 
 `evaluate` is pure: the same function judges real windows and injected synthetic ones (test_064_01_noise). Four
 classes make the measurement MEASUREMENT_NOISE: an unregistered runnable workload, an observation gap > 2 s, lock
@@ -49,11 +56,11 @@ HoH's own load is never noise: a product overrun stays FAIL.
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
 """
 from __future__ import annotations
-import fcntl, json, os, re, struct, subprocess, time
+import errno, fcntl, json, os, re, struct, subprocess, time
 from pathlib import Path
 import lifecycle, owned
 from deadline import Deadline
-from proc import cgroup_of, comm_of, lineage, start_time, stat_fields
+from proc import cgroup_at, cgroup_of, comm_at, comm_of, lineage_at, proc_dir, start_at, start_time, stat_at, tasks_at
 
 PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
@@ -324,63 +331,126 @@ def idents(cg: str) -> dict:
     return out
 
 
+# A read of /proc that failed (OSError) or whose answer does not parse (ValueError, IndexError).
+READ = (OSError, ValueError, IndexError)
+
+
+def unread(exc: BaseException) -> str:
+    """Why a read of a sampled process failed (DC-NG-ANCHOR A3), the one classifier of its reads: 'gone' for ENOENT (a
+    task or file no longer there) and ESRCH (the process of the directory was reaped), 'unreadable' for any other
+    OSError (EMFILE, ENFILE, ENOMEM, EACCES, EIO, ...) and for an answer that does not parse. Unreadable is never gone:
+    the sampler could not see whether the process ran (NG-R-101)."""
+    return 'gone' if isinstance(exc, OSError) and exc.errno in (errno.ENOENT, errno.ESRCH) else 'unreadable'
+
+
+def unreadable(window: dict, exc: BaseException, pid: int, start: str | None = None, cgroup: str = '',
+               tid: int | None = None) -> None:
+    """A read of the process at `pid` (of its task `tid`) that failed with `exc` (DC-NG-ANCHOR A4): nothing when it is
+    gone (never seen runnable, as a process gone before the listing), else one observation in `window` of identity
+    lost, lost 'unreadable', with what was read of it (fail closed)."""
+    if unread(exc) == 'gone':
+        return
+    window['tasks'].append({'pid': pid, 'tid': tid, 'start': start, 'comm': '?', 'cpu': None, 'cgroup': cgroup,
+                            'idents': {}, 'kthread': False, 'runner_descendant': None, 'runner_child': None,
+                            'identity': 'lost', 'lost': 'unreadable'})
+
+
 def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) -> dict:
     """One window: every task runnable now (state R) on one of `cpus`, from /proc, each read once inside its process's
-    identity bracket (C5FIX-355): per process its start time, a pidfd of it opened and bound by its start time read
-    again (`bound`, NOISE-GONE-01), its cgroup and the identities of the unit cgroups on that path, then its tasks'
-    states, then (`observe`, for a process with a task seen runnable) the cgroup, the unit identities and the start time
-    again; the pidfd is closed before the next process is read. The unit identities of a cgroup path are read once per
-    window, before the first state read of a process in it, and that before-reading serves every later process of the
-    window there."""
+    identity bracket (C5FIX-355), every read of a process relative to its directory /proc/<pid> (`anchored`,
+    DC-NG-ANCHOR): per process the directory, its start time, a pidfd of the pid bound by the start time read again
+    through the directory (`bound`, NOISE-GONE-01), its cgroup, its task list and the identities of the unit cgroups on
+    the cgroup's path, then its tasks' states, then (`observe`, for a process with a task seen runnable) the cgroup, the
+    unit identities and the start time again; the directory, the pidfd and the task directory are closed before the next
+    process's directory is opened. The unit identities of a cgroup path are read once per window, before the first state
+    read of a process in it, and that before-reading serves every later process of the window there."""
     window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
     before: dict[str, dict] = {}
     leaves: dict[str, tuple | None] = {}
     for pid_name in os.listdir('/proc'):
-        if not pid_name.isdigit():
-            continue
-        pid = int(pid_name)
-        try:
-            start = start_time(pid)
-        except (OSError, ValueError, IndexError):
-            continue  # gone before its first reads: no state of it was read, it was never seen runnable
-        try:
-            pidfd = os.pidfd_open(pid)
-        except OSError:  # reaped since (its reads below fail) or no descriptor left: no exit record closes its bracket
-            states(window, pid, start, None, cpus, runner, before, leaves)
-            continue
-        try:
-            states(window, pid, start, pidfd if bound(pid, start) else None, cpus, runner, before, leaves)
-        finally:
-            os.close(pidfd)
+        if pid_name.isdigit():
+            anchored(window, int(pid_name), cpus, runner, before, leaves)
     return window
 
 
-def states(window: dict, pid: int, start: str, pidfd: int | None, cpus: set[int], runner: tuple[int, str] | None,
-           before: dict, leaves: dict) -> None:
-    """The reads of the process (`pid`, `start`) after its pidfd was opened and bound (`pidfd`, None when it could not
-    be): its cgroup and, once per window and cgroup path, that cgroup's identity (`leaves`) and the unit identities on
-    its path (`before`), then its tasks' states, then `observe` with the pidfd when a task was seen runnable on `cpus`.
-    A process gone before these first reads (its pidfd unbound) had no state read: it was never seen runnable."""
+def anchored(window: dict, pid: int, cpus: set[int], runner: tuple[int, str] | None, before: dict,
+             leaves: dict) -> None:
+    """The reads of the process at `pid` in this window (DC-NG-ANCHOR). Its directory /proc/<pid> is opened first and
+    every later read of the process is relative to it (A1). The directory names one process instance: once that process
+    is reaped each such read fails ESRCH, so none answers a process that took the pid since (one that took it after the
+    directory was opened is not this window's observation, as one born after the listing is not). Then its start time, a
+    pidfd of the pid, and the binding read, the start time read again through the directory (`bound`, A2), whose
+    success proves the directory's process was not reaped when the pidfd was opened, so the pidfd names it; then
+    `states`. A read that fails is classified (`unread`, A3), with its outcome (A4): the directory or the first start
+    time gone, no observation; unreadable, one observation lost 'unreadable'. A pidfd_open that fails leaves no pidfd
+    (no exit record can close the bracket) and the reads go on. A binding read gone: the pidfd is closed, no state is
+    read, no observation; unreadable, or another start time: the pidfd is closed before any further read of the process
+    (NG-R-101) and the reads go on unbound. The directory, the pidfd and any task directory are closed on every path
+    before this returns, so before the next process's directory is opened (A5)."""
     try:
-        cgroup = cgroup_of(pid)
-        if not cgroup:
-            raise ProcessLookupError(pid)
-        tids = os.listdir(f'/proc/{pid}/task')
-        if cgroup not in before:
-            leaves[cgroup] = leaf_ident(cgroup)
-            before[cgroup] = idents(cgroup)
-    except (OSError, ValueError, IndexError):
-        return  # gone before its first reads: no state of it was read, it was never seen runnable
-    seen = []
-    for tid_name in tids:
+        d = proc_dir(pid)
+    except OSError as exc:
+        return unreadable(window, exc, pid)
+    pidfd = None
+    try:
         try:
-            f = stat_fields(pid, int(tid_name))
-        except (OSError, ValueError):
-            continue  # a task gone before its state read: never seen runnable
-        if f[0] == 'R' and int(f[36]) in cpus:
-            seen.append((int(tid_name), f))
+            start = start_at(d)
+        except READ as exc:
+            return unreadable(window, exc, pid)
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:  # no pidfd, no exit record: the reads go on through the directory
+            pass
+        if pidfd is not None:
+            try:
+                why = None if bound(d, start) else 'changed'
+            except READ as exc:
+                why = unread(exc)
+            if why:  # not bound: closed before any further read of the process
+                fd, pidfd = pidfd, None
+                os.close(fd)
+            if why == 'gone':
+                return  # reaped before its binding: no state of it read, never seen runnable
+        states(window, d, pid, start, pidfd, cpus, runner, before, leaves)
+    finally:
+        try:
+            if pidfd is not None:
+                os.close(pidfd)
+        finally:
+            os.close(d)
+
+
+def states(window: dict, d: int, pid: int, start: str, pidfd: int | None, cpus: set[int],
+           runner: tuple[int, str] | None, before: dict, leaves: dict) -> None:
+    """The reads of the process (`pid`, `start`) of the directory `d` after its binding (`pidfd`, None when none is
+    bound), each relative to `d`: its cgroup and its task list, then, once per window and cgroup path, that cgroup's
+    identity (`leaves`) and the unit identities on its path (`before`), then each task's state, then `observe` with the
+    pidfd when a task was seen runnable on `cpus`. A cgroup or task-list read gone: no observation (no state of it was
+    read); unreadable: one observation of the process lost 'unreadable'. A task's state read gone: that task is skipped
+    (never seen runnable); unreadable: one observation of that task lost 'unreadable' (A4)."""
+    try:
+        cgroup = cgroup_at(d)
+    except READ as exc:
+        return unreadable(window, exc, pid, start)
+    try:
+        tids = tasks_at(d)
+    except READ as exc:
+        return unreadable(window, exc, pid, start, cgroup)
+    if cgroup not in before:
+        leaves[cgroup] = leaf_ident(cgroup)
+        before[cgroup] = idents(cgroup)
+    seen = []
+    for tid in tids:
+        try:
+            f = stat_at(d, tid)
+            runnable = f[0] == 'R' and int(f[36]) in cpus
+        except READ as exc:
+            unreadable(window, exc, pid, None, cgroup, tid)
+            continue
+        if runnable:
+            seen.append((tid, f))
     if seen:
-        observe(window, pid, start, cgroup, before[cgroup], seen, runner, leaves[cgroup], pidfd)
+        observe(window, d, pid, start, cgroup, before[cgroup], seen, runner, leaves[cgroup], pidfd)
 
 
 def leaf_ident(cg: str) -> tuple | None:
@@ -392,14 +462,12 @@ def leaf_ident(cg: str) -> tuple | None:
         return None
 
 
-def bound(pid: int, start: str) -> bool:
-    """Whether the process at `pid` still has the start time `start` (C5-FIX3): read right after a pidfd of `pid` was
-    opened, before the states are read (NOISE-GONE-01), it binds that pidfd to the process the start time read before
-    the open saw. A reaped pid opens no pidfd, or one of another process, whose start time differs."""
-    try:
-        return start_time(pid) == start
-    except (OSError, ValueError, IndexError):
-        return False
+def bound(d: int, start: str) -> bool:
+    """Whether the process of the directory `d` still has the start time `start` (C5-FIX3, DC-NG-ANCHOR A2): the binding
+    read, through the directory right after a pidfd of its pid was opened, before any state is read (NOISE-GONE-01). The
+    directory names one process, so a read that succeeds proves that process was not reaped when the pidfd was opened:
+    the pidfd names it. A read that fails raises; the caller classifies it (`unread`)."""
+    return start_at(d) == start
 
 
 def exit_cgroup(pidfd: int) -> int | None:
@@ -434,58 +502,63 @@ def reaped(pidfd: int | None, cgroup: str, units: dict, leaf) -> tuple[str | Non
     return None, 'exit'
 
 
-def closing_reads(pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, str] | None, leaf,
+def closing_reads(d: int, pid: int, start: str, cgroup: str, units: dict, runner: tuple[int, str] | None, leaf,
                   pidfd: int | None) -> tuple:
-    """(descendant, child, lost, closing): the ancestry of the process (`pid`, `start`), then the closing reads of its
-    bracket, the cgroup, the unit identities and the start time. The ancestry is read for that process only (`lineage`);
-    one that could not be read is unknown (None), never 'not a descendant' (C5FIX3-R-100). `lost` is None only when each
-    closing read equals its reading before the states, else `gone` (the process ended before its closing reads) or
-    `changed`; a unit identity that could not be read, on either side, is `changed` (C5FIX-401), and a change the cgroup
-    or unit reads saw is decided before the start time is read again, so a reap right after them never discards it
-    (C5FIX3-R-101). A process reaped before its closing reads closes the bracket on the exit record of the bound `pidfd`
-    (`reaped`): `closing` `exit`."""
+    """(descendant, child, lost, closing): the ancestry of the process (`pid`, `start`) of the directory `d`, then the
+    closing reads of its bracket, the cgroup, the unit identities and the start time, each but the unit identities
+    (cgroupfs) relative to `d`. The ancestry is read for that process only (`lineage_at`: its parent and start time from
+    one stat read through the directory); one that could not be read is unknown (None), never 'not a descendant'
+    (C5FIX3-R-100). `lost` is None only when each closing read equals its reading before the states, else `changed`; a
+    unit identity that could not be read, on either side, is `changed` (C5FIX-401), and a change the cgroup or unit
+    reads saw is decided before the start time is read again, so a reap right after them never discards it
+    (C5FIX3-R-101). A closing read that fails is classified (`unread`, DC-NG-ANCHOR A3): gone, the process was reaped
+    (through the directory, never a read of a process that took the pid since: NG-R-102), so its bracket closes on the
+    exit record of the bound `pidfd` (`reaped`: `closing` `exit`, else `gone` or `changed`); unreadable, `lost`
+    `unreadable` and no exit record is asked for."""
     descendant = child = False
     if runner:
         if (pid, start) == tuple(runner):
             descendant = child = True
         else:
-            up = lineage(pid, start)
+            up = lineage_at(d, start)
             descendant, child = (None, None) if up is None else (tuple(runner) in up, up[:1] == [tuple(runner)])
-    lost = closing = None
     try:
-        again = cgroup_of(pid)
-        if not again:
-            raise ProcessLookupError(pid)
+        again = cgroup_at(d)
         units_again = idents(again)
         if again != cgroup or units_again != units or None in units.values() or None in units_again.values():
             return descendant, child, 'changed', None
-        if start_time(pid) != start:
-            lost = 'changed'
-    except (OSError, ValueError, IndexError):
-        lost, closing = reaped(pidfd, cgroup, units, leaf)
-    return descendant, child, lost, closing
+        if start_at(d) != start:
+            return descendant, child, 'changed', None
+    except READ as exc:
+        if unread(exc) == 'unreadable':
+            return descendant, child, 'unreadable', None
+        return (descendant, child, *reaped(pidfd, cgroup, units, leaf))
+    return descendant, child, None, None
 
 
-def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: list, runner: tuple[int, str] | None,
-            leaf=None, pidfd: int | None = None) -> None:
-    """The tasks `seen` runnable (tid, stat fields) of `pid`, whose start time, cgroup (its identity `leaf`) and unit
-    identities were read before their states, as was the pidfd bound to it (`pidfd`, None without one): each one is an
-    observation in `window` (fail closed, C5FIX-355), with `identity` `held` when its bracket held (`closing_reads`),
-    else `lost` with the reason, which classify counts as unregistered load."""
-    descendant, child, lost, closing = closing_reads(pid, start, cgroup, units, runner, leaf, pidfd)
+def observe(window: dict, d: int, pid: int, start: str, cgroup: str, units: dict, seen: list,
+            runner: tuple[int, str] | None, leaf=None, pidfd: int | None = None) -> None:
+    """The tasks `seen` runnable (tid, stat fields) of `pid`, read through its directory `d`, whose start time, cgroup
+    (its identity `leaf`) and unit identities were read before their states, as was the pidfd bound to it (`pidfd`, None
+    without one): each one is an observation in `window` (fail closed, C5FIX-355), with `identity` `held` when its
+    bracket held (`closing_reads`), else `lost` with the reason, which classify counts as unregistered load. The main
+    thread's state (tid == pid) carries the process's start time: read with another one, its observation is `lost`
+    `changed` (DC-NG-ANCHOR A4, a guard: through the directory it cannot differ)."""
+    descendant, child, lost, closing = closing_reads(d, pid, start, cgroup, units, runner, leaf, pidfd)
     for tid, f in seen:
         try:
-            comm = comm_of(pid, tid)
+            comm = comm_at(d, tid)
         except OSError:
             comm = '?'
         kthread = bool(int(f[6]) & PF_KTHREAD)
+        why, end = ('changed', None) if tid == pid and f[19] != start else (lost, closing)
         task = {'pid': pid, 'tid': tid, 'start': f[19], 'comm': comm, 'cpu': int(f[36]), 'cgroup': cgroup,
                 'idents': units, 'kthread': kthread, 'runner_descendant': False if kthread else descendant,
-                'runner_child': False if kthread else child, 'identity': 'lost' if lost else 'held'}
-        if lost:
-            task['lost'] = lost
-        if closing:
-            task['closing'] = closing
+                'runner_child': False if kthread else child, 'identity': 'lost' if why else 'held'}
+        if why:
+            task['lost'] = why
+        if end:
+            task['closing'] = end
         if manager_of(cgroup):  # its bound main process is matched by the process's start (a thread's differs)
             task['process_start'] = start
         window['tasks'].append(task)
