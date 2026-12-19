@@ -962,6 +962,7 @@ class _HandlerHold(NamedTuple):
     sig: signal.Signals
     restore: object   # restore(): the disposition before the handler, back
     what: str
+    taken: object = None  # P13: taken() reads the entry point's handler state (the signals its handlers took)
 
 
 # DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): how often a delivery during the terminal record's write makes the Exit write
@@ -973,8 +974,14 @@ TERMINAL_REWRITES = 8
 class NotWritten(int):
     """DC-PK1-LIFE Amendment 6 P12 (PK1-R-600): the rc of a terminal writer that caught its own record's write failure
     (and said it), typed so its Exit knows the record was NOT written: an rc like any other int to every caller, but
-    the Exit never takes a signal it let in as recorded by it. A writer that does not catch raises instead."""
-    __slots__ = ()
+    the Exit never takes a signal it let in as recorded by it. A writer that does not catch raises instead.
+    DC-PK1-LIFE Amendment 7 P13 (PK1-F6-BODY): it names the signals its writer had to record (`signals`, read from the
+    entry point's handler state: which state, each writer says), and its Exit owes them with the let-in ones."""
+
+    def __new__(cls, rc, signals=()):
+        self = super().__new__(cls, rc)
+        self.signals = frozenset(signal.Signals(sig) for sig in signals)
+        return self
 
 
 class Exit:
@@ -1005,9 +1012,16 @@ class Exit:
       writer returned, not a NotWritten) reads every handler's state anew, so it carries every signal let in before it
       and discharges them; one that did not (the writer raised, or returned NotWritten: it caught its own write
       failure) leaves them owed. A held handler that raised during the let-in is caught under the re-set mask and
-      entered as a fault; its let-in signals stay owed whatever lands after it. The owed signals are raised again to
-      this thread after the handlers' restore, still under the mask: lifting it gives them the restored disposition
-      (the default action ends the process), as P11 does for a signal after the last check.
+      entered as a fault; its let-in signals stay owed whatever lands after it.
+    - P13 (PK1-F6-BODY, PK1-F6-IGN; it subsumes P12's let-in text): every signal a held handler took between its
+      install and its restore is discharged only by a LANDED terminal record that carries it. A terminal write that
+      did not land owes the signals its writer had to record, with the let-in ones: a NotWritten names them (its
+      `signals`); a writer that raised is taken to have had to record every signal its entry point's handler state
+      shows, which the Exit reads through the `taken` reader each `handler(sig, fn, taken)` registers beside its hold
+      (the handler `fn` itself is installed, never wrapped: P9). Every owed signal is raised again to this thread after
+      the handlers' restore, still under the mask, with SIG_DFL as its disposition for that re-raise whatever the
+      disposition before the hold (a caller's SIG_IGN, as under nohup, never swallows a signal the entry point's own
+      handler took): lifting the mask then ends the process by it (P11's default action).
     - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
       `write(exit)` given this exit (its problems, its rc); one that cannot be written is said with its reason and
       the rc is 1 (N4).
@@ -1025,6 +1039,7 @@ class Exit:
         self._terminal = None
         self.rc = None
         self.written = None  # what the terminal record's write returned
+        self.unlanded = frozenset()  # P13: the signals the last terminal write that did not land had to record
         self.escaped: BaseException | None = None
 
     def __enter__(self) -> 'Exit':
@@ -1075,12 +1090,24 @@ class Exit:
         self.holds.append(_Hold(resource, release, what, step))
         return resource
 
-    def handler(self, sig, fn) -> None:
-        """`fn` installed for `sig`, its restore registered at once as a handler hold (P9: its own kind)."""
+    def handler(self, sig, fn, taken=None) -> None:
+        """`fn` installed for `sig` (itself, never wrapped: P9), its restore registered at once as a handler hold (P9:
+        its own kind). P13: `taken()` reads the entry point's handler state, the signals its handlers took that its
+        terminal record has to carry (an iterable of signal numbers); the Exit owes them when its terminal writer
+        raised. Every product entry point names it (the guard's rule)."""
         sig = signal.Signals(sig)
         old = signal.signal(sig, fn)
         self.handlers.append(_HandlerHold(sig, lambda s=sig, old=old: signal.signal(s, old),
-                                          f'the handler of {sig.name} not restored'))
+                                          f'the handler of {sig.name} not restored', taken))
+
+    def _taken(self) -> frozenset:
+        """P13: every signal the entry point's handler state shows, read through each hold's `taken` reader (each
+        reader once): what a terminal writer that raised had to record."""
+        readers = []
+        for hold in self.handlers:
+            if hold.taken is not None and not any(hold.taken is seen for seen in readers):
+                readers.append(hold.taken)
+        return frozenset(signal.Signals(sig) for read in readers for sig in read())
 
     def _refuse_handler(self, resource, verb: str) -> None:
         """P9 (PK1-R-400): a handler hold (its signal, its number when no other hold is that object, or the hold
@@ -1146,16 +1173,19 @@ class Exit:
     def _finish(self) -> None:
         """P11 (PK1-R-500): the terminal record, re-checked against every delivery of a held signal, then the handlers
         restored under the mask, which is lifted last. The mask is read before it is changed, so whatever raises (a
-        handler of a signal not held) the finally puts it back as it was. P12 (PK1-R-600): `owed` is every signal let
-        in that no landed rewrite carries yet (`spoiled`: let in while a handler raised, never discharged); after the
-        restore and before the lift they are raised again, so the lift gives them the restored disposition."""
-        held, mask, owed, spoiled = {hold.sig for hold in self.handlers}, None, set(), set()
+        handler of a signal not held) the finally puts it back as it was. P12 (PK1-R-600), P13: `owed` is every signal
+        a held handler took that no landed write carries yet: the let-in ones and those a write that did not land had
+        to record (`unlanded`); `spoiled`: let in while a handler raised, never discharged. After the restore and
+        before the lift each owed signal is given SIG_DFL and raised again, so the lift ends the process by it."""
+        holding = frozenset(hold.sig for hold in self.handlers)
+        held, mask, owed, spoiled = set(holding), None, set(), set()
         try:
             if held:
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
                 held -= mask  # one the caller blocks stays the caller's: never let in here
                 signal.pthread_sigmask(signal.SIG_BLOCK, held)
-            self._write_terminal()
+            if not self._write_terminal():
+                owed |= self.unlanded  # P13: taken before the mask (in the body), not carried by a landed record
             for _again in range(TERMINAL_REWRITES if held else 0):
                 let_in = held & signal.sigpending()  # the re-check, read under the mask before it is lifted (P12)
                 if not let_in:  # no delivery since the mask was set
@@ -1171,6 +1201,8 @@ class Exit:
                     spoiled |= let_in
                 if self._write_terminal():  # P12: landed, it carries every signal let in before it
                     owed = set(spoiled)
+                else:
+                    owed |= self.unlanded  # P13: what the rewrite that did not land had to record
         finally:
             try:
                 while self.handlers:  # P9: the only restore of a handler hold, still under the mask (P11)
@@ -1184,7 +1216,8 @@ class Exit:
             finally:
                 if mask is not None:  # P11: lifted only after the restore; a pending signal takes its default action
                     try:
-                        for sig in sorted(owed):  # P12: raised again under the mask, after the restore
+                        for sig in sorted(owed & holding):  # P12: raised again under the mask, after the restore
+                            signal.signal(sig, signal.SIG_DFL)  # P13: the re-raise's disposition, not a restored SIG_IGN
                             signal.raise_signal(sig)
                     finally:
                         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1192,7 +1225,10 @@ class Exit:
     def _write_terminal(self) -> bool:
         """The terminal record written once; whether it LANDED (P12): its writer returned, and not a NotWritten (a
         record it caught its own write failure for). A writer that raised is said with its reason, rc 1 (N4); a
-        NotWritten's rc is the exit's. No terminal registered: nothing landed."""
+        NotWritten's rc is the exit's. No terminal registered: nothing landed. P13: `unlanded` is what a write that
+        did not land had to record: a NotWritten's `signals`; for a writer that raised, every signal the entry
+        point's handler state shows (`_taken`)."""
+        self.unlanded = frozenset()
         if self._terminal is None:
             return False
         try:
@@ -1203,11 +1239,15 @@ class Exit:
                 self.say(f'FAIL: {self.entry}: {why}' + (f'; the faults before it: {self.problems()}'
                                                           if self.entries else ''))
             self.rc = self.rc or 1
+            self.unlanded = self._taken()
             return False
         self.written = got
         if isinstance(got, int):
             self.rc = got
-        return not isinstance(got, NotWritten)
+        if isinstance(got, NotWritten):
+            self.unlanded = got.signals
+            return False
+        return True
 
 
 def populated(path: str) -> bool | None:

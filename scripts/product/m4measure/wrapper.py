@@ -495,6 +495,11 @@ class Run:
             self.stop.update(signal=sig, at=time.monotonic())
         lifecycle.send(self.child_fd, signal.SIGTERM)
 
+    def taken(self) -> tuple:
+        """DC-PK1-LIFE P13 (PK1-F6-BODY): the handler state Run.run's terminal record reads, stop['signal'] (the cancel
+        Run.cancel took); its Exit owes it when that record's write (finish) raised."""
+        return () if self.stop['signal'] is None else (self.stop['signal'],)
+
     def workload_env(self) -> dict:
         """The measured workload's environment: this wrapper's, with its measurement context."""
         g = self.guardian
@@ -517,7 +522,8 @@ class Run:
         registered first and written last on every exit with every fault in order; the guardian's and the workload's
         pidfds and the cancel handlers are its holds; the locks go only after a proof, each in its own boundary.
         DC-PK1-LIFE P12 (PK1-R-600): `finish` raises when wrapper.json was not written (write_json), or returns a
-        lifecycle.NotWritten, never a bare rc for a record it did not write."""
+        lifecycle.NotWritten, never a bare rc for a record it did not write. P13: the cancel handlers' `taken` reader
+        (Run.taken) shows the Exit the cancel the record had to carry."""
         with lifecycle.Exit('Run.run', self.say) as ex:
             ex.rc = self._run(ex, argv, finish)
         # finish's code is the exit's rc (a restore that failed after it can only raise it); what a caller's own
@@ -554,7 +560,7 @@ class Run:
             ex.hold(self.guardian_fd, holder('guardian_fd'), 'a pidfd of the run not released', 'pidfd close')
         env = self.workload_env()
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            ex.handler(s, self.cancel)
+            ex.handler(s, self.cancel, taken=self.taken)
         # The workload's own transient scope, registered with its cgroup before the workload runs (DC-M4T03B): every
         # descendant, forked, setsid or daemonized, stays in that cgroup; its RuntimeMaxSec bounds it should this wrapper
         # and the guardian both die.

@@ -5807,6 +5807,117 @@ class Pk1F6bSignals(unittest.TestCase):
         self.phase_cell(signal.SIGTERM, 'ign')
 
 
+def _p13_named_child(root, mode):
+    """A generic Exit holding SIGTERM and SIGHUP whose handler took SIGTERM in the BODY (this child sent it to ITSELF
+    inside the with block, before the Exit's mask): its writer reports the record not written, `named`: a NotWritten
+    naming the cancel it read; `raised`: it raises EIO, and the handlers' `taken` reader shows the cancel."""
+    _p11_default()
+    root = Path(root)
+    state = {'sig': None}
+
+    def handler(got, _frame):
+        _p11_note(root, 'handled', str(int(got)))
+        state['sig'] = int(got)
+
+    def write(_ex):
+        _p11_note(root, 'writes', json.dumps(state['sig']))
+        if mode == 'raised':
+            raise OSError(errno.EIO, 'injected write')
+        return lifecycle.NotWritten(1, signals=[state['sig']] if state['sig'] is not None else [])
+    with lifecycle.Exit('p13', _p12_said(root)) as ex:
+        ex.terminal(write)
+        taken = (lambda: () if state['sig'] is None else (state['sig'],)) if mode == 'raised' else None
+        ex.handler(signal.SIGTERM, handler, taken=taken)
+        ex.handler(signal.SIGHUP, handler, taken=taken)
+        os.kill(os.getpid(), signal.SIGTERM)  # in the body: the held handler takes it before the mask
+    print(json.dumps({'rc': ex.rc, 'after': _p11_disposition()}), flush=True)
+
+
+class Pk1F6bReports(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 7 P13 (PK1-F6-BODY): what a terminal write that did not land had to record. A NotWritten
+    names its signals (an int like any rc); Exit._write_terminal's `unlanded` is a NotWritten's own signals, or, for a
+    writer that raised, every signal the handlers' `taken` readers show (each reader read once, only then); the handler
+    installed is `fn` itself (P9's identity), its reader kept beside its hold; prepare_wrap's finish names every signal
+    no landed wrapper.json carries (the pending list and the rows after the last landed write)."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_f6b_a_notwritten_names_its_signals_and_stays_an_int(self):
+        both = lifecycle.NotWritten(1, signals=[int(signal.SIGHUP), signal.SIGTERM])
+        self.assertEqual((both, type(both).__name__, both.signals, json.dumps({'exit': both})),
+                         (1, 'NotWritten', frozenset({signal.SIGTERM, signal.SIGHUP}), '{"exit": 1}'))
+        self.assertEqual((lifecycle.NotWritten(4).signals, lifecycle.NotWritten(4, signals=()).signals),
+                         (frozenset(), frozenset()))
+        self.assertTrue(all(isinstance(sig, signal.Signals) for sig in both.signals), both.signals)
+
+    def test_pk1_f6b_write_terminal_unlanded_is_a_notwritten_s_signals_or_a_raised_writer_s_handler_state(self):
+        installed, reads = {}, []
+
+        def fake_signal(sig, fn):
+            old = installed.get(int(sig), signal.SIG_DFL)
+            installed[int(sig)] = fn
+            return old
+
+        def fn(_sig, _frame):
+            pass
+
+        def taken():
+            reads.append('read')
+            return [int(signal.SIGTERM)]
+
+        def raising(_ex):
+            raise OSError(errno.EIO, 'injected write')
+        got = {}
+        with mock.patch.object(signal, 'signal', fake_signal):
+            for name, writer in (('landed', lambda _ex: 0), ('none', lambda _ex: None),
+                                 ('not-written', lambda _ex: lifecycle.NotWritten(1, signals=[signal.SIGHUP])),
+                                 ('not-written-unnamed', lambda _ex: lifecycle.NotWritten(1)), ('raised', raising)):
+                ex = lifecycle.Exit('p13', [].append)
+                ex.terminal(writer)
+                ex.handler(signal.SIGTERM, fn, taken=taken)
+                ex.handler(signal.SIGHUP, fn, taken=taken)
+                self.assertTrue(installed[int(signal.SIGTERM)] is fn and installed[int(signal.SIGHUP)] is fn,
+                                'P9: the handler installed is fn itself, never a wrapper')
+                reads.clear()
+                got[name] = (ex._write_terminal(), ex.unlanded, len(reads))
+        self.assertEqual(got, {'landed': (True, frozenset(), 0), 'none': (True, frozenset(), 0),
+                               'not-written': (False, frozenset({signal.SIGHUP}), 0),
+                               'not-written-unnamed': (False, frozenset(), 0),
+                               'raised': (False, frozenset({signal.SIGTERM}), 1)})  # one reader, read once
+
+    def test_pk1_f6b_a_notwritten_naming_a_signal_the_body_took_kills_the_child(self):
+        """A generic Exit: its handler took SIGTERM in the body, its writer's NotWritten names it: the child dies by
+        it (no let-in, no reader)."""
+        code, got, err = _p11_run(self, self.root, '_p13_named_child', 'named')
+        detail = {'returncode': code, 'got': got, 'stderr': err, 'writes': _p11_lines(self.root, 'writes')}
+        self.assertEqual((code, got), (-signal.SIGTERM, None), detail)
+        self.assertEqual((_p11_lines(self.root, 'handled'), _p11_lines(self.root, 'writes')),
+                         ([str(int(signal.SIGTERM))], [str(int(signal.SIGTERM))]), detail)
+
+    def test_pk1_f6b_a_raising_writer_owes_what_the_handlers_taken_reader_shows_and_kills_the_child(self):
+        code, got, err = _p11_run(self, self.root, '_p13_named_child', 'raised')
+        detail = {'returncode': code, 'got': got, 'stderr': err, 'said': _p11_lines(self.root, 'said')}
+        self.assertEqual((code, got), (-signal.SIGTERM, None), detail)
+        self.assertTrue(any('the terminal record not written' in line for line in _p11_lines(self.root, 'said')),
+                        detail)
+
+    def test_pk1_f6b_prepare_wrap_finish_names_every_signal_no_landed_record_carries(self):
+        said = []
+        w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+        w.say, w.pending = said.append, [(signal.SIGHUP, 1.0)]
+        w.rec = {'signals': [{'signal': 'SIGTERM', 'received_mono': 0.5, 'forwarded': True}]}
+        (self.root / 'file').write_text('')
+        w.out = self.root / 'file' / 'out'
+        failed = w.finish(1, result='FAIL')
+        self.assertEqual((type(failed).__name__, failed, failed.signals, w.durable),
+                         ('NotWritten', 1, frozenset({signal.SIGTERM, signal.SIGHUP}), 0), said)
+        w.out = self.root
+        landed = w.finish(1, result='FAIL')
+        self.assertEqual((type(landed).__name__, w.durable, w.unrecorded()), ('int', 1, [signal.SIGHUP]), said)
+        w.rec['signals'].append({'signal': 'SIGINT', 'received_mono': 0.7, 'forwarded': False})
+        self.assertEqual(w.unrecorded(), [signal.SIGHUP, signal.SIGINT])
+
 
 if __name__ == '__main__':
     unittest.main()
