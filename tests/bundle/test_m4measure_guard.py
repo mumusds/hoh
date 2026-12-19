@@ -1439,7 +1439,8 @@ CALL_SITES = {  # call: the (file, function) that may make it, each with its rea
     # their three entries left with their call sites (the still-exists test refuses a stale entry).
     'os.pidfd_open': {('lifecycle.py', 'pidfd_for'): 'the identity primitive: opened first, start checked after'},
     'os.kill': {}, 'os.killpg': {}, 'signal.pthread_kill': {},
-    'systemctl kill': {('prepare_wrap.py', 'Wrap.forward'): 'the gate forward, on the identity Wrap.run verified'},
+    # DC-PK1-LIFE P3 (fix 3): the forward moved into forward_to, which takes the ForwardRight and nothing else.
+    'systemctl kill': {('prepare_wrap.py', 'forward_to'): 'the gate forward, only through the ForwardRight Wrap.run made'},
 }
 
 
@@ -1609,6 +1610,171 @@ class GuardPk1F2bVerified(unittest.TestCase):
         allowed = 'def verify(claim):\n    return Verified(3, claim, "/")\ndef held_again(fd):\n    return Verified(4, 0, 0)\n'
         self.assertEqual(verified_maker_violations('lifecycle.py', allowed), [])
         self.assertEqual(len(verified_maker_violations('guardian.py', allowed)), 2, 'a maker is allowed in lifecycle only')
+
+
+
+# DC-PK1-LIFE Amendment 3 P1 (PK1-R-300, PK1-R-314): in the lifecycle scope the manager's property names are read
+# (subscript, `.get`, `in`) only inside `answer` and the Answer class. An argv naming them (`-p LoadState,...`) is a
+# question, not a read, and is not refused.
+MANAGER_PROPERTIES = ('LoadState', 'ActiveState', 'SubState', 'InvocationID', 'MainPID', 'ControlGroup', 'Result')
+ANSWER_READERS = {('lifecycle.py', 'answer'): 'the one maker of an Answer or a Fault from a manager answer',
+                  ('lifecycle.py', 'Answer'): 'the type whose fields are read only inside its need, else it raises'}
+
+
+class _PropertyReads(_CallSites):
+    """Each read of a manager property by name (`x['LoadState']`, `x.get('LoadState')`, `'LoadState' in x`) with the
+    qualified function or class it is in."""
+
+    def where(self):
+        return self.stack[0] if self.stack and self.stack[0] == 'Answer' else super().where()
+
+    @staticmethod
+    def named(node):
+        return node.value if isinstance(node, ast.Constant) and node.value in MANAGER_PROPERTIES else None
+
+    def visit_Subscript(self, node):
+        if self.named(node.slice):
+            self.found.append((node.slice.value, self.where(), node.lineno))
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ('get', 'pop', 'setdefault') and node.args \
+                and self.named(node.args[0]):
+            self.found.append((node.args[0].value, self.where(), node.lineno))
+        self.generic_visit(node)
+
+    def visit_Compare(self, node):
+        if self.named(node.left) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+            self.found.append((node.left.value, self.where(), node.lineno))
+        self.generic_visit(node)
+
+
+def property_read_violations(rel, source):
+    """(property, function, line) of every read of a manager property by name outside ANSWER_READERS, in `rel`."""
+    visitor = _PropertyReads()
+    visitor.visit(ast.parse(source))
+    return [(prop, where, line) for prop, where, line in visitor.found
+            if (Path(rel).name, where) not in ANSWER_READERS]
+
+
+class GuardPk1F3Answer(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P1 (PK1-R-300, PK1-R-314) structural rule over lifecycle.py, guardian.py,
+    prepare_wrap.py and wrapper.py, with planted negatives."""
+
+    def test_pk1_r300_r314_p1_manager_properties_are_read_only_inside_answer(self):
+        base = ROOT / 'scripts/product/m4measure'
+        seen = set()
+        for rel in LIFECYCLE_SCOPE:
+            source = (base / rel).read_text()
+            with self.subTest(file=rel):
+                self.assertEqual(property_read_violations(rel, source), [], rel)
+            visitor = _PropertyReads()
+            visitor.visit(ast.parse(source))
+            seen |= {(rel, where) for _p, where, _l in visitor.found}
+        for site, why in ANSWER_READERS.items():
+            with self.subTest(site=site):
+                self.assertIn(site, seen, 'a stale reader entry')
+                self.assertGreaterEqual(len(why.split()), 6, why)
+
+    def test_pk1_p1_negatives_a_planted_property_read_is_refused(self):
+        planted = (
+            ('lifecycle.py', 'def ours(rec, state):\n    return state["InvocationID"] == rec["invocation_id"]\n',
+             'InvocationID'),
+            ('lifecycle.py', 'class Manifest:\n    def gone(self, raw):\n        return raw.get("LoadState") != "loaded"\n',
+             'LoadState'),
+            ('guardian.py', 'def main(raw):\n    return int(raw.get("MainPID") or 0)\n', 'MainPID'),
+            ('prepare_wrap.py', 'def settled(raw):\n    return "SubState" in raw\n', 'SubState'),
+            ('wrapper.py', 'def ended(raw):\n    return (lambda: raw["ActiveState"])()\n', 'ActiveState'),
+            ('lifecycle.py', 'def where(raw):\n    return raw.pop("ControlGroup", None)\n', 'ControlGroup'),
+        )
+        for rel, source, prop in planted:
+            with self.subTest(file=rel, prop=prop):
+                self.assertEqual([p for p, _w, _l in property_read_violations(rel, source)], [prop], source)
+        allowed = ('class Answer:\n    def load_state(self):\n        return self._raw["LoadState"]\n'
+                   'def answer(verb, raw):\n    return raw.get("MainPID")\n'
+                   'def show(unit):\n    return run(["systemctl", "show", unit, "-p", "LoadState,InvocationID"])\n')
+        self.assertEqual(property_read_violations('lifecycle.py', allowed), [])
+        self.assertEqual(len(property_read_violations('guardian.py', allowed)), 2, 'the readers are lifecycle only')
+
+
+# DC-PK1-LIFE Amendment 3 P2 (PK1-R-301): forgetting a group takes a Proven (a type only stop_proven and proven_all
+# make). Each such call passes, as its proven argument, a name the same function checks with isinstance(<name>, Proven)
+# before the call; the function itself refuses anything else first (TypeError).
+PROVEN_TAKERS = {'forget_group': 1}  # method: the index of its Proven argument
+
+
+class _ProvenCalls(_CallSites):
+    """Each call of a PROVEN_TAKERS method with its Proven argument and whether that name was checked by
+    isinstance(<name>, Proven) earlier in the same function."""
+
+    def __init__(self):
+        super().__init__()
+        self.checked = []
+
+    def visit_FunctionDef(self, node):
+        self.checked.append(set())
+        super().visit_FunctionDef(node)
+        self.checked.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        name = dotted(node.func) or ''
+        if name == 'isinstance' and len(node.args) == 2 and isinstance(node.args[0], ast.Name) \
+                and (dotted(node.args[1]) or '').split('.')[-1] == 'Proven' and self.checked:
+            self.checked[-1].add(node.args[0].id)
+        method = name.split('.')[-1]
+        if method in PROVEN_TAKERS and name != method:
+            index = PROVEN_TAKERS[method]
+            arg = node.args[index] if len(node.args) > index else None
+            ok = isinstance(arg, ast.Name) and bool(self.checked) and arg.id in self.checked[-1]
+            self.found.append((method, self.where(), node.lineno, ok))
+        self.generic_visit(node)
+
+
+def proven_call_violations(source):
+    """(method, function, line) of every PROVEN_TAKERS call whose argument is not a name checked to be a Proven."""
+    visitor = _ProvenCalls()
+    visitor.visit(ast.parse(source))
+    return [(method, where, line) for method, where, line, ok in visitor.found if not ok]
+
+
+class GuardPk1F3Proven(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P2 (PK1-R-301) structural rule over the lifecycle scope, with planted negatives."""
+
+    def test_pk1_r301_p2_a_group_is_forgotten_only_with_a_checked_proven(self):
+        base = ROOT / 'scripts/product/m4measure'
+        calls = 0
+        for rel in LIFECYCLE_SCOPE:
+            source = (base / rel).read_text()
+            with self.subTest(file=rel):
+                self.assertEqual(proven_call_violations(source), [], rel)
+            visitor = _ProvenCalls()
+            visitor.visit(ast.parse(source))
+            calls += len(visitor.found)
+        self.assertGreaterEqual(calls, 1, 'the guardian forgets a group: the rule sees that call')
+        taker = ast.parse((base / 'lifecycle.py').read_text())
+        forget = [n for n in ast.walk(taker) if isinstance(n, ast.FunctionDef) and n.name == 'forget_group']
+        self.assertEqual(len(forget), 1)
+        first = [n for n in forget[0].body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))][0]
+        self.assertIsInstance(first, ast.If, 'forget_group checks its Proven as its first statement')
+        self.assertIn('Proven', ast.unparse(first.test))
+        self.assertIsInstance(first.body[0], ast.Raise)
+
+    def test_pk1_p2_negatives_a_forget_without_a_checked_proven_is_refused(self):
+        planted = (
+            'def done(m, group):\n    m.forget_group(group, None)\n',
+            'def done(m, group, proof):\n    m.forget_group(group, proof)\n',
+            'def done(m, group, p):\n    if p:\n        m.forget_group(group, p)\n',
+            'def done(m, group, p, q):\n    if isinstance(q, lifecycle.Proven):\n        m.forget_group(group, p)\n',
+            'def done(m, group):\n    m.forget_group(group)\n',
+        )
+        for source in planted:
+            with self.subTest(source=source):
+                self.assertEqual([m for m, _w, _l in proven_call_violations(source)], ['forget_group'], source)
+        allowed = ('def done(m, group, p):\n    if not isinstance(p, lifecycle.Proven):\n        return\n'
+                   '    m.forget_group(group, p)\n')
+        self.assertEqual(proven_call_violations(allowed), [])
 
 
 if __name__ == '__main__':

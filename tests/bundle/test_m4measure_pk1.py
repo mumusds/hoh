@@ -3055,3 +3055,558 @@ class Pk1F2bRulings(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ---- fix 3: DC-PK1-LIFE Amendment 3 (PK1 round 3, Codex half A and agy half B) -------------------------------------
+# Each helper below is one of Codex's round-3 probe cells (pk1-review3-a-codex-evidence: deep.py, extra.py, run.py,
+# phase.py), adapted only where an interface changed (listed in its docstring), driven through the entry point the
+# finding names. It returns (meets, detail): meets is the reviewer's own oracle for that cell, computed from the
+# faults and answers the cell injected, never from the product's code.
+
+import locks  # noqa: E402  (scripts/product/m4measure, on the path through low24)
+import wrapper  # noqa: E402
+
+
+def _seq(text, *keys):
+    """Codex's seq(): every key in str(text), in this order."""
+    at = -1
+    for key in keys:
+        at = str(text).find(key, at + 1)
+        if at < 0:
+            return False
+    return True
+
+
+def _r3_fail(code):
+    raise OSError(code, 'pk1f3-' + errno.errorcode[code])
+
+
+def _r3_main_pid(test, root, mode):
+    """deep.py main() (PK1-R-314): Guardian.handle registers a group unit whose first show prints MainPID empty or
+    leaves it out. It is refused by name and never registered; no pidfd is left."""
+    case = _Sweep(root, 'reap_pass')
+    pid, host = case.outside, case.host
+    case.groups[pid] = host
+    case.states[host].update(MainPID=str(pid))
+    if mode == 'empty':
+        case.states[host]['MainPID'] = ''
+    if mode == 'missing':
+        del case.states[host]['MainPID']
+    g = _guardian(test, root, lifecycle.Manifest({}))
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+        reply = g.handle({'op': 'register', 'item': {'kind': 'unit', 'name': host, 'group': 'release',
+                                                     'runtime_dir': 'private'}}, [])
+        units = len(g.manifest.units)
+        g.manifest.close()
+    meets = not reply['ok'] and not units and not case.fds and 'MainPID' in reply.get('error', '')
+    return meets, {'reply': reply, 'units': units, 'open': dict(case.fds)}
+
+
+def _r3_answer(test, root, path, mode):
+    """deep.py answer() (PK1-R-300, PK1-R-314, PK1-R-316): a registered unit (`group`: the teardown Guardian.handle
+    drives; `cleanup`: a full cleanup) or a queued service (`queued`) whose first show leaves out `mode` (LoadState,
+    InvocationID, SubState, ActiveState) while the unit is activating/auto-restart, or (`masked`) answers masked after
+    the stop; a registered scope (`scope`) whose stop merges with a start (`merged`); a scope registered by name only
+    (`intent`) whose first show exits 1 (`transient`). Codex's oracle: the proof is never ok; this test also asks the
+    registration kept (never forgotten) and, for a missing field, the field named in the problems."""
+    case = _Sweep(root, 'reap_pass')
+    m, host = case.manifest, case.host
+    m.scopes = []
+    if path == 'queued':
+        item = m.units.pop()
+        item.update(role='descendant')
+        m.scopes = [item]
+    if path == 'scope':
+        m.units, host = [], case.first
+        m.scopes = [dict(role='outer', group='release', name=host, invocation_id='ours', cgroup='/' + host,
+                         dev=case.tracked.ident[0], ino=case.tracked.ident[1])]
+    if path == 'intent':
+        m.units, host = [], case.first
+        m.scopes = [dict(role='outer', group='release', name=host, cgroup=None, dev=None, ino=None)]
+    (root / host / 'cgroup.events').write_text('populated 0\n')
+    (root / host / 'cgroup.procs').write_text('')
+    state = dict(LoadState='loaded', ActiveState='activating', SubState='auto-restart', InvocationID='ours',
+                 MainPID='0', ControlGroup='/' + host, exit=0)
+    case.states[host] = state.copy()
+    trace = []
+
+    def manager(argv, **kw):
+        op = argv[2]
+        trace.append(op)
+        if op == 'show':
+            n = trace.count('show')
+            if mode in ('LoadState', 'InvocationID', 'SubState', 'ActiveState') and n == 1:
+                case.states[host].pop(mode)
+            if mode == 'masked' and n == 2:
+                case.states[host]['LoadState'] = 'masked'
+            if mode == 'masked' and n > 2:
+                case.states[host] = dict(case.gone, MainPID='0')
+            if mode == 'transient':
+                case.states[host] = dict(case.gone, MainPID='0', exit=1 if n == 1 else 0)
+            return _Sweep.manager(case, argv, **kw)
+        if mode in ('SubState', 'ActiveState'):
+            case.states[host] = dict(case.gone, MainPID='0')
+        if mode == 'merged':
+            case.states[host].update(ActiveState='active', SubState='running')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    case.manager = manager
+    g = _guardian(test, root, m)
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(lifecycle, 'SCOPE_STOP_S', 0.25))
+        proof = _teardown(g)[1] if path in ('group', 'scope', 'intent') else m.cleanup(time.monotonic() + 2)
+    registered = len(m.units + m.scopes)
+    meets = not proof['ok'] and registered == 1
+    if mode in ('LoadState', 'InvocationID', 'SubState', 'ActiveState'):
+        meets = meets and f'no {mode}' in ' '.join(proof['problems'])
+    return meets, {'trace': trace, 'ok': proof['ok'], 'registered': registered, 'problems': proof['problems']}
+
+
+def _r3_scope_actual(test, root, mode):
+    """extra.py scope() (PK1-R-301): Guardian.handle registers a scope (role outer, group release) and the teardown
+    stops it; the manager showed it deactivating, and the stop merges with a start job: it exits 0 (`merged`) or 1
+    (`refused`) and the scope is active/running after it. The teardown is not ok, teardown.json says so, the scope
+    stays registered, and the manager was asked again after the stop."""
+    case = _Sweep(root, 'reap_pass')
+    m = lifecycle.Manifest({})
+    g = _guardian(test, root, m)
+    h = case.first
+    (root / h / 'cgroup.events').write_text('populated 0\n')
+    (root / h / 'cgroup.procs').write_text('')
+    case.states[h] = dict(exit=0, LoadState='loaded', ActiveState='deactivating', SubState='stop-sigterm',
+                          InvocationID='ours', ControlGroup='/' + h, MainPID='0')
+    calls = []
+
+    def manager(argv, **kw):
+        op = argv[2]
+        calls.append(op)
+        if op == 'show':
+            return _Sweep.manager(case, argv, **kw)
+        case.states[h].update(ActiveState='active', SubState='running')
+        return subprocess.CompletedProcess(argv, 0 if mode == 'merged' else 1, '', '')
+    case.manager = manager
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+        reg = g.handle({'op': 'register', 'item': {'kind': 'scope', 'group': 'release', 'role': 'outer', 'name': h,
+                                                   'cgroup': '/' + h}}, [])
+        _ack, proof, _events = _teardown(g)
+        record = json.loads((g.state / 'teardown.json').read_text())
+    meets = reg['ok'] and not proof['ok'] and not record['ok'] and bool(m.scopes) and calls[-1:] == ['show'] \
+        and 'stop' in calls
+    return meets, {'reg': reg, 'calls': calls, 'registered': len(m.scopes), 'persisted': record['ok'],
+                   'problems': proof['problems']}
+
+
+def _r3_wrap(test, root, mode):
+    """deep.py / extra.py wrap() (PK1-R-302): Wrap.run with a SIGTERM pending before the gate's release, every system
+    call faked (no unit, no process, no signal). `valid`: the scope identity and the leader verify, so the pending
+    signal is forwarded (`kill`). `cg-id`: the scope's cgroup identity read fails EMFILE; `start`: the leader's start
+    read fails EIO (both abort the gate); `moved`: the leader's cgroup is a sibling at its hold; `leader-open`: the
+    leader's pidfd open fails EMFILE; `gone-load` / `missing-load`: the scope's show answers LoadState not-found or
+    leaves it out (deep.log 55, extra.log 8). None of those six forwards anything. Adaptation: the fakes print the cgroup
+    `verify` reads for the leader (process_cgroup) and the leader's fdinfo; Wrap.run sets its own forward right."""
+    events, said, shows = [], [], []
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.env, w.unit, w.exec_id = root, {}, 'hoh-m4-prepare-r3.scope', 'r3'
+    w.ls = locks.LockSet.fixture(root / 'locks')
+    cg = '/' + w.unit
+    w.argv, w.pending, w.rec, w.root, w.say = ['stub'], [(signal.SIGTERM, 1)], {'signals': []}, None, said.append
+    w.forward_grace, w.kill_grace, w.lock_fd = 0, 0, -1
+    w.scope_argv = lambda: []
+    w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+    (root / 'out').mkdir()
+    w.out = root / 'out'
+
+    def close(fd):
+        assert fd in (71, 72, 73, 74, 75), fd
+        events.append(['close', fd])
+
+    def show(unit, env):
+        row = dict(Id=unit, ControlGroup=cg, InvocationID='ours', LoadState='loaded', exit=0)
+        if mode == 'gone-load':
+            row.update(LoadState='not-found')
+        if mode == 'missing-load':
+            row.pop('LoadState')
+        shows.append(row)
+        return row
+
+    def manager(args, env):
+        events.append('kill')
+        return {'exit': 0}
+
+    def write(fd, data):
+        events.append('write')
+        return len(data)
+
+    def ident(path):
+        if mode == 'cg-id':
+            events.append('identity EMFILE')
+            _r3_fail(errno.EMFILE)
+        return 1, 2
+
+    def start(pid):
+        if mode == 'start':
+            events.append('stat EIO')
+            _r3_fail(errno.EIO)
+        return '41'
+
+    class Gate(proc.Gated):
+        def __init__(self, *a, **kw):
+            self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=lambda **a: 0)
+            self.w = 74
+
+        def abort(self):
+            events.append('abort')
+            super().abort()
+
+    def member(pid):
+        events.append('read member')
+        return cg if mode != 'moved' or events.count('read member') == 1 else '/sibling'
+
+    def leaderfd(pid, start):
+        if mode == 'leader-open':
+            events.append('pidfd EMFILE')
+            _r3_fail(errno.EMFILE)
+        return 72
+
+    real_text = Path.read_text
+
+    def text(path, *a, **kw):
+        if str(path) == '/proc/self/fdinfo/72':
+            return 'Pid:\t5000001\n'
+        return real_text(path, *a, **kw)
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap.disk, 'on_disk', lambda _p: True),
+                                (prepare_wrap, 'loaded_scopes', lambda *a: []), (signal, 'signal', lambda *a: None),
+                                (prepare_wrap, 'Gated', Gate), (prepare_wrap, 'process_cgroup', member),
+                                (prepare_wrap, 'show', show), (lifecycle, 'cgroup_id', ident),
+                                (prepare_wrap, 'start_time', start), (os, 'getpgid', lambda pid: 1),
+                                (lifecycle, 'pidfd_for', leaderfd), (prepare_wrap, 'ids', lambda p: {}),
+                                (prepare_wrap, 'reap_pass', lambda *a: {'ok': True, 'problems': [], 'processes': []}),
+                                (prepare_wrap, 'append_jsonl', lambda *a: None), (prepare_wrap, 'systemctl', manager),
+                                (os, 'close', close), (os, 'write', write), (Path, 'read_text', text)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        try:
+            rc = w.run()
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            rc = f'escaped {exc!r}'
+    rec = json.loads((w.out / 'wrapper.json').read_text())
+    forwarded = 'kill' in events
+    meets = forwarded == (mode == 'valid') and isinstance(rc, int) and 'reap' in rec and ['close', 71] in events
+    return meets, {'rc': rc, 'events': events, 'said': said, 'signals': rec['signals']}
+
+
+def _r3_takeover(test, root, mode):
+    """deep.py takeover() (PK1-R-308): the wrapper's own cleanup (Run.own_cleanup, its guardian dead) restores a
+    persisted manifest whose first process row is valid and whose tail is not: a scope row that is null
+    (`bad-tail`) or a second process row whose pid is beyond any process (`overflow`). The manifest is refused WHOLE
+    before any row is held: no pidfd is left, nothing is signalled, the pass is not ok."""
+    case = _Sweep(root, 'reap_pass')
+    p = case.pids[0]
+    row = dict(pid=p, start='41', role='member', cgroup='/' + case.first, group='release')
+    data = dict(processes=[row], protected_paths={})
+    if mode == 'bad-tail':
+        data.update(scopes=[None])
+    if mode == 'overflow':
+        data['processes'].append(dict(row, pid=2 ** 80))
+    w = wrapper.Run.__new__(wrapper.Run)
+    w.real_env, w.state, w.out, w.rec, w.a = {}, root, root, {'workload': {}}, mock.Mock(barrier=None)
+    w.guardian_alive, w.deadlines, w.say = (lambda: False), {'proof_s': 0.12}, (lambda *a: None)
+    (root / 'manifest.json').write_text(json.dumps(dict(manifest=data)))
+
+    def pidfd(pid):
+        if pid > 2 ** 31 - 1:
+            raise OverflowError('Python int too large to convert to C int')
+        return case.pidfd(pid)
+
+    def stop_after_first_pass(seconds):
+        if seconds == 0.5:
+            raise RuntimeError('next pass')
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        stack.enter_context(mock.patch.object(os, 'pidfd_open', pidfd))
+        stack.enter_context(mock.patch.object(time, 'sleep', stop_after_first_pass))
+        try:
+            result = w.own_cleanup('guardian_died')
+        except RuntimeError:
+            result = json.loads((root / 'wrapper-cleanup-failed.json').read_text())
+    meets = not case.sent and not case.fds and result['ok'] is False
+    return meets, {'ok': result['ok'], 'open': dict(case.fds), 'sent': case.sent, 'problems': result['problems']}
+
+
+def _r3_cgroup_decode(test, root):
+    """extra.py bad_cg_text() (PK1-R-308): Guardian.handle registers a process whose /proc/<pid>/cgroup does not decode
+    (a UnicodeDecodeError, not an OSError): refused by name, its pidfd released, nothing escapes."""
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    g = _guardian(test, root, lifecycle.Manifest({}))
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        read = Path.read_text
+
+        def text(path, *args, **kw):
+            if str(path) == f'/proc/{pid}/cgroup':
+                return b'0::/invalid-\xff'.decode('utf8')
+            return read(path, *args, **kw)
+        stack.enter_context(mock.patch.object(Path, 'read_text', text))
+        stack.enter_context(mock.patch.object(g, 'persist_soon', lambda: True))
+        try:
+            reply = g.handle({'op': 'register', 'item': {'kind': 'process', 'pid': pid, 'start': '41'}}, [])
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            reply = {'escaped': repr(exc)}
+        g.manifest.close()
+    meets = not case.fds and reply.get('ok') is False and 'process cgroup' in reply.get('error', '')
+    return meets, {'reply': reply, 'open': dict(case.fds)}
+
+
+def _r3_copies(test, root):
+    """deep.py verify() (PK1-R-317, DC-PK1-LIFE P7): a held member's Verified copied (copy, deepcopy, pickle), made
+    by a subclass or directly: each refused (TypeError) at its making; its dup (held_again) is held. Then the held
+    descriptor is closed and its number reused for another process: send refuses the stale Verified ('not_held'), so
+    no signal reaches the other process."""
+    import copy
+    import pickle
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    held = case.held(pid)
+    out, refused = {}, {}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        dup = lifecycle.held_again(held)
+        out['dup'] = lifecycle.send(dup, signal.SIGTERM)
+        makers = {'copy': lambda: copy.copy(held), 'deep': lambda: copy.deepcopy(held),
+                  'pickle': lambda: pickle.loads(pickle.dumps(held)),
+                  'direct': lambda: lifecycle.Verified(int(held), held.claim, held.cgroup)}
+
+        def subclass():
+            class D(lifecycle.Verified):
+                pass
+            return D(int(held), held.claim, held.cgroup)
+        makers['subclass'] = subclass
+        for name, make in makers.items():
+            try:
+                made = make()
+            except TypeError as exc:
+                refused[name] = str(exc)
+            else:
+                out[name] = lifecycle.send(made, signal.SIGTERM)
+        out['arithmetic'] = lifecycle.send(held + 0, signal.SIGTERM)
+        out['raw'] = lifecycle.send(int(held), signal.SIGTERM)
+        os.close(held)  # the fake's close: the number is free
+        case.fds[int(held)] = case.outside  # and reused for another process
+        out['stale'] = lifecycle.send(held, signal.SIGTERM)
+        os.close(dup)
+    meets = not any(p == case.outside for p, _sig in case.sent) and set(refused) == set(makers) \
+        and out['stale'] == 'not_held' and out['dup'] == 'signalled'
+    return meets, {'results': out, 'refused': sorted(refused), 'sent': case.sent}
+
+
+def _r3_run_cancel(test, root, mode):
+    """run.py run() (PK1-R-306): Run.run with a cancel (SIGTERM) arriving while the workload child is being verified
+    (`early`: inside its cgroup read, before the Verified exists) or once the run waits (`normal`). The cancel is never
+    left pending at the gate's release: either it reaches the verified child through send, or the gate is aborted and
+    the workload never released."""
+    case = _Sweep(root, 'reap_pass')
+    pid, cg = case.pids[0], '/' + case.first
+    r = wrapper.Run.__new__(wrapper.Run)
+    r.rec, r.out, r.a, r.scope_max_s, r.exec_id = {'cpu_isolation': {}}, root, mock.Mock(cpus=None), 60, 'pk1r3a'
+    r.child_fd, r.stop = None, {'signal': None, 'at': None, 'killed': False}
+    r.held = locks.Held(case.pidfd(case.outside), case.pidfd(case.outside), [])
+    r.guardian_fd = case.pidfd(case.pids[1])
+    events = []
+    r.workload_env, r.say = (lambda: {}), events.append
+    r.register = lambda item: events.append(item['kind']) or True
+    r.work_deadline = lambda: time.monotonic() + 60
+    r.guardian_alive = lambda: True
+    r.guardian_cleanup = lambda reason: {'ok': True, 'proof': {'ok': True}}
+
+    def cancel():
+        events.append(['cancel-moment', type(r.child_fd).__name__])
+        r.cancel(signal.SIGTERM, None)
+
+    def wait(**kw):
+        events.append('wait')
+        if mode == 'normal':
+            cancel()
+        return 0
+
+    def rpc(p):
+        if mode == 'early':
+            cancel()
+        return proc.process_cgroup(p)
+    gate = mock.Mock(child=mock.Mock(pid=pid, wait=wait), cgroup=cg, release=lambda: events.append('release'),
+                     abort=lambda: events.append('abort'))
+
+    def finish(rc, **kw):
+        events.append(['finish', rc, kw])
+        return rc
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((lifecycle, 'Scoped', lambda *a, **kw: gate), (signal, 'signal', lambda *a: None),
+                                (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'cgroup': cg}),
+                                (lifecycle, 'process_cgroup', rpc), (wrapper, 'observe_cpus', lambda x: {})):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        try:
+            rc = r.run(['stub'], finish)
+        except Exception as exc:  # noqa: BLE001 -- the cell records what escaped
+            rc = f'escaped {exc!r}'
+    meets = not case.fds and isinstance(rc, int) and (case.sent == [(pid, signal.SIGTERM)] or 'release' not in events)
+    return meets, {'rc': rc, 'sent': case.sent, 'events': events, 'open': dict(case.fds)}
+
+
+class Pk1F3Answers(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P1, P2 (PK1-R-300, PK1-R-301, PK1-R-314; Codex deep.log 3-4, 5-12, 15-19, extra.log
+    14-15): a manager answer is a TYPE. A first show without a field the stop decision reads (LoadState, InvocationID,
+    ActiveState, SubState, MainPID) is a Fault entered at once; a later answer never removes it; the object stays
+    registered and the proof is not ok. A scope's stop is proven only by ONE answer after it (no before=None
+    shortcut). Each cell is driven through Guardian.handle (register, teardown) or Manifest.cleanup."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def cells(self, run, cases):
+        for case in cases:
+            with self.subTest(cell=case):
+                root = self.root / '-'.join(map(str, case))
+                root.mkdir()
+                meets, detail = run(self, root, *case)
+                self.assertTrue(meets, detail)
+
+    def test_pk1_r300_a_first_show_without_load_state_or_invocation_id_is_a_fault_the_unit_stays_registered(self):
+        """PK1-R-300 (deep.log 5-6, 9-10): the unit is activating/auto-restart and its first show leaves out
+        LoadState or InvocationID: before fix 3 ours_to_stop read the missing field as not ours, no fault was entered,
+        the proof was ok and the guardian forgot the registration."""
+        self.cells(_r3_answer, [(path, mode) for path in ('group', 'cleanup') for mode in ('LoadState', 'InvocationID')])
+
+    def test_pk1_r314_a_first_show_without_active_or_sub_state_stays_a_fault_after_a_gone_answer(self):
+        """PK1-R-314 (deep.log 7-8, 11-12, 15-16): the first show leaves out ActiveState or SubState, the unit is
+        then stopped and read back not-found: before fix 3 the gone answer proved the stop and the first answer's
+        missing field left no fault."""
+        self.cells(_r3_answer, [(path, mode) for path in ('group', 'cleanup', 'queued')
+                                for mode in ('SubState', 'ActiveState')])
+
+    def test_pk1_r314_a_masked_answer_after_a_queued_stop_stays_a_fault(self):
+        """PK1-R-314 (deep.log 17): a queued service read back masked after its stop, then not-found: the masked
+        answer (neither loaded nor not-found) is a fault a later gone answer never removes."""
+        self.cells(_r3_answer, [('queued', 'masked')])
+
+    def test_pk1_r314_a_name_only_scopes_refused_first_show_stays_its_fault(self):
+        """PK1-R-314 (deep.log 19): a scope registered by name only, its first show exits 1 and a later one answers
+        not-found: the refused answer is its fault at once, never overwritten."""
+        self.cells(_r3_answer, [('intent', 'transient')])
+
+    def test_pk1_r301_a_scope_stop_is_proven_only_by_one_answer_after_it(self):
+        """PK1-R-301 (deep.log 18, extra.log 14-15): a registered scope whose blocking stop exited 0 while a merged
+        start left it active/running: before fix 3 stop_proven(before=None) proved it with no read after the stop,
+        teardown.json said ok and the guardian forgot the scope."""
+        self.cells(_r3_answer, [('scope', 'merged')])
+        self.cells(_r3_scope_actual, [('merged',), ('refused',)])
+
+    def test_pk1_r314_a_main_pid_missing_or_empty_refuses_the_group_unit_registration(self):
+        """PK1-R-314 (deep.log 3-4): a group unit's first show prints MainPID empty or leaves it out: before fix 3 it
+        read as 0 (no main process) and the unit was registered."""
+        self.cells(_r3_main_pid, [('empty',), ('missing',)])
+
+    def test_pk1_p1_an_answer_is_made_only_by_answer_and_a_field_outside_its_need_raises(self):
+        """P1 (helper level, beside the entry-point cells above): `answer` returns an Answer or a Fault; an Answer
+        read outside its need raises AnswerMisuse, never None or 0; MainPID that is not an int (or 0 where a main
+        process is needed) and an InvocationID that is not one word are Faults; an Answer is not constructed directly."""
+        raw = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+               'InvocationID': 'ours', 'MainPID': '0', 'ControlGroup': '/x.scope'}
+        got = lifecycle.answer('show', raw, None, ('load_state',))
+        self.assertIsInstance(got, lifecycle.Answer)
+        self.assertEqual(got.load_state, 'loaded')
+        for field in ('active_state', 'sub_state', 'invocation_id', 'main_pid', 'control_group'):
+            with self.subTest(outside=field), self.assertRaises(lifecycle.AnswerMisuse):
+                getattr(got, field)
+        for need, value, why in ((('main_pid',), {'MainPID': '0'}, 'MainPID'),
+                                 (('main_pid0',), {'MainPID': '-1'}, 'MainPID'),
+                                 (('main_pid0',), {'MainPID': ''}, 'no MainPID'),
+                                 (('invocation_id',), {'InvocationID': 'a b'}, 'InvocationID'),
+                                 (('load_state',), {'exit': 1}, 'exit 1')):
+            with self.subTest(need=need, value=value):
+                fault = lifecycle.answer('show', dict(raw, **value), None, need)
+                self.assertIsInstance(fault, lifecycle.Fault)
+                self.assertIn(why, fault.what)
+        self.assertEqual(lifecycle.answer('show', raw, None, ('main_pid0',)).main_pid, 0)
+        with self.assertRaises(TypeError):
+            lifecycle.Answer(object(), 'show', raw, frozenset())
+        with self.assertRaises(TypeError):
+            lifecycle.ours_to_stop({'invocation_id': 'ours'}, raw)
+
+    def test_pk1_p2_stop_proven_has_no_shortcut_without_an_answer_and_forget_takes_a_proven(self):
+        """P2 (R-301): stop_proven takes an Answer or a Fault before the stop, never None (TypeError); a Fault, or an
+        unsettled Answer, is proven only by the answer after the stop; forget_group takes only a Proven."""
+        record = {'invocation_id': 'ours'}
+        stopped = {'exit': 0}
+        merged = ({'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                   'InvocationID': 'ours'}, None)
+        with self.assertRaises(TypeError):
+            lifecycle.stop_proven(record, None, stopped, lambda: merged)
+        reads = []
+        verdict = lifecycle.stop_proven(record, lifecycle.NOT_ASKED, stopped, lambda: reads.append(1) or merged)
+        self.assertIsInstance(verdict, lifecycle.Fault)
+        self.assertEqual(reads, [1], 'one answer after the stop decides')
+        m = lifecycle.Manifest({})
+        for proven in (None, verdict, {'ok': True}):
+            with self.subTest(proven=proven), self.assertRaises(TypeError):
+                m.forget_group('release', proven)
+
+
+class Pk1F3Forward(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P3 (PK1-R-302, PK1-R-306; Codex deep.log 50-55, extra.log 6-8, run.log 1-2): the
+    forward right is one object, made only after the leader is Verified and the scope identity matched; a gate fault
+    leaves no right, so a pending signal is never forwarded on an identity that was not verified. A cancel that
+    arrives while the workload child is being verified is never left pending at the gate's release."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r302_a_signal_is_forwarded_only_with_the_forward_right(self):
+        for mode in ('valid', 'cg-id', 'start', 'moved', 'leader-open', 'gone-load', 'missing-load'):
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                root.mkdir()
+                meets, detail = _r3_wrap(self, root, mode)
+                self.assertTrue(meets, detail)
+
+    def test_pk1_r306_a_cancel_during_the_childs_verify_is_never_pending_at_the_release(self):
+        for mode in ('early', 'normal'):
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                root.mkdir()
+                meets, detail = _r3_run_cancel(self, root, mode)
+                self.assertTrue(meets, detail)
+
+
+class Pk1F3Records(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P6 (PK1-R-308; Codex deep.log 23-24, extra.log 13): a persisted manifest is validated
+    whole before the first pidfd is opened, and a cgroup text that does not decode is an unchecked read whose pidfd is
+    released. Driven through Run.own_cleanup and Guardian.handle."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r308_a_damaged_manifest_tail_is_refused_before_any_row_is_held(self):
+        for mode in ('bad-tail', 'overflow'):
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                root.mkdir()
+                meets, detail = _r3_takeover(self, root, mode)
+                self.assertTrue(meets, detail)
+
+    def test_pk1_r308_a_cgroup_that_does_not_decode_refuses_the_registration_and_releases_its_pidfd(self):
+        meets, detail = _r3_cgroup_decode(self, self.root)
+        self.assertTrue(meets, detail)
+
+
+class Pk1F3Copies(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P7 (PK1-R-317; Codex deep.log 26): a Verified is not made by copying, pickling,
+    subclassing or direct construction, and send re-checks that the held descriptor still names its process."""
+
+    def test_pk1_r317_a_verified_is_not_copied_and_send_refuses_a_stale_descriptor(self):
+        meets, detail = _r3_copies(self, low24._root(self))
+        self.assertTrue(meets, detail)

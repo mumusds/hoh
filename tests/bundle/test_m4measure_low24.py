@@ -2538,6 +2538,10 @@ class _CleanupSweep:
             return path_open(path, *args, **kw)
 
         def read_text(path, *args, **kw):
+            if str(path.parent) == '/proc/self/fdinfo' and path.name.isdigit() and int(path.name) in self.fds:
+                # DC-PK1-LIFE P7 (fix 3): send asks which process a held pidfd names now; a synthetic pidfd names the
+                # pid it was opened for (the fake cannot express that read otherwise; extension only).
+                return f'Pid:\t{self.fds[int(path.name)]}\n'
             if path.name == 'cgroup':
                 pid = int(path.parent.name)
                 self.hit('/proc/cgroup', 'process cgroup', pid)
