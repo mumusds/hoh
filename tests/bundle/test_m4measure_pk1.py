@@ -5902,7 +5902,9 @@ class Pk1F6bReports(unittest.TestCase):
         self.assertTrue(any('the terminal record not written' in line for line in _p11_lines(self.root, 'said')),
                         detail)
 
-    def test_pk1_f6b_prepare_wrap_finish_names_every_signal_no_landed_record_carries(self):
+    def test_pk1_f6b_prepare_wrap_finish_names_the_rows_no_landed_write_carried_and_unrecorded_the_pending_too(self):
+        """finish's NotWritten names the signal rows after the last landed write (what it had to make durable); the
+        handlers' reader (`unrecorded`) shows those and the pending list (what _fallback would add as late rows)."""
         said = []
         w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
         w.say, w.pending = said.append, [(signal.SIGHUP, 1.0)]
@@ -5910,8 +5912,8 @@ class Pk1F6bReports(unittest.TestCase):
         (self.root / 'file').write_text('')
         w.out = self.root / 'file' / 'out'
         failed = w.finish(1, result='FAIL')
-        self.assertEqual((type(failed).__name__, failed, failed.signals, w.durable),
-                         ('NotWritten', 1, frozenset({signal.SIGTERM, signal.SIGHUP}), 0), said)
+        self.assertEqual((type(failed).__name__, failed, failed.signals, w.durable, w.unrecorded()),
+                         ('NotWritten', 1, frozenset({signal.SIGTERM}), 0, [signal.SIGHUP, signal.SIGTERM]), said)
         w.out = self.root
         landed = w.finish(1, result='FAIL')
         self.assertEqual((type(landed).__name__, w.durable, w.unrecorded()), ('int', 1, [signal.SIGHUP]), said)
