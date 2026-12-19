@@ -573,12 +573,16 @@ class Wrap:
         write_json(self.out / 'wrapper.json', self.rec)
         self.durable = len(self.rec.get('signals') or ())  # P13: landed, its signal rows are durable
 
+    def unlanded_rows(self) -> list:
+        """DC-PK1-LIFE P13 (PK1-F6-BODY): the signals of the rows of rec['signals'] after the last landed write
+        (`durable`): what a write of wrapper.json has to make durable."""
+        return [signal.Signals[row['signal']] for row in (self.rec.get('signals') or [])[self.durable:]]
+
     def unrecorded(self) -> list:
         """DC-PK1-LIFE P13 (PK1-F6-BODY): the handler state no landed wrapper.json carries yet: the signals on_signal
-        took that are still on the pending list (no forward loop took them) and the signal rows after the last landed
-        write (`durable`). It is what this preparation's terminal record has to record."""
-        rows = (self.rec.get('signals') or [])[self.durable:]
-        return [sig for sig, _at in self.pending] + [signal.Signals[row['signal']] for row in rows]
+        took that are still on the pending list (no forward loop took them) and the rows no landed write carried
+        (`unlanded_rows`). It is what this preparation's terminal record has to record."""
+        return [sig for sig, _at in self.pending] + self.unlanded_rows()
 
     def finish(self, code: int, **data) -> int:
         """The terminal record (DC-PK1-LIFE M6): written in its own boundary. A record that cannot be written is said,
@@ -586,8 +590,8 @@ class Wrap:
         DC-PK1-LIFE N4 (PK1-R-214): it carries its reap field, `not run: <reason>` when no reap pass ran.
         DC-PK1-LIFE P12 (PK1-R-600): that rc is a lifecycle.NotWritten, so the Exit whose terminal record this is knows
         the record was not written (never a signal it let in discharged by it). P13: it names what it had to record,
-        every signal of the handler state no landed record carries (`unrecorded`: the pending list and the rows after
-        the last landed write)."""
+        the signals of the rows no landed write carried (`unlanded_rows`; the terminal record, _fallback, puts the
+        pending list's late rows in before it calls this)."""
         self.rec.update(data, exit=code, ended=now())
         self.rec.setdefault('reap', f'not run: {data.get("reason") or data.get("result") or "the preparation ended"}')
         try:
@@ -595,7 +599,7 @@ class Wrap:
         except OSError as exc:
             why = lifecycle.observed(lifecycle.at_step(exc, 'record write'), None, '').fault.render()
             self.say(f'FAIL: {self.out / "wrapper.json"} not written: {why} (the preparation ended with exit {code})')
-            return lifecycle.NotWritten(code or 1, signals=self.unrecorded())  # P13: what it had to record
+            return lifecycle.NotWritten(code or 1, signals=self.unlanded_rows())  # P13: what it had to record
         return code
 
     def release_lock(self, quiet: bool = False) -> list[str]:
