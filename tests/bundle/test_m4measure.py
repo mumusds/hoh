@@ -4330,6 +4330,195 @@ class C5Fix3Fix1(unittest.TestCase):
             run.a.feasibility=True
             self.assertEqual(run.workload_env()['HOH_M4_FEASIBILITY'],'1')
 
+class NoiseGone01(unittest.TestCase):
+    """NOISE-GONE-01 (S5b-4 step 2, .hoh-dev/m4t05/s5b4-c5/run/run-1.log: one unregistered_workload in 2036 windows, a
+    77 ms old process of the debug phase's own registered scope, comm '?', lost 'gone'): the pidfd whose exit record
+    closes the bracket of a reaped process was opened and bound after its tasks' states were read, so a process reaped
+    between its state read and pidfd_open (ESRCH), or before bound() read its start time, had no exit record and was
+    unregistered load. The pidfd is opened and bound before the states are read and held through the closing reads;
+    every other case stays fail closed."""
+    exit_records=C5Fix3.exit_records
+    def busy(self):
+        child=subprocess.Popen([sys.executable,'-c','while True: pass'])
+        self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
+        wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
+        return child
+    @staticmethod
+    def reap(child,reaped):
+        child.kill();child.wait();reaped.append(child.pid)
+    def after_state_read(self,child,reaped):
+        """Reaps the child right after its state was read runnable."""
+        real=admission.stat_fields
+        def stat(p,t=None):
+            f=real(p,t)
+            if p==child.pid and f[0]=='R' and not reaped:self.reap(child,reaped)
+            return f
+        return [(admission,'stat_fields',stat)]
+    def after_pidfd_open(self,child,reaped):
+        """Reaps the child right after a pidfd of it was opened, before its start time is read again."""
+        real=os.pidfd_open
+        def pidfd_open(p,*a):
+            fd=real(p,*a)
+            if p==child.pid and not reaped:self.reap(child,reaped)
+            return fd
+        return [(admission.os,'pidfd_open',pidfd_open)]
+    def after_binding(self,child,reaped):
+        """Reaps the child right after bound() read its start time again."""
+        real=admission.bound
+        def bound(p,s):
+            ok=real(p,s)
+            if p==child.pid and not reaped:self.reap(child,reaped)
+            return ok
+        return [(admission,'bound',bound)]
+    def reused(self,child,reaped):
+        """The child's pid names another process from the open of its pidfd on (every start time read after it differs),
+        and the child is reaped right after its state was read runnable."""
+        real_open,real_start=os.pidfd_open,admission.start_time;opened=[]
+        def pidfd_open(p,*a):
+            fd=real_open(p,*a)
+            if p==child.pid:opened.append(fd)
+            return fd
+        def start(p):
+            s=real_start(p)
+            return str(int(s)+1) if p==child.pid and opened else s
+        return self.after_state_read(child,reaped)+[(admission.os,'pidfd_open',pidfd_open),(admission,'start_time',start)]
+    @staticmethod
+    def held_fds(stack,held):
+        """Wraps the pidfd opens and closes installed now: `held['open']` the pidfds open, `held['overlap']` the pids whose
+        pidfd was opened while another was open, `held['opened']` the pids a pidfd was opened for."""
+        from unittest.mock import patch
+        inner_open,inner_close=os.pidfd_open,os.close
+        def pidfd_open(p,*a):
+            if held['open']:held['overlap'].append(p)
+            fd=inner_open(p,*a);held['open'].add(fd);held['opened'].append(p)
+            return fd
+        def close(fd):
+            held['open'].discard(fd);return inner_close(fd)
+        stack.enter_context(patch.object(admission.os,'pidfd_open',side_effect=pidfd_open))
+        stack.enter_context(patch.object(admission.os,'close',side_effect=close))
+    def sample_reaping(self,fakes_of,held=None,tries=50):
+        """admission.sample over every CPU, this process the runner, with the fakes `fakes_of(child, reaped)` patched for
+        a busy child of this test, which they reap at their point (listing it in `reaped`); retried with a new child
+        until one was reaped. Returns the child's tasks in the window, the window and the child's cgroup."""
+        from unittest.mock import patch
+        import contextlib
+        cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
+        for _ in range(tries):
+            child=self.busy();cg=proc.cgroup_of(child.pid);reaped=[]
+            with contextlib.ExitStack() as stack:
+                for target,name,fake in fakes_of(child,reaped):
+                    stack.enter_context(patch.object(target,name,side_effect=fake))
+                if held is not None:self.held_fds(stack,held)
+                w=admission.sample(cpus,me,True)
+            if reaped:return [t for t in w['tasks'] if t['pid']==child.pid],w,cg
+            child.kill();child.wait()
+        self.fail(f'no busy child was reaped at its point in {tries} samples')
+    @staticmethod
+    def verdict(mine,w,cg):
+        """The verdict over the child's tasks only (the other runnable tasks of this shared machine are not this
+        test's), its cgroup a registered tree cgroup."""
+        tree=dict(TREE,tree_cgroups=[cg],runner=None)
+        return admission.evaluate([dict(w,tasks=mine),window(w['mono']+1)],w['mono']-0.5,w['mono']+1.5,tree)
+    def test_noisegone01_a_task_reaped_between_its_state_read_and_the_pidfd_open_is_held_by_its_exit_record(self):
+        # The S5b-4 sample: read R, then reaped before pidfd_open could open its pidfd (ESRCH): no exit record closed its
+        # bracket and the task of a registered cgroup was unregistered load (lost=gone, comm '?').
+        if not self.exit_records():self.skipTest('this kernel keeps no exit record of a reaped process (PIDFD_INFO_EXIT)')
+        mine,w,cg=self.sample_reaping(self.after_state_read)
+        self.assertEqual([(t['identity'],t.get('closing'),t.get('lost'),t['comm']) for t in mine],
+                         [('held','exit',None,'?')],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['counts']['unregistered_workload']),('OK',0),v)
+    def test_noisegone01_a_process_reaped_between_its_pidfd_open_and_its_binding_is_never_load(self):
+        # Reaped after its pidfd was opened, before the start time read again could bind it: no state of it is read
+        # after that (it was never seen runnable), so it is no observation at all, whatever the kernel keeps.
+        mine,w,cg=self.sample_reaping(self.after_pidfd_open)
+        self.assertEqual(mine,[],'a process reaped before its pidfd was bound had no state read')
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['counts']['unregistered_workload']),('OK',0),v)
+    def test_noisegone01_the_pidfd_is_opened_and_bound_before_any_state_is_read(self):
+        # The start time, a pidfd opened, the start time read again (bound), the cgroup, the states; then the closing
+        # reads, and the pidfd closed before the next process is read.
+        from unittest.mock import patch
+        import contextlib
+        cpus=set(range(os.cpu_count() or 1))
+        for _ in range(50):
+            child=self.busy();pid=child.pid;log=[];fds=set()
+            real_open,real_close=os.pidfd_open,os.close
+            def pidfd_open(p,*a,pid=pid,log=log,fds=fds):
+                fd=real_open(p,*a)
+                if p==pid:log.append('open');fds.add(fd)
+                return fd
+            def close(fd,log=log,fds=fds):
+                if fd in fds:log.append('close');fds.discard(fd)
+                return real_close(fd)
+            def named(name,real,pid=pid,log=log):
+                def read(p,*a):
+                    if p==pid:log.append(name)
+                    return real(p,*a)
+                return read
+            with contextlib.ExitStack() as stack:
+                for target,name,fake in ((admission,'start_time',named('start',admission.start_time)),
+                                         (admission,'cgroup_of',named('cgroup',admission.cgroup_of)),
+                                         (admission,'stat_fields',named('state',admission.stat_fields)),
+                                         (admission.os,'pidfd_open',pidfd_open),(admission.os,'close',close)):
+                    stack.enter_context(patch.object(target,name,side_effect=fake))
+                w=admission.sample(cpus,None,True)
+            child.kill();child.wait()
+            if any(t['pid']==pid for t in w['tasks']):break
+        else:
+            self.fail('the busy child was never read runnable')
+        self.assertEqual(log,['start','open','start','cgroup']+['state']*log.count('state')+['cgroup','start','close'])
+    def test_noisegone01_without_an_exit_record_a_task_reaped_after_its_state_read_stays_load(self):
+        # Fail closed as before: a bound pidfd without an exit record (an older kernel) holds nothing.
+        def no_record(child,reaped):
+            return self.after_state_read(child,reaped)+[(admission,'exit_cgroup',lambda fd:None)]
+        mine,w,cg=self.sample_reaping(no_record)
+        self.assertEqual([(t['identity'],t.get('lost'),t.get('closing')) for t in mine],[('lost','gone',None)],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['lost']),('NOISE',{'gone':1}),v)
+    def test_noisegone01_a_pidfd_not_bound_by_the_start_time_closes_no_bracket(self):
+        # A pid that names another process once its pidfd was opened (its start time read again differs): that pidfd may
+        # be another process's, so the exit record behind it closes nothing and the reaped task stays lost=gone.
+        if not self.exit_records():self.skipTest('this kernel keeps no exit record: no pidfd could close the bracket')
+        mine,w,cg=self.sample_reaping(self.reused)
+        self.assertEqual([(t['identity'],t.get('lost'),t.get('closing')) for t in mine],[('lost','gone',None)],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['lost']),('NOISE',{'gone':1}),v)
+    def test_noisegone01_every_pidfd_is_closed_before_the_next_process_is_read(self):
+        # One pidfd per process per window, closed on every path before the next process is read: a process reaped after
+        # its states, one whose pidfd is not bound, one gone right after its binding, every other process of this
+        # machine, and a read that raises.
+        def pidfds():
+            out=0
+            for n in os.listdir('/proc/self/fd'):
+                try:out+='pidfd' in os.readlink(f'/proc/self/fd/{n}')
+                except OSError:pass
+            return out
+        from unittest.mock import patch
+        import contextlib
+        for name,fakes_of in (('reaped after its states',self.after_state_read),('not bound',self.reused),
+                              ('gone after its binding',self.after_binding)):
+            with self.subTest(path=name):
+                before=pidfds();held={'open':set(),'overlap':[],'opened':[]}
+                self.sample_reaping(fakes_of,held=held)
+                self.assertGreater(len(held['opened']),1,held['opened'])
+                self.assertEqual((held['open'],held['overlap'],pidfds()),(set(),[],before),held['opened'])
+        child=self.busy();real=admission.cgroup_of
+        def broken(p):
+            if p==child.pid:raise RuntimeError('a read that raises')
+            return real(p)
+        for name,fakes in (('every process',[]),('a read that raises',[(admission,'cgroup_of',broken)])):
+            with self.subTest(path=name):
+                before=pidfds();held={'open':set(),'overlap':[],'opened':[]}
+                with contextlib.ExitStack() as stack:
+                    for target,attr,fake in fakes:stack.enter_context(patch.object(target,attr,side_effect=fake))
+                    self.held_fds(stack,held)
+                    try:admission.sample(set(range(os.cpu_count() or 1)),None,True)
+                    except RuntimeError:self.assertTrue(fakes,'only the broken read raises')
+                    else:self.assertFalse(fakes,'the broken read raised nothing')
+                self.assertIn(child.pid,held['opened'])
+                self.assertEqual((held['open'],held['overlap'],pidfds()),(set(),[],before),held['opened'])
+
 class C5Fix3UserManager(unittest.TestCase):
     """Lead decision 2026-12-05 (C5-FIX3, option (ii)): m4_reference.declared_cgroups may name the user manager's own
     init.scope (user@UID.service/init.scope, CR-028 section 5.1's measurement/system-necessary service, declared item
