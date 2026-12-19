@@ -121,6 +121,12 @@ CLASSIFIED = {
                              'without a start, so the command is never released (Pk1F1TerminalRecord)'),
     'signal.Signals': ('listed', 'an enum lookup, no system call'),
     'signal.signal': ('listed', 'installs a handler for the process, not an object of the manifest'),
+    # DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): the Exit's mask and re-check around its terminal record
+    'signal.pthread_sigmask': ('listed', "the main thread's mask of an Exit's held signals around its terminal record: "
+                                         'fails only for an invalid how or signal (EINVAL), never reached; it changes no '
+                                         'object of the manifest (Pk1F5Deliveries)'),
+    'signal.sigpending': ('listed', "the Exit's re-check of a held signal's delivery after a terminal record's write: "
+                                    'fails only for a bad address (EFAULT), never reached (Pk1F5Deliveries)'),
     'socket.socket': ('listed', "the guardian's serve loop transport, outside the entry points (Guardian.handle is "
                                 'entered with its message)'),
     'socket.recv_fds': ('listed', "the guardian's serve loop transport, outside the entry points"),
