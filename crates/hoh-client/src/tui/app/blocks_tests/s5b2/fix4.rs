@@ -272,3 +272,138 @@ fn s5b12_fix4_r251_an_event_at_this_seq_ignores_a_later_descriptor() {
         "the block's own event at seq 10 keeps a later descriptor from replacing it"
     );
 }
+
+// DC-S5B3-SCANEND (AC-012-01). Each exit starts with a real host search
+// holding the bytes that displaced the open block's first window.
+#[test]
+fn s5b3_every_scan_exit_restores_the_evicted_window() {
+    use ActionLayer::{Expand, Fullscreen, Search};
+    use ScanExit::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScanExit {
+        Esc,
+        Fold,
+        Failure,
+        NoMatch,
+        Hit,
+        Replace,
+        InvalidQ29,
+        OtherQ30,
+        LeaveFullscreen,
+    }
+
+    let mut missing = Vec::new();
+    for exit in [
+        Esc,
+        Fold,
+        Failure,
+        NoMatch,
+        Hit,
+        Replace,
+        InvalidQ29,
+        OtherQ30,
+        LeaveFullscreen,
+    ] {
+        let name = format!("{exit:?}");
+        let (mut blocks, store) = opened(&[700_000]);
+        let other = "other text";
+        if exit == OtherQ30 {
+            add(&mut blocks, &store, &segmented(&store, 2, "other", other));
+        }
+        // Room for the window and even the small second body, but not
+        // the reservation for a search answer beside the window.
+        blocks.set_external(MAX_CACHED_BODY_BYTES - MAX_PAGE_BYTES - other.len());
+        assert!(blocks.window("big").is_some(), "{name}: initial window");
+        let first = (exit == Failure).then(|| {
+            store
+                .objects
+                .lock()
+                .expect("store")
+                .remove("big-seg00")
+                .expect("segment")
+        });
+        blocks.search_for(if exit == NoMatch { "Z" } else { "X" });
+        // The immediate Store has answered, but Blocks takes the reply only on poll.
+        assert_eq!(blocks.layers(), [Expand, Search], "{name}");
+        assert_eq!(blocks.slots(), 1, "{name}");
+        assert!(blocks.window("big").is_none(), "{name}: expected eviction");
+        bounded(&blocks, &name);
+
+        match exit {
+            Esc => assert!(blocks.back(), "{name}"),
+            Fold => blocks.fold(),
+            Failure => store.object("big-seg00", &first.expect("missing segment")),
+            NoMatch | Hit => {}
+            Replace => blocks.search_for("Y"),
+            InvalidQ29 => blocks.search_for(""),
+            OtherQ30 => {
+                blocks.select("other");
+                blocks.search_for("text");
+            }
+            LeaveFullscreen => {
+                blocks.full();
+                assert_eq!(blocks.layers(), [Expand, Search, Fullscreen], "{name}");
+                assert!(blocks.back(), "{name}");
+            }
+        }
+        settle(&mut blocks, &name, |b| b.slots() == 0);
+        match exit {
+            Esc | LeaveFullscreen => assert_eq!(blocks.layers(), [Expand], "{name}"),
+            Fold => {
+                assert!(!blocks.is_expanded("big"), "{name}");
+                assert!(blocks.window("big").is_none(), "{name}: hidden reload");
+                blocks.open();
+            }
+            Failure => assert!(text(&blocks, "big").contains("读取失败"), "{name}"),
+            NoMatch | Replace => {
+                let rows = text(&blocks, "big");
+                let query = if exit == Replace {
+                    "搜索 Y"
+                } else {
+                    "搜索 Z"
+                };
+                assert!(
+                    rows.contains(query) && rows.contains("无匹配"),
+                    "{name}: {rows}"
+                );
+            }
+            Hit => assert_eq!(blocks.match_offset(), Some(700_000), "{name}"),
+            InvalidQ29 => {
+                assert!(text(&blocks, "big").contains("查询无效"), "{name}");
+                assert_eq!(*store.searches.lock().expect("store"), 1, "{name}: L5");
+            }
+            OtherQ30 => {
+                assert_eq!(blocks.anchored().as_deref(), Some("other"), "{name}");
+                assert_eq!(blocks.match_offset(), Some(6), "{name}");
+            }
+        }
+        assert!(blocks.is_expanded("big"), "{name}");
+        if blocks.window("big").is_none()
+            && !matches!(blocks.body_load("big"), Some(BodyLoad::Loading { .. }))
+        {
+            missing.push(name);
+        }
+    }
+    assert!(missing.is_empty(), "no window or load after {missing:?}");
+}
+
+#[test]
+fn s5b3_esc_releases_kept_matches_before_reloading_the_window() {
+    let (mut blocks, _store) = opened(&[700_000]);
+    blocks.search_for(MARK);
+    settle(&mut blocks, "match", |b| b.slots() == 0);
+    assert_eq!(blocks.match_offset(), Some(700_000));
+    one_page_left(&mut blocks);
+
+    // With no answer outstanding, Esc can give the matches' bytes back
+    // immediately. A poll would mask a stale charge by serving the queue.
+    assert!(blocks.back());
+    assert_eq!(blocks.layers(), [ActionLayer::Expand]);
+    assert!(
+        matches!(blocks.body_load("big"), Some(BodyLoad::Loading { .. })),
+        "Esc left the window waiting despite a whole page of free space"
+    );
+    blocks.poll();
+    assert!(blocks.window("big").is_some());
+}
