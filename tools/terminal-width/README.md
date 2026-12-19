@@ -69,6 +69,14 @@ Because `crates/hoh-width/src/classify.rs` and `crates/hoh-width/src/width_serde
 measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
 produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
 (never hand-editing digests in `identity.json` or `manifest.json`).
+The committed `identity.json` stays the provenance of the run that measured the tables. Its
+`measurer.sources_sha256` still names the files as they were then:
+`crates/hoh-client/src/width/classify.rs` is `780490d980ad962ffc9e68a1c5b3eaf684e08ba5bb4c5bb724f778020bda5deb`
+and `crates/hoh-client/src/width_serde.rs` is `4fa840cb333b2485adf3a1fcd1523425db6ed49f089b298ef2c511c8a6173a05`.
+`classify.rs` moved byte-equal into `crates/hoh-width/src/classify.rs` (same digest).
+`width_serde.rs` changed by the move into `crates/hoh-width/src/width_serde.rs`
+(`4fa840cb333b2485adf3a1fcd1523425db6ed49f089b298ef2c511c8a6173a05` -> `bdc19fa3f297eaf1d21e6c15ab54f455b86b1227d2ad59fd0e200a95aedc3422`).
+The next measurement's identity differs on these keys by design; `identity.json` is not rewritten here.
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads

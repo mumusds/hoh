@@ -2740,7 +2740,7 @@ class SpawnScan(unittest.TestCase):
         found=[(e['file'],e['item']) for e in manifest['sites']+manifest['stderr_sites'] for _ in range(e['count'])]
         self.assertEqual(s.judge(found,manifest),[])
         self.assertEqual(s.classify(manifest)[1],[])
-        self.assertEqual(manifest['client_files'],['crates/hoh-client/src/'])
+        self.assertEqual(manifest['client_files'],['crates/hoh-client/src/','crates/hoh-width/src/'])
     def test_a_client_file_never_names_stderr_by_its_path(self):
         # CLT-1254: the one check with no type to resolve.
         s=self.scan()
@@ -2750,6 +2750,20 @@ class SpawnScan(unittest.TestCase):
             m={'client_files':['crates/hoh-client/src/']}
             self.assertIn('names stderr by its path',' '.join(s.path_problems(m,root)))
             f.write_text('fn f() {}');self.assertEqual(s.path_problems(m,root),[])
+    def test_a_width_crate_file_never_names_stderr_by_its_path(self):
+        # Amendment 8 Q4: the shipped client_files list now covers crates/hoh-width/src/.
+        s=self.scan()
+        manifest=json.loads((ROOT/'scripts/product/spawn-sites.json').read_text())
+        self.assertEqual(manifest['client_files'],['crates/hoh-client/src/','crates/hoh-width/src/'])
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            f=root/'crates/hoh-width/src/a.rs'
+            f.parent.mkdir(parents=True)
+            f.write_text('fn f() { let _ = std::fs::File::create("/dev/stderr"); }')
+            problems=s.path_problems(manifest, root)
+            self.assertIn('crates/hoh-width/src/a.rs: a client file names stderr by its path (/dev/stderr), around its writer', problems)
+            f.write_text('fn f() {}')
+            self.assertEqual(s.path_problems(manifest, root), [])
     def test_no_allow_hides_a_place_and_tokios_process_starts_are_named(self):
         # CLT-1450, CLT-1452: the scan forces its three lints, so persistence's allow (or any other) hides nothing.
         # CLT-1454 (3): tokio's process starts are in the configuration; unresolved while no member enables the

@@ -4,9 +4,13 @@
 //! because that crate does not exist. Each bullet also has a planted fixture that violates only
 //! that bullet; the check must fail and name it. Nothing here is an acceptance result.
 //!
-//! W4 reads rustdoc JSON. The installed stable help still marks `--output-format json` unstable.
-//! Amendment 8 Q2 replaces that stop with a judgement; until the judge lands, the surface test
-//! fails because the check still stops.
+//! W4 reads rustdoc JSON (`format_version` 61) from
+//! `RUSTC_BOOTSTRAP=hoh_width cargo rustdoc --offline --locked -p hoh-width --lib -- -Z unstable-options --output-format json`,
+//! and a second run with `--document-private-items`. `--offline` is not a selection flag; it keeps
+//! the check from downloading. The bootstrap value is set only in the check's child environment.
+//! `StructuralPartialEq` is allowed: rustc emits it beside `derive(PartialEq)` / `Eq` and it is
+//! not `is_synthetic`. A body-only closure is not in this JSON; the closure bullet is an `Fn`,
+//! `FnMut` or `FnOnce` bound in a public signature.
 
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
@@ -106,8 +110,9 @@ const PLANT_PIN: &[(&str, &[&str])] = &[
     ("zmij", &[]),
 ];
 
-/// One expected table per build. These four still list `syn`'s `visit` and `visit-mut`.
-/// No host build enables them, so each product resolve fails naming both features.
+/// One expected table per build. `syn`'s `visit` and `visit-mut` are absent: no host build
+/// enables them (`cargo tree` on the host triple; they appear only with `--target all`, via
+/// `wasm-bindgen-macro-support`). Each table is that build's own compiled set, not a union.
 /// `cargo tree --help` has no `--release`. Flags used by the resolve: `--workspace`,
 /// `--edges`, `--target`, `--prefix depth`, `--format`, `--locked`, `--offline`,
 /// `--all-features`.
@@ -137,8 +142,6 @@ const PIN_DEV: &[(&str, &[&str])] = &[
             "parsing",
             "printing",
             "proc-macro",
-            "visit",
-            "visit-mut",
         ],
     ),
     ("unicode-ident", &[]),
@@ -173,8 +176,6 @@ const PIN_SHIPPED: &[(&str, &[&str])] = &[
             "parsing",
             "printing",
             "proc-macro",
-            "visit",
-            "visit-mut",
         ],
     ),
     ("unicode-ident", &[]),
@@ -209,8 +210,6 @@ const PIN_DEV_ALL: &[(&str, &[&str])] = &[
             "parsing",
             "printing",
             "proc-macro",
-            "visit",
-            "visit-mut",
         ],
     ),
     ("unicode-ident", &[]),
@@ -245,8 +244,6 @@ const PIN_SHIPPED_ALL: &[(&str, &[&str])] = &[
             "parsing",
             "printing",
             "proc-macro",
-            "visit",
-            "visit-mut",
         ],
     ),
     ("unicode-ident", &[]),
@@ -1633,68 +1630,512 @@ fn w3_product() -> Arc<W3Verdict> {
     Arc::clone(CELL.get_or_init(|| Arc::new(compute_w3(&repo_root()))))
 }
 
-fn json_output_is_unstable() -> Result<bool, String> {
-    let rustdoc = cargo_help("rustdoc", &["--help"])?;
-    let cargo_help_text = cargo_help("cargo", &["rustdoc", "--help"])?;
-    let rustdoc_html_only = rustdoc.contains("--output-format [html]")
-        && !rustdoc.contains("--output-format [html|json]")
-        && !rustdoc.contains("json]");
-    let cargo_unstable = cargo_help_text
-        .lines()
-        .any(|line| line.contains("--output-format") && line.contains("unstable"));
-    let nightly_z = rustdoc.contains("only on nightly") || cargo_help_text.contains("nightly-only");
-    Ok(rustdoc_html_only && cargo_unstable && nightly_z)
+const W4_FORMAT_VERSION: u64 = 61;
+const W4_BOOTSTRAP: &str = "hoh_width";
+
+/// Trait impls the surface allows. `StructuralPartialEq` is the compiler marker rustc emits
+/// beside `derive(PartialEq)` / `Eq`. It is not a behaviour impl and is not `is_synthetic`.
+const W4_TRAIT_ALLOW: &[&str] = &[
+    "Debug",
+    "Clone",
+    "Copy",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Default",
+    "Display",
+    "Error",
+    "Serialize",
+    "Deserialize",
+    "StructuralPartialEq",
+];
+
+const W4_TYPE_ALLOW: &[&str] = &["Result", "Option", "Vec", "String", "BTreeMap", "BTreeSet"];
+
+fn id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
 }
 
-fn cargo_help(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
+fn item_name(item: &Value) -> String {
+    item.get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_owned()
+}
+
+fn is_public_item(item: &Value) -> bool {
+    item.get("visibility").and_then(Value::as_str) == Some("public")
+}
+
+fn index_of(doc: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    doc.get("index")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "W4 rustdoc-json: index missing".to_owned())
+}
+
+fn is_local_id(index: &serde_json::Map<String, Value>, id: &Value) -> bool {
+    let Some(key) = id_key(id) else {
+        return false;
+    };
+    index
+        .get(&key)
+        .and_then(|item| item.get("crate_id"))
+        .and_then(Value::as_u64)
+        == Some(0)
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+fn trait_paths(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(path)) = map.get("path") {
+                    out.push(path.clone());
+                }
+                for child in map.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(value, &mut out);
+    out
+}
+
+fn closure_trait(paths: &[String]) -> bool {
+    paths
+        .iter()
+        .any(|path| matches!(last_segment(path), "Fn" | "FnMut" | "FnOnce"))
+}
+
+fn serializer_only(type_kind: &Value) -> bool {
+    let Some(bounds) = type_kind.get("bounds").and_then(Value::as_array) else {
+        return false;
+    };
+    if bounds.is_empty() {
+        return false;
+    }
+    bounds.iter().all(|bound| {
+        let path = bound
+            .pointer("/trait_bound/trait/path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        matches!(last_segment(path), "Serializer" | "Deserializer")
+    })
+}
+
+/// Hand-written impls spell `S: Serializer` and `D: Deserializer`.
+/// `--document-private-items` also emits the derive impls in `width_serde.rs`.
+/// Rustdoc names those parameters `__S` and `__D` and leaves the bound list empty;
+/// the span is the derive attribute. Any other unbounded parameter still fails.
+fn serde_type_param(name: &str, type_kind: &Value) -> bool {
+    if serializer_only(type_kind) {
+        return true;
+    }
+    let empty = type_kind
+        .get("bounds")
+        .and_then(Value::as_array)
+        .is_some_and(|bounds| bounds.is_empty());
+    empty && matches!(name, "__S" | "__D")
+}
+
+fn blanket_or_synthetic(body: &Value) -> bool {
+    if body.get("is_synthetic") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    match body.get("blanket_impl") {
+        None | Some(Value::Null) => false,
+        Some(_) => true,
+    }
+}
+
+fn type_path_of(value: &Value) -> String {
+    if let Some(path) = value.pointer("/resolved_path/path").and_then(Value::as_str) {
+        return path.to_owned();
+    }
+    if let Some(path) = value.get("path").and_then(Value::as_str) {
+        return path.to_owned();
+    }
+    "?".to_owned()
+}
+
+fn walk_type(
+    ty: &Value,
+    item: &str,
+    unknown: bool,
+    index: &serde_json::Map<String, Value>,
+    lines: &mut BTreeSet<String>,
+) {
+    let Some(obj) = ty.as_object() else {
+        return;
+    };
+    let mut keys = obj.iter();
+    let Some((kind, body)) = keys.next() else {
+        return;
+    };
+    if keys.next().is_some() {
+        return;
+    }
+    match kind.as_str() {
+        "primitive" => {}
+        "generic" => {
+            let name = body.as_str().unwrap_or("");
+            if unknown && name != "Self" {
+                lines.insert(format!("W4 unknown-type: item={item} type={name}"));
+            }
+        }
+        "borrowed_ref" | "array" => {
+            if let Some(inner) = body.get("type") {
+                walk_type(inner, item, unknown, index, lines);
+            }
+        }
+        "slice" => walk_type(body, item, unknown, index, lines),
+        "tuple" => {
+            if let Some(elements) = body.as_array() {
+                for element in elements {
+                    walk_type(element, item, unknown, index, lines);
+                }
+            }
+        }
+        "resolved_path" => {
+            let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+            let local = body.get("id").is_some_and(|id| is_local_id(index, id));
+            if unknown && !W4_TYPE_ALLOW.contains(&last_segment(path)) && !local {
+                lines.insert(format!("W4 unknown-type: item={item} type={path}"));
+            }
+            if let Some(args) = body.get("args") {
+                walk_generic_args(args, item, unknown, index, lines);
+            }
+        }
+        "impl_trait" | "dyn_trait" => {
+            let bullet = if closure_trait(&trait_paths(body)) {
+                "closure"
+            } else if kind == "impl_trait" {
+                "impl-trait"
+            } else {
+                "dyn-trait"
+            };
+            lines.insert(format!("W4 {bullet}: item={item}"));
+        }
+        "function_pointer" => {
+            lines.insert(format!("W4 fn-pointer: item={item}"));
+        }
+        other => {
+            if unknown {
+                lines.insert(format!("W4 unknown-type: item={item} type={other}"));
+            }
+        }
+    }
+}
+
+fn walk_generic_args(
+    args: &Value,
+    item: &str,
+    unknown: bool,
+    index: &serde_json::Map<String, Value>,
+    lines: &mut BTreeSet<String>,
+) {
+    if let Some(list) = args
+        .pointer("/angle_bracketed/args")
+        .and_then(Value::as_array)
+    {
+        for arg in list {
+            if let Some(ty) = arg.get("type") {
+                walk_type(ty, item, unknown, index, lines);
+            }
+        }
+    }
+    if let Some(inputs) = args
+        .pointer("/parenthesized/inputs")
+        .and_then(Value::as_array)
+    {
+        for ty in inputs {
+            walk_type(ty, item, unknown, index, lines);
+        }
+    }
+    if let Some(output) = args.pointer("/parenthesized/output")
+        && !output.is_null()
+    {
+        walk_type(output, item, unknown, index, lines);
+    }
+}
+
+fn walk_signature(
+    sig: &Value,
+    item: &str,
+    unknown: bool,
+    index: &serde_json::Map<String, Value>,
+    lines: &mut BTreeSet<String>,
+) {
+    if let Some(inputs) = sig.get("inputs").and_then(Value::as_array) {
+        for input in inputs {
+            let Some(pair) = input.as_array() else {
+                continue;
+            };
+            if let Some(ty) = pair.get(1) {
+                walk_type(ty, item, unknown, index, lines);
+            }
+        }
+    }
+    if let Some(output) = sig.get("output")
+        && !output.is_null()
+    {
+        walk_type(output, item, unknown, index, lines);
+    }
+}
+
+fn judge_generics(generics: &Value, item: &str, allow_serde: bool, lines: &mut BTreeSet<String>) {
+    let Some(params) = generics.get("params").and_then(Value::as_array) else {
+        return;
+    };
+    for param in params {
+        let Some(kind) = param.get("kind").and_then(Value::as_object) else {
+            continue;
+        };
+        if kind.contains_key("lifetime") {
+            continue;
+        }
+        if kind.contains_key("const") {
+            lines.insert(format!("W4 generic: item={item}"));
+            continue;
+        }
+        let Some(type_kind) = kind.get("type") else {
+            lines.insert(format!("W4 generic: item={item}"));
+            continue;
+        };
+        if type_kind.get("is_synthetic") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let param_name = param.get("name").and_then(Value::as_str).unwrap_or("");
+        if allow_serde && serde_type_param(param_name, type_kind) {
+            continue;
+        }
+        lines.insert(format!("W4 generic: item={item}"));
+    }
+}
+
+fn judge_function(
+    item: &Value,
+    body: &Value,
+    unknown: bool,
+    allow_serde: bool,
+    index: &serde_json::Map<String, Value>,
+    lines: &mut BTreeSet<String>,
+) {
+    let name = item_name(item);
+    if let Some(generics) = body.get("generics") {
+        judge_generics(generics, &name, allow_serde, lines);
+    }
+    if let Some(sig) = body.get("sig") {
+        walk_signature(sig, &name, unknown, index, lines);
+    }
+}
+
+fn judge_format_version(doc: &Value) -> Result<(), String> {
+    match doc.get("format_version").and_then(Value::as_u64) {
+        Some(W4_FORMAT_VERSION) => Ok(()),
+        Some(other) => Err(format!(
+            "W4 format_version: expected {W4_FORMAT_VERSION} got {other}"
+        )),
+        None => Err(format!(
+            "W4 format_version: expected {W4_FORMAT_VERSION} got missing"
+        )),
+    }
+}
+
+fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
+    judge_format_version(doc)?;
+    if private_items && doc.get("includes_private") != Some(&Value::Bool(true)) {
+        return Err("W4 private-static: document-private-items".to_owned());
+    }
+    let index = index_of(doc)?;
+    let mut trait_methods = BTreeSet::new();
+    let mut lines = BTreeSet::new();
+    for item in index.values() {
+        let Some(inner) = item.get("inner").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some((kind, body)) = inner.iter().next() else {
+            continue;
+        };
+        if kind != "impl" {
+            continue;
+        }
+        if blanket_or_synthetic(body) {
+            continue;
+        }
+        let Some(path) = body.pointer("/trait/path").and_then(Value::as_str) else {
+            continue;
+        };
+        if !W4_TRAIT_ALLOW.contains(&last_segment(path)) {
+            continue;
+        }
+        if let Some(items) = body.get("items").and_then(Value::as_array) {
+            for id in items {
+                if let Some(key) = id_key(id) {
+                    trait_methods.insert(key);
+                }
+            }
+        }
+    }
+    for (key, item) in index {
+        let Some(inner) = item.get("inner").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some((kind, body)) = inner.iter().next() else {
+            continue;
+        };
+        let name = item_name(item);
+        match kind.as_str() {
+            "trait" if is_public_item(item) => {
+                lines.insert(format!("W4 public-trait: item={name}"));
+            }
+            "macro" if is_public_item(item) => {
+                lines.insert(format!("W4 public-macro: item={name}"));
+            }
+            "static" => {
+                if is_public_item(item) {
+                    lines.insert(format!("W4 public-static: item={name}"));
+                }
+                if private_items || !is_public_item(item) {
+                    lines.insert(format!("W4 private-static: item={name}"));
+                }
+            }
+            "impl" => {
+                if blanket_or_synthetic(body) {
+                    continue;
+                }
+                let Some(path) = body.pointer("/trait/path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if W4_TRAIT_ALLOW.contains(&last_segment(path)) {
+                    continue;
+                }
+                let for_path = type_path_of(body.get("for").unwrap_or(&Value::Null));
+                lines.insert(format!("W4 trait-impl: item={path} for {for_path}"));
+            }
+            "function" => {
+                let public = is_public_item(item);
+                let trait_method = trait_methods.contains(key);
+                if !public && !trait_method {
+                    continue;
+                }
+                judge_function(item, body, public, trait_method, index, &mut lines);
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        Ok(())
+    } else {
+        Err(lines.into_iter().collect::<Vec<_>>().join("\n"))
+    }
+}
+
+fn rustdoc_json(root: &Path, target: &Path, private: bool) -> Result<Value, String> {
+    let manifest_path = root.join("Cargo.toml");
+    let manifest = manifest_path.to_string_lossy().into_owned();
+    let mut args = vec![
+        "rustdoc",
+        "--offline",
+        "-p",
+        "hoh-width",
+        "--lib",
+        "--manifest-path",
+        manifest.as_str(),
+    ];
+    if root.join("Cargo.lock").is_file() {
+        args.push("--locked");
+    }
+    args.extend(["--", "-Z", "unstable-options", "--output-format", "json"]);
+    if private {
+        args.push("--document-private-items");
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args(args)
+        .current_dir(root)
         .stdin(Stdio::null())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("CLIPPY_ARGS")
+        .env_remove("CLIPPY_CONF_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("RUSTC_BOOTSTRAP")
+        .env("RUSTC_BOOTSTRAP", W4_BOOTSTRAP)
+        .env("CARGO_TARGET_DIR", target);
+    let output = cmd
         .output()
-        .map_err(|err| format!("{BULLET_W4}: spawn {program}: {err}"))?;
+        .map_err(|err| format!("{BULLET_W4}: cargo spawn: {err}"))?;
     if !output.status.success() {
         return Err(format!(
-            "{BULLET_W4}: {program} --help exit {}",
-            output.status
+            "{BULLET_W4}: cargo exit {}: {}",
+            output.status,
+            scrub(&output.stderr)
         ));
     }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok(text)
+    let path = target.join("doc").join("hoh_width.json");
+    let text = fs::read_to_string(&path).map_err(|err| format!("{BULLET_W4}: {err}"))?;
+    serde_json::from_str(&text).map_err(|err| format!("{BULLET_W4}: json: {err}"))
 }
 
 fn check_w4(root: &Path) -> Result<(), String> {
-    let missing = require_crate(root, BULLET_W4).err();
-    if json_output_is_unstable()? {
-        let mut message = format!(
-            "{BULLET_W4}: STOP output-format json is unstable; rustdoc --help lists --output-format [html] only; cargo rustdoc --help marks --output-format unstable; -Z is nightly-only and is not used"
-        );
-        if let Some(missing) = missing {
-            message.push_str("; ");
-            message.push_str(&missing);
-        }
-        return Err(message);
-    }
-    Err(format!(
-        "{BULLET_W4}: STOP the installed help no longer matches the recorded unstable evidence; the surface parser is not guessed"
-    ))
+    require_crate(root, BULLET_W4)?;
+    let scratch = scratch_dir()?;
+    let target = scratch.path.join("rustdoc");
+    let public = rustdoc_json(root, &target, false)?;
+    judge_w4_doc(&public, false)?;
+    let private = rustdoc_json(root, &target, true)?;
+    judge_w4_doc(&private, true)
+}
+
+fn plant_w4(source: &str) -> Result<Scratch, String> {
+    let scratch = scratch_dir()?;
+    fs::write(
+        scratch.path.join("Cargo.toml"),
+        workspace_toml("\"crates/hoh-width\""),
+    )
+    .map_err(|err| err.to_string())?;
+    let manifest = "[package]\n\
+         name = \"hoh-width\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         license = \"MIT\"\n\
+         publish = false\n\
+         \n\
+         [lib]\n\
+         name = \"hoh_width\"\n\
+         path = \"src/lib.rs\"\n\
+         \n\
+         [lints]\n\
+         workspace = true\n";
+    let lib = format!("#![no_std]\n{source}");
+    write_width_crate(&scratch.path, manifest, &lib)?;
+    Ok(scratch)
 }
 
 fn check_w4_plant(bullet: &str, source: &str) -> Result<(), String> {
-    let scratch = plant_width()?;
-    let lib = scratch.path.join("crates/hoh-width/src/lib.rs");
-    let mut text = fs::read_to_string(&lib).map_err(|err| err.to_string())?;
-    text.push_str(source);
-    fs::write(&lib, &text).map_err(|err| err.to_string())?;
+    let scratch = plant_w4(source)?;
     match check_w4(&scratch.path) {
         Ok(()) => Err(format!("W4 {bullet}: accepted")),
-        Err(err) => {
-            if err.contains("STOP") {
-                Err(format!("W4 {bullet}: STOP not judged; {err}"))
-            } else {
-                Err(err)
-            }
-        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2354,6 +2795,21 @@ fn test_015_w4_planted_bullets_name_the_item() {
         assert!(!err.contains("STOP"), "W4 {bullet} was not judged: {err}");
         record_plant(&format!("w4-{bullet}.txt"), &err);
     }
+}
+
+/// Amendment 8 Q2. A document whose `format_version` is not 61 fails naming both numbers.
+#[test]
+fn test_015_w4_planted_format_version_names_both() {
+    let doc = serde_json::json!({
+        "format_version": 60,
+        "index": {},
+        "includes_private": false
+    });
+    let err = must_fail(
+        judge_w4_doc(&doc, false),
+        &["W4 format_version", "61", "60"],
+    );
+    record_plant("w4-format-version.txt", &err);
 }
 
 #[test]
