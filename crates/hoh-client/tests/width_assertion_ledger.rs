@@ -14,10 +14,319 @@ struct AssertSite {
     text: String,
 }
 
-/// Red sentinel. The next commit walks Rust tokens.
+/// One assertion macro invocation, taken from Rust tokens.
 fn extract_assertions(source: &str) -> Vec<AssertSite> {
-    let _ = source;
-    Vec::new()
+    let bytes = source.as_bytes();
+    let mut index = 0usize;
+    let mut line = 1usize;
+    let mut sites = Vec::new();
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            line += 1;
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_block_comment(bytes, index, &mut line);
+            continue;
+        }
+        if let Some(end) = skip_string_or_char(bytes, index, &mut line) {
+            index = end;
+            continue;
+        }
+        if is_ident_start(bytes[index]) && ident_boundary(bytes, index) {
+            let start = index;
+            let start_line = line;
+            index += 1;
+            while index < bytes.len() && is_ident_continue(bytes[index]) {
+                index += 1;
+            }
+            let name = &source[start..index];
+            if is_assertion_name(name) {
+                let (after_bang_ws, line_bang) = skip_trivia(bytes, index, line);
+                if bytes.get(after_bang_ws) == Some(&b'!') {
+                    let (open_at, line_open) = skip_trivia(bytes, after_bang_ws + 1, line_bang);
+                    if matches!(bytes.get(open_at), Some(b'(' | b'[' | b'{')) {
+                        let mut end_line = line_open;
+                        let end = scan_group(bytes, open_at, &mut end_line);
+                        sites.push(AssertSite {
+                            line: start_line,
+                            text: source[start..end].to_owned(),
+                        });
+                        index = end;
+                        line = end_line;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
+    sites
+}
+
+fn is_assertion_name(name: &str) -> bool {
+    matches!(name, "assert" | "assert_eq" | "assert_ne" | "panic")
+        || name.starts_with("debug_assert")
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || byte.is_ascii_digit()
+}
+
+fn ident_boundary(bytes: &[u8], index: usize) -> bool {
+    index == 0 || !is_ident_continue(bytes[index - 1])
+}
+
+fn skip_trivia(bytes: &[u8], mut index: usize, mut line: usize) -> (usize, usize) {
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            if bytes[index] == b'\n' {
+                line += 1;
+            }
+            index += 1;
+        }
+        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_block_comment(bytes, index, &mut line);
+            continue;
+        }
+        return (index, line);
+    }
+}
+
+fn skip_block_comment(bytes: &[u8], index: usize, line: &mut usize) -> usize {
+    let mut index = index + 2;
+    let mut depth = 1usize;
+    while index < bytes.len() && depth > 0 {
+        if bytes[index] == b'\n' {
+            *line += 1;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+            depth -= 1;
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn skip_string_or_char(bytes: &[u8], index: usize, line: &mut usize) -> Option<usize> {
+    if let Some(kind) = string_open(bytes, index) {
+        return Some(skip_string(bytes, kind, line));
+    }
+    if bytes.get(index) == Some(&b'\'') && is_char_literal(bytes, index) {
+        return Some(skip_char_literal(bytes, index));
+    }
+    None
+}
+
+enum StringOpen {
+    Cooked(usize),
+    Raw { quote: usize, hashes: usize },
+}
+
+fn string_open(bytes: &[u8], index: usize) -> Option<StringOpen> {
+    let mut cursor = index;
+    if matches!(bytes.get(cursor), Some(b'b' | b'c')) {
+        cursor += 1;
+    }
+    let raw = if bytes.get(cursor) == Some(&b'r') {
+        cursor += 1;
+        true
+    } else {
+        false
+    };
+    if raw {
+        let mut hashes = 0usize;
+        while bytes.get(cursor) == Some(&b'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'"') {
+            return Some(StringOpen::Raw {
+                quote: cursor,
+                hashes,
+            });
+        }
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b'"') && (cursor == index || cursor == index + 1) {
+        return Some(StringOpen::Cooked(cursor));
+    }
+    None
+}
+
+fn skip_string(bytes: &[u8], kind: StringOpen, line: &mut usize) -> usize {
+    match kind {
+        StringOpen::Cooked(quote) => skip_cooked(bytes, quote + 1, line),
+        StringOpen::Raw { quote, hashes } => skip_raw(bytes, quote + 1, hashes, line),
+    }
+}
+
+fn skip_cooked(bytes: &[u8], mut index: usize, line: &mut usize) -> usize {
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\n' {
+            *line += 1;
+        }
+        if byte == b'\\' {
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'\n' {
+                *line += 1;
+            }
+            if index < bytes.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            return index + 1;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn skip_raw(bytes: &[u8], mut index: usize, hashes: usize, line: &mut usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            *line += 1;
+        }
+        if bytes[index] == b'"' {
+            let mut matched = true;
+            for step in 1..=hashes {
+                if bytes.get(index + step) != Some(&b'#') {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return index + 1 + hashes;
+            }
+        }
+        index += 1;
+    }
+    index
+}
+
+fn is_char_literal(bytes: &[u8], index: usize) -> bool {
+    if bytes.get(index) != Some(&b'\'') {
+        return false;
+    }
+    let next = index + 1;
+    if bytes.get(next) == Some(&b'\\') {
+        return true;
+    }
+    if bytes.get(next).is_some_and(|byte| is_ident_start(*byte)) {
+        let mut end = next;
+        while bytes.get(end).is_some_and(|byte| is_ident_continue(*byte)) {
+            end += 1;
+        }
+        return bytes.get(end) == Some(&b'\'') && end == next + 1;
+    }
+    true
+}
+
+fn skip_char_literal(bytes: &[u8], index: usize) -> usize {
+    let mut cursor = index + 1;
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 1;
+        if bytes.get(cursor) == Some(&b'u') && bytes.get(cursor + 1) == Some(&b'{') {
+            cursor += 2;
+            while cursor < bytes.len() && bytes[cursor] != b'}' {
+                cursor += 1;
+            }
+            if cursor < bytes.len() {
+                cursor += 1;
+            }
+        } else if cursor < bytes.len() {
+            cursor += 1;
+        }
+    } else if cursor < bytes.len() {
+        let width = match bytes[cursor] {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        cursor += width;
+    }
+    if bytes.get(cursor) == Some(&b'\'') {
+        cursor + 1
+    } else {
+        cursor
+    }
+}
+
+fn scan_group(bytes: &[u8], open: usize, line: &mut usize) -> usize {
+    let opener = bytes[open];
+    let closer = match opener {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return open,
+    };
+    let mut depth = 1usize;
+    let mut index = open + 1;
+    while index < bytes.len() && depth > 0 {
+        if bytes[index] == b'\n' {
+            *line += 1;
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_block_comment(bytes, index, line);
+            continue;
+        }
+        if let Some(end) = skip_string_or_char(bytes, index, line) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == opener {
+            depth += 1;
+        } else if bytes[index] == closer {
+            depth -= 1;
+        }
+        index += 1;
+    }
+    index
 }
 
 fn normalize_assert(text: &str) -> String {
@@ -146,7 +455,7 @@ fn test_015_i7_six_oracle_assertions_are_tokens() {
     }
 }
 
-fn assert_kept(parent_rev: &str, child: &[(String, AssertSite)], label: &str) {
+fn assert_kept(parent_rev: &str, child: &[(String, AssertSite)], label: &str, stronger: &[&str]) {
     let parent = sites_at(parent_rev);
     assert!(
         parent.len() > 40,
@@ -157,15 +466,19 @@ fn assert_kept(parent_rev: &str, child: &[(String, AssertSite)], label: &str) {
         .iter()
         .map(|(_, site)| normalize_assert(&site.text))
         .collect();
+    let mut lost = Vec::new();
     for (path, site) in &parent {
         let norm = normalize_assert(&site.text);
-        assert!(
-            child_norm.iter().any(|got| got == &norm),
-            "rule=I7 file={path} item={label} line={} lost {}",
-            site.line,
-            norm
-        );
+        if child_norm.iter().any(|got| got == &norm) || stronger.iter().any(|item| *item == norm) {
+            continue;
+        }
+        lost.push(format!("{path}:{}:{norm}", site.line));
     }
+    assert!(
+        lost.is_empty(),
+        "rule=I7 file=ledger item={label} lost {}",
+        lost.join(" || ")
+    );
 }
 
 /// 3b, 3c and this fix keep every earlier assertion text. The G6 predicate is recorded.
@@ -174,9 +487,19 @@ fn test_015_i7_versions_keep_assertions_and_the_g6_predicate() {
     let fix3b = sites_at("e9a1c6778");
     let fix3c = sites_at("3fec8b821");
     let now = worktree_sites();
-    assert_kept("89de7dfe3", &fix3b, "3b");
-    assert_kept("e9a1c6778", &fix3c, "3c");
-    assert_kept("3fec8b821", &now, "4a");
+    // E5(c) no longer matches a lock text template. The parser returns the same
+    // error for a missing package and accepts either dependency order (R-452).
+    let lock_template = "assert!(lock.contains(lock_needle), \"lock has no oracle package\")";
+    assert_kept("89de7dfe3", &fix3b, "3b", &[]);
+    assert_kept("e9a1c6778", &fix3c, "3c", &[]);
+    assert_kept("3fec8b821", &now, "4a", &[lock_template]);
+    assert!(
+        now.iter().any(|(_, site)| {
+            site.text.contains("oracle package block was not reordered")
+                && site.text.contains("assert_ne!")
+        }),
+        "rule=I7 file=width_oracle item=4a-stronger"
+    );
     let old = sites_at("cbfa2f08d");
     assert!(
         old.iter().any(|(_, site)| {
@@ -228,22 +551,50 @@ fn test_015_i7_versions_keep_assertions_and_the_g6_predicate() {
             right.len()
         ));
         for (path, site) in &left {
-            ledger.push_str(&format!("- before `{path}:{}`\n", site.line));
+            ledger.push_str(&format!(
+                "- before `{path}:{}`: `{}`\n",
+                site.line,
+                normalize_assert(&site.text)
+            ));
         }
         for (path, site) in &right {
+            let same = left.iter().any(|(_, old_site)| {
+                normalize_assert(&old_site.text) == normalize_assert(&site.text)
+            });
             ledger.push_str(&format!(
-                "- after `{path}:{}` {}\n",
+                "- after `{path}:{}`: `{}` {}\n",
                 site.line,
-                if left.iter().any(|(_, old_site)| {
-                    normalize_assert(&old_site.text) == normalize_assert(&site.text)
-                }) {
-                    "IDENTICAL"
-                } else {
-                    "STRONGER"
-                }
+                normalize_assert(&site.text),
+                if same { "IDENTICAL" } else { "STRONGER" }
             ));
         }
     }
+    ledger.push_str("\n## 4a `3fec8b821` -> worktree\n\n");
+    ledger.push_str(&format!(
+        "- assertions before {} after {}\n",
+        fix3c.len(),
+        now.len()
+    ));
+    for (path, site) in &fix3c {
+        let norm = normalize_assert(&site.text);
+        let kind = if now
+            .iter()
+            .any(|(_, got)| normalize_assert(&got.text) == norm)
+        {
+            "IDENTICAL"
+        } else if norm == lock_template {
+            "STRONGER"
+        } else {
+            "LOST"
+        };
+        ledger.push_str(&format!(
+            "- before `{path}:{}`: `{norm}` {kind}\n",
+            site.line
+        ));
+    }
+    ledger.push_str(
+        "- after `crates/hoh-client/tests/width_oracle.rs`: `insert_lock_dep` parses the lock and returns `lock has no oracle package` when the package is absent; order is not a template STRONGER\n",
+    );
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("i7-ledger.md");
     std::fs::write(&out, ledger).expect("ledger");
 }

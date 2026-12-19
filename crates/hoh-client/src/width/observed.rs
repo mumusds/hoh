@@ -9,7 +9,7 @@ use super::{Measure, PathTable, Range, TableError, TerminalPath};
 use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use serde_json::{Map, Value};
@@ -209,6 +209,8 @@ fn push_range(ranges: &mut Vec<Range>, first: u32, last: u32, measure: Measure) 
 enum DupError {
     Duplicate,
     Malformed,
+    /// Nesting deeper than `serde_json`'s own limit (128 enters, then refuse).
+    Depth,
 }
 
 /// Structural walk of one JSON value. Object keys are recorded per object, before any map
@@ -217,6 +219,8 @@ enum DupError {
 struct DupParser<'a> {
     bytes: &'a [u8],
     index: usize,
+    /// serde_json 1.0.157 starts `remaining_depth` at 128 and refuses the enter that hits 0.
+    remaining_depth: u8,
 }
 
 impl<'a> DupParser<'a> {
@@ -247,6 +251,20 @@ impl<'a> DupParser<'a> {
         }
     }
 
+    /// Count this container before any nested value is parsed. Matches serde_json's
+    /// `check_recursion!`: decrement, then refuse when the budget is exhausted.
+    fn enter(&mut self) -> Result<(), DupError> {
+        self.remaining_depth = self.remaining_depth.checked_sub(1).ok_or(DupError::Depth)?;
+        if self.remaining_depth == 0 {
+            return Err(DupError::Depth);
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.remaining_depth = self.remaining_depth.saturating_add(1);
+    }
+
     fn parse_value(&mut self) -> Result<(), DupError> {
         self.skip_ws();
         match self.peek() {
@@ -265,6 +283,13 @@ impl<'a> DupParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<(), DupError> {
+        self.enter()?;
+        let result = self.parse_object_body();
+        self.leave();
+        result
+    }
+
+    fn parse_object_body(&mut self) -> Result<(), DupError> {
         self.bump(b'{')?;
         self.skip_ws();
         if self.consume(b'}') {
@@ -289,6 +314,13 @@ impl<'a> DupParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<(), DupError> {
+        self.enter()?;
+        let result = self.parse_array_body();
+        self.leave();
+        result
+    }
+
+    fn parse_array_body(&mut self) -> Result<(), DupError> {
         self.bump(b'[')?;
         self.skip_ws();
         if self.consume(b']') {
@@ -432,17 +464,27 @@ impl<'a> DupParser<'a> {
 
 /// Reject a repeated object key at every depth before `serde_json::Value` collapses it.
 fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), TableError> {
-    let mut parser = DupParser { bytes, index: 0 };
+    let mut parser = DupParser {
+        bytes,
+        index: 0,
+        remaining_depth: 128,
+    };
     match parser.parse_value() {
         Err(DupError::Duplicate) => Err(invalid("duplicate field")),
+        Err(DupError::Depth) => Err(invalid("recursion limit exceeded")),
         Ok(()) | Err(DupError::Malformed) => Ok(()),
     }
 }
 
 fn parse_input(bytes: &[u8]) -> Result<Input, TableError> {
     reject_duplicate_keys(bytes)?;
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| invalid("malformed measurement json"))?;
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(err) if err.to_string().contains("recursion limit exceeded") => {
+            return Err(invalid("recursion limit exceeded"));
+        }
+        Err(_) => return Err(invalid("malformed measurement json")),
+    };
     let obj = expect_object(&value)?;
     deny_unknown(
         obj,

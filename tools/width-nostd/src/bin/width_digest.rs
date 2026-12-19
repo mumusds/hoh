@@ -64,22 +64,28 @@ fn write_tables(
         let path = path_name(&table.path);
         for range in &table.ranges {
             let cluster = scalar(range.first)?;
+            let drawn = intersection.draw(&cluster);
+            let option = cells_option_text(intersection.cells(&cluster));
             writeln!(
                 out,
-                "table {path} {first:04X}..{last:04X} {cluster} {measure} {drawn}",
+                "table {path} {first:04X}..{last:04X} {cluster} {measure} {drawn} {option}",
                 first = range.first,
                 last = range.last,
                 measure = measure_text(&range.measure),
-                drawn = drawn_text(&intersection.draw(&cluster))
+                drawn = drawn_text(&drawn),
+                option = option,
             )
             .map_err(|_| "write")?;
         }
         for (cluster, measure) in &table.sequences {
+            let drawn = intersection.draw(cluster);
+            let option = cells_option_text(intersection.cells(cluster));
             writeln!(
                 out,
-                "table {path} {cluster} {measure} {drawn}",
+                "table {path} {cluster} {measure} {drawn} {option}",
                 measure = measure_text(measure),
-                drawn = drawn_text(&intersection.draw(cluster))
+                drawn = drawn_text(&drawn),
+                option = option,
             )
             .map_err(|_| "write")?;
         }
@@ -106,10 +112,13 @@ fn write_corpus(
         let mut at = first;
         loop {
             let cluster = scalar(at)?;
+            let drawn = intersection.draw(&cluster);
+            let option = cells_option_text(intersection.cells(&cluster));
             writeln!(
                 out,
-                "corpus {cluster} {drawn}",
-                drawn = drawn_text(&intersection.draw(&cluster))
+                "corpus {cluster} {drawn} {option}",
+                drawn = drawn_text(&drawn),
+                option = option,
             )
             .map_err(|_| "write")?;
             if at == last {
@@ -132,10 +141,13 @@ fn write_corpus(
             let scalar = char::from_u32(hex_point(point)?).ok_or("corpus")?;
             cluster.push(scalar);
         }
+        let drawn = intersection.draw(&cluster);
+        let option = cells_option_text(intersection.cells(&cluster));
         writeln!(
             out,
-            "corpus {cluster} {drawn}",
-            drawn = drawn_text(&intersection.draw(&cluster))
+            "corpus {cluster} {drawn} {option}",
+            drawn = drawn_text(&drawn),
+            option = option,
         )
         .map_err(|_| "write")?;
     }
@@ -169,6 +181,13 @@ fn write_lines(
         }
     }
     Ok(())
+}
+
+fn cells_option_text(cells: Option<u16>) -> String {
+    match cells {
+        Some(cells) => format!("cells-option=Some({cells})"),
+        None => "cells-option=None".to_owned(),
+    }
 }
 
 fn path_name(path: &TerminalPath) -> &'static str {

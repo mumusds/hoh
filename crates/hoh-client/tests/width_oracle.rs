@@ -954,17 +954,18 @@ mod tests {
     }
 
     fn cargo_metadata(manifest: &Path) -> Result<Value, String> {
-        let output = std::process::Command::new(cargo_program())
-            .args([
-                "metadata",
-                "--locked",
-                "--offline",
-                "--format-version",
-                "1",
-                "--manifest-path",
-            ])
+        cargo_metadata_with(manifest, &[])
+    }
+
+    fn cargo_metadata_with(manifest: &Path, extra: &[&str]) -> Result<Value, String> {
+        let mut command = std::process::Command::new(cargo_program());
+        command.args(["metadata", "--locked", "--offline", "--format-version", "1"]);
+        command.args(extra);
+        command
+            .arg("--manifest-path")
             .arg(manifest)
-            .env("CARGO_TERM_COLOR", "never")
+            .env("CARGO_TERM_COLOR", "never");
+        let output = command
             .output()
             .map_err(|err| format!("rule=E5 file=cargo-metadata item=spawn {err}"))?;
         if !output.status.success() {
@@ -974,6 +975,90 @@ mod tests {
             ));
         }
         serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
+    }
+
+    /// Package ids reachable from `hoh-width-oracle`, including itself.
+    fn closure_edge_ids(metadata: &Value) -> Result<BTreeSet<String>, String> {
+        let packages = metadata
+            .get("packages")
+            .and_then(|item| item.as_array())
+            .ok_or("packages")?;
+        let mut oracle_id: Option<&str> = None;
+        for pkg in packages {
+            if pkg.get("name").and_then(|item| item.as_str()) == Some("hoh-width-oracle") {
+                if oracle_id.is_some() {
+                    return Err("rule=E5 file=hoh-width-oracle item=duplicate".to_owned());
+                }
+                oracle_id = Some(pkg.get("id").and_then(|item| item.as_str()).ok_or("id")?);
+            }
+        }
+        let oracle_id = oracle_id.ok_or("rule=E5 file=hoh-width-oracle item=missing")?;
+        let nodes = metadata
+            .get("resolve")
+            .and_then(|item| item.get("nodes"))
+            .and_then(|item| item.as_array())
+            .ok_or("nodes")?;
+        let mut deps_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for node in nodes {
+            let id = node
+                .get("id")
+                .and_then(|item| item.as_str())
+                .ok_or("node")?;
+            let mut deps = Vec::new();
+            for dep in node
+                .get("deps")
+                .and_then(|item| item.as_array())
+                .ok_or("deps")?
+            {
+                if let Some(pkg) = dep.get("pkg").and_then(|item| item.as_str()) {
+                    deps.push(pkg);
+                }
+            }
+            deps_of.insert(id, deps);
+        }
+        let mut closure = BTreeSet::new();
+        let mut stack = vec![oracle_id];
+        while let Some(id) = stack.pop() {
+            if !closure.insert(id.to_owned()) {
+                continue;
+            }
+            if let Some(deps) = deps_of.get(id) {
+                stack.extend(deps.iter().copied());
+            }
+        }
+        Ok(closure)
+    }
+
+    /// Explicit `[features]` keys and optional-dependency names on the oracle package.
+    fn declared_switches(metadata: &Value) -> Result<Vec<String>, String> {
+        let packages = metadata
+            .get("packages")
+            .and_then(|item| item.as_array())
+            .ok_or("packages")?;
+        let pkg = packages
+            .iter()
+            .find(|item| {
+                item.get("name").and_then(|name| name.as_str()) == Some("hoh-width-oracle")
+            })
+            .ok_or("rule=E5 file=hoh-width-oracle item=missing")?;
+        let mut names = BTreeSet::new();
+        if let Some(table) = pkg.get("features").and_then(|item| item.as_object()) {
+            for key in table.keys() {
+                if key != "default" {
+                    names.insert(key.clone());
+                }
+            }
+        }
+        if let Some(deps) = pkg.get("dependencies").and_then(|item| item.as_array()) {
+            for dep in deps {
+                if dep.get("optional").and_then(|item| item.as_bool()) == Some(true)
+                    && let Some(name) = dep.get("name").and_then(|item| item.as_str())
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// E5 (a). Resolved closure of `hoh-width-oracle`: normal, build and dev edges, every
@@ -1148,42 +1233,116 @@ mod tests {
             .unwrap()
     }
 
-    /// Red: the text template. A reordered dependency list never reaches the closure judge.
+    /// Parse the lock and insert `dep` on `package`. Order of the existing list does not matter.
     fn insert_lock_dep(lock: &str, package: &str, dep: &str) -> Result<String, String> {
-        if package != "hoh-width-oracle" || dep != "hoh-client" {
-            return Err("lock has no oracle package".to_owned());
+        let mut lines: Vec<String> = lock.lines().map(|line| line.to_owned()).collect();
+        let mut index = 0usize;
+        let mut found: Option<(usize, usize)> = None;
+        while index < lines.len() {
+            if lines[index].trim() != "[[package]]" {
+                index += 1;
+                continue;
+            }
+            let mut name: Option<String> = None;
+            let mut dep_at: Option<usize> = None;
+            let mut dep_end: Option<usize> = None;
+            let mut cursor = index + 1;
+            while cursor < lines.len() && lines[cursor].trim() != "[[package]]" {
+                let trimmed = lines[cursor].trim();
+                if let Some(rest) = trimmed.strip_prefix("name = ") {
+                    name = Some(rest.trim_matches('"').to_owned());
+                }
+                if trimmed == "dependencies = [" {
+                    dep_at = Some(cursor);
+                }
+                if dep_at.is_some() && dep_end.is_none() && trimmed == "]" {
+                    dep_end = Some(cursor);
+                }
+                cursor += 1;
+            }
+            if name.as_deref() == Some(package) {
+                let (Some(start), Some(end)) = (dep_at, dep_end) else {
+                    return Err("lock has no oracle package".to_owned());
+                };
+                found = Some((start, end));
+                break;
+            }
+            index = cursor;
         }
-        let lock_needle =
-            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"serde\",\n";
-        if !lock.contains(lock_needle) {
+        let Some((start, end)) = found else {
             return Err("lock has no oracle package".to_owned());
+        };
+        let mut deps = Vec::new();
+        for line in &lines[start + 1..end] {
+            let name = line.trim().trim_end_matches(',').trim().trim_matches('"');
+            if !name.is_empty() {
+                deps.push(name.to_owned());
+            }
         }
-        Ok(lock.replacen(
-            lock_needle,
-            "name = \"hoh-width-oracle\"\nversion = \"0.0.0\"\ndependencies = [\n \"hoh-client\",\n \"serde\",\n",
-            1,
-        ))
+        if !deps.iter().any(|item| item == dep) {
+            deps.push(dep.to_owned());
+        }
+        deps.sort();
+        let mut rebuilt = vec!["dependencies = [".to_owned()];
+        for item in &deps {
+            rebuilt.push(format!(" \"{item}\","));
+        }
+        let tail = lines.split_off(end);
+        lines.truncate(start);
+        lines.extend(rebuilt);
+        lines.extend(tail);
+        let mut out = lines.join("\n");
+        if lock.ends_with('\n') {
+            out.push('\n');
+        }
+        Ok(out)
     }
 
-    /// Red: only the first resolved graph. A later feature graph is ignored.
+    /// The first graph is the all-switches resolve. A later graph is judged only when it
+    /// adds an edge that graph does not have.
     fn closure_hits_for_graphs(graphs: &[Value]) -> Result<Vec<String>, String> {
         let Some(first) = graphs.first() else {
             return Ok(Vec::new());
         };
-        oracle_closure_violations(first)
+        let mut hits = oracle_closure_violations(first)?;
+        let base = closure_edge_ids(first)?;
+        for graph in graphs.iter().skip(1) {
+            let edges = closure_edge_ids(graph)?;
+            if edges.iter().any(|edge| !base.contains(edge)) {
+                for hit in oracle_closure_violations(graph)? {
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        Ok(hits)
     }
 
-    /// Red: default features only. An optional feature's edge is not in this graph.
+    /// `--all-features`, then each declared switch on and with defaults off.
     fn oracle_isolation_hits(manifest: &Path) -> Result<Vec<String>, String> {
-        let metadata = cargo_metadata(manifest)?;
-        closure_hits_for_graphs(&[metadata])
+        let all = cargo_metadata_with(manifest, &["--all-features"])?;
+        let mut graphs = vec![all.clone()];
+        for name in declared_switches(&all)? {
+            let qualified = format!("hoh-width-oracle/{name}");
+            graphs.push(cargo_metadata_with(
+                manifest,
+                &["--no-default-features", "--features", qualified.as_str()],
+            )?);
+            graphs.push(cargo_metadata_with(
+                manifest,
+                &["--features", qualified.as_str()],
+            )?);
+        }
+        closure_hits_for_graphs(&graphs)
     }
 
     /// E5 (a). The workspace resolve of this member stays inside the hand-written set.
     #[test]
     fn test_015_e5_oracle_resolved_closure_is_hand_allowlisted() {
-        let metadata = cargo_metadata(&repo_root().join("Cargo.toml")).unwrap();
-        let hits = oracle_closure_violations(&metadata).unwrap();
+        let hits = oracle_isolation_hits(&repo_root().join("Cargo.toml")).unwrap();
         assert!(hits.is_empty(), "{}", hits.join("\n"));
     }
 
@@ -1195,10 +1354,19 @@ mod tests {
         stage_oracle_workspace(&scratch.0);
         let manifest = scratch.0.join("Cargo.toml");
         let target = scratch.0.join("target");
+        let hits = oracle_isolation_hits(&manifest).unwrap();
+        assert!(hits.is_empty(), "{}", hits.join("\n"));
         let control = cargo_at(
             &manifest,
             &target,
-            &["build", "--offline", "--locked", "-p", "hoh-width-oracle"],
+            &[
+                "build",
+                "--offline",
+                "--locked",
+                "--all-features",
+                "-p",
+                "hoh-width-oracle",
+            ],
         );
         assert!(
             control.status.success(),
@@ -1218,7 +1386,14 @@ mod tests {
         let planted = cargo_at(
             &manifest,
             &target,
-            &["build", "--offline", "--locked", "-p", "hoh-width-oracle"],
+            &[
+                "build",
+                "--offline",
+                "--locked",
+                "--all-features",
+                "-p",
+                "hoh-width-oracle",
+            ],
         );
         let stderr = String::from_utf8_lossy(&planted.stderr);
         assert!(
