@@ -56,7 +56,7 @@ HoH's own load is never noise: a product overrun stays FAIL.
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
 """
 from __future__ import annotations
-import errno, fcntl, json, os, re, struct, subprocess, time
+import contextlib, errno, fcntl, json, os, re, struct, subprocess, time
 from pathlib import Path
 import lifecycle, owned
 from deadline import Deadline
@@ -387,12 +387,11 @@ def anchored(window: dict, pid: int, cpus: set[int], runner: tuple[int, str] | N
     read, no observation; unreadable, or another start time: the pidfd is closed before any further read of the process
     (NG-R-101) and the reads go on unbound. The directory, the pidfd and any task directory are closed on every path
     before this returns, so before the next process's directory is opened (A5)."""
-    try:
-        d = proc_dir(pid)
-    except OSError as exc:
-        return unreadable(window, exc, pid)
-    pidfd = None
-    try:
+    with contextlib.ExitStack() as held:
+        try:
+            d = held.enter_context(proc_dir(pid))
+        except OSError as exc:
+            return unreadable(window, exc, pid)
         try:
             start = start_at(d)
         except READ as exc:
@@ -400,24 +399,18 @@ def anchored(window: dict, pid: int, cpus: set[int], runner: tuple[int, str] | N
         try:
             pidfd = os.pidfd_open(pid)
         except OSError:  # no pidfd, no exit record: the reads go on through the directory
-            pass
-        if pidfd is not None:
+            return states(window, d, pid, start, None, cpus, runner, before, leaves)
+        try:
             try:
                 why = None if bound(d, start) else 'changed'
             except READ as exc:
                 why = unread(exc)
-            if why:  # not bound: closed before any further read of the process
-                fd, pidfd = pidfd, None
-                os.close(fd)
-            if why == 'gone':
-                return  # reaped before its binding: no state of it read, never seen runnable
-        states(window, d, pid, start, pidfd, cpus, runner, before, leaves)
-    finally:
-        try:
-            if pidfd is not None:
-                os.close(pidfd)
+            if why is None:
+                return states(window, d, pid, start, pidfd, cpus, runner, before, leaves)
         finally:
-            os.close(d)
+            os.close(pidfd)
+        if why != 'gone':  # not bound: its pidfd closed before any further read of it, the reads go on unbound
+            states(window, d, pid, start, None, cpus, runner, before, leaves)
 
 
 def states(window: dict, d: int, pid: int, start: str, pidfd: int | None, cpus: set[int],
