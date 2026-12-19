@@ -106,26 +106,51 @@ def read_bound(evidence: Path, path: Path) -> dict:
     return data
 
 
-def read_subcases(evidence: Path) -> dict:
+def _read_subcase(evidence, rec_path):
+    rec = read_bound(evidence, rec_path)
+    check_mode(rec.get('record'))
+    if rec['subcase'] != rec_path.parent.name:
+        raise CollectError(f'{rec_path}: subcase name does not match path')
+    for f in rec['files']:
+        checked_file(evidence, f)
+    rec['record_path'] = relative(evidence, rec_path)
+    rec['record_sha256'] = sha256_file(rec_path)
+    return rec
+
+
+def _subcases(evidence, *, deriving=False, require_gate=True):
+    """Strict for sealing. During derivation also publish explicit failures
+    for refused T05 inputs and missing proofs, without merging refused data.
+    """
     subcases = {}
-    for rec_path in sorted((evidence / 'm4').glob('*/record.json')):
-        rec = read_bound(evidence, rec_path)
-        check_mode(rec.get('record'))
-        if rec['subcase'] != rec_path.parent.name:
-            raise CollectError(f'{rec_path}: subcase name does not match path')
-        for f in rec['files']:
-            checked_file(evidence, f)
-        rec['record_path'] = relative(evidence, rec_path)
-        rec['record_sha256'] = sha256_file(rec_path)
-        subcases[rec['subcase']] = rec
-    if 't05' in subcases:
-        import t05_round
-        t05_round.validate(evidence, subcases['t05'])
-    return subcases
+    evaluation = None
+    for path in sorted((evidence / 'm4').glob('*/record.json')):
+        name = path.parent.name
+        try:
+            rec = _read_subcase(evidence, path)
+            if name == 't05':
+                import t05_round
+                evaluation = t05_round.validate(evidence, rec, require_gate=require_gate)
+            subcases[name] = rec
+        except (CollectError, KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError) as exc:
+            if not deriving:
+                if name in ('t05', 't05-replay') and not isinstance(exc, CollectError):
+                    raise CollectError(f'invalid {name} subcase') from exc
+                raise
+            if name in ('t05', 't05-replay'):
+                evaluation = dict(status='FAIL', reason='OBSERVATION_INVALID')
+            elif name not in ('reference', 'admission', 'teardown'):
+                raise
+    return subcases, evaluation
+
+
+def read_subcases(evidence: Path) -> dict:
+    """Standalone diagnostics can inspect a component. Never use it for gate rows."""
+    return _subcases(evidence, require_gate=False)[0]
 
 
 def t05_record(evidence: Path, record: dict, resources: list) -> None:
-    """One component, after the ledger closes. No driver claims and no SSE sample names."""
+    """One block round, after the ledger closes. No driver claims and no SSE sample names."""
     from owned import all_ended
     record['resources'] = resources
     if not resources or not all_ended(resources):
@@ -180,9 +205,9 @@ def release_data(evidence: Path):
     return rows, descriptors, raw
 
 
-def inputs(evidence: Path):
+def inputs(evidence: Path, *, deriving=False):
     run = begin(evidence)
-    subs = read_subcases(evidence)
+    subs, t05 = _subcases(evidence, deriving=deriving)
     phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
     for phase in phases:
         if phase.get('fixture_record'):
@@ -193,7 +218,7 @@ def inputs(evidence: Path):
     import phases as phase_module
     phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
     release, samples, raw = release_data(evidence)
-    return run, subs, phases, release, samples, raw
+    return run, subs, phases, release, samples, raw, t05
 
 
 def collect(evidence: Path) -> dict:
@@ -202,7 +227,7 @@ def collect(evidence: Path) -> dict:
     targets = [evidence / n for n in ('m4-measurements.json', 'm4-environment.json', 'm4-samples.jsonl')]
     if any(t.exists() or t.is_symlink() for t in targets):
         raise CollectError('a merged target exists: the collector runs once per execution')
-    run, subcases, phases, _release, samples, raw = inputs(evidence)
+    run, subcases, phases, _release, samples, raw, _t05 = inputs(evidence)
     reference = subcases.get('reference', {}).get('record', {})
     env = {'schema_version': '1', 'profile_id': None, 'match': 'not_compared', 'mismatches': [], 'hard': {},
            'reference': {}, 'envelope': [], 'observed': {}, 'builds': {}, **reference}
@@ -263,15 +288,20 @@ def collect(evidence: Path) -> dict:
 def derive_files(evidence: Path, say) -> int:
     import derive
     started = time.monotonic()
-    _run, subcases, phases, release, _samples, _raw = inputs(evidence)
+    _run, subcases, phases, release, _samples, _raw, t05 = inputs(evidence, deriving=True)
     path = evidence / 'test-results.jsonl'
     debug = [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+    # An imported block row in the debug input can never supply a release observation.
+    prefix = 'm4_measure::test_012_01_blocks_'
+    if any(r['name'].startswith(prefix) for r in debug):
+        t05 = dict(status='FAIL', reason='DUPLICATE_ROW')
+        debug = [r for r in debug if not r['name'].startswith(prefix)]
     if any(r['name'].startswith('m4_measure::') for r in debug):
         raise CollectError('release results already derived: no rerun or imported results')
     sub = lambda name: subcases.get(name, {}).get('record')
     rows, code = derive.derive(debug, release, wrapped='HOH_M4_LOCKS' in os.environ, phases=phases,
                               reference=sub('reference'), teardown=sub('teardown'), admission_record=sub('admission'),
-                              t05=sub('t05'))
+                              t05=t05)
     for p in phases:
         if p.get('status') == 'FAIL' and (p['phase'] != 'debug_integration' or p.get('reason')):
             say(f'PHASE_FAILED phase={p["phase"]} reason={p.get("reason")}')

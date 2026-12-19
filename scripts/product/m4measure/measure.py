@@ -164,6 +164,8 @@ def run(evidence: Path, say, setup_only: bool) -> int:
         if not setup_only and not failed:
             with Owned('measure-t05') as ledger:
                 rec = t05_round.run(evidence, priv, hoh, m4, helper, ledger, say)
+            # Only the serial dispatcher can publish this round for derivation.
+            rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
             collect.t05_record(evidence, rec, ledger.rows())
             if rec['status'] != 'PASS':
                 failed.append('t05')

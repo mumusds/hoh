@@ -15,11 +15,18 @@ import admission, collect, tui_chain
 
 PATHS = ('service', 'scope')
 SSE = ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
+T05 = 'TEST-012-01'
+T05_KINDS = ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff')
 REQUIRED = {
     'TEST-064-05': {'owner': 'M4-T03', 'debug': ['test_064_05_uncommitted_invisible',
         'test_064_05_byte_bounded_batches', 'test_064_05_conflict_409', 'test_064_05_env_mismatch_skipped_78'],
         'release': [[s, p] for s in SSE for p in PATHS]},
-    'TEST-012-01': {'owner': 'M4-T05', 'debug': [], 'release': None},
+    T05: {'owner': 'M4-T05', 'debug': [
+        't05::test_012_01_parametric_block_producer_markers_and_frame_bounds',
+        't05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
+        't05::test_012_01_t05_driver_captures_replays_and_restores_socket',
+        't05::test_012_01_seventh_role_and_eight_product_blocks'],
+        'release': [['blocks_' + kind, 't05-blocks'] for kind in T05_KINDS]},
     'TEST-015-03': {'owner': 'M4-T07', 'debug': [], 'release': None},
     'TEST-015-05': {'owner': 'M4-T10', 'debug': [], 'release': None},
     'TEST-064-01': {'owner': 'M4-T10', 'debug': ['test_064_01_busy', 'test_064_01_noise', 'test_064_01_cleanup'], 'release': None},
@@ -285,13 +292,42 @@ def _reference_intact(record):
         return False
 
 
+def block_rows(evaluation, *, failure=None, skipped=False):
+    """Project only the collector's evaluation. Neither SSE nor a generic measured_row supplies T05."""
+    kinds = (evaluation or {}).get('kinds', {})
+    if evaluation is not None and set(kinds) != set(T05_KINDS):
+        failure = failure or evaluation.get('reason') or 'OBSERVATION_INVALID'
+    for sub, path in REQUIRED[T05]['release']:
+        name = f'm4_measure::test_012_01_{sub}[{path}]'
+        decision = kinds.get(sub.removeprefix('blocks_'))
+        if failure:
+            yield row(T05, name, 'FAIL', failure)
+        elif evaluation is None and skipped:
+            # A preflight mismatch prevents the entire measure phase.
+            yield row(T05, name, 'SKIPPED')
+        elif decision is None:
+            yield row(T05, name, 'FAIL', 'SUBSCENARIO_MISSING')
+        elif decision.get('status') != 'PASS':
+            yield row(T05, name, 'FAIL', decision.get('reason') or 'OBSERVATION_INVALID')
+        else:
+            yield row(T05, name, 'PASS')
+
+
 def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None, t05=None):
     out = [dict(r) for r in debug]
+    # A second source claiming a required block row is a duplicate, even if
+    # it presents a well-formed generic measured_row with the same name.
+    block_failure = 'DUPLICATE_ROW' if any(
+        r.get('test_id') == T05 and [r.get('subscenario'), r.get('path')] in REQUIRED[T05]['release']
+        for r in release) else None
     for tid, req in REQUIRED.items():
         for name in req['debug']:
-            found = [r for r in debug if r['test_id'] == tid and r['name'].split('::')[-1] == name]
+            found = [r for r in debug if r['test_id'] == tid
+                     and (r['name'] if tid == T05 else r['name'].split('::')[-1]) == name]
             if not found or all(r['status'] == 'SKIPPED' for r in found):
                 out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DEBUG_ROW_MISSING'))
+            if tid == T05 and (len(found) != 1 or found[0]['status'] != 'PASS'):
+                block_failure = 'DUPLICATE_ROW' if len(found) > 1 else 'DEBUG_ROW_MISSING'
     failed = [p for p in phases if p.get('status') == 'FAIL']
     for ph in failed:
         name = ph.get('phase', ph.get('name'))
@@ -302,9 +338,20 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
             if name == 'fixture_verify' and ph.get('mismatches'):
                 result['detail'] = fixture_detail(ph['mismatches'], ph.get('fixture_record'))
             out.append(result)
-    if wrapped and t05 and not _reference_intact(reference):
+    # A preflight refusal can leave no measure record at all. Verify that
+    # comparison before letting it suppress any missing release obligation.
+    if wrapped and not _reference_intact(reference):
         reference = {'exit': 1, 'reason': 'REFERENCE_INCOMPLETE'}
+        # An invalid reference cannot leave an affirmative AC-012-01 row.
+        # Preserve the observed debug outcome in detail and the original log.
+        for index, r in enumerate(out):
+            if r['test_id'] == T05 and r['status'] == 'PASS':
+                out[index] = row(T05, r['name'], 'FAIL', 'REFERENCE_INCOMPLETE', was=r['status'])
     verdict = (admission_record or {}).get('verdict')
+    if not isinstance(verdict, dict) or verdict.get('status') not in (
+            'OK', 'CLEAN', 'NOISE', 'MISMATCH', 'NON_MEASUREMENT'):
+        verdict = None
+    admitted = verdict is not None
     if not wrapped:
         verdict = {'status': 'NOISE', 'classes': ['lock_coverage_unverifiable']}
     elif reference and reference.get('match') == 'mismatch':
@@ -318,9 +365,21 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
     if wrapped:
         if not teardown or teardown.get('ok') is not True:
             unproven.append('CLEANUP_UNPROVEN')
-        if not admission_record or admission_record.get('ok') is not True or not admission_record.get('verdict'):
+        if not admission_record or admission_record.get('ok') is not True or not admitted:
             unproven.append('ADMISSION_UNPROVEN')
     for tid, req in REQUIRED.items():
+        if tid == T05:
+            blocker = measure_blocker(phases)
+            if unproven:
+                block_failure = unproven[0]
+            elif wrapped and reference.get('exit') == 1:
+                block_failure = 'REFERENCE_INCOMPLETE'
+            elif blocker:
+                block_failure = 'PHASE_TIMEOUT' if blocker.get('reason') == 'PHASE_TIMEOUT' else 'PHASE_FAILED'
+            out.extend(block_rows(t05, failure=block_failure, skipped=skipped))
+            for reason in unproven:
+                out.append(row(tid, 'm4_measure::' + reason.lower(), 'FAIL', reason))
+            continue
         if req['release'] is None:
             out.append(row(tid, 'm4_measure::not_delivered', 'SKIPPED', 'NOT_DELIVERED', owner=req['owner']))
         for sub, path in req['release'] or []:
@@ -347,14 +406,4 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
                 out.append(row(tid, name, 'FAIL', reason, **extra))
         for reason in unproven:
             out.append(row(tid, 'm4_measure::' + reason.lower(), 'FAIL', reason))
-    # Q12: diagnostics only. No affirmative release rows until §4.3.2.
-    if t05 is not None:
-        from t05_judge import KINDS
-        reason = t05['reason'] if t05['status'] == 'FAIL' else None
-        if wrapped and reference.get('exit') == 1:
-            reason = reason or 'REFERENCE_INCOMPLETE'
-        if reason or skipped:
-            for kind in KINDS:
-                name = f'm4_measure::test_012_01_blocks_{kind}[t05-blocks]'
-                out.append(row('TEST-012-01', name, 'FAIL' if reason else 'SKIPPED', reason))
     return admission.merge(out, list(REQUIRED), verdict=verdict)

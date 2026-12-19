@@ -1,4 +1,4 @@
-"""The serial AC-012-01 release round, after both SSE hosts (Q12, component only).
+"""The serial AC-012-01 release round, after both SSE hosts (Q12).
 
 One Blocks preparation and one PTY. The phase runner and guardian still own the
 measure deadline, the private manager and group teardown. Keep setup output
@@ -7,6 +7,7 @@ private: only typed identities, public observations and static failures cross ou
 from __future__ import annotations
 
 from dataclasses import asdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -94,7 +95,8 @@ def _observe(ev, chain, before, rec):
     result = judge.release(model, plan)
     rec.update(groups=result.get('groups', []), k4_tool_ns=result.get('k4_tool_ns'), last_recheck_ns=last,
                matrix_reason=result['reason'])
-    check('matrix', result['status'] == 'PASS', 'release matrix rejected')
+    # A slow kind still needs the common evidence for every other kind.
+    check('matrix', result['reason'] in (None, 'FIRST_SCREEN_P95'), 'release matrix rejected')
     # The copy frame is a confirmed predicate over path, length, digest and
     # block identity. The extra source fields come only from the preparation.
     bodies, receipts = {}, {}
@@ -224,6 +226,8 @@ def run(ev, priv, hoh, exe, helper, ledger, say, *, arm=None):
         check('cancel', len(rows) == 1 and judge.cancelled(rows[0], chain.load_run, rows[0]['request']['command_id']),
               'missing or wrong cancellation receipt')
         rec.update(status='PASS', cancel=rows[0])
+        if rec.get('matrix_reason'):
+            rec.update(status='FAIL', reason=rec['matrix_reason'])
     except setup.StepFailed as exc:
         rec.update(reason='DRIVER_EXIT' if rec['driver_exit'] not in (None, 0) else 'T05_STEP_FAILED',
                    step=exc.step, detail=getattr(exc, 'public_detail', None))
@@ -251,41 +255,52 @@ def _inputs(evidence, record, refs):
         raise collect.CollectError('T05 event or cancellation identity')
     expected = {f'm4/t05/expected/{k}.{ext}' for k in judge.KINDS for ext in ('txt', 'json')}
     digests = {ref['path']: ref['sha256'] for ref in refs}
-    if set(digests) != expected or set(record['blocks']) != set(judge.KINDS):
+    if (set(digests) != expected or set(record['blocks']) != set(judge.KINDS)
+            or {p.name for p in (evidence / 'm4/t05/expected').iterdir()} != {Path(p).name for p in expected}):
         raise collect.CollectError('incomplete T05 public bodies')
     for b in plan['blocks']:
         k = b['kind']
         source = record['blocks'][k]
         path = f'm4/t05/expected/{k}'
-        if (json.loads(tui_chain.read(evidence / (path + '.json'))) != source
+        raw = tui_chain.read(evidence / (path + '.txt'))
+        marker = plan['marker'].encode()
+        if (len(raw) != b['bytes'] or (k == 'tool' and len(raw) != 20 << 20)
+                or hashlib.sha256(raw).hexdigest() != b['sha256']
+                or not marker or raw.find(marker) != b['x1'] or raw.find(marker, b['x1'] + 1) != b['x2']
+                or raw.find(marker, b['x2'] + 1) != -1
+                or json.loads(tui_chain.read(evidence / (path + '.json'))) != source
                 or b['sha256'] != digests[path + '.txt'] or source['X'] != plan['marker']
                 or any(source[f] != b[f] for f in ('kind', 'seq', 'block_id', 'sha256', 'bytes', 'x1', 'x2'))
                 or any(source[f] != plan[f] for f in ('exec_id', 'run_id', 'project_id', 'candidate_id'))):
             raise collect.CollectError('T05 preparation differs from plan')
 
 
-def validate(evidence, subcase):
-    """Read the component back through the same chain as the measured replay.
-    There is no promotion here, even with an entirely successful observation.
+def validate(evidence, subcase, *, require_gate=True):
+    """Check the record against this execution and return a fresh evaluation.
+    A diagnostic component can be inspected separately, never used for admission.
     """
     record = subcase['record']
-    if record['gate'] is not False or record['mode'] != 'component':
-        raise collect.CollectError('T05 is record-only')
+    if record['gate'] is True:
+        if record['mode'] != 'gate' or record.get('measure_exec_id') != subcase['run']['exec_id']:
+            raise collect.CollectError('T05 measure identity')
+    elif require_gate or record['mode'] != 'component' or 'measure_exec_id' in record:
+        raise collect.CollectError('T05 component is not a gate observation')
     paths = [ref['path'] for ref in subcase['files']]
     if len(paths) != len(set(paths)):
         raise collect.CollectError('duplicate T05 artifact')
-    if record.get('status') == 'FAIL' and record.get('reason'):
-        return
+    slow = record.get('reason') == 'FIRST_SCREEN_P95' and record.get('status') == 'FAIL'
+    if not slow and record.get('status') == 'FAIL' and record.get('reason'):
+        return dict(status='FAIL', reason=record['reason'])
     try:
         plan = record['expectations']
         resources = record['resources']
-        if (record['status'] != 'PASS' or record['reason'] is not None
+        if ((not slow and (record['status'] != 'PASS' or record['reason'] is not None))
                 or type(record['driver_exit']) is not int or record['driver_exit'] != 0
                 or not resources or not owned.all_ended(resources)
                 or not {'host', 'scope', 'unit'} <= {r['kind'] for r in resources}
                 or any(r['stop']['ok'] is not True for r in resources if r['kind'] == 'host')
                 or record['replay_reasons'] != [] or record['missing_barriers'] != []
-                or record['cancel_errors'] != 0 or record['matrix_reason'] is not None
+                or record['cancel_errors'] != 0
                 or record['ctty']['ctty_is_slave'] is not True
                 or any(ok is not True for ok in record['ctty'].values())
                 or record['copies']['status'] != 'PASS' or record['copies']['copies'] != len(judge.KINDS)
@@ -297,9 +312,11 @@ def validate(evidence, subcase):
         if (model.invalid or record['replay_sha256'] != model.source.replay_sha256
                 or json.loads(tui_chain.read(evidence / 'm4' / REPLAY / 'driver-plan.json')) != plan):
             raise collect.CollectError('T05 unbound replay or plan')
-        matrix = judge.release(model, plan)
-        if (matrix['status'] != 'PASS' or matrix['groups'] != record['groups']
-                or matrix['k4_tool_ns'] != record['k4_tool_ns']):
-            raise collect.CollectError('T05 matrix differs from replay')
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, tui_chain.Refused) as exc:
+        driver, last = judge.replay_check(evidence / 'm4' / REPLAY)
+        evaluated = judge.evaluate(model, record, driver, last)
+        if slow and evaluated['status'] != 'FAIL':
+            raise collect.CollectError('T05 unconfirmed failure')
+        return evaluated
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
+            RecursionError, tui_chain.Refused) as exc:
         raise collect.CollectError('malformed T05 record') from exc

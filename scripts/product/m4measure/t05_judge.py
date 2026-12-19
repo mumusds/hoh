@@ -1,4 +1,4 @@
-"""Record-only T05 clauses on a replayed S2-B model and independently bound inputs.
+"""AC-012-01 clauses on a replayed S2-B model and independently bound inputs.
 
 These functions do not certify replay or plan provenance, render a screen, or publish
 release rows. The scenario must confirm each expected predicate by a complete frame
@@ -15,14 +15,12 @@ import stat
 import time
 from urllib.parse import unquote
 
+from derive import REQUIRED, T05, T05_KINDS as KINDS, canonical
 from judge import p95
 import tui_judge
 import tui_path
 
-KINDS = ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff')
-DEBUG = ('t05::test_012_01_parametric_block_producer_markers_and_frame_bounds',
-         't05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
-         't05::test_012_01_t05_driver_captures_replays_and_restores_socket')
+DEBUG = tuple(REQUIRED[T05]['debug'])
 SHA = re.compile('[0-9a-f]{64}')
 
 
@@ -556,3 +554,37 @@ def release(model, expectations):
     first['k4_tool_ns'] = next(s.visible - s.start for _, actions, _ in groups for s in actions
                                if s.expected == 'K4 n tool')
     return first
+
+
+def evaluate(model, record, driver, last):
+    """Recompute the matrix and shared obligations from the bound run.
+    The runner's groups and proxy summary must agree, never supply a result.
+    """
+    plan = record['expectations']
+    matrix = release(model, plan)
+    if matrix['reason'] not in (None, 'FIRST_SCREEN_P95'):
+        raise ValueError('invalid action matrix')
+    if (canonical(matrix['groups']) != canonical(record['groups'])
+            or matrix['k4_tool_ns'] != record['k4_tool_ns']
+            or record['last_recheck_ns'] != last
+            or (record['matrix_reason'] is not None and record['matrix_reason'] != matrix['reason'])):
+        raise ValueError('matrix differs from replay')
+    blocks = record['blocks']
+    proxy = proxy_pages(model, tool_artifacts=blocks['tool']['artifact_ids'], driver=driver, last_recheck_ns=last)
+    runs = [unquote(r.path.split('/')[-1]) for r in model.requests if r.kind == 'run'
+            and model.attach.start <= r.start <= model.attach.stable and r.status == 200]
+    if (runs != [plan['run_id']] or proxy['status'] != 'PASS'
+            or record['proxy']['peak'] != proxy['peak']):
+        raise ValueError('unconfirmed proxy observation')
+    # The exports themselves were read through no-follow descriptors in the
+    # private project before teardown. Recheck identities, absence time and
+    # the eight copy frames against the independently retained public bodies.
+    _names(blocks)
+    first_copy = next(s.start for s in model.samples[0][1] if s.input == 'copy')
+    if (type(record['before_copy_ns']) is not int or not 0 <= record['before_copy_ns'] < first_copy
+            or blocks['test']['evidence_id'] != blocks['evidence']['evidence_id']
+            or blocks['test']['artifact_id'] == blocks['evidence']['artifact_id']):
+        raise ValueError('unconfirmed copy source')
+    return dict(status=matrix['status'], kinds={
+        k: dict(status='FAIL', reason='FIRST_SCREEN_P95') if k in matrix['slow'] else dict(status='PASS')
+        for k in KINDS})
