@@ -4260,11 +4260,15 @@ class Flake68Fix4(Base):
     def test_flake68_fix4_r455_thread_check_runs_with_the_signals_blocked(self):
         # FL68-R-455 (medium, D5 / C9): threading.active_count takes a lock a raising handler could leave held, so it runs
         # only after the block. Kills half B's mut-m-early.
+        # C10: a background job may inherit ignored SIGINT. Keep the caller's
+        # mask and require exactly the signals the entry must add.
+        inherited=signal.pthread_sigmask(signal.SIG_BLOCK,())
+        block={signal.SIGTERM,signal.SIGHUP} if signal.getsignal(signal.SIGINT)==signal.SIG_IGN else set(snap.SHIELDED)
         seen=[];real=threading.active_count
         def count():seen.append(signal.pthread_sigmask(signal.SIG_BLOCK,()));return real()
         with patch.object(snap.threading,'active_count',count):
             with snap._masked_entry():pass
-        self.assertEqual([set(snap.SHIELDED)<=m for m in seen],[True])
+        self.assertEqual(seen,[inherited|block])
 
 class Verify(Base):
     def setUp(self):
