@@ -25,6 +25,7 @@ and verifies:
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 import shlex
@@ -1175,6 +1176,7 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
         if not isinstance(steps, list) or not steps:
             raise ContractViolation(f'Shard job {shard!r} must define non-empty `steps`')
 
+        fetched = False
         for idx, step in enumerate(steps):
             label = f'{shard}.steps[{idx}] ({step.get("name", "<unnamed>")})'
             if 'if' in step:
@@ -1189,6 +1191,8 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
 
             lines = _logical_shell_lines(run_script)
             has_sudo_check = any(line == 'sudo -n true' for line in lines)
+            if run_script.strip() == 'cargo fetch --locked':
+                fetched = True
 
             for line in lines:
                 if re.match(r'^cargo\s+(?:build|check)\b', line):
@@ -1206,6 +1210,8 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
                     found_deny += 1
                 elif re.match(r'^cargo\s+test\b', line):
                     _check_no_shell_suppression(run_script, label, allow_conditionals=False)
+                    if shard in ('product-app', 'product-client') and not fetched:
+                        raise ContractViolation(f'{label}: a separate `cargo fetch --locked` step must precede tests')
                     parsed = _parse_cargo_test_line(line, label)
                     if parsed['no_run']:
                         raise ContractViolation(f'{label}: cargo test must actually run, not `--no-run`: {line!r}')
@@ -1468,6 +1474,11 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
                     )
 
 
+# S2BCI-R-101: only the reviewed product-app sshd preparation has a here-document.
+# Pin the parsed script too, so a different script cannot hide a required command
+# even in mutant tests that run without the whole-workflow digest check.
+SSH_SETUP_SHA256 = '590f0d6057181422807b4c9134446c1ec9216a1b7aa6787b59d3c7d84c013492'
+
 # CISPLIT-502: GitHub runs a step with its `shell:` (or a `defaults.run.shell`), which can turn a check into a
 # syntax-only run; CISPLIT-501: a required command inside a here-document or a function that is never called still
 # reads as a top-level line. The contract refuses these forms instead of modelling shell semantics.
@@ -1497,7 +1508,10 @@ def check_no_custom_shell_and_plain_shard_scripts(workflow: dict[str, Any]) -> N
             if job_name.startswith('product-') and isinstance(run, str):
                 for pat, what in _SHARD_SCRIPT_FORBIDDEN:
                     if pat.search(run):
-                        raise ContractViolation(f'{job_name} step {idx}: {what} is not accepted in a shard script: {run!r}')
+                        if (what == 'here-document' and job_name == 'product-app'
+                                and hashlib.sha256(run.encode()).hexdigest() == SSH_SETUP_SHA256):
+                            continue
+                        raise ContractViolation(f'{job_name} step {idx}: {what} is not accepted in a shard script')
 
 
 # CI-APT-HANG: `apt-get update` hung on a mirror for the whole 100-minute product-app job (PR #182 push run). A package
@@ -1734,6 +1748,9 @@ class BundleCiWorkflowContractTest(unittest.TestCase):
         cls.raw_text = WORKFLOW.read_text(encoding='utf-8')
         cls.doc = parse_yaml(cls.raw_text)
 
+    def test_s2bci_r101_the_full_validator_accepts_the_real_workflow(self):
+        self.assertEqual(validate_workflow_text(self.raw_text), self.doc)
+
     def test_permissions_and_no_api_verifier(self):
         check_permissions_and_no_api_verifier(self.doc, root=ROOT)
 
@@ -1856,6 +1873,38 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         doc2['jobs']['product-client']['needs'] = ['product-static']
         with self.assertRaises(ContractViolation):
             check_product_aggregator_structure(doc2)
+
+    def test_s2bci_r100_locked_fetch_precedes_the_first_test_of_each_dependent_shard(self):
+        for shard in ('product-app', 'product-client'):
+            for change, reason in (
+                ('missing', 'cargo fetch --locked'), ('late', 'cargo fetch --locked'),
+                ('unlocked', 'cargo fetch --locked'), ('suppressed', 'cargo fetch --locked'),
+                ('if', 'step must not have `if:`'), ('continue-on-error', 'step must not have `continue-on-error`'),
+            ):
+                with self.subTest(shard=shard, change=change):
+                    doc = self._clone()
+                    steps = doc['jobs'][shard]['steps']
+                    fetch, = [s for s in steps if s.get('run', '').strip() == 'cargo fetch --locked']
+                    if change == 'missing':
+                        steps.remove(fetch)
+                    elif change == 'late':
+                        steps.remove(fetch)
+                        steps.append(fetch)
+                    elif change == 'unlocked':
+                        fetch['run'] = 'cargo fetch'
+                    elif change == 'suppressed':
+                        fetch['run'] += ' || true'
+                    else:
+                        fetch[change] = change == 'continue-on-error'
+                    with self.assertRaisesRegex(ContractViolation, shard + '.*' + reason):
+                        check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_s2bci_r101_an_edit_to_the_ssh_here_document_is_not_exempt(self):
+        doc = self._clone()
+        setup, = [s for s in doc['jobs']['product-app']['steps'] if '<<' in s.get('run', '')]
+        setup['run'] += '\n:'
+        with self.assertRaisesRegex(ContractViolation, 'product-app .*here-document'):
+            check_no_custom_shell_and_plain_shard_scripts(doc)
 
     def test_mutant_08_cisplit102_static_step_has_if_false(self):
         doc = self._clone()
@@ -2077,7 +2126,7 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             '  product:\n',
             1,
         )
-        with self.assertRaises(ContractViolation):
+        with self.assertRaisesRegex(ContractViolation, 'must equal all product-'):
             validate_workflow_text(mutated_plain_quoted, root=ROOT)
 
     def test_mutant_18_cisplit200_escaped_step_if_false(self):
@@ -2101,7 +2150,7 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             '        "if": false\n',
             1,
         )
-        with self.assertRaises(ContractViolation):
+        with self.assertRaisesRegex(ContractViolation, 'step must not have `if:`'):
             validate_workflow_text(mutated_plain_quoted, root=ROOT)
 
     def test_mutant_19_cisplit200_escaped_value_and_unsupported_escape_in_workflow(self):
@@ -2119,7 +2168,7 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             '        run: "bash scripts/product/static.sh || true"\n',
             1,
         )
-        with self.assertRaises(ContractViolation):
+        with self.assertRaisesRegex(ContractViolation, 'Essential check .*static.sh.*exactly once'):
             validate_workflow_text(mutated_plain, root=ROOT)
 
         # Unsupported escape in a double-quoted value must fail closed with YamlParseError.
@@ -2162,25 +2211,29 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         for label, replacement in cases.items():
             with self.subTest(label):
                 mutated = self.raw_text.replace(core, replacement, 1)
-                with self.assertRaises((YamlParseError, ContractViolation)):
+                error, reason = {
+                    'whitespace-only line in a block scalar': (YamlParseError, 'Whitespace-only line'),
+                    'here-document': (ContractViolation, 'product-core-agents .*here-document'),
+                    'unused function': (ContractViolation, 'product-core-agents .*function definition'),
+                }[label]
+                with self.assertRaisesRegex(error, reason):
                     validate_workflow_text(mutated, root=ROOT)
         verify = '      - name: verify all product shards succeeded\n'
         self.assertIn(verify, self.raw_text)
         for shell in ('bash --noprofile --norc -n {0}', 'bash {0}'):
             with self.subTest('custom shell ' + shell):
                 mutated = self.raw_text.replace(verify, verify + '        shell: ' + shell + '\n', 1)
-                with self.assertRaises(ContractViolation):
+                with self.assertRaisesRegex(ContractViolation, 'custom `shell:`'):
                     validate_workflow_text(mutated, root=ROOT)
         with self.subTest('workflow defaults'):
             mutated = self.raw_text.replace('\njobs:\n', '\ndefaults:\n  run:\n    shell: bash -n {0}\njobs:\n', 1)
-            with self.assertRaises(ContractViolation):
+            with self.assertRaisesRegex(ContractViolation, 'Workflow-level `defaults`'):
                 validate_workflow_text(mutated, root=ROOT)
 
     def test_workflow_is_pinned_by_digest(self):
         # A text contract over YAML and bash cannot prove every edit equivalent (final review CISPLIT-500..502), so
         # the workflow is pinned: any edit must update WORKFLOW_SHA256 in the same commit, which makes the edit
         # deliberate and puts the whole contract in front of the reviewer again.
-        import hashlib
         self.assertEqual(hashlib.sha256(self.raw_text.encode('utf-8')).hexdigest(), WORKFLOW_SHA256)
 
     def test_mutant_21_cisplit300_301_302_any_character_outside_plain_ascii_is_refused(self):
