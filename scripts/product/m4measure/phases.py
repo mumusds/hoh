@@ -154,10 +154,18 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     return ex.rc
 
 
-def _terminal_phase(out: Path, rec: dict, say):
-    """The phase record as the terminal record of the phase's Exit: its faults in their order; any fault fails it."""
+def _terminal_phase(out: Path, rec: dict, say, stop: dict):
+    """The phase record as the terminal record of the phase's Exit: its faults in their order; any fault fails it.
+    DC-PK1-LIFE P9 (PK1-R-400): a cancel (SIGTERM, SIGHUP) that came before the record, whenever it came (the handlers
+    are held until after it), is recorded as cancelled_by and fails the phase: rc at least 1, never a PASS."""
     def write(ex) -> int | None:
         rc = ex.rc
+        if stop['signal'] is not None:
+            rec['cancelled_by'] = stop['signal']
+            if rec.get('status') == 'PASS':
+                rec['status'] = 'FAIL'
+            if not rc:
+                rc = 1
         if ex.entries:
             rec['problems'] = ex.problems()
             if rec.get('status') in (None, 'PASS'):
@@ -185,7 +193,8 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
     except LimitsError as exc:
         say(f'FAIL: {exc}')
         return 1
-    ex.terminal(_terminal_phase(out, rec, say))  # P4: registered first, written last
+    stop = {'signal': None}  # P9: the cancel the handlers below saw, read by the terminal record
+    ex.terminal(_terminal_phase(out, rec, say, stop))  # P4: registered first, written last
     if 'HOH_M4_LOCKS' not in os.environ:
         rec.update(status='SKIPPED', reason='MEASUREMENT_NOISE', classes=['lock_coverage_unverifiable'],
                    detail='no measurement wrapper above this phase')
@@ -255,7 +264,6 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         leader = None
         if start is not None:  # a gone leader (no fault) is no fault of the phase
             ex.enter_all('leader', held.faults)
-    stop = {'signal': None}
 
     def forward(sig, _frame):
         stop['signal'] = sig
@@ -264,7 +272,7 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         ex.step('SIGTERM', lambda: lifecycle.send(leader, signal.SIGTERM))
     handlers = (signal.SIGTERM, signal.SIGHUP)
     for s in handlers:
-        ex.handler(s, forward)  # P4 (PK1-R-305): restored by the unwinding on every exit
+        ex.handler(s, forward)  # P4, P9: held to the end, restored by the unwinding after the record on every exit
 
     def let_leader_go():
         nonlocal leader
@@ -341,8 +349,10 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         let_leader_go()
         rec['stopped'] = now()
         return 1
-    for s in handlers:  # the leader ended: its handlers go before the residue's wait (each restore in its boundary)
-        ex.let_go(s)
+    # P9 (PK1-R-400): the leader ended. Its pidfd goes now (a forward answers not_held: no signal to any pid); the
+    # handlers stay held through the residue wait and the record, so a SIGTERM/SIGHUP there is this phase's own
+    # (cancelled_by), never the default action ending the process before its cgroup.kill and its record.
+    let_leader_go()
     # A setsid or daemonized descendant stays in the phase scope after the leader exits. ADR-042
     # decision 4 step 5: a sealed phase scope is empty. Wait out the stop grace, then cgroup.kill
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
@@ -352,7 +362,6 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         if settled is not None and not settled[2]:
             ex.step('kill', lambda: kill_group(rec))
             rec['scope']['result'] = ex.step('readback', state)
-            let_leader_go()
             rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,
                        elapsed_seconds=round(time.monotonic() - t0, 3), ended=now(), cancelled_by=stop['signal'])
             try:
@@ -361,7 +370,6 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
                 say(f'warning: {exc}')
             say(f'FAIL: phase {name} PHASE_RESIDUE: its scope was still populated after the leader exited')
             return 1
-    let_leader_go()
     rec.update(status='PASS' if rc == 0 and not ex.entries else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3),
                ended=now(), cancelled_by=stop['signal'])
     if name == 'fixture_verify':
