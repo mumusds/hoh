@@ -288,6 +288,54 @@ def dotted(node):
     return None
 
 
+def _release_required() -> tuple:
+    """DC-PK1-LIFE P8 (PK1-R-315): the parameters without a default of the real lifecycle.release, read from its
+    definition (the held-open rule's release must give each of them)."""
+    tree = ast.parse((ROOT / 'scripts/product/m4measure/lifecycle.py').read_text())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == 'release':
+            args = [*node.args.posonlyargs, *node.args.args]
+            return tuple(a.arg for a in args[:len(args) - len(node.args.defaults)])
+    raise AssertionError('lifecycle.release is gone')
+
+
+RELEASE_REQUIRED = _release_required()
+
+
+def _bound_in(scope, skip=()) -> set:
+    """The names `scope` (a module or a function) binds in its own namespace, other than by `import lifecycle` or `from
+    lifecycle import release`: a def or class, an assignment, a loop or with target, a parameter (a function's), an
+    import from another module. Nested functions and classes bind in their own namespaces (their names only here)."""
+    names = set()
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        a = scope.args
+        names.update(x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, *(v for v in (a.vararg, a.kwarg) if v)))
+    todo = list(scope.body) if isinstance(scope.body, list) else [scope.body]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if id(node) not in skip:
+                names.add(node.name)
+            continue  # its body is its own namespace
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ImportFrom) and node.module != 'lifecycle':
+            names.update(x.asname or x.name for x in node.names)
+        elif isinstance(node, ast.Import):
+            names.update(x.asname for x in node.names if x.asname and x.name != 'lifecycle')
+        todo.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _rebound(tree, rel) -> set:
+    """The module's own bindings (PK1-R-315); lifecycle.py's module-level release is the real one, not a rebinding."""
+    real = {id(n) for n in tree.body if Path(rel).name == 'lifecycle.py' and isinstance(n, ast.FunctionDef)
+            and n.name == 'release'}
+    return _bound_in(tree, real)
+
+
 class Scanner(ast.NodeVisitor):
     def __init__(self, rel, source, allow):
         self.rel, self.allow, self.found, self.used = rel, allow, [], set()
@@ -320,6 +368,7 @@ class Scanner(ast.NodeVisitor):
                     self.annotations.update(ast.walk(r))
         self.reads_clock = False
         self.clock_funcs = set()
+        self.rebound = _rebound(self.tree, rel)
 
     # -- naming -----------------------------------------------------------------------------------------------
     def qual(self, func):
@@ -832,6 +881,23 @@ class Scanner(ast.NodeVisitor):
                     return self.following(block)
         return None
 
+    def real_release(self, call) -> bool:
+        """P8 (PK1-R-315): `call` is the real lifecycle.release (the bare name unbound here, or `lifecycle.release` of
+        the lifecycle module) and gives each argument its definition requires (RELEASE_REQUIRED)."""
+        qual = self.qual(call.func)
+        if qual not in ('release', 'lifecycle.release'):
+            return False
+        head = dotted(call.func).split('.')[0]  # `release`, or the module name of `lifecycle.release`
+        bound, node = set(self.rebound), call
+        while node in self.parents:  # the enclosing functions' own bindings shadow the name too
+            node = self.parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                bound |= _bound_in(node)
+        if head in bound:
+            return False
+        given = {kw.arg for kw in call.keywords}
+        return all(i < len(call.args) or param in given for i, param in enumerate(RELEASE_REQUIRED))
+
     def closed_by_next_try(self, node):
         """`fd = <open>(...)` followed at once by a try whose finally closes fd with a top-level statement
         (`os.close(fd)` or `fd.close()`; a close under a condition is no close: E37)."""
@@ -850,7 +916,8 @@ class Scanner(ast.NodeVisitor):
                     return True
                 # DC-PK1-LIFE N3: the release primitive (`release(fd, step, what)`, also `lifecycle.release`), whose
                 # result may be kept (`failed = release(fd, ...)`), top-level in that finally, of that very name.
-                if self.qual(call.func) in ('release', 'lifecycle.release') and call.args \
+                # P8 (PK1-R-315): only the real one (no local binding of the name) with every argument it requires.
+                if self.real_release(call) and call.args \
                         and isinstance(call.args[0], ast.Name) and call.args[0].id == name:
                     return True
                 if isinstance(call.func, ast.Attribute) and call.func.attr == 'close' \

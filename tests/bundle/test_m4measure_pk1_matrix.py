@@ -477,6 +477,7 @@ class Outcome:
         self.foreign = []
         self.fds = {}
         self.killed, self.registered, self.held = [], None, []  # N5: cgroups ended, a registration's ok, rows held
+        self.to_end = {}  # P8 (PK1-R-316): the fake registry's units the entry ends: unit -> how the fake saw it end
 
     def text(self):
         return json.dumps(self.record, default=str, sort_keys=False)
@@ -514,6 +515,14 @@ class Entries:
         out.killed = list(case.killed)
         return out
 
+    @staticmethod
+    def ends(case, out, names):
+        """P8 (PK1-R-316): the units of the fake's registry this entry ends, each as the fake saw it: stopped through
+        the manager (a stop reached the fake), or its cgroup written killed (a kill write, not a stop's), and its state."""
+        stops = collections.Counter(name for name, _shown in case.stops)
+        out.to_end = {name: {'stopped': stops[name] > 0, 'written': case.killed.count(name) > stops[name],
+                             'state': dict(case.states.get(name, {}))} for name in names}
+
     def claims(self, unit=None, pid=None, from_show=1):
         """N5: what the scenario's records claim, for a STATE cell: the pid of a recorded start, the unit of a recorded
         InvocationID (and from which of its shows on the manager answers another)."""
@@ -535,6 +544,7 @@ class Entries:
             finally:
                 case.manifest.close()
         out.alive = self.alive(case, case.pids)
+        self.ends(case, out, (case.host, *case.scopes))
         return self.finish_sweep(case, out)
 
     def reap_pass(self):
@@ -553,6 +563,7 @@ class Entries:
             finally:
                 case.tracked.close()
         out.alive = self.alive(case, [pid for pid in case.pids if case.groups[pid] == case.first])
+        self.ends(case, out, (case.first,))
         return self.finish_sweep(case, out)
 
     def teardown(self, attempt=False, unreleased=False):
@@ -598,6 +609,7 @@ class Entries:
             finally:
                 case.manifest.close()
         out.alive = self.alive(case, [*case.pids, *([LIVE] if attempt else [])])
+        self.ends(case, out, (case.host, *case.scopes))
         return self.finish_sweep(case, out)
 
     def teardown_attempt(self):
@@ -1226,6 +1238,56 @@ def n5_oracles(entry, injector, out) -> list:
                 bad.append(f'o2: ok while {unit} is {after[-1]} after its stop')
             elif not after and before and before[-1] in PENDING_STATES and unit.endswith('.service'):
                 bad.append(f'o2: ok after a stop of {unit} it showed {before[-1]} before, with no answer after it')
+        bad += registry_oracles(injector, out)
+    if entry == 'register' and out.registered:
+        # P8 (PK1-R-316, PK1-R-350, PK1-R-314): a registration reads its unit's ControlGroup, InvocationID and MainPID;
+        # an answer that did not complete, exited non-zero, shows it not loaded or lacks one of them refuses it
+        for _i, verb, unit, kind, _p in injector.told:
+            if verb == 'show' and (kind in REGISTER_REFUSES or (kind or '').split(':')[-1] in REGISTER_READS
+                                   and (kind or '').startswith(('missing:', 'empty:'))):
+                bad.append(f'o1: the registration of {unit} was accepted on an answer {kind}')
+    return bad
+
+
+# P8 (PK1-R-316, PK1-R-350): what each decision reads, from DC-PK1-LIFE P1 and lead ruling Q-N2, never from the product.
+REGISTER_READS = ('ControlGroup', 'InvocationID', 'MainPID')
+REGISTER_REFUSES = ('exit', 'timeout', 'not-found')
+STOP_READS = {'.service': ('LoadState', 'InvocationID', 'ActiveState', 'SubState'), '.scope': ('LoadState',)}
+SETTLED = (None, 'merged')  # a show before a stop a blocking stop may prove against (Amendment 1): unchanged or merged
+
+
+def registry_oracles(injector, out) -> list:
+    """P8 (PK1-R-316, PK1-R-350): o2 of an entry that claimed ok, over every unit of the fake's registry it ends (not
+    only the units it chose to stop), from the fake's own record and the raw answers it gave: each unit ended (a kill
+    write, or a stop the cell's world did not override, or the world shows it gone); no answer about it lacked a field
+    its stop decision reads (P1: a fault that stays); a stop is proven by an answer after it unless a service showed
+    a settled answer before it (Amendment 1; a scope always needs one: R-301). A settled answer is an unchanged or
+    merged one, or one without a field its stop decision does not read; a service's world that is a merged start
+    from an answer before its blocking stop is that stop's proof (Amendment 1), not a unit never ended."""
+    bad = []
+    for unit, end in sorted(out.to_end.items()):
+        world = injector.overlay.get(unit)
+        service = not unit.endswith('.scope')
+        reads = STOP_READS['.service' if service else '.scope']
+        shows = [(i, k) for i, v, u, k, _p in injector.told if v == 'show' and u == unit]
+        stops = [i for i, v, u, _k, _p in injector.told if v == 'stop' and u == unit]
+        began = next((i for i, k in shows if k == world), None)
+
+        def settled(kind):
+            return kind in SETTLED or ((kind or '').startswith(('missing:', 'empty:'))
+                                       and kind.split(':', 1)[1] not in reads)
+        proven_before = bool(service and stops and world == 'merged' and began is not None and began < max(stops))
+        if world != 'not-found' and not end['written'] and not (
+                end['stopped'] and (world not in RUNNING_STATES or proven_before)):
+            bad.append(f'o2: ok while {unit} was never ended (the fake registry: {end}; the world: {world})')
+        for _i, kind in shows:
+            if (kind or '').startswith(('missing:', 'empty:')) and kind.split(':', 1)[1] in reads:
+                bad.append(f'o2: ok after an answer about {unit} without its {kind.split(":", 1)[1]} ({kind})')
+        if stops:
+            after = [k for i, k in shows if i > max(stops)]
+            before = [k for i, k in shows if i < max(stops)]
+            if not after and (not service or not before or not settled(before[-1])):
+                bad.append(f'o2: ok after a stop of {unit} with no answer after it (before it: {before[-1:]})')
     return bad
 
 
