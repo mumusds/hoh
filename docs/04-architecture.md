@@ -2,7 +2,7 @@
 
 ## 架构决定
 
-Rust 模块化单体，四个crate：hoh-core（领域/状态/调度/验证）、hoh-agents（原生适配/协议/进程）、hoh-app（host：API/运行组合）、hoh-client（客户端：TUI、`hoh -p`、attach、doctor、帮助与版本，含块缓存与 transcript；不依赖 hoh-app，见 ADR-031）。Web 前端由 M6-T02 实现，届时位于 web/；在此之前仓库中没有 web/。对外只有产品二进制hoh；内部daemon模式是隐藏实现入口，不列为用户需记忆命令。
+Rust 模块化单体，五个crate：hoh-core（领域/状态/调度/验证）、hoh-agents（原生适配/协议/进程）、hoh-app（host：API/运行组合）、hoh-client（客户端：TUI、`hoh -p`、attach、doctor、帮助与版本，含块缓存与 transcript；不依赖 hoh-app，见 ADR-031）、hoh-width（终端显示宽度：实测宽度表、交集与布局；`#![no_std]`+alloc 的叶子 crate，不依赖任何工作区 crate，只被 hoh-client 依赖，见 CR-068）。Web 前端由 M6-T02 实现，届时位于 web/；在此之前仓库中没有 web/。对外只有产品二进制hoh；内部daemon模式是隐藏实现入口，不列为用户需记忆命令。
 
 每项目一个Engine host，拥有SQLite writer actor和执行租约；多个TUI/Web连接它。进程锁+DB epoch防止两个host启动同项目。不同项目可独立host；v1全局跨项目Agent并发限制由轻量本机broker或启动上限实现，不建分布式调度。
 
