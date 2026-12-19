@@ -160,7 +160,7 @@ def check_then_signal_lines(source: str) -> list[int]:
     def asserted(node):
         for a in ancestors(node):
             if isinstance(a,ast.Assert) or isinstance(a,ast.Call) and (name(a) or '').startswith('assert'):return True
-            if isinstance(a,ast.stmt):return False
+            if isinstance(a,(ast.stmt,ast.Lambda)):return False
         return False
     def names_of(handler_type):
         types=handler_type.elts if isinstance(handler_type,ast.Tuple) else [handler_type]
@@ -169,7 +169,9 @@ def check_then_signal_lines(source: str) -> list[int]:
         child=node
         for a in ancestors(node):
             if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef,ast.Lambda)):return False
-            if isinstance(a,ast.Try) and child in a.body and any(h.type is None or names_of(h.type)&errors for h in a.handlers):
+            if isinstance(a,ast.Try) and child in a.body and any(
+                    (h.type is None or names_of(h.type)&errors)
+                    and not any(isinstance(s,ast.Raise) for s in h.body) for h in a.handlers):
                 return True
             if isinstance(a,ast.With) and child in a.body and any(
                     isinstance(i.context_expr,ast.Call) and name(i.context_expr)=='suppress'
@@ -5568,6 +5570,35 @@ class Flake51CleanupKill(unittest.TestCase):
                     try:self.signal_owned(record,signal.SIGKILL)
                     except ProcessLookupError:pass
             ''',[4])
+    def test_flk5152_r301_only_the_protected_body_tolerates_a_signal_error(self):
+        self.assert_lines("""
+            if alive(pid):
+                try:work()
+                except ProcessLookupError:os.kill(pid,sig)
+                else:os.kill(pid,sig)
+                finally:os.kill(pid,sig)
+            """,[4,5,6])
+        self.assert_lines('if alive(pid):\n    with suppress(ProcessLookupError,os.kill(pid,sig)):pass\n',[2])
+        self.assert_lines('''
+            try:
+                def later():
+                    if alive(pid):os.kill(pid,sig)
+            except ProcessLookupError:pass
+            later()
+            ''',[4])
+        self.assert_lines('''
+            with suppress(ProcessLookupError):
+                later=lambda:alive(pid) and os.kill(pid,sig)
+            later()
+            ''',[3])
+    def test_flk5152_r301_reraising_does_not_tolerate_the_signal_error(self):
+        self.assert_lines('''
+            if alive(pid):
+                try:os.kill(pid,sig)
+                except ProcessLookupError:raise
+            ''',[3])
+    def test_flk5152_r301_a_check_in_a_lambda_does_not_belong_to_an_outer_assertion(self):
+        self.assert_lines('self.assertTrue((lambda:alive(pid) and os.kill(pid,sig))())\n',[1])
     def test_flake51_tolerated_or_unchecked_signals_are_not_hits(self):
         self.assert_lines('''
             def f(pid):

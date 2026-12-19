@@ -3,7 +3,8 @@ from pathlib import Path
 import copy,json,os,shlex,shutil,subprocess,sys,tempfile
 from datetime import datetime,timedelta,timezone
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT/'tools'))
+# Named unittest runs must find the bundle's test_bundle before tools/test_bundle.py.
+sys.path[:0]=[str(ROOT/'tests/bundle'),str(ROOT/'tools')]
 from common import atomic_json,load_json,ref_for,sha256
 from candidate import freeze
 

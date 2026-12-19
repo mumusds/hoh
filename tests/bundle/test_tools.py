@@ -564,6 +564,18 @@ class TestResultsConverter(unittest.TestCase):
                          [('TEST-009-01','FAIL'),('TEST-009-02','PASS'),('TEST-009-03','SKIPPED')])
         r,rows=self.convert('running 2 tests\ntest test_009_04_d ... ok\nfailures:\ntest test_009_05_e ... ok\n','--out')
         self.assertEqual([(x['test_id'],x['status']) for x in rows],[('TEST-009-04','PASS'),('TEST-009-05','PASS')])
+    def test_low6_r200_only_a_cargo_binary_header_ends_a_failure_report(self):
+        start=('test test_002_01_outer ... FAILED\nfailures:\n\ncaptured output\n')
+        inside=('test test_003_01_nested ... ok\ntest test_004_01_nested ... ignored\n'
+                'test test_005_01_nested ... FAILED\n')
+        for line in ('  Running migration 1', '     Running migration 1', '     Running tests/a.rs ()',
+                     '     Running tests/a.rs (a) more', '    Running tests/a.rs (a)',
+                     '   Doc-tests run later', '    Doc-tests hoh_core'):
+            with self.subTest(line=line):
+                rows=product_test_results().results(start+line+'\n'+inside)
+                self.assertEqual([(x['test_id'],x['status']) for x in rows],
+                                 [('TEST-002-01','FAIL'),('TEST-005-01','FAIL')])
+
     def test_low6_m4l3_204_check_stdout_on_a_failing_log_says_it_is_one(self):
         # M4L3-204 (CR-059 rule 8): on a failing log the guard reports the failure's own output (a nested summary in a
         # captured section, a binary that aborted mid-block) as possible leaks. Its verdict stays; a note says first
