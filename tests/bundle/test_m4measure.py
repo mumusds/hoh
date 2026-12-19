@@ -4500,7 +4500,9 @@ class NoiseGone01(unittest.TestCase):
                               ('gone after its binding',self.after_binding)):
             with self.subTest(path=name):
                 before=pidfds();held={'open':set(),'overlap':[],'opened':[]}
-                self.sample_reaping(fakes_of,held=held)
+                mine,_,_=self.sample_reaping(fakes_of,held=held)
+                if name=='gone after its binding':  # NG-R-151: no state of it read, so no observation of it
+                    self.assertEqual(mine,[],'a process reaped right after its binding is no observation')
                 self.assertGreater(len(held['opened']),1,held['opened'])
                 self.assertEqual((held['open'],held['overlap'],pidfds()),(set(),[],before),held['opened'])
         child=self.busy();real=admission.cgroup_of
@@ -4543,6 +4545,410 @@ class NoiseGone01Lead(unittest.TestCase):
         self.assertTrue(refused,'the child\'s pidfd_open was never reached')
         self.assertTrue(mine,'a process whose pidfd could not be opened was never an observation (fail open)')
         self.assertEqual({(t['identity'],t.get('lost'),t['cgroup']) for t in mine},{('held',None,cg)},mine)
+
+
+class NoiseGone01Anchor(unittest.TestCase):
+    """DC-NG-ANCHOR (NOISE-GONE-01 round 1: NG-R-100..104, NG-R-150, NG-R-151): the pidfd bound before the states named
+    the process found at /proc/<pid>, but every later read of it went through the number, so after a reap and a reuse
+    of the pid they answered the successor (a successor's runnable state closed by the bound process's exit record: OK;
+    a registered task's closing start read from its successor: NOISE), and every OSError of the first reads was taken as
+    'gone' (descriptor exhaustion silently dropped a runnable task). Every read of a sampled process now goes through
+    its /proc directory, one classifier tells gone (ENOENT, ESRCH) from unreadable, and the directory, the pidfd and the
+    task directory of one process are closed before the next process's directory is opened. Each test routes the
+    sampler's reads through `reads`, by name (bcfcd1eb3's readers) or relative to the directory (the anchored readers,
+    where they exist), so one test runs on both."""
+    exit_records=C5Fix3.exit_records
+    busy=NoiseGone01.busy
+    reap=staticmethod(NoiseGone01.reap)
+    verdict=staticmethod(NoiseGone01.verdict)
+    @staticmethod
+    def reads(stack,pids,on,opened=None,listing=None,in_proc=False):
+        """Routes each read admission.sample makes of a process in `pids` to `on(pid, kind, read, how, *args)`: by name
+        (`how` 'name': start_time, cgroup_of, stat_fields, comm_of, lineage and os.listdir of /proc/<pid>/task, the
+        readers of bcfcd1eb3; also proc's own when `in_proc`) or relative to the process's /proc directory (`how`
+        'anchor': DC-NG-ANCHOR's readers, where admission has them). `kind` is 'start', 'cgroup', 'tasks', 'state' (a
+        task's stat, `args` its tid), 'comm' or 'lineage'; `read()` makes the real read. `opened(pid)` is called before
+        the sampler opens the directory of a process in `pids`; `listing` replaces the /proc listing. Returns the
+        anchors {directory descriptor: pid} the sampler opened."""
+        from unittest.mock import patch
+        anchors={}
+        def by_name(kind,real):
+            def read(p,*a):
+                return on(p,kind,lambda:real(p,*a),'name',*a) if p in pids else real(p,*a)
+            return read
+        def anchored(kind,real):
+            def read(d,*a):
+                p=anchors.get(d)
+                return on(p,kind,lambda:real(d,*a),'anchor',*a) if p in pids else real(d,*a)
+            return read
+        real_listdir=os.listdir
+        def listdir(path='.'):
+            if listing is not None and path=='/proc':return [str(p) for p in listing]
+            for p in pids:
+                if isinstance(path,str) and path==f'/proc/{p}/task':
+                    return on(p,'tasks',lambda:real_listdir(path),'name')
+            return real_listdir(path)
+        names=(('start','start_time'),('cgroup','cgroup_of'),('state','stat_fields'),('comm','comm_of'),('lineage','lineage'))
+        for target in (admission,proc) if in_proc else (admission,):
+            for kind,name in names:
+                if hasattr(target,name):
+                    stack.enter_context(patch.object(target,name,side_effect=by_name(kind,getattr(target,name))))
+        for kind,name in (('start','start_at'),('cgroup','cgroup_at'),('state','stat_at'),('comm','comm_at'),
+                          ('lineage','lineage_at'),('tasks','tasks_at')):
+            if hasattr(admission,name):
+                stack.enter_context(patch.object(admission,name,side_effect=anchored(kind,getattr(admission,name))))
+        if hasattr(admission,'proc_dir'):
+            real_dir=admission.proc_dir
+            def proc_dir(p):
+                if p in pids and opened:opened(p)
+                d=real_dir(p);anchors[d]=p
+                return d
+            stack.enter_context(patch.object(admission,'proc_dir',side_effect=proc_dir))
+        elif opened:  # bcfcd1eb3 opens no directory: its first read of the process stands for it
+            first=set()
+            inner=on
+            def on(p,kind,read,how,*a):
+                if p not in first:first.add(p);opened(p)
+                return inner(p,kind,read,how,*a)
+        stack.enter_context(patch.object(admission.os,'listdir',side_effect=listdir))
+        return anchors
+    def sample(self,pids,on,runner=True,**kw):
+        """admission.sample over every CPU with the reads of `pids` routed to `on` (`reads`); this process the runner."""
+        from unittest.mock import patch
+        import contextlib
+        cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid())) if runner else None
+        with contextlib.ExitStack() as stack:
+            for target,name,fake in kw.pop('fakes',()):stack.enter_context(patch.object(target,name,side_effect=fake))
+            self.reads(stack,pids,on,**kw)
+            return admission.sample(cpus,me,True)
+    @staticmethod
+    def dressed(state,start,cpu=0):
+        """A stat of this (user) process dressed as another one's task: `state`, start time `start`, last CPU `cpu`."""
+        f=list(proc.stat_fields(os.getpid()));f[0]=state;f[19]=start;f[36]=str(cpu)
+        return f
+    @staticmethod
+    def runnable(out,cpus):
+        return out[0]=='R' and int(out[36]) in cpus
+    def test_noisegone01_a_successor_at_the_pid_is_never_read_for_the_bound_process(self):
+        # NG-R-100 critical (= NG-R-150): the child is bound, its cgroup and task list read; reaped, its pid then names
+        # an unregistered runnable successor Y (another start and cgroup) to every read by name, Y gone before the
+        # closing reads. bcfcd1eb3 read Y's state by the number and closed it on the child's exit record: held/exit,
+        # Y's start, OK. Through the child's directory no read answers Y.
+        import errno
+        for _ in range(20):
+            child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);start=proc.start_time(pid)
+            ystart=str(int(start)+7);ycg=cg.rsplit('/',1)[0]+'/ng-r-100-y.scope';phase=['X']
+            def on(p,kind,read,how,*a,child=child,ystart=ystart,ycg=ycg,phase=phase):
+                if how=='anchor' or phase[0]=='X':
+                    out=read()
+                    if kind=='tasks' and phase[0]=='X':self.reap(child,[]);phase[0]='Y'
+                    return out
+                if phase[0]=='gone':  # Y ended too: each reader's answer for a process gone
+                    if kind=='cgroup':return ''
+                    if kind=='lineage':return None
+                    raise ProcessLookupError(errno.ESRCH,'No such process')
+                if kind=='start':return ystart
+                if kind=='cgroup':return ycg
+                if kind=='tasks':return [str(p)]
+                if kind=='comm':return 'ng-r-100-y'
+                if kind=='lineage':return None
+                if not a:return self.dressed('R',ystart)  # proc's own stat read of the process (start_time)
+                phase[0]='gone'  # Y read runnable once, then gone before the closing reads
+                return self.dressed('R',ystart)
+            w=self.sample({pid},on,in_proc=True)
+            if phase[0]!='X':break
+        else:
+            self.fail('the child\'s task list was never read')
+        self.assertEqual([t for t in w['tasks'] if t['start']==ystart],[],'an observation carries the successor\'s start')
+        self.assertEqual([t for t in w['tasks'] if t['pid']==pid and t.get('closing')=='exit'],[],
+                         'the child\'s exit record closed a bracket after its reap')
+    def test_noisegone01_a_registered_task_reaped_and_its_pid_reused_is_held_by_its_exit_record(self):
+        # NG-R-102 high: the child of a registered cgroup is read runnable and reaped right after; its pid then names a
+        # live successor in the same cgroup with another start to every read by name. bcfcd1eb3's closing start read
+        # answered the successor: lost=changed, NOISE. Through the directory the closing reads find it reaped and its
+        # exit record closes the bracket.
+        if not self.exit_records():self.skipTest('this kernel keeps no exit record of a reaped process (PIDFD_INFO_EXIT)')
+        cpus=set(range(os.cpu_count() or 1))
+        for _ in range(50):
+            child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);ystart=str(int(proc.start_time(pid))+7);phase=['X']
+            def on(p,kind,read,how,*a,child=child,cg=cg,ystart=ystart,phase=phase):
+                if how=='anchor' or phase[0]=='X':
+                    out=read()
+                    if kind=='state' and phase[0]=='X' and a and a[0]==p and self.runnable(out,cpus):
+                        self.reap(child,[]);phase[0]='Y'
+                    return out
+                if kind=='start':return ystart
+                if kind=='cgroup':return cg
+                if kind=='tasks':return [str(p)]
+                if kind=='comm':return 'ng-r-102-y'
+                if kind=='lineage':return None  # its stat answers another start than the one asked for
+                return self.dressed('S',ystart)
+            w=self.sample({pid},on)
+            if phase[0]=='Y':break
+            child.kill();child.wait()
+        else:
+            self.fail('the busy child was never read runnable')
+        mine=[t for t in w['tasks'] if t['pid']==pid]
+        self.assertEqual([(t['identity'],t.get('closing'),t.get('lost')) for t in mine],[('held','exit',None)],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['counts']['unregistered_workload']),('OK',0),v)
+    @staticmethod
+    def pidfds_of(pid,held):
+        """Fakes of os.pidfd_open and os.close keeping `held` the pidfds of `pid` open now."""
+        real_open,real_close=os.pidfd_open,os.close
+        def pidfd_open(p,*a):
+            fd=real_open(p,*a)
+            if p==pid:held.add(fd)
+            return fd
+        def close(fd):
+            held.discard(fd);return real_close(fd)
+        return [(admission.os,'pidfd_open',pidfd_open),(admission.os,'close',close)]
+    def test_noisegone01_an_unreadable_binding_read_closes_the_pidfd_before_the_next_read(self):
+        # NG-R-101 high (R3a): the binding read fails EMFILE. bcfcd1eb3 passed None on but kept the pidfd open through
+        # every later read of the process. The pidfd is closed before the next read, and the busy child is still an
+        # observation, unbound: alive through its closing reads its bracket holds.
+        import errno
+        for _ in range(50):
+            child=self.busy();pid=child.pid;held=set();late=[];starts=[0]
+            def on(p,kind,read,how,*a,held=held,late=late,starts=starts):
+                if starts[0]>=2 and held:late.append(kind)
+                if kind=='start':
+                    starts[0]+=1
+                    if starts[0]==2:raise OSError(errno.EMFILE,'injected: no descriptor left')
+                return read()
+            w=self.sample({pid},on,fakes=self.pidfds_of(pid,held))
+            mine=[t for t in w['tasks'] if t['pid']==pid]
+            self.assertGreaterEqual(starts[0],2,'the binding read was never reached')
+            self.assertEqual(late,[],'reads of the process made while its unbound pidfd was open')
+            if mine:break
+            child.kill();child.wait()
+        else:
+            self.fail('the busy child was never read runnable')
+        self.assertEqual({(t['identity'],t.get('lost'),t.get('closing')) for t in mine},{('held',None,None)},mine)
+    def test_noisegone01_an_unreadable_cgroup_or_task_list_is_one_unreadable_observation(self):
+        # NG-R-101 high (R3b): EMFILE on the first cgroup read, then on the task-list read. bcfcd1eb3 took any OSError
+        # there as 'gone' and dropped the process (fail open): one observation lost=unreadable each, NOISE.
+        import errno
+        for kind in ('cgroup','tasks'):
+            with self.subTest(read=kind):
+                child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);hit=[]
+                def on(p,k,read,how,*a,kind=kind,hit=hit):
+                    if k==kind and not hit:
+                        hit.append(k);raise OSError(errno.EMFILE,'injected: no descriptor left')
+                    return read()
+                w=self.sample({pid},on)
+                self.assertEqual(hit,[kind],'the read was never reached')
+                mine=[t for t in w['tasks'] if t['pid']==pid]
+                self.assertEqual([(t['identity'],t.get('lost')) for t in mine],[('lost','unreadable')],mine)
+                v=self.verdict(mine,w,cg)
+                self.assertEqual((v['status'],v['lost']),('NOISE',{'unreadable':1}),v)
+    @staticmethod
+    def open_fds():
+        """The descriptors open in this process now, from /proc/self/fd (the listing's own one excluded: closed by the
+        time it is checked)."""
+        out=set()
+        for n in os.listdir('/proc/self/fd'):
+            try:fcntl.fcntl(int(n),fcntl.F_GETFD)
+            except OSError:continue
+            out.add(int(n))
+        return out
+    def test_noisegone01_descriptor_exhaustion_never_hides_a_busy_process(self):
+        # NG-R-101 high (R3c, the reviewer's fd.py): this test lowers its own RLIMIT_NOFILE soft limit so that exactly k
+        # descriptors are free when sample() starts, the /proc listing narrowed to a busy child. With k=1 bcfcd1eb3's
+        # pidfd took the last one, the binding and cgroup reads failed EMFILE and the child vanished (OK). The child is
+        # counted for every k: an observation, NOISE.
+        import resource
+        from unittest.mock import patch
+        child=self.busy();pid=child.pid;cpus=set(range(os.cpu_count() or 1));real=os.listdir
+        def listdir(path='.'):
+            return [str(pid)] if path=='/proc' else real(path)
+        for k in (1,2,3):
+            with self.subTest(free=k):
+                prior=resource.getrlimit(resource.RLIMIT_NOFILE)
+                with patch.object(admission.os,'listdir',side_effect=listdir):
+                    used=self.open_fds()
+                    limit=[n for n in range(max(used)+k+2) if n not in used][k-1]+1
+                    self.assertEqual(len([n for n in range(limit) if n not in used]),k)
+                    try:
+                        resource.setrlimit(resource.RLIMIT_NOFILE,(limit,prior[1]))
+                        w=admission.sample(cpus,None,True)
+                    finally:
+                        resource.setrlimit(resource.RLIMIT_NOFILE,prior)
+                self.assertEqual(self.open_fds(),used,'a descriptor of the sample stayed open')
+                mine=[t for t in w['tasks'] if t['pid']==pid]
+                self.assertTrue(mine,f'the busy child was silently absent with {k} descriptor(s) free')
+                v=admission.evaluate([dict(w,tasks=mine),window(w['mono']+1)],w['mono']-0.5,w['mono']+1.5,{})
+                self.assertEqual(v['status'],'NOISE',v)
+    def failed_open_then_reaped(self,fakes=()):
+        """sample() with the child's pidfd_open failing EMFILE, the child read runnable and reaped right after its state
+        read: the child's tasks, the window and its cgroup."""
+        import errno
+        cpus=set(range(os.cpu_count() or 1));real=os.pidfd_open
+        for _ in range(50):
+            child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid);reaped=[]
+            def pidfd_open(p,*a,pid=pid):
+                if p==pid:raise OSError(errno.EMFILE,'injected: no descriptor left')
+                return real(p,*a)
+            def on(p,kind,read,how,*a,child=child,reaped=reaped):
+                out=read()
+                if kind=='state' and not reaped and a and a[0]==p and self.runnable(out,cpus):self.reap(child,reaped)
+                return out
+            w=self.sample({pid},on,fakes=[(admission.os,'pidfd_open',pidfd_open),*fakes])
+            if reaped:return [t for t in w['tasks'] if t['pid']==pid],w,cg
+            child.kill();child.wait()
+        self.fail('the busy child was never read runnable')
+    def test_noisegone01_without_a_pidfd_a_task_reaped_after_its_state_read_asks_no_exit_record(self):
+        # NG-R-103 high (R4): STOP-1's adaptation called closing_reads(..., None) directly, so a sampler passing a
+        # descriptor (fd 0, Codex's MD) after a failed pidfd_open went unseen. Through sample(): pidfd_open fails, the
+        # child is read runnable and reaped before its closing reads: no exit record is asked for, lost=gone.
+        asked=[]
+        def exit_cgroup(fd):
+            asked.append(fd);raise AssertionError(f'no pidfd to ask, asked {fd}')
+        mine,w,cg=self.failed_open_then_reaped([(admission,'exit_cgroup',exit_cgroup)])
+        self.assertEqual(asked,[],'an exit record was asked for without a pidfd')
+        self.assertEqual([(t['identity'],t.get('lost'),t.get('closing')) for t in mine],[('lost','gone',None)],mine)
+    def test_noisegone01_a_failed_pidfd_open_then_a_reap_is_lost_gone_not_unreadable(self):
+        # NG-R-151 low (R6, agy's probe P4): EMFILE on pidfd_open, the child reaped after its state read: its closing
+        # reads find it gone (not unreadable) and no exit record without a pidfd: lost=gone, NOISE.
+        mine,w,cg=self.failed_open_then_reaped()
+        self.assertEqual([(t['identity'],t.get('lost')) for t in mine],[('lost','gone')],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['lost']),('NOISE',{'gone':1}),v)
+    def test_noisegone01_the_first_process_descriptors_are_closed_before_the_second_directory_is_opened(self):
+        # NG-R-104 high (R5): the test of bcfcd1eb3 checked only at the next pidfd_open, so Codex's MC (the close
+        # delayed past the next process's first start read) passed. The /proc listing is two processes in a fixed
+        # order: when the second one's directory is opened (bcfcd1eb3: its first read), no descriptor opened for the
+        # first (directory, pidfd, a task directory, a file below it) is open, on each path through the first.
+        import errno
+        from unittest.mock import patch
+        import contextlib
+        a,b=(subprocess.Popen(['sleep','30']) for _ in range(2))
+        for c in (a,b):self.addCleanup(lambda c=c:c.poll() is None and (c.kill(),c.wait()))
+        def failing(kind,nth=1,exc=None):
+            seen=[0]
+            def on(p,k,read,how,*args):
+                if p==a.pid and k==kind:
+                    seen[0]+=1
+                    if seen[0]==nth:raise exc or OSError(errno.EMFILE,'injected: no descriptor left')
+                return read()
+            return on
+        paths={'alive':lambda p,k,read,how,*args:read(),'binding read unreadable':failing('start',2),
+               'cgroup unreadable':failing('cgroup'),'task list unreadable':failing('tasks'),
+               'state read gone':failing('state',exc=ProcessLookupError(errno.ESRCH,'No such process')),
+               'a read that raises':failing('cgroup',exc=RuntimeError('a read that raises'))}
+        for name,on in paths.items():
+            with self.subTest(path=name):
+                mine,dirs,at_second=set(),set(),[]
+                real_pidfd,real_open,real_close=os.pidfd_open,os.open,os.close
+                def pidfd_open(p,*args):
+                    fd=real_pidfd(p,*args)
+                    if p==a.pid:mine.add(fd)
+                    return fd
+                def os_open(path,flags,mode=0o777,*,dir_fd=None):
+                    fd=real_open(path,flags,mode,dir_fd=dir_fd)
+                    if (dir_fd is None and os.fspath(path)==f'/proc/{a.pid}') or (dir_fd is not None and dir_fd in dirs):
+                        mine.add(fd)
+                        if dir_fd is None or flags&os.O_DIRECTORY:dirs.add(fd)
+                    return fd
+                def close(fd):
+                    mine.discard(fd);dirs.discard(fd);return real_close(fd)
+                def second(p):
+                    if p==b.pid:at_second.append(sorted(mine))
+                with contextlib.ExitStack() as stack:
+                    for target,attr,fake in ((admission.os,'pidfd_open',pidfd_open),(admission.os,'open',os_open),
+                                             (admission.os,'close',close)):
+                        stack.enter_context(patch.object(target,attr,side_effect=fake))
+                    self.reads(stack,{a.pid,b.pid},on,opened=second,listing=[a.pid,b.pid])
+                    try:admission.sample(set(range(os.cpu_count() or 1)),None,True)
+                    except RuntimeError:self.assertEqual(name,'a read that raises')
+                    else:self.assertNotEqual(name,'a read that raises','the broken read raised nothing')
+                if name!='a read that raises':
+                    self.assertEqual(at_second,[[]],'descriptors of the first process open at the second one')
+                self.assertEqual(mine,set(),'descriptors of the first process left open')
+    def test_noisegone01_no_read_of_a_sampled_process_is_made_by_name(self):
+        # R7a (DC-NG-ANCHOR A1): during sample() of a busy child, every open, listing or stat by name of a path below
+        # /proc/<child>/ (builtins.open, io.open, os.open without dir_fd, os.listdir, os.scandir, os.stat, pathlib
+        # reads, which go through io.open) is recorded: only the open of the directory itself is allowed.
+        import builtins, io
+        from unittest.mock import patch
+        import contextlib
+        child=self.busy();pid=child.pid;below=f'/proc/{pid}/';cpus=set(range(os.cpu_count() or 1))
+        me=(os.getpid(),proc.start_time(os.getpid()))
+        for _ in range(50):
+            named=[]
+            def spy(name,real):
+                def call(path,*a,**k):
+                    if k.get('dir_fd') is None and isinstance(path,(str,bytes,os.PathLike)):
+                        p=os.fsdecode(path)
+                        if p.startswith(below):named.append((name,p))
+                    return real(path,*a,**k)
+                return call
+            with contextlib.ExitStack() as stack:
+                for target,attr in ((builtins,'open'),(io,'open'),(os,'open'),(os,'listdir'),(os,'scandir'),(os,'stat'),
+                                    (os,'lstat')):
+                    stack.enter_context(patch.object(target,attr,side_effect=spy(f'{target.__name__}.{attr}',getattr(target,attr))))
+                w=admission.sample(cpus,me,True)
+            if any(t['pid']==pid for t in w['tasks']):break
+        else:
+            self.fail('the busy child was never read runnable')
+        self.assertEqual(named,[],'reads of the sampled process by name')
+    def test_noisegone01_every_anchored_read_of_a_reaped_process_is_gone(self):
+        # R7b (DC-NG-ANCHOR kernel facts, the lead's probe_anchor.log): the directory of a child with two threads,
+        # opened while it ran; once the child is reaped each read the sampler makes relative to it fails, and the
+        # classifier calls it gone (ESRCH), never unreadable.
+        code='import threading,time\nthreading.Thread(target=time.sleep,args=(60,),daemon=True).start()\ntime.sleep(60)'
+        child=subprocess.Popen([sys.executable,'-c',code]);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
+        wait_for(lambda:len(os.listdir(f'/proc/{child.pid}/task'))==2,10,'the child runs two threads')
+        d=proc.proc_dir(child.pid);self.addCleanup(os.close,d)
+        start=proc.start_at(d);tids=proc.tasks_at(d)
+        self.assertEqual(sorted(tids),sorted(int(t) for t in os.listdir(f'/proc/{child.pid}/task')))
+        self.assertTrue(admission.bound(d,start))
+        child.kill();child.wait()
+        reads={'start':lambda:proc.start_at(d),'stat':lambda:proc.stat_at(d),'cgroup':lambda:proc.cgroup_at(d),
+               'tasks':lambda:proc.tasks_at(d),'comm':lambda:proc.comm_at(d),'binding':lambda:admission.bound(d,start),
+               **{f'task {t} stat':lambda t=t:proc.stat_at(d,t) for t in tids},
+               **{f'task {t} comm':lambda t=t:proc.comm_at(d,t) for t in tids}}
+        for name,read in reads.items():
+            with self.subTest(read=name):
+                with self.assertRaises(OSError) as caught:read()
+                self.assertEqual(admission.unread(caught.exception),'gone',caught.exception)
+        self.assertIsNone(proc.lineage_at(d,start),'a reaped process has no ancestry')
+    def test_noisegone01_a_main_thread_read_with_another_start_is_lost_changed(self):
+        # R8 (DC-NG-ANCHOR A4, a guard): the main thread's stat (tid == pid) carries the process's start; read with
+        # another one (injected at the state reader) its observation is lost=changed, never held.
+        cpus=set(range(os.cpu_count() or 1))
+        for _ in range(50):
+            child=self.busy();pid=child.pid;cg=proc.cgroup_of(pid)
+            def on(p,kind,read,how,*a):
+                out=read()
+                if kind=='state' and a and a[0]==p:out=list(out);out[19]=str(int(out[19])+1)
+                return out
+            w=self.sample({pid},on)
+            mine=[t for t in w['tasks'] if t['pid']==pid and t['tid']==pid]
+            if mine:break
+            child.kill();child.wait()
+        else:
+            self.fail('the busy child was never read runnable')
+        self.assertEqual([(t['identity'],t.get('lost')) for t in mine],[('lost','changed')],mine)
+        v=self.verdict(mine,w,cg)
+        self.assertEqual((v['status'],v['lost']),('NOISE',{'changed':1}),v)
+    def test_noisegone01_the_errno_classifier(self):
+        # R9 (DC-NG-ANCHOR A3): one classifier for every anchored read: ENOENT and ESRCH are gone; any other OSError and
+        # a stat that does not parse are unreadable, never gone.
+        import errno
+        from unittest.mock import patch
+        for code in (errno.ENOENT,errno.ESRCH):
+            with self.subTest(errno=errno.errorcode[code]):
+                self.assertEqual(admission.unread(OSError(code,os.strerror(code))),'gone')
+        for code in (errno.EMFILE,errno.ENFILE,errno.ENOMEM,errno.EACCES,errno.EIO):
+            with self.subTest(errno=errno.errorcode[code]):
+                self.assertEqual(admission.unread(OSError(code,os.strerror(code))),'unreadable')
+        d=proc.proc_dir(os.getpid());self.addCleanup(os.close,d)
+        for name,raw in (('no command name',b'1 S 0 0'),('not ASCII',b'1 (x) \xff R'),('too short',b'1 (x) R 0')):
+            with self.subTest(stat=name):
+                with patch.object(proc,'read_at',return_value=raw):
+                    with self.assertRaises((ValueError,IndexError)) as caught:proc.start_at(d)
+                self.assertEqual(admission.unread(caught.exception),'unreadable')
 
 
 class C5Fix3UserManager(unittest.TestCase):
