@@ -153,7 +153,7 @@ def failing_log(log: str) -> bool:
     return failed or sum(bool(RUNNING.match(line)) for line in lines) > sum(bool(SUMMARY.match(line)) for line in lines)
 
 
-CARGO_BINARY = re.compile(r'^\s+(?:Running|Doc-tests) \S')
+CARGO_BINARY = re.compile(r'^(?: {5}Running .+ \([^)]+\)| {3}Doc-tests \S+)$')
 TEST_MODE = re.compile(r' - (?:should panic|compile fail|compile)$')
 
 

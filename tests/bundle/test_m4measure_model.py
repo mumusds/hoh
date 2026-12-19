@@ -94,10 +94,15 @@ class T10S2BR6CSealed(unittest.TestCase):
     def refused(self, m):
         for name in CONVERTERS:
             got = getattr(tui_path, name)(m)
-            why = ' '.join(got.get('invalid') or got.get('error') or ['nothing'])
-            self.assertIn("not the derivation's", why, name)
+            if name in ('cache_verdict', 'input_verdict'):
+                self.assertEqual((got.get('status'), got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), name)
+                why = got.get('error')
+            else:
+                why = got.get('invalid')
+            self.assertIn("not the derivation's", ' '.join(why or []), name)
         got = tui_path.detach_verdict((m,) * 5)
-        self.assertEqual((got['reason'], 'derivation' in ' '.join(got['error'])), ('OBSERVATION_INVALID', True), got)
+        self.assertEqual((got.get('status'), got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'))
+        self.assertIn("not the derivation's", ' '.join(got['error']))
 
     def test_s2b_r6c_only_the_derivation_builds_a_model(self):
         for args in ((), (None,), (object(),)):
