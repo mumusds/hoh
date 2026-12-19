@@ -68,6 +68,8 @@ struct Store {
     gate: Option<Gate>,
     /// Every Run Event page asked: (before_seq, watermark).
     pages: Mutex<Vec<(u64, u64)>>,
+    /// Host searches, counted separately from window reads (L5).
+    searches: Mutex<usize>,
     /// Every Range read of an object: its id and its length.
     ranges: Mutex<Vec<(String, u64)>>,
 }
@@ -155,6 +157,7 @@ impl SegmentFetch for Store {
         cursor: Option<&str>,
     ) -> Result<crate::artifact::ArtifactSearchPage, ReaderError> {
         self.permit();
+        *self.searches.lock().expect("store") += 1;
         match self
             .objects
             .lock()
