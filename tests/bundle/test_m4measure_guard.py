@@ -2385,6 +2385,89 @@ class GuardPk1F5Mask(unittest.TestCase):
                          'a site only in its own file')
 
 
+# DC-PK1-LIFE Amendment 6 P12 (PK1-R-600): a let-in signal that no landed terminal record carries is raised again to this
+# process only in Exit._finish, after the handlers' restore and before the mask is lifted. A signal sent to this process
+# anywhere else (before the restore, with the mask lifted, in a handler or an entry point) would reach a held handler
+# again, or the default action before the record. `from signal import <one of them>` or `from os import kill` is refused.
+RERAISE_CALLS = ('signal.raise_signal', 'signal.pthread_kill', 'os.kill')
+RERAISE_SITES = {
+    ('lifecycle.py', 'Exit._finish'): 'P12: a let-in signal no landed terminal record carries, raised again to this '
+                                      'thread under the mask after the restore, so the lift gives it the restored '
+                                      'disposition',
+}
+
+
+def reraise_violations(rel, source, allow=None):
+    """(call, function, line) of every RERAISE_CALLS call outside its sites, and every bare import of one."""
+    allow = RERAISE_SITES if allow is None else allow
+    tree = ast.parse(source)
+    bad = [('self-signal imported bare', '', node.lineno) for node in ast.walk(tree)
+           if isinstance(node, ast.ImportFrom) and node.module in ('signal', 'os')
+           and any(f'{node.module}.{alias.name}' in RERAISE_CALLS for alias in node.names)]
+
+    class Sites(_CallSites):
+        def visit_Call(self, node):
+            name = dotted(node.func)
+            if name in RERAISE_CALLS and (Path(rel).name, self.where()) not in allow:
+                self.found.append((name, self.where(), node.lineno))
+            ast.NodeVisitor.generic_visit(self, node)
+    sites = Sites()
+    sites.visit(tree)
+    return sorted(set(bad + sites.found), key=lambda b: (b[2], b[0]))
+
+
+class GuardPk1F6Reraise(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 6 P12 structural rule over the file boundary (EXIT_FILES), with planted negatives: a signal
+    is sent to this process (signal.raise_signal, signal.pthread_kill, os.kill) only in Exit._finish."""
+
+    def test_pk1_r600_p12_a_let_in_signal_is_raised_again_only_in_exit_finish(self):
+        used = set()
+        for name in EXIT_FILES:
+            source = (ROOT / 'scripts/product/m4measure' / name).read_text()
+            with self.subTest(file=name):
+                self.assertEqual(reraise_violations(name, source), [])
+            used |= {(name, where) for _call, where, _line in reraise_violations(name, source, {})}
+        self.assertEqual(sorted(used), sorted(RERAISE_SITES), 'a re-raise site gone, or one the rule does not list')
+        for site, why in RERAISE_SITES.items():
+            self.assertGreaterEqual(len(why.split()), 6, site)
+
+    def test_pk1_r600_p12_negatives_a_signal_to_this_process_outside_exit_finish_is_refused(self):
+        planted = {
+            'a re-raise in __exit__ before the restore': (
+                'import signal\nclass Exit:\n    def __exit__(self, *a):\n        signal.raise_signal(signal.SIGTERM)\n',
+                [('signal.raise_signal', 'Exit.__exit__', 4)]),
+            'a re-raise in a terminal writer': (
+                'import signal\ndef _terminal_phase(out, rec, say, stop):\n    def write(ex):\n'
+                '        signal.raise_signal(stop["signal"])\n    return write\n',
+                [('signal.raise_signal', '_terminal_phase', 4)]),
+            'a re-raise in a handler': (
+                'import signal\nclass Wrap:\n    def on_signal(self, sig, frame):\n'
+                '        signal.pthread_kill(0, sig)\n',
+                [('signal.pthread_kill', 'Wrap.on_signal', 4)]),
+            'a kill of this process in an entry point': (
+                'import os\ndef run_phase(name):\n    os.kill(os.getpid(), 15)\n',
+                [('os.kill', 'run_phase', 3)]),
+            'a nested function of another Exit method': (
+                'import signal\nclass Exit:\n    def _write_terminal(self):\n        def again(s):\n'
+                '            signal.raise_signal(s)\n',
+                [('signal.raise_signal', 'Exit._write_terminal', 5)]),
+            'from signal import raise_signal': ('from signal import raise_signal\n',
+                                                [('self-signal imported bare', '', 1)]),
+            'from signal import pthread_kill': ('from signal import pthread_kill as kill\n',
+                                                [('self-signal imported bare', '', 1)]),
+            'from os import kill': ('from os import getpid, kill\n', [('self-signal imported bare', '', 1)]),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(reraise_violations('sample.py', source), want)
+        finish = ('import signal\nclass Exit:\n    def _finish(self, owed):\n        for sig in sorted(owed):\n'
+                  '            signal.raise_signal(sig)\n')
+        self.assertEqual(reraise_violations('lifecycle.py', finish), [])
+        self.assertEqual(reraise_violations('phases.py', finish), [('signal.raise_signal', 'Exit._finish', 5)],
+                         'a site only in its own file')
+        self.assertEqual(reraise_violations('sample.py', 'from os import getpid\nfrom signal import SIGTERM\n'), [])
+
+
 def _is_main_test(test) -> bool:
     """`__name__ == '__main__'`, either way round."""
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
