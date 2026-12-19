@@ -3682,6 +3682,10 @@ impl Blocks {
             } else {
                 self.layout_revision += 1;
                 self.retire(&id);
+                // L8: the scan may have evicted its own window. Release its
+                // charge before asking for the window at the restored base.
+                self.charge();
+                self.show_again(&id);
             }
             self.checked();
             return true;

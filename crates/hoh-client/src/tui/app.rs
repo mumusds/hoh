@@ -886,6 +886,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         exchange_after: (extra > 0 && (body_height == 0 || p + i + d <= room)).then_some(d),
     };
     let mut offset = doc_scroll;
+    let mut appended_since = None;
     let mut growth = if doc_scroll == 0 {
         0
     } else {
@@ -904,23 +905,22 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             if doc_scroll > 0 || pinned {
                 split = old.split;
             }
-            // At the tail only a new transcript row pins the window. Loading
-            // content or adding a copy receipt inside the selected block must
-            // still reveal its bottom, including when it exceeds the room.
-            if pinned && (frame.reveal.from_end > 0 || old.next_row != app.next_row) {
-                // Keep the painted end through growth AND shrinkage. A
-                // fold must undo the offset added by the preceding open.
+            if pinned {
+                // Keep the prior append offset even on a repaint. A fold
+                // still undoes the offset added by the preceding open.
                 offset = frame
                     .reveal
                     .from_end
                     .saturating_sub(frame.doc_len.saturating_sub(doc_len));
-                growth = doc_len.saturating_sub(frame.doc_len);
+                if old.next_row != app.next_row {
+                    appended_since = Some(old.next_row);
+                    growth = doc_len.saturating_sub(frame.doc_len);
+                }
             }
         }
         // Timeline uses its own marker and chrome, without list expansions.
         split.align(&prefix_index, notices);
     }
-    let from_end = offset.saturating_add(growth).min(max_from_end);
     let mut laid = Laid::empty(
         max_from_end.saturating_add(question_overflow),
         room.max(1),
@@ -928,7 +928,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     );
     laid.reveal = Reveal {
         room,
-        from_end,
         question_overflow,
         order: reading.then_some(PageOrder {
             split,
@@ -955,6 +954,21 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         }
         base += range.len();
     }
+    // A receipt or load can grow the selected block in the same frame
+    // as an append. Only the new transcript suffix pins the tail (V7).
+    if let Some(next) = appended_since {
+        let mut appended = 0;
+        for (i, rows) in laid.reveal.owners.events() {
+            if app.messages[i].id < next {
+                appended = 0;
+            } else {
+                appended += rows.len();
+            }
+        }
+        growth = growth.min(appended);
+    }
+    let from_end = offset.saturating_add(growth).min(max_from_end);
+    laid.reveal.from_end = from_end;
     // The measure is complete. The Timeline settles its window and anchor on it here, so each frame lays out the rows
     // of one window, once (decision 13, DC-T08ANC-2 D2a).
     let mut inside = None;
