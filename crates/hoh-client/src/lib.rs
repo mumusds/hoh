@@ -15,9 +15,6 @@
 #![forbid(clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
-// Width is `no_std` and names `alloc` directly (T1). The rest of the client is a std crate.
-extern crate alloc;
-
 /// A line on stderr, whatever becomes of it: `eprintln!` panics when the write fails (a hung-up terminal, a full
 /// device), which would turn the exit code into 101 (M1QA-01). Once a client's signal state is registered the line goes
 /// to its one stderr writer, before that straight to fd 2 (docs/adr/ADR-031.md, 设计修正 2, C). Defined before the
@@ -62,12 +59,8 @@ pub mod input_model {
     pub mod multiline;
     pub mod paste;
 }
-pub mod width;
-// Cache of the production intersection. Outside `width` so that module defines no `static` (T1/T5).
-mod width_cache;
-// Serialize/Deserialize for the measurement snapshots. Outside `width` so the standalone crate's
-// MIR has no serde trait call on a type parameter (T3). The measurer and the table tests use it.
-mod width_serde;
+// The width crate, re-exported so every `hoh_client::width::...` path stays (W0).
+pub use hoh_width as width;
 
 use cli::Invocation;
 use exit::{ClientEvent, Ending};

@@ -183,10 +183,11 @@ mod tests {
 
         let prod = Intersection::embedded().unwrap();
         // `ADOPTS_LAST_COLUMN_EXCEPTION` is false, so production `embedded()` is the
-        // `<false>` intersection. The `<true>` builder stays inside `width` and is
-        // checked by `exception_builder_matches_oracle_for_named_clusters` (T5).
+        // `<false>` intersection. The `<true>` builder is
+        // `embedded::build_intersection_adopting` and is checked by
+        // `exception_builder_matches_oracle_for_named_clusters`.
         const { assert!(!ADOPTS_LAST_COLUMN_EXCEPTION) };
-        let opt_a = prod;
+        let opt_a = &prod;
 
         let mut failures = Vec::new();
         let mut saw_rule3_safe = 0usize;
@@ -209,7 +210,7 @@ mod tests {
             };
 
             for (label, ix, want) in [
-                ("embedded(prod)", prod, want_prod),
+                ("embedded(prod)", &prod, want_prod),
                 ("embedded<false>", opt_a, want_a),
             ] {
                 let got_cells = ix.cells(cluster);
@@ -575,9 +576,9 @@ mod tests {
         };
 
         let embedded_prod = Intersection::embedded().unwrap();
-        check_boundary(embedded_prod, "中", 2, "embedded CJK s=2");
-        check_boundary(embedded_prod, "🙂", 2, "embedded emoji s=2");
-        check_boundary(embedded_prod, "✅", 2, "embedded check s=2");
+        check_boundary(&embedded_prod, "中", 2, "embedded CJK s=2");
+        check_boundary(&embedded_prod, "🙂", 2, "embedded emoji s=2");
+        check_boundary(&embedded_prod, "✅", 2, "embedded check s=2");
 
         let span4_seq = embedded::load_embedded_tables()
             .unwrap()
@@ -588,7 +589,7 @@ mod tests {
             .into_keys()
             .find(|seq| embedded_prod.cells(seq) == Some(4))
             .unwrap();
-        check_boundary(embedded_prod, &span4_seq, 4, "embedded span-4 sequence");
+        check_boundary(&embedded_prod, &span4_seq, 4, "embedded span-4 sequence");
 
         let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
         let synth_tables: Vec<PathTable> = PATHS
@@ -944,8 +945,8 @@ mod tests {
         "crates/hoh-agents",
         "crates/hoh-client",
         "crates/hoh-app",
+        "crates/hoh-width",
         "tools/terminal-width",
-        "tools/width-nostd",
         "tools/width-oracle",
     ];
 
@@ -1214,8 +1215,7 @@ mod tests {
             "crates/hoh-app/src/main.rs",
             "crates/hoh-app/examples/m4_measure/main.rs",
             "tools/terminal-width/examples/measure/main.rs",
-            "tools/width-nostd/src/lib.rs",
-            "tools/width-nostd/src/bin/width_digest.rs",
+            "crates/hoh-width/src/lib.rs",
         ];
         for stub in stubs {
             touch_stub(&dest.join(stub));
@@ -1662,5 +1662,132 @@ mod tests {
             }
             other => panic!("rule=R456 file=observed item=depth {other:?}"),
         }
+    }
+
+    /// Both const values agree with the oracle's eligible count. The comparison cannot
+    /// live in `hoh-width` (W5: that crate's closure must not name the oracle).
+    #[test]
+    fn decision_2_oracle_count_matches_both_constant_values() {
+        let raw: [&[u8]; 4] = [
+            include_bytes!(
+                "../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+            ),
+            include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"),
+            include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"),
+            include_bytes!(
+                "../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+            ),
+        ];
+        let opt_a = embedded::build_intersection_adopting(false).unwrap();
+        let opt_b = embedded::build_intersection_adopting(true).unwrap();
+        let raw_tables: Vec<hoh_width_oracle::RawCommittedTable> = raw
+            .into_iter()
+            .map(hoh_width_oracle::RawCommittedTable::from_json_bytes)
+            .collect();
+        let oracle_count = hoh_width_oracle::last_column_eligible_count(&raw_tables);
+        assert_eq!(opt_a.last_column_eligible_count(), oracle_count);
+        assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
+    }
+
+    /// The `<true>` builder is not a public entry (T5). Named clusters still match the oracle
+    /// when the last-column exception is adopted. Expected cells come from the oracle.
+    #[test]
+    fn exception_builder_matches_oracle_for_named_clusters() {
+        use std::collections::BTreeMap;
+
+        let opt_b = embedded::build_intersection_adopting(true).unwrap();
+        let root = repo_root();
+        let corpus: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("tests/fixtures/terminal-width/corpus.json")).unwrap(),
+        )
+        .unwrap();
+        let fixtures = root.join("tests/fixtures/terminal-width");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
+                .unwrap();
+        let mut raw_tables = Vec::new();
+        for platform in manifest["measurements"].as_object().unwrap().keys() {
+            for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                let bytes =
+                    std::fs::read(fixtures.join(platform).join(format!("{path}.json"))).unwrap();
+                raw_tables.push(RawCommittedTable::from_json_bytes(&bytes));
+            }
+        }
+        let mut clusters: BTreeMap<Vec<u32>, String> = BTreeMap::new();
+        for group in corpus["named_clusters"].as_array().unwrap() {
+            for entry in group["clusters"].as_array().unwrap() {
+                let item: Vec<u32> = entry["code_points"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hex| u32::from_str_radix(hex.as_str().unwrap(), 16).unwrap())
+                    .collect();
+                let text: String = item.iter().copied().filter_map(char::from_u32).collect();
+                clusters.insert(item, text);
+            }
+        }
+        assert_eq!(clusters.len(), 65);
+        for tone in 0x1F3FBu32..=0x1F3FFu32 {
+            clusters.insert(vec![tone], char::from_u32(tone).unwrap().to_string());
+            let thumb = vec![0x1F44D, tone];
+            let text: String = thumb.iter().copied().filter_map(char::from_u32).collect();
+            clusters.insert(thumb, text);
+        }
+        for seq in raw_tables[0].sequences.keys() {
+            if seq.iter().any(|cp| (0x1F3FB..=0x1F3FF).contains(cp)) {
+                let text: String = seq.iter().copied().filter_map(char::from_u32).collect();
+                clusters.insert(seq.clone(), text);
+            }
+        }
+
+        let hand_fallback = |cluster: &str| -> String {
+            let parts: Vec<String> = cluster
+                .chars()
+                .map(|c| format!("U+{:04X}", u32::from(c)))
+                .collect();
+            format!("<{}>", parts.join(" "))
+        };
+
+        let mut failures = Vec::new();
+        for (item, cluster) in &clusters {
+            let verdict = hoh_width_oracle::verdict(item, &raw_tables);
+            let want_cells = match verdict {
+                IndependentVerdict::Rule3Safe(n) | IndependentVerdict::Decision2Eligible(n) => {
+                    Some(n)
+                }
+                IndependentVerdict::Fallback => None,
+            };
+            let want_eligible = match verdict {
+                IndependentVerdict::Decision2Eligible(n) => Some(n),
+                _ => None,
+            };
+            if opt_b.cells(cluster) != want_cells {
+                failures.push(format!(
+                    "cells {cluster:?} got {:?} want {want_cells:?}",
+                    opt_b.cells(cluster)
+                ));
+            }
+            let want_drawn = match want_cells {
+                Some(span) => Drawn::Itself {
+                    cluster: cluster.as_str(),
+                    span,
+                },
+                None => Drawn::Fallback(hand_fallback(cluster)),
+            };
+            if opt_b.draw(cluster) != want_drawn {
+                failures.push(format!("draw {cluster:?} got {:?}", opt_b.draw(cluster)));
+            }
+            if opt_b.last_column_eligible_cells(cluster) != want_eligible {
+                failures.push(format!(
+                    "eligible {cluster:?} got {:?} want {want_eligible:?}",
+                    opt_b.last_column_eligible_cells(cluster)
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "exception builder mismatches:\n{}",
+            failures.join("\n")
+        );
     }
 }

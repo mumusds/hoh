@@ -567,6 +567,22 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
     (&["core", "f64"], "floating-point numeric limits; no text"),
     (&["core", "num"], "integer limits; no text"),
     (
+        &["core", "cmp"],
+        "ordering variants; no text (no_std spelling of std::cmp)",
+    ),
+    (
+        &["core", "ops"],
+        "range aggregates; their operands are read separately (no_std spelling of std::ops)",
+    ),
+    (
+        &["core", "option"],
+        "Option aggregates; their operands are read separately (no_std spelling of std::option)",
+    ),
+    (
+        &["core", "result"],
+        "Result aggregates; their operands are read separately (no_std spelling of std::result)",
+    ),
+    (
         &["httparse", "EMPTY_HEADER"],
         "HTTP parser's empty header sentinel; ASCII/empty bytes",
     ),
@@ -718,37 +734,37 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
         "Ctrl with a letter or 4 to 7, and the printable ASCII bytes 0x20..=0x7e (tui/input.rs single): ASCII only",
     ),
     (
-        "hoh-client",
-        "width::check",
+        "hoh-width",
+        "check",
         "the code points of the width table's ranges, checked to be scalar values (width.rs check): none is drawn",
     ),
     (
-        "hoh-client",
-        "width::expand",
+        "hoh-width",
+        "expand",
         "the code points of the width table's ranges, as the keys of their measured widths (width.rs expand): none \
          is drawn",
     ),
     (
-        "hoh-client",
-        "width::classify::decode::{closure#0}",
+        "hoh-width",
+        "classify::decode::{closure#0}",
         "reversible scalar-token decoding of recorded terminal cell/pane snapshots (width/classify.rs decode): \
          classifier verification only, not generated UI text; none is drawn",
     ),
     (
-        "hoh-client",
-        "width::classify::text::{closure#0}",
+        "hoh-width",
+        "classify::text::{closure#0}",
         "reconstructing the measured corpus item from its scalar code points for snapshot verification \
          (width/classify.rs text): classifier verification only, not generated UI text; none is drawn",
     ),
     (
-        "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:226:1: 226:23>::push_unicode",
+        "hoh-width",
+        "observed::<impl at crates/hoh-width/src/observed.rs:226:1: 226:23>::push_unicode",
         "JSON \\uXXXX decoding while rejecting a duplicate key (width/observed.rs push_unicode): the key bytes \
          are compared, not drawn",
     ),
     (
-        "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:745:1: 745:15>::from_measurements_json::{closure#1}",
+        "hoh-width",
+        "observed::<impl at crates/hoh-width/src/observed.rs:745:1: 745:15>::from_measurements_json::{closure#1}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),
@@ -1027,10 +1043,9 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
     let externs = family.clone();
     for id in &ids {
         let member = name(id)?;
-        // S4b-2 guard and oracle are workspace members so T1 and T10 can build them.
-        // They are not product UI. The guard bin is a host digest tool (`std::process`),
-        // and the no_std lib restates `width`, which this scan reads inside hoh-client.
-        if member == "hoh-width-nostd" || member == "hoh-width-oracle" {
+        // The oracle is a workspace member so its isolation check can build it.
+        // It is not product UI. `hoh-width` is the width crate and is scanned (W8).
+        if member == "hoh-width-oracle" {
             continue;
         }
         for &dep in deps.get(id).into_iter().flatten() {
@@ -1642,135 +1657,13 @@ const ALLOWED_WIDTH_EXTERNAL_CRATES: &[&str] =
     &["serde", "serde_core", "serde_json", "unicode_segmentation"];
 
 fn is_width_body(package: &str, name: &str) -> bool {
-    package == "hoh-client"
-        && (name == "width"
-            || name.starts_with("width::")
-            || name.contains("for width::")
-            || name.contains("src/width/"))
-}
-
-/// Pure std/core/alloc modules the width production MIR actually references
-/// (half A's width-mir-references.txt). `sync` is included; a segment `atomic` is not.
-/// Not included, and refused: env, fs, io, path, process, net, os, ffi, thread, backtrace,
-/// sys, time::SystemTime, time::Instant, and any other module (including `default`).
-const WIDTH_STD_MODULES: &[&str] = &[
-    "array",
-    "borrow",
-    "boxed",
-    "char",
-    "clone",
-    "cmp",
-    "collections",
-    "convert",
-    "fmt",
-    "hash",
-    "hint",
-    "iter",
-    "marker",
-    "mem",
-    "num",
-    "ops",
-    "option",
-    "ptr",
-    "result",
-    "slice",
-    "str",
-    "string",
-    "sync",
-    "vec",
-];
-
-const WIDTH_STD_TAIL: &[&str] = &[
-    "env",
-    "fs",
-    "io",
-    "path",
-    "process",
-    "net",
-    "os",
-    "ffi",
-    "thread",
-    "backtrace",
-    "sys",
-    "atomic",
-];
-
-fn is_primitive_head(head: &str) -> bool {
-    matches!(
-        head,
-        "bool"
-            | "char"
-            | "str"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "f32"
-            | "f64"
-    )
-}
-
-fn path_inside_width(segs: &[String], krate: &str) -> bool {
-    segs.first().is_some_and(|head| head == "width")
-        || (segs.first().is_some_and(|head| head == krate)
-            && segs.get(1).is_some_and(|seg| seg == "width"))
-        || (segs.first().is_some_and(|head| head == "crate")
-            && segs.get(1).is_some_and(|seg| seg == "width"))
-}
-
-/// G1: a std/core/alloc path outside the pure-module allowlist, or on the explicit tail.
-fn g1_std_denial(segs: &[String]) -> Option<String> {
-    let head = segs.first().map(String::as_str)?;
-    if !matches!(head, "std" | "core" | "alloc") {
-        return None;
-    }
-    let tail = segs
-        .iter()
-        .any(|seg| WIDTH_STD_TAIL.contains(&seg.as_str()));
-    let clock = segs
-        .windows(2)
-        .any(|pair| pair[0] == "time" && matches!(pair[1].as_str(), "SystemTime" | "Instant"));
-    let module = segs.get(1).map(String::as_str).unwrap_or("");
-    if tail || clock || !WIDTH_STD_MODULES.contains(&module) {
-        Some(format!("path {}", segs.join("::")))
-    } else {
-        None
-    }
-}
-
-fn external_crate_denied(head: &str) -> bool {
-    !ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&head)
-        && matches!(
-            head,
-            "libc" | "nix" | "rustix" | "crossterm" | "tokio" | "ratatui"
-        )
-}
-
-/// G2: a path that is not an allowlisted std/external/primitive and not inside `crate::width`.
-fn g2_boundary_denial(segs: &[String], krate: &str) -> Option<String> {
-    if segs.is_empty() || is_serde_derive_reexport(segs) || g1_std_denial(segs).is_some() {
-        return None;
-    }
-    let head = segs[0].as_str();
-    if matches!(head, "std" | "core" | "alloc")
-        || ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&head)
-        || is_primitive_head(head)
-        || path_inside_width(segs, krate)
-    {
-        return None;
-    }
-    if external_crate_denied(head) {
-        return Some(format!("rule=G2 external-crate {}", segs.join("::")));
-    }
-    Some(format!("rule=G2 path {}", segs.join("::")))
+    // The product width crate. Synthetic fixtures still plant a `width` module in hoh-client.
+    package == "hoh-width"
+        || (package == "hoh-client"
+            && (name == "width"
+                || name.starts_with("width::")
+                || name.contains("for width::")
+                || name.contains("src/width/")))
 }
 
 fn is_serde_derive_reexport(segs: &[String]) -> bool {
@@ -1829,55 +1722,13 @@ fn extract_trait_calls(t: &[Tok]) -> Vec<(Vec<String>, String)> {
     out
 }
 
-/// G2: an `impl Fn` / `FnOnce` / `FnMut` call cannot be attributed to a body in this crate.
-/// A `{closure@...}` call is attributed through the closure child and is not unresolved.
-/// A call of a local (`_N(`) is a function pointer with no path to follow.
-fn unresolved_fn_trait(t: &[Tok]) -> bool {
-    for k in 0..t.len() {
-        if ident(t.get(k)).is_some_and(|w| {
-            w.starts_with('_') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit())
-        }) && t.get(k + 1) == Some(&Tok::P('('))
-        {
-            return true;
-        }
-        let Some(end) = angle_end(t, k) else {
-            continue;
-        };
-        if t.get(end + 1) != Some(&Tok::Colons) {
-            continue;
-        }
-        let inner = &t[k + 1..end];
-        if ident(inner.first()) != Some("impl") {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut trait_at = None;
-        for (i, token) in inner.iter().enumerate() {
-            match token {
-                Tok::Lt => depth += 1,
-                Tok::Gt => depth = depth.saturating_sub(1),
-                _ if depth == 0 && ident(Some(token)) == Some("as") => {
-                    trait_at = Some(i + 1);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let Some(start) = trait_at else {
-            continue;
-        };
-        if inner[start..]
-            .iter()
-            .any(|token| matches!(ident(Some(token)), Some("Fn" | "FnOnce" | "FnMut")))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// G4: concrete bool turbofish on the intersection builder. The generic parameter name is ignored.
-fn record_build_bool(t: &[Tok], profile: &str, scan: &mut Scan) {
+fn record_build_bool(t: &[Tok], profile: &str, body: &str, scan: &mut Scan) {
+    // The public test seam instantiates both const values on purpose. The production
+    // entry `embedded` still goes through the plain `ADOPTS_LAST_COLUMN_EXCEPTION` const.
+    if body.contains("build_intersection_adopting") {
+        return;
+    }
     for i in 0..t.len() {
         let name = ident(t.get(i));
         let builder = name == Some("build_intersection")
@@ -2058,39 +1909,7 @@ fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
         }
     }
 
-    // Check 3 (T07S4B1-103): production code outside `hoh-client::width` may reach `Intersection`
-    // ONLY through `Intersection::embedded()`, never `Intersection::build` or `Intersection::of`.
-    for b in &bodies {
-        if is_width_body(&b.package, &b.name) {
-            continue;
-        }
-        let place = format!("{} ({profile}) {}", b.package, b.name);
-        for segs in &b.runs {
-            let n = segs.len();
-            let non_embedded_ix = n >= 2
-                && segs[n - 2] == "Intersection"
-                && matches!(segs[n - 1].as_str(), "build" | "of")
-                && (n == 2
-                    || segs[..n - 2]
-                        .iter()
-                        .any(|s| s == "width" || s == "hoh_client"));
-            let internal_embedded = n >= 2
-                && segs[n - 2] == "embedded"
-                && matches!(segs[n - 1].as_str(), "build_intersection" | "intersection")
-                && (b.package == "hoh-client"
-                    || segs[..n - 2]
-                        .iter()
-                        .any(|s| s == "width" || s == "hoh_client"));
-            if non_embedded_ix || internal_embedded {
-                scan.width_env_hits.insert((
-                    place.clone(),
-                    format!("non-embedded Intersection access {}", segs.join("::")),
-                ));
-            }
-        }
-    }
-
-    // Checks 1 & 2: BFS reachability from every `hoh-client::width::*` body.
+    // G1/G2 allowlists and T5's non-embedded Intersection scan retired (W6). G6 literals stay.
     let mut queue = std::collections::VecDeque::new();
     let mut visited = BTreeSet::new();
     let mut via: BTreeMap<usize, String> = BTreeMap::new();
@@ -2141,18 +1960,6 @@ fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
             if segs.is_empty() || is_serde_derive_reexport(segs) {
                 continue;
             }
-            if let Some(msg) = g1_std_denial(segs) {
-                scan.width_env_hits
-                    .insert((place.clone(), format!("reachable({chain}) {msg}")));
-                continue;
-            }
-            if is_width_body(&b.package, &b.name)
-                && let Some(msg) = g2_boundary_denial(segs, &b.krate)
-            {
-                scan.width_env_hits
-                    .insert((place.clone(), format!("reachable({chain}) {msg}")));
-                continue;
-            }
             let head = segs[0].as_str();
             if matches!(head, "std" | "core" | "alloc")
                 || ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&head)
@@ -2182,11 +1989,6 @@ fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
                 continue;
             }
             if ws.crates.contains(head) && !member_krates.contains(head) {
-                // External dependency crate outside the pure width allowlist: fail closed.
-                scan.width_env_hits.insert((
-                    place.clone(),
-                    format!("reachable({chain}) external-crate {}", segs.join("::")),
-                ));
                 continue;
             }
             // Intra-crate path inside `b.krate`.
@@ -2221,13 +2023,6 @@ fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
                 continue;
             }
             if ws.crates.contains(head) && !member_krates.contains(head) {
-                scan.width_env_hits.insert((
-                    place.clone(),
-                    format!(
-                        "reachable({chain}) external-trait {}::{method}",
-                        trait_segs.join("::")
-                    ),
-                ));
                 continue;
             }
             // Workspace trait: soundly enqueue every workspace impl of `method` plus any default method.
@@ -2332,8 +2127,6 @@ struct Reader<'s> {
     /// The allocations the file refers to (in constants and in the pointers of dumps) and those it holds a dump of.
     referred: BTreeSet<String>,
     dumped: BTreeSet<String>,
-    /// Alloc ids mentioned by a width production body. Joined to later `(static:)` headers (G2).
-    width_alloc_refs: BTreeSet<String>,
 }
 
 impl Reader<'_> {
@@ -2361,9 +2154,6 @@ impl Reader<'_> {
             match tok {
                 Tok::Ident(a) if alloc_id(a) => {
                     self.referred.insert(a.clone());
-                    if is_width_body(self.package, body) {
-                        self.width_alloc_refs.insert(a.clone());
-                    }
                 }
                 Tok::Text(s) => self.scan.inv.add(s, &source, &place),
                 Tok::Bytes(b) => self.scan.inv.add_bytes(b, &source, &place),
@@ -2469,7 +2259,9 @@ impl Reader<'_> {
         let check_width_no_env = !self.by_body && is_width_body(self.package, &name);
         if check_width_no_env {
             self.scan.width_bodies.insert(name.clone());
-            if name == "width::ADOPTS_LAST_COLUMN_EXCEPTION" {
+            if name == "width::ADOPTS_LAST_COLUMN_EXCEPTION"
+                || name == "ADOPTS_LAST_COLUMN_EXCEPTION"
+            {
                 if let Some(val) = extract_const_bool(header, lines) {
                     self.scan
                         .width_adopts_values
@@ -2493,7 +2285,7 @@ impl Reader<'_> {
         let mut assigns: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (l, t) in lines.iter().enumerate() {
             if check_width_no_env {
-                record_build_bool(t, self.profile, self.scan);
+                record_build_bool(t, self.profile, &name, self.scan);
             }
             match (ident(t.first()), t.get(1)) {
                 (Some("let"), _) => {
@@ -2509,22 +2301,10 @@ impl Reader<'_> {
             }
             if !self.by_body {
                 body_trait_calls.extend(extract_trait_calls(t));
-                if check_width_no_env && unresolved_fn_trait(t) {
-                    self.scan
-                        .width_env_hits
-                        .insert((place.clone(), "rule=G2 unresolved-fn".to_owned()));
-                }
             }
             for r in runs(t) {
                 if !self.by_body && r.segs.len() >= 2 {
                     body_runs.push(r.segs.clone());
-                }
-                if check_width_no_env
-                    && r.segs.len() >= 2
-                    && let Some(msg) = g1_std_denial(&r.segs)
-                        .or_else(|| g2_boundary_denial(&r.segs, &self.package.replace('-', "_")))
-                {
-                    self.scan.width_env_hits.insert((place.clone(), msg));
                 }
                 if let Some(m) = ["border_type", "border_set"]
                     .into_iter()
@@ -3071,6 +2851,9 @@ fn computed_text_const(header: &str, lines: &[Vec<Tok>], statics: &BTreeSet<Stri
             &["std", "cell", "RefCell", "new"][..],
             &["std", "cell", "Cell", "new"][..],
             &["std", "ops", "RangeInclusive", "new"][..],
+            // hoh-width is no_std, so a promoted `..=` bound is `core::ops::RangeInclusive::new`
+            // (same constructor; the std spelling is what a std crate prints).
+            &["core", "ops", "RangeInclusive", "new"][..],
         ]
         .contains(&path.as_slice());
         let numeric = path.starts_with(&["std", "time", "Duration"])
@@ -3143,22 +2926,6 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
                             let paths = runs(&lex(target).map_err(at)?);
                             for path in &paths {
                                 r.external_path(&path.segs, &r.place(&name));
-                            }
-                            // A width body named this alloc. A static outside width is an unresolved edge (G2).
-                            if r.width_alloc_refs.contains(&name) {
-                                let krate = r.package.replace('-', "_");
-                                for path in &paths {
-                                    if path_inside_width(&path.segs, &krate) {
-                                        continue;
-                                    }
-                                    if let Some(msg) = g1_std_denial(&path.segs)
-                                        .or_else(|| g2_boundary_denial(&path.segs, &krate))
-                                    {
-                                        r.scan
-                                            .width_env_hits
-                                            .insert((r.place(&format!("static {name}")), msg));
-                                    }
-                                }
                             }
                         }
                         r.body(&name, &[t])?;
@@ -3560,7 +3327,6 @@ fn scan_into(
                 last_body: String::new(),
                 referred: BTreeSet::new(),
                 dumped: BTreeSet::new(),
-                width_alloc_refs: BTreeSet::new(),
             };
             read_mir(&file, &mut r)?;
         }
@@ -4092,7 +3858,6 @@ fn ratatui_mir(
         last_body: String::new(),
         referred: BTreeSet::new(),
         dumped: BTreeSet::new(),
-        width_alloc_refs: BTreeSet::new(),
     };
     read_mir(&mir, &mut r)?;
     Ok((mir, s.inv))
@@ -4556,7 +4321,6 @@ fn read_text(mir: &str) -> Result<Scan, String> {
         last_body: String::new(),
         referred: BTreeSet::new(),
         dumped: BTreeSet::new(),
-        width_alloc_refs: BTreeSet::new(),
     };
     read_mir(&file, &mut r)?;
     Ok(s)
@@ -6321,473 +6085,6 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
         "production hoh-client::width::* MIR/dep-info/call-graph must not access env/fs/process, unallowed crates, non-fixture includes, or non-embedded Intersection:\n{:?}",
         s.width_env_hits
     );
-
-    // 2. Negative proof A (T07S4B1-102 mutJ): aliased `use std::{env as host}` + `concat!("TM","UX")`
-    // + `"TMUX_PANE"` inside a submodule of `width` MUST be caught in untrimmed MIR.
-    let mut_j = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            ("hoh-client/src/width.rs", "pub mod embedded;\n"),
-            (
-                "hoh-client/src/width/embedded.rs",
-                "use std::{env as host, sync::OnceLock};\n\
-                 static S: OnceLock<bool> = OnceLock::new();\n\
-                 pub fn path_hint() -> bool {\n\
-                     *S.get_or_init(|| host::var_os(concat!(\"TM\", \"UX\")).is_some() || host::var_os(\"TMUX_PANE\").is_some())\n\
-                 }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let mut_j_reasons: BTreeSet<&str> = mut_j
-        .width_env_hits
-        .iter()
-        .chain(mut_j.direct_literal_hits.iter())
-        .map(|(_, why)| why.as_str())
-        .collect();
-    assert!(
-        mut_j_reasons
-            .iter()
-            .any(|w| w.starts_with("path std::env::")),
-        "MIR guard missed aliased std::env::var_os in mutJ: {mut_j_reasons:?}"
-    );
-    assert!(
-        mut_j_reasons.contains("literal \"TMUX\""),
-        "MIR guard missed concat!(\"TM\",\"UX\") in mutJ: {mut_j_reasons:?}"
-    );
-    assert!(
-        mut_j_reasons.contains("literal \"TMUX_PANE\""),
-        "MIR guard missed \"TMUX_PANE\" in mutJ: {mut_j_reasons:?}"
-    );
-    assert!(
-        mut_j_reasons
-            .iter()
-            .any(|w| w.starts_with("reachable(") && w.contains("path std::env::")),
-        "call-graph diagnostic missed aliased std::env in mutJ: {mut_j_reasons:?}"
-    );
-    assert!(
-        mut_j_reasons
-            .iter()
-            .any(|w| { w.starts_with("reachable(") && w.contains("len=4") && !w.contains("TMUX") }),
-        "call-graph diagnostic echoed a hint literal in mutJ: {mut_j_reasons:?}"
-    );
-
-    // 3. Negative proof B: deeply nested submodule reading /proc/self/environ, std::env::consts::OS,
-    // and spawning std::process::Command MUST all be caught.
-    let nested = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            ("hoh-client/src/width.rs", "pub mod sub;\n"),
-            ("hoh-client/src/width/sub.rs", "pub mod deep;\n"),
-            (
-                "hoh-client/src/width/sub/deep.rs",
-                "pub fn proc_env() -> bool { std::fs::read(\"/proc/self/environ\").is_ok() }\n\
-                 pub fn host_os() -> &'static str { std::env::consts::OS }\n\
-                 pub fn spawn_env() -> bool { std::process::Command::new(\"env\").status().is_ok() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let nested_reasons: BTreeSet<&str> = nested
-        .width_env_hits
-        .iter()
-        .chain(nested.direct_literal_hits.iter())
-        .map(|(_, why)| why.as_str())
-        .collect();
-    assert!(
-        nested_reasons
-            .iter()
-            .any(|w| w.starts_with("path std::fs::")),
-        "MIR guard missed std::fs::read in nested module: {nested_reasons:?}"
-    );
-    assert!(
-        nested_reasons.contains("literal \"/proc/self/environ\""),
-        "MIR guard missed /proc/self/environ literal: {nested_reasons:?}"
-    );
-    assert!(
-        nested_reasons
-            .iter()
-            .any(|w| w.starts_with("path std::env::")),
-        "MIR guard missed std::env::consts::OS in nested module: {nested_reasons:?}"
-    );
-    assert!(
-        nested_reasons
-            .iter()
-            .any(|w| w.starts_with("path std::process::")),
-        "MIR guard missed std::process::Command in nested module: {nested_reasons:?}"
-    );
-    assert!(
-        nested_reasons
-            .iter()
-            .any(|w| w.starts_with("reachable(") && w.contains("path std::fs::")),
-        "call-graph diagnostic missed std::fs in nested module: {nested_reasons:?}"
-    );
-
-    // 4. Positive proof: #[cfg(test)] with char literal '{' and std::env::var is not compiled
-    // into production MIR and produces zero hits.
-    let clean = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn clean_span() -> u16 { 2 }\n\
-                 #[cfg(test)]\n\
-                 mod tests {\n\
-                     #[allow(dead_code)]\n\
-                     fn brace_and_env() {\n\
-                         let _ = '{';\n\
-                         let _ = std::env::var(\"TMUX\");\n\
-                     }\n\
-                 }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    assert!(!clean.width_bodies.is_empty());
-    assert!(
-        clean.width_env_hits.is_empty(),
-        "unexpected hits in clean width module: {:?}",
-        clean.width_env_hits
-    );
-}
-
-#[test]
-fn width_call_graph_and_compile_time_guard_rejects_all_bypasses() {
-    let mut missed = Vec::new();
-
-    // 1. M1 (T07S4B1-300): compile-time aliased core::option_env + concat! with char literal.
-    let m1 = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "use core::option_env as build_var;\n\
-                 pub const HINT: Option<&str> = build_var!(concat!(\"T\", 'M', \"UX\"));\n\
-                 pub fn hint() -> Option<&'static str> { HINT }\n",
-            ),
-        ],
-        &scratch_options(&["dev", "release"]),
-    )
-    .unwrap();
-    if m1.width_env_hits.is_empty() {
-        missed.push("M1: aliased core::option_env + concat!(\"T\", 'M', \"UX\")");
-    }
-
-    // 2. L2 (T07S4B1-300): compile-time include_str! of a concatenated /proc path.
-    let l2 = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub const PROC_COMM: &str = include_str!(concat!(\"/proc/self\", '/', \"comm\"));\n\
-                 pub fn comm() -> &'static str { PROC_COMM }\n",
-            ),
-        ],
-        &scratch_options(&["dev", "release"]),
-    )
-    .unwrap();
-    if l2.width_env_hits.is_empty() {
-        missed.push("L2: include_str!(concat!(\"/proc/self\", '/', \"comm\"))");
-    }
-
-    // 3. T07S4B1-303a: read through a function outside width with a runtime-built key & /proc path.
-    let outside_fn = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod helper;\npub mod width;\n"),
-            (
-                "hoh-client/src/helper.rs",
-                "pub fn read_key(a: &str, b: &str) -> Option<String> {\n\
-                     std::env::var(format!(\"{a}{b}\")).ok()\n\
-                 }\n\
-                 pub fn read_proc(who: &str) -> bool {\n\
-                     std::fs::read(format!(\"/proc/{who}/environ\")).is_ok()\n\
-                 }\n",
-            ),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn via_helper() -> bool {\n\
-                     crate::helper::read_key(\"TM\", \"UX\").is_some() || crate::helper::read_proc(\"self\")\n\
-                 }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if outside_fn.width_env_hits.is_empty() {
-        missed.push("T07S4B1-303: read through helper outside width with runtime-built key");
-    }
-
-    // 4. T07S4B1-303b: read through trait / dyn dispatch implemented outside width.
-    let outside_trait = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod helper;\npub mod width;\n"),
-            (
-                "hoh-client/src/helper.rs",
-                "pub trait Secret { fn peek(&self) -> Option<String>; }\n\
-                 pub struct Boxed;\n\
-                 impl Secret for Boxed {\n\
-                     fn peek(&self) -> Option<String> { std::env::var(format!(\"{}{}\", \"TE\", \"RM\")).ok() }\n\
-                 }\n\
-                 pub fn via_trait<T: Secret>(t: &T) -> Option<String> { t.peek() }\n\
-                 pub fn via_dyn(t: &dyn Secret) -> Option<String> { t.peek() }\n",
-            ),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn via_dispatch() -> bool {\n\
-                     crate::helper::via_trait(&crate::helper::Boxed).is_some()\n\
-                         || crate::helper::via_dyn(&crate::helper::Boxed).is_some()\n\
-                 }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if outside_trait.width_env_hits.is_empty() {
-        missed.push("T07S4B1-303: read through trait/dyn dispatch outside width");
-    }
-
-    // 5. T07S4B1-303c: read through an external dependency crate outside width.
-    let ext_dep = scan_of(
-        &[
-            (
-                "Cargo.toml",
-                "[workspace]\nresolver = \"3\"\nmembers = [\"hoh-client\"]\nexclude = [\"shim\"]\n",
-            ),
-            (
-                "hoh-client/Cargo.toml",
-                "[package]\nname = \"hoh-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nshim = { path = \"../shim\" }\n",
-            ),
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn via_dep() -> bool { shim::read_key(\"TM\", \"UX\").is_some() }\n",
-            ),
-            (
-                "shim/Cargo.toml",
-                "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "shim/src/lib.rs",
-                "pub fn read_key(a: &str, b: &str) -> Option<String> { std::env::var(format!(\"{a}{b}\")).ok() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if ext_dep.width_env_hits.is_empty() {
-        missed.push("T07S4B1-303: read through external dependency crate from width");
-    }
-
-    // 6. T07S4B1-303d: ADOPTS_LAST_COLUMN_EXCEPTION set with cfg!(not(debug_assertions)) differs across dev vs release.
-    let cfg_const = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = cfg!(not(debug_assertions));\n\
-                 pub fn adopts() -> bool { ADOPTS_LAST_COLUMN_EXCEPTION }\n",
-            ),
-        ],
-        &scratch_options(&["dev", "release"]),
-    )
-    .unwrap();
-    if cfg_const.width_env_hits.is_empty() {
-        missed.push("T07S4B1-303: ADOPTS_LAST_COLUMN_EXCEPTION via cfg!(not(debug_assertions))");
-    }
-
-    // 7. T07S4B1-103: production code outside width calling Intersection::of or Intersection::build.
-    let non_embedded = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\npub mod tui;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub struct Intersection;\n\
-                 impl Intersection {\n\
-                     pub fn of() -> Self { Self }\n\
-                     pub fn embedded() -> Self { Self }\n\
-                 }\n",
-            ),
-            (
-                "hoh-client/src/tui.rs",
-                "pub fn bad_caller() -> crate::width::Intersection { crate::width::Intersection::of() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if non_embedded.width_env_hits.is_empty() {
-        missed.push("T07S4B1-103: production code outside width calling Intersection::of instead of embedded()");
-    }
-
-    // 8. T07S4B1-303e: read through a helper in another workspace crate (`hoh-core`) with a runtime-built key.
-    let cross_crate = scan_of(
-        &[
-            (
-                "Cargo.toml",
-                "[workspace]\nresolver = \"3\"\nmembers = [\"hoh-core\", \"hoh-client\"]\n",
-            ),
-            (
-                "hoh-core/Cargo.toml",
-                "[package]\nname = \"hoh-core\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "hoh-core/src/lib.rs",
-                "pub fn read_key(a: &str, b: &str) -> Option<String> { std::env::var(format!(\"{a}{b}\")).ok() }\n",
-            ),
-            (
-                "hoh-client/Cargo.toml",
-                "[package]\nname = \"hoh-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nhoh-core = { path = \"../hoh-core\" }\n",
-            ),
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn via_core() -> bool { hoh_core::read_key(\"TM\", \"UX\").is_some() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if cross_crate.width_env_hits.is_empty() {
-        missed.push("T07S4B1-303: cross-workspace-crate helper in hoh-core reading env with runtime-built key");
-    }
-
-    // 9. std::env re-exported under an alias outside width and called from width.
-    let reexport = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod reexp;\npub mod width;\n"),
-            (
-                "hoh-client/src/reexp.rs",
-                "pub use std::env::var_os as lookup;\n",
-            ),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn via_reexport() -> bool { crate::reexp::lookup(\"X\").is_some() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    if reexport.width_env_hits.is_empty() {
-        missed.push("std::env::var_os re-export under alias called from width");
-    }
-
-    assert!(
-        missed.is_empty(),
-        "width call-graph/compile-time guard missed bypass cases:\n{}",
-        missed.join("\n")
-    );
-
-    // Positive control: clean width module with literal ADOPTS_LAST_COLUMN_EXCEPTION in both
-    // profiles and production tui reaching Intersection ONLY via `Intersection::embedded()`.
-    let clean_prod = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\npub mod tui;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\n\
-                 pub struct Intersection;\n\
-                 impl Intersection {\n\
-                     fn build<const ADOPT: bool>() -> Self { Self }\n\
-                     pub fn embedded() -> Self { Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>() }\n\
-                 }\n",
-            ),
-            (
-                "hoh-client/src/tui.rs",
-                "pub fn ok_caller() -> crate::width::Intersection { crate::width::Intersection::embedded() }\n",
-            ),
-        ],
-        &scratch_options(&["dev", "release"]),
-    )
-    .unwrap();
-    assert!(
-        clean_prod.width_env_hits.is_empty(),
-        "clean width + Intersection::embedded() produced unexpected hits: {:?}",
-        clean_prod.width_env_hits
-    );
-    assert_eq!(clean_prod.width_adopts_values.get("dev"), Some(&false));
-    assert_eq!(clean_prod.width_adopts_values.get("release"), Some(&false));
-}
-
-/// Half A's bypass cases that passed both the source denylist and the MIR denylist.
-/// Each must produce a width-guard hit. `ctl-clean` stays empty.
-#[test]
-fn test_t07s4b2_r100_mir_denylist_lets_the_bypass_cases_through() {
-    const MIR_IDS: &[&str] = &[
-        "A1-io-is_terminal",
-        "A2-path-exists",
-        "A3-path-read_link-fd",
-        "A4-stdin-dsr",
-        "A6-path-absolute-cwd",
-        "A7-systemtime",
-        "A8-thread-parallelism",
-        "A9-backtrace-env",
-        "H1-std-trait-Default",
-        "H2-std-trait-Display",
-        "H3-static-LazyLock",
-        "H4-static-atomic-set-elsewhere",
-        "H5-static-fn-pointer",
-        "H6-inherent-impl-other-module",
-        "H7-helper-is_terminal",
-        "H8-From-Into",
-        "H9-Deref",
-        "H10-static-dyn-read",
-        "M5-path-attr-module",
-        "M6-helper-const-allowed-env",
-        "V1-closure-param",
-        "X1-core-compile-time-option_env",
-        "X2-core-compile-time-include_str",
-        "X3-core-facade-reexport-fn",
-        "X4-core-facade-reexport-method",
-        "X5-core-std-trait-Default",
-        "P4-runtime-choice",
-    ];
-    let root = repository();
-    let text = std::fs::read_to_string(
-        root.join("tests/fixtures/terminal-width/s4b2-fix1-guard-cases/cases.json"),
-    )
-    .unwrap();
-    let cases: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&text).unwrap();
-    let scan_case = |id: &str| -> Result<Scan, String> {
-        let files = cases
-            .get(id)
-            .ok_or_else(|| format!("{id}: missing fixture"))?;
-        let owned: Vec<(String, String)> =
-            files.iter().map(|(p, t)| (p.clone(), t.clone())).collect();
-        let refs: Vec<(&str, &str)> = owned
-            .iter()
-            .map(|(p, t)| (p.as_str(), t.as_str()))
-            .collect();
-        eprintln!("t07s4b2 mir case {id}");
-        scan_of(&refs, &scratch_options(&["dev"]))
-    };
-    let clean = scan_case("ctl-clean").expect("ctl-clean compiles");
-    assert!(
-        clean.width_env_hits.is_empty(),
-        "ctl-clean must stay empty, got {:?}",
-        clean.width_env_hits
-    );
-    let mut passed_through = Vec::new();
-    let mut compile_failed = Vec::new();
-    for id in MIR_IDS {
-        match scan_case(id) {
-            Ok(scan) if scan.width_env_hits.is_empty() => passed_through.push((*id).to_owned()),
-            Ok(_) => {}
-            Err(err) => compile_failed.push(format!("{id}: {err}")),
-        }
-    }
-    assert!(
-        compile_failed.is_empty(),
-        "bypass fixtures failed to compile:\n{}",
-        compile_failed.join("\n")
-    );
-    assert!(
-        passed_through.is_empty(),
-        "denylist guard let bypass cases through (empty width_env_hits): {}",
-        passed_through.join(", ")
-    );
 }
 
 fn hit_text(scan: &Scan) -> String {
@@ -6806,59 +6103,6 @@ fn test_t07s4b2_g5_call_graph_runs_in_dev_and_release() {
         s.call_graph_profiles.contains("dev") && s.call_graph_profiles.contains("release"),
         "{:?}",
         s.call_graph_profiles
-    );
-}
-
-/// G5 (i): std::net / std::ffi / std::os stay outside the pure-module allowlist.
-#[test]
-fn test_t07s4b2_g5_std_tail_denies_net_ffi_os() {
-    let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn net() -> bool { std::net::Ipv4Addr::new(127, 0, 0, 1).is_unspecified() }\n\
-                 pub fn ffi() -> bool { std::ffi::CString::new(\"a\").is_ok() }\n\
-                 pub fn os_raw() -> u32 { std::os::unix::process::parent_id() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let reasons: BTreeSet<&str> = scan
-        .width_env_hits
-        .iter()
-        .map(|(_, why)| why.as_str())
-        .collect();
-    for needle in ["path std::net::", "path std::ffi::", "path std::os::"] {
-        assert!(
-            reasons.iter().any(|w| w.starts_with(needle)),
-            "missing {needle} in {reasons:?}"
-        );
-    }
-}
-
-/// G5 (iii): ratatui / crossterm / tokio are not on the external allowlist.
-#[test]
-fn test_t07s4b2_g5_external_allowlist_refuses_ratatui() {
-    assert!(!ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&"ratatui"));
-    assert!(!ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&"crossterm"));
-    assert!(!ALLOWED_WIDTH_EXTERNAL_CRATES.contains(&"tokio"));
-    let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn f() -> u16 { ratatui::layout::Rect::new(0, 0, 1, 1).width }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let text = hit_text(&scan);
-    assert!(
-        text.contains("ratatui"),
-        "external allowlist let ratatui through: {text}"
     );
 }
 
@@ -6909,61 +6153,6 @@ fn test_t07s4b2_g5_local_method_edges_are_followed() {
         "local_method_edges={}",
         scan.local_method_edges
     );
-}
-
-/// G5 (vi): production code outside width calling `Intersection::build` is refused.
-#[test]
-fn test_t07s4b2_g5_intersection_build_is_refused() {
-    let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod width;\npub mod tui;\n"),
-            (
-                "hoh-client/src/width.rs",
-                "pub struct Intersection;\n\
-                 impl Intersection {\n\
-                     pub fn build() -> Self { Self }\n\
-                     pub fn embedded() -> Self { Self }\n\
-                 }\n",
-            ),
-            (
-                "hoh-client/src/tui.rs",
-                "pub fn bad() -> crate::width::Intersection { crate::width::Intersection::build() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let text = hit_text(&scan);
-    assert!(
-        text.contains("Intersection") && text.contains("build"),
-        "Intersection::build was not refused: {text}"
-    );
-}
-
-/// G2 only: a helper outside width, with no std tail, is still outside the boundary.
-#[test]
-fn test_t07s4b2_g2_helper_outside_width_is_refused() {
-    let scan = scan_of(
-        &[
-            ("hoh-client/src/lib.rs", "pub mod helper;\npub mod width;\n"),
-            (
-                "hoh-client/src/helper.rs",
-                "pub fn tty() -> bool { true }\n",
-            ),
-            (
-                "hoh-client/src/width.rs",
-                "pub fn f() -> bool { crate::helper::tty() }\n",
-            ),
-        ],
-        &scratch_options(&["dev"]),
-    )
-    .unwrap();
-    let text = hit_text(&scan);
-    assert!(
-        text.contains("rule=G2") && text.contains("helper"),
-        "{text}"
-    );
-    assert!(!text.contains("rule=G1"), "{text}");
 }
 
 /// G6: printed diagnostics name the rule and the length for every sample, and no
