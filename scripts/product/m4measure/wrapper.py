@@ -515,7 +515,9 @@ class Run:
     def run(self, argv: list[str], finish) -> int:
         """DC-PK1-LIFE P4, P5 (PK1-R-306, PK1-R-307, PK1-R-310): ONE Exit. Its terminal record is `finish` (wrapper.json),
         registered first and written last on every exit with every fault in order; the guardian's and the workload's
-        pidfds and the cancel handlers are its holds; the locks go only after a proof, each in its own boundary."""
+        pidfds and the cancel handlers are its holds; the locks go only after a proof, each in its own boundary.
+        DC-PK1-LIFE P12 (PK1-R-600): `finish` raises when wrapper.json was not written (write_json), or returns a
+        lifecycle.NotWritten, never a bare rc for a record it did not write."""
         with lifecycle.Exit('Run.run', self.say) as ex:
             ex.rc = self._run(ex, argv, finish)
         # finish's code is the exit's rc (a restore that failed after it can only raise it); what a caller's own

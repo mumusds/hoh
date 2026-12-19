@@ -970,6 +970,13 @@ class _HandlerHold(NamedTuple):
 TERMINAL_REWRITES = 8
 
 
+class NotWritten(int):
+    """DC-PK1-LIFE Amendment 6 P12 (PK1-R-600): the rc of a terminal writer that caught its own record's write failure
+    (and said it), typed so its Exit knows the record was NOT written: an rc like any other int to every caller, but
+    the Exit never takes a signal it let in as recorded by it. A writer that does not catch raises instead."""
+    __slots__ = ()
+
+
 class Exit:
     """DC-PK1-LIFE P4, P5: the ONE exit object of an entry point (the wrapper's entry and Wrap.run, --reap/reap(),
     prepare_wrap's entry, the phase runner, Guardian.handle with its teardown thread start, Manifest.register,
@@ -993,6 +1000,14 @@ class Exit:
       mask lifted only after the restore: a signal that came after the last check takes the restored disposition (its
       default action), never a handler whose record is already written. So a signal delivered before the restore is
       either in the record or ends the process. The terminal writers are re-runnable (each replaces its record).
+    - P12 (PK1-R-600): a let-in signal is discharged only by a durable record that carries it. The held signals pending
+      at each let-in are read under the mask before it is lifted and owed from then on. A rewrite that LANDED (its
+      writer returned, not a NotWritten) reads every handler's state anew, so it carries every signal let in before it
+      and discharges them; one that did not (the writer raised, or returned NotWritten: it caught its own write
+      failure) leaves them owed. A held handler that raised during the let-in is caught under the re-set mask and
+      entered as a fault; its let-in signals stay owed whatever lands after it. The owed signals are raised again to
+      this thread after the handlers' restore, still under the mask: lifting it gives them the restored disposition
+      (the default action ends the process), as P11 does for a signal after the last check.
     - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
       `write(exit)` given this exit (its problems, its rc); one that cannot be written is said with its reason and
       the rc is 1 (N4).
@@ -1131,8 +1146,10 @@ class Exit:
     def _finish(self) -> None:
         """P11 (PK1-R-500): the terminal record, re-checked against every delivery of a held signal, then the handlers
         restored under the mask, which is lifted last. The mask is read before it is changed, so whatever raises (a
-        handler of a signal not held) the finally puts it back as it was."""
-        held, mask = {hold.sig for hold in self.handlers}, None
+        handler of a signal not held) the finally puts it back as it was. P12 (PK1-R-600): `owed` is every signal let
+        in that no landed rewrite carries yet (`spoiled`: let in while a handler raised, never discharged); after the
+        restore and before the lift they are raised again, so the lift gives them the restored disposition."""
+        held, mask, owed, spoiled = {hold.sig for hold in self.handlers}, None, set(), set()
         try:
             if held:
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
@@ -1140,11 +1157,20 @@ class Exit:
                 signal.pthread_sigmask(signal.SIG_BLOCK, held)
             self._write_terminal()
             for _again in range(TERMINAL_REWRITES if held else 0):
-                if not held & signal.sigpending():  # the re-check: no delivery since the mask was set
+                let_in = held & signal.sigpending()  # the re-check, read under the mask before it is lifted (P12)
+                if not let_in:  # no delivery since the mask was set
                     break
-                signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # the pending delivery reaches its handler here
-                signal.pthread_sigmask(signal.SIG_BLOCK, held)
-                self._write_terminal()
+                owed |= let_in
+                try:
+                    try:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # the pending delivery reaches its handler here
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_BLOCK, held)  # set again first, even when a handler raised
+                except Exception as raised:  # noqa: BLE001 -- P12: caught under the re-set mask, entered; still owed
+                    self.enter_exc('signal handler', raised, 'a held signal handler raised')
+                    spoiled |= let_in
+                if self._write_terminal():  # P12: landed, it carries every signal let in before it
+                    owed = set(spoiled)
         finally:
             try:
                 while self.handlers:  # P9: the only restore of a handler hold, still under the mask (P11)
@@ -1157,21 +1183,31 @@ class Exit:
                         self.rc = self.rc or 1
             finally:
                 if mask is not None:  # P11: lifted only after the restore; a pending signal takes its default action
-                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    try:
+                        for sig in sorted(owed):  # P12: raised again under the mask, after the restore
+                            signal.raise_signal(sig)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
-    def _write_terminal(self) -> None:
-        if self._terminal is not None:
-            try:
-                got = self._terminal(self)
-                self.written = got
-                if isinstance(got, int):
-                    self.rc = got
-            except Exception as failed:  # noqa: BLE001 -- N4: said with its reason, rc 1
-                why = named(chain_faults(failed, 'the terminal record not written', 'record write'))
-                if self.say is not None:
-                    self.say(f'FAIL: {self.entry}: {why}' + (f'; the faults before it: {self.problems()}'
-                                                              if self.entries else ''))
-                self.rc = self.rc or 1
+    def _write_terminal(self) -> bool:
+        """The terminal record written once; whether it LANDED (P12): its writer returned, and not a NotWritten (a
+        record it caught its own write failure for). A writer that raised is said with its reason, rc 1 (N4); a
+        NotWritten's rc is the exit's. No terminal registered: nothing landed."""
+        if self._terminal is None:
+            return False
+        try:
+            got = self._terminal(self)
+        except Exception as failed:  # noqa: BLE001 -- N4: said with its reason, rc 1
+            why = named(chain_faults(failed, 'the terminal record not written', 'record write'))
+            if self.say is not None:
+                self.say(f'FAIL: {self.entry}: {why}' + (f'; the faults before it: {self.problems()}'
+                                                          if self.entries else ''))
+            self.rc = self.rc or 1
+            return False
+        self.written = got
+        if isinstance(got, int):
+            self.rc = got
+        return not isinstance(got, NotWritten)
 
 
 def populated(path: str) -> bool | None:

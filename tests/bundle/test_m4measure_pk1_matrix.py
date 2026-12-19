@@ -127,6 +127,10 @@ CLASSIFIED = {
                                          'object of the manifest (Pk1F5Deliveries)'),
     'signal.sigpending': ('listed', "the Exit's re-check of a held signal's delivery after a terminal record's write: "
                                     'fails only for a bad address (EFAULT), never reached (Pk1F5Deliveries)'),
+    # DC-PK1-LIFE Amendment 6 P12 (PK1-R-600): a let-in signal no landed record carries, raised again under the mask
+    'signal.raise_signal': ('listed', "the Exit's re-raise to its own thread, after the restore, of a held signal it let "
+                                      'in that no landed terminal record carries: fails only for an invalid signal '
+                                      '(EINVAL), never reached; it changes no object of the manifest (Pk1F6Rewrites)'),
     'socket.socket': ('listed', "the guardian's serve loop transport, outside the entry points (Guardian.handle is "
                                 'entered with its message)'),
     'socket.recv_fds': ('listed', "the guardian's serve loop transport, outside the entry points"),
