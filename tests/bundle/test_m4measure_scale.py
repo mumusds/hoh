@@ -311,3 +311,7 @@ class T10S4Backfill(unittest.TestCase):
         self.run_phase()
         self.assertEqual(path.read_bytes(), before)
         self.assertTrue(any('backfill-clause.json' in msg for msg in self.messages), self.messages)
+
+
+if __name__ == '__main__':
+    unittest.main()

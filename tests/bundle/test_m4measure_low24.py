@@ -3971,3 +3971,7 @@ class Low24Fix6(unittest.TestCase):
                     self.assertEqual(list(case.tracked.rows), [second])
                     self.assertFalse(ended)
                     self.assertFalse(case.fds, 'pidfd leaked')
+
+
+if __name__ == '__main__':
+    unittest.main()
