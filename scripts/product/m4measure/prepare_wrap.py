@@ -664,9 +664,23 @@ class Wrap:
         return ex.rc
 
     def _fallback(self, ex) -> int | None:
-        if not ex.entries or 'exit' in self.rec or self.rec.get('out_checked') is not True:
+        # DC-PK1-LIFE P11 (PK1-R-500): a signal the forward loop never took (it came after the loop ended, or during
+        # this record's write: the Exit writes it again) is recorded and fails the preparation, never rc 0 without it
+        if self.rec.get('out_checked') is not True:
             return None
-        return self.finish(1, result='FAIL', reason='WRAPPER_ERROR', problems=ex.problems())
+        late = self.late_signals()
+        if ex.entries and 'exit' not in self.rec:
+            return self.finish(1, result='FAIL', reason='WRAPPER_ERROR', problems=ex.problems())
+        return self.finish(self.rec.get('exit') or 1, result='FAIL') if late else None
+
+    def late_signals(self) -> list:
+        """P11: the pending signals no forward loop took, each recorded as a signal row, never forwarded (the loop that
+        holds the forward right has ended); they leave the pending list."""
+        late, self.pending = self.pending, []
+        for sig, at in late:
+            self.rec['signals'].append({'signal': signal.Signals(sig).name, 'received_mono': at, 'forwarded': False,
+                                        'why': 'received after the forward loop ended: recorded, not forwarded'})
+        return late
 
     def _run(self, ex) -> int:
         out = self.out

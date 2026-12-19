@@ -528,6 +528,11 @@ class Run:
 
         def terminal(ex) -> int:
             code, data = end.get('code', 1), end.get('data') or {'result': 'FAIL', 'reason': 'WRAPPER_ERROR'}
+            if self.stop['signal'] is not None and (rec.get('workload') or {}).get('cancelled_by') is None:
+                # DC-PK1-LIFE P11 (PK1-R-500): a cancel the record does not carry yet (it came after the workload's
+                # end was recorded, or during this record's write: the Exit writes it again) is recorded, never rc 0
+                data = dict(data, cancelled_by=self.stop['signal'])
+                code = code or 1
             if ex.entries:
                 data = dict(data, problems=ex.problems())
                 code = code or 1
