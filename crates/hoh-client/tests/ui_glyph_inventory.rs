@@ -6989,6 +6989,13 @@ fn test_t07s4b2_g6_literal_hit_names_length_only() {
         .iter()
         .map(|(_, why)| why.as_str())
         .collect();
+    // cbfa2f08d's per-sample call-graph record (`reachable(… len=N`), kept beside
+    // the whole-print non-echo check (T07S4B2-R-451, R-352).
+    let call_graph: BTreeSet<&str> = scan
+        .width_env_hits
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
     let samples = [
         ("TMUX", 4usize),
         ("TMUX_PANE", 9),
@@ -7006,6 +7013,16 @@ fn test_t07s4b2_g6_literal_hit_names_length_only() {
         assert!(
             structured.contains(format!("literal \"{literal}\"").as_str()),
             "structured hit missed len={len}"
+        );
+        let len_token = format!("len={len}");
+        assert!(
+            call_graph.iter().any(|w| {
+                w.starts_with("reachable(")
+                    && w.contains("rule=G6")
+                    && w.ends_with(&len_token)
+                    && !w.contains(literal)
+            }),
+            "call-graph record missed len={len}"
         );
     }
 }

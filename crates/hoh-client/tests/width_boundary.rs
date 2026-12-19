@@ -2198,6 +2198,11 @@ fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
     if mutated == text || sha256_hex(mutated.as_bytes()) == dev_hash {
         return Err("rule=T6 file=width_digest item=same-width".to_owned());
     }
+    // `cells()`'s Option and the drawn span are separate payload fields (T07S4B2-R-455).
+    let option = "cells-option=Some(2)";
+    if !text.contains(option) || needle.contains(option) {
+        return Err("rule=T6 file=width_digest item=cells-option".to_owned());
+    }
     let note = root.join(".hoh-dev/self-tests/m4t07/s4b2/fix3/t6-digests.txt");
     if let Some(parent) = note.parent() {
         let _ = fs::create_dir_all(parent);
@@ -3153,13 +3158,52 @@ fn e1_gate() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+/// Where an E1 temp directory is created when the caller did not name a parent.
+/// Red: this is the repo evidence tree. The next commit moves it out of there.
+fn e1_fallback_parent() -> PathBuf {
+    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-tmp")
+}
+
+/// One diagnostic file for the calling test. Red: every test shares the repo evidence file.
+fn e1_diag_file() -> PathBuf {
+    repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-irreducible.txt")
+}
+
 fn e1_parent_dir() -> Result<PathBuf, String> {
     if let Some(parent) = std::env::var_os("HOH_WIDTH_TEMP_PARENT") {
         return Ok(PathBuf::from(parent));
     }
-    let fallback = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix3c/e1-tmp");
+    let fallback = e1_fallback_parent();
     fs::create_dir_all(&fallback).map_err(|err| err.to_string())?;
     Ok(fallback)
+}
+
+/// Diagnostics are per-test files outside the repo evidence tree (T07S4B2-R-457, R-406).
+#[test]
+fn test_015_r457_diagnostics_are_per_test_files() {
+    let path = e1_diag_file();
+    assert!(
+        !path.components().any(|c| c.as_os_str() == ".hoh-dev"),
+        "rule=R457 file=width_boundary item=self-tests"
+    );
+    let fallback = e1_fallback_parent();
+    assert!(
+        !fallback.components().any(|c| c.as_os_str() == ".hoh-dev"),
+        "rule=R406 file=width_boundary item=fallback"
+    );
+    let left = std::thread::Builder::new()
+        .name("r457-left".to_owned())
+        .spawn(e1_diag_file)
+        .expect("spawn")
+        .join()
+        .expect("join");
+    let right = std::thread::Builder::new()
+        .name("r457-right".to_owned())
+        .spawn(e1_diag_file)
+        .expect("spawn")
+        .join()
+        .expect("join");
+    assert_ne!(left, right, "rule=R457 file=width_boundary item=shared");
 }
 
 struct E1Dir(PathBuf);
