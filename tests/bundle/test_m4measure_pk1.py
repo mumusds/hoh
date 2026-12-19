@@ -416,6 +416,38 @@ def _f4_call(log, inner, label):
     return _f4_logged(log, inner, lambda *a: label)
 
 
+_F4_SWEEP = {'unit show': 'show', 'unit stop': 'stop', 'kill write': 'cgroup.kill', 'signal': 'signal',
+             'pidfd close': 'close pidfd'}
+
+
+def _f4_sweep_log(case, steps=tuple(_F4_SWEEP)):
+    """DC-PK1-LIFE P10: the stages of a low24._CleanupSweep in order, read at the fake's own site hook (`hit`, every
+    primitive passes it): a manager show or stop, a cgroup.kill write, a signal (named from the fake's `sent` once it
+    went), a pidfd close; one that failed carries its errno. Reads, polls and walks are waits, not stages. Returns a
+    function that renders the log; its `add` enters a stage a test's own fake saw (in the same order)."""
+    log, real = [], case.hit
+
+    def hit(op, step, subject):
+        if step not in steps:
+            return real(op, step, subject)
+        entry = [_F4_SWEEP[step], subject, len(case.sent), '']
+        log.append(entry)
+        try:
+            return real(op, step, subject)
+        except OSError as exc:
+            entry[3] = f' failed {errno.errorcode[exc.errno]}'
+            raise
+
+    case.hit = hit
+
+    def lines():
+        return [entry if isinstance(entry, str) else
+                f'{entry[0]} {signal.Signals(case.sent[entry[2]][1]).name} {entry[1]}' if entry[0] == 'signal'
+                and not entry[3] else f'{entry[0]} {entry[1]}{entry[3]}' for entry in log]
+    lines.add = log.append
+    return lines
+
+
 class Pk1Release(unittest.TestCase):
     """FIX6-N1 = ADD-1 = LOW24-R-650 (the rest): Tracked.close and Manifest.forget_group stopped at the first os.close
     that failed, so the later pidfds leaked (forget_group also kept the group's rows, one of them naming a released
@@ -709,6 +741,26 @@ class Pk1UnreadableChild(unittest.TestCase):
     entry point (`subtree walk`, EACCES), never an escape and never an empty subtree; every other object still gets
     its phase (the sweep's own properties)."""
 
+    # DC-PK1-LIFE P10 (PK1-R-450): per entry the stages after the walk's fault, in order, by EQUALITY (the fault itself
+    # is the os.fwalk open of `sealed`, out of the fake's sight: its named line is the old oracle). The first scope's
+    # member found before the walk reached `sealed` still gets its SIGTERM; every other object its phase.
+    R653_LOG = {
+        # the registered processes' SIGTERM, each scope's SIGTERM through its walk, the host unit stopped, each
+        # process's SIGKILL, each scope's cgroup.kill, the caller's release of the held pidfds
+        'cleanup': ['signal SIGTERM 5000001', 'signal SIGTERM 5000002',
+                    'signal SIGTERM 5000001', 'close pidfd 5000001', 'signal SIGTERM 5000002', 'close pidfd 5000002',
+                    'show host.service', 'stop host.service', 'signal SIGKILL 5000001', 'signal SIGKILL 5000002',
+                    'cgroup.kill hoh-m4-prepare-first.scope', 'cgroup.kill hoh-m4-prepare-second.scope',
+                    'close pidfd 5000001', 'close pidfd 5000002'],
+        # the scan's release of the moved process's pidfd, the held pidfds' SIGTERM, the scope's walk (both members,
+        # the moved one's pidfd released), then the forced cgroup.kill, the stop by name, the caller's release
+        'reap_pass': ['close pidfd 5000003', 'signal SIGTERM 5000001', 'signal SIGTERM 5000002',
+                      'signal SIGTERM 5000001', 'close pidfd 5000001', 'signal SIGTERM 5000002', 'close pidfd 5000002',
+                      'close pidfd 5000003', 'cgroup.kill hoh-m4-prepare-first.scope',
+                      'show hoh-m4-prepare-first.scope', 'stop hoh-m4-prepare-first.scope',
+                      'close pidfd 5000001', 'close pidfd 5000002'],
+    }
+
     def test_pk1_r653_an_unopenable_child_cgroup_is_a_named_walk_fault_at_each_entry_point(self):
         for entry in ('cleanup', 'reap_pass'):
             with self.subTest(entry=entry):
@@ -718,7 +770,9 @@ class Pk1UnreadableChild(unittest.TestCase):
                 sealed.mkdir()
                 sealed.chmod(0)
                 self.addCleanup(sealed.chmod, 0o700)  # before the root's removal (cleanups run last first)
+                stages = _f4_sweep_log(case)
                 proof = case.run()
+                self.assertEqual(stages(), self.R653_LOG[entry], entry)
                 self.assertFalse(proof['ok'], proof)
                 detail = 'step=subtree walk; errno=EACCES'
                 self.assertTrue(any(case.first in line and detail in line for line in proof['problems']),
@@ -827,6 +881,29 @@ class Pk1ServiceStages(unittest.TestCase):
     gets its phase (the sweep's own `group` property: both scopes killed, the host unit stopped by name)."""
 
     service = 'pk1-r657.service'
+    # DC-PK1-LIFE P10 (PK1-R-450): the stages after the service's manager calls, every row the same: each registered
+    # process's SIGTERM, each scope's SIGTERM through its walk (the pidfd closed after it; the service's cgroup is the
+    # first scope's), the host unit's show and stop, each process's SIGKILL, each scope's cgroup.kill. Then the
+    # service's readback and the caller's release of the held pidfds.
+    R657_GROUP = ['signal SIGTERM 5000001', 'signal SIGTERM 5000002',
+                  'signal SIGTERM 5000001', 'close pidfd 5000001', 'signal SIGTERM 5000002', 'close pidfd 5000002',
+                  'signal SIGTERM 5000001', 'close pidfd 5000001', 'show host.service', 'stop host.service',
+                  'signal SIGKILL 5000001', 'signal SIGKILL 5000002', 'cgroup.kill hoh-m4-prepare-first.scope',
+                  'cgroup.kill hoh-m4-prepare-second.scope']
+    R657_END = ['close pidfd 5000001', 'close pidfd 5000002']
+
+    def r657_log(self, verb, visit, failed):
+        """The whole row: the service's stop stage (its show, its stop: none after a show that failed), the group, its
+        readback (a show that failed is read again), the end; `failed` on the one manager call that fails."""
+        s = self.service
+        shown, stopped, readback = [f'show {s}'], [f'stop {s}'], [f'show {s}']
+        if (verb, visit) == ('show', 1):
+            shown, stopped = [f'show {s} {failed}'], []
+        elif verb == 'stop':
+            stopped = [f'stop {s} {failed}']
+        else:
+            readback = [f'show {s} {failed}', f'show {s}']
+        return [*shown, *stopped, *self.R657_GROUP, *readback, *self.R657_END]
 
     def test_pk1_r657_a_service_fault_in_one_stage_alone_fails_the_proof(self):
         for verb, visit, phase in (('show', 1, 'stop'), ('stop', 1, 'stop'), ('show', 2, 'readback')):
@@ -846,10 +923,21 @@ class Pk1ServiceStages(unittest.TestCase):
             if (at, visits[at]) == (verb, visit):
                 raise _denied(code, self.service)
 
+        stages = _f4_sweep_log(case)
+
+        def logged(at, unit):  # P10: the service's own manager calls, the fault's errno on the one that failed
+            try:
+                failing(at)
+            except OSError as exc:
+                stages.add(f'{at} {unit} failed {errno.errorcode[exc.errno]}')
+                raise
+            stages.add(f'{at} {unit}')
+
         def show(unit, *args, **kw):
             if unit != self.service:
+                stages.add(f'show {unit}')
                 return case.states[unit]
-            failing('show')
+            logged('show', unit)
             return dict(exit=0, LoadState='loaded', ActiveState='inactive', SubState='dead', InvocationID='ours')
 
         def stop(args, runtime_dir):
@@ -857,12 +945,13 @@ class Pk1ServiceStages(unittest.TestCase):
                 answer = case.manager(['systemctl', '--user', *args])  # Manifest.systemctl answers a dict
                 return {'argv': args, 'exit': answer.returncode, 'stderr': answer.stderr}
             stops.append(list(args))  # the attempt, also when it fails
-            failing('stop')
+            logged('stop', args[-1])
             return {'argv': args, 'exit': 0, 'stderr': ''}
 
         with mock.patch.object(case.manifest, 'scope_state', show), \
                 mock.patch.object(case.manifest, 'systemctl', stop):
             proof = low24.Low24Fix5Sweep.group(self, case)
+        self.assertEqual(stages(), self.r657_log(verb, visit, f'failed {errno.errorcode[code]}'))
         self.assertFalse(proof['ok'], proof)
         detail = f'step=unit {verb}; errno={errno.errorcode[code]}'
         named = [line for line in proof['problems'] if line.startswith(f'scope {self.service} {phase}: ')
