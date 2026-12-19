@@ -3202,7 +3202,8 @@ class Low24Fix5Sweep(unittest.TestCase):
                         return case.states[unit]
                     if where == 'show':
                         raise OSError(errno.EIO, 'manager unavailable')
-                    return dict(exit=0, LoadState='loaded', ActiveState='inactive', InvocationID='ours')
+                    # Fix 3 fake extension (DC-PK1-LIFE P1): the manager prints every property it is asked for.
+                    return dict(exit=0, LoadState='loaded', ActiveState='inactive', SubState='dead', InvocationID='ours')
 
                 def stop(args, runtime_dir):
                     if args[-1] == name:

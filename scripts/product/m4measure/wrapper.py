@@ -549,7 +549,13 @@ class Run:
             ok = isinstance(seen, lifecycle.Verified) and \
                 self.register({'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'work'}) and \
                 self.register({'kind': 'process', 'pid': self.child.pid, 'start': start, 'role': 'workload'})
-            if ok:
+            if ok and self.stop['signal'] is not None:
+                # DC-PK1-LIFE P3 (PK1-R-306): a cancel that arrived while the child was being verified (no Verified to
+                # send it to yet) is never left pending at the gate's release: the gate is aborted, the workload never
+                # runs, and the wrapper ends by that cancel.
+                gate.abort()
+                rec['cancelled_before_release'] = {'signal': self.stop['signal'], 'at': self.stop['at']}
+            elif ok:
                 gate.release()
             else:
                 gate.abort()
