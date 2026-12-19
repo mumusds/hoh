@@ -242,13 +242,13 @@ try:
             rejected('reader lease', 'matching', corrupt('schedule.round', reader,
                      lambda row: row['lease'].update(kind='writer')), recheck_tool)
             tasks = chain.tasks(run)
-            rejected('task', 'tasks', lambda _: [dict(t, role='qa') if t['task_id'] == target else t
+            rejected('task.payload', 'tasks', lambda _: [dict(t, role='qa') if t['task_id'] == target else t
                                                  for t in tasks], chain._structured)
-            rejected('decision', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
+            rejected('decision.payload', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
                      lambda row: row['payload']['plan']['tasks'][1].update(title='WRONG')), chain._structured)
-            rejected('decision', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
+            rejected('decision.payload', 'matching', corrupt('decision.applied', lambda p: p['kind'] == 'create_tasks',
                      lambda row: row.update(decided_at='1970-01-01T00:00:00Z')), chain._structured)
-            rejected('handoff', 'matching', corrupt('handoff.prepared', lambda p: p['role'] == 'cto',
+            rejected('handoff.payload', 'matching', corrupt('handoff.prepared', lambda p: p['role'] == 'cto',
                      lambda row: row.update(candidate_id='CAND-wrong', spec_revision=99)), chain._structured)
             assert not failures, failures
             print(json.dumps(facts))
