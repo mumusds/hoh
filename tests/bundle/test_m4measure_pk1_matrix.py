@@ -1415,5 +1415,130 @@ class Pk1F2Matrix(unittest.TestCase):
             Path(destination).write_text(json.dumps(report, indent=1, default=str))
 
 
+
+# -- DC-PK1-LIFE Amendment 3 P8: the ANSWER oracle from the fakes (PK1-R-316, PK1-R-350) ---------------------------------
+GONE_RAW = {'exit': 0, 'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'InvocationID': '',
+            'ControlGroup': ''}
+
+
+def show_index(test, entry, unit, which=0):
+    """The manager call index of the `which`-th show of `unit` in `entry`'s healthy run."""
+    injector = Injector(injected_wrappers())
+    getattr(Entries(test, injector), entry)()
+    shows = [i for i, (verb, name, _f) in enumerate(injector.calls) if verb == 'show' and name == unit]
+    return shows[which]
+
+
+def answer_verdict(test, entry, index, kind):
+    injector, out = run_n5_cell(test, entry, answer=(index, kind))
+    return out, oracles(entry, n5_plan(None, (index, kind)), injector, out) + n5_oracles(entry, injector, out)
+
+
+class Pk1F3MatrixOracles(unittest.TestCase):
+    """DC-PK1-LIFE P8 (PK1-R-316, PK1-R-350): the ANSWER matrix decides from the fake manager's registry and the raw
+    answers it gave, never only over the units the product chose to stop. agy's exp-QN2-settled-no-active-matrix and
+    exp-register-missing-inv-matrix, and Codex's deep.log 3-8 classes (a registration on an answer without its
+    MainPID; a group teardown that never stops a unit whose first show lacked a field; a scope stop with no answer
+    after it), each as a product mutant applied here in-process and adapted to the Answer type, fail the matrix's own
+    oracles; the product as it is passes the same cells."""
+
+    HOST = low24._CleanupSweep.host
+    SERVICE_ENTRIES = ('cleanup', 'teardown', 'teardown_attempt', 'teardown_unreleased')
+
+    def test_pk1_r350_exp_qn2_settled_no_active_fails_the_answer_matrix(self):
+        """agy's exp-QN2-settled-no-active-matrix, adapted: the stop decision reads a first answer without ActiveState
+        as settled (its ActiveState optional), so a blocking stop that exited 0 proves the unit without a read after
+        it. The four service entries then claim ok; the ANSWER oracle refuses each."""
+        def unit_answer(raw, fault, record, verb='show', states=True):
+            first = lifecycle.answer(verb, raw, fault, ('load_state', 'control_group?', 'invocation_id?', 'main_pid?'))
+            if isinstance(first, lifecycle.Fault) or first.load_state != 'loaded':
+                return first
+            return first.needing((*(('active_state?', 'sub_state') if states else ()), 'invocation_id'))
+
+        def settled_before(before):
+            if not isinstance(before, lifecycle.Answer):
+                return False
+            checked = before.needing(('load_state', 'invocation_id', 'active_state?', 'sub_state'))
+            return isinstance(checked, lifecycle.Answer) and checked.load_state == 'loaded' \
+                and not lifecycle.unsettled(checked)
+        for entry in self.SERVICE_ENTRIES:
+            index = show_index(self, entry, self.HOST)
+            with self.subTest(entry=entry):
+                with mock.patch.object(lifecycle, 'unit_answer', unit_answer), \
+                        mock.patch.object(lifecycle, 'settled_before', settled_before):
+                    out, bad = answer_verdict(self, entry, index, 'missing:ActiveState')
+                self.assertTrue(out.claimed_ok, 'the mutant survives the product: it claims ok')
+                self.assertTrue(any(v.startswith('o2:') for v in bad), bad)
+                out, bad = answer_verdict(self, entry, index, 'missing:ActiveState')  # the product as it is
+                self.assertEqual(bad, [])
+
+    def test_pk1_r350_r314_exp_register_missing_inv_and_main_pid_fail_the_answer_matrix(self):
+        """agy's exp-register-missing-inv-matrix, adapted to the Answer type: the registration's InvocationID is not
+        required (read as printed at its first show, and its re-check after the hold compares it only when one was
+        recorded); and Codex's deep.log 3-4 (R-314): a MainPID missing or empty read as 0, a unit without a main process.
+        The registration is accepted on such an answer; the ANSWER oracle refuses it."""
+        real_answer, real_again = lifecycle.answer, lifecycle.Manifest._main_again
+
+        def no_invocation(verb, raw, fault=None, need=()):
+            if 'main_pid0' in need:  # the registration's first show
+                need = tuple('invocation_id?' if n == 'invocation_id' else n for n in need)
+            return real_answer(verb, raw, fault, need)
+
+        def again(manifest, rec, pid):
+            return None if not rec.get('invocation_id') else real_again(manifest, rec, pid)
+
+        def main_pid_zero(verb, raw, fault=None, need=()):
+            if 'main_pid0' in need and isinstance(raw, dict) and not raw.get('MainPID'):
+                raw = {**raw, 'MainPID': '0'}  # the mutant: absent or empty is no main process
+            return real_answer(verb, raw, fault, need)
+        index = show_index(self, 'register', self.HOST)
+        for kind, patches in (('missing:InvocationID', ((lifecycle, 'answer', no_invocation),
+                                                        (lifecycle.Manifest, '_main_again', again))),
+                              ('empty:InvocationID', ((lifecycle, 'answer', no_invocation),
+                                                      (lifecycle.Manifest, '_main_again', again))),
+                              ('missing:MainPID', ((lifecycle, 'answer', main_pid_zero),)),
+                              ('empty:MainPID', ((lifecycle, 'answer', main_pid_zero),))):
+            with self.subTest(kind=kind):
+                with contextlib.ExitStack() as stack:
+                    for obj, key, value in patches:
+                        stack.enter_context(mock.patch.object(obj, key, value))
+                    out, bad = answer_verdict(self, 'register', index, kind)
+                self.assertTrue(out.registered, f'the mutant survives the product: the registration is accepted {bad}')
+                self.assertTrue(any('registration' in v for v in bad), bad)
+                out, bad = answer_verdict(self, 'register', index, kind)  # the product as it is
+                self.assertEqual((out.registered, bad), (False, []))
+
+    def test_pk1_r316_a_unit_never_stopped_or_a_scope_stop_without_an_answer_after_it_fails_the_answer_matrix(self):
+        """Codex's deep.log 5-6 (R-316): a first show without LoadState read as a unit not loaded, so the group teardown
+        never stops it and claims ok: the registry still holds it running. And the M302 class: a scope's stop proven
+        without the one answer after it (the before=None shortcut back, as a reread the product never makes). Each
+        fails the ANSWER oracle, which iterates the fake's registry, not the stops the product made."""
+        real_stop_proven, real_systemctl = lifecycle.stop_proven, lifecycle.Manifest.systemctl
+
+        def no_stop(manifest, args, runtime_dir, *rest, **kw):  # the mutant: a service's stop answered, never made
+            if args[:1] == ['stop'] and str(args[-1]).endswith('.service'):
+                return {'exit': 0, 'stdout': '', 'stderr': '', 'error': None}
+            return real_systemctl(manifest, args, runtime_dir, *rest, **kw)
+        index = show_index(self, 'teardown', self.HOST)
+        with mock.patch.object(lifecycle.Manifest, 'systemctl', no_stop), \
+                mock.patch.object(lifecycle, 'cgroup_state', lambda path, ident: 'empty'):
+            out, bad = answer_verdict(self, 'teardown', index, 'merged')
+        self.assertTrue(out.claimed_ok, f'the mutant survives the product: it claims ok {out.text()[:600]}')
+        self.assertTrue(any(v.startswith('o2:') and 'never ended' in v for v in bad), bad)
+
+        def shortcut(record, before, stopped, reread, blocking=True):
+            if str(record.get('name', '')).endswith('.scope'):
+                reread = lambda: (dict(GONE_RAW), None)  # noqa: E731 -- the mutant: no read after the stop
+            return real_stop_proven(record, before, stopped, reread, blocking)
+        scope = low24._CleanupSweep.scopes[0]
+        index = show_index(self, 'teardown', scope)
+        with mock.patch.object(lifecycle, 'stop_proven', shortcut):
+            out, bad = answer_verdict(self, 'teardown', index, 'merged')
+        self.assertTrue(out.claimed_ok, 'the mutant survives the product: it claims ok')
+        self.assertTrue(any(v.startswith('o2:') for v in bad), bad)
+        out, bad = answer_verdict(self, 'teardown', index, 'merged')  # the product as it is
+        self.assertEqual(bad, [])
+
+
 if __name__ == '__main__':
     unittest.main()
