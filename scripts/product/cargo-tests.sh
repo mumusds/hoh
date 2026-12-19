@@ -53,7 +53,7 @@ if [[ "$1" == integration ]]; then
     # CARGO-TESTS-MKTEMP (decision B, 2026-12-10): keep the directory this script created (it can hold the only
     # m4-measurements.json) and re-print its path with a removal hint at exit; never delete it.
     if [[ "$created_evidence_dir" == 1 ]]; then
-      printf 'integration diagnostics kept at %s (remove when no longer needed: rm -rf -- %q)\n' \
+      printf 'integration diagnostics kept at %s; remove it when no longer needed: rm -rf -- %q\n' \
         "$HOH_EVIDENCE_DIR" "$HOH_EVIDENCE_DIR" >&2
     fi
     exit "$final"
