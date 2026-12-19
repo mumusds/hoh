@@ -381,7 +381,7 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
     );
 
     let root = tempfile::Builder::new().prefix("s5b3-driver-").tempdir()?;
-    let status = Command::new("python3")
+    let output = Command::new("python3")
         .args(["-B", "-c"])
         .arg(format!(
             "{}{}",
@@ -399,11 +399,19 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
             "release"
         })
         .stdin(std::process::Stdio::null())
-        .status()?;
+        .spawn()?
+        .wait_with_output()?;
+    let status = output.status;
     assert!(
         status.success(),
         "T05 driver component failed {status}\n{}",
         refusals(root.path())
+    );
+    // A successful driver always reports its cases. Inheriting libtest's fd 1
+    // leaks those lines into the integration log and leaves this buffer empty.
+    assert!(
+        !output.stdout.is_empty(),
+        "T05 driver diagnostics were not captured"
     );
     Ok(())
 }
