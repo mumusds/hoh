@@ -546,3 +546,12 @@
 - **落地时机**：
   - 流程侧已生效：新派工用 `flock -o`，看门进程常驻。
   - 产品侧：HOSTFD-01 已修复（DC-HOSTFD01）：`__host` 在打开任何描述符之前关闭从 3 起的全部继承描述符，关不掉的在 ready 之后写一行 `host.log`（ADR-021 启动顺序的补充）。M5-T01 细化 host 生命周期检查时，把“继承描述符不泄漏”写成检查项。
+
+### 6.16 测试的受影响范围取决于它读取的输入，而不是它所在的 crate
+
+- **现象**（2026-12-18，STALL-VERIFY-01，commit `f68306535`，PR #305，`.hoh-dev/PROGRESS.md`）：`ui_glyph_inventory` 位于 `crates/hoh-client/tests/ui_glyph_inventory.rs`，但它扫描工作区四个成员 crate（`hoh-core`、`hoh-agents`、`hoh-client`、`hoh-app`）的 rustc MIR，并按 MIR 路径（含闭包序号）登记计算字符位置（`COMPUTED_CHARS`）。STALL-VERIFY-01 只改动 `hoh-core`（从 `reconcile_in` 抽出 `closable`），令其中的大小写映射闭包从 `reconcile_in::{closure#13}` 改号为 `{closure#12}`；因改动不触及 `hoh-client`，开发与审查阶段未运行 `ui_glyph_inventory`，直到合入前的 `pre-pr` 才在工作区测试步骤以 rc 101 唯一失败，阻断了后续的 `fault-matrix-db`、`fault-matrix-selftest` 与 `deployment`，被迫追加修复并重跑完整 `pre-pr`。
+- **做法**：
+  - 判定改动必须运行的测试范围时，按测试实际读取的输入闭包（跨 crate MIR、源码扫描、共享契约与夹具），而不是按测试文件所在的包或目录；凡改动任意 `crates/*/src` 文件，均须将 `ui_glyph_inventory` 纳入自测与审查范围。
+  - 跨 crate 读取全树的守卫测试应在测试头注释与派工规则中显式标明其读取范围，避免开发与审查按包名误判影响闭包。
+- **产品对应**：REQ-055（回归与 Flaky：受影响测试闭包按真实读取依赖判定，而非按所在目录或 crate）、REQ-052（冻结候选与证据）、REQ-038（任务 DAG 调度：按真实影响范围选择验证检查）。
+- **落地时机**：流程侧已更新派工规则（凡触及 `crates/*/src` 均运行 `ui_glyph_inventory`）；M5-T01 细化 REQ-055 回归影响闭包与检查选择规则时吸收。
