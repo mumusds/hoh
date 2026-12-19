@@ -5921,5 +5921,310 @@ class Pk1F6bReports(unittest.TestCase):
         self.assertEqual(w.unrecorded(), [signal.SIGHUP, signal.SIGINT])
 
 
+# ---- fix 6c: DC-PK1-LIFE Amendment 8 P14 (PK1-F6B-Q1) -----------------------------------------------------------------
+# P14: no signal delivered during the hold is discarded by a restored SIG_IGN. The hold lasts until the mask is lifted: a
+# held signal still pending after the restore (it came after the terminal record's last check) is owed like P13's and
+# takes SIG_DFL for its delivery at the lift, whatever the restored disposition. Each cell runs in a child this test
+# starts, with `sig` ignored at its start (as under nohup: `caller` 'ign') or given the caller's own handler (`caller`
+# 'handler'); the other held signals at their default. The child signals only ITSELF, once, at `point`: 'restore' is the
+# hook of test_pk1_r500_p11_a_signal_after_the_last_check_kills_the_child_after_its_record (the first handler restore
+# begins: after the record's last check, under the Exit's mask); 'lift' as the mask is lifted (the last SIG_SETMASK);
+# 'ign' as the caller's SIG_IGN is put back; 'none' never (the control). The record lands without the signal (no handler
+# runs for it), so the child either dies by it or, in the control, lives with the caller's disposition back.
+
+def _p14_hook(root, sig, point, stack):
+    real_signal, real_mask = signal.signal, signal.pthread_sigmask
+
+    def fire(at):
+        if not _p11_lines(root, 'fired'):
+            _p11_note(root, 'fired', json.dumps([at, _p11_disposition(sig)]))
+            os.kill(os.getpid(), sig)
+
+    def install(s, fn):  # after the installs, the only signal.signal calls are the handlers' restores (and P13/P14's)
+        if (point == 'restore' and fn in (signal.SIG_DFL, signal.SIG_IGN)) or (point == 'ign' and fn is signal.SIG_IGN):
+            fire(point)
+        return real_signal(s, fn)
+
+    def mask(how, sigs):
+        if point == 'lift' and how == signal.SIG_SETMASK:  # no let-in in these cells: the one SETMASK is the lift
+            fire(point)
+        return real_mask(how, sigs)
+    stack.enter_context(mock.patch.object(signal, 'signal', install))
+    stack.enter_context(mock.patch.object(signal, 'pthread_sigmask', mask))
+
+
+def _p14_exit(root):
+    """A generic Exit holding SIGTERM and SIGHUP; its writer records the cancel its handler saw (PASS without one)."""
+    state = {'sig': None}
+
+    def handler(got, _frame):
+        _p11_note(root, 'handled', str(int(got)))
+        state['sig'] = int(got)
+
+    def write(_ex):
+        _p11_note(root, 'writes', json.dumps(state['sig']))
+        (root / 'record.json').write_text(json.dumps({'cancelled_by': state['sig'],
+                                                      'status': 'PASS' if state['sig'] is None else 'FAIL'}))
+        return 0 if state['sig'] is None else 1
+    with lifecycle.Exit('p14', _p12_said(root)) as ex:
+        ex.terminal(write)
+        ex.handler(signal.SIGTERM, handler)
+        ex.handler(signal.SIGHUP, handler)
+    return ex.rc
+
+
+def _p14_phase(root):
+    """run_phase on the _Sweep fakes of _p11_phase_child's success path (the leader ends 0, the scope is empty); each
+    forward its handler makes goes to `forwarded`."""
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    (root / case.first / 'cgroup.events').write_text('populated 0\n')
+    gate = mock.Mock(cgroup='/' + case.first, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
+                     abort=lambda: None, release=lambda: True)
+    real_send = lifecycle.send
+
+    def send(held, signum):
+        result = real_send(held, signum)
+        _p11_note(root, 'forwarded', json.dumps([type(held).__name__, int(signum), str(result)]))
+        return result
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((os, 'environ', {'HOH_EVIDENCE_DIR': str(root), 'HOH_M4_LOCKS': 'fake',
+                                                 'HOH_M4_EXEC_ID': 'p14'}),
+                                (phases.locks, 'verify_inherited', lambda _env: {'exec_id': 'fake', 'gate': False}),
+                                (phases.client, 'from_env', lambda request: {'ok': True}),
+                                (lifecycle, 'Scoped', lambda *a, **kw: gate), (lifecycle, 'bounded', lambda limit: limit),
+                                (phases, 'wait_end', lambda child, deadline: (0, deadline - 0.9, False)),
+                                (phases, 'STOP_GRACE', 0.05), (lifecycle, 'send', send)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        return phases.run_phase('measure', ['stub'], None, {p: 1 for p in phases.PHASES}, _p12_said(root))
+
+
+def _p14_run(root):
+    """wrapper.Run.run on the fakes of _p11_run_child (the workload ends 0, the guardian's cleanup is proven); each
+    finish call (its terminal record) goes to `finishes`."""
+    case = _Sweep(root, 'reap_pass')
+    pid, cg = case.pids[0], '/' + case.first
+    r = wrapper.Run.__new__(wrapper.Run)
+    r.rec, r.out, r.a, r.scope_max_s, r.exec_id = {'cpu_isolation': {}}, root, mock.Mock(cpus=None), 60, 'pk1f6c'
+    r.child_fd, r.stop = None, {'signal': None, 'at': None, 'killed': False}
+    r.held = locks.Held(case.pidfd(case.outside), case.pidfd(case.outside), [])
+    r.guardian_fd = case.pidfd(case.pids[1])
+    r.workload_env, r.say = (lambda: {}), _p12_said(root)
+    r.register = lambda item: True
+    r.work_deadline = lambda: time.monotonic() + 60
+    r.guardian_alive = lambda: True
+    r.guardian_cleanup = lambda reason: {'ok': True, 'proof': {'ok': True}}
+    gate = mock.Mock(child=mock.Mock(pid=pid, wait=lambda **kw: 0), cgroup=cg, release=lambda: None,
+                     abort=lambda: None)
+
+    def finish(rc, **kw):
+        _p11_note(root, 'finishes', json.dumps([rc, kw.get('result'), kw.get('reason'), kw.get('cancelled_by')]))
+        return rc
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (wrapper, 'identity', lambda p: {'pid': p, 'start': '41', 'cgroup': cg}),
+                                (lifecycle, 'process_cgroup', lambda p: proc.process_cgroup(p)),
+                                (wrapper, 'observe_cpus', lambda x: {})):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        return r.run(['stub'], finish)
+
+
+def _p14_wrap(root):
+    """prepare_wrap's Wrap.run on the fakes of _p11_wrap_child with no fault and no signal (the command exits 0, the
+    reap pass proves the scope empty); every systemctl call goes to `systemctl`."""
+    w = prepare_wrap.Wrap.__new__(prepare_wrap.Wrap)
+    w.out, w.env, w.unit, w.exec_id = root / 'out', {}, 'hoh-m4-prepare-p14.scope', 'p14'
+    w.out.mkdir()
+    w.ls = locks.LockSet.fixture(root / 'locks')
+    cg = '/' + w.unit
+    w.argv, w.pending, w.rec, w.root, w.say = ['stub'], [], {'signals': []}, None, _p12_said(root)
+    w.forward_grace, w.kill_grace, w.lock_fd, w.right = 0, 0, -1, None
+    w.scope_argv = lambda: []
+    w.take_lock = lambda: setattr(w, 'lock_fd', 71)
+
+    def close(fd):
+        assert fd in (71, 72, 73, 74, 75), fd
+
+    def show(unit, env):
+        return {'Id': unit, 'ControlGroup': cg, 'InvocationID': 'ours', 'LoadState': 'loaded', 'exit': 0}
+
+    class Gate(proc.Gated):
+        def __init__(self, *a, **kw):
+            self.child = mock.Mock(pid=5000001, poll=lambda: None, wait=lambda **kw: 0)
+            self.w = 74
+    real_text = Path.read_text
+
+    def text(path, *a, **kw):
+        if str(path) == '/proc/self/fdinfo/72':
+            return 'Pid:\t5000001\n'
+        return real_text(path, *a, **kw)
+    with contextlib.ExitStack() as stack:
+        for obj, key, value in ((prepare_wrap.disk, 'on_disk', lambda _p: True),
+                                (prepare_wrap, 'loaded_scopes', lambda *a: []), (prepare_wrap, 'Gated', Gate),
+                                (prepare_wrap, 'process_cgroup', lambda p: cg), (prepare_wrap, 'show', show),
+                                (lifecycle, 'cgroup_id', lambda c: (1, 2)), (prepare_wrap, 'start_time', lambda p: '41'),
+                                (os, 'getpgid', lambda p: 1), (lifecycle, 'pidfd_for', lambda p, start: 72),
+                                (lifecycle, 'process_cgroup', lambda p: cg), (Path, 'read_text', text),
+                                (prepare_wrap, 'ids', lambda p: {}),
+                                (prepare_wrap, 'reap_pass', lambda *a: {'ok': True, 'problems': [], 'processes': []}),
+                                (prepare_wrap, 'systemctl', lambda args, env: _p11_note(root, 'systemctl', json.dumps(args))
+                                 or {'exit': 0}),
+                                (os, 'close', close), (os, 'write', lambda fd, data: len(data)),
+                                (os, 'pipe', lambda: (75, 74))):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        return w.run()
+
+
+P14_ENTRIES = {'exit': _p14_exit, 'phase': _p14_phase, 'run': _p14_run, 'wrap': _p14_wrap}
+
+
+def _p14_child(root, entry, sig_name, point, caller):
+    """One P14 cell: `sig_name` at the caller's `caller` disposition ('ign': SIG_IGN; 'handler': a handler of the
+    caller's own, which notes `caller` when it runs) before the entry point `entry` runs with the hook at `point`.
+    Prints the entry point's rc and the held signals' dispositions after it (and whether `sig` has the caller's own
+    handler back)."""
+    root = Path(root)
+    sig = signal.Signals[sig_name]
+    _p13_dispose(sig, caller)
+
+    def own(got, _frame):
+        _p11_note(root, 'caller', str(int(got)))
+    if caller == 'handler':
+        signal.signal(sig, own)
+    with contextlib.ExitStack() as stack:
+        _p14_hook(root, sig, point, stack)
+        rc = P14_ENTRIES[entry](root)
+    print(json.dumps({'rc': rc, 'after': {s.name: _p11_disposition(s) for s in P11_SIGNALS},
+                      'own': signal.getsignal(sig) is own}), flush=True)
+
+
+class Pk1F6cRestore(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 8 P14 (PK1-F6B-Q1; fix 6b's p13probe restore-ign-hup: rc 0, the record PASS, the child
+    lived): a held signal that came after the terminal record's last check, under the caller's SIG_IGN, was still
+    pending under the mask when the handlers were restored, and the restore of SIG_IGN discarded it (a pending signal is
+    discarded when its action is set to SIG_IGN, blocked or not: fix6c/semantics.log). The hold lasts until the mask is
+    lifted: such a signal takes SIG_DFL for its delivery at the lift, whatever the caller's disposition, and the child
+    dies by it, through the generic Exit and every entry point with handlers (run_phase, wrapper.Run.run, prepare_wrap's
+    Wrap.run). The controls: no signal during the hold leaves the caller's SIG_IGN (or its own handler) back and the
+    child alive."""
+
+    # what each entry point's landed terminal record shows when no handler ran for the signal: no cancel
+    LANDED = {'exit': {'cancelled_by': None, 'status': 'PASS'}, 'phase': ['PASS', None, 0],
+              'run': [[0, 'DONE', 'normal', None]], 'wrap': [0, 'DONE', []]}
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def landed(self, entry):
+        def read(rel):
+            path = self.root / rel
+            return json.loads(path.read_text()) if path.exists() else None
+        if entry == 'exit':
+            return read('record.json')
+        if entry == 'phase':
+            record = read('m4/phases/measure.json')
+            return record and [record['status'], record['cancelled_by'], record.get('exit')]
+        if entry == 'run':
+            return [json.loads(line) for line in _p11_lines(self.root, 'finishes')]
+        record = read('out/wrapper.json')
+        return record and [record.get('exit'), record.get('result'), record.get('signals')]
+
+    def cell(self, entry, sig, point, caller='ign'):
+        code, got, err = _p11_run(self, self.root, '_p14_child', entry, sig.name, point, caller)
+        detail = {'returncode': code, 'got': got, 'stderr': err, 'landed': self.landed(entry),
+                  'fired': _p11_lines(self.root, 'fired'), 'said': _p11_lines(self.root, 'said'),
+                  'forwarded': _p11_lines(self.root, 'forwarded'), 'systemctl': _p11_lines(self.root, 'systemctl'),
+                  'handled': _p11_lines(self.root, 'handled'), 'caller': _p11_lines(self.root, 'caller')}
+        self.assertEqual(detail['landed'], self.LANDED[entry], detail)  # the record landed, without the signal
+        self.assertEqual((detail['forwarded'], detail['systemctl'], detail['handled'], detail['caller']),
+                         ([], [], [], []), detail)  # no handler ran for it: the entry point's, nor the caller's own
+        return code, got, detail
+
+    def dies(self, entry, sig, point='restore', caller='ign'):
+        code, got, detail = self.cell(entry, sig, point, caller)
+        self.assertEqual((code, got), (-sig, None), detail)  # it never printed: it died at the lift by the signal
+        fired = [json.loads(line) for line in detail['fired']]
+        self.assertEqual([at for at, _disposition in fired], [point], detail)
+        if point == 'restore':  # the first restore begins: the entry point's handler still installed, never run
+            self.assertEqual(fired, [['restore', 'HANDLER']], detail)
+
+    def lives(self, entry, sig, caller='ign'):
+        code, got, detail = self.cell(entry, sig, 'none', caller)
+        self.assertEqual((code, detail['fired']), (0, []), detail)
+        want = {s.name: 'DFL' for s in P11_SIGNALS}
+        want[sig.name] = 'IGN' if caller == 'ign' else 'HANDLER'
+        self.assertEqual((got['rc'], got['after'], got['own']), (0, want, caller == 'handler'), detail)
+
+    # PK1-F6B-Q1 reds: the hook after the last check, the caller's SIG_IGN, through each entry point
+    def test_pk1_f6b_q1_exit_a_sighup_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        """Fix 6b's p13probe restore-ign-hup as a named cell (its rc 0, the record PASS, the child alive)."""
+        self.dies('exit', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_exit_a_sigterm_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('exit', signal.SIGTERM)
+
+    def test_pk1_f6b_q1_phase_a_sighup_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        """run_phase on its success path (PASS, phase rc 0), SIGHUP ignored at its start (nohup)."""
+        self.dies('phase', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_phase_a_sigterm_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('phase', signal.SIGTERM)
+
+    def test_pk1_f6b_q1_wrapper_run_a_sighup_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        """wrapper.Run.run (the workload ended 0, its record DONE), SIGHUP ignored at its start."""
+        self.dies('run', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_wrapper_run_a_sigterm_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('run', signal.SIGTERM)
+
+    def test_pk1_f6b_q1_prepare_wrap_a_sighup_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        """prepare_wrap's Wrap.run (the command exited 0, wrapper.json DONE with no signal row), SIGHUP ignored."""
+        self.dies('wrap', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_prepare_wrap_a_sigterm_after_the_last_check_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('wrap', signal.SIGTERM)
+
+    # further cells of the class (fix 6c): the same signal at the lift itself and as the caller's SIG_IGN is put back
+    def test_pk1_f6b_q1_exit_a_sighup_at_the_lift_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('exit', signal.SIGHUP, 'lift')
+
+    def test_pk1_f6b_q1_exit_a_sigterm_at_the_lift_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('exit', signal.SIGTERM, 'lift')
+
+    def test_pk1_f6b_q1_phase_a_sighup_at_the_lift_under_the_callers_sig_ign_kills_the_child(self):
+        self.dies('phase', signal.SIGHUP, 'lift')
+
+    def test_pk1_f6b_q1_exit_a_sighup_as_the_callers_sig_ign_is_put_back_kills_the_child(self):
+        self.dies('exit', signal.SIGHUP, 'ign')
+
+    def test_pk1_f6b_q1_exit_a_sigterm_as_the_callers_sig_ign_is_put_back_kills_the_child(self):
+        self.dies('exit', signal.SIGTERM, 'ign')
+
+    def test_pk1_f6b_q1_exit_a_sighup_at_the_lift_under_the_callers_own_handler_kills_the_child(self):
+        """'whatever the restored disposition': the caller's own handler is not run for a signal delivered during the
+        hold; it takes SIG_DFL at the lift."""
+        self.dies('exit', signal.SIGHUP, 'lift', 'handler')
+
+    # the controls: no signal during the hold; the caller's disposition is back and the child lives
+    def test_pk1_f6b_q1_exit_a_landed_record_with_no_signal_keeps_the_callers_sig_ign(self):
+        self.lives('exit', signal.SIGHUP)
+        self.root = low24._root(self)
+        self.lives('exit', signal.SIGTERM)
+
+    def test_pk1_f6b_q1_phase_a_landed_record_with_no_signal_keeps_the_callers_sig_ign(self):
+        self.lives('phase', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_wrapper_run_a_landed_record_with_no_signal_keeps_the_callers_sig_ign(self):
+        self.lives('run', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_prepare_wrap_a_landed_record_with_no_signal_keeps_the_callers_sig_ign(self):
+        self.lives('wrap', signal.SIGHUP)
+
+    def test_pk1_f6b_q1_exit_a_landed_record_with_no_signal_keeps_the_callers_own_handler(self):
+        self.lives('exit', signal.SIGHUP, 'handler')
+
+
 if __name__ == '__main__':
     unittest.main()
