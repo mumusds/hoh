@@ -951,6 +951,19 @@ class _Hold(NamedTuple):
     step: str
 
 
+class HoldMisuse(Exception):
+    """DC-PK1-LIFE P9 (PK1-R-400): a handler hold given to Exit.let_go or Exit.transfer. A programming error, raised,
+    never entered as a fault: not a STAGE_ERRORS error, so no step or exit boundary swallows it."""
+
+
+class _HandlerHold(NamedTuple):
+    """DC-PK1-LIFE P9 (PK1-R-400): a signal handler's hold, a kind of its own. Its only restore is its Exit's
+    unwinding, after the terminal record; let_go and transfer refuse it (HoldMisuse)."""
+    sig: signal.Signals
+    restore: object   # restore(): the disposition before the handler, back
+    what: str
+
+
 class Exit:
     """DC-PK1-LIFE P4, P5: the ONE exit object of an entry point (the wrapper's entry and Wrap.run, --reap/reap(),
     prepare_wrap's entry, the phase runner, Guardian.handle with its teardown thread start, Manifest.register,
@@ -961,6 +974,9 @@ class Exit:
     - `hold(resource, release, what)` registers the release the moment the acquisition returned; `handler(sig, fn)`
       installs a signal handler and registers its restore; `transfer(start, *resources)` hands holdings to another
       owner (a thread) only after `start()` returned; `let_go(resource)` releases one now.
+    - P9 (PK1-R-400): a handler hold is its own kind. let_go and transfer refuse it (HoldMisuse, raised, never entered):
+      the only restore of a handler is the unwinding, after the terminal record, so a signal before the record is
+      always the entry point's own, never the default action ending the process before it.
     - Unwinding runs every registered release in reverse order, each in its own boundary: an error is entered and the
       unwinding goes on (no release stops a later one, R-307). The handlers are restored after the terminal record.
     - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
@@ -976,6 +992,7 @@ class Exit:
         self._seq = itertools.count(1)
         self.entries: list[tuple[int, str, Fault]] = []
         self.holds: list[_Hold] = []
+        self.handlers: list[_HandlerHold] = []  # P9: their own kind, restored only after the terminal record
         self._terminal = None
         self.rc = None
         self.written = None  # what the terminal record's write returned
@@ -1030,10 +1047,20 @@ class Exit:
         return resource
 
     def handler(self, sig, fn) -> None:
-        """`fn` installed for `sig`, its restore registered at once."""
+        """`fn` installed for `sig`, its restore registered at once as a handler hold (P9: its own kind)."""
+        sig = signal.Signals(sig)
         old = signal.signal(sig, fn)
-        self.holds.append(_Hold(sig, lambda s, old=old: signal.signal(s, old),
-                                f'the handler of {signal.Signals(sig).name} not restored', 'handler restore'))
+        self.handlers.append(_HandlerHold(sig, lambda s=sig, old=old: signal.signal(s, old),
+                                          f'the handler of {sig.name} not restored'))
+
+    def _refuse_handler(self, resource, verb: str) -> None:
+        """P9 (PK1-R-400): a handler hold (its signal, its number when no other hold is that object, or the hold
+        itself) is never let go or transferred: HoldMisuse, raised before anything is released or started."""
+        if isinstance(resource, (signal.Signals, _HandlerHold)) or (
+                type(resource) is int and not any(hold.resource is resource for hold in self.holds)
+                and any(resource == held.sig for held in self.handlers)):
+            raise HoldMisuse(f'{self.entry}: {verb} of a signal handler hold ({resource!r}); a handler is restored only '
+                             'by the unwinding, after the terminal record (DC-PK1-LIFE P9)')
 
     def _take(self, resource) -> '_Hold | None':
         for i in range(len(self.holds) - 1, -1, -1):
@@ -1042,13 +1069,18 @@ class Exit:
         return None
 
     def let_go(self, resource) -> list:
-        """The release of `resource` now, in its own boundary (its hold removed first); the faults entered."""
+        """The release of `resource` now, in its own boundary (its hold removed first); the faults entered. A handler
+        hold is refused (P9: HoldMisuse)."""
+        self._refuse_handler(resource, 'let_go')
         hold = self._take(resource)
         return self._release(hold) if hold is not None else []
 
     def transfer(self, start, *resources):
         """`start()` (a thread's start) inside this boundary; only once it returned are `resources` another owner's
-        (their holds removed, not released). Should it raise, they are still this exit's, released by the unwinding."""
+        (their holds removed, not released). Should it raise, they are still this exit's, released by the unwinding.
+        A handler hold among them is refused before `start()` is called (P9: HoldMisuse)."""
+        for resource in resources:
+            self._refuse_handler(resource, 'transfer')
         result = start()
         for resource in resources:
             self._take(resource)
@@ -1077,17 +1109,15 @@ class Exit:
         # P4, M6: every holding released in reverse order, each in its own boundary; the signal handlers are restored
         # only after the terminal record (below), so a signal during its write is still the entry point's own (queued,
         # never the default action ending the process before its record).
-        handlers = [hold for hold in self.holds if hold.step == 'handler restore']
-        self.holds = [hold for hold in self.holds if hold.step != 'handler restore']
         while self.holds:
             self._release(self.holds.pop())
         try:
             self._write_terminal()
         finally:
-            while handlers:
-                hold = handlers.pop()
+            while self.handlers:  # P9: the only restore of a handler hold
+                hold = self.handlers.pop()
                 try:
-                    hold.release(hold.resource)
+                    hold.restore()
                 except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
                     if self.say is not None:
                         self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
