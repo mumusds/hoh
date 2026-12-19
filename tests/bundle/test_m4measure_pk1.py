@@ -4159,3 +4159,165 @@ class Pk1F3Exits(unittest.TestCase):
         self.assertIn('errno=EINTR', written[0][1])
         self.assertIn('errno=EIO', written[0][2])
         self.assertEqual((ex.rc, ex.escaped, ex.holds), (7, None, []))
+
+
+# ---- fix 4: DC-PK1-LIFE Amendment 4 (PK1 round 4 = THE CAP, Grok half A and agy half B) -----------------------------
+
+def _p9_child(root, ready, path):
+    """The child of the P9 window cells (PK1-R-400; Grok's deeper.py residue_child): run_phase through the fakes of
+    _r3_phase (synthetic cgroups, /proc and pidfds: no signal reaches any process but this one, from its parent), with
+    the REAL signal dispositions of this process. The leader exits 0 at once; the first read of the phase scope after
+    that exit writes where the handler of SIGTERM stands to `ready` and waits (at most 20 s) until the parent's SIGTERM
+    was forwarded. `path`: 'residue' (the scope stays populated: the residue wait, then cgroup.kill) or 'success' (the
+    scope is empty). Prints one JSON line: the rc, what the fakes saw, the forwards and the disposition after."""
+    root, ready = Path(root), Path(ready)
+    case = _Sweep(root, 'reap_pass')
+    pid = case.pids[0]
+    (root / case.first / 'cgroup.events').write_text('populated 1\n' if path == 'residue' else 'populated 0\n')
+    events, said, forwarded = [], [], []
+    gate = mock.Mock(cgroup='/' + case.first, child=mock.Mock(pid=pid, wait=lambda **kw: 0),
+                     abort=lambda: events.append('abort'), release=lambda: events.append('release'))
+    real_state, real_send = lifecycle.cgroup_state, lifecycle.send
+
+    def disposition():
+        now = signal.getsignal(signal.SIGTERM)
+        return 'DFL' if now == signal.SIG_DFL else 'IGN' if now == signal.SIG_IGN else 'HANDLER'
+
+    def state(cgroup, ident):
+        if not ready.exists():
+            tmp = ready.with_name('ready.tmp')
+            tmp.write_text(disposition())
+            tmp.rename(ready)
+            end = time.monotonic() + 20
+            while not forwarded and time.monotonic() < end:
+                time.sleep(0.01)
+        return real_state(cgroup, ident)
+
+    def send(held, sig):
+        result = real_send(held, sig)
+        forwarded.append([type(held).__name__, int(sig), str(result)])
+        return result
+
+    def rpc(request):
+        events.append(request['op'])
+        return {'ok': True}
+    with contextlib.ExitStack() as stack:
+        case.instrument(stack)
+        for obj, key, value in ((os, 'environ', {'HOH_EVIDENCE_DIR': str(root), 'HOH_M4_LOCKS': 'fake',
+                                                 'HOH_M4_EXEC_ID': 'p9-window'}),
+                                (phases.locks, 'verify_inherited', lambda _env: {'exec_id': 'fake', 'gate': False}),
+                                (phases.client, 'from_env', rpc), (lifecycle, 'Scoped', lambda *a, **kw: gate),
+                                (lifecycle, 'bounded', lambda limit: limit),
+                                (phases, 'wait_end', lambda child, deadline: (0, deadline - 0.9, False)),
+                                (phases, 'STOP_GRACE', 0.05), (lifecycle, 'cgroup_state', state),
+                                (lifecycle, 'send', send)):
+            stack.enter_context(mock.patch.object(obj, key, value))
+        rc = phases.run_phase('measure', ['stub'], None, {p: 1 for p in phases.PHASES}, said.append)
+        left = sorted(case.fds.values())
+    print(json.dumps({'rc': rc, 'sent': case.sent, 'killed': case.killed, 'forwarded': forwarded, 'left': left,
+                      'events': events, 'said': said, 'after': disposition()}, default=str), flush=True)
+
+
+P9_CHILD = 'import sys; sys.path.insert(0, sys.argv[1]); import test_m4measure_pk1 as k; k._p9_child(*sys.argv[2:])'
+
+
+def _p9_window(test, root, path):
+    """Grok's R303-residue-sigterm-window (deeper.log 12) as a test: this test's own child runs the phase (_p9_child);
+    once it says it reads the scope after its leader's exit, the test sends it SIGTERM (its own child, not yet reaped:
+    the pid is still that child's). Returns (the child's returncode, what it printed, the phase record, the ready
+    word, the child's stderr tail)."""
+    ready = root / 'ready'
+    child = subprocess.Popen([sys.executable, '-c', P9_CHILD, str(Path(__file__).resolve().parent), str(root),
+                              str(ready), path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        end = time.monotonic() + 60
+        while not ready.exists() and child.poll() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        kind = ready.read_text() if ready.exists() else None
+        if kind is not None and child.poll() is None:
+            child.send_signal(signal.SIGTERM)
+        out, err = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    lines = [line for line in out.splitlines() if line.startswith('{')]
+    got = json.loads(lines[-1]) if lines else None
+    dest = root / 'm4/phases/measure.json'
+    record = json.loads(dest.read_text()) if dest.exists() else None
+    return child.returncode, got, record, kind, err[-1500:]
+
+
+class Pk1F4Handlers(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 4 P9 (PK1-R-400): a handler hold is its own kind. Exit.let_go and Exit.transfer refuse it
+    (a typed misuse error, raised, never entered as a fault); its only restore is Exit.__exit__ after the terminal
+    record. The phase runner keeps SIGTERM and SIGHUP held after its leader exits: a signal in the residue wait or
+    before the record is the entry point's own (cancelled_by recorded, the forward to the gone leader answers
+    not_held, nothing signalled), the residue path still runs cgroup.kill, the record is written and rc is 1."""
+
+    def setUp(self):
+        self.root = low24._root(self)
+
+    def test_pk1_r400_a_sigterm_in_the_residue_wait_is_recorded_and_the_group_still_killed(self):
+        """Grok's deeper.log 12 (R303-residue-sigterm-window: kind=DFL, rc -15, no measure.json, no cgroup.kill)."""
+        code, got, record, kind, err = _p9_window(self, self.root, 'residue')
+        detail = {'returncode': code, 'kind': kind, 'got': got, 'record': record, 'stderr': err}
+        self.assertEqual((code, kind), (0, 'HANDLER'), detail)  # the process survived: its handler was still held
+        self.assertIsNotNone(record, detail)
+        self.assertEqual((got['rc'], record['status'], record['reason'], record['cancelled_by']),
+                         (1, 'FAIL', 'PHASE_RESIDUE', int(signal.SIGTERM)), detail)
+        self.assertEqual(got['killed'], ['hoh-m4-prepare-first.scope'], detail)  # cgroup.kill was sent
+        self.assertEqual([s['signal'] for s in record['stop_signals']], ['SIGKILL'], detail)
+        self.assertEqual((got['sent'], got['forwarded'], got['left'], got['after']),
+                         ([], [['NoneType', int(signal.SIGTERM), 'not_held']], [], 'DFL'), detail)
+
+    def test_pk1_r400_a_sigterm_after_the_leaders_exit_on_the_success_path_is_recorded_and_rc_1(self):
+        """The same signal on the no-residue path, between the leader's exit and the record."""
+        code, got, record, kind, err = _p9_window(self, self.root, 'success')
+        detail = {'returncode': code, 'kind': kind, 'got': got, 'record': record, 'stderr': err}
+        self.assertEqual((code, kind), (0, 'HANDLER'), detail)
+        self.assertIsNotNone(record, detail)
+        self.assertEqual((got['rc'], record['status'], record['cancelled_by'], record.get('exit')),
+                         (1, 'FAIL', int(signal.SIGTERM), 0), detail)
+        self.assertEqual((got['killed'], got['sent'], got['forwarded'], got['left'], got['after']),
+                         ([], [], [['NoneType', int(signal.SIGTERM), 'not_held']], [], 'DFL'), detail)
+
+    def test_pk1_r400_p9_let_go_and_transfer_refuse_a_handler_hold(self):
+        """Exit.let_go and Exit.transfer of a handler hold raise the typed misuse error (not a STAGE_ERRORS error: no
+        step or exit boundary swallows it, it is never entered as a fault); the handler stays installed and is restored
+        once, after the terminal record; a transfer's start is never called."""
+        misuse = getattr(lifecycle, 'HoldMisuse', None)
+        installed, order, said, started, tried = {}, [], [], [], {}
+
+        def fake_signal(sig, fn):
+            old = installed.get(int(sig), signal.SIG_DFL)
+            installed[int(sig)] = fn
+            order.append(('restore' if fn is signal.SIG_DFL else 'install', int(sig)))
+            return old
+
+        def handler(_sig, _frame):
+            pass
+        attempts = (('let_go', lambda ex: ex.let_go(signal.SIGTERM)),
+                    ('let_go by number', lambda ex: ex.let_go(int(signal.SIGHUP))),
+                    ('transfer', lambda ex: ex.transfer(lambda: started.append('start'), signal.SIGHUP)),
+                    ('let_go inside a step', lambda ex: ex.step('s', lambda: ex.let_go(signal.SIGTERM))))
+        with mock.patch.object(signal, 'signal', fake_signal):
+            with lifecycle.Exit('p9', said.append) as ex:
+                ex.terminal(lambda e: order.append(('record', installed.get(int(signal.SIGTERM)) is handler,
+                                                    installed.get(int(signal.SIGHUP)) is handler)) and None or 0)
+                ex.handler(signal.SIGTERM, handler)
+                ex.handler(signal.SIGHUP, handler)
+                for verb, attempt in attempts:
+                    try:
+                        attempt(ex)
+                        tried[verb] = 'returned'
+                    except Exception as exc:  # noqa: BLE001 -- the cell records what was raised
+                        tried[verb] = type(exc).__name__
+                    tried[verb] += ' / still installed' if all(installed.get(int(s)) is handler
+                                                               for s in (signal.SIGTERM, signal.SIGHUP)) else ' / restored'
+        self.assertEqual(tried, {verb: 'HoldMisuse / still installed' for verb, _a in attempts}, order)
+        self.assertTrue(isinstance(misuse, type) and issubclass(misuse, Exception)
+                        and not issubclass(misuse, lifecycle.STAGE_ERRORS), misuse)
+        self.assertEqual((started, ex.entries, ex.rc), ([], [], 0))
+        self.assertEqual(order, [('install', int(signal.SIGTERM)), ('install', int(signal.SIGHUP)), ('record', True, True),
+                                 ('restore', int(signal.SIGHUP)), ('restore', int(signal.SIGTERM))])

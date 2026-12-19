@@ -2178,5 +2178,135 @@ class GuardPk1F3Release(unittest.TestCase):
         self.assertEqual(real[:2], ['fd', 'step'])
 
 
+
+# DC-PK1-LIFE Amendment 4 P9 (PK1-R-400): a handler hold is its own kind, restored only by its Exit's unwinding after
+# the terminal record. No product let_go or transfer is given a handler: a signal (`signal.SIG*`, `signal.Signals(..)`,
+# `int(..)` of one), a name bound to one (assigned, iterated or subscripted from a signal, at module level or in the
+# function), or a name a handler was installed for (`.handler(<name>, ..)`). signal.signal is called only inside
+# Exit.handler (its install and the restore it registers) and at the sites below, each with its reason;
+# `from signal import signal` is refused.
+SIGNAL_SITES = {
+    ('lifecycle.py', 'Exit.handler'): 'the handler primitive: installs the handler and registers its restore',
+    ('guardian.py', 'Guardian.serve'): "the guardian process's own lifetime handler, not an entry point's hold "
+                                       '(lead question PK1-F4-Q1)',
+}
+
+
+def _signal_valued(node, names) -> bool:
+    if isinstance(node, ast.Attribute):
+        return (dotted(node) or '').startswith('signal.SIG')
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.Call):
+        return (dotted(node.func) in ('signal.Signals', 'int', 'Signals')
+                and any(_signal_valued(a, names) for a in node.args))
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return any(_signal_valued(e, names) for e in node.elts)
+    if isinstance(node, (ast.Starred, ast.Subscript)):
+        return _signal_valued(node.value, names)
+    return False
+
+
+def _bind_signals(nodes, names) -> set:
+    """`names` grown to a fixpoint with every name `nodes` bind to a signal (an assignment, a for target, or the first
+    argument of a `.handler(` call)."""
+    names = set(names)
+    while True:
+        before = len(names)
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None \
+                    and _signal_valued(node.value, names):
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    names |= {t.id for t in ast.walk(target) if isinstance(t, ast.Name)}
+            elif isinstance(node, (ast.For, ast.comprehension)) and _signal_valued(node.iter, names):
+                names |= {t.id for t in ast.walk(node.target) if isinstance(t, ast.Name)}
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'handler' \
+                    and node.args and isinstance(node.args[0], ast.Name):
+                names.add(node.args[0].id)
+        if len(names) == before:
+            return names
+
+
+def handler_violations(rel, source, allow=None):
+    """(rule, function, line) of every let_go/transfer given a handler and every signal.signal outside its sites."""
+    allow = SIGNAL_SITES if allow is None else allow
+    tree = ast.parse(source)
+    module = _bind_signals([n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))], ())
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == 'signal' and any(a.name == 'signal' for a in node.names):
+            bad.append(('signal.signal imported bare', '', node.lineno))
+
+    class Sites(_CallSites):
+        def visit_Call(self, node):
+            name = dotted(node.func)
+            if name == 'signal.signal' and (Path(rel).name, self.where()) not in allow:
+                self.found.append(('signal.signal', self.where(), node.lineno))
+            ast.NodeVisitor.generic_visit(self, node)
+    sites = Sites()
+    sites.visit(tree)
+    bad += sites.found
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        names = _bind_signals(list(ast.walk(fn)), module)
+        for call in ast.walk(fn):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) \
+                    and call.func.attr in ('let_go', 'transfer') \
+                    and any(_signal_valued(a, names) for a in [*call.args, *(k.value for k in call.keywords)]):
+                bad.append((call.func.attr + ' of a handler', fn.name, call.lineno))
+    return sorted(set(bad), key=lambda b: (b[2], b[0]))
+
+
+class GuardPk1F4Handlers(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 4 P9 structural rule over the file boundary (EXIT_FILES), with planted negatives: no
+    product let_go or transfer of a handler; signal.signal only inside Exit.handler and the listed sites."""
+
+    def test_pk1_r400_p9_no_let_go_or_transfer_of_a_handler_and_signal_signal_only_in_exit_handler(self):
+        used = set()
+        for name in EXIT_FILES:
+            source = (ROOT / 'scripts/product/m4measure' / name).read_text()
+            with self.subTest(file=name):
+                self.assertEqual(handler_violations(name, source), [])
+            used |= {(name, where) for rule, where, _l in handler_violations(name, source, {}) if rule == 'signal.signal'}
+        self.assertEqual(sorted(set(SIGNAL_SITES) - used), [], 'a stale signal site (its call left)')
+        self.assertEqual(sorted(SIGNAL_SITES), sorted(set(SIGNAL_SITES) & used))
+
+    def test_pk1_r400_p9_negatives_a_handler_given_to_let_go_or_transfer_or_a_stray_signal_signal_is_refused(self):
+        before_fix = ('import signal\ndef _run_phase(ex, forward):\n    handlers = (signal.SIGTERM, signal.SIGHUP)\n'
+                      '    for s in handlers:\n        ex.handler(s, forward)\n    for s in handlers:\n'
+                      '        ex.let_go(s)\n')
+        planted = {
+            'phases.py:344-345 before fix 4': (before_fix, [('let_go of a handler', '_run_phase', 7)]),
+            'a signal attribute': ('import signal\ndef f(ex):\n    ex.let_go(signal.SIGHUP)\n',
+                                   [('let_go of a handler', 'f', 3)]),
+            'a number of a signal': ('import signal\ndef f(ex):\n    ex.let_go(int(signal.SIGTERM))\n',
+                                     [('let_go of a handler', 'f', 3)]),
+            'a transfer': ('import signal\ndef f(ex, t):\n    ex.transfer(t.start, signal.SIGTERM)\n',
+                           [('transfer of a handler', 'f', 3)]),
+            'a name a handler was installed for': ('def f(ex, sig, fn):\n    ex.handler(sig, fn)\n    ex.let_go(sig)\n',
+                                                   [('let_go of a handler', 'f', 3)]),
+            'a module-level tuple, subscripted': ('import signal\nHANDLED = (signal.SIGTERM, signal.SIGHUP)\n'
+                                                  'def f(ex):\n    ex.let_go(HANDLED[0])\n',
+                                                  [('let_go of a handler', 'f', 4)]),
+            'a comprehension inside a lambda': ('import signal\ndef f(ex):\n    hs = [signal.SIGTERM]\n'
+                                                '    g = lambda: [ex.let_go(s) for s in hs]\n',
+                                                [('let_go of a handler', 'f', 4)]),
+            'signal.signal in an entry point': ('import signal\ndef run_phase(h):\n    signal.signal(signal.SIGTERM, h)\n',
+                                                [('signal.signal', 'run_phase', 3)]),
+            'signal.signal in a method': ('import signal\nclass Exit:\n    def restore(self, s, old):\n'
+                                          '        signal.signal(s, old)\n', [('signal.signal', 'Exit.restore', 4)]),
+            'from signal import signal': ('from signal import signal\n', [('signal.signal imported bare', '', 1)]),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(handler_violations('sample.py', source), want)
+        fine = ('import signal\ndef f(ex, fd, t, h):\n    for s in (signal.SIGTERM, signal.SIGHUP):\n'
+                '        ex.handler(s, h)\n    ex.let_go(fd)\n    ex.transfer(t.start, fd)\n')
+        self.assertEqual(handler_violations('sample.py', fine), [])
+        handler = 'import signal\nclass Exit:\n    def handler(self, s, fn):\n        old = signal.signal(s, fn)\n'
+        self.assertEqual(handler_violations('lifecycle.py', handler), [])
+        self.assertEqual(handler_violations('phases.py', handler), [('signal.signal', 'Exit.handler', 4)],
+                         'a site only in its own file')
+
+
 if __name__ == '__main__':
     unittest.main()
