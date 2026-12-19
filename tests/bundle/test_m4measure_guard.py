@@ -2308,5 +2308,58 @@ class GuardPk1F4Handlers(unittest.TestCase):
                          'a site only in its own file')
 
 
+
+def _is_main_test(test) -> bool:
+    """`__name__ == '__main__'`, either way round."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        return False
+    sides = [test.left, test.comparators[0]]
+    return any(isinstance(a, ast.Name) and a.id == '__name__' for a in sides) and \
+        any(isinstance(b, ast.Constant) and b.value == '__main__' for b in sides)
+
+
+def main_block_problems(source) -> list:
+    """PK1-R-451: a test module run directly runs every test it defines only if its one `if __name__ == '__main__':`
+    block is its last top-level statement (a block mid-file runs the tests above it and exits)."""
+    body = ast.parse(source).body
+    mains = [i for i, node in enumerate(body) if isinstance(node, ast.If) and _is_main_test(node.test)]
+    if not mains:
+        return ['no __main__ block']
+    bad = [f'{len(mains)} __main__ blocks'] if len(mains) > 1 else []
+    return bad + [f'the __main__ block at line {body[i].lineno} is not the last top-level statement'
+                  for i in mains if i != len(body) - 1]
+
+
+class GuardPk1F4MainBlock(unittest.TestCase):
+    """PK1-R-451 (agy round 4, probe-pk1-direct-main.log: the file run directly ran 64 of its 90 tests): in every
+    tests/bundle/test_m4measure*.py the `__main__` block is the last top-level statement, with planted negatives."""
+
+    def test_pk1_r451_every_m4measure_test_modules_main_block_is_its_last_statement(self):
+        files = sorted(glob.glob(str(ROOT / 'tests/bundle/test_m4measure*.py')))
+        self.assertGreater(len(files), 10)
+        for name in files:
+            with self.subTest(file=Path(name).name):
+                self.assertEqual(main_block_problems(Path(name).read_text()), [])
+
+    def test_pk1_r451_negatives_a_main_block_mid_file_twice_or_missing_is_refused(self):
+        main = "if __name__ == '__main__':\n    unittest.main()\n"
+        planted = {
+            'mid-file (test_m4measure_pk1.py:3063 before fix 4)': (
+                'import unittest\nclass A(unittest.TestCase):\n    pass\n' + main + 'class B(unittest.TestCase):\n'
+                '    pass\n', ['the __main__ block at line 4 is not the last top-level statement']),
+            'followed by an import': ('import unittest\n' + main + 'import os\n',
+                                      ['the __main__ block at line 2 is not the last top-level statement']),
+            'twice': ('import unittest\n' + main + main,
+                      ['2 __main__ blocks', 'the __main__ block at line 2 is not the last top-level statement']),
+            'missing': ('import unittest\nclass A(unittest.TestCase):\n    pass\n', ['no __main__ block']),
+            'reversed, mid-file': ("import unittest\nif '__main__' == __name__:\n    unittest.main()\nX = 1\n",
+                                   ['the __main__ block at line 2 is not the last top-level statement']),
+        }
+        for name, (source, want) in planted.items():
+            with self.subTest(planted=name):
+                self.assertEqual(main_block_problems(source), want)
+        self.assertEqual(main_block_problems('import unittest\nclass A(unittest.TestCase):\n    pass\n' + main), [])
+
+
 if __name__ == '__main__':
     unittest.main()
