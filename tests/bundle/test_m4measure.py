@@ -3499,12 +3499,13 @@ class C5FixRound2(unittest.TestCase):
         self.assertEqual({t['identity'] for t in mine},{'held'},mine)
     def test_c5fix_355_the_identity_bracket_is_read_around_the_state_read(self):
         # C5FIX-355: start time, cgroup and unit identities before the state read, and again after it; a process whose
-        # first reads fail had no state read at all (it was never seen runnable). C5-FIX3: right after the state reads
-        # the start time is read once more, binding the pidfd whose exit record may close the bracket.
+        # first reads fail had no state read at all (it was never seen runnable). C5-FIX3, NOISE-GONE-01: right after
+        # the first start time read a pidfd is opened and the start time is read once more, binding the pidfd whose exit
+        # record may close the bracket, before any state is read.
         pid=self.busy();_,log=self.sample_race(pid,'sleeping')
         first,last=log.index('state'),len(log)-1-log[::-1].index('state')
         own=[x for x in log if x!='idents']  # the unit identities are read per cgroup: possibly first for another pid
-        self.assertEqual(own,['start','cgroup']+['state']*own.count('state')+['start','cgroup','start'],log)
+        self.assertEqual(own,['start','start','cgroup']+['state']*own.count('state')+['cgroup','start'],log)
         self.assertIn('idents',log[:first],'the unit identities are read before the state')
         self.assertIn('idents',log[last+1:],'and again after it')
         from unittest.mock import patch
@@ -4126,16 +4127,15 @@ class C5Fix3(unittest.TestCase):
             self.assertEqual(v['status'],'NOISE',v)
     def reaped_observe(self,exit_cgroup,bound=True,units_after=None):
         """admission.observe of this process with its closing cgroup read failing (as for a reaped process), the kernel's
-        exit record answering `exit_cgroup(leaf)` and the pidfd bound or not."""
+        exit record answering `exit_cgroup(leaf)` and a pidfd bound before the states (NOISE-GONE-01) or none."""
         from unittest.mock import patch
         pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
         units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        w=window(1.0);real_bound=admission.bound
+        w=window(1.0);fd=os.pidfd_open(pid);self.addCleanup(os.close,fd)
         with patch.object(admission,'cgroup_of',return_value=''), \
-             patch.object(admission,'bound',side_effect=lambda p,s:real_bound(p,s) if bound else False), \
              patch.object(admission,'exit_cgroup',side_effect=lambda fd:exit_cgroup(leaf)), \
              patch.object(admission,'idents',side_effect=lambda c:units_after if units_after is not None else units):
-            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf)
+            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf,fd if bound else None)
         return w['tasks'][0]
     def test_c5fix3_c_the_exit_record_closes_the_bracket_only_for_its_own_cgroup_and_a_bound_pidfd(self):
         t=self.reaped_observe(lambda leaf:leaf[1])
@@ -4158,7 +4158,7 @@ class C5Fix3(unittest.TestCase):
         self.assertFalse(admission.bound(child.pid,start),'a reaped pid binds nothing')
         # Reaped before its pidfd was opened: no pidfd, no exit record, lost=gone whatever the kernel keeps.
         with patch.object(admission,'exit_cgroup',side_effect=AssertionError('no pidfd to ask')):
-            self.assertEqual(admission.bracket(child.pid,start,cg,units,None,leaf),(False,False,'gone',None))
+            self.assertEqual(admission.closing_reads(child.pid,start,cg,units,None,leaf,None),(False,False,'gone',None))
 
 class C5Fix3Fix1(unittest.TestCase):
     """C5-FIX3 fix round 1 (C5FIX3-R-100..103): an ancestry that could not be read for the bound process is unknown,
@@ -4166,21 +4166,21 @@ class C5Fix3Fix1(unittest.TestCase):
     a declared cgroup; an observed cgroup or unit change is decided before the start time is read again; exit_cgroup and
     reaped are checked directly against the kernel's answers."""
     def reaped_after_binding(self,tree_of):
-        """sample() of this process's busy child (a descendant of the runner, this process) that is reaped right after
-        its pidfd was bound, before any ancestry read: the task and the verdict of a tree built by `tree_of(cgroup)`."""
+        """sample() of this process's busy child (a descendant of the runner, this process) that is reaped after its
+        pidfd was bound and its states read (NOISE-GONE-01: the binding comes before the states), before any ancestry
+        read: the task and the verdict of a tree built by `tree_of(cgroup)`."""
         from unittest.mock import patch
         cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
-        real_bound=admission.bound
+        real_up=admission.lineage
         for _ in range(50):
             child=subprocess.Popen([sys.executable,'-c','while True: pass'])
             self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
             wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
             cg=proc.cgroup_of(child.pid);reaped=[]
-            def bound(p,s,child=child):
-                ok=real_bound(p,s)
+            def up(p,s,child=child):
                 if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
-                return ok
-            with patch.object(admission,'bound',side_effect=bound):
+                return real_up(p,s)
+            with patch.object(admission,'lineage',side_effect=up):
                 w=admission.sample(cpus,me,True)
             if reaped:break
             child.kill();child.wait()
