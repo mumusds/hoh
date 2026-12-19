@@ -2121,6 +2121,17 @@ class Limits(unittest.TestCase):
         self.assertEqual((rec['reason'],rec['classes']),('MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
 
 def window(mono,tasks=(),cover=True):return {'mono':mono,'wall':mono,'lock_coverage':cover,'tasks':list(tasks)}
+def anchoring(stack,anchors=None):
+    """{directory descriptor: pid} of each process directory admission.sample opens while `stack` is open (DC-NG-ANCHOR:
+    every read of a sampled process is relative to its /proc directory), so a fake of an anchored reader, which takes
+    that descriptor, finds the process it reads."""
+    from unittest.mock import patch
+    anchors={} if anchors is None else anchors;real=admission.proc_dir
+    def proc_dir(p):
+        d=real(p);anchors[d]=p
+        return d
+    stack.enter_context(patch.object(admission,'proc_dir',side_effect=proc_dir))
+    return anchors
 TREE={'tree_cgroups':['/user.slice/m/hoh-m4-manager-x.scope'],'declared_cgroups':['/system.slice/systemd-journald.service'],
       'guardian_cgroup':'/user.slice/m/app.slice/hoh-m4-guardian-x.service','runner_cgroup':'/user.slice/session-1.scope'}
 KERNEL={'pid':2,'tid':2,'start':'0','comm':'kworker/0:1','cgroup':'/','kthread':True,'runner_descendant':False}
@@ -3391,31 +3402,32 @@ class C5Fix2(unittest.TestCase):
     def busy(self):
         p=subprocess.Popen([sys.executable,'-c','while True: pass']);self.addCleanup(lambda:(p.kill(),p.wait()))
         return p.pid
-    def sampled(self,pid,patches,tries=50):
+    def sampled(self,pid,patches,tries=50,anchors=None):
         from unittest.mock import patch
-        cpus=set(range(os.cpu_count() or 1))
+        cpus=set(range(os.cpu_count() or 1));anchors={} if anchors is None else anchors
         for _ in range(tries):
             seen=[]
-            real=admission.stat_fields
-            def spy(p,t=None):
-                f=real(p,t)
-                if p==pid and f[0]=='R':seen.append(t)
+            real=admission.stat_at
+            def spy(d,t=None):
+                f=real(d,t)
+                if anchors.get(d)==pid and f[0]=='R':seen.append(t)
                 return f
             import contextlib
             with contextlib.ExitStack() as stack:
-                stack.enter_context(patch.object(admission,'stat_fields',side_effect=spy))
+                anchoring(stack,anchors)
+                stack.enter_context(patch.object(admission,'stat_at',side_effect=spy))
                 for k,v in patches.items():stack.enter_context(patch.object(admission,k,side_effect=v))
                 w=admission.sample(cpus,(os.getpid(),proc.start_time(os.getpid())),True)
             if seen:return w
             time.sleep(0.02)
         self.fail(f'{pid} was never runnable in {tries} samples')
     def test_c5fix2_c_a_task_whose_identity_changed_between_the_reads_is_unregistered(self):
-        pid=self.busy();real=proc.start_time;calls={'n':0}
-        def changed(p):
-            if p==pid:
+        pid=self.busy();real=proc.start_at;calls={'n':0};anchors={}
+        def changed(d):
+            if anchors.get(d)==pid:
                 calls['n']+=1;return str(calls['n'])
-            return real(p)
-        w=self.sampled(pid,{'start_time':changed})
+            return real(d)
+        w=self.sampled(pid,{'start_at':changed},anchors=anchors)
         t=next(t for t in w['tasks'] if t['pid']==pid)
         self.assertEqual(t['identity'],'lost',t)
         tree=dict(TREE,tree_cgroups=[t['cgroup']])
@@ -3434,45 +3446,50 @@ class C5FixRound2(unittest.TestCase):
     scope_dir=C5Fix1.scope_dir
     sleeper=C5Fix1.sleeper
     busy=C5Fix2.busy
-    def race(self,pid,after):
+    def race(self,pid,after,anchors):
         """A /proc race of `pid` (C5FIX-355): its process reads normally until one of its tasks has been read runnable,
-        then `after` holds: 'gone' (every later read of the process fails, as for one that ended) or 'sleeping' (its
-        tasks read S). Returns the patches for admission and the read log of `pid`."""
+        then `after` holds: 'gone' (every later read of the process fails, as for one that ended: ESRCH through its
+        directory, whose descriptors `anchors` maps to their pids) or 'sleeping' (its tasks read S). Returns the patches
+        for admission and the read log of `pid`."""
+        import errno
         state={'R':False};log=[]
-        real_stat,real_start,real_cg,real_up,real_idents=(admission.stat_fields,admission.start_time,admission.cgroup_of,
-                                                         admission.lineage,admission.idents)
-        def stat(p,t=None):
-            if p==pid and state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/task/{t}/stat')
-            f=real_stat(p,t)
+        real_stat,real_start,real_cg,real_up,real_idents=(admission.stat_at,admission.start_at,admission.cgroup_at,
+                                                         admission.lineage_at,admission.idents)
+        def ended():return ProcessLookupError(errno.ESRCH,'No such process')
+        def stat(d,t=None):
+            p=anchors.get(d)
+            if p==pid and state['R'] and after=='gone':raise ended()
+            f=real_stat(d,t)
             if p==pid:
                 log.append('state')
                 if state['R'] and after=='sleeping':return ['S']+f[1:]
                 if f[0]=='R':state['R']=True
             return f
-        def start(p):
-            if p==pid:
+        def start(d):
+            if anchors.get(d)==pid:
                 log.append('start')
-                if state['R'] and after=='gone':raise FileNotFoundError(f'/proc/{p}/stat')
-            return real_start(p)
-        def cgroup(p):
-            if p==pid:
+                if state['R'] and after=='gone':raise ended()
+            return real_start(d)
+        def cgroup(d):
+            if anchors.get(d)==pid:
                 log.append('cgroup')
-                if state['R'] and after=='gone':return ''
-            return real_cg(p)
-        def up(p,s):
-            if p==pid and state['R'] and after=='gone':return None  # its stat unreadable: no ancestry
-            return real_up(p,s)
+                if state['R'] and after=='gone':raise ended()
+            return real_cg(d)
+        def up(d,s):
+            if anchors.get(d)==pid and state['R'] and after=='gone':return None  # its stat unreadable: no ancestry
+            return real_up(d,s)
         def idents(cg):
-            if cg==real_cg(pid):log.append('idents')
+            if cg==proc.cgroup_of(pid):log.append('idents')
             return real_idents(cg)
-        return {'stat_fields':stat,'start_time':start,'cgroup_of':cgroup,'lineage':up,'idents':idents},log,state
+        return {'stat_at':stat,'start_at':start,'cgroup_at':cgroup,'lineage_at':up,'idents':idents},log,state
     def sample_race(self,pid,after,tries=50):
         from unittest.mock import patch
         import contextlib
         cpus=set(range(os.cpu_count() or 1))
         for _ in range(tries):
-            fakes,log,state=self.race(pid,after)
+            anchors={};fakes,log,state=self.race(pid,after,anchors)
             with contextlib.ExitStack() as stack:
+                anchoring(stack,anchors)
                 for k,v in fakes.items():stack.enter_context(patch.object(admission,k,side_effect=v))
                 w=admission.sample(cpus,(os.getpid(),proc.start_time(os.getpid())),True)
             if state['R']:return w,log
@@ -3509,14 +3526,18 @@ class C5FixRound2(unittest.TestCase):
         self.assertIn('idents',log[:first],'the unit identities are read before the state')
         self.assertIn('idents',log[last+1:],'and again after it')
         from unittest.mock import patch
-        real,states=proc.start_time,[]
-        def gone(p):
-            if p==pid:raise FileNotFoundError(f'/proc/{p}/stat')
-            return real(p)
-        def stat(p,t=None):
-            if p==pid:states.append(t)
-            return proc.stat_fields(p,t)
-        with patch.object(admission,'start_time',side_effect=gone),patch.object(admission,'stat_fields',side_effect=stat):
+        import contextlib, errno
+        real,states,anchors=proc.start_at,[],{}
+        def gone(d):
+            if anchors.get(d)==pid:raise ProcessLookupError(errno.ESRCH,'No such process')
+            return real(d)
+        def stat(d,t=None):
+            if anchors.get(d)==pid:states.append(t)
+            return proc.stat_at(d,t)
+        with contextlib.ExitStack() as stack:
+            anchoring(stack,anchors)
+            stack.enter_context(patch.object(admission,'start_at',side_effect=gone))
+            stack.enter_context(patch.object(admission,'stat_at',side_effect=stat))
             w=admission.sample(set(range(os.cpu_count() or 1)),None,True)
         self.assertEqual(states,[],'a state was read for a process whose identity could not be read first')
         self.assertNotIn(pid,[t['pid'] for t in w['tasks']])
@@ -3884,10 +3905,12 @@ class C5FixRound3(unittest.TestCase):
         from unittest.mock import patch
         cg='/user.slice/m/app.slice/run-p40-i1.scope';pid=os.getpid();start=proc.start_time(pid)
         def denied(path):raise PermissionError(13,'Permission denied',path)
-        w=window(1.0)
-        with patch.object(admission,'cgroup_of',return_value=cg),patch.object(lifecycle,'cgroup_id',side_effect=denied):
-            units=admission.idents(cg)
-            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None)
+        w=window(1.0);d=proc.proc_dir(pid)
+        try:
+            with patch.object(admission,'cgroup_at',return_value=cg),patch.object(lifecycle,'cgroup_id',side_effect=denied):
+                units=admission.idents(cg)
+                admission.observe(w,d,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None)
+        finally:os.close(d)
         t=w['tasks'][0]
         self.assertEqual((t['identity'],t.get('lost')),('lost','changed'),t)
         v=admission.evaluate([w,window(2.0)],0.5,2.5,dict(TREE,tree_cgroups=[cg]))
@@ -4097,18 +4120,21 @@ class C5Fix3(unittest.TestCase):
         # child of this test is read R and reaped during its ancestry read; the kernel's exit record of its cgroup
         # closes the bracket where it keeps one, else the task stays lost=gone (fail closed, as the rule says).
         from unittest.mock import patch
+        import contextlib
         cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
-        real_up=admission.lineage
+        real_up=admission.lineage_at
         for _ in range(50):
             child=subprocess.Popen([sys.executable,'-c','while True: pass'])
             self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
             wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
-            cg=proc.cgroup_of(child.pid);reaped=[]
-            def up(p,s,child=child):
-                out=real_up(p,s)
-                if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
+            cg=proc.cgroup_of(child.pid);reaped=[];anchors={}
+            def up(d,s,child=child,anchors=anchors):
+                out=real_up(d,s)
+                if anchors.get(d)==child.pid and not reaped:child.kill();child.wait();reaped.append(child.pid)
                 return out
-            with patch.object(admission,'lineage',side_effect=up):
+            with contextlib.ExitStack() as stack:
+                anchoring(stack,anchors)
+                stack.enter_context(patch.object(admission,'lineage_at',side_effect=up))
                 w=admission.sample(cpus,me,True)
             if reaped:break
             child.kill();child.wait()
@@ -4129,13 +4155,16 @@ class C5Fix3(unittest.TestCase):
         """admission.observe of this process with its closing cgroup read failing (as for a reaped process), the kernel's
         exit record answering `exit_cgroup(leaf)` and a pidfd bound before the states (NOISE-GONE-01) or none."""
         from unittest.mock import patch
+        import errno
         pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
         units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        w=window(1.0);fd=os.pidfd_open(pid);self.addCleanup(os.close,fd)
-        with patch.object(admission,'cgroup_of',return_value=''), \
-             patch.object(admission,'exit_cgroup',side_effect=lambda fd:exit_cgroup(leaf)), \
-             patch.object(admission,'idents',side_effect=lambda c:units_after if units_after is not None else units):
-            admission.observe(w,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf,fd if bound else None)
+        w=window(1.0);fd=os.pidfd_open(pid);self.addCleanup(os.close,fd);d=proc.proc_dir(pid)
+        try:
+            with patch.object(admission,'cgroup_at',side_effect=ProcessLookupError(errno.ESRCH,'No such process')), \
+                 patch.object(admission,'exit_cgroup',side_effect=lambda fd:exit_cgroup(leaf)), \
+                 patch.object(admission,'idents',side_effect=lambda c:units_after if units_after is not None else units):
+                admission.observe(w,d,pid,start,cg,units,[(pid,proc.stat_fields(pid,pid))],None,leaf,fd if bound else None)
+        finally:os.close(d)
         return w['tasks'][0]
     def test_c5fix3_c_the_exit_record_closes_the_bracket_only_for_its_own_cgroup_and_a_bound_pidfd(self):
         t=self.reaped_observe(lambda leaf:leaf[1])
@@ -4152,13 +4181,17 @@ class C5Fix3(unittest.TestCase):
         from unittest.mock import patch
         child=subprocess.Popen(['sleep','30']);self.addCleanup(lambda:child.poll() is None and (child.kill(),child.wait()))
         start=proc.start_time(child.pid);cg=proc.cgroup_of(child.pid);units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        self.assertTrue(admission.bound(child.pid,start))
-        self.assertFalse(admission.bound(child.pid,str(int(start)+1)),'another start time is another process')
+        d=proc.proc_dir(child.pid);self.addCleanup(os.close,d)
+        self.assertTrue(admission.bound(d,start))
+        self.assertFalse(admission.bound(d,str(int(start)+1)),'another start time is another process')
         child.kill();child.wait()
-        self.assertFalse(admission.bound(child.pid,start),'a reaped pid binds nothing')
+        # DC-NG-ANCHOR A2/A3: the binding read of a reaped process raises, and the classifier calls it gone (no binding,
+        # no state read, no observation).
+        with self.assertRaises(OSError) as caught:admission.bound(d,start)
+        self.assertEqual(admission.unread(caught.exception),'gone','a reaped pid binds nothing')
         # Reaped before its pidfd was opened: no pidfd, no exit record, lost=gone whatever the kernel keeps.
         with patch.object(admission,'exit_cgroup',side_effect=AssertionError('no pidfd to ask')):
-            self.assertEqual(admission.closing_reads(child.pid,start,cg,units,None,leaf,None),(False,False,'gone',None))
+            self.assertEqual(admission.closing_reads(d,child.pid,start,cg,units,None,leaf,None),(False,False,'gone',None))
 
 class C5Fix3Fix1(unittest.TestCase):
     """C5-FIX3 fix round 1 (C5FIX3-R-100..103): an ancestry that could not be read for the bound process is unknown,
@@ -4170,17 +4203,20 @@ class C5Fix3Fix1(unittest.TestCase):
         pidfd was bound and its states read (NOISE-GONE-01: the binding comes before the states), before any ancestry
         read: the task and the verdict of a tree built by `tree_of(cgroup)`."""
         from unittest.mock import patch
+        import contextlib
         cpus=set(range(os.cpu_count() or 1));me=(os.getpid(),proc.start_time(os.getpid()))
-        real_up=admission.lineage
+        real_up=admission.lineage_at
         for _ in range(50):
             child=subprocess.Popen([sys.executable,'-c','while True: pass'])
             self.addCleanup(lambda c=child:c.poll() is None and (c.kill(),c.wait()))
             wait_for(lambda:proc.stat_fields(child.pid)[0]=='R',10,'the busy child runs')
-            cg=proc.cgroup_of(child.pid);reaped=[]
-            def up(p,s,child=child):
-                if p==child.pid and not reaped:child.kill();child.wait();reaped.append(p)
-                return real_up(p,s)
-            with patch.object(admission,'lineage',side_effect=up):
+            cg=proc.cgroup_of(child.pid);reaped=[];anchors={}
+            def up(d,s,child=child,anchors=anchors):
+                if anchors.get(d)==child.pid and not reaped:child.kill();child.wait();reaped.append(child.pid)
+                return real_up(d,s)
+            with contextlib.ExitStack() as stack:
+                anchoring(stack,anchors)
+                stack.enter_context(patch.object(admission,'lineage_at',side_effect=up))
                 w=admission.sample(cpus,me,True)
             if reaped:break
             child.kill();child.wait()
@@ -4224,23 +4260,33 @@ class C5Fix3Fix1(unittest.TestCase):
             return real(p,t)
         with patch.object(proc,'stat_fields',side_effect=cut):
             self.assertIsNone(proc.lineage(me,start),'a chain cut by a failed read is unknown')
+        # DC-NG-ANCHOR: the sampler's form reads that stat through the process's directory, the chain above as lineage.
+        d=proc.proc_dir(me);self.addCleanup(os.close,d)
+        self.assertEqual(proc.lineage_at(d,start),proc.ancestors(me))
+        self.assertIsNone(proc.lineage_at(d,str(int(start)+1)),'another start time is another process')
+        with patch.object(proc,'stat_fields',side_effect=cut):
+            self.assertIsNone(proc.lineage_at(d,start),'a chain cut by a failed read is unknown')
         runner=(parent,proc.start_time(parent))
-        with patch.object(admission,'lineage',return_value=None):
-            self.assertEqual(admission.closing_reads(me,start,proc.cgroup_of(me),admission.idents(proc.cgroup_of(me)),
+        with patch.object(admission,'lineage_at',return_value=None):
+            self.assertEqual(admission.closing_reads(d,me,start,proc.cgroup_of(me),admission.idents(proc.cgroup_of(me)),
                                                      runner,None,None)[:2],(None,None))
     def mismatch_then_reaped(self,again,units_again):
         """closing_reads of this process whose closing cgroup read gives `again` and unit identities `units_again`, then
         whose start time read fails (reaped right then), with an exit record naming the cgroup read before."""
         from unittest.mock import patch
+        import errno
         pid=os.getpid();start=proc.start_time(pid);cg=proc.cgroup_of(pid)
         units,leaf=admission.idents(cg),lifecycle.cgroup_id(cg)
-        def start_time(p):raise FileNotFoundError(f'/proc/{p}/stat')
+        def start_at(d):raise ProcessLookupError(errno.ESRCH,'No such process')  # reaped: ESRCH through its directory
         first=[units_again]  # the closing read's answer; a read again later (reaped) answers as before the states
-        with patch.object(admission,'cgroup_of',return_value=again), \
-             patch.object(admission,'idents',side_effect=lambda c:first.pop() if first else units), \
-             patch.object(admission,'start_time',side_effect=start_time), \
-             patch.object(admission,'exit_cgroup',return_value=leaf[1]):
-            return admission.closing_reads(pid,start,cg,units,None,leaf,-1)[2:]
+        d=proc.proc_dir(pid)
+        try:
+            with patch.object(admission,'cgroup_at',return_value=again), \
+                 patch.object(admission,'idents',side_effect=lambda c:first.pop() if first else units), \
+                 patch.object(admission,'start_at',side_effect=start_at), \
+                 patch.object(admission,'exit_cgroup',return_value=leaf[1]):
+                return admission.closing_reads(d,pid,start,cg,units,None,leaf,-1)[2:]
+        finally:os.close(d)
     def test_c5fix3_r101_an_observed_change_is_decided_before_the_start_time_read(self):
         # C5FIX3-R-101: the closing reads saw the process in another cgroup (a migration) or a unit identity that could
         # not be read (C5FIX-401), then the start time read failed: the change was discarded and the exit record of the
@@ -4348,12 +4394,12 @@ class NoiseGone01(unittest.TestCase):
         child.kill();child.wait();reaped.append(child.pid)
     def after_state_read(self,child,reaped):
         """Reaps the child right after its state was read runnable."""
-        real=admission.stat_fields
-        def stat(p,t=None):
-            f=real(p,t)
-            if p==child.pid and f[0]=='R' and not reaped:self.reap(child,reaped)
+        real=admission.stat_at
+        def stat(d,t=None):
+            f=real(d,t)
+            if self.anchors.get(d)==child.pid and f[0]=='R' and not reaped:self.reap(child,reaped)
             return f
-        return [(admission,'stat_fields',stat)]
+        return [(admission,'stat_at',stat)]
     def after_pidfd_open(self,child,reaped):
         """Reaps the child right after a pidfd of it was opened, before its start time is read again."""
         real=os.pidfd_open
@@ -4365,23 +4411,23 @@ class NoiseGone01(unittest.TestCase):
     def after_binding(self,child,reaped):
         """Reaps the child right after bound() read its start time again."""
         real=admission.bound
-        def bound(p,s):
-            ok=real(p,s)
-            if p==child.pid and not reaped:self.reap(child,reaped)
+        def bound(d,s):
+            ok=real(d,s)
+            if self.anchors.get(d)==child.pid and not reaped:self.reap(child,reaped)
             return ok
         return [(admission,'bound',bound)]
     def reused(self,child,reaped):
         """The child's pid names another process from the open of its pidfd on (every start time read after it differs),
         and the child is reaped right after its state was read runnable."""
-        real_open,real_start=os.pidfd_open,admission.start_time;opened=[]
+        real_open,real_start=os.pidfd_open,admission.start_at;opened=[]
         def pidfd_open(p,*a):
             fd=real_open(p,*a)
             if p==child.pid:opened.append(fd)
             return fd
-        def start(p):
-            s=real_start(p)
-            return str(int(s)+1) if p==child.pid and opened else s
-        return self.after_state_read(child,reaped)+[(admission.os,'pidfd_open',pidfd_open),(admission,'start_time',start)]
+        def start(d):
+            s=real_start(d)
+            return str(int(s)+1) if self.anchors.get(d)==child.pid and opened else s
+        return self.after_state_read(child,reaped)+[(admission.os,'pidfd_open',pidfd_open),(admission,'start_at',start)]
     @staticmethod
     def held_fds(stack,held):
         """Wraps the pidfd opens and closes installed now: `held['open']` the pidfds open, `held['overlap']` the pids whose
@@ -4406,6 +4452,7 @@ class NoiseGone01(unittest.TestCase):
         for _ in range(tries):
             child=self.busy();cg=proc.cgroup_of(child.pid);reaped=[]
             with contextlib.ExitStack() as stack:
+                self.anchors=anchoring(stack)  # the fakes of the anchored readers find the child by its directory
                 for target,name,fake in fakes_of(child,reaped):
                     stack.enter_context(patch.object(target,name,side_effect=fake))
                 if held is not None:self.held_fds(stack,held)
@@ -4451,15 +4498,17 @@ class NoiseGone01(unittest.TestCase):
             def close(fd,log=log,fds=fds):
                 if fd in fds:log.append('close');fds.discard(fd)
                 return real_close(fd)
-            def named(name,real,pid=pid,log=log):
-                def read(p,*a):
-                    if p==pid:log.append(name)
-                    return real(p,*a)
+            anchors={}
+            def named(name,real,pid=pid,log=log,anchors=anchors):
+                def read(d,*a):
+                    if anchors.get(d)==pid:log.append(name)
+                    return real(d,*a)
                 return read
             with contextlib.ExitStack() as stack:
-                for target,name,fake in ((admission,'start_time',named('start',admission.start_time)),
-                                         (admission,'cgroup_of',named('cgroup',admission.cgroup_of)),
-                                         (admission,'stat_fields',named('state',admission.stat_fields)),
+                anchoring(stack,anchors)
+                for target,name,fake in ((admission,'start_at',named('start',admission.start_at)),
+                                         (admission,'cgroup_at',named('cgroup',admission.cgroup_at)),
+                                         (admission,'stat_at',named('state',admission.stat_at)),
                                          (admission.os,'pidfd_open',pidfd_open),(admission.os,'close',close)):
                     stack.enter_context(patch.object(target,name,side_effect=fake))
                 w=admission.sample(cpus,None,True)
@@ -4505,14 +4554,15 @@ class NoiseGone01(unittest.TestCase):
                     self.assertEqual(mine,[],'a process reaped right after its binding is no observation')
                 self.assertGreater(len(held['opened']),1,held['opened'])
                 self.assertEqual((held['open'],held['overlap'],pidfds()),(set(),[],before),held['opened'])
-        child=self.busy();real=admission.cgroup_of
-        def broken(p):
-            if p==child.pid:raise RuntimeError('a read that raises')
-            return real(p)
-        for name,fakes in (('every process',[]),('a read that raises',[(admission,'cgroup_of',broken)])):
+        child=self.busy();real=admission.cgroup_at;anchors={}
+        def broken(d):
+            if anchors.get(d)==child.pid:raise RuntimeError('a read that raises')
+            return real(d)
+        for name,fakes in (('every process',[]),('a read that raises',[(admission,'cgroup_at',broken)])):
             with self.subTest(path=name):
                 before=pidfds();held={'open':set(),'overlap':[],'opened':[]}
                 with contextlib.ExitStack() as stack:
+                    anchoring(stack,anchors)
                     for target,attr,fake in fakes:stack.enter_context(patch.object(target,attr,side_effect=fake))
                     self.held_fds(stack,held)
                     try:admission.sample(set(range(os.cpu_count() or 1)),None,True)
@@ -5027,9 +5077,11 @@ class C5Fix3UserManager(unittest.TestCase):
         self.assertEqual(admission.classify(JOURNAL,tree),'declared','another declared service as before')
         # The sampler reads the process start of a task in a user manager's init.scope (a thread's own start differs).
         from unittest.mock import patch
-        pid=os.getpid();start=proc.start_time(pid);w=window(1.0)
-        with patch.object(admission,'cgroup_of',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
-            admission.observe(w,pid,start,self.SCOPE,{},[(pid,proc.stat_fields(pid,pid))],None,None)
+        pid=os.getpid();start=proc.start_time(pid);w=window(1.0);d=proc.proc_dir(pid)
+        try:
+            with patch.object(admission,'cgroup_at',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
+                admission.observe(w,d,pid,start,self.SCOPE,{},[(pid,proc.stat_fields(pid,pid))],None,None)
+        finally:os.close(d)
         self.assertEqual(w['tasks'][0]['process_start'],start,w)
     def test_c5fix3_um_a_change_of_the_binding_at_cleanup_voids_the_run(self):
         b=self.bound()
@@ -5255,9 +5307,11 @@ class C5Fix3UserManager(unittest.TestCase):
         t=threading.Thread(target=lambda:(tid.append(threading.get_native_id()),ready.set(),done.wait(10)))
         t.start();self.addCleanup(t.join);self.addCleanup(done.set);ready.wait(10)
         f=proc.stat_fields(pid,tid[0]);self.assertNotEqual(f[19],start,'the thread started on a later tick')
-        w=window(1.0)
-        with patch.object(admission,'cgroup_of',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
-            admission.observe(w,pid,start,self.SCOPE,{},[(tid[0],f)],None,None)
+        w=window(1.0);d=proc.proc_dir(pid)
+        try:
+            with patch.object(admission,'cgroup_at',return_value=self.SCOPE),patch.object(admission,'idents',return_value={}):
+                admission.observe(w,d,pid,start,self.SCOPE,{},[(tid[0],f)],None,None)
+        finally:os.close(d)
         task=w['tasks'][0]
         self.assertEqual((task['tid'],task['start'],task['process_start']),(tid[0],f[19],start),task)
     def test_c5fix3_r353_an_uppercase_fixture_digest_is_refused_at_admission(self):
