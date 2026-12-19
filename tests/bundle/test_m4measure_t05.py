@@ -1188,5 +1188,57 @@ class Release(unittest.TestCase):
         chain.caught_up.assert_called_once_with(10, {'watermark': 35}, 'before T05')
 
 
+
+class S5b4Lead(unittest.TestCase):
+    """The lead's cells for three failure cases of the promotion brief's item (2) that no test reached: lead mutants
+    LB (an evaluation with a ninth kind accepted), LC (a block row from a second release source not a duplicate) and LD
+    (any dict taken as the admission verdict) each passed the whole module."""
+
+    gate, derive, blocks, rejected = Release.gate, Release.derive, Release.blocks, Release.rejected
+
+    def admitted_gate(self):
+        import collect
+        ev, rec = self.gate()
+        collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
+        return ev
+
+    def test_012_01_lead_an_admission_verdict_of_another_shape_is_unproven(self):
+        import collect
+        for verdict in (dict(status='BOGUS'), dict(status=None), {}, 'CLEAN', ['CLEAN']):
+            with self.subTest(verdict=verdict):
+                ev = self.admitted_gate()
+                collect.subrecord(ev, 'admission', dict(verdict=verdict, ok=True, mode='gate', gate=True), [])
+                self.assertEqual(set(self.rejected(ev)), {'ADMISSION_UNPROVEN'})
+
+    def test_012_01_lead_a_block_row_from_a_second_release_source_fails_every_block_row(self):
+        import collect, derive
+        real = collect.release_data
+
+        def with_a_second_source(evidence):
+            rows, *rest = real(evidence)
+            claim = dict(derive.row('TEST-012-01', NAMES[0], 'PASS'), subscenario='blocks_message', path='t05-blocks')
+            return (rows + [claim], *rest)
+
+        ev = self.admitted_gate()
+        _, blocks = self.blocks(ev)
+        self.assertEqual([r['status'] for r in blocks], ['PASS'] * len(KINDS))
+        ev = self.admitted_gate()
+        with patch.object(collect, 'release_data', with_a_second_source):
+            self.assertEqual(set(self.rejected(ev)), {'DUPLICATE_ROW'})
+
+    def test_012_01_lead_an_evaluation_with_a_ninth_kind_fails_every_block_row(self):
+        real = judge.evaluate
+
+        def with_a_ninth_kind(*args):
+            evaluated = real(*args)
+            self.assertEqual(set(evaluated['kinds']), set(KINDS))
+            return dict(evaluated, kinds=dict(evaluated['kinds'], extra=dict(status='PASS')))
+
+        ev = self.admitted_gate()
+        with patch.object(judge, 'evaluate', with_a_ninth_kind):
+            reasons = self.rejected(ev)
+        self.assertEqual(len(set(reasons)), 1, reasons)
+
+
 if __name__ == '__main__':
     unittest.main()
