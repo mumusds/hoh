@@ -3120,7 +3120,9 @@ fn test_015_r307_absolute_include_becomes_a_sibling_file() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// E1 (Amendment 4): untrimmed MIR of hoh-client's width equals the mirror, after one normalisation.
+// E1 (Amendment 4, Amendment 5): untrimmed MIR of hoh-client's width equals the mirror, after one
+// normalisation. Both sides pass `-Zub-checks=no` (Amendment 5): the compiler inserts pointer
+// checks in the std crate and none in the no_std mirror.
 
 /// Crate names of the two crates allowed to see `-Z` flags. No dependency is named.
 const E1_BOOTSTRAP: &str = "hoh_client,hoh_width_nostd";
@@ -3307,6 +3309,26 @@ fn map_crate(text: &str) -> String {
     out
 }
 
+/// `segment` plus the next path segment is on the closed item list (today `sync::Arc`).
+fn e1_item_folded(segment: &str, after_segment: &str) -> bool {
+    if !after_segment.starts_with("::") {
+        return false;
+    }
+    let bytes = after_segment.as_bytes();
+    let mut end = 2;
+    while end < bytes.len() && ident_byte(bytes[end]) {
+        end += 1;
+    }
+    if end == 2 {
+        return false;
+    }
+    let item = &after_segment[2..end];
+    E1_ITEM_FOLD.iter().any(|(path, _proof)| {
+        path.split_once("::")
+            .is_some_and(|(root, name)| root == segment && name == item)
+    })
+}
+
 fn map_reexport(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::new();
@@ -3326,7 +3348,11 @@ fn map_reexport(text: &str) -> String {
                     seg_end += 1;
                 }
                 let seg = &text[seg_at..seg_end];
-                if seg.is_empty() || !E1_STD_ONLY.contains(&seg) {
+                let folded_root = seg.is_empty() || !E1_STD_ONLY.contains(&seg);
+                // `std::sync::Arc` and `alloc::sync::Arc` only. The ten roots stay for every other item.
+                let folded_item =
+                    matches!(word, "std" | "alloc") && e1_item_folded(seg, &text[seg_end..]);
+                if folded_root || folded_item {
                     out.push_str("REEXPORT");
                     continue;
                 }
@@ -3341,7 +3367,8 @@ fn map_reexport(text: &str) -> String {
     out
 }
 
-/// The one normalisation: crate path, re-export spelling, and the width source-root span.
+/// The one normalisation: crate path, re-export spelling (ten roots stay, except the closed
+/// item list), and the width source-root span.
 fn normalize_e1(line: &str) -> String {
     map_literals(line, |code| map_reexport(&map_crate(&map_spans(code))))
 }
@@ -3582,9 +3609,10 @@ fn e1_compare(product: &str, guard: &str) -> Result<(), String> {
     e1_diff(&left, &right)
 }
 
-/// Argv of one side's E1 command (Amendment 4's form). Both packages and both profiles use it.
+/// Argv of one side's E1 command. Both packages and both profiles use it: Amendment 4's form
+/// plus `-Zub-checks=no`.
 fn e1_argv(package: &str, profile: &str, target: &Path, mir: &Path) -> Vec<String> {
-    vec![
+    let mut argv = vec![
         "rustc".to_owned(),
         "--offline".to_owned(),
         "--locked".to_owned(),
@@ -3601,7 +3629,10 @@ fn e1_argv(package: &str, profile: &str, target: &Path, mir: &Path) -> Vec<Strin
         "-Ztrim-diagnostic-paths=false".to_owned(),
         "-Zinline-mir=no".to_owned(),
         "-Zno-codegen".to_owned(),
-    ]
+    ];
+    // Amendment 5: compiler-inserted pointer checks in the std crate, none in the no_std mirror.
+    argv.push(E1_UB_CHECKS.to_owned());
+    argv
 }
 
 fn emit_mir(
