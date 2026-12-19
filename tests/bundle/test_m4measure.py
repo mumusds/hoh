@@ -2766,6 +2766,22 @@ class FixturePrepare(unittest.TestCase):
             self.assertEqual(set(values),{prepare.DEFAULT[key]},key)
         self.assertEqual(set(prepare.DEFAULT),set(seen))
 
+def compared_reference(mismatch=False):
+    import reference
+    hard=dict.fromkeys(reference.HARD_KEYS,1)
+    spec=dict(fixture='a'*64,old_schema_producer=reference.pin_values(),fixture_root=str(ROOT),
+              phase_limits={'fixture_verify':40},hard_match=hard)
+    return reference.compare(spec,dict(hard,cpu_model=2) if mismatch else hard)
+
+
+# Synthetic decisions for the other delivered round in tests of SSE and admission.
+BLOCKS=('message','task','tool','diff','test','evidence','decision','handoff')
+
+
+def block_evaluation():
+    return dict(status='PASS',kinds={k:dict(status='PASS') for k in BLOCKS})
+
+
 class ReleaseDerivation(unittest.TestCase):
     """ADR-042 R1: independent collector decisions, synthetic data, never live acceptance."""
     def setUp(self):
@@ -2802,7 +2818,7 @@ class ReleaseDerivation(unittest.TestCase):
         if release is None:
             release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'}
                      for s in ('sse_fast','sse_slow','sse_reconnect','sse_conflict') for p in ('service','scope')]
-        opts={'wrapped':True,'reference':{'match':'hard'},'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+        opts={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
         opts.update(kw)
         return d.derive(debug,release,**opts)
 
@@ -2869,7 +2885,7 @@ class ReleaseDerivation(unittest.TestCase):
         rows,code=self.derive(release=[],wrapped=False,teardown=None,admission_record=None)
         self.assertEqual(code,78)
         self.assertFalse({'CLEANUP_UNPROVEN','ADMISSION_UNPROVEN','SUBSCENARIO_MISSING'} & set(self.reasons(rows)))
-        ref={'match':'mismatch','mismatches':['cpu_model']}
+        ref=compared_reference(mismatch=True)
         rows,code=self.derive(release=[],reference=ref)
         self.assertEqual(code,78);self.assertIn('REFERENCE_ENV_MISMATCH',self.reasons(rows))
         rows,code=self.derive(release=[],reference=ref,teardown=None)
@@ -2978,7 +2994,7 @@ class ReleaseDerivation(unittest.TestCase):
         self.assertEqual(code,1)
         self.assertIn('LATENCY',self.reasons(rows))
         self.assertNotIn('DUPLICATE_ROW',self.reasons(rows))
-        ref={'match':'mismatch','mismatches':['cpu_model']}
+        ref=compared_reference(mismatch=True)
         rows,code=self.derive(release=[row,dict(row)],reference=ref)
         self.assertEqual(code,78)
         self.assertNotIn('DUPLICATE_ROW',self.reasons(rows))
@@ -6024,7 +6040,11 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        self.assertEqual(summary['phases'][0]['tests']['count'],7)
+        self.assertEqual(summary['phases'][0]['tests']['count'],11)
+        results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
+        blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
+        self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],
+                         [('SKIPPED','REFERENCE_ENV_MISMATCH')]*8)
         self.assertEqual(summary['subcases']['teardown']['record']['objects'],[])
         self.assertTrue(summary['subcases']['admission']['record']['ok'])
         self.assertEqual(json.loads((ev/'m4-environment.json').read_text())['match'],'mismatch')
@@ -6720,12 +6740,16 @@ class S0DeriveUnchanged(unittest.TestCase):
     """M4-T10 S0 (2): S0 registers no release obligation and produces no release PASS. derive() gives the rows it gave
     on main 908d812b before S0 (captured there: .hoh-dev/self-tests/m4t10/s0/baseline-derive-908d812b.txt). The
     slice that delivers one of these obligations changes REQUIRED and this expectation in the same commit, on purpose."""
-    NOT_DELIVERED=('TEST-012-01','TEST-015-03','TEST-015-05','TEST-064-01','TEST-064-02')
-    WRAPPED={'wrapped':True,'reference':{'match':'hard'},'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+    NOT_DELIVERED=('TEST-015-03','TEST-015-05','TEST-064-01','TEST-064-02')
+    WRAPPED={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
     BASELINE=[('TEST-064-05','test_064_05_uncommitted_invisible','PASS',None),
               ('TEST-064-05','test_064_05_byte_bounded_batches','PASS',None),
               ('TEST-064-05','test_064_05_conflict_409','PASS',None),
               ('TEST-064-05','test_064_05_env_mismatch_skipped_78','PASS',None),
+              ('TEST-012-01','t05::test_012_01_parametric_block_producer_markers_and_frame_bounds','PASS',None),
+              ('TEST-012-01','t05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft','PASS',None),
+              ('TEST-012-01','t05::test_012_01_t05_driver_captures_replays_and_restores_socket','PASS',None),
+              ('TEST-012-01','t05::test_012_01_seventh_role_and_eight_product_blocks','PASS',None),
               ('TEST-064-01','test_064_01_busy','PASS',None),
               ('TEST-064-01','test_064_01_noise','PASS',None),
               ('TEST-064-01','test_064_01_cleanup','PASS',None),
@@ -6737,7 +6761,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-064-05','m4_measure::test_064_05_sse_reconnect[scope]','PASS',None),
               ('TEST-064-05','m4_measure::test_064_05_sse_conflict[service]','PASS',None),
               ('TEST-064-05','m4_measure::test_064_05_sse_conflict[scope]','PASS',None),
-              ('TEST-012-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T05"}'),
+              *(('TEST-012-01',f'm4_measure::test_012_01_blocks_{k}[t05-blocks]','PASS',None) for k in BLOCKS),
               ('TEST-015-03','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T07"}'),
               ('TEST-015-05','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
               ('TEST-064-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
@@ -6758,7 +6782,7 @@ class S0DeriveUnchanged(unittest.TestCase):
         self.assertEqual(code,0)
         self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],self.BASELINE)
         noise=lambda was:json.dumps({'reason':'MEASUREMENT_NOISE','classes':['lock_coverage_unverifiable'],'was':was},separators=(',',':'))
-        rows,code=derive.derive(debug,release,wrapped=False)
+        rows,code=derive.derive(debug,release,wrapped=False,t05=block_evaluation())
         self.assertEqual(code,78)
         self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],
                          [(t,n,'SKIPPED',noise(s)) for t,n,s,_ in self.BASELINE])
@@ -6767,7 +6791,7 @@ class S0DeriveUnchanged(unittest.TestCase):
         import derive,judge
         debug,release=self.inputs()
         ref={'path':'m4/tui/samples.jsonl','sha256':'0'*64,'lines':1000}
-        judged=[judge.measured_row(t,'s0_probe','80x24',derive.result('PASS'),[ref]) for t in self.NOT_DELIVERED]
+        judged=[judge.measured_row(t,'s0_probe','80x24',derive.result('PASS'),[ref]) for t in judge.OWNED]
         self.assertEqual([r['status'] for r in judged],['PASS']*5)
         for kw in (self.WRAPPED,{'wrapped':False}):
             with self.subTest(wrapped=kw['wrapped']):
@@ -6777,10 +6801,10 @@ class S0DeriveUnchanged(unittest.TestCase):
                                   and r['name'].startswith('m4_measure::') and r['status']=='PASS'],[])
 
     def test_owned_is_required_undelivered_without_064_05(self):
-        """R-110: OWNED is {t for t, q in derive.REQUIRED.items() if q['release'] is None} minus TEST-064-05."""
+        """R-110/Q12: the S0 helper still accepts T05 ids. Only T05's dedicated evaluation pays its rows."""
         import derive,judge
         bound={t for t,q in derive.REQUIRED.items() if q['release'] is None}-{'TEST-064-05'}
-        self.assertEqual(set(judge.OWNED),bound)
+        self.assertEqual(set(judge.OWNED),bound|{'TEST-012-01'})
         self.assertNotIn('TEST-064-05',judge.OWNED)
 
 class FixtureVerification(unittest.TestCase):
@@ -11043,7 +11067,7 @@ class T10S1DeriveUnchanged(unittest.TestCase):
     """M4-T10 S1 (lead rulings Q7, Q11): the scale subcase m4/scale/record.json is merged into m4-measurements.json
     under subcases.scale and never reaches derive: REQUIRED keeps release None for the owned rows, and derive_files gives
     the same test-results.jsonl with or without a scale record, PASS or FAIL clauses alike (S4 wires them)."""
-    OWNED={'TEST-012-01':'M4-T05','TEST-015-03':'M4-T07','TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
+    OWNED={'TEST-015-03':'M4-T07','TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
     def evidence(self,scale=None):
         import collect
         ev=tmpdir(self);collect.begin(ev)

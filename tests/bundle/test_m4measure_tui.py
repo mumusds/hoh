@@ -1529,9 +1529,12 @@ class T10S2TuiJudge(unittest.TestCase):
                  for n in q['debug']]
 
         def derived(gate, status):
-            ev = tmpdir(self)
-            collect.begin(ev)
-            for name, more in (('reference', {'match': 'hard'}), ('admission', {'ok': True, 'verdict': {'status': 'OK'}}),
+            # Keep the success-path control complete after Q12 adds the eight T05 obligations.
+            from test_m4measure import compared_reference
+            from test_m4measure_t05 import Release
+            ev, rec = Release.gate(self)
+            collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
+            for name, more in (('reference', compared_reference()), ('admission', {'ok': True, 'verdict': {'status': 'OK'}}),
                                ('teardown', {'ok': True})):
                 collect.subrecord(ev, name, dict(gate=True, mode='gate', **more), [])
             for path in derive.PATHS:
@@ -1554,21 +1557,24 @@ class T10S2TuiJudge(unittest.TestCase):
                 record['clauses'] = {k: derive.result(status, None if status == 'PASS' else 'RSS_IDLE') for k in CLAUSES}
                 self.assertEqual(tui_judge.record_problems(record), [])
                 collect.subrecord(ev, 'tui', record, [raw])
-            code = collect.derive_files(ev, lambda _t: None)
+            with mock.patch.dict(os.environ, dict(HOH_M4_LOCKS='set')):
+                try:
+                    code = collect.derive_files(ev, lambda _t: None)
+                except collect.CollectError as exc:
+                    self.fail(f'complete gate fixture refused: {exc}')
             return code, (ev / 'test-results.jsonl').read_bytes()
-        keep = {k: v for k, v in os.environ.items() if k not in ('HOH_M4_EXEC_ID', 'HOH_M4_LOCKS', 'HOH_M4_STARTED_MONO')}
-        with mock.patch.dict(os.environ, dict(keep, HOH_M4_LOCKS='set'), clear=True):
-            without = derived(None, None)
-            code, data = without
-            rows = [json.loads(line) for line in data.splitlines()]
-            self.assertEqual(code, 0, rows)
-            self.assertEqual([r for r in rows if r['status'] not in ('PASS', 'SKIPPED')], [], rows)
-            skipped = {r['test_id']: json.loads(r['detail']).get('reason') for r in rows if r['status'] == 'SKIPPED'}
-            self.assertEqual((skipped.get('TEST-064-02'), skipped.get('TEST-015-05')), ('NOT_DELIVERED', 'NOT_DELIVERED'), rows)
-            for gate in (True, False):
-                for status in ('PASS', 'FAIL', 'NOT_RUN'):
-                    with self.subTest(gate=gate, status=status):
-                        self.assertEqual(derived(gate, status), without)
+
+        without = derived(None, None)
+        code, data = without
+        rows = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual(code, 0, rows)
+        self.assertEqual([r for r in rows if r['status'] not in ('PASS', 'SKIPPED')], [], rows)
+        skipped = {r['test_id']: json.loads(r['detail']).get('reason') for r in rows if r['status'] == 'SKIPPED'}
+        self.assertEqual((skipped.get('TEST-064-02'), skipped.get('TEST-015-05')), ('NOT_DELIVERED', 'NOT_DELIVERED'), rows)
+        for gate in (True, False):
+            for status in ('PASS', 'FAIL', 'NOT_RUN'):
+                with self.subTest(gate=gate, status=status):
+                    self.assertEqual(derived(gate, status), without)
 
     def test_s2_derive_rows_identical_with_and_without_a_tui_subcase(self):
         # derive.REQUIRED keeps release None for TEST-015-05 and TEST-064-02, and derive_files writes the same rows
