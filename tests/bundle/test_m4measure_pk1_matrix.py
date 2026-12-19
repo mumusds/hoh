@@ -758,6 +758,7 @@ class Entries:
             except Exception as exc:  # noqa: BLE001 -- o5
                 out.escaped = exc
         out.alive = self.alive(case, [pid for pid in case.pids if case.groups[pid] == case.first])
+        self.ends(case, out, (case.first,))  # PK1-R-453: the scope reap shows and stops, for the registry oracle
         return self.finish_sweep(case, out)
 
     def wrap(self):
