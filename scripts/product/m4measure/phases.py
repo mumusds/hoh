@@ -157,7 +157,10 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
 def _terminal_phase(out: Path, rec: dict, say, stop: dict):
     """The phase record as the terminal record of the phase's Exit: its faults in their order; any fault fails it.
     DC-PK1-LIFE P9 (PK1-R-400): a cancel (SIGTERM, SIGHUP) that came before the record, whenever it came (the handlers
-    are held until after it), is recorded as cancelled_by and fails the phase: rc at least 1, never a PASS."""
+    are held until after it), is recorded as cancelled_by and fails the phase: rc at least 1, never a PASS.
+    DC-PK1-LIFE P11 (PK1-R-500): re-runnable. A cancel delivered during this write waits pending (the Exit writes with
+    the held signals blocked); the Exit then lets it in and calls this again, which reads the cancel anew and replaces
+    the record (bound_json writes through a rename); ex.rc is the previous run's code, so the second run only raises it."""
     def write(ex) -> int | None:
         rc = ex.rc
         if stop['signal'] is not None:

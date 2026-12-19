@@ -964,6 +964,12 @@ class _HandlerHold(NamedTuple):
     what: str
 
 
+# DC-PK1-LIFE Amendment 5 P11 (PK1-R-500): how often a delivery during the terminal record's write makes the Exit write
+# it again. A signal still pending after the last of them is left to the disposition restored before it (its default
+# action), so a stream of signals cannot hold the exit open and none is lost.
+TERMINAL_REWRITES = 8
+
+
 class Exit:
     """DC-PK1-LIFE P4, P5: the ONE exit object of an entry point (the wrapper's entry and Wrap.run, --reap/reap(),
     prepare_wrap's entry, the phase runner, Guardian.handle with its teardown thread start, Manifest.register,
@@ -979,6 +985,14 @@ class Exit:
       always the entry point's own, never the default action ending the process before it.
     - Unwinding runs every registered release in reverse order, each in its own boundary: an error is entered and the
       unwinding goes on (no release stops a later one, R-307). The handlers are restored after the terminal record.
+    - P11 (PK1-R-500): no delivered signal is lost. With handlers held, every write of the terminal record runs with
+      their signals blocked in this (the main) thread, so a delivery during a write waits in the kernel's pending set
+      instead of changing, behind the write's back, the state the write already read. After each write the pending
+      set is the re-check: a held signal pending there is let in (its handler runs, the mask lifted and set again)
+      and the record written again, at most TERMINAL_REWRITES times. The handlers are restored under the mask and the
+      mask lifted only after the restore: a signal that came after the last check takes the restored disposition (its
+      default action), never a handler whose record is already written. So a signal delivered before the restore is
+      either in the record or ends the process. The terminal writers are re-runnable (each replaces its record).
     - `terminal(write)` registers the terminal record FIRST (before any hold): it is written LAST on every exit,
       `write(exit)` given this exit (its problems, its rc); one that cannot be written is said with its reason and
       the rc is 1 (N4).
@@ -1037,7 +1051,7 @@ class Exit:
 
     # -- P4: holdings ------------------------------------------------------------------------------------------------
     def terminal(self, write) -> None:
-        if self.holds or self._terminal is not None:
+        if self.holds or self.handlers or self._terminal is not None:  # PK1-R-550: a handler hold is a hold too
             raise TypeError('the terminal record is registered first, once (DC-PK1-LIFE P4)')
         self._terminal = write
 
@@ -1111,18 +1125,39 @@ class Exit:
         # never the default action ending the process before its record).
         while self.holds:
             self._release(self.holds.pop())
-        try:
-            self._write_terminal()
-        finally:
-            while self.handlers:  # P9: the only restore of a handler hold
-                hold = self.handlers.pop()
-                try:
-                    hold.restore()
-                except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
-                    if self.say is not None:
-                        self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
-                    self.rc = self.rc or 1
+        self._finish()
         return swallow
+
+    def _finish(self) -> None:
+        """P11 (PK1-R-500): the terminal record, re-checked against every delivery of a held signal, then the handlers
+        restored under the mask, which is lifted last. The mask is read before it is changed, so whatever raises (a
+        handler of a signal not held) the finally puts it back as it was."""
+        held, mask = {hold.sig for hold in self.handlers}, None
+        try:
+            if held:
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+                held -= mask  # one the caller blocks stays the caller's: never let in here
+                signal.pthread_sigmask(signal.SIG_BLOCK, held)
+            self._write_terminal()
+            for _again in range(TERMINAL_REWRITES if held else 0):
+                if not held & signal.sigpending():  # the re-check: no delivery since the mask was set
+                    break
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # the pending delivery reaches its handler here
+                signal.pthread_sigmask(signal.SIG_BLOCK, held)
+                self._write_terminal()
+        finally:
+            try:
+                while self.handlers:  # P9: the only restore of a handler hold, still under the mask (P11)
+                    hold = self.handlers.pop()
+                    try:
+                        hold.restore()
+                    except Exception as failed:  # noqa: BLE001 -- after the record: said, each restore still runs
+                        if self.say is not None:
+                            self.say(f'FAIL: {self.entry}: {hold.what}: {type(failed).__name__}: {failed}')
+                        self.rc = self.rc or 1
+            finally:
+                if mask is not None:  # P11: lifted only after the restore; a pending signal takes its default action
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def _write_terminal(self) -> None:
         if self._terminal is not None:
