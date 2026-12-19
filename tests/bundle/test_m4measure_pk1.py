@@ -4143,7 +4143,10 @@ def _r3_wrap_entry(test, root, mode):
     preparation wrapper's entry `prepare_wrap.wrap` with its Wrap's construction failing EMFILE, its --out path's
     resolution failing EIO, the out directory's listing failing EACCES, or an existing empty out directory's stat
     failing EIO. Each is rc 1 (never an escape, never the usage error 64) with the terminal record wrapper.json in
-    the directory (exclusive create: a check that failed is no reason to skip it), naming the fault's errno."""
+    the directory (exclusive create: a check that failed is no reason to skip it), naming the fault's errno.
+    The directory's stat fails every time, as a failing directory does: Python 3.11 and 3.12's Path.resolve stats the
+    resolved path itself and drops any error but ELOOP, so a fault that failed only the first stat was consumed there
+    and never reached the check (CI 3.11/3.12, PK1-CI-01)."""
     out = root / 'out'
     out.mkdir()
     events, said = [], []
@@ -4155,7 +4158,7 @@ def _r3_wrap_entry(test, root, mode):
         raise OSError(errno_, 'pk1f3-' + errno.errorcode[errno_])
 
     def stat(path, *args, **kw):
-        if Path(path) == out and kw.get('follow_symlinks', True) and not events:
+        if Path(path) == out and kw.get('follow_symlinks', True):
             events.append('stat-EIO')
             fail(errno.EIO)
         return real_stat(path, *args, **kw)
