@@ -160,7 +160,9 @@ def _terminal_phase(out: Path, rec: dict, say, stop: dict):
     are held until after it), is recorded as cancelled_by and fails the phase: rc at least 1, never a PASS.
     DC-PK1-LIFE P11 (PK1-R-500): re-runnable. A cancel delivered during this write waits pending (the Exit writes with
     the held signals blocked); the Exit then lets it in and calls this again, which reads the cancel anew and replaces
-    the record (bound_json writes through a rename); ex.rc is the previous run's code, so the second run only raises it."""
+    the record (bound_json writes through a rename); ex.rc is the previous run's code, so the second run only raises it.
+    DC-PK1-LIFE P12 (PK1-R-600): a write that failed raises (it never catches its own), so the Exit takes no signal it let
+    in as recorded by it."""
     def write(ex) -> int | None:
         rc = ex.rc
         if stop['signal'] is not None:
