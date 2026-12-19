@@ -5781,12 +5781,12 @@ class Pk1F6bSignals(unittest.TestCase):
         cancel): SIGHUP ignored before the Exit, let in, its rewrite fails EIO: the re-raise takes SIG_DFL, so the
         child dies by -1 although the restore put the caller's SIG_IGN back."""
         code, got, err, record, detail = self.exit_cell(signal.SIGHUP, 'rewrite-eio')
-        self.died_by(signal.SIGHUP, code, got, err, **detail)
+        self.died_by(signal.SIGHUP, code, got, err, record=record, writes=detail['writes'], said=detail['said'])
         self.assertEqual(record, {'cancelled_by': None, 'status': 'PASS'}, detail)
 
     def test_pk1_f6_ign_exit_a_sigterm_ignored_at_start_let_in_whose_rewrite_fails_kills_the_child(self):
         code, got, err, record, detail = self.exit_cell(signal.SIGTERM, 'rewrite-eio')
-        self.died_by(signal.SIGTERM, code, got, err, **detail)
+        self.died_by(signal.SIGTERM, code, got, err, record=record, writes=detail['writes'], said=detail['said'])
         self.assertEqual(record, {'cancelled_by': None, 'status': 'PASS'}, detail)
 
     def test_pk1_f6_ign_exit_a_landed_rewrite_keeps_the_callers_sig_ign(self):
