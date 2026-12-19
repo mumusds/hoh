@@ -297,9 +297,6 @@ class Verified(int):
     def __getnewargs__(self):
         return int(self), self.claim, self.cgroup
 
-    def __repr__(self) -> str:
-        return f'Verified({int(self)}, {self.claim!r}, {self.cgroup!r})'
-
 
 def held_again(fd: int) -> int:
     """os.dup of a held pidfd (a group snapshot's copy): a Verified's dup is a Verified of the same claim, any other

@@ -1061,8 +1061,9 @@ STATIC_UNREACHED = {
                                                   'path: its processes are held pidfds, its cgroups descriptors'),
                        **dict.fromkeys((*ROOTS, 'register_root'), NO_PROCESS),
                        'hello_refused': 'refused at its lock check, before any process is read'},
-    'start_time': {'cleanup': 'its rows hold pidfds since their registration: no start is read again',
-                   'cleanup_root': NO_PROCESS, 'hello_refused': 'refused at its lock check, before the runner'},
+    # Lead ruling Q-N1 (fix 2b): the cleanup's cgroup members are held through verify, their start read first, so
+    # the cleanup reaches start_time: its static reason no longer holds and its cells apply.
+    'start_time': {'cleanup_root': NO_PROCESS, 'hello_refused': 'refused at its lock check, before the runner'},
     'write_json': {**dict.fromkeys(('cleanup', 'cleanup_root', 'reap_pass'), 'returns its proof to its caller: it '
                                                                              'writes no file'),
                    'hello_refused': 'refused at its lock check, before any record'},

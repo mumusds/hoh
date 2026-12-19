@@ -2417,7 +2417,8 @@ class _CleanupSweep:
                 self.tracked = prepare_wrap.Tracked('/' + name, (dev, ino), None)
         if entry == 'cleanup':
             for pid in self.pids:
-                self.manifest.processes.append(dict(pid=pid, start='41', fd=self.held(pid), role='member'))
+                held = self.held(pid)  # Q-N1b: the row as a registration records it, with its cgroup
+                self.manifest.processes.append(dict(pid=pid, start='41', fd=held, cgroup=held.cgroup, role='member'))
 
     def held(self, pid, start='41'):
         """A pidfd of `pid` held through lifecycle.verify on the fake's pid, start and cgroup (lead ruling Q-N1: send
@@ -3292,7 +3293,8 @@ class Low24Fix5c(unittest.TestCase):
                                                                       'protected_paths': {}}}))
         run = wrapper.Run.__new__(wrapper.Run)
         run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, child, self.root, None
-        run.rec = {'work_scope': {}, 'workload': {'start': start}}
+        # Q-N1b: the workload record as Run.run writes it, with the cgroup read after the child's pidfd.
+        run.rec = {'work_scope': {}, 'workload': {'start': start, 'cgroup': proc.process_cgroup(child.pid)}}
         run.a = argparse.Namespace(barrier=None)
         run.deadlines = {'proof_s': 2.0, 'cleanup_mono': 0.0}
         said = []
@@ -3413,7 +3415,8 @@ class Low24Fix5c(unittest.TestCase):
 
     def test_fix5c_2_group_teardown_stops_a_group_unit_only_through_ours_to_stop(self):
         name = 'hoh-m4-host.service'
-        loaded = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours'}
+        loaded = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                  'InvocationID': 'ours'}  # Q-N2: the fields the stop decision reads
         cases = {
             'ours': ({'invocation_id': 'ours'}, loaded, None),
             'successor': ({'invocation_id': 'ours'}, dict(loaded, InvocationID='successor'), None),
@@ -3828,11 +3831,14 @@ class Low24Fix6(unittest.TestCase):
         state = self.root / 'guardian'
         state.mkdir(exist_ok=True)
         (state / 'manifest.json').write_text(json.dumps({'manifest': {
-            'processes': [{'pid': child.pid, 'start': start, 'role': 'member'} for child, start in children],
+            # Q-N1b: each row as a registration persists it, with the cgroup read after its pidfd
+            'processes': [{'pid': child.pid, 'start': start, 'role': 'member', 'cgroup': proc.process_cgroup(child.pid)}
+                          for child, start in children],
             'protected': [], 'protected_paths': {}}}))
         run = wrapper.Run.__new__(wrapper.Run)
         run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, children[0][0], self.root, None
-        run.rec = {'work_scope': {}, 'workload': {'start': children[0][1]}}
+        run.rec = {'work_scope': {}, 'workload': {'start': children[0][1],
+                                                  'cgroup': proc.process_cgroup(children[0][0].pid)}}
         run.a = argparse.Namespace(barrier=None)
         run.deadlines = {'proof_s': 10.0, 'cleanup_mono': 0.0}
         run.say = lambda text: None

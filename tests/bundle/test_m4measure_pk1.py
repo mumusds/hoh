@@ -272,6 +272,8 @@ class Pk1GroupTeardown(unittest.TestCase):
                         mock.patch.object(lifecycle, 'cgroup_kill', kill), \
                         mock.patch.object(m, 'systemctl', systemctl), \
                         mock.patch.object(m, 'scope_state', lambda *args, **kw: {'exit': 0, 'LoadState': 'loaded',
+                                                                                 'ActiveState': 'active',
+                                                                                 'SubState': 'running',
                                                                                  'InvocationID': 'ours'}), \
                         mock.patch.object(lifecycle.select, 'select', poll), \
                         mock.patch.object(signal, 'pidfd_send_signal', send), \
@@ -620,7 +622,8 @@ class Pk1UncheckedPhase(unittest.TestCase):
                                                                       'protected_paths': {}}}))
         run = wrapper.Run.__new__(wrapper.Run)
         run.state, run.real_env, run.child, run.out, run.guardian_fd = state, {}, child, self.root, None
-        run.rec = {'work_scope': {}, 'workload': {'start': start}}
+        # Q-N1b: the workload record as Run.run writes it, with the cgroup read after the child's pidfd.
+        run.rec = {'work_scope': {}, 'workload': {'start': start, 'cgroup': lifecycle.process_cgroup(child.pid)}}
         run.a = argparse.Namespace(barrier=None)
         return run.restored_manifest()
 
@@ -1558,8 +1561,8 @@ class Pk1F1Stages(unittest.TestCase):
             (directory / name).write_text(text)
         for path in (directory, *directory.iterdir()):
             case.files[low24._identity(path.stat())] = (self.slice, 'directory' if path == directory else path.name)
-        case.states[self.slice] = {'exit': 0, 'LoadState': 'loaded', 'InvocationID': 'ours',
-                                   'ControlGroup': '/' + self.slice}
+        case.states[self.slice] = {'exit': 0, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+                                   'InvocationID': 'ours', 'ControlGroup': '/' + self.slice}
         dev, ino = low24._identity(directory.stat())
         case.manifest.units.append({'name': self.slice, 'runtime_dir': 'private', 'role': 'slice', 'group': 'release',
                                     'cgroup': '/' + self.slice, 'dev': dev, 'ino': ino, 'invocation_id': 'ours'})

@@ -215,14 +215,14 @@ ALLOWLIST = {
         'a directory descriptor returned to _one_mount and _rm_fd, each of which closes it in the finally around the scan or the recursion',
     'scripts/product/m4measure/lifecycle.py:pidfd_for:held-open:pid':
         "a registered process's pidfd, returned into its manifest row; forget_group() and close() close every row's fd",
-    'scripts/product/m4measure/lifecycle.py:Manifest.group_snapshot:held-open:r[\'fd\']':
+    # Lead ruling Q-N1 (fix 2b): the snapshot's dup moved into held_again (a Verified's dup is a Verified), and the
+    # workload's pidfd is held through verify (pidfd_for's entry); Run.run's own entry left with its site.
+    'scripts/product/m4measure/lifecycle.py:held_again:held-open:fd':
         "the group snapshot's own duplicate of each row's pidfd, closed by the snapshot's close() after the teardown",
     'scripts/product/m4measure/phases.py:run_phase:held-open:child.pid':
         "the phase leader's pidfd for signalling it by identity; each of run_phase's four exits closes it (os.close(leader))",
     'scripts/product/m4measure/proc.py:Gated.__init__:held-open:os.pipe':
         "the gate pipe: the read end is passed to the child and closed here at once, the write end kept until release() or abort() closes it",
-    'scripts/product/m4measure/wrapper.py:Run.run:held-open:self.child.pid':
-        "the workload's pidfd for signalling it by identity; closed with the guardian's at the end of run()",
     'scripts/product/m4measure/guardian.py:Guardian.serve:held-open:socket.AF_UNIX':
         "the guardian's listening socket, held by the serve loop for this process's whole life (its unit ends with it)",
     'crates/hoh-app/tests/m4_backfill/resume.py:Client.__init__:held-open:Path(project).parent / \'client.stderr\'':
