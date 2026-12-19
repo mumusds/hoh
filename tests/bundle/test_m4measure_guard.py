@@ -1881,5 +1881,193 @@ class GuardPk1F3Forward(unittest.TestCase):
         self.assertEqual(forward_violations(allowed)[0], [])
 
 
+
+# DC-PK1-LIFE Amendment 3 P4 (PK1-R-303..PK1-R-313): ONE exit object per entry point. Each listed entry point's first
+# statement (after its docstring) is the `with ...Exit(...)`; an entry point that is gone is refused (stale).
+ENTRY_POINTS = {
+    ('phases.py', 'run_phase'): 'the phase runner',
+    ('wrapper.py', 'Run.run'): "the wrapper's run (its terminal record is wrapper.json)",
+    ('prepare_wrap.py', 'wrap'): "the preparation's entry (path resolution, --out checks, construction)",
+    ('prepare_wrap.py', 'Wrap.run'): "the preparation's run (its terminal record is wrapper.json)",
+    ('prepare_wrap.py', 'reap'): '--reap (its terminal record is reap.json)',
+    ('prepare_wrap.py', 'reap_pass'): 'one reaping pass',
+    ('guardian.py', 'Guardian.on_teardown'): "Guardian.handle's teardown with its thread start",
+    ('lifecycle.py', 'Manifest.register'): 'a registration',
+    ('lifecycle.py', 'Manifest.cleanup'): 'the cleanup',
+}
+EXIT_FILES = ('lifecycle.py', 'guardian.py', 'prepare_wrap.py', 'wrapper.py', 'admission.py', 'proc.py', 'phases.py',
+              'locks.py', '__main__.py')
+
+
+def _functions(tree):
+    """{qualified name: FunctionDef} of the module's top-level functions and methods (Class.method)."""
+    found = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    found[f'{node.name}.{item.name}'] = item
+    return found
+
+
+def _first_statement(fn):
+    body = list(fn.body)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]
+    return body[0] if body else None
+
+
+def _is_exit_with(node) -> bool:
+    if not isinstance(node, ast.With) or not node.items:
+        return False
+    call = node.items[0].context_expr
+    return isinstance(call, ast.Call) and (dotted(call.func) or '').split('.')[-1] == 'Exit'
+
+
+def entry_violations(rel, source, entries=None):
+    """(entry, why) of every entry point of `rel` whose first statement is not its `with Exit`, or that is gone."""
+    entries = ENTRY_POINTS if entries is None else entries
+    functions = _functions(ast.parse(source))
+    bad = []
+    for (file, name) in entries:
+        if file != Path(rel).name:
+            continue
+        fn = functions.get(name)
+        if fn is None:
+            bad.append((name, 'gone'))
+        elif not _is_exit_with(_first_statement(fn)):
+            bad.append((name, 'first statement is not its with Exit'))
+    return bad
+
+
+# P4: an acquisition is an operand of a hold (ex.hold(<it>, ...)), a handler (ex.handler) or a transfer
+# (ex.transfer(thread.start, ...)), or it is made inside a primitive listed here with its reason. A Thread's start
+# called anywhere else is refused (its holdings would be transferred before the start returned: PK1-R-309).
+ACQUISITIONS = ('os.pipe', 'os.dup', 'os.pidfd_open', 'os.open', 'subprocess.Popen', 'signal.signal')
+ACQUIRE_PRIMITIVES = {
+    ('lifecycle.py', 'pidfd_for', 'os.pidfd_open'): 'the identity primitive: released on any refusal, else a Verified',
+    ('lifecycle.py', 'held_again', 'os.dup'): "a held Verified's dup, itself a Verified the snapshot releases",
+    ('lifecycle.py', 'Exit.handler', 'signal.signal'): 'the handler primitive: installs and registers its restore',
+    ('lifecycle.py', 'cgroup_state', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
+    ('lifecycle.py', '_read_beneath', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
+    ('lifecycle.py', 'cgroup_kill', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
+    ('lifecycle.py', '_kill_beneath', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
+    ('lifecycle.py', 'cgroup_signal', 'os.open'): 'a cgroup descriptor primitive, closed in its own finally',
+    ('lifecycle.py', 'Manifest._register', 'os.open'): "a root's identity read, closed in its own finally",
+    ('lifecycle.py', '_open_dir', 'os.open'): "the root removal's directory primitive (its caller's finally)",
+    ('lifecycle.py', 'remove_root', 'os.open'): 'the root removal primitive, each descriptor closed in its finally',
+    ('guardian.py', 'Guardian.serve', 'signal.signal'): "the guardian process's own lifetime handler (its main loop)",
+    ('prepare_wrap.py', 'Wrap.take_lock', 'os.open'): 'the lock acquisition primitive: held by lock_fd from its open, '
+                                                      'release_lock on any later error and on every exit',
+    ('admission.py', 'bracket', 'os.pidfd_open'): "admission's bracket primitive, closed in its own finally",
+    ('proc.py', 'Gated.__init__', 'os.pipe'): 'the gate primitive: both ends released on a failed spawn',
+    ('proc.py', 'Gated.__init__', 'subprocess.Popen'): "the gate primitive: the spawn behind its pipe's read end",
+    ('locks.py', 'register_inode', 'os.open'): 'a lock primitive, closed in its own finally',
+    ('locks.py', '_take', 'os.open'): 'the lock-taking primitive: the descriptor is the Held lock',
+    ('__main__.py', 'cmd_shared', 'os.open'): 'the shared command execs the workload holding it (not an Amendment 3 '
+                                              'entry point: outside the --reap path and the wrapper entry)',
+    ('__main__.py', 'cmd_outer_scope', 'subprocess.Popen'): 'the outer-scope command (not an Amendment 3 entry point)',
+}
+
+
+class _Acquisitions(_CallSites):
+    """Each acquisition call with its function, unless it is an operand of `.hold(`; each called `.start()` of a
+    name or attribute bound to a Thread (`threading.Thread(...)`) in that function."""
+
+    def __init__(self):
+        super().__init__()
+        self.operands, self.threads = set(), [set()]
+
+    def visit_FunctionDef(self, node):
+        bound = {t.id if isinstance(t, ast.Name) else t.attr for a in ast.walk(node) if isinstance(a, ast.Assign)
+                 and isinstance(a.value, ast.Call) and (dotted(a.value.func) or '').split('.')[-1] == 'Thread'
+                 for t in a.targets if isinstance(t, (ast.Name, ast.Attribute))}
+        self.threads.append(bound)
+        super().visit_FunctionDef(node)
+        self.threads.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        name = dotted(node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == 'hold' and node.args:
+            self.operands.add(id(node.args[0]))
+        if name in ACQUISITIONS and id(node) not in self.operands:
+            self.found.append((name, self.where(), node.lineno))
+        if isinstance(node.func, ast.Attribute) and node.func.attr == 'start':
+            recv = node.func.value
+            key = recv.id if isinstance(recv, ast.Name) else recv.attr if isinstance(recv, ast.Attribute) else None
+            if key in self.threads[-1] or (isinstance(recv, ast.Call) and
+                                           (dotted(recv.func) or '').split('.')[-1] == 'Thread'):
+                self.found.append(('Thread.start', self.where(), node.lineno))
+        ast.NodeVisitor.generic_visit(self, node)
+
+
+def acquisition_violations(rel, source, allow=None):
+    """(call, function, line) of every acquisition outside a hold/handler/transfer operand and its primitives."""
+    allow = ACQUIRE_PRIMITIVES if allow is None else allow
+    visitor = _Acquisitions()
+    visitor.visit(ast.parse(source))
+    return [(call, where, line) for call, where, line in visitor.found if (Path(rel).name, where, call) not in allow]
+
+
+class GuardPk1F3Exit(unittest.TestCase):
+    """DC-PK1-LIFE Amendment 3 P4 structural rules over the file boundary, with planted negatives."""
+
+    def sources(self):
+        return {name: (ROOT / 'scripts/product/m4measure' / name).read_text() for name in EXIT_FILES}
+
+    def test_pk1_p4_each_entry_points_first_statement_is_its_with_exit(self):
+        for name, source in self.sources().items():
+            with self.subTest(file=name):
+                self.assertEqual(entry_violations(name, source), [])
+        self.assertEqual({file for file, _n in ENTRY_POINTS} - set(EXIT_FILES), set())
+
+    def test_pk1_p4_acquisitions_are_hold_handler_or_transfer_operands_or_inside_their_primitives(self):
+        seen = set()
+        for name, source in self.sources().items():
+            with self.subTest(file=name):
+                self.assertEqual(acquisition_violations(name, source), [])
+            visitor = _Acquisitions()
+            visitor.visit(ast.parse(source))
+            seen |= {(name, where, call) for call, where, _line in visitor.found}
+        self.assertEqual(sorted(set(ACQUIRE_PRIMITIVES) - seen), [], 'a stale primitive entry (its call site left)')
+
+    def test_pk1_p4_negatives_an_entry_or_an_acquisition_outside_the_rule_is_refused(self):
+        entries = {('sample.py', 'run'): 'x', ('sample.py', 'Wrap.run'): 'x', ('sample.py', 'gone'): 'x'}
+        planted = ('import lifecycle\ndef run(say):\n    """doc"""\n    out = 1\n'
+                   '    with lifecycle.Exit("run", say) as ex:\n        ex.rc = out\n    return ex.rc\n'
+                   'class Wrap:\n    def run(self):\n        with open("x") as f:\n            return 1\n')
+        self.assertEqual(sorted(entry_violations('sample.py', planted, entries)),
+                         [('Wrap.run', 'first statement is not its with Exit'),
+                          ('gone', 'gone'), ('run', 'first statement is not its with Exit')])
+        good = ('import lifecycle\ndef run(say):\n    """doc"""\n    with lifecycle.Exit("run", say) as ex:\n'
+                '        ex.rc = 0\n    return ex.rc\n')
+        self.assertEqual(entry_violations('sample.py', good, {('sample.py', 'run'): 'x'}), [])
+        bad = {
+            'os.pipe': 'import os\ndef f():\n    r, w = os.pipe()\n',
+            'os.dup': 'import os\ndef f(fd):\n    return os.dup(fd)\n',
+            'os.pidfd_open': 'import os\ndef f(p):\n    return os.pidfd_open(p)\n',
+            'os.open': 'import os\ndef f(p):\n    return os.open(p, 0)\n',
+            'subprocess.Popen': 'import subprocess\ndef f(a):\n    return subprocess.Popen(a)\n',
+            'signal.signal': 'import signal\ndef f(h):\n    signal.signal(signal.SIGTERM, h)\n',
+            'Thread.start': 'import threading\ndef f(g):\n    t = threading.Thread(target=g)\n    t.start()\n',
+        }
+        for call, source in bad.items():
+            with self.subTest(call=call):
+                self.assertEqual([c for c, _w, _l in acquisition_violations('sample.py', source, {})], [call])
+        held = ('import os, threading\ndef f(ex, p, g):\n    fd = ex.hold(os.open(p, 0), os.close, "x")\n'
+                '    t = threading.Thread(target=g)\n    ex.transfer(t.start, fd)\n')
+        self.assertEqual(acquisition_violations('sample.py', held, {}), [])
+        inline = 'import threading\ndef f(g):\n    threading.Thread(target=g).start()\n'
+        self.assertEqual([c for c, _w, _l in acquisition_violations('sample.py', inline, {})], ['Thread.start'])
+        primitive = 'import os\ndef pidfd_for(p):\n    return os.pidfd_open(p)\n'
+        self.assertEqual(acquisition_violations('lifecycle.py', primitive), [])
+        self.assertEqual(len(acquisition_violations('guardian.py', primitive)), 1, 'a primitive only in its own file')
+
+
 if __name__ == '__main__':
     unittest.main()
