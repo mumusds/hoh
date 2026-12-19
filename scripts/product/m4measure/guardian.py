@@ -355,6 +355,11 @@ class Guardian:
                 proof.setdefault('problems', []).append('phase scope still populated: ' + ', '.join(populated))
                 proof['populated_phase_scopes'] = populated
                 proof.setdefault('reason', 'PHASE_SCOPE_POPULATED')
+            proven = getattr(snapshot, 'group_proven', None)  # DC-PK1-LIFE P2: only stop_proven's verdicts make it
+            if proof['ok'] and not isinstance(proven, lifecycle.Proven):
+                proof.update(ok=False, reason=proof.get('reason') or 'CLEANUP_UNPROVEN')
+                proof.setdefault('problems', []).append('the group teardown holds no Proven of its stops: the group '
+                                                        'stays registered (DC-PK1-LIFE P2)')
             described = snapshot.describe()
             # Decision 1: envelope sampling of a slice ends at the step that removed it.
             ends = [u.get('stopped_mono') for u in (proof.get('steps') or {}).get('units', []) if u.get('role') == 'slice']
@@ -372,7 +377,8 @@ class Guardian:
             if proof['ok']:
                 self.retired_tree_cgroups.extend(c['path'] for c in snapshot.cgroups)
                 self.retired_tree_cgroups.extend(s['cgroup'] for s in snapshot.scopes + snapshot.units if s.get('cgroup'))
-                for fault in self.manifest.forget_group(group):  # after the proof: recorded (FIX6-N1, as R-650)
+                # after the proof: recorded (FIX6-N1, as R-650)
+                for fault in self.manifest.forget_proven(group, proven):
                     self.log('pidfd_not_released', error=f'{fault.what}: {fault.render()}')
                 self.persist_soon()
             self.teardown_proof = proof
@@ -491,16 +497,20 @@ class Guardian:
         for seen in decided:
             if seen['scope'] in ask:
                 unit = units.get(seen['scope']) or {}
-                seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient',
-                                                         'InvocationID')}
+                # DC-PK1-LIFE P1: the first sight's record of the raw answer (admission.scope_proof decides on it,
+                # fail-closed: a field absent reads None, never loaded nor transient)
+                seen['unit'] = lifecycle.Answer.view(unit, ('load_state', 'active_state', 'control_group', 'transient',
+                                                            'invocation_id'))
                 if seen['kind'] == 'service':  # the mark only, never the environment itself, goes into the records
-                    seen['unit']['marked'] = marked(unit.get('Environment'), self.hello.get('exec_id'))
+                    seen['unit']['marked'] = marked(lifecycle.Answer.printed(unit, 'environment'),
+                                                    self.hello.get('exec_id'))
                 if lifecycle.cgroup_id(seen['cgroup']) != (seen['dev'], seen['ino']):
                     seen.update(state='incomplete', replaced_after_answer=True)
             if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:
                 # A service is stopped by the cleanup through its manager, guarded by this sight's InvocationID, or
                 # by the mark for an invocation of it this sight did not see (C5FIX-356).
-                service = {'invocation_id': seen['unit'].get('InvocationID'), 'mark': self.hello.get('exec_id')} \
+                service = {'invocation_id': lifecycle.Answer.printed(seen['unit'], 'invocation_id'),
+                           'mark': self.hello.get('exec_id')} \
                     if seen['kind'] == 'service' else {}
                 with self.state_lock:
                     try:

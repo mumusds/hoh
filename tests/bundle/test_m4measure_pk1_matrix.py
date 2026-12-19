@@ -1057,8 +1057,11 @@ STATIC_UNREACHED = {
                       'wrap': "Wrap.run polls no pidfd: its pass is the reap_pass entry's"},
     'fcntl.flock': {'*': 'only Wrap.take_lock takes a lock'},
     'Path.open': {'*': "Path.open is the cgroup.procs open of a pass's member walk (reap_pass, reap)"},
-    'Path.read_text': {**dict.fromkeys(TEARDOWNS, 'the teardown reads no /proc/<pid>/cgroup and no cgroup file by '
-                                                  'path: its processes are held pidfds, its cgroups descriptors'),
+    # Fix 3 (DC-PK1-LIFE P7, PK1-R-317): send reads its held pidfd's /proc/self/fdinfo through Path.read_text before
+    # it signals, so the teardowns that signal a process (teardown_attempt, teardown_unreleased) reach it: their static
+    # reason no longer holds and their cells apply (more cells; no row is removed).
+    'Path.read_text': {'teardown': 'the teardown reads no /proc/<pid>/cgroup and no cgroup file by path, and signals '
+                                   "no process: its processes are teardown_attempt's",
                        **dict.fromkeys((*ROOTS, 'register_root'), NO_PROCESS),
                        'hello_refused': 'refused at its lock check, before any process is read'},
     # Lead ruling Q-N1 (fix 2b): the cleanup's cgroup members are held through verify, their start read first, so

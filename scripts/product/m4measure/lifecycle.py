@@ -90,26 +90,176 @@ def marked(environment: str | None, exec_id: str | None) -> bool:
     return any(w.startswith(MARK + '=') and exec_id in w.split('=', 1)[1].split() for w in words)
 
 
-def ours_to_stop(record: dict, state: dict) -> bool:
+_TOKEN = object()  # module-private: only this module makes an Answer, a Proven or a Verified (DC-PK1-LIFE P1, P2, P7)
+
+
+class AnswerMisuse(Exception):
+    """DC-PK1-LIFE P1: a field read from an Answer outside its `need`. A programming error a test catches, never an
+    answer's None or 0."""
+
+
+class Answer:
+    """DC-PK1-LIFE P1: a manager answer `answer` checked: the call completed and exited 0, and every field of its
+    `need` is present, non-empty and well-formed (MainPID an int > 0, or >= 0 for `main_pid0`, a unit that may have no
+    main process; an InvocationID one word). Its fields are read only as attributes, each only while its `need` names
+    it (AnswerMisuse otherwise); a field named with a trailing `?` is read as it was printed, absent or empty included.
+    Only `answer` makes one (a module-private token). `record` is the one view of a raw answer for a record, never for a
+    decision."""
+
+    __slots__ = ('verb', 'need', '_raw')
+    PROPERTY = {'load_state': 'LoadState', 'active_state': 'ActiveState', 'sub_state': 'SubState',
+                'invocation_id': 'InvocationID', 'main_pid': 'MainPID', 'main_pid0': 'MainPID',
+                'control_group': 'ControlGroup', 'result': 'Result', 'id': 'Id', 'environment': 'Environment',
+                'transient': 'Transient'}
+
+    def __init__(self, token, verb: str, raw: dict, need: frozenset):
+        if token is not _TOKEN:
+            raise TypeError('an Answer is made only by lifecycle.answer')
+        self.verb, self.need, self._raw = verb, frozenset(need), raw
+
+    @classmethod
+    def refusal(cls, raw: dict, need) -> tuple[list, list]:
+        """(missing, malformed): the fields of `need` absent or empty in `raw`, and those printed but not as the
+        decision reads them; each named by its property."""
+        missing, malformed = [], []
+        for field in sorted(need):
+            if field.endswith('?'):
+                continue
+            name = cls.PROPERTY[field]
+            value = raw.get(name)
+            if field == 'environment':  # printed empty when the unit sets none: present is enough
+                if value is None:
+                    missing.append(name)
+            elif not isinstance(value, str) or not value:
+                missing.append(name)
+            elif field in ('main_pid', 'main_pid0') and (not value.isdigit() or (field == 'main_pid' and int(value) < 1)):
+                malformed.append(f'field {name}: {value!r} is not a {"main process" if field == "main_pid" else "pid or 0"}')
+            elif field == 'invocation_id' and value.split() != [value]:
+                malformed.append(f'field {name}: {value!r} is not one word')
+        return missing, malformed
+
+    def field(self, field: str):
+        """One field of the answer; AnswerMisuse when its `need` does not name it."""
+        strict = field in self.need or (field == 'main_pid' and 'main_pid0' in self.need)
+        if not strict and field + '?' not in self.need:
+            raise AnswerMisuse(f'manager {self.verb}: {self.PROPERTY.get(field, field)} read outside the answer\'s need '
+                               f'{sorted(self.need)}')
+        value = self._raw.get(self.PROPERTY[field])
+        if field == 'main_pid':
+            return int(value) if isinstance(value, str) and value.isdigit() else None
+        return value
+
+    load_state = property(lambda self: self.field('load_state'))
+    active_state = property(lambda self: self.field('active_state'))
+    sub_state = property(lambda self: self.field('sub_state'))
+    invocation_id = property(lambda self: self.field('invocation_id'))
+    main_pid = property(lambda self: self.field('main_pid'))
+    control_group = property(lambda self: self.field('control_group'))
+    result = property(lambda self: self.field('result'))
+    id = property(lambda self: self.field('id'))
+    environment = property(lambda self: self.field('environment'))
+    transient = property(lambda self: self.field('transient'))
+
+    def needing(self, more) -> 'Answer | Fault':
+        """The same answer checked for `more` fields too: an Answer, or the Fault naming what is missing."""
+        return answer(self.verb, self._raw, None, (*self.need, *more))
+
+    def record(self, keys) -> dict:
+        return Answer.view(self._raw, keys)
+
+    @classmethod
+    def printed(cls, raw: dict, field: str):
+        """What a raw answer printed for `field`, for a record (the mark, never the environment): never a decision."""
+        return raw.get(cls.PROPERTY[field]) if isinstance(raw, dict) else None
+
+    @classmethod
+    def view(cls, raw: dict, keys) -> dict:
+        """What a record keeps of a raw answer (never a decision): `keys` are field names, `exit` and `error`."""
+        return {cls.PROPERTY.get(k, k): raw.get(cls.PROPERTY.get(k, k)) for k in keys}
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+def manager_fault(verb: str, answer: dict, fault: 'Fault | None') -> 'Fault | None':
+    """DC-PK1-LIFE M2: a manager answer is checked before any of its properties is used. A call that did not complete
+    (`fault`, caught_manager's: a timeout, an exec failure, no exit status) or a non-zero exit is the named fault
+    `manager <verb>: <reason>`, never a missing identity and never a success because properties were printed. None for
+    an answer that exited 0."""
+    if fault is not None:
+        return Fault(f'manager {verb}: {fault.text}', fault.step, fault.errno, fault.text)
+    if not isinstance(answer, dict):
+        return Fault(f'manager {verb}: no answer', f'unit {verb}', None, f'{type(answer).__name__} is not an answer')
+    if answer.get('exit') != 0:
+        text = str(answer.get('error') or answer.get('stderr') or 'no message')
+        return Fault(f'manager {verb}: exit {answer.get("exit")}', f'unit {verb}', None, text)
+    return None
+
+
+def answer(verb: str, raw: dict, fault: 'Fault | None' = None, need=()) -> 'Answer | Fault':
+    """DC-PK1-LIFE P1, the one check of a manager answer before any of its properties is used: the call completed and
+    exited 0 (`manager_fault`), and every field of `need` is present, non-empty and well-formed (`Answer.refusal`).
+    The Answer, or the Fault, which the caller enters in its ledger the moment it is made and never replaces."""
+    refused = manager_fault(verb, raw, fault)
+    if refused is not None:
+        return refused
+    missing, malformed = Answer.refusal(raw, need)
+    if missing or malformed:
+        shown = {k: v for k, v in raw.items() if k != 'stdout'}
+        if missing:
+            return Fault(f'manager {verb}: no {", ".join(missing)} in its answer', f'unit {verb}', None,
+                         f'the answer exited 0 without {", ".join(missing)}: {shown}')
+        return Fault(f'manager {verb}: {"; ".join(malformed)} in its answer', f'unit {verb}', None,
+                     f'the answer exited 0 with {"; ".join(malformed)}: {shown}')
+    return Answer(_TOKEN, verb, raw, need)
+
+
+def unit_answer(raw: dict, fault: 'Fault | None', record: dict, verb: str = 'show',
+                states: bool = True) -> 'Answer | Fault':
+    """P1: a unit's answer checked for what a stop decision reads: its LoadState; for a loaded unit also its
+    InvocationID (and its Environment for a record that holds a mark), and its ActiveState and SubState unless
+    `states` is False (the standalone reap's scope, whose stop is decided by the settle, never by stop_proven)."""
+    first = answer(verb, raw, fault, ('load_state', 'control_group?', 'invocation_id?', 'main_pid?'))
+    if isinstance(first, Fault) or first.load_state != 'loaded':
+        return first
+    # The Environment is read only for a record's mark: required when the mark alone can prove it ours, read as
+    # printed when a recorded InvocationID decides first.
+    mark = (('environment' if not record.get('invocation_id') else 'environment?',) if record.get('mark') else ())
+    return first.needing((*(('active_state', 'sub_state') if states else ()), 'invocation_id', *mark))
+
+
+def loaded_answer(raw: dict, fault: 'Fault | None') -> 'Answer | Fault':
+    """P1: the answer checked for its LoadState only, for `identity_unrecorded` (the record's side of E1)."""
+    return answer('show', raw, fault, ('load_state',))
+
+
+def ours_to_stop(record: dict, ans: 'Answer') -> bool:
     """DC-LOW24-CLEANUP-3 E1, the one predicate every stop by name of an object with a recorded identity requires (the
-    standalone reap's scope, Manifest.cleanup's group units, a registered service): the manager's `show` exited 0 and
-    answers the unit loaded, and either the record's InvocationID is non-empty and the one shown, or (a service the
-    guardian proved by its mark) the measurement's mark is in the unit's Environment. Nothing else permits a stop: not
-    a descriptor confirmation, not the absence of a fault, not an empty id. Where DC-2 D2 also asks a descriptor
-    condition (the standalone reap, a group unit's own read), that condition stays beside it."""
-    if state.get('exit') != 0 or state.get('LoadState') != 'loaded':
+    standalone reap's scope, Manifest.cleanup's group units, a registered service): the manager's checked answer
+    (P1: an Answer, never a raw one) shows the unit loaded, and either the record's InvocationID is non-empty and the
+    one shown, or (a service the guardian proved by its mark) the measurement's mark is in the unit's Environment.
+    Nothing else permits a stop: not a descriptor confirmation, not the absence of a fault, not an empty id. Where
+    DC-2 D2 also asks a descriptor condition (the standalone reap, a group unit's own read), that condition stays
+    beside it."""
+    if not isinstance(ans, Answer):
+        raise TypeError(f'ours_to_stop takes an Answer, not {type(ans).__name__} (DC-PK1-LIFE P1)')
+    if ans.load_state != 'loaded':
         return False
     recorded = record.get('invocation_id')
-    if recorded and state.get('InvocationID') == recorded:
+    if recorded and ans.invocation_id == recorded:
         return True
-    return marked(state.get('Environment'), record.get('mark'))
+    return bool(record.get('mark')) and marked(ans.environment, record.get('mark'))
 
 
-def identity_unrecorded(record: dict, state: dict) -> Fault | None:
+def identity_unrecorded(record: dict, ans: 'Answer | Fault') -> Fault | None:
     """E1: a loaded unit at the name of a record that holds no InvocationID (and no mark) is never stopped by name;
-    the object is unproven, with this fault naming the missing identity."""
-    if state.get('exit') != 0 or state.get('LoadState') != 'loaded' or record.get('invocation_id') \
-            or record.get('mark'):
+    the object is unproven, with this fault naming the missing identity. `ans` is the answer checked for its LoadState
+    (`loaded_answer`): the record's side is decided whatever else the answer lacks. A Fault answer (no LoadState) is
+    its own fault (P1) and is entered by the caller."""
+    if not isinstance(ans, Answer) or ans.load_state != 'loaded' or record.get('invocation_id') or record.get('mark'):
         return None
     return Fault('not stopped by name', 'recorded identity', None,
                  'missing InvocationID in the record: a loaded unit at its name is never stopped by name')
@@ -134,97 +284,107 @@ def caught_manager(step: str, call) -> tuple[dict, Fault | None]:
     return result, None
 
 
-def manager_fault(verb: str, answer: dict, fault: 'Fault | None') -> 'Fault | None':
-    """DC-PK1-LIFE M2: a manager answer is checked before any of its properties is used. A call that did not complete
-    (`fault`, caught_manager's: a timeout, an exec failure, no exit status) or a non-zero exit is the named fault
-    `manager <verb>: <reason>`, never a missing identity and never a success because properties were printed. None for
-    an answer that exited 0."""
-    if fault is not None:
-        return Fault(f'manager {verb}: {fault.text}', fault.step, fault.errno, fault.text)
-    if answer.get('exit') != 0:
-        text = str(answer.get('error') or answer.get('stderr') or 'no message')
-        return Fault(f'manager {verb}: exit {answer.get("exit")}', f'unit {verb}', None, text)
-    return None
-
-
-def answer(verb: str, state: dict, fault: 'Fault | None', need=()) -> 'Fault | None':
-    """DC-PK1-LIFE N2, the one check of a manager answer before any of its properties is used: the call completed and
-    exited 0 (`manager_fault`), and every field of `need` the caller uses is present and non-empty. The Fault, or None.
-    A caller enters the Fault in its ledger when it is made, and never replaces it."""
-    refused = manager_fault(verb, state, fault)
-    if refused is not None:
-        return refused
-    missing = [field for field in need if not state.get(field)]
-    if missing:
-        return Fault(f'manager {verb}: no {", ".join(missing)} in its answer', f'unit {verb}', None,
-                     f'the answer exited 0 without {", ".join(missing)}: '
-                     f'{ {k: v for k, v in state.items() if k != "stdout"} }')
-    return None
-
-
+SERVICE_ROW = ('exit', 'load_state', 'active_state', 'sub_state', 'invocation_id', 'control_group', 'main_pid', 'error')
+SHOW_ROW = ('exit', 'load_state', 'active_state', 'invocation_id', 'error')  # a unit row's `show`
+AFTER_ROW = ('exit', 'load_state', 'active_state', 'sub_state', 'invocation_id', 'error')  # its `show_after_stop`
 PENDING = ('activating', 'reloading')  # the ActiveStates of a unit the manager is starting (again)
 
 
-def unsettled(answer: dict) -> bool:
+def unsettled(ans: 'Answer') -> bool:
     """DC-PK1-LIFE M2: the manager showed the unit starting, reloading, stopping or waiting to restart, so a stop job
-    that completed does not by itself prove the recorded invocation ended: its answer after the stop decides."""
-    return answer.get('ActiveState') in (*PENDING, 'deactivating') or answer.get('SubState') in RESTARTING
+    that completed does not by itself prove the recorded invocation ended: its answer after the stop decides. P1: an
+    Answer that holds ActiveState and SubState."""
+    return ans.active_state in (*PENDING, 'deactivating') or ans.sub_state in RESTARTING
 
 
-SETTLED_BEFORE = ('LoadState', 'InvocationID', 'ActiveState', 'SubState')  # what settled_before reads (Q-N2)
+def settled_before(before: 'Answer | Fault') -> bool:
+    """DC-PK1-LIFE N2, Amendment 1, P1: whether the answer read before a stop is one a blocking stop that exited 0
+    proves against: an Answer (exit 0; LoadState, InvocationID, and the ActiveState and SubState `unsettled` reads:
+    lead ruling Q-N2), the unit was loaded, and the manager did not show it starting, reloading, stopping or waiting to
+    restart. A Fault is never settled."""
+    if not isinstance(before, Answer):
+        return False
+    checked = before.needing(('load_state', 'invocation_id', 'active_state', 'sub_state'))
+    return isinstance(checked, Answer) and checked.load_state == 'loaded' and not unsettled(checked)
 
 
-def settled_before(before: dict) -> bool:
-    """DC-PK1-LIFE N2, Amendment 1: whether the answer read before a stop is one a blocking stop that exited 0 proves
-    against: it passed `answer` with every field this decision reads (exit 0; LoadState, InvocationID, and the
-    ActiveState and SubState `unsettled` reads: lead ruling Q-N2, an answer without one of them is not settled), the
-    unit was loaded, and the manager did not show it starting, reloading, stopping or waiting to restart."""
-    return answer('show', before, None, SETTLED_BEFORE) is None and before['LoadState'] == 'loaded' \
-        and not unsettled(before)
-
-
-def ended_after(record: dict, after: dict, fault: 'Fault | None', stopped: dict) -> 'Fault | None':
-    """N2: whether the manager's answer after a stop shows the recorded invocation gone: not-found, inactive or failed
-    with no restart pending, or a loaded unit of another invocation (and no mark of ours). None when it does; else the
-    Fault: the answer refused or without a field the decision reads (LoadState; ActiveState and SubState of a loaded
-    unit; its InvocationID while it is not ended), a LoadState that is neither, or the invocation still running."""
-    refused = answer('show', after, fault, ('LoadState',))
-    if refused is not None:
-        return refused
-    if after['LoadState'] == 'not-found':
+def ended_after(record: dict, after: 'Answer | Fault', stopped: dict) -> 'Fault | None':
+    """N2, P1: whether the manager's checked answer after a stop shows the recorded invocation gone: not-found,
+    inactive or failed with no restart pending, or a loaded unit of another invocation (and no mark of ours). None when
+    it does; else the Fault: the answer refused or without a field the decision reads (LoadState; ActiveState and
+    SubState of a loaded unit; its InvocationID while it is not ended), a LoadState that is neither, or the invocation
+    still running."""
+    if isinstance(after, Fault):
+        return after
+    if after.load_state == 'not-found':
         return None
-    if after['LoadState'] != 'loaded':
-        return Fault('stop not proven', 'unit stop', None, f'LoadState {after["LoadState"]!r} after the stop is neither '
-                                                           f'loaded nor not-found')
-    refused = answer('show', after, None, ('ActiveState', 'SubState'))
-    if refused is not None:
-        return refused
-    active, sub = after['ActiveState'], after['SubState']
+    if after.load_state != 'loaded':  # P1 (PK1-R-314): an answer of another shape, a fault no later answer removes
+        return Fault(f'manager show: LoadState {after.load_state!r} after the stop', 'unit show', None,
+                     f'LoadState {after.load_state!r} after the stop is neither loaded nor not-found')
+    states = after.needing(('active_state', 'sub_state'))
+    if isinstance(states, Fault):
+        return states
+    active, sub = states.active_state, states.sub_state
     if active in ('inactive', 'failed') and sub not in RESTARTING:
         return None
-    refused = answer('show', after, None, ('InvocationID',))
-    if refused is not None:
-        return refused
+    ids = states.needing(('invocation_id', *(('environment',) if record.get('mark') else ())))
+    if isinstance(ids, Fault):
+        return ids
     if not (record.get('invocation_id') or record.get('mark')):
         return Fault('stop not proven', 'recorded identity', None, f'the record holds no InvocationID: the {active}/'
                                                                    f'{sub} invocation at its name is not proven another')
-    if not ours_to_stop(record, after):
+    if not ours_to_stop(record, ids):
         return None  # another invocation at the name: ours is gone
     return Fault('stop not proven', 'unit stop', None,
                  f'the recorded invocation is still {active}/{sub} after its stop (exit {stopped.get("exit")})')
 
 
-def stop_proven(record: dict, before: dict | None, stopped: dict, reread, blocking: bool = True) -> tuple:
-    """DC-PK1-LIFE N2, the one decision of a stop by name (cleanup's units and queued services, the teardown's units
-    and scopes, the guardian's forget): (None, after) when proven, else (the Fault, after). A blocking stop that exited
-    0 after a settled, valid `before` (`settled_before`) proves it without another read (after None). Every other stop
-    (refused, timed out, queued, or of an unsettled invocation) is proven only by `reread()`'s (answer, fault) after
-    it (`ended_after`). An empty cgroup never proves a stop. `before` None: a scope, which has no Restart= and no
-    answer before its stop; a blocking stop of it that exited 0 proves it."""
-    if blocking and stopped.get('exit') == 0 and (before is None or settled_before(before)):
-        return None, None
-    after, fault = reread()
-    return ended_after(record, after, fault, stopped), after
+class Proven:
+    """DC-PK1-LIFE P2: a stop `stop_proven` proved (a module-private token: nothing else makes one). `after` is the
+    Answer read after the stop that proved it, or None for a blocking stop that exited 0 after a settled Answer.
+    Writing a row stopped and forgetting a group take one (`proven_all`, `Manifest.forget_proven`)."""
+
+    __slots__ = ('record', 'after', 'parts')
+
+    def __init__(self, token, record, after, parts=()):
+        if token is not _TOKEN:
+            raise TypeError('a Proven is made only by lifecycle.stop_proven')
+        self.record, self.after, self.parts = record, after, tuple(parts)
+
+    def __copy__(self):
+        raise TypeError('a Proven is not copied')
+
+    def __deepcopy__(self, memo):
+        raise TypeError('a Proven is not copied')
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('a Proven is not pickled')
+
+
+
+
+def stop_proven(record: dict, before: 'Answer | Fault', stopped: dict, reread, blocking: bool = True) -> 'Proven | Fault':
+    """DC-PK1-LIFE N2, P2, the one decision of a stop by name (cleanup's units and queued services, the teardown's units
+    and scopes, the guardian's forget): the Proven, or the Fault. Only a blocking stop that exited 0 after a settled
+    `before` Answer (Amendment 1, `settled_before`) proves without another read. Every other stop (refused, timed out,
+    queued, of an unsettled invocation, or of an object with no settled Answer before it: a scope, a Fault) is proven
+    only by ONE `reread()`'s (answer, fault) after it (`ended_after`). An empty cgroup never proves a stop. `before` is
+    an Answer or a Fault, never None (TypeError): there is no shortcut without a settled Answer (R-301)."""
+    if not isinstance(before, (Answer, Fault)):
+        raise TypeError(f'stop_proven takes an Answer or a Fault before the stop, not {type(before).__name__} (P2)')
+    if blocking and stopped.get('exit') == 0 and settled_before(before):
+        return Proven(_TOKEN, record, None)
+    raw, fault = reread()
+    why = ended_after(record, answer('show', raw, fault, ('load_state', 'invocation_id?')), stopped)
+    return why if why is not None else Proven(_TOKEN, record, raw)
+
+
+def proven_all(verdicts, problems) -> 'Proven | None':
+    """P2: a group's stops proven: every verdict a Proven (made by stop_proven) and no problem. None otherwise."""
+    verdicts = list(verdicts)
+    if problems or not all(isinstance(v, Proven) for v in verdicts):
+        return None
+    return Proven(_TOKEN, None, None, verdicts)
 
 
 def stat_unparsed(pid: int, exc: Exception) -> OSError:
@@ -287,22 +447,53 @@ class Verified(int):
     manager's answer, for a unit's MainPID): the descriptor itself, so a row's `fd` is polled, duplicated and released
     as any descriptor, with its `claim` and `cgroup` (the path read). Only `verify` makes one, and `held_again` the dup
     of one (the same process: a pidfd names a process, never a number); `send` signals nothing else (lead ruling Q-N1).
-    """
 
-    def __new__(cls, fd: int, claim: Claim, cgroup: str):
+    DC-PK1-LIFE P7 (PK1-R-317): its constructor takes a module-private token, so no copy, pickle, subclass or direct
+    construction makes one (copy, deepcopy and pickling raise TypeError), and `send` checks before every signal that
+    the descriptor still names the claim's process (`held_pid`)."""
+
+    def __new__(cls, token, fd: int, claim: Claim, cgroup: str):
+        if token is not _TOKEN or cls is not Verified:
+            raise TypeError('a Verified is made only by lifecycle.verify and held_again')
         held = super().__new__(cls, fd)
         held.claim, held.cgroup = claim, cgroup
         return held
 
-    def __getnewargs__(self):
-        return int(self), self.claim, self.cgroup
+    def __copy__(self):
+        raise TypeError('a Verified is not copied: hold it again (held_again)')
+
+    def __deepcopy__(self, memo):
+        raise TypeError('a Verified is not copied: hold it again (held_again)')
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('a Verified is not pickled')
+
+    def __init_subclass__(cls, **kw):
+        raise TypeError('a Verified is not subclassed')
 
 
 def held_again(fd: int) -> int:
     """os.dup of a held pidfd (a group snapshot's copy): a Verified's dup is a Verified of the same claim, any other
     descriptor's a plain one (never signalled: `send`). Raises the dup's OSError."""
     dup = os.dup(fd)
-    return Verified(dup, fd.claim, fd.cgroup) if isinstance(fd, Verified) else dup
+    return Verified(_TOKEN, dup, fd.claim, fd.cgroup) if isinstance(fd, Verified) else dup
+
+
+def held_pid(fd: int) -> int | None:
+    """P7: the pid the pidfd `fd` names now (its /proc/self/fdinfo `Pid:` line; -1 once the process ended), or None
+    when the descriptor is not a pidfd. A read that failed is raised with its step, `pidfd fdinfo` (its caught form
+    enters it: the process is then neither signalled nor counted ended)."""
+    try:
+        text = Path(f'/proc/self/fdinfo/{int(fd)}').read_text()
+    except OSError as exc:
+        raise at_step(exc, 'pidfd fdinfo')
+    for line in text.splitlines():
+        if line.startswith('Pid:'):
+            try:
+                return int(line.split(':', 1)[1])
+            except ValueError:
+                return None
+    return None
 
 
 class Refused(NamedTuple):
@@ -315,11 +506,14 @@ class Refused(NamedTuple):
     faults: tuple
 
 
+PID_BOUND = 2 ** 31 - 1  # a pid_t (pidfd_open's argument): a larger number is never a process (DC-PK1-LIFE P6)
+
+
 def claim_refusal(claim: Claim) -> str | None:
     """Why `claim` cannot be verified as it stands (a pid that is not a positive int, a start or a cgroup that is not a
     non-empty string), or None."""
     pid, start, cgroup = claim
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 1 <= pid <= PID_BOUND:
         return f'field pid: {pid!r} is not a process id'
     if not isinstance(start, str) or not start:
         return f'field start: {start!r} is not a start time'
@@ -364,6 +558,9 @@ def verify(claim: Claim, what: str, read_cgroup=None, recheck=None) -> 'Verified
             at_step(exc, 'process cgroup')
             fault = Fault(what, 'process cgroup', exc.errno, str(exc))
             record.enter(fault, exc)
+        except ValueError as exc:  # P6 (PK1-R-308): a /proc/<pid>/cgroup that does not decode is unchecked, released
+            fault = Fault(what, 'process cgroup', None, f'/proc/{pid}/cgroup does not decode: {type(exc).__name__}: {exc}')
+            record.enter(fault)
         else:
             if cg is None:
                 outcome = 'gone'
@@ -381,7 +578,7 @@ def verify(claim: Claim, what: str, read_cgroup=None, recheck=None) -> 'Verified
             if fault is not None:
                 record.enter(fault)
         if fault is None and outcome != 'gone':
-            return Verified(fd, claim, cg)
+            return Verified(_TOKEN, fd, claim, cg)
         release(fd, 'pidfd close', f'pidfd of {pid} not released')
         return Refused(outcome, fault, record.ordered())
 
@@ -504,6 +701,11 @@ class Fault(NamedTuple):
         code = errno.errorcode.get(self.errno, '') if self.errno is not None else ''
         parts = [part for part in (f'step={self.step}' if self.step else '', f'errno={code}' if code else '') if part]
         return f'{"; ".join(parts)}: {self.text}' if parts else self.text
+
+
+# P2: what a stop has before it when nothing was asked (a scope, a queued service's readback): it is proven only by
+# the answer read after it. A marker, never entered in a ledger.
+NOT_ASKED = Fault('no answer before the stop', 'unit show', None, 'proven only by the answer read after the stop')
 
 
 class Observation(NamedTuple):
@@ -1332,20 +1534,18 @@ class Manifest:
         elif kind == 'unit':
             rec = {'name': item['name'], 'runtime_dir': item['runtime_dir'], 'role': item.get('role', '')}
             if item.get('group'):
-                state, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
-                refused = manager_fault('show', state, fault)  # DC-PK1-LIFE M2 (PK1-R-112): checked before use
-                if refused is not None:
-                    raise ValueError(f'group unit {rec["name"]}: {refused.what}: {refused.render()}: not registered')
-                cg = state.get('ControlGroup')
-                ident = cgroup_id(cg) if cg else None
-                if not ident or not state.get('InvocationID'):
+                raw, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
+                # DC-PK1-LIFE M2, P1 (PK1-R-112, PK1-R-314): checked before use; a ControlGroup, an InvocationID or a
+                # MainPID (an int, 0 for a unit without a main process) missing, empty or malformed refuses it by name.
+                state = answer('show', raw, fault, ('control_group', 'invocation_id', 'main_pid0'))
+                if isinstance(state, Fault):
+                    raise ValueError(f'group unit {rec["name"]}: {state.what}: {state.render()}: not registered')
+                cg = state.control_group
+                ident = cgroup_id(cg)
+                if not ident:
                     raise ValueError(f'group unit {rec["name"]}: identity not readable')
-                rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state['InvocationID'])
-                try:
-                    pid = int(state.get('MainPID') or '0')
-                except ValueError:
-                    raise ValueError(f'group unit {rec["name"]}: field MainPID: {state.get("MainPID")!r} does not '
-                                     f'parse: not registered') from None
+                rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state.invocation_id)
+                pid = state.main_pid
                 if pid > 0:
                     try:
                         start = start_time(pid)
@@ -1433,14 +1633,14 @@ class Manifest:
         its cgroup read: why it is not the unit's main process (the answer refused or without its fields, another
         MainPID, InvocationID or ControlGroup), or None."""
         what = f'main process {pid} of {rec["name"]} not verified'
-        again, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
-        refused = answer('show', again, fault, ('MainPID', 'InvocationID', 'ControlGroup'))
-        if refused is not None:
-            return refused._replace(what=what)
-        for field, want in (('MainPID', str(pid)), ('InvocationID', rec['invocation_id']), ('ControlGroup', rec['cgroup'])):
-            if again.get(field) != want:
-                return Fault(what, 'identity check', None,
-                             f'field {field}: the manager now names {again.get(field)!r}, not {want!r}')
+        raw, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
+        again = answer('show', raw, fault, ('main_pid', 'invocation_id', 'control_group'))
+        if isinstance(again, Fault):
+            return again._replace(what=what)
+        for field, want in (('main_pid', pid), ('invocation_id', rec['invocation_id']), ('control_group', rec['cgroup'])):
+            if again.field(field) != want:
+                return Fault(what, 'identity check', None, f'field {Answer.PROPERTY[field]}: the manager now names '
+                                                           f'{again.field(field)!r}, not {want!r}')
         return None
 
     def group_snapshot(self, group: str) -> 'Manifest':
@@ -1478,11 +1678,19 @@ class Manifest:
     def forget_group(self, group: str) -> list[Fault]:
         """Only after proof: the later whole cleanup owns facilities, not the already released group. Each pidfd of the
         group is released in its own boundary and the group's rows are forgotten whatever a close returned (FIX6-N1):
-        never raises; the faults (`pidfd close`) are returned for the caller's record (as `close`)."""
+        never raises; the faults (`pidfd close`) are returned for the caller's record (as `close`). DC-PK1-LIFE P2: the
+        product calls it only through `forget_proven` (a guard rule refuses any other call site)."""
         faults = release_rows([p for p in self.processes if p.get('group') == group])
         for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
             setattr(self, kind, [r for r in getattr(self, kind) if r.get('group') != group])
         return faults
+
+    def forget_proven(self, group: str, proven: 'Proven') -> list[Fault]:
+        """DC-PK1-LIFE P2 (PK1-R-301): forgetting a group takes the group's Proven (`proven_all` over the teardown's
+        stop_proven verdicts); anything else is a TypeError and nothing is forgotten."""
+        if not isinstance(proven, Proven):
+            raise TypeError(f'forget_proven takes a Proven, not {type(proven).__name__} (DC-PK1-LIFE P2)')
+        return self.forget_group(group)
 
     def describe(self) -> dict:
         strip = lambda rows: [{k: v for k, v in r.items() if k != 'fd'} for r in rows]  # noqa: E731
@@ -1498,24 +1706,52 @@ class Manifest:
         or their cleanup."""
         # A key that is absent (a manifest persisted before protected_paths) is legacy and fail-closed. A present
         # empty mapping means the paths are known. Manifest.__init__ cannot tell those apart from a missing argument.
-        rows = described.get('processes', [])
-        # DC-PK1-LIFE N1 (PK1-R-205): every row validated before any is held (no pidfd left by a row that came first).
-        if not isinstance(rows, list):
-            raise ValueError(f'manifest processes: {type(rows).__name__} is not a list of rows')
-        for n, p in enumerate(rows, 1):
-            why = claim_refusal(Claim(p.get('pid'), p.get('start'), p.get('cgroup') or '/')) if isinstance(p, dict) \
-                else f'{type(p).__name__} is not a row'
-            if why is not None:
-                raise ValueError(f'manifest process row {n}: {why}: the manifest is not restored')
+        rows = Manifest.restorable(described)
         m = Manifest(real_env, described.get('protected', []), described.get('protected_paths'))
         m.legacy_manifest = 'protected_paths' not in described
-        for p in rows:
-            m.processes.append(reheld(p, 'restore'))
         m.cgroups = [dict(c) for c in described.get('cgroups', [])]
         m.units = [dict(u) for u in described.get('units', [])]
         m.scopes = [dict(s) for s in described.get('scopes', [])]
         m.roots = [dict(r) for r in described.get('roots', [])]
+        try:  # P6: the first hold comes after every row was validated; a hold that raises releases what was held
+            for p in rows:
+                m.processes.append(reheld(p, 'restore'))
+        except BaseException as exc:
+            faults = release_rows(m.processes)
+            if faults:
+                exc.add_note(f'then {named(faults)}')
+            raise
         return m
+
+    @staticmethod
+    def restorable(described) -> list:
+        """DC-PK1-LIFE N1, M5, P6 (PK1-R-205, PK1-R-308): a persisted describe() validated WHOLE before any row is held:
+        an object whose rows of each kind are a list of objects; each process row a claim (a pid in [1, PID_BOUND], a
+        non-empty start, a cgroup path when it records one); each scope a non-empty name and a cgroup that is null or a
+        path. A ValueError naming the kind, the row and the field otherwise. The process rows."""
+        if not isinstance(described, dict):
+            raise ValueError(f'manifest: {type(described).__name__} is not an object: the manifest is not restored')
+        for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
+            rows = described.get(kind, [])
+            if not isinstance(rows, list):
+                raise ValueError(f'manifest {kind}: {type(rows).__name__} is not a list of rows')
+            for n, row in enumerate(rows, 1):
+                if not isinstance(row, dict):
+                    raise ValueError(f'manifest {kind} row {n}: {type(row).__name__} is not a row: the manifest is not '
+                                     f'restored')
+        for n, p in enumerate(described.get('processes', []), 1):
+            why = claim_refusal(Claim(p.get('pid'), p.get('start'), p.get('cgroup') or '/'))
+            if why is not None:
+                raise ValueError(f'manifest process row {n}: {why}: the manifest is not restored')
+        for n, s in enumerate(described.get('scopes', []), 1):
+            name, cgroup = s.get('name'), s.get('cgroup')
+            if not isinstance(name, str) or not name:
+                raise ValueError(f'manifest scopes row {n}: field name: {name!r} is not a unit: the manifest is not '
+                                 f'restored')
+            if cgroup is not None and (not isinstance(cgroup, str) or not cgroup.startswith('/')):
+                raise ValueError(f'manifest scopes row {n}: field cgroup: {cgroup!r} is not a cgroup path: the manifest '
+                                 f'is not restored')
+        return described.get('processes', [])
 
     def command_bound(self) -> Deadline:
         """One systemctl call of a cleanup: SYSTEMCTL_S, clamped to the cleanup's deadline when one runs."""
@@ -1576,16 +1812,14 @@ class Manifest:
     def service_view(state: dict, mark: str | None) -> dict:
         """What a record keeps of the manager's answer about a service: never its environment, only whether it holds
         the mark."""
-        return {**{k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID',
-                                              'ControlGroup', 'MainPID', 'error')},
-                'marked': marked(state.get('Environment'), mark)}
+        return {**Answer.view(state, SERVICE_ROW), 'marked': marked(Answer.printed(state, 'environment'), mark)}
 
     @staticmethod
     def service_ours(s: dict, state: dict) -> bool:
         """Whether the loaded unit at the registered service's name is that service: the InvocationID of its first
         sight, or (an invocation the sight did not see: it restarted) the measurement's mark in its environment. This
         is `ours_to_stop` (DC-LOW24-CLEANUP-3 E1)."""
-        return ours_to_stop(s, state)
+        return isinstance(state, Answer) and ours_to_stop(s, state)
 
     def service_instance_gone(self, record: dict, state: dict) -> tuple[bool, 'Observation | None']:
         """Whether a not-loaded service's recorded instance has no process left (FLAKE-48/54).
@@ -1597,7 +1831,8 @@ class Manifest:
         cgroup, or a record with no cgroup identity is not proof. The cgroup observation is returned so the caller
         enters its faults in that object's stop stage: nothing is dropped because a later step may read the cgroup
         again (DC-LOW24-CLEANUP-2 D1). Returns (gone, observation) or (False, None) when no read was made."""
-        if not self.not_loaded(state) or state.get('MainPID') != '0':
+        shape = answer('show', state, None, ('load_state', 'main_pid0', 'control_group?', 'invocation_id?'))
+        if not self.not_loaded(state) or not isinstance(shape, Answer) or shape.main_pid != 0:
             return False, None
         if record.get('cgroup') is None or record.get('dev') is None or record.get('ino') is None:
             return False, None
@@ -1617,34 +1852,38 @@ class Manifest:
         the cgroup again. A manager call that did not complete is the service's fault in `ledger` (E2), and so is a
         record with neither an InvocationID nor a mark while a unit is loaded at its name (`identity_unrecorded`, E1)."""
         ledger = Ledger() if ledger is None else ledger
-        state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
-        ledger.add('stop', manager_fault('show', state, fault))  # N2 (PK1-R-206): a non-zero answer too, at once
-        row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(state, s.get('mark')),
+        raw, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
+        # N2, P1 (PK1-R-206, PK1-R-300): a non-zero answer, or one without a field the decision reads (LoadState; a
+        # loaded unit's ActiveState, SubState and InvocationID), is the service's fault at once; it is then not stopped
+        # by name and its proof fails.
+        state = unit_answer(raw, fault, s)
+        ledger.add('stop', state if isinstance(state, Fault) else None)
+        row = {'name': s['name'], 'invocation_id': s.get('invocation_id'), 'seen': self.service_view(raw, s.get('mark')),
                'stopped': False}
 
         def remember(decided: dict, seen: 'Observation | None') -> None:
             """The ControlGroup, MainPID and cgroup read this decision used (FL48-R-104)."""
-            row['seen']['ControlGroup'] = decided.get('ControlGroup')
-            row['seen']['MainPID'] = decided.get('MainPID')
+            row['seen'].update(Answer.view(decided, ('control_group', 'main_pid')))
             row['cgroup_read'] = None if seen is None else seen.outcome
 
         def enter(seen: 'Observation | None') -> None:
             """FL48-R-101: this read's faults are the stop stage's. A later read does not stand in for them."""
             ledger.note('stop', seen)
 
-        if state.get('exit') != 0:
+        unrecorded = identity_unrecorded(s, loaded_answer(raw, fault))
+        if isinstance(state, Fault):
+            ledger.add('stop', unrecorded)
             row['result'] = 'unreadable'
-        elif state.get('LoadState') != 'loaded':
-            gone, seen = self.service_instance_gone(s, state)
+        elif state.load_state != 'loaded':
+            gone, seen = self.service_instance_gone(s, raw)
             enter(seen)
-            remember(state, seen)
+            remember(raw, seen)
             if gone:
                 row['stopped'] = True
                 row['result'] = 'gone_before_stop'
             else:
                 row['result'] = 'not_loaded'
         elif not ours_to_stop(s, state):
-            unrecorded = identity_unrecorded(s, state)
             ledger.add('stop', unrecorded)
             row['result'] = 'another_unit' if unrecorded is None else 'not stopped: not proven ours'
         else:
@@ -1673,20 +1912,21 @@ class Manifest:
         """Whether the manager answers the registered service stopped for good: not loaded, inactive or failed with no
         restart pending, or the unit at its name of another origin; and what it answered. A show that did not complete
         is the service's fault in `ledger` (E2)."""
-        state, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
+        raw, fault = caught_manager('unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))
         # DC-PK1-LIFE M2 (PK1-R-111): the readback re-checks E1 before anything reads back stopped. A loaded unit at
         # the name of a record with neither an InvocationID nor a mark is not proven ours whatever its ActiveState: a
         # fault of this readback, and the view says so (`proven_ours`), so the row never says the object stopped.
-        unrecorded = identity_unrecorded(s, state)
-        # DC-PK1-LIFE N2 (PK1-R-203, PK1-R-206): the queued stop is decided by stop_proven's answer after it
-        # (`ended_after`). An answer refused or without a field it reads is a fault the moment it is read, which a later
-        # answer never removes; a recorded invocation still running is not yet stopped (the wait goes on).
-        verdict = ended_after(s, state, fault, {'exit': 'queued'})
+        unrecorded = identity_unrecorded(s, loaded_answer(raw, fault))
+        # DC-PK1-LIFE N2, P2 (PK1-R-203, PK1-R-206): the queued stop is decided by stop_proven on the answer after it
+        # (a queued stop proves nothing by itself). An answer refused or without a field it reads is a fault the moment
+        # it is read, which a later answer never removes; a recorded invocation still running is not yet stopped (the
+        # wait goes on).
+        verdict = stop_proven(s, NOT_ASKED, {'exit': 'queued'}, lambda: (raw, fault), blocking=False)
         if ledger is not None:
-            ledger.add('readback', verdict if verdict is not None and verdict.what != 'stop not proven' else None)
+            ledger.add('readback', verdict if isinstance(verdict, Fault) and verdict.what != 'stop not proven' else None)
             ledger.add('readback', unrecorded)
-        done = verdict is None or unrecorded is not None  # FIX6-N3: no proven origin is not waited for; it failed
-        view = self.service_view(state, s.get('mark'))
+        done = isinstance(verdict, Proven) or unrecorded is not None  # FIX6-N3: no proven origin is not waited for
+        view = self.service_view(raw, s.get('mark'))
         if unrecorded is not None:
             view['proven_ours'] = False
         return done, view
@@ -1801,16 +2041,19 @@ class Manifest:
             steps['units'].append(row)
 
             def stop_unit(u=u, ledger=ledger, row=row):
+                state = NOT_ASKED
                 if u.get('cgroup'):
                     seen = ledger.note('stop', caught_cgroup_state(u['cgroup'], (u['dev'], u['ino'])))
                     row['cgroup_before'] = seen.recorded()
-                    state = managed(ledger, 'stop', 'unit show', lambda: self.scope_state(
+                    raw, fault = caught_manager('unit show', lambda: self.scope_state(
                         u['name'], u['runtime_dir'], props=PROPS + ',SubState'))
-                    row['show'] = {k: state.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID',
-                                                             'error')}
-                    if state.get('exit') is not None:  # N2 (PK1-R-204): a non-zero answer is a fault at once
-                        ledger.add('stop', manager_fault('show', state, None))
-                    ledger.add('stop', identity_unrecorded(u, state))
+                    row['show'] = Answer.view(raw, SHOW_ROW)
+                    # N2, P1 (PK1-R-204, PK1-R-300, PK1-R-314): a call that did not complete, a non-zero answer and an
+                    # answer without a field the decision reads are each a fault at once; the unit is then not
+                    # stopped by name and the proof fails.
+                    state = unit_answer(raw, fault, u)
+                    ledger.add('stop', fault or (state if isinstance(state, Fault) else None))
+                    ledger.add('stop', identity_unrecorded(u, loaded_answer(raw, fault)))
                     # E1 is required; the DC-2 descriptor condition stays beside it. Unreadable without a match of
                     # the registered dev/inode under this read's own descriptor: not ours to stop.
                     if seen.fault is not None and not seen.confirmed:
@@ -1820,7 +2063,7 @@ class Manifest:
                     if seen.outcome in ('removed', 'replaced'):  # never stop a new unit at the old name
                         row.update(stopped_mono=time.monotonic(), exit=0, result=seen.outcome)
                         return
-                    if not ours_to_stop(u, state):
+                    if not isinstance(state, Answer) or not ours_to_stop(u, state):
                         row.update(stopped_mono=time.monotonic(), exit=None, result='not stopped: not proven ours')
                         return
                 # A unit without a recorded identity belongs to the measurement's own private manager: by name.
@@ -1830,13 +2073,15 @@ class Manifest:
                 row.update(stopped_mono=time.monotonic(), **stopped,
                            result='stopped' if stopped.get('exit') == 0 else 'stop_failed')
                 if u.get('cgroup'):
-                    # N2 (PK1-R-204): stop_proven decides, Amendment 1 as in the teardown; never the empty cgroup.
-                    why, again = stop_proven(u, state, stopped, lambda: caught_manager('unit show', lambda: (
-                        self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
-                    if again is not None:
-                        row['show_after_stop'] = {k: again.get(k) for k in ('exit', 'LoadState', 'ActiveState',
-                                                                            'SubState', 'InvocationID', 'error')}
-                    ledger.add('stop', why)
+                    # N2, P2 (PK1-R-204): stop_proven decides, Amendment 1 as in the teardown; never the empty cgroup.
+                    again = {}
+                    verdict = stop_proven(u, state, stopped, lambda: again.setdefault('raw', caught_manager(
+                        'unit show', lambda: self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
+                    if 'raw' in again:
+                        row['show_after_stop'] = Answer.view(again['raw'][0], AFTER_ROW)
+                    if isinstance(verdict, Fault):
+                        ledger.add('stop', verdict)
+                        row['result'] = 'stop_unproven'
             guarded(ledger, 'stop', stop_unit)
 
         # A scope registered before it had a cgroup has only its name: the manager is asked to stop it by that name.
@@ -1979,8 +2224,12 @@ class Manifest:
                 ledger = ledger_of(s)
 
                 def unloaded(name=s['name'], ledger=ledger):
-                    last['state'] = managed(ledger, 'readback', 'unit show', lambda: self.scope_state(name))
-                    return self.not_loaded(last['state'])
+                    raw, fault = caught_manager('unit show', lambda: self.scope_state(name))
+                    last['state'] = raw
+                    # P1 (PK1-R-314): every answer checked when it is read; a Fault stays, a later answer never removes it
+                    checked = answer('show', raw, fault, ('load_state', 'control_group?', 'invocation_id?'))
+                    ledger.add('readback', fault or (checked if isinstance(checked, Fault) else None))
+                    return self.not_loaded(raw)
                 # DC-R23c item 3 (M4T03R23-403): a readback that completed after the bound is not proven unloaded.
                 got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(unloaded, 0.1)
                 state = last['state']
@@ -2061,6 +2310,8 @@ class Manifest:
         bound = Deadline(deadline)
         steps: dict = {'order': [], 'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
+        verdicts: list = []  # P2: every stop_proven verdict of the group; forget_proven takes their Proven
+        self.group_proven = None
 
         def interrupted():
             return bound.expired() or (cancel is not None and cancel.is_set())
@@ -2099,25 +2350,31 @@ class Manifest:
                 # DC-LOW24-CLEANUP-3 E1 (fix 5c): a unit with a recorded identity is stopped by name only while
                 # `ours_to_stop` holds for its record and the manager's answer. A refusal is named in its step; a show
                 # that did not complete or a record without an InvocationID fails the proof.
-                answer, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir'],
-                                                                                     props=PROPS + ',SubState'))
-                shown = {k: answer.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'InvocationID', 'error')}
-                if ours_to_stop(u, answer):
+                raw, fault = caught_manager('unit show', lambda: self.scope_state(u['name'], u['runtime_dir'],
+                                                                                  props=PROPS + ',SubState'))
+                shown = Answer.view(raw, SHOW_ROW)
+                # P1 (PK1-R-300, PK1-R-314): the first answer checked for every field the decision reads; a Fault is
+                # the unit's fault at once, and the unit is then not stopped by name (its proof fails).
+                first = unit_answer(raw, fault, u)
+                if isinstance(first, Answer) and ours_to_stop(u, first):
                     stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
-                    # DC-PK1-LIFE M2, N2 (PK1-R-101, PK1-R-203): stop_proven decides; a stop the manager refused, or of
-                    # an invocation it showed unsettled, is proven only by its checked answer after the stop.
-                    why, again = stop_proven(u, answer, stopped, lambda: caught_manager('unit show', lambda: (
-                        self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
-                    if again is not None:
-                        shown_after = {k: again.get(k) for k in ('exit', 'LoadState', 'ActiveState', 'SubState',
-                                                                  'InvocationID', 'error')}
-                    ledger.add('stop', why)
+                    # DC-PK1-LIFE M2, N2, P2 (PK1-R-101, PK1-R-203): stop_proven decides; a stop the manager refused, or
+                    # of an invocation it showed unsettled, is proven only by its checked answer after the stop.
+                    again = {}
+                    verdict = stop_proven(u, first, stopped, lambda: again.setdefault('raw', caught_manager(
+                        'unit show', lambda: self.scope_state(u['name'], u['runtime_dir'], props=SERVICE_PROPS))))
+                    if 'raw' in again:
+                        shown_after = Answer.view(again['raw'][0], AFTER_ROW)
+                    verdicts.append(verdict)
+                    ledger.add('stop', verdict if isinstance(verdict, Fault) else None)
                 else:
                     stopped = {'exit': None, 'result': 'not stopped: not proven ours'}
-                    # N2 (PK1-R-203): an answer that did not complete or exited non-zero is a fault of its own.
-                    why = manager_fault('show', answer, fault) or identity_unrecorded(u, answer)
-                    if why is not None:
-                        problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
+                    # N2, P1 (PK1-R-203, PK1-R-300): an answer that did not complete, exited non-zero or lacks a field
+                    # the decision reads is a fault of its own.
+                    for why in (first if isinstance(first, Fault) else None,
+                                identity_unrecorded(u, loaded_answer(raw, fault))):
+                        if why is not None:
+                            problems.append(f'unit {u["name"]}: {why.what}: {why.render()}')
             else:  # a unit registered without an identity, of the measurement's private manager: by name, unchanged
                 stopped = stopped_by(ledger, lambda: self.systemctl(['stop', u['name']], u['runtime_dir']))
             step = {'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(), **stopped}
@@ -2145,14 +2402,16 @@ class Manifest:
                     stopped = {'exit': 0, 'result': seen.outcome}
                 else:
                     stopped = stopped_by(ledger, lambda: self.systemctl(['stop', s['name']], rt))
-                    # DC-PK1-LIFE N2 (PK1-R-204): a scope's blocking stop that exited 0 proves it (no Restart=); a
-                    # refused or timed-out one only a checked answer after it that the recorded invocation is gone.
-                    why, again = stop_proven(s, None, stopped, lambda: caught_manager(
-                        'unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS)))
-                    ledger.add('stop', why)
-                    if again is not None:
-                        stopped = {**stopped, 'show_after_stop': {k: again.get(k) for k in (
-                            'exit', 'LoadState', 'ActiveState', 'SubState', 'InvocationID', 'error')}}
+                    # DC-PK1-LIFE N2, P2 (PK1-R-204, PK1-R-301): a scope has no answer before its stop, so its stop is
+                    # proven only by ONE checked answer after it that the recorded invocation is gone (a merged start
+                    # that left it active/running is a Fault); never by the stop's exit 0 alone.
+                    again = {}
+                    verdict = stop_proven(s, NOT_ASKED, stopped, lambda: again.setdefault('raw', caught_manager(
+                        'unit show', lambda: self.scope_state(s['name'], props=SERVICE_PROPS))))
+                    verdicts.append(verdict)
+                    ledger.add('stop', verdict if isinstance(verdict, Fault) else None)
+                    if 'raw' in again:
+                        stopped = {**stopped, 'show_after_stop': Answer.view(again['raw'][0], AFTER_ROW)}
                 after = read(ledger, 'stop', s['cgroup'], ident)
                 row = {'name': s['name'], 'role': s.get('role', ''), 'path': s['cgroup'], 'stop': stopped,
                        'stopped_mono': time.monotonic(), 'result': after.recorded(),
@@ -2173,8 +2432,12 @@ class Manifest:
                 last: dict = {}
 
                 def unloaded():
-                    last['state'] = self.scope_state(s['name'])
-                    return self.not_loaded(last['state'])
+                    raw, fault = caught_manager('unit show', lambda: self.scope_state(s['name']))
+                    last['state'] = raw
+                    # P1 (PK1-R-314): every answer checked when it is read; a Fault stays, a later answer never removes it
+                    checked = answer('show', raw, fault, ('load_state', 'control_group?', 'invocation_id?'))
+                    ledger.add('readback', fault or (checked if isinstance(checked, Fault) else None))
+                    return self.not_loaded(raw)
                 # DC-R23c item 3 (M4T03R23-403): a readback that completed after the bound is not proven unloaded.
                 got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(unloaded, 0.1, until=interrupted)
                 state = last['state']
@@ -2332,6 +2595,7 @@ class Manifest:
         verified = bound.call(lambda: list(problems), success=lambda found: not found)
         if not verified.ok and not problems:
             problems.append(f'the group teardown completed {round(verified.late or 0, 3)} s after its deadline')
+        self.group_proven = proven_all(verdicts, problems)  # P2: what forget_proven takes
         return {'ok': not problems, 'problems': problems, 'steps': steps,
                 'elapsed_s': round(time.monotonic() - t0, 3)}
 
@@ -2354,8 +2618,11 @@ class Manifest:
 
     @staticmethod
     def not_loaded(state: dict) -> bool:
-        return state.get('exit') == 0 and state.get('LoadState') == 'not-found' and not state.get('ControlGroup') \
-            and not state.get('InvocationID')
+        """P1: the manager's checked answer that no unit is loaded at the name: exit 0, LoadState not-found, no
+        ControlGroup and no InvocationID."""
+        shown = answer('show', state, None, ('load_state', 'control_group?', 'invocation_id?'))
+        return isinstance(shown, Answer) and shown.load_state == 'not-found' and not shown.control_group \
+            and not shown.invocation_id
 
     def close(self) -> list[Fault]:
         """Release every registered pidfd, each close in its own boundary (LOW24-R-650, `release_rows`): never
@@ -2388,8 +2655,12 @@ def send(held, sig) -> str:
     """Signal one process through a pidfd `verify` held for it (DC-PK1-LIFE N1, lead ruling Q-N1): the identity it
     verified, or nobody. Anything else (None, a raw pidfd or any other int, a Refused) is refused at run time,
     'not_held', before any poll or signal. A failed readiness poll is raised at the step `pidfd poll`, any other failed
-    signal at `signal` (type and errno unchanged)."""
-    if not isinstance(held, Verified):
+    signal at `signal` (type and errno unchanged).
+
+    DC-PK1-LIFE P7 (PK1-R-317): before it signals, the descriptor must still name the process verify held: its
+    /proc/self/fdinfo `Pid:` is the claim's pid (`held_pid`), else 'not_held' (a number closed and reused for another
+    process is never signalled); a failed fdinfo read is raised at the step `pidfd fdinfo`."""
+    if type(held) is not Verified:
         return 'not_held'
     fd = held
     try:
@@ -2398,6 +2669,8 @@ def send(held, sig) -> str:
         raise at_step(exc, 'pidfd poll')
     if done:
         return 'ended'
+    if held_pid(fd) != held.claim.pid:  # P7 (PK1-R-317): the descriptor no longer names the verified process
+        return 'not_held'
     try:
         signal.pidfd_send_signal(fd, sig)
         return 'signalled'

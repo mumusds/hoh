@@ -160,17 +160,19 @@ def not_loaded(state: dict) -> bool:
 
 
 def readable(state: dict) -> bool:
-    """Whether `systemctl --user show` answered: exit 0 with the unit's LoadState (not a failure or a timeout)."""
-    return state.get('exit') == 0 and bool(state.get('LoadState'))
+    """Whether `systemctl --user show` answered: exit 0 with the unit's LoadState (not a failure or a timeout); the
+    checked Answer (DC-PK1-LIFE P1)."""
+    return isinstance(lifecycle.answer('show', state, None, ('load_state',)), lifecycle.Answer)
 
 
 def not_ours(state: dict, invocation: str) -> bool:
     """What a successful read proves (M4T03F1-003): the unit is not loaded, or is loaded as another invocation of the
     name, which is not ours to stop. A failed or timed-out read, our invocation, or a loaded unit without one proves
     neither."""
-    if not readable(state):
+    shown = lifecycle.answer('show', state, None, ('load_state', 'invocation_id?'))
+    if not isinstance(shown, lifecycle.Answer):
         return False
-    return not_loaded(state) or (bool(state.get('InvocationID')) and state.get('InvocationID') != invocation)
+    return not_loaded(state) or (bool(shown.invocation_id) and shown.invocation_id != invocation)
 
 
 def ids(pid: int) -> dict:
@@ -381,9 +383,10 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
 
     def shown(phase: str) -> dict:
         state, fault = lifecycle.caught_manager('unit show', lambda: show(unit, env))
-        # DC-PK1-LIFE N2 (PK1-R-206): a non-zero answer is the pass's fault the moment it is read; a later answer
-        # never removes it.
-        ledger.add(phase, lifecycle.manager_fault('show', state, fault))
+        # DC-PK1-LIFE N2, P1 (PK1-R-206): a non-zero answer, or one without its LoadState (or a loaded unit's
+        # InvocationID), is the pass's fault the moment it is read; a later answer never removes it.
+        checked = lifecycle.unit_answer(state, fault, record, states=False)
+        ledger.add(phase, checked if isinstance(checked, lifecycle.Fault) else None)
         return state
 
     def unsettled(seen) -> bool:
@@ -438,7 +441,8 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     # DC-2 D2 condition stays beside it: some observation of this pass matched the registered dev/inode under its own
     # descriptor (a monotone flag), or the read made for the kill decision completed without a fault.
     described = confirmed or (decision is not None and decision.fault is None)
-    if lifecycle.ours_to_stop(record, state) and described:
+    checked = lifecycle.unit_answer(state, None, record, states=False)
+    if isinstance(checked, lifecycle.Answer) and lifecycle.ours_to_stop(record, checked) and described:
         def stop_unit():
             answer, fault = lifecycle.caught_manager('unit stop', lambda: systemctl(['stop', unit], env))
             ledger.add('stop', fault)
@@ -446,7 +450,7 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
             stop.update(issued=True, systemctl=answer)
         guarded('stop', stop_unit)
     else:
-        ledger.add('stop', lifecycle.identity_unrecorded(record, state))
+        ledger.add('stop', lifecycle.identity_unrecorded(record, lifecycle.loaded_answer(state, None)))
     order.append(stop)
     last: dict = {}
 
@@ -489,10 +493,54 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     elif not readable(state):
         problems.append(f'{unit}: its state is unproven, systemctl show did not answer: {state}')
     elif not not_ours(state, invocation):
-        problems.append(f'{unit} is still loaded: {state}' if state.get('InvocationID') == invocation else
+        problems.append(f'{unit} is still loaded: {state}' if lifecycle.Answer.printed(state, 'invocation_id') == invocation else
                         f'{unit} is loaded without an invocation of its own: unproven: {state}')
     steps.update(cgroup=outcome, unit=state, elapsed_s=round(time.monotonic() - t0, 3))
     return {'ok': not problems, 'problems': problems, 'steps': steps, 'processes': t.describe()}
+
+
+_RIGHT = object()  # module-private: only grant_forward makes a ForwardRight (DC-PK1-LIFE P3)
+
+
+class ForwardRight:
+    """DC-PK1-LIFE P3 (PK1-R-302): the right to forward a signal to the preparation's scope, ONE object holding the
+    leader `verify` held (a Verified: pid, start and the scope's cgroup read after its pidfd) and the scope identity
+    read and matched (its unit, cgroup, dev/inode and InvocationID from a checked Answer naming that unit and cgroup).
+    Only `grant_forward` makes one, after both. Wrap.run forwards a pending signal only while it holds one (`forward`
+    is called under `self.right`, a guard rule) and clears it as the FIRST action of any fault of the gate or the run,
+    so a signal pending after such a fault is never forwarded."""
+
+    __slots__ = ('leader', 'unit', 'cgroup', 'ident', 'invocation_id')
+
+    def __init__(self, token, leader, unit: str, cgroup: str, ident, invocation_id: str):
+        if token is not _RIGHT:
+            raise TypeError('a ForwardRight is made only by prepare_wrap.grant_forward')
+        self.leader, self.unit, self.cgroup, self.ident, self.invocation_id = leader, unit, cgroup, ident, invocation_id
+
+    def __copy__(self):
+        raise TypeError('a ForwardRight is not copied')
+
+    def __deepcopy__(self, memo):
+        raise TypeError('a ForwardRight is not copied')
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('a ForwardRight is not pickled')
+
+
+def grant_forward(leader, scope: dict, ident, shown) -> 'ForwardRight | None':
+    """P3: the forward right, made only when `leader` is a Verified held in the scope's cgroup (or beneath it), the
+    scope's identity `ident` was read, and `shown` is the checked Answer that names the unit, loaded, and that cgroup
+    with an InvocationID: else None (no right, nothing is ever forwarded)."""
+    if type(leader) is not lifecycle.Verified or not ident or not isinstance(shown, lifecycle.Answer):
+        return None
+    shown = shown.needing(('load_state',))
+    if not isinstance(shown, lifecycle.Answer) or shown.load_state != 'loaded':
+        return None
+    cgroup = scope.get('cgroup')
+    if not cgroup or not lifecycle.beneath(leader.cgroup, cgroup) or shown.control_group != cgroup \
+            or shown.id != scope.get('name') or shown.invocation_id != scope.get('invocation_id'):
+        return None
+    return ForwardRight(_RIGHT, leader, scope['name'], cgroup, tuple(ident), shown.invocation_id)
 
 
 class Wrap:
@@ -504,6 +552,7 @@ class Wrap:
         self.exec_id = tag(ls) + time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-' + os.urandom(3).hex()
         self.unit = unit_name(self.exec_id)
         self.pending: list[tuple[int, float]] = []
+        self.right: ForwardRight | None = None  # DC-PK1-LIFE P3: the forward right, cleared first by any fault
         self.rec: dict = {'exec_id': self.exec_id, 'argv': sys.argv, 'command': argv, 'out': str(out),
                           'root': str(root) if root else None, 'locks': ls.describe(), 'gate': ls.gate,
                           'started': now(), 'wrapper': {'pid': os.getpid(), 'start': start_time(os.getpid())},
@@ -597,6 +646,7 @@ class Wrap:
 
     def run(self) -> int:
         out = self.out
+        self.right = None  # DC-PK1-LIFE P3: no forward before grant_forward
         try:
             if out.is_symlink() or not out.is_dir() or any(out.iterdir()):
                 self.say(f'--out {out}: an existing empty directory is required (every preparation writes a fresh one)')
@@ -674,16 +724,15 @@ class Wrap:
                     lifecycle.stat_unparsed(child.pid, exc)
                 leader['error'] = lifecycle.observed(failed, None, '').fault.render()
                 self.say(f'FAIL: the command {child.pid} was not read: {leader["error"]}')
-            # DC-PK1-LIFE M2, N1, N2 (PK1-R-202): the manager's answer is checked (exit 0, Id, ControlGroup and
+            # DC-PK1-LIFE M2, N1, N2, P1 (PK1-R-202): the manager's answer is checked (exit 0, Id, ControlGroup and
             # InvocationID present) before any of its properties is used; an identity it did not verify is never
             # recorded, so no signal is ever forwarded on it.
-            refused = lifecycle.answer('show', state, None, ('Id', 'ControlGroup', 'InvocationID')) if cgroup else None
-            trusted = bool(cgroup and refused is None and state.get('Id') == self.unit
-                           and state.get('ControlGroup') == cgroup)
+            shown = lifecycle.answer('show', state, None, ('id', 'control_group', 'invocation_id')) if cgroup else None
+            trusted = isinstance(shown, lifecycle.Answer) and shown.id == self.unit and shown.control_group == cgroup
             self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
-                                 'invocation_id': state.get('InvocationID') if trusted else None, 'show': state}
-            if refused is not None:
-                self.rec['scope']['show_refused'] = f'{refused.what}: {refused.render()}'
+                                 'invocation_id': shown.invocation_id if trusted else None, 'show': state}
+            if isinstance(shown, lifecycle.Fault):
+                self.rec['scope']['show_refused'] = f'{shown.what}: {shown.render()}'
             self.rec['leader'] = leader
             ok = bool(trusted and ident and leader.get('start'))
             tracked = held['tracked'] = Tracked(cgroup or '/', ident or (0, 0), out)
@@ -697,6 +746,9 @@ class Wrap:
                 if not_held:  # DC-PK1-LIFE M3: recorded here, as a later scan replaces `unreadable` and never sees it again
                     self.rec['leader_not_held'] = [f'{fault.what}: {fault.render()}' for fault in not_held]
                     self.say(f'FAIL: the command {child.pid} was not held at its release: {self.rec["leader_not_held"]}')
+                else:  # P3 (PK1-R-302): the forward right holds the Verified leader and the matched scope identity
+                    held_leader = (tracked.rows.get(child.pid) or {}).get('fd')
+                    self.right = grant_forward(held_leader, self.rec['scope'], ident, shown)
             else:
                 why = self.rec.get('scope_identity_error')
                 self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})'
@@ -707,7 +759,8 @@ class Wrap:
             while True:
                 while self.pending:
                     sig, at = self.pending.pop(0)
-                    forwarded = self.forward(sig, at)
+                    # P3 (PK1-R-302): forwarded only while the forward right is held
+                    forwarded = self.forward(sig, at) if self.right is not None else self.unforwarded(sig, at)
                     forwarded_at = forwarded_at or time.monotonic()
                     if not forwarded:
                         break
@@ -759,6 +812,7 @@ class Wrap:
                     return self.finish(1, result='FAIL', reason='NO_MANIFEST')
             return self.finish(code, result='DONE' if code == 0 else 'FAIL')
         except Exception as exc:  # noqa: BLE001 -- DC-PK1-LIFE M6: the terminal record on every exit
+            self.right = None  # P3: the forward right revoked as the fault's first action
             return self.failed_run(exc, held)
 
     def release_tracked(self, tracked: Tracked) -> bool:
@@ -775,23 +829,35 @@ class Wrap:
         """`sig` to every process of the scope via `--kill-whom=all`, once the unit is still the recorded one.
 
         False otherwise. For a scope, `all` reaches every process in its control group (systemd 252 and later).
+        Wrap.run calls it only while it holds the forward right (P3); `unforwarded` records a signal without it.
         """
         name = signal.Signals(sig).name
         row = {'signal': name, 'received_mono': at, 'forwarded': False}
         scope = self.rec.get('scope') or {}
         state = show(self.unit, self.env)
-        # M2, N1, N2 (PK1-R-202): forwarded only for a scope identity Wrap.run verified (its cgroup and a non-empty
-        # InvocationID) and an answer checked before use that names that same identity.
-        refused = lifecycle.answer('show', state, None, ('ControlGroup', 'InvocationID'))
-        if scope.get('cgroup') and scope.get('invocation_id') and refused is None \
-                and state['ControlGroup'] == scope['cgroup'] and state['InvocationID'] == scope['invocation_id']:
+        # M2, N1, N2, P1 (PK1-R-202, PK1-R-302): forwarded only for a scope identity Wrap.run verified (its cgroup and
+        # a non-empty InvocationID) and a checked answer, loaded, that names that same identity.
+        shown = lifecycle.answer('show', state, None, ('load_state', 'control_group', 'invocation_id'))
+        if scope.get('cgroup') and scope.get('invocation_id') and isinstance(shown, lifecycle.Answer) \
+                and shown.load_state == 'loaded' and shown.control_group == scope['cgroup'] \
+                and shown.invocation_id == scope['invocation_id']:
             r = systemctl(['kill', '--kill-whom=all', f'--signal={name}', self.unit], self.env)
             row.update(systemctl=r, forwarded=r['exit'] == 0, sent_mono=time.monotonic())
         else:
             row['why'] = (f'the scope identity was never verified: {scope.get("show_refused") or scope}'
                           if not (scope.get('cgroup') and scope.get('invocation_id')) else
-                          f'{refused.what}: {refused.render()}' if refused is not None else
+                          f'{shown.what}: {shown.render()}' if isinstance(shown, lifecycle.Fault) else
                           f'the unit is not the recorded one: {state}')
+        return self.signal_row(row)
+
+    def unforwarded(self, sig: int, at: float) -> bool:
+        """DC-PK1-LIFE P3 (PK1-R-302): a pending signal while no forward right is held: recorded, never forwarded."""
+        scope = self.rec.get('scope') or {}
+        return self.signal_row({'signal': signal.Signals(sig).name, 'received_mono': at, 'forwarded': False,
+                                'why': 'no forward right: the scope identity or its leader was never verified: '
+                                       f'{scope.get("show_refused") or self.rec.get("leader_not_held") or scope}'})
+
+    def signal_row(self, row: dict) -> bool:
         if not row['forwarded']:
             append_jsonl(self.out / 'unproven.jsonl', {'step': 'forward', **row, **now()})
         self.rec['signals'].append(row)

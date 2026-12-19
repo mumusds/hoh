@@ -2932,10 +2932,16 @@ class GroupTeardown(unittest.TestCase):
             events.append(('systemctl',tuple(args)));return {'argv':list(args),'exit':0,'stderr':''}
         def fake_remove(path, identity=None):
             events.append(('remove_root',str(path)));return 'removed'
+        def fake_shown(self,name,*args,**kw):
+            # Fix 3 fake extension (DC-PK1-LIFE P2, PK1-R-301): a scope's stop is proven only by the answer read after
+            # it, so the fake manager answers a unit it was asked to stop as gone.
+            if any(e[0]=='systemctl' and e[1][0]=='stop' and e[1][-1]==name for e in events):
+                return dict(GroupTeardown.shown,LoadState='not-found',ActiveState='inactive',SubState='dead',InvocationID='')
+            return GroupTeardown.shown
         with patch.object(lifecycle,'send',fake_send),patch.object(lifecycle,'cgroup_state',fake_state), \
              patch.object(lifecycle,'cgroup_kill',fake_kill),patch.object(lifecycle,'cgroup_signal',fake_csignal), \
              patch.object(lifecycle.Manifest,'systemctl',fake_systemctl),patch.object(lifecycle,'remove_root',fake_remove), \
-             patch.object(lifecycle.Manifest,'scope_state',return_value=GroupTeardown.shown):
+             patch.object(lifecycle.Manifest,'scope_state',fake_shown):
             reply=g.handle({'op':'teardown','group':'release'},[])
             self.assertTrue(reply['ok'],reply);g.teardown_thread.join(12)
         self.assertFalse(g.teardown_thread.is_alive(),'group teardown did not finish')
