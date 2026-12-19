@@ -552,6 +552,8 @@ def grant_forward(leader, scope: dict, ident, shown) -> 'ForwardRight | None':
 
 
 class Wrap:
+    durable = 0  # DC-PK1-LIFE P13: how many of rec['signals'] the last landed write of wrapper.json carried
+
     def __init__(self, out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say,
                  forward_grace: float = FORWARD_GRACE, kill_grace: float = KILL_GRACE):
         self.out, self.ls, self.argv, self.root, self.say = out, ls, argv, root, say
@@ -569,13 +571,23 @@ class Wrap:
 
     def write(self) -> None:
         write_json(self.out / 'wrapper.json', self.rec)
+        self.durable = len(self.rec.get('signals') or ())  # P13: landed, its signal rows are durable
+
+    def unrecorded(self) -> list:
+        """DC-PK1-LIFE P13 (PK1-F6-BODY): the handler state no landed wrapper.json carries yet: the signals on_signal
+        took that are still on the pending list (no forward loop took them) and the signal rows after the last landed
+        write (`durable`). It is what this preparation's terminal record has to record."""
+        rows = (self.rec.get('signals') or [])[self.durable:]
+        return [sig for sig, _at in self.pending] + [signal.Signals[row['signal']] for row in rows]
 
     def finish(self, code: int, **data) -> int:
         """The terminal record (DC-PK1-LIFE M6): written in its own boundary. A record that cannot be written is said,
         with the reason, and the preparation returns 1 (its own code when it already failed), never a traceback.
         DC-PK1-LIFE N4 (PK1-R-214): it carries its reap field, `not run: <reason>` when no reap pass ran.
         DC-PK1-LIFE P12 (PK1-R-600): that rc is a lifecycle.NotWritten, so the Exit whose terminal record this is knows
-        the record was not written (never a signal it let in discharged by it)."""
+        the record was not written (never a signal it let in discharged by it). P13: it names what it had to record,
+        every signal of the handler state no landed record carries (`unrecorded`: the pending list and the rows after
+        the last landed write)."""
         self.rec.update(data, exit=code, ended=now())
         self.rec.setdefault('reap', f'not run: {data.get("reason") or data.get("result") or "the preparation ended"}')
         try:
@@ -583,7 +595,7 @@ class Wrap:
         except OSError as exc:
             why = lifecycle.observed(lifecycle.at_step(exc, 'record write'), None, '').fault.render()
             self.say(f'FAIL: {self.out / "wrapper.json"} not written: {why} (the preparation ended with exit {code})')
-            return lifecycle.NotWritten(code or 1)
+            return lifecycle.NotWritten(code or 1, signals=self.unrecorded())  # P13: what it had to record
         return code
 
     def release_lock(self, quiet: bool = False) -> list[str]:
@@ -670,6 +682,8 @@ class Wrap:
         # this record's write: the Exit writes it again) is recorded and fails the preparation, never rc 0 without it.
         # P12 (PK1-R-600): its rows join the record, and it leaves the pending list, only once the record carrying it
         # was replaced; a write that failed leaves both as they were and is reported to the Exit (NotWritten).
+        # P13 (PK1-F6-BODY): a signal row no landed write carries (the body's write of it failed, and the failure
+        # record's too) is written again here, its code and result as the body left them.
         if self.rec.get('out_checked') is not True:
             return None
         late = list(self.pending)
@@ -677,6 +691,8 @@ class Wrap:
             code, data = 1, {'result': 'FAIL', 'reason': 'WRAPPER_ERROR', 'problems': ex.problems()}
         elif late:
             code, data = self.rec.get('exit') or 1, {'result': 'FAIL'}
+        elif (self.rec.get('signals') or [])[self.durable:]:
+            code, data = self.rec.get('exit', 1), {}
         else:
             return None
         recorded = self.rec['signals']
@@ -737,7 +753,7 @@ class Wrap:
         try:
             self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
             for s in SIGNALS:
-                ex.handler(s, self.on_signal)  # P4: restored on every exit, after the terminal record
+                ex.handler(s, self.on_signal, taken=self.unrecorded)  # P4: restored after the terminal record
             env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
             gate = held['gate'] = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
             child = gate.child
@@ -966,7 +982,8 @@ def _wrap(ex, out, ls, argv, root, say, graces) -> int:
         except OSError as exc:
             why = lifecycle.named(lifecycle.chain_faults(exc, f'{where / "wrapper.json"} not written', 'record write'))
             say(f'FAIL: {problems}; then {why}')
-            return lifecycle.NotWritten(1)  # DC-PK1-LIFE P12: reported to the Exit, not only rc 1
+            # DC-PK1-LIFE P12: reported to the Exit, not only rc 1; P13: this Exit holds no handler, no signal to name
+            return lifecycle.NotWritten(1, signals=())
         say(f'FAIL: {problems} (records: {where})')
         return 1
     ex.terminal(terminal)  # P4: registered first, written last
@@ -1003,7 +1020,8 @@ def _reap_refused(out: Path, say, reason: str) -> int:
         write_json(out / 'reap.json', record)
     except OSError as exc:
         say(f'FAIL: {reason} ({exc})')
-        return lifecycle.NotWritten(1)  # DC-PK1-LIFE P12: --reap's terminal record reports it to its Exit
+        # DC-PK1-LIFE P12: --reap's terminal record reports it to its Exit; P13: that Exit holds no handler (no signal)
+        return lifecycle.NotWritten(1, signals=())
     say(f'FAIL: {reason}')
     return 1
 

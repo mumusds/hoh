@@ -162,7 +162,8 @@ def _terminal_phase(out: Path, rec: dict, say, stop: dict):
     the held signals blocked); the Exit then lets it in and calls this again, which reads the cancel anew and replaces
     the record (bound_json writes through a rename); ex.rc is the previous run's code, so the second run only raises it.
     DC-PK1-LIFE P12 (PK1-R-600): a write that failed raises (it never catches its own), so the Exit takes no signal it let
-    in as recorded by it."""
+    in as recorded by it. P13 (PK1-F6-BODY): the state it reads is stop['signal'] (the cancel the phase's handler took,
+    in the body or let in); its handlers' `taken` reader shows the Exit that state, owed when this write raised."""
     def write(ex) -> int | None:
         rc = ex.rc
         if stop['signal'] is not None:
@@ -275,9 +276,11 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         # P4: the handler's send is a step of its own (a failed poll or signal is entered, never raised into the
         # code it interrupted); a released leader is None (its holder cleared before its release): not_held
         ex.step('SIGTERM', lambda: lifecycle.send(leader, signal.SIGTERM))
+    def taken():  # DC-PK1-LIFE P13: the handler state the terminal record reads: stop['signal'], the cancel it saw
+        return () if stop['signal'] is None else (stop['signal'],)
     handlers = (signal.SIGTERM, signal.SIGHUP)
     for s in handlers:
-        ex.handler(s, forward)  # P4, P9: held to the end, restored by the unwinding after the record on every exit
+        ex.handler(s, forward, taken=taken)  # P4, P9: held to the end, restored by the unwinding after the record
 
     def let_leader_go():
         nonlocal leader
