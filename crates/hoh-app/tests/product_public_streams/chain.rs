@@ -585,21 +585,20 @@ say({'type':'result','uuid':'ka-done','subtype':'success','is_error':False,'resu
             .filter_map(|r| r["payload"]["count"].as_i64())
             .collect();
         assert_eq!(counts, vec![1, 5], "first, then the running total at the end: {raw}");
-        until(&project, &indexed(t2), "1", Duration::from_secs(10)).await?;
-        // FLAKE-88 reproduction: let the next Commander wake commit before reading the index.
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let h = query(&project, "SELECT max(seq) FROM events")?.parse()?;
-        until(&project, &indexed(h), "1", Duration::from_secs(10)).await?;
-        let newest = query(&project, &last_current)?;
-        let commander = query(
+        // FLAKE-88: use the run's last activity at this attempt's settle, as UiRunLastActivityAtH
+        // does. Later Commander wakes can commit another current fact before the query runs.
+        let settled: i64 = query(
             &project,
             &format!(
-                "SELECT count(*) FROM events WHERE seq={newest} AND kind='public.activity' \
-                 AND json_extract(payload_json,'$.attempt_id') LIKE '{run}/trigger/%/turn/%/attempt-%'"
+                "SELECT seq FROM events WHERE run_id='{run}' AND kind='attempt.moved' \
+                 AND json_extract(payload_json,'$.attempt_id')='{attempt}' AND json_extract(payload_json,'$.to')='SETTLED'"
             ),
-        )?;
-        eprintln!("FLAKE-88 t2={t2} latest={newest} Commander activity={commander}");
-        assert_eq!(query(&project, &last_current)?, t2.to_string(), "the usage is t2");
+        )?
+        .parse()?;
+        assert!(settled > t2, "usage must precede settlement");
+        until(&project, &indexed(settled), "1", Duration::from_secs(10)).await?;
+        let at_settle = format!("{last_current} AND f.seq <= {settled}");
+        assert_eq!(query(&project, &at_settle)?, t2.to_string(), "the usage is t2");
         R::Ok(())
     }
     .await;
