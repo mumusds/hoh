@@ -2384,8 +2384,10 @@ class FixturePrepare(unittest.TestCase):
         # command word, a tuple argv, a list bound to a name (append) or joined to another, a concatenated or formatted
         # flag, a starred element beside the valid readback.
         call="children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', {}root / DB])"
+        # PK2A-R-100 (DC-PK2A-108): the first form is two bad rows, the stray subcommand and the argv headed by the
+        # helper whose subcommand is a variable.
         escaping=[("cmd = 'readback'\nchildren.run([root / 'bin/m4-sqlite', cmd, '--fixture', '--readonly', root / DB])",
-                   'not in an argv list (Assign)'),
+                   ('not in an argv list (Assign)','subcommand not a known constant (Name)')),
                   ("children.run((root / 'bin/m4-sqlite', 'readback', '--fixture', '--readonly', root / DB))",
                    'not in an argv list (Tuple)'),
                   ("argv = [root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', root / DB]\n"
@@ -2396,13 +2398,52 @@ class FixturePrepare(unittest.TestCase):
                   (call.format("f'--{mode}', "),'unreadable element (JoinedStr)'),
                   (call.format("*extra, "),'unreadable element (Starred)'),
                   (call.format("*('--readonly',), "),'unreadable element (Starred)')]
-        for src,why in escaping:
+        for src,whys in escaping:
+            whys=(whys,) if isinstance(whys,str) else whys
             with self.subTest(src=src):
                 found,bad=fixture_db_opens(src)
-                self.assertEqual((len(found),len(bad)),(1,1),(found,bad))
-                self.assertIn(why,bad[0][3],bad)
+                self.assertEqual((len(found),len(bad)),(len(whys),len(whys)),(found,bad))
+                for why,row in zip(whys,bad):self.assertIn(why,row[3],bad)
         found,bad=fixture_db_opens(call.format(''));self.assertEqual((len(found),len(bad)),(1,0),(found,bad))
         self.assertEqual(fixture_db_opens("manifest = {'readback': readback}"),([],[]),'a dict key is no argv')
+        # PK2A-R-100 (DC-PK2A-108): the helper's argv is found by its executable, a list headed by a path naming
+        # m4-sqlite, so a subcommand that is no constant cannot hide it (the review's two forms); a tuple headed by it
+        # is a helper argv too; and every constant naming m4-sqlite is the head of such an argv: a helper path bound to
+        # a name or built in a call is a bad row. Each beside the valid readback: one more found row, one bad row.
+        beside=[('concatenated subcommand',"children.run([root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
+                 " 'SELECT 1'])",'subcommand not a known constant (BinOp)'),
+                ('starred subcommand',"children.run([root / 'bin/m4-sqlite', *'select --readonly'.split(), root / DB,"
+                 " 'SELECT 1'])",'subcommand not a known constant (Starred)'),
+                ('variable subcommand',"children.run([root / 'bin/m4-sqlite', mode, '--immutable', root / DB, 'SELECT 1'])",
+                 'subcommand not a known constant (Name)'),
+                ('unknown subcommand',"children.run([root / 'bin/m4-sqlite', 'vacuum', '--immutable', root / DB])",
+                 "subcommand not a known constant ('vacuum')"),
+                ('tuple, computed subcommand',"children.run((root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
+                 " 'SELECT 1'))",'subcommand not a known constant (BinOp)'),
+                ('helper path bound to a name',"helper = root / 'bin/m4-sqlite'\n"
+                 "children.run([helper, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
+                 'helper path outside an argv head (Assign)'),
+                ('helper name bound to a name',"name = 'm4-sqlite'\n"
+                 "children.run([root / 'bin' / name, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
+                 'helper path outside an argv head (Assign)'),
+                ('helper path built in a call',"children.run([str(root / 'bin/m4-sqlite'), 'sel' + 'ect', '--readonly',"
+                 " root / DB, 'SELECT 1'])",'helper path outside an argv head (Call)')]
+        for name,src,why in beside:
+            with self.subTest(name):
+                found,bad=fixture_db_opens(call.format('')+'\n'+src)
+                self.assertEqual((len(found),len(bad)),(2,1),(found,bad))
+                self.assertIn(why,bad[0][3],bad)
+        # Not a store opened, so no row: the helper's one other subcommand (scripts/product/m4measure/sqlite-helper/
+        # src/main.rs:72), its name as a label (a dict key, an index, a row of a for loop's table: prepare.py's
+        # binaries) and prose in a docstring.
+        quiet=[('version',"children.run([root / 'bin/m4-sqlite', 'version'])"),
+               ('dict key and index',"binaries = {'m4-sqlite': {}}\nbinaries['m4-sqlite'].update(argv=argv)"),
+               ('a row of a for table',"for name, src in (('hoh', a), ('m4-sqlite', b)):\n    dest = root / 'bin' / name"),
+               ('docstring','"""Reads the store back with the m4-sqlite helper."""')]
+        for name,src in quiet:
+            with self.subTest(name):
+                found,bad=fixture_db_opens(call.format('')+'\n'+src)
+                self.assertEqual((len(found),len(bad)),(1,0),(found,bad))
         found,bad=fixture_db_opens((FIXTURE/'prepare.py').read_text())
         self.assertEqual(bad,[]);self.assertGreaterEqual(len(found),1,'the readback of the root\'s store is found')
     def test_fixture_prepare_imports_stay_in_fixture(self):
