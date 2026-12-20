@@ -3082,6 +3082,110 @@ mod toolstream_c2a {
         assert!(got.is_empty(), "the thread's last readable total: {got:#?}");
     }
 
+    /// PK4A-R-100: a turn resumed on `thread` at 500000 (turn-1's total, sent before the turn). `early` comes before the
+    /// answer to turn/start, so it waits for the turn's id and is replayed in its order; `during` comes after it.
+    fn resumed_at_500000(thread: &str, early: &[Value], during: &[Value]) -> Option<Value> {
+        let mut lines = handshake(
+            thread,
+            "turn-2",
+            Some(token_line(thread, "turn-1", 500_000)),
+            during,
+        );
+        let answer = lines
+            .iter()
+            .position(|line| line["id"] == 2)
+            .expect("the answer to turn/start");
+        lines.splice(answer..answer, early.iter().cloned());
+        drove_lines(Some(thread), &lines).expect("a turn")
+    }
+
+    /// PK4A-R-100, M1T04R-01, BNTK-R-400. A usage notification counts for this thread and this turn only, and so does
+    /// the diagnostic `codex_thread_total`. After this turn's rewrite to the window, 258400, turn-1's 500000 sent again,
+    /// or a notification of the thread at 500000 without a turnId, is not this turn's last total: neither after the
+    /// answer to turn/start nor when it and the rewrite come before that answer and are replayed in their order. What
+    /// the turn used and its comparable total stay unknown.
+    #[test]
+    fn pk4a_r100_another_turns_late_total_is_not_this_turns_diagnostic() {
+        let thread = "thread-window";
+        let rewrite = usage_line(thread, "turn-2", [258_400, 0], [0, 0]);
+        let earlier = token_line(thread, "turn-1", 500_000);
+        let mut unscoped = earlier.clone();
+        unscoped["params"]
+            .as_object_mut()
+            .expect("params")
+            .remove("turnId");
+        let want = Some(json!({"native": with_total(block(thread, None), 258_400)}));
+        let mut got = Vec::new();
+        for (what, late) in [("turn-1's total again", &earlier), ("no turnId", &unscoped)] {
+            let after = [rewrite.clone(), late.clone()];
+            for (when, usage) in [
+                (
+                    "after the answer to turn/start",
+                    resumed_at_500000(thread, &[], &after),
+                ),
+                ("early, replayed", resumed_at_500000(thread, &after, &[])),
+            ] {
+                if usage != want {
+                    got.push((what, when, usage));
+                }
+            }
+        }
+        assert!(
+            got.is_empty(),
+            "another turn's total as this turn's: {got:#?}"
+        );
+    }
+
+    /// PK4A-R-100, the controls of the test above. With nothing after the rewrite the diagnostic is 258400; a later
+    /// notification of this turn, calls of 150000 after the rewrite, makes it 408400. turn-1's 500000 or a notification
+    /// without a turnId that comes before this turn's first, both early, is before the turn and leaves it 258400.
+    #[test]
+    fn pk4a_r100_this_turns_last_total_is_the_diagnostic() {
+        let thread = "thread-window";
+        let rewrite = usage_line(thread, "turn-2", [258_400, 0], [0, 0]);
+        let later = usage_line(thread, "turn-2", [408_400, 150_000], [150_000; 2]);
+        let earlier = token_line(thread, "turn-1", 500_000);
+        let mut unscoped = earlier.clone();
+        unscoped["params"]
+            .as_object_mut()
+            .expect("params")
+            .remove("turnId");
+        let mut got = Vec::new();
+        for (what, early, during, total) in [
+            (
+                "nothing after the rewrite",
+                vec![],
+                vec![rewrite.clone()],
+                258_400,
+            ),
+            (
+                "this turn's later total",
+                vec![],
+                vec![rewrite.clone(), later],
+                408_400,
+            ),
+            (
+                "turn-1's total again before the rewrite, early",
+                vec![earlier, rewrite.clone()],
+                vec![],
+                258_400,
+            ),
+            (
+                "no turnId before the rewrite, early",
+                vec![unscoped, rewrite],
+                vec![],
+                258_400,
+            ),
+        ] {
+            let usage = resumed_at_500000(thread, &early, &during);
+            let want = Some(json!({"native": with_total(block(thread, None), total)}));
+            if usage != want {
+                got.push((what, usage, want));
+            }
+        }
+        assert!(got.is_empty(), "this turn's last readable total: {got:#?}");
+    }
+
     /// BNTK-R-300 (the reviewer's rv3_window), T19. The turn's one notification is the rewrite: codex rust-v0.177.3
     /// protocol.rs:2701-2715 `fill_to_context_window` sets the thread total to the window, 258400, with every component 0,
     /// and `last` to max(258400 - the earlier total, 0). The thread stood at 500000 (`last` 0), at 100000 (258400 - 100000
