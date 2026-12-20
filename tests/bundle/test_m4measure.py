@@ -2364,6 +2364,29 @@ class FixturePrepare(unittest.TestCase):
             with self.subTest(src=src):
                 found,bad=fixture_db_opens(src)
                 self.assertEqual((len(found),len(bad)),(1,0 if ok else 1),(found,bad))
+        # LOW15-R-102: an argv the guard cannot read whole is one bad row that says why, not an unseen call: a variable
+        # command word, a tuple argv, a list bound to a name (append) or joined to another, a concatenated or formatted
+        # flag, a starred element beside the valid readback.
+        call="children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', {}root / DB])"
+        escaping=[("cmd = 'readback'\nchildren.run([root / 'bin/m4-sqlite', cmd, '--fixture', '--readonly', root / DB])",
+                   'not in an argv list (Assign)'),
+                  ("children.run((root / 'bin/m4-sqlite', 'readback', '--fixture', '--readonly', root / DB))",
+                   'not in an argv list (Tuple)'),
+                  ("argv = [root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', root / DB]\n"
+                   "argv.append('--readonly')\nchildren.run(argv)",'bound or joined (Assign)'),
+                  ("children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable'] + ['--readonly', root / DB])",
+                   'bound or joined (BinOp)'),
+                  (call.format("'--read' + 'only', "),'unreadable element (BinOp)'),
+                  (call.format("f'--{mode}', "),'unreadable element (JoinedStr)'),
+                  (call.format("*extra, "),'unreadable element (Starred)'),
+                  (call.format("*('--readonly',), "),'unreadable element (Starred)')]
+        for src,why in escaping:
+            with self.subTest(src=src):
+                found,bad=fixture_db_opens(src)
+                self.assertEqual((len(found),len(bad)),(1,1),(found,bad))
+                self.assertIn(why,bad[0][3],bad)
+        found,bad=fixture_db_opens(call.format(''));self.assertEqual((len(found),len(bad)),(1,0),(found,bad))
+        self.assertEqual(fixture_db_opens("manifest = {'readback': readback}"),([],[]),'a dict key is no argv')
         found,bad=fixture_db_opens((FIXTURE/'prepare.py').read_text())
         self.assertEqual(bad,[]);self.assertGreaterEqual(len(found),1,'the readback of the root\'s store is found')
     def test_fixture_prepare_imports_stay_in_fixture(self):
