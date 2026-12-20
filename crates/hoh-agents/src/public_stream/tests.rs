@@ -2339,6 +2339,53 @@ fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names
     assert!(!diagnostics[0].redacted);
 }
 
+/// A reviewed-key table with no frames: [`describe`] reads only its family and revision.
+fn t11s1f_table() -> keys::Table {
+    serde_json::from_value(
+        json!({"schema_version": "1", "family": "f", "mapping_revision": 1,
+        "frame_key": "type", "sources": "s", "frames": {}}),
+    )
+    .expect("a table")
+}
+
+#[test]
+fn test_011_05_pk4a_t11s1f_200_a_quoted_key_name_cannot_close_its_quotes_or_break_its_line() {
+    // T11S1F-200: a key name is a frame's to choose. Inside its quotes `"` and `\` are escaped and a control character
+    // or a line or paragraph separator (U+2028, U+2029) is `?`, so a crafted name can neither end its quotes early
+    // (making its own line read like another finding) nor start what a reader takes for a new line.
+    let findings = [
+        keys::Finding::Unreviewed {
+            path: "assistant".into(),
+            key: "x\": required member missing".into(),
+        },
+        keys::Finding::Unreviewed {
+            path: "assistant".into(),
+            key: "back\\".into(),
+        },
+        keys::Finding::Unreviewed {
+            path: "assistant".into(),
+            key: "a\nb\rc\u{85}d".into(),
+        },
+        keys::Finding::Missing {
+            path: "assistant".into(),
+            key: "line\u{2028}x\u{2029}y".into(),
+        },
+        keys::Finding::Depth {
+            path: "assistant/q\"uote".into(),
+        },
+    ];
+    let text = describe(&t11s1f_table(), &findings);
+    assert_eq!(
+        text,
+        "公开流 unreviewed_native_shape：族 f rev 1；原因：\n\
+         assistant/\"x\\\": required member missing\": key outside the reviewed set\n\
+         assistant/\"back\\\\\": key outside the reviewed set\n\
+         assistant/\"a?b?c?d\": key outside the reviewed set\n\
+         assistant/\"line?x?y\": required member missing\n\
+         assistant/\"q\\\"uote\": nested deeper than reviewed"
+    );
+}
+
 #[test]
 fn test_011_05_a_rejected_frame_names_no_block_by_an_unsafe_id() {
     // T11S1E-106 (the reviewer's E3): an id a safe discriminant refuses (too long, a control character) names no
