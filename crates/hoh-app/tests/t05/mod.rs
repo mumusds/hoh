@@ -179,7 +179,7 @@ try:
     with owned.Owned('t05-blocks') as ledger:
         # No identity readback in this component. An accidental select must
         # fail instead of being sent to the spec-index launcher.
-        chain = t05_setup.Blocks(p, exe, index, helper=out / 'readback-helper', ledger=ledger)
+        chain = t05_setup.Blocks(p, exe, index, helper=out / 'readback-helper', ledger=ledger, debug_decision=True)
         chain.host_duty = ledger.register('host', 't05-blocks', stop=chain.stop_host, ended=chain.host_ended)
         try:
             run = chain.build(out / 'expected')

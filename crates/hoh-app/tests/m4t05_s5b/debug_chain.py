@@ -96,7 +96,7 @@ def run(root, hoh, test, example):
         p.start()
         p.start_slice()
         with owned.Owned('t05-pty') as ledger:
-            chain = t05_setup.Blocks(p, hoh, index, helper=root / 'no-helper', ledger=ledger)
+            chain = t05_setup.Blocks(p, hoh, index, helper=root / 'no-helper', ledger=ledger, debug_decision=True)
             chain.host_duty = ledger.register('host', 't05-blocks', stop=chain.stop_host, ended=chain.host_ended)
             try:
                 load = chain.build(root / 'expected')

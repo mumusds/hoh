@@ -109,9 +109,24 @@ def pretty(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode()
 
 
+def _decision_diff(checks, actual, expected):
+    """Only fixed labels and public UTC stamps. Never echo a runtime key, task ID or plan."""
+    failed = [name for name, ok in checks.items() if not ok]
+    changed = [key for key in expected if key not in actual or pretty(actual[key]) != pretty(expected[key])]
+    if actual.keys() - expected.keys():
+        changed.append('extra')
+    detail = f"failed={','.join(failed)} changed={','.join(changed)}"
+    if 'decided_at' in changed:
+        for label, value in [('actual', actual.get('decided_at')), ('expected', expected['decided_at'])]:
+            if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', value):
+                detail += f' {label}={value}'
+    return detail
+
+
 class Blocks(setup.Chain):
-    def __init__(self, priv, hoh: Path, m4_measure: Path, *, helper: Path, ledger):
+    def __init__(self, priv, hoh: Path, m4_measure: Path, *, helper: Path, ledger, debug_decision=False):
         super().__init__(priv, 'scope', hoh, m4_measure, helper, ledger=ledger)
+        self.debug_decision = debug_decision
         self.base = priv.root / ROUND
         self.project, self.agent = self.base / 'p', self.base / 'agent'
         self.bin, self.fwd = self.base / 'bin', self.base / 'fwd'
@@ -429,9 +444,14 @@ class Blocks(setup.Chain):
         expected['decided_at'] = decision['at']
         tasks = proposal['payload']['plan']['tasks']
         target, dependency = run + '-target', run + '-' + self.x
-        check(Reason.DECISION_PAYLOAD, tasks[0]['task_id'] == dependency and tasks[-1]['task_id'] == target
-              and dependency in tasks[-1]['depends_on'] and pretty(payload) == pretty(expected),
-              'applied decision differs from emitted plan')
+        checks = dict(first=tasks[0]['task_id'] == dependency, last=tasks[-1]['task_id'] == target,
+                      depends_on=dependency in tasks[-1]['depends_on'], pretty=pretty(payload) == pretty(expected))
+        try:
+            check(Reason.DECISION_PAYLOAD, all(checks.values()), 'applied decision differs from emitted plan')
+        except _PublicFailure as error:
+            if self.debug_decision:
+                error.public_detail = _decision_diff(checks, payload, expected)
+            raise
         self._record('decision', decision, pretty(expected), decision_id=decision_id)
         self._task(plan, target, tasks[-1])
         self._handoff(decisions, sent)
