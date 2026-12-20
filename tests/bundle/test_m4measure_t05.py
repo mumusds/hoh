@@ -579,6 +579,7 @@ class PreparationReasons(unittest.TestCase):
 
     def setUp(self):
         from copy import deepcopy
+        from datetime import datetime
         from types import SimpleNamespace
         from unittest.mock import mock_open
         import t05_setup
@@ -606,8 +607,11 @@ class PreparationReasons(unittest.TestCase):
                            lease_holder=None, parent_task_id=None, deadline=None, budget={}, revision=0, state='READY')]
         chain.get = lambda path: {'/v1/runs/R/tasks?limit=500': dict(items=self.tasks, next_cursor=None),
                                   '/v1/runs/R/team': dict(items=self.team)}[path]
+        chain.t0 = int(datetime.fromisoformat('2026-12-19T15:00:00Z').timestamp())
+        self.enterContext(patch('time.time', return_value=chain.t0 + 1.25))
+        event_at = '2026-12-19T15:00:01Z'
         self.decision = dict(decision_id='A/M', causation_id='cause', output_id='A/output/0',
-                             kind='create_tasks', payload=deepcopy(proposal), decided_at='now')
+                             kind='create_tasks', payload=deepcopy(proposal), decided_at=event_at)
         self.plan = dict(decision_id='A/M', tasks=[dict(task_id='R-target', state='READY', title='title')])
         self.handoff = {
             'run_id': 'R', 'role': 'cto', 'role_epoch': 2, 'message_id': 'R/session-start/cto/2',
@@ -619,7 +623,7 @@ class PreparationReasons(unittest.TestCase):
         for seq, (kind, payload) in enumerate([('decision.applied', self.decision), ('plan.imported', self.plan),
                                                ('handoff.prepared', self.handoff)], 1):
             chain.events.append(dict(kind=kind, payload=payload, seq=seq, run_id='R', project_id='P',
-                                     event_id=str(seq), at='now'))
+                                     event_id=str(seq), at=event_at))
         # Exercise the real serializers and marker checks without persisting synthetic block bodies.
         self.enterContext(patch.object(Path, 'open', mock_open()))
 
@@ -657,6 +661,10 @@ class PreparationReasons(unittest.TestCase):
     def test_012_01_decision_payload(self):
         self.decision['causation_id'] = 'unpublished text'
         self.reason('decision.payload')
+        self.chain.debug_decision = True
+        with self.assertRaises(self.setup.setup.StepFailed) as caught:
+            self.chain._structured()
+        self.assertEqual(caught.exception.public_detail, 'failed=pretty changed=causation_id')
 
     def test_012_01_task_import_count(self):
         self.plan['tasks'].clear()
