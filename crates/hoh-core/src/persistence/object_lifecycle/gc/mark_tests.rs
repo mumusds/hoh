@@ -500,6 +500,72 @@ async fn idlerss_01_unreadable_roots_are_diagnosed_as_before() -> R {
     Ok(())
 }
 
+// LOW9-R-104: two individually legal reports arrive after the scan. Only the second names a
+// deletion candidate. At the byte boundary resolve it now; one byte over, defer the whole sweep.
+#[tokio::test]
+async fn late_reports_share_one_byte_budget_and_overflow_defers_until_a_fresh_mark() -> R {
+    const HALF: usize = 8 * 1024 * 1024;
+    for extra in [0, 1] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = store(root)?;
+        let conn = Connection::open(root.join(".hoh/state.db"))?;
+        conn.execute(
+            "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now')",
+            [],
+        )?;
+        let named = put(&store, root, "late evidence", &[]).await?;
+        let loose = put(&store, root, "unrelated orphan", &[]).await?;
+        let scan = store.object_gc_scan(root, Duration::ZERO).await?;
+        assert_eq!(
+            candidates(&scan.candidates),
+            BTreeSet::from([named.clone(), loose.clone()])
+        );
+
+        let evidence = file_ref(&named, &objects::relative_path(&named));
+        let mut events = Vec::new();
+        for (id, findings, size) in [
+            ("first", json!([]), HALF),
+            ("last", json!([{"evidence":[evidence]}]), HALF + extra),
+        ] {
+            let mut body = json!({"schema_version":"1.0","findings":findings}).to_string();
+            body.extend(std::iter::repeat_n(' ', size - body.len()));
+            let sha = put(&store, root, &body, &[]).await?;
+            events.push((
+                id,
+                Kind::ReportRejected,
+                json!({"report":file_ref(&sha,&objects::relative_path(&sha))}),
+            ));
+        }
+        record(&store, events).await?;
+        let mut swept = store.object_gc_sweep(scan).await?;
+        let key = ("report.rejected".into(), "last".into(), named.clone());
+        if extra == 1 {
+            assert!(swept.collected.is_empty(), "over budget: {swept:?}");
+            assert!(
+                swept.diagnostics.iter().any(
+                    |line| line.contains("report.rejected/last") && line.contains("fresh scan")
+                ),
+                "{swept:?}"
+            );
+            assert!(
+                !table(&conn)?.contains_key(&key),
+                "overflow document was parsed"
+            );
+            assert!(objects::object_path(root, &loose)?.exists());
+            swept = store.collect_objects(root, Duration::ZERO).await?;
+        }
+        assert!(swept.diagnostics.is_empty(), "{swept:?}");
+        assert_eq!(swept.collected, [loose]);
+        assert!(table(&conn)?.contains_key(&key));
+        assert_eq!(
+            std::fs::read(objects::object_path(root, &named)?)?,
+            b"late evidence"
+        );
+    }
+    Ok(())
+}
+
 // FLAKE-98: force the long replay to land between mark and sweep. Only time the sweep, whose writer
 // transaction refreshes the mark with every event committed since its snapshot.
 #[tokio::test]
