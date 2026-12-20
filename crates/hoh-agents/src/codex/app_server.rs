@@ -352,14 +352,16 @@ mod thread_total {
         (own, end)
     }
 
-    /// The thread's `totalTokens` of the last notification, from `turn`'s first on, that has one: the diagnostic
-    /// `codex_thread_total` (T18). A rewrite, or a notification missing another number, leaves the turn's consumption
-    /// and its comparable total unknown ([`of_turn`]), not this (BNTK-R-400); it is never a baseline.
+    /// The thread's `totalTokens` of `turn`'s last notification that has one: the diagnostic `codex_thread_total` (T18).
+    /// A notification of another turn or without a turnId is not `turn`'s, wherever it comes (M1T04R-01, PK4A-R-100). A
+    /// rewrite, or a notification missing another number, leaves the turn's consumption and its comparable total unknown
+    /// ([`of_turn`]), not this (BNTK-R-400); it is never a baseline.
     pub(super) fn last_total(samples: &[Sample], turn: &str) -> Option<u64> {
-        let first = samples
+        samples
             .iter()
-            .position(|sample| sample.turn.as_deref() == Some(turn))?;
-        samples[first..].iter().rev().find_map(|sample| sample.all)
+            .rev()
+            .filter(|sample| sample.turn.as_deref() == Some(turn))
+            .find_map(|sample| sample.all)
     }
 }
 
