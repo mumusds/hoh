@@ -2106,6 +2106,19 @@ class Limits(unittest.TestCase):
         whole={'phase_limits':dict(self.ok),'declared_cgroups':[],'wrapper_reserve_seconds':30,'hard_match':hard,
                'old_schema_producer':reference.pin_values(),'fixture':'0'*64,'fixture_root':str(d)}
         cases={'none':({},None),'whole':(whole,None)}
+        # PK2A-R-101: a whole hard_match in ADR-042's value shapes (docs/adr/ADR-042.md:1936-1955; reference.observe,
+        # mount, release_profile): strings, a list of objects, a nested object, lists, a zero swap limit and lto off are
+        # values, not missing ones.
+        shaped={'cpu_family':'6','cpu_model':'85','physical_memory_bytes':17179869184,
+                'topology':[{'cpu':c,'physical_package_id':'0','core_id':str(c),'thread_siblings_list':str(c)}
+                            for c in range(4)],
+                'mount_source':'/dev/mapper/vg-root','fs_type':'ext4',
+                'backend_class':{'stack':'dm-0','name':'vg-root','members':[{'vendor':'ATA','model':'QEMU HARDDISK',
+                                                                               'type':'0'}]},
+                'build_profile':'release','release_opt_level':3,'release_lto':False,
+                'allowed_cpus':[0,1,2,3],'memory_max':8589934592,'memory_swap_max':0,'cpu_quota':'400%'}
+        self.assertEqual(set(shaped),set(reference.HARD_KEYS))
+        cases['whole, hard_match in ADR-042 shapes']=({**whole,'hard_match':shaped},None)
         for drop in ('declared_cgroups','wrapper_reserve_seconds','hard_match','old_schema_producer','fixture','fixture_root'):
             cases['without '+drop]=({k:v for k,v in whole.items() if k!=drop},drop)
         cases['guessed limits only']=({'phase_limits':dict(self.ok)},'')
