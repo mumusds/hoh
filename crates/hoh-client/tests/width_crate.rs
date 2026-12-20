@@ -6600,3 +6600,62 @@ fn test_t07s4b2_r603_arc_only_on_measure_unsafe_cases() {
         "plant accepted: pub fn taking Arc passed W4 ({lines:?})"
     );
 }
+
+/// Amendment 11 D4. A constant `expr` or `value` longer than 256 bytes is stored as
+/// `{"sha256","len"}`. The red stub returns the value unchanged.
+fn fold_long_const_strings(value: &Value) -> Value {
+    value.clone()
+}
+
+fn d4_surface_text(expr: &str) -> String {
+    let row = serde_json::json!([{
+        "path": "hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT",
+        "kind": "constant",
+        "inner": {"expr": expr}
+    }]);
+    let folded = fold_long_const_strings(&row);
+    match serde_json::to_string_pretty(&folded) {
+        Ok(text) => text,
+        Err(err) => panic!("surface json: {err}"),
+    }
+}
+
+fn d4_long_expr() -> String {
+    let mut expr = String::from("b\"");
+    expr.extend(std::iter::repeat_n('A', 300));
+    expr.push('"');
+    expr
+}
+
+#[test]
+fn test_t07s4b2_d4_long_expr_is_hashed() {
+    let expr = d4_long_expr();
+    let row = serde_json::json!([{
+        "path": "hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT",
+        "kind": "constant",
+        "inner": {"expr": expr}
+    }]);
+    let folded = fold_long_const_strings(&row);
+    let stored = &folded[0]["inner"]["expr"];
+    let sha = stored.get("sha256").and_then(Value::as_str);
+    let len = stored.get("len").and_then(Value::as_u64);
+    assert!(
+        sha.is_some() && len == Some(expr.len() as u64),
+        "plant accepted: rule=D4 item=hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT stored={stored}"
+    );
+    assert_eq!(sha.unwrap_or(""), sha256_hex(expr.as_bytes()));
+}
+
+#[test]
+fn test_t07s4b2_d4_one_byte_expr_fails_naming_the_item() {
+    let expr = d4_long_expr();
+    let mut changed = expr.clone();
+    let at = expr.find('A').expect("plant byte");
+    changed.replace_range(at..at + 1, "B");
+    let err = diff_surface(&d4_surface_text(&changed), &d4_surface_text(&expr))
+        .expect_err("one-byte plant matched the lock");
+    assert!(
+        err.contains("hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT"),
+        "{err}"
+    );
+}
