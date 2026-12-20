@@ -114,7 +114,7 @@ def build_release(repo, work, evidence):
 
 
 def run(phase, environment, evidence, say, setup_only=False):
-    locks.verify_inherited(os.environ)
+    lock_context = locks.verify_inherited(os.environ)
     ref = phases.reference(environment)
     missing = reference.fixture_missing(ref)
     if missing:
@@ -138,7 +138,7 @@ def run(phase, environment, evidence, say, setup_only=False):
         return backfill.release_phase(evidence, phases.current_limits(environment)['backfill'], say)
     if phase == 'measure':  # R2
         import measure
-        return measure.run(evidence, say, setup_only)
+        return measure.run(evidence, say, setup_only, lock_context=lock_context)
     raise ValueError(f'{phase}: release workload is not delivered by F2 (sibling slice required)')
 
 

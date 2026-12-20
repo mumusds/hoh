@@ -262,8 +262,8 @@ _PHASE_ORDER = ('debug_integration', 'release_build', 'fixture_verify', 'backfil
 _SKIP_MEASURE = {'release_build', 'fixture_verify'}
 
 
-def measure_blocker(phases):
-    """The earliest failure that skipped measure, or None when a gap is the measure's own."""
+def measure_blocker(phases, *, for_blocks=False):
+    """The earliest phase preventing measure, including a late facility failure for T05."""
     failed = {}
     for ph in phases:
         if ph.get('status') != 'FAIL':
@@ -275,6 +275,10 @@ def measure_blocker(phases):
             continue
         reason = ph.get('reason')
         if reason == 'PHASE_TIMEOUT' or (name == 'debug_integration' and reason) or name in _SKIP_MEASURE:
+            return ph
+        # The phase can fail after the round was written. A workload exit alone
+        # still leaves each kind's first-screen latency to the replay evaluator.
+        if for_blocks and name == 'measure' and (reason or ph.get('cancelled_by') is not None):
             return ph
     return None
 
@@ -341,7 +345,9 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
     # A preflight refusal can leave no measure record at all. Verify that
     # comparison before letting it suppress any missing release obligation.
     if wrapped and not _reference_intact(reference):
-        reference = {'exit': 1, 'reason': 'REFERENCE_INCOMPLETE'}
+        # Retain a preflight failure (e.g. LOCK_INHERITANCE_FAILED), never an unverified mismatch.
+        reason = reference.get('reason') if isinstance(reference, dict) and reference.get('exit') == 1 else None
+        reference = {'exit': 1, 'reason': reason or 'REFERENCE_INCOMPLETE'}
         # An invalid reference cannot leave an affirmative AC-012-01 row.
         # Preserve the observed debug outcome in detail and the original log.
         for index, r in enumerate(out):
@@ -369,7 +375,7 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
             unproven.append('ADMISSION_UNPROVEN')
     for tid, req in REQUIRED.items():
         if tid == T05:
-            blocker = measure_blocker(phases)
+            blocker = measure_blocker(phases, for_blocks=True)
             if unproven:
                 block_failure = unproven[0]
             elif wrapped and reference.get('exit') == 1:
