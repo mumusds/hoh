@@ -2653,7 +2653,10 @@ async fn test_011_05_low10_s2bp601_unreadable_frames_carry_the_readers_withheld_
 #[test]
 fn test_011_05_low10_t09r601_701_exact_byte_window_exercises_early_publication() {
     // The documented bound is per byte: bytes at or after k-W-1 (k exclusive keyword end) remain protected.
-    // Padding crosses 32 KiB and puts the next early cut inside the credential if the retained window shrinks by one byte.
+    // Padding crosses 32 KiB and puts an early cut where the protected bytes begin, so a window one byte shorter at both
+    // the early-publication threshold and the cut publishes a credential byte here. A cut alone moved one byte later
+    // (len - W + 1, the threshold kept) is caught by test_011_05_long_line_publishes_only_bytes_older_than_the_window,
+    // not by this test (LOW10-R-102).
     const SECRET: &str = "hunter2";
     const KEYWORD: &str = "password";
     for gap in [
