@@ -2824,6 +2824,32 @@ async fn test_011_05_low10_t09r600_agent_literal_is_not_an_introduced_marker() {
     .await;
 }
 
+// LOW10-R-101: a marker that ends exactly at the 1 MiB segment boundary, or starts exactly there, flags only the
+// segment holding its bytes; the segment that only touches it stays clean.
+#[tokio::test]
+async fn test_011_05_pk4a_low10_r101_a_marker_touching_the_segment_boundary_flags_only_its_own_segment()
+ {
+    let tail = "b\n".repeat(1 << 18);
+    // The marker ends at 1 << 20: the lines before it end ten bytes earlier.
+    let before = "a\n".repeat(((1 << 20) - "[redacted]".len()) / 2);
+    assert_eq!(before.len() + "[redacted]".len(), 1 << 20);
+    low10_segment_flags(
+        &format!("{before}password=synthetic\n{tail}"),
+        &format!("{before}[redacted]\n{tail}"),
+        &[true, false],
+    )
+    .await;
+    // The marker starts at 1 << 20.
+    let before = "a\n".repeat(1 << 19);
+    assert_eq!(before.len(), 1 << 20);
+    low10_segment_flags(
+        &format!("{before}password=synthetic\n{tail}"),
+        &format!("{before}[redacted]\n{tail}"),
+        &[false, true],
+    )
+    .await;
+}
+
 // LOW10-R-103: publish (and try_publish) cut what they are given into segments again. A part handed to them already
 // sealed (a PublicPart: where its markers were is gone) that is longer than one segment and redacted keeps the flag on
 // every segment, as before T09R-600: no segment of it can be shown to be clean. A clean one stays clean.
