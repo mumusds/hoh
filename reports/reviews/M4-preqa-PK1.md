@@ -101,3 +101,23 @@ Before that last rebase the head was 80cfc7d0a; after it, 96 commits were patch-
 
 Self-test, not acceptance: the bundle and pre-pr results are in the PR. The package changes no AC, gate, threshold or
 locked contract.
+
+## CI fix after this record (PK1-CI-01)
+
+PR #310's first CI run failed in the bundle on Python 3.11 and 3.12 (`test_pk1_r313` statdir; 3.13 and 3.14 were
+cancelled by fail-fast). The local bundle runs only 3.14.
+
+- **Root cause:** the test's one-shot EIO fake for the out directory's `stat` was consumed by 3.11/3.12's
+  non-strict `Path.resolve`, which calls `stat` on its result and drops every `OSError` but `ELOOP`; the check under
+  test (`prepare_wrap.out_empty`) then saw a successful `stat`. 3.13 and 3.14's `resolve` is `os.path.realpath` only.
+  Reproduced locally on 3.11.18 and 3.12.16.
+- **Fix** (lead, commit 'M4: preqa-pk1 CI: the out directory's stat fails every time, so Python 3.11/3.12's
+  Path.resolve cannot consume the fault before the check (PK1-CI-01, PK1-R-313; REQ-064)'): the fault fails every
+  follow-symlink `stat` of that path. Green on 3.11, 3.12, 3.13 and 3.14; the lead's mutants M1/M2 killed on 3.11 and
+  3.14 (`.hoh-dev/m4-preqa/pk1-ci-fix/`). No other one-shot fake of this class in the module.
+- **Review:** narrow non-Claude review by Grok (ids PK1-R-700..729). The first session hit a server timeout after its
+  cells and before its report; a continuation session adopted its export and evidence and reported PASS with no
+  findings (`.hoh-dev/m4-preqa/pk1-ci-review-grok2-final.txt`), with each interpreter's `resolve` source cited and a
+  probe of the follow-stat count per interpreter.
+- **CI:** the push run passed; the PR run's product-app job failed on FLAKE-102 (an unrelated `m4measure_tui` flake,
+  registered in the low backlog) and passed on the rerun of the failed jobs. PR #310 was then merged.
