@@ -2408,6 +2408,66 @@ fn test_011_05_pk4a_t11s1f_200_a_quoted_key_name_cannot_close_its_quotes_or_brea
 }
 
 #[test]
+fn test_011_05_pk4a_obs_001_a_quoted_key_name_shows_no_format_character() {
+    // PK4A-OBS-001: a format character (General_Category Cf) in a key name would rework what a terminal shows of its
+    // line: U+202E RIGHT-TO-LEFT OVERRIDE reverses the rest of it, the isolates and marks reorder it, a zero-width one
+    // hides a difference. Each is `?`, as a control character is.
+    let named = |key: &str| keys::Finding::Unreviewed {
+        path: "assistant".into(),
+        key: key.into(),
+    };
+    let findings = [
+        named("\u{202E}x"),
+        named("a\u{200E}b\u{200F}c"),
+        named("\u{202A}\u{202B}\u{202C}\u{202D}"),
+        named("\u{2066}\u{2067}\u{2068}\u{2069}"),
+        named("\u{FEFF}bom\u{AD}\u{200B}\u{200D}"),
+        named("tag\u{E0001}\u{E0041}\u{E007F}"),
+    ];
+    assert_eq!(
+        describe(&t11s1f_table(), &findings),
+        "公开流 unreviewed_native_shape：族 f rev 1；原因：\n\
+         assistant/\"?x\": key outside the reviewed set\n\
+         assistant/\"a?b?c\": key outside the reviewed set\n\
+         assistant/\"????\": key outside the reviewed set\n\
+         assistant/\"????\": key outside the reviewed set\n\
+         assistant/\"?bom???\": key outside the reviewed set\n\
+         assistant/\"tag???\": key outside the reviewed set"
+    );
+    // Every assigned code point of the locked Unicode 16.0.0 UnicodeData.txt (CR-028's source): `?` exactly for a
+    // control (Cc), a format character (Cf) and the line and paragraph separators (U+2028, U+2029), `"` and `\`
+    // escaped, any other shown as it is. Cs (surrogates) is no char; a First/Last range holds no Cc or Cf.
+    let ucd = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/terminal-width/ucd/16.0.0/UnicodeData.txt"
+    ))
+    .expect("the locked UnicodeData.txt");
+    let mut format = 0;
+    for line in ucd.lines() {
+        let fields: Vec<&str> = line.split(';').collect();
+        let code = u32::from_str_radix(fields[0], 16).expect("a code point");
+        let Some(c) = char::from_u32(code) else {
+            assert_eq!(fields[2], "Cs", "{line}");
+            continue;
+        };
+        let want = match (c, fields[2]) {
+            (_, "Cc" | "Cf") | ('\u{2028}' | '\u{2029}', _) => "?".to_owned(),
+            ('"' | '\\', _) => format!("\\{c}"),
+            _ => c.to_string(),
+        };
+        format += usize::from(fields[2] == "Cf");
+        let text = describe(&t11s1f_table(), &[named(&format!("a{c}b"))]);
+        assert_eq!(
+            text.lines().nth(1),
+            Some(format!("assistant/\"a{want}b\": key outside the reviewed set").as_str()),
+            "U+{code:04X} {}",
+            fields[1]
+        );
+    }
+    assert_eq!(format, 170, "the Cf code points of Unicode 16.0.0");
+}
+
+#[test]
 fn test_011_05_pk4a_t11s1f_201_a_depth_or_table_finding_quotes_its_last_name() {
     // T11S1F-201: a depth or table finding names its path, the last name quoted (the parent as it is), so a last name
     // `authorization` forms no `authorization:` header the shared redaction would take for a credential; a path of
