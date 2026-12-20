@@ -1752,17 +1752,17 @@ fn tok_texts(t: &[Tok]) -> Vec<String> {
     out
 }
 
-fn record_build_bool(t: &[Tok], profile: &str, body: &str, scan: &mut Scan) {
-    // Amendment 10 C3+ (R-607). The seam body is named `build_intersection_adopting`
-    // and is exempt inside `c3_adopting_hits`. Any other production caller fails.
+fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: &mut Scan) {
+    // Amendment 10 C3+ (R-607). The seam body is exempt inside `c3_adopting_hits`.
+    // Amendment 11 D2: that exemption is the exact MIR body name, not a substring.
     let texts = tok_texts(t);
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    for hit in c3_adopting_hits(body, &refs) {
+    for hit in c3_adopting_hits(package, body, &refs) {
         scan.width_env_hits.insert((body.to_owned(), hit));
     }
     // The seam's own body instantiates both const values. W9, not this function, rejects
     // a production caller of `build_intersection_adopting`.
-    if body.contains("build_intersection_adopting") {
+    if is_adopting_seam(package, body) {
         return;
     }
     for i in 0..t.len() {
@@ -2321,7 +2321,7 @@ impl Reader<'_> {
         let mut assigns: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (l, t) in lines.iter().enumerate() {
             if check_width_no_env {
-                record_build_bool(t, self.profile, &name, self.scan);
+                record_build_bool(t, self.profile, self.package, &name, self.scan);
             }
             match (ident(t.first()), t.get(1)) {
                 (Some("let"), _) => {
@@ -6575,19 +6575,29 @@ fn c3_unattributed_hits(segment: &str, known: &BTreeSet<String>) -> Vec<String> 
     }
 }
 
-fn c3_adopting_hits(body: &str, tokens: &[&str]) -> Vec<String> {
-    if body.contains("build_intersection_adopting") {
+/// Amendment 10 exempts any body whose name contains the seam function.
+/// Amendment 11 D2 replaces the substring with the seam's exact MIR body name
+/// and requires the package to be `hoh-width`.
+fn is_adopting_seam(package: &str, body: &str) -> bool {
+    let _package = package;
+    body.contains("build_intersection_adopting")
+}
+
+fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
+    if is_adopting_seam(package, body) {
         return Vec::new();
     }
     let mut hits = Vec::new();
     if tokens.contains(&"build_intersection_adopting") {
         hits.push("rule=C3+ item=build_intersection_adopting".to_owned());
+        hits.push(format!("rule=D2 item={body}"));
     }
     if tokens
         .windows(4)
         .any(|window| window == ["build_intersection", "::", "<", "true"])
     {
         hits.push("rule=C3+ item=build_intersection::<true>".to_owned());
+        hits.push(format!("rule=D2 item={body}"));
     }
     hits
 }
@@ -6737,6 +6747,7 @@ fn test_t07s4b2_c3_unattributed_callee_fails() {
 #[test]
 fn test_t07s4b2_c3_production_adopting_caller_fails() {
     let hits = c3_adopting_hits(
+        "hoh-width",
         "build_production_intersection",
         &["build_intersection_adopting", "(", "true", ")"],
     );
@@ -6746,6 +6757,7 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
         "plant accepted: production entry calling build_intersection_adopting(true) passed C3+ ({hits:?})"
     );
     let turbofish = c3_adopting_hits(
+        "hoh-width",
         "build_production_intersection",
         &["build_intersection", "::", "<", "true"],
     );
@@ -6754,5 +6766,196 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
             .iter()
             .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection::<true>") }),
         "plant accepted: build_intersection::<true> outside the seam passed C3+ ({turbofish:?})"
+    );
+}
+
+// --- Amendment 11 D1 and D2. Plants live only in a temporary workspace. ---
+
+const D1_WIDTH_LIB: &str = "\
+#![no_std]\n\
+pub mod embedded {\n\
+    pub fn build_intersection_adopting(adopt: bool) -> bool { adopt }\n\
+}\n\
+";
+
+fn d1_plant_dir(deps: &str, src: &str) -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("ui-glyph-d1-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .map_err(|err| err.to_string())?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"hoh-client\", \"hoh-width\"]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let width = root.join("hoh-width");
+    std::fs::create_dir_all(width.join("src")).map_err(|err| err.to_string())?;
+    std::fs::write(
+        width.join("Cargo.toml"),
+        "[package]\nname = \"hoh-width\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [lib]\nname = \"hoh_width\"\npath = \"src/lib.rs\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(width.join("src/lib.rs"), D1_WIDTH_LIB).map_err(|err| err.to_string())?;
+    let client = root.join("hoh-client");
+    std::fs::create_dir_all(client.join("src")).map_err(|err| err.to_string())?;
+    std::fs::write(
+        client.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"hoh-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\n{deps}"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
+    std::fs::write(client.join("src/lib.rs"), src).map_err(|err| err.to_string())?;
+    Ok(dir)
+}
+
+fn d1_scan(deps: &str, src: &str) -> Result<Scan, String> {
+    let dir = d1_plant_dir(deps, src)?;
+    let opts = Options {
+        profiles: &["dev"],
+        target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui-glyph-mir-d1"),
+        locked: false,
+        bootstrap: Some("hoh_client,hoh_width".to_owned()),
+        rustc: None,
+        computed: &[],
+        clean: true,
+    };
+    let _one = SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scan(dir.path(), &opts).map(|(_, scan)| scan)
+}
+
+fn assert_d1_plant(label: &str, deps: &str, src: &str, item: &str) {
+    match d1_scan(deps, src) {
+        Ok(_) => panic!("plant accepted: rule=D1 item={item} ({label})"),
+        Err(err) => assert!(
+            err.contains("rule=D1") && err.contains(item),
+            "plant accepted: rule=D1 item={item} ({label}) got {err}"
+        ),
+    }
+}
+
+const D1_PLAIN_DEP: &str = "hoh-width = { path = \"../hoh-width\" }\n";
+
+/// What the withdrawn line scan does with Amendment 11's plants beside the one
+/// allowed line. (a) changes that set and is rejected. (b), (c) and (d) add no
+/// `pub use ` / `pub mod ` line that contains `hoh_width`, so the set stays the
+/// allowed line and the scan accepts them.
+#[test]
+fn test_t07s4b2_d1_line_scan_baseline() {
+    let allowed = "pub use hoh_width as width;".to_owned();
+    let renamed = c3_reexport_hits(&[allowed.clone(), "pub use hoh_width as aw;".to_owned()]);
+    assert!(
+        renamed.iter().any(|hit| hit.contains("reexport")),
+        "line scan accepted pub use hoh_width as aw ({renamed:?})"
+    );
+    let two_line = c3_reexport_hits(&[
+        allowed.clone(),
+        "pub use".to_owned(),
+        "    hoh_width::embedded::build_intersection_adopting;".to_owned(),
+    ]);
+    assert!(
+        two_line.is_empty(),
+        "line scan rejected the two-line re-export ({two_line:?})"
+    );
+    let macro_lines = c3_reexport_hits(&[
+        allowed.clone(),
+        "    ($p:path) => { pub use $p; };".to_owned(),
+        "reexport!(hoh_width::embedded::build_intersection_adopting);".to_owned(),
+    ]);
+    assert!(
+        macro_lines.is_empty(),
+        "line scan rejected the macro re-export ({macro_lines:?})"
+    );
+    let extern_crate = c3_reexport_hits(&[allowed, "extern crate hoh_width as hw;".to_owned()]);
+    assert!(
+        extern_crate.is_empty(),
+        "line scan rejected the extern crate ({extern_crate:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_d1a_renamed_reexport_fails() {
+    assert_d1_plant(
+        "pub use hoh_width as aw",
+        D1_PLAIN_DEP,
+        "pub use hoh_width as aw;\npub fn keep() {}\n",
+        "aw",
+    );
+}
+
+#[test]
+fn test_t07s4b2_d1b_two_line_reexport_fails() {
+    assert_d1_plant(
+        "two-line pub use",
+        D1_PLAIN_DEP,
+        "pub use\n    hoh_width::embedded::build_intersection_adopting;\npub fn keep() {}\n",
+        "build_intersection_adopting",
+    );
+}
+
+#[test]
+fn test_t07s4b2_d1c_macro_reexport_fails() {
+    assert_d1_plant(
+        "macro_rules reexport",
+        D1_PLAIN_DEP,
+        "macro_rules! reexport {\n    ($p:path) => { pub use $p; };\n}\n\
+         reexport!(hoh_width::embedded::build_intersection_adopting);\npub fn keep() {}\n",
+        "build_intersection_adopting",
+    );
+}
+
+#[test]
+fn test_t07s4b2_d1d_extern_crate_rename_fails() {
+    assert_d1_plant(
+        "extern crate hoh_width as hw",
+        D1_PLAIN_DEP,
+        "extern crate hoh_width as hw;\n\
+         pub fn plant() { let _ = hw::embedded::build_intersection_adopting(true); }\n",
+        "hw",
+    );
+}
+
+#[test]
+fn test_t07s4b2_d1e_cargo_rename_fails() {
+    let deps = "hw = { package = \"hoh-width\", path = \"../hoh-width\" }\n";
+    let src = "pub fn plant() { let _ = hw::embedded::build_intersection_adopting(true); }\n";
+    let dir = d1_plant_dir(deps, src).expect("plant dir");
+    let source = std::fs::read_to_string(dir.path().join("hoh-client/src/lib.rs")).expect("src");
+    assert!(
+        source.contains("hw::embedded::build_intersection_adopting(true)"),
+        "plant caller missing"
+    );
+    let manifest = std::fs::read_to_string(dir.path().join("hoh-client/Cargo.toml")).expect("toml");
+    assert!(
+        manifest.contains("package = \"hoh-width\""),
+        "rename must stay in the temporary manifest"
+    );
+    let tc = toolchain().expect("toolchain");
+    match workspace(dir.path(), &tc, false) {
+        Ok(_) => panic!("plant accepted: rule=D1 item=rename package=hoh-client alias=hw"),
+        Err(err) => assert!(
+            err.contains("rule=D1") && err.contains("item=rename") && err.contains("hw"),
+            "plant accepted: rule=D1 item=rename package=hoh-client alias=hw got {err}"
+        ),
+    }
+}
+
+#[test]
+fn test_t07s4b2_d2_adopting_fast_is_not_the_seam() {
+    let body = "embedded::build_intersection_adopting_fast";
+    let hits = c3_adopting_hits(
+        "hoh-width",
+        body,
+        &["build_intersection", "::", "<", "true"],
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
+        "plant accepted: rule=D2 item={body} ({hits:?})"
     );
 }
