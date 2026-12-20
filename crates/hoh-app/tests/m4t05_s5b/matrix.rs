@@ -335,8 +335,8 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
         ui.pty.send(leave)?;
         ui.until("arrow leaves", |s, _| s["block"] != id)?;
         ui.pty.send(back)?;
-        let (_, rr) = ui.until("arrow returns", |s, _| s["block"] == id)?;
-        ui.reveal_after_arrow(&rr, &label)?;
+        ui.until("arrow returns", |s, _| s["block"] == id)?;
+        ui.reveal_after_arrow(&label)?;
         ui.pty.send(b"\r")?;
         block.check(&mut ui, "K1", &["expand"], |rows| {
             at(rows, &first).is_some()
@@ -458,12 +458,14 @@ fn body(line: &str) -> String {
     format!("  {line}").trim_end().to_owned()
 }
 
-fn layer_loaded(state: &Value, _layers: &[&str]) -> bool {
-    state["block_load"] == "loaded"
+// The PTY can already show the draw while the debug file still describes
+// its predecessor. A cached body stays loaded even when folded (FLAKE-101).
+fn layer_loaded(state: &Value, layers: &[&str]) -> bool {
+    state["block_load"] == "loaded" && state["block_layers"] == json!(layers)
 }
 
-fn page_advanced(_state: &Value, rows: &[String], first: &[String]) -> bool {
-    at(rows, first).is_none()
+fn page_advanced(state: &Value, rows: &[String], first: &[String]) -> bool {
+    at(rows, first).is_none() && state["block_offset"].as_u64().is_some_and(|n| n > 0)
 }
 
 struct Block<'a> {
@@ -510,13 +512,14 @@ impl Block<'_> {
             |s, r| layer_loaded(s, layers) && has(r, &caption) && predicate(s, r),
             |s, r| {
                 format!(
-                    ", loaded={} layers_match={} caption={} body={} id={} offset={} marked_y={:?} loaded_events={:?}",
+                    ", loaded={} layers_match={} caption={} predicate={} id={} offset={} head_y={:?} marked_y={:?} loaded_events={:?}",
                     s["block_load"] == "loaded",
                     s["block_layers"] == json!(layers),
                     has(r, &caption),
                     predicate(s, r),
                     s["block"] == self.id,
                     s["block_offset"],
+                    self.head().ok().and_then(|first| at(r, &first)),
                     r.iter().position(|row| row.trim_start().starts_with("> ")),
                     loaded_events(r).ok()
                 )
@@ -534,9 +537,8 @@ impl Block<'_> {
     }
 
     fn advanced(&self, ui: &mut Ui, what: &str, first: &[String]) -> R<usize> {
-        let (_, rows) =
+        let (s, rows) =
             self.check_frame(ui, what, &["expand"], |s, r| page_advanced(s, r, first))?;
-        let (s, _) = ui.read()?;
         let offset = usize::try_from(s["block_offset"].as_u64().ok_or("page offset")?)?;
         assert!(
             offset > 0,
@@ -736,12 +738,18 @@ trait ListPty {
         self.read_rows()
     }
 
-    fn reveal_after_arrow(&mut self, returned: &[String], label: &str) -> R {
-        if !has(returned, label) {
-            let rows = self.read_rows()?;
-            self.reveal_from(rows, label, false)?;
-        }
+    fn reveal_after_arrow(&mut self, label: &str) -> R {
+        // The draft is published after draw, but the PTY reader can still
+        // be delivering that frame. Drain the already written bytes before
+        // deciding whether the returning selection needs a wheel (FLAKE-101).
+        self.drain()?;
+        self.reveal(label, false)?;
         Ok(())
+    }
+
+    fn reveal(&mut self, label: &str, older: bool) -> R<Vec<String>> {
+        let rows = self.read_rows()?;
+        self.reveal_from(rows, label, older)
     }
 
     fn reveal_from(&mut self, mut rows: Vec<String>, label: &str, older: bool) -> R<Vec<String>> {
@@ -810,13 +818,6 @@ impl ListPty for Ui {
     }
     fn attach_events(&self) -> usize {
         self.attach_events
-    }
-}
-
-impl Ui {
-    fn reveal(&mut self, label: &str, older: bool) -> R<Vec<String>> {
-        let rows = self.read()?.1;
-        self.reveal_from(rows, label, older)
     }
 }
 
@@ -973,11 +974,11 @@ fn test_012_01_arrow_draft_before_return_paint() -> R {
         }
     }
     let mut list = Pending {
-        current: away.clone(),
+        current: away,
         pending: returned.clone(),
         wheels: 0,
     };
-    list.reveal_after_arrow(&away, LABEL)?;
+    list.reveal_after_arrow(LABEL)?;
     assert_eq!(list.wheels, 0, "a queued wheel hides the task before K1");
     assert_eq!(list.current, returned);
     Ok(())
