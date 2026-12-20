@@ -2989,6 +2989,71 @@ mod toolstream_c2a {
         native
     }
 
+    /// BNTK-R-400, T18. A rewrite leaves what the turn used and its comparable total (the components' sum) unknown, but
+    /// not the diagnostic beside them: `codex_thread_total` is the thread's `totalTokens` of the turn's last notification
+    /// that has one. A fresh turn rewritten to the window after 400000 (258400); a resumed one whose one notification is
+    /// the rewrite (258400); calls after a rewrite (408400); a last notification without its total (300, the one before).
+    #[test]
+    fn bntk_r400_a_rewrite_keeps_the_threads_last_readable_total() {
+        let thread = "thread-window";
+        let shown = |mut native: Value, total: u64| {
+            native["codex_thread_total"] = json!(total);
+            json!({ "native": native })
+        };
+        let mut missing = token_line(thread, "turn-2", 400);
+        missing["params"]["tokenUsage"]["total"]["totalTokens"] = Value::Null;
+        let mut got = Vec::new();
+        for (what, resume, before, during, want) in [
+            (
+                "fresh, rewritten after 400000",
+                None,
+                None,
+                vec![
+                    token_line(thread, "turn-2", 300_000),
+                    token_line(thread, "turn-2", 400_000),
+                    usage_line(thread, "turn-2", [258_400, 0], [0, 0]),
+                ],
+                shown(fresh_block(thread, None), 258_400),
+            ),
+            (
+                "resumed, the rewrite alone",
+                Some(thread),
+                Some(token_line(thread, "turn-1", 500_000)),
+                vec![usage_line(thread, "turn-2", [258_400, 0], [0, 0])],
+                shown(block(thread, None), 258_400),
+            ),
+            (
+                "resumed, calls after the rewrite",
+                Some(thread),
+                Some(token_line(thread, "turn-1", 100_000)),
+                vec![
+                    usage_line(thread, "turn-2", [258_400, 0], [158_400, 0]),
+                    usage_line(thread, "turn-2", [408_400, 150_000], [150_000; 2]),
+                ],
+                shown(block(thread, None), 408_400),
+            ),
+            (
+                "fresh, the last total missing",
+                None,
+                None,
+                vec![
+                    token_line(thread, "turn-2", 100),
+                    token_line(thread, "turn-2", 300),
+                    missing,
+                ],
+                shown(fresh_block(thread, None), 300),
+            ),
+        ] {
+            let usage = drove_lines(resume, &handshake(thread, "turn-2", before, &during))
+                .expect("a turn")
+                .expect("a usage");
+            if usage != want {
+                got.push((what, usage, want));
+            }
+        }
+        assert!(got.is_empty(), "the thread's last readable total: {got:#?}");
+    }
+
     /// BNTK-R-300 (the reviewer's rv3_window), T19. The turn's one notification is the rewrite: codex rust-v0.177.3
     /// protocol.rs:2701-2715 `fill_to_context_window` sets the thread total to the window, 258400, with every component 0,
     /// and `last` to max(258400 - the earlier total, 0). The thread stood at 500000 (`last` 0), at 100000 (258400 - 100000
