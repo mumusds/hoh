@@ -400,8 +400,40 @@ fn test_012_01_t05_driver_captures_replays_and_restores_socket() -> R {
         })
         .stdin(std::process::Stdio::null())
         .status()?;
-    assert!(status.success(), "T05 driver component failed {status}");
+    assert!(
+        status.success(),
+        "T05 driver component failed {status}\n{}",
+        refusals(root.path())
+    );
     Ok(())
+}
+
+/// Why each case's run was refused (FLAKE-96, S5B4-DRIVER-UNDER-LOAD: the chain says only that the metamorphic check
+/// found a difference): the driver's refused write-out (`driver-invalid.json`) and each half of `replay.json`, closed
+/// diagnostics only (reasons; the driver's metamorphic facts: its seed, frames and differences; the proxy's differences),
+/// never a capture, a journal or stderr.
+fn refusals(root: &Path) -> String {
+    let mut said = Vec::new();
+    for case in ["timeout", "cancel", "required", "normal"] {
+        let read = |name: &str| {
+            std::fs::read(root.join(case).join(name))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(Value::Null)
+        };
+        let (invalid, replay) = (read("driver-invalid.json"), read("replay.json"));
+        said.push(format!(
+            "{case}: driver-invalid.json reasons {} diagnostics {}; replay.json driver reasons {} metamorphic {}; \
+             proxy reasons {} differences {}",
+            invalid["reasons"],
+            invalid["diagnostics"],
+            replay["driver"]["verdict"]["reasons"],
+            replay["driver"]["metamorphic"],
+            replay["verdict"]["reasons"],
+            replay["metamorphic"]["differences"]
+        ));
+    }
+    said.join("\n")
 }
 
 fn release_diagnostic(mode: &str) -> R {

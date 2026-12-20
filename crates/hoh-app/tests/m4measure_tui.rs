@@ -1015,7 +1015,14 @@ fn t10s2b_r6c_every_field_of_a_real_runs_report_and_record_is_held() -> R {
         json!([{"size": "80x24", "steps": [step("char", Some("a")), step("backspace", None)]}]);
     let run = component("sweep", &plan, &[], "none")?;
     let view = run.view("sweep", false)?;
-    assert_eq!(view["model"]["invalid"], json!([]), "{}", view["model"]);
+    // FLAKE-104: the view names `replay_exit` only; the driver's own reasons say which check refused the run.
+    assert_eq!(
+        view["model"]["invalid"],
+        json!([]),
+        "{}\n{}",
+        view["model"],
+        driver_said(&run.out, &run.dir)
+    );
     let out = Command::new("python3")
         .args(["-c", SWEEP])
         .arg(repository())
