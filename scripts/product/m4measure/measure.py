@@ -22,7 +22,7 @@ row (`resources`); the next path starts only when every one reads back ended (M4
 that was not proven stopped blocks the second as a driver or a host does).
 """
 from __future__ import annotations
-import json, shutil
+import json, os, shutil
 from pathlib import Path
 
 import collect
@@ -92,7 +92,7 @@ def sse_record(evidence: Path, path: str, rec: dict) -> dict:
             'label': 'product+synthetic'}
 
 
-def run(evidence: Path, say, setup_only: bool) -> int:
+def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = None) -> int:
     evidence = Path(evidence)
     builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
     candidate = builds['candidate']['binaries']
@@ -164,8 +164,10 @@ def run(evidence: Path, say, setup_only: bool) -> int:
         if not setup_only and not failed:
             with Owned('measure-t05') as ledger:
                 rec = t05_round.run(evidence, priv, hoh, m4, helper, ledger, say)
-            # Only the serial dispatcher can publish this round for derivation.
-            rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
+            # Keep the round's component identity unless the dispatcher has a verified
+            # machine lock pair for a run that compares the reference (DC-S5B4-GATE).
+            if (lock_context or {}).get('gate') is True and os.environ.get('HOH_M4_FEASIBILITY') != '1':
+                rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
             collect.t05_record(evidence, rec, ledger.rows())
             if rec['status'] != 'PASS':
                 failed.append('t05')
