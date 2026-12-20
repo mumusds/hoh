@@ -2327,16 +2327,27 @@ class Collect(unittest.TestCase):
 
 FIXTURE=PKG/'fixture'
 
+HELPER='m4-sqlite'
 HELPER_STORE_COMMANDS=('readback','select','backup','integrity')
+# The helper's one subcommand that opens no store (scripts/product/m4measure/sqlite-helper/src/main.rs:72; the store
+# subcommands: main.rs:73 backup, :77 integrity, :80 readback, :94 select).
+HELPER_OTHER_COMMANDS=('version',)
 
 def fixture_db_opens(source):
-    """M4T03F1-108: the m4-sqlite argv list literals of `source` that open a store (a list holding one of the helper's
-    store subcommands as a string), each as (line, subcommand, its -- flags, why it is unreadable or ''); and those of
-    them that open it other than with --immutable alone: integrity, any --readonly, or no --immutable. LOW15-R-102: an
-    argv the guard cannot read whole is bad too, not unseen: a store subcommand outside such a list (a variable command
-    word, a tuple argv; a dict key is no argv), such a list bound to a name (append) or joined to another, or holding an
-    element other than a constant, a name, an attribute or a path join `a / b` (a concatenated, formatted or starred
-    flag). Not seen: a flag held in a variable, so the test also requires the known readback to be found."""
+    """M4T03F1-108: the m4-sqlite argvs of `source` that open a store, each as (line, subcommand, its -- flags, why it is
+    unreadable or ''); and those of them that open it other than with --immutable alone: integrity, any --readonly, or
+    no --immutable. PK2A-R-100 (DC-PK2A-108): the helper's argv is found by its executable, a list or tuple headed by a
+    path naming m4-sqlite (a constant or a path join `a / b` with such a constant); its second element must be a store
+    subcommand or the helper's other subcommand as a constant (the other subcommand opens no store: no row). Every
+    string constant naming m4-sqlite is the head of such an argv, or a bad row: a helper path bound to a name or built in
+    a call. Exempt: the helper's bare name as a label (a dict key, an index, a row of a for loop's literal table, as
+    prepare.py's binaries) and a bare string statement (a docstring). LOW15-R-102: an argv the guard cannot read whole is
+    bad too, not unseen: a tuple helper argv, a store subcommand outside an argv list (a variable command word, a tuple
+    argv; a dict key is no argv), such a list bound to a name (append) or joined to another, or holding an element other
+    than a constant, a name, an attribute or a path join (a concatenated, formatted or starred flag). Not seen: a flag
+    held in a variable, and a helper path from a label or from outside the source (as `root / 'bin' / name` in
+    prepare.py's for loop) heading an argv with a subcommand that is no constant; so the test also requires the known
+    readback to be found."""
     import ast
     tree=ast.parse(source)
     parent={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -2344,22 +2355,51 @@ def fixture_db_opens(source):
     def path(e):
         if isinstance(e,ast.BinOp):return isinstance(e.op,ast.Div) and path(e.left) and path(e.right)
         return isinstance(e,(ast.Name,ast.Attribute)) or isinstance(e,ast.Constant) and isinstance(e.value,str)
-    found,bad,listed=[],[],set()
+    def leaves(e):return leaves(e.left)+leaves(e.right) if isinstance(e,ast.BinOp) else [e]
+    def names(e):return isinstance(e,ast.Constant) and isinstance(e.value,str) and HELPER in e.value
+    def label(e):
+        if not (isinstance(e,ast.Constant) and e.value==HELPER):return False
+        p=parent[e];g=parent.get(p);f=parent.get(g)
+        return (e in keys or isinstance(p,ast.Subscript) and p.slice is e or isinstance(p,ast.Tuple) and
+                isinstance(g,(ast.Tuple,ast.List)) and isinstance(f,ast.For) and f.iter is g)
+    found,bad,listed,heads=[],[],set(),set()
+    def add(row,flags):
+        found.append(row)
+        if row[3] or row[1]=='integrity' or '--readonly' in flags or '--immutable' not in flags:bad.append(row)
     for node in ast.walk(tree):
-        if not isinstance(node,ast.List):continue
+        if not isinstance(node,(ast.List,ast.Tuple)) or not node.elts:continue
         words=[e.value for e in node.elts if isinstance(e,ast.Constant) and isinstance(e.value,str)]
-        command=next((w for w in words if w in HELPER_STORE_COMMANDS),None)
-        if command is None:continue
-        listed.update(node.elts)
         flags=[w for w in words if w.startswith('--')]
         odd=next((e for e in node.elts if not (isinstance(e,ast.Constant) or path(e))),None)
-        why='' if isinstance(parent[node],(ast.Call,ast.keyword,ast.Expr)) else f'bound or joined ({type(parent[node]).__name__})'
-        why=why or (f'unreadable element ({type(odd).__name__})' if odd else '')
-        row=(node.lineno,command,flags,why);found.append(row)
-        if why or command=='integrity' or '--readonly' in flags or '--immutable' not in flags:bad.append(row)
+        bound='' if isinstance(parent[node],(ast.Call,ast.keyword,ast.Expr)) else f'bound or joined ({type(parent[node]).__name__})'
+        head=node.elts[0]
+        if path(head) and not label(head) and any(names(c) for c in leaves(head)):
+            heads.update(leaves(head));listed.update(node.elts)
+            sub=node.elts[1] if len(node.elts)>1 else None
+            command=sub.value if isinstance(sub,ast.Constant) and isinstance(sub.value,str) else None
+            whys=['not in an argv list (Tuple)'] if isinstance(node,ast.Tuple) else []
+            whys+=[bound] if bound else []
+            if command not in HELPER_STORE_COMMANDS+HELPER_OTHER_COMMANDS:
+                whys.append('subcommand not a known constant ('+(repr(sub.value) if isinstance(sub,ast.Constant) else
+                                                                  type(sub).__name__)+')')
+            whys+=[f'unreadable element ({type(odd).__name__})'] if odd else []
+            if command in HELPER_OTHER_COMMANDS and not whys:continue
+            add((node.lineno,command,flags,'; '.join(whys)),flags)
+            continue
+        command=next((w for w in words if w in HELPER_STORE_COMMANDS),None)
+        if command is None or not isinstance(node,ast.List):continue
+        listed.update(node.elts)
+        why=bound or (f'unreadable element ({type(odd).__name__})' if odd else '')
+        add((node.lineno,command,flags,why),flags)
     for node in ast.walk(tree):
         if isinstance(node,ast.Constant) and node.value in HELPER_STORE_COMMANDS and node not in listed|keys:
             row=(node.lineno,node.value,[],f'not in an argv list ({type(parent[node]).__name__})');found.append(row);bad.append(row)
+        elif names(node) and node not in heads and not label(node) and not isinstance(parent[node],ast.Expr):
+            top=node
+            while isinstance(parent[top],ast.BinOp) and isinstance(parent[top].op,ast.Div):top=parent[top]
+            row=(node.lineno,None,[],f'helper path outside an argv head ({type(parent[top]).__name__})')
+            found.append(row);bad.append(row)
+    found.sort(key=lambda r:r[0]);bad.sort(key=lambda r:r[0])
     return found,bad
 
 class FixturePrepare(unittest.TestCase):
