@@ -2429,16 +2429,19 @@ class FixturePrepare(unittest.TestCase):
                 ("[root / 'bin/m4-sqlite', 'select', '--immutable', '--readonly', root / DB, 'SELECT 1']",False),
                 ("[root / 'bin/m4-sqlite', 'backup', '--immutable', root / DB, out]",True),
                 ("[root / 'bin/m4-sqlite', 'select', '--immutable', root / DB, 'SELECT 1']",True)]
+        # PK2A-R-151: a corpus row is an argv, read as a call's direct argument (a bare list expression launches nothing:
+        # the last escaping row).
         for src,ok in corpus:
             with self.subTest(src=src):
-                found,bad=fixture_db_opens(src)
+                found,bad=fixture_db_opens(f'children.run({src})')
                 self.assertEqual((len(found),len(bad)),(1,0 if ok else 1),(found,bad))
         # LOW15-R-102: an argv the guard cannot read whole is one bad row that says why, not an unseen call: a variable
         # command word, a tuple argv, a list bound to a name (append) or joined to another, a concatenated or formatted
         # flag, a starred element beside the valid readback.
         call="children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', {}root / DB])"
         # PK2A-R-100 (DC-PK2A-108): the first form is two bad rows, the stray subcommand and the argv headed by the
-        # helper whose subcommand is a variable.
+        # helper whose subcommand is a variable. PK2A-R-151: the last form, a bare list expression, launches nothing (an
+        # expression statement is no argv parent).
         escaping=[("cmd = 'readback'\nchildren.run([root / 'bin/m4-sqlite', cmd, '--fixture', '--readonly', root / DB])",
                    ('not in an argv list (Assign)','subcommand not a known constant (Name)')),
                   ("children.run((root / 'bin/m4-sqlite', 'readback', '--fixture', '--readonly', root / DB))",
@@ -2450,7 +2453,8 @@ class FixturePrepare(unittest.TestCase):
                   (call.format("'--read' + 'only', "),'unreadable element (BinOp)'),
                   (call.format("f'--{mode}', "),'unreadable element (JoinedStr)'),
                   (call.format("*extra, "),'unreadable element (Starred)'),
-                  (call.format("*('--readonly',), "),'unreadable element (Starred)')]
+                  (call.format("*('--readonly',), "),'unreadable element (Starred)'),
+                  ("[root / 'bin/m4-sqlite', 'select', '--immutable', root / DB, 'SELECT 1']",'bound or joined (Expr)')]
         for src,whys in escaping:
             whys=(whys,) if isinstance(whys,str) else whys
             with self.subTest(src=src):
