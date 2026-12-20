@@ -48,3 +48,27 @@ mutants: four killed, three survived.
 | UNITSHAPE-R-102: the real init.scope branch asserts only the absence of MainPID, not the reason it is refused | low | Fixed in the same commit (the lacking identity is asserted by name) |
 
 Pass condition met: no critical or high finding; the medium is fixed and checked by the lead.
+
+## The real system manager: the third S5b-4 feasibility run (lead)
+
+The change was then run where UNIT-SHAPE-01 appeared: the third five-phase S5b-4 feasibility run, on the S5b-4 head
+with this branch's first two commits cherry-picked (patch-ids equal; the third commit is tests only), an exclusive run on
+a quiet machine, 2026-12-20T22:25:11Z to 23:08:54Z (evidence `.hoh-dev/m4t05/s5b4-c5/run3/`).
+
+| Phase | Result | Seconds |
+|---|---|---|
+| debug_integration | PASS (2649 tests) | 1887.0 |
+| release_build | PASS | 133.0 |
+| fixture_verify | PASS | 11.4 |
+| backfill | PASS (backfill-normal and backfill-kill) | 318.6 |
+| measure | FAIL (see below) | 269.6 |
+
+The second run stopped at the backfill setup (`SETUP_UNREGISTERED ... manager show: no MainPID` at the first `.slice`
+registration). This run registered every group unit and passed the backfill. The guardian's verdict was OK: 146 scopes
+adopted, 0 unproven, 0 unregistered workload. Cleanup was ok and isolation was restored.
+
+The measure phase failed in the T05 replay: `t05-replay: the run is INVALID: replay_exit`, because the driver half's
+metamorphic check found a `split` chunking difference (frame 228, count 2070). That is FLAKE-96. Its fix is on main
+('M4: flake96: the screen holds back a UTF-8 scalar a read cut until its next bytes ...'), but S5b-4's base predates
+it. The failure is not this change. The S5b-4 branch is rebased onto main, with this change and FLAKE-96's fix, before
+its formal run.
