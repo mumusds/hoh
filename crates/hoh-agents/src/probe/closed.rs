@@ -1476,6 +1476,74 @@ mod tests {
     }
 
     #[test]
+    fn test_011_05_pk4a_low16_r102_r103_a_decision_behind_thread_item_its_base_or_in_required_is_not_missed()
+     {
+        // LOW16-R-102, LOW16-R-103 (the reviewer's probes P2, P3, P4 on 0.166.0's export). A reviewed member that
+        // reaches ThreadItem reaches every variant's members, so absence is not proved there: unknown (P2: phase ->
+        // MessagePhase -> ThreadItem, its reasoning variant carrying moderation). ThreadItem's base members are this
+        // variant's too, so their subgraphs are walked (P3: completedAtMs -> HohStamp carrying moderation). A schema
+        // that requires a decision member demands it, so a name in a nested `required` is seen (P4). Controls: the
+        // same moderation behind a definition of another name is no; the item/completed branch's own ThreadItem
+        // reference still leaves 0.166.0 yes.
+        let mut behind = export("0.166.0");
+        behind["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"$ref": "#/definitions/ThreadItem"}));
+        behind["definitions"]["ThreadItem"]["oneOf"]
+            .as_array_mut()
+            .expect("variants")
+            .iter_mut()
+            .find(|v| v["properties"]["type"]["enum"][0] == "reasoning")
+            .expect("reasoning")["properties"]["moderation"] = json!({"type": "null"});
+        let (behind_truth, behind_why) = display(&behind);
+        let mut other = export("0.166.0");
+        other["definitions"]["HohOther"] =
+            json!({"type": "object", "properties": {"moderation": {"type": "null"}}});
+        other["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"$ref": "#/definitions/HohOther"}));
+        let (other_truth, other_why) = display(&other);
+        let mut base = export("0.166.0");
+        base["definitions"]["HohStamp"] =
+            json!({"type": "object", "properties": {"moderation": {"type": "null"}}});
+        base["definitions"]["ThreadItem"]["properties"]["completedAtMs"] = json!({"anyOf": [{"$ref": "#/definitions/HohStamp"}, {"type": "null"}], "default": null});
+        let (base_truth, base_why) = display(&base);
+        let mut required = export("0.166.0");
+        required["definitions"]["MessagePhase"]["oneOf"]
+            .as_array_mut()
+            .expect("oneOf")
+            .push(json!({"type": "object", "required": ["moderation"]}));
+        let (required_truth, required_why) = display(&required);
+        let (clean_truth, clean_why) = display(&export("0.166.0"));
+        assert_eq!(
+            (
+                behind_truth,
+                other_truth,
+                base_truth,
+                required_truth,
+                clean_truth
+            ),
+            (Truth::Unknown, Truth::No, Truth::No, Truth::No, Truth::Yes),
+            "behind={behind_truth:?} {behind_why}; other={other_truth:?} {other_why}; base={base_truth:?} {base_why}; \
+             required={required_truth:?} {required_why}; clean={clean_truth:?} {clean_why}"
+        );
+        assert!(
+            behind_why.contains("ThreadItem") && behind_why.contains("MessagePhase"),
+            "{behind_why}"
+        );
+        assert!(
+            base_why.contains("moderation") && base_why.contains("completedAtMs"),
+            "{base_why}"
+        );
+        assert!(
+            required_why.contains("moderation") && required_why.contains("MessagePhase"),
+            "{required_why}"
+        );
+    }
+
+    #[test]
     fn test_011_05_s2b3_fix2_350_display_decision_absent_reads_only_a_closed_object_variant() {
         // S2B3-R-350: the rule reads the agentMessage variant's `properties` only, so the variant must be an object
         // schema with no keyword but type "object", properties, required (names of its properties) and annotations
