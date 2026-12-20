@@ -947,6 +947,106 @@ mod tests {
         }
     }
 
+    /// Every frame end (the bytes fed at it, the frame, vt100's formatted cells), then the rows, the cursor, the formatted
+    /// cells and the kept text after the last byte.
+    type Parsed = (
+        Vec<(u64, Frame, String)>,
+        Vec<String>,
+        (u16, u16),
+        String,
+        Vec<u8>,
+    );
+
+    /// What B6 compares of `pieces` fed in order, one `feed_each` each: every frame end (the bytes fed at it, the frame,
+    /// vt100's formatted cells there), then the rows, the cursor, the formatted cells and the kept text after the last
+    /// piece.
+    fn parsed(size: Size, pieces: &[&[u8]]) -> Parsed {
+        let mut s = Screen::new(size).unwrap();
+        s.keep_text();
+        let mut ends = Vec::new();
+        let mut text = Vec::new();
+        for piece in pieces {
+            s.feed_each(piece, &mut |at, frame, vt| {
+                ends.push((at, frame.clone(), vt.contents_formatted()))
+            });
+            text.extend(s.text());
+        }
+        let cells = s.parser.screen().contents_formatted();
+        (ends, s.rows(), s.cursor(), cells, text)
+    }
+
+    /// FLAKE-96 (B6 found it: the driver's capture dr3, its chunk 2 split at byte 2300): a read that ends after the lead
+    /// byte of `·` (U+00B7, `C2 B7`) where a space and `已` follow. Known answers, read off the bytes by hand: `·` in
+    /// column 0, the space in column 1, the wide `已` in columns 2 and 3, the cursor in column 4; with the one-column `↑`
+    /// the cursor in column 3. The same whether the bytes are fed whole or cut after the lead byte.
+    #[test]
+    fn t10s2b_flake96_a_scalar_cut_after_its_lead_byte_keeps_the_text_after_it() {
+        let (small, _) = sizes();
+        let known: [(&[u8], &str, (u16, u16)); 2] = [
+            (b"\xc2\xb7 \xe5\xb7\xb2\x1b[?25l", "· 已", (0, 4)),
+            (b"\xc2\xb7 \xe2\x86\x91\x1b[?25l", "· ↑", (0, 3)),
+        ];
+        for (bytes, row, cursor) in known {
+            for cut in [bytes.len(), 1] {
+                let mut s = Screen::new(small).unwrap();
+                let mut frames = s.feed(&bytes[..cut]);
+                frames.extend(s.feed(&bytes[cut..]));
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(
+                    (frames[0].rows[0].as_str(), frames[0].cursor),
+                    (row, cursor),
+                    "{} | {}",
+                    bytes[..cut].escape_ascii(),
+                    bytes[cut..].escape_ascii()
+                );
+            }
+        }
+    }
+
+    /// FLAKE-96: B6's premise, the screen is independent of where the reads cut the stream. Each sample fed cut at every
+    /// interior offset, at every pair of them and one byte at a time gives the whole stream's frame ends (their offsets,
+    /// states and every cell) and its state after the last byte. The samples: FLAKE-96's two minimal cuts; the dr3
+    /// capture's status-line fragments around its cut `·` (chunk 2 bytes 2277..2316, chunk 1 bytes 1738..1771, each with
+    /// a frame end); 2-, 3- and 4-byte scalars and a UTF-8-encoded C1
+    /// control between escape sequences and frame ends; invalid UTF-8 (a lone continuation byte, scalars cut short by
+    /// ASCII, by ESC, by another lead byte and by the stream's end).
+    #[test]
+    fn t10s2b_flake96_every_cut_of_a_stream_gives_the_whole_streams_frames() {
+        let (small, _) = sizes();
+        let samples: [&[u8]; 6] = [
+            b"\xc2\xb7 \xe5\xb7\xb2\x1b[?25l",
+            b"\xc2\xb7 \xe2\x86\x91\x1b[?25l",
+            b"\x1b[24;23H\xc2\xb7 #19\x1b[24;29H\xc2\xb7 \xe5\xb7\xb2\x1b[24;33H\xe8\xb7\x9f\x1b[?25h\x1b[23;3H",
+            b"\x1b[24;45H \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 \xe5\x8e\x86\x1b[24;53H\xe5\x8f\xb2\x1b[?25l",
+            b"a\xc2\xb7 \xe5\xb7\xb2b\xf0\x9f\x9a\x80 \xc2\xb7\x1b[31m\xe2\x86\x91\x1b[0m\xc2\x85z\xc2\xb7 \xf0\x9f\x8e\x89\
+              \x1b[?25h\x1b[1;3H\xc3\xa9 \xe2\x94\x82\x1b[?25l\xf0\x9f\x8e",
+            b"\xb7 \xe5\xb7A\xc2\xb7 \xe5\x1b[2;1H\xf0\x9f\xc2\xb7 \xe2\x86\x1b[?25l \xc2 \xe5\xb7\xb2\xc2\xb7 \xe5",
+        ];
+        for bytes in samples {
+            let whole = parsed(small, &[bytes]);
+            assert!(!whole.0.is_empty(), "{}", bytes.escape_ascii());
+            let mut cuts: Vec<Vec<usize>> = (1..bytes.len()).map(|a| vec![a]).collect();
+            for a in 1..bytes.len() {
+                cuts.extend((a + 1..bytes.len()).map(|b| vec![a, b]));
+            }
+            cuts.push((1..bytes.len()).collect());
+            for at in cuts {
+                let bounds: Vec<usize> = [0]
+                    .into_iter()
+                    .chain(at.iter().copied())
+                    .chain([bytes.len()])
+                    .collect();
+                let pieces: Vec<&[u8]> = bounds.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+                let got = parsed(small, &pieces);
+                let shown: Vec<String> = pieces
+                    .iter()
+                    .map(|p| p.escape_ascii().to_string())
+                    .collect();
+                assert_eq!(got, whole, "cut at {at:?}: {}", shown.join(" | "));
+            }
+        }
+    }
+
     /// DC-T10S2B-OBS r6 A1.3 (a): known answers of the predicates over frames written by hand: which of them each holds
     /// at, and the expected state its input's line records.
     #[test]

@@ -386,4 +386,33 @@ mod tests {
             assert!(!base, "{}: {:?}", row.kind, row.fields);
         }
     }
+
+    /// FLAKE-96 (B6): the dr3 capture's status-line fragment around its cut `·` (chunk 2, bytes 2277..2316, cut at 2300:
+    /// offset 23 here) and a frame end, recorded as one chunk; the seeds 0..4096 split it at every interior offset
+    /// (asserted), 23 included: each split gives the recorded chunk's frame ends, no difference.
+    #[test]
+    fn t10s2b_flake96_a_split_inside_a_scalar_is_no_metamorphic_difference() {
+        let pty = b"\x1b[24;23H\xc2\xb7 #19\x1b[24;29H\xc2\xb7 \xe5\xb7\xb2\x1b[24;33H\xe8\xb7\x9f\x1b[?25h\x1b[23;3H";
+        let chunks = [Chunk::Bytes(0, pty.to_vec())];
+        let mut cuts = std::collections::BTreeSet::new();
+        for seed in 0..4096 {
+            cuts.insert(split(&[pty], &mut Mix(seed))[0].len());
+            let (facts, differences) = metamorphic(
+                pty,
+                &chunks,
+                &[Event::Chunk(0)],
+                Some(Size::parse("80x24").unwrap()),
+                pty.len() as u64,
+                seed,
+            );
+            let differences: Vec<Value> = differences.iter().map(Diag::value).collect();
+            assert_eq!(differences, Vec::<Value>::new(), "seed {seed}: {facts}");
+            assert_eq!(facts["frames"], 1, "{facts}");
+        }
+        assert_eq!(
+            cuts,
+            (1..pty.len()).collect(),
+            "the seeds cut at every interior offset"
+        );
+    }
 }
