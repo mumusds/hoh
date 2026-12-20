@@ -350,7 +350,7 @@ writer → 项目数据库，断言只读持久化的行与公开对象，不注
   Attempt 仍在运行，重试活动已提交且为 current，释放后 pi 以录制的 429 结束，Attempt 为 `FAILED`，失败原因是该错误的 provider
   类（`PERMANENT_EXTERNAL`，`adapter.turn_failed` 记同一类与错误正文），没有结束 gap（T11S1F-103）；在该处截断（`agent_settled` 之前 EOF）则 Attempt 失败，并落
   `native_stream_unfinished` gap。重试与 `agent_end` 都不算 settled。
-  同一原生流包含多回合时，settled 按当前回合记录：Claude 的 `system/init` 或 `system/turn_starting`、exec 的 `turn.started`、App Server 的 `turn/started`、Pi 的 `agent_start` 清除上一回合的 settled；当前回合尚未结束就 EOF 时仍落恰一条 `native_stream_unfinished`。各模式既有的回合结束判定不变，包括 Pi 的 Handled/State。
+  同一原生流包含多回合时，settled 按当前回合记录：Claude 的 `system/init` 或 `system/turn_starting`、exec 的 `turn.started`、App Server 的 `turn/started`、Pi 的 `agent_start` 清除上一回合的 settled；当前回合尚未结束就 EOF 时仍落恰一条 `native_stream_unfinished`。各模式的回合结束帧不变，公开流的 settled 只由它们置位：Claude 的 `result`、exec 的 `turn.completed`、App Server 的 `turn/completed`、Pi 的 `agent_settled`。Pi 的 Handled/State 属于 Attempt 判定（`pi::verdict`），不置位公开流的 settled（LOW10-R-105）。
 - 旧补丁号列表之外的 claude 2.1.333 经自身验证后，其录制的读文件回合经真实链路落库；报告 0.171.0 的 codex（录制的 help 与
   App Server schema）照常运行，App Server 公开组 NOT_RUN（`schema_closed`），只落 `public_stream_unsupported` 诊断，正文含
   版本、transport 与用例名。
@@ -472,7 +472,7 @@ schema 导出 332 个文件（0.171.0 为 331，多 `v2/StartupGatewayOAuthChang
   `ThreadItem` 的 `agentMessage` 变体；`reviewed_members` 为 0.166.0 的成员 delivery、id、memoryCitation、phase、questions、
   text、type，`decision_members` 为 `moderation`；依据即上述源码与 hash）。用例由同一实现的 App Server schema 判定，不比较版本
   字符串：只有受审成员 → PASS；含 `moderation` → FAIL（exec 丢弃该决定）；有其他未受审成员、找不到唯一 `agentMessage` 变体或没有
-  schema → NOT_RUN。受审成员子图里或唯一的 `item/completed` 上嵌着判定成员则 FAIL；子图读不了、`item/completed` 有多个分支、预算耗尽，或引用链的发现深度超过 REF_DEPTH（64；这是深度优先走到的深度，不是最短链）则 NOT_RUN。嵌套的判定成员和读不了的部分同时存在时，行走顺序里先遇到的那个决定 FAIL 还是 NOT_RUN。不走读只出现在 `required` 里的名字、被比较的值，以及 `ThreadItem` 定义本身。变体只按封闭的对象 schema
+  schema → NOT_RUN。受审成员子图里或唯一的 `item/completed` 上嵌着判定成员则 FAIL；子图读不了、`item/completed` 有多个分支、预算耗尽，或引用链的发现深度超过 REF_DEPTH（64；这是深度优先走到的深度，不是最短链）则 NOT_RUN。嵌套的判定成员和读不了的部分同时存在时，行走顺序里先遇到的那个决定 FAIL 还是 NOT_RUN。行走顺序：变体的受审成员（按映射顺序），再是 `ThreadItem` 基对象的成员（每个变体都有，S2BP-R-400），最后是唯一的 `item/completed` 分支；基对象成员的子图与受审成员的一样走读。被走读的 schema 在 `required` 里列出判定成员也算遇到（LOW16-R-103）。受审成员或基对象成员的子图引用 `ThreadItem` 时即含每个变体的成员，不再走读，NOT_RUN（LOW16-R-102）；`item/completed` 分支自身对 `ThreadItem` 的引用就是索引所读的那一项，不再进入。不走读被比较的值（默认值、枚举等）。变体只按封闭的对象 schema
   读取（S2B3-R-350，修复轮 2）：`type` 恰为 `"object"`、`properties` 是映射、`required`（若有）只列其中的名字，此外只允许值既非
   schema 也非实例的注解（`title`、`description`、`$comment`、`readOnly`、`writeOnly`）；任何其他关键字（`allOf`、`anyOf`、
   `oneOf`、`$ref`、`additionalProperties`、`patternProperties`、`not`、`if`/`then`/`else`、`dependencies`、`default`、
@@ -615,8 +615,9 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   的 `item/completed` 带结论；规范化器在其模式为 App Server、未被判为 unsupported 且受审键可读时才给结论（`judges`）。通道投递
   不计入结论：公开队列背压丢弃、队列关闭或登记丢失都不改变结论；队列关闭后，`judges()` 为真的规范化器仍逐帧判定
   （只为结论，其部件不再发布）。其他模式不再解析或规范化公开部件；所有模式照常交付原生帧、递增接收位置，计入
-  `frames_after_close`（S2BP-R-654）。不完整、不可解析或被缩减的帧在读取器中记缺口，其结论为
-  `Withheld`（原因即该缺口）。完成帧到达驱动的路径与各自取得结论的方式：
+  `frames_after_close`（S2BP-R-654）。不完整或不可解析的帧在读取器中记缺口，其结论为
+  `Withheld`（原因即该缺口）。被缩减的帧（没有产生重读任务时）记缺口 `native_frame_reduced`，结论只在本应为 `Decided`
+  时改为 `Withheld(native_frame_reduced)`，其余不变，不是完成帧的缩减帧没有结论（S2BP-R-602）。完成帧到达驱动的路径与各自取得结论的方式：
   1. 运行中的回合：读取器 → `Judged` → `drive` → `on_line` → `on_notification` → `on_turn_notification` → `final_text`，结论随帧。
   2. 回合 id 确认之前到达的本线程帧：连同结论暂存于 `early`，回合 id 确认后经路径 1 的 `on_notification` 处理。
   3. 回放（`replay_facts`，以及判定录制的 `drove`）：不经过进程。以读取器所用的同一构造函数（`Normalizer::admitted_coalescing`）
@@ -630,8 +631,9 @@ P3）：`Index::of` 先经同一 `closed_object()` 读取基对象（只有注�
   等价测试：逐一取录制的 codex App Server 回合（0.166.0 的 `app-server-turn`、`app-server-resume`、`app-server-steer`、
   `app-server-interrupt`；0.171.0 与 0.174.0 的 `app-server-read-file-success`）、三段摘录（`app-ro-new`、`app-ro-resumed`、
   `app-control`，原样与 moderation 置 null）和上述探针形状：读取器逐帧的结论与两种合并模式下规范化器的结论相同；以读取器
-  结论驱动与以回放 `Judge` 驱动，最终文本与诊断相同；最终文本恰在公开流整段发布该块（有完整的消息部件、无缺口）时为
-  正文，否则为通知。已知余项：流式消息的完成快照与已收到的增量不一致时，公开流不补发（块为已发布的增量加完成），结论
+  结论驱动与以回放 `Judge` 驱动，最终文本与诊断相同；在这些序列上，最终文本恰在公开流整段发布该块（有完整的消息部件、
+  无缺口）时为正文，否则为通知。这不是一般性质（S2BP-R-602）：块整段发布之后，复用其 id 的迟到增量给块记
+  `final_answer_item_id_reused` 缺口，最终文本仍为正文（审查 A5 的探针 p9）；快照与增量不一致时见下面的余项（p5）。已知余项：流式消息的完成快照与已收到的增量不一致时，公开流不补发（块为已发布的增量加完成），结论
   仍为 `Decided`，最终文本取快照；规范化器不按线程与回合过滤（审查 A4 的既有积压）。
 
   最终包（第 4 轮即上限轮之后；S2BP-R-600、R-650、R-651、R-652；自测，非验收）：等价测试的序列加入审查 A5 的探针形状
