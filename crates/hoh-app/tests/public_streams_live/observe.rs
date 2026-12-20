@@ -1337,6 +1337,65 @@ pub fn merge_user_config_derived(
 pub(super) mod tests {
     use super::*;
 
+    fn pk4b_row(attempt: &str, sha: &str) -> (String, UserConfigDerived) {
+        (
+            attempt.into(),
+            UserConfigDerived {
+                family: "pi".into(),
+                path: PathBuf::from("/example/image"),
+                deleted: false,
+                sha256: sha.into(),
+                config_dir: None,
+                processes: vec![json!({"pid":7})],
+            },
+        )
+    }
+
+    #[test]
+    fn pk4b_digest_groups_a_b_a_across_attempts() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let rows =
+            merge_user_config_derived([pk4b_row("1", &a), pk4b_row("2", &b), pk4b_row("3", &a)]);
+        let rows = rows["pi"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "two distinct digests");
+        for (sha, attempts) in [(a, vec!["1", "3"]), (b, vec!["2"])] {
+            let row = rows.iter().find(|r| r["sha256"] == sha).unwrap();
+            assert_eq!(
+                row["processes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p["attempt"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                attempts
+            );
+        }
+    }
+
+    #[test]
+    fn pk4b_hash_errors_are_evidence_not_digests() {
+        let a = "unreadable: missing";
+        let b = "unreadable: not regular";
+        let mut deleted = pk4b_row("4", "deleted: not hashed");
+        deleted.1.deleted = true;
+        let rows = merge_user_config_derived([
+            pk4b_row("1", a),
+            pk4b_row("2", b),
+            pk4b_row("3", &"a".repeat(64)),
+            deleted,
+        ]);
+        let rows = rows["pi"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "one unreadable, one digest, one deleted");
+        let row = rows
+            .iter()
+            .find(|r| r["processes"].as_array().unwrap().len() == 2)
+            .unwrap();
+        for (p, reason) in row["processes"].as_array().unwrap().iter().zip([a, b]) {
+            assert_eq!(p["hash_error"], reason);
+        }
+    }
+
     /// A `/proc` seam whose `stat` and `environ` are the bytes given (FLAKE-77's X audit).
     struct FixedProc {
         stat: Vec<u8>,
@@ -2669,8 +2728,20 @@ pub(super) mod tests {
     impl Drop for NonDumpable {
         fn drop(&mut self) {
             drop(self.child.stdin.take());
-            let _ = self.child.wait();
+            finish_wait(self.child.wait());
         }
+    }
+
+    fn finish_wait(result: io::Result<std::process::ExitStatus>) {
+        let _ = result;
+    }
+
+    #[test]
+    fn pk4b_a_wait_error_is_visible_outside_unwinding() {
+        let failure = std::panic::catch_unwind(|| {
+            finish_wait(Err(io::Error::other("injected wait failure")))
+        });
+        assert!(failure.is_err(), "a wait error disappeared");
     }
 
     fn unseen() -> Unseen {

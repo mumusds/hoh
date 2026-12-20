@@ -1047,6 +1047,17 @@ mod tests {
         let (lines, parts) = fixture();
         let raw = join(&lines);
         require_accepted(&raw, AT);
+        // D3: even at an accepted reduced completion, part zero belongs to the ordinary rules.
+        let log = native::Log::new(Family::CodexHeld, &raw);
+        let blocks = super::Blocks::of(&log, &raw, &parts.iter().collect::<Vec<_>>());
+        let mut zero = parts[2].clone();
+        assert_eq!(zero.part, 1);
+        assert!(matches!(blocks.verdict(&zero), Some(Ok(_))));
+        zero.part = 0;
+        assert!(
+            blocks.verdict(&zero).is_none(),
+            "part zero entered the reread branch"
+        );
         // Two reductions: no accepted provenance, so no B' part.
         let mut two = lines.clone();
         two[4] = lines[4].replace(&format!("cat {FILE}"), &"z".repeat(5000));

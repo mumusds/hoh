@@ -1137,6 +1137,34 @@ fn low19_fix1_s07_a_blockless_kinds_reused_frames_are_counted_without_a_gap() {
     assert_eq!(judged(&parts, &raw, &[V2]), Vec::<String>::new());
 }
 
+/// S24: a reused reasoning id emits only reuse diagnostics. It has no block to gap.
+#[test]
+fn pk4b_s24_unmapped_summary_excludes_gapless_reuse() {
+    let mut frames = answer("ans", Some(hide()));
+    for id in ["r1", "ans", "r2"] {
+        frames.push(started(reasoning_item(id, id)));
+    }
+    let raw = raw_of(&frames);
+    let parts = v2(&raw, false);
+    let kind = "item/started/reasoning";
+    let activity = "private_or_unmapped_native_frame";
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.native_item_id == format!("diagnostic/{activity}/{kind}/summary/2"))
+    );
+    assert_eq!(counted_in(&raw, &parts, REUSED, kind), vec![5]);
+    assert_eq!(counted_in(&raw, &parts, activity, kind), vec![4, 6]);
+    assert_eq!(seq_follows_raw_order_by(&parts, &[V2], |_| &raw), Ok(()));
+    let mut forged = parts.clone();
+    let summary = forged
+        .iter_mut()
+        .find(|p| p.native_item_id.ends_with("reasoning/summary/2"))
+        .unwrap();
+    summary.native_item_id = format!("diagnostic/{activity}/{kind}/summary/3");
+    assert!(seq_follows_raw_order_by(&forged, &[V2], |_| &raw).is_err());
+}
+
 /// The frames of S09 and S11: `first` (a frame the guard rejects, naming `id`), a clean tool frame of the same id, then
 /// a held answer `ans` and two tool frames reusing it (offsets 6 and 7).
 fn guard_rejected_then_tool(first: Value, id: &str) -> (Vec<u8>, Vec<Part>) {
@@ -1207,6 +1235,22 @@ fn low19_fix1_s10_a_guard_rejected_commentary_start_does_not_make_a_clean_start_
         counted_in(&raw, &parts, REUSED, "item/started/agentMessage"),
         vec![7]
     );
+    // S10: the rejected start still fails K2. It cannot take the clean start's registration.
+    assert_eq!(
+        judged(&parts, &raw, &[V2]),
+        ["usage: non-conformant item/started, 1"]
+    );
+    let log = native::Log::new(native::Family::CodexHeld, &raw);
+    let mut opening = parts
+        .iter()
+        .find(|p| p.native_item_id == "withheld/1/final_answer/message/m2")
+        .expect("the clean start registers m2")
+        .clone();
+    for (offset, phase) in [(0, "commentary"), (0, "final_answer"), (1, "unstarted")] {
+        opening.native_item_id = format!("withheld/{offset}/{phase}/message/m2");
+        opening.received_offset = Some(offset);
+        assert!(!log.identity_holds(&opening));
+    }
 }
 
 /// LOW19-R-103 S11: a guard-rejected delta of `m3` records nothing (the product's delta mapping runs only behind a
