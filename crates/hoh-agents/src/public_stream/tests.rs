@@ -701,7 +701,10 @@ fn random_split(text: &str, rng: &mut Rng) -> Vec<String> {
 }
 
 /// Offsets are contiguous and each part is flagged `redacted` exactly when redaction altered it, that is when it
-/// carries a `[redacted]` marker (the texts here never contain one themselves); returns the concatenation.
+/// carries a `[redacted]` marker; returns the concatenation. The text search means "redaction introduced a marker here"
+/// only while the raw text holds no literal `[redacted]` of its own (T09R-600: a literal never flags; that case is
+/// judged by marker bytes in test_011_05_low10_t09r600_agent_literal_is_not_an_introduced_marker): no caller's input
+/// holds one, and [`assert_block_invariant`] refuses an input that does (LOW10-R-104).
 fn assert_parts_contiguous_and_flagged(parts: &[&PublicPart], label: &str) -> String {
     let mut at = 0u64;
     for p in parts {
@@ -719,6 +722,10 @@ fn assert_parts_contiguous_and_flagged(parts: &[&PublicPart], label: &str) -> St
 /// Asserts DC-M4T09b on one block's published parts: concatenation equals the batch redaction of `full`, offsets are
 /// contiguous, and each part is marked redacted exactly when redaction altered it.
 fn assert_block_invariant(parts: &[&PublicPart], full: &str, label: &str) {
+    assert!(
+        !full.contains("[redacted]"),
+        "{label}: the input holds a literal [redacted], which the flag's text search cannot judge (LOW10-R-104)"
+    );
     let combined = assert_parts_contiguous_and_flagged(parts, label);
     assert_eq!(combined, redact(full).0, "{label}: streamed == batch");
 }
