@@ -5533,6 +5533,7 @@ class IntegrationDispatch(unittest.TestCase):
         for name in ('cargo-tests.sh','test_results.py','m4shared.sh'):
             shutil.copy(ROOT/'scripts/product'/name,product/name)
         shutil.copytree(PKG,product/'m4measure',ignore=shutil.ignore_patterns('__pycache__'))
+        _user_writable(product)  # BUNDLE-SCRATCH-RO: a read-only checkout's modes come with the copy
         (d/'repo/Cargo.toml').write_text('[workspace]\nmembers=[]\n')
         bin_=d/'bin';bin_.mkdir()
         names=[n for q in derive.REQUIRED.values() for n in q['debug']]
