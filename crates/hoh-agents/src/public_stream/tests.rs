@@ -723,6 +723,20 @@ fn assert_block_invariant(parts: &[&PublicPart], full: &str, label: &str) {
     assert_eq!(combined, redact(full).0, "{label}: streamed == batch");
 }
 
+#[test]
+#[should_panic(expected = "holds a literal [redacted]")]
+fn test_011_05_pk4a_low10_r104_the_block_invariant_refuses_a_literal_marker_it_cannot_judge() {
+    // LOW10-R-104: the block invariant judges the redacted flag by a text search for `[redacted]`. An agent's literal
+    // `[redacted]` flagged as redaction is wrong (T09R-600: a literal never flags), yet the search takes it for a
+    // marker and passes it; the helper must refuse such input instead of judging it.
+    let mut part = gap(Mode::Pi, 0, "literal");
+    part.kind = PublicKind::Message;
+    part.activity = None;
+    part.text = "[redacted]\n".into();
+    part.redacted = true;
+    assert_block_invariant(&[&part], "[redacted]\n", "literal");
+}
+
 /// The longest line of `full`, newline included.
 fn longest_line(full: &str) -> usize {
     full.split_inclusive('\n').map(str::len).max().unwrap_or(0)
