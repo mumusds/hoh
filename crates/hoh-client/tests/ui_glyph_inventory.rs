@@ -3492,10 +3492,8 @@ fn scan_into(
         s.times.push((profile, start.elapsed()));
     }
     s.production_edges = production_edges_of(&s);
-    let w12 = w12_std_hits(&s);
-    if !w12.is_empty() {
-        return Err(w12.join("\n"));
-    }
+    // W12(a) is judged on the repository scan in `product`. A synthetic
+    // `scan_of` crate is not `no_std`, so a closure there lowers to `std::ops::Fn`.
     if s.width_adopts_values.len() >= 2 {
         let distinct: BTreeSet<bool> = s.width_adopts_values.values().copied().collect();
         if distinct.len() > 1 {
@@ -3584,7 +3582,14 @@ fn product() -> &'static Result<(Workspace, Scan), String> {
             clean: false,
         };
         let start = std::time::Instant::now();
-        let got = scan(&repository(), &opts);
+        let got = scan(&repository(), &opts).and_then(|(ws, scan)| {
+            let w12 = w12_std_hits(&scan);
+            if w12.is_empty() {
+                Ok((ws, scan))
+            } else {
+                Err(w12.join("\n"))
+            }
+        });
         eprintln!(
             "ui glyph inventory: the product scan took {:?} ({:?})",
             start.elapsed(),
