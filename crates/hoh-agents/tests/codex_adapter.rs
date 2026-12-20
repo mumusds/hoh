@@ -3522,7 +3522,8 @@ async fn an_exec_turn_whose_window_was_rewritten_is_unknown_and_no_baseline() ->
 }
 
 /// BNTK-R-202, T11: a sub-agent works on a thread of its own, whose tokens are in no total of the main thread, and exec
-/// prints the last total any thread reported. Synthetic: the item is `CollabToolCallItem` of codex rust-v0.177.3
+/// prints the total after filtering thread and turn: only the main thread's, of this turn (codex rust-v0.177.3,
+/// codex-rs/exec/src/lib.rs:2135-2137; BNTK-R-401). Synthetic: the item is `CollabToolCallItem` of codex rust-v0.177.3
 /// (codex-rs/exec/src/exec_events.rs, `ThreadItemDetails::CollabToolCall`), in each of the frames that carry an item.
 #[tokio::test]
 async fn an_exec_turn_with_a_sub_agent_is_unknown() -> R {
