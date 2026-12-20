@@ -4921,8 +4921,9 @@ const W13_LOCK_HEADER: &str = "\
 
 fn surface_lock_text(doc: &Value) -> Result<String, String> {
     let rendered = render_surface(doc)?;
+    let folded = fold_long_const_strings(&rendered);
     let json =
-        serde_json::to_string_pretty(&rendered).map_err(|err| format!("W13 surface: {err}"))?;
+        serde_json::to_string_pretty(&folded).map_err(|err| format!("W13 surface: {err}"))?;
     Ok(format!("{W13_LOCK_HEADER}{json}\n"))
 }
 
@@ -6602,9 +6603,33 @@ fn test_t07s4b2_r603_arc_only_on_measure_unsafe_cases() {
 }
 
 /// Amendment 11 D4. A constant `expr` or `value` longer than 256 bytes is stored as
-/// `{"sha256","len"}`. The red stub returns the value unchanged.
+/// `{"sha256","len"}` of that exact string. Shorter strings and other keys stay.
 fn fold_long_const_strings(value: &Value) -> Value {
-    value.clone()
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(fold_long_const_strings).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, child) in map {
+                let folded = fold_long_const_strings(child);
+                if (key == "expr" || key == "value")
+                    && let Value::String(text) = &folded
+                    && text.len() > 256
+                {
+                    out.insert(
+                        key.clone(),
+                        serde_json::json!({
+                            "sha256": sha256_hex(text.as_bytes()),
+                            "len": text.len(),
+                        }),
+                    );
+                } else {
+                    out.insert(key.clone(), folded);
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn d4_surface_text(expr: &str) -> String {
