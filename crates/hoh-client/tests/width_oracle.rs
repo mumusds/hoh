@@ -1157,9 +1157,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = repo_root()
-            .join(".hoh-dev/self-tests/m4t07/s4b2/fix3/tmp")
-            .join(format!("s4b2f3-{label}-{nanos}"));
+        let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("s4b2f4d-oracle-{label}-{nanos}"));
         let _ = std::fs::remove_dir_all(&path);
         Scratch(path)
     }
@@ -1689,8 +1688,9 @@ mod tests {
         assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
     }
 
-    /// The `<true>` builder is not a public entry (T5). Named clusters still match the oracle
-    /// when the last-column exception is adopted. Expected cells come from the oracle.
+    /// `build_intersection_adopting` is the public test seam. W9 locks production edges
+    /// so a non-test body outside `hoh-width` cannot call it. Named clusters still match
+    /// the oracle when the last-column exception is adopted. Expected cells come from the oracle.
     #[test]
     fn exception_builder_matches_oracle_for_named_clusters() {
         use std::collections::BTreeMap;

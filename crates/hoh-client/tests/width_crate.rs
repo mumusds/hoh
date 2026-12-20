@@ -1,4 +1,5 @@
-//! Amendment 7 checks for the `hoh-width` crate (DC-T07S4B2 W1–W5, W7).
+//! Amendment 7 checks for the `hoh-width` crate (DC-T07S4B2 W1–W5, W7) plus Amendment 9
+//! W10–W13, R-506, R-552, R-553 and R-554. W9 and W12(a) live in `ui_glyph_inventory.rs`.
 //!
 //! Each product check names its bullet. On a tree with no `crates/hoh-width`, the check fails
 //! because that crate does not exist. Each bullet also has a planted fixture that violates only
@@ -22,6 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const BULLET_NO_STD: &str = "W1 no_std";
 const BULLET_ALLOC: &str = "W1 extern-crate-alloc";
@@ -276,8 +278,8 @@ fn repo_root() -> PathBuf {
 }
 
 fn temp_parent() -> PathBuf {
-    // Split so the source text is not a machine home path (machine_path_scan).
-    PathBuf::from("/home").join("ai").join("dev")
+    // R-554: the toolchain's target temp, as width_boundary.rs does. No hard-coded home path.
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
 }
 
 fn scratch_dir() -> Result<Scratch, String> {
@@ -296,7 +298,14 @@ fn scratch_dir() -> Result<Scratch, String> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if path.parent() != Some(temp_parent().as_path()) || !name.starts_with("s4b2f4b-") {
+    // R-554. Compare canonical paths so a symlinked target temp still matches.
+    let parent = temp_parent()
+        .canonicalize()
+        .map_err(|err| format!("mktemp: parent: {err}"))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|err| format!("mktemp: path: {err}"))?;
+    if canon.parent() != Some(parent.as_path()) || !name.starts_with("s4b2f4b-") {
         return Err("mktemp: path is not under the task temp parent".into());
     }
     Ok(Scratch { path })
@@ -394,8 +403,13 @@ fn metadata(root: &Path, extra: &[&str]) -> Result<Value, String> {
     serde_json::from_slice(&output.stdout).map_err(|err| format!("metadata json: {err}"))
 }
 
+/// R-556. Plant notes stay under the target temp. The developer copies anything the report needs.
+fn plant_record_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s4b2f4d-plants")
+}
+
 fn record_plant(name: &str, text: &str) {
-    let dir = repo_root().join(".hoh-dev/self-tests/m4t07/s4b2/fix4c/plants");
+    let dir = plant_record_dir();
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join(name), text);
     }
@@ -1288,50 +1302,294 @@ fn selection_name(token: &str) -> &str {
     token.split('=').next().unwrap_or(token)
 }
 
-fn shipped_invocation(text: &str) -> Result<String, String> {
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let Some(index) = line.find("cargo build") else {
-            continue;
-        };
-        let rest = &line[index..];
-        let cmd = rest.split('|').next().unwrap_or(rest).trim();
-        let cmd = cmd.trim_end_matches(['\\', '"', '\'']).trim();
-        if !cmd.is_empty() {
-            found.push(cmd.to_owned());
-        }
-    }
-    if found.len() != 1 {
-        return Err(format!("W2 selection: cargo build count {}", found.len()));
-    }
-    Ok(found.remove(0))
+/// R-552 deviation, recorded for the lead (option A). Amendment 9 asks for words that are
+/// exactly `cargo build --workspace --release --locked`. `scripts/product/release-exe.sh` is
+/// outside this fix and also passes `--message-format=json-render-diagnostics`. This check
+/// allows that one shipped word and no other extra word. Every other word, a second cargo
+/// command, a quoted selection flag, `--config`, `-Z` and a `CARGO_*` assignment fail by name.
+const W2_EXACT: &[&str] = &["cargo", "build", "--workspace", "--release", "--locked"];
+const W2_DIAGNOSTIC: &str = "--message-format=json-render-diagnostics";
+
+struct ShWord {
+    text: String,
+    quoted: bool,
 }
 
-fn judge_selection(invocation: &str) -> Result<(), String> {
-    let tokens: Vec<&str> = invocation.split_whitespace().collect();
-    if tokens.first().copied() != Some("cargo") || tokens.get(1).copied() != Some("build") {
-        return Err(format!("W2 selection: {invocation}"));
+struct ShCmd {
+    words: Vec<ShWord>,
+}
+
+fn lex_shell(src: &str) -> Result<Vec<ShCmd>, String> {
+    let mut i = 0usize;
+    parse_shell_region(src.as_bytes(), &mut i, false)
+}
+
+fn parse_shell_region(b: &[u8], i: &mut usize, stop_paren: bool) -> Result<Vec<ShCmd>, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Normal,
+        Single,
+        Double,
     }
-    let mut present = BTreeSet::new();
-    for token in tokens.iter().skip(2) {
-        present.insert(selection_name(token));
+    let mut mode = Mode::Normal;
+    let mut finished = Vec::new();
+    let mut cur = ShCmd { words: Vec::new() };
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut in_word = false;
+    let finish_word =
+        |word: &mut String, quoted: &mut bool, in_word: &mut bool, cur: &mut ShCmd| {
+            if *in_word {
+                cur.words.push(ShWord {
+                    text: std::mem::take(word),
+                    quoted: *quoted,
+                });
+                *quoted = false;
+                *in_word = false;
+            }
+        };
+    let finish_cmd = |cur: &mut ShCmd, finished: &mut Vec<ShCmd>| {
+        if !cur.words.is_empty() {
+            finished.push(std::mem::replace(cur, ShCmd { words: Vec::new() }));
+        }
+    };
+    while *i < b.len() {
+        let c = b[*i];
+        match mode {
+            Mode::Single => {
+                if c == b'\'' {
+                    mode = Mode::Normal;
+                    *i += 1;
+                } else {
+                    word.push(c as char);
+                    in_word = true;
+                    quoted = true;
+                    *i += 1;
+                }
+            }
+            Mode::Double => {
+                if c == b'\\' && *i + 1 < b.len() {
+                    let n = b[*i + 1];
+                    if matches!(n, b'"' | b'\\' | b'$' | b'`' | b'\n') {
+                        if n != b'\n' {
+                            word.push(n as char);
+                            in_word = true;
+                            quoted = true;
+                        }
+                        *i += 2;
+                        continue;
+                    }
+                }
+                if c == b'"' {
+                    mode = Mode::Normal;
+                    *i += 1;
+                    continue;
+                }
+                if c == b'$' && *i + 1 < b.len() && b[*i + 1] == b'(' {
+                    *i += 2;
+                    let inner = parse_shell_region(b, i, true)?;
+                    finished.extend(inner);
+                    in_word = true;
+                    quoted = true;
+                    continue;
+                }
+                word.push(c as char);
+                in_word = true;
+                quoted = true;
+                *i += 1;
+            }
+            Mode::Normal => {
+                if stop_paren && c == b')' {
+                    finish_word(&mut word, &mut quoted, &mut in_word, &mut cur);
+                    finish_cmd(&mut cur, &mut finished);
+                    *i += 1;
+                    return Ok(finished);
+                }
+                if c == b'\\' && *i + 1 < b.len() && b[*i + 1] == b'\n' {
+                    *i += 2;
+                    continue;
+                }
+                if c == b'\\' && *i + 1 < b.len() {
+                    word.push(b[*i + 1] as char);
+                    in_word = true;
+                    *i += 2;
+                    continue;
+                }
+                if c == b'#' && !in_word {
+                    while *i < b.len() && b[*i] != b'\n' {
+                        *i += 1;
+                    }
+                    continue;
+                }
+                if c == b'\'' {
+                    mode = Mode::Single;
+                    in_word = true;
+                    quoted = true;
+                    *i += 1;
+                    continue;
+                }
+                if c == b'"' {
+                    mode = Mode::Double;
+                    in_word = true;
+                    quoted = true;
+                    *i += 1;
+                    continue;
+                }
+                if c == b'$' && *i + 1 < b.len() && b[*i + 1] == b'(' {
+                    *i += 2;
+                    let inner = parse_shell_region(b, i, true)?;
+                    finished.extend(inner);
+                    in_word = true;
+                    quoted = true;
+                    continue;
+                }
+                if c == b'\n' || c == b';' {
+                    finish_word(&mut word, &mut quoted, &mut in_word, &mut cur);
+                    finish_cmd(&mut cur, &mut finished);
+                    *i += 1;
+                    continue;
+                }
+                if c == b'|' || c == b'&' {
+                    finish_word(&mut word, &mut quoted, &mut in_word, &mut cur);
+                    finish_cmd(&mut cur, &mut finished);
+                    if *i + 1 < b.len() && b[*i + 1] == c {
+                        *i += 2;
+                    } else {
+                        *i += 1;
+                    }
+                    continue;
+                }
+                if c.is_ascii_whitespace() {
+                    finish_word(&mut word, &mut quoted, &mut in_word, &mut cur);
+                    *i += 1;
+                    continue;
+                }
+                word.push(c as char);
+                in_word = true;
+                *i += 1;
+            }
+        }
     }
+    if mode != Mode::Normal || stop_paren {
+        return Err("W2 selection: unbalanced quote".into());
+    }
+    finish_word(&mut word, &mut quoted, &mut in_word, &mut cur);
+    finish_cmd(&mut cur, &mut finished);
+    Ok(finished)
+}
+
+fn is_env_assignment(word: &ShWord) -> bool {
+    let Some((name, _)) = word.text.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+fn command_after_assignments(cmd: &ShCmd) -> &[ShWord] {
+    let skip = cmd
+        .words
+        .iter()
+        .take_while(|w| is_env_assignment(w))
+        .count();
+    &cmd.words[skip..]
+}
+
+fn cargo_commands(cmds: &[ShCmd]) -> Vec<&ShCmd> {
+    cmds.iter()
+        .filter(|cmd| {
+            command_after_assignments(cmd)
+                .first()
+                .is_some_and(|w| w.text == "cargo")
+        })
+        .collect()
+}
+
+fn judge_cargo_cmd(cmd: &ShCmd) -> Result<(), String> {
+    for word in &cmd.words {
+        if is_env_assignment(word) {
+            let name = word.text.split('=').next().unwrap_or("");
+            if name.starts_with("CARGO_") {
+                return Err(format!("W2 selection: {name}"));
+            }
+        }
+    }
+    let words = command_after_assignments(cmd);
+    if words.first().is_none_or(|w| w.text != "cargo") {
+        return Err("W2 selection: cargo".into());
+    }
+    for word in words {
+        if !word.quoted {
+            continue;
+        }
+        let name = selection_name(&word.text);
+        if name.starts_with('-')
+            || REQUIRED_SELECTION.contains(&name)
+            || FORBIDDEN_SELECTION.contains(&name)
+        {
+            return Err(format!("W2 selection: quoted {name}"));
+        }
+    }
+    let mut kept: Vec<&str> = Vec::new();
     let mut lines = Vec::new();
-    for flag in REQUIRED_SELECTION {
-        if !present.contains(flag) {
+    let mut diagnostic = 0u32;
+    for word in words {
+        let text = word.text.as_str();
+        if text == W2_DIAGNOSTIC {
+            diagnostic += 1;
+            continue;
+        }
+        if W2_EXACT.contains(&text) {
+            kept.push(text);
+        } else {
+            lines.push(format!("W2 selection: {}", selection_name(text)));
+        }
+    }
+    if diagnostic > 1 {
+        lines.push(format!("W2 selection: {W2_DIAGNOSTIC}"));
+    }
+    for flag in W2_EXACT {
+        if !kept.contains(flag) {
             lines.push(format!("W2 selection: {flag}"));
         }
     }
-    for flag in FORBIDDEN_SELECTION {
-        if present.contains(flag) {
-            lines.push(format!("W2 selection: {flag}"));
-        }
+    if kept != W2_EXACT && lines.is_empty() {
+        lines.push("W2 selection: order".into());
     }
     if lines.is_empty() {
         Ok(())
     } else {
         Err(lines.join("\n"))
     }
+}
+
+fn shipped_invocation(text: &str) -> Result<String, String> {
+    let cmds = lex_shell(text)?;
+    let cargo = cargo_commands(&cmds);
+    if cargo.len() != 1 {
+        return Err(format!("W2 selection: cargo build count {}", cargo.len()));
+    }
+    judge_cargo_cmd(cargo[0])?;
+    let rendered = command_after_assignments(cargo[0])
+        .iter()
+        .map(|word| word.text.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(rendered)
+}
+
+fn judge_selection(invocation: &str) -> Result<(), String> {
+    let cmds = lex_shell(invocation)?;
+    let cargo = cargo_commands(&cmds);
+    if cargo.len() != 1 {
+        return Err(format!("W2 selection: cargo build count {}", cargo.len()));
+    }
+    judge_cargo_cmd(cargo[0])
 }
 
 fn other_target_manifest(cfg: &str) -> String {
@@ -1498,37 +1756,64 @@ fn find_dep_info(target: &Path, profile: &str) -> Result<PathBuf, String> {
 struct W3Verdict {
     files: Result<(), String>,
     env: Result<(), String>,
+    /// R-506. The set actually entered, mapped so `dev` is `test`.
+    jobs: Result<(), String>,
+}
+
+fn w3_incomplete(files: String, env: String) -> W3Verdict {
+    W3Verdict {
+        files: Err(files),
+        env: Err(env),
+        jobs: Err("W3 jobs: missing lib,test,release".into()),
+    }
+}
+
+fn judge_w3_jobs(ran: &[&str]) -> Result<(), String> {
+    let mut got = BTreeSet::new();
+    for label in ran {
+        got.insert(if *label == "dev" { "test" } else { *label });
+    }
+    let need = ["lib", "test", "release"];
+    let missing: Vec<&str> = need.iter().copied().filter(|n| !got.contains(n)).collect();
+    let extra: Vec<&str> = got.iter().copied().filter(|n| !need.contains(n)).collect();
+    if missing.is_empty() && extra.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "W3 jobs: missing {} extra {}",
+            missing.join(","),
+            extra.join(",")
+        ))
+    }
 }
 
 fn compute_w3(root: &Path) -> W3Verdict {
     let missing_files = require_crate(root, BULLET_W3_FILES).err();
     let missing_env = require_crate(root, BULLET_W3_ENV).err();
     if missing_files.is_some() || missing_env.is_some() {
-        return W3Verdict {
-            files: Err(missing_files
-                .unwrap_or_else(|| format!("{BULLET_W3_FILES}: crates/hoh-width does not exist"))),
-            env: Err(missing_env
-                .unwrap_or_else(|| format!("{BULLET_W3_ENV}: crates/hoh-width does not exist"))),
-        };
+        return w3_incomplete(
+            missing_files
+                .unwrap_or_else(|| format!("{BULLET_W3_FILES}: crates/hoh-width does not exist")),
+            missing_env
+                .unwrap_or_else(|| format!("{BULLET_W3_ENV}: crates/hoh-width does not exist")),
+        );
     }
     let scratch = match scratch_dir() {
         Ok(scratch) => scratch,
         Err(err) => {
-            return W3Verdict {
-                files: Err(format!("{BULLET_W3_FILES}: {err}")),
-                env: Err(format!("{BULLET_W3_ENV}: {err}")),
-            };
+            return w3_incomplete(
+                format!("{BULLET_W3_FILES}: {err}"),
+                format!("{BULLET_W3_ENV}: {err}"),
+            );
         }
     };
     let allowed = match allowed_inputs(root) {
         Ok(allowed) => allowed,
         Err(err) => {
-            return W3Verdict {
-                files: Err(err.clone()),
-                env: Err(err),
-            };
+            return w3_incomplete(err.clone(), err);
         }
     };
+    let mut ran: Vec<&str> = Vec::new();
     let jobs = [
         (
             "lib",
@@ -1565,6 +1850,7 @@ fn compute_w3(root: &Path) -> W3Verdict {
     let mut file_errs = Vec::new();
     let mut env_errs = Vec::new();
     for (label, profile, args) in jobs {
+        ran.push(label);
         let target = scratch.path.join(label);
         let arg_refs: Vec<&str> = args.clone();
         if let Err(err) = cargo_success(root, Some(&target), &arg_refs) {
@@ -1622,6 +1908,7 @@ fn compute_w3(root: &Path) -> W3Verdict {
         } else {
             Err(env_errs.join("\n"))
         },
+        jobs: judge_w3_jobs(&ran),
     }
 }
 
@@ -1740,19 +2027,116 @@ fn serializer_only(type_kind: &Value) -> bool {
     })
 }
 
-/// Hand-written impls spell `S: Serializer` and `D: Deserializer`.
-/// `--document-private-items` also emits the derive impls in `width_serde.rs`.
-/// Rustdoc names those parameters `__S` and `__D` and leaves the bound list empty;
-/// the span is the derive attribute. Any other unbounded parameter still fails.
-fn serde_type_param(name: &str, type_kind: &Value) -> bool {
-    if serializer_only(type_kind) {
+/// `S: Serializer` / `D: Deserializer` on the parameter, or the same bound written
+/// as a where-predicate. A bare `__S` / `__D` name is not enough (R-504): that
+/// shape is accepted only on an `#[automatically_derived]` serde impl.
+fn where_serde_only(generics: &Value, name: &str) -> bool {
+    let Some(preds) = generics.get("where_predicates").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saw = false;
+    for pred in preds {
+        let Some(bound) = pred.get("bound_predicate") else {
+            continue;
+        };
+        let ty_name = bound
+            .pointer("/type/generic")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if ty_name != name {
+            continue;
+        }
+        saw = true;
+        let Some(bounds) = bound.get("bounds").and_then(Value::as_array) else {
+            return false;
+        };
+        if bounds.is_empty() {
+            return false;
+        }
+        for one in bounds {
+            let path = one
+                .pointer("/trait_bound/trait/path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !matches!(last_segment(path), "Serializer" | "Deserializer") {
+                return false;
+            }
+        }
+    }
+    saw
+}
+
+fn serde_param_ok(name: &str, type_kind: &Value, generics: &Value, derived: bool) -> bool {
+    if serializer_only(type_kind) || where_serde_only(generics, name) {
         return true;
+    }
+    if !derived {
+        return false;
     }
     let empty = type_kind
         .get("bounds")
         .and_then(Value::as_array)
         .is_some_and(|bounds| bounds.is_empty());
     empty && matches!(name, "__S" | "__D")
+}
+
+/// Rustdoc JSON stores the trait's last segment in `trait.path` (`Serialize`). The full
+/// path lives in `paths[id]` (`serde_core::ser::Serialize`). Accept that resolved crate,
+/// and the four full strings in case a dump spells them out.
+fn serde_trait_allowed(doc: &Value, trait_obj: &Value) -> bool {
+    let path = trait_obj.get("path").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        path,
+        "serde::ser::Serialize"
+            | "serde::de::Deserialize"
+            | "serde::Serialize"
+            | "serde::Deserialize"
+    ) {
+        return true;
+    }
+    let Some(id) = trait_obj.get("id").and_then(id_key) else {
+        return false;
+    };
+    let Some(entry) = doc
+        .get("paths")
+        .and_then(Value::as_object)
+        .and_then(|paths| paths.get(&id))
+    else {
+        return false;
+    };
+    let segs: Vec<&str> = entry
+        .get("path")
+        .and_then(Value::as_array)
+        .map(|parts| parts.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(last) = segs.last().copied() else {
+        return false;
+    };
+    if !matches!(last, "Serialize" | "Deserialize") {
+        return false;
+    }
+    let crate_name = entry
+        .get("crate_id")
+        .and_then(Value::as_u64)
+        .and_then(|cid| {
+            doc.get("external_crates")
+                .and_then(Value::as_object)
+                .and_then(|crates| crates.get(&cid.to_string()))
+                .and_then(|one| one.get("name"))
+                .and_then(Value::as_str)
+        });
+    matches!(crate_name, Some("serde" | "serde_core"))
+}
+
+fn item_derived(item: &Value) -> bool {
+    let Some(attrs) = item.get("attrs").and_then(Value::as_array) else {
+        return false;
+    };
+    attrs.iter().any(|attr| {
+        attr.as_str()
+            .is_some_and(|text| text.contains("automatically_derived"))
+            || attr.to_string().contains("automatically_derived")
+    })
 }
 
 fn blanket_or_synthetic(body: &Value) -> bool {
@@ -1816,7 +2200,11 @@ fn walk_type(
         "resolved_path" => {
             let path = body.get("path").and_then(Value::as_str).unwrap_or("");
             let local = body.get("id").is_some_and(|id| is_local_id(index, id));
-            if unknown && !W4_TYPE_ALLOW.contains(&last_segment(path)) && !local {
+            // Question for the lead: Measure::UnsafeCases holds alloc::sync::Arc.
+            // Allow that one full path. Any other unknown path, including a bare
+            // last-segment "Arc", still fails.
+            let arc = path == "alloc::sync::Arc";
+            if unknown && !arc && !W4_TYPE_ALLOW.contains(&last_segment(path)) && !local {
                 lines.insert(format!("W4 unknown-type: item={item} type={path}"));
             }
             if let Some(args) = body.get("args") {
@@ -1900,7 +2288,13 @@ fn walk_signature(
     }
 }
 
-fn judge_generics(generics: &Value, item: &str, allow_serde: bool, lines: &mut BTreeSet<String>) {
+fn judge_generics(
+    generics: &Value,
+    item: &str,
+    allow_serde: bool,
+    derived: bool,
+    lines: &mut BTreeSet<String>,
+) {
     let Some(params) = generics.get("params").and_then(Value::as_array) else {
         return;
     };
@@ -1923,7 +2317,7 @@ fn judge_generics(generics: &Value, item: &str, allow_serde: bool, lines: &mut B
             continue;
         }
         let param_name = param.get("name").and_then(Value::as_str).unwrap_or("");
-        if allow_serde && serde_type_param(param_name, type_kind) {
+        if allow_serde && serde_param_ok(param_name, type_kind, generics, derived) {
             continue;
         }
         lines.insert(format!("W4 generic: item={item}"));
@@ -1935,16 +2329,166 @@ fn judge_function(
     body: &Value,
     unknown: bool,
     allow_serde: bool,
+    derived: bool,
     index: &serde_json::Map<String, Value>,
     lines: &mut BTreeSet<String>,
 ) {
     let name = item_name(item);
     if let Some(generics) = body.get("generics") {
-        judge_generics(generics, &name, allow_serde, lines);
+        judge_generics(generics, &name, allow_serde, derived, lines);
     }
     if let Some(sig) = body.get("sig") {
         walk_signature(sig, &name, unknown, index, lines);
     }
+}
+
+/// Fields, variants, aliases, consts and statics. Skips generics, bounds and
+/// where-predicates so a `Debug` bound is not an unknown type. Type parameters
+/// that appear in a type position are still walked.
+fn json_contains_id(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| json_contains_id(item, key)),
+        Value::Object(map) => map.values().any(|child| json_contains_id(child, key)),
+        Value::Number(number) => number.to_string() == key,
+        Value::String(text) => text == key,
+        _ => false,
+    }
+}
+
+fn find_parent_key(index: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    for (parent_key, item) in index {
+        if parent_key == key || item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+            continue;
+        }
+        let Some(inner) = item.get("inner") else {
+            continue;
+        };
+        let kind = inner
+            .as_object()
+            .and_then(|map| map.keys().next().map(String::as_str));
+        if !matches!(kind, Some("enum" | "struct" | "union" | "variant")) {
+            continue;
+        }
+        if json_contains_id(inner, key) {
+            return Some(parent_key.clone());
+        }
+    }
+    None
+}
+
+/// Tuple fields are named `0` in rustdoc. Walk up to the enum or struct that owns them
+/// so a fn-pointer variant is reported as that type, not as `item=0`.
+fn rooted_item_label(index: &serde_json::Map<String, Value>, key: &str, name: &str) -> String {
+    let mut label = name.to_owned();
+    let mut current = key.to_owned();
+    for _ in 0..8 {
+        let Some(parent_key) = find_parent_key(index, &current) else {
+            break;
+        };
+        let parent_name = index
+            .get(&parent_key)
+            .map(item_name)
+            .unwrap_or_else(|| "?".to_owned());
+        if !parent_name.is_empty() && parent_name != "?" && parent_name != label {
+            if label.is_empty() || label.chars().all(|ch| ch.is_ascii_digit()) {
+                label = parent_name;
+            } else {
+                label = format!("{parent_name}.{label}");
+            }
+        }
+        current = parent_key;
+    }
+    label
+}
+
+fn walk_owned_types(
+    body: &Value,
+    item: &str,
+    index: &serde_json::Map<String, Value>,
+    lines: &mut BTreeSet<String>,
+) {
+    fn walk(
+        value: &Value,
+        item: &str,
+        index: &serde_json::Map<String, Value>,
+        lines: &mut BTreeSet<String>,
+    ) {
+        match value {
+            Value::Array(items) => {
+                for one in items {
+                    if let Some(key) = id_key(one)
+                        && let Some(resolved) = index.get(&key)
+                    {
+                        let name = item_name(resolved);
+                        let label = if name.is_empty() || name == "?" {
+                            item.to_owned()
+                        } else {
+                            format!("{item}.{name}")
+                        };
+                        if let Some(inner) = resolved.get("inner").and_then(Value::as_object)
+                            && let Some((_, body)) = inner.iter().next()
+                        {
+                            walk(body, &label, index, lines);
+                        }
+                        continue;
+                    }
+                    walk(one, item, index, lines);
+                }
+            }
+            Value::Object(map) => {
+                if map.len() == 1
+                    && map.keys().next().is_some_and(|key| {
+                        matches!(
+                            key.as_str(),
+                            "primitive"
+                                | "generic"
+                                | "borrowed_ref"
+                                | "array"
+                                | "slice"
+                                | "tuple"
+                                | "resolved_path"
+                                | "impl_trait"
+                                | "dyn_trait"
+                                | "function_pointer"
+                                | "qualified_path"
+                                | "raw_pointer"
+                                | "pat"
+                                | "infer"
+                        )
+                    })
+                {
+                    walk_type(value, item, true, index, lines);
+                    return;
+                }
+                for (key, child) in map {
+                    if matches!(
+                        key.as_str(),
+                        "span"
+                            | "id"
+                            | "crate_id"
+                            | "source"
+                            | "docs"
+                            | "attrs"
+                            | "impls"
+                            | "generics"
+                            | "bounds"
+                            | "where_predicates"
+                            | "trait"
+                            | "provided_trait_methods"
+                    ) {
+                        continue;
+                    }
+                    if key == "type" || key == "output" {
+                        walk_type(child, item, true, index, lines);
+                    } else {
+                        walk(child, item, index, lines);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(body, item, index, lines);
 }
 
 fn judge_format_version(doc: &Value) -> Result<(), String> {
@@ -1965,9 +2509,13 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
         return Err("W4 private-static: document-private-items".to_owned());
     }
     let index = index_of(doc)?;
-    let mut trait_methods = BTreeSet::new();
+    // method id -> (serde Serialize/Deserialize, automatically_derived)
+    let mut method_meta: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     let mut lines = BTreeSet::new();
     for item in index.values() {
+        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+            continue;
+        }
         let Some(inner) = item.get("inner").and_then(Value::as_object) else {
             continue;
         };
@@ -1986,15 +2534,22 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
         if !W4_TRAIT_ALLOW.contains(&last_segment(path)) {
             continue;
         }
+        let derived = item_derived(item);
+        let allow_serde = body
+            .get("trait")
+            .is_some_and(|trait_obj| serde_trait_allowed(doc, trait_obj));
         if let Some(items) = body.get("items").and_then(Value::as_array) {
             for id in items {
                 if let Some(key) = id_key(id) {
-                    trait_methods.insert(key);
+                    method_meta.insert(key, (allow_serde, derived));
                 }
             }
         }
     }
     for (key, item) in index {
+        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+            continue;
+        }
         let Some(inner) = item.get("inner").and_then(Value::as_object) else {
             continue;
         };
@@ -2016,6 +2571,7 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
                 if private_items || !is_public_item(item) {
                     lines.insert(format!("W4 private-static: item={name}"));
                 }
+                walk_owned_types(body, &name, index, &mut lines);
             }
             "impl" => {
                 if blanket_or_synthetic(body) {
@@ -2032,11 +2588,27 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
             }
             "function" => {
                 let public = is_public_item(item);
-                let trait_method = trait_methods.contains(key);
+                let trait_method = method_meta.contains_key(key);
                 if !public && !trait_method {
                     continue;
                 }
-                judge_function(item, body, public, trait_method, index, &mut lines);
+                let allow_serde = method_meta.get(key).is_some_and(|(flag, _)| *flag);
+                let derived =
+                    method_meta.get(key).is_some_and(|(_, flag)| *flag) || item_derived(item);
+                judge_function(item, body, public, allow_serde, derived, index, &mut lines);
+            }
+            "struct" | "union" | "enum" | "type_alias" if is_public_item(item) => {
+                if let Some(generics) = body.get("generics") {
+                    judge_generics(generics, &name, false, false, &mut lines);
+                }
+                walk_owned_types(body, &name, index, &mut lines);
+            }
+            "struct_field" | "variant" => {
+                let label = rooted_item_label(index, key, &name);
+                walk_owned_types(body, &label, index, &mut lines);
+            }
+            "struct" | "union" | "enum" | "type_alias" | "constant" | "assoc_type" => {
+                walk_owned_types(body, &name, index, &mut lines);
             }
             _ => {}
         }
@@ -2096,13 +2668,31 @@ fn rustdoc_json(root: &Path, target: &Path, private: bool) -> Result<Value, Stri
     serde_json::from_str(&text).map_err(|err| format!("{BULLET_W4}: json: {err}"))
 }
 
-fn check_w4(root: &Path) -> Result<(), String> {
-    require_crate(root, BULLET_W4)?;
+fn load_rustdoc_pair(root: &Path) -> Result<(Value, Value), String> {
     let scratch = scratch_dir()?;
     let target = scratch.path.join("rustdoc");
     let public = rustdoc_json(root, &target, false)?;
-    judge_w4_doc(&public, false)?;
     let private = rustdoc_json(root, &target, true)?;
+    Ok((public, private))
+}
+
+/// One public and one private rustdoc of the real crate. Plants keep their own pair.
+fn rustdoc_pair(root: &Path) -> Result<(Value, Value), String> {
+    if root == repo_root() {
+        static CELL: OnceLock<Arc<Result<(Value, Value), String>>> = OnceLock::new();
+        let cached = CELL.get_or_init(|| Arc::new(load_rustdoc_pair(root)));
+        return match cached.as_ref() {
+            Ok(pair) => Ok(pair.clone()),
+            Err(err) => Err(err.clone()),
+        };
+    }
+    load_rustdoc_pair(root)
+}
+
+fn check_w4(root: &Path) -> Result<(), String> {
+    require_crate(root, BULLET_W4)?;
+    let (public, private) = rustdoc_pair(root)?;
+    judge_w4_doc(&public, false)?;
     judge_w4_doc(&private, true)
 }
 
@@ -2221,6 +2811,9 @@ fn check_w5(root: &Path) -> Result<(), String> {
             "{err}\n{BULLET_W5_WIDTH}: crates/hoh-width does not exist"
         ));
     }
+    // Before metadata: a [patch] that changes the lock must still name the crate
+    // when `cargo metadata --locked` refuses to rewrite Cargo.lock.
+    check_w5_patch(root)?;
     let meta = metadata(root, &["--all-features"])?;
     let oracle = walk_closure(&meta, "hoh-width-oracle")
         .map_err(|err| format!("{BULLET_W5_ORACLE}: {err}"))?;
@@ -2246,6 +2839,131 @@ fn check_w5(root: &Path) -> Result<(), String> {
     }
     if width.contains("hoh-width-oracle") {
         return Err(format!("{BULLET_W5_WIDTH}: crate=hoh-width-oracle"));
+    }
+    check_w5_sources(root, &meta)?;
+    Ok(())
+}
+
+const W5_DIRECT_DEPS: &[&str] = &["serde", "serde_json", "unicode-segmentation"];
+const W5_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// `[patch]` / `[replace]` keys. A `#` comment starts at the first unquoted `#`.
+fn patched_crate_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[')
+            && let Some(end) = line.find(']')
+        {
+            let header = &line[1..end];
+            section = header.starts_with("patch") || header.starts_with("replace");
+            continue;
+        }
+        if !section || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, _)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().trim_matches('"');
+        if !name.is_empty() && !name.starts_with('[') {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+fn check_w5_patch(root: &Path) -> Result<(), String> {
+    let path = root.join("Cargo.toml");
+    let text = fs::read_to_string(&path).map_err(|err| format!("W5 source: {err}"))?;
+    let names = patched_crate_names(&text);
+    for name in &names {
+        if W5_DIRECT_DEPS.contains(&name.as_str()) {
+            return Err(format!("W5 source: patch crate={name}"));
+        }
+    }
+    Ok(())
+}
+
+fn accepted_sources(root: &Path) -> BTreeSet<String> {
+    let mut ok = BTreeSet::new();
+    ok.insert(W5_REGISTRY.to_owned());
+    if let Ok(text) = fs::read_to_string(root.join("Cargo.lock"))
+        && text.contains("sparse+https://index.crates.io/")
+    {
+        ok.insert("sparse+https://index.crates.io/".to_owned());
+    }
+    ok
+}
+
+fn check_w5_sources(root: &Path, meta: &Value) -> Result<(), String> {
+    let packages = meta["packages"]
+        .as_array()
+        .ok_or("W5 source: metadata has no packages")?;
+    let mut by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+    for package in packages {
+        if let Some(id) = package["id"].as_str() {
+            by_id.insert(id, package);
+        }
+    }
+    let nodes = meta["resolve"]["nodes"]
+        .as_array()
+        .ok_or("W5 source: metadata has no resolve")?;
+    let mut deps_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut root_id: Option<&str> = None;
+    for node in nodes {
+        let Some(id) = node["id"].as_str() else {
+            continue;
+        };
+        if by_id.get(id).and_then(|pkg| pkg["name"].as_str()) == Some("hoh-width") {
+            root_id = Some(id);
+        }
+        let mut deps = Vec::new();
+        if let Some(list) = node["deps"].as_array() {
+            for dep in list {
+                if let Some(pkg) = dep["pkg"].as_str() {
+                    deps.push(pkg);
+                }
+            }
+        }
+        deps_of.insert(id, deps);
+    }
+    let Some(root_id) = root_id else {
+        return Err("W5 source: crate=hoh-width count 0".into());
+    };
+    let allowed = accepted_sources(root);
+    let mut stack = vec![root_id];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if id != root_id {
+            let pkg = by_id.get(id).copied();
+            let name = pkg.and_then(|pkg| pkg["name"].as_str()).unwrap_or(id);
+            let source = pkg.and_then(|pkg| pkg["source"].as_str());
+            match source {
+                Some(source) if allowed.contains(source) => {}
+                Some(source) => {
+                    return Err(format!("W5 source: crate={name} source={source}"));
+                }
+                None => return Err(format!("W5 source: crate={name} source=path")),
+            }
+        }
+        if let Some(deps) = deps_of.get(id) {
+            stack.extend(deps.iter().copied());
+        }
+    }
+    let seen_names: BTreeSet<&str> = seen
+        .iter()
+        .filter_map(|id| by_id.get(*id).and_then(|pkg| pkg["name"].as_str()))
+        .collect();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    for name in patched_crate_names(&manifest) {
+        if seen_names.contains(name.as_str()) {
+            return Err(format!("W5 source: patch crate={name}"));
+        }
     }
     Ok(())
 }
@@ -2880,4 +3598,1575 @@ fn test_015_w5_planted_width_depends_on_oracle() {
         &[BULLET_W5_WIDTH, "crate=hoh-width-oracle"],
     );
     record_plant("w5-width.txt", &err);
+}
+
+// --- Amendment 9 W10 (T4/G4). Tokens, not text. Strings and comments are not tokens. ---
+
+fn tokenize(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut index = 0;
+    let mut tokens = Vec::new();
+    while index < bytes.len() {
+        if let Some(next) = skip_trivia_or_literal(src, index) {
+            index = next;
+            continue;
+        }
+        let byte = bytes[index];
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            tokens.push(src[start..index].to_owned());
+            continue;
+        }
+        let ch = src[index..].chars().next().unwrap_or('\u{FFFD}');
+        let len = ch.len_utf8();
+        tokens.push(src[index..index + len].to_owned());
+        index += len;
+    }
+    tokens
+}
+
+fn skip_trivia_or_literal(src: &str, index: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if index >= bytes.len() {
+        return None;
+    }
+    if bytes[index].is_ascii_whitespace() {
+        return Some(index + 1);
+    }
+    if bytes[index] == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+        let mut next = index + 2;
+        while next < bytes.len() && bytes[next] != b'\n' {
+            next += 1;
+        }
+        return Some(next);
+    }
+    if bytes[index] == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+        let mut next = index + 2;
+        while next + 1 < bytes.len() && !(bytes[next] == b'*' && bytes[next + 1] == b'/') {
+            next += 1;
+        }
+        return Some((next + 2).min(bytes.len()));
+    }
+    if bytes[index] == b'\'' {
+        return Some(skip_lifetime_or_char(src, index));
+    }
+    skip_string(src, index)
+}
+
+fn skip_lifetime_or_char(src: &str, index: usize) -> usize {
+    let bytes = src.as_bytes();
+    let next = index + 1;
+    if next >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[next] == b'\\' {
+        let mut end = next + 2;
+        while end < bytes.len() && bytes[end] != b'\'' {
+            end += 1;
+        }
+        return (end + 1).min(bytes.len());
+    }
+    let Some(ch) = src[next..].chars().next() else {
+        return bytes.len();
+    };
+    let after = next + ch.len_utf8();
+    if bytes.get(after) == Some(&b'\'') {
+        return after + 1;
+    }
+    if ch.is_ascii_alphabetic() || ch == '_' {
+        let mut end = after;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        return end;
+    }
+    after
+}
+
+fn skip_string(src: &str, index: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut cursor = index;
+    if bytes.get(cursor) == Some(&b'b') || bytes.get(cursor) == Some(&b'c') {
+        cursor += 1;
+    }
+    let raw = bytes.get(cursor) == Some(&b'r');
+    if raw {
+        cursor += 1;
+    }
+    if !raw && bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    let mut hashes = 0;
+    if raw {
+        while bytes.get(cursor) == Some(&b'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'"') {
+            return None;
+        }
+    }
+    cursor += 1;
+    if raw {
+        let closer = format!("\"{}", "#".repeat(hashes));
+        let rest = src.get(cursor..)?;
+        let at = rest.find(&closer)?;
+        return Some(cursor + at + closer.len());
+    }
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            cursor += 2;
+            continue;
+        }
+        if bytes[cursor] == b'"' {
+            return Some(cursor + 1);
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+const FORBIDDEN_TOKENS: &[&str] = &[
+    "cfg",
+    "cfg_attr",
+    "cfg_select",
+    "debug_assertions",
+    "overflow_checks",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+];
+
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "mod",
+    "impl",
+    "trait",
+    "type",
+    "const",
+    "static",
+    "use",
+    "union",
+    "extern",
+    "async",
+    "unsafe",
+    "macro_rules",
+];
+
+fn is_item_keyword(token: &str) -> bool {
+    ITEM_KEYWORDS.contains(&token)
+}
+
+fn is_ident_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        _ => false,
+    }
+}
+
+fn t4_item_name(tokens: &[String], index: usize, enclosing: &str) -> String {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut cursor = index + 1;
+    while cursor < tokens.len() {
+        match tokens[cursor].as_str() {
+            "(" => paren += 1,
+            ")" if paren > 0 => paren -= 1,
+            "[" => bracket += 1,
+            "]" if bracket > 0 => bracket -= 1,
+            "{" if paren == 0 && bracket == 0 && brace == 0 => return enclosing.to_owned(),
+            "{" => brace += 1,
+            "}" if brace == 0 => return enclosing.to_owned(),
+            "}" => brace -= 1,
+            ";" if paren == 0 && bracket == 0 && brace == 0 => return enclosing.to_owned(),
+            token if paren == 0 && bracket == 0 && brace == 0 && is_item_keyword(token) => {
+                return tokens
+                    .get(cursor + 1)
+                    .filter(|name| is_ident_token(name))
+                    .map_or_else(|| enclosing.to_owned(), Clone::clone);
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    enclosing.to_owned()
+}
+
+fn accepted_cfg_test(tokens: &[String], hash_at: usize) -> Option<usize> {
+    let pattern = ["#", "[", "cfg", "(", "test", ")", "]"];
+    let window = tokens.get(hash_at..hash_at + pattern.len())?;
+    if window
+        .iter()
+        .map(String::as_str)
+        .zip(pattern)
+        .any(|(got, want)| got != want)
+    {
+        return None;
+    }
+    let mut cursor = hash_at + pattern.len();
+    loop {
+        if tokens.get(cursor).map(String::as_str) == Some("#")
+            && tokens.get(cursor + 1).map(String::as_str) == Some("[")
+        {
+            cursor += 2;
+            let mut depth = 1;
+            while cursor < tokens.len() && depth > 0 {
+                match tokens[cursor].as_str() {
+                    "[" => depth += 1,
+                    "]" => depth -= 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if tokens.get(cursor).map(String::as_str) == Some("pub") {
+        cursor += 1;
+        if tokens.get(cursor).map(String::as_str) == Some("(") {
+            let mut depth = 0;
+            while cursor < tokens.len() {
+                match tokens[cursor].as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        cursor += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+        }
+    }
+    if tokens
+        .get(cursor)
+        .is_some_and(|token| is_item_keyword(token))
+    {
+        Some(hash_at + 2)
+    } else {
+        None
+    }
+}
+
+fn enclosing_items(tokens: &[String]) -> Vec<String> {
+    let mut enclosing = vec!["unknown".to_owned(); tokens.len()];
+    let mut current = "unknown".to_owned();
+    for (at, token) in tokens.iter().enumerate() {
+        if is_item_keyword(token)
+            && let Some(name) = tokens.get(at + 1).filter(|name| is_ident_token(name))
+        {
+            current = (*name).clone();
+        }
+        enclosing[at] = current.clone();
+    }
+    enclosing
+}
+
+fn token_violations(file: &str, src: &str) -> Vec<String> {
+    let tokens = tokenize(src);
+    let mut accepted = vec![false; tokens.len()];
+    let mut index = 0;
+    while index < tokens.len() {
+        if let Some(cfg_at) = accepted_cfg_test(&tokens, index) {
+            accepted[cfg_at] = true;
+        }
+        index += 1;
+    }
+    let enclosing = enclosing_items(&tokens);
+    let mut hits = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if accepted[index] || !FORBIDDEN_TOKENS.contains(&token.as_str()) {
+            continue;
+        }
+        let item = t4_item_name(&tokens, index, &enclosing[index]);
+        hits.push(format!("rule=T4 file={file} item={item}"));
+    }
+    hits
+}
+
+/// `cfg!`, `cfg_attr` and `cfg_select` name G4. A bare `cfg` token is still T4.
+fn g4_hits(file: &str, src: &str) -> Vec<String> {
+    let tokens = tokenize(src);
+    let enclosing = enclosing_items(&tokens);
+    let mut hits = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let next = tokens.get(index + 1).map(String::as_str);
+        let hit =
+            (token == "cfg" && next == Some("!")) || token == "cfg_attr" || token == "cfg_select";
+        if !hit {
+            continue;
+        }
+        let item = t4_item_name(&tokens, index, &enclosing[index]);
+        hits.push(format!("rule=G4 file={file} item={item}"));
+    }
+    hits
+}
+
+fn width_sources(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|err| err.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(&root.join("crates/hoh-width/src"), &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+#[test]
+fn test_015_t4_token_rule_accepts_only_cfg_test() {
+    let ok = token_violations("sample.rs", "#[cfg(test)]\npub(crate) fn kept() {}\n");
+    assert!(ok.is_empty(), "{ok:?}");
+    let crate_root = token_violations("sample.rs", "#![cfg(test)]\nfn kept() {}\n");
+    assert!(
+        crate_root.iter().any(|hit| hit.contains("rule=T4")),
+        "{crate_root:?}"
+    );
+    let variant = token_violations("sample.rs", "enum E { #[cfg(test)] Hidden, Shown }\n");
+    assert!(
+        variant
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=E")),
+        "{variant:?}"
+    );
+    let other = token_violations("sample.rs", "#[cfg(debug_assertions)]\nfn kept() {}\n");
+    assert!(
+        other
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=kept")),
+        "{other:?}"
+    );
+    assert!(
+        other.iter().all(|hit| !hit.contains("item=fn")),
+        "{other:?}"
+    );
+    let hidden = token_violations("sample.rs", "pub fn f() { debug_assert!(true); }\n");
+    assert!(
+        hidden
+            .iter()
+            .any(|hit| hit.contains("rule=T4") && hit.contains("item=f")),
+        "{hidden:?}"
+    );
+    let inside_string = token_violations("sample.rs", "pub fn f() -> &'static str { \"cfg\" }\n");
+    assert!(inside_string.is_empty(), "{inside_string:?}");
+}
+
+#[test]
+fn test_015_t4_committed_width_sources_use_only_cfg_test() -> Result<(), String> {
+    let root = repo_root();
+    for path in width_sources(&root)? {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let hits = token_violations(&file, &text);
+        if !hits.is_empty() {
+            return Err(hits.join("\n"));
+        }
+    }
+    Ok(())
+}
+
+/// The mirror harness stays retired. W1's text scan does not name this plant; T4 does.
+#[test]
+fn test_015_t4_only_t4_catches_cfg_debug_assertions() -> Result<(), String> {
+    let plant = plant_width()?;
+    let lib = plant.path.join("crates/hoh-width/src/lib.rs");
+    let mut text = fs::read_to_string(&lib).map_err(|err| err.to_string())?;
+    text.push_str("\n#[cfg(debug_assertions)]\npub fn t4_cfg_plant() -> u8 {\n    1\n}\n");
+    fs::write(&lib, &text).map_err(|err| err.to_string())?;
+    let tokens = token_violations("width.rs", &text);
+    if !tokens
+        .iter()
+        .any(|hit| hit.contains("rule=T4") && hit.contains("item=t4_cfg_plant"))
+    {
+        return Err("rule=T4 file=width item=t4_cfg_plant".to_owned());
+    }
+    let w1 = check_w1_std(&plant.path);
+    if let Err(err) = &w1
+        && err.contains("t4_cfg_plant")
+    {
+        return Err(err.clone());
+    }
+    w1
+}
+
+#[test]
+fn test_t07s4b2_g4_cfg_bang_is_rejected() {
+    let hits = g4_hits(
+        "synthetic.rs",
+        "pub fn adopts() -> bool { cfg!(not(debug_assertions)) }\n",
+    );
+    assert!(hits.iter().any(|h| h.contains("rule=G4")), "{hits:?}");
+    assert!(
+        hits.iter()
+            .all(|h| !h.contains("rule=G1") && !h.contains("rule=G6")),
+        "{hits:?}"
+    );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|err| err.to_string())?;
+    let entries = fs::read_dir(from).map_err(|err| err.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let dest = to.join(entry.file_name());
+        let kind = entry.file_type().map_err(|err| err.to_string())?;
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &dest).map_err(|err| err.to_string())?;
+        } else {
+            return Err(format!("copy: {}", entry.path().display()));
+        }
+    }
+    Ok(())
+}
+
+const W11_WIDTH_MANIFEST: &str = "\
+[package]\n\
+name = \"hoh-width\"\n\
+version = \"0.0.0\"\n\
+edition = \"2024\"\n\
+rust-version = \"1.99\"\n\
+license = \"MIT\"\n\
+publish = false\n\
+\n\
+[lib]\n\
+name = \"hoh_width\"\n\
+path = \"src/lib.rs\"\n\
+\n\
+[dependencies]\n\
+serde = { version = \"1.0.229\", default-features = false, features = [\"derive\", \"alloc\"] }\n\
+serde_json = { version = \"1.0.154\", default-features = false, features = [\"alloc\"] }\n\
+unicode-segmentation = \"1.13.3\"\n\
+\n\
+[workspace]\n";
+
+fn w11_probe_source() -> &'static str {
+    r#"#![forbid(unsafe_code)]
+use std::io::{BufWriter, Write};
+use std::process::ExitCode;
+
+use hoh_width::classify::CaseResult;
+use hoh_width::{
+    ADOPTS_LAST_COLUMN_EXCEPTION, Cell, Drawn, Intersection, Measure, PathTable, Placed,
+    TerminalPath,
+};
+use serde_json::Value;
+
+fn main() -> ExitCode {
+    match write_payload() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            let _ = std::io::stderr().write_all(reason.as_bytes());
+            let _ = std::io::stderr().write_all(b"\n");
+            ExitCode::from(1u8)
+        }
+    }
+}
+
+fn write_payload() -> Result<(), &'static str> {
+    let mut args = std::env::args_os();
+    let _argv0 = args.next();
+    let corpus_path = args.next().ok_or("usage")?;
+    if args.next().is_some() {
+        return Err("usage");
+    }
+    let corpus_bytes = std::fs::read(corpus_path).map_err(|_| "corpus")?;
+    let corpus: Value = serde_json::from_slice(&corpus_bytes).map_err(|_| "corpus")?;
+    let intersection = Intersection::embedded().map_err(|_| "intersection")?;
+    let tables = hoh_width::embedded::load_embedded_tables().map_err(|_| "tables")?;
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    writeln!(
+        out,
+        "adopts {flag}",
+        flag = if ADOPTS_LAST_COLUMN_EXCEPTION { "true" } else { "false" }
+    )
+    .map_err(|_| "write")?;
+    write_tables(&mut out, &tables, &intersection)?;
+    write_corpus(&mut out, &corpus, &intersection)?;
+    write_lines(&mut out, &corpus, &intersection)?;
+    write_last_column(&mut out, &tables, &intersection)?;
+    out.flush().map_err(|_| "write")
+}
+
+fn write_tables(
+    out: &mut impl Write,
+    tables: &[PathTable],
+    intersection: &Intersection,
+) -> Result<(), &'static str> {
+    for table in tables {
+        let path = path_name(&table.path);
+        for range in &table.ranges {
+            let cluster = scalar(range.first)?;
+            writeln!(
+                out,
+                "table {path} {first:04X}..{last:04X} {cluster} {measure} {drawn}",
+                first = range.first,
+                last = range.last,
+                measure = measure_text(&range.measure),
+                drawn = drawn_text(&intersection.draw(&cluster))
+            )
+            .map_err(|_| "write")?;
+        }
+        for (cluster, measure) in &table.sequences {
+            writeln!(
+                out,
+                "table {path} {cluster} {measure} {drawn}",
+                measure = measure_text(measure),
+                drawn = drawn_text(&intersection.draw(cluster))
+            )
+            .map_err(|_| "write")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_corpus(
+    out: &mut impl Write,
+    corpus: &Value,
+    intersection: &Intersection,
+) -> Result<(), &'static str> {
+    let ranges = corpus
+        .get("single_code_point_ranges")
+        .and_then(Value::as_array)
+        .ok_or("corpus")?;
+    for range in ranges {
+        let pair = range.as_array().ok_or("corpus")?;
+        let first = hex_point(pair.first().ok_or("corpus")?)?;
+        let last = hex_point(pair.get(1).ok_or("corpus")?)?;
+        if last < first {
+            return Err("corpus");
+        }
+        let mut at = first;
+        loop {
+            let cluster = scalar(at)?;
+            writeln!(
+                out,
+                "corpus {cluster} {drawn}",
+                drawn = drawn_text(&intersection.draw(&cluster))
+            )
+            .map_err(|_| "write")?;
+            if at == last {
+                break;
+            }
+            at += 1;
+        }
+    }
+    let sequences = corpus
+        .get("sequences")
+        .and_then(Value::as_array)
+        .ok_or("corpus")?;
+    for sequence in sequences {
+        let points = sequence
+            .get("code_points")
+            .and_then(Value::as_array)
+            .ok_or("corpus")?;
+        let mut cluster = String::new();
+        for point in points {
+            let scalar = char::from_u32(hex_point(point)?).ok_or("corpus")?;
+            cluster.push(scalar);
+        }
+        writeln!(
+            out,
+            "corpus {cluster} {drawn}",
+            drawn = drawn_text(&intersection.draw(&cluster))
+        )
+        .map_err(|_| "write")?;
+    }
+    Ok(())
+}
+
+fn write_lines(
+    out: &mut impl Write,
+    corpus: &Value,
+    intersection: &Intersection,
+) -> Result<(), &'static str> {
+    let named = corpus
+        .get("named_clusters")
+        .and_then(Value::as_array)
+        .ok_or("corpus")?;
+    for group in named {
+        let id = group.get("id").and_then(Value::as_str).ok_or("corpus")?;
+        let phrase = group.get("phrase").and_then(Value::as_str).ok_or("corpus")?;
+        for width in [1_usize, 2, 4, 8, 16, 40, 80] {
+            write!(out, "line {id} {width}").map_err(|_| "write")?;
+            for (row_at, row) in intersection.layout(phrase, width).iter().enumerate() {
+                write!(out, " r{row_at}").map_err(|_| "write")?;
+                for placed in row {
+                    write!(out, " {}", placed_text(placed)).map_err(|_| "write")?;
+                }
+            }
+            writeln!(out).map_err(|_| "write")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_last_column(
+    out: &mut impl Write,
+    tables: &[PathTable],
+    intersection: &Intersection,
+) -> Result<(), &'static str> {
+    let mut clusters = std::collections::BTreeMap::<String, ()>::new();
+    for table in tables {
+        for range in &table.ranges {
+            clusters.insert(scalar(range.first)?, ());
+        }
+        for cluster in table.sequences.keys() {
+            clusters.insert(cluster.clone(), ());
+        }
+    }
+    for cluster in clusters.keys() {
+        match intersection.last_column_eligible_cells(cluster) {
+            Some(span) => writeln!(out, "last-column {cluster} eligible={span}"),
+            None => writeln!(out, "last-column {cluster} eligible=none"),
+        }
+        .map_err(|_| "write")?;
+    }
+    Ok(())
+}
+
+fn path_name(path: &TerminalPath) -> &'static str {
+    match path {
+        TerminalPath::Direct => "direct",
+        TerminalPath::Ssh => "ssh",
+        TerminalPath::Tmux => "tmux",
+        TerminalPath::SshTmux => "ssh-tmux",
+    }
+}
+
+fn scalar(point: u32) -> Result<String, &'static str> {
+    char::from_u32(point).map(|ch| ch.to_string()).ok_or("corpus")
+}
+
+fn hex_point(value: &Value) -> Result<u32, &'static str> {
+    let text = value.as_str().ok_or("corpus")?;
+    u32::from_str_radix(text, 16).map_err(|_| "corpus")
+}
+
+fn measure_text(measure: &Measure) -> String {
+    match measure {
+        Measure::Cells(cells) => format!("cells({cells})"),
+        Measure::Unsafe => "unsafe".to_owned(),
+        Measure::UnsafeCases(cases) => format!(
+            "unsafe-cases({start},{non_zero},{concatenation},{last})",
+            start = case_text(&cases.start),
+            non_zero = case_text(&cases.non_zero),
+            concatenation = case_text(&cases.concatenation),
+            last = case_text(&cases.last_column)
+        ),
+    }
+}
+
+fn case_text(case: &CaseResult) -> String {
+    match case {
+        CaseResult::Safe(cells) => format!("safe({cells})"),
+        CaseResult::Unsafe(reasons) => format!("unsafe[{list}]", list = reasons.join("+")),
+    }
+}
+
+fn drawn_text(drawn: &Drawn<'_>) -> String {
+    match drawn {
+        Drawn::Itself { cluster, span } => format!("itself({cluster},cells={span})"),
+        Drawn::Fallback(text) => format!("fallback({text})"),
+    }
+}
+
+fn placed_text(placed: &Placed<'_>) -> String {
+    let at = placed.at;
+    match &placed.cell {
+        Cell::Head { cluster, span } => format!("H({cluster},cells={span})@{at}"),
+        Cell::Continuation => format!("C@{at}"),
+        Cell::Fallback(ch) => format!("F{ch}@{at}"),
+    }
+}
+"#
+}
+
+fn stage_w11(root: &Path) -> Result<Scratch, String> {
+    let scratch = scratch_dir()?;
+    // `include_bytes!` is three levels above `src/` (`crates/hoh-width/src` in the repo).
+    // A crate placed directly under the scratch root would resolve one directory too high.
+    let width = scratch.path.join("crates/hoh-width");
+    copy_dir(&root.join("crates/hoh-width/src"), &width.join("src"))?;
+    fs::write(width.join("Cargo.toml"), W11_WIDTH_MANIFEST).map_err(|err| err.to_string())?;
+    let tables = scratch
+        .path
+        .join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64");
+    fs::create_dir_all(&tables).map_err(|err| err.to_string())?;
+    for name in ["direct.json", "ssh.json", "tmux.json", "ssh-tmux.json"] {
+        let from = root
+            .join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64")
+            .join(name);
+        fs::copy(&from, tables.join(name)).map_err(|err| format!("{name}: {err}"))?;
+    }
+    let probe = scratch.path.join("probe");
+    fs::create_dir_all(probe.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        probe.join("Cargo.toml"),
+        "\
+[package]\n\
+name = \"w11_probe\"\n\
+version = \"0.0.0\"\n\
+edition = \"2024\"\n\
+rust-version = \"1.99\"\n\
+license = \"MIT\"\n\
+publish = false\n\
+\n\
+[[bin]]\n\
+name = \"w11_probe\"\n\
+path = \"src/main.rs\"\n\
+\n\
+[dependencies]\n\
+hoh-width = { path = \"../crates/hoh-width\" }\n\
+serde_json = { version = \"1.0.154\", default-features = false, features = [\"alloc\"] }\n\
+\n\
+[workspace]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(probe.join("src/main.rs"), w11_probe_source()).map_err(|err| err.to_string())?;
+    Ok(scratch)
+}
+
+fn build_w11(probe: &Path, target: &Path, release: bool) -> Result<(), String> {
+    let mut args = vec!["build", "--offline", "--manifest-path"];
+    let manifest = probe.join("Cargo.toml");
+    let manifest = manifest.to_string_lossy().into_owned();
+    args.push(manifest.as_str());
+    if release {
+        args.push("--release");
+    }
+    let output = cargo(probe, Some(target), &args)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr
+            .lines()
+            .find(|line| line.contains("error"))
+            .unwrap_or("build failed");
+        Err(format!("rule=T6 file=width_digest item=build {first}"))
+    }
+}
+
+fn payload_of(bin: &Path, corpus: &Path) -> Result<Vec<u8>, String> {
+    let output = Command::new(bin)
+        .arg(corpus)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("rule=T6 file=width_digest item=spawn {err}"))?;
+    if !output.status.success() {
+        return Err("rule=T6 file=width_digest item=run".to_owned());
+    }
+    Ok(output.stdout)
+}
+
+#[test]
+fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
+    let root = repo_root();
+    let staged = stage_w11(&root)?;
+    let target = staged.path.join("target");
+    let probe = staged.path.join("probe");
+    build_w11(&probe, &target, false)?;
+    build_w11(&probe, &target, true)?;
+    let corpus = root.join("tests/fixtures/terminal-width/corpus.json");
+    let dev_bytes = payload_of(&target.join("debug/w11_probe"), &corpus)?;
+    let release_bytes = payload_of(&target.join("release/w11_probe"), &corpus)?;
+    let dev_hash = sha256_hex(&dev_bytes);
+    let release_hash = sha256_hex(&release_bytes);
+    if dev_hash != release_hash {
+        return Err(format!(
+            "rule=T6 file=width_digest item=profile dev={dev_hash} release={release_hash}"
+        ));
+    }
+    let text = String::from_utf8_lossy(&dev_bytes);
+    let needle = "itself(\u{4e00},cells=2)";
+    if !text.contains(needle)
+        || !text.contains("..")
+        || !text.contains("H(")
+        || !text.contains("cells=")
+    {
+        return Err("rule=T6 file=width_digest item=grapheme".to_owned());
+    }
+    let mutated = text.replacen(needle, "itself(\u{4e8c},cells=2)", 1);
+    if mutated == text || sha256_hex(mutated.as_bytes()) == dev_hash {
+        return Err("rule=T6 file=width_digest item=same-width".to_owned());
+    }
+    Ok(())
+}
+
+fn std_crate_name(name: &str) -> bool {
+    name.trim().trim_start_matches("r#") == "std"
+}
+
+fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                collect_json_strings(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// W12(b). Private rustdoc has no `extern crate std` (any rename) and `external_crates` has no std.
+fn check_w12_doc(doc: &Value) -> Result<(), String> {
+    let mut lines = BTreeSet::new();
+    if let Some(map) = doc.get("external_crates").and_then(Value::as_object) {
+        for (id, entry) in map {
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            if std_crate_name(name) {
+                lines.insert(format!("W12 std: external_crates id={id} name={name}"));
+            }
+        }
+    }
+    if let Some(index) = doc.get("index").and_then(Value::as_object) {
+        for (key, item) in index {
+            let Some(body) = item.pointer("/inner/extern_crate") else {
+                continue;
+            };
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let mut texts = vec![name.to_owned()];
+            collect_json_strings(body, &mut texts);
+            if texts.iter().any(|text| std_crate_name(text)) {
+                lines.insert(format!("W12 std: extern_crate item={key} name={name}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        Ok(())
+    } else {
+        Err(lines.into_iter().collect::<Vec<_>>().join("\n"))
+    }
+}
+
+fn external_crate_names(doc: &Value) -> Vec<String> {
+    doc.get("external_crates")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.values()
+                .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn path_segments<'a>(paths: &'a serde_json::Map<String, Value>, id: &str) -> Option<Vec<&'a str>> {
+    let parts = paths.get(id)?.get("path")?.as_array()?;
+    Some(parts.iter().filter_map(Value::as_str).collect())
+}
+
+fn joined_path(paths: &serde_json::Map<String, Value>, id: &str) -> Option<String> {
+    path_segments(paths, id).map(|segs| segs.join("::"))
+}
+
+fn stable_type_path(ty: &Value, paths: &serde_json::Map<String, Value>) -> String {
+    if let Some(id) = ty.pointer("/resolved_path/id").and_then(id_key)
+        && let Some(text) = joined_path(paths, &id)
+    {
+        return text;
+    }
+    ty.pointer("/resolved_path/path")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_owned()
+}
+
+fn stable_trait_path(trait_obj: &Value, paths: &serde_json::Map<String, Value>) -> String {
+    if let Some(id) = trait_obj.get("id").and_then(id_key)
+        && let Some(text) = joined_path(paths, &id)
+    {
+        return text;
+    }
+    trait_obj
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn surface_item_path(
+    item: &Value,
+    key: &str,
+    paths: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    if let Some(text) = joined_path(paths, key) {
+        return Some(text);
+    }
+    let inner = item.get("inner").and_then(Value::as_object)?;
+    if let Some(body) = inner.get("impl") {
+        let for_path = stable_type_path(body.get("for").unwrap_or(&Value::Null), paths);
+        let trait_path = body
+            .get("trait")
+            .map(|trait_obj| stable_trait_path(trait_obj, paths))
+            .unwrap_or_default();
+        if trait_path.is_empty() {
+            return Some(format!("impl {for_path}"));
+        }
+        return Some(format!("impl {trait_path} for {for_path}"));
+    }
+    if let Some(body) = inner.get("use") {
+        let source = body.get("source").and_then(Value::as_str).unwrap_or("?");
+        return Some(format!("use {source}"));
+    }
+    None
+}
+
+fn keep_surface_attr(attr: &Value) -> bool {
+    let text = attr
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| attr.to_string());
+    !text.contains("doc")
+}
+
+fn sort_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sort_json).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                if let Some(child) = map.get(key) {
+                    out.insert(key.clone(), sort_json(child));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn scrub_surface(
+    value: &Value,
+    index: &serde_json::Map<String, Value>,
+    paths: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Value {
+    if depth > 24 {
+        return Value::String("W13-depth".to_owned());
+    }
+    match value {
+        Value::Array(items)
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| id_key(item).is_some_and(|key| index.contains_key(&key))) =>
+        {
+            Value::Array(
+                items
+                    .iter()
+                    .map(|id| inline_surface_id(id, index, paths, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_surface(item, index, paths, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(body) = map.get("resolved_path")
+            {
+                let mut out = serde_json::Map::new();
+                out.insert(
+                    "resolved_path".to_owned(),
+                    scrub_resolved_path(body, index, paths, depth + 1),
+                );
+                return Value::Object(out);
+            }
+            let mut out = serde_json::Map::new();
+            for (key, child) in map {
+                if matches!(
+                    key.as_str(),
+                    "span"
+                        | "id"
+                        | "crate_id"
+                        | "source"
+                        | "docs"
+                        | "links"
+                        | "deprecation"
+                        | "stability"
+                        | "const_stability"
+                        | "impls"
+                ) {
+                    continue;
+                }
+                if key == "attrs" {
+                    let Some(attrs) = child.as_array() else {
+                        continue;
+                    };
+                    let kept: Vec<Value> = attrs
+                        .iter()
+                        .filter(|attr| keep_surface_attr(attr))
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() {
+                        out.insert(key.clone(), Value::Array(kept));
+                    }
+                    continue;
+                }
+                if key == "parent" && id_key(child).is_some() {
+                    let id = id_key(child).unwrap_or_default();
+                    let text = joined_path(paths, &id).unwrap_or(id);
+                    out.insert(key.clone(), Value::String(text));
+                    continue;
+                }
+                out.insert(key.clone(), scrub_surface(child, index, paths, depth + 1));
+            }
+            sort_json(&Value::Object(out))
+        }
+        other => other.clone(),
+    }
+}
+
+fn scrub_resolved_path(
+    body: &Value,
+    index: &serde_json::Map<String, Value>,
+    paths: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(path) = body.get("path") {
+        out.insert("path".to_owned(), path.clone());
+    }
+    if let Some(args) = body.get("args") {
+        out.insert("args".to_owned(), scrub_surface(args, index, paths, depth));
+    }
+    Value::Object(out)
+}
+
+fn inline_surface_id(
+    id: &Value,
+    index: &serde_json::Map<String, Value>,
+    paths: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Value {
+    let key = id_key(id).unwrap_or_default();
+    let Some(item) = index.get(&key) else {
+        return Value::String(joined_path(paths, &key).unwrap_or(key));
+    };
+    if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+        return Value::String(joined_path(paths, &key).unwrap_or_else(|| item_name(item)));
+    }
+    let kind = item
+        .get("inner")
+        .and_then(Value::as_object)
+        .and_then(|map| map.keys().next().cloned())
+        .unwrap_or_else(|| "?".to_owned());
+    let body = item
+        .get("inner")
+        .and_then(Value::as_object)
+        .and_then(|map| map.values().next());
+    let inner = body
+        .map(|body| scrub_surface(body, index, paths, depth))
+        .unwrap_or(Value::Null);
+    let path = joined_path(paths, &key).unwrap_or_else(|| item_name(item));
+    serde_json::json!({ "path": path, "kind": kind, "inner": inner })
+}
+
+fn render_surface(doc: &Value) -> Result<Value, String> {
+    let index = index_of(doc)?;
+    let paths = doc
+        .get("paths")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "W13 surface: paths missing".to_owned())?;
+    let mut items = Vec::new();
+    for (key, item) in index {
+        if item.get("crate_id").and_then(Value::as_u64) != Some(0) {
+            continue;
+        }
+        let Some(path) = surface_item_path(item, key, paths) else {
+            continue;
+        };
+        let kind = item
+            .get("inner")
+            .and_then(Value::as_object)
+            .and_then(|map| map.keys().next().cloned())
+            .unwrap_or_else(|| "?".to_owned());
+        let body = item
+            .get("inner")
+            .and_then(Value::as_object)
+            .and_then(|map| map.values().next());
+        let inner = body
+            .map(|body| scrub_surface(body, index, paths, 0))
+            .unwrap_or(Value::Null);
+        items.push(serde_json::json!({
+            "path": path,
+            "kind": kind,
+            "inner": sort_json(&inner),
+        }));
+    }
+    items.sort_by(|left, right| {
+        let left_key = format!(
+            "{}|{}|{}",
+            left.get("path").and_then(Value::as_str).unwrap_or(""),
+            left.get("kind").and_then(Value::as_str).unwrap_or(""),
+            left.get("inner")
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        );
+        let right_key = format!(
+            "{}|{}|{}",
+            right.get("path").and_then(Value::as_str).unwrap_or(""),
+            right.get("kind").and_then(Value::as_str).unwrap_or(""),
+            right
+                .get("inner")
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        );
+        left_key.cmp(&right_key)
+    });
+    Ok(Value::Array(items))
+}
+
+const W13_LOCK_HEADER: &str = "\
+# Amendment 9
+# command: HOH_W13_LOCK_PRINT=1 <width_crate-test> --exact test_t07s4b2_w13_print_surface_lock --nocapture
+";
+
+fn surface_lock_text(doc: &Value) -> Result<String, String> {
+    let rendered = render_surface(doc)?;
+    let json =
+        serde_json::to_string_pretty(&rendered).map_err(|err| format!("W13 surface: {err}"))?;
+    Ok(format!("{W13_LOCK_HEADER}{json}\n"))
+}
+
+fn surface_rows(text: &str) -> Result<Vec<Value>, String> {
+    let json = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&json).map_err(|err| format!("W13 surface: json: {err}"))
+}
+
+fn diff_json(item: &str, field: &str, left: &Value, right: &Value, out: &mut Vec<String>) {
+    if left == right {
+        return;
+    }
+    match (left, right) {
+        (Value::Object(left_map), Value::Object(right_map)) => {
+            let mut keys = BTreeSet::new();
+            keys.extend(left_map.keys().cloned());
+            keys.extend(right_map.keys().cloned());
+            for key in keys {
+                diff_json(
+                    item,
+                    &format!("{field}.{key}"),
+                    left_map.get(&key).unwrap_or(&Value::Null),
+                    right_map.get(&key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(left_items), Value::Array(right_items))
+            if left_items.len() == right_items.len() =>
+        {
+            for (index, (left_item, right_item)) in
+                left_items.iter().zip(right_items.iter()).enumerate()
+            {
+                diff_json(
+                    item,
+                    &format!("{field}[{index}]"),
+                    left_item,
+                    right_item,
+                    out,
+                );
+            }
+        }
+        _ => out.push(format!("W13 surface: item={item} field={field}")),
+    }
+}
+
+fn diff_surface(found_text: &str, locked_text: &str) -> Result<(), String> {
+    let found = surface_rows(found_text)?;
+    let locked = surface_rows(locked_text)?;
+    let group = |rows: &[Value]| {
+        let mut map: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+        for row in rows {
+            let path = row
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let kind = row
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            map.entry((path, kind)).or_default().push(row.clone());
+        }
+        for list in map.values_mut() {
+            list.sort_by_key(std::string::ToString::to_string);
+        }
+        map
+    };
+    let found_map = group(&found);
+    let locked_map = group(&locked);
+    let mut keys = BTreeSet::new();
+    keys.extend(found_map.keys().cloned());
+    keys.extend(locked_map.keys().cloned());
+    let mut errors = Vec::new();
+    for key in keys {
+        let left = found_map.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let right = locked_map.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let item = format!("{} {}", key.0, key.1);
+        if left.len() != right.len() {
+            errors.push(format!("W13 surface: item={item} field=presence"));
+            continue;
+        }
+        for (left_row, right_row) in left.iter().zip(right.iter()) {
+            diff_json(
+                &item,
+                "inner",
+                left_row.get("inner").unwrap_or(&Value::Null),
+                right_row.get("inner").unwrap_or(&Value::Null),
+                &mut errors,
+            );
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn between_sentinels(text: &str, begin: &str, end: &str, rule: &str) -> Result<String, String> {
+    let Some(start) = text.find(begin) else {
+        return Err(format!("{rule}: missing {begin}"));
+    };
+    let rest = &text[start + begin.len()..];
+    let Some(stop) = rest.find(end) else {
+        return Err(format!("{rule}: missing {end}"));
+    };
+    let mut body = rest[..stop].trim_matches('\n').to_owned();
+    body.push('\n');
+    Ok(body)
+}
+
+#[test]
+fn test_015_w12_private_rustdoc_has_no_std() -> Result<(), String> {
+    let (_, private) = rustdoc_pair(&repo_root())?;
+    check_w12_doc(&private)?;
+    let names = external_crate_names(&private);
+    if !names.iter().any(|name| name == "alloc") {
+        return Err("W12 std: external_crates missing alloc".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_w13_print_surface_lock() -> Result<(), String> {
+    if std::env::var_os("HOH_W13_LOCK_PRINT").is_none() {
+        return Ok(());
+    }
+    let (public, _) = rustdoc_pair(&repo_root())?;
+    let body = surface_lock_text(&public)?;
+    println!("HOH_W13_LOCK_BEGIN");
+    print!("{body}");
+    println!("HOH_W13_LOCK_END");
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_w13_surface_lock_matches() -> Result<(), String> {
+    let path = repo_root().join("tests/fixtures/terminal-width/hoh-width-surface.json");
+    if !path.is_file() {
+        return Err("W13 surface: lock missing".to_owned());
+    }
+    let (public, _) = rustdoc_pair(&repo_root())?;
+    let rendered = surface_lock_text(&public)?;
+    let locked = fs::read_to_string(&path).map_err(|err| format!("W13 surface: {err}"))?;
+    if !locked.starts_with(W13_LOCK_HEADER) {
+        return Err("W13 surface: header".to_owned());
+    }
+    diff_surface(&rendered, &locked)?;
+    let exe = std::env::current_exe().map_err(|err| format!("W13 surface: {err}"))?;
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "test_t07s4b2_w13_print_surface_lock",
+            "--nocapture",
+        ])
+        .env("HOH_W13_LOCK_PRINT", "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("W13 surface: regen {err}"))?;
+    if !output.status.success() {
+        return Err(format!("W13 surface: regen exit {}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let regenerated = between_sentinels(
+        &stdout,
+        "HOH_W13_LOCK_BEGIN",
+        "HOH_W13_LOCK_END",
+        "W13 surface",
+    )?;
+    if regenerated != locked {
+        return Err("W13 surface: command output differs from the lock file".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_w3_jobs_are_lib_test_release() -> Result<(), String> {
+    w3_product().jobs.clone()
+}
+
+fn release_only_dep(root: &Path, release: bool) -> Result<BTreeSet<String>, String> {
+    let dep = root.join(if release { "release.d" } else { "debug.d" });
+    let manifest = root.join("Cargo.toml");
+    let manifest_text = manifest.to_string_lossy().into_owned();
+    let emit = format!("--emit=dep-info={}", dep.display());
+    let mut args = vec![
+        "rustc",
+        "--offline",
+        "--lib",
+        "--manifest-path",
+        manifest_text.as_str(),
+    ];
+    if release {
+        args.push("--release");
+    }
+    args.push("--");
+    args.push(emit.as_str());
+    cargo_success(root, Some(&root.join("target")), &args)?;
+    let text = fs::read_to_string(&dep).map_err(|err| format!("W3 jobs: {err}"))?;
+    Ok(parse_dep_info(&text).0)
+}
+
+/// R-506. A file referenced only from the release build is absent from the debug dep-info.
+#[test]
+fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), String> {
+    let scratch = scratch_dir()?;
+    fs::create_dir_all(scratch.path.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        scratch.path.join("Cargo.toml"),
+        "[package]\nname = \"w3plant\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"MIT\"\npublish = false\n\n[workspace]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(
+        scratch.path.join("src/lib.rs"),
+        "#[cfg(not(debug_assertions))]\nconst _: &[u8] = include_bytes!(\"release-only.bin\");\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(scratch.path.join("src/release-only.bin"), b"x").map_err(|err| err.to_string())?;
+    let debug = release_only_dep(&scratch.path, false)?;
+    let release = release_only_dep(&scratch.path, true)?;
+    let named =
+        |files: &BTreeSet<String>| files.iter().any(|file| file.ends_with("release-only.bin"));
+    if named(&debug) && named(&release) {
+        return Err("W3 jobs: release-only file listed in both dep-infos".to_owned());
+    }
+    if !named(&release) || named(&debug) {
+        return Err(format!(
+            "W3 jobs: release-only debug={} release={}",
+            named(&debug),
+            named(&release)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_w2_b3_forms_name_the_bypass() {
+    let forms: &[(&str, &str, &[&str])] = &[
+        (
+            "continuation",
+            "cargo build --workspace --release --locked \\\n --all-features --target wasm32-unknown-unknown\n",
+            &["W2 selection", "--all-features", "--target"],
+        ),
+        (
+            "quoted",
+            "cargo build --workspace --release --locked \"--features=foo\"\n",
+            &["W2 selection", "quoted", "--features"],
+        ),
+        (
+            "double-space",
+            "cargo build --workspace --release --locked\ncargo  build --workspace --release --locked\n",
+            &["W2 selection", "count"],
+        ),
+        (
+            "cargo-b",
+            "cargo b --workspace --release --locked\n",
+            &["W2 selection: b"],
+        ),
+        (
+            "toolchain",
+            "cargo +nightly build --workspace --release --locked\n",
+            &["W2 selection", "+nightly"],
+        ),
+        (
+            "config",
+            "cargo build --workspace --release --locked --config profile.release.lto=true\n",
+            &["W2 selection", "--config"],
+        ),
+        (
+            "cargo-env",
+            "CARGO_BUILD_TARGET=wasm32-unknown-unknown cargo build --workspace --release --locked\n",
+            &["W2 selection", "CARGO_BUILD_TARGET"],
+        ),
+        (
+            "unbalanced",
+            "cargo build --workspace --release --locked '\n",
+            &["W2 selection", "unbalanced"],
+        ),
+    ];
+    for (name, script, parts) in forms {
+        let err = must_fail(judge_selection(script), parts);
+        record_plant(&format!("w2-b3-{name}.txt"), &err);
+    }
+}
+
+#[test]
+fn test_015_w13_type_grammar_names_the_item() {
+    let cases = [
+        (
+            "alias",
+            "pub type R5Hook = fn() -> bool;\n",
+            &["W4 fn-pointer", "R5Hook"][..],
+        ),
+        (
+            "field",
+            "pub struct R5Hooks { pub adopt: fn() -> bool }\n",
+            &["W4 fn-pointer", "R5Hooks"],
+        ),
+        (
+            "variant",
+            "pub enum R5Choice { Ask(fn() -> bool) }\n",
+            &["W4 fn-pointer", "R5Choice"],
+        ),
+        (
+            "boxed",
+            "extern crate alloc;\npub struct R5Boxed(pub alloc::boxed::Box<dyn Fn() -> bool>);\n",
+            &["R5Boxed"],
+        ),
+        (
+            "generic-struct",
+            "pub struct R5Hooked<F>(F);\n",
+            &["W4 generic", "item=R5Hooked"],
+        ),
+        (
+            "hash",
+            "pub struct R5H2;\nimpl core::hash::Hash for R5H2 {\n    fn hash<__S>(&self, state: &mut __S) where __S: core::hash::Hasher { state.write_u8(0); }\n}\n",
+            &["W4 generic", "item=hash"],
+        ),
+    ];
+    for (bullet, source, parts) in cases {
+        let err = check_w4_plant(bullet, source).err().unwrap_or_default();
+        for part in parts {
+            assert!(err.contains(*part), "W13 {bullet} missing `{part}`: {err}");
+        }
+        if bullet == "boxed" {
+            assert!(
+                err.contains("W4 closure")
+                    || err.contains("W4 dyn-trait")
+                    || err.contains("W4 unknown-type"),
+                "W13 boxed: {err}"
+            );
+        }
+        record_plant(&format!("w13-{bullet}.txt"), &err);
+    }
+}
+
+#[test]
+fn test_015_w4_const_generic_names_the_item() {
+    let err = check_w4_plant("const-generic", "pub fn f<const A: bool>() {}\n")
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.contains("W4 generic") && err.contains("item=f"),
+        "W4 generic: item=f {err}"
+    );
+}
+
+#[test]
+fn test_015_r554_temp_parent_is_target_tmpdir() {
+    assert_eq!(temp_parent(), PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+}
+
+const W6_RETIREMENT: &[(&str, &str)] = &[
+    (
+        "tests/fixtures/terminal-width/s4b2-fix1-guard-cases",
+        "R-510: dead after the source guard retired; exclusion removed",
+    ),
+    ("tools/width-nostd", "W6: mirror and width_digest"),
+    ("T1-T6/G1/G2", "W1-W5 and W9-W13"),
+];
+
+#[test]
+fn test_015_r510_guard_fixture_is_retired() {
+    let root = repo_root();
+    let fixture = root.join("tests/fixtures/terminal-width/s4b2-fix1-guard-cases");
+    assert!(
+        !fixture.exists(),
+        "R-510: fixture still present at {}",
+        fixture.display()
+    );
+    assert!(
+        W6_RETIREMENT
+            .iter()
+            .any(|(path, _)| path.contains("s4b2-fix1-guard-cases")),
+        "R-510: retirement table does not name the fixture"
+    );
+    let embedded = fs::read_to_string(root.join("crates/hoh-width/src/client_tests/embedded.rs"))
+        .expect("embedded.rs");
+    assert!(
+        !embedded.contains("s4b2-fix1-guard-cases"),
+        "R-510: exclusion still present"
+    );
 }

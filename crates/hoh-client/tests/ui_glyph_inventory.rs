@@ -1634,6 +1634,8 @@ struct Scan {
     local_method_edges: u32,
     /// Concrete bool turbofish arguments of `build_intersection` / `Intersection::build` per profile.
     width_build_bools: BTreeMap<String, BTreeSet<bool>>,
+    /// W9. `(profile, caller crate, caller body, hoh_width callee)` from non-test bodies outside hoh-width.
+    production_edges: BTreeSet<(String, String, String, String)>,
     /// How long each profile's builds and reads took.
     times: Vec<(&'static str, std::time::Duration)>,
 }
@@ -1735,8 +1737,8 @@ fn extract_trait_calls(t: &[Tok]) -> Vec<(Vec<String>, String)> {
 
 /// G4: concrete bool turbofish on the intersection builder. The generic parameter name is ignored.
 fn record_build_bool(t: &[Tok], profile: &str, body: &str, scan: &mut Scan) {
-    // The public test seam instantiates both const values on purpose. The production
-    // entry `embedded` still goes through the plain `ADOPTS_LAST_COLUMN_EXCEPTION` const.
+    // The seam's own body instantiates both const values. W9, not this function, rejects
+    // a production caller of `build_intersection_adopting`.
     if body.contains("build_intersection_adopting") {
         return;
     }
@@ -3285,6 +3287,93 @@ fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
     result.map(|s| (ws, s))
 }
 
+/// A path in a non-hoh-width body that names an `hoh_width` item, generics already stripped by `runs`.
+fn as_width_item(package: &str, segs: &[String]) -> Option<Vec<String>> {
+    if segs.first().map(String::as_str) == Some("hoh_width") && segs.len() >= 2 {
+        return Some(segs.to_vec());
+    }
+    if segs.len() >= 3 && segs[0] == "hoh_client" && segs[1] == "width" {
+        let mut out = vec!["hoh_width".to_owned()];
+        out.extend(segs[2..].iter().cloned());
+        return Some(out);
+    }
+    if package == "hoh-client" && segs.len() >= 2 && segs[0] == "width" {
+        let mut out = vec!["hoh_width".to_owned()];
+        out.extend(segs[1..].iter().cloned());
+        return Some(out);
+    }
+    None
+}
+
+fn production_edges_of(scan: &Scan) -> BTreeSet<(String, String, String, String)> {
+    let mut edges = BTreeSet::new();
+    for (profile, bodies) in &scan.mir_bodies {
+        for body in bodies {
+            if is_width_body(&body.package, &body.name) || body.name.contains("::tests::") {
+                continue;
+            }
+            for segs in &body.runs {
+                let Some(item) = as_width_item(&body.package, segs) else {
+                    continue;
+                };
+                edges.insert((
+                    profile.clone(),
+                    body.package.clone(),
+                    body.name.clone(),
+                    item.join("::"),
+                ));
+            }
+            for (segs, method) in &body.trait_calls {
+                let Some(mut item) = as_width_item(&body.package, segs) else {
+                    continue;
+                };
+                item.push(method.clone());
+                edges.insert((
+                    profile.clone(),
+                    body.package.clone(),
+                    body.name.clone(),
+                    item.join("::"),
+                ));
+            }
+        }
+    }
+    edges
+}
+
+fn w12_std_hits(scan: &Scan) -> Vec<String> {
+    let mut hits = BTreeSet::new();
+    for (profile, bodies) in &scan.mir_bodies {
+        for body in bodies {
+            if !is_width_body(&body.package, &body.name) || body.name.contains("::tests::") {
+                continue;
+            }
+            for segs in &body.runs {
+                if segs.first().map(String::as_str) != Some("std") {
+                    continue;
+                }
+                hits.insert(format!(
+                    "W12 std: profile={profile} crate={} body={} path={}",
+                    body.package,
+                    body.name,
+                    segs.join("::")
+                ));
+            }
+            for (segs, method) in &body.trait_calls {
+                if segs.first().map(String::as_str) == Some("std") {
+                    let mut path = segs.join("::");
+                    path.push_str("::");
+                    path.push_str(method);
+                    hits.insert(format!(
+                        "W12 std: profile={profile} crate={} body={} path={path}",
+                        body.package, body.name
+                    ));
+                }
+            }
+        }
+    }
+    hits.into_iter().collect()
+}
+
 fn scan_into(
     ws: &Workspace,
     tc: &Toolchain,
@@ -3401,6 +3490,11 @@ fn scan_into(
             *s.guard.entry("hir use or extern crate item").or_default() += items;
         }
         s.times.push((profile, start.elapsed()));
+    }
+    s.production_edges = production_edges_of(&s);
+    let w12 = w12_std_hits(&s);
+    if !w12.is_empty() {
+        return Err(w12.join("\n"));
     }
     if s.width_adopts_values.len() >= 2 {
         let distinct: BTreeSet<bool> = s.width_adopts_values.values().copied().collect();
@@ -6062,8 +6156,8 @@ fn opaque_text_constants_require_evaluated_storage_round_five() {
 
 #[test]
 fn width_module_mir_has_no_env_or_path_hint_access() {
-    // 1. Real product MIR (dev + release): hoh-client::width::* bodies were scanned and contain
-    // no std::env/std::fs/std::process/rustix/libc paths or runtime terminal path-hint literals.
+    // 1. Real product MIR (dev + release). W12 rejects `std::` in hoh-width; `hoh-client::width`
+    // is not the width crate. This test still rejects env, fs, process and path-hint literals.
     let (_, s) = product().as_ref().unwrap();
     assert!(
         !s.width_bodies.is_empty(),
@@ -6216,4 +6310,202 @@ fn test_t07s4b2_g6_literal_hit_names_length_only() {
             "call-graph record missed len={len}"
         );
     }
+}
+
+const W9_LOCK_HEADER: &str = "\
+# Amendment 9
+# command: HOH_W9_LOCK_PRINT=1 <ui_glyph_inventory-test> --exact test_t07s4b2_w9_print_production_edge_lock --nocapture
+";
+
+fn forbidden_width_callee(callee: &str) -> bool {
+    let segs: Vec<&str> = callee.split("::").filter(|seg| !seg.is_empty()).collect();
+    let last = segs.last().copied().unwrap_or("");
+    if matches!(
+        last,
+        "build_intersection_adopting" | "build_intersection" | "load_embedded_tables"
+    ) {
+        return true;
+    }
+    segs.len() >= 2
+        && matches!(
+            (segs[segs.len() - 2], last),
+            ("Intersection", "build") | ("Intersection", "of")
+        )
+}
+
+fn edge_lock_text(scan: &Scan) -> Result<String, String> {
+    let mut rows = Vec::new();
+    for (profile, caller_crate, caller, callee) in &scan.production_edges {
+        if forbidden_width_callee(callee) {
+            return Err(format!(
+                "W9 edges: forbidden profile={profile} caller={caller} callee={callee}"
+            ));
+        }
+        rows.push(serde_json::json!({
+            "profile": profile,
+            "caller_crate": caller_crate,
+            "caller": caller,
+            "callee": callee,
+        }));
+    }
+    let json = serde_json::to_string_pretty(&rows).map_err(|err| format!("W9 edges: {err}"))?;
+    Ok(format!("{W9_LOCK_HEADER}{json}\n"))
+}
+
+fn lock_text_forbidden_segment(text: &str) -> Option<&'static str> {
+    let mut token = String::new();
+    let mut prev = String::new();
+    let mut found = None;
+    for ch in text.chars().chain(std::iter::once('\n')) {
+        if ch == '_' || ch.is_ascii_alphanumeric() {
+            token.push(ch);
+            continue;
+        }
+        if token.is_empty() {
+            continue;
+        }
+        if matches!(
+            token.as_str(),
+            "build_intersection_adopting" | "build_intersection" | "load_embedded_tables"
+        ) {
+            found = Some(match token.as_str() {
+                "build_intersection_adopting" => "build_intersection_adopting",
+                "build_intersection" => "build_intersection",
+                _ => "load_embedded_tables",
+            });
+        }
+        if prev == "Intersection" && matches!(token.as_str(), "build" | "of") {
+            found = Some(if token == "build" {
+                "Intersection::build"
+            } else {
+                "Intersection::of"
+            });
+        }
+        prev = std::mem::take(&mut token);
+        if found.is_some() {
+            return found;
+        }
+    }
+    found
+}
+
+fn between_sentinels(text: &str, begin: &str, end: &str, rule: &str) -> Result<String, String> {
+    let Some(start) = text.find(begin) else {
+        return Err(format!("{rule}: missing {begin}"));
+    };
+    let rest = &text[start + begin.len()..];
+    let Some(stop) = rest.find(end) else {
+        return Err(format!("{rule}: missing {end}"));
+    };
+    let mut body = rest[..stop].trim_matches('\n').to_owned();
+    body.push('\n');
+    Ok(body)
+}
+
+fn edge_diff(found_text: &str, locked_text: &str) -> Result<(), String> {
+    let parse = |text: &str| -> Result<Vec<serde_json::Value>, String> {
+        let json: String = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        serde_json::from_str(&json).map_err(|err| format!("W9 edges: json: {err}"))
+    };
+    let found = parse(found_text)?;
+    let locked = parse(locked_text)?;
+    let key = |row: &serde_json::Value| {
+        format!(
+            "{}\t{}\t{}\t{}",
+            row.get("profile")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            row.get("caller_crate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            row.get("caller")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            row.get("callee")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        )
+    };
+    let got: BTreeSet<String> = found.iter().map(key).collect();
+    let want: BTreeSet<String> = locked.iter().map(key).collect();
+    let mut errors = Vec::new();
+    for extra in got.difference(&want) {
+        let parts: Vec<&str> = extra.split('\t').collect();
+        errors.push(format!(
+            "W9 edges: extra profile={} caller={} callee={}",
+            parts.first().copied().unwrap_or(""),
+            parts.get(2).copied().unwrap_or(""),
+            parts.get(3).copied().unwrap_or("")
+        ));
+    }
+    for stale in want.difference(&got) {
+        let parts: Vec<&str> = stale.split('\t').collect();
+        errors.push(format!(
+            "W9 edges: stale profile={} caller={} callee={}",
+            parts.first().copied().unwrap_or(""),
+            parts.get(2).copied().unwrap_or(""),
+            parts.get(3).copied().unwrap_or("")
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+#[test]
+fn test_t07s4b2_w9_print_production_edge_lock() -> Result<(), String> {
+    if std::env::var_os("HOH_W9_LOCK_PRINT").is_none() {
+        return Ok(());
+    }
+    let pair = product().as_ref().map_err(|err| err.clone())?;
+    let body = edge_lock_text(&pair.1)?;
+    println!("HOH_W9_LOCK_BEGIN");
+    print!("{body}");
+    println!("HOH_W9_LOCK_END");
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
+    let path = repository().join("tests/fixtures/terminal-width/hoh-width-production-edges.json");
+    if !path.is_file() {
+        return Err("W9 edges: lock missing".to_owned());
+    }
+    let pair = product().as_ref().map_err(|err| err.clone())?;
+    let rendered = edge_lock_text(&pair.1)?;
+    let locked = std::fs::read_to_string(&path).map_err(|err| format!("W9 edges: {err}"))?;
+    if let Some(hit) = lock_text_forbidden_segment(&locked) {
+        return Err(format!("W9 edges: lock forbidden {hit}"));
+    }
+    if !locked.starts_with(W9_LOCK_HEADER) {
+        return Err("W9 edges: header".to_owned());
+    }
+    edge_diff(&rendered, &locked)?;
+    let exe = std::env::current_exe().map_err(|err| format!("W9 edges: {err}"))?;
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "test_t07s4b2_w9_print_production_edge_lock",
+            "--nocapture",
+        ])
+        .env("HOH_W9_LOCK_PRINT", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("W9 edges: regen {err}"))?;
+    if !output.status.success() {
+        return Err(format!("W9 edges: regen exit {}", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let regenerated =
+        between_sentinels(&stdout, "HOH_W9_LOCK_BEGIN", "HOH_W9_LOCK_END", "W9 edges")?;
+    if regenerated != locked {
+        return Err("W9 edges: command output differs from the lock file".to_owned());
+    }
+    Ok(())
 }

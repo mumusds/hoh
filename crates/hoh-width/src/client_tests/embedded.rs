@@ -38,9 +38,8 @@ mod tests {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            // `ucd` is locked Unicode data. `s4b2-fix1-guard-cases` holds synthetic
-            // guard sources the width guard scans; it is not a measured platform.
-            if name == "ucd" || name == "s4b2-fix1-guard-cases" {
+            // `ucd` is locked Unicode data, not a measured platform.
+            if name == "ucd" {
                 continue;
             }
             on_disk.insert(name);

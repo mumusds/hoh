@@ -59,9 +59,9 @@ pub fn load_embedded_tables() -> Result<Vec<PathTable>, TableError> {
     Ok(out)
 }
 
-// `pub(crate)` so the client tests can call the const-generic builder. Those tests live outside
-// this module: the no_std guard mounts only production width, and `cargo clippy --all-targets`
-// still type-checks `#[cfg(test)]` (T1, T4).
+// `pub(crate)` const-generic builder. A private const generic stays legal under W13.
+// Client tests live outside this module: the no_std guard mounts only production width,
+// and `cargo clippy --all-targets` still type-checks `#[cfg(test)]` (T1, T4).
 pub(crate) fn build_intersection<const ADOPT_LAST_COLUMN: bool>() -> Result<Intersection, TableError>
 {
     let tables = load_embedded_tables()?;
@@ -75,10 +75,9 @@ pub fn build_production_intersection() -> Result<Intersection, TableError> {
     build_intersection::<ADOPTS_LAST_COLUMN_EXCEPTION>()
 }
 
-/// Both const values of the builder. Production code uses
-/// [`build_production_intersection`]. The `<true>` value is what the oracle
-/// comparison in the client tests checks; a const-generic item is not visible
-/// to those tests.
+/// Test-only seam. Production code uses [`build_production_intersection`].
+/// W9 locks production edges so a non-test body outside this crate cannot call
+/// this function. The `<true>` value is what the oracle comparison checks.
 pub fn build_intersection_adopting(adopt: bool) -> Result<Intersection, TableError> {
     if adopt {
         build_intersection::<true>()
