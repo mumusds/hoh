@@ -592,6 +592,7 @@ pub async fn run(
     snap: &Snapshot,
     world: &Path,
     host_started: &mut bool,
+    start: impl AsyncFnOnce(HostConfig) -> R<Host>,
 ) -> R<(Value, bool, bool)> {
     let raw = out.join(RAW);
     std::fs::create_dir_all(raw.join("login-status"))?;
@@ -652,7 +653,7 @@ pub async fn run(
         turns: commander_turns.clone(),
     });
     let at = Instant::now();
-    let host = Host::start(config).await?;
+    let host = start(config).await?;
     *host_started = true;
     let info = hoh_client::HostInfo {
         pid: std::process::id(),
@@ -774,6 +775,13 @@ pub async fn run(
     Ok((verdict, cleared, stopped))
 }
 
+fn pid_gone(f: &Followed) -> R<bool> {
+    Ok(match f.pid.zip(f.start) {
+        Some((p, s)) => !observe::alive_read(p, s)?,
+        None => true,
+    })
+}
+
 /// An after-read of a followed attempt (decision 6, "结束前后读"): whether its pid is gone, the run's watermark H by
 /// getRun, the getRun body and the run's timeline items in (0, H].
 pub async fn after_read(
@@ -781,10 +789,7 @@ pub async fn after_read(
     run_id: &str,
     f: &Followed,
 ) -> R<(bool, i64, Value, Vec<Value>)> {
-    let gone = match f.pid.zip(f.start) {
-        Some((p, s)) => !observe::alive_read(p, s)?,
-        None => true,
-    };
+    let gone = pid_gone(f)?;
     let (_, run) = exchange(host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
     let h = run["watermark"].as_i64().unwrap_or(0);
     let items = {
@@ -2569,12 +2574,10 @@ pub async fn main() -> R {
         .prefix("t014-05-")
         .tempdir_in(&base)?
         .keep();
-    let mut host_started = false;
-    let result = run(&out, &path, &snap, &world, &mut host_started).await;
-    let (mut verdict, cleared, stopped) = match result {
-        Ok((verdict, cleared, stopped)) => (verdict, cleared, Some(stopped)),
-        Err(e) => driver_stopped(&e.to_string(), host_started),
-    };
+    let (mut verdict, cleared, stopped) = drive(&out, &path, &snap, &world, async |config| {
+        Ok(Host::start(config).await?)
+    })
+    .await;
     let (finalized, fate) = turn::finalize_check(verdict, stopped, cleared);
     verdict = finalized;
     verdict["observations"]["world"] = json!(world.to_string_lossy());
@@ -2591,6 +2594,28 @@ pub async fn main() -> R {
             .into());
     }
     Ok(())
+}
+
+async fn drive(
+    out: &Path,
+    path: &std::ffi::OsString,
+    snap: &Snapshot,
+    world: &Path,
+    start: impl AsyncFnOnce(HostConfig) -> R<Host>,
+) -> (Value, bool, Option<bool>) {
+    let mut host_started = false;
+    let result = run(out, path, snap, world, &mut host_started, start).await;
+    driver_result(result, host_started.then_some(false))
+}
+
+fn driver_result(
+    result: R<(Value, bool, bool)>,
+    shutdown: Option<bool>,
+) -> (Value, bool, Option<bool>) {
+    match result {
+        Ok((verdict, cleared, stopped)) => (verdict, cleared, Some(stopped)),
+        Err(e) => driver_stopped(&e.to_string(), shutdown.is_some()),
+    }
 }
 
 /// [`turn::finalize_check`]'s inputs when [`run`] stopped with `error`: a FAIL naming it, the turns' processes not
@@ -3201,6 +3226,56 @@ fn native_session_holds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pk4b_only_a_known_process_can_be_proven_gone() {
+        let pid = std::process::id();
+        let start = observe::stat_read(pid).unwrap().unwrap().start;
+        let mut f = Followed {
+            pid: Some(pid),
+            start: Some(start),
+            ..Default::default()
+        };
+        assert!(!pid_gone(&f).unwrap());
+        f.start = Some(start + 1);
+        assert!(pid_gone(&f).unwrap());
+        f.start = None;
+        assert!(!pid_gone(&f).unwrap(), "no start time is not proof of exit");
+    }
+
+    #[tokio::test]
+    async fn pk4b_start_failure_reaches_the_driver_without_a_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = Snapshot {
+            root: dir.path().join("standin"),
+            registration: Value::Null,
+        };
+        let (v, cleared, stopped) = drive(
+            &dir.path().join("out"),
+            &std::ffi::OsString::new(),
+            &snap,
+            dir.path(),
+            async |_| Err("start refused".into()),
+        )
+        .await;
+        assert_eq!(v["detail"], "the driver stopped: start refused");
+        assert_eq!((cleared, stopped), (false, None));
+    }
+
+    #[test]
+    fn pk4b_log_failure_after_shutdown_keeps_the_shutdown_result() {
+        for shutdown in [None, Some(false), Some(true)] {
+            let (v, cleared, stopped) =
+                driver_result(Err("evidence write failed".into()), shutdown);
+            assert_eq!(v["status"], "FAIL");
+            assert!(!cleared);
+            assert!(matches!(
+                world_fate(stopped, cleared),
+                WorldFate::Keep { .. }
+            ));
+            assert_eq!(stopped, shutdown);
+        }
+    }
 
     /// S2C-R-501, DC-S2-EVIDENCE (6) "F 的作用域" from product facts only: F covers an attempt of its run exactly when
     /// F's CancelRun cancelled it. F's own attempt is covered; one that ended before the CancelRun committed and was not
@@ -4402,6 +4477,129 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    // A sibling Pi turn. Offsets 0 and 1 committed before CancelRun. Offset 2 arrived on abort.
+    fn pk4b_sibling(
+        cancel: Option<&Cancel>,
+        order: CancelOrder,
+        id: &str,
+        offsets: &[u64],
+    ) -> Checks {
+        let dir = s2d1_fix2_judge_project(&[("R", "CANCELLED")]);
+        host_io::exec(
+            dir.path(),
+            &format!(
+                "INSERT INTO sessions VALUES ('S', {}); INSERT INTO attempts VALUES ('A','S');",
+                quoted(id)
+            ),
+        )
+        .unwrap();
+        let snap = Snapshot {
+            root: PathBuf::from("/s/snap-1"),
+            registration: Value::Null,
+        };
+        let f = Followed {
+            attempt: "A".into(),
+            ..Default::default()
+        };
+        let raw = b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":2,\"output\":3}}}\n".repeat(3);
+        let parts = offsets.iter().map(|at| Part::of(4 + at, "public.activity",
+            &json!({"attempt_id":"A", "native_stream":"pi", "native_item_id": format!("usage/receive/{at}"),
+                "received_offset":at, "activity":"usage",
+                "usage":{"input_tokens":2,"output_tokens":3,"total_tokens":null,"cost_usd":null,"context_used":null,"context_limit":null}}), String::new())).collect();
+        judge_attempt(
+            dir.path(),
+            &Value::Null,
+            &snap,
+            &[],
+            &f,
+            None,
+            &AttemptScope {
+                run_id: "R",
+                agent: "pi",
+                default_family: Family::Pi,
+                reply: "",
+                files: &[],
+                result_file: None,
+                cancel,
+                order,
+                fault_cancel: None,
+            },
+            (
+                parts,
+                vec![(Family::Pi, PathBuf::from("stdout.jsonl"), raw)],
+            ),
+        )
+        .unwrap()
+        .checks
+    }
+
+    #[test]
+    fn pk4b_native_session_missing_on_a_cancelled_sibling_is_unobserved() {
+        let other = Cancel::Other("round closed".into());
+        let order = CancelOrder {
+            terminal_seq: Some(9),
+            cancel_seq: Some(6),
+        };
+        let seen = |cancel, order, id| {
+            let checks = pk4b_sibling(cancel, order, id, &[0, 1]);
+            turn::turn_assertions(true, cancel, checks, None, None)
+                .into_iter()
+                .find(|a| a.name == "native_session")
+                .unwrap()
+                .seen
+        };
+        assert!(matches!(seen(None, order, ""), Seen::Fails(_)));
+        assert!(matches!(
+            seen(Some(&other), CancelOrder::default(), ""),
+            Seen::Fails(_)
+        ));
+        assert!(matches!(seen(Some(&other), order, "wrong"), Seen::Fails(_)));
+        let missing = seen(Some(&other), order, "");
+        assert!(matches!(missing, Seen::NotObserved(_)), "{missing:?}");
+    }
+
+    #[test]
+    fn pk4b_usage_on_a_cancelled_sibling_keeps_both_directions() {
+        let other = Cancel::Other("round closed".into());
+        let order = CancelOrder {
+            terminal_seq: Some(9),
+            cancel_seq: Some(6),
+        };
+        let usage = |cancel, order, offsets: &[u64]| {
+            s2d1_fix2_check(&pk4b_sibling(cancel, order, "", offsets), "raw_usage")
+                .unwrap()
+                .1
+        };
+        assert_eq!(usage(None, order, &[0, 1, 2]), Ok(()));
+        let late = "mapped usage frame at 2 has no persisted part";
+        assert_eq!(usage(None, order, &[0, 1]), Err(late.into()));
+        assert_eq!(
+            usage(Some(&other), CancelOrder::default(), &[0, 1]),
+            Err(late.into())
+        );
+        assert_eq!(
+            usage(
+                Some(&other),
+                CancelOrder {
+                    terminal_seq: Some(5),
+                    ..order
+                },
+                &[0, 1]
+            ),
+            Err(late.into())
+        );
+        assert_eq!(
+            usage(Some(&other), order, &[1]),
+            Err("mapped usage frame at 0 has no persisted part".into())
+        );
+        assert!(
+            usage(Some(&other), order, &[0, 1, 3])
+                .unwrap_err()
+                .contains("no frame")
+        );
+        assert_eq!(usage(Some(&other), order, &[0, 1]), Ok(()));
     }
 
     /// The judge's checks of the followed attempt `f` of the run `run`, F (a fault frame of `f`) its cancel.

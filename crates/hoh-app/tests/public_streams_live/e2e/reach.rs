@@ -889,6 +889,17 @@ async fn low11_r403_e2e_a_cancel_turn_that_ends_before_its_tool_still_cancels_it
             record["accepted"] == true,
             "the CancelRun after the turn's end was not accepted: {record}"
         );
+        ensure!(
+            record.get("cancel_seq") == Some(&Value::Null),
+            "after-end cancel bounded usage"
+        );
+        ensure!(
+            !facts[0]
+                .assertions
+                .iter()
+                .any(|a| a.name == "cancel_ladder"),
+            "after-end cancel judged a ladder"
+        );
         let run = host_io::rows(
             project,
             &format!(
@@ -1165,6 +1176,19 @@ fn scripted_closure(why: &str) -> R {
 }
 
 #[test]
+fn pk4b_scripted_closure_rejects_dot_components() {
+    for component in [".", ".."] {
+        let why = format!(
+            "implementation_not_observed: no exe inside the snapshot; neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1; exe_unclassified: /opt/hostedtoolcache/Python/{component}/bin/python in [42] (K4b)"
+        );
+        assert!(
+            scripted_closure(&why).is_err(),
+            "accepted component {component}"
+        );
+    }
+}
+
+#[test]
 fn low11_fix1_r200_scripted_closure_refuses_another_k4b_executable() -> R {
     let own = "implementation_not_observed: no exe inside the snapshot; neutralisation: claude's DISABLE_AUTOUPDATER and DISABLE_UPDATES are not both 1";
     scripted_closure(own)?;
@@ -1175,7 +1199,11 @@ fn low11_fix1_r200_scripted_closure_refuses_another_k4b_executable() -> R {
     // The reviewer's synthetic executable path is data only; this test never opens it.
     let evil = ["", "home", "ai", "dev", "evil", "payload"].join("/");
     for base in [own, runner.as_str()] {
-        for path in [evil.as_str(), "/opt/hostedtoolcache/Python-evil/bin/python"] {
+        for path in [
+            evil.as_str(),
+            "/opt/hostedtoolcache/Python-evil/bin/python",
+            "/scratch/opt/hostedtoolcache/Python/bin/python",
+        ] {
             let why = format!("{base}; exe_unclassified: {path} in [4242] (K4b)");
             ensure!(
                 scripted_closure(&why).is_err(),

@@ -1299,6 +1299,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pk4b_cancel_hides_only_the_open_iterations_membership() {
+        let first =
+            json!({"seq":1,"run_id":"R","kind":"run.created","iteration_id":"R/iteration/1"});
+        let close = json!({"seq":2,"run_id":"R","kind":"iteration.completed","iteration_id":"R/iteration/1"});
+        let open = json!({"seq":3,"run_id":"R","kind":"public.message","iteration_id":"R/iteration/2","text":"abc","complete":false});
+        let cancel = json!({"seq":4,"run_id":"R","kind":"run.cancelled","iteration_id":null});
+        let before = [(1, first.clone()), (2, close.clone()), (3, open.clone())];
+        let mut after = vec![
+            (1, first.clone()),
+            (2, close),
+            (3, open),
+            (4, cancel.clone()),
+        ];
+        after[2].1["iteration_id"] = Value::Null;
+        let refuse = |at: usize, field: &str, value: Value| {
+            let mut forged = after.clone();
+            forged[at].1[field] = value;
+            assert!(
+                before_is_prefix(&before, &forged).is_err(),
+                "accepted change to {field} at {at}"
+            );
+        };
+        refuse(0, "iteration_id", Value::Null);
+        refuse(1, "iteration_id", Value::Null);
+        refuse(2, "text", json!("changed"));
+        refuse(2, "complete", json!(true));
+        refuse(2, "iteration_id", json!("R/iteration/9"));
+        refuse(3, "kind", json!("run.cancel_requested"));
+        refuse(3, "run_id", json!("other"));
+        let mut missing = after.clone();
+        missing[2].1.as_object_mut().unwrap().remove("iteration_id");
+        assert!(before_is_prefix(&before, &missing).is_err());
+        assert!(before_is_prefix(&before, &after[..3]).is_err());
+        assert_eq!(before_is_prefix(&before, &after), Ok(()));
+        let mut hidden = first.clone();
+        hidden["iteration_id"] = Value::Null;
+        assert_eq!(
+            before_is_prefix(&[(1, first)], &[(1, hidden), (4, cancel)]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn pk4b_memfd_names_are_bytes_not_path_components() {
+        let names = ["/memfd:x/a", "/memfd:x//a", "/memfd:x/./a", "/memfd:x/a/"];
+        let maps: String = names
+            .iter()
+            .chain(&names)
+            .map(|name| format!("a-b r-xp 0 00:01 14 {name} (deleted)\n"))
+            .collect();
+        let images = executable_maps(maps);
+        assert!(images.iter().all(anonymous));
+        let observed: std::collections::BTreeSet<_> =
+            images.iter().map(|i| i.path.as_os_str()).collect();
+        assert_eq!(observed.len(), names.len());
+        assert_eq!(images.len(), names.len());
+        let keys: std::collections::BTreeSet<_> = images.into_iter().collect();
+        assert_eq!(
+            keys.len(),
+            names.len(),
+            "observation keys must also stay distinct"
+        );
+    }
+
     /// S2D2-RCA-010: a mapping's path is the whole path field (spaces included), and the kernel's ` (deleted)` mark is
     /// kept as a fact of its own, not as part of the path and never dropped; an exe link is read the same way.
     #[test]
