@@ -2356,7 +2356,8 @@ def fixture_db_opens(source):
     a call. Exempt: the helper's bare name as a label (a dict key, an index, a row of a for loop's literal table, as
     prepare.py's binaries) and a bare string statement (a docstring). LOW15-R-102: an argv the guard cannot read whole is
     bad too, not unseen: a tuple helper argv, a store subcommand outside an argv list (a variable command word, a tuple
-    argv; a dict key is no argv), such a list bound to a name (append) or joined to another, or holding an element other
+    argv; a dict key is no argv), such a list bound to a name (append), joined to another or a bare expression statement
+    (PK2A-R-151: no call's direct argument, so no launch), or holding an element other
     than a constant, a name, an attribute or a path join (a concatenated, formatted or starred flag). Not seen: a flag
     held in a variable, and a helper path from a label or from outside the source (as `root / 'bin' / name` in
     prepare.py's for loop) heading an argv with a subcommand that is no constant; so the test also requires the known
@@ -2384,7 +2385,7 @@ def fixture_db_opens(source):
         words=[e.value for e in node.elts if isinstance(e,ast.Constant) and isinstance(e.value,str)]
         flags=[w for w in words if w.startswith('--')]
         odd=next((e for e in node.elts if not (isinstance(e,ast.Constant) or path(e))),None)
-        bound='' if isinstance(parent[node],(ast.Call,ast.keyword,ast.Expr)) else f'bound or joined ({type(parent[node]).__name__})'
+        bound='' if isinstance(parent[node],(ast.Call,ast.keyword)) else f'bound or joined ({type(parent[node]).__name__})'
         head=node.elts[0]
         if path(head) and not label(head) and any(names(c) for c in leaves(head)):
             heads.update(leaves(head));listed.update(node.elts)
