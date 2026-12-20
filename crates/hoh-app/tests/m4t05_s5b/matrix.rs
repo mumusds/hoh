@@ -125,6 +125,15 @@ impl Ui {
         what: &str,
         wanted: impl Fn(&Value, &[String]) -> bool,
     ) -> R<(Value, Vec<String>)> {
+        self.until_with_diagnostics(what, wanted, |_, _| String::new())
+    }
+
+    fn until_with_diagnostics(
+        &mut self,
+        what: &str,
+        wanted: impl Fn(&Value, &[String]) -> bool,
+        diagnose: impl Fn(&Value, &[String]) -> String,
+    ) -> R<(Value, Vec<String>)> {
         let deadline = Instant::now() + WAIT;
         loop {
             let (s, rows) = self.read()?;
@@ -132,6 +141,7 @@ impl Ui {
                 return Ok((s, rows));
             }
             if Instant::now() >= deadline || self.child.0.try_wait()?.is_some() {
+                let detail = diagnose(&s, &rows);
                 let relevant = rows
                     .iter()
                     .filter(|r| {
@@ -141,7 +151,7 @@ impl Ui {
                             || r.contains("焦点 ")
                     })
                     .count();
-                return Err(format!("missing {what}, relevant rows {relevant}, layers {}, load {}, selected {}, list {}, editor {}, event range {:?}..{:?}",s["block_layers"],s["block_load"],s["block"]!="",has(&rows,"焦点 list"),has(&rows,"s5b3draft"),rows.iter().find_map(|r|event(r)),rows.iter().rev().find_map(|r|event(r))).into());
+                return Err(format!("missing {what}{detail}, relevant rows {relevant}, layers {}, load {}, selected {}, list {}, editor {}, event range {:?}..{:?}",s["block_layers"],s["block_load"],s["block"]!="",has(&rows,"焦点 list"),has(&rows,"s5b3draft"),rows.iter().find_map(|r|event(r)),rows.iter().rev().find_map(|r|event(r))).into());
             }
             std::thread::sleep(Duration::from_millis(8));
         }
@@ -231,29 +241,40 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
         };
         println!("target {kind} {}", record["seq"]);
         let rows = ui.reveal(&label, true)?;
-        let target = index(&rows, &label)?;
-        let neighbor = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                selectable(r) && !r.contains(&label) && !r.trim_start().starts_with('>')
-            })
-            .min_by_key(|(j, _)| j.abs_diff(target))
-            .ok_or("no neighbor")?
-            .0;
+        let neighbor = neighbor_row(&rows, &label)?;
         let other = rows[neighbor].trim().to_owned();
         ui.pty.send(&click(neighbor))?;
-        let (_, rows) = ui.until("neighbor", |s, rows| {
+        let different = |s: &Value| {
             s["block"]
                 .as_str()
                 .is_some_and(|b| !b.is_empty() && b != id)
-                && has(rows, &label)
-                && rows.iter().any(|r| {
-                    r.trim_start()
-                        .strip_prefix("> ")
-                        .is_some_and(|v| v.trim_start().starts_with(&other))
-                })
-        })?;
+        };
+        let marked = |rows: &[String]| {
+            rows.iter().any(|r| {
+                r.trim_start()
+                    .strip_prefix("> ")
+                    .is_some_and(|v| v.trim_start().starts_with(&other))
+            })
+        };
+        let (_, rows) = ui.until_with_diagnostics(
+            "neighbor",
+            |s, screen| different(s) && has(screen, &label) && marked(screen),
+            |s, screen| {
+                for (when, frame) in [("before", rows.as_slice()), ("after", screen)] {
+                    for (y, row) in frame.iter().enumerate() {
+                        println!("{when} {:3} {row}", y + 1);
+                    }
+                }
+                let markers = screen
+                    .iter()
+                    .filter(|r| r.trim_start().starts_with("> "))
+                    .collect::<Vec<_>>();
+                format!(
+                    ", y={} selected={} target={id} different={} label={label:?} visible={} expected={other:?} marked={} markers={markers:?}",
+                    neighbor + 1, s["block"], different(s), has(screen, &label), marked(screen)
+                )
+            },
+        )?;
         ui.pty.send(&click(index(&rows, &label)?))?;
         let (s, rows) = ui.until("M1", |s, rows| {
             s["block"] == id
@@ -641,20 +662,26 @@ impl Ui {
             self.errors.push(wrong);
         }
     }
-    fn descriptors(&self) -> R<u64> {
-        let trace = std::fs::read_to_string(&self.log)?;
-        let last = trace
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("owners "))
-            .ok_or("owners")?;
-        let sample: Value = serde_json::from_str(last)?;
-        sample["resident"][0]
-            .as_u64()
-            .ok_or_else(|| "descriptors".into())
-    }
-    fn reveal(&mut self, label: &str, older: bool) -> R<Vec<String>> {
-        let mut rows = self.read()?.1;
+}
+
+fn neighbor_row(rows: &[String], label: &str) -> R<usize> {
+    let target = index(rows, label)?;
+    Ok(rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| selectable(r) && !r.contains(label) && !r.trim_start().starts_with('>'))
+        .min_by_key(|(j, _)| j.abs_diff(target))
+        .ok_or("no neighbor")?
+        .0)
+}
+
+// Keep the scroll/paint ordering reproducible with scripted PTY rows.
+trait ListPty {
+    fn descriptors(&self) -> R<u64>;
+    fn wheel(&mut self, bytes: &[u8]) -> R;
+    fn next_rows(&mut self) -> R<Vec<String>>;
+
+    fn reveal_from(&mut self, mut rows: Vec<String>, label: &str, older: bool) -> R<Vec<String>> {
         let deadline = Instant::now() + WAIT;
         for _ in 0..20 {
             if Instant::now() >= deadline {
@@ -671,11 +698,10 @@ impl Ui {
                 + 1;
             let key = if older { 64 } else { 65 };
             let owners = self.descriptors()?;
-            self.pty.send(format!("\x1b[<{key};8;{y}M").as_bytes())?;
+            self.wheel(format!("\x1b[<{key};8;{y}M").as_bytes())?;
             let end = Instant::now() + Duration::from_secs(3);
             loop {
-                std::thread::sleep(Duration::from_millis(15));
-                rows = self.read()?.1;
+                rows = self.next_rows()?;
                 if rows
                     .iter()
                     .filter_map(|s| event(s))
@@ -692,6 +718,36 @@ impl Ui {
         Err("unreachable block".into())
     }
 }
+
+impl ListPty for Ui {
+    fn wheel(&mut self, bytes: &[u8]) -> R {
+        self.pty.send(bytes)
+    }
+    fn next_rows(&mut self) -> R<Vec<String>> {
+        std::thread::sleep(Duration::from_millis(15));
+        Ok(self.read()?.1)
+    }
+    fn descriptors(&self) -> R<u64> {
+        let trace = std::fs::read_to_string(&self.log)?;
+        let last = trace
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("owners "))
+            .ok_or("owners")?;
+        let sample: Value = serde_json::from_str(last)?;
+        sample["resident"][0]
+            .as_u64()
+            .ok_or_else(|| "descriptors".into())
+    }
+}
+
+impl Ui {
+    fn reveal(&mut self, label: &str, older: bool) -> R<Vec<String>> {
+        let rows = self.read()?.1;
+        self.reveal_from(rows, label, older)
+    }
+}
+
 fn selectable(r: &str) -> bool {
     (event(r).is_some()
         && [
@@ -705,4 +761,79 @@ fn selectable(r: &str) -> bool {
         .any(|t| r.contains(t)))
         || r.trim_start().starts_with("任务 ")
         || r.trim_start().starts_with("测试 ")
+}
+
+// FLAKE-101. A wheel paints before its history reply. If either paint
+// acknowledges the next wheel, a third wheel is queued before the click.
+#[test]
+fn test_012_01_neighbor_after_history_load() -> R {
+    const LABEL: &str = "#187 public.message";
+    const OTHER: &str = "#188 public.message HOH_SAMPLE_OK";
+    fn frame(first: usize, last: usize, count: usize) -> Vec<String> {
+        let mut rows = vec![String::new(); 4];
+        for n in first..=last {
+            match n {
+                187 => {
+                    rows.push(LABEL.into());
+                    rows.extend(vec!["message continuation".into(); 28]);
+                }
+                188 => rows.push(OTHER.into()),
+                _ => rows.push(format!("#{n} progress.observed")),
+            }
+        }
+        rows.push(format!(" BUILD │ 已载入事件 {count} · #463"));
+        rows
+    }
+
+    struct Script {
+        wheels: usize,
+        frames: std::vec::IntoIter<Vec<String>>,
+    }
+    impl ListPty for Script {
+        fn descriptors(&self) -> R<u64> {
+            // Both the current PTY frame and its owner sample are complete.
+            Ok(match self.frames.len() {
+                4 | 3 => 200,
+                2 | 1 => 300,
+                _ => 384,
+            })
+        }
+        fn wheel(&mut self, _: &[u8]) -> R {
+            self.wheels += 1;
+            Ok(())
+        }
+        fn next_rows(&mut self) -> R<Vec<String>> {
+            self.frames
+                .next()
+                .ok_or_else(|| "unexpected extra poll".into())
+        }
+    }
+    let mut list = Script {
+        wheels: 0,
+        frames: vec![
+            frame(263, 373, 200), // first wheel
+            frame(263, 372, 300), // first history reply, same top row
+            frame(182, 262, 300), // second wheel
+            frame(182, 259, 384), // final history reply
+        ]
+        .into_iter(),
+    };
+    let rows = list.reveal_from(frame(353, 463, 200), LABEL, true)?;
+    let y = neighbor_row(&rows, LABEL)?;
+    // Drain queued input before the hit test, as the real terminal can.
+    let painted = if list.wheels > 2 {
+        frame(160, 239, 384)
+    } else {
+        frame(182, 259, 384)
+    };
+    assert_eq!(
+        painted[y],
+        OTHER,
+        "wheel count {}, click y={} hit the wrong block",
+        list.wheels,
+        y + 1
+    );
+    assert_eq!(list.wheels, 2);
+    assert_eq!(rows, painted, "click must use the settled frame");
+    Ok(())
 }
