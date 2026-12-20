@@ -167,6 +167,12 @@ pub struct Screen {
     /// them (None: not kept; only the driver's dry replay scans them, DC-T10S2B-OBS r6 C1.3).
     fed: u64,
     text: Option<Vec<u8>>,
+    /// The start of a UTF-8 scalar the bytes fed so far end inside (FLAKE-96), held back from vt100 until the bytes
+    /// after it are fed: vt100 0.18.1's parser, vte 0.15.0, completes a scalar cut across two `process` calls but then
+    /// skips the scalars after it in its 4-byte window (src/lib.rs advance_partial_utf8:692-701: it returns the window's
+    /// valid length, not the completed scalar's), and prints a cut C1 control it executes whole. So vt100 parses every
+    /// scalar from one call, and the screen is the same however the reads cut the stream (B6).
+    carry: Vec<u8>,
 }
 
 /// What a CSI sequence is to the frame model.
@@ -201,6 +207,7 @@ impl Screen {
             last: None,
             fed: 0,
             text: None,
+            carry: Vec::new(),
         })
     }
 
@@ -217,7 +224,8 @@ impl Screen {
 
     /// Feed bytes as read: every frame end inside them is parsed up to its last byte, then the screen at that frame
     /// end is kept ([`Screen::frame`]) and returned, in order; the bytes after the last frame end are parsed too (a
-    /// frame not yet ended, never evaluated).
+    /// frame not yet ended, never evaluated) but for the start of a UTF-8 scalar they end inside, parsed with the next
+    /// bytes fed (FLAKE-96).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Frame> {
         self.feed_each(bytes, &mut |_, _, _| {})
     }
@@ -233,7 +241,7 @@ impl Screen {
         let mut from = 0;
         for (at, &b) in bytes.iter().enumerate() {
             if let Some(end) = self.scan_byte(b) {
-                self.parser.process(&bytes[from..=at]);
+                self.process(&bytes[from..=at], false);
                 from = at + 1;
                 self.frames += 1;
                 let frame = self.snapshot(end);
@@ -242,9 +250,20 @@ impl Screen {
                 ended.push(frame);
             }
         }
-        self.parser.process(&bytes[from..]);
+        self.process(&bytes[from..], true);
         self.fed += bytes.len() as u64;
         ended
+    }
+
+    /// `bytes` to vt100 after the start of a scalar held back; at the end of a feed (`last`) the start of a scalar the
+    /// bytes end inside is held back in turn (a frame end's last byte ends no scalar).
+    fn process(&mut self, bytes: &[u8], last: bool) {
+        let joined = (!self.carry.is_empty())
+            .then(|| [std::mem::take(&mut self.carry).as_slice(), bytes].concat());
+        let all = joined.as_deref().unwrap_or(bytes);
+        let (now, later) = all.split_at(all.len() - if last { cut_scalar(all) } else { 0 });
+        self.parser.process(now);
+        self.carry = later.to_vec();
     }
 
     /// One byte through the scanner: how it ends a frame, when it does.
@@ -340,6 +359,21 @@ impl Screen {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+/// The length of the start of a UTF-8 scalar `bytes` end inside, 0 when they end with a whole scalar or an invalid
+/// sequence: the one suffix of at most 3 bytes that is the start of a valid scalar and no more (`str::from_utf8` stops
+/// at its first byte with no error length: the bytes ended inside it). In text these are the bytes vte would keep for
+/// its next call (src/lib.rs advance_ground:653-660); inside an escape sequence vte keeps none, and holding them back
+/// only delays them.
+fn cut_scalar(bytes: &[u8]) -> usize {
+    (1..=bytes.len().min(3))
+        .rev()
+        .find(|&n| {
+            std::str::from_utf8(&bytes[bytes.len() - n..])
+                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+        })
+        .unwrap_or(0)
 }
 
 /// The row the editor shows for a draft line: the prompt and the line, trailing blanks dropped as [`Screen::rows`]
