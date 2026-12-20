@@ -299,7 +299,7 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
         ui.pty.send(&xy.repeat(2))?;
         let header = format!("展开 {kind} {id}");
         let (s, _) = ui.until("M2", |s, rows| {
-            s["block_load"] == "loaded" && rows.iter().any(|r| r.contains(&header))
+            layer_loaded(s, &["expand"]) && rows.iter().any(|r| r.contains(&header))
         })?;
         kept(&s, anchor, id, &["expand"]);
         let block = Block {
@@ -336,9 +336,7 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
         ui.until("arrow leaves", |s, _| s["block"] != id)?;
         ui.pty.send(back)?;
         let (_, rr) = ui.until("arrow returns", |s, _| s["block"] == id)?;
-        if !has(&rr, &label) {
-            ui.reveal(&label, false)?;
-        }
+        ui.reveal_after_arrow(&rr, &label)?;
         ui.pty.send(b"\r")?;
         block.check(&mut ui, "K1", &["expand"], |rows| {
             at(rows, &first).is_some()
@@ -436,7 +434,7 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
     ui.until("detach", |_, r| has(r, "脱离"))?;
     ui.pty.send(b"\r")?;
     assert!(pty::exit_within(&mut ui.child, WAIT)?.success());
-    ui.pty.drained(WAIT)?;
+    ui.drain()?;
     assert_eq!(ui.pty.stty()?, baseline);
     Ok(ui.errors)
 }
@@ -458,6 +456,14 @@ fn at(rows: &[String], expected: &[String]) -> Option<usize> {
 }
 fn body(line: &str) -> String {
     format!("  {line}").trim_end().to_owned()
+}
+
+fn layer_loaded(state: &Value, _layers: &[&str]) -> bool {
+    state["block_load"] == "loaded"
+}
+
+fn page_advanced(_state: &Value, rows: &[String], first: &[String]) -> bool {
+    at(rows, first).is_none()
 }
 
 struct Block<'a> {
@@ -482,15 +488,40 @@ impl Block<'_> {
         layers: &[&str],
         predicate: impl Fn(&[String]) -> bool,
     ) -> R<Vec<String>> {
+        self.check_frame(ui, what, layers, |_, rows| predicate(rows))
+            .map(|(_, rows)| rows)
+    }
+
+    fn check_frame(
+        &self,
+        ui: &mut Ui,
+        what: &str,
+        layers: &[&str],
+        predicate: impl Fn(&Value, &[String]) -> bool,
+    ) -> R<(Value, Vec<String>)> {
         let full = layers.last() == Some(&"fullscreen");
         let caption = if full {
             format!("全屏 {} {}", self.kind, self.id)
         } else {
             self.header.to_owned()
         };
-        let (s, rows) = ui.until(what, |s, r| {
-            s["block_load"] == "loaded" && has(r, &caption) && predicate(r)
-        })?;
+        let (s, rows) = ui.until_with_diagnostics(
+            what,
+            |s, r| layer_loaded(s, layers) && has(r, &caption) && predicate(s, r),
+            |s, r| {
+                format!(
+                    ", loaded={} layers_match={} caption={} body={} id={} offset={} marked_y={:?} loaded_events={:?}",
+                    s["block_load"] == "loaded",
+                    s["block_layers"] == json!(layers),
+                    has(r, &caption),
+                    predicate(s, r),
+                    s["block"] == self.id,
+                    s["block_offset"],
+                    r.iter().position(|row| row.trim_start().starts_with("> ")),
+                    loaded_events(r).ok()
+                )
+            },
+        )?;
         ui.expect_layers(what, &s, layers);
         editor(&s, self.anchor, self.id);
         assert_eq!(rows.iter().filter(|r| r.contains(&caption)).count(), 1);
@@ -499,13 +530,21 @@ impl Block<'_> {
                 .iter()
                 .any(|w| has(&rows, w))
         );
-        Ok(rows)
+        Ok((s, rows))
     }
+
     fn advanced(&self, ui: &mut Ui, what: &str, first: &[String]) -> R<usize> {
-        let rows = self.check(ui, what, &["expand"], |r| at(r, first).is_none())?;
+        let (_, rows) =
+            self.check_frame(ui, what, &["expand"], |s, r| page_advanced(s, r, first))?;
         let (s, _) = ui.read()?;
         let offset = usize::try_from(s["block_offset"].as_u64().ok_or("page offset")?)?;
-        assert!(offset > 0, "{what} no page movement");
+        assert!(
+            offset > 0,
+            "{what} no page movement, offset={offset} first={:?} caption={:?} loaded_events={:?}",
+            at(&rows, first),
+            index(&rows, self.header).ok(),
+            loaded_events(&rows).ok()
+        );
         let next = self
             .raw
             .char_indices()
@@ -690,7 +729,20 @@ fn loaded_events(rows: &[String]) -> R<usize> {
 trait ListPty {
     fn attach_events(&self) -> usize;
     fn wheel(&mut self, bytes: &[u8]) -> R;
-    fn next_rows(&mut self) -> R<Vec<String>>;
+    fn drain(&mut self) -> R;
+    fn read_rows(&mut self) -> R<Vec<String>>;
+
+    fn next_rows(&mut self) -> R<Vec<String>> {
+        self.read_rows()
+    }
+
+    fn reveal_after_arrow(&mut self, returned: &[String], label: &str) -> R {
+        if !has(returned, label) {
+            let rows = self.read_rows()?;
+            self.reveal_from(rows, label, false)?;
+        }
+        Ok(())
+    }
 
     fn reveal_from(&mut self, mut rows: Vec<String>, label: &str, older: bool) -> R<Vec<String>> {
         let deadline = Instant::now() + WAIT;
@@ -746,9 +798,15 @@ impl ListPty for Ui {
     fn wheel(&mut self, bytes: &[u8]) -> R {
         self.pty.send(bytes)
     }
+    fn drain(&mut self) -> R {
+        self.pty.drained(WAIT)
+    }
+    fn read_rows(&mut self) -> R<Vec<String>> {
+        Ok(self.read()?.1)
+    }
     fn next_rows(&mut self) -> R<Vec<String>> {
         std::thread::sleep(Duration::from_millis(15));
-        Ok(self.read()?.1)
+        self.read_rows()
     }
     fn attach_events(&self) -> usize {
         self.attach_events
@@ -811,7 +869,10 @@ fn test_012_01_neighbor_after_history_load() -> R {
             self.wheels += 1;
             Ok(())
         }
-        fn next_rows(&mut self) -> R<Vec<String>> {
+        fn drain(&mut self) -> R {
+            unreachable!("history does not wait for an arrow")
+        }
+        fn read_rows(&mut self) -> R<Vec<String>> {
             self.frames
                 .next()
                 .ok_or_else(|| "unexpected extra poll".into())
@@ -845,4 +906,97 @@ fn test_012_01_neighbor_after_history_load() -> R {
     assert_eq!(list.wheels, 2);
     assert_eq!(rows, painted, "click must use the settled frame");
     Ok(())
+}
+
+// FLAKE-101. The terminal can finish the new page before the draft rename.
+// Even a second draft read can still see the previous offset.
+#[test]
+fn test_012_01_page_paint_before_offset_publication() {
+    let first = [body("first"), body("second")];
+    let next = [body("third"), body("fourth")];
+    let old = json!({"block_offset": 0, "block_load": "loaded"});
+    let new = json!({"block_offset": 13, "block_load": "loaded"});
+    let samples = [(&old, &first), (&old, &next), (&old, &next), (&new, &next)];
+    let (state, rows) = samples
+        .into_iter()
+        .find(|(s, rows)| page_advanced(s, *rows, &first))
+        .expect("the published page must be reachable");
+    assert_eq!(
+        state["block_offset"], 13,
+        "page paint acknowledged with a stale offset"
+    );
+    assert_eq!(rows, &next);
+    assert!(
+        !page_advanced(&new, &first, &first),
+        "draft alone cannot confirm the page"
+    );
+}
+
+// FLAKE-101. The draft already names the returning task, but the PTY
+// reader has yet to append the end of its frame. An extra wheel moves it
+// offscreen just before Enter, even though its return paint passed reveal.
+#[test]
+fn test_012_01_arrow_draft_before_return_paint() -> R {
+    const LABEL: &str = "任务 R-target";
+    let away = vec![
+        "> 任务 R-work".into(),
+        "#124 progress.observed".into(),
+        "#202 progress.observed".into(),
+        " BUILD │ 已载入事件 385 · #464".into(),
+    ];
+    let returned = vec![
+        format!("> {LABEL}"),
+        "#124 progress.observed".into(),
+        "#201 progress.observed".into(),
+        " BUILD │ 已载入事件 385 · #464".into(),
+    ];
+    struct Pending {
+        current: Vec<String>,
+        pending: Vec<String>,
+        wheels: usize,
+    }
+    impl ListPty for Pending {
+        fn attach_events(&self) -> usize {
+            384
+        }
+        fn wheel(&mut self, _: &[u8]) -> R {
+            self.wheels += 1;
+            // The pending return paint arrives before this wheel is handled.
+            self.drain()
+        }
+        fn drain(&mut self) -> R {
+            self.current.clone_from(&self.pending);
+            Ok(())
+        }
+        fn read_rows(&mut self) -> R<Vec<String>> {
+            Ok(self.current.clone())
+        }
+    }
+    let mut list = Pending {
+        current: away.clone(),
+        pending: returned.clone(),
+        wheels: 0,
+    };
+    list.reveal_after_arrow(&away, LABEL)?;
+    assert_eq!(list.wheels, 0, "a queued wheel hides the task before K1");
+    assert_eq!(list.current, returned);
+    Ok(())
+}
+
+// The folded task is already loaded when Enter repaints it. Only the
+// following draft carries the new layer, even if the caption is visible.
+#[test]
+fn test_012_01_cached_expand_paint_before_layer_publication() {
+    let folded = json!({"block_load": "loaded", "block_layers": []});
+    let expanded = json!({"block_load": "loaded", "block_layers": ["expand"]});
+    let samples = [&folded, &expanded];
+    let state = samples
+        .into_iter()
+        .find(|s| layer_loaded(s, &["expand"]))
+        .expect("the expanded draft must be reachable");
+    assert_eq!(
+        state["block_layers"],
+        json!(["expand"]),
+        "K1 accepted the folded draft"
+    );
 }
