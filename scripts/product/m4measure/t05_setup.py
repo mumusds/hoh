@@ -3,14 +3,17 @@
 The caller owns the scope, its host duty and final cancellation, as for setup.Chain.
 Only the seven-role project has these launchers. The two SSE load paths are unchanged.
 """
+from datetime import datetime
 from enum import Enum, unique
 from functools import wraps
 import hashlib
 import http.client
 import json
+import math
 from pathlib import Path
 import re
 import shlex
+import time
 from typing import LiteralString
 from urllib.parse import quote
 
@@ -19,6 +22,7 @@ import setup
 
 HERE = Path(__file__).resolve().parent / 'fixtures'
 ROUND = 't05-blocks'
+UTC_SECOND = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 CHECK = """import json, os, sys
 from pathlib import Path
 x = sys.argv[1]
@@ -109,18 +113,22 @@ def pretty(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode()
 
 
+def _utc_seconds(value):
+    if not isinstance(value, str) or not re.fullmatch(UTC_SECOND, value):
+        return None
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except ValueError:
+        return None
+
+
 def _decision_diff(checks, actual, expected):
-    """Only fixed labels and public UTC stamps. Never echo a runtime key, task ID or plan."""
+    """Only fixed labels. Never echo a runtime key, task ID or plan."""
     failed = [name for name, ok in checks.items() if not ok]
     changed = [key for key in expected if key not in actual or pretty(actual[key]) != pretty(expected[key])]
     if actual.keys() - expected.keys():
         changed.append('extra')
-    detail = f"failed={','.join(failed)} changed={','.join(changed)}"
-    if 'decided_at' in changed:
-        for label, value in [('actual', actual.get('decided_at')), ('expected', expected['decided_at'])]:
-            if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z', value):
-                detail += f' {label}={value}'
-    return detail
+    return f"failed={','.join(failed)} changed={','.join(changed)}"
 
 
 class Blocks(setup.Chain):
@@ -193,6 +201,7 @@ class Blocks(setup.Chain):
             't05reader': dict(agent='codex', prompt='builtin:reviewer'),
             'cto': dict(model=self.x + '-before')}
         self._configure(proof['draft'], self.initial_bindings)
+        self.t0 = math.floor(time.time())
         run = self.cli(10, 'm4 load t05-blocks')['run_id']
         self.load_run = run
         team = self.get(f'/v1/runs/{run}/team')['items']
@@ -434,14 +443,26 @@ class Blocks(setup.Chain):
         plan = one(Reason.PLAN_COUNT, self.matching('plan.imported', run))
         check(Reason.PLAN_IDENTITY, plan['payload']['decision_id'] == decision_id, 'wrong plan identity')
         decisions = self.matching('decision.applied', run)
+        t1 = math.ceil(time.time())
         decision = one(Reason.DECISION_IDENTITY, (e for e in decisions if e['payload']['decision_id'] == decision_id))
         expected = dict(decision_id=decision_id, causation_id=proposal['causation_id'],
                         output_id=proposal['attempt_id'] + '/output/' + str(index),
                         kind='create_tasks', payload=proposal['payload'])
-        # The sender does not choose the clock. Bind it to this event's envelope.
         payload = decision['payload']
         check(Reason.DECISION_TIME, isinstance(decision.get('at'), str) and decision['at'], 'missing decision time')
-        expected['decided_at'] = decision['at']
+        # Supervision uses the host's SystemTime anchor plus elapsed CLOCK_BOOTTIME
+        # (host/mod.rs:149, delivery.rs:43-70). Insertion samples SystemTime again
+        # (writer.rs:2610-2619), so the envelope can cross a second boundary.
+        # Run creation and our event read bracket the decision. With no clock step
+        # and NTP slew <= 500 ppm during this short run, drift stays subsecond.
+        # Floor/ceil express that observation window at the product's whole-second resolution.
+        seconds = _utc_seconds(payload.get('decided_at'))
+        if seconds is None or not self.t0 <= seconds <= t1:
+            error = _PublicFailure(Reason.DECISION_PAYLOAD)
+            if self.debug_decision:
+                error.public_detail = 'failed=format' if seconds is None else 'failed=window'
+            raise error
+        expected['decided_at'] = payload['decided_at']
         tasks = proposal['payload']['plan']['tasks']
         target, dependency = run + '-target', run + '-' + self.x
         checks = dict(first=tasks[0]['task_id'] == dependency, last=tasks[-1]['task_id'] == target,
