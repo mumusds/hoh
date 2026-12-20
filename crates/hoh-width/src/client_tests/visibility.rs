@@ -1,5 +1,5 @@
-//! T07S4B1-103: `Intersection::build` stays private. W4 would read this from rustdoc JSON
-//! and is stopped on this toolchain, so the planted-visibility check stays here (W6 KEEP).
+//! T07S4B1-103: `Intersection::build` stays private. W13 locks the public surface from
+//! rustdoc JSON. The planted-visibility check stays here (W6 KEEP).
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

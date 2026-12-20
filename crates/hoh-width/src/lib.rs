@@ -344,7 +344,7 @@ impl Intersection {
     }
 
     /// Client tests outside `width` instantiate both const values through this name.
-    /// Absent from production builds (`cfg(test)`), so production code cannot name it (T5).
+    /// `cfg(test)` keeps it out of production builds, and W9 locks production edges.
     #[cfg(test)]
     pub(crate) fn build_for_client_tests<const ADOPT_LAST_COLUMN: bool>(
         platforms: &[&str],
