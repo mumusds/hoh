@@ -1548,6 +1548,22 @@ pub(crate) async fn read_stdout_for_test(
     public: crate::public_stream::Publisher,
     receiver: Option<crate::public_stream::Receiver>,
 ) -> (Vec<JudgedFrame>, Vec<hoh_core::public_output::PublicPart>) {
+    let (_report, delivered, parts) = read_stdout_report_for_test(bytes, public, receiver).await;
+    (delivered, parts)
+}
+
+/// [`read_stdout_for_test`] with the reader's own report: whether it met a closed queue (`public_gap`) shows only
+/// there, never in the parts a receiver got (S2BP-R-602).
+#[cfg(test)]
+pub(crate) async fn read_stdout_report_for_test(
+    bytes: &[u8],
+    public: crate::public_stream::Publisher,
+    receiver: Option<crate::public_stream::Receiver>,
+) -> (
+    StreamReport,
+    Vec<JudgedFrame>,
+    Vec<hoh_core::public_output::PublicPart>,
+) {
     use tokio::io::AsyncWriteExt as _;
     let (mut write, read) = tokio::io::duplex(1 << 16);
     let reader = FrameReader::new(
@@ -1584,13 +1600,13 @@ pub(crate) async fn read_stdout_for_test(
     };
     // join! drops each future as it completes: the reader's end drops its event sender and its publisher, which ends
     // the collector and the drain.
-    let (_report, (), delivered, parts) = tokio::join!(
+    let (report, (), delivered, parts) = tokio::join!(
         read_stdout(reader, events, abandoned, Some(public), None),
         writer,
         collect,
         drain
     );
-    (delivered, parts)
+    (report, delivered, parts)
 }
 
 #[cfg(test)]

@@ -2317,13 +2317,17 @@ async fn test_011_05_s2bp_fix3_one_verdict_equivalence_of_the_stdout_readers_str
             "{name}: the driver gets every frame"
         );
         // The channel's delivery never counts: with its queue closed from the start (nothing published), the reader's
-        // normaliser judges every frame as it does when every part is delivered.
+        // normaliser judges every frame as it does when every part is delivered. That the reader met the closed queue
+        // shows in its report alone: no receiver can show a part it never got (S2BP-R-602).
         let (publisher, receiver) =
             crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
         drop(receiver);
-        let (closed, unpublished) =
-            crate::process::read_stdout_for_test(bytes.as_bytes(), publisher, None).await;
-        assert!(unpublished.is_empty(), "{name}: the queue was closed");
+        let (report, closed, _) =
+            crate::process::read_stdout_report_for_test(bytes.as_bytes(), publisher, None).await;
+        assert!(
+            report.public_gap.is_some(),
+            "{name}: the reader met the closed queue (its public gap is set)"
+        );
         assert_eq!(judged(&closed), verdicts, "{name}: the queue closed");
         let grant = admission.grant(crate::compat::Transport::AppServer);
         for coalescing in [false, true] {
