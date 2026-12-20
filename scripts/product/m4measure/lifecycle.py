@@ -102,9 +102,10 @@ class Answer:
     """DC-PK1-LIFE P1: a manager answer `answer` checked: the call completed and exited 0, and every field of its
     `need` is present, non-empty and well-formed (MainPID an int > 0, or >= 0 for `main_pid0`, a unit that may have no
     main process; an InvocationID one word). Its fields are read only as attributes, each only while its `need` names
-    it (AnswerMisuse otherwise); a field named with a trailing `?` is read as it was printed, absent or empty included.
-    Only `answer` makes one (a module-private token). `record` is the one view of a raw answer for a record, never for a
-    decision."""
+    it (AnswerMisuse otherwise); a field named with a trailing `?` is read as it was printed, absent or empty included;
+    a field named with a trailing `!` is one the unit's type never prints (UNIT-SHAPE-01: a slice's or a scope's
+    MainPID): printed at all, empty included, the answer is refused, and it is never read. Only `answer` makes one (a
+    module-private token). `record` is the one view of a raw answer for a record, never for a decision."""
 
     __slots__ = ('verb', 'need', '_raw')
     PROPERTY = {'load_state': 'LoadState', 'active_state': 'ActiveState', 'sub_state': 'SubState',
@@ -124,6 +125,11 @@ class Answer:
         missing, malformed = [], []
         for field in sorted(need):
             if field.endswith('?'):
+                continue
+            if field.endswith('!'):  # UNIT-SHAPE-01: a property this unit type has not, printed: not its type's answer
+                name = cls.PROPERTY[field[:-1]]
+                if name in raw:
+                    malformed.append(f'field {name}: {raw[name]!r} printed, though its unit type has no {name}')
                 continue
             name = cls.PROPERTY[field]
             value = raw.get(name)
@@ -215,6 +221,29 @@ def answer(verb: str, raw: dict, fault: 'Fault | None' = None, need=()) -> 'Answ
         return Fault(f'manager {verb}: {"; ".join(malformed)} in its answer', f'unit {verb}', None,
                      f'the answer exited 0 with {"; ".join(malformed)}: {shown}')
     return Answer(_TOKEN, verb, raw, need)
+
+
+# UNIT-SHAPE-01 (lead ruling 2026-12-20): what a group unit's `show` must answer for Manifest.register, chosen by the
+# unit's type, a closed world. systemd prints MainPID only for a type with a main process (a service): a service's
+# answer holds it (0: no main process; else the process is verified, DC-PK1-LIFE N1); a slice's or a scope's never does,
+# so a MainPID printed there is an answer its type cannot give. ControlGroup and InvocationID are every group unit's
+# identity (P1). Any other type has no rule and is never registered.
+GROUP_UNIT_NEED = {
+    '.service': ('control_group', 'invocation_id', 'main_pid0'),
+    '.slice': ('control_group', 'invocation_id', 'main_pid!'),
+    '.scope': ('control_group', 'invocation_id', 'main_pid!'),
+}
+
+
+def unit_type(name: str) -> str | None:
+    """The type suffix of the unit name `name` (`.service`, `.slice`, ...), or None for a name without one."""
+    stem, dot, suffix = name.rpartition('.')
+    return '.' + suffix if dot and stem and suffix else None
+
+
+def group_unit_need(name: str) -> tuple | None:
+    """The `need` of the group unit `name`'s show (GROUP_UNIT_NEED), or None: a type with no rule."""
+    return GROUP_UNIT_NEED.get(unit_type(name))
 
 
 def unit_answer(raw: dict, fault: 'Fault | None', record: dict, verb: str = 'show',
@@ -1920,10 +1949,19 @@ class Manifest:
         elif kind == 'unit':
             rec = {'name': item['name'], 'runtime_dir': item['runtime_dir'], 'role': item.get('role', '')}
             if item.get('group'):
+                # UNIT-SHAPE-01: the need is the unit type's (GROUP_UNIT_NEED); a type with no rule is refused by name
+                # before its manager is asked.
+                need = group_unit_need(rec['name'])
+                if need is None:
+                    suffix = unit_type(rec['name'])
+                    shown = repr(suffix) if suffix else 'no suffix'
+                    raise ValueError(f'group unit {rec["name"]}: its unit type ({shown}) is not .service, .slice or '
+                                     f'.scope: not registered')
                 raw, fault = caught_manager('unit show', lambda: self.scope_state(rec['name'], rec['runtime_dir']))
                 # DC-PK1-LIFE M2, P1 (PK1-R-112, PK1-R-314): checked before use; a ControlGroup, an InvocationID or a
-                # MainPID (an int, 0 for a unit without a main process) missing, empty or malformed refuses it by name.
-                state = answer('show', raw, fault, ('control_group', 'invocation_id', 'main_pid0'))
+                # service's MainPID (an int, 0 for a service without a main process) missing, empty or malformed, or a
+                # MainPID a slice or a scope printed, refuses it by name.
+                state = answer('show', raw, fault, need)
                 if isinstance(state, Fault):
                     raise ValueError(f'group unit {rec["name"]}: {state.what}: {state.render()}: not registered')
                 cg = state.control_group
@@ -1931,7 +1969,7 @@ class Manifest:
                 if not ident:
                     raise ValueError(f'group unit {rec["name"]}: identity not readable')
                 rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state.invocation_id)
-                pid = state.main_pid
+                pid = state.main_pid if 'main_pid0' in need else 0  # a slice or a scope has no main process
                 if pid > 0:
                     try:
                         start = start_time(pid)
