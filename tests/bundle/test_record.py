@@ -1,5 +1,5 @@
 """Protocol fixture recorder (M0-T06): case validators, bounded process stop, staged publication, manifest provenance."""
-import contextlib,copy,errno,fcntl,hashlib,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import contextlib,copy,errno,fcntl,hashlib,importlib.util,io,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
@@ -1005,6 +1005,51 @@ class SnapshotInput(unittest.TestCase):
         self.assertGreaterEqual(len(scope),3,scope);self.assertIn(p.p.pid,scope)
         self.assertEqual(holders(scope),[],scope)
         p.terminate();self.assertEqual(lock_state(self.lock()),'held')
+    # S2B3-R-304: the real chain -- record.main, its Snapshot, record_selected, record_cases and record.run's scoped
+    # children -- records one case of a stand-in claude in a snapshot of its own. The stand-in tries the use lock at every
+    # start (LOCK_EX|LOCK_NB, as lock_state does) and writes what it met: each start of the recording (version, help, the
+    # case, help and version again) meets the lock held, and it is free once main has returned. Nothing is patched but
+    # the protocol root (record.HERE) and the failed-recording root (under record.REPO): every path is this test's own.
+    R304_CLAUDE=r'''# DISABLE_AUTOUPDATER DISABLE_UPDATES
+import fcntl,json,os,re,sys
+a=sys.argv[1:]
+if os.path.exists(PROBE):
+    with open(PROBE) as f:probe=json.load(f)
+    fd=os.open(probe['lock'],os.O_RDONLY|os.O_CREAT|os.O_CLOEXEC,0o644)
+    try:
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);met='free'
+        except BlockingIOError:met='held'
+    finally:os.close(fd)
+    with open(probe['out'],'a') as f:f.write(json.dumps({'args':a,'lock':met})+'\n')
+if a==['--version']:print('2.1.333 (Claude Code)');sys.exit(0)
+if a==['--help']:print('Usage: claude --output-format --verbose --dangerously-skip-permissions');sys.exit(0)
+if a[:1]!=['-p']:sys.exit(9)
+name=re.search(r'read the file (\S+) in the current directory',sys.stdin.read()).group(1)
+with open(name) as f:content=f.read().strip()
+def say(frame):print(json.dumps(frame),flush=True)
+say({'type':'system','subtype':'init','session_id':'r304','model':'stand-in'})
+say({'type':'assistant','message':{'content':[{'type':'tool_use','id':'r','name':'Read','input':{'file_path':os.path.abspath(name)}}]}})
+say({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'r','content':content}]}})
+say({'type':'assistant','message':{'content':[{'type':'text','text':content}]}})
+say({'type':'result','subtype':'success','is_error':False,'result':content})
+'''
+    @needs_scopes
+    def test_s2b3_r304_every_cli_start_of_a_real_recording_meets_the_use_lock_held(self):
+        base=self.base/'r304';standin=StandIn(base/'install');probe=base/'probe.json';starts=base/'starts.jsonl'
+        standin.claude_bin.write_text(f'#!{sys.executable}\nPROBE={str(probe)!r}\n'+self.R304_CLAUDE)
+        with patch.object(snapshot_tool,'TMP_ROOTS',()):
+            c=Path(snapshot_tool.make(base/'snaps',standin.environ,task='t11s2b3r304')['path'])
+        lock=c.parent/'.locks'/f'{c.name}.lock';root=base/'protocol';root.mkdir()
+        probe.write_text(json.dumps({'lock':str(lock),'out':str(starts)}))  # make ran the stand-in before: not observed
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(record,'HERE',root),patch.object(record,'REPO',base),contextlib.redirect_stdout(out),\
+             contextlib.redirect_stderr(err):
+            rc=record.main(['--agents','claude','--cases','read-file-success','--agent-snapshot',str(c)])
+        self.assertEqual(rc,0,err.getvalue()[-2000:])
+        met=[(s['args'][:1],s['lock']) for s in map(json.loads,starts.read_text().splitlines())]
+        self.assertEqual(met,[(['--version'],'held'),(['--help'],'held'),(['-p'],'held'),(['--help'],'held'),(['--version'],'held')])
+        self.assertTrue(json.loads((root/'claude/2.1.333/read-file-success/meta.json').read_text())['valid'])
+        self.assertEqual(lock_state(lock),'free');self.assertFalse(record.SNAPSHOT.locked)
     # M4-T11 S2-b5 (DC-LIVESHAPE L1): --add-cases records new case directories into a version directory recorded from the
     # same snapshot and extends its provenance; nothing already recorded changes, and what it cannot extend it refuses
     # before a child is started.
