@@ -214,12 +214,15 @@ impl std::ops::DerefMut for RedactedPart {
         &mut self.public
     }
 }
+/// A part already sealed has lost where its markers were: a redacted one is taken as marked throughout, so every segment
+/// later cut from it keeps the flag; a clean one has none (LOW10-R-103).
 impl From<PublicPart> for RedactedPart {
     fn from(public: PublicPart) -> Self {
-        Self {
-            public,
-            markers: Vec::new(),
+        let mut markers = Vec::new();
+        if public.redacted {
+            markers.push(0..public.text.len());
         }
+        Self { public, markers }
     }
 }
 
