@@ -205,9 +205,9 @@ def release_data(evidence: Path):
     return rows, descriptors, raw
 
 
-def inputs(evidence: Path, *, deriving=False):
+def inputs(evidence: Path, *, deriving=False, require_gate=True):
     run = begin(evidence)
-    subs, t05 = _subcases(evidence, deriving=deriving)
+    subs, t05 = _subcases(evidence, deriving=deriving, require_gate=require_gate)
     phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
     for phase in phases:
         if phase.get('fixture_record'):
@@ -227,7 +227,8 @@ def collect(evidence: Path) -> dict:
     targets = [evidence / n for n in ('m4-measurements.json', 'm4-environment.json', 'm4-samples.jsonl')]
     if any(t.exists() or t.is_symlink() for t in targets):
         raise CollectError('a merged target exists: the collector runs once per execution')
-    run, subcases, phases, _release, samples, raw, _t05 = inputs(evidence)
+    # Seal validated T05 components for diagnostics. Only derivation requires a gate observation.
+    run, subcases, phases, _release, samples, raw, _t05 = inputs(evidence, require_gate=False)
     reference = subcases.get('reference', {}).get('record', {})
     env = {'schema_version': '1', 'profile_id': None, 'match': 'not_compared', 'mismatches': [], 'hard': {},
            'reference': {}, 'envelope': [], 'observed': {}, 'builds': {}, **reference}
