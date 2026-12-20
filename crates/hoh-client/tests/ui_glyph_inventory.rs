@@ -119,7 +119,10 @@
 //!   `DefId(0:503 ~ hoh_width[e084]::classify::CaseResults)`); it does not invent a foreign prefix. Cargo metadata
 //!   `rename` of package `hoh-width` fails. The adopting seam is exempt only for package `hoh-width` and the exact
 //!   MIR body `embedded::build_intersection_adopting` (`fn embedded::build_intersection_adopting(_1: bool) ->
-//!   core::result::Result<Intersection, TableError>`). `as_width_item` accepts a `hoh_width` segment that is not
+//!   core::result::Result<Intersection, TableError>`), plus that body's two promoted constants
+//!   (`const embedded::build_intersection_adopting::{constant#0}: bool = const true` and `{constant#1}: bool = const false`).
+//!   A scratch inventory that writes `crates/hoh-client/src/lib.rs` is not the product: the one-item count runs only
+//!   when `crates/hoh-width/src/lib.rs` is in the same root. `as_width_item` accepts a `hoh_width` segment that is not
 //!   last — the spelling this rustc printed, `hoh_width::…` and `hoh_client::hoh_width::…` — plus `hoh_client::width::`
 //!   and, inside hoh-client, `width::`. A source call written with those last two printed the `hoh_width` spelling.
 //! - Border sets, read from the ratatui crate the client is built with, on MIR operands: a `border_type` call whose
@@ -3245,9 +3248,12 @@ fn read_hir(
             });
         }
     }
+    // Scratch glyph inventories also write crates/hoh-client/src/lib.rs. The product root is the one that
+    // contains the width crate beside it. D1 plants live at hoh-client/src/lib.rs, not under crates/.
     if package == "hoh-client"
         && place.contains("--lib")
         && root.join("crates/hoh-client/src/lib.rs").is_file()
+        && root.join("crates/hoh-width/src/lib.rs").is_file()
         && allowed_width != 1
     {
         return Err(format!(
@@ -6681,9 +6687,18 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
 /// `fn embedded::build_intersection_adopting(_1: bool) -> core::result::Result<Intersection, TableError> {`
 const SEAM_MIR_BODY: &str = "embedded::build_intersection_adopting";
 
-/// Amendment 11 D2. A substring of the seam name is not the seam.
+/// Promoted constants of the seam, quoted from hoh-width dev MIR (`mir-seam.txt`):
+/// `const embedded::build_intersection_adopting::{constant#0}: bool = const true;`
+/// `const embedded::build_intersection_adopting::{constant#1}: bool = const false;`
+const SEAM_PROMOTED_CONST: [&str; 2] = [
+    "embedded::build_intersection_adopting::{constant#0}",
+    "embedded::build_intersection_adopting::{constant#1}",
+];
+
+/// Amendment 11 D2. A substring of the seam name is not the seam. The two promoted
+/// constants are separate MIR bodies of that one function, not another function.
 fn is_adopting_seam(package: &str, body: &str) -> bool {
-    package == "hoh-width" && body == SEAM_MIR_BODY
+    package == "hoh-width" && (body == SEAM_MIR_BODY || SEAM_PROMOTED_CONST.contains(&body))
 }
 
 fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
@@ -7027,4 +7042,26 @@ fn test_t07s4b2_d2_adopting_fast_is_not_the_seam() {
             .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
         "plant accepted: rule=D2 item={body} ({hits:?})"
     );
+}
+
+#[test]
+fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
+    for body in SEAM_PROMOTED_CONST {
+        let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
+        assert!(
+            hits.is_empty(),
+            "seam promoted constant was refused: rule=D2 item={body} ({hits:?})"
+        );
+    }
+    for body in [
+        "embedded::build_intersection_adopting_fast::{constant#0}",
+        "embedded::build_intersection_adopting::{constant#2}",
+    ] {
+        let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
+            "plant accepted: rule=D2 item={body} ({hits:?})"
+        );
+    }
 }
