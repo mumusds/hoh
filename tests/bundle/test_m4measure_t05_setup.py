@@ -1,9 +1,11 @@
 """TEST-012-01. Exercise decision diagnostics independently of the public plan route."""
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from helpers import ROOT
 
@@ -28,22 +30,67 @@ class DecisionDiagnostic(unittest.TestCase):
             dict(kind='decision.applied', run_id='R', payload=self.applied, at=self.applied['decided_at']),
             dict(kind='plan.imported', run_id='R', payload=dict(decision_id='A/M')),
         ]
+        # The fixture observes [15:00:00, 15:00:01.25], rounded out to whole UTC seconds.
+        self.chain.t0 = int(datetime.fromisoformat('2026-12-19T15:00:00Z').timestamp())
+        self.enterContext(patch('time.time', return_value=self.chain.t0 + 1.25))
+        self.chain._record = Mock()
+        self.chain._task = Mock()
+        self.chain._handoff = Mock()
+
+    def accepted(self):
+        self.chain._structured()
+        self.chain._record.assert_called_once_with('decision', self.chain.events[0],
+                                                   t05_setup.pretty(self.applied), decision_id='A/M')
+        self.chain._task.assert_called_once_with(self.chain.events[1], 'R-target', self.tasks[-1])
+        self.chain._handoff.assert_called_once()
 
     def rejected(self, detail):
         with self.assertRaises(t05_setup.setup.StepFailed) as caught:
             self.chain._structured()
         self.assertEqual(caught.exception.step, 'decision.payload')
         self.assertEqual(getattr(caught.exception, 'public_detail', None), detail)
+        self.chain._record.assert_not_called()
 
     def test_012_01_decision_crosses_second_before_event_insert(self):
         self.chain.events[0]['at'] = '2026-12-19T15:00:01Z'
-        self.rejected('failed=pretty changed=decided_at actual=2026-12-19T15:00:00Z expected=2026-12-19T15:00:01Z')
+        self.accepted()
+
+    def test_012_01_decision_at_upper_bound_after_envelope_time(self):
+        self.applied['decided_at'] = '2026-12-19T15:00:02Z'
+        self.accepted()
+
+    def test_012_01_decision_before_window(self):
+        self.applied['decided_at'] = self.chain.events[0]['at'] = '2026-12-19T14:59:59Z'
+        self.rejected('failed=window')
+
+    def test_012_01_decision_after_window(self):
+        self.applied['decided_at'] = self.chain.events[0]['at'] = '2026-12-19T15:00:03Z'
+        self.rejected('failed=window')
+
+    def test_012_01_decision_format(self):
+        for value in ('2026-12-19T15:00:00', '2026-12-19T15:00:00.000Z', '2026-12-19T15:00:00+00:00',
+                      '2026-12-19 15:00:00Z', '2026-02-30T15:00:00Z', self.chain.t0, None):
+            with self.subTest(value=value):
+                self.applied['decided_at'] = value
+                self.rejected('failed=format')
+
+    def test_012_01_decision_changed_proposal_inside_window(self):
+        self.applied['decided_at'] = '2026-12-19T15:00:01Z'
+        self.applied['payload']['plan']['tasks'][0]['title'] = 'private'
+        self.rejected('failed=pretty changed=payload')
 
     def test_012_01_decision_private_values_and_unknown_keys_stay_private(self):
-        self.applied.update(decided_at='unpublished', causation_id='private')
+        self.applied['causation_id'] = 'private'
         self.applied['unpublished'] = 'private'
         self.applied['payload']['plan']['tasks'][0]['title'] = 'private'
-        self.rejected('failed=pretty changed=causation_id,payload,decided_at,extra expected=2026-12-19T15:00:00Z')
+        self.rejected('failed=pretty changed=causation_id,payload,extra')
+        self.applied['decided_at'] = 'unpublished'
+        self.rejected('failed=format')
+
+    def test_012_01_decision_window_without_debug(self):
+        self.chain.debug_decision = False
+        self.applied['decided_at'] = self.chain.events[0]['at'] = '1970-01-01T00:00:00Z'
+        self.rejected(None)
 
     def test_012_01_decision_task_predicates(self):
         self.tasks[0]['task_id'] = 'private'
