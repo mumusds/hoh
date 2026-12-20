@@ -1974,10 +1974,39 @@ impl Normalizer {
 /// redaction reads as a credential (T11S1F-101): only a line whose names are themselves secret-like is redacted, alone,
 /// by [`redact`] when the diagnostic becomes a part. A name is the frame's to choose: `"` and `\` in it are escaped, and
 /// a control character or a line or paragraph separator is `?`, so it can neither close its quotes early nor start a
-/// line of its own (T11S1F-200). No keyword of the redaction holds any of these characters, so what is redacted does
-/// not change.
+/// line of its own (T11S1F-200); so is a format character, which could reorder or hide what a terminal shows of the
+/// line (PK4A-OBS-001). No keyword of the redaction holds any of these characters, so what is redacted does not change.
 fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
     const SHOWN: usize = 8;
+    /// General_Category Cf (format) of the Unicode Character Database 16.0.0, the locked
+    /// `tests/fixtures/terminal-width/ucd/16.0.0/UnicodeData.txt` (CR-028): the bidirectional marks, embeddings,
+    /// overrides and isolates, the zero-width characters, the byte order mark, the tags and the rest. Compared as
+    /// numbers, so the binary holds no character constant of them.
+    fn is_format(c: char) -> bool {
+        matches!(
+            c as u32,
+            0xAD | 0x600..=0x605
+                | 0x61C
+                | 0x6DD
+                | 0x70F
+                | 0x890..=0x891
+                | 0x8E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
+        )
+    }
     fn shown(s: &str, cap: usize) -> String {
         let mut end = s.len().min(cap);
         while !s.is_char_boundary(end) {
@@ -1990,7 +2019,9 @@ fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
                     out.push('\\');
                     out.push(c);
                 }
-                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => out.push('?'),
+                c if c.is_control() || is_format(c) || matches!(c, '\u{2028}' | '\u{2029}') => {
+                    out.push('?')
+                }
                 c => out.push(c),
             }
         }
