@@ -39,12 +39,12 @@ def journal_of(m):
     return [] if m.invalid else JOURNALS[m.source.replay_sha256]
 
 
-def logs(watermark=5):
+def logs(watermark=5, *, attach='L'):
     # Log helpers only serialize hand-placed lines (including the r6 relay totals).
     d, p = DriverLog(), ProxyLog()
     d.attach()
     c = p.conn(1250 * MS)
-    r = p.request(c, '/v1/runs/L')
+    r = p.request(c, '/v1/runs/' + attach)
     p.response(r, 1260 * MS, body=40, watermark=watermark)
     p.close(c, 1270 * MS)
     return p, d
@@ -733,9 +733,9 @@ def block_body(kind):
     return b'X' + kind.encode().ljust(size - 2, b'.') + b'X'
 
 
-def block_logs(*, slow=0, changed=None, omit=None, post=False, artifact='tool-part'):
+def block_logs(*, slow=0, changed=None, omit=None, post=False, artifact='tool-part', attach='L'):
     """A hand-written §3 journal. One completed input per action, no product rendering code."""
-    p, d = logs()
+    p, d = logs(attach=attach)
     if post:
         c = p.conn(2 * S)
         r = p.request(c, '/v1/commands', method='POST', command=('SendInput', 'denied'))
@@ -1034,6 +1034,232 @@ class Release(unittest.TestCase):
         foreign = dict(test_id='TEST-012-01', name=NAMES[0], status='PASS', run_id='other')
         self.rejected(ev, debug_rows=debug() + [foreign])
 
+    def dispatch(self, ev, *, fixture=False, feasibility=False):
+        """Run the release -> measure handoff, without a machine lock or a real workload."""
+        import os
+        from contextlib import ExitStack
+        from test_m4measure import compared_reference
+        import collect, locks, release
+
+        execution = collect.begin(ev)['exec_id']
+        with ExitStack() as stack:
+            if fixture:
+                pair = locks.LockSet.fixture(ev / 'locks')
+                locks.fixture_init(pair)
+                held = locks.acquire_exclusive(pair, cap=2)
+                stack.callback(held.close)
+                context = locks.export_context(pair, held, execution)
+                stack.enter_context(patch.dict(os.environ, HOH_M4_LOCKS=context))
+                # In-process child seam. verify_inherited still checks both real inodes and WRITE flocks.
+                pid = os.getpid()
+                stack.enter_context(patch.object(locks, 'ancestors', return_value=[(pid, locks.start_time(pid))]))
+                self.assertIs(locks.verify_inherited(os.environ)['gate'], False)
+            else:
+                proof = dict(gate=True, exec_id=execution)
+                stack.enter_context(patch.object(locks, 'verify_inherited', return_value=proof))
+            stack.enter_context(patch.dict(os.environ, HOH_M4_FEASIBILITY='1' if feasibility else '0'))
+            stack.enter_context(patch.object(release.phases, 'reference', return_value=compared_reference()['reference']))
+            stack.enter_context(patch.object(release, 'root', return_value=ev))
+            return release.run('measure', None, ev, lambda _: None)
+
+    def publish_round(self, ev, rec, **context):
+        """Give the serial dispatcher a successful component with a real replay binding."""
+        from unittest.mock import Mock
+        import collect, measure
+
+        path = ev / 'm4/builds.json'
+        builds = collect.read_bound(ev, path)['builds']
+        builds['candidate']['binaries']['hoh'] = dict(path='hoh')
+        builds['helper'] = dict(binary='helper')
+        collect.bound_json(ev, path, dict(builds=builds))
+        rec.update(mode='component', gate=False)
+        del rec['measure_exec_id']
+
+        def run_round(ev, priv, hoh, exe, helper, ledger, say):
+            for kind in ('host', 'scope', 'unit'):
+                ledger.register(kind, 'T05', stop=lambda: dict(ok=True), ended=lambda: True)
+            return rec
+
+        chain = Mock()
+        chain.run_load.side_effect = lambda: dict(status='PASS')
+        chain.host_ended.return_value = True
+        chain.stop_host.return_value = dict(ok=True)
+        with patch.object(measure.private, 'Private', return_value=Mock(records={})), patch.object(measure.disk, 'on_disk'), \
+                patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
+                patch.object(measure.setup, 'Chain', return_value=chain), \
+                patch.object(measure.t05_round, 'run', run_round):
+            self.assertEqual(self.dispatch(ev, **context), 0)
+        return collect.read_bound(ev, ev / 'm4/t05/record.json')['record']
+
+    def test_012_01_gate_table(self):
+        """DC-S5B4-GATE. Each row goes through collect.derive_files, including the serial writer cases."""
+        from contextlib import nullcontext
+        from test_m4measure import S0DeriveUnchanged, compared_reference
+        import collect, reference
+
+        # SHA-256 of the complete ordered non-T05 JSONL bytes from 5197295fa's derive,
+        # using S0's passing SSE inputs. Include the final newline and every detail field.
+        clean = 'd6c67282a9bd16d3efbf13b16400a277c49b4e77166635307257d6bd95a84914'
+        incomplete = 'ea326f7c5b4e530ae0785dfe0761456db9779e3dbc283ab16e207a10145da2ac'
+        unadmitted = '10932d2bc49bc21a811fd737d2100d24e034b003ad524f42cacd1dd83e0c5f38'
+        mismatch = 'e0f6de21cfa353bf01514d120e396a1e71c3a7b0c0cddab79563b07291a04d5f'
+        passed = [('PASS', None)] * 8
+        invalid = [('FAIL', 'OBSERVATION_INVALID')] * 8
+        missing = [('FAIL', 'DEBUG_ROW_MISSING')] * 8
+        duplicate = [('FAIL', 'DUPLICATE_ROW')] * 8
+        unproven = [('FAIL', 'ADMISSION_UNPROVEN')] * 8
+        bad_ref = [('FAIL', 'REFERENCE_INCOMPLETE')] * 8
+        failed = [('FAIL', 'PHASE_FAILED')] * 8
+        timeout = [('FAIL', 'PHASE_TIMEOUT')] * 8
+        skipped = [('SKIPPED', 'REFERENCE_ENV_MISMATCH')] * 8
+        slow = passed[:2] + [('FAIL', 'FIRST_SCREEN_P95')] + passed[3:]
+
+        # Name, input changes, eight (status, reason) pairs in KINDS order, exit, other rows.
+        cases = [
+            ('serial gate', dict(writer='gate'), passed, 0, clean),
+            ('fixture-locks', dict(writer='fixture'), invalid, 1, clean),
+            ('not_compared', dict(writer='feasibility'), invalid, 1, clean),
+            ('component', dict(component=True), invalid, 1, clean),
+            ('other exec', dict(record=dict(measure_exec_id='another')), invalid, 1, clean),
+            ('proxy other run', dict(capture=dict(attach='other')), invalid, 1, clean),
+            ('forged slow', dict(record=dict(status='FAIL', reason='FIRST_SCREEN_P95')), invalid, 1, clean),
+            ('release duplicate', dict(duplicate=True), duplicate, 1, clean),
+            ('ninth kind', dict(ninth=True), invalid, 1, clean),
+            ('no round', dict(no_round=True), [('FAIL', 'SUBSCENARIO_MISSING')] * 8, 1, clean),
+            ('teardown', dict(unproven='teardown'), [('FAIL', 'CLEANUP_UNPROVEN')] * 8, 1,
+             '076a032136f0b195bafbcf776e1b82c82259f1d40763635f25a53833afe2dcce'),
+            ('admission', dict(unproven='admission'), unproven, 1, unadmitted),
+            ('empty verdict', dict(empty_verdict=True), unproven, 1, unadmitted),
+            ('reference missing', dict(missing=True), bad_ref, 1, incomplete),
+            ('reference truncated', dict(corrupt='truncated'), bad_ref, 1, incomplete),
+            ('reference damaged', dict(mismatch=True, corrupt=True), bad_ref, 1, incomplete),
+            ('LOCK_INHERITANCE_FAILED', dict(lock_failure=True), bad_ref, 1,
+             'ca7997b4bef92146c82eea11f112b31f8a8a0775909b5bf2189cf8ee8ce3c0de'),
+            ('mismatch', dict(mismatch=True), skipped, 78, mismatch),
+            ('mismatch without round', dict(mismatch=True, no_round=True), skipped, 78, mismatch),
+            ('mismatch with slow tool', dict(mismatch=True, capture=dict(slow=6)),
+             skipped[:2] + [('FAIL', 'FIRST_SCREEN_P95')] + skipped[3:], 1, mismatch),
+            ('refused with mismatch', dict(mismatch=True, no_round=True, phase=('measure', 'PHASE_REFUSED')),
+             failed, 1, '1aa34996509b79eadd0e61c86493b66e6eede8d0c1fbcbf65ecf361619a03feb'),
+        ]
+        for i, name in enumerate(DEBUG):
+            rows = debug()
+            for change, replacement, expected in [
+                    ('missing', [], missing), ('skipped', [dict(rows[i], status='SKIPPED')], missing),
+                    ('failed', [dict(rows[i], status='FAIL')], missing), ('duplicate', [rows[i]] * 2, duplicate),
+                    ('renamed', [dict(rows[i], name='other::' + name)], missing)]:
+                changed = rows[:i] + replacement + rows[i+1:]
+                cases.append((name + '/' + change, dict(debug_rows=changed), expected, 1, clean))
+
+        # A plain debug cargo failure is already in its debug rows. Backfill does not
+        # prevent measure except on timeout. A workload exit alone still needs per-kind clocks.
+        measure_exit = 'c23bfdfc3c5199f605e179dbf1baad561955c886f28ca6b81c4715cfba5dbcdf'
+        for phase, cause, expected, code, others in [
+            ('debug_integration', None, passed, 0, clean),
+            ('debug_integration', 'PHASE_FAULT', failed, 1,
+             '789571be78a0736ee4118360a2ec43779acf8b9584cf712f3081e229ea9abcbb'),
+            ('debug_integration', 'PHASE_TIMEOUT', timeout, 1,
+             'cffe197c7dcd38b700e1640829d82cc19ead316b52377f944c39f1a77e1503ba'),
+            ('debug_integration', 'cancelled_by', passed, 0, clean),
+            ('release_build', None, failed, 1,
+             'f94e8e8d531ff2e877710e6f0137eda4d80f507d004ef8b261e3b0ec7072c096'),
+            ('release_build', 'PHASE_FAULT', failed, 1,
+             'defec15e9ce2648875fd0844bed5518138ca4e54754537e09c3a7a696921617d'),
+            ('release_build', 'PHASE_TIMEOUT', timeout, 1,
+             '78459f5762e14409372d70e3a074e03ba2bb8f51edf59a3fd594590a94ac3413'),
+            ('release_build', 'cancelled_by', failed, 1,
+             'f94e8e8d531ff2e877710e6f0137eda4d80f507d004ef8b261e3b0ec7072c096'),
+            ('fixture_verify', None, failed, 1,
+             'c071ea4e0846cac278422e069fd37c7d6a5f8360a358ab19bb356c71485baa5f'),
+            ('fixture_verify', 'PHASE_FAULT', failed, 1,
+             'a6dc770a29217f59ff15fbe6672b3e3d7a860c6075bb33514a750c87ab0afcff'),
+            ('fixture_verify', 'PHASE_TIMEOUT', timeout, 1,
+             '854529e710c9575928a32d665e1ab54f77cd222d5f51bbf6119aa55890b8023f'),
+            ('fixture_verify', 'cancelled_by', failed, 1,
+             'c071ea4e0846cac278422e069fd37c7d6a5f8360a358ab19bb356c71485baa5f'),
+            ('backfill', None, passed, 1,
+             '8f4f369eb444b85e5ce6940cc6dd8fbb65a3485a34e8692392796568bd664f3a'),
+            ('backfill', 'PHASE_FAULT', passed, 1,
+             'e60f731490fa140831c3e7582c3e8060442a5ca20dd161ebfe946f78523ad579'),
+            ('backfill', 'PHASE_TIMEOUT', timeout, 1,
+             'eedbcebb934235cb8a9431b948d75fbfda6298e80fc2106e8b574711791c55db'),
+            ('backfill', 'cancelled_by', passed, 1,
+             '8f4f369eb444b85e5ce6940cc6dd8fbb65a3485a34e8692392796568bd664f3a'),
+            ('measure', None, passed, 1, measure_exit),
+            ('measure', 'PHASE_FAULT', failed, 1,
+             'f823feb4166315c7a00744331d803957f1d12180dad8bf8b058508849069eb9f'),
+            ('measure', 'PHASE_TIMEOUT', timeout, 1,
+             '9ea15427022549f466bdf2ccc55d15e261f604d901c060f85d4e5991b0d12d35'),
+            ('measure', 'cancelled_by', failed, 1, measure_exit),
+            ('measure', 'PHASE_RESIDUE', failed, 1,
+             'a110b2f71379d1adb725967ea0158fb565786f07202896bcf32cf2c5949ee3e4'),
+            ('measure', 'PHASE_REFUSED', failed, 1,
+             'c61e301b5df2a7f87bea7a96644d81eb465a196c6e4b3d8cd2026378266ef62e'),
+        ]:
+            cases.append((f'{phase}/{cause}', dict(phase=(phase, cause)), expected, code, others))
+        cases.append(('measure/slow tool', dict(phase=('measure', None), capture=dict(slow=6),
+                                               record=dict(status='FAIL', reason='FIRST_SCREEN_P95')),
+                      slow, 1, measure_exit))
+
+        evaluate = judge.evaluate
+
+        def ninth_kind(*args):
+            result = evaluate(*args)
+            return dict(result, kinds=dict(result['kinds'], extra=dict(status='PASS')))
+
+        def check(expected, code, digest, *, writer=None, no_round=False, component=False, record=None,
+                  capture=None, phase=None, lock_failure=False, empty_verdict=False, duplicate=False,
+                  ninth=False, **options):
+            ev, rec = self.gate(**(capture or {}))
+            stamp = wanted = None
+            if writer:
+                written = self.publish_round(ev, rec, fixture=writer == 'fixture', feasibility=writer == 'feasibility')
+                stamp = (written['mode'], written['gate'], 'measure_exec_id' in written)
+                wanted = ('gate', True, True) if writer == 'gate' else ('component', False, False)
+            elif not no_round:
+                rec.update(record or {})
+                if component:
+                    rec.update(gate=False, mode='component')
+                    del rec['measure_exec_id']
+                collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
+            if writer == 'feasibility':
+                base = compared_reference()
+                ref = reference.compare(base['reference'], base['hard'], feasibility=True)
+                self.assertEqual(ref['match'], 'not_compared')
+                collect.subrecord(ev, 'reference', dict(ref, gate=True, mode='gate'), [])
+            if lock_failure:
+                ref = dict(compared_reference(), gate=False, mode='component', exit=1, reason='LOCK_INHERITANCE_FAILED')
+                collect.subrecord(ev, 'reference', ref, [])
+            if empty_verdict:
+                collect.subrecord(ev, 'admission', dict(gate=True, mode='gate', ok=True, verdict={}), [])
+            if phase:
+                stage, cause = phase
+                cancelled = cause == 'cancelled_by'
+                collect.bound_json(ev, ev / f'm4/phases/{stage}.json',
+                                   dict(phase=stage, status='FAIL', reason=None if cancelled else cause,
+                                        cancelled_by=15 if cancelled else None))
+            _, release = S0DeriveUnchanged().inputs()
+            if duplicate:
+                release.append(dict(test_id='TEST-012-01', name=NAMES[0], subscenario='blocks_message',
+                                    path='t05-blocks', status='PASS'))
+            extra = patch.object(judge, 'evaluate', ninth_kind) if ninth else nullcontext()
+            with patch.object(collect, 'release_data', return_value=(release, [], {})), extra:
+                rc, blocks = self.blocks(ev, **options)
+            actual = [(r['status'], json.loads(r.get('detail', '{}')).get('reason')) for r in blocks]
+            self.assertEqual((rc, stamp, actual), (code, wanted, expected))
+            lines = (ev / 'test-results.jsonl').read_bytes().splitlines(keepends=True)
+            other = [line for line in lines if json.loads(line)['test_id'] != 'TEST-012-01']
+            if lock_failure:
+                reasons = [json.loads(r['detail'])['reason'] for r in map(json.loads, other)
+                           if r['name'] == 'm4_measure::reference']
+                self.assertEqual(reasons, ['LOCK_INHERITANCE_FAILED'] * 5)
+            self.assertEqual(hashlib.sha256(b''.join(other)).hexdigest(), digest)
+
+        for name, changes, expected, code, digest in cases:
+            with self.subTest(row=name):
+                check(expected, code, digest, **changes)
+            self.doCleanups()  # Release each 20 MiB fixture and its binding patches before the next row.
+
     def test_012_01_serial_measure_owns_the_round_and_propagates_unproven_stop(self):
         import collect, measure
         from types import SimpleNamespace
@@ -1073,7 +1299,7 @@ class Release(unittest.TestCase):
                         patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                         patch.object(measure.setup, 'Chain', Chain), \
                         patch.object(measure, 't05_round', SimpleNamespace(run=round_run), create=True):
-                    code = measure.run(ev, lambda _: None, False)
+                    code = self.dispatch(ev)
                 self.assertEqual(order, ['service', 'service stop', 'scope', 'scope stop', 't05', 't05 stop'])
                 self.assertEqual(code, 1)
                 sub = collect.read_subcases(ev)
