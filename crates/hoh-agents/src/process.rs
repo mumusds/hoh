@@ -1807,12 +1807,23 @@ mod tests {
         Ok(())
     }
 
-    // T09R-107 / AC-011-05: EOF belongs to the current native turn, even in a reused process.
-    async fn low10_current_turn_gap(mode: crate::public_stream::Mode, start: &str, end: &str) {
+    // T09R-107 / AC-011-05: EOF belongs to the current native turn, even in a reused process. Only a start frame
+    // clears the settled turn: a frame after the end that starts nothing (`after`) leaves it settled (LOW10-R-100).
+    async fn low10_current_turn_gap(
+        mode: crate::public_stream::Mode,
+        start: &str,
+        end: &str,
+        after: &str,
+    ) {
         for (label, frames, expected) in [
             ("single settled turn", vec![start, end], 0),
             ("last turn settled", vec![start, end, start, end], 0),
             ("second turn unfinished", vec![start, end, start], 1),
+            (
+                "a frame after the end that starts nothing",
+                vec![start, end, after],
+                0,
+            ),
         ] {
             let (publisher, receiver) = crate::public_stream::channel(
                 mode,
@@ -1846,6 +1857,7 @@ mod tests {
             crate::public_stream::Mode::Claude,
             r#"{"type":"system","subtype":"init"}"#,
             r#"{"type":"result"}"#,
+            r#"{"type":"rate_limit_event"}"#,
         )
         .await;
     }
@@ -1857,6 +1869,7 @@ mod tests {
             crate::public_stream::Mode::Claude,
             r#"{"type":"system","subtype":"turn_starting"}"#,
             r#"{"type":"result"}"#,
+            r#"{"type":"system","subtype":"status"}"#,
         )
         .await;
     }
@@ -1867,6 +1880,7 @@ mod tests {
             crate::public_stream::Mode::CodexExec,
             r#"{"type":"turn.started"}"#,
             r#"{"type":"turn.completed"}"#,
+            r#"{"type":"thread.started","thread_id":"t"}"#,
         )
         .await;
     }
@@ -1877,6 +1891,7 @@ mod tests {
             crate::public_stream::Mode::CodexAppServer,
             r#"{"method":"turn/started"}"#,
             r#"{"method":"turn/completed"}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{}}"#,
         )
         .await;
     }
@@ -1887,8 +1902,37 @@ mod tests {
             crate::public_stream::Mode::Pi,
             r#"{"type":"agent_start"}"#,
             r#"{"type":"agent_settled"}"#,
+            r#"{"type":"response","command":"get_state","success":true}"#,
         )
         .await;
+    }
+
+    /// LOW10-R-100: Pi's turn is settled by `agent_settled` alone. An `agent_end`, with or without `willRetry`, leaves it
+    /// open, so EOF right after it is the one `native_stream_unfinished` gap.
+    #[tokio::test]
+    async fn test_011_05_pk4a_low10_r100_pi_agent_end_leaves_the_turn_open() {
+        let mode = crate::public_stream::Mode::Pi;
+        for end in [
+            r#"{"type":"agent_end","messages":[]}"#,
+            r#"{"type":"agent_end","messages":[],"willRetry":false}"#,
+            r#"{"type":"agent_end","messages":[],"willRetry":true}"#,
+        ] {
+            let (publisher, receiver) = crate::public_stream::channel(
+                mode,
+                &crate::compat::admission::testing::admitted(mode.transport()),
+            );
+            let bytes = format!("{{\"type\":\"agent_start\"}}\n{end}\n");
+            let (_events, parts) =
+                read_stdout_for_test(bytes.as_bytes(), publisher, Some(receiver)).await;
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter(|p| p.activity.as_deref() == Some("native_stream_unfinished"))
+                    .count(),
+                1,
+                "{end}: EOF after agent_end is an unfinished turn"
+            );
+        }
     }
 
     /// FLAKE25-R-002: the lifecycle queue holds its one frame, so the supervisor cannot deliver Exit yet.
