@@ -2357,11 +2357,12 @@ def fixture_db_opens(source):
     prepare.py's binaries) and a bare string statement (a docstring). LOW15-R-102: an argv the guard cannot read whole is
     bad too, not unseen: a tuple helper argv, a store subcommand outside an argv list (a variable command word, a tuple
     argv; a dict key is no argv), such a list bound to a name (append), joined to another or a bare expression statement
-    (PK2A-R-151: no call's direct argument, so no launch), or holding an element other
-    than a constant, a name, an attribute or a path join (a concatenated, formatted or starred flag). Not seen: a flag
-    held in a variable, and a helper path from a label or from outside the source (as `root / 'bin' / name` in
-    prepare.py's for loop) heading an argv with a subcommand that is no constant; so the test also requires the known
-    readback to be found."""
+    (PK2A-R-151: no call's direct argument, so no launch), or holding an element other than a constant, a name, an
+    attribute or a path join (a concatenated, formatted or starred flag). It classifies the argvs it reads and does not
+    carry completeness (DC-PK2A-108 Amendment 1, PK2A-R-150): not seen are, for example, a flag held in a variable, and
+    a helper path from a label (a subscript, a dict key, a for table's row, a docstring) heading an argv whose
+    subcommand is no constant. Completeness is fixture_launch_problems': fixture/*.py pinned by FIXTURE_SHA256, their
+    launches by LAUNCH_CENSUS, and prepare.py's one store open by fixture_store_problems."""
     import ast
     tree=ast.parse(source)
     parent={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -2456,10 +2457,62 @@ def fixture_sources():
     """(A1) Every *.py under fixture/ by its path relative to fixture/, its text decoded from its bytes unchanged."""
     return {p.relative_to(FIXTURE).as_posix():p.read_bytes().decode() for p in sorted(FIXTURE.rglob('*.py'))}
 
+def fixture_launches(name,source):
+    """(A2) Every process launch of one fixture/ source in source order, each ((file, enclosing def qualname, the
+    callee, the first argument), the call): every call whose callee's last name is in LAUNCHERS or starts with one of
+    LAUNCHER_PREFIXES (callee and argument as ast.unparse gives them; '' for no positional argument)."""
+    import ast
+    out=[]
+    def visit(node,scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+                visit(child,scope+[child.name]);continue
+            if isinstance(child,ast.Call):
+                f=child.func
+                last=f.id if isinstance(f,ast.Name) else f.attr if isinstance(f,ast.Attribute) else ''
+                if last in LAUNCHERS or last.startswith(LAUNCHER_PREFIXES):
+                    first=ast.unparse(child.args[0]) if child.args else ''
+                    out.append(((name,'.'.join(scope) or '<module>',ast.unparse(f),first),child))
+            visit(child,scope)
+    visit(ast.parse(source),[])
+    return out
+
+def fixture_store_problems(source):
+    """(A3) prepare.py's store opens as fixture_db_opens reads them: exactly one found row, the argv of the census's
+    helper-store launch (readback with --immutable and no --readonly), and no bad row; else one problem."""
+    found,bad=fixture_db_opens(source)
+    store={row[:4] for row in LAUNCH_CENSUS if row[4]=='helper-store'}
+    lines={call.args[0].lineno for row,call in fixture_launches('prepare.py',source) if row in store and call.args}
+    ok=[r for r in found if r[0] in lines and r[1]=='readback' and '--immutable' in r[2] and '--readonly' not in r[2]]
+    if bad or len(found)!=1 or len(ok)!=1:
+        return [f'store: prepare.py opens the root store other than once by the helper-store launch with readback '
+                f'--immutable alone: found {found}, bad {bad}']
+    return []
+
 def fixture_launch_problems(sources):
-    """PK2A-R-150 RED: the 108 guard of fa426273b, its check of prepare.py (bad rows, no found row) as problems."""
-    found,bad=fixture_db_opens(sources['prepare.py'])
-    return [f'store: bad row {row}' for row in bad]+([] if found else ['store: no store open found'])
+    """M4T03F1-108, DC-PK2A-108 Amendment 1: the problems of fixture/'s sources ({name relative to fixture/: text}),
+    fail closed on any change: (A1) a name or sha256 other than FIXTURE_SHA256's, (A2) a launch added to or removed
+    from LAUNCH_CENSUS (as a multiset), (A3) fixture_store_problems of prepare.py. [] when fixture/ is as reviewed."""
+    import hashlib
+    from collections import Counter
+    problems=[]
+    for name in sorted(set(sources)|set(FIXTURE_SHA256)):
+        if name not in FIXTURE_SHA256:why='a .py under fixture/ that FIXTURE_SHA256 does not pin'
+        elif name not in sources:why='pinned by FIXTURE_SHA256, no .py under fixture/'
+        else:
+            got=hashlib.sha256(sources[name].encode()).hexdigest()
+            if got==FIXTURE_SHA256[name]:continue
+            why=f'sha256 {got}, not the pinned {FIXTURE_SHA256[name]}'
+        problems.append(f'digest: {name}: {why}: re-review every launch site of {name} and every value its argvs '
+                        'receive for M4T03F1-108, then update LAUNCH_CENSUS and FIXTURE_SHA256 in the same commit as '
+                        'the change')
+    rows=Counter(row for name in sorted(sources) for row,_ in fixture_launches(name,sources[name]))
+    census=Counter(row[:4] for row in LAUNCH_CENSUS)
+    problems+=[f'census: added launch {row!r}: not in LAUNCH_CENSUS' for row in sorted((rows-census).elements())]
+    problems+=[f'census: removed launch {row!r}: in LAUNCH_CENSUS, not in fixture/' for row in
+               sorted((census-rows).elements())]
+    problems+=fixture_store_problems(sources.get('prepare.py',''))
+    return problems
 
 # PK2A-R-100 (DC-PK2A-108): helper argvs the 108 guard reads as bad rows beside the valid readback, each (name, source,
 # why); PK2A-R-150: each amended into prepare.py is a census row added and a digest mismatch.
@@ -2550,8 +2603,13 @@ class FixturePrepare(unittest.TestCase):
             with self.subTest(name):
                 found,bad=fixture_db_opens(call.format('')+'\n'+src)
                 self.assertEqual((len(found),len(bad)),(1,0),(found,bad))
+        # DC-PK2A-108 Amendment 1 (A3): the real prepare.py opens the store exactly once, by the census's helper-store
+        # launch: readback, --immutable, no --readonly, no bad row.
         found,bad=fixture_db_opens((FIXTURE/'prepare.py').read_text())
-        self.assertEqual(bad,[]);self.assertGreaterEqual(len(found),1,'the readback of the root\'s store is found')
+        self.assertEqual(bad,[])
+        flags=['--fixture','--immutable','--ranges','--objects']
+        self.assertEqual([r[1:] for r in found],[('readback',flags,'')],found)
+        self.assertEqual(fixture_store_problems((FIXTURE/'prepare.py').read_text()),[])
     def test_m4t03f1_108_the_fixture_launches_are_a_closed_world(self):
         """M4T03F1-108, DC-PK2A-108 Amendment 1 (PK2A-R-150): the launches of fixture/*.py are a closed world.
 
@@ -2624,6 +2682,18 @@ class FixturePrepare(unittest.TestCase):
             problems=fixture_launch_problems(amended("children.run([root / 'bin/m4-sqlite', 'select', '--immutable',"
                                                      " root / DB, 'SELECT 1'])"))
             self.assertTrue(has(problems,'store:'),problems)
+        with self.subTest('a launch of the census repeated'):
+            # The census is a multiset: the driver's launch (prepare.run, children.run(argv)) once more is a row added.
+            problems=fixture_launch_problems(amended("children.run(argv, stdout=logs / 'again.out',"
+                                                     " stderr=logs / 'again.err')"))
+            self.assertTrue(has(problems,"census: added launch ('prepare.py', 'run', 'children.run', 'argv')"),problems)
+        with self.subTest('A3: the readback by a launch other than the census row'):
+            src=sources['prepare.py'];old="rb_row = build.checked(children.run([root / 'bin/m4-sqlite', 'readback',"
+            self.assertEqual(src.count(old),1)
+            problems=fixture_launch_problems(dict(sources,**{'prepare.py':src.replace(
+                old,"rb_row = build.checked(subprocess.run([root / 'bin/m4-sqlite', 'readback',")}))
+            for prefix in ('census: added launch','census: removed launch','digest: prepare.py:','store:'):
+                self.assertTrue(has(problems,prefix),problems)
         with self.subTest('R-151: a bare list in place of the readback'):
             readback=("    rb_row = build.checked(children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable',"
                       " root / DB,\n")
