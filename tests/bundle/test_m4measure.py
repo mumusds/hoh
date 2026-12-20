@@ -5868,6 +5868,40 @@ def cmd_release(a):
             written=json.loads((ev/'m4/phases'/(phase+'.json')).read_text())
             self.assertEqual((written['status'],written['reason']),('not_executed','PHASE_TIMEOUT_EARLIER'),written)
 
+def _user_writable(top):
+    """Give the user write permission on `top` and everything beneath it (symbolic links are left alone)."""
+    for path in [top]+[os.path.join(d,n) for d,dirs,files in os.walk(top) for n in dirs+files]:
+        if not os.path.islink(path):os.chmod(path,os.stat(path).st_mode|0o200)
+
+class ScratchReadOnlyCheckout(unittest.TestCase):
+    """BUNDLE-SCRATCH-RO: in a read-only checkout (a frozen review worktree) IntegrationDispatch.fixture's copy of
+    scripts/product kept the checkout's modes, r-x directories, so its scratch's rmtree(ignore_errors=True) left
+    m4t03-r1-integ-* behind without a word. The checkout here is a read-only copy of the files the fixture copies."""
+    def test_bundle_scratch_ro_a_read_only_checkout_leaves_no_fixture_scratch_behind(self):
+        from unittest import mock
+        this=sys.modules[__name__]
+        base=IntegrationDispatch.block_backed_root(self);made=[]
+        checkout=base/'checkout';product=checkout/'scripts/product';product.mkdir(parents=True)
+        for name in ('cargo-tests.sh','test_results.py','m4shared.sh'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+        shutil.copytree(PKG,product/'m4measure',ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy(ROOT/'Cargo.toml',checkout/'Cargo.toml')
+        for path in [checkout]+[os.path.join(d,n) for d,dirs,files in os.walk(checkout) for n in dirs+files]:
+            os.chmod(path,os.stat(path).st_mode&~0o222)
+        def restore():  # before base's own removal (registered earlier, run later); a scratch left elsewhere goes too
+            for top in [base]+made:
+                if top.exists():_user_writable(top)
+            for top in made:shutil.rmtree(top,ignore_errors=True)
+        self.addCleanup(restore)
+        case=IntegrationDispatch('test_unwrapped_debug_only_is_78_and_failure_is_1');before=list(_SCRATCH_DIRS);failed=None
+        with mock.patch.object(this,'ROOT',checkout),mock.patch.object(this,'PKG',product/'m4measure'):
+            try:case.fixture()
+            except OSError as exc:failed=exc
+        made.extend(p for p in _SCRATCH_DIRS if p not in before)
+        case.doCleanups()
+        self.assertEqual(len(made),1,made)
+        self.assertFalse(made[0].exists(),f'the fixture\'s scratch {made[0].name} is left behind (the fixture: {failed})')
+        self.assertIsNone(failed,'the fixture writes into its copy of a read-only checkout')
+
 class SampleEvaluation(unittest.TestCase):
     def test_thresholds_completeness_pending_and_self_report(self):
         import copy,derive
