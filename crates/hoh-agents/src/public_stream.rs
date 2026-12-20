@@ -1020,8 +1020,9 @@ impl Normalizer {
         }
         segments(out)
     }
-    /// The diagnostic of an unmapped `frame` aggregated per (attempt, frame kind): its first occurrence at once, with
-    /// `text` (the unsupported channel's reason, else none), the running count at the stream's end ([`Self::flush`]).
+    /// The diagnostic of an unmapped `frame` aggregated per (activity, frame kind) within this normaliser's native stream
+    /// (one per native stream of the attempt; PK8-OBS-001): its first occurrence at once, with `text` (the unsupported
+    /// channel's reason, else none), the running count at the stream's end ([`Self::flush`]).
     fn record_unmapped(
         &mut self,
         activity: &str,
