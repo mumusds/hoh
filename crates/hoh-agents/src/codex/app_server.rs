@@ -295,6 +295,8 @@ mod thread_total {
         turn: Option<String>,
         /// Its thread total; none where a number is missing.
         total: Option<Total>,
+        /// Its thread total's `totalTokens` alone, readable or not beside the components (BNTK-R-400).
+        all: Option<u64>,
         /// It shows calls only, no rewrite: neither the total nor `last` has that shape.
         calls: bool,
     }
@@ -306,6 +308,7 @@ mod thread_total {
             Sample {
                 turn: params["turnId"].as_str().map(str::to_owned),
                 total,
+                all: params["tokenUsage"]["total"]["totalTokens"].as_u64(),
                 calls: [total, last]
                     .iter()
                     .all(|seen| seen.is_some_and(|seen| !seen.set())),
@@ -347,6 +350,16 @@ mod thread_total {
         }
         let own = end.zip(before).and_then(|(end, before)| end.since(before));
         (own, end)
+    }
+
+    /// The thread's `totalTokens` of the last notification, from `turn`'s first on, that has one: the diagnostic
+    /// `codex_thread_total` (T18). A rewrite, or a notification missing another number, leaves the turn's consumption
+    /// and its comparable total unknown ([`of_turn`]), not this (BNTK-R-400); it is never a baseline.
+    pub(super) fn last_total(samples: &[Sample], turn: &str) -> Option<u64> {
+        let first = samples
+            .iter()
+            .position(|sample| sample.turn.as_deref() == Some(turn))?;
+        samples[first..].iter().rev().find_map(|sample| sample.all)
     }
 }
 
@@ -847,7 +860,8 @@ impl State<'_> {
     /// its other counters are the whole thread's, so any other turn stores its own total alone.
     ///
     /// The native block is for an exec turn that resumes the thread (docs/adr/ADR-022.md decision 15): the components'
-    /// sum, the one total both transports print (T18), and beside it the thread's `totalTokens`, which nothing subtracts.
+    /// sum, the one total both transports print (T18), and beside it the thread's `totalTokens`, which nothing subtracts:
+    /// the last one the turn's notifications gave, kept after a rewrite too ([`thread_total::last_total`], BNTK-R-400).
     fn finish_usage(&mut self, report: Option<&crate::process::ExitReport>) {
         let resumed = self.turn.launch.resume.is_some();
         let alone = !self.sub_agents
@@ -855,9 +869,13 @@ impl State<'_> {
                 .usage_threads
                 .iter()
                 .all(|thread| Some(thread) == self.thread_id.as_ref());
-        let (own, end) = match self.turn_id.as_deref().filter(|_| alone) {
-            Some(turn) => thread_total::of_turn(&self.usage_samples, turn, resumed),
-            None => (None, None),
+        let (own, end, shown) = match self.turn_id.as_deref().filter(|_| alone) {
+            Some(turn) => {
+                let (own, end) = thread_total::of_turn(&self.usage_samples, turn, resumed);
+                let shown = thread_total::last_total(&self.usage_samples, turn);
+                (own, end, shown)
+            }
+            None => (None, None, None),
         };
         let whole = own.is_some() && own == end.map(|end| end.all);
         let usage = match own {
@@ -870,7 +888,7 @@ impl State<'_> {
                 let sum = end.map(|end| end.components);
                 let mut native =
                     crate::claude::native_block(thread, super::exec::SCALE, sum, report);
-                native["codex_thread_total"] = json!(end.map(|end| end.all));
+                native["codex_thread_total"] = json!(shown);
                 if !resumed {
                     native["baseline"] = json!("none");
                 }
@@ -2974,7 +2992,10 @@ mod toolstream_c2a {
             ),
         )
         .expect("window turn");
-        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+        assert_eq!(
+            usage,
+            Some(json!({"native": with_total(fresh_block(thread, None), 258_400)}))
+        );
     }
 
     /// The native block of a turn that ran on `thread` and left it at `at` tokens, its components' sum and its total alike.
@@ -2986,6 +3007,13 @@ mod toolstream_c2a {
     fn fresh_block(thread: &str, at: Option<u64>) -> Value {
         let mut native = block(thread, at);
         native["baseline"] = json!("none");
+        native
+    }
+
+    /// `native` with the thread's `totalTokens` its turn's notifications last gave, the diagnostic a rewrite leaves
+    /// (BNTK-R-400).
+    fn with_total(mut native: Value, total: u64) -> Value {
+        native["codex_thread_total"] = json!(total);
         native
     }
 
@@ -3074,7 +3102,7 @@ mod toolstream_c2a {
             turn["error"] =
                 json!({"message": "overflow", "codexErrorInfo": "contextWindowExceeded"});
             let usage = drove_lines(Some(thread), &lines).expect("a failed turn");
-            if usage != Some(json!({"native": block(thread, None)})) {
+            if usage != Some(json!({"native": with_total(block(thread, None), 258_400)})) {
                 known.push((earlier, usage));
             }
         }
@@ -3099,7 +3127,7 @@ mod toolstream_c2a {
                 ),
             )
             .expect("window turn");
-            if usage != Some(json!({"native": block(thread, None)})) {
+            if usage != Some(json!({"native": with_total(block(thread, None), 258_400)})) {
                 known.push((earlier, usage));
             }
         }
@@ -3126,7 +3154,10 @@ mod toolstream_c2a {
             ),
         )
         .expect("window turn");
-        assert_eq!(usage, Some(json!({"native": block(thread, None)})));
+        assert_eq!(
+            usage,
+            Some(json!({"native": with_total(block(thread, None), 408_400)}))
+        );
     }
 
     /// T19. A rewrite shows in the totals alone when its own notification was not seen. The thread stood at 100000: after a
@@ -3147,7 +3178,7 @@ mod toolstream_c2a {
                 ),
             )
             .expect("window turn");
-            if usage != Some(json!({"native": block(thread, None)})) {
+            if usage != Some(json!({"native": with_total(block(thread, None), total[0])})) {
                 known.push((total, usage));
             }
         }
@@ -3221,7 +3252,10 @@ mod toolstream_c2a {
             ),
         )
         .expect("compacted turn");
-        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+        assert_eq!(
+            usage,
+            Some(json!({"native": with_total(fresh_block(thread, None), 140_000)}))
+        );
     }
 
     /// T19 (a). A usage notification without the numbers shows nothing of the thread's total between its neighbours.
@@ -3236,7 +3270,10 @@ mod toolstream_c2a {
             token_line(thread, "turn-1", 300),
         ];
         let usage = drove_lines(None, &handshake(thread, "turn-1", None, &lines)).expect("a turn");
-        assert_eq!(usage, Some(json!({"native": fresh_block(thread, None)})));
+        assert_eq!(
+            usage,
+            Some(json!({"native": with_total(fresh_block(thread, None), 300)}))
+        );
     }
 
     /// The first notifications of a turn can come before the answer to turn/start that names it, and are judged again
@@ -3279,7 +3316,10 @@ mod toolstream_c2a {
         )
         .expect("window turn")
         .expect("a usage");
-        assert_eq!(usage, json!({"native": block(thread, None)}));
+        assert_eq!(
+            usage,
+            json!({"native": with_total(block(thread, None), 258_400)})
+        );
     }
 
     /// T2. A resumed thread that never reports its earlier total is unknown, not the whole total
