@@ -1971,7 +1971,10 @@ impl Normalizer {
 /// even an unreviewed variant's tag); at most eight, then how many more. Each finding is a line of its own with its key
 /// name (a depth or table finding: its path's last name) quoted, so no line forms a `name:` header the shared
 /// redaction reads as a credential (T11S1F-101): only a line whose names are themselves secret-like is redacted, alone,
-/// by [`redact`] when the diagnostic becomes a part.
+/// by [`redact`] when the diagnostic becomes a part. A name is the frame's to choose: `"` and `\` in it are escaped, and
+/// a control character or a line or paragraph separator is `?`, so it can neither close its quotes early nor start a
+/// line of its own (T11S1F-200). No keyword of the redaction holds any of these characters, so what is redacted does
+/// not change.
 fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
     const SHOWN: usize = 8;
     fn shown(s: &str, cap: usize) -> String {
@@ -1979,10 +1982,17 @@ fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
         while !s.is_char_boundary(end) {
             end -= 1;
         }
-        let mut out: String = s[..end]
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect();
+        let mut out = String::with_capacity(end);
+        for c in s[..end].chars() {
+            match c {
+                '"' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => out.push('?'),
+                c => out.push(c),
+            }
+        }
         if end < s.len() {
             out.push_str("...");
         }
