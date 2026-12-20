@@ -586,6 +586,19 @@ say({'type':'result','uuid':'ka-done','subtype':'success','is_error':False,'resu
             .collect();
         assert_eq!(counts, vec![1, 5], "first, then the running total at the end: {raw}");
         until(&project, &indexed(t2), "1", Duration::from_secs(10)).await?;
+        // FLAKE-88 reproduction: let the next Commander wake commit before reading the index.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let h = query(&project, "SELECT max(seq) FROM events")?.parse()?;
+        until(&project, &indexed(h), "1", Duration::from_secs(10)).await?;
+        let newest = query(&project, &last_current)?;
+        let commander = query(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE seq={newest} AND kind='public.activity' \
+                 AND json_extract(payload_json,'$.attempt_id') LIKE '{run}/trigger/%/turn/%/attempt-%'"
+            ),
+        )?;
+        eprintln!("FLAKE-88 t2={t2} latest={newest} Commander activity={commander}");
         assert_eq!(query(&project, &last_current)?, t2.to_string(), "the usage is t2");
         R::Ok(())
     }
