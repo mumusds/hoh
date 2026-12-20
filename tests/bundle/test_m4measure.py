@@ -2331,19 +2331,35 @@ HELPER_STORE_COMMANDS=('readback','select','backup','integrity')
 
 def fixture_db_opens(source):
     """M4T03F1-108: the m4-sqlite argv list literals of `source` that open a store (a list holding one of the helper's
-    store subcommands as a string), each as (line, subcommand, its -- flags); and those of them that open it other than
-    with --immutable alone: integrity, any --readonly, or no --immutable. Lists only: an argv built another way is not
-    seen, so the test also requires the known readback to be found."""
+    store subcommands as a string), each as (line, subcommand, its -- flags, why it is unreadable or ''); and those of
+    them that open it other than with --immutable alone: integrity, any --readonly, or no --immutable. LOW15-R-102: an
+    argv the guard cannot read whole is bad too, not unseen: a store subcommand outside such a list (a variable command
+    word, a tuple argv; a dict key is no argv), such a list bound to a name (append) or joined to another, or holding an
+    element other than a constant, a name, an attribute or a path join `a / b` (a concatenated, formatted or starred
+    flag). Not seen: a flag held in a variable, so the test also requires the known readback to be found."""
     import ast
-    found,bad=[],[]
-    for node in ast.walk(ast.parse(source)):
+    tree=ast.parse(source)
+    parent={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    keys={k for node in ast.walk(tree) if isinstance(node,ast.Dict) for k in node.keys if k is not None}
+    def path(e):
+        if isinstance(e,ast.BinOp):return isinstance(e.op,ast.Div) and path(e.left) and path(e.right)
+        return isinstance(e,(ast.Name,ast.Attribute)) or isinstance(e,ast.Constant) and isinstance(e.value,str)
+    found,bad,listed=[],[],set()
+    for node in ast.walk(tree):
         if not isinstance(node,ast.List):continue
         words=[e.value for e in node.elts if isinstance(e,ast.Constant) and isinstance(e.value,str)]
         command=next((w for w in words if w in HELPER_STORE_COMMANDS),None)
         if command is None:continue
+        listed.update(node.elts)
         flags=[w for w in words if w.startswith('--')]
-        row=(node.lineno,command,flags);found.append(row)
-        if command=='integrity' or '--readonly' in flags or '--immutable' not in flags:bad.append(row)
+        odd=next((e for e in node.elts if not (isinstance(e,ast.Constant) or path(e))),None)
+        why='' if isinstance(parent[node],(ast.Call,ast.keyword,ast.Expr)) else f'bound or joined ({type(parent[node]).__name__})'
+        why=why or (f'unreadable element ({type(odd).__name__})' if odd else '')
+        row=(node.lineno,command,flags,why);found.append(row)
+        if why or command=='integrity' or '--readonly' in flags or '--immutable' not in flags:bad.append(row)
+    for node in ast.walk(tree):
+        if isinstance(node,ast.Constant) and node.value in HELPER_STORE_COMMANDS and node not in listed|keys:
+            row=(node.lineno,node.value,[],f'not in an argv list ({type(parent[node]).__name__})');found.append(row);bad.append(row)
     return found,bad
 
 class FixturePrepare(unittest.TestCase):
