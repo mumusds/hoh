@@ -96,7 +96,7 @@ struct Ui {
     errors: Vec<String>,
 }
 
-impl Ui {
+impl FramePty for Ui {
     fn read(&mut self) -> R<(Value, Vec<String>)> {
         let output = self.pty.output();
         // Never inspect an unfinished redraw. Ratatui terminates list frames
@@ -120,6 +120,21 @@ impl Ui {
         Ok((state, rows))
     }
 
+    fn exited(&mut self) -> R<bool> {
+        Ok(self.child.0.try_wait()?.is_some())
+    }
+
+    fn errors(&mut self) -> &mut Vec<String> {
+        &mut self.errors
+    }
+}
+
+// Share the actual wait and layer checks with scripted draft/screen reads.
+trait FramePty {
+    fn read(&mut self) -> R<(Value, Vec<String>)>;
+    fn exited(&mut self) -> R<bool>;
+    fn errors(&mut self) -> &mut Vec<String>;
+
     fn until(
         &mut self,
         what: &str,
@@ -140,7 +155,7 @@ impl Ui {
             if wanted(&s, &rows) {
                 return Ok((s, rows));
             }
-            if Instant::now() >= deadline || self.child.0.try_wait()?.is_some() {
+            if Instant::now() >= deadline || self.exited()? {
                 let detail = diagnose(&s, &rows);
                 let relevant = rows
                     .iter()
@@ -154,6 +169,14 @@ impl Ui {
                 return Err(format!("missing {what}{detail}, relevant rows {relevant}, layers {}, load {}, selected {}, list {}, editor {}, event range {:?}..{:?}",s["block_layers"],s["block_load"],s["block"]!="",has(&rows,"焦点 list"),has(&rows,"s5b3draft"),rows.iter().find_map(|r|event(r)),rows.iter().rev().find_map(|r|event(r))).into());
             }
             std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn expect_layers(&mut self, what: &str, s: &Value, expected: &[&str]) {
+        if s["block_layers"] != json!(expected) {
+            let wrong = format!("{what} expected {expected:?} saw {}", s["block_layers"]);
+            println!("{wrong}");
+            self.errors().push(wrong);
         }
     }
 }
@@ -485,7 +508,7 @@ impl Block<'_> {
     }
     fn check(
         &self,
-        ui: &mut Ui,
+        ui: &mut impl FramePty,
         what: &str,
         layers: &[&str],
         predicate: impl Fn(&[String]) -> bool,
@@ -496,7 +519,7 @@ impl Block<'_> {
 
     fn check_frame(
         &self,
-        ui: &mut Ui,
+        ui: &mut impl FramePty,
         what: &str,
         layers: &[&str],
         predicate: impl Fn(&Value, &[String]) -> bool,
@@ -536,7 +559,7 @@ impl Block<'_> {
         Ok((s, rows))
     }
 
-    fn advanced(&self, ui: &mut Ui, what: &str, first: &[String]) -> R<usize> {
+    fn advanced(&self, ui: &mut impl FramePty, what: &str, first: &[String]) -> R<usize> {
         let (s, rows) =
             self.check_frame(ui, what, &["expand"], |s, r| page_advanced(s, r, first))?;
         let offset = usize::try_from(s["block_offset"].as_u64().ok_or("page offset")?)?;
@@ -696,15 +719,6 @@ fn index(rows: &[String], label: &str) -> R<usize> {
     let (i, _) = matches.next().ok_or("row missing")?;
     assert!(matches.next().is_none(), "ambiguous row");
     Ok(i)
-}
-impl Ui {
-    fn expect_layers(&mut self, what: &str, s: &Value, expected: &[&str]) {
-        if s["block_layers"] != json!(expected) {
-            let wrong = format!("{what} expected {expected:?} saw {}", s["block_layers"]);
-            println!("{wrong}");
-            self.errors.push(wrong);
-        }
-    }
 }
 
 fn neighbor_row(rows: &[String], label: &str) -> R<usize> {
@@ -1000,4 +1014,106 @@ fn test_012_01_cached_expand_paint_before_layer_publication() {
         json!(["expand"]),
         "K1 accepted the folded draft"
     );
+}
+
+// S5B4-R-300. The accepted screen also contains the next page's first
+// two lines. Mixing in its later offset finds a valid but wrong wheel row.
+const SCRIPTED_BLOCK: Block<'static> = Block {
+    kind: "task",
+    id: "R-target",
+    anchor: "event:p:463:0/200",
+    header: "展开 task R-target",
+    raw: "first\nsecond\nthird\nfourth\nfifth\nsixth",
+    meta: &Value::Null,
+};
+const ACCEPTED_ROWS: [&str; 6] = [
+    "> 任务 R-target",
+    SCRIPTED_BLOCK.header,
+    "  third",
+    "  fourth",
+    "  fifth",
+    "  sixth",
+];
+
+#[derive(Default)]
+struct PageScript {
+    reads: usize,
+    errors: Vec<String>,
+}
+
+impl FramePty for PageScript {
+    fn read(&mut self) -> R<(Value, Vec<String>)> {
+        self.reads += 1;
+        let (offset, layers, rows): (_, _, &[&str]) = if self.reads == 1 {
+            (13, json!(["expand"]), &ACCEPTED_ROWS)
+        } else {
+            (
+                26,
+                json!(["expand", "search"]),
+                &[SCRIPTED_BLOCK.header, "  fifth", "  sixth"],
+            )
+        };
+        let state = json!({
+            "draft": "s5b3draft", "cursor": 8, "legacy_anchor": SCRIPTED_BLOCK.anchor,
+            "block": SCRIPTED_BLOCK.id, "block_load": "loaded",
+            "block_layers": layers, "block_offset": offset,
+        });
+        Ok((state, rows.iter().map(|s| (*s).to_owned()).collect()))
+    }
+
+    fn exited(&mut self) -> R<bool> {
+        // A rejected first observation must fail immediately, without sleeping.
+        Ok(true)
+    }
+
+    fn errors(&mut self) -> &mut Vec<String> {
+        &mut self.errors
+    }
+}
+
+#[test]
+fn test_012_01_check_frame_returns_accepted_pair() -> R {
+    let mut ui = PageScript::default();
+    let (state, rows) = SCRIPTED_BLOCK.check_frame(&mut ui, "M3 down", &["expand"], |s, r| {
+        s["block_offset"] == 13 && has(r, "third")
+    })?;
+    assert_eq!(
+        state["block_offset"], 13,
+        "check_frame replaced the accepted draft"
+    );
+    assert_eq!(state["block_layers"], json!(["expand"]));
+    assert_eq!(
+        rows, ACCEPTED_ROWS,
+        "check_frame replaced the accepted screen"
+    );
+    assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    assert_eq!(ui.reads, 1);
+    Ok(())
+}
+
+#[test]
+fn test_012_01_advanced_uses_accepted_offset_and_rows() -> R {
+    let mut ui = PageScript::default();
+    let row = SCRIPTED_BLOCK.advanced(&mut ui, "K2 pgdn", &SCRIPTED_BLOCK.head()?)?;
+    assert_eq!(
+        row, 2,
+        "advanced must locate offset 13 on the accepted screen"
+    );
+    assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    assert_eq!(ui.reads, 1);
+    Ok(())
+}
+
+#[test]
+fn test_012_01_check_uses_accepted_layers_and_rows() -> R {
+    let mut ui = PageScript::default();
+    let rows = SCRIPTED_BLOCK.check(&mut ui, "M3 down", &["expand"], |r| has(r, "third"))?;
+    assert!(
+        ui.errors.is_empty(),
+        "expect_layers saw a later draft: {:?}",
+        ui.errors
+    );
+    assert_eq!(rows, ACCEPTED_ROWS, "check replaced the accepted screen");
+    assert_eq!(ui.reads, 1);
+    Ok(())
 }
