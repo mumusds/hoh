@@ -2070,7 +2070,8 @@ class GuardianHello(unittest.TestCase):
 def environment_limits_problem(path):
     """None, or why an environment file's phase limits are not acceptable. Before C5 nothing is prefilled (CR-028 C5: no
     guessed numbers); after C5, ADR-042 decision 7 merges the five measured limits only together with the whole frozen
-    reference (fixture identity, old_schema_producer, declared_cgroups, wrapper_reserve_seconds, hard_match)."""
+    reference (fixture identity, old_schema_producer, declared_cgroups, wrapper_reserve_seconds, hard_match). hard_match
+    holds every key reference.compare reads (HARD_KEYS), each with a value, and no other key (SPLAN-R-100)."""
     import reference
     if not path.exists():return None
     ref=json.loads(path.read_text()).get('m4_reference') or {}
@@ -2081,7 +2082,9 @@ def environment_limits_problem(path):
     if missing:return 'phase_limits without the frozen reference: '+', '.join(missing)
     reserve=ref.get('wrapper_reserve_seconds')
     if isinstance(reserve,bool) or not isinstance(reserve,int) or not 0<reserve<300:return 'wrapper_reserve_seconds'
-    if not isinstance(ref.get('hard_match'),dict) or not ref['hard_match']:return 'hard_match'
+    hard=ref.get('hard_match')
+    if not isinstance(hard,dict) or set(hard)!=set(reference.HARD_KEYS) or any(v is None for v in hard.values()):
+        return 'hard_match'
     return None
 
 class Limits(unittest.TestCase):
