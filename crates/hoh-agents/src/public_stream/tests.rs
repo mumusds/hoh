@@ -2387,6 +2387,36 @@ fn test_011_05_pk4a_t11s1f_200_a_quoted_key_name_cannot_close_its_quotes_or_brea
 }
 
 #[test]
+fn test_011_05_pk4a_t11s1f_201_a_depth_or_table_finding_quotes_its_last_name() {
+    // T11S1F-201: a depth or table finding names its path, the last name quoted (the parent as it is), so a last name
+    // `authorization` forms no `authorization:` header the shared redaction would take for a credential; a path of
+    // one name is quoted whole.
+    let findings = [
+        keys::Finding::Depth {
+            path: "assistant/message/authorization".into(),
+        },
+        keys::Finding::Table {
+            path: "item.completed/item/authorization".into(),
+            why: "the shared spec \"s\" does not resolve".into(),
+        },
+        keys::Finding::Depth {
+            path: "authorization".into(),
+        },
+    ];
+    let text = describe(&t11s1f_table(), &findings);
+    assert_eq!(
+        text,
+        "公开流 unreviewed_native_shape：族 f rev 1；原因：\n\
+         assistant/message/\"authorization\": nested deeper than reviewed\n\
+         item.completed/item/\"authorization\": the shared spec \"s\" does not resolve\n\
+         \"authorization\": nested deeper than reviewed"
+    );
+    let (clean, markers) = redact(&text);
+    assert_eq!(clean, text, "no line of it is redacted");
+    assert!(markers.is_empty());
+}
+
+#[test]
 fn test_011_05_a_rejected_frame_names_no_block_by_an_unsafe_id() {
     // T11S1E-106 (the reviewer's E3): an id a safe discriminant refuses (too long, a control character) names no
     // block in the gap of a rejected frame: the gap goes to the receive offset. The block is still tainted inside, so
