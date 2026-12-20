@@ -902,33 +902,60 @@ fn guard_testmod_the_real_tree_classifies_and_its_moved_files_are_listed() -> R 
             "{}: its root is product code",
             src.display()
         );
-        let mut old = Vec::new();
-        let mut stack = vec![src.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && path.file_name().is_some_and(|n| n != "tests.rs")
-                {
-                    old.push(path);
-                }
+        check_moved(&src, &product)?;
+    }
+    Ok(())
+}
+
+fn check_moved(src: &Path, product: &[PathBuf]) -> R {
+    let mut old = Vec::new();
+    let mut stack = vec![src.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                old.push(path);
             }
         }
-        old.sort();
-        for file in &product {
-            assert!(old.contains(file), "{} is product only now", file.display());
-        }
-        let name = src.parent().and_then(Path::file_name).unwrap_or_default();
-        for moved in old.iter().filter(|f| !product.contains(f)) {
-            eprintln!(
-                "moved to test code: {}/src/{}",
-                name.display(),
-                relative(&src, moved)
-            );
-        }
     }
+    old.sort();
+    for file in product {
+        assert!(old.contains(file), "{} is product only now", file.display());
+    }
+    let name = src.parent().and_then(Path::file_name).unwrap_or_default();
+    for moved in old.iter().filter(|f| !product.contains(f)) {
+        eprintln!(
+            "moved to test code: {}/src/{}",
+            name.display(),
+            relative(src, moved)
+        );
+    }
+    Ok(())
+}
+
+// GTM-R-103: apply exactly the real-tree check to a module accidentally put behind a test cfg.
+#[test]
+fn guard_testmod_a_product_file_cannot_silently_move_out_of_the_scan() -> R {
+    let dir = tempfile::tempdir()?;
+    let crates = write_tree(
+        dir.path(),
+        &[
+            ("hoh-core/src/lib.rs", "#[cfg(test)] mod persistence;\n"),
+            ("hoh-core/src/persistence.rs", NAMES),
+        ],
+    )?;
+    let src = crates.join("hoh-core/src");
+    let product = product_files(&src)?;
+    assert!(!product.contains(&src.join("persistence.rs")));
+    let result = check_moved(&src, &product);
+    assert!(
+        result.is_err_and(|e| e.to_string().contains("hoh-core/src/persistence.rs")),
+        "the guard accepted the loss of the persistence module"
+    );
     Ok(())
 }
 

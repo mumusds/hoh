@@ -859,6 +859,94 @@ fn child_a_start_whose_pidfd_cannot_be_opened_stays_registered() -> R {
     Ok(())
 }
 
+// FLK3639-R-300: unlike the live child in the sibling test, this one has already
+// exited when the zero-bound wait asks its question. The reaper still owns the status.
+#[test]
+fn a_child_already_exited_at_the_closing_wait_keeps_its_status_for_the_reaper() -> R {
+    in_a_child("spawn::tests::child_already_exited_at_the_closing_wait")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_already_exited_at_the_closing_wait() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    let gate = Arc::new(Gate::default());
+    hold::set(Some(gate.hook(hold::Point::ChildSeen)));
+    let seen = std::cell::Cell::new(0);
+    CHILD_OUTLIVES.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = Helper::spawn_by(
+        &mut Command::new("true"),
+        &|pid| {
+            if !exited(|| WaitId::Pid(pid)) {
+                return Err(io::Error::other("did not see the child exit"));
+            }
+            seen.set(pid.as_raw_pid());
+            Err(io::Error::from_raw_os_error(24))
+        },
+        Duration::ZERO,
+    );
+    CHILD_OUTLIVES.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(refused.unwrap_err().raw_os_error(), Some(24));
+    let pid = u32::try_from(seen.get())?;
+    let reached = gate.reached();
+    let pending = is_zombie(pid) && registered(pid).is_some();
+    gate.release();
+    hold::set(None);
+    assert!(reached, "the reaper did not receive the unconsumed status");
+    assert!(
+        pending,
+        "the exited leader must remain registered until reaped"
+    );
+    assert!(reaped(seen.get()), "the reaper left a zombie");
+    Ok(())
+}
+
+// FLK3639-R-301: no delayed thread can satisfy this observation, nor do we wait
+// for the leader after spawn_by returns. The normal kill and END_WAIT loop run.
+#[test]
+fn pidfd_failure_reaps_the_leader_before_returning_without_a_reaper_thread() -> R {
+    in_a_child("spawn::tests::child_pidfd_failure_without_a_reaper_thread")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_pidfd_failure_without_a_reaper_thread() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    let (mut command, held) = child_held_on_stdin()?;
+    let seen = std::cell::Cell::new(None);
+    NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = Helper::spawn_by(
+        &mut command,
+        &|pid| {
+            seen.set(Some(pid));
+            Err(io::Error::from_raw_os_error(24))
+        },
+        END_WAIT,
+    );
+    NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(refused.unwrap_err().raw_os_error(), Some(24));
+    let pid = seen.get().ok_or("leader was not started")?;
+    let status = waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+    );
+    drop(held);
+    if status.is_ok() {
+        // Clean up only our own child on a regression, after the observation.
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())?;
+    }
+    assert!(
+        matches!(status, Err(rustix::io::Errno::CHILD)),
+        "leader still waitable at spawn_by return: {status:?}"
+    );
+    assert!(registered(pid.as_raw_pid().unsigned_abs()).is_none());
+    Ok(())
+}
+
 #[test]
 fn a_handed_over_leader_stays_registered_until_reap_later_reaps_it() -> R {
     in_a_child("spawn::tests::child_a_handed_over_leader_stays_registered")
