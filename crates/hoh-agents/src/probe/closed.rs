@@ -2676,7 +2676,9 @@ mod tests {
         // about `spine * leaves` steps (3_723_952 at this size) and still under the 4_000_000
         // budget, so the verdict stays yes while the cost does not. The walk spends exactly
         // one comb plus the 106 steps the round-1 walk spent on the rest of this file
-        // (60_228). A second normalisation of the leaf is another ~60_122 and fails.
+        // (60_228), plus 10 for ThreadItem's two base members it reads since LOW16-R-103
+        // (`completedAtMs`, `startedAtMs`: one node and four keywords each): 60_238. A second
+        // normalisation of the leaf is another ~60_122 and fails.
         let (spine, leaves) = (60_usize, 60_000_usize);
         let mut file = export("0.166.0");
         file["definitions"]["MessagePhase"] = comb(spine, leaves);
@@ -2696,10 +2698,11 @@ mod tests {
         let found = nested_display_decision(&rule, variants[0], &index, &file, &work);
         let steps = VALIDATION_BUDGET - work.left();
         let one = u64::try_from(2 * spine + 2 + leaves).expect("comb steps fit");
+        let base = 2 * (1 + 4);
         assert_eq!(found, Ok(None), "{found:?}");
         assert_eq!(
             steps,
-            one + 106,
+            one + 106 + base,
             "steps {steps}; one normalisation is {one}; a per-level renormalisation is about {}",
             spine * leaves
         );
