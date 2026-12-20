@@ -371,7 +371,17 @@ async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_throug
         host.shutdown().await;
         world.stop_fakes()?;
         let summary = outcome?;
-        // T11S1F-102: every mode's rows survive a reopen of the store, the coalesced App Server and Pi parts too.
+        // T11S1F-102: every mode's rows survive a reopen of the store, the coalesced App Server and Pi parts too. The
+        // segments compared are there to compare (T11S1F-202): equality across the reopen holds on none as well.
+        let segments: u64 = query(
+            &project,
+            &format!("SELECT count(*) FROM public_segments WHERE attempt_id='{attempt}'"),
+        )?
+        .parse()?;
+        assert!(
+            segments > 0,
+            "{mode}: no public_segments row of the attempt before the reopen"
+        );
         let before = persisted(&project, attempt)?;
         let store = hoh_core::persistence::Store::open(&db(&project), world.config().store)?;
         assert_eq!(
