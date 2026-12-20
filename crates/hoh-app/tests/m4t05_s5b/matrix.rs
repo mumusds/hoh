@@ -90,7 +90,7 @@ struct Ui {
     pty: pty::Pty,
     child: pty::Hoh,
     draft: PathBuf,
-    log: PathBuf,
+    attach_events: usize,
     parser: vt100::Parser,
     offset: usize,
     errors: Vec<String>,
@@ -179,7 +179,9 @@ fn matrix(root: &Path, info: &Value) -> R<Vec<String>> {
         pty,
         child,
         draft,
-        log,
+        attach_events: usize::try_from(
+            info["attach_events"].as_u64().ok_or("attach event count")?,
+        )?,
         parser,
         offset: 0,
         errors: vec![],
@@ -675,9 +677,18 @@ fn neighbor_row(rows: &[String], label: &str) -> R<usize> {
         .0)
 }
 
+fn loaded_events(rows: &[String]) -> R<usize> {
+    let count = rows
+        .iter()
+        .rev()
+        .find_map(|r| r.split_once("已载入事件 ")?.1.split_whitespace().next())
+        .ok_or("missing loaded event count")?;
+    Ok(count.parse()?)
+}
+
 // Keep the scroll/paint ordering reproducible with scripted PTY rows.
 trait ListPty {
-    fn descriptors(&self) -> R<u64>;
+    fn attach_events(&self) -> usize;
     fn wheel(&mut self, bytes: &[u8]) -> R;
     fn next_rows(&mut self) -> R<Vec<String>>;
 
@@ -697,21 +708,33 @@ trait ListPty {
                 .ok_or("scroll target")?
                 + 1;
             let key = if older { 64 } else { 65 };
-            let owners = self.descriptors()?;
+            // The initial upward wheels in this fixture each fetch an older
+            // page. Consume its paint before sending another wheel or using a
+            // row coordinate. The first paint is local, and the later reply
+            // can change the visible range with no further input (FLAKE-101).
+            let loaded = loaded_events(&rows)?;
+            let paging = older && loaded < self.attach_events();
             self.wheel(format!("\x1b[<{key};8;{y}M").as_bytes())?;
             let end = Instant::now() + Duration::from_secs(3);
             loop {
                 rows = self.next_rows()?;
-                if rows
-                    .iter()
-                    .filter_map(|s| event(s))
-                    .ne(before.iter().copied())
-                    || self.descriptors()? != owners
-                {
+                let advanced = if paging {
+                    loaded_events(&rows)? > loaded
+                } else {
+                    rows.iter()
+                        .filter_map(|s| event(s))
+                        .ne(before.iter().copied())
+                };
+                if advanced {
                     break;
                 }
                 if Instant::now() > end {
-                    return Err(format!("no scroll change, {} descriptors", owners).into());
+                    return Err(format!(
+                        "no scroll progress, loaded {loaded} -> {}, attach {}, paging {paging}",
+                        loaded_events(&rows)?,
+                        self.attach_events()
+                    )
+                    .into());
                 }
             }
         }
@@ -727,17 +750,8 @@ impl ListPty for Ui {
         std::thread::sleep(Duration::from_millis(15));
         Ok(self.read()?.1)
     }
-    fn descriptors(&self) -> R<u64> {
-        let trace = std::fs::read_to_string(&self.log)?;
-        let last = trace
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("owners "))
-            .ok_or("owners")?;
-        let sample: Value = serde_json::from_str(last)?;
-        sample["resident"][0]
-            .as_u64()
-            .ok_or_else(|| "descriptors".into())
+    fn attach_events(&self) -> usize {
+        self.attach_events
     }
 }
 
@@ -790,13 +804,8 @@ fn test_012_01_neighbor_after_history_load() -> R {
         frames: std::vec::IntoIter<Vec<String>>,
     }
     impl ListPty for Script {
-        fn descriptors(&self) -> R<u64> {
-            // Both the current PTY frame and its owner sample are complete.
-            Ok(match self.frames.len() {
-                4 | 3 => 200,
-                2 | 1 => 300,
-                _ => 384,
-            })
+        fn attach_events(&self) -> usize {
+            384
         }
         fn wheel(&mut self, _: &[u8]) -> R {
             self.wheels += 1;

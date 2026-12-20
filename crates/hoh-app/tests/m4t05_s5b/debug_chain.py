@@ -103,11 +103,14 @@ def run(root, hoh, test, example):
                 snapshot = chain.snapshot(load)
                 chain.caught_up(10, snapshot, 'pre-attach')
                 first = snapshot['watermark']
+                # Count only this Run at the attach watermark. Project seqs can have gaps.
+                attach_events = sum(e.get('run_id') == load and e['seq'] <= first for e in list(chain.events))
                 n = len(chain.http_log)
                 before = t05_judge.before_copy(chain.project, chain.records)
                 with counted(example, chain.project, root / 'capture') as counts:
                     print(json.dumps(dict(project=str(chain.project), run=load, agent=str(chain.agent),
-                                          first=first, exec_id=p.exec_id, before_copy=before.at)), flush=True)
+                                          first=first, attach_events=attach_events, exec_id=p.exec_id,
+                                          before_copy=before.at)), flush=True)
                     if not select.select([sys.stdin], [], [], 900)[0]:
                         raise AssertionError('missing PTY close')
                     success = sys.stdin.readline() == 'closed\n'
