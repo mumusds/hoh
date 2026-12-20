@@ -2099,7 +2099,8 @@ class Limits(unittest.TestCase):
     def test_limits_without_the_whole_frozen_reference_are_refused(self):
         import reference
         d=tmpdir(self)
-        whole={'phase_limits':dict(self.ok),'declared_cgroups':[],'wrapper_reserve_seconds':30,'hard_match':{'cpu_model':'1'},
+        hard={k:1 for k in reference.HARD_KEYS}
+        whole={'phase_limits':dict(self.ok),'declared_cgroups':[],'wrapper_reserve_seconds':30,'hard_match':hard,
                'old_schema_producer':reference.pin_values(),'fixture':'0'*64,'fixture_root':str(d)}
         cases={'none':({},None),'whole':(whole,None)}
         for drop in ('declared_cgroups','wrapper_reserve_seconds','hard_match','old_schema_producer','fixture','fixture_root'):
@@ -2107,6 +2108,19 @@ class Limits(unittest.TestCase):
         cases['guessed limits only']=({'phase_limits':dict(self.ok)},'')
         cases['a sixth phase']=({**whole,'phase_limits':{**self.ok,'extra':1}},'')
         cases['reserve 300']=({**whole,'wrapper_reserve_seconds':300},'wrapper_reserve_seconds')
+        # SPLAN-R-100: hard_match is the whole key set reference.compare reads (HARD_KEYS), each with a value (compare
+        # takes None as missing): a guessed shell, {}, a missing, a None or an extra key is refused; so are a reserve of
+        # 0, a bool and a float.
+        for key in reference.HARD_KEYS:
+            cases['hard_match without '+key]=({**whole,'hard_match':{k:v for k,v in hard.items() if k!=key}},'hard_match')
+        cases['hard_match {}']=({**whole,'hard_match':{}},'hard_match')
+        cases['a guessed hard_match shell']=({**whole,'hard_match':{'cpu_model':'1'}},'hard_match')
+        cases['hard_match with a None']=({**whole,'hard_match':{**hard,'cpu_model':None}},'hard_match')
+        cases['hard_match with an extra key']=({**whole,'hard_match':{**hard,'guessed':1}},'hard_match')
+        cases['hard_match as a list of its keys']=({**whole,'hard_match':list(reference.HARD_KEYS)},'hard_match')
+        cases['reserve 0']=({**whole,'wrapper_reserve_seconds':0},'wrapper_reserve_seconds')
+        cases['reserve True']=({**whole,'wrapper_reserve_seconds':True},'wrapper_reserve_seconds')
+        cases['reserve 1.5']=({**whole,'wrapper_reserve_seconds':1.5},'wrapper_reserve_seconds')
         for name,(ref,expected) in cases.items():
             with self.subTest(name):
                 env=d/'environment.json';env.write_text(json.dumps({'m4_reference':ref}))
