@@ -2747,6 +2747,46 @@ async fn test_011_05_low10_t09r600_agent_literal_is_not_an_introduced_marker() {
     .await;
 }
 
+// LOW10-R-103: publish (and try_publish) cut what they are given into segments again. A part handed to them already
+// sealed (a PublicPart: where its markers were is gone) that is longer than one segment and redacted keeps the flag on
+// every segment, as before T09R-600: no segment of it can be shown to be clean. A clean one stays clean.
+#[tokio::test]
+async fn test_011_05_pk4a_low10_r103_a_sealed_redacted_part_keeps_its_flag_on_every_segment() {
+    for (redacted, label) in [(true, "redacted"), (false, "clean")] {
+        let mut part = gap(Mode::Pi, 0, "sealed");
+        part.kind = PublicKind::Message;
+        part.activity = None;
+        part.text = format!("[redacted]\n{}", "a".repeat(1 << 20));
+        part.redacted = redacted;
+        let (sender, mut receiver) = channel(Mode::Pi, &testing::admitted(Transport::Rpc));
+        let parts = vec![part.clone()];
+        let send = async move {
+            publish(&sender, parts)
+                .await
+                .expect("the receiver drains every segment");
+        };
+        let receive = async {
+            let mut out = Vec::new();
+            while let Some(pending) = receiver.recv().await {
+                receiver.loss.settled();
+                out.push(pending.part);
+            }
+            out
+        };
+        let ((), out) = tokio::join!(send, receive);
+        assert_eq!(
+            out.iter().map(|p| p.text.as_str()).collect::<String>(),
+            part.text,
+            "{label}: every byte arrives in order"
+        );
+        assert_eq!(
+            out.iter().map(|p| p.redacted).collect::<Vec<_>>(),
+            vec![redacted; 2],
+            "{label}: each segment of a sealed part carries the part's flag"
+        );
+    }
+}
+
 /// A11 Red on retained length. New-interface on facts_evicted (partner: the same length regression).
 #[tokio::test]
 async fn test_011_05_lost_facts_are_capped_and_counted() {
