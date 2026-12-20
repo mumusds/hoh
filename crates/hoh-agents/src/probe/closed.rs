@@ -339,8 +339,11 @@ fn displays(
 /// walk cannot normalise, an unresolved reference, a reference chain longer than [`REF_DEPTH`], or several
 /// `item/completed` branches is unknown: absence is not proved. A missing `item/completed` branch is not a decision.
 /// Nested property names that are not decision members are not unreviewed here; that comparison stays the App Server's
-/// `schema_closed`. Names that occur only in `required`, compared values (defaults, enums) and the `ThreadItem`
-/// definition are not walked.
+/// `schema_closed`. A decision member named in a walked schema's `required` is seen too (LOW16-R-103); the subgraphs of
+/// `ThreadItem`'s base members, every variant's (S2BP-R-400), are walked as the variant's own members are, and a
+/// reviewed member whose subgraph references `ThreadItem` (every variant's members) is unknown (LOW16-R-102).
+/// Compared values (defaults, enums) are not walked; the `item/completed` branch's own reference to `ThreadItem` is the
+/// item whose variant the index read.
 fn display_decision(
     rule: &DisplayDecision,
     index: &Index,
@@ -445,15 +448,24 @@ fn nested_display_decision(
         file,
         seen: &mut seen,
         work,
+        members: true,
     };
-    // Property schemas in map order, then the one `item/completed` branch. Each is driven to a
-    // verdict before the next is entered, which is the depth-first order of the recursive walk.
+    // Property schemas in map order, then ThreadItem's base members (every variant's, this one's too: S2BP-R-400,
+    // LOW16-R-102), then the one `item/completed` branch. Each is driven to a verdict before the next is entered, which
+    // is the depth-first order of the recursive walk.
     for (name, schema) in properties {
         begin(&mut stack, schema, name, 0, work)?;
         if let Some(found) = drive(&mut stack, &mut cx)? {
             return Ok(Some(found));
         }
     }
+    for (name, schema) in &thread_item_base_members(file)? {
+        begin(&mut stack, schema, &format!("ThreadItem/{name}"), 0, work)?;
+        if let Some(found) = drive(&mut stack, &mut cx)? {
+            return Ok(Some(found));
+        }
+    }
+    cx.members = false;
     match index.methods.get("item/completed").map(Vec::as_slice) {
         None => {}
         Some([branch]) => {
@@ -496,6 +508,8 @@ struct Cx<'a> {
     file: &'a Value,
     seen: &'a mut BTreeSet<String>,
     work: &'a Work,
+    /// The walk is in a reviewed member's subgraph (or a ThreadItem base member's), not the `item/completed` branch.
+    members: bool,
 }
 
 enum Action {
@@ -586,14 +600,15 @@ fn locate<'a>(root: &'a Value, trail: &[At]) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// A boolean schema and an object of only compared keywords have nothing to walk. Any other object
-/// is walked in keyword order, so an earlier decision still wins over a later unreadable keyword.
+/// A boolean schema and an object of only compared keywords (`required` aside: its names are read, LOW16-R-103) have
+/// nothing to walk. Any other object is walked in keyword order, so an earlier decision still wins over a later
+/// unreadable keyword.
 fn needs_walk(schema: &Value) -> bool {
     match schema.as_object() {
         None => false,
         Some(object) => object
             .keys()
-            .any(|key| read_of(key) != Some(Read::Compared)),
+            .any(|key| read_of(key) != Some(Read::Compared) || key == "required"),
     }
 }
 
@@ -611,6 +626,17 @@ fn step(frame: &mut Frame, cx: &mut Cx<'_>) -> Result<Action, String> {
         };
         match read_of(key) {
             Some(Read::Compared) => {
+                // A schema that requires a decision member demands it, described or not (LOW16-R-103).
+                if key == "required"
+                    && let Some(name) = value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .find(|name| cx.decisions.contains(name))
+                {
+                    return Ok(Action::Found((name.to_owned(), frame.path.to_string())));
+                }
                 frame.kw += 1;
                 frame.child = 0;
             }
@@ -683,9 +709,19 @@ fn step(frame: &mut Frame, cx: &mut Cx<'_>) -> Result<Action, String> {
                 let name = name.to_owned();
                 frame.kw += 1;
                 frame.child = 0;
-                // ThreadItem is not entered in `seen`: its variants were read by the index, and a later
-                // reference to it is still skipped (S2B3-R-350).
-                if name == "ThreadItem" || !cx.seen.insert(name.clone()) {
+                // ThreadItem is not entered in `seen`. The `item/completed` branch's reference to it is the item whose
+                // variant the index read (S2B3-R-350). A reviewed member that reaches it reaches every variant's
+                // members, which are not walked: absence is not proved (LOW16-R-102).
+                if name == "ThreadItem" {
+                    if cx.members {
+                        return Err(format!(
+                            "{} references ThreadItem, whose every variant's members it would hold",
+                            frame.path
+                        ));
+                    }
+                    continue;
+                }
+                if !cx.seen.insert(name.clone()) {
                     continue;
                 }
                 let def = cx
@@ -791,6 +827,29 @@ fn thread_item_base(item: &Map<String, Value>) -> Result<(), String> {
             "ThreadItem's base object has members no review decided, every variant's: {unreviewed:?}"
         ))
     }
+}
+
+/// The members of `ThreadItem`'s base object (beside its `oneOf`), every variant's (S2BP-R-400), read as
+/// [`thread_item_base`] reads them; none for a base of annotations only.
+fn thread_item_base_members(file: &Value) -> Result<Map<String, Value>, String> {
+    let Some(item) = file["definitions"]["ThreadItem"].as_object() else {
+        return Err("ThreadItem is not a schema object".to_owned());
+    };
+    let base: Map<String, Value> = item
+        .iter()
+        .filter(|(keyword, _)| keyword.as_str() != "oneOf")
+        .map(|(keyword, value)| (keyword.clone(), value.clone()))
+        .collect();
+    if base
+        .keys()
+        .all(|keyword| VARIANT_ANNOTATIONS.contains(&keyword.as_str()))
+    {
+        return Ok(Map::new());
+    }
+    let base = Value::Object(base);
+    closed_object(&base)
+        .cloned()
+        .map_err(|why| format!("ThreadItem's base object {why}"))
 }
 
 /// The `properties` of `variant` when it is a closed object schema (S2B3-R-350): type the one string "object",
