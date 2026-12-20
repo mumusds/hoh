@@ -1299,11 +1299,20 @@ pub fn merge_user_config_derived(
     use std::os::unix::ffi::OsStrExt as _;
     let mut merged: BTreeMap<(String, Vec<u8>, String), UserConfigDerived> = BTreeMap::new();
     for (attempt, mut row) in rows {
+        // Hash failures have no digest. Keep the full error against the attempt that
+        // saw it, without grouping by a rendered path or an OS error message.
+        let error = row
+            .sha256
+            .starts_with("unreadable: ")
+            .then(|| std::mem::replace(&mut row.sha256, "unreadable".to_owned()));
         let processes: Vec<Value> = row
             .processes
             .into_iter()
             .map(|mut p| {
                 p["attempt"] = json!(attempt);
+                if let Some(why) = &error {
+                    p["hash_error"] = json!(why);
+                }
                 p
             })
             .collect();
@@ -2733,7 +2742,9 @@ pub(super) mod tests {
     }
 
     fn finish_wait(result: io::Result<std::process::ExitStatus>) {
-        let _ = result;
+        if !std::thread::panicking() {
+            result.expect("wait for the non-dumpable test child");
+        }
     }
 
     #[test]

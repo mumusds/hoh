@@ -907,10 +907,30 @@ impl Classes {
 
 /// An executable image as the kernel names it (a `/proc/<pid>/maps` path field or a `/proc/<pid>/exe` link): its path,
 /// and whether the kernel marks it deleted (` (deleted)`: the file at that path now is not the one mapped).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq)]
 pub struct Mapped {
     pub path: PathBuf,
     pub deleted: bool,
+}
+
+// The kernel gives image names as bytes. Path component comparisons fold distinct
+// memfd names before either maps deduplication or the observation's BTreeMap can retain them.
+impl Ord for Mapped {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.path.as_os_str(), self.deleted).cmp(&(other.path.as_os_str(), other.deleted))
+    }
+}
+
+impl PartialOrd for Mapped {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Mapped {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
 }
 
 impl Mapped {
@@ -1018,14 +1038,53 @@ pub fn cli_version_holds(text: &str, version_line: &str, semver: &str) -> Result
     }
 }
 
-/// Before/after reads: every event read before the end is in the after read with the same seq and the same payload,
-/// byte for byte (the before read is a prefix of the after read).
+/// CR-028 D3: the full timeline at H includes the run's close events. A cancellation
+/// after the before-read hides only the open iteration following the last close.
+fn cancelled_tail(after: &[(u64, Value)], last_before: u64) -> Option<(&str, u64, String)> {
+    let (_, cancel) = after.iter().find(|(seq, item)| {
+        *seq > last_before
+            && item["kind"] == "run.cancelled"
+            && item["seq"] == *seq
+            && item.get("iteration_id") == Some(&Value::Null)
+    })?;
+    let run = cancel.get("run_id")?.as_str()?;
+    let mut lower = 0;
+    let mut number = 1;
+    for (seq, event) in after {
+        if event["run_id"] == run && event["kind"] == "iteration.completed" {
+            lower = lower.max(*seq);
+            number += 1;
+        }
+    }
+    Some((
+        run,
+        lower,
+        hoh_core::ids::child_id(run, &format!("iteration/{number}")),
+    ))
+}
+
+/// Before/after reads: compare the entire item at each seq. The only derived field
+/// that can change on cancellation is the verified open tail's iteration_id.
 pub fn before_is_prefix(before: &[(u64, Value)], after: &[(u64, Value)]) -> Result<(), String> {
+    let tail = cancelled_tail(
+        after,
+        before.iter().map(|(seq, _)| *seq).max().unwrap_or_default(),
+    );
     for (seq, payload) in before {
-        match after.iter().find(|(s, _)| s == seq) {
-            Some((_, p)) if p == payload => {}
-            Some(_) => return Err(format!("prefix: event {seq} changed after the end")),
-            None => return Err(format!("prefix: event {seq} is gone after the end")),
+        let Some((_, actual)) = after.iter().find(|(s, _)| s == seq) else {
+            return Err(format!("prefix: event {seq} is gone after the end"));
+        };
+        let mut expected = std::borrow::Cow::Borrowed(payload);
+        if let Some((run, lower, id)) = &tail
+            && seq > lower
+            && payload["seq"] == *seq
+            && payload["run_id"] == *run
+            && payload["iteration_id"] == *id
+        {
+            expected.to_mut()["iteration_id"] = Value::Null;
+        }
+        if actual != expected.as_ref() {
+            return Err(format!("prefix: event {seq} changed after the end"));
         }
     }
     Ok(())
@@ -1326,7 +1385,11 @@ mod tests {
         refuse(1, "iteration_id", Value::Null);
         refuse(2, "text", json!("changed"));
         refuse(2, "complete", json!(true));
+        refuse(2, "iteration_id", json!("R/iteration/2"));
         refuse(2, "iteration_id", json!("R/iteration/9"));
+        let mut wrong_before = before.clone();
+        wrong_before[2].1["iteration_id"] = json!("R/iteration/9");
+        assert!(before_is_prefix(&wrong_before, &after).is_err());
         refuse(3, "kind", json!("run.cancel_requested"));
         refuse(3, "run_id", json!("other"));
         let mut missing = after.clone();

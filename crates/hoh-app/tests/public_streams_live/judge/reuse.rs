@@ -14,6 +14,8 @@ const STREAM: &str = "codex-app-server";
 #[derive(Default, Debug)]
 pub(super) struct Obligations {
     positions: BTreeMap<String, Vec<u64>>,
+    // Only the first guard-passing message frame can register a held answer.
+    pub(super) first_messages: BTreeSet<u64>,
     // First reuse of each exact public block. For an unsafe id the obligation
     // is still once for that block, but is delivered at the receive position.
     gaps: Vec<(u64, String, bool)>,
@@ -144,6 +146,9 @@ impl Obligations {
                 continue;
             }
             if history.message.is_none() {
+                if message {
+                    reuse.first_messages.insert(at);
+                }
                 history.message = Some(message);
                 history.streaming = start && message && streams;
             }
