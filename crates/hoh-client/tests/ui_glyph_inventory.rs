@@ -6514,3 +6514,148 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
     }
     Ok(())
 }
+
+// --- Amendment 10 C3 / C3+. Red stubs accept; the tests name the plant. ---
+
+fn c3_reexport_hits(_lines: &[String]) -> Vec<String> {
+    Vec::new()
+}
+
+fn c3_unattributed_hits(_segment: &str, _known: &BTreeSet<String>) -> Vec<String> {
+    Vec::new()
+}
+
+fn c3_adopting_hits(_body: &str, _tokens: &[&str]) -> Vec<String> {
+    Vec::new()
+}
+
+fn mir_body(package: &str, name: &str, runs: &[&[&str]]) -> MirBody {
+    MirBody {
+        package: package.to_owned(),
+        krate: package.replace('-', "_"),
+        name: name.to_owned(),
+        runs: runs
+            .iter()
+            .map(|segs| segs.iter().map(|seg| (*seg).to_owned()).collect())
+            .collect(),
+        trait_calls: Vec::new(),
+        forbidden_literals: Vec::new(),
+    }
+}
+
+#[test]
+fn test_t07s4b2_c3_tests_body_is_a_production_edge() {
+    let mut scan = Scan::default();
+    scan.mir_bodies.insert(
+        "dev".to_owned(),
+        vec![mir_body(
+            "hoh-client",
+            "r651::tests::adopt_cells",
+            &[&["hoh_width", "embedded", "build_intersection_adopting"]],
+        )],
+    );
+    let edges = production_edges_of(&scan);
+    assert!(
+        edges.iter().any(|edge| {
+            edge.1 == "hoh-client"
+                && edge.2.contains("::tests::")
+                && edge.3 == "hoh_width::embedded::build_intersection_adopting"
+        }),
+        "plant accepted: r651::tests:: body was not a production edge ({edges:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c3_w12_tests_body_names_std() {
+    let mut scan = Scan::default();
+    scan.mir_bodies.insert(
+        "dev".to_owned(),
+        vec![mir_body(
+            "hoh-width",
+            "g5::tests::std_plant",
+            &[&["std", "env", "var_os"]],
+        )],
+    );
+    let hits = w12_std_hits(&scan);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("::tests::") && hit.contains("std::env::var_os")),
+        "plant accepted: std path in a ::tests:: width body passed W12 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c3_reexport_path_is_a_width_item() {
+    let cases = [
+        (
+            [
+                "hoh_client",
+                "hoh_width",
+                "embedded",
+                "build_intersection_adopting",
+            ],
+            "hoh_width::embedded::build_intersection_adopting",
+        ),
+        (
+            ["hoh_client", "hoh_width", "Intersection", "of"],
+            "hoh_width::Intersection::of",
+        ),
+    ];
+    for (segs, want) in cases {
+        let owned = segs.map(str::to_owned);
+        let got = as_width_item("hoh-app", &owned).map(|item| item.join("::"));
+        assert_eq!(
+            got.as_deref(),
+            Some(want),
+            "plant accepted: rule=C3+ item={want} got={got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_t07s4b2_c3_reexport_list_is_pinned() {
+    let allowed = "pub use hoh_width as width;".to_owned();
+    let extra = "pub use hoh_width as aw;".to_owned();
+    let hits = c3_reexport_hits(&[allowed, extra]);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("reexport")),
+        "plant accepted: pub use hoh_width as aw passed the re-export pin ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c3_unattributed_callee_fails() {
+    let mut known = BTreeSet::new();
+    known.insert("hoh_width".to_owned());
+    known.insert("std".to_owned());
+    let hits = c3_unattributed_hits("not_a_crate", &known);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("unattributed")),
+        "plant accepted: unattributed callee passed C3+ ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c3_production_adopting_caller_fails() {
+    let hits = c3_adopting_hits(
+        "build_production_intersection",
+        &["build_intersection_adopting", "(", "true", ")"],
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection_adopting") }),
+        "plant accepted: production entry calling build_intersection_adopting(true) passed C3+ ({hits:?})"
+    );
+    let turbofish = c3_adopting_hits(
+        "build_production_intersection",
+        &["build_intersection", "::", "<", "true"],
+    );
+    assert!(
+        turbofish
+            .iter()
+            .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection::<true>") }),
+        "plant accepted: build_intersection::<true> outside the seam passed C3+ ({turbofish:?})"
+    );
+}
