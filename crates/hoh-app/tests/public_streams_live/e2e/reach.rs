@@ -1147,7 +1147,8 @@ fn raw_logs_of(project: &Path, attempt: &str) -> Value {
 /// The closure problems a scripted claude gives (observe.rs `Observation::problems`; S2C3-R-103): its executables are
 /// not the snapshot's (`implementation_not_observed`), so neither its update switches (`neutralisation`), and each image
 /// outside the system's directories is unclassified. Only the scripted Python interpreter on the CI runner may
-/// explain K4b; both of the first two, and nothing else: no missing sample, no snapshot escape, no gate after an exec.
+/// explain K4b, with no dot components. Both required problems must be present and no other
+/// failure is allowed (missing sample, snapshot escape, gate after exec).
 fn scripted_closure(why: &str) -> R {
     const NOT_OBSERVED: &str = "implementation_not_observed: no exe inside the snapshot";
     const SWITCHES: &str =
@@ -1165,7 +1166,10 @@ fn scripted_closure(why: &str) -> R {
                     .strip_prefix("exe_unclassified: ")
                     .and_then(|line| line.strip_suffix(" (K4b)"))
                     .and_then(|line| line.split_once(" in ["))
-                    .is_some_and(|(path, _)| path.starts_with(SCRIPTED_RUNNER_PYTHON))
+                    .is_some_and(|(path, _)| {
+                        path.starts_with(SCRIPTED_RUNNER_PYTHON)
+                            && !path.split('/').any(|c| matches!(c, "." | ".."))
+                    })
         })
         .collect();
     ensure!(

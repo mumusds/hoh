@@ -582,18 +582,16 @@ pub struct Watch {
     pub bindings: BTreeMap<String, Value>,
 }
 
-/// The driver's run: everything up to the verdict file, in the K0 directory `world`. The returned value says whether
-/// the host stopped and the turns' processes are gone (only then is `world` removed). `host_started` is set once
-/// `Host::start` returned a host: an error before it started none (S2C-R-305); every error after it comes after the
-/// host's shutdown.
+/// The driver's run: everything up to the verdict file, in the K0 directory `world`.
+/// Record the shutdown before saving evidence, so a write failure cannot change its result.
 pub async fn run(
     out: &Path,
     path: &std::ffi::OsString,
     snap: &Snapshot,
     world: &Path,
-    host_started: &mut bool,
+    shutdown: &mut Option<bool>,
     start: impl AsyncFnOnce(HostConfig) -> R<Host>,
-) -> R<(Value, bool, bool)> {
+) -> R<(Value, bool)> {
     let raw = out.join(RAW);
     std::fs::create_dir_all(raw.join("login-status"))?;
     let mut logins = BTreeMap::new();
@@ -654,7 +652,6 @@ pub async fn run(
     });
     let at = Instant::now();
     let host = start(config).await?;
-    *host_started = true;
     let info = hoh_client::HostInfo {
         pid: std::process::id(),
         socket: host.socket.clone(),
@@ -707,7 +704,7 @@ pub async fn run(
     let sessions = host_io::native_sessions(&project).unwrap_or_default();
     let project_id = project_id(&project);
     let manifest = read_manifest(&project);
-    let stopped = host.shutdown().await;
+    *shutdown = Some(host.shutdown().await);
     let killed = project_id
         .as_deref()
         .map(host_io::kill_marked)
@@ -772,13 +769,16 @@ pub async fn run(
                          "fields": {}, "observations": observations})
         }
     };
-    Ok((verdict, cleared, stopped))
+    Ok((verdict, cleared))
 }
 
 fn pid_gone(f: &Followed) -> R<bool> {
-    Ok(match f.pid.zip(f.start) {
-        Some((p, s)) => !observe::alive_read(p, s)?,
-        None => true,
+    Ok(match (f.pid, f.start) {
+        (Some(pid), Some(start)) => !observe::alive_read(pid, start)?,
+        // A short turn may already have ended at the first poll. Without its start
+        // only a fresh absence proves exit. A present or unreadable pid proves nothing.
+        (Some(pid), None) => observe::stat_read(pid)?.is_none(),
+        (None, _) => false,
     })
 }
 
@@ -1346,13 +1346,21 @@ pub fn cancel_raw_usage(rows: &CancelRows) -> Result<(), String> {
     let Some(family) = rows.family else {
         return Err("no raw log".into());
     };
-    let before: Vec<Part> = rows
-        .parts
+    usage_at_cancel(family_id(family), &rows.raw, &rows.parts, rows.cancel_seq)
+}
+
+fn usage_at_cancel(
+    family: &str,
+    raw: &[u8],
+    parts: &[Part],
+    cancel_seq: Option<u64>,
+) -> Result<(), String> {
+    let before: Vec<Part> = parts
         .iter()
-        .filter(|p| rows.cancel_seq.is_none_or(|c| p.seq < c))
+        .filter(|p| cancel_seq.is_none_or(|c| p.seq < c))
         .cloned()
         .collect();
-    let below = match rows.cancel_seq {
+    let below = match cancel_seq {
         Some(_) => before
             .iter()
             .filter_map(|p| p.received_offset)
@@ -1360,7 +1368,7 @@ pub fn cancel_raw_usage(rows: &CancelRows) -> Result<(), String> {
             .unwrap_or_default(),
         None => u64::MAX,
     };
-    judge::raw_usage_split(family_id(family), &rows.raw, &rows.parts, &before, below)
+    judge::raw_usage_split(family, raw, parts, &before, below)
 }
 
 /// The cancel turn's ladder on its rows (S2C3-R-101, a product action): the CancelRun accepted, and the attempt's own
@@ -2165,9 +2173,23 @@ pub fn judge_attempt(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    // ADR-045 note (iii): require a committed, ordered cancel to distinguish a
+    // stopped sibling from an attempt that already ended or whose order is unknown.
+    let sibling_cancel = match (
+        scope.cancel,
+        scope.order.cancel_seq,
+        scope.order.terminal_seq,
+    ) {
+        (Some(Cancel::Other(_)), Some(c), Some(t)) if c > 0 && c < t => u64::try_from(c).ok(),
+        _ => None,
+    };
     push(
         "native_session",
-        assertion_class_before_f("native_session", no_part_before_f),
+        if sibling_cancel.is_some() && native_id.is_empty() {
+            Class::NeedsAgentOutputAfterF
+        } else {
+            assertion_class_before_f("native_session", no_part_before_f)
+        },
         native_session_holds(family, &log, &raw_bytes, &native_id),
     );
     // 2. Tool pairs with both files, and each part's identity at its frame.
@@ -2297,6 +2319,8 @@ pub fn judge_attempt(
             Class::ProductAction,
             if *gone {
                 Ok(())
+            } else if f.pid.zip(f.start).is_none() {
+                Err("the attempt's pid or start time was not recorded".to_owned())
             } else {
                 Err("the attempt's pid is alive after its end".to_owned())
             },
@@ -2343,11 +2367,12 @@ pub fn judge_attempt(
                 .filter(|p| p.native_stream == native_stream(*family))
                 .cloned()
                 .collect();
-            judge::raw_usage_holds(
-                judge::judged_family(family_id(*family), &granted),
-                bytes,
-                &own,
-            )
+            let granted_family = judge::judged_family(family_id(*family), &granted);
+            if sibling_cancel.is_some() {
+                usage_at_cancel(granted_family, bytes, &own, sibling_cancel)
+            } else {
+                judge::raw_usage_holds(granted_family, bytes, &own)
+            }
         }),
     );
     // A cleanup look that failed proved nothing (audit row 28): without a later look that proved the group gone within
@@ -2603,30 +2628,18 @@ async fn drive(
     world: &Path,
     start: impl AsyncFnOnce(HostConfig) -> R<Host>,
 ) -> (Value, bool, Option<bool>) {
-    let mut host_started = false;
-    let result = run(out, path, snap, world, &mut host_started, start).await;
-    driver_result(result, host_started.then_some(false))
+    let mut shutdown = None;
+    let result = run(out, path, snap, world, &mut shutdown, start).await;
+    driver_result(result, shutdown)
 }
 
-fn driver_result(
-    result: R<(Value, bool, bool)>,
-    shutdown: Option<bool>,
-) -> (Value, bool, Option<bool>) {
-    match result {
-        Ok((verdict, cleared, stopped)) => (verdict, cleared, Some(stopped)),
-        Err(e) => driver_stopped(&e.to_string(), shutdown.is_some()),
-    }
-}
-
-/// [`turn::finalize_check`]'s inputs when [`run`] stopped with `error`: a FAIL naming it, the turns' processes not
-/// proven gone, and the host's shutdown: `None` when no host was started (`host_started` false: an error before or in
-/// `Host::start`, S2C-R-305), else `Some(false)` (run() returned no shutdown result).
-pub fn driver_stopped(error: &str, host_started: bool) -> (Value, bool, Option<bool>) {
-    (
+/// With no host there is no shutdown. Any error keeps K0, including one after a successful shutdown.
+fn driver_result(result: R<(Value, bool)>, shutdown: Option<bool>) -> (Value, bool, Option<bool>) {
+    let (verdict, cleared) = result.unwrap_or_else(|error| (
         json!({"status": "FAIL", "detail": format!("the driver stopped: {error}"), "sessions": [], "fields": {}}),
         false,
-        host_started.then_some(false),
-    )
+    ));
+    (verdict, cleared, shutdown)
 }
 
 /// K0 removal. A failed shutdown keeps the directory even when the turns are gone (S2C-R-102); so does a driver that
@@ -3241,6 +3254,10 @@ mod tests {
         assert!(pid_gone(&f).unwrap());
         f.start = None;
         assert!(!pid_gone(&f).unwrap(), "no start time is not proof of exit");
+        f.pid = Some(u32::MAX);
+        assert!(pid_gone(&f).unwrap(), "the kernel reports the pid absent");
+        f.pid = None;
+        assert!(!pid_gone(&f).unwrap());
     }
 
     #[tokio::test]
@@ -4000,7 +4017,7 @@ mod tests {
     /// returned false" (no host was started); one that stopped after its host's shutdown keeps that reading.
     #[test]
     fn low11_r305_a_driver_stopped_before_its_host_started_keeps_k0_under_its_own_name() {
-        let (value, cleared, stopped) = driver_stopped("no fixture", false);
+        let (value, cleared, stopped) = driver_result(Err("no fixture".into()), None);
         assert_eq!((cleared, stopped), (false, None));
         let (value, fate) = turn::finalize_check(value, stopped, cleared);
         match fate {
@@ -4018,7 +4035,7 @@ mod tests {
             value["observations"]["world_kept_because"],
             "the driver stopped before its host started"
         );
-        let (_, cleared, stopped) = driver_stopped("no kept logs", true);
+        let (_, cleared, stopped) = driver_result(Err("no kept logs".into()), Some(false));
         assert_eq!((cleared, stopped), (false, Some(false)));
         assert!(matches!(
             world_fate(stopped, cleared),

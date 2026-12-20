@@ -367,7 +367,6 @@ impl Log {
         let mut mapped_frames = Vec::new();
         let mut pi_message = None;
         let mut seen = BTreeSet::new();
-        let mut named = BTreeSet::new();
         for (offset, read) in reads {
             let (line, reduced) = match &read {
                 Read::Line(line) => (line, false),
@@ -407,13 +406,9 @@ impl Log {
                     mapped.activity = None;
                     mapped.unmapped_activity = true;
                 }
-                // DC-S2C-HELD (1): only the first frame naming a message's id starts it.
-                if mapped
-                    .names
-                    .as_ref()
-                    .is_some_and(|id| !named.insert(id.clone()))
-                    || mapped.suppressed
-                {
+                // S10: a refused start names the id without registering it. Use the same
+                // reviewed history as reuse, including terminal and cross-class refusals.
+                if mapped.suppressed || !reuse.first_messages.contains(&offset) {
                     mapped.opens = None;
                 }
                 mapped_frames.push(mapped);
@@ -734,6 +729,8 @@ impl Log {
                             opened.contains(id) && completed_at(id).is_none_or(|end| f.offset < end)
                         })
                 }
+                // Reuse precedes the guard. A block-less reuse has no gap to exclude it below.
+                "private_or_unmapped_native_frame" if held && reused.contains(&f.offset) => false,
                 "private_or_unmapped_native_frame" => match verdict(f.offset) {
                     Some(Guard::Unprojected) => true,
                     Some(Guard::Unreviewed) | None => false,
