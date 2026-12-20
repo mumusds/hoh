@@ -120,8 +120,9 @@ class UnitShapeTypeRule(unittest.TestCase):
         self.cgroups = self.root / 'cgroups'
 
     def refused(self, name, answer, words, asked=1):
-        directory = self.cgroups / answer['ControlGroup'].lstrip('/')
-        directory.mkdir(parents=True, exist_ok=True)
+        if answer.get('ControlGroup'):
+            directory = self.cgroups / answer['ControlGroup'].lstrip('/')
+            directory.mkdir(parents=True, exist_ok=True)
         reply, units, processes, calls = register(self, self.root, name, printed(answer), cgroups=self.cgroups)
         self.assertFalse(reply['ok'], reply)
         for word in (f'group unit {name}: ', *words, 'not registered'):
@@ -137,6 +138,18 @@ class UnitShapeTypeRule(unittest.TestCase):
                     self.refused(name, {**answer, 'MainPID': main},
                                  (f'manager show: field MainPID: {main!r} printed, though its unit type has no MainPID',))
 
+    def test_unitshape_a_slice_or_scope_answer_without_its_identity_is_refused_by_name(self):
+        """UNITSHAPE-R-100: ControlGroup and InvocationID stay the identity a slice or a scope is registered by
+        (DC-PK1-LIFE P1), each refused by name when absent or printed empty."""
+        for name, answer in ((RUN1_SLICE, RUN1_ANSWER), (SCOPE, SCOPE_ANSWER)):
+            for prop in ('ControlGroup', 'InvocationID'):
+                for shape in ('absent', 'empty'):
+                    with self.subTest(unit=name, field=prop, shape=shape):
+                        bad = {k: v for k, v in answer.items() if k != prop}
+                        if shape == 'empty':
+                            bad[prop] = ''
+                        self.refused(name, bad, (f'manager show: no {prop} in its answer',))
+
     def test_unitshape_a_service_answer_without_main_pid_is_refused_unchanged(self):
         name = 'hoh-m4-client-20261220T162657-5d50bc-1.service'
         answer = {**RUN1_ANSWER, 'ControlGroup': RUN1_CGROUP + '/' + name}
@@ -145,7 +158,10 @@ class UnitShapeTypeRule(unittest.TestCase):
     def test_unitshape_a_group_unit_of_another_type_is_refused_by_name_before_its_manager_is_asked(self):
         answer = {**RUN1_ANSWER, 'MainPID': '0'}  # a shape the former need registered
         for name, kind in (('hoh-m4-unitshape.mount', "'.mount'"), ('hoh-m4-unitshape.socket', "'.socket'"),
-                           ('hoh-m4-tui-20261220T162657-5d50bc-1', 'no suffix')):
+                           ('hoh-m4-tui-20261220T162657-5d50bc-1', 'no suffix'),
+                           # UNITSHAPE-R-101: a type suffix with no stem, a trailing dot, an empty name.
+                           ('.slice', 'no suffix'), ('.service', 'no suffix'), ('.scope', 'no suffix'),
+                           ('hoh-m4-unitshape.', 'no suffix'), ('', 'no suffix')):
             with self.subTest(unit=name):
                 self.refused(name, answer, (f'its unit type ({kind}) is not .service, .slice or .scope',), asked=0)
 
@@ -221,6 +237,9 @@ class UnitShapeRealManager(unittest.TestCase):
                 self.assertEqual(isinstance(got, lifecycle.Answer), identity, got)
                 if not identity:
                     self.assertNotIn('MainPID', got.what + got.render())
+                    # UNITSHAPE-R-102: refused for the identity it lacks, by name.
+                    lacking = ', '.join(p for p in ('ControlGroup', 'InvocationID') if not raw.get(p))
+                    self.assertIn(f'manager show: no {lacking} in its answer', got.what)
                 # Through Manifest.register (Guardian.handle), the host's own cgroup identity read.
                 reply, units, processes, _calls = register(self, root, name, text)
                 self.assertEqual(reply['ok'], identity, reply)
@@ -231,6 +250,7 @@ class UnitShapeRealManager(unittest.TestCase):
                                      [(raw['ControlGroup'], st.st_dev, st.st_ino, raw['InvocationID'])])
                 else:
                     self.assertNotIn('MainPID', reply['error'])
+                    self.assertIn(f'manager show: no {lacking} in its answer', reply['error'])
                     self.assertEqual(units, [])
 
     def test_unitshape_the_real_user_slice_is_registered(self):
