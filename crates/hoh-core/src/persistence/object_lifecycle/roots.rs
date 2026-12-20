@@ -2,6 +2,7 @@
 use super::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::num::NonZeroI64;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -194,10 +195,13 @@ struct Resolver<'a> {
     paths: &'a ArtifactPaths,
     /// Documents parsed because they appeared or changed after the mark (M4T03S4-202).
     resolved_after_mark: usize,
+    remaining_bytes: u64,
 }
 /// Documents one sweep may parse inside its writer transaction when they appeared or changed after the mark.
 /// Each is bounded like at the mark (16 MiB, digest verified); past this the round waits for a fresh scan.
 const RESOLVE_AFTER_MARK_BOUND: usize = 64;
+/// LOW9-R-104: all late documents, including nested references, share this writer transaction's budget.
+const RESOLVE_AFTER_MARK_BYTES: u64 = 16 * 1024 * 1024;
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
         let line = format!("object root {kind}/{id}: {why}");
@@ -429,9 +433,22 @@ impl Resolver<'_> {
             if metadata.len() > 16 * 1024 * 1024 {
                 return Err("manifest exceeds resolver bound".into());
             }
+            if self.after_mark {
+                // Charge before any read, even if the digest or the document turns out to be invalid.
+                self.remaining_bytes = self
+                    .remaining_bytes
+                    .checked_sub(metadata.len())
+                    .ok_or("late manifest byte budget exceeded; retained for a fresh scan")?;
+            }
+            // A concurrent append must neither exceed the charge nor let a valid prefix pass as the file.
             let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
-            if crate::context::sha256_hex(&bytes) != sha {
+            file.by_ref()
+                .take(metadata.len())
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if file.metadata().map_err(|e| e.to_string())?.len() != metadata.len()
+                || crate::context::sha256_hex(&bytes) != sha
+            {
                 return Err("manifest digest mismatch".into());
             }
             let value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -644,6 +661,7 @@ fn walk(
         after_mark,
         paths,
         resolved_after_mark: 0,
+        remaining_bytes: RESOLVE_AFTER_MARK_BYTES,
     };
     for (kind, sql, parser) in [
         (
@@ -969,6 +987,7 @@ mod tests {
             after_mark: false,
             paths: &ArtifactPaths::default(),
             resolved_after_mark: 0,
+            remaining_bytes: RESOLVE_AFTER_MARK_BYTES,
         };
         resolver.diagnostic("candidate", "b", "first");
         resolver.diagnostic("candidate", "a", "twice");
