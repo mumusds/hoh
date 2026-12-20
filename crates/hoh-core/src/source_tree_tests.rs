@@ -928,11 +928,33 @@ fn check_moved(src: &Path, product: &[PathBuf]) -> R {
     }
     let name = src.parent().and_then(Path::file_name).unwrap_or_default();
     for moved in old.iter().filter(|f| !product.contains(f)) {
-        eprintln!(
-            "moved to test code: {}/src/{}",
-            name.display(),
-            relative(src, moved)
+        let path = moved.strip_prefix(src)?;
+        let label = format!("{}/src/{}", name.display(), path.display());
+        eprintln!("moved to test code: {label}");
+        // This checks only files the classifier already excluded. A test-looking name
+        // never exempts a product file. New conventional test modules need no list edit.
+        let conventional = path.iter().any(|part| {
+            let name = part.to_string_lossy();
+            let stem = name.strip_suffix(".rs").unwrap_or(&name);
+            stem == "tests" || stem.ends_with("_tests")
+        });
+        // The two classifier copies, GC oracle and existing nonconventional test modules.
+        let reviewed = matches!(
+            label.as_str(),
+            "hoh-agents/src/process/toolstream_c2b.rs"
+                | "hoh-app/src/host/source_tree.rs"
+                | "hoh-client/src/width/acceptance_pure.rs"
+                | "hoh-core/src/persistence/activity_projection/history.rs"
+                | "hoh-core/src/persistence/object_lifecycle/gc/reference.rs"
+                | "hoh-core/src/persistence/spec_review/open.rs"
+                | "hoh-core/src/persistence/ui/audit.rs"
+                | "hoh-core/src/persistence/ui/cr046.rs"
+                | "hoh-core/src/persistence/ui/producers.rs"
+                | "hoh-core/src/source_tree.rs"
         );
+        if !conventional && !reviewed {
+            return Err(format!("unexpected file outside the product scan: {label}").into());
+        }
     }
     Ok(())
 }
