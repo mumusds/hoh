@@ -111,6 +111,17 @@
 //!   is refused even without `as`. The path lookup also checks every potential extern spelling. Only source text
 //!   exactly `pub` is unrestricted; `pub(crate)`, `pub(super)` and `pub(in ..)` are allowed. An unreadable or
 //!   unclassified relevant visibility span refuses the scan.
+//! - Width names (Amendment 11 D1, D2). Every member's HIR is read, not only members that reach ratatui. A public
+//!   `use` resolving into crate `hoh_width` fails, except hoh-client's crate-root `pub use hoh_width as width;`
+//!   (item span `crates/hoh-client/src/lib.rs:63:1: 63:28`, resolution `DefId(116:0 ~ hoh_width[3993])`). An
+//!   `extern crate` of `hoh_width` fails in every member. A `use` inside package `hoh-width` is intra-crate
+//!   (`pub use classify::{CaseResult, CaseResults}`, `DefId(0:483 ~ hoh_width[e084]::classify::CaseResult)` and
+//!   `DefId(0:503 ~ hoh_width[e084]::classify::CaseResults)`); it does not invent a foreign prefix. Cargo metadata
+//!   `rename` of package `hoh-width` fails. The adopting seam is exempt only for package `hoh-width` and the exact
+//!   MIR body `embedded::build_intersection_adopting` (`fn embedded::build_intersection_adopting(_1: bool) ->
+//!   core::result::Result<Intersection, TableError>`). `as_width_item` accepts a `hoh_width` segment that is not
+//!   last — the spelling this rustc printed, `hoh_width::…` and `hoh_client::hoh_width::…` — plus `hoh_client::width::`
+//!   and, inside hoh-client, `width::`. A source call written with those last two printed the `hoh_width` spelling.
 //! - Border sets, read from the ratatui crate the client is built with, on MIR operands: a `border_type` call whose
 //!   last argument is a `BorderType::Variant` constant (`const ..::BorderType::Variant`, or a local assigned once from
 //!   one) selects that variant's set; any other `border_type` argument and any other use of `BorderType` (a type, a
@@ -883,9 +894,6 @@ struct Target {
     package: String,
     krate: String,
     select: Vec<String>,
-    /// Whether the member reaches a ratatui crate (directly or through members): only then can its code name a
-    /// ratatui item or re-export one.
-    reaches: bool,
 }
 
 #[derive(Debug)]
@@ -1060,7 +1068,6 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
                 ));
             }
         }
-        let reaches = reached(id)?.iter().any(|n| n.starts_with("ratatui"));
         let p = packages
             .iter()
             .find(|p| p["id"].as_str() == Some(id))
@@ -1081,6 +1088,13 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
                 return Err(format!(
                     "{member}: a dependency rename of {} as {alias}: ratatui-family packages must keep their Cargo name",
                     d["name"].as_str().unwrap_or_default()
+                ));
+            }
+            if d["name"].as_str() == Some("hoh-width")
+                && let Some(alias) = d["rename"].as_str()
+            {
+                return Err(format!(
+                    "{member}: rule=D1 item=rename alias={alias}: a dependency on package hoh-width must keep its Cargo name"
                 ));
             }
         }
@@ -1116,7 +1130,6 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
                     package: member.to_owned(),
                     krate: tname.replace('-', "_"),
                     select,
-                    reaches,
                 });
             }
         }
@@ -2341,10 +2354,9 @@ impl Reader<'_> {
             for r in runs(t) {
                 if !self.by_body && r.segs.len() >= 2 {
                     body_runs.push(r.segs.clone());
-                    // Amendment 10 C3+ STOP: do not insert c3_unattributed_hits here.
-                    // Real MIR call paths are module-relative, so the first segment is
-                    // not a crate name (76 prefixes, evidence c3plus-unattributed-prefixes.txt).
-                    // The helper and its unit test stay; the known-crate set is not widened.
+                    // Amendment 11 D1 withdrew the unattributed-prefix rule. Real MIR call
+                    // paths are module-relative (76 prefixes, c3plus-unattributed-prefixes.txt).
+                    // The HIR name closure is the guard; the helper is gone.
                 }
                 if let Some(m) = ["border_type", "border_set"]
                     .into_iter()
@@ -3093,16 +3105,21 @@ fn read_hir(
     externs: &BTreeSet<String>,
     place: &str,
     root: &Path,
+    package: &str,
 ) -> Result<usize, String> {
     struct Open {
         indent: usize,
         extern_crate: bool,
         crates: BTreeSet<String>,
         names: Vec<String>,
+        /// Paths after `]::` of DefIds resolving into crate `hoh_width`, ignoring `{use#` HirIds.
+        /// Empty is the crate root.
+        width_paths: Vec<String>,
         span: String,
     }
     let mut open: Option<Open> = None;
     let mut items = 0;
+    let mut allowed_width = 0usize;
     for line in out.lines() {
         let line = line.map_err(|e| format!("{place}: hir-tree: {e}"))?;
         let t = line.trim_start();
@@ -3141,33 +3158,80 @@ fn read_hir(
                             o.span, o.names
                         ));
                     }
+                    if o.names.iter().any(|n| n == "hoh_width") {
+                        let alias = o
+                            .names
+                            .iter()
+                            .find(|n| n.as_str() != "hoh_width")
+                            .map_or("hoh_width", String::as_str);
+                        return Err(format!(
+                            "{place}: {}: rule=D1 item={alias}: extern crate of hoh_width ({:?})",
+                            o.span, o.names
+                        ));
+                    }
                 } else if public && !ratatui.is_empty() {
                     return Err(format!(
                         "{place}: {}: a re-export of ratatui: other code would print the item under this crate's path",
                         o.span
                     ));
                 }
+                // Intra-crate `pub use` inside hoh-width resolves into hoh_width and is not a foreign prefix.
+                if !o.extern_crate
+                    && package != "hoh-width"
+                    && !o.width_paths.is_empty()
+                    && visible(visibility, root)?
+                {
+                    let source = span_text(&o.span, root)?;
+                    let trimmed = source.trim();
+                    let allowed = package == "hoh-client"
+                        && o.span.contains("crates/hoh-client/src/lib.rs")
+                        && o.names.iter().any(|n| n == "width")
+                        && (trimmed == "pub use hoh_width as width"
+                            || trimmed == "pub use hoh_width as width;")
+                        && o.width_paths.iter().any(String::is_empty);
+                    if allowed {
+                        allowed_width += 1;
+                    } else {
+                        let label = width_item_label(&o.names, &o.width_paths);
+                        return Err(format!(
+                            "{place}: {}: rule=D1 item={label}: source={trimmed:?} path={:?}",
+                            o.span, o.width_paths
+                        ));
+                    }
+                }
             } else {
                 let mut rest = t;
                 while let Some(p) = rest.find("DefId(") {
                     rest = &rest[p + 6..];
-                    if let Some(name) = rest
+                    let snippet = rest.split_once(')').map_or(rest, |(head, _)| head);
+                    if let Some(name) = snippet
                         .split_once(" ~ ")
                         .and_then(|(_, r)| r.split_once('['))
                         .map(|(n, _)| n)
                     {
                         o.crates.insert(name.to_owned());
                     }
-                }
-                if o.extern_crate {
-                    if let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix("\",")) {
-                        o.names.push(s.to_owned());
-                    } else if let Some((n, _)) = t.split_once('#')
-                        && t.ends_with(',')
-                        && !n.contains(' ')
+                    if !snippet.contains("{use#")
+                        && let Some((_, after)) = snippet.split_once(" ~ ")
+                        && let Some((crate_name, tail)) = after.split_once('[')
+                        && crate_name == "hoh_width"
                     {
-                        o.names.push(n.to_owned());
+                        let path = tail
+                            .split_once("]::")
+                            .map_or_else(String::new, |(_, path)| path.to_owned());
+                        o.width_paths.push(path);
                     }
+                }
+                if let Some((n, _)) = t.split_once('#')
+                    && t.ends_with(',')
+                    && !n.is_empty()
+                    && !n.contains(' ')
+                {
+                    o.names.push(n.to_owned());
+                } else if o.extern_crate
+                    && let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix("\","))
+                {
+                    o.names.push(s.to_owned());
                 }
             }
         } else if t == "kind: Use(" || t == "kind: ExternCrate(" {
@@ -3176,11 +3240,73 @@ fn read_hir(
                 extern_crate: t == "kind: ExternCrate(",
                 crates: BTreeSet::new(),
                 names: Vec::new(),
+                width_paths: Vec::new(),
                 span: String::new(),
             });
         }
     }
+    if package == "hoh-client"
+        && place.contains("--lib")
+        && root.join("crates/hoh-client/src/lib.rs").is_file()
+        && allowed_width != 1
+    {
+        return Err(format!(
+            "{place}: rule=D1 item=pub use hoh_width as width count={allowed_width}"
+        ));
+    }
     Ok(items)
+}
+
+/// The introduced name of a refused width item, else the resolution path, so the error names the plant.
+fn width_item_label(names: &[String], paths: &[String]) -> String {
+    if let Some(name) = names.iter().rev().find(|n| n.as_str() != "hoh_width") {
+        return name.clone();
+    }
+    if let Some(path) = paths.iter().find(|p| !p.is_empty()) {
+        return path.clone();
+    }
+    "hoh_width".to_owned()
+}
+
+/// Source text of an item span. `no-location` is empty. Coordinates match `visible`.
+fn span_text(span: &str, root: &Path) -> Result<String, String> {
+    if span.starts_with("no-location") {
+        return Ok(String::new());
+    }
+    let bad = || format!("hir-tree: cannot read span {span:?}");
+    let body = span.rsplit_once(" (#").map_or(span, |(b, _)| b);
+    let (start, end) = body.rsplit_once(": ").ok_or_else(bad)?;
+    let start: Vec<&str> = start.rsplitn(3, ':').collect();
+    let end: Vec<&str> = end.split(':').collect();
+    if start.len() != 3 || end.len() != 2 {
+        return Err(bad());
+    }
+    let index = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(bad)
+    };
+    let (sl, sc, el, ec) = (
+        index(start[1])?,
+        index(start[0])?,
+        index(end[0])?,
+        index(end[1])?,
+    );
+    let path = root.join(start[2]);
+    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut text = String::new();
+    for line in sl..=el {
+        let chars: Vec<char> = lines.get(line).ok_or_else(bad)?.chars().collect();
+        let from = if line == sl { sc } else { 0 };
+        let to = if line == el { ec } else { chars.len() };
+        text.extend(chars.get(from..to).ok_or_else(bad)?);
+        if line != el {
+            text.push('\n');
+        }
+    }
+    Ok(text)
 }
 
 /// Only the exact unrestricted `pub` visibility exports a name to another crate. Read the compiler's span rather
@@ -3268,7 +3394,7 @@ fn add_border_sets(inv: &mut Inventory, selected: &[Selection]) {
 }
 
 /// Scans the workspace at `root`: the MIR of every production target in every profile, and the HIR tree of every
-/// target whose member reaches ratatui.
+/// production target (ratatui re-exports, and width names in every member).
 fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
     let mut tc = toolchain()?;
     if let Some(rustc) = &opts.rustc {
@@ -3476,7 +3602,7 @@ fn scan_into(
                     .insert((place, format!("rule=G4 instantiation {value}")));
             }
         }
-        for t in ws.targets.iter().filter(|t| t.reaches) {
+        for t in &ws.targets {
             let place = format!("{} {} ({profile})", t.package, t.select.join(" "));
             let stderr = dir.join(format!("{}-{}.hir-stderr", t.package, t.select.join("-")));
             // rustc stops after printing the tree; the path it is given for MIR it never writes is only there to make
@@ -3506,6 +3632,7 @@ fn scan_into(
                 &ws.externs,
                 &place,
                 &ws.root,
+                &t.package,
             );
             if read.is_err() {
                 let _ = child.kill();
@@ -6548,39 +6675,15 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
     Ok(())
 }
 
-// --- Amendment 10 C3 / C3+. Red stubs accept; the tests name the plant. ---
+// --- Amendment 10 C3+ and Amendment 11 D1/D2. ---
 
-fn c3_reexport_hits(lines: &[String]) -> Vec<String> {
-    let found: Vec<&str> = lines
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| {
-            (line.starts_with("pub use ") || line.starts_with("pub mod "))
-                && line.contains("hoh_width")
-        })
-        .collect();
-    let allowed = ["pub use hoh_width as width;"];
-    if found == allowed {
-        Vec::new()
-    } else {
-        vec!["rule=C3+ item=reexport".to_owned()]
-    }
-}
+/// The seam body, quoted from hoh-width dev MIR:
+/// `fn embedded::build_intersection_adopting(_1: bool) -> core::result::Result<Intersection, TableError> {`
+const SEAM_MIR_BODY: &str = "embedded::build_intersection_adopting";
 
-fn c3_unattributed_hits(segment: &str, known: &BTreeSet<String>) -> Vec<String> {
-    if known.contains(segment) {
-        Vec::new()
-    } else {
-        vec![format!("rule=C3+ item=unattributed {segment}")]
-    }
-}
-
-/// Amendment 10 exempts any body whose name contains the seam function.
-/// Amendment 11 D2 replaces the substring with the seam's exact MIR body name
-/// and requires the package to be `hoh-width`.
+/// Amendment 11 D2. A substring of the seam name is not the seam.
 fn is_adopting_seam(package: &str, body: &str) -> bool {
-    let _package = package;
-    body.contains("build_intersection_adopting")
+    package == "hoh-width" && body == SEAM_MIR_BODY
 }
 
 fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
@@ -6685,62 +6788,65 @@ fn test_t07s4b2_c3_reexport_path_is_a_width_item() {
     }
 }
 
+/// Amendment 11 D1. Forms `as_width_item` accepts. This rustc printed only the `hoh_width` spelling:
+/// `_0 = hoh_width::embedded::build_intersection_adopting(const true) -> [return: bb1, unwind continue];`
+/// `_0 = hoh_client::hoh_width::embedded::build_intersection_adopting(const true) -> [return: bb1, unwind continue];`
+/// `hoh_client::width::` and `width::` are accepted and were not emitted.
 #[test]
-fn test_t07s4b2_c3_reexport_list_is_pinned() {
-    let allowed = "pub use hoh_width as width;".to_owned();
-    let extra = "pub use hoh_width as aw;".to_owned();
-    let hits = c3_reexport_hits(&[allowed, extra]);
-    assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("reexport")),
-        "plant accepted: pub use hoh_width as aw passed the re-export pin ({hits:?})"
+fn test_t07s4b2_d1_as_width_item_forms() {
+    let own = |segs: &[&str]| segs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let joined = |package: &str, segs: &[&str]| {
+        as_width_item(package, &own(segs)).map(|item| item.join("::"))
+    };
+    assert_eq!(
+        joined(
+            "hoh-app",
+            &["hoh_width", "embedded", "build_intersection_adopting"]
+        )
+        .as_deref(),
+        Some("hoh_width::embedded::build_intersection_adopting")
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut lines = Vec::new();
-    for member in [
-        "hoh-core",
-        "hoh-agents",
-        "hoh-client",
-        "hoh-app",
-        "hoh-width",
-    ] {
-        let src = root.join("crates").join(member).join("src");
-        let mut stack = vec![src];
-        while let Some(dir) = stack.pop() {
-            let entries = std::fs::read_dir(&dir).unwrap_or_else(|err| panic!("{dir:?}: {err}"));
-            for entry in entries {
-                let entry = entry.expect("member source");
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                    continue;
-                }
-                let text =
-                    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}"));
-                lines.extend(text.lines().map(str::to_owned));
-            }
-        }
-    }
-    let real = c3_reexport_hits(&lines);
-    assert!(
-        real.is_empty(),
-        "rule=C3+ item=reexport real sources {real:?}"
+    assert_eq!(
+        joined(
+            "hoh-app",
+            &[
+                "hoh_client",
+                "hoh_width",
+                "embedded",
+                "build_intersection_adopting"
+            ]
+        )
+        .as_deref(),
+        Some("hoh_width::embedded::build_intersection_adopting")
     );
-}
-
-#[test]
-fn test_t07s4b2_c3_unattributed_callee_fails() {
-    let mut known = BTreeSet::new();
-    known.insert("hoh_width".to_owned());
-    known.insert("std".to_owned());
-    let hits = c3_unattributed_hits("not_a_crate", &known);
-    assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("unattributed")),
-        "plant accepted: unattributed callee passed C3+ ({hits:?})"
+    assert_eq!(
+        joined(
+            "hoh-app",
+            &[
+                "hoh_client",
+                "width",
+                "embedded",
+                "build_intersection_adopting"
+            ]
+        )
+        .as_deref(),
+        Some("hoh_width::embedded::build_intersection_adopting")
+    );
+    assert_eq!(
+        joined(
+            "hoh-client",
+            &["width", "embedded", "build_intersection_adopting"]
+        )
+        .as_deref(),
+        Some("hoh_width::embedded::build_intersection_adopting")
+    );
+    assert_eq!(
+        joined(
+            "hoh-client",
+            &["hw", "embedded", "build_intersection_adopting"]
+        )
+        .as_deref(),
+        None
     );
 }
 
@@ -6840,43 +6946,6 @@ fn assert_d1_plant(label: &str, deps: &str, src: &str, item: &str) {
 }
 
 const D1_PLAIN_DEP: &str = "hoh-width = { path = \"../hoh-width\" }\n";
-
-/// What the withdrawn line scan does with Amendment 11's plants beside the one
-/// allowed line. (a) changes that set and is rejected. (b), (c) and (d) add no
-/// `pub use ` / `pub mod ` line that contains `hoh_width`, so the set stays the
-/// allowed line and the scan accepts them.
-#[test]
-fn test_t07s4b2_d1_line_scan_baseline() {
-    let allowed = "pub use hoh_width as width;".to_owned();
-    let renamed = c3_reexport_hits(&[allowed.clone(), "pub use hoh_width as aw;".to_owned()]);
-    assert!(
-        renamed.iter().any(|hit| hit.contains("reexport")),
-        "line scan accepted pub use hoh_width as aw ({renamed:?})"
-    );
-    let two_line = c3_reexport_hits(&[
-        allowed.clone(),
-        "pub use".to_owned(),
-        "    hoh_width::embedded::build_intersection_adopting;".to_owned(),
-    ]);
-    assert!(
-        two_line.is_empty(),
-        "line scan rejected the two-line re-export ({two_line:?})"
-    );
-    let macro_lines = c3_reexport_hits(&[
-        allowed.clone(),
-        "    ($p:path) => { pub use $p; };".to_owned(),
-        "reexport!(hoh_width::embedded::build_intersection_adopting);".to_owned(),
-    ]);
-    assert!(
-        macro_lines.is_empty(),
-        "line scan rejected the macro re-export ({macro_lines:?})"
-    );
-    let extern_crate = c3_reexport_hits(&[allowed, "extern crate hoh_width as hw;".to_owned()]);
-    assert!(
-        extern_crate.is_empty(),
-        "line scan rejected the extern crate ({extern_crate:?})"
-    );
-}
 
 #[test]
 fn test_t07s4b2_d1a_renamed_reexport_fails() {
